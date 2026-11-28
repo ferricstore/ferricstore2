@@ -76,7 +76,7 @@ pub(crate) fn encode_record(
     (record, flow_meta, events): Parts<'_>,
     kept: Kept<'_>,
 ) -> Option<()> {
-    bin(out, &partition.name())?;
+    bin(out, partition.name())?;
     bin(out, id)?;
     out.push(priority);
     bin(out, record.workflow_type())?;
@@ -286,7 +286,7 @@ pub(crate) fn encode_stubs(out: &mut Vec<u8>, stubs: &[StubEntry<'_>]) -> Option
     for ((partition, id), location, (flow_type, state), (updated, priority, removal), counts) in
         stubs
     {
-        bin(out, &partition.name())?;
+        bin(out, partition.name())?;
         bin(out, id)?;
         for number in [location.file, location.offset, u64::from(location.length)] {
             out.extend_from_slice(&number.to_be_bytes());
@@ -339,7 +339,7 @@ pub(crate) type SharedEntry<'a> = (&'a Partition, &'a [u8], &'a [u8], Option<u64
 pub(crate) fn encode_shared(out: &mut Vec<u8>, values: &[SharedEntry<'_>]) -> Option<()> {
     out.extend_from_slice(&u64::try_from(values.len()).ok()?.to_be_bytes());
     for (partition, reference, bytes, expires_at) in values {
-        bin(out, &partition.name())?;
+        bin(out, partition.name())?;
         bin(out, reference)?;
         bin(out, bytes)?;
         optional_u64(out, *expires_at);

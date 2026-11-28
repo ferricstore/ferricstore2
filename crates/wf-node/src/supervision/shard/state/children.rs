@@ -211,7 +211,7 @@ impl ShardState {
             )?;
             let mut meta = self.new_meta(child)?;
             meta.parent_flow_id = Some(parent.1.clone());
-            meta.parent_partition_key = Some(parent.0.name());
+            meta.parent_partition_key = Some(parent.0.name().to_vec());
             meta.root_flow_id = Some(root.clone()).filter(|root| *root != child.id);
             let command = CommittedCommand {
                 id: RecordId::new(child.id.clone()).map_err(|_| ServiceError::InvalidId)?,

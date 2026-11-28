@@ -60,7 +60,7 @@ pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
     match logged {
         Logged::Put { partition, image } => {
             out.push(PUT);
-            bin(out, &partition.name())?;
+            bin(out, partition.name())?;
             bin(out, image)?;
         }
         Logged::Group(changes) => {
@@ -77,7 +77,7 @@ pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
             expires_at,
         } => {
             out.push(SHARED);
-            bin(out, &partition.name())?;
+            bin(out, partition.name())?;
             bin(out, reference)?;
             bin(out, bytes)?;
             optional_u64(out, *expires_at);
@@ -99,7 +99,7 @@ pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
             value,
         } => {
             out.push(GOVERNANCE);
-            bin(out, &partition.name())?;
+            bin(out, partition.name())?;
             out.push(*kind);
             bin(out, name)?;
             optional_bin(out, value.as_deref())?;

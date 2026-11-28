@@ -1,5 +1,8 @@
 //! Bounded record/history write descriptions; no persistence is performed.
 
+#[cfg(test)]
+mod tests;
+
 use wf_types::version::TimestampMillis;
 
 use crate::history::{EventKind, HistoryEntry, LatestEvent, RetryHistory};
@@ -97,7 +100,7 @@ fn build_plan(
     };
     let event_time = previous.map_or(now, |previous| now.max(previous.updated_at));
     let history = HistoryEntry {
-        event_id: format!("{}-{}", event_time.get(), record.version),
+        event_id: event_id(event_time.get(), record.version),
         kind,
         occurred_at: now,
         version: record.version,
@@ -117,4 +120,32 @@ fn build_plan(
         }),
         history: Some(history),
     }
+}
+
+/// A history event's id, `<time>-<version>`, written without `format!`,
+/// which was 1.5% of a shard's busy CPU here (ADR-015).
+fn event_id(time: u64, version: u64) -> String {
+    let mut id = String::with_capacity(41);
+    push_decimal(&mut id, time);
+    id.push('-');
+    push_decimal(&mut id, version);
+    id
+}
+
+/// Appends `value` in decimal.
+fn push_decimal(out: &mut String, value: u64) {
+    let mut digits = [b'0'; 20];
+    let mut rest = value;
+    let mut used = 0_usize;
+    for slot in digits.iter_mut().rev() {
+        *slot = b'0'.wrapping_add(u8::try_from(rest % 10).unwrap_or(0));
+        rest /= 10;
+        used = used.saturating_add(1);
+        if rest == 0 {
+            break;
+        }
+    }
+    let start = digits.len().saturating_sub(used);
+    let written = digits.get(start..).unwrap_or_default();
+    out.push_str(std::str::from_utf8(written).unwrap_or_default());
 }

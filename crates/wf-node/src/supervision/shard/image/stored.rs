@@ -26,7 +26,7 @@ pub(crate) type StoredEntry<'a> = ((&'a Partition, &'a [u8]), &'a RetainedKey, L
 pub(crate) fn encode(out: &mut Vec<u8>, entries: &[StoredEntry<'_>]) -> Option<()> {
     out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
     for ((partition, id), (kind, name, version), location) in entries {
-        bin(out, &partition.name())?;
+        bin(out, partition.name())?;
         bin(out, id)?;
         out.push(*kind);
         bin(out, name)?;

@@ -31,7 +31,7 @@ fn a_create_defaults_its_state_and_partition_and_takes_infinity() -> TestResult 
     let record = get(&node, "flow-1", &[])?;
     assert_eq!(field(&record, "type"), text("email"));
     assert_eq!(field(&record, "state"), text("queued"));
-    let auto = Partition::for_new_flow(b"flow-1", None).name();
+    let auto = Partition::for_new_flow(b"flow-1", None).name().to_vec();
     assert_eq!(field(&record, "partition_key"), Term::Bin(auto));
     // `infinity` is accepted and stored as no limit, as Elixir's
     // `resolve_max_active_ms` stores nil for it.

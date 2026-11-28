@@ -1,6 +1,6 @@
 //! Private routing helpers against Python zlib and base64 vectors.
 
-use super::{base64url_nopad, crc32};
+use super::{Partition, base64url_nopad, crc32, slot_for_tag};
 
 #[test]
 fn crc32_matches_zlib() {
@@ -18,5 +18,26 @@ fn base64url_has_no_padding_and_the_url_alphabet() {
         (b"\xff\xfe\xfd\xfc", "__79_A"),
     ] {
         assert_eq!(base64url_nopad(input), expected);
+    }
+}
+
+/// An auto bucket's name is built once (ADR-015): two reads give the same
+/// bytes in memory, so encoding a record or a reply copies and formats no
+/// name; its slot is the one its tag routes to.
+#[test]
+fn an_auto_bucket_s_name_and_slot_are_built_once() {
+    let partition = Partition::Auto(7);
+    let (first, second) = (partition.name(), partition.name());
+    assert_eq!(first, b"__flow_auto__:7");
+    assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+    for bucket in 0..=u8::MAX {
+        let tag = format!("fa:{bucket}");
+        assert_eq!(
+            Partition::Auto(bucket).slot(),
+            slot_for_tag(tag.as_bytes()),
+            "{bucket}"
+        );
+        let name = format!("__flow_auto__:{bucket}");
+        assert_eq!(Partition::Auto(bucket).name(), name.as_bytes(), "{bucket}");
     }
 }

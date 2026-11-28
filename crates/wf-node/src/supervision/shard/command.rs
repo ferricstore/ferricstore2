@@ -191,7 +191,7 @@ impl Logged {
                 out.extend_from_slice(&now.to_be_bytes());
                 out.extend_from_slice(&u32::try_from(keys.len()).ok()?.to_be_bytes());
                 for (partition, id) in keys {
-                    bin(&mut out, &partition.name())?;
+                    bin(&mut out, partition.name())?;
                     bin(&mut out, id)?;
                 }
             }
@@ -281,7 +281,7 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
 
 fn head(out: &mut Vec<u8>, now: u64, partition: &Partition, id: &[u8]) -> Option<()> {
     out.extend_from_slice(&now.to_be_bytes());
-    bin(out, &partition.name())?;
+    bin(out, partition.name())?;
     bin(out, id)
 }
 

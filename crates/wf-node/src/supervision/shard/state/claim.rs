@@ -305,7 +305,7 @@ impl ShardState {
             if let Some(entry) = self.hot(&key) {
                 taken.claimed.push(ClaimedFlow {
                     id: key.1.clone(),
-                    partition: key.0.name(),
+                    partition: key.0.name().to_vec(),
                     lease_token: entry
                         .record
                         .lease()

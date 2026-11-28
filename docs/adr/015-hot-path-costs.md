@@ -86,6 +86,20 @@ Flows/s and RSS after the run.
    to 7.5), RSS 469 to 485 MB (was 556 to 561); at 1.6M Flows 3.5 GB (was
    3.7).
 
+9. **Auto bucket names and slots built once** (28 Nov, the CPU pass after
+   ADR-020). `Partition::name` built a new `Vec` and formatted the bucket
+   for every record a shard logged or snapshotted and every claim it
+   answered, and `Partition::slot` formatted `fa:<bucket>` on every
+   route: 3% of busy CPU in a 2M-Flow `sample` profile. The 256 buckets'
+   names and slots are built once (`routing::auto_buckets`), and `name`
+   returns the borrowed bytes. Six alternating runs against 5f6b4eb: median
+   8.35 ms (was 8.5), lower in 4 of 6 pairs.
+
+10. **History event ids without `format!`.** The domain writes a change's
+    event id, `<time>-<version>`, digit by digit (`plan::event_id`):
+    `format!` there was 1.5%. Six runs against item 9: median 8.15 ms (was
+    8.25), within the machine's noise (load 4 to 16) but not above it.
+
 ## Measured and left for the storage redesign
 
 A re-profile at 4091647 (1.6M Flows, 4 clients) puts the node's busy time

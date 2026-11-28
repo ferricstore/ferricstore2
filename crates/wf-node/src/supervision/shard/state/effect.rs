@@ -35,7 +35,7 @@ impl ShardState {
         let record = &entry.record;
         let flow = Flow {
             id: &key.1,
-            partition_key: &name,
+            partition_key: name,
             flow_type: record.workflow_type(),
             state: record.state(),
             lease_token: record.lease().map(|lease| lease.token.as_bytes()),

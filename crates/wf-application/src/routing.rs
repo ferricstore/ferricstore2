@@ -9,12 +9,39 @@
 //! tag between braces. Slots map to shards in contiguous ranges, the first
 //! `1024 % shards` shards taking one extra slot.
 
+use std::sync::OnceLock;
+
 use sha2::{Digest, Sha256};
 
 /// Number of routing slots.
 pub const SLOTS: u16 = 1024;
 const AUTO_PREFIX: &[u8] = b"__flow_auto__:";
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// The 256 auto buckets' names and slots, built once: every record a shard
+/// logs or snapshots and every claim it answers names its partition, and
+/// formatting the bucket each time was 3% of busy CPU (ADR-015).
+struct AutoBuckets {
+    names: [Vec<u8>; 256],
+    slots: [u16; 256],
+}
+
+fn auto_buckets() -> &'static AutoBuckets {
+    static BUCKETS: OnceLock<AutoBuckets> = OnceLock::new();
+    BUCKETS.get_or_init(|| {
+        let bucket = |index: usize| u8::try_from(index).unwrap_or(u8::MAX);
+        AutoBuckets {
+            names: std::array::from_fn(|index| {
+                let mut name = AUTO_PREFIX.to_vec();
+                name.extend_from_slice(bucket(index).to_string().as_bytes());
+                name
+            }),
+            slots: std::array::from_fn(|index| {
+                slot_for_tag(format!("fa:{}", bucket(index)).as_bytes())
+            }),
+        }
+    })
+}
 
 /// Where a Flow lives. Ordered so per-partition sets can hold whole keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,14 +76,13 @@ impl Partition {
 
     /// The name clients see.
     #[must_use]
-    pub fn name(&self) -> Vec<u8> {
+    pub fn name(&self) -> &[u8] {
         match self {
-            Self::Auto(bucket) => {
-                let mut name = AUTO_PREFIX.to_vec();
-                name.extend_from_slice(bucket.to_string().as_bytes());
-                name
-            }
-            Self::Named(name) => name.clone(),
+            Self::Auto(bucket) => auto_buckets()
+                .names
+                .get(usize::from(*bucket))
+                .map_or(&[], Vec::as_slice),
+            Self::Named(name) => name,
         }
     }
 
@@ -78,7 +104,14 @@ impl Partition {
     /// The routing slot, 0 through 1023.
     #[must_use]
     pub fn slot(&self) -> u16 {
-        slot_for_tag(self.tag().as_bytes())
+        match self {
+            Self::Auto(bucket) => auto_buckets()
+                .slots
+                .get(usize::from(*bucket))
+                .copied()
+                .unwrap_or_else(|| slot_for_tag(self.tag().as_bytes())),
+            Self::Named(_) => slot_for_tag(self.tag().as_bytes()),
+        }
     }
 }
 

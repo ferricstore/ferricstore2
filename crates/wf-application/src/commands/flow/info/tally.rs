@@ -317,7 +317,7 @@ pub fn reply(read: &Read, tally: Tally) -> Term {
             let [queued, running, completed, failed, cancelled] = states;
             let partition_key = match &read.scope {
                 Scope::Auto => Term::Nil,
-                Scope::Partition(partition) => Term::Bin(partition.name()),
+                Scope::Partition(partition) => Term::Bin(partition.name().to_vec()),
             };
             map(vec![
                 ("cancelled", Term::int(cancelled)),

@@ -262,7 +262,7 @@ impl View<'_> {
                 "correlation_id",
                 Term::optional_bin(meta.correlation_id.as_deref()),
             ),
-            ("partition_key", Term::Bin(self.partition.name())),
+            ("partition_key", Term::Bin(self.partition.name().to_vec())),
             ("retention_ttl_ms", Term::int(meta.retention_ttl_ms)),
         ]);
         if let Some(event) = &meta.rewound_to {

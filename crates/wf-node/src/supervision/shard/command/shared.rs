@@ -77,7 +77,7 @@ fn encode(run: &[Logged]) -> Option<Vec<u8>> {
             return None;
         };
         let (head, _, tail) = image::payload_split(image)?;
-        bin(&mut out, &partition.name())?;
+        bin(&mut out, partition.name())?;
         let length = head.len().saturating_add(1).saturating_add(tail.len());
         out.extend_from_slice(&u32::try_from(length).ok()?.to_be_bytes());
         out.extend_from_slice(head);

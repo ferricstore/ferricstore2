@@ -242,7 +242,7 @@ fn a_retry_clears_the_lease_and_reschedules() -> TestResult {
 
 /// The auto partition a Flow without one gets, as the SDK computes it.
 fn auto(id: &str) -> Term {
-    Term::Bin(Partition::for_new_flow(id.as_bytes(), None).name())
+    Term::Bin(Partition::for_new_flow(id.as_bytes(), None).name().to_vec())
 }
 
 #[test]

@@ -68463,3 +68463,32 @@ Found while testing:
   with `Reroute` (with three voters the restarted member seldom leads
   again, so the earlier tests did not see it) and passes; with the retry
   disabled it fails again.
+
+### CPU pass: auto bucket names and slots built once; event ids without `format!` (ADR-015 items 9-10) (28 Nov)
+
+The user asked whether latency and RSS could improve, then said CPU matters
+more overall and agreed to a CPU pass from a fresh profile. Latency first:
+one request at a time through the SDK, a write is 4.9 to 5.2 ms p50 and
+the device flush alone (`F_FULLFSYNC`) 4.2 to 4.6 ms on this Mac, so the
+node adds about 0.4 ms; a plain `fsync` (0.04 ms) is not durable on macOS,
+so nothing there is taken. Memory: idle footprint 1.94 GB at 1.6M Flows,
+955 MB with mimalloc returning freed pages at once (about 8% CPU, so
+left).
+
+A `sample` profile of current main (2M Flows, 4 clients; parser in the
+session scratchpad) put the shards at 73% of busy CPU; the largest sites
+were the catalog's B-trees, cloning a record on claim and completion,
+history entries the shard discards, and number formatting.
+
+- `Partition::name` built a `Vec` and formatted the auto bucket on every
+  logged or snapshotted record and every claim reply; `slot` formatted
+  `fa:<bucket>` on every route (3%). The 256 buckets' names and slots are
+  built once; `name` returns `&[u8]`. RED:
+  `routing::tests::an_auto_bucket_s_name_and_slot_are_built_once` (two
+  reads give the same bytes in memory; failed on the copy) and passes, with
+  every bucket's name and slot checked against the formatted ones. Six
+  alternating runs against 5f6b4eb: median 8.35 ms per 1k Flows (8.5).
+- The domain's history event id `<time>-<version>` is written digit by
+  digit (`format!` was 1.5%). `workflow::tests::an_event_id_is_its_time_and_version`
+  pins it to the formatted id at the edges (0, `u64::MAX`). Six runs:
+  median 8.15 ms (8.25), within the noise.

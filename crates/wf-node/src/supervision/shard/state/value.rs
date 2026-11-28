@@ -183,7 +183,7 @@ impl ShardState {
                     "ref",
                     Term::Bin(keys::named_value_ref(partition, owner, name, version)),
                 ),
-                ("partition_key", Term::Bin(partition.name())),
+                ("partition_key", Term::Bin(partition.name().to_vec())),
                 ("owner_flow_id", Term::Bin(owner.to_vec())),
                 ("stored", Term::Bool(stored)),
                 ("created", Term::Bool(stored && before.is_none())),

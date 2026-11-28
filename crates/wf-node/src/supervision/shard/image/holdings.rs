@@ -20,7 +20,7 @@ pub(crate) type HoldingEntry<'a> = ((&'a Partition, &'a [u8]), &'a [Vec<u8>]);
 pub(crate) fn encode(out: &mut Vec<u8>, holdings: &[HoldingEntry<'_>]) -> Option<()> {
     out.extend_from_slice(&u64::try_from(holdings.len()).ok()?.to_be_bytes());
     for ((partition, id), refs) in holdings {
-        bin(out, &partition.name())?;
+        bin(out, partition.name())?;
         bin(out, id)?;
         out.extend_from_slice(&u64::try_from(refs.len()).ok()?.to_be_bytes());
         for reference in *refs {

@@ -48,7 +48,7 @@ impl ShardState {
             .values_mut()
             .filter(|group| group.cancels_children())
         {
-            running.extend(group.cancel_running(&parent_partition));
+            running.extend(group.cancel_running(parent_partition));
         }
         running.sort();
         running.dedup();
