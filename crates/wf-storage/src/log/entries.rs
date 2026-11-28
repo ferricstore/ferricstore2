@@ -17,6 +17,8 @@
 mod codec;
 mod notifier;
 mod port;
+#[cfg(test)]
+mod tests;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -76,6 +78,7 @@ struct Kept {
 
 #[derive(Default)]
 struct State {
+    /// One run of indexes, oldest first.
     entries: VecDeque<Kept>,
     purged: Option<EntryId>,
     vote: Option<Vec<u8>>,
@@ -87,9 +90,19 @@ impl State {
         self.entries.back().map(|kept| kept.id).or(self.purged)
     }
 
+    /// Drops the entries after index `after` (all with `None`); the
+    /// entries are one run of indexes, so the cut is found by arithmetic,
+    /// not by looking at every one.
     fn truncate(&mut self, after: Option<u64>) {
+        let Some(first) = self.entries.front().map(|kept| kept.id.index) else {
+            return;
+        };
+        let keep = match after {
+            Some(after) if after >= first => after.saturating_sub(first).saturating_add(1),
+            _ => 0,
+        };
         self.entries
-            .retain(|kept| after.is_some_and(|after| kept.id.index <= after));
+            .truncate(usize::try_from(keep).unwrap_or(usize::MAX));
     }
 
     /// Adds an entry after the last, replacing any from its index on.
@@ -106,7 +119,13 @@ impl State {
     }
 
     fn purge(&mut self, upto: EntryId) {
-        self.entries.retain(|kept| kept.id.index > upto.index);
+        while self
+            .entries
+            .front()
+            .is_some_and(|kept| kept.id.index <= upto.index)
+        {
+            self.entries.pop_front();
+        }
         if self.purged.is_none_or(|purged| purged.index < upto.index) {
             self.purged = Some(upto);
         }

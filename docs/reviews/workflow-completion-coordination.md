@@ -68590,3 +68590,41 @@ fa11d41; the same three snapshot-install and trim tests flake on both).
 The wf-consensus tests, which run none of it, failed 8 times on fa11d41
 and 23 and 28 times in two runs of the change, swinging with the
 machine's other load (about two cores busy with other work).
+
+### A replicated member's entry log cuts by index (ADR-015 item 12) (29 Nov)
+
+The user agreed to take replicated members' snapshots next. Measured
+first: whole-run profiles of a three-member group (a40957b, 4 SDK clients
+on the leader) at 200k and 800k Flows. No member took a snapshot in either
+run (one is due every 100k entries), so snapshots are not what grows
+there. `Kept::retain` inside the entry log's `State::truncate` grew from
+0.22 to 0.89 busy samples per 1k Flows on the leader (64% of its growth)
+and from 0.29 to 0.92 on a follower (all of its consensus thread's
+growth): `State::push` truncates from the new entry's index on before
+every append, and `truncate` used `VecDeque::retain`, which looks at every
+entry kept since the last purge. The kept entries are one run of indexes
+(each push follows the one before; truncations drop a suffix, purges a
+prefix), so a truncation now keeps `after - first + 1` entries and a purge
+pops from the front.
+
+RED: `log::entries::tests::an_append_does_not_scan_the_entries_kept`
+(100k appends in under 500 ms) took 21.7 s and passes in milliseconds;
+`truncations_and_purges_keep_one_run_of_indexes` (a new leader's entry
+replacing a suffix, cuts after, at and beyond the last index, `u64::MAX`,
+before a purged index, `None`) passed before and after. All wf-storage
+tests pass.
+
+Three-member A/B against a40957b (`ab_replica.py`, two sets of three
+alternating pairs): 800k Flows, leader 11.9 and 11.8 to 10.5 ms per 1k
+Flows, followers 8.2 and 8.1 to 6.9 and 7.0, lower in all six pairs;
+throughput 136k and 134k to 133k and 135k Flows/s (higher in all three
+pairs of the second set). 200k Flows: leader 10.2 to 10.0, followers 6.9
+to 6.5.
+
+`stress-replica.sh` (16 copies, 10 rounds) against a40957b: 36 failures
+against 29, the same tests on both sides: snapshot installs, frames and
+trims 22 against 17, the consensus leader-loss and election tests 14
+against 12. Two tests failed once only with the change; both failed on
+"no leader" (an election that did not finish in time), one in a burst of
+four such timeouts in one copy, and the other failed four times on
+a40957b's code in an earlier run.

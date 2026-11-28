@@ -114,6 +114,18 @@ Flows/s and RSS after the run.
     takes it out, changes it, and stores the same box. Six runs against
     item 10: median 7.95 ms (was 8.3), lower in all six pairs. Flows with
     payloads save more: the copy cloned the payload, result and error.
+12. **A replicated member's entry log cuts by index.** The entries kept in
+    memory since the last purge are one run of indexes, but every append
+    dropped any entries from its index on with `VecDeque::retain`, which
+    looks at every kept entry: appends cost the whole log so far, and a
+    member keeps up to a snapshot interval (100k entries) of them. It was
+    64% of a leader's and nearly all of a follower's CPU growth from 200k
+    to 800k Flows (profiles of a three-member group). A truncation now
+    finds its cut from the first kept index and a purge pops from the
+    front. Three-member A/B against a40957b at 800k Flows (six pairs):
+    leader 11.8 to 10.5 ms per 1k Flows, followers 8.1 to 7.0, throughput
+    level; growth from 200k to 800k is now 5% on the leader (was 16%) and
+    8% on the followers (was 17%).
 
 ## Measured and left for the storage redesign
 
