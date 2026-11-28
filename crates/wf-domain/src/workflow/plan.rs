@@ -68,6 +68,15 @@ pub(super) fn noop_plan(outcome: Outcome) -> TransitionPlan {
     }
 }
 
+/// Records `kind` as `record`'s latest event, at its version and fence.
+pub(super) fn mark_event(record: &mut WorkflowRecord, kind: EventKind) {
+    record.latest_event = LatestEvent {
+        kind,
+        version: record.version,
+        fence: record.fence,
+    };
+}
+
 pub(super) fn changed_plan(
     previous: Option<&WorkflowRecord>,
     record: WorkflowRecord,
@@ -93,11 +102,7 @@ fn build_plan(
     now: TimestampMillis,
     retry: Option<RetryHistory>,
 ) -> TransitionPlan {
-    record.latest_event = LatestEvent {
-        kind,
-        version: record.version,
-        fence: record.fence,
-    };
+    mark_event(&mut record, kind);
     let event_time = previous.map_or(now, |previous| now.max(previous.updated_at));
     let history = HistoryEntry {
         event_id: event_id(event_time.get(), record.version),

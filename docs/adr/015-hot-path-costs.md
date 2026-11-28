@@ -100,6 +100,21 @@ Flows/s and RSS after the run.
     `format!` there was 1.5%. Six runs against item 9: median 8.15 ms (was
     8.25), within the machine's noise (load 4 to 16) but not above it.
 
+11. **Claims and completions change the Flow's own record.** The reducer
+    takes a borrowed record and returns a changed copy, with a history
+    entry the shard never reads; cloning the record on every claim and
+    completion was 7% of busy CPU and the history entry 3% (a 1.2M-Flow
+    profile with the shard's helpers kept out of line). The domain now
+    splits a claim, reclaim, completion or failure into its check and its
+    change (`claim_check`/`claim_change`, `terminal_check`/`terminal_change`);
+    `reduce` clones and makes the change in the copy as before, and
+    `decide_in_place` checks against the borrowed record and
+    `InPlaceChange::apply` makes the change in it, so both run the same
+    rules. The shard decides on the Flow in its table, and only a change
+    takes it out, changes it, and stores the same box. Six runs against
+    item 10: median 7.95 ms (was 8.3), lower in all six pairs. Flows with
+    payloads save more: the copy cloned the payload, result and error.
+
 ## Measured and left for the storage redesign
 
 A re-profile at 4091647 (1.6M Flows, 4 clients) puts the node's busy time

@@ -3,7 +3,10 @@
 
 use wf_application::commands::flow::history::{self, HistoryEvent};
 use wf_application::commands::flow::record::FlowMeta;
-use wf_domain::workflow::WorkflowRecord;
+use wf_application::commands::queue::ServiceError;
+use wf_domain::workflow::{
+    self, CommittedCommand, InPlaceChange, InPlaceDecision, Outcome, WorkflowRecord,
+};
 
 use super::events::History;
 use super::fifo;
@@ -11,6 +14,49 @@ use super::{Entry, Key, ShardState};
 
 fn terminal(state: &[u8]) -> bool {
     matches!(state, b"completed" | b"failed" | b"cancelled")
+}
+
+/// What storing a Flow's new state reads of its previous one.
+#[derive(Clone, Copy)]
+struct Before {
+    terminal: bool,
+    running: bool,
+    version: u64,
+    /// Whether the new state is another non-terminal logical state.
+    entered: bool,
+}
+
+/// Whether `record` is in a non-terminal logical state other than
+/// `before`.
+fn entered(before: &[u8], record: &WorkflowRecord) -> bool {
+    before != fifo::logical_state(record) && !terminal(record.state())
+}
+
+/// A logical state copied before a change in place, on the stack when it
+/// fits (state names are short), so the copy allocates nothing.
+enum Copied {
+    Inline([u8; 32], usize),
+    Heap(Vec<u8>),
+}
+
+impl Copied {
+    fn of(bytes: &[u8]) -> Self {
+        let mut inline = [0_u8; 32];
+        match inline.get_mut(..bytes.len()) {
+            Some(prefix) => {
+                prefix.copy_from_slice(bytes);
+                Self::Inline(inline, bytes.len())
+            }
+            None => Self::Heap(bytes.to_vec()),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes, length) => bytes.get(..*length).unwrap_or_default(),
+            Self::Heap(bytes) => bytes,
+        }
+    }
 }
 
 impl ShardState {
@@ -121,73 +167,126 @@ impl ShardState {
         previous: Option<Box<Entry>>,
         appended: &[HistoryEvent],
     ) {
-        let was_terminal = previous
-            .as_ref()
-            .is_some_and(|previous| terminal(previous.record.state()));
-        let was_running = previous
-            .as_ref()
-            .is_some_and(|previous| previous.record.state() == b"running");
-        self.note_credit(was_running, &record, meta.as_deref());
-        if !was_terminal && terminal(record.state()) {
-            self.note_child(&key, &record, meta.as_deref());
-            self.note_closed(&key, meta.as_deref());
-            self.note_scheduled(&key, meta.as_deref());
+        // The Flow keeps its box across changes.
+        let (boxed, before) = if let Some(mut boxed) = previous {
+            let before = Before {
+                terminal: terminal(boxed.record.state()),
+                running: boxed.record.state() == b"running",
+                version: boxed.record.version(),
+                entered: entered(fifo::logical_state(&boxed.record), &record),
+            };
+            boxed.record = record;
+            boxed.priority = priority;
+            boxed.meta = meta;
+            (boxed, Some(before))
+        } else {
+            let entry = Entry {
+                record,
+                priority,
+                sequence: 0,
+                meta,
+                history: History::default(),
+            };
+            (Box::new(entry), None)
+        };
+        self.store_box(key, boxed, before, appended);
+    }
+
+    /// Decides `command` for the Flow under `key` and stores what it
+    /// changes: a claim or completion in the Flow's own record (ADR-015),
+    /// anything else through the reducer, which changes a copy.
+    pub(super) fn decide(
+        &mut self,
+        key: Key,
+        command: &CommittedCommand,
+        priority: Option<u8>,
+    ) -> Result<Outcome, ServiceError> {
+        self.warm(&key)?;
+        if let Some(entry) = self.hot(&key) {
+            match workflow::decide_in_place(&entry.record, command).map_err(ServiceError::Domain)? {
+                InPlaceDecision::Keep(outcome) => return Ok(outcome),
+                InPlaceDecision::Change(change) => {
+                    self.change(&key, change, command);
+                    return Ok(Outcome::Changed);
+                }
+                InPlaceDecision::Elsewhere => {}
+            }
+        }
+        let current = self.hot(&key).map(|entry| &entry.record);
+        let (outcome, write, _history) = workflow::reduce(current, command)
+            .map_err(ServiceError::Domain)?
+            .into_parts();
+        if let Some(write) = write {
+            self.store(key, write.record, priority);
+        }
+        Ok(outcome)
+    }
+
+    /// Makes `change`, decided against the Flow under `key` for `command`,
+    /// in the Flow's own record instead of a copy (ADR-015), then keeps its
+    /// indexes and history in step as [`Self::write`] does.
+    fn change(&mut self, key: &Key, change: InPlaceChange, command: &CommittedCommand) {
+        let Some(mut entry) = self.take_entry(key) else {
+            return;
+        };
+        let logical = Copied::of(fifo::logical_state(&entry.record));
+        let (was_terminal, was_running) = (
+            terminal(entry.record.state()),
+            entry.record.state() == b"running",
+        );
+        let version = entry.record.version();
+        change.apply(&mut entry.record, command);
+        let before = Before {
+            terminal: was_terminal,
+            running: was_running,
+            version,
+            entered: entered(logical.as_slice(), &entry.record),
+        };
+        self.store_box(key.clone(), entry, Some(before), &[]);
+    }
+
+    /// Stores `boxed`, a Flow's new state in its own box, against what its
+    /// previous state was (`before`; none for a new Flow).
+    fn store_box(
+        &mut self,
+        key: Key,
+        mut boxed: Box<Entry>,
+        before: Option<Before>,
+        appended: &[HistoryEvent],
+    ) {
+        let was_terminal = before.is_some_and(|before| before.terminal);
+        let was_running = before.is_some_and(|before| before.running);
+        self.note_credit(was_running, &boxed.record, boxed.meta.as_deref());
+        if !was_terminal && terminal(boxed.record.state()) {
+            self.note_child(&key, &boxed.record, boxed.meta.as_deref());
+            self.note_closed(&key, boxed.meta.as_deref());
+            self.note_scheduled(&key, boxed.meta.as_deref());
         }
         // A Flow that enters another logical state takes a new place in
         // its FIFO lane, as Elixir stamps `state_enter_seq`.
-        let (sequence, mut events, before, slot) = match previous {
-            Some(mut previous) => {
-                let entered = fifo::logical_state(&previous.record) != fifo::logical_state(&record)
-                    && !terminal(record.state());
-                let sequence = if entered {
-                    self.sequence()
-                } else {
-                    previous.sequence
-                };
-                let history = std::mem::take(&mut previous.history);
-                (
-                    sequence,
-                    history,
-                    Some(previous.record.version()),
-                    Some(previous),
-                )
-            }
-            None => (self.sequence(), History::default(), None, None),
-        };
-        if before.is_none_or(|version| record.version() > version) {
+        if before.is_none_or(|before| before.entered) {
+            boxed.sequence = self.sequence();
+        }
+        if before.is_none_or(|before| boxed.record.version() > before.version) {
             let defaults = FlowMeta {
                 history_max_events: history::default_cap(),
                 ..FlowMeta::default()
             };
-            let flow_meta = meta.as_deref().unwrap_or(&defaults);
+            let entry = &mut *boxed;
+            let flow_meta = entry.meta.as_deref().unwrap_or(&defaults);
             if appended.is_empty() {
-                let event = HistoryEvent::of(&record, priority, flow_meta, &key.0);
-                events.push(&event, flow_meta.history_max_events);
+                let event = HistoryEvent::of(&entry.record, entry.priority, flow_meta, &key.0);
+                entry.history.push(&event, flow_meta.history_max_events);
             }
             for event in appended {
-                events.push(event, flow_meta.history_max_events);
+                entry.history.push(event, flow_meta.history_max_events);
             }
         }
-        if let Some(meta) = meta.as_deref()
+        if let Some(meta) = boxed.meta.as_deref()
             && (!meta.value_refs.is_empty() || meta.payload_ref.is_some())
         {
             self.hold(&key, meta.value_refs.values().chain(&meta.payload_ref));
         }
-        let entry = Entry {
-            record,
-            priority,
-            sequence,
-            meta,
-            history: events,
-        };
-        // The Flow keeps its box across changes.
-        let boxed = match slot {
-            Some(mut boxed) => {
-                *boxed = entry;
-                boxed
-            }
-            None => Box::new(entry),
-        };
         self.insert(key, boxed);
     }
 

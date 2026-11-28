@@ -54,9 +54,7 @@ use wf_application::commands::flow::{governance::Kind, policy::Installed, record
 use wf_application::commands::queue::{MAX_FLOW_ID_BYTES, Partition, ServiceError};
 use wf_domain::claim::Claim;
 use wf_domain::lease::{LeaseGuard, LeaseToken};
-use wf_domain::workflow::{
-    self, CommittedCommand, Create, Operation, Outcome, Terminal, WorkflowRecord,
-};
+use wf_domain::workflow::{CommittedCommand, Create, Operation, Outcome, Terminal, WorkflowRecord};
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
@@ -367,15 +365,6 @@ impl ShardState {
             now: TimestampMillis::new(*now),
             operation,
         };
-        let key = flow_key(partition.clone(), id.clone());
-        self.warm(&key)?;
-        let current = self.hot(&key).map(|entry| &entry.record);
-        let (outcome, write, _history) = workflow::reduce(current, &command)
-            .map_err(ServiceError::Domain)?
-            .into_parts();
-        if let Some(write) = write {
-            self.store(key, write.record, priority);
-        }
-        Ok(outcome)
+        self.decide(flow_key(partition.clone(), id.clone()), &command, priority)
     }
 }

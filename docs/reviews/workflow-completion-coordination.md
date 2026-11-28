@@ -68492,3 +68492,39 @@ history entries the shard discards, and number formatting.
   digit (`format!` was 1.5%). `workflow::tests::an_event_id_is_its_time_and_version`
   pins it to the formatted id at the edges (0, `u64::MAX`). Six runs:
   median 8.15 ms (8.25), within the noise.
+
+### CPU pass: claims and completions change the Flow's own record (ADR-015 item 11) (28 Nov)
+
+A 1.2M-Flow profile with the shard's index helpers kept out of line
+(temporary `#[inline(never)]` in a scratch worktree, not committed) put
+`WorkflowRecord::clone` inside `terminal_record` at 5.4% of busy CPU and
+the claim's field copies at 1.8%, with `build_plan`'s history entry (an
+event id string, the state and worker copied) at 3.2%; the shard's
+`apply` drops that entry. The catalog's sets came to about 15% (its
+`BTreeSet` inserts are tail calls, so the samples sit under
+`ShardState::insert`); left for the next step.
+
+Design (solo): `decide_in_place(record, command)` checks a claim,
+reclaim, completion or failure against the borrowed record and answers
+`Elsewhere` (any other command: `reduce`), `Keep(outcome)` or
+`Change(InPlaceChange)`; `InPlaceChange::apply` makes the change in the
+record and marks its latest event. `claim_record` and `terminal_record`
+now call the same `*_check` and `*_change` on a clone, and both paths
+share `preflight` (reserved id, exact times and fences, policy override,
+the record's id). The shard decides on the Flow in its table; only a
+change takes the entry out, copies its logical FIFO state to the stack,
+applies the change, and stores the same box (`store_box`, which `write`
+now uses too, reading a `Before` summary of the previous record instead
+of the record).
+
+RED: the domain tests `in_place::tests::claims_and_completions_in_place_decide_as_reduce_does`
+(15 cases: eligible and ineligible claims, zero lease, a future run time,
+reclaims, completions and failures with the right and a stale token,
+duplicate completions of a completed Flow, a mismatched id, a time beyond
+exact milliseconds; same outcome, same refusal, same record),
+`other_commands_are_decided_by_reduce` and
+`a_completion_in_place_keeps_the_record_s_own_buffers` (the id and payload
+buffers are the record's own after the change) did not compile before the
+API and pass; all 667 domain and 756 node tests pass. Six alternating runs
+against 37ac1b6 plus item 10: median 7.95 ms per 1k Flows (8.3), lower in
+all six pairs.

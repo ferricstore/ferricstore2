@@ -1,6 +1,6 @@
 //! Ordinary create and mutation of one explicitly selected claim candidate.
 
-use wf_types::version::Fence;
+use wf_types::version::{Fence, TimestampMillis};
 
 use crate::claim::Claim;
 use crate::history::{EventKind, LatestEvent};
@@ -112,12 +112,23 @@ pub(super) fn start_and_claim_record(
     Ok(changed_plan(None, next, EventKind::Created, command.now))
 }
 
-pub(super) fn claim_record(
+/// What an eligible claim decided before it changes anything: the lease
+/// deadline and the record's next version and fence.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Claiming {
+    deadline: TimestampMillis,
+    version: u64,
+    fence: Fence,
+}
+
+/// Checks a claim (or reclaim) of `record`: `None` when the Flow is not
+/// eligible.
+pub(super) fn claim_check(
     record: &WorkflowRecord,
     command: &CommittedCommand,
     claim: &Claim,
     reclaim: bool,
-) -> Result<TransitionPlan, DomainError> {
+) -> Result<Option<Claiming>, DomainError> {
     require_nonempty(&claim.expected_state, InputField::State)?;
     require_nonempty(&claim.worker, InputField::Worker)?;
     let deadline = lease_deadline(command.now, claim.lease_ms)?;
@@ -131,38 +142,57 @@ pub(super) fn claim_record(
         || terminal_state(&record.state)
         || record.next_run_at.is_none_or(|run_at| run_at > command.now)
     {
-        return Ok(noop_plan(Outcome::NotEligible));
+        return Ok(None);
     }
     let version = next_version(record)?;
     let fence = record
         .fence
         .checked_next()
         .ok_or(DomainError::CounterOverflow(Counter::Fence))?;
-    let next = WorkflowRecord {
-        id: record.id.clone(),
-        workflow_type: record.workflow_type.clone(),
-        state: b"running".to_vec(),
+    Ok(Some(Claiming {
+        deadline,
         version,
         fence,
-        attempts: record.attempts,
-        created_at: record.created_at,
-        updated_at: command.now,
-        next_run_at: Some(deadline),
-        run_state: Some(if reclaim {
-            retry_run_state(record).to_vec()
-        } else {
-            record.state.clone()
-        }),
-        lease: Some(Lease {
-            worker: claim.worker.clone(),
-            token: claim.token.clone(),
-            deadline,
-        }),
-        payload: record.payload.clone(),
-        result: record.result.clone(),
-        error: record.error.clone(),
-        latest_event: record.latest_event,
+    }))
+}
+
+/// Makes the claim [`claim_check`] decided in `record`: it runs, leased to
+/// the claim's worker, and remembers the state it ran from.
+pub(super) fn claim_change(
+    record: &mut WorkflowRecord,
+    command: &CommittedCommand,
+    (claim, reclaim): (&Claim, bool),
+    decided: Claiming,
+) {
+    let run_state = if reclaim {
+        // Already `running`.
+        retry_run_state(record).to_vec()
+    } else {
+        std::mem::replace(&mut record.state, b"running".to_vec())
     };
+    record.version = decided.version;
+    record.fence = decided.fence;
+    record.updated_at = command.now;
+    record.next_run_at = Some(decided.deadline);
+    record.run_state = Some(run_state);
+    record.lease = Some(Lease {
+        worker: claim.worker.clone(),
+        token: claim.token.clone(),
+        deadline: decided.deadline,
+    });
+}
+
+pub(super) fn claim_record(
+    record: &WorkflowRecord,
+    command: &CommittedCommand,
+    claim: &Claim,
+    reclaim: bool,
+) -> Result<TransitionPlan, DomainError> {
+    let Some(decided) = claim_check(record, command, claim, reclaim)? else {
+        return Ok(noop_plan(Outcome::NotEligible));
+    };
+    let mut next = record.clone();
+    claim_change(&mut next, command, (claim, reclaim), decided);
     Ok(changed_plan(
         Some(record),
         next,

@@ -129,35 +129,73 @@ fn step_token(
     LeaseToken::new(bytes)
 }
 
-pub(super) fn terminal_record(
+/// What a completion or failure decided before it changes anything.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Ending {
+    /// Nothing changes: a duplicate of the terminal change already made.
+    Keep(Outcome),
+    /// The record ends in `state` at `version`.
+    Change { state: &'static [u8], version: u64 },
+}
+
+/// Checks a completion (`kind` `Completed`) or failure (`Failed`) of
+/// `record` under `terminal`'s lease.
+pub(super) fn terminal_check(
     record: &WorkflowRecord,
-    command: &CommittedCommand,
     terminal: &Terminal,
     kind: EventKind,
-) -> Result<TransitionPlan, DomainError> {
+) -> Result<Ending, DomainError> {
     let state = match kind {
         EventKind::Completed => b"completed".as_slice(),
         EventKind::Failed => b"failed".as_slice(),
         _ => return Err(DomainError::UnsupportedOperation),
     };
     if record.state == state && record.fence == terminal.guard.fence {
-        return Ok(noop_plan(Outcome::LegacyNoop));
+        return Ok(Ending::Keep(Outcome::LegacyNoop));
     }
     require_running_lease(record, &terminal.guard)?;
-    let mut next = record.clone();
-    next.version = next_version(record)?;
-    next.state = state.to_vec();
-    next.updated_at = command.now;
-    next.next_run_at = None;
-    next.lease = None;
+    Ok(Ending::Change {
+        state,
+        version: next_version(record)?,
+    })
+}
+
+/// Makes the ending [`terminal_check`] decided in `record`: it releases its
+/// lease and keeps the change's value as its result (`Completed`) or error.
+pub(super) fn terminal_change(
+    record: &mut WorkflowRecord,
+    command: &CommittedCommand,
+    (terminal, kind): (&Terminal, EventKind),
+    (state, version): (&[u8], u64),
+) {
+    record.version = version;
+    record.state.clear();
+    record.state.extend_from_slice(state);
+    record.updated_at = command.now;
+    record.next_run_at = None;
+    record.lease = None;
     if let Some(payload) = &terminal.payload {
-        next.payload = Some(payload.clone());
+        record.payload = Some(payload.clone());
     }
     if kind == EventKind::Completed {
-        next.result.clone_from(&terminal.value);
+        record.result.clone_from(&terminal.value);
     } else {
-        next.error.clone_from(&terminal.value);
+        record.error.clone_from(&terminal.value);
     }
+}
+
+pub(super) fn terminal_record(
+    record: &WorkflowRecord,
+    command: &CommittedCommand,
+    terminal: &Terminal,
+    kind: EventKind,
+) -> Result<TransitionPlan, DomainError> {
+    let (state, version) = match terminal_check(record, terminal, kind)? {
+        Ending::Keep(outcome) => return Ok(noop_plan(outcome)),
+        Ending::Change { state, version } => (state, version),
+    };
+    let mut next = record.clone();
+    terminal_change(&mut next, command, (terminal, kind), (state, version));
     Ok(changed_plan(Some(record), next, kind, command.now))
 }
 

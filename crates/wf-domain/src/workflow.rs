@@ -10,6 +10,7 @@ pub use crate::value::DomainError;
 
 mod command;
 mod create_claim;
+mod in_place;
 mod lifecycle;
 mod plan;
 mod retry_transition;
@@ -27,6 +28,7 @@ pub mod restoration;
 pub use command::{
     Cancel, CommittedCommand, Create, Operation, StartAndClaim, StepContinue, Terminal, Transition,
 };
+pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
 pub use plan::{Outcome, RecordWrite, TransitionPlan};
 
 use create_claim::{claim_record, create_record, start_and_claim_record};
@@ -233,6 +235,50 @@ fn reduce_profile(
     installed_policy: Option<&InstalledRetryPolicy>,
     source_jitter: bool,
 ) -> Result<TransitionPlan, DomainError> {
+    preflight(record, command)?;
+    match &command.operation {
+        Operation::Create(create) => create_record(record, command, create),
+        Operation::StartAndClaim(start) => start_and_claim_record(record, command, start),
+        Operation::Claim(claim) => claim_record(require_record(record)?, command, claim, false),
+        Operation::Reclaim(claim) => claim_record(require_record(record)?, command, claim, true),
+        Operation::Transition(transition) => {
+            transition_record(require_record(record)?, command, transition)
+        }
+        Operation::Complete(terminal) => terminal_record(
+            require_record(record)?,
+            command,
+            terminal,
+            EventKind::Completed,
+        ),
+        Operation::Fail(terminal) => terminal_record(
+            require_record(record)?,
+            command,
+            terminal,
+            EventKind::Failed,
+        ),
+        Operation::Retry(retry) => retry_record(require_record(record)?, command, retry),
+        Operation::RetryWithPolicy(retry) => policy_retry_record(
+            require_record(record)?,
+            command,
+            retry,
+            installed_policy,
+            source_jitter,
+        ),
+        Operation::ExtendLease(extend) => extend_record(require_record(record)?, command, extend),
+        Operation::Cancel(cancel) => cancel_record(require_record(record)?, command, cancel),
+        Operation::StepContinue(step) => {
+            step_continue_record(require_record(record)?, command, step)
+        }
+    }
+}
+
+/// The checks every decision starts with: reserved ids, times and fences
+/// beyond exact milliseconds, a policy override's validity, and a record
+/// that is not the command's.
+fn preflight(
+    record: Option<&WorkflowRecord>,
+    command: &CommittedCommand,
+) -> Result<(), DomainError> {
     if command
         .id
         .as_bytes()
@@ -268,38 +314,5 @@ fn reduce_profile(
     if record.is_some_and(|current| current.id != command.id) {
         return Err(DomainError::NotFound);
     }
-    match &command.operation {
-        Operation::Create(create) => create_record(record, command, create),
-        Operation::StartAndClaim(start) => start_and_claim_record(record, command, start),
-        Operation::Claim(claim) => claim_record(require_record(record)?, command, claim, false),
-        Operation::Reclaim(claim) => claim_record(require_record(record)?, command, claim, true),
-        Operation::Transition(transition) => {
-            transition_record(require_record(record)?, command, transition)
-        }
-        Operation::Complete(terminal) => terminal_record(
-            require_record(record)?,
-            command,
-            terminal,
-            EventKind::Completed,
-        ),
-        Operation::Fail(terminal) => terminal_record(
-            require_record(record)?,
-            command,
-            terminal,
-            EventKind::Failed,
-        ),
-        Operation::Retry(retry) => retry_record(require_record(record)?, command, retry),
-        Operation::RetryWithPolicy(retry) => policy_retry_record(
-            require_record(record)?,
-            command,
-            retry,
-            installed_policy,
-            source_jitter,
-        ),
-        Operation::ExtendLease(extend) => extend_record(require_record(record)?, command, extend),
-        Operation::Cancel(cancel) => cancel_record(require_record(record)?, command, cancel),
-        Operation::StepContinue(step) => {
-            step_continue_record(require_record(record)?, command, step)
-        }
-    }
+    Ok(())
 }
