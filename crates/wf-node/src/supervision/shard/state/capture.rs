@@ -3,67 +3,67 @@
 use wf_application::commands::flow::history;
 
 use super::super::image::{self, Kept, Restored};
-use super::cold::{Slot, Stub};
+use super::cold::Slot;
 use super::events::History;
 use super::{Entry, Key, ShardState, flow_key};
 
+/// A shard's share of a snapshot: its image, the chunks of stubs made since
+/// its last capture to append to stub files by removal hour (ADR-021), and
+/// the hour of its earliest scheduled removal.
+pub(crate) struct Captured {
+    pub(crate) image: Vec<u8>,
+    pub(crate) chunks: Vec<(u64, Vec<u8>)>,
+    pub(crate) low_hour: u64,
+}
+
 impl ShardState {
-    /// Encodes every record in creation order; `None` when one cannot be
-    /// imaged.
-    pub(crate) fn image(&self, now: u64) -> Option<Vec<u8>> {
-        let mut entries: Vec<(&Key, &Entry)> = self
-            .records
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Hot(entry) => Some((key, &**entry)),
-                Slot::Warm(..) | Slot::Cold(_) => None,
-            })
-            .collect();
-        entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
+    /// Encodes every record in creation order and hands over the stubs made
+    /// since the last capture, for snapshot `snapshot` after the last
+    /// snapshot `written`; `None` when one cannot be imaged.
+    pub(crate) fn image(
+        &mut self,
+        now: u64,
+        (snapshot, written): (u64, Option<u64>),
+    ) -> Option<Captured> {
         let mut out = Vec::new();
-        out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
-        for (key, entry) in entries {
-            let events = entry.history.events();
-            image::encode_record(
-                &mut out,
-                &key.0,
-                &key.1,
-                entry.priority,
-                (
-                    &entry.record,
-                    entry.meta.as_deref(),
-                    Some(events.as_slice()),
-                ),
-                // Versions on disk are named in their own section.
-                Kept::Resident,
-            )?;
+        {
+            let mut entries: Vec<(&Key, &Entry)> = self
+                .records
+                .iter()
+                .filter_map(|(key, slot)| match slot {
+                    Slot::Hot(entry) => Some((key, &**entry)),
+                    Slot::Warm(..) | Slot::Cold(_) => None,
+                })
+                .collect();
+            entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
+            out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
+            for (key, entry) in entries {
+                let events = entry.history.events();
+                image::encode_record(
+                    &mut out,
+                    &key.0,
+                    &key.1,
+                    entry.priority,
+                    (
+                        &entry.record,
+                        entry.meta.as_deref(),
+                        Some(events.as_slice()),
+                    ),
+                    // Versions on disk are named in their own section.
+                    Kept::Resident,
+                )?;
+            }
         }
         self.encode_tail(now, &mut out)?;
-        let mut stubs: Vec<(&Key, &Stub)> = self
-            .records
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Warm(_, stub) | Slot::Cold(stub) => Some((key, stub)),
-                Slot::Hot(_) => None,
-            })
-            .collect();
-        stubs.sort_unstable_by_key(|(_, stub)| stub.sequence);
-        let stubs: Vec<image::StubEntry<'_>> = stubs
-            .into_iter()
-            .map(|(key, stub)| {
-                (
-                    (&key.0, key.1.as_slice()),
-                    stub.location,
-                    (&*stub.flow_type, &*stub.state),
-                    (stub.updated_at, stub.priority, stub.removal),
-                    (u64::from(stub.history), u64::from(stub.values)),
-                )
-            })
-            .collect();
-        image::encode_stubs(&mut out, &stubs)?;
+        let stubs = self.capture_stubs(snapshot, written)?;
+        out.extend_from_slice(&stubs.section);
         self.encode_holdings(&mut out)?;
         image::encode_stored(&mut out, &self.kept_on_disk())?;
-        Some(out)
+        Some(Captured {
+            image: out,
+            chunks: stubs.chunks,
+            low_hour: stubs.low_hour,
+        })
     }
 
     /// The holdings section (audit gap G10), after the stubs.
@@ -108,19 +108,22 @@ impl ShardState {
         Some(())
     }
 
-    /// Restores a finished Flow on disk from a snapshot image (ADR-016).
+    /// Restores a finished Flow on disk from a stub file (ADR-016, ADR-021).
     pub(crate) fn restore_stub(&mut self, image: image::StubImage) {
         let key = flow_key(image.partition, image.id);
         let sequence = self.sequence();
         self.catalog_insert_at(&key, (&image.flow_type, &image.state, image.updated_at));
         self.expiries.insert((image.removal, sequence), key.clone());
         self.cold_store().hold(image.location.file, 1);
-        let stub = self.stub(
+        let mut stub = self.stub(
             image.location,
             (&image.flow_type, &image.state),
             (image.updated_at, sequence, image.priority, image.removal),
             (image.history, image.values),
         );
+        // Restored from a stub file (ADR-021); a replicated member's
+        // snapshots write none.
+        stub.listed = self.lists_stubs();
         self.records.insert(key, Slot::Cold(stub));
     }
 

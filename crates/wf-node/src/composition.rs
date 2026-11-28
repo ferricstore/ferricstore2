@@ -36,6 +36,7 @@ use wf_application::commands::queue::{Partition, SLOTS};
 use wf_domain::retention::ResolvedRetention;
 use wf_storage::log::{GroupLog, GroupLogLimits, SegmentStorage};
 use wf_storage::snapshot::files::SnapshotFiles;
+use wf_storage::snapshot::files::stubs::StubFiles;
 
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
@@ -189,12 +190,23 @@ impl QueueNode {
             return Err(NodeError::InvalidShards);
         }
         let files = SnapshotFiles::open(&directory.join("snapshots"))?;
+        let mut stubs = StubFiles::open(&directory.join("stubs"))?;
         let (cold, mut states) = cold::shards(directory, &config)?;
         // Replay from the last snapshot reads the cold files it names.
         cold.keep_for_snapshots();
-        let mut cut = match files.newest()? {
-            Some((id, body)) => Some(snapshot::load(&mut states, id, &body, config.shards)?),
-            None => None,
+        for state in &mut states {
+            state.list_stubs();
+        }
+        let mut cut = if let Some((id, body)) = files.newest()? {
+            Some(snapshot::load(
+                &mut states,
+                (id, &body),
+                config.shards,
+                &mut stubs,
+            )?)
+        } else {
+            stubs.adopt(&[])?;
+            None
         };
         let named = cold.held();
         // The snapshot files above created the data directory.
@@ -213,7 +225,7 @@ impl QueueNode {
             ),
         };
         let snapshots = Arc::new(Snapshots::new(
-            files,
+            (files, stubs),
             (Arc::clone(&log), cold),
             config.snapshot_segments,
             next.saturating_add(1),

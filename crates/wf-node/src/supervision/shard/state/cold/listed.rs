@@ -1,0 +1,167 @@
+//! Stubs a node's snapshots write once (ADR-021): a shard keeps the stubs
+//! made since its last capture, which the next capture hands over to be
+//! appended to stub files, and the stubs already written that left, which
+//! each capture names until the shard's earliest scheduled removal passes
+//! them.
+
+use std::collections::BTreeMap;
+
+use wf_storage::cold::Location;
+
+use super::super::super::image::{self, StubEntry};
+use super::super::{Key, ShardState};
+use super::{HOUR_MS, Slot, Stub};
+
+/// One shard's stubs between snapshots.
+#[derive(Default)]
+pub(in super::super) struct Listed {
+    /// Whether this node's snapshots write stubs; a replicated member's
+    /// carry every Flow instead.
+    listing: bool,
+    /// Stubs made since the last capture; a key may name a stub replaced
+    /// since, which is then not listed yet either.
+    fresh: Vec<Key>,
+    /// Stubs written to a stub file that left, as removal and location.
+    gone: Vec<(u64, Location)>,
+    /// The stubs the last capture handed over, until its snapshot is known
+    /// to be written.
+    pending: Option<(u64, Vec<Key>)>,
+}
+
+/// A shard's stubs for one snapshot: its image's section, and the chunks
+/// of new stubs to append, by removal hour.
+pub(crate) struct Stubs {
+    pub(crate) section: Vec<u8>,
+    pub(crate) chunks: Vec<(u64, Vec<u8>)>,
+    /// The hour of the earliest removal the shard has scheduled.
+    pub(crate) low_hour: u64,
+}
+
+fn stub_mut<'a>(records: &'a mut super::super::Map<Key, Slot>, key: &Key) -> Option<&'a mut Stub> {
+    match records.get_mut(&**key)? {
+        Slot::Cold(stub) | Slot::Warm(_, stub) => Some(stub),
+        Slot::Hot(_) => None,
+    }
+}
+
+impl ShardState {
+    /// Lists stubs for this node's snapshots from now on.
+    pub(crate) fn list_stubs(&mut self) {
+        self.cold.listed.listing = true;
+    }
+
+    /// Whether this node's snapshots write stubs to stub files.
+    pub(in super::super) const fn lists_stubs(&self) -> bool {
+        self.cold.listed.listing
+    }
+
+    /// Counts the stub just made under `key` for the next capture.
+    pub(super) fn listed(&mut self, key: Key) {
+        let listed = &mut self.cold.listed;
+        if !listed.listing {
+            return;
+        }
+        listed.fresh.push(key);
+        // Without snapshots, keys of stubs gone since would pile up.
+        if listed.fresh.len() > self.records.len().saturating_mul(2).saturating_add(1024) {
+            let records = &mut self.records;
+            listed
+                .fresh
+                .retain(|key| stub_mut(records, key).is_some_and(|stub| !stub.listed));
+        }
+    }
+
+    /// Notes a stub that leaves, so snapshots no longer restore it.
+    pub(super) fn unlisted(&mut self, stub: &Stub) {
+        if stub.listed {
+            self.cold.listed.gone.push((stub.removal, stub.location));
+        }
+    }
+
+    /// A stub restored from a stub file that had left before the snapshot.
+    pub(crate) fn stub_gone(&mut self, removal: u64, location: Location) {
+        self.cold.listed.gone.push((removal, location));
+    }
+
+    /// This shard's stubs for snapshot `snapshot`, told the last snapshot
+    /// `written`: the stubs of a capture whose snapshot was not written are
+    /// handed over again.
+    pub(crate) fn capture_stubs(&mut self, snapshot: u64, written: Option<u64>) -> Option<Stubs> {
+        if let Some((id, keys)) = self.cold.listed.pending.take()
+            && written.is_none_or(|written| written < id)
+        {
+            self.hand_again(keys);
+        }
+        let listed = &mut self.cold.listed;
+        let low = self
+            .expiries
+            .first_key_value()
+            .map_or(u64::MAX, |((removal, _), _)| *removal);
+        listed.gone.retain(|(removal, _)| *removal >= low);
+        // Each new stub encoded into its hour's chunk, after room for the
+        // chunk's count.
+        let mut hours: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
+        let mut handed = Vec::new();
+        let mut failed = false;
+        for key in std::mem::take(&mut listed.fresh) {
+            let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) else {
+                continue;
+            };
+            let (count, chunk) = hours
+                .entry(stub.removal / HOUR_MS)
+                .or_insert_with(|| (0, vec![0; 8]));
+            if image::encode_stub(chunk, &entry(&key, stub)).is_none() {
+                failed = true;
+                listed.fresh.push(key);
+                continue;
+            }
+            stub.listed = true;
+            *count = count.saturating_add(1);
+            handed.push(key);
+        }
+        // Written again by the next capture unless this snapshot is.
+        listed.pending = Some((snapshot, handed));
+        if failed {
+            return None;
+        }
+        let chunks = hours
+            .into_iter()
+            .map(|(hour, (count, mut chunk))| {
+                if let Some(head) = chunk.get_mut(..8) {
+                    head.copy_from_slice(&count.to_be_bytes());
+                }
+                (hour, chunk)
+            })
+            .collect();
+        let mut section = Vec::new();
+        image::listed::encode(&mut section, low, &self.cold.listed.gone)?;
+        Some(Stubs {
+            section,
+            chunks,
+            low_hour: low / HOUR_MS,
+        })
+    }
+}
+
+impl ShardState {
+    /// The stubs of a capture whose snapshot was not written, for the next.
+    fn hand_again(&mut self, keys: Vec<Key>) {
+        for key in keys {
+            if let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| stub.listed) {
+                stub.listed = false;
+                self.cold.listed.fresh.push(key);
+            }
+        }
+    }
+}
+
+/// A stub as images encode it.
+fn entry<'a>(key: &'a Key, stub: &'a Stub) -> StubEntry<'a> {
+    (
+        (&key.0, key.1.as_slice()),
+        stub.location,
+        (&*stub.flow_type, &*stub.state),
+        (stub.updated_at, stub.priority, stub.removal),
+        (u64::from(stub.history), u64::from(stub.values)),
+    )
+}

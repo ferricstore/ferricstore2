@@ -6,6 +6,8 @@
 
 use std::path::Path;
 
+mod stub_files;
+
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::ServiceError;
 use wf_node::composition::{QueueNode, QueueNodeConfig};

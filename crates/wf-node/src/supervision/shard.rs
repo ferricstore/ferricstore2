@@ -78,9 +78,14 @@ pub(crate) enum Request {
         partitions: Option<Arc<[Partition]>>,
         done: Box<dyn FnOnce(Peeked) + Send>,
     },
-    /// Encode this shard's records for snapshot `snapshot` and log its
-    /// marker; the image is handed over once the marker is durable.
-    Capture { snapshot: u64, done: Done<Vec<u8>> },
+    /// Encode this shard's records for a snapshot and log its marker; the
+    /// image, with the stubs made since the last capture, is handed over
+    /// once the marker is durable. `snapshot` is the snapshot's id and the
+    /// last snapshot written (ADR-021).
+    Capture {
+        snapshot: (u64, Option<u64>),
+        done: Done<state::Captured>,
+    },
     /// Complete Flows; items keep their request position.
     Complete {
         items: Vec<(usize, CompleteFlow, Partition)>,

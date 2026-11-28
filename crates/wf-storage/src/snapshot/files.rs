@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 pub mod group;
+pub mod stubs;
 
 const MAGIC: &[u8; 8] = b"WFSNAP01";
 const SUFFIX: &str = ".snapshot";

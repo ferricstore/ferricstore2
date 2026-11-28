@@ -1,0 +1,233 @@
+//! Stub files of the queue node (ADR-021): each finished Flow's stub is
+//! written once, by the first snapshot after the Flow became one, to the
+//! file of its removal hour.
+//!
+//! A file is a run of chunks, each a `u32` length, the CRC32 of the chunk
+//! and the chunk, big-endian; it is only appended to. A snapshot appends its
+//! chunks ([`StubFiles::append`]), syncs them ([`StubFiles::sync`]) before
+//! it writes its body, which names each file it uses with its length, and
+//! then tells the files it was written ([`StubFiles::written`]), which
+//! deletes those it no longer names. An attempt that fails before its body
+//! is written is abandoned: the next appends start at the named lengths
+//! again. Opening adopts what the loaded snapshot names
+//! ([`StubFiles::adopt`]): files cut back to their named lengths, the rest
+//! deleted.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+
+use super::{SnapshotError, create_durably, number, sync_directory, unavailable};
+
+const SUFFIX: &str = ".stubs";
+const FRAME_BYTES: usize = 8;
+
+/// The stub files and the lengths the last written snapshot names.
+#[derive(Debug)]
+pub struct StubFiles {
+    directory: PathBuf,
+    /// Each named file's length, by removal hour.
+    named: BTreeMap<u64, u64>,
+    /// Lengths after the appends of an attempt not written yet.
+    staged: BTreeMap<u64, u64>,
+    /// Files appended to since the last sync.
+    open: BTreeMap<u64, File>,
+    /// Whether a file was created since the last sync.
+    created: bool,
+}
+
+impl StubFiles {
+    /// Uses `directory`, creating it and missing parents. Nothing is named
+    /// until [`Self::adopt`].
+    ///
+    /// # Errors
+    /// [`SnapshotError::Unavailable`] when the directory cannot be created.
+    pub fn open(directory: &std::path::Path) -> Result<Self, SnapshotError> {
+        create_durably(directory)?;
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            named: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            open: BTreeMap::new(),
+            created: false,
+        })
+    }
+
+    fn path(&self, hour: u64) -> PathBuf {
+        self.directory.join(format!("{hour:020}{SUFFIX}"))
+    }
+
+    fn hours(&self) -> Result<Vec<u64>, SnapshotError> {
+        let mut hours = Vec::new();
+        for entry in fs::read_dir(&self.directory).map_err(unavailable)? {
+            let name = entry.map_err(unavailable)?.file_name();
+            if let Some(hour) = name.to_str().and_then(|name| number(name, SUFFIX)) {
+                hours.push(hour);
+            }
+        }
+        Ok(hours)
+    }
+
+    /// Names the files the loaded snapshot names, `(hour, length)`: each is
+    /// cut back to its length, and every other stub file is deleted.
+    ///
+    /// # Errors
+    /// [`SnapshotError::Unavailable`] when a file cannot be listed, cut or
+    /// deleted.
+    pub fn adopt(&mut self, named: &[(u64, u64)]) -> Result<(), SnapshotError> {
+        self.named = named.iter().copied().collect();
+        self.staged.clear();
+        self.open.clear();
+        for hour in self.hours()? {
+            let path = self.path(hour);
+            match self.named.get(&hour) {
+                Some(&length) => cut(&path, length)?,
+                None => fs::remove_file(&path).map_err(unavailable)?,
+            }
+        }
+        sync_directory(&self.directory)
+    }
+
+    /// The chunks of the file of `hour` up to `length`; `None` when the
+    /// file is shorter or a chunk is damaged.
+    ///
+    /// # Errors
+    /// [`SnapshotError::Unavailable`] when the file cannot be read.
+    pub fn read(&self, hour: u64, length: u64) -> Result<Option<Vec<Vec<u8>>>, SnapshotError> {
+        let bytes = fs::read(self.path(hour)).map_err(unavailable)?;
+        let Some(mut rest) = usize::try_from(length)
+            .ok()
+            .and_then(|length| bytes.get(..length))
+        else {
+            return Ok(None);
+        };
+        let mut chunks = Vec::new();
+        while !rest.is_empty() {
+            let Some((chunk, after)) = frame(rest) else {
+                return Ok(None);
+            };
+            chunks.push(chunk.to_vec());
+            rest = after;
+        }
+        Ok(Some(chunks))
+    }
+
+    /// Appends `chunk` to the file of `hour`, after what the last written
+    /// snapshot names of it and this attempt's earlier appends; durable
+    /// after [`Self::sync`].
+    ///
+    /// # Errors
+    /// [`SnapshotError::Unavailable`] when the file cannot be opened, cut
+    /// or written.
+    pub fn append(&mut self, hour: u64, chunk: &[u8]) -> Result<(), SnapshotError> {
+        let length = u32::try_from(chunk.len()).map_err(|_| SnapshotError::Unavailable)?;
+        let start = match self.staged.get(&hour) {
+            Some(&staged) => staged,
+            None => self.named.get(&hour).copied().unwrap_or(0),
+        };
+        if !self.open.contains_key(&hour) {
+            let path = self.path(hour);
+            self.created |= !path.exists();
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(unavailable)?;
+            // What an abandoned attempt appended goes.
+            file.set_len(start).map_err(unavailable)?;
+            self.open.insert(hour, file);
+        }
+        let file = self.open.get(&hour).ok_or(SnapshotError::Unavailable)?;
+        let mut framed = Vec::with_capacity(chunk.len().saturating_add(FRAME_BYTES));
+        framed.extend_from_slice(&length.to_be_bytes());
+        framed.extend_from_slice(&crc32fast::hash(chunk).to_be_bytes());
+        framed.extend_from_slice(chunk);
+        file.write_all_at(&framed, start).map_err(unavailable)?;
+        let end = u64::try_from(framed.len())
+            .ok()
+            .and_then(|added| start.checked_add(added))
+            .ok_or(SnapshotError::Unavailable)?;
+        self.staged.insert(hour, end);
+        Ok(())
+    }
+
+    /// Makes this attempt's appends durable.
+    ///
+    /// # Errors
+    /// [`SnapshotError::Unavailable`] when a sync fails.
+    pub fn sync(&mut self) -> Result<(), SnapshotError> {
+        for file in std::mem::take(&mut self.open).into_values() {
+            file.sync_data().map_err(unavailable)?;
+        }
+        if std::mem::take(&mut self.created) {
+            sync_directory(&self.directory)?;
+        }
+        Ok(())
+    }
+
+    /// Every file's length with this attempt's appends, by removal hour.
+    #[must_use]
+    pub fn lengths(&self) -> BTreeMap<u64, u64> {
+        let mut lengths = self.named.clone();
+        lengths.extend(self.staged.iter().map(|(hour, length)| (*hour, *length)));
+        lengths
+    }
+
+    /// Records that the snapshot naming `named`, `(hour, length)`, is
+    /// written, and deletes the files it does not name.
+    ///
+    /// # Errors
+    /// [`SnapshotError::Unavailable`] when a file cannot be deleted; it is
+    /// tried again after the next snapshot.
+    pub fn written(&mut self, named: &[(u64, u64)]) -> Result<(), SnapshotError> {
+        let unnamed: Vec<u64> = self
+            .lengths()
+            .into_keys()
+            .filter(|hour| !named.iter().any(|(kept, _)| kept == hour))
+            .collect();
+        self.named = named.iter().copied().collect();
+        self.staged.clear();
+        self.open.clear();
+        for hour in unnamed {
+            match fs::remove_file(self.path(hour)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(SnapshotError::Unavailable);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops an attempt that failed before its body was written: the next
+    /// appends start at the named lengths again.
+    pub fn abandon(&mut self) {
+        self.staged.clear();
+        self.open.clear();
+    }
+}
+
+/// Cuts the file at `path` back to `length` when it is longer.
+fn cut(path: &std::path::Path, length: u64) -> Result<(), SnapshotError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(unavailable)?;
+    if file.metadata().map_err(unavailable)?.len() > length {
+        file.set_len(length).map_err(unavailable)?;
+        file.sync_all().map_err(unavailable)?;
+    }
+    Ok(())
+}
+
+/// The first chunk of `bytes` and what follows it; `None` when the frame is
+/// cut or its checksum does not hold.
+fn frame(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (length, rest) = bytes.split_first_chunk::<4>()?;
+    let (checksum, rest) = rest.split_first_chunk::<4>()?;
+    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+    let (chunk, after) = rest.split_at_checked(length)?;
+    (crc32fast::hash(chunk) == u32::from_be_bytes(*checksum)).then_some((chunk, after))
+}

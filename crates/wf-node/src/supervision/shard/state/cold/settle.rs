@@ -143,7 +143,9 @@ impl ShardState {
                 (updated, sequence, priority, ack.removal),
                 counts,
             );
-            self.records.insert(ack.key, Slot::Cold(stub));
+            self.records
+                .insert(std::sync::Arc::clone(&ack.key), Slot::Cold(stub));
+            self.listed(ack.key);
         }
     }
 }

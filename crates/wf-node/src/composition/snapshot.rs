@@ -1,24 +1,30 @@
 //! Taking and loading node snapshots (ADR-013).
 //!
 //! A snapshot body is a version byte, the shard count, the base segment,
-//! then each shard's image as a `u64` length and bytes. Taking one rotates
-//! the log, asks every shard to capture (each logs its marker), checks that
-//! every image decodes, writes the file, then removes the log segments and
-//! snapshots before it. Snapshot ids only grow: the next id is taken before
-//! any marker is logged, and on open it starts above every marker in the log,
-//! so markers of a failed attempt are never mistaken for a written snapshot.
+//! the stub files it names (ADR-021: a `u64` count, then each one's removal
+//! hour and length), then each shard's image as a `u64` length and bytes.
+//! Taking one rotates the log, asks every shard to capture (each logs its
+//! marker), checks that every image and new stub decodes, appends the new
+//! stubs to their stub files and syncs them, writes the file, then removes
+//! the log segments, snapshots and stub files before it. Snapshot ids only
+//! grow: the next id is taken before any marker is logged, and on open it
+//! starts above every marker in the log, so markers of a failed attempt are
+//! never mistaken for a written snapshot.
 
+use std::collections::HashSet;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use wf_application::commands::queue::Partition;
 use wf_storage::cold::ColdStore;
+use wf_storage::cold::Location;
 use wf_storage::log::GroupLog;
 use wf_storage::snapshot::files::SnapshotFiles;
+use wf_storage::snapshot::files::stubs::StubFiles;
 
 use crate::supervision::shard::Request;
 use crate::supervision::shard::image;
-use crate::supervision::shard::state::ShardState;
+use crate::supervision::shard::state::{Captured, ShardState};
 
 use super::NodeError;
 use super::replay::Cut;
@@ -33,12 +39,17 @@ use super::router::{Router, shard_index};
 /// records, its history (with timeout and rewind extras), the shard's
 /// shared values, its Flow type policies (ADR-014) and the stubs of its
 /// finished Flows on disk (ADR-016); version 17 names the kept value
-/// versions on disk of running Flows (ADR-016 phase D).
-const VERSION: u8 = 17;
+/// versions on disk of running Flows (ADR-016 phase D); version 18 names
+/// stub files instead of holding every stub (ADR-021).
+const VERSION: u8 = 18;
 
 struct Progress {
     next: u64,
     base: u64,
+    /// The last snapshot written, so a capture knows whether the stubs it
+    /// handed over last time were written.
+    written: Option<u64>,
+    stubs: StubFiles,
 }
 
 /// The node's snapshot files and when the next snapshot is due.
@@ -51,39 +62,82 @@ pub(crate) struct Snapshots {
     progress: Mutex<Progress>,
 }
 
-/// The shard count, base segment and shard images of a snapshot body.
-fn parse(body: &[u8]) -> Option<(u16, u64, Vec<&[u8]>)> {
+/// A snapshot body's parts.
+struct Body<'a> {
+    count: u16,
+    base: u64,
+    /// Stub files, as removal hour and length.
+    named: Vec<(u64, u64)>,
+    images: Vec<&'a [u8]>,
+}
+
+fn number(rest: &[u8]) -> Option<(u64, &[u8])> {
+    let (number, rest) = rest.split_first_chunk::<8>()?;
+    Some((u64::from_be_bytes(*number), rest))
+}
+
+fn parse(body: &[u8]) -> Option<Body<'_>> {
     let (&version, rest) = body.split_first()?;
-    let (count, rest) = rest.split_at_checked(2)?;
-    let (base, mut rest) = rest.split_at_checked(8)?;
-    let count = u16::from_be_bytes(count.try_into().ok()?);
-    let base = u64::from_be_bytes(base.try_into().ok()?);
+    let (count, rest) = rest.split_first_chunk::<2>()?;
+    let count = u16::from_be_bytes(*count);
+    let (base, rest) = number(rest)?;
+    let (files, mut rest) = number(rest)?;
+    let mut named = Vec::new();
+    for _ in 0..files {
+        let (hour, after) = number(rest)?;
+        let (length, after) = number(after)?;
+        named.push((hour, length));
+        rest = after;
+    }
     let mut images = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
-        let (length, after) = rest.split_at_checked(8)?;
-        let length = usize::try_from(u64::from_be_bytes(length.try_into().ok()?)).ok()?;
-        let (image, after) = after.split_at_checked(length)?;
+        let (length, after) = number(rest)?;
+        let (image, after) = after.split_at_checked(usize::try_from(length).ok()?)?;
         images.push(image);
         rest = after;
     }
-    (version == VERSION && rest.is_empty() && count > 0).then_some((count, base, images))
+    (version == VERSION && rest.is_empty() && count > 0).then_some(Body {
+        count,
+        base,
+        named,
+        images,
+    })
 }
 
-/// Loads snapshot `id` into `states`, routing each record by partition.
+fn state_for<'a>(
+    states: &'a mut [ShardState],
+    partition: &Partition,
+    shards: u16,
+) -> Result<&'a mut ShardState, NodeError> {
+    shard_index(partition, shards)
+        .and_then(|index| states.get_mut(index))
+        .ok_or(NodeError::SnapshotImage)
+}
+
+/// Loads snapshot `id` into `states`, routing each record by partition, and
+/// names its stub files in `stubs`.
 pub(crate) fn load(
     states: &mut [ShardState],
-    id: u64,
-    body: &[u8],
+    (id, body): (u64, &[u8]),
     shards: u16,
+    stubs: &mut StubFiles,
 ) -> Result<Cut, NodeError> {
-    let (count, base, images) = parse(body).ok_or(NodeError::SnapshotImage)?;
-    for bytes in images {
-        let decoded = image::decode(bytes).ok_or(NodeError::SnapshotImage)?;
+    let Body {
+        count,
+        base,
+        named,
+        images,
+    } = parse(body).ok_or(NodeError::SnapshotImage)?;
+    let decoded = images
+        .into_iter()
+        .map(|bytes| image::decode(bytes).ok_or(NodeError::SnapshotImage))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut lows = Vec::with_capacity(decoded.len());
+    let mut gone = HashSet::new();
+    let mut after = Vec::with_capacity(decoded.len());
+    for decoded in decoded {
         for value in decoded.shared {
-            let state = shard_index(&value.partition, shards)
-                .and_then(|index| states.get_mut(index))
-                .ok_or(NodeError::SnapshotImage)?;
-            state.store_shared(
+            state_for(states, &value.partition, shards)?.store_shared(
                 value.partition,
                 value.reference,
                 value.bytes,
@@ -99,45 +153,86 @@ pub(crate) fn load(
                 .map_err(|_| NodeError::SnapshotImage)?;
         }
         for (kind, name, value) in decoded.governance {
-            let state = shard_index(&Partition::parse(&name), shards)
-                .and_then(|index| states.get_mut(index))
-                .ok_or(NodeError::SnapshotImage)?;
-            state
+            state_for(states, &Partition::parse(&name), shards)?
                 .restore_governance(kind, &name, Some(value))
                 .map_err(|_| NodeError::SnapshotImage)?;
         }
         for restored in decoded.records {
-            let state = shard_index(&restored.partition, shards)
-                .and_then(|index| states.get_mut(index))
-                .ok_or(NodeError::SnapshotImage)?;
-            state.restore(restored);
+            state_for(states, &restored.partition, shards)?.restore(restored);
         }
-        for stub in decoded.stubs {
-            let state = shard_index(&stub.partition, shards)
-                .and_then(|index| states.get_mut(index))
-                .ok_or(NodeError::SnapshotImage)?;
-            state.restore_stub(stub);
+        lows.push(decoded.listed.low);
+        gone.extend(decoded.listed.gone);
+        after.push((decoded.holdings, decoded.stored));
+    }
+    restore_stubs(states, (count, shards), (&lows, &gone), (stubs, &named))?;
+    stubs.adopt(&named)?;
+    for (holdings, stored) in after {
+        for holding in holdings {
+            state_for(states, &holding.partition, shards)?.restore_holdings(
+                holding.partition,
+                holding.id,
+                &holding.refs,
+            );
         }
-        for holding in decoded.holdings {
-            let state = shard_index(&holding.partition, shards)
-                .and_then(|index| states.get_mut(index))
-                .ok_or(NodeError::SnapshotImage)?;
-            state.restore_holdings(holding.partition, holding.id, &holding.refs);
-        }
-        for kept in decoded.stored {
-            let state = shard_index(&kept.partition, shards)
-                .and_then(|index| states.get_mut(index))
-                .ok_or(NodeError::SnapshotImage)?;
-            state.restore_stored(kept.partition, kept.id, (kept.kept, kept.location));
+        for kept in stored {
+            state_for(states, &kept.partition, shards)?.restore_stored(
+                kept.partition,
+                kept.id,
+                (kept.kept, kept.location),
+            );
         }
     }
     Ok(Cut::new(id, base, count))
 }
 
+/// Restores every stub of the named stub files except those gone: removed
+/// before the earliest removal their shard (by the snapshot's `count`) had
+/// scheduled, or listed as gone (ADR-021).
+fn restore_stubs(
+    states: &mut [ShardState],
+    (count, shards): (u16, u16),
+    (lows, gone): (&[u64], &HashSet<(u64, Location)>),
+    (stubs, named): (&StubFiles, &[(u64, u64)]),
+) -> Result<(), NodeError> {
+    for &(hour, length) in named {
+        let chunks = stubs.read(hour, length)?.ok_or(NodeError::SnapshotImage)?;
+        for chunk in chunks {
+            let entries = image::listed::decode_chunk(&chunk).ok_or(NodeError::SnapshotImage)?;
+            for stub in entries {
+                restore_stub(states, (count, shards), (lows, gone), stub)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_stub(
+    states: &mut [ShardState],
+    (count, shards): (u16, u16),
+    (lows, gone): (&[u64], &HashSet<(u64, Location)>),
+    stub: image::StubImage,
+) -> Result<(), NodeError> {
+    let low = shard_index(&stub.partition, count)
+        .and_then(|index| lows.get(index))
+        .ok_or(NodeError::SnapshotImage)?;
+    if stub.removal < *low {
+        return Ok(());
+    }
+    let state = state_for(states, &stub.partition, shards)?;
+    if gone.contains(&(stub.removal, stub.location)) {
+        // Still in a named file: listed as gone again.
+        state.stub_gone(stub.removal, stub.location);
+    } else {
+        state.restore_stub(stub);
+    }
+    Ok(())
+}
+
 impl Snapshots {
-    /// `next` is the next snapshot id; `base` the segment the log starts at.
+    /// `next` is the next snapshot id; `base` the segment the log starts at;
+    /// `stubs` the stub files the loaded snapshot named.
     pub(crate) fn new(
-        files: SnapshotFiles,
+        (files, stubs): (SnapshotFiles, StubFiles),
         (log, cold): (Arc<GroupLog>, Arc<ColdStore>),
         every: u64,
         next: u64,
@@ -148,7 +243,12 @@ impl Snapshots {
             log,
             cold,
             every,
-            progress: Mutex::new(Progress { next, base }),
+            progress: Mutex::new(Progress {
+                next,
+                base,
+                written: None,
+                stubs,
+            }),
         }
     }
 
@@ -178,23 +278,42 @@ impl Snapshots {
         let base = self.log.rotate()?;
         // Cold files unused from here on may still be named by a capture.
         let begun = self.cold.snapshot_begins();
-        let images = capture(router, id)?;
-        let count = u16::try_from(images.len()).map_err(|_| NodeError::Capture)?;
+        let captured = capture(router, id, progress.written)?;
+        let named = match stage(&mut progress.stubs, &captured) {
+            Ok(named) => named,
+            Err(error) => {
+                progress.stubs.abandon();
+                return Err(error);
+            }
+        };
+        let count = u16::try_from(captured.len()).map_err(|_| NodeError::Capture)?;
         let mut header = vec![VERSION];
         header.extend_from_slice(&count.to_be_bytes());
         header.extend_from_slice(&base.to_be_bytes());
-        let lengths: Vec<[u8; 8]> = images
+        let files = u64::try_from(named.len()).map_err(|_| NodeError::Capture)?;
+        header.extend_from_slice(&files.to_be_bytes());
+        for (hour, length) in &named {
+            header.extend_from_slice(&hour.to_be_bytes());
+            header.extend_from_slice(&length.to_be_bytes());
+        }
+        let lengths: Vec<[u8; 8]> = captured
             .iter()
-            .map(|image| u64::try_from(image.len()).map(u64::to_be_bytes))
+            .map(|part| u64::try_from(part.image.len()).map(u64::to_be_bytes))
             .collect::<Result<_, _>>()
             .map_err(|_| NodeError::Capture)?;
         let mut parts: Vec<&[u8]> = vec![&header];
-        for (length, image) in lengths.iter().zip(&images) {
+        for (length, part) in lengths.iter().zip(&captured) {
             parts.push(length);
-            parts.push(image);
+            parts.push(&part.image);
         }
-        self.files.write(id, &parts)?;
+        if let Err(error) = self.files.write(id, &parts) {
+            progress.stubs.abandon();
+            return Err(error.into());
+        }
+        progress.written = Some(id);
         progress.base = base;
+        // A stub file not deleted now is tried again after the next one.
+        let _deleted = progress.stubs.written(&named);
         self.log.remove_before(base)?;
         self.files.remove_before(id)?;
         if let Some(begun) = begun {
@@ -213,9 +332,31 @@ impl Snapshots {
     }
 }
 
-/// Every shard's image for snapshot `id`, in shard order, each checked to
-/// decode.
-fn capture(router: &Router, id: u64) -> Result<Vec<Vec<u8>>, NodeError> {
+/// Appends every shard's new stubs to their stub files and syncs them;
+/// returns the stub files the snapshot names: those of every hour from
+/// the earliest removal any shard has scheduled.
+fn stage(stubs: &mut StubFiles, captured: &[Captured]) -> Result<Vec<(u64, u64)>, NodeError> {
+    for part in captured {
+        for (hour, chunk) in &part.chunks {
+            stubs.append(*hour, chunk)?;
+        }
+    }
+    stubs.sync()?;
+    let from = captured
+        .iter()
+        .map(|part| part.low_hour)
+        .min()
+        .unwrap_or(u64::MAX);
+    Ok(stubs
+        .lengths()
+        .into_iter()
+        .filter(|(hour, _)| *hour >= from)
+        .collect())
+}
+
+/// Every shard's capture for snapshot `id`, in shard order, after the last
+/// snapshot `written`, each image and new stub checked to decode.
+fn capture(router: &Router, id: u64, written: Option<u64>) -> Result<Vec<Captured>, NodeError> {
     let shards = router.shards.len();
     let (sender, receiver) = mpsc::channel();
     for index in 0..shards {
@@ -223,23 +364,31 @@ fn capture(router: &Router, id: u64) -> Result<Vec<Vec<u8>>, NodeError> {
         router.send(
             index,
             Request::Capture {
-                snapshot: id,
-                done: Box::new(move |image| {
+                snapshot: (id, written),
+                done: Box::new(move |captured| {
                     // The snapshot may have failed and stopped listening.
-                    let _gone = sender.send((index, image));
+                    let _gone = sender.send((index, captured));
                 }),
             },
         );
     }
     drop(sender);
-    let mut images = vec![Vec::new(); shards];
+    let mut parts: Vec<Option<Captured>> = (0..shards).map(|_| None).collect();
     for _ in 0..shards {
-        let (index, image) = receiver.recv().map_err(|_| NodeError::Capture)?;
-        let image = image.map_err(|_| NodeError::Capture)?;
-        if image::decode(&image).is_none() {
+        let (index, captured) = receiver.recv().map_err(|_| NodeError::Capture)?;
+        let captured = captured.map_err(|_| NodeError::Capture)?;
+        let decodes = image::decode(&captured.image).is_some()
+            && captured
+                .chunks
+                .iter()
+                .all(|(_, chunk)| image::listed::decode_chunk(chunk).is_some());
+        if !decodes {
             return Err(NodeError::SnapshotImage);
         }
-        *images.get_mut(index).ok_or(NodeError::Capture)? = image;
+        *parts.get_mut(index).ok_or(NodeError::Capture)? = Some(captured);
     }
-    Ok(images)
+    parts
+        .into_iter()
+        .map(|part| part.ok_or(NodeError::Capture))
+        .collect()
 }

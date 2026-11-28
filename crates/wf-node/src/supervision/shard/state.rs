@@ -40,6 +40,7 @@ mod timeout;
 mod value;
 
 pub(crate) use batch::{BatchItems, BatchReplies, Unit};
+pub(crate) use capture::Captured;
 pub(crate) use claim::Peeked;
 pub(crate) use create_many::CreateItems;
 pub(crate) use key::{Key, Map, Parts, flow_key};

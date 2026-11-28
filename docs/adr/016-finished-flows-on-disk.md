@@ -70,7 +70,9 @@ Phase B after phase A: images now hold only hot Flows and small stubs, so
 capture stalls, snapshot size and restart time follow the hot state. The
 full decode of each image before the log behind it is removed stays: it is
 cheap now, and it is what stops an undecodable snapshot from replacing the
-log.
+log. Every snapshot still wrote every stub, so snapshots grew with the
+finished Flows kept; ADR-021 (28 Nov) writes each stub once, to stub
+files.
 
 **Phase C: value versions.** A replaced named value, payload, result or
 error keeps its old version in a value file while history or a rewind can

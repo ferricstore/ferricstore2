@@ -12,6 +12,7 @@
 pub(crate) mod blocks;
 mod history;
 mod holdings;
+pub(crate) mod listed;
 mod meta;
 mod one;
 mod stored;
@@ -209,7 +210,7 @@ fn limits() -> Option<AdmissionLimits> {
 }
 
 /// Decodes a whole image; `None` when it is not exactly a count and that
-/// many records the domain accepts.
+/// many records the domain accepts, then its other sections.
 pub(crate) fn decode(bytes: &[u8]) -> Option<Image> {
     let limits = limits()?;
     let mut reader = Reader(bytes);
@@ -223,17 +224,15 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Image> {
         policies,
         governance,
     } = blocks::read_head(&mut reader)?;
-    let blocks::Trailer {
-        stubs,
-        holdings,
-        stored,
-    } = blocks::read_trailer(&mut reader)?;
+    let listed = listed::decode(&mut reader).ok()?;
+    let holdings = holdings::decode(&mut reader).ok()?;
+    let stored = stored::decode(&mut reader).ok()?;
     reader.0.is_empty().then_some(Image {
         records,
         shared,
         policies,
         governance,
-        stubs,
+        listed,
         holdings,
         stored,
     })
@@ -247,8 +246,8 @@ pub(crate) struct Image {
     pub(crate) shared: Vec<SharedValue>,
     pub(crate) policies: Vec<(Vec<u8>, u64, Vec<u8>)>,
     pub(crate) governance: Vec<(u8, Vec<u8>, Vec<u8>)>,
-    /// Finished Flows on disk (ADR-016).
-    pub(crate) stubs: Vec<StubImage>,
+    /// Finished Flows on disk, written to stub files (ADR-021).
+    pub(crate) listed: listed::Listed,
     /// References Flows hold to values they do not own (audit gap G10).
     pub(crate) holdings: Vec<Holding>,
     /// Kept versions on disk (ADR-016 phase D).
@@ -280,24 +279,28 @@ pub(crate) type StubEntry<'a> = (
     (u64, u64),
 );
 
-/// Writes the stub section, after the governance section.
+/// Writes a stub section: a count, then each stub.
 pub(crate) fn encode_stubs(out: &mut Vec<u8>, stubs: &[StubEntry<'_>]) -> Option<()> {
     out.extend_from_slice(&u64::try_from(stubs.len()).ok()?.to_be_bytes());
-    for ((partition, id), location, (flow_type, state), (updated, priority, removal), counts) in
-        stubs
-    {
-        bin(out, partition.name())?;
-        bin(out, id)?;
-        for number in [location.file, location.offset, u64::from(location.length)] {
-            out.extend_from_slice(&number.to_be_bytes());
-        }
-        bin(out, flow_type)?;
-        bin(out, state)?;
-        out.extend_from_slice(&updated.to_be_bytes());
-        out.push(*priority);
-        for number in [*removal, counts.0, counts.1] {
-            out.extend_from_slice(&number.to_be_bytes());
-        }
+    stubs.iter().try_for_each(|stub| encode_stub(out, stub))
+}
+
+/// Writes one stub.
+pub(crate) fn encode_stub(
+    out: &mut Vec<u8>,
+    ((partition, id), location, (flow_type, state), (updated, priority, removal), counts): &StubEntry<'_>,
+) -> Option<()> {
+    bin(out, partition.name())?;
+    bin(out, id)?;
+    for number in [location.file, location.offset, u64::from(location.length)] {
+        out.extend_from_slice(&number.to_be_bytes());
+    }
+    bin(out, flow_type)?;
+    bin(out, state)?;
+    out.extend_from_slice(&updated.to_be_bytes());
+    out.push(*priority);
+    for number in [*removal, counts.0, counts.1] {
+        out.extend_from_slice(&number.to_be_bytes());
     }
     Some(())
 }

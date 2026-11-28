@@ -1,0 +1,64 @@
+//! What a shard image keeps of its finished Flows' stubs (ADR-021), which
+//! snapshots write once to stub files: the earliest removal the shard has
+//! scheduled, so every stub with an earlier one is gone, and the stubs
+//! written before that left out of removal order, each as its removal and
+//! cold location. A stub file chunk is a `u64` count and that many stubs in
+//! the stub encoding.
+
+use wf_storage::cold::Location;
+
+use super::super::command::{Malformed, Reader};
+use super::{StubImage, decode_stub};
+
+/// A shard's stubs as its image names them.
+pub(crate) struct Listed {
+    /// The earliest removal the shard had scheduled.
+    pub(crate) low: u64,
+    /// Stubs in stub files that left since, as removal and location.
+    pub(crate) gone: Vec<(u64, Location)>,
+}
+
+/// Writes the section, after the governance section.
+pub(crate) fn encode(out: &mut Vec<u8>, low: u64, gone: &[(u64, Location)]) -> Option<()> {
+    out.extend_from_slice(&low.to_be_bytes());
+    out.extend_from_slice(&u64::try_from(gone.len()).ok()?.to_be_bytes());
+    for (removal, location) in gone {
+        for number in [
+            *removal,
+            location.file,
+            location.offset,
+            u64::from(location.length),
+        ] {
+            out.extend_from_slice(&number.to_be_bytes());
+        }
+    }
+    Some(())
+}
+
+pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Listed, Malformed> {
+    let low = reader.u64()?;
+    let count = reader.u64()?;
+    let mut gone = Vec::new();
+    for _ in 0..count {
+        let removal = reader.u64()?;
+        let location = Location {
+            file: reader.u64()?,
+            offset: reader.u64()?,
+            length: u32::try_from(reader.u64()?).map_err(|_| Malformed)?,
+        };
+        gone.push((removal, location));
+    }
+    Ok(Listed { low, gone })
+}
+
+/// The stubs of one stub file chunk; `None` unless it is exactly a count
+/// and that many stubs.
+pub(crate) fn decode_chunk(bytes: &[u8]) -> Option<Vec<StubImage>> {
+    let mut reader = Reader(bytes);
+    let count = reader.u64().ok()?;
+    let mut stubs = Vec::new();
+    for _ in 0..count {
+        stubs.push(decode_stub(&mut reader).ok()?);
+    }
+    reader.0.is_empty().then_some(stubs)
+}

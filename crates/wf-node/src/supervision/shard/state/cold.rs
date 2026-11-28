@@ -28,6 +28,7 @@ use super::{Entry, Key, Map, Parts, ShardState};
 /// Flows removed in the same hour share files.
 const HOUR_MS: u64 = 3_600_000;
 
+mod listed;
 mod settle;
 
 use settle::Ack;
@@ -56,6 +57,8 @@ pub(super) struct Stub {
     /// History events and stored values, for cleanup counts.
     pub(super) history: u32,
     pub(super) values: u32,
+    /// Whether a snapshot wrote it to a stub file (ADR-021).
+    pub(super) listed: bool,
 }
 
 /// A Flow read for a scan: borrowed when in memory, decoded when cold.
@@ -108,6 +111,8 @@ pub(super) struct Cold {
     warmed: Vec<Key>,
     /// One shared copy of each type and state name.
     names: Map<Vec<u8>, Arc<[u8]>>,
+    /// Stubs for snapshots to write once (ADR-021).
+    listed: listed::Listed,
 }
 
 impl Cold {
@@ -134,6 +139,7 @@ impl Cold {
             demote: Vec::new(),
             warmed: Vec::new(),
             names: Map::default(),
+            listed: listed::Listed::default(),
         }
     }
 
@@ -303,7 +309,8 @@ impl ShardState {
         }
     }
 
-    fn forget(&self, stub: &Stub) {
+    fn forget(&mut self, stub: &Stub) {
+        self.unlisted(stub);
         // A failed delete leaves the file for the next restart's sweep.
         drop(self.cold.store.release(stub.location.file, 1));
     }
@@ -339,6 +346,7 @@ impl ShardState {
             removal,
             history: u32::try_from(history).unwrap_or(u32::MAX),
             values: u32::try_from(values).unwrap_or(u32::MAX),
+            listed: false,
         }
     }
 

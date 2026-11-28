@@ -68528,3 +68528,65 @@ buffers are the record's own after the change) did not compile before the
 API and pass; all 667 domain and 756 node tests pass. Six alternating runs
 against 37ac1b6 plus item 10: median 7.95 ms per 1k Flows (8.3), lower in
 all six pairs.
+
+### Snapshots write each finished Flow's stub once (ADR-021) (28 Nov)
+
+The user asked why CPU per Flow grows with the Flows a node keeps
+("yea look"). Whole-run `sample` profiles of fa11d41 (4 SDK clients;
+parsers in the session scratchpad) at 400k and 1.6M Flows: busy samples
+per 1k Flows 5.98 and 7.52 (measured CPU 7.95 and 9.26 ms). Snapshots were
+73% of the growth: the shards' capture (0.58, most of it encoding stubs)
+and the snapshot thread (0.54: writing, SHA-256, the decode check). The
+rest is the larger catalog, removal schedule and table. Every snapshot
+(each 256 MB of log) encoded, wrote, hashed and decoded every stub, about
+250 bytes each: the last one of the 1.6M run was 327 MB. A three-member
+group grows too (leader 10.5 to 12.1 ms per 1k Flows from 200k to 800k
+Flows, followers 6.7 to 7.5); its snapshots carry every Flow in full and
+are left for a later step.
+
+Design (solo), alternatives weighed:
+- An index beside each cold file, written by the cold writer: rejected,
+  the writer shares one file per removal hour between all shards, so the
+  stubs one shard has taken are no prefix of a file's index.
+- Snapshots further apart as they grow (due once the log outgrows the last
+  snapshot): rejected, it bounds only the bytes, keeps every capture
+  encoding every stub on the shard threads and lengthens replay.
+- A run file per snapshot: rejected, thousands of files, and mixed
+  retentions keep a run alive for a few of its stubs.
+- Chosen: one stub file per removal hour for the whole node, appended by
+  the snapshot thread with each shard's stubs made since its last capture.
+  An image keeps its shard's earliest scheduled removal and the written
+  stubs that left out of removal order (removal time and cold location).
+  Loading routes each stub by partition with the snapshot's shard count to
+  apply that shard's bound, then with the node's to restore it. A capture
+  is told the last snapshot written; the stubs of a capture whose snapshot
+  was not written are handed over again. Stub files live in `stubs/`
+  beside `snapshots/`: inside it, `kept_on_disk` (which reads every file
+  under `snapshots/`) failed on the directory.
+
+RED: `cold::stub_files::a_snapshot_writes_only_the_stubs_new_since_the_last`
+(400 finished Flows, a snapshot, 4 more, another; less than 50 bytes per
+earlier stub allowed) failed with the second snapshot at 43,127 bytes and
+passes; `a_failed_snapshot_leaves_its_stubs_to_the_next` (a read-only stub
+file fails a snapshot, the next one writes those stubs and a restart finds
+all 20) needs the stub files and passes. Guards that pass before and
+after: stubs of two snapshots and of replay come back with 3, 2 and then 5
+shards; a rewound stub stays gone over restarts and its later stub is the
+one restored; stub files go once retention removed their stubs. Storage:
+`stub_files` (abandoned appends dropped, unnamed files deleted, files cut
+back to their named length on open, a damaged chunk refused). All 492
+queue node tests and the rest of wf-node pass.
+
+Measured against fa11d41, alternating `ab.sh` runs: 400k Flows level (8.0
+ms per 1k either way); 1.6M Flows 9.5 to 9.1 ms (median of three, lower in
+each pair), RSS 1.95 to 1.33 GB; 4M Flows 10.95 to 9.8 ms, RSS 4.79 to
+2.25 GB. A first version looked each new stub up twice at capture
+(hashing 0.15 busy samples per 1k Flows); it now encodes each into its
+hour's chunk in one lookup.
+
+`stress-replica.sh` (16 copies, 10 rounds) against fa11d41: the wf-node
+replica tests, which run the changed shard code, failed 13 times (15 on
+fa11d41; the same three snapshot-install and trim tests flake on both).
+The wf-consensus tests, which run none of it, failed 8 times on fa11d41
+and 23 and 28 times in two runs of the change, swinging with the
+machine's other load (about two cores busy with other work).

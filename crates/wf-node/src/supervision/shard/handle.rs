@@ -15,7 +15,7 @@ use wf_domain::workflow::Outcome;
 
 use super::super::completer::Finish;
 use super::command::Logged;
-use super::state::{self, ShardState};
+use super::state::{self, Captured, ShardState};
 use super::{Done, RenewFirst, Request};
 
 /// Completes fast-path Flows; outcomes keep their positions.
@@ -129,13 +129,13 @@ fn governance_list(
 fn capture(
     state: &mut ShardState,
     (index, now): (u16, u64),
-    snapshot: u64,
+    snapshot: (u64, Option<u64>),
     logged: &mut Vec<Logged>,
-    done: Done<Vec<u8>>,
+    done: Done<Captured>,
 ) -> Finish {
-    let image = state.image(now);
+    let image = state.image(now, snapshot);
     logged.push(Logged::Marker {
-        snapshot,
+        snapshot: snapshot.0,
         shard: index,
     });
     Box::new(move |durable| done(durable.and_then(|()| image.ok_or(ServiceError::Unavailable))))
