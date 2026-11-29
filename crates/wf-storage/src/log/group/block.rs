@@ -33,13 +33,17 @@ fn payload_bytes(lengths: &[usize]) -> Option<usize> {
     })
 }
 
+/// Where a batch's first record went: its block's offset in the encoded
+/// bytes, and the record's index in the block.
+pub(super) type Placed = (usize, u32);
+
 /// Encodes queued batches as consecutive blocks, packing whole batches into
-/// each block up to `max_block_bytes`. Records are copied once, straight
-/// into the output.
+/// each block up to `max_block_bytes`, and where each batch went. Records
+/// are copied once, straight into the output.
 pub(super) fn encode(
     batches: &[Vec<Vec<u8>>],
     max_block_bytes: usize,
-) -> Result<Vec<u8>, GroupLogError> {
+) -> Result<(Vec<u8>, Vec<Placed>), GroupLogError> {
     let mut sizes = Vec::new();
     let mut block_bytes = HEADER_BYTES;
     let mut records = 0_usize;
@@ -72,11 +76,48 @@ pub(super) fn encode(
             .fold(0_usize, usize::saturating_add)
             .saturating_add(sizes.len().saturating_mul(HEADER_BYTES)),
     );
+    let mut placed = Vec::with_capacity(batches.len());
+    let mut batch_starts = batches.iter().map(Vec::len);
+    let mut next_batch = batch_starts.next();
     let mut all = batches.iter().flatten();
     for count in sizes {
+        // Each batch starting in this block is placed at its offset.
+        let block_start = out.len();
+        let mut taken = 0_usize;
+        while let Some(length) = next_batch.filter(|_| taken < count) {
+            placed.push((
+                block_start,
+                u32::try_from(taken).map_err(|_| GroupLogError::TooLarge)?,
+            ));
+            taken = taken.checked_add(length).ok_or(GroupLogError::TooLarge)?;
+            next_batch = batch_starts.next();
+        }
         push_block(all.by_ref().take(count), count, &mut out)?;
     }
-    Ok(out)
+    Ok((out, placed))
+}
+
+/// The size of the block whose header starts `header` (at least
+/// [`HEADER_BYTES`] bytes); `None` when it is not a block header.
+pub(super) fn block_size(header: &[u8]) -> Option<usize> {
+    let (magic, rest) = header.split_first_chunk::<4>()?;
+    let (version, rest) = rest.split_first_chunk::<4>()?;
+    let (length, _) = rest.split_first_chunk::<4>()?;
+    if *magic != MAGIC || version.first() != Some(&VERSION) {
+        return None;
+    }
+    HEADER_BYTES.checked_add(usize::try_from(u32::from_be_bytes(*length)).ok()?)
+}
+
+/// The bytes of a block header.
+pub(super) const BLOCK_HEADER_BYTES: usize = HEADER_BYTES;
+
+/// The records of the whole valid block `bytes`; `None` when it is not one.
+pub(super) fn read(bytes: &[u8], max_block_bytes: usize) -> Option<Vec<Vec<u8>>> {
+    match block(bytes, max_block_bytes) {
+        Ok((records, size)) if size == bytes.len() => Some(records),
+        _ => None,
+    }
 }
 
 fn push_block<'a>(
@@ -127,14 +168,19 @@ fn crc(fields: &[u8], payload: &[u8]) -> u32 {
     hasher.finalize()
 }
 
-/// Recovers every complete block from `bytes`. Returns the records and the
-/// length of the valid prefix; bytes after it are a torn tail.
+/// Every complete block's records, where each one is (its block's offset
+/// and its index in the block), and the length of the valid prefix.
+pub(super) type Scanned = (Vec<Vec<u8>>, Vec<Placed>, usize);
+
+/// Recovers every complete block from `bytes`; bytes after the valid prefix
+/// are a torn tail.
 ///
 /// # Errors
 /// The offset of a damaged block that precedes a valid one, or of a whole
 /// block in another format version.
-pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize), usize> {
+pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<Scanned, usize> {
     let mut records = Vec::new();
+    let mut placed = Vec::new();
     let mut offset = 0_usize;
     while let Some(rest) = bytes.get(offset..).filter(|rest| !rest.is_empty()) {
         let (block_records, size) = match parse(rest, max_block_bytes) {
@@ -144,13 +190,16 @@ pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>
                 if later_block(rest, max_block_bytes) {
                     return Err(offset);
                 }
-                return Ok((records, offset));
+                return Ok((records, placed, offset));
             }
         };
+        for index in 0..block_records.len() {
+            placed.push((offset, u32::try_from(index).map_err(|_| offset)?));
+        }
         records.extend(block_records);
         offset = offset.checked_add(size).ok_or(offset)?;
     }
-    Ok((records, offset))
+    Ok((records, placed, offset))
 }
 
 /// Whether a valid block starts anywhere after the first byte of `bytes`.

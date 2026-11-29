@@ -1,0 +1,198 @@
+//! The entries an entry log keeps (ADR-018, ADR-024): one run of indexes,
+//! the bytes of the newest ones in memory up to a window, the older ones
+//! read back from their blocks in the group log's segments.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use super::super::group::{GroupLog, Position};
+use super::codec::{self, Record};
+use super::{EntryId, EntryLogError};
+
+/// Where an entry is on disk.
+#[derive(Clone, Copy)]
+pub(super) enum Disk {
+    /// Its batch, by the group log sequence it was appended as, not seen
+    /// written yet, and its index in the batch.
+    Batch(u64, u32),
+    /// Its record.
+    At(Position),
+}
+
+pub(super) struct Kept {
+    pub(super) id: EntryId,
+    /// Its bytes while it is among the newest entries.
+    pub(super) bytes: Option<Arc<[u8]>>,
+    /// The segment holding it, or an earlier one.
+    pub(super) segment: u64,
+    pub(super) disk: Disk,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    /// One run of indexes, oldest first.
+    pub(super) entries: VecDeque<Kept>,
+    pub(super) purged: Option<EntryId>,
+    pub(super) vote: Option<Vec<u8>>,
+    pub(super) voter: bool,
+    /// Bytes of entry bytes kept in memory at most.
+    pub(super) window: usize,
+    /// Bytes of entry bytes in memory.
+    pub(super) memory: usize,
+    /// The position in `entries` of the oldest entry still in memory; every
+    /// one before it is read from disk.
+    resident: usize,
+    /// The block read last: catching up reads a run.
+    block: Option<Read>,
+}
+
+/// A block read back: its segment and offset, and its records.
+type Read = ((u64, u64), Vec<Vec<u8>>);
+
+impl State {
+    /// An empty state keeping at most `window` bytes of entry bytes in
+    /// memory, after the highest purge `purged`.
+    pub(super) fn new(window: usize, purged: Option<EntryId>) -> Self {
+        Self {
+            purged,
+            window,
+            ..Self::default()
+        }
+    }
+}
+
+fn size(kept: &Kept) -> usize {
+    kept.bytes.as_ref().map_or(0, |bytes| bytes.len())
+}
+
+impl State {
+    pub(super) fn last(&self) -> Option<EntryId> {
+        self.entries.back().map(|kept| kept.id).or(self.purged)
+    }
+
+    /// Drops the entries after index `after` (all with `None`); the
+    /// entries are one run of indexes, so the cut is found by arithmetic,
+    /// not by looking at every one.
+    pub(super) fn truncate(&mut self, after: Option<u64>) {
+        let Some(first) = self.entries.front().map(|kept| kept.id.index) else {
+            return;
+        };
+        let keep = match after {
+            Some(after) if after >= first => after.saturating_sub(first).saturating_add(1),
+            _ => 0,
+        };
+        let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+        let dropped: usize = self.entries.iter().skip(keep).map(size).sum();
+        self.memory = self.memory.saturating_sub(dropped);
+        self.entries.truncate(keep);
+        self.resident = self.resident.min(self.entries.len());
+    }
+
+    /// Adds an entry after the last, replacing any from its index on.
+    pub(super) fn push(
+        &mut self,
+        id: EntryId,
+        bytes: Arc<[u8]>,
+        (segment, disk): (u64, Disk),
+    ) -> Result<(), EntryLogError> {
+        self.truncate(id.index.checked_sub(1));
+        let expected = self
+            .last()
+            .map_or(Some(id.index), |last| last.index.checked_add(1));
+        if expected != Some(id.index) {
+            return Err(EntryLogError::Gap { index: id.index });
+        }
+        self.memory = self.memory.saturating_add(bytes.len());
+        self.entries.push_back(Kept {
+            id,
+            bytes: Some(bytes),
+            segment,
+            disk,
+        });
+        Ok(())
+    }
+
+    pub(super) fn purge(&mut self, upto: EntryId) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|kept| kept.id.index <= upto.index)
+        {
+            if let Some(kept) = self.entries.pop_front() {
+                self.memory = self.memory.saturating_sub(size(&kept));
+            }
+            self.resident = self.resident.saturating_sub(1);
+        }
+        if self.purged.is_none_or(|purged| purged.index < upto.index) {
+            self.purged = Some(upto);
+        }
+    }
+
+    /// Drops the bytes of the oldest entries in memory, down to the
+    /// window, for those whose batch `log` wrote; the rest wait.
+    pub(super) fn evict(&mut self, log: &GroupLog) {
+        while self.memory > self.window {
+            let Some(at) = self.position_of(self.resident, log) else {
+                return;
+            };
+            let Some(kept) = self.entries.get_mut(self.resident) else {
+                return;
+            };
+            kept.disk = Disk::At(at);
+            let bytes = kept.bytes.take().map_or(0, |bytes| bytes.len());
+            self.memory = self.memory.saturating_sub(bytes);
+            self.resident = self.resident.saturating_add(1);
+        }
+    }
+
+    /// Where entry `at` is on disk, once its batch was written: a batch's
+    /// position is given once, so it is set on every entry of the batch.
+    fn position_of(&mut self, at: usize, log: &GroupLog) -> Option<Position> {
+        let (sequence, _) = match self.entries.get(at)?.disk {
+            Disk::At(position) => return Some(position),
+            Disk::Batch(sequence, index) => (sequence, index),
+        };
+        let first = log.position(sequence)?;
+        // Every entry before this one is on disk already, and no batch
+        // before this one is asked for again (a truncated one, the vote's).
+        log.forget_positions_before(sequence);
+        for kept in self.entries.iter_mut().skip(at) {
+            let Disk::Batch(batch, index) = kept.disk else {
+                break;
+            };
+            if batch != sequence {
+                break;
+            }
+            kept.disk = Disk::At(Position {
+                index: first.index.saturating_add(index),
+                ..first
+            });
+        }
+        match self.entries.get(at)?.disk {
+            Disk::At(position) => Some(position),
+            Disk::Batch(..) => None,
+        }
+    }
+
+    /// The bytes of the entry at `at`, from memory or its block.
+    pub(super) fn bytes(&mut self, at: usize, log: &GroupLog) -> Option<Arc<[u8]>> {
+        let kept = self.entries.get(at)?;
+        if let Some(bytes) = &kept.bytes {
+            return Some(Arc::clone(bytes));
+        }
+        let (Disk::At(position), id) = (kept.disk, kept.id) else {
+            return None;
+        };
+        let key = (position.segment, position.offset);
+        if self.block.as_ref().is_none_or(|(read, _)| *read != key) {
+            let records = log.read_block(position.segment, position.offset).ok()?;
+            self.block = Some((key, records));
+        }
+        let (_, records) = self.block.as_ref()?;
+        let record = records.get(usize::try_from(position.index).ok()?)?;
+        match codec::decode(record)? {
+            Record::Entry(read, bytes) if read == id => Some(bytes.into()),
+            _ => None,
+        }
+    }
+}

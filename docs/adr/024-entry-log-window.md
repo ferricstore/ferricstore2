@@ -1,0 +1,51 @@
+# ADR-024: The entry log keeps its newest entries in memory, the rest on disk
+
+Status: accepted (2026-11-29). Solo decision after the user chose memory
+as the next step ("k go"); no independent review is claimed.
+
+## Context
+
+A replicated member's entry log (ADR-018) kept every entry since its last
+purge in memory for readers, beside the group log segments that hold the
+same bytes durably. A member purges behind a snapshot, every 100k entries
+by default, so between purges it held up to 100k entries: on the SDK queue
+benchmark (three members), 492 MB of log at 800k Flows before the first
+snapshot, and at 2.4M Flows RSS of 3.3 to 3.4 GB on every member against
+about 2 GB for a node of its own with as many Flows. Nearly every read is
+of the newest entries: applying committed entries and replicating to
+followers that keep up. Older entries are read only for a follower that
+fell behind, or replayed on open.
+
+## Decision
+
+- **A window.** The entry log keeps the bytes of its newest entries up to
+  64 MiB (`WINDOW_BYTES`; `EntryLog::open_keeping` takes another) and
+  drops the bytes of older ones once their batch is written; it keeps
+  every entry's id and where it is.
+- **Where an entry is.** The group log, when its owner asks
+  (`GroupLog::track_positions`), keeps for each batch it writes the block
+  its first record went to (segment and offset) and the record's index in
+  it, until the owner takes it; recovery reports the same for every record
+  it read. The entry log takes a batch's position when it drops the
+  batch's bytes, and its own records (votes, marks, truncations, purges) at
+  once; passing a batch drops the positions of the batches before it (a
+  truncated suffix's), so none pile up.
+- **Reading back.** An entry not in memory is read from its block
+  (`GroupLog::read_block`: the header, then the block, checked by its
+  CRC), the last block read kept for the next read, as a follower catching
+  up reads a run of them. Truncations and purges work on ids as before.
+- Opening reads every record, as before, then drops the bytes beyond the
+  window at once.
+
+## Consequences
+
+Measured on a three-member group (4 SDK clients on the leader) against
+004963b: at 800k Flows every member 0.9 GB instead of 1.3 to 1.38; at
+2.4M Flows (three alternating pairs) leader RSS 3.40 to 2.03 GB, followers
+3.32 to 2.11 GB, leader CPU level (11.4 ms per 1k Flows), followers 8.8
+to 8.4. A follower that fell behind reads its missing entries from disk,
+a block at a time. A first version took a batch's position with every
+earlier one's: a leader saves its vote after its group's first entry, so
+the vote's batch dropped that entry's position and the leader never let
+any entry go (found measuring: the leader's memory did not fall;
+`a_vote_saved_after_an_entry_leaves_the_entries_before_it_to_disk`).

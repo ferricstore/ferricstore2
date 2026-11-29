@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use super::positions::Positions;
 use super::storage::{SegmentStorage, SegmentWriter};
 use super::{GroupLogError, block};
 
@@ -73,6 +74,8 @@ pub(super) struct Shared {
     segment: AtomicU64,
     /// Closed for good: the writer touches the segments no more.
     closed: AtomicBool,
+    /// Where batches went, for an owner that asks (ADR-024).
+    pub(super) positions: Positions,
 }
 
 /// Critical sections only move values, so a poisoned lock still holds
@@ -102,6 +105,7 @@ impl Shared {
             syncs: AtomicU64::new(0),
             segment: AtomicU64::new(segment),
             closed: AtomicBool::new(false),
+            positions: Positions::default(),
         }
     }
 
@@ -275,9 +279,14 @@ impl Writer {
         Ok(next)
     }
 
-    fn write(&mut self, shared: &Shared, batches: &[Vec<Vec<u8>>]) -> Result<(), GroupLogError> {
+    /// Writes `batches` (appended as `sequences`) and syncs them.
+    fn write(
+        &mut self,
+        shared: &Shared,
+        (batches, sequences): (&[Vec<Vec<u8>>], &[u64]),
+    ) -> Result<(), GroupLogError> {
         shared.open()?;
-        let bytes = block::encode(batches, self.max_block_bytes)?;
+        let (bytes, placed) = block::encode(batches, self.max_block_bytes)?;
         let added = u64::try_from(bytes.len()).map_err(|_| GroupLogError::TooLarge)?;
         let grown = self
             .length
@@ -290,6 +299,9 @@ impl Writer {
             .append(&bytes)
             .and_then(|()| self.current.sync())
             .map_err(|_| GroupLogError::Uncertain)?;
+        shared
+            .positions
+            .record(sequences, &placed, (self.segment, self.length));
         self.length = self
             .length
             .checked_add(added)
@@ -319,41 +331,43 @@ impl Writer {
     fn flush(
         &mut self,
         shared: &Shared,
-        pending: &mut Vec<Vec<Vec<u8>>>,
+        (pending, sequences): (&mut Vec<Vec<Vec<u8>>>, &mut Vec<u64>),
         last: u64,
     ) -> Result<(), GroupLogError> {
         if pending.is_empty() {
             return Ok(());
         }
-        self.write(shared, pending)?;
+        self.write(shared, (pending, sequences))?;
         pending.clear();
+        sequences.clear();
         shared.publish(last, None);
         Ok(())
     }
 
     /// Handles one round of queued items in order.
     fn handle(&mut self, shared: &Shared, items: Vec<(u64, Item)>) -> Result<(), GroupLogError> {
-        let mut pending = Vec::new();
+        let (mut pending, mut sequences) = (Vec::new(), Vec::new());
         let mut last = 0;
         for (sequence, item) in items {
             let outcome = match item {
                 Item::Batch(batch) => {
                     pending.push(batch);
+                    sequences.push(sequence);
                     last = sequence;
                     continue;
                 }
                 Item::Rotate => {
-                    self.flush(shared, &mut pending, last)?;
+                    self.flush(shared, (&mut pending, &mut sequences), last)?;
                     Ok(self.rotate(shared)?)
                 }
                 Item::RemoveBefore(before) => {
-                    self.flush(shared, &mut pending, last)?;
+                    self.flush(shared, (&mut pending, &mut sequences), last)?;
                     self.remove_before(shared, before)
                 }
             };
             shared.publish(sequence, Some(outcome));
         }
-        self.flush(shared, &mut pending, last)
+        self.flush(shared, (&mut pending, &mut sequences), last)
     }
 }
 

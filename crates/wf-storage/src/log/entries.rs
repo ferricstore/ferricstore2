@@ -12,15 +12,16 @@
 //! the mark return once durable. A purge also removes the segments before
 //! the oldest kept entry, after writing the vote, the mark and the purge
 //! again so they outlive those segments. Entries since the last purge
-//! are kept in memory for readers.
+//! are kept for readers: the newest in memory up to a window, the rest read
+//! back from their blocks (ADR-024, [`kept`]).
 
 mod codec;
+mod kept;
 mod notifier;
 mod port;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
@@ -28,6 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::group::{DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, SegmentStorage};
 use codec::Record;
+use kept::{Disk, State};
 pub use notifier::Durable;
 use notifier::Notifier;
 pub use wf_ports::consensus::log::EntryId;
@@ -69,68 +71,9 @@ impl From<GroupLogError> for EntryLogError {
     }
 }
 
-struct Kept {
-    id: EntryId,
-    bytes: Arc<[u8]>,
-    /// The segment holding it, or an earlier one.
-    segment: u64,
-}
-
-#[derive(Default)]
-struct State {
-    /// One run of indexes, oldest first.
-    entries: VecDeque<Kept>,
-    purged: Option<EntryId>,
-    vote: Option<Vec<u8>>,
-    voter: bool,
-}
-
-impl State {
-    fn last(&self) -> Option<EntryId> {
-        self.entries.back().map(|kept| kept.id).or(self.purged)
-    }
-
-    /// Drops the entries after index `after` (all with `None`); the
-    /// entries are one run of indexes, so the cut is found by arithmetic,
-    /// not by looking at every one.
-    fn truncate(&mut self, after: Option<u64>) {
-        let Some(first) = self.entries.front().map(|kept| kept.id.index) else {
-            return;
-        };
-        let keep = match after {
-            Some(after) if after >= first => after.saturating_sub(first).saturating_add(1),
-            _ => 0,
-        };
-        self.entries
-            .truncate(usize::try_from(keep).unwrap_or(usize::MAX));
-    }
-
-    /// Adds an entry after the last, replacing any from its index on.
-    fn push(&mut self, id: EntryId, bytes: Arc<[u8]>, segment: u64) -> Result<(), EntryLogError> {
-        self.truncate(id.index.checked_sub(1));
-        let expected = self
-            .last()
-            .map_or(Some(id.index), |last| last.index.checked_add(1));
-        if expected != Some(id.index) {
-            return Err(EntryLogError::Gap { index: id.index });
-        }
-        self.entries.push_back(Kept { id, bytes, segment });
-        Ok(())
-    }
-
-    fn purge(&mut self, upto: EntryId) {
-        while self
-            .entries
-            .front()
-            .is_some_and(|kept| kept.id.index <= upto.index)
-        {
-            self.entries.pop_front();
-        }
-        if self.purged.is_none_or(|purged| purged.index < upto.index) {
-            self.purged = Some(upto);
-        }
-    }
-}
+/// Bytes of entry bytes an entry log keeps in memory unless told
+/// otherwise: the rest are read back from the log's segments (ADR-024).
+pub const WINDOW_BYTES: usize = 64 * 1024 * 1024;
 
 /// The open entry log.
 pub struct EntryLog {
@@ -154,8 +97,21 @@ impl EntryLog {
     /// # Errors
     /// As [`Self::open_with`].
     pub fn open(directory: &Path, limits: GroupLogLimits) -> Result<Self, EntryLogError> {
+        Self::open_keeping(directory, limits, WINDOW_BYTES)
+    }
+
+    /// Opens or creates the entry log in `directory`, keeping at most
+    /// `window` bytes of entry bytes in memory.
+    ///
+    /// # Errors
+    /// As [`Self::open_with`].
+    pub fn open_keeping(
+        directory: &Path,
+        limits: GroupLogLimits,
+        window: usize,
+    ) -> Result<Self, EntryLogError> {
         let storage = DirectoryStorage::open(directory).map_err(|_| GroupLogError::Unavailable)?;
-        Self::open_with(Arc::new(storage), limits)
+        Self::open_storage(Arc::new(storage), limits, window)
     }
 
     /// Opens the entry log kept in `storage` and replays its records.
@@ -167,22 +123,29 @@ impl EntryLog {
         storage: Arc<dyn SegmentStorage>,
         limits: GroupLogLimits,
     ) -> Result<Self, EntryLogError> {
+        Self::open_storage(storage, limits, WINDOW_BYTES)
+    }
+
+    fn open_storage(
+        storage: Arc<dyn SegmentStorage>,
+        limits: GroupLogLimits,
+        window: usize,
+    ) -> Result<Self, EntryLogError> {
         let (log, recovered) = GroupLog::open_with(storage, limits)?;
+        log.track_positions();
         // Replay starts from the highest purge. A purge removes the segments
         // before its oldest kept entry, which can leave an older purge's
         // mark ahead of entries whose predecessors went with them; its own
         // mark comes after those entries.
-        let mut state = State {
-            purged: recovered
-                .records
-                .iter()
-                .filter_map(|record| match codec::decode(record) {
-                    Some(Record::Purge(upto)) => Some(upto),
-                    _ => None,
-                })
-                .max_by_key(|upto| upto.index),
-            ..State::default()
-        };
+        let purged = recovered
+            .records
+            .iter()
+            .filter_map(|record| match codec::decode(record) {
+                Some(Record::Purge(upto)) => Some(upto),
+                _ => None,
+            })
+            .max_by_key(|upto| upto.index);
+        let mut state = State::new(window, purged);
         for (position, record) in recovered.records.iter().enumerate() {
             match codec::decode(record).ok_or(EntryLogError::Malformed { record: position })? {
                 // Purged; it was kept in a segment with later entries.
@@ -190,7 +153,12 @@ impl EntryLog {
                     if state.purged.is_some_and(|purged| id.index <= purged.index) => {}
                 Record::Entry(id, bytes) => {
                     let segment = segment_of(&recovered.segments, &recovered.starts, position);
-                    state.push(id, bytes.into(), segment)?;
+                    let at = recovered
+                        .positions
+                        .get(position)
+                        .copied()
+                        .ok_or(EntryLogError::Malformed { record: position })?;
+                    state.push(id, bytes.into(), (segment, Disk::At(at)))?;
                 }
                 Record::Truncate(after) => state.truncate(after),
                 Record::Vote(vote) => state.vote = Some(vote),
@@ -198,6 +166,7 @@ impl EntryLog {
                 Record::Voter => state.voter = true,
             }
         }
+        state.evict(&log);
         let log = Arc::new(log);
         Ok(Self {
             notifier: Notifier::start(Arc::clone(&log))?,
@@ -227,7 +196,15 @@ impl EntryLog {
     fn write_durably(&self, records: Vec<Vec<u8>>) -> Result<(), EntryLogError> {
         let sequence = self.log.append_batch(records)?;
         self.log.wait_durable(sequence)?;
+        // Not an entry: nothing reads it back.
+        let _position = self.log.position(sequence);
         Ok(())
+    }
+
+    /// Bytes of entry bytes in memory.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.state().memory
     }
 
     /// Saves `vote`; returns once it is durable.
@@ -318,28 +295,38 @@ impl EntryLog {
     ) -> Result<u64, EntryLogError> {
         let segment = self.log.current_segment();
         let sequence = self.log.append_batch(std::mem::take(records))?;
-        for (id, bytes) in chunk.drain(..) {
-            state.push(id, bytes, segment)?;
+        for (index, (id, bytes)) in chunk.drain(..).enumerate() {
+            let index = u32::try_from(index).map_err(|_| GroupLogError::TooLarge)?;
+            state.push(id, bytes, (segment, Disk::Batch(sequence, index)))?;
         }
+        state.evict(&self.log);
         Ok(sequence)
     }
 
     /// The kept entries with indexes in `range`, in order.
     #[must_use]
     pub fn entries(&self, range: Range<u64>) -> Vec<(EntryId, Arc<[u8]>)> {
-        let state = self.state();
+        let mut state = self.state();
         let Some(first) = state.entries.front().map(|kept| kept.id.index) else {
             return Vec::new();
         };
-        let skip = range.start.saturating_sub(first);
+        let skip = usize::try_from(range.start.saturating_sub(first)).unwrap_or(usize::MAX);
         let count = range.end.saturating_sub(range.start.max(first));
-        state
-            .entries
-            .iter()
-            .skip(usize::try_from(skip).unwrap_or(usize::MAX))
-            .take(usize::try_from(count).unwrap_or(usize::MAX))
-            .map(|kept| (kept.id, Arc::clone(&kept.bytes)))
-            .collect()
+        let end = skip
+            .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
+            .min(state.entries.len());
+        let mut read = Vec::new();
+        for at in skip..end {
+            // An entry that cannot be read ends the run here.
+            let (Some(id), Some(bytes)) = (
+                state.entries.get(at).map(|kept| kept.id),
+                state.bytes(at, &self.log),
+            ) else {
+                break;
+            };
+            read.push((id, bytes));
+        }
+        read
     }
 
     /// Drops every entry after index `after` (all with `None`); returns once

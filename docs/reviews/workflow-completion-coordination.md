@@ -68806,3 +68806,50 @@ a lost round). `stress-replica.sh` (16 copies, 10 rounds, the same tests
 on both sides back to back, `replica_stop` added on the change's side):
 22 failures against 67 on 59cacb8, the same tests on both; `replica_stop`
 failed none.
+
+### The entry log keeps its newest entries in memory, the rest on disk (ADR-024) (29 Nov)
+
+The user chose memory next ("k go"). Measured first: a replicated member
+kept every entry since its last purge in memory (up to 100k entries); at
+800k Flows, before any snapshot, each member's group log was 492 MB and
+members ran 1.28 to 1.38 GB against about 0.75 GB for a node of its own.
+
+Design (solo): the entry log keeps the bytes of its newest 64 MiB of
+entries; older entries keep their id and where they are, and are read
+back from their block. The group log reports, for an owner that asks,
+where each batch it writes went (block offset in its segment, the first
+record's index), and recovery reports it for every record; the entry log
+takes a batch's position when it drops the batch's bytes, and drops the
+positions of batches before it. Alternatives weighed: snapshots more
+often (every 20k entries keeps about a fifth in memory, now that they are
+incremental) cost followers about 6% CPU at 2.4M Flows; reading the
+segments back without positions would scan up to a whole segment per
+read for a follower catching up.
+
+RED: `entries_on_disk::only_the_newest_entries_stay_in_memory_and_the_rest_read_from_disk`
+and `entries_read_from_disk_follow_truncations_and_purges` (a 64 KiB
+window, 2 MiB of entries; memory within the window, every entry read as
+written, after a reopen, a truncation and a purge) did not compile before
+the API and pass. Measuring then showed the leader's memory unchanged: a
+first version took a batch's position together with every earlier one's,
+and a forming leader saves its vote after its group's first entry, so the
+vote's batch dropped that entry's position and eviction stopped there for
+good (a temporary diagnostic showed the leader holding 446 MB in memory).
+RED: `a_vote_saved_after_an_entry_leaves_the_entries_before_it_to_disk`
+kept all 2 MiB in memory and passes; positions are now taken exactly and
+those before a batch eviction passed are dropped.
+
+Measured against 004963b (`ab_replica.py`, now printing follower RSS):
+800k Flows every member about 0.9 GB (leader 1.34 to 0.96); 2.4M Flows,
+three pairs: leader RSS 3.40 to 2.03 GB, followers 3.32 to 2.11 GB, leader
+CPU level (11.4 ms per 1k Flows), followers 8.8 to 8.4.
+
+`stress-replica.sh` (16 copies, 10 rounds, the same tests on both sides)
+against 004963b, after the machine rebooted: the change's first run,
+started while the machine was still indexing after the boot, failed 60
+times (35 consensus); run again under settled load, 36 (10 consensus, 26
+snapshot install, frames and trim), against 40 on 004963b (21 consensus,
+19 snapshot). Those snapshot tests' counts fall within what they showed on
+unchanged code in this session's earlier runs (frames 6 to 17, trim 1 to
+9, install 0 to 7); their entries are far below the window, so they read
+none back from disk.

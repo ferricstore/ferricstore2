@@ -5,7 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{EntryId, State};
+use super::EntryId;
+use super::kept::{Disk, State};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -27,11 +28,11 @@ fn indexes(state: &State) -> Vec<(u64, u64)> {
 
 #[test]
 fn an_append_does_not_scan_the_entries_kept() -> TestResult {
-    let mut state = State::default();
+    let mut state = State::new(usize::MAX, None);
     let bytes: Arc<[u8]> = Arc::from(&b"entry"[..]);
     let started = Instant::now();
     for index in 1..=100_000 {
-        state.push(id(1, index), Arc::clone(&bytes), 0)?;
+        state.push(id(1, index), Arc::clone(&bytes), (0, Disk::Batch(0, 0)))?;
     }
     let elapsed = started.elapsed();
     assert!(
@@ -43,13 +44,13 @@ fn an_append_does_not_scan_the_entries_kept() -> TestResult {
 
 #[test]
 fn truncations_and_purges_keep_one_run_of_indexes() -> TestResult {
-    let mut state = State::default();
+    let mut state = State::new(usize::MAX, None);
     let bytes: Arc<[u8]> = Arc::from(&b"entry"[..]);
     for index in 1..=10 {
-        state.push(id(1, index), Arc::clone(&bytes), 0)?;
+        state.push(id(1, index), Arc::clone(&bytes), (0, Disk::Batch(0, 0)))?;
     }
     // A new leader's entry replaces the suffix from its index on.
-    state.push(id(2, 7), Arc::clone(&bytes), 0)?;
+    state.push(id(2, 7), Arc::clone(&bytes), (0, Disk::Batch(0, 0)))?;
     assert_eq!(indexes(&state).last(), Some(&(2, 7)));
     assert_eq!(indexes(&state).len(), 7);
     state.truncate(Some(4));
@@ -66,7 +67,7 @@ fn truncations_and_purges_keep_one_run_of_indexes() -> TestResult {
     state.truncate(Some(1));
     assert_eq!(indexes(&state), vec![], "everything after a purged index");
     assert_eq!(state.last(), Some(id(1, 2)));
-    state.push(id(3, 3), Arc::clone(&bytes), 0)?;
+    state.push(id(3, 3), Arc::clone(&bytes), (0, Disk::Batch(0, 0)))?;
     assert_eq!(indexes(&state), vec![(3, 3)]);
     state.truncate(None);
     assert_eq!(indexes(&state), vec![]);

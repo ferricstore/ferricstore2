@@ -17,6 +17,7 @@ mod close;
 mod concurrency;
 mod crash;
 mod entries;
+mod entries_on_disk;
 mod faults;
 mod gated;
 mod recovery;

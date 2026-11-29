@@ -26,6 +26,19 @@ pub trait SegmentStorage: Send + Sync + 'static {
     /// Returns the storage's I/O error.
     fn read(&self, segment: u64) -> io::Result<Vec<u8>>;
 
+    /// Reads `length` bytes of `segment` from `offset` (ADR-024).
+    ///
+    /// # Errors
+    /// The segment cannot be read, or holds fewer bytes there.
+    fn read_at(&self, segment: u64, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.read(segment)?;
+        usize::try_from(offset)
+            .ok()
+            .and_then(|start| bytes.get(start..start.checked_add(length)?))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
+    }
+
     /// Creates an empty segment, durably, and opens it for appending.
     ///
     /// # Errors
@@ -139,6 +152,13 @@ impl SegmentStorage for DirectoryStorage {
 
     fn read(&self, segment: u64) -> io::Result<Vec<u8>> {
         fs::read(self.segment_path(segment))
+    }
+
+    fn read_at(&self, segment: u64, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let file = File::open(self.segment_path(segment))?;
+        let mut bytes = vec![0; length];
+        std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, offset)?;
+        Ok(bytes)
     }
 
     fn create(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {
