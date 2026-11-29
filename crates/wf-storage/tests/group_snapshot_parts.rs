@@ -1,7 +1,8 @@
 //! A replicated group's snapshot parts (ADR-022): a snapshot names a part in
 //! place of its bytes, a later one names it again without writing it, a
 //! reader gets the bytes inlined, and a part goes once no kept snapshot
-//! names it and no reader holds it.
+//! names it and no reader holds it; read parted (ADR-023), the parts the
+//! reader holds are named only.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -164,5 +165,42 @@ fn a_read_after_the_end_reads_nothing() -> TestResult {
     let mut more = [0; 16];
     assert_eq!(source.read(&mut more)?, 0, "the end, checked once");
     assert_eq!(source.read(&mut more)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_parted_read_names_the_parts_the_reader_holds_and_sends_the_rest() -> TestResult {
+    let path = directory("parted")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    sink.write_all(b"head")?;
+    let part = sink.part(b"finished")?.ok_or("the store keeps parts")?;
+    sink.write_all(b"tail")?;
+    sink.finish()?;
+    let read = |held: &[u64]| -> TestResult<Vec<u8>> {
+        let mut source = store.open_parted(1, held)?.ok_or("the store keeps parts")?;
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes)?;
+        assert_eq!(source.length(), u64::try_from(bytes.len())?);
+        Ok(bytes)
+    };
+    let inline = |bytes: &[u8]| -> TestResult<Vec<u8>> {
+        let mut item = vec![0];
+        item.extend_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
+        item.extend_from_slice(bytes);
+        Ok(item)
+    };
+    let mut sent = inline(b"head")?;
+    sent.push(2);
+    sent.extend_from_slice(&part.to_be_bytes());
+    sent.extend_from_slice(&8_u64.to_be_bytes());
+    sent.extend_from_slice(b"finished");
+    sent.extend(inline(b"tail")?);
+    assert_eq!(read(&[])?, sent);
+    let mut named = inline(b"head")?;
+    named.push(1);
+    named.extend_from_slice(&part.to_be_bytes());
+    named.extend(inline(b"tail")?);
+    assert_eq!(read(&[part])?, named);
     Ok(())
 }

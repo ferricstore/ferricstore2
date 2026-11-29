@@ -64,6 +64,9 @@ pub(crate) enum Request {
         after: u64,
         /// The highest last index the snapshot may have.
         upto: u64,
+        /// The ids of the member's snapshot parts the asker holds copies
+        /// of (ADR-023).
+        held: Vec<u64>,
     },
     /// The index a follower must apply through before it answers a read
     /// (ADR-018), from a leader that confirmed it still leads.
@@ -178,10 +181,14 @@ pub(crate) fn encode_request(recipient: Recipient, request: &Request) -> io::Res
             put_u64(&mut out, *member);
             out.push(u8::from(*role == Role::Voter));
         }
-        Request::Newest { after, upto } => {
+        Request::Newest { after, upto, held } => {
             out.push(7);
             put_u64(&mut out, *after);
             put_u64(&mut out, *upto);
+            put_u64(&mut out, u64::try_from(held.len()).map_err(|_| invalid())?);
+            for part in held {
+                put_u64(&mut out, *part);
+            }
         }
         Request::Vote(vote) | Request::PreVote(vote) => {
             out.push(if matches!(request, Request::Vote(_)) {
@@ -300,10 +307,14 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
                 _ => return Err(invalid()),
             }
         }
-        7 => Request::Newest {
-            after: reader.u64()?,
-            upto: reader.u64()?,
-        },
+        7 => {
+            let (after, upto) = (reader.u64()?, reader.u64()?);
+            let mut held = Vec::new();
+            for _ in 0..reader.u64()? {
+                held.push(reader.u64()?);
+            }
+            Request::Newest { after, upto, held }
+        }
         kind @ (2 | 3) => {
             let vote = VoteRequest::new(reader.vote()?, reader.log_id()?);
             if kind == 2 {

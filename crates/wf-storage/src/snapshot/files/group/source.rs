@@ -1,14 +1,17 @@
 //! A finished group snapshot being read (ADR-018, ADR-022): its items in
 //! order, each named part's bytes in its place, the stored body's digest
-//! checked at its end and each part's CRC at the part's end.
+//! checked at its end and each part's CRC at the part's end. Read parted
+//! (ADR-023), it gives its items as stored, with the bytes of the parts the
+//! reader does not hold.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use wf_ports::consensus::log::SnapshotSource;
+use wf_ports::consensus::log::{SnapshotSource, parted};
 
 use super::parts::{PartReader, Parts};
 use super::{DIGEST_BYTES, HEADER_BYTES, INLINE, MAGIC, PART, corrupt};
@@ -23,6 +26,8 @@ enum At {
     Inline(u64),
     /// Inside a named part.
     Part(PartReader),
+    /// Giving a parted item's header, from this byte on, then going on.
+    Emit(Vec<u8>, usize, Box<At>),
 }
 
 /// A finished snapshot being read.
@@ -39,6 +44,10 @@ pub(super) struct Source {
     parts: Arc<Parts>,
     /// The parts it names, held while it is open.
     named: Vec<u64>,
+    /// Read parted: the parts the reader holds.
+    held: Option<HashSet<u64>>,
+    /// The bytes it gives.
+    length: u64,
 }
 
 /// The header of snapshot file `file`, which must be snapshot `id`: its
@@ -117,7 +126,32 @@ impl Source {
             at: At::Item,
             parts,
             named,
+            held: None,
+            length: inlined,
         })
+    }
+
+    /// Opens snapshot `id` from `file` parted, for a reader holding the
+    /// parts `held`.
+    pub(super) fn open_parted(
+        file: File,
+        id: u64,
+        parts: Arc<Parts>,
+        held: &[u64],
+    ) -> io::Result<Self> {
+        let mut source = Self::open(file, id, parts)?;
+        let held: HashSet<u64> = held.iter().copied().collect();
+        let mut length = source.stored;
+        for part in source.named.iter().filter(|part| !held.contains(part)) {
+            let bytes = source.parts.length(*part)?.ok_or_else(|| corrupt(id))?;
+            length = length
+                .checked_add(8)
+                .and_then(|length| length.checked_add(bytes))
+                .ok_or_else(|| corrupt(id))?;
+        }
+        source.held = Some(held);
+        source.length = length;
+        Ok(source)
     }
 
     /// Reads stored body bytes, into the digest.
@@ -161,20 +195,39 @@ impl Source {
             [INLINE] => {
                 let mut length = [0; 4];
                 self.body_exact(&mut length)?;
-                At::Inline(u64::from(u32::from_be_bytes(length)))
+                let inline = At::Inline(u64::from(u32::from_be_bytes(length)));
+                self.parted(&[parted::INLINE], &length, inline)
             }
             [PART] => {
                 let mut part = [0; 8];
                 self.body_exact(&mut part)?;
-                let part = u64::from_be_bytes(part);
-                if !self.named.contains(&part) {
+                let id = u64::from_be_bytes(part);
+                if !self.named.contains(&id) {
                     return Err(corrupt(self.id));
                 }
-                At::Part(self.parts.reader(part)?)
+                if self.held.as_ref().is_some_and(|held| held.contains(&id)) {
+                    self.parted(&[parted::HELD], &part, At::Item)
+                } else {
+                    let reader = self.parts.reader(id)?;
+                    let mut header = part.to_vec();
+                    header.extend_from_slice(&reader.left().to_be_bytes());
+                    self.parted(&[parted::PART], &header, At::Part(reader))
+                }
             }
             _ => return Err(corrupt(self.id)),
         };
         Ok(true)
+    }
+
+    /// `then`, after a parted item's header (`tag` and `rest`) when read
+    /// parted.
+    fn parted(&self, tag: &[u8], rest: &[u8], then: At) -> At {
+        if self.held.is_none() {
+            return then;
+        }
+        let mut header = tag.to_vec();
+        header.extend_from_slice(rest);
+        At::Emit(header, 0, Box::new(then))
     }
 }
 
@@ -212,6 +265,21 @@ impl Source {
                 self.at = At::Part(part);
                 Ok(Some(read))
             }
+            At::Emit(header, from, then) => {
+                let rest = header.get(from..).unwrap_or_default();
+                let read = rest.len().min(buffer.len());
+                buffer
+                    .get_mut(..read)
+                    .unwrap_or_default()
+                    .copy_from_slice(rest.get(..read).unwrap_or_default());
+                let next = from.saturating_add(read);
+                self.at = if next < header.len() {
+                    At::Emit(header, next, then)
+                } else {
+                    *then
+                };
+                Ok(Some(read))
+            }
         }
     }
 }
@@ -231,7 +299,7 @@ impl Read for Source {
 
 impl SnapshotSource for Source {
     fn length(&self) -> u64 {
-        self.inlined
+        self.length
     }
 }
 

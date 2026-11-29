@@ -7,6 +7,7 @@
 //! voter once every other member reports an empty log (`join`); its leader
 //! adds the replicas (`roles`, ADR-020).
 
+mod fetch;
 #[cfg(test)]
 mod tests;
 
@@ -23,12 +24,12 @@ use tokio::task::JoinHandle;
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
 
 use super::join::serve_member;
-use super::machine::{Bridge, Taken};
+use super::machine::Bridge;
 use super::proposer::{self, Proposer};
 use super::reads::{self, Asking, Reader};
 use super::roles::{self, Role};
 use super::wire::{self, Recipient};
-use super::{Config, Link, LogStore, Peers, peer};
+use super::{Config, Link, LogStore, Peers};
 
 /// How a member reaches the others.
 pub struct MemberConfig {
@@ -132,21 +133,6 @@ const fn due(applied: u64, taken: u64, every: u64) -> bool {
     applied.saturating_sub(taken) >= every
 }
 
-/// The first newer snapshot a member `links` reaches holds (its last index
-/// past `after` and at most `upto`), received into `store`.
-async fn fetch(
-    links: &mut [Link],
-    (after, upto): (u64, u64),
-    store: &Arc<dyn SnapshotStore>,
-) -> Option<Taken> {
-    for link in links {
-        if let Ok(Some(snapshot)) = peer::newest(link, (after, upto), store).await {
-            return Some(snapshot);
-        }
-    }
-    None
-}
-
 /// Takes snapshots on member `own` of `peers` once `every` entries were
 /// applied since its last one. A follower captures its machine; a
 /// leader's shards are ahead of the log, so a leader keeps the newer
@@ -170,6 +156,8 @@ async fn snapshots(
     let store = bridge.store();
     // The last index fetched, so its build is not fetched again.
     let mut fetched = 0;
+    // The member fetched from last and the copies of its parts held.
+    let mut fetching = fetch::Fetching::default();
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let (leads, applied, taken) = {
@@ -185,7 +173,9 @@ async fn snapshots(
             continue;
         }
         if leads {
-            let Some(snapshot) = fetch(&mut links, (taken.max(fetched), applied), &store).await
+            let Some(snapshot) = fetching
+                .fetch(&mut links, (taken.max(fetched), applied), &store)
+                .await
             else {
                 continue;
             };

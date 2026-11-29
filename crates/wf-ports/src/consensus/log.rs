@@ -227,9 +227,35 @@ pub trait SnapshotStore: Send + Sync {
     /// The storage's refusal or failure, or no finished snapshot `id`.
     fn open(&self, id: u64) -> Result<Box<dyn SnapshotSource>, ConsensusLogError>;
 
+    /// Opens finished snapshot `id` as stored, for a member that holds
+    /// copies of its parts `held` (ADR-023): [`parted`] items, each part not
+    /// held with its bytes. `None` when the store keeps no parts.
+    ///
+    /// # Errors
+    /// The storage's refusal or failure, or no finished snapshot `id`.
+    fn open_parted(
+        &self,
+        _id: u64,
+        _held: &[u64],
+    ) -> Result<Option<Box<dyn SnapshotSource>>, ConsensusLogError> {
+        Ok(None)
+    }
+
     /// Closes the store as its member stops: from now on, creating,
     /// finishing and adopting a snapshot are refused and change nothing,
     /// so work still in flight leaves the storage as it was for whatever
     /// opens it next. Reading goes on.
     fn close(&self);
+}
+
+/// A snapshot as stored, sent to a member that holds copies of some of its
+/// parts (ADR-023): a run of items, each a tag and what it carries.
+pub mod parted {
+    /// Inline bytes: a `u32` length, then the bytes.
+    pub const INLINE: u8 = 0;
+    /// A part the receiver holds a copy of: its `u64` id.
+    pub const HELD: u8 = 1;
+    /// A part the receiver does not hold: its `u64` id, a `u64` length,
+    /// then its bytes.
+    pub const PART: u8 = 2;
 }

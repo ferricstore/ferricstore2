@@ -230,9 +230,14 @@ fn a_member_sends_its_newest_snapshot_only_between_the_bounds() -> TestResult {
     runtime()?.block_on(async {
         let served = served(&root).await?;
         let mut link = Link::to(served.address.clone(), served.own, LIMIT);
-        assert!(newest(&mut link, (0, 100), &fetched).await?.is_none());
+        let mut held = super::Mirror::new();
+        assert!(
+            newest(&mut link, (0, 100), (&fetched, &mut held))
+                .await?
+                .is_none()
+        );
         let index = served.snapshot().await?;
-        let snapshot = newest(&mut link, (0, index), &fetched)
+        let snapshot = newest(&mut link, (0, index), (&fetched, &mut held))
             .await?
             .ok_or("no snapshot")?;
         assert_eq!(
@@ -244,11 +249,19 @@ fn a_member_sends_its_newest_snapshot_only_between_the_bounds() -> TestResult {
         let mut rest = Vec::new();
         source.read_to_end(&mut rest)?;
         assert_eq!(rest, b"captured");
-        assert!(newest(&mut link, (index, 100), &fetched).await?.is_none());
         assert!(
-            newest(&mut link, (0, index.saturating_sub(1)), &fetched)
+            newest(&mut link, (index, 100), (&fetched, &mut held))
                 .await?
                 .is_none()
+        );
+        assert!(
+            newest(
+                &mut link,
+                (0, index.saturating_sub(1)),
+                (&fetched, &mut held)
+            )
+            .await?
+            .is_none()
         );
         served.stop().await
     })

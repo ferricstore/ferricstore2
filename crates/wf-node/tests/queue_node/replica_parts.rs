@@ -2,7 +2,8 @@
 //! snapshots name the parts that hold them instead of writing them again,
 //! a member that led (and counted no Flows for its own snapshots) writes
 //! every one once it follows, and a member restarted from such a snapshot
-//! has every Flow.
+//! has every Flow; the leader fetches only the parts it does not hold
+//! (ADR-023).
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
@@ -80,11 +81,21 @@ fn newest(path: &Path, id: u64) -> TestResult<Option<(u64, u64)>> {
     Ok(newest)
 }
 
-/// Writes small batches through `leader` until member `id` keeps a
-/// snapshot newer than `after`; returns it.
+/// Writes a small batch through whichever of `nodes` takes it: under load
+/// leadership may move.
+fn tick(nodes: &BTreeMap<u64, QueueNode>, prefix: &str) {
+    for node in nodes.values() {
+        if batch(node, prefix, 5, 0).is_ok() {
+            return;
+        }
+    }
+}
+
+/// Writes small batches until member `id` keeps a snapshot newer than
+/// `after`; returns it.
 fn snapshot_after(
     path: &Path,
-    (id, leader): (u64, &QueueNode),
+    (id, nodes): (u64, &BTreeMap<u64, QueueNode>),
     after: u64,
 ) -> TestResult<(u64, u64)> {
     let until = Instant::now() + Duration::from_secs(60);
@@ -93,11 +104,43 @@ fn snapshot_after(
         if let Some(found) = newest(path, id)?.filter(|(number, _)| *number > after) {
             return Ok(found);
         }
-        batch(leader, &format!("tick{after}-{round}-"), 5, 0)?;
+        tick(nodes, &format!("tick{after}-{round}-"));
         round += 1;
         std::thread::sleep(Duration::from_millis(100));
     }
     Err(format!("member {id} took no snapshot after {after}").into())
+}
+
+/// Member `id`'s newest snapshot file's bytes: a newer one may replace it
+/// as it is read.
+fn newest_bytes(path: &Path, id: u64) -> TestResult<Vec<u8>> {
+    for _ in 0..20 {
+        let (number, _) = newest(path, id)?.ok_or("no snapshot")?;
+        let file = path
+            .join(format!("n{id}"))
+            .join("group-snapshots")
+            .join(format!("{number:020}.gsnap"));
+        match std::fs::read(file) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(format!("member {id}'s snapshot kept being replaced").into())
+}
+
+/// Every Flow `prefix0..` read through `node` in the state `completed`
+/// says, once the member answers reads: one just restarted may not know
+/// its leader yet. A Flow in another state still fails at once.
+fn eventually_states(node: &QueueNode, prefix: &str, completed: &[String]) -> TestResult {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        match assert_states(node, prefix, FINISHED, completed) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= until => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
 }
 
 /// How many of `ids` snapshot file `stored` holds, as records carry an id:
@@ -125,20 +168,15 @@ fn a_follower_s_snapshot_writes_only_the_flows_finished_since_its_last() -> Test
         .copied()
         .find(|id| *id != a)
         .ok_or("no follower")?;
-    let leader = nodes.get(&a).ok_or("no leader")?;
-    let completed = batch(leader, "f-", FINISHED, FINISHED)?;
+    let completed = batch(nodes.get(&a).ok_or("no leader")?, "f-", FINISHED, FINISHED)?;
     assert_eq!(completed.len(), FINISHED);
     let start = newest(&path, follower)?.map_or(0, |(number, _)| number);
     // The first snapshot after the batch may still hold some Flows in
     // memory; by the third, every one is finished on disk, in parts.
-    let first = snapshot_after(&path, (follower, leader), start)?;
-    let second = snapshot_after(&path, (follower, leader), first.0)?;
-    let third = snapshot_after(&path, (follower, leader), second.0)?;
-    let stored = std::fs::read(
-        path.join(format!("n{follower}"))
-            .join("group-snapshots")
-            .join(format!("{:020}.gsnap", third.0)),
-    )?;
+    let first = snapshot_after(&path, (follower, &nodes), start)?;
+    let second = snapshot_after(&path, (follower, &nodes), first.0)?;
+    let third = snapshot_after(&path, (follower, &nodes), second.0)?;
+    let stored = newest_bytes(&path, follower)?;
     let held = held(&stored, &completed);
     // Fewer than 64 finished Flows of a shard and removal hour since its
     // last part stay in the snapshot itself: at most 63, by two hours should
@@ -155,12 +193,7 @@ fn a_follower_s_snapshot_writes_only_the_flows_finished_since_its_last() -> Test
     std::thread::sleep(Duration::from_secs(1));
     drop(nodes.remove(&a));
     let led = serving(&nodes, "probe-b")?;
-    assert_states(
-        nodes.get(&led).ok_or("no leader")?,
-        "f-",
-        FINISHED,
-        &completed,
-    )?;
+    eventually_states(nodes.get(&led).ok_or("no leader")?, "f-", &completed)?;
     Ok(())
 }
 
@@ -182,15 +215,92 @@ fn a_member_that_led_writes_every_finished_flow_once_it_follows() -> TestResult 
         led = serving(&nodes, "probe-b")?;
     }
     assert_ne!(led, a, "leadership moved on");
-    let leader = nodes.get(&led).ok_or("no leader")?;
     let start = newest(&path, a)?.map_or(0, |(number, _)| number);
-    let first = snapshot_after(&path, (a, leader), start)?;
-    snapshot_after(&path, (a, leader), first.0)?;
+    let first = snapshot_after(&path, (a, &nodes), start)?;
+    snapshot_after(&path, (a, &nodes), first.0)?;
     // Restarted from its snapshot (its log behind it is gone), it reads
     // every Flow.
     drop(nodes.remove(&a));
     nodes.insert(a, open(&path, a, &peers)?);
     std::thread::sleep(Duration::from_secs(1));
-    assert_states(nodes.get(&a).ok_or("no a")?, "g-", FINISHED, &completed)?;
+    eventually_states(nodes.get(&a).ok_or("no a")?, "g-", &completed)?;
+    Ok(())
+}
+
+/// Member `id`'s part files, by name (not those being written).
+fn part_files(path: &Path, id: u64) -> TestResult<Vec<String>> {
+    let directory = path
+        .join(format!("n{id}"))
+        .join("group-snapshots")
+        .join("parts");
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Ok(Vec::new());
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "part")
+        {
+            names.push(
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The leader keeps a follower's snapshot as its own (ADR-023): it fetches
+/// the parts it does not hold, names those it does, and its copy is whole.
+#[test]
+fn a_leader_fetches_only_the_parts_it_does_not_hold() -> TestResult {
+    let path = directory("replica-parts-fetch")?;
+    let peers = peers()?;
+    let mut nodes = open_all(&path, &peers)?;
+    let a = serving(&nodes, "probe-a")?;
+    let completed = batch(nodes.get(&a).ok_or("no leader")?, "k-", FINISHED, FINISHED)?;
+    assert_eq!(completed.len(), FINISHED);
+    // The leader's parts after each fetch, until one fetch names again the
+    // parts the one before left it (a follower writes a part once enough of
+    // the Flows are finished on disk; under load the leader may fetch from
+    // the other follower, whose parts it does not hold).
+    let kept = |before: &[String], after: &[String]| {
+        !before.is_empty() && before.iter().all(|part| after.contains(part))
+    };
+    let mut last = snapshot_after(&path, (a, &nodes), 0)?;
+    let mut fetches = vec![part_files(&path, a)?];
+    for _ in 0..10 {
+        last = snapshot_after(&path, (a, &nodes), last.0)?;
+        let parts = part_files(&path, a)?;
+        let again = fetches.last().is_some_and(|before| kept(before, &parts));
+        fetches.push(parts);
+        if again {
+            break;
+        }
+    }
+    let stored = newest_bytes(&path, a)?;
+    let held = held(&stored, &completed);
+    assert!(
+        held <= 63 * 2,
+        "the leader's copy ({} bytes) holds {held} of the {FINISHED} finished Flows in place",
+        last.1
+    );
+    assert!(
+        fetches
+            .iter()
+            .zip(fetches.iter().skip(1))
+            .any(|(before, after)| kept(before, after)),
+        "no fetch kept the parts the leader held: {fetches:?}"
+    );
+    // Restarted from its copy (its log behind it is gone), it reads every
+    // Flow.
+    drop(nodes.remove(&a));
+    nodes.insert(a, open(&path, a, &peers)?);
+    std::thread::sleep(Duration::from_secs(1));
+    eventually_states(nodes.get(&a).ok_or("no a")?, "k-", &completed)?;
     Ok(())
 }

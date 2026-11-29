@@ -44,6 +44,11 @@ pub(super) struct PartReader {
 }
 
 impl PartReader {
+    /// Its bytes not read yet.
+    pub(super) const fn left(&self) -> u64 {
+        self.left
+    }
+
     /// Reads into `buffer`; `Ok(0)` once the part's bytes are all read and
     /// checked.
     pub(super) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {

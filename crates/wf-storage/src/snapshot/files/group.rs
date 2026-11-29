@@ -143,11 +143,17 @@ impl GroupSnapshots {
 }
 
 impl GroupSnapshots {
-    fn source(&self, id: u64) -> io::Result<Source> {
-        let path = [ADOPTED, FINISHED]
+    /// The file of finished snapshot `id`, adopted or not.
+    fn stored_path(&self, id: u64) -> Option<PathBuf> {
+        [ADOPTED, FINISHED]
             .iter()
             .map(|suffix| self.path(id, suffix))
             .find(|path| path.exists())
+    }
+
+    fn source(&self, id: u64) -> io::Result<Source> {
+        let path = self
+            .stored_path(id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such group snapshot"))?;
         Source::open(File::open(path)?, id, Arc::clone(&self.parts))
     }
@@ -255,6 +261,20 @@ impl SnapshotStore for GroupSnapshots {
     fn open(&self, id: u64) -> Result<Box<dyn SnapshotSource>, ConsensusLogError> {
         let source = self.source(id).map_err(|error| failed(&error))?;
         Ok(Box::new(source))
+    }
+
+    fn open_parted(
+        &self,
+        id: u64,
+        held: &[u64],
+    ) -> Result<Option<Box<dyn SnapshotSource>>, ConsensusLogError> {
+        let path = self
+            .stored_path(id)
+            .ok_or_else(|| failed(&"no such group snapshot"))?;
+        let file = File::open(path).map_err(|error| failed(&error))?;
+        let source = Source::open_parted(file, id, Arc::clone(&self.parts), held)
+            .map_err(|error| failed(&error))?;
+        Ok(Some(Box::new(source)))
     }
 
     fn close(&self) {

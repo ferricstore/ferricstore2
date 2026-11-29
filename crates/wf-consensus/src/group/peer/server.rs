@@ -11,13 +11,14 @@ use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, ReadPolicy, Snapshot};
 use tokio::net::{TcpListener, TcpStream};
-use wf_ports::consensus::log::SnapshotStore;
+use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
 
 use super::super::ballot::Ballot;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
 use super::super::wire::{self, Held, Recipient, Request, Response};
 use super::super::{Config, snapshot::aside};
+use super::parted::InlineParted;
 use super::{MAX_FRAME_BYTES, frame};
 
 /// What a member serves with: the largest frame and its snapshot store.
@@ -118,13 +119,11 @@ async fn connection<SM>(
             return;
         }
         if let Some(follows) = follows {
-            let opened = aside(move || follows.open()).await;
-            let sent = match opened {
-                Ok(source) => frame::send_source(&mut stream, source, limit).await,
-                Err(error) => Err(error),
-            };
             // A snapshot not sent whole leaves the connection out of step.
-            if sent.is_err() {
+            if frame::send_source(&mut stream, follows, limit)
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -179,7 +178,7 @@ async fn handle<SM>(
     raft: &Raft<Config, SM>,
     answering: &Answering,
     request: Request,
-) -> (Response, Option<Stored>)
+) -> (Response, Option<Box<dyn SnapshotSource>>)
 where
     SM: RaftStateMachine<Config, SnapshotData = Stored>,
 {
@@ -216,7 +215,9 @@ where
         }
         // Read with its bytes by `connection`.
         Request::Snapshot(..) => failed(&"snapshot without its bytes"),
-        Request::Newest { after, upto } => return own_newest(raft, after, upto).await,
+        Request::Newest { after, upto, held } => {
+            return own_newest(raft, (after, upto), held).await;
+        }
         // Asked of the leader by a member that does not lead (ADR-020).
         Request::Change(member, role) => roles::change(raft, member, role)
             .await
@@ -241,13 +242,14 @@ pub(super) fn wanted(index: Option<u64>, after: u64, upto: u64) -> bool {
 }
 
 /// This member's newest snapshot if its last index is past `after` and at
-/// most `upto`: its metadata and length, then its bytes; its index is
-/// looked up first, so a request it declines copies nothing.
+/// most `upto`: its metadata and length, then its bytes as stored, the
+/// parts the asker holds copies of (`held`) named only (ADR-023); its index
+/// is looked up first, so a request it declines copies nothing.
 async fn own_newest<SM>(
     raft: &Raft<Config, SM>,
-    after: u64,
-    upto: u64,
-) -> (Response, Option<Stored>)
+    (after, upto): (u64, u64),
+    held: Vec<u64>,
+) -> (Response, Option<Box<dyn SnapshotSource>>)
 where
     SM: RaftStateMachine<Config, SnapshotData = Stored>,
 {
@@ -262,11 +264,26 @@ where
         }),
         Err(error) => return (Response::Failed(error.to_string()), None),
     };
-    match snapshot {
-        Some(Snapshot { meta, snapshot }) => (
-            Response::Newest(Some((meta, snapshot.length()))),
-            Some(snapshot),
+    let Some(Snapshot { meta, snapshot }) = snapshot else {
+        return (Response::Newest(None), None);
+    };
+    match aside(move || open_parted(&snapshot, &held)).await {
+        Ok(source) => (
+            Response::Newest(Some((meta, source.length()))),
+            Some(source),
         ),
-        None => (Response::Newest(None), None),
+        Err(error) => (Response::Failed(error.to_string()), None),
+    }
+}
+
+/// `stored` as stored, or as inline items when its store keeps no parts.
+fn open_parted(stored: &Stored, held: &[u64]) -> std::io::Result<Box<dyn SnapshotSource>> {
+    let parted = stored
+        .store()
+        .open_parted(stored.id(), held)
+        .map_err(std::io::Error::other)?;
+    match parted {
+        Some(source) => Ok(source),
+        None => Ok(Box::new(InlineParted::new(stored.open()?)?)),
     }
 }

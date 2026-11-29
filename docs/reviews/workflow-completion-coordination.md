@@ -68702,3 +68702,72 @@ after the old leader stopped mid-test), within the rates the snapshot
 tests flake at on ee4201e. Their first version (1200 Flows over 4 shards)
 failed half the time on refused writes and elections under that load; one
 shard and 200 Flows exercise the same paths.
+
+### The leader fetches only the snapshot parts it does not hold (ADR-023) (29 Nov)
+
+The user chose the leader's fetch as the next step ("go with leader fetch
+next"). Since ADR-022 a follower's snapshot names parts, but the follower
+sent it to the leader inlined, every part again for every fetch, and the
+leader wrote and hashed it all.
+
+Design (solo): the leader's newest-snapshot request lists the follower's
+part ids it holds copies of; the follower opens its snapshot parted (its
+items as stored, with the bytes of the parts not held) and the leader's
+sink writes inline bytes, names its held copies again and writes the parts
+sent as its own (`PartedSink`), keeping which of its parts copies which of
+the follower's. A store that keeps no parts answers with inline items
+(`InlineParted`). The stored format already is such items (inline bytes,
+part ids), so the parted read emits them as they are, a part not held with
+its length and bytes. Alternatives weighed: a lazy copy (the leader keeps
+only the metadata and fetches when a member needs an install) would tie
+the leader's snapshot to a follower's files and fail when that follower
+is gone; fetching by content hash across followers would need every part
+hashed on both sides.
+
+RED: `replica_parts::a_leader_fetches_only_the_parts_it_does_not_hold`
+(200 Flows finished on one shard per member; after the leader holds a
+part, one more fetch must keep it, the leader's stored copy may hold at
+most the not-yet-parted remainder of them, and the leader restarted from
+its copy reads all 200) failed on 0f0d8a6 with a 287,639-byte copy holding
+all 200 in place and passes. Its first version checked the leader's parts
+too early: a follower writes a part only once enough Flows are finished on
+disk. In the full suite it then failed once on a whole re-fetch: the
+leader fetched from the other follower while the one it holds parts of
+had nothing newer yet; the leader now waits for that one (about five
+seconds, every 200 ms) and passes over it at once only when it does not
+answer. Storage: `a_parted_read_names_the_parts_the_reader_holds_and_sends_the_rest`
+(the exact bytes for a held and a not-held part). Consensus:
+`parted::tests` (a 3 MiB snapshot sent as inline items and written back
+alike in writes of 1, 7 and 64 KiB; sent parts become the sink's, held
+ones are named again, and a held part the sink no longer keeps fails the
+fetch).
+
+Measured against 0f0d8a6 (`ab_replica.py`, 2.4M Flows): with the default
+snapshot interval level (one or two fetches, the first whole either way).
+With a snapshot every 20k entries the leader's copy is 74 MB beside 120
+parts instead of a 1.29 GB inlined file, and leader CPU 11.6 to 11.4 ms
+per 1k Flows over three pairs, lower in each; followers level.
+
+Found while measuring, not fixed here: in the first run with a snapshot
+every 20k entries, 0f0d8a6's leader lost a round and stopped, and its
+member then panicked on "Cannot start a runtime from within a runtime"
+(`Member::shutdown` blocks on its runtime, called from a thread of that
+runtime). Twelve more such runs across ee4201e, 0f0d8a6 and this change
+did not lose a round. Both are open: the lost round (its cause unknown)
+and the shutdown that panics instead of stopping.
+
+`stress-replica.sh` (16 copies) against 0f0d8a6, the same tests on both
+sides back to back, 10 rounds: 23 failures with the change, 47 on
+0f0d8a6 (the snapshot install, frames and trim tests and the consensus
+leader-loss and catch-up tests on both). The three parts tests on their
+own, 5 rounds, ran on a loaded machine (the consensus tests in the same
+runs failed up to 44 of 80 times): 9, 13 and 10 failures of 80, nearly all
+a snapshot or fetch not taken within a minute. Hardening found on the way:
+the fetch test read the parts directory while a part was being written,
+expected every fetch to keep the leader's parts (under load the leader
+may fetch from the other follower), wrote its ticks through a member that
+had stopped leading, read a snapshot file a newer one had just replaced,
+and read a member restarted a second before it knew its leader; ticks now
+go to whichever member serves, reads after a restart are asked again for
+up to 20 seconds, and the test needs one fetch that keeps the parts the
+one before left.

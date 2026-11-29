@@ -64,7 +64,11 @@ fn requests_read_back_as_sent() {
         Request::Vote(vote.clone()),
         Request::PreVote(vote),
         Request::Snapshot(Vote::new_committed(3, 2), taken().meta, 5),
-        Request::Newest { after: 4, upto: 9 },
+        Request::Newest {
+            after: 4,
+            upto: 9,
+            held: vec![3, 8],
+        },
         Request::ReadIndex,
         Request::Change(3, Role::Voter),
         Request::Change(2, Role::Replica),
@@ -85,12 +89,13 @@ fn requests_read_back_as_sent() {
                 Some(Request::Snapshot(read_vote, read_meta, read_length)),
             ) => (vote, meta, length) == (read_vote, read_meta, read_length),
             (
-                Request::Newest { after, upto },
+                Request::Newest { after, upto, held },
                 Some(Request::Newest {
                     after: read_after,
                     upto: read_upto,
+                    held: read_held,
                 }),
-            ) => (after, upto) == (read_after, read_upto),
+            ) => (after, upto, held) == (read_after, read_upto, read_held),
             (Request::ReadIndex, Some(Request::ReadIndex)) => true,
             (Request::Change(member, role), Some(Request::Change(read_member, read_role))) => {
                 (member, role) == (read_member, read_role)

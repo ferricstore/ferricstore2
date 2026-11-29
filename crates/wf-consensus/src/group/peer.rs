@@ -28,12 +28,14 @@ use super::wire::{self, Recipient};
 mod ask;
 mod frame;
 mod link;
+mod parted;
 mod server;
 #[cfg(test)]
 mod tests;
 
 pub(super) use ask::{change, newest, read_index, status};
 pub use link::Link;
+pub(super) use parted::Mirror;
 pub use server::serve;
 pub(super) use server::{Answering, serving};
 

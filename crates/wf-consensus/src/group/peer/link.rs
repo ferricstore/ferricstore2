@@ -37,6 +37,11 @@ pub struct Link {
 type Follows = Option<Box<dyn SnapshotSource>>;
 
 impl Link {
+    /// The member it reaches.
+    pub(crate) const fn member(&self) -> u64 {
+        self.recipient.member
+    }
+
     /// Whether it holds a connection from an earlier exchange, which the
     /// member may have closed since.
     pub(crate) const fn connected(&self) -> bool {

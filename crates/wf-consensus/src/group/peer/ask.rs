@@ -6,7 +6,7 @@
 //! asks of the leader (ADR-020).
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use openraft::Snapshot;
@@ -17,6 +17,7 @@ use super::super::Config;
 use super::super::roles::Role;
 use super::super::snapshot::{self, Stored, aside};
 use super::super::wire::{self, Held, Recipient, Request, Response};
+use super::parted::{Mirror, PartedSink};
 use super::{CONNECT_TIMEOUT, Link, MAX_FRAME_BYTES, SNAPSHOT_TIMEOUT};
 
 impl Link {
@@ -102,9 +103,16 @@ pub(crate) async fn change(
 pub(crate) async fn newest(
     link: &mut Link,
     (after, upto): (u64, u64),
-    store: &Arc<dyn SnapshotStore>,
+    (store, mirror): (&Arc<dyn SnapshotStore>, &mut Mirror),
 ) -> io::Result<Option<SnapshotOf<Config, Stored>>> {
-    let request = Request::Newest { after, upto };
+    let request = Request::Newest {
+        after,
+        upto,
+        held: mirror.keys().copied().collect(),
+    };
+    let named = Arc::new(Mutex::new(Mirror::new()));
+    let held = mirror.clone();
+    let naming = Arc::clone(&named);
     let fetched = async {
         let (meta, length) = match ask(link, &request, SNAPSHOT_TIMEOUT).await? {
             Response::Newest(Some(announced)) => announced,
@@ -114,13 +122,22 @@ pub(crate) async fn newest(
         let id = snapshot::id_of(&meta);
         let opening = Arc::clone(store);
         let sink = aside(move || opening.create(id).map_err(io::Error::other)).await?;
+        let sink = Box::new(PartedSink::new(sink, held, naming));
         let length = link.receive_into(sink, length).await?;
         Ok(Some(Snapshot {
             meta,
             snapshot: Stored::new(Arc::clone(store), id, length),
         }))
     };
-    tokio::time::timeout(SNAPSHOT_TIMEOUT, fetched)
+    let fetched = tokio::time::timeout(SNAPSHOT_TIMEOUT, fetched)
         .await
-        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    // The copies this snapshot names, for the next fetch; none after a
+    // failure, so the next one is whole.
+    *mirror = match &fetched {
+        Ok(Some(_)) => std::mem::take(&mut *named.lock().unwrap_or_else(PoisonError::into_inner)),
+        Ok(None) => std::mem::take(mirror),
+        Err(_) => Mirror::new(),
+    };
+    fetched
 }
