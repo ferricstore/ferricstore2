@@ -129,6 +129,10 @@ impl QueueNode {
         // is named.
         let (cold, mut states) = cold::shards(directory, &config)?;
         cold::tidy(&cold, &mut states, &std::collections::HashSet::new())?;
+        // Snapshots write each finished Flow to a part once (ADR-022).
+        for state in &mut states {
+            state.list_stubs();
+        }
         let log = EntryLog::open(&directory.join("group"), config.log)
             .map_err(|_| NodeError::Group("the entry log did not open"))?;
         let proposer = Arc::new(OnceLock::new());

@@ -170,7 +170,8 @@ fn store_capture(
     let id = id_of(meta);
     let mut sink = store.create(id).map_err(other)?;
     write_head(&mut sink, meta)?;
-    capture.write_to(&mut sink).map_err(other)?;
+    // The sink itself, so its parts reach the store (ADR-022).
+    capture.write_to(&mut *sink).map_err(other)?;
     let length = sink.finish().map_err(other)?;
     store.adopt(id).map_err(other)?;
     Ok(Stored::new(Arc::clone(store), id, length))

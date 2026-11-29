@@ -1,6 +1,6 @@
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::async_runtime::watch::WatchSender;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
@@ -8,7 +8,7 @@ use openraft::storage::RaftSnapshotBuilder;
 use openraft::{Snapshot, SnapshotMeta, StoredMembership};
 use wf_ports::consensus::log::{
     Applied, Capture, Captured, ConsensusLogError, EntryId, ReplicatedMachine, SnapshotSource,
-    SnapshotStore,
+    SnapshotStore, SnapshotWrite,
 };
 use wf_storage::snapshot::files::group::GroupSnapshots;
 
@@ -27,7 +27,7 @@ struct Machine {
 struct Written(&'static [u8]);
 
 impl Capture for Written {
-    fn write_to(self: Box<Self>, out: &mut dyn Write) -> Result<(), ConsensusLogError> {
+    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         out.write_all(self.0)
             .map_err(|error| ConsensusLogError::new(error.to_string()))
     }

@@ -1,13 +1,12 @@
 //! What the group's in-crate tests share: a runtime, a fresh path for a
 //! test's stores, and a machine whose snapshots hold `captured`.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wf_ports::consensus::log::{
-    Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource,
+    Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource, SnapshotWrite,
 };
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -50,7 +49,7 @@ pub(super) struct Machine;
 struct Written;
 
 impl Capture for Written {
-    fn write_to(self: Box<Self>, out: &mut dyn Write) -> Result<(), ConsensusLogError> {
+    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         out.write_all(b"captured")
             .map_err(|error| ConsensusLogError::new(error.to_string()))
     }

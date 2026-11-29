@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore};
+use wf_ports::consensus::log::{
+    ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore, SnapshotWrite,
+};
 
 /// Snapshots by id: their bytes and whether adopted.
 type Files = Arc<Mutex<BTreeMap<u64, (Arc<Vec<u8>>, bool)>>>;
@@ -31,6 +33,9 @@ impl Write for Sink {
         Ok(())
     }
 }
+
+// Keeps no parts: they are written in place.
+impl SnapshotWrite for Sink {}
 
 impl SnapshotSink for Sink {
     fn finish(self: Box<Self>) -> Result<u64, ConsensusLogError> {

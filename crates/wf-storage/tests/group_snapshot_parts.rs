@@ -1,0 +1,168 @@
+//! A replicated group's snapshot parts (ADR-022): a snapshot names a part in
+//! place of its bytes, a later one names it again without writing it, a
+//! reader gets the bytes inlined, and a part goes once no kept snapshot
+//! names it and no reader holds it.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use wf_ports::consensus::log::SnapshotStore;
+use wf_storage::snapshot::files::group::GroupSnapshots;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn directory(tag: &str) -> TestResult<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "wf-group-parts-{}-{nanos}-{}-{tag}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir(&path)?;
+    Ok(path)
+}
+
+fn read(store: &GroupSnapshots, id: u64) -> TestResult<Vec<u8>> {
+    let mut source = store.open(id)?;
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    assert_eq!(source.length(), u64::try_from(bytes.len())?);
+    Ok(bytes)
+}
+
+fn parts(path: &Path) -> TestResult<usize> {
+    match std::fs::read_dir(path.join("parts")) {
+        Ok(entries) => Ok(entries.count()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn stored(path: &Path, id: u64) -> TestResult<u64> {
+    Ok(std::fs::metadata(path.join(format!("{id:020}.gsnap")))?.len())
+}
+
+#[test]
+fn a_later_snapshot_names_a_part_again_without_writing_it() -> TestResult {
+    let path = directory("reuse")?;
+    let store = GroupSnapshots::open(&path)?;
+    let big = vec![7; 2 * 1024 * 1024];
+    let mut sink = store.create(1)?;
+    sink.write_all(b"head")?;
+    let part = sink.part(&big)?.ok_or("the store keeps parts")?;
+    sink.write_all(b"tail")?;
+    assert_eq!(sink.finish()?, 2 * 1024 * 1024 + 8);
+    store.adopt(1)?;
+    let mut sink = store.create(2)?;
+    sink.write_all(b"again")?;
+    assert!(sink.reuse(part)?, "the part an adopted snapshot names");
+    sink.finish()?;
+    store.adopt(2)?;
+    let mut expected = b"again".to_vec();
+    expected.extend_from_slice(&big);
+    assert_eq!(read(&store, 2)?, expected);
+    assert!(stored(&path, 2)? < 1024, "the part is named, not written");
+    assert_eq!(parts(&path)?, 1);
+    // Reopened, a new part gets a new id.
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(3)?;
+    let next = sink.part(b"new")?.ok_or("the store keeps parts")?;
+    assert!(next > part);
+    Ok(())
+}
+
+#[test]
+fn a_part_no_kept_snapshot_names_goes_and_cannot_be_named_again() -> TestResult {
+    let path = directory("collect")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    let part = sink
+        .part(b"finished flows")?
+        .ok_or("the store keeps parts")?;
+    sink.finish()?;
+    store.adopt(1)?;
+    let mut sink = store.create(2)?;
+    sink.write_all(b"without it")?;
+    sink.finish()?;
+    store.adopt(2)?;
+    assert_eq!(parts(&path)?, 0, "no kept snapshot names it");
+    let mut sink = store.create(3)?;
+    assert!(!sink.reuse(part)?);
+    Ok(())
+}
+
+#[test]
+fn an_open_reader_keeps_its_parts() -> TestResult {
+    let path = directory("reader")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    sink.part(b"held while read")?;
+    sink.finish()?;
+    store.adopt(1)?;
+    let mut reading = store.open(1)?;
+    let mut sink = store.create(2)?;
+    sink.write_all(b"newer")?;
+    sink.finish()?;
+    store.adopt(2)?;
+    let mut bytes = Vec::new();
+    reading.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"held while read");
+    drop(reading);
+    // The next adoption takes it.
+    let mut sink = store.create(3)?;
+    sink.write_all(b"newest")?;
+    sink.finish()?;
+    store.adopt(3)?;
+    assert_eq!(parts(&path)?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_part_fails_the_read_that_reaches_its_end() -> TestResult {
+    let path = directory("damaged")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    sink.part(&vec![3; 64 * 1024])?;
+    sink.finish()?;
+    store.adopt(1)?;
+    let entry = std::fs::read_dir(path.join("parts"))?
+        .next()
+        .ok_or("no part")??;
+    let mut bytes = std::fs::read(entry.path())?;
+    let middle = bytes.len() / 2;
+    if let Some(byte) = bytes.get_mut(middle) {
+        *byte ^= 0xff;
+    }
+    std::fs::write(entry.path(), &bytes)?;
+    let mut source = store.open(1)?;
+    let mut read = Vec::new();
+    let error = source.read_to_end(&mut read).err();
+    assert_eq!(
+        error.map(|error| error.kind()),
+        Some(std::io::ErrorKind::InvalidData)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_read_after_the_end_reads_nothing() -> TestResult {
+    let path = directory("after-end")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(7)?;
+    sink.write_all(&vec![1; 200 * 1024])?;
+    sink.part(b"and a part")?;
+    let length = sink.finish()?;
+    let mut source = store.open(7)?;
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    assert_eq!(u64::try_from(bytes.len())?, length);
+    let mut more = [0; 16];
+    assert_eq!(source.read(&mut more)?, 0, "the end, checked once");
+    assert_eq!(source.read(&mut more)?, 0);
+    Ok(())
+}

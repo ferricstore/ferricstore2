@@ -68628,3 +68628,77 @@ against 12. Two tests failed once only with the change; both failed on
 "no leader" (an election that did not finish in time), one in a burst of
 four such timeouts in one copy, and the other failed four times on
 a40957b's code in an earlier run.
+
+### Replicated snapshots write each finished Flow once (ADR-022) (29 Nov)
+
+After the entry log fix, a three-member run to 2.4M Flows caught the
+followers' snapshots (none happened by 800k Flows): each follower wrote a
+1.25 GB portable snapshot (every Flow, finished ones read back from cold
+files, decoded and encoded), 4.1 busy samples per 1k Flows, a third of a
+follower's busy time; follower CPU per 1k Flows was 7.0 ms at 800k and
+11.1 at 2.4M. The leader's fetch of it cost 0.24.
+
+Design (solo), alternatives weighed:
+- Snapshots that name the member's own cold and stub files: rejected for
+  now; the files are member-local, so the leader's copy and installs need
+  them shipped and remapped, and their lifetime would tie the store to the
+  machine's files.
+- Snapshots further apart as they grow: rejected; a member keeps its log
+  since the last purge in memory, so the log would grow with the snapshot.
+- Chosen: parts the group snapshot store keeps itself. The body is a run
+  of items (inline bytes or a part's id), parts are CRC-checked files a
+  reader inlines, so every reader still gets a portable stream and the
+  wire, the leader's fetch and installs are unchanged; parts live while a
+  kept snapshot names them or a sink or reader holds them. A shard's
+  export names its earlier parts again and writes the finished Flows made
+  since in new ones (ADR-021's low removal and gone list say which left);
+  install skips those.
+
+RED: `replica_parts::a_follower_s_snapshot_writes_only_the_flows_finished_since_its_last`
+(one shard per member, 200 Flows finished, then three follower snapshots;
+the third's stored file may hold at most the fewer-than-64 of a removal
+hour not yet in a part, and the follower restarted from it, its log
+behind it gone, must read all 200) failed on ee4201e's code with the file
+holding all 200 again and passes. A first size bound was dominated by the
+test's own queued Flows, so it counts ids. `a_member_that_led_writes_every_finished_flow_once_it_follows`
+(200 finished while a member led; demoted, its snapshots and a restart
+from them hold all of them) passes, and fails with the full pass that
+follows a leadership disabled. Storage: `group_snapshot_parts` (a part named again
+without being written, reopened ids above the old, unnamed parts deleted
+and refused, a reader keeping its parts, a damaged part refused, a read
+after the end reading nothing). The last came from two consensus peer
+tests: the sender reads once more after a source ends, and the first
+version checked the digest again on a consumed hasher.
+
+Measured against ee4201e (`ab_replica.py`, 2.4M Flows): followers 10.4
+and 10.8 to 8.7 and 8.6 ms per 1k Flows over seven pairs, lower in each; a
+follower's snapshot work 4.13 to 2.58 busy samples per 1k Flows. A first
+version had leaders count new finished Flows for exports they never take
+(the count was trimmed against the table as it grew): leader 11.3 to 11.6.
+Leaders now count none and a member's first export after leading looks
+for every finished Flow not in a part: leader 11.7 to 11.5, lower in each
+of three pairs.
+
+The first stress run of the change (16 copies, 10 rounds) failed the
+snapshot tests about half the time. Parts piled up: these tests snapshot
+every 20 entries, so every export wrote a new part of a few Flows per
+shard, each with its own sync, and every snapshot named them all. A part
+now needs 64 new finished Flows of a shard and hour, or 1 MiB; fewer go in
+the snapshot itself until more come. A temporary diagnostic run found no
+export or part failures, only stores closed by stopping members and one
+part renamed after its store closed and a new one opened on the same
+directory (a part write now checks the store is still open before its
+rename, since the new store may give out the same id). The parts tests
+(1200 Flows each, three members) also added load the baseline's run did
+not have, so the stress A/B compares the same tests on both sides, and
+the parts tests are stressed on their own.
+
+Final stress runs (16 copies): the same tests on both sides back to back,
+10 rounds: 21 failures with the change, 43 on ee4201e, the same tests
+(snapshot installs and frames, the trim, the consensus leader-loss and
+catch-up tests). The consensus tests alone: 1 failure against 0. The parts
+tests alone, 5 rounds: 3 of 160 (two refused writes and a leader poisoned
+after the old leader stopped mid-test), within the rates the snapshot
+tests flake at on ee4201e. Their first version (1200 Flows over 4 shards)
+failed half the time on refused writes and elections under that load; one
+shard and 200 Flows exercise the same paths.

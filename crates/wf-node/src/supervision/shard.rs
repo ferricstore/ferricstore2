@@ -164,7 +164,7 @@ pub(crate) enum Request {
     /// blocks go to `blocks` (`image::blocks`), the shard waiting while the
     /// snapshot writer catches up.
     Export {
-        blocks: SyncSender<Vec<u8>>,
+        blocks: SyncSender<state::Exported>,
         done: Done<()>,
     },
     /// Replace this shard with the one an installed snapshot's blocks

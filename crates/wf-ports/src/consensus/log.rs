@@ -143,6 +143,32 @@ pub trait ReplicatedMachine: Send + Sync {
     fn install(&self, snapshot: Box<dyn SnapshotSource>, done: Applied);
 }
 
+/// Where a capture is written (ADR-022): bytes, and parts a store may keep
+/// apart from the snapshot so later snapshots name them again instead of
+/// writing them; whoever reads the snapshot gets each part's bytes in its
+/// place. A store that keeps no parts writes them in place and names none
+/// again.
+pub trait SnapshotWrite: std::io::Write {
+    /// Writes `bytes` in place as a part; returns the id a later snapshot
+    /// names it again by, or `None` when the store keeps no parts.
+    ///
+    /// # Errors
+    /// The storage's failure.
+    fn part(&mut self, bytes: &[u8]) -> std::io::Result<Option<u64>> {
+        self.write_all(bytes)?;
+        Ok(None)
+    }
+
+    /// Names part `id`, which an earlier snapshot wrote, in place; `false`
+    /// when the store no longer keeps it.
+    ///
+    /// # Errors
+    /// The storage's failure.
+    fn reuse(&mut self, _id: u64) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
 /// A machine captured at one position, written out once.
 pub trait Capture: Send {
     /// Writes the capture to `out`, a part at a time, so the whole machine
@@ -150,14 +176,14 @@ pub trait Capture: Send {
     ///
     /// # Errors
     /// A part that cannot be captured, and `out`'s failures.
-    fn write_to(self: Box<Self>, out: &mut dyn std::io::Write) -> Result<(), ConsensusLogError>;
+    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError>;
 }
 
 /// Called once with a machine's capture, or why it failed.
 pub type Captured = Box<dyn FnOnce(Result<Box<dyn Capture>, ConsensusLogError>) + Send>;
 
 /// A snapshot being written; nothing is visible until it is finished.
-pub trait SnapshotSink: std::io::Write + Send {
+pub trait SnapshotSink: SnapshotWrite + Send {
     /// Makes what was written durable as a finished snapshot, not yet the
     /// newest ([`SnapshotStore::adopt`]); returns its length in bytes.
     ///

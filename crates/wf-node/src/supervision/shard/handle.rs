@@ -161,6 +161,7 @@ fn role_change(state: &mut ShardState, now: u64, request: Request) {
                 state.install_policy(installed);
             }
             state.go_live();
+            state.lead();
             done(Ok(()));
         }
         Request::Quiet { done } => {
@@ -169,7 +170,7 @@ fn role_change(state: &mut ShardState, now: u64, request: Request) {
         }
         Request::Policies { done } => done(Ok(state.policies().cloned().collect())),
         Request::Export { blocks, done } => {
-            let sent = state.export_to(now, &mut |block| blocks.send(block).is_ok());
+            let sent = state.export_to(now, &mut |item| blocks.send(item).is_ok());
             // Dropped first: the writer stops reading on it before the answer.
             drop(blocks);
             done(sent.ok_or(ServiceError::Unavailable));

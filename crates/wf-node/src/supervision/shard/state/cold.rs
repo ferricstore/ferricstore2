@@ -29,8 +29,10 @@ use super::{Entry, Key, Map, Parts, ShardState};
 const HOUR_MS: u64 = 3_600_000;
 
 mod listed;
+mod parts;
 mod settle;
 
+pub(super) use parts::Exporting;
 use settle::Ack;
 
 /// Where a Flow is.

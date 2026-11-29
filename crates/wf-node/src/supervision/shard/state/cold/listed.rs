@@ -5,6 +5,7 @@
 //! them.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wf_storage::cold::Location;
 
@@ -15,17 +16,26 @@ use super::{HOUR_MS, Slot, Stub};
 /// One shard's stubs between snapshots.
 #[derive(Default)]
 pub(in super::super) struct Listed {
-    /// Whether this node's snapshots write stubs; a replicated member's
-    /// carry every Flow instead.
+    /// Whether this node's snapshots write each stub once: to stub files
+    /// on a node of its own (ADR-021), to parts on a replicated member
+    /// (ADR-022).
     listing: bool,
     /// Stubs made since the last capture; a key may name a stub replaced
     /// since, which is then not listed yet either.
-    fresh: Vec<Key>,
-    /// Stubs written to a stub file that left, as removal and location.
-    gone: Vec<(u64, Location)>,
+    pub(super) fresh: Vec<Key>,
+    /// Whether `fresh` lost count (it outgrew the table, or the shard led,
+    /// which takes no snapshots of its own): the next capture looks for
+    /// every stub not listed yet.
+    pub(super) lost: bool,
+    /// Stubs written to a stub file or part that left, as removal and
+    /// location.
+    pub(super) gone: Vec<(u64, Location)>,
     /// The stubs the last capture handed over, until its snapshot is known
     /// to be written.
     pending: Option<(u64, Vec<Key>)>,
+    /// A replicated member's parts holding its finished Flows, by removal
+    /// hour.
+    pub(super) parts: BTreeMap<u64, Vec<u64>>,
 }
 
 /// A shard's stubs for one snapshot: its image's section, and the chunks
@@ -37,7 +47,10 @@ pub(crate) struct Stubs {
     pub(crate) low_hour: u64,
 }
 
-fn stub_mut<'a>(records: &'a mut super::super::Map<Key, Slot>, key: &Key) -> Option<&'a mut Stub> {
+pub(super) fn stub_mut<'a>(
+    records: &'a mut super::super::Map<Key, Slot>,
+    key: &Key,
+) -> Option<&'a mut Stub> {
     match records.get_mut(&**key)? {
         Slot::Cold(stub) | Slot::Warm(_, stub) => Some(stub),
         Slot::Hot(_) => None,
@@ -58,17 +71,41 @@ impl ShardState {
     /// Counts the stub just made under `key` for the next capture.
     pub(super) fn listed(&mut self, key: Key) {
         let listed = &mut self.cold.listed;
-        if !listed.listing {
+        if !listed.listing || listed.lost {
             return;
         }
         listed.fresh.push(key);
-        // Without snapshots, keys of stubs gone since would pile up.
-        if listed.fresh.len() > self.records.len().saturating_mul(2).saturating_add(1024) {
-            let records = &mut self.records;
-            listed
-                .fresh
-                .retain(|key| stub_mut(records, key).is_some_and(|stub| !stub.listed));
+        // Without snapshots it would only grow.
+        if listed.fresh.len() > self.records.len().saturating_add(1024) {
+            listed.fresh = Vec::new();
+            listed.lost = true;
         }
+    }
+
+    /// The shard leads (ADR-022): it counts no new stubs, and the first
+    /// capture after it follows again looks for every stub not listed.
+    pub(crate) fn lead(&mut self) {
+        let listed = &mut self.cold.listed;
+        if listed.listing {
+            listed.fresh = Vec::new();
+            listed.lost = true;
+        }
+    }
+
+    /// The stubs made since the last capture, or every stub not listed yet
+    /// when the count was lost.
+    pub(super) fn take_fresh(&mut self) -> Vec<Key> {
+        if !std::mem::take(&mut self.cold.listed.lost) {
+            return std::mem::take(&mut self.cold.listed.fresh);
+        }
+        self.cold.listed.fresh = Vec::new();
+        self.records
+            .iter()
+            .filter_map(|(key, slot)| match slot {
+                Slot::Cold(stub) | Slot::Warm(_, stub) if !stub.listed => Some(Arc::clone(key)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Notes a stub that leaves, so snapshots no longer restore it.
@@ -103,7 +140,9 @@ impl ShardState {
         let mut hours: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
         let mut handed = Vec::new();
         let mut failed = false;
-        for key in std::mem::take(&mut listed.fresh) {
+        let fresh = self.take_fresh();
+        let listed = &mut self.cold.listed;
+        for key in fresh {
             let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) else {
                 continue;
             };

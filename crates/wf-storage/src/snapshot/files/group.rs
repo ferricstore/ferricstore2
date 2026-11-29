@@ -1,30 +1,39 @@
 //! A replicated group's snapshots (ADR-018), written and read as streams so
 //! no snapshot is ever in memory whole.
 //!
-//! A file is the magic bytes, the snapshot's id, its body's length, the
-//! body, and a SHA-256 over the magic bytes, the id, the body and the
-//! length. The length goes into its place last, so a body streams out
-//! before its size is known. A snapshot is written to a temp file, then
+//! A file is the magic bytes, the snapshot's id, its stored body's length,
+//! the length a reader gets, the body, and a SHA-256 over the magic bytes,
+//! the id, the body and the two lengths. The lengths go into their place
+//! last, so a body streams out before its size is known. The body is a run
+//! of items (ADR-022): inline bytes (`0`, a `u32` length, the bytes) or a
+//! part named in place of its bytes (`1`, the part's id), which a reader
+//! gets inlined (the `parts` module). A snapshot is written to a temp file, then
 //! finished: synced and renamed to a finished (not yet adopted) file. One
 //! is adopted when its member holds it: renamed to an adopted file, after
 //! which the other adopted files and the finished ones before it are
-//! removed (a finished one after it is still being installed or offered).
-//! The newest adopted file is what a restart restores. A reader checks the
-//! digest as it reads: the read that reaches the body's end fails when the
-//! bytes differ from what was written. Opening the directory removes temp
-//! and finished files left by a stopped process.
+//! removed (a finished one after it is still being installed or offered),
+//! and so are the parts no kept file names and nothing holds. The newest
+//! adopted file is what a restart restores. A reader checks the digest as
+//! it reads: the read that reaches the body's end fails when the bytes
+//! differ from what was written. Opening the directory removes temp and
+//! finished files left by a stopped process.
 //!
 //! A snapshot costs one file sync (when finished) and one directory sync
-//! (when adopted): a finished file that a crash loses is one the restart
-//! would have removed, and an older adopted file a crash keeps is one the
-//! restart passes over for the newest. Closing the store (its member
-//! stops) refuses every later creation, finish and adoption, and leaves
-//! the files of work in flight where they are, so the directory stays as
-//! it was for the store opened on it next.
+//! (when adopted), and a sync for each part it writes: a finished file
+//! that a crash loses is one the restart would have removed, and an older
+//! adopted file a crash keeps is one the restart passes over for the
+//! newest. Closing the store (its member stops) refuses every later
+//! creation, finish and adoption, and leaves the files of work in flight
+//! where they are, so the directory stays as it was for the store opened
+//! on it next.
 
+mod parts;
+mod sink;
+mod source;
+
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,16 +42,22 @@ use sha2::{Digest, Sha256};
 use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore};
 
 use super::{SnapshotError, create_durably, number, sync_directory};
+use parts::Parts;
+use sink::Sink;
+use source::{Source, references};
 
-const MAGIC: &[u8; 8] = b"WFGSNP01";
+const MAGIC: &[u8; 8] = b"WFGSNP02";
 const ADOPTED: &str = ".gsnap";
 const FINISHED: &str = ".gsnap.done";
 const TEMP: &str = ".gsnap.tmp";
-/// The magic bytes, the id and the length.
-const HEADER_BYTES: u64 = 24;
+/// The magic bytes, the id and the two lengths.
+const HEADER_BYTES: u64 = 32;
 const DIGEST_BYTES: u64 = 32;
-/// Bytes a sink or source buffers between the caller and the file.
+/// Bytes a sink buffers between the caller and the file.
 const BUFFER_BYTES: usize = 1024 * 1024;
+/// Item tags.
+const INLINE: u8 = 0;
+const PART: u8 = 1;
 
 fn failed(error: &impl std::fmt::Display) -> ConsensusLogError {
     ConsensusLogError::new(format!("group snapshot: {error}"))
@@ -65,6 +80,7 @@ pub struct GroupSnapshots {
     directory: PathBuf,
     /// Set once the store is closed; shared with its sinks.
     closed: Arc<AtomicBool>,
+    parts: Arc<Parts>,
 }
 
 impl GroupSnapshots {
@@ -79,6 +95,7 @@ impl GroupSnapshots {
         let snapshots = Self {
             directory: directory.to_path_buf(),
             closed: Arc::new(AtomicBool::new(false)),
+            parts: Arc::new(Parts::open(directory.join("parts"))?),
         };
         // A file already gone is fine: a stopped store's last step (a rename
         // under way as it closed) may move it meanwhile.
@@ -89,6 +106,9 @@ impl GroupSnapshots {
                     .map_err(|_| SnapshotError::Unavailable)?;
             }
         }
+        snapshots
+            .collect()
+            .map_err(|_| SnapshotError::Unavailable)?;
         Ok(snapshots)
     }
 
@@ -122,128 +142,6 @@ impl GroupSnapshots {
     }
 }
 
-/// A snapshot being written.
-struct Sink {
-    id: u64,
-    out: Option<BufWriter<File>>,
-    temp: PathBuf,
-    finished: PathBuf,
-    closed: Arc<AtomicBool>,
-    /// Renamed to its finished file.
-    renamed: bool,
-    digest: Sha256,
-    length: u64,
-}
-
-impl Write for Sink {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let out = self
-            .out
-            .as_mut()
-            .ok_or_else(|| io::Error::other("group snapshot already finished"))?;
-        let written = out.write(bytes)?;
-        let taken = bytes.get(..written).unwrap_or_default();
-        self.digest.update(taken);
-        self.length = self
-            .length
-            .checked_add(u64::try_from(written).map_err(io::Error::other)?)
-            .ok_or_else(|| io::Error::other("group snapshot too large"))?;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.as_mut().map_or(Ok(()), Write::flush)
-    }
-}
-
-impl Sink {
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn complete(&mut self) -> io::Result<u64> {
-        if self.is_closed() {
-            return Err(closed());
-        }
-        let out = self
-            .out
-            .take()
-            .ok_or_else(|| io::Error::other("group snapshot already finished"))?;
-        let mut file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
-        let mut digest = std::mem::take(&mut self.digest);
-        digest.update(self.length.to_be_bytes());
-        file.write_all(&digest.finalize())?;
-        file.write_all_at(&self.length.to_be_bytes(), 16)?;
-        file.sync_all()?;
-        drop(file);
-        // The sync may take long: the store may have closed meanwhile.
-        if self.is_closed() {
-            return Err(closed());
-        }
-        fs::rename(&self.temp, &self.finished)?;
-        self.renamed = true;
-        Ok(self.length)
-    }
-}
-
-impl SnapshotSink for Sink {
-    fn finish(mut self: Box<Self>) -> Result<u64, ConsensusLogError> {
-        let id = self.id;
-        self.complete()
-            .map_err(|error| failed(&format!("snapshot {id}: {error}")))
-    }
-}
-
-impl Drop for Sink {
-    fn drop(&mut self) {
-        // Not finished: nothing of it may stay visible, unless the store
-        // closed, when its files are left to the store opened next.
-        if !self.renamed && !self.is_closed() {
-            drop(fs::remove_file(&self.temp));
-        }
-    }
-}
-
-/// A finished snapshot being read, its digest checked at its end.
-struct Source {
-    id: u64,
-    input: BufReader<io::Take<File>>,
-    digest: Sha256,
-    expected: [u8; 32],
-    length: u64,
-    left: u64,
-}
-
-impl Read for Source {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.left == 0 {
-            return Ok(0);
-        }
-        let read = self.input.read(buffer)?;
-        if read == 0 {
-            return Err(corrupt(self.id));
-        }
-        self.digest.update(buffer.get(..read).unwrap_or_default());
-        self.left = self
-            .left
-            .saturating_sub(u64::try_from(read).map_err(io::Error::other)?);
-        if self.left == 0 {
-            let mut digest = std::mem::take(&mut self.digest);
-            digest.update(self.length.to_be_bytes());
-            if digest.finalize().as_slice() != self.expected {
-                return Err(corrupt(self.id));
-            }
-        }
-        Ok(read)
-    }
-}
-
-impl SnapshotSource for Source {
-    fn length(&self) -> u64 {
-        self.length
-    }
-}
-
 impl GroupSnapshots {
     fn source(&self, id: u64) -> io::Result<Source> {
         let path = [ADOPTED, FINISHED]
@@ -251,37 +149,7 @@ impl GroupSnapshots {
             .map(|suffix| self.path(id, suffix))
             .find(|path| path.exists())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such group snapshot"))?;
-        let file = File::open(path)?;
-        let mut header = [0; 24];
-        file.read_exact_at(&mut header, 0)?;
-        let (magic, numbers) = header
-            .split_at_checked(MAGIC.len())
-            .ok_or_else(|| corrupt(id))?;
-        let (named, length) = numbers.split_at_checked(8).ok_or_else(|| corrupt(id))?;
-        let named = u64::from_be_bytes(named.try_into().map_err(io::Error::other)?);
-        let length = u64::from_be_bytes(length.try_into().map_err(io::Error::other)?);
-        let size = file.metadata()?.len();
-        let whole = HEADER_BYTES
-            .checked_add(length)
-            .and_then(|bytes| bytes.checked_add(DIGEST_BYTES));
-        if magic != MAGIC || named != id || whole != Some(size) {
-            return Err(corrupt(id));
-        }
-        let mut expected = [0; 32];
-        file.read_exact_at(&mut expected, HEADER_BYTES.saturating_add(length))?;
-        let mut digest = Sha256::new();
-        digest.update(MAGIC);
-        digest.update(id.to_be_bytes());
-        let mut file = file;
-        io::Seek::seek(&mut file, io::SeekFrom::Start(HEADER_BYTES))?;
-        Ok(Source {
-            id,
-            input: BufReader::with_capacity(BUFFER_BYTES, file.take(length)),
-            digest,
-            expected,
-            length,
-            left: length,
-        })
+        Source::open(File::open(path)?, id, Arc::clone(&self.parts))
     }
 
     fn sink(&self, id: u64) -> io::Result<Sink> {
@@ -296,7 +164,7 @@ impl GroupSnapshots {
             .open(&temp)?;
         file.write_all(MAGIC)?;
         file.write_all(&id.to_be_bytes())?;
-        file.write_all(&0_u64.to_be_bytes())?;
+        file.write_all(&[0; 16])?;
         let mut digest = Sha256::new();
         digest.update(MAGIC);
         digest.update(id.to_be_bytes());
@@ -306,10 +174,33 @@ impl GroupSnapshots {
             temp,
             finished: self.path(id, FINISHED),
             closed: Arc::clone(&self.closed),
+            parts: Arc::clone(&self.parts),
             renamed: false,
             digest,
-            length: 0,
+            stored: 0,
+            inlined: 0,
+            pending: Vec::new(),
+            named: Vec::new(),
+            wrote_part: false,
         })
+    }
+
+    /// Deletes the parts no kept snapshot file names and nothing holds.
+    fn collect(&self) -> io::Result<()> {
+        let other = |error: SnapshotError| io::Error::other(error.to_string());
+        let mut kept = HashSet::new();
+        for suffix in [ADOPTED, FINISHED] {
+            for id in self.ids(suffix).map_err(other)? {
+                let file = match File::open(self.path(id, suffix)) {
+                    Ok(file) => file,
+                    // Adopted or removed meanwhile.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                kept.extend(references(&file, id)?);
+            }
+        }
+        self.parts.collect(&kept)
     }
 
     fn adopt_now(&self, id: u64) -> io::Result<()> {
@@ -338,7 +229,7 @@ impl GroupSnapshots {
                 self.remove(older, FINISHED)?;
             }
         }
-        Ok(())
+        self.collect()
     }
 }
 

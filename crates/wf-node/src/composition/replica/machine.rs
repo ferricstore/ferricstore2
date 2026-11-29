@@ -2,7 +2,7 @@
 //! the shards, promotion and demotion, and snapshots of the shards'
 //! portable images.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use wf_application::commands::queue::ServiceError;
 
 use wf_ports::consensus::log::{
-    Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource,
+    Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource, SnapshotWrite,
 };
 
 use crate::supervision::shard::command::Logged;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink;
+use crate::supervision::shard::state::Exported as Item;
 use crate::supervision::shard::{Part as Fed, Request};
 
 use super::super::replay::by_shard;
@@ -195,8 +196,8 @@ impl ReplicatedMachine for Replicas {
 /// shard is sent ahead of its reading.
 const BLOCKS_AHEAD: usize = 16;
 
-/// A shard's export: its blocks as they come, then its outcome.
-type Part = (Receiver<Vec<u8>>, Receiver<Result<(), ServiceError>>);
+/// A shard's export: its blocks and parts as they come, then its outcome.
+type Part = (Receiver<Item>, Receiver<Result<(), ServiceError>>);
 
 /// Each shard's export, in shard order.
 struct Exported {
@@ -227,20 +228,17 @@ fn written(error: &std::io::Error) -> ConsensusLogError {
 }
 
 /// A snapshot's machine bytes: the shard count (`u16`), then each shard's
-/// blocks in shard order, each a `u32` length and its bytes.
+/// blocks in shard order, each a `u32` length and its bytes; a shard's
+/// finished Flows go in parts (ADR-022), whose bytes are such blocks.
 impl Capture for Exported {
-    fn write_to(self: Box<Self>, out: &mut dyn Write) -> Result<(), ConsensusLogError> {
+    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         let count = u16::try_from(self.parts.len())
             .map_err(|_| machine_error("too many shards for a snapshot"))?;
         out.write_all(&count.to_be_bytes())
             .map_err(|error| written(&error))?;
         for (arriving, answered) in self.parts {
-            for block in arriving {
-                let length = u32::try_from(block.len())
-                    .map_err(|_| machine_error("a snapshot block is too large"))?;
-                out.write_all(&length.to_be_bytes())
-                    .and_then(|()| out.write_all(&block))
-                    .map_err(|error| written(&error))?;
+            for item in arriving {
+                write_item(out, item)?;
             }
             answered
                 .recv()
@@ -248,6 +246,43 @@ impl Capture for Exported {
                 .map_err(|error| machine_error(&error.to_string()))?;
         }
         Ok(())
+    }
+}
+
+/// Writes one item of a shard's export, answering the shard's question.
+fn write_item(out: &mut dyn SnapshotWrite, item: Item) -> Result<(), ConsensusLogError> {
+    match item {
+        Item::Block(block) => {
+            let length = u32::try_from(block.len())
+                .map_err(|_| machine_error("a snapshot block is too large"))?;
+            out.write_all(&length.to_be_bytes())
+                .and_then(|()| out.write_all(&block))
+                .map_err(|error| written(&error))
+        }
+        Item::Framed(bytes) => out.write_all(&bytes).map_err(|error| written(&error)),
+        Item::Part(bytes, answer) => {
+            let id = out.part(&bytes).map_err(|error| written(&error))?;
+            // The shard may have stopped waiting.
+            let _waited = answer.send(id);
+            Ok(())
+        }
+        Item::Reuse(ids, answer) => {
+            let mut kept = true;
+            for id in ids {
+                if !out.reuse(id).map_err(|error| written(&error))? {
+                    kept = false;
+                    break;
+                }
+            }
+            let _waited = answer.send(kept);
+            if kept {
+                Ok(())
+            } else {
+                Err(machine_error(
+                    "a snapshot part an earlier snapshot wrote is gone",
+                ))
+            }
+        }
     }
 }
 
@@ -260,18 +295,23 @@ fn read_block(source: &mut dyn Read) -> std::io::Result<Vec<u8>> {
     Ok(block)
 }
 
-/// Reads one shard's blocks from `source` and passes them to it: its
-/// head, its records up to the empty block, then its trailer.
+/// Reads one shard's blocks from `source` and passes them to it: its head
+/// and the section naming its finished Flows, its hot Flows up to an empty
+/// block, its finished Flows up to another (ADR-022), then its trailer.
 fn feed(source: &mut dyn Read, shard: &SyncSender<Fed>) -> std::io::Result<()> {
     let stopped = |_| std::io::Error::other("an installing shard stopped");
-    let head = read_block(source)?;
-    shard.send(Fed::Block(head)).map_err(stopped)?;
-    loop {
+    for _ in 0..2 {
         let block = read_block(source)?;
-        let last = block.is_empty();
         shard.send(Fed::Block(block)).map_err(stopped)?;
-        if last {
-            break;
+    }
+    for _ in 0..2 {
+        loop {
+            let block = read_block(source)?;
+            let last = block.is_empty();
+            shard.send(Fed::Block(block)).map_err(stopped)?;
+            if last {
+                break;
+            }
         }
     }
     let trailer = read_block(source)?;

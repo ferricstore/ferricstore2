@@ -3,12 +3,13 @@
 //! scheduled, so every stub with an earlier one is gone, and the stubs
 //! written before that left out of removal order, each as its removal and
 //! cold location. A stub file chunk is a `u64` count and that many stubs in
-//! the stub encoding.
+//! the stub encoding. A replicated member's finished block (ADR-022) is a
+//! finished Flow's removal and cold location, then its record.
 
 use wf_storage::cold::Location;
 
 use super::super::command::{Malformed, Reader};
-use super::{StubImage, decode_stub};
+use super::{Restored, StubImage, blocks, decode_stub};
 
 /// A shard's stubs as its image names them.
 pub(crate) struct Listed {
@@ -61,4 +62,36 @@ pub(crate) fn decode_chunk(bytes: &[u8]) -> Option<Vec<StubImage>> {
         stubs.push(decode_stub(&mut reader).ok()?);
     }
     reader.0.is_empty().then_some(stubs)
+}
+
+/// A section that is a whole block; `None` unless it is exactly one.
+pub(crate) fn decode_section(block: &[u8]) -> Option<Listed> {
+    let mut reader = Reader(block);
+    let listed = decode(&mut reader).ok()?;
+    reader.0.is_empty().then_some(listed)
+}
+
+/// Writes a finished block's identity; its record follows.
+pub(crate) fn encode_finished(out: &mut Vec<u8>, removal: u64, location: Location) {
+    for number in [
+        removal,
+        location.file,
+        location.offset,
+        u64::from(location.length),
+    ] {
+        out.extend_from_slice(&number.to_be_bytes());
+    }
+}
+
+/// A finished block's removal, cold location and record; `None` unless it
+/// is exactly those.
+pub(crate) fn decode_finished(block: &[u8]) -> Option<(u64, Location, Restored)> {
+    let mut reader = Reader(block);
+    let removal = reader.u64().ok()?;
+    let location = Location {
+        file: reader.u64().ok()?,
+        offset: reader.u64().ok()?,
+        length: u32::try_from(reader.u64().ok()?).ok()?,
+    };
+    Some((removal, location, blocks::record(reader.0)?))
 }
