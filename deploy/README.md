@@ -51,8 +51,9 @@ Health: with `FERRICSTORE_HEALTH_PORT` (6380 in the image), `GET
 once the member knows its leader (followers send clients there).
 
 A member whose leadership ended with a change the group never took stops and
-exits with status 75 (fail-stop); restart it (Kubernetes and the compose
-file do) and it rebuilds from the group.
+exits with status 75 (fail-stop), printing why the group did not take it
+(`a replicated round was lost (...); restart the node`); restart it
+(Kubernetes and the compose file do) and it rebuilds from the group.
 
 ## Kubernetes
 

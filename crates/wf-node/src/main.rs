@@ -260,9 +260,9 @@ fn run(options: Options) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let service: Arc<dyn NodeService> = Arc::clone(&node) as Arc<dyn NodeService>;
         let server = tokio::spawn(serve(listener, service, Arc::new(info)));
-        poisoned(node).await;
+        let reason = poisoned(node).await;
         server.abort();
-        Err(LOST.to_owned())
+        Err(format!("{LOST} ({reason}); restart the node"))
     })
 }
 
@@ -292,19 +292,22 @@ fn open(options: &Options) -> Result<QueueNode, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Returns once a lost round stopped the node (fail-stop, ADR-018).
-async fn poisoned(node: Arc<QueueNode>) {
+/// Returns why, once a lost round stopped the node (fail-stop, ADR-018).
+async fn poisoned(node: Arc<QueueNode>) -> String {
     while !node.poisoned() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    node.lost()
+        .unwrap_or_else(|| "no reason was kept".to_owned())
 }
 
 /// The exit status of a node a lost round stopped, for its supervisor to
 /// restart it; it then rebuilds from the group's log.
 const POISONED: u8 = 75;
 
-/// The failure of a node a lost round stopped.
-const LOST: &str = "a replicated round was lost; restart the node";
+/// The start of the failure of a node a lost round stopped; the reason and
+/// what to do follow.
+const LOST: &str = "a replicated round was lost";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -314,7 +317,7 @@ fn main() -> ExitCode {
     {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            let status = if message == LOST {
+            let status = if message.starts_with(LOST) {
                 ExitCode::from(POISONED)
             } else {
                 ExitCode::FAILURE

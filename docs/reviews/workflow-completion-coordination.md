@@ -68771,3 +68771,38 @@ and read a member restarted a second before it knew its leader; ticks now
 go to whichever member serves, reads after a restart are asked again for
 up to 20 seconds, and the test needs one fetch that keeps the parts the
 one before left.
+
+### A stopped member's exit and why its round was lost (29 Nov)
+
+The user asked to chase the lost round and fix the shutdown panic found
+while measuring ADR-023.
+
+- The panic: the binary waits on its own runtime for a lost round, then
+  drops the node there; `Member::shutdown` blocked on the member's runtime
+  (`Handle::block_on`) and the group stop waited for it
+  (`Runtime::shutdown_timeout`), both of which panic on a thread of a
+  runtime. So every lost round ended in a panic (exit 101) instead of the
+  restart status 75. The member now hands its Raft's shutdown to its own
+  runtime and waits for it on a channel (up to 10 s), and the group's
+  runtime ends in the background when stopped from inside a runtime (its
+  log and store are closed first). RED:
+  `replica_stop::a_node_dropped_inside_another_runtime_stops` panicked with
+  "Cannot start a runtime from within a runtime" and passes.
+- The reason: a round's completion said only `false`. The proposer now
+  reports why (the group refused the write, or its entry was not committed,
+  with OpenRaft's error from the write's result), the shard sink keeps the
+  first reason with the poison, `QueueNode::lost` returns it, and the
+  binary prints it: `a replicated round was lost (<reason>); restart the
+  node`. RED: `member::tests::a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason`
+  (a member whose group cannot form proposes a round) did not compile
+  against the `bool` completion and passes with "has to forward request
+  to: None, None".
+
+The lost round itself: twelve more runs with a snapshot every 20k entries
+(machine load 8 to 30) lost none; it stays at one in about 26 such runs,
+all on 0f0d8a6, so its cause is still unknown, but the next one names it
+(and the rig's `ab_replica.py` keeps the members' logs when one stops on
+a lost round). `stress-replica.sh` (16 copies, 10 rounds, the same tests
+on both sides back to back, `replica_stop` added on the change's side):
+22 failures against 67 on 59cacb8, the same tests on both; `replica_stop`
+failed none.

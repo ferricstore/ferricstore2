@@ -3,7 +3,7 @@
 //! committed (a majority holds it durably), after the earlier rounds of the
 //! same lane completed. A round without changes still waits for its lane's
 //! earlier rounds, as its answer may read their changes. A round whose
-//! entry is refused or lost reports `false`.
+//! entry is refused or lost reports why.
 //!
 //! A leader proposes while a quorum acknowledged it within half its lease.
 //! `OpenRaft` refuses a leader's writes once no quorum acknowledged it
@@ -65,8 +65,8 @@ async fn quorum_heard(raft: &Raft<Config, Bridge>) {
     }
 }
 
-/// Called once with whether the round's entry committed.
-pub type Committed = Box<dyn FnOnce(bool) + Send>;
+/// Called once the round's entry committed, or with why it did not.
+pub type Committed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 struct Round {
     lane: u16,
@@ -84,7 +84,7 @@ impl Proposer {
     /// Proposes `body` (none for a round without changes) on `lane`.
     pub fn propose(&self, lane: u16, body: Option<Vec<u8>>, done: Committed) {
         if let Err(returned) = self.rounds.send(Round { lane, body, done }) {
-            (returned.0.done)(false);
+            (returned.0.done)(Err("the group's proposer stopped".to_owned()));
         }
     }
 }
@@ -104,28 +104,35 @@ async fn run(raft: Raft<Config, Bridge>, epoch: u64, mut queue: mpsc::UnboundedR
         let commit = match &round.body {
             Some(body) => {
                 quorum_heard(&raft).await;
-                let (responder, committed, _applied) = ProgressResponder::new();
+                let (responder, committed, applied) = ProgressResponder::new();
                 let proposal = Proposal(wrap(epoch, body));
                 match raft.client_write_ff(proposal, Some(responder)).await {
-                    Ok(()) => Some(committed),
-                    Err(_) => None,
+                    Ok(()) => Ok(Some((committed, applied))),
+                    Err(error) => Err(format!("the group refused the round: {error}")),
                 }
             }
-            None => None,
+            None => Ok(None),
         };
-        let proposed = round.body.is_none() || commit.is_some();
         let (finished, next) = oneshot::channel();
         let earlier = lanes.insert(round.lane, next);
         tokio::spawn(async move {
-            let committed = match commit {
-                Some(committed) => committed.await.is_ok(),
-                None => proposed,
+            let outcome = match commit {
+                Ok(Some((committed, applied))) => match committed.await {
+                    Ok(_) => Ok(()),
+                    // Not committed: the write's own result says why.
+                    Err(_) => Err(match applied.await {
+                        Ok(Err(error)) => format!("the round's entry was not committed: {error}"),
+                        _ => "the round's entry was not committed".to_owned(),
+                    }),
+                },
+                Ok(None) => Ok(()),
+                Err(reason) => Err(reason),
             };
             if let Some(earlier) = earlier {
                 // A failed earlier round still lets the lane go on.
                 let _done = earlier.await;
             }
-            (round.done)(committed);
+            (round.done)(outcome);
             let _next = finished.send(());
         });
     }

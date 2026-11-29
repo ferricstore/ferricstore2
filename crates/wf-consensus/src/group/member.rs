@@ -8,6 +8,9 @@
 //! adds the replicas (`roles`, ADR-020).
 
 mod fetch;
+
+/// How long [`Member::shutdown`] waits for its Raft to stop.
+const STOP_WAIT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 mod tests;
 
@@ -351,12 +354,23 @@ impl Member {
     /// or a capture waiting on its disk) changes nothing more: a change
     /// still waiting on the log is refused at once, which also frees the
     /// runtime thread it holds.
+    ///
+    /// Its Raft stops on its own runtime, waited for here up to
+    /// ten seconds without blocking on that runtime, so it may be called
+    /// from a thread of another runtime (the binary drops its node on one).
     pub fn shutdown(self) {
         let (log, store) = &self.stores;
         log.close();
         store.close();
-        // A failed shutdown leaves nothing to clean up.
-        let _stopped = self.runtime.block_on(self.raft.shutdown());
+        let (stopped, waiting) = std::sync::mpsc::channel();
+        let raft = self.raft.clone();
+        drop(self.runtime.spawn(async move {
+            // A failed shutdown leaves nothing to clean up.
+            let _stopped = raft.shutdown().await;
+            let _told = stopped.send(());
+        }));
+        // A Raft that does not stop in time is left to its runtime's end.
+        let _waited = waiting.recv_timeout(STOP_WAIT);
         for task in self.tasks {
             task.abort();
         }

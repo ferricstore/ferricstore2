@@ -57,6 +57,7 @@ mod replica_lease;
 mod replica_parts;
 mod replica_reads;
 mod replica_roles;
+mod replica_stop;
 mod replica_trim;
 mod restart;
 mod retention;

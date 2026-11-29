@@ -120,3 +120,46 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
     watching.abort();
     Ok(())
 }
+
+/// A round proposed on a member that does not lead is lost, and says why:
+/// a node stopped by a lost round names it (ADR-018).
+#[test]
+fn a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason() -> TestResult {
+    let root = Root::new();
+    let store = Arc::new(GroupSnapshots::open(&root.path().join("snapshots"))?);
+    let log = Arc::new(EntryLog::open(
+        &root.path().join("log"),
+        GroupLogLimits::default(),
+    )?);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    // Member 2 never answers, so the group never forms and 1 never leads.
+    let config = MemberConfig {
+        id: 1,
+        peers: BTreeMap::from([
+            (1, listener.local_addr()?.to_string()),
+            (2, "127.0.0.1:1".to_owned()),
+        ]),
+        voter: true,
+        listener,
+        snapshot_every: 0,
+        keep_logs: 10,
+        max_frame_bytes: MAX_FRAME_BYTES,
+    };
+    let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
+    let runtime = runtime()?;
+    let (member, proposer) = Member::start(runtime.handle(), config, stores, Arc::new(Machine))?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    proposer.propose(
+        0,
+        Some(b"a round".to_vec()),
+        Box::new(move |outcome| {
+            let _sent = sender.send(outcome);
+        }),
+    );
+    let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10))?;
+    member.shutdown();
+    let reason = outcome.err().ok_or("the round was not lost")?;
+    // OpenRaft's refusal names the leader to ask instead (none known here).
+    assert!(reason.contains("forward request to"), "{reason}");
+    Ok(())
+}

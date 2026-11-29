@@ -57,6 +57,8 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 pub(crate) struct Group {
     member: Option<Member>,
     runtime: Option<tokio::runtime::Runtime>,
+    /// Why the first lost round was lost.
+    lost: Arc<OnceLock<String>>,
 }
 
 impl Group {
@@ -101,12 +103,20 @@ impl Group {
     /// store first, so work still waiting on the disk (a vote, a snapshot
     /// being saved) changes nothing more: a stopped node writes nothing
     /// more to its directory.
+    ///
+    /// On a thread of another runtime (the binary drops its node on one), a
+    /// runtime may not be waited for: it then ends in the background, its
+    /// member's log and store already closed.
     pub(crate) fn stop(&mut self) {
         if let Some(member) = self.member.take() {
             member.shutdown();
         }
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(STOP_WAIT);
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
+            } else {
+                runtime.shutdown_timeout(STOP_WAIT);
+            }
         }
     }
 }
@@ -136,10 +146,12 @@ impl QueueNode {
         let log = EntryLog::open(&directory.join("group"), config.log)
             .map_err(|_| NodeError::Group("the entry log did not open"))?;
         let proposer = Arc::new(OnceLock::new());
+        let lost = Arc::new(OnceLock::new());
         let role = Role::follower();
         let sink = Sink::Group {
             proposer: Arc::clone(&proposer),
             poisoned: Arc::new(AtomicBool::new(false)),
+            lost: Arc::clone(&lost),
         };
         let started = Started::new(states, &config, sink, role.clone())?;
         let machine = Arc::new(machine::Replicas {
@@ -182,6 +194,7 @@ impl QueueNode {
             group: Some(Group {
                 member: Some(member),
                 runtime: Some(runtime),
+                lost,
             }),
         })
     }
@@ -208,5 +221,13 @@ impl QueueNode {
         self.router
             .as_ref()
             .is_some_and(|router| router.poisoned.load(Ordering::Acquire))
+    }
+
+    /// Why the round that stopped this node was lost, once one was.
+    #[must_use]
+    pub fn lost(&self) -> Option<String> {
+        self.group
+            .as_ref()
+            .and_then(|group| group.lost.get().cloned())
     }
 }

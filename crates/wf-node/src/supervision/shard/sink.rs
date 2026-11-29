@@ -30,6 +30,8 @@ pub(crate) enum Sink {
         /// Set once the group's member started.
         proposer: Arc<OnceLock<Proposer>>,
         poisoned: Arc<AtomicBool>,
+        /// Why the first lost round was lost.
+        lost: Arc<OnceLock<String>>,
     },
 }
 
@@ -106,8 +108,15 @@ impl Sink {
             (Self::Local { completions, .. }, Pending::Appended(sequence)) => {
                 release_local(completions, sequence, finishes);
             }
-            (Self::Group { proposer, poisoned }, Pending::Proposed(body)) => {
-                release_group((proposer, poisoned), shard, body, finishes);
+            (
+                Self::Group {
+                    proposer,
+                    poisoned,
+                    lost,
+                },
+                Pending::Proposed(body),
+            ) => {
+                release_group((proposer, poisoned, lost), shard, body, finishes);
             }
             (_, _) => finish_all(finishes, &Err(ServiceError::Unavailable)),
         }
@@ -130,21 +139,30 @@ fn release_local(completions: &Sender<Completion>, sequence: u64, finishes: Vec<
 }
 
 /// Replies after the commit; a round the group did not take stops the
-/// node (fail-stop, ADR-018).
-fn committed(poisoned: &AtomicBool, finishes: Vec<Finish>, committed: bool) {
-    if !committed {
-        poisoned.store(true, Ordering::Release);
-    }
-    let outcome = if committed {
-        Ok(())
-    } else {
-        Err(ServiceError::Unavailable)
+/// node (fail-stop, ADR-018), which keeps why.
+fn committed(
+    (poisoned, lost): (&AtomicBool, &OnceLock<String>),
+    finishes: Vec<Finish>,
+    committed: Result<(), String>,
+) {
+    let outcome = match committed {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            // Only the first lost round's reason is kept.
+            let _first = lost.set(reason);
+            poisoned.store(true, Ordering::Release);
+            Err(ServiceError::Unavailable)
+        }
     };
     finish_all(finishes, &outcome);
 }
 
 fn release_group(
-    (proposer, poisoned): (&OnceLock<Proposer>, &Arc<AtomicBool>),
+    (proposer, poisoned, lost): (
+        &OnceLock<Proposer>,
+        &Arc<AtomicBool>,
+        &Arc<OnceLock<String>>,
+    ),
     shard: u16,
     body: Vec<u8>,
     finishes: Vec<Finish>,
@@ -155,10 +173,10 @@ fn release_group(
     let Some(proposer) = proposer.get() else {
         return finish_all(finishes, &Err(ServiceError::Unavailable));
     };
-    let poisoned = Arc::clone(poisoned);
+    let (poisoned, lost) = (Arc::clone(poisoned), Arc::clone(lost));
     proposer.propose(
         shard,
         (!body.is_empty()).then_some(body),
-        Box::new(move |done| committed(&poisoned, finishes, done)),
+        Box::new(move |done| committed((&poisoned, &lost), finishes, done)),
     );
 }
