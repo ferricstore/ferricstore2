@@ -96,6 +96,7 @@ pub(crate) fn replay(
         for installed in &policies {
             state.install_policy(Arc::clone(installed));
         }
+        state.pack_indexes();
         state.go_live();
     }
     Ok(newest_marker)

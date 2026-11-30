@@ -28,6 +28,7 @@ mod index;
 mod kept;
 mod key;
 mod mutate;
+mod ordered;
 mod policy;
 mod query;
 mod records;
@@ -93,8 +94,9 @@ pub(crate) struct ShardState {
     records: records::Table,
     /// Due time and creation sequence to record key, per queue.
     queues: Map<Queue, BTreeMap<(u64, u64), Key>>,
-    /// Removal time and creation sequence to key, for terminal records.
-    expiries: BTreeMap<(u64, u64), Key>,
+    /// Removal time and creation sequence to key, for terminal records,
+    /// in full chunks (ADR-026).
+    expiries: ordered::Ordered<(u64, u64), Key>,
     retention_ms: u64,
     next_sequence: u64,
     ready: u64,
@@ -159,7 +161,7 @@ impl ShardState {
         Self {
             records: records::Table::default(),
             queues: Map::default(),
-            expiries: BTreeMap::new(),
+            expiries: ordered::Ordered::default(),
             retention_ms,
             next_sequence: 0,
             ready: 0,

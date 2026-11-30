@@ -68905,3 +68905,80 @@ The consensus tests, which the change does not touch, moved as much
 change, a poisoned leader in `replica_frames`, showed 0 to 3 times a run in
 22 earlier runs, base runs on unchanged code among them (004963b,
 0f0d8a6, 59cacb8, 172c25d).
+
+### A finished Flow's indexes in fewer bytes (ADR-026) (30 Nov)
+
+Asked by the user (quoting "Larger indexes. This is the last known
+source of memory and CPU growing with the number of Flows kept", the
+third of the next steps offered after ADR-025). Solo work; no
+independent review is claimed.
+
+Measured first: a temporary diagnostic in a 4M-Flow run (16 shards, ids
+of 57 bytes) put a finished Flow at about 410 bytes of index: its slot in
+the map of stubs 187 (112-byte buckets about 59% full), its key 128
+(the shared partition and id, 64, and the id's bytes, 64), and about 40
+to 60 each in the removal schedule and its catalog set, B-trees that
+split at their end and leave each node a little over half full. CPU per
+1k Flows was 8.0 ms at 400k, 8.75 at 1.6M and 9.0 at 4M; a profile early
+and late in the 4M run showed no single cause.
+
+Design (solo), in two parts:
+
+- Stubs in 64 bytes, a bucket of 72: the image's place field by field,
+  type and state names by number (`cold::names`, one shared copy a name
+  per shard), and a Flow loaded for a round in a third map beside its
+  stub (`records`), so a stub's bucket holds no room for one. A name
+  number cannot run out in practice (four billion names); if one did, a
+  Flow would stay in memory and a restore would fail rather than lose a
+  Flow.
+- The removal schedule in full chunks (`ordered::Ordered`, chunks of up
+  to 64 entries under the least key each may hold, an overflowing entry
+  pushed into the next chunk when it has room), and the catalog sets by
+  size (`ordered::Set`: a B-tree up to 1,024 members, chunks past that,
+  back under 256). A restore packs both once.
+
+The first version put every catalog set in chunks: CPU 8.68 to 8.90 ms
+per 1k Flows at 1.6M (six pairs, 5 higher), and 8.90 to 9.32 in a
+rotating three-build run (five rounds). One lookup a change instead of
+two did not change it. A measurement of the index operations alone
+(scratch crate, 250k Flows) found chunks as fast or faster for the
+removal schedule and a set of finished Flows (301 to 357 ns a Flow
+against 317 to 341 for B-trees) and slower for the queued and running
+sets, which fill at one end and empty at the other: 112 to 120 ns a Flow
+as B-trees and 174 to 178 as chunks with a set per partition made and
+dropped as it empties (64 Flows in flight a partition); chunks as ring
+buffers were no faster. Hence the sets by size.
+
+RED: `records::tests::a_flow_loaded_for_a_round_sits_beside_its_stub`
+and `a_flow_on_disk_takes_a_bucket_of_72_bytes` (the bucket was 112 and
+the table held no loaded map) did not compile before the change; the
+`ordered::tests` (a model check against `BTreeMap` through 20k random
+changes and every range kind; chunks filled whole by appends and three
+quarters or more by entries of the same millisecond landing near the
+end; a front sweep freeing chunks; packing; a set moving to chunks and
+back) did not compile before the module (`file not found for module`).
+The near-end test failed on the first split rule (a full chunk split at
+the new entry: 542 chunks for 20,000 entries, 58% full) and passes with
+the entry pushed into the next chunk.
+
+Measured against f1c1b43 (a node of its own, SDK queue benchmark, 4
+clients):
+
+- 4M Flows, three rotating rounds: CPU 8.90 to 8.93 ms per 1k Flows,
+  RSS 2,287 to 1,918 MB, `footprint` (read 20 s after the run) 2,075 to
+  1,520 MB; the stubs alone (same runs) 2,079 and 1,904 MB.
+- 1.6M Flows, five pairs: CPU 8.90 to 8.86, RSS 1,348 to 1,201 MB.
+- Three members at 2.4M Flows (`ab_replica.py`, three pairs, medians):
+  leader 11.2 to 10.9 ms per 1k Flows, followers 8.8 level, leader RSS
+  2,126 to 1,869 MB, followers 2,230 to 2,054.
+
+`stress-replica.sh` (16 copies, 10 rounds, the default tests with the
+parts tests, back to back, the same tests both sides) against f1c1b43:
+537 failures on f1c1b43 and 431 on the change, in the same 15 tests and
+of the same kinds on both sides (a member keeping its first log segment
+or taking no snapshot in time, "no leader", `Timeout`, a member serving
+no probe while the group settles); none only on the change.
+
+The key, 128 bytes, is now the largest cost of a Flow on disk; one
+allocation with a thin pointer would save about 48 bytes and an
+allocation a Flow but needs `unsafe` or a new crate, and is left.

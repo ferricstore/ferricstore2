@@ -24,12 +24,7 @@ impl ShardState {
     /// turned terminal go to the cold writer, and so do the kept versions
     /// of running Flows over the budget (ADR-016 phase D).
     pub(crate) fn cool(&mut self) {
-        for key in std::mem::take(&mut self.cold.warmed) {
-            if let Some(Placed::Warm(_, stub)) = self.records.get(&*key) {
-                let stub = stub.clone();
-                self.records.insert(key, Slot::Cold(stub));
-            }
-        }
+        self.records.unwarm();
         while let Ok(answer) = self.cold.acks.1.try_recv() {
             self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
             self.answered(answer);
@@ -138,12 +133,16 @@ impl ShardState {
                 drop(self.cold.store.release(ack.location.file, 1));
                 continue;
             };
-            let stub = self.stub(
+            let Some(stub) = self.stub(
                 ack.location,
                 (&flow_type, &state),
                 (updated, sequence, priority, ack.removal),
                 counts,
-            );
+            ) else {
+                // Every name number taken: the Flow stays in memory.
+                drop(self.cold.store.release(ack.location.file, 1));
+                continue;
+            };
             self.records
                 .insert(std::sync::Arc::clone(&ack.key), Slot::Cold(stub));
             self.listed(ack.key);

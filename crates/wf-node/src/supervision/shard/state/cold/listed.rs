@@ -12,6 +12,7 @@ use wf_storage::cold::Location;
 use super::super::super::image::{self, StubEntry};
 use super::super::records::{PlacedMut, Table};
 use super::super::{Key, ShardState};
+use super::names::Names;
 use super::{HOUR_MS, Stub};
 
 /// One shard's stubs between snapshots.
@@ -107,7 +108,7 @@ impl ShardState {
     /// Notes a stub that leaves, so snapshots no longer restore it.
     pub(super) fn unlisted(&mut self, stub: &Stub) {
         if stub.listed {
-            self.cold.listed.gone.push((stub.removal, stub.location));
+            self.cold.listed.gone.push((stub.removal, stub.location()));
         }
     }
 
@@ -137,7 +138,7 @@ impl ShardState {
         let mut handed = Vec::new();
         let mut failed = false;
         let fresh = self.take_fresh();
-        let listed = &mut self.cold.listed;
+        let (listed, names) = (&mut self.cold.listed, &self.cold.names);
         for key in fresh {
             let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) else {
                 continue;
@@ -145,7 +146,9 @@ impl ShardState {
             let (count, chunk) = hours
                 .entry(stub.removal / HOUR_MS)
                 .or_insert_with(|| (0, vec![0; 8]));
-            if image::encode_stub(chunk, &entry(&key, stub)).is_none() {
+            let encoded =
+                entry(&key, stub, names).and_then(|entry| image::encode_stub(chunk, &entry));
+            if encoded.is_none() {
                 failed = true;
                 listed.fresh.push(key);
                 continue;
@@ -190,13 +193,13 @@ impl ShardState {
     }
 }
 
-/// A stub as images encode it.
-fn entry<'a>(key: &'a Key, stub: &'a Stub) -> StubEntry<'a> {
-    (
+/// A stub as images encode it, with its names.
+fn entry<'a>(key: &'a Key, stub: &Stub, names: &'a Names) -> Option<StubEntry<'a>> {
+    Some((
         (&key.0, key.1.as_slice()),
-        stub.location,
-        (&*stub.flow_type, &*stub.state),
+        stub.location(),
+        (&**names.name(stub.flow_type)?, &**names.name(stub.state)?),
         (stub.updated_at, stub.priority, stub.removal),
         (u64::from(stub.history), u64::from(stub.values)),
-    )
+    ))
 }

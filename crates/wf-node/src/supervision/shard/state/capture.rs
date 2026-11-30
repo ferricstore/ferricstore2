@@ -103,22 +103,24 @@ impl ShardState {
     }
 
     /// Restores a finished Flow on disk from a stub file (ADR-016, ADR-021).
-    pub(crate) fn restore_stub(&mut self, image: image::StubImage) {
+    /// None once every name number is taken (ADR-026).
+    pub(crate) fn restore_stub(&mut self, image: image::StubImage) -> Option<()> {
         let key = flow_key(image.partition, image.id);
         let sequence = self.sequence();
-        self.catalog_insert_at(&key, (&image.flow_type, &image.state, image.updated_at));
-        self.expiries.insert((image.removal, sequence), key.clone());
-        self.cold_store().hold(image.location.file, 1);
         let mut stub = self.stub(
             image.location,
             (&image.flow_type, &image.state),
             (image.updated_at, sequence, image.priority, image.removal),
             (image.history, image.values),
-        );
+        )?;
+        self.catalog_insert_at(&key, (&image.flow_type, &image.state, image.updated_at));
+        self.expiries.insert((image.removal, sequence), key.clone());
+        self.cold_store().hold(image.location.file, 1);
         // Restored from a stub file (ADR-021); a replicated member's
         // snapshots write none.
         stub.listed = self.lists_stubs();
         self.records.insert(key, Slot::Cold(stub));
+        Some(())
     }
 
     /// Stores a record from a snapshot image, indexed like any other.

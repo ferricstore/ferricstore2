@@ -30,6 +30,7 @@ use super::{Entry, Key, Map, Parts, ShardState};
 const HOUR_MS: u64 = 3_600_000;
 
 mod listed;
+mod names;
 mod parts;
 mod settle;
 
@@ -46,12 +47,17 @@ pub(super) enum Slot {
     Cold(Stub),
 }
 
-/// What a finished Flow keeps in memory.
+/// What a finished Flow keeps in memory, in 64 bytes (ADR-026).
 #[derive(Clone, Debug)]
 pub(super) struct Stub {
-    pub(super) location: Location,
-    pub(super) flow_type: Arc<[u8]>,
-    pub(super) state: Arc<[u8]>,
+    /// Where its image is ([`Location`]), field by field so the stub
+    /// packs them with its other fields.
+    pub(super) file: u64,
+    pub(super) offset: u64,
+    pub(super) length: u32,
+    /// Its type and state names by number ([`names::Names`]).
+    pub(super) flow_type: u32,
+    pub(super) state: u32,
     pub(super) updated_at: u64,
     pub(super) sequence: u64,
     pub(super) priority: u8,
@@ -62,6 +68,17 @@ pub(super) struct Stub {
     pub(super) values: u32,
     /// Whether a snapshot wrote it to a stub file (ADR-021).
     pub(super) listed: bool,
+}
+
+impl Stub {
+    /// Where its image is.
+    pub(super) const fn location(&self) -> Location {
+        Location {
+            file: self.file,
+            offset: self.offset,
+            length: self.length,
+        }
+    }
 }
 
 /// A Flow read for a scan: borrowed when in memory, decoded when cold.
@@ -110,10 +127,8 @@ pub(super) struct Cold {
     pub(super) moving: Map<Key, BTreeSet<RetainedKey>>,
     /// Flows that turned terminal this round.
     pub(super) demote: Vec<Key>,
-    /// Flows loaded for this round.
-    warmed: Vec<Key>,
     /// One shared copy of each type and state name.
-    names: Map<Vec<u8>, Arc<[u8]>>,
+    names: names::Names,
     /// Stubs for snapshots to write once (ADR-021).
     listed: listed::Listed,
 }
@@ -140,19 +155,9 @@ impl Cold {
             kept: Vec::new(),
             moving: Map::default(),
             demote: Vec::new(),
-            warmed: Vec::new(),
-            names: Map::default(),
+            names: names::Names::default(),
             listed: listed::Listed::default(),
         }
-    }
-
-    fn name(&mut self, bytes: &[u8]) -> Arc<[u8]> {
-        if let Some(name) = self.names.get(bytes) {
-            return Arc::clone(name);
-        }
-        let name: Arc<[u8]> = Arc::from(bytes);
-        self.names.insert(bytes.to_vec(), Arc::clone(&name));
-        name
     }
 }
 
@@ -265,7 +270,7 @@ impl ShardState {
         let bytes = self
             .cold
             .store
-            .read(stub.location)
+            .read(stub.location())
             .map_err(|_| ServiceError::Unavailable)?;
         decode(&bytes, stub.sequence).ok_or(ServiceError::Unavailable)
     }
@@ -278,10 +283,9 @@ impl ShardState {
         let Some((stored, Placed::Cold(stub))) = self.records.get_key_value(key) else {
             return Ok(());
         };
-        let (stored, stub) = (stored.clone(), stub.clone());
-        let entry = self.load(&stub)?;
-        self.records.insert(stored.clone(), Slot::Warm(entry, stub));
-        self.cold.warmed.push(stored);
+        let stored = stored.clone();
+        let entry = self.load(stub)?;
+        self.records.put_warm(stored, entry);
         Ok(())
     }
 
@@ -315,11 +319,17 @@ impl ShardState {
     fn forget(&mut self, stub: &Stub) {
         self.unlisted(stub);
         // A failed delete leaves the file for the next restart's sweep.
-        drop(self.cold.store.release(stub.location.file, 1));
+        drop(self.cold.store.release(stub.file, 1));
     }
 
     fn unindex_stub(&mut self, key: &Key, stub: &Stub) {
-        self.catalog_remove_at(key, (&stub.flow_type, &stub.state, stub.updated_at));
+        let names = &self.cold.names;
+        if let (Some(flow_type), Some(state)) = (
+            names.name(stub.flow_type).cloned(),
+            names.name(stub.state).cloned(),
+        ) {
+            self.catalog_remove_at(key, (&flow_type, &state, stub.updated_at));
+        }
         self.expiries.remove(&(stub.removal, stub.sequence));
     }
 
@@ -331,18 +341,21 @@ impl ShardState {
         }
     }
 
-    /// A stub with shared copies of its type and state names.
+    /// A stub with its type and state names numbered; none once every
+    /// number is taken.
     pub(super) fn stub(
         &mut self,
         location: Location,
         (flow_type, state): (&[u8], &[u8]),
         (updated_at, sequence, priority, removal): (u64, u64, u8, u64),
         (history, values): (u64, u64),
-    ) -> Stub {
-        Stub {
-            location,
-            flow_type: self.cold.name(flow_type),
-            state: self.cold.name(state),
+    ) -> Option<Stub> {
+        Some(Stub {
+            file: location.file,
+            offset: location.offset,
+            length: location.length,
+            flow_type: self.cold.names.id(flow_type)?,
+            state: self.cold.names.id(state)?,
             updated_at,
             sequence,
             priority,
@@ -350,7 +363,7 @@ impl ShardState {
             history: u32::try_from(history).unwrap_or(u32::MAX),
             values: u32::try_from(values).unwrap_or(u32::MAX),
             listed: false,
-        }
+        })
     }
 
     pub(super) fn cold_store(&self) -> &ColdStore {
@@ -359,9 +372,6 @@ impl ShardState {
 
     /// The cold files this shard's stubs name.
     pub(crate) fn cold_files(&self) -> HashSet<u64> {
-        self.records
-            .stubs()
-            .map(|(_, stub)| stub.location.file)
-            .collect()
+        self.records.stubs().map(|(_, stub)| stub.file).collect()
     }
 }

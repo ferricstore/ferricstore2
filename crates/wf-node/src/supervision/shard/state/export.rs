@@ -90,10 +90,10 @@ impl ShardState {
     /// The finished block of the stub under `key`, framed onto `out`.
     fn finished_block(&self, out: &mut Vec<u8>, key: &Key) -> Option<()> {
         let (removal, location, held) = match self.records.get(&**key)? {
-            Placed::Warm(entry, stub) => (stub.removal, stub.location, Held::Here(entry)),
+            Placed::Warm(entry, stub) => (stub.removal, stub.location(), Held::Here(entry)),
             Placed::Cold(stub) => (
                 stub.removal,
-                stub.location,
+                stub.location(),
                 Held::Loaded(self.load(stub).ok()?),
             ),
             Placed::Hot(_) => return None,
@@ -253,7 +253,7 @@ impl ShardState {
         }
         let trailer = blocks::trailer(&block()?)?;
         for stub in trailer.stubs {
-            fresh.restore_stub(stub);
+            fresh.restore_stub(stub)?;
         }
         for holding in trailer.holdings {
             fresh.restore_holdings(holding.partition, holding.id, &holding.refs);
@@ -264,6 +264,7 @@ impl ShardState {
         if !matches!(next(), Some(Part::Commit)) {
             return None;
         }
+        fresh.pack_indexes();
         *self = fresh;
         Some(())
     }

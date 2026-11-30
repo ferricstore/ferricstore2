@@ -9,9 +9,8 @@
 //! visits the Flows of its type and state and leaves out terminal Flows
 //! whose retention has ended.
 
-use std::collections::BTreeSet;
-
 use super::Map;
+use super::ordered::Set;
 
 use wf_application::commands::flow::info::{Counter, Kind, Read, Seen, Tally};
 use wf_application::commands::flow::meta::Attributes;
@@ -21,8 +20,9 @@ use super::{Entry, Key, RUNNING, ShardState};
 
 /// One partition's Flows of a type and state, by update time and id.
 /// Each member shares the Flow's key, so an insert copies no id
-/// (ADR-015); one set holds one partition, so it sorts by id.
-pub(super) type Members = BTreeSet<(u64, Key)>;
+/// (ADR-015); one set holds one partition, so it sorts by id. Members
+/// are added near the end, so the set's chunks stay full (ADR-026).
+pub(super) type Members = Set<(u64, Key)>;
 /// Type, then state, then partition, to the Flows there.
 pub(super) type Catalog = Map<Vec<u8>, Map<Vec<u8>, Map<Partition, Members>>>;
 
@@ -120,6 +120,20 @@ impl ShardState {
                     .filter(|(partition, _)| read.covers(partition))
                     .map(move |(partition, members)| (state.as_slice(), partition, members))
             })
+    }
+
+    /// Fills the chunks of the removal schedule and the catalog's sets,
+    /// which a restore added to out of order (ADR-026).
+    pub(crate) fn pack_indexes(&mut self) {
+        self.expiries.pack();
+        let sets = self
+            .catalog
+            .values_mut()
+            .flat_map(Map::values_mut)
+            .flat_map(Map::values_mut);
+        for members in sets {
+            members.pack();
+        }
     }
 
     /// This shard's part of `read` at wall time `now`.

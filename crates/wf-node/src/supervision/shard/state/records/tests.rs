@@ -1,6 +1,8 @@
 use wf_application::commands::queue::Partition;
 
-use super::{Found, Records};
+use super::super::Entry;
+use super::super::cold::Stub;
+use super::{Found, Records, Table};
 use crate::supervision::shard::state::{Key, flow_key};
 
 fn key(number: u32) -> Key {
@@ -26,7 +28,7 @@ fn a_walk_of_the_flows_in_memory_does_not_grow_with_those_on_disk() {
     assert_eq!(hot, (100_000..100_010).collect::<Vec<_>>());
     assert!(records.hot_capacity() < 64, "{}", records.hot_capacity());
     assert_eq!(records.len(), 100_010);
-    assert_eq!(records.stubbed().count(), 100_000);
+    assert_eq!(records.stubs().count(), 100_000);
 }
 
 #[test]
@@ -59,7 +61,7 @@ fn a_flow_moves_between_the_maps_as_it_goes_cold_and_back() {
         Some((&flow, Found::Hot(&5)))
     );
     assert!(records.contains_key(&*flow));
-    assert_eq!(records.stubbed().count(), 0);
+    assert_eq!(records.stubs().count(), 0);
     assert_eq!(records.len(), 1);
     assert_eq!(records.keys().count(), 1);
     assert_eq!(records.take(&*flow), Some((flow, Found::Hot(5))));
@@ -83,4 +85,51 @@ fn the_map_of_flows_in_memory_shrinks_after_a_burst() {
     let capacity = records.hot_capacity();
     records.shrink();
     assert_eq!(records.hot_capacity(), capacity);
+}
+
+/// A Flow on disk loaded for a round keeps its stub among the stubs and
+/// its record in a map of its own (ADR-026), which the round's end empties.
+#[test]
+fn a_flow_loaded_for_a_round_sits_beside_its_stub() {
+    let mut records = Test::default();
+    let flow = key(1);
+    records.put_stubbed(flow.clone(), "cold");
+    records.put_warm(flow.clone(), 7);
+    assert_eq!(records.find(&*flow), Some(Found::Warm(&7, &"cold")));
+    assert_eq!(records.len(), 1);
+    assert_eq!(records.stubs().count(), 1);
+    assert_eq!(records.hot().count(), 0);
+    records.unwarm();
+    assert_eq!(records.find(&*flow), Some(Found::Stubbed(&"cold")));
+    // Changed in the round: taken out with its record.
+    records.put_warm(flow.clone(), 8);
+    if let Some(Found::Warm(number, _)) = records.find_mut(&*flow) {
+        *number = 9;
+    }
+    assert_eq!(
+        records.take(&*flow),
+        Some((flow.clone(), Found::Warm(9, "cold")))
+    );
+    assert_eq!(records.find(&*flow), None);
+    // A new stub while loaded leaves the record behind.
+    records.put_stubbed(flow.clone(), "cold");
+    records.put_warm(flow.clone(), 10);
+    records.put_stubbed(flow.clone(), "colder");
+    assert_eq!(
+        records.find_key_value(&*flow),
+        Some((&flow, Found::Stubbed(&"colder")))
+    );
+}
+
+/// A Flow on disk costs one bucket of the map of stubs, its key and its
+/// stub: 72 bytes (ADR-026).
+#[test]
+fn a_flow_on_disk_takes_a_bucket_of_72_bytes() {
+    let table: Table = Records::<Box<Entry>, Stub>::default();
+    assert_eq!(table.len(), 0);
+    assert!(
+        size_of::<(Key, Stub)>() <= 72,
+        "{}",
+        size_of::<(Key, Stub)>()
+    );
 }

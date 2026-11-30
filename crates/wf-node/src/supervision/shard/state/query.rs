@@ -132,7 +132,7 @@ impl ShardState {
         }
         self.query_sets(query, partition)
             .into_iter()
-            .flatten()
+            .flat_map(Members::iter)
             .filter_map(|(_, key)| self.row(key))
             .collect()
     }

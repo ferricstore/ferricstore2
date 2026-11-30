@@ -223,7 +223,7 @@ fn restore_stub(
         // Still in a named file: listed as gone again.
         state.stub_gone(stub.removal, stub.location);
     } else {
-        state.restore_stub(stub);
+        state.restore_stub(stub).ok_or(NodeError::SnapshotImage)?;
     }
     Ok(())
 }
