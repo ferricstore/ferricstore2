@@ -25,7 +25,8 @@ shard writes its whole image (record, fields, history: the after-image
 encoding, `image::encode_one`) to a cold file and keeps only a stub: where
 the image is (file, offset, length) and what the indexes need without a
 read (type, state, version, update time, removal time). The records table
-holds `Hot(Box<Entry>)` or `Cold(Stub)`.
+holds `Hot(Box<Entry>)` or `Cold(Stub)`; ADR-025 (29 Nov) keeps the two in
+separate maps, so snapshots walk only the Flows in memory.
 
 - Reads of a cold Flow (GET, HISTORY, value reads by reference, QUERY rows,
   attribute reads, an idempotent create's comparison, a fencing retry of a

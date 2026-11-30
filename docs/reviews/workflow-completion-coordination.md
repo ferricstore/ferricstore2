@@ -68853,3 +68853,55 @@ snapshot install, frames and trim), against 40 on 004963b (21 consensus,
 unchanged code in this session's earlier runs (frames 6 to 17, trim 1 to
 9, install 0 to 7); their entries are far below the window, so they read
 none back from disk.
+
+### A shard keeps its Flows in memory apart from those on disk (ADR-025) (29 Nov)
+
+Asked by the user ("yea lets go", after "Should I take the snapshot table
+scan next, or something else?"). Solo work; no independent review is
+claimed.
+
+Design (solo): the records table becomes two hash maps
+(`state::records`), the Flows only in memory as boxes and the Flows with
+a stub; snapshots, exports, the kept versions on disk and a lane rebuild
+walk the first, the cold files, unlisted stubs and a failed export's reset
+the second. Reads get a borrowed view (`Placed`/`PlacedMut`); a slot is
+stored and taken whole (`Slot`), and a Flow enters the map of Flows in
+memory only after it was taken out of its slot, so that store does not
+probe the stubs. Each snapshot shrinks the map of Flows in memory once it
+has four times the room it needs. Alternative weighed: a set of the keys
+in memory beside one map, which costs two more hash operations on every
+change (each change takes the Flow out and stores it again) and leaves
+commands probing the whole table.
+
+RED: `records::tests` (`a_walk_of_the_flows_in_memory_does_not_grow_with_those_on_disk`:
+100k stubs and 10 Flows in memory, the walked map's room under 64;
+`a_flow_moves_between_the_maps_as_it_goes_cold_and_back`;
+`the_map_of_flows_in_memory_shrinks_after_a_burst`) did not compile
+before the table and pass.
+
+First version kept whole slots (112 bytes a bucket) in the map of Flows in
+memory: CPU level at 1.6M Flows and RSS about 60 MB higher. A temporary
+diagnostic showed that map's room at 143k to 317k buckets across 16
+shards in a 4M run (about 36 MB of slots, 5 MB of boxes); the map now
+holds boxes.
+
+Measured against e28932e (`ab.sh`, a node of its own, 4 clients): 4M Flows,
+six pairs, CPU 9.12 to 8.97 ms per 1k Flows, Flows/s level; 1.6M, four
+pairs, 8.78 to 8.68. RSS read as the clients finish was about 90 MB higher
+at 4M in every pair; the memory macOS charges (`footprint`, read 20 s
+after the run, two pairs) was 1915 and 2060 MB before, 1888 and 1902
+after, with RSS 2208/2278 before and 2320/2268 after: pages the allocator
+returned that the system had not yet taken. Three members at 2.4M Flows
+(`ab_replica.py`, three pairs) level: leader 11.1 ms per 1k Flows,
+followers 8.7 to 8.8, leader RSS 2033 to 2139 MB, followers 2268 to 2165.
+
+`stress-replica.sh` (16 copies, 10 rounds, the default tests with the
+parts tests on both sides, back to back) against e28932e: 492 failures on
+e28932e and 503 on the change, every kind a wait under load ("took no
+snapshot", "no leader", a log not yet trimmed, `Timeout`) on both sides.
+The consensus tests, which the change does not touch, moved as much
+(`committed_writes_survive_the_leader_s_loss_and_a_restart` 36 to 45,
+`members_over_tcp_replicate_and_survive_the_leader_s_loss` 13 to 18). One failure seen only on the
+change, a poisoned leader in `replica_frames`, showed 0 to 3 times a run in
+22 earlier runs, base runs on unchanged code among them (004963b,
+0f0d8a6, 59cacb8, 172c25d).

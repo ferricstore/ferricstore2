@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use super::super::super::image;
 use super::super::{Key, ShardState};
+use super::HOUR_MS;
 use super::listed::stub_mut;
-use super::{HOUR_MS, Slot};
 
 /// An export's view of its finished Flows: its section (earliest removal
 /// and gone Flows), the parts it names again, and the finished Flows made
@@ -66,10 +66,8 @@ impl ShardState {
         listed.gone.clear();
         listed.fresh = Vec::new();
         listed.lost = true;
-        for slot in self.records.values_mut() {
-            if let Slot::Cold(stub) | Slot::Warm(_, stub) = slot {
-                stub.listed = false;
-            }
+        for stub in self.records.stubs_mut() {
+            stub.listed = false;
         }
     }
 }

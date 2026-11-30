@@ -21,7 +21,8 @@ use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_types::version::TimestampMillis;
 
-use super::cold::{Slot, values};
+use super::cold::values;
+use super::records::Placed;
 use super::{Entry, Key, Logged, ShardState};
 
 /// Elixir's `flow_retention_sweeper_interval_ms` and initial delay.
@@ -173,10 +174,10 @@ impl ShardState {
             .take(remaining)
             .filter_map(|(_, key)| self.records.get(&**key))
             .map(|slot| match slot {
-                Slot::Hot(entry) | Slot::Warm(entry, _) => {
+                Placed::Hot(entry) | Placed::Warm(entry, _) => {
                     (u64::from(entry.history.len()), u64::from(values(entry)))
                 }
-                Slot::Cold(stub) => (u64::from(stub.history), u64::from(stub.values)),
+                Placed::Cold(stub) => (u64::from(stub.history), u64::from(stub.values)),
             })
             .collect();
         let flows = counts.len();

@@ -23,7 +23,6 @@ use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 use wf_domain::workflow::WorkflowRecord;
 
 use super::super::super::waiters::Arrival;
-use super::cold::Slot;
 use super::{Entry, Key, Queue, RUNNING, ShardState};
 
 /// Lanes by type and logical state, then partition: members as
@@ -188,11 +187,7 @@ impl ShardState {
         // Lanes hold live Flows, which are always in memory (ADR-016).
         let members: Vec<(Key, (Vec<u8>, Member))> = self
             .records
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Hot(entry) => Some((key, &**entry)),
-                Slot::Warm(..) | Slot::Cold(_) => None,
-            })
+            .in_memory()
             .filter(|(_, entry)| {
                 entry.record.workflow_type() == flow_type && !terminal(entry.record.state())
             })

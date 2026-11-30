@@ -23,6 +23,7 @@ use wf_storage::cold::{ColdQueue, ColdStore, Location};
 use super::super::image::{self, Kept};
 use super::events::History;
 use super::kept::{Files, Moved};
+use super::records::{Placed, PlacedMut};
 use super::{Entry, Key, Map, Parts, ShardState};
 
 /// Flows removed in the same hour share files.
@@ -220,24 +221,24 @@ impl ShardState {
     /// The Flow under `key` when it is in memory.
     pub(super) fn hot(&self, key: &Parts) -> Option<&Entry> {
         match self.records.get(key)? {
-            Slot::Hot(entry) | Slot::Warm(entry, _) => Some(entry),
-            Slot::Cold(_) => None,
+            Placed::Hot(entry) | Placed::Warm(entry, _) => Some(entry),
+            Placed::Cold(_) => None,
         }
     }
 
     /// [`Self::hot`], to change in place.
     pub(super) fn hot_mut(&mut self, key: &Parts) -> Option<&mut Entry> {
         match self.records.get_mut(key)? {
-            Slot::Hot(entry) | Slot::Warm(entry, _) => Some(entry),
-            Slot::Cold(_) => None,
+            PlacedMut::Hot(entry) | PlacedMut::Warm(entry, _) => Some(entry),
+            PlacedMut::Cold(_) => None,
         }
     }
 
     /// The stored key and Flow under `key` when it is in memory.
     pub(super) fn hot_kv(&self, key: &Parts) -> Option<(&Key, &Entry)> {
         match self.records.get_key_value(key)? {
-            (key, Slot::Hot(entry) | Slot::Warm(entry, _)) => Some((key, entry)),
-            (_, Slot::Cold(_)) => None,
+            (key, Placed::Hot(entry) | Placed::Warm(entry, _)) => Some((key, entry)),
+            (_, Placed::Cold(_)) => None,
         }
     }
 
@@ -245,8 +246,8 @@ impl ShardState {
     /// image that cannot be read reads as missing.
     pub(super) fn seen(&self, key: &Parts) -> Option<Seen<'_>> {
         match self.records.get(key)? {
-            Slot::Hot(entry) | Slot::Warm(entry, _) => Some(Seen::Here(entry)),
-            Slot::Cold(stub) => self.load(stub).ok().map(Seen::Loaded),
+            Placed::Hot(entry) | Placed::Warm(entry, _) => Some(Seen::Here(entry)),
+            Placed::Cold(stub) => self.load(stub).ok().map(Seen::Loaded),
         }
     }
 
@@ -254,8 +255,8 @@ impl ShardState {
     pub(super) fn seen_kv(&self, key: &Parts) -> Option<(&Key, Seen<'_>)> {
         let (stored, slot) = self.records.get_key_value(key)?;
         let seen = match slot {
-            Slot::Hot(entry) | Slot::Warm(entry, _) => Seen::Here(entry),
-            Slot::Cold(stub) => Seen::Loaded(self.load(stub).ok()?),
+            Placed::Hot(entry) | Placed::Warm(entry, _) => Seen::Here(entry),
+            Placed::Cold(stub) => Seen::Loaded(self.load(stub).ok()?),
         };
         Some((stored, seen))
     }
@@ -274,7 +275,7 @@ impl ShardState {
     /// # Errors
     /// Its image cannot be read.
     pub(super) fn warm(&mut self, key: &Parts) -> Result<(), ServiceError> {
-        let Some((stored, Slot::Cold(stub))) = self.records.get_key_value(key) else {
+        let Some((stored, Placed::Cold(stub))) = self.records.get_key_value(key) else {
             return Ok(());
         };
         let (stored, stub) = (stored.clone(), stub.clone());
@@ -359,11 +360,8 @@ impl ShardState {
     /// The cold files this shard's stubs name.
     pub(crate) fn cold_files(&self) -> HashSet<u64> {
         self.records
-            .values()
-            .filter_map(|slot| match slot {
-                Slot::Cold(stub) | Slot::Warm(_, stub) => Some(stub.location.file),
-                Slot::Hot(_) => None,
-            })
+            .stubs()
+            .map(|(_, stub)| stub.location.file)
             .collect()
     }
 }

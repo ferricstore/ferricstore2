@@ -20,7 +20,7 @@ use wf_storage::cold::Location;
 
 use super::super::Part;
 use super::super::image::{self, Kept, blocks, listed};
-use super::cold::Slot;
+use super::records::Placed;
 use super::{Entry, Key, ShardState};
 
 /// Records an install restores between moving finished Flows to disk.
@@ -90,13 +90,13 @@ impl ShardState {
     /// The finished block of the stub under `key`, framed onto `out`.
     fn finished_block(&self, out: &mut Vec<u8>, key: &Key) -> Option<()> {
         let (removal, location, held) = match self.records.get(&**key)? {
-            Slot::Warm(entry, stub) => (stub.removal, stub.location, Held::Here(entry)),
-            Slot::Cold(stub) => (
+            Placed::Warm(entry, stub) => (stub.removal, stub.location, Held::Here(entry)),
+            Placed::Cold(stub) => (
                 stub.removal,
                 stub.location,
                 Held::Loaded(self.load(stub).ok()?),
             ),
-            Slot::Hot(_) => return None,
+            Placed::Hot(_) => return None,
         };
         let mut block = Vec::new();
         listed::encode_finished(&mut block, removal, location);
@@ -131,14 +131,8 @@ impl ShardState {
         send: &mut dyn FnMut(Exported) -> bool,
     ) -> Option<()> {
         send(Exported::Block(section)).then_some(())?;
-        let mut hot: Vec<(&Key, &Entry)> = self
-            .records
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Hot(entry) => Some((key, &**entry)),
-                Slot::Warm(..) | Slot::Cold(_) => None,
-            })
-            .collect();
+        self.records.shrink();
+        let mut hot: Vec<(&Key, &Entry)> = self.records.in_memory().collect();
         hot.sort_unstable_by_key(|(_, entry)| entry.sequence);
         for (key, entry) in hot {
             let mut block = Vec::new();

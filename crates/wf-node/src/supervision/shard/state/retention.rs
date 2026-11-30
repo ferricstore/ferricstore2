@@ -7,7 +7,7 @@
 
 use wf_domain::workflow::{Outcome, WorkflowStatus};
 
-use super::cold::Slot;
+use super::records::Placed;
 use super::{Entry, Key, Logged, Parts, ShardState};
 
 fn terminal(entry: &Entry) -> bool {
@@ -67,8 +67,8 @@ impl ShardState {
     pub(super) fn expire(&mut self, keys: &[Parts]) -> Outcome {
         let removable = !keys.is_empty()
             && keys.iter().all(|key| match self.records.get(key) {
-                Some(Slot::Cold(_)) => true,
-                Some(Slot::Hot(entry) | Slot::Warm(entry, _)) => terminal(entry),
+                Some(Placed::Cold(_)) => true,
+                Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => terminal(entry),
                 None => false,
             });
         if !removable {
@@ -78,7 +78,7 @@ impl ShardState {
             // Values other Flows hold outlive their owner (audit gap G10);
             // the time only matters to shared values, which are not held.
             self.keep_held(0, key);
-            if matches!(self.records.get(key), Some(Slot::Cold(_))) {
+            if matches!(self.records.get(key), Some(Placed::Cold(_))) {
                 self.remove_cold(key);
             } else if let Some(entry) = self.take_entry_parts(key) {
                 drop(entry);

@@ -30,6 +30,7 @@ mod key;
 mod mutate;
 mod policy;
 mod query;
+mod records;
 mod retention;
 mod rewind;
 pub(crate) mod schedule;
@@ -87,8 +88,9 @@ struct Queue {
 /// Records of one shard and their due index.
 pub(crate) struct ShardState {
     /// Hot Flows boxed, so the table moves pointers when it grows or a
-    /// change takes a Flow out (ADR-015); finished ones on disk (ADR-016).
-    records: Map<Key, cold::Slot>,
+    /// change takes a Flow out (ADR-015); finished ones on disk (ADR-016),
+    /// apart from those in memory (ADR-025).
+    records: records::Table,
     /// Due time and creation sequence to record key, per queue.
     queues: Map<Queue, BTreeMap<(u64, u64), Key>>,
     /// Removal time and creation sequence to key, for terminal records.
@@ -155,7 +157,7 @@ impl ShardState {
     /// disk in `cold` (ADR-016).
     pub(crate) fn new(retention_ms: u64, cold: cold::Handles) -> Self {
         Self {
-            records: Map::default(),
+            records: records::Table::default(),
             queues: Map::default(),
             expiries: BTreeMap::new(),
             retention_ms,

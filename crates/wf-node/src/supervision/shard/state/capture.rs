@@ -25,16 +25,10 @@ impl ShardState {
         now: u64,
         (snapshot, written): (u64, Option<u64>),
     ) -> Option<Captured> {
+        self.records.shrink();
         let mut out = Vec::new();
         {
-            let mut entries: Vec<(&Key, &Entry)> = self
-                .records
-                .iter()
-                .filter_map(|(key, slot)| match slot {
-                    Slot::Hot(entry) => Some((key, &**entry)),
-                    Slot::Warm(..) | Slot::Cold(_) => None,
-                })
-                .collect();
+            let mut entries: Vec<(&Key, &Entry)> = self.records.in_memory().collect();
             entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
             out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
             for (key, entry) in entries {

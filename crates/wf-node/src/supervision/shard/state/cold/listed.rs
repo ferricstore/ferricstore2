@@ -10,8 +10,9 @@ use std::sync::Arc;
 use wf_storage::cold::Location;
 
 use super::super::super::image::{self, StubEntry};
+use super::super::records::{PlacedMut, Table};
 use super::super::{Key, ShardState};
-use super::{HOUR_MS, Slot, Stub};
+use super::{HOUR_MS, Stub};
 
 /// One shard's stubs between snapshots.
 #[derive(Default)]
@@ -47,13 +48,10 @@ pub(crate) struct Stubs {
     pub(crate) low_hour: u64,
 }
 
-pub(super) fn stub_mut<'a>(
-    records: &'a mut super::super::Map<Key, Slot>,
-    key: &Key,
-) -> Option<&'a mut Stub> {
+pub(super) fn stub_mut<'a>(records: &'a mut Table, key: &Key) -> Option<&'a mut Stub> {
     match records.get_mut(&**key)? {
-        Slot::Cold(stub) | Slot::Warm(_, stub) => Some(stub),
-        Slot::Hot(_) => None,
+        PlacedMut::Cold(stub) | PlacedMut::Warm(_, stub) => Some(stub),
+        PlacedMut::Hot(_) => None,
     }
 }
 
@@ -100,11 +98,9 @@ impl ShardState {
         }
         self.cold.listed.fresh = Vec::new();
         self.records
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Cold(stub) | Slot::Warm(_, stub) if !stub.listed => Some(Arc::clone(key)),
-                _ => None,
-            })
+            .stubs()
+            .filter(|(_, stub)| !stub.listed)
+            .map(|(key, _)| Arc::clone(key))
             .collect()
     }
 

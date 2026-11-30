@@ -20,7 +20,8 @@ use wf_domain::workflow::WorkflowStatus;
 use wf_storage::cold::{ColdBatch, ColdStore, Location, checksum};
 
 use super::super::image::StoredEntry;
-use super::cold::{Answer, Slot};
+use super::cold::Answer;
+use super::records::{Placed, PlacedMut};
 use super::{Key, ShardState};
 
 /// Kept versions smaller than this stay in memory: one on disk costs about
@@ -83,7 +84,7 @@ impl ShardState {
         let mut moving = Vec::new();
         let in_flight = &self.cold.moving;
         for key in noted {
-            let Some(Slot::Hot(entry)) = self.records.get(&*key) else {
+            let Some(Placed::Hot(entry)) = self.records.get(&*key) else {
                 continue;
             };
             let Some(meta) = entry.meta.as_deref() else {
@@ -160,7 +161,7 @@ impl ShardState {
                 continue;
             };
             let version = match self.records.get_mut(&*moved.key) {
-                Some(Slot::Hot(entry)) => entry
+                Some(PlacedMut::Hot(entry)) => entry
                     .meta
                     .as_deref_mut()
                     .and_then(|meta| meta.retained.get_mut(&moved.kept)),
@@ -197,11 +198,8 @@ impl ShardState {
     /// The kept versions on disk of the Flows in memory, for a snapshot.
     pub(crate) fn kept_on_disk(&self) -> Vec<StoredEntry<'_>> {
         self.records
-            .iter()
-            .filter_map(|(key, slot)| match slot {
-                Slot::Hot(entry) => entry.meta.as_deref().map(|meta| (key, meta)),
-                Slot::Warm(..) | Slot::Cold(_) => None,
-            })
+            .in_memory()
+            .filter_map(|(key, entry)| entry.meta.as_deref().map(|meta| (key, meta)))
             .flat_map(|(key, meta)| {
                 meta.retained
                     .iter()
@@ -223,7 +221,7 @@ impl ShardState {
         id: Vec<u8>,
         (kept, location): (RetainedKey, Location),
     ) {
-        let Some(Slot::Hot(entry)) = self.records.get_mut(&(partition, id)) else {
+        let Some(PlacedMut::Hot(entry)) = self.records.get_mut(&(partition, id)) else {
             return;
         };
         let Some(meta) = entry.meta.as_deref_mut() else {

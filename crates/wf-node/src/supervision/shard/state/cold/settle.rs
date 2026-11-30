@@ -6,6 +6,7 @@ use std::time::Duration;
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
 use wf_storage::cold::{ColdBatch, Location};
 
+use super::super::records::Placed;
 use super::super::{Key, ShardState};
 use super::{Answer, HOUR_MS, Slot, values};
 
@@ -24,7 +25,7 @@ impl ShardState {
     /// of running Flows over the budget (ADR-016 phase D).
     pub(crate) fn cool(&mut self) {
         for key in std::mem::take(&mut self.cold.warmed) {
-            if let Some(Slot::Warm(_, stub)) = self.records.get(&*key) {
+            if let Some(Placed::Warm(_, stub)) = self.records.get(&*key) {
                 let stub = stub.clone();
                 self.records.insert(key, Slot::Cold(stub));
             }
@@ -98,7 +99,7 @@ impl ShardState {
     }
 
     fn encode_cold(&self, key: &Key) -> Option<((u64, Vec<u8>), u64, u64)> {
-        let Some(Slot::Hot(entry)) = self.records.get(&**key) else {
+        let Some(Placed::Hot(entry)) = self.records.get(&**key) else {
             return None;
         };
         // Schedules stay in memory: the poll reads them every second.
@@ -115,7 +116,7 @@ impl ShardState {
     fn settle(&mut self, acks: Vec<Ack>) {
         for ack in acks {
             let fields = match self.records.get(&*ack.key) {
-                Some(Slot::Hot(entry))
+                Some(Placed::Hot(entry))
                     if entry.record.version() == ack.version
                         && self.removal_slot(entry).map(|(until, _)| until)
                             == Some(ack.removal) =>
