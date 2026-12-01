@@ -5,26 +5,24 @@
 use std::{error::Error, fs};
 
 use wf_parity_tests::{check_compiler_lineage, require_parity, workspace_root};
+use wf_test_support::resources::TestResources;
 
 #[test]
 fn missing_current_compiler_capture_stays_closed() -> Result<(), Box<dyn Error>> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "wf-compiler-artifact-tests-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir(&root)?;
+    // Its own directory: tests running at once in this process named
+    // theirs after the process and the clock, which on macOS advances by
+    // microseconds, and collided.
+    let resources = TestResources::new()?;
+    let root = resources.path();
     let result = (|| -> Result<(), Box<dyn Error>> {
-        copy_missing_capture_reference(&workspace_root(), &root)?;
-        wf_parity_tests::check_reference(&root)?;
+        copy_missing_capture_reference(&workspace_root(), root)?;
+        wf_parity_tests::check_reference(root)?;
         if !fs::symlink_metadata(root.join("tests/parity/collection/compiler-v1"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         {
             return Err("missing-capture fixture unexpectedly contains compiler-v1".into());
         }
-        let error = check_compiler_lineage(&root)
+        let error = check_compiler_lineage(root)
             .err()
             .ok_or("missing-capture fixture unexpectedly passed compiler verification")?;
         if !error.to_string().contains("compiler capture prerequisite") {
@@ -32,7 +30,7 @@ fn missing_current_compiler_capture_stays_closed() -> Result<(), Box<dyn Error>>
         }
         Ok(())
     })();
-    let cleanup = fs::remove_dir_all(&root);
+    let cleanup = resources.close();
     result?;
     cleanup?;
     Ok(())
@@ -136,13 +134,8 @@ fn copy_missing_capture_reference(
 
 #[test]
 fn synthetic_frozen_identity_cannot_form_production_admission() -> Result<(), Box<dyn Error>> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "wf-compiler-artifact-tests-{}-{nonce}",
-        std::process::id()
-    ));
+    let resources = TestResources::new()?;
+    let root = resources.path();
     fs::create_dir_all(root.join("tests/reference"))?;
     fs::create_dir_all(root.join("capture"))?;
     fs::write(
@@ -153,8 +146,8 @@ fn synthetic_frozen_identity_cannot_form_production_admission() -> Result<(), Bo
         root.join("capture/compiler-lineage.json"),
         b"{\"admission\":\"proposal-only\"}",
     )?;
-    assert!(check_compiler_lineage(&root).is_err());
-    fs::remove_dir_all(root)?;
+    assert!(check_compiler_lineage(root).is_err());
+    resources.close()?;
     Ok(())
 }
 

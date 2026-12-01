@@ -69137,3 +69137,11 @@ flight stops by design (ADR-018, status 75); that it happened here once
 in 4,160 tests is not shown to be a fault, and it stays a failure to look
 at in the stress summary, since the cut-off member of 30 Nov showed the
 same way.
+
+The CI gate for that change failed once on macOS, in a test it does not
+touch: `compiler_lineage::missing_current_compiler_capture_stays_closed`
+with `AlreadyExists` (run 46625062484). It and
+`synthetic_frozen_identity_cannot_form_production_admission`, which run
+at once in one process, named their temporary directories after the
+process and the clock; macOS's clock advances by microseconds, so two
+could share one. Each now takes its own from `TestResources`.
