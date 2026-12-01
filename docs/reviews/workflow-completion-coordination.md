@@ -69046,3 +69046,25 @@ kinds and counts on both sides (a member keeping its first log segment
 or taking no snapshot in time, "no leader", `Timeout`), plus one
 `AddrInUse` on the change's side, where another copy took a test's
 port between its pick and its bind.
+
+### CI is the per-commit gate; a `url` advisory had kept it red (1 Dec)
+
+The local gate (formatting, Clippy, the panic ratchet, architecture,
+lint regressions, documentation, dependency audits, every package's tests,
+the release build) no longer fit in two hours on the development Mac: its
+security scan holds each freshly built test binary for minutes. The same
+checks, and more (`scripts/check.sh`: Python bookkeeping regressions,
+doctests, `cargo reference`, `cargo progress`), already ran on every push
+in `check.yml` on Ubuntu and macOS, in 11 to 15 minutes, and had failed on
+every push since 28 Nov at one step: the online advisory database lists
+RUSTSEC-2026-0592 (`url` 2.5.8, a stack overflow in `Url::origin()` on
+nested `blob:` URLs), which the local gate's offline audit did not yet
+know. `url` reaches the workspace only through `archunit`, a dev
+dependency of the architecture tests, which never parses an untrusted URL;
+the lockfile now takes 2.5.9 (and `form_urlencoded` 1.2.3). RED: an online
+`cargo-deny check advisories` failed on the old lockfile and passes now.
+
+`scripts/check.sh` now also builds the release `ferricstore2` binary, the
+one local gate step it lacked, and the jobs may take 45 minutes instead of
+30. A change is committed, pushed to the `gate` branch, and goes to `main`
+as the same commit once both jobs passed (`docs/development.md`).

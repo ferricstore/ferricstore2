@@ -60,5 +60,6 @@ cargo arch
 cargo reference
 cargo progress
 "$deny_bin" --locked --workspace check --deny unmatched-skip advisories bans licenses sources
+cargo build --release --locked --bin ferricstore2
 
 printf 'Infrastructure checks passed; workflow parity remains incomplete.\n'

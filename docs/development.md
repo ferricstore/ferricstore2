@@ -52,8 +52,15 @@ CI calls the same wrapper on both hosts. It runs formatting; Python bookkeeping
 regressions; warnings-denied,
 locked workspace check and Clippy on all targets; workspace tests; doctests;
 documentation with warnings denied; `cargo arch`; `cargo reference`; and all four
-`cargo-deny` checks (advisories, bans, licenses and sources). `CARGO_BUILD_WARNINGS`
+`cargo-deny` checks (advisories, bans, licenses and sources); then it builds
+the release `ferricstore2` binary. `CARGO_BUILD_WARNINGS`
 is set to `deny`, and rustdoc receives `-D warnings`. A failure stops the wrapper.
+
+CI is the per-commit gate. A change is committed, pushed to the `gate`
+branch, and goes to `main` as the same commit once both hosts passed there.
+The full run takes about 15 minutes on GitHub's runners; on a Mac whose
+security scan holds each fresh test binary, the same checks no longer fit
+in two hours.
 
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
