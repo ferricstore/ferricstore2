@@ -44,7 +44,7 @@ impl StubFiles {
     /// # Errors
     /// [`SnapshotError::Unavailable`] when the directory cannot be created.
     pub fn open(directory: &std::path::Path) -> Result<Self, SnapshotError> {
-        create_durably(directory)?;
+        create_durably(directory).map_err(unavailable)?;
         Ok(Self {
             directory: directory.to_path_buf(),
             named: BTreeMap::new(),
@@ -86,7 +86,7 @@ impl StubFiles {
                 None => fs::remove_file(&path).map_err(unavailable)?,
             }
         }
-        sync_directory(&self.directory)
+        sync_directory(&self.directory).map_err(unavailable)
     }
 
     /// The chunks of the file of `hour` up to `length`; `None` when the
@@ -162,7 +162,7 @@ impl StubFiles {
             file.sync_data().map_err(unavailable)?;
         }
         if std::mem::take(&mut self.created) {
-            sync_directory(&self.directory)?;
+            sync_directory(&self.directory).map_err(unavailable)?;
         }
         Ok(())
     }

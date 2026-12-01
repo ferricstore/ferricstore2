@@ -69196,3 +69196,40 @@ Design review (AGENTS.md, done here): the guard compares last indices, as
 reads of the snapshot held (`get_current_snapshot`, `newer`) never do;
 restore at start takes the same path without adopting.
 
+
+### A member whose stores do not open says where and why (1 Dec)
+
+The stress run of 07a4a5b (with election logging in `replica_frames`;
+load 5 to 6 at its start) had no member that did not start, and 2
+failures to look at. One was `Group("the group's snapshot files did not
+open")` in `replica_parts::a_leader_fetches_only_the_parts_it_does_not_hold`,
+which earlier runs show 1 to 12 times each since 26 Nov (last on 30 Nov)
+and whose cause was never kept: the node mapped every error of
+`GroupSnapshots::open` to that text, and the store mapped every I/O error
+on its way to `SnapshotError::Unavailable`, which carries none. The store
+now opens with `io::Result`, each failure naming the path it was about
+(`create_durably`, `sync_directory`, the listing of snapshots and parts,
+the removals at open, the reading of a kept file's parts), and the node's
+`NodeError::Store` carries it; the entry log's error says which log and
+passes on what `EntryLogError` says (its `GroupLogError::Unavailable`
+carries no system reason either; that log has not failed to open since
+27 Nov). `SnapshotFiles` and the stub files keep their `SnapshotError`.
+`create_durably` also took any existing path for its directory; a file
+there is now refused at once. RED:
+`replica_stop::a_member_whose_stores_do_not_open_says_why` puts a file
+where `group`, then `group-snapshots`, belongs and expects the error to
+name it (and, for the snapshot files, the system's reason); it said only
+that the store did not open.
+
+The other was a leader stopped on a round whose entry was neither
+committed nor refused (`the round's entry was not committed` with no
+reason) in `replica_parts::a_follower_s_snapshot_writes_only_the_flows_finished_since_its_last`,
+while both remaining members still named it leader 20 s on: the write's
+responders were dropped unanswered, as they are when `OpenRaft`'s core
+stops (a storage error, say) while it leads. Its cause was not recorded:
+the run's election logging covered `replica_frames` only, and slowed
+those members so much that 134 of its 160 runs elected no leader in 20 s
+(none before; a vote took over a second to answer), so that run says
+nothing of that test. The next run records `OpenRaft`'s events for every
+replica test with debug and trace compiled out and a filter decided once
+per callsite, to keep that cost small; the run shows whether it did.

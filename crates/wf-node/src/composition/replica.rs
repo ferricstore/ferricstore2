@@ -143,8 +143,11 @@ impl QueueNode {
         for state in &mut states {
             state.list_stubs();
         }
-        let log = EntryLog::open(&directory.join("group"), config.log)
-            .map_err(|_| NodeError::Group("the entry log did not open"))?;
+        let group = directory.join("group");
+        let log = EntryLog::open(&group, config.log).map_err(|error| NodeError::Store {
+            store: "the entry log",
+            why: format!("{}: {error}", group.display()),
+        })?;
         let proposer = Arc::new(OnceLock::new());
         let lost = Arc::new(OnceLock::new());
         let role = Role::follower();
@@ -168,8 +171,13 @@ impl QueueNode {
             keep_logs: replica.keep_logs,
             max_frame_bytes: replica.max_frame_bytes,
         };
-        let snapshots = GroupSnapshots::open(&directory.join("group-snapshots"))
-            .map_err(|_| NodeError::Group("the group's snapshot files did not open"))?;
+        let snapshots =
+            GroupSnapshots::open(&directory.join("group-snapshots")).map_err(|error| {
+                NodeError::Store {
+                    store: "the group's snapshot files",
+                    why: error.to_string(),
+                }
+            })?;
         let stores = (
             Arc::new(log) as Arc<dyn ConsensusLog>,
             Arc::new(snapshots) as Arc<dyn SnapshotStore>,

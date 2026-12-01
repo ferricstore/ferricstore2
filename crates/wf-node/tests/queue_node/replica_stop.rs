@@ -3,7 +3,7 @@
 //! its own runtime once a lost round stopped it) stops its member and its
 //! runtime without blocking on either from inside that runtime, so the
 //! process exits with its lost-round status instead of a panic. A member
-//! that does not start says why.
+//! that does not start says why, and so does one whose stores do not open.
 
 use std::collections::BTreeMap;
 
@@ -53,5 +53,25 @@ fn a_member_that_does_not_start_says_why() -> TestResult {
         return Err("a member whose vote does not read started".into());
     };
     assert!(error.to_string().contains("malformed vote"), "{error}");
+    Ok(())
+}
+
+/// A member whose entry log or snapshot files do not open says which and
+/// where (a file stands where its directory belongs); the snapshot files
+/// also say the system's reason.
+#[test]
+fn a_member_whose_stores_do_not_open_says_why() -> TestResult {
+    let peers = peers()?;
+    for store in ["group", "group-snapshots"] {
+        let path = directory("replica-stores")?;
+        std::fs::create_dir_all(path.join("n1"))?;
+        std::fs::write(path.join("n1").join(store), b"not a directory")?;
+        let Err(error) = open(&path, 1, &peers) else {
+            return Err(format!("a member whose {store} is a file started").into());
+        };
+        let text = error.to_string();
+        assert!(text.contains(&format!("n1/{store}")), "{text}");
+        assert!(store == "group" || text.contains("os error"), "{text}");
+    }
     Ok(())
 }

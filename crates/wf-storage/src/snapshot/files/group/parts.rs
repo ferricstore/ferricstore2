@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::super::{SnapshotError, create_durably, number, sync_directory};
+use super::super::{at, create_durably, number, sync_directory};
 
 const MAGIC: &[u8; 8] = b"WFGPRT01";
 const SUFFIX: &str = ".part";
@@ -83,7 +83,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Parts {
     /// The parts in `directory`, which need not exist yet; removes temp
     /// parts a stopped process left.
-    pub(super) fn open(directory: PathBuf) -> Result<Self, SnapshotError> {
+    pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
         let parts = Self {
             directory,
             next: AtomicU64::new(0),
@@ -92,7 +92,8 @@ impl Parts {
         let mut next = 0_u64;
         for (id, temp) in parts.listed()? {
             if temp {
-                fs::remove_file(parts.path(id, TEMP)).map_err(|_| SnapshotError::Unavailable)?;
+                let path = parts.path(id, TEMP);
+                fs::remove_file(&path).map_err(at(&path))?;
             } else {
                 next = next.max(id.saturating_add(1));
             }
@@ -106,15 +107,15 @@ impl Parts {
     }
 
     /// Every part file, with whether it is a temp file.
-    fn listed(&self) -> Result<Vec<(u64, bool)>, SnapshotError> {
+    fn listed(&self) -> io::Result<Vec<(u64, bool)>> {
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(SnapshotError::Unavailable),
+            Err(error) => return Err(at(&self.directory)(error)),
         };
         let mut found = Vec::new();
         for entry in entries {
-            let name = entry.map_err(|_| SnapshotError::Unavailable)?.file_name();
+            let name = entry.map_err(at(&self.directory))?.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
@@ -131,7 +132,7 @@ impl Parts {
     /// returns its id. Refused once `closed` is set: a store opened after
     /// this one closed may already have given out the same id.
     pub(super) fn write(&self, bytes: &[u8], closed: &AtomicBool) -> io::Result<u64> {
-        create_durably(&self.directory).map_err(io::Error::other)?;
+        create_durably(&self.directory)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.hold(&[id]);
         let written = self.write_as(id, bytes, closed);
@@ -166,7 +167,7 @@ impl Parts {
 
     /// Makes the names of new parts durable.
     pub(super) fn sync(&self) -> io::Result<()> {
-        sync_directory(&self.directory).map_err(io::Error::other)
+        sync_directory(&self.directory)
     }
 
     fn header(&self, id: u64) -> io::Result<Option<(File, u64, u32)>> {
@@ -231,7 +232,7 @@ impl Parts {
 
     /// Deletes every part neither `kept` names nor anyone holds.
     pub(super) fn collect(&self, kept: &HashSet<u64>) -> io::Result<()> {
-        let listed = self.listed().map_err(io::Error::other)?;
+        let listed = self.listed()?;
         let held = lock(&self.held);
         for (id, temp) in listed {
             if temp || kept.contains(&id) || held.contains_key(&id) {

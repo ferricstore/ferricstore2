@@ -57,10 +57,16 @@ fn unavailable(_: std::io::Error) -> SnapshotError {
     SnapshotError::Unavailable
 }
 
-fn sync_directory(directory: &Path) -> Result<(), SnapshotError> {
+/// Names `path` in an error about it, so a store that does not open says
+/// where and why.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
+    move |error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
     File::open(directory)
         .and_then(|handle| handle.sync_all())
-        .map_err(unavailable)
+        .map_err(at(directory))
 }
 
 fn parent(path: &Path) -> &Path {
@@ -71,15 +77,15 @@ fn parent(path: &Path) -> &Path {
 
 /// Creates `directory` and any missing parents, syncing each parent after
 /// its new entry.
-fn create_durably(directory: &Path) -> Result<(), SnapshotError> {
+fn create_durably(directory: &Path) -> std::io::Result<()> {
     match fs::create_dir(directory) {
         Ok(()) => sync_directory(parent(directory)),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists && directory.is_dir() => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound && parent(directory) != directory => {
             create_durably(parent(directory))?;
             create_durably(directory)
         }
-        Err(error) => Err(unavailable(error)),
+        Err(error) => Err(at(directory)(error)),
     }
 }
 
@@ -97,7 +103,7 @@ impl SnapshotFiles {
     /// [`SnapshotError::Unavailable`] when the directory cannot be created,
     /// listed or cleaned.
     pub fn open(directory: &Path) -> Result<Self, SnapshotError> {
-        create_durably(directory)?;
+        create_durably(directory).map_err(unavailable)?;
         let files = Self {
             directory: directory.to_path_buf(),
         };
@@ -162,7 +168,7 @@ impl SnapshotFiles {
         file.sync_all().map_err(unavailable)?;
         drop(file);
         fs::rename(&temp, self.path(id, SUFFIX)).map_err(unavailable)?;
-        sync_directory(&self.directory)
+        sync_directory(&self.directory).map_err(unavailable)
     }
 
     /// The newest snapshot's id and body, if any.
@@ -187,7 +193,7 @@ impl SnapshotFiles {
         for older in self.ids()?.into_iter().filter(|older| *older < id) {
             fs::remove_file(self.path(older, SUFFIX)).map_err(unavailable)?;
         }
-        sync_directory(&self.directory)
+        sync_directory(&self.directory).map_err(unavailable)
     }
 }
 

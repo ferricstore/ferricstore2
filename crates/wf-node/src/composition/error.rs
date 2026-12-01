@@ -42,6 +42,13 @@ pub enum NodeError {
     Group(&'static str),
     /// The replicated group's member did not start, and why (ADR-018).
     Member(MemberError),
+    /// A replicated group's store did not open (ADR-018).
+    Store {
+        /// Which store: the entry log or the snapshot files.
+        store: &'static str,
+        /// Why, naming the path where the storage said so.
+        why: String,
+    },
 }
 
 impl fmt::Display for NodeError {
@@ -61,6 +68,9 @@ impl fmt::Display for NodeError {
             Self::Cold => formatter.write_str("cold files of finished Flows refused to open"),
             Self::Group(problem) => write!(formatter, "replicated group: {problem}"),
             Self::Member(error) => write!(formatter, "replicated group: {error}"),
+            Self::Store { store, why } => {
+                write!(formatter, "replicated group: {store} did not open: {why}")
+            }
         }
     }
 }

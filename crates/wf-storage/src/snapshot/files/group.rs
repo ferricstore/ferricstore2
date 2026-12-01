@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore};
 
-use super::{SnapshotError, create_durably, number, sync_directory};
+use super::{at, create_durably, number, sync_directory};
 use parts::Parts;
 use sink::Sink;
 use source::{Source, references};
@@ -88,9 +88,9 @@ impl GroupSnapshots {
     /// and finished files a stopped process left.
     ///
     /// # Errors
-    /// [`SnapshotError::Unavailable`] when the directory cannot be created,
+    /// The failure, naming the path, when the directory cannot be created,
     /// listed or cleaned.
-    pub fn open(directory: &Path) -> Result<Self, SnapshotError> {
+    pub fn open(directory: &Path) -> io::Result<Self> {
         create_durably(directory)?;
         let snapshots = Self {
             directory: directory.to_path_buf(),
@@ -101,14 +101,11 @@ impl GroupSnapshots {
         // under way as it closed) may move it meanwhile.
         for suffix in [TEMP, FINISHED] {
             for id in snapshots.ids(suffix)? {
-                snapshots
-                    .remove(id, suffix)
-                    .map_err(|_| SnapshotError::Unavailable)?;
+                let path = snapshots.path(id, suffix);
+                snapshots.remove(id, suffix).map_err(at(&path))?;
             }
         }
-        snapshots
-            .collect()
-            .map_err(|_| SnapshotError::Unavailable)?;
+        snapshots.collect()?;
         Ok(snapshots)
     }
 
@@ -117,11 +114,10 @@ impl GroupSnapshots {
     }
 
     /// The ids of the files with `suffix`, oldest first.
-    fn ids(&self, suffix: &str) -> Result<Vec<u64>, SnapshotError> {
-        let unavailable = |_| SnapshotError::Unavailable;
+    fn ids(&self, suffix: &str) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();
-        for entry in fs::read_dir(&self.directory).map_err(unavailable)? {
-            let name = entry.map_err(unavailable)?.file_name();
+        for entry in fs::read_dir(&self.directory).map_err(at(&self.directory))? {
+            let name = entry.map_err(at(&self.directory))?.file_name();
             if let Some(id) = name.to_str().and_then(|name| number(name, suffix)) {
                 ids.push(id);
             }
@@ -193,17 +189,16 @@ impl GroupSnapshots {
 
     /// Deletes the parts no kept snapshot file names and nothing holds.
     fn collect(&self) -> io::Result<()> {
-        let other = |error: SnapshotError| io::Error::other(error.to_string());
         let mut kept = HashSet::new();
         for suffix in [ADOPTED, FINISHED] {
-            for id in self.ids(suffix).map_err(other)? {
+            for id in self.ids(suffix)? {
                 let file = match File::open(self.path(id, suffix)) {
                     Ok(file) => file,
                     // Adopted or removed meanwhile.
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(at(&self.path(id, suffix))(error)),
                 };
-                kept.extend(references(&file, id)?);
+                kept.extend(references(&file, id).map_err(at(&self.path(id, suffix)))?);
             }
         }
         self.parts.collect(&kept)
@@ -223,14 +218,13 @@ impl GroupSnapshots {
                 "no finished group snapshot to adopt",
             ));
         }
-        sync_directory(&self.directory).map_err(io::Error::other)?;
-        let other = |error: SnapshotError| io::Error::other(error.to_string());
-        for older in self.ids(ADOPTED).map_err(other)? {
+        sync_directory(&self.directory)?;
+        for older in self.ids(ADOPTED)? {
             if older != id {
                 self.remove(older, ADOPTED)?;
             }
         }
-        for older in self.ids(FINISHED).map_err(other)? {
+        for older in self.ids(FINISHED)? {
             if older < id {
                 self.remove(older, FINISHED)?;
             }
