@@ -34,3 +34,4 @@ wf-worker.workspace = true
 
 [dev-dependencies]
 redb.workspace = true
+wf-test-support.workspace = true

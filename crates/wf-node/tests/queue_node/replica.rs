@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{CreateFlows, QueueService, ServiceError};
 use wf_node::composition::{QueueNode, QueueNodeConfig, Replica};
+use wf_test_support::ports::loopback;
 
 use super::{TestResult, call, claim_request, completion, directory, flow as new_flow};
 
@@ -244,11 +245,7 @@ fn assert_replicated(node: &QueueNode, completed: &[String]) -> TestResult {
 #[test]
 fn a_group_keeps_its_flows_through_leader_loss_and_a_member_s_return() -> TestResult {
     let path = directory("replica")?;
-    let mut peers = BTreeMap::new();
-    for id in MEMBERS {
-        // Bound once to pick a free port; each member binds it again.
-        peers.insert(id, TcpListener::bind("127.0.0.1:0")?.local_addr()?);
-    }
+    let peers = peers()?;
     let mut nodes = BTreeMap::new();
     for id in MEMBERS {
         nodes.insert(id, open(&path, id, &peers)?);
@@ -286,13 +283,25 @@ fn a_group_keeps_its_flows_through_leader_loss_and_a_member_s_return() -> TestRe
     Ok(())
 }
 
+/// The members' addresses: each member binds its own again whenever it
+/// starts, so the port stays this test's while the member is down.
 pub(super) fn peers() -> TestResult<BTreeMap<u64, SocketAddr>> {
     let mut peers = BTreeMap::new();
     for id in MEMBERS {
-        // Bound once to pick a free port; each member binds it again.
-        peers.insert(id, TcpListener::bind("127.0.0.1:0")?.local_addr()?);
+        peers.insert(id, loopback()?);
     }
     Ok(peers)
+}
+
+/// A member's port lies below the ports the system hands out (Linux's
+/// from 32768, macOS's from 49152), so while the member is down no other
+/// test's port-0 bind and no outgoing connection takes it.
+#[test]
+fn a_member_s_port_is_none_the_system_hands_out() -> TestResult {
+    for address in peers()?.values() {
+        assert!(address.port() < 32_768, "{address}");
+    }
+    Ok(())
 }
 
 /// Waits until member `id` has taken a snapshot.

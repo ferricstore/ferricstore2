@@ -1354,6 +1354,7 @@ dependencies = [
  "wf-ports",
  "wf-projection",
  "wf-storage",
+ "wf-test-support",
  "wf-types",
  "wf-wire",
  "wf-worker",

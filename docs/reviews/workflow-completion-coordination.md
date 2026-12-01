@@ -69068,3 +69068,50 @@ the lockfile now takes 2.5.9 (and `form_urlencoded` 1.2.3). RED: an online
 one local gate step it lacked, and the jobs may take 45 minutes instead of
 30. A change is committed, pushed to the `gate` branch, and goes to `main`
 as the same commit once both jobs passed (`docs/development.md`).
+
+### What the replica stress failures were, and a member's port kept (1 Dec)
+
+The last stress run (`stress-replica.sh`, 16 copies of 10 rounds, 26
+tests: 4,160 test runs on 16 cores, about 16 tests to a core) failed
+497 times. Read by message, 486 of those were a wait running out: no
+leader elected, a write not committed, no snapshot taken or log trimmed,
+no member serving, within the test's 10 to 30 s. Most were in
+`replica_trim` and `replica_frames`, whose leader wrote 8 to 29 log
+segments of 4 KiB in its 30 s and trimmed none. None was a
+state mismatch, a lost round, a poisoned member or a crash. The rest:
+
+- **Three `AddrInUse`.** The replica tests picked each member's port by
+  binding port 0 and closing the listener; a member binds it again each
+  time it starts. Until then any socket could take it: another test's
+  port-0 bind, or an outgoing connection, which draws from the same
+  ephemeral range (Linux from 32768, macOS from 49152). The consensus
+  peer tests restart members on their port the same way. A new
+  test-support module, `wf_test_support::ports::loopback`, hands out
+  loopback ports from 20000 to 31999, below both ranges, each held by a
+  lock file (`try_lock`, so two tests in one process or in several never
+  share one) until the process exits, and only once nothing listens
+  there. Design review (solo, recorded here as AGENTS.md asks): it lives
+  in `wf-test-support` (tooling, a dev dependency only, which
+  `architecture/policy.toml` already allows `wf-node` and
+  `wf-consensus`); it owns one static list of held lock files and no
+  other state; its files are one empty lock file per port in the
+  system's temporary directory. `peers()` in the replica tests, the
+  replica test that built its own, the cut-off member's address in
+  `replica_lease` and the consensus peer tests' listeners take their
+  ports from it. RED: `replica::a_member_s_port_is_none_the_system_hands_out`
+  (every member port below 32768) failed on port-0 picks.
+- **Seven assertions in `peer::a_member_that_lost_its_log_answers_votes_only_once_it_caught_up`.**
+  It gave the wiped member two seconds to take the leader's entries,
+  then asserted it held them. Loaded, replication took longer. It now
+  keeps asking the member for its vote for two seconds and on until the
+  member holds the entries (20 s at most), asserting at every ask that it
+  does not vote, and still fails if the entries never arrive: the same
+  checks, over a longer window.
+
+The stress summary (`stress_summary.py` in the rig) now reports every
+failure with its message, by kind: `look` (anything not known to be a
+wait running out: an assertion, a panic, a crash, a lost round, a
+poisoned member), `liveness`, and `harness`. A run is read by its `look`
+count. On the runs kept from 30 Nov it finds the 157 failures of the
+then-new `replica_lease` test and the lost rounds on the base side, and
+on the head side only the seven assertions above.

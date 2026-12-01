@@ -7,4 +7,5 @@
 
 pub mod clock;
 pub mod fault;
+pub mod ports;
 pub mod resources;

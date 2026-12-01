@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     fs, io,
+    net::TcpListener,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +18,7 @@ use std::{
 use wf_test_support::{
     clock::{ClockError, ManualClock},
     fault::{FaultError, MAX_WAIT, fault_barrier},
+    ports::loopback,
     resources::TestResources,
 };
 
@@ -192,4 +195,27 @@ fn zero_and_excessive_watchdog_bounds_are_rejected() {
         let (_controller, hook) = fault_barrier();
         assert_eq!(hook.reach(bound), Err(FaultError::InvalidBound));
     }
+}
+
+/// No port handed out for a member is one the system hands out itself
+/// (Linux's from 32768, macOS's from 49152).
+#[test]
+fn a_test_port_lies_below_the_system_s_own() -> TestResult {
+    for _ in 0..32 {
+        let address = loopback()?;
+        assert!(address.port() < 32_768, "{address}");
+    }
+    Ok(())
+}
+
+/// A test port held is not handed out again, and it is free to bind.
+#[test]
+fn a_test_port_held_is_not_handed_out_again() -> TestResult {
+    let mut ports = BTreeSet::new();
+    for _ in 0..200 {
+        let address = loopback()?;
+        assert!(ports.insert(address.port()), "{address} twice");
+        drop(TcpListener::bind(address)?);
+    }
+    Ok(())
 }

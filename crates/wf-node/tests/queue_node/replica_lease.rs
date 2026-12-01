@@ -7,12 +7,12 @@
 //! not unseat a leader they still hear once it is back.
 
 use std::collections::BTreeMap;
-use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{CreateFlows, QueueService};
 use wf_node::composition::QueueNode;
+use wf_test_support::ports::loopback;
 
 use super::replica::{MEMBERS, open, peers, serving};
 use super::{TestResult, directory, flow};
@@ -86,7 +86,7 @@ fn a_member_cut_off_from_the_leader_does_not_unseat_it_once_back() -> TestResult
     // Reopened on another address, C reaches the others and they do not
     // reach it, for longer than its election timeout (a second at most).
     let mut elsewhere = peers.clone();
-    elsewhere.insert(c, TcpListener::bind("127.0.0.1:0")?.local_addr()?);
+    elsewhere.insert(c, loopback()?);
     let cut_off = open(&path, c, &elsewhere)?;
     std::thread::sleep(Duration::from_secs(3));
     drop(cut_off);

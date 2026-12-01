@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 use wf_consensus::group::{Config, LogStore, Peers, Proposal, serve, serve_member};
 use wf_ports::consensus::log::ConsensusLog;
 use wf_storage::log::{EntryLog, GroupLogLimits};
+use wf_test_support::ports::loopback;
 use wf_test_support::resources::TestResources;
 
 use super::machine::Machine;
@@ -165,7 +166,7 @@ fn members_over_tcp_replicate_and_survive_the_leader_s_loss() -> TestResult {
         let root = TestResources::new()?;
         let mut listeners = BTreeMap::new();
         for id in [1_u64, 2, 3] {
-            listeners.insert(id, TcpListener::bind("127.0.0.1:0").await?);
+            listeners.insert(id, TcpListener::bind(loopback()?).await?);
         }
         let addresses: BTreeMap<u64, SocketAddr> = listeners
             .iter()
@@ -221,7 +222,7 @@ async fn joined_group(
 ) -> TestResult<(BTreeMap<u64, Member>, BTreeMap<u64, SocketAddr>, u64)> {
     let mut listeners = BTreeMap::new();
     for id in [1_u64, 2, 3] {
-        listeners.insert(id, TcpListener::bind("127.0.0.1:0").await?);
+        listeners.insert(id, TcpListener::bind(loopback()?).await?);
     }
     let addresses: BTreeMap<u64, SocketAddr> = listeners
         .iter()
@@ -303,17 +304,24 @@ fn a_member_that_lost_its_log_answers_votes_only_once_it_caught_up() -> TestResu
         )
         .await?;
         // It takes the leader's entries but gives no vote while it has not
-        // applied them.
-        let until = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < until {
+        // applied them: asked for two seconds, and on until it holds them
+        // (a loaded machine replicates them slowly).
+        let member = members.get(&wiped).ok_or("member missing")?;
+        let asked = Instant::now() + Duration::from_secs(2);
+        let deadline = asked + Duration::from_secs(18);
+        loop {
             assert!(
                 !answers_votes(&addresses, wiped).await?,
                 "voted before catching up"
             );
+            let holds = member.raft.metrics().borrow_watched().last_log_index >= Some(last);
+            let now = Instant::now();
+            if holds && now >= asked {
+                break;
+            }
+            assert!(now < deadline, "took no entries from the leader");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let member = members.get(&wiped).ok_or("member missing")?;
-        assert!(member.raft.metrics().borrow_watched().last_log_index >= Some(last));
         machine.resume();
         converge(&members, last).await?;
         assert!(
@@ -368,7 +376,7 @@ fn a_member_that_lost_its_log_settles_from_answers_given_at_different_times() ->
 async fn listeners(ids: &[u64]) -> TestResult<BTreeMap<u64, TcpListener>> {
     let mut listeners = BTreeMap::new();
     for id in ids {
-        listeners.insert(*id, TcpListener::bind("127.0.0.1:0").await?);
+        listeners.insert(*id, TcpListener::bind(loopback()?).await?);
     }
     Ok(listeners)
 }
