@@ -75,7 +75,13 @@ fn newest(path: &Path, id: u64) -> TestResult<Option<(u64, u64)>> {
         };
         let number: u64 = number.parse()?;
         if newest.is_none_or(|(known, _)| number > known) {
-            newest = Some((number, entry.metadata()?.len()));
+            // The store removes an older snapshot once it keeps a newer
+            // one, so a file listed may be gone; callers look again.
+            match entry.metadata() {
+                Ok(metadata) => newest = Some((number, metadata.len())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(newest)

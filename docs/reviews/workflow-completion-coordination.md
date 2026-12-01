@@ -69145,3 +69145,18 @@ with `AlreadyExists` (run 46625062484). It and
 at once in one process, named their temporary directories after the
 process and the clock; macOS's clock advances by microseconds, so two
 could share one. Each now takes its own from `TestResources`.
+
+The stress run after 071afe9 (load 3 to 4 at its start): 3 failures to
+look at, 294 waits running out, no harness failure, and no member that
+did not start. Two were `NotFound` in
+`replica_parts::a_leader_fetches_only_the_parts_it_does_not_hold`: its
+helper listed the snapshot directory and then read each file's size,
+and the store removes an older snapshot once it keeps a newer one, so a
+file listed could be gone (`DirEntry::metadata` stats the path again on
+both macOS and Linux). It now skips a file that is gone; its callers
+look again. The third was again a leader stopped on a lost round refused
+as `NotLeader` in `replica_frames`, the test whose follower installs a
+snapshot in many small frames: once in each of the two runs since 1 Dec,
+none on 30 Nov. Pre-vote lets a member stand only once a majority heard
+no leader for its election timeout, so both followers missed the
+leader's heartbeats for about a second; why is not recorded yet.
