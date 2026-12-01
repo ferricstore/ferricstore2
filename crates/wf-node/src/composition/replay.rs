@@ -54,14 +54,14 @@ pub(crate) fn replay(
 ) -> Result<u64, NodeError> {
     let mut newest_marker = 0;
     for (position, record) in records.iter().enumerate() {
-        let failed = NodeError::Replay { record: position };
-        let logged = Logged::decode(record).ok_or(failed)?;
+        let failed = || NodeError::Replay { record: position };
+        let logged = Logged::decode(record).ok_or_else(failed)?;
         if let Logged::Marker { snapshot, shard } = logged {
             newest_marker = newest_marker.max(snapshot);
             if let Some(cut) = cut.as_deref_mut()
                 && cut.id == snapshot
             {
-                *cut.seen.get_mut(usize::from(shard)).ok_or(failed)? = true;
+                *cut.seen.get_mut(usize::from(shard)).ok_or_else(failed)? = true;
             }
             continue;
         }
@@ -72,10 +72,10 @@ pub(crate) fn replay(
         let Some(logged) = logged else {
             continue;
         };
-        for (index, change) in by_shard(logged, shards).ok_or(failed)? {
-            let state = states.get_mut(index).ok_or(failed)?;
+        for (index, change) in by_shard(logged, shards).ok_or_else(failed)? {
+            let state = states.get_mut(index).ok_or_else(failed)?;
             if state.apply(&change) != Ok(Outcome::Changed) {
-                return Err(failed);
+                return Err(failed());
             }
         }
     }

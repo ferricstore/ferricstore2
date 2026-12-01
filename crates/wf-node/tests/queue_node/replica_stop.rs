@@ -2,9 +2,12 @@
 //! dropped on a thread of another Tokio runtime (the binary drops it on
 //! its own runtime once a lost round stopped it) stops its member and its
 //! runtime without blocking on either from inside that runtime, so the
-//! process exits with its lost-round status instead of a panic.
+//! process exits with its lost-round status instead of a panic. A member
+//! that does not start says why.
 
 use std::collections::BTreeMap;
+
+use wf_storage::log::{EntryLog, GroupLogLimits};
 
 use super::replica::{MEMBERS, open, peers, serving};
 use super::{TestResult, directory};
@@ -31,5 +34,24 @@ fn a_node_dropped_inside_another_runtime_stops() -> TestResult {
         std::net::TcpListener::bind(address)?;
     }
     assert!(MEMBERS.contains(&leader));
+    Ok(())
+}
+
+/// A member that does not start says why: one under stress stopped on
+/// "the group member did not start" and nothing more.
+#[test]
+fn a_member_that_does_not_start_says_why() -> TestResult {
+    let path = directory("replica-start")?;
+    let peers = peers()?;
+    // Its log holds a vote it cannot read.
+    std::fs::create_dir_all(path.join("n1"))?;
+    let log = EntryLog::open(&path.join("n1").join("group"), GroupLogLimits::default())?;
+    log.save_vote(b"no vote")?;
+    log.close();
+    drop(log);
+    let Err(error) = open(&path, 1, &peers) else {
+        return Err("a member whose vote does not read started".into());
+    };
+    assert!(error.to_string().contains("malformed vote"), "{error}");
     Ok(())
 }

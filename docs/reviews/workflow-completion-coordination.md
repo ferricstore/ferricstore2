@@ -69115,3 +69115,25 @@ poisoned member), `liveness`, and `harness`. A run is read by its `look`
 count. On the runs kept from 30 Nov it finds the 157 failures of the
 then-new `replica_lease` test and the lost rounds on the base side, and
 on the head side only the seven assertions above.
+
+### A member that does not start says why (1 Dec)
+
+The stress run after 9433ac5 (same 26 tests, 16 copies of 10 rounds)
+had no `AddrInUse` and none of the seven peer assertions: 2 failures to
+look at and 388 waits running out (30 Nov: 8 and 486, 3 harness). One of
+the two was a member that failed to reopen with only `Group("the group
+member did not start")`: the node dropped `Member::start`'s error, which
+names the cause. `NodeError::Member` now carries it (`NodeError` is no
+longer `Copy`; replay builds its error only on failure). RED:
+`replica_stop::a_member_that_does_not_start_says_why` opens a member
+whose log holds a vote it cannot read and expects the error to say
+"malformed vote"; it said only that the member did not start.
+
+The other was a leader stopped on a lost round refused as `NotLeader`
+with no leader known: a real election, which pre-vote allows only once a
+majority heard no leader for its election timeout, as threads starved at
+16 tests to a core can. A leader that loses leadership with rounds in
+flight stops by design (ADR-018, status 75); that it happened here once
+in 4,160 tests is not shown to be a fault, and it stays a failure to look
+at in the stress summary, since the cut-off member of 30 Nov showed the
+same way.

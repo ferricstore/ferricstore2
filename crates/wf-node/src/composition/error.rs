@@ -2,11 +2,12 @@
 
 use std::fmt;
 
+use wf_consensus::group::MemberError;
 use wf_storage::log::GroupLogError;
 use wf_storage::snapshot::files::SnapshotError;
 
 /// Why the node did not open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeError {
     /// The shard count is 0 or above 1024.
     InvalidShards,
@@ -39,6 +40,8 @@ pub enum NodeError {
     /// A replicated group's log or member refused to start, or the request
     /// is not one a replicated node serves yet (ADR-018).
     Group(&'static str),
+    /// The replicated group's member did not start, and why (ADR-018).
+    Member(MemberError),
 }
 
 impl fmt::Display for NodeError {
@@ -57,6 +60,7 @@ impl fmt::Display for NodeError {
             Self::Stopped => formatter.write_str("the node is stopping"),
             Self::Cold => formatter.write_str("cold files of finished Flows refused to open"),
             Self::Group(problem) => write!(formatter, "replicated group: {problem}"),
+            Self::Member(error) => write!(formatter, "replicated group: {error}"),
         }
     }
 }

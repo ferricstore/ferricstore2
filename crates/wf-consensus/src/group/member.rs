@@ -60,7 +60,7 @@ pub struct MemberConfig {
 }
 
 /// A member that could not start.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberError(String);
 
 impl fmt::Display for MemberError {
