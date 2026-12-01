@@ -11,6 +11,8 @@ use super::super::MAX_FRAME_BYTES;
 use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::{Member, MemberConfig, due, watch};
 
+mod stalls;
+
 /// A member takes its next snapshot once it applied `every` entries past
 /// its newest, not before.
 #[test]
@@ -159,7 +161,9 @@ fn a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason() -> Tes
     let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10))?;
     member.shutdown();
     let reason = outcome.err().ok_or("the round was not lost")?;
-    // OpenRaft's refusal names the leader to ask instead (none known here).
+    // OpenRaft's refusal names the leader to ask instead (none known here)
+    // and why: this member does not lead.
     assert!(reason.contains("forward request to"), "{reason}");
+    assert!(reason.ends_with("(NotLeader)"), "{reason}");
     Ok(())
 }

@@ -68982,3 +68982,67 @@ no probe while the group settles); none only on the change.
 The key, 128 bytes, is now the largest cost of a Flow on disk; one
 allocation with a thin pointer would save about 48 bytes and an
 allocation a Flow but needs `unsafe` or a new crate, and is left.
+
+### Why a leader lost rounds under stress, and two fixes (30 Nov)
+
+The user chose the lost round (a leader stopped as poisoned) next. Over
+every kept stress run it showed 78 times, mostly in `replica_frames` (36)
+and `replica_trim` (31), with no reason recorded: the tests' helpers did
+not print one. They now do (`serving`, `batch` and the frames test's
+`heavy` print `QueueNode::lost`), and the proposer's reason names why
+OpenRaft sent the write elsewhere (`(NotLeader)`, `(LeaseExpired)`,
+`(LeadershipTransfer)`). RED for the reason:
+`member::tests::a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason`
+now also wants `(NotLeader)` at the end and failed without it.
+
+- **Pre-vote** (ADR-018, "A member asks before it stands"). The members
+  left OpenRaft's pre-vote off, though the peer protocol carried it. A
+  member that heard no leader for its election timeout raised its term at
+  once; one cut off from the leader, or reopened before the leader's
+  appends reached it, came back in a higher term, and the leader stepped
+  down at its first append to it, losing the rounds it had in flight. RED:
+  `replica_lease::a_member_cut_off_from_the_leader_does_not_unseat_it_once_back`
+  (a follower reopened for three seconds on an address the others do not
+  reach, then on its own) saw leader 1 go from term 1 to term 4, and 159
+  of 160 stress runs of it failed without the change; it passes with
+  pre-vote on (the others still hear the leader and refuse).
+- **Batches the group answers** (ADR-018, "Rounds go to the group in
+  batches it answers"). With every lost round's reason printed, all of
+  them under stress (8 on the base side, 7 with pre-vote) were
+  `LeaseExpired`, in tests that went on with the leader leading. The
+  proposer sends a round once a quorum acknowledged the leader within half
+  its lease; OpenRaft checks the lease again when its core takes the
+  write, and its core takes the writes queued since it last ran before the
+  acknowledgments queued meanwhile (`process_raft_msg` before
+  `process_notification`), so a core stalled past the lease refused a
+  write a quorum had just heard. And the proposer had sent the rounds after
+  it, which the core could write once it took the acknowledgments:
+  followers would apply a round without the one before. The proposer now
+  sends the rounds waiting as one `write_many` batch, which the core
+  writes whole in the term it was offered in (`with_leader`) or refuses
+  whole, waits for the core's answer to a request queued behind it, and
+  only then sends the next; a batch refused for the lease alone was not
+  written, nor anything after it, so it is offered again once a quorum
+  heard the leader, up to 30 s. RED, both in
+  `group::member::tests::stalls` with two members: the leader's log
+  stalls its core for 1.3 s writing one round while the next arrives
+  (`a_round_that_reaches_a_stalled_core_commits`), and the core runs a
+  1.3 s request before a round's write
+  (`a_round_refused_for_the_lease_alone_is_offered_again`); both rounds
+  were lost with `LeaseExpired` before, and commit now.
+
+Measured against f8d0e97 (`ab_replica.py`, three members, SDK queue
+benchmark, 4 clients, 400k Flows, five alternating pairs, medians):
+120,534 and 120,245 Flows a second, leader 10.1 ms per 1k Flows on both,
+followers 6.7 on both; leader RSS 662 to 676 MB, followers 557 to 545.
+
+`stress-replica.sh` (16 copies, 10 rounds, the default replica tests,
+the same tests both sides back to back, the new `replica_lease` test
+included): on f8d0e97 with the reasons printed, 636 failures, 157 of
+them the new test, and six leaders stopped on a lost round, all
+`LeaseExpired` in `replica_frames`; with both changes 497 failures, the
+new test none, and no lost round. The other failures are of the same
+kinds and counts on both sides (a member keeping its first log segment
+or taking no snapshot in time, "no leader", `Timeout`), plus one
+`AddrInUse` on the change's side, where another copy took a test's
+port between its pick and its bind.

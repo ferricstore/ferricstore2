@@ -66,6 +66,29 @@ machine's cores.
   in order, until a quorum acknowledged the leader within half its lease,
   up to 30 s, or until it no longer leads; a client then waits for the
   quorum instead of the node stopping.
+- **A member asks before it stands** (30 Nov). A member that heard no
+  leader for its election timeout first asks the others whether they
+  would vote for it (OpenRaft's pre-vote, which the peer protocol carried
+  but the members left off), and stands only if a majority would. Before,
+  it raised its term at once: a member cut off from the leader, or
+  reopened before the leader's appends reached it, came back in a higher
+  term, the leader stepped down at its first append to it, and the rounds
+  the leader had in flight were refused, which stopped it as lost ones. A
+  member that still hears the leader refuses, so a leader with a quorum
+  keeps leading; a member cut off from it waits until it hears it again.
+- **Rounds go to the group in batches it answers** (30 Nov). The rounds
+  waiting go to the group as one batch, written whole in the term the
+  leader offered it in or refused whole (OpenRaft's `write_many`), and
+  the proposer waits for the group's answer (a request queued behind the
+  batch) before the next. A leader's Raft core that stalled past the lease
+  (a starved thread, a slow disk) took the next write before the quorum's
+  acknowledgments queued behind it and refused it for the lease, though
+  the leader led on: under stress that was every lost round, and a round
+  sent after a refused one could still be written, so followers would
+  apply it without the one before. A batch refused for the lease alone
+  was not written, nor anything after it, so it is offered again once a
+  quorum heard the leader, up to 30 s; any other refusal is a lost round
+  as before.
 - **Writes on the leader, reads on any member** (reads since 28 Nov).
   Writes go to the range's leader: a member that does not lead answers
   status 5 `reroute` (retryable, safe to retry), and the client refreshes

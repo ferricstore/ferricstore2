@@ -11,6 +11,14 @@
 //! proposed, so a refused round stops the node; a follower that pauses
 //! (installing a snapshot, its disk stalled) while the other is down made
 //! the leader stop. A round now waits for the quorum, up to [`HOLD`].
+//!
+//! The rounds waiting go to the group as one batch, which the group writes
+//! whole, in the term the leader offered it in, or refuses whole; the
+//! proposer waits for the group's answer before the next batch. A core
+//! that stalled past the lease takes a batch before the acknowledgments
+//! queued behind it and refuses it for the lease; such a batch was not
+//! written and nothing after it was, so it is offered again once a quorum
+//! heard the leader, up to [`HOLD`].
 
 #[cfg(test)]
 mod tests;
@@ -18,9 +26,14 @@ mod tests;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use openraft::errors::{ClientWriteError, ForwardReason};
 use openraft::impls::ProgressResponder;
+use openraft::raft::ClientWriteResult;
+use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf, OneshotReceiverOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
+use openraft::vote::RaftLeaderId;
 use openraft::{Instant, Raft, RaftMetrics};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
 use super::machine::{Bridge, wrap};
@@ -32,6 +45,11 @@ use super::{Config, Proposal};
 const FRESH: Duration = Duration::from_millis(500);
 /// How long a round waits for a quorum before it is proposed anyway.
 const HOLD: Duration = Duration::from_secs(30);
+/// The most rounds offered in one batch.
+const BATCH: usize = 1_024;
+/// How long a leader whose batch was refused for its lease waits before it
+/// looks for the quorum again, so it does not spin while its core catches up.
+const AGAIN: Duration = Duration::from_millis(5);
 
 /// Whether a member with `metrics` may propose now: a quorum acknowledged
 /// it within [`FRESH`], or it needs none (its group's only voter), or it
@@ -46,10 +64,9 @@ fn heard(metrics: &RaftMetrics<Config>) -> bool {
             .is_some_and(|acked| acked.elapsed() < FRESH)
 }
 
-/// Waits until this member may propose ([`heard`]) or [`HOLD`] passed.
-async fn quorum_heard(raft: &Raft<Config, Bridge>) {
+/// Waits until this member may propose ([`heard`]) or `until` passed.
+async fn quorum_heard(raft: &Raft<Config, Bridge>, until: Option<tokio::time::Instant>) {
     let mut metrics = raft.metrics();
-    let until = tokio::time::Instant::now().checked_add(HOLD);
     loop {
         let heard = heard(&metrics.borrow_watched());
         if heard || until.is_none_or(|until| tokio::time::Instant::now() >= until) {
@@ -62,6 +79,18 @@ async fn quorum_heard(raft: &Raft<Config, Bridge>) {
         {
             return;
         }
+    }
+}
+
+/// `error` as `OpenRaft` words it, with why it sends the write elsewhere:
+/// this member does not lead, hands leadership on, or lost its lease.
+fn why(error: &ClientWriteError<Config>) -> String {
+    match error {
+        ClientWriteError::ForwardToLeader(forward)
+        | ClientWriteError::LogEntryDiscarded(forward) => {
+            format!("{error} ({:?})", forward.reason)
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -98,42 +127,172 @@ pub(super) fn start(
     (Proposer { rounds }, run(raft, epoch, queue))
 }
 
+/// A round's entry once the group answered its batch: the commit point and
+/// the write's result to wait for, or the outcome when already known.
+enum Taken {
+    Waiting(
+        OneshotReceiverOf<Config, LogIdOf<Config>>,
+        OneshotReceiverOf<Config, ClientWriteResult<Config>>,
+    ),
+    Known(Result<(), String>),
+}
+
+impl Taken {
+    async fn outcome(self) -> Result<(), String> {
+        match self {
+            Self::Known(outcome) => outcome,
+            Self::Waiting(committed, applied) => match committed.await {
+                Ok(_) => Ok(()),
+                // Not committed: the write's own result says why.
+                Err(_) => Err(match applied.await {
+                    Ok(Err(error)) => {
+                        format!("the round's entry was not committed: {}", why(&error))
+                    }
+                    _ => "the round's entry was not committed".to_owned(),
+                }),
+            },
+        }
+    }
+}
+
+/// The leader this member is, in the term it leads, if it leads.
+fn leading(raft: &Raft<Config, Bridge>) -> Option<CommittedLeaderIdOf<Config>> {
+    let metrics = raft.metrics();
+    let metrics = metrics.borrow_watched();
+    (metrics.current_leader == Some(metrics.id) && metrics.vote.committed)
+        .then(|| metrics.vote.leader_id.to_committed())
+}
+
+/// Every one of `count` rounds lost for `reason`.
+fn lost(count: usize, reason: &str) -> Vec<Taken> {
+    (0..count)
+        .map(|_| Taken::Known(Err(reason.to_owned())))
+        .collect()
+}
+
+/// Offers `bodies` to the group as one batch, in the term this member leads
+/// when it first offers them, and waits for the group's answer; a batch
+/// refused for the lease alone is offered again once a quorum heard the
+/// leader, until `until`. One [`Taken`] a body, in order.
+async fn offer(
+    raft: &Raft<Config, Bridge>,
+    epoch: u64,
+    bodies: &[&[u8]],
+    until: Option<tokio::time::Instant>,
+) -> Vec<Taken> {
+    let leader = leading(raft);
+    loop {
+        quorum_heard(raft, until).await;
+        let mut writes = Vec::with_capacity(bodies.len());
+        let mut taken = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            let (responder, committed, applied) = ProgressResponder::new();
+            writes.push((Proposal(wrap(epoch, body)), Some(responder)));
+            taken.push(Taken::Waiting(committed, applied));
+        }
+        let request = raft.write_many(writes);
+        let request = match leader {
+            Some(leader) => request.with_leader(leader),
+            None => request,
+        };
+        if let Err(error) = request.await {
+            return lost(
+                bodies.len(),
+                &format!("the group refused the round: {error}"),
+            );
+        }
+        // The group answers in order: once it answered this, it answered
+        // the batch, and a refusal reached its writes.
+        if let Err(error) = raft.with_raft_state(|_| ()).await {
+            return lost(
+                bodies.len(),
+                &format!("the group refused the round: {error}"),
+            );
+        }
+        let Some(Taken::Waiting(committed, applied)) = taken.first_mut() else {
+            return taken;
+        };
+        let first = match committed.try_recv() {
+            Err(TryRecvError::Empty) => return taken,
+            Ok(_) => Ok(()),
+            // Answered without a commit: the batch was refused whole, or its
+            // first entry dropped since.
+            Err(TryRecvError::Closed) => match applied.try_recv() {
+                Ok(Err(ClientWriteError::ForwardToLeader(forward)))
+                    if forward.reason == ForwardReason::LeaseExpired
+                        && until.is_none_or(|until| tokio::time::Instant::now() < until) =>
+                {
+                    tokio::time::sleep(AGAIN).await;
+                    continue;
+                }
+                Ok(Err(error @ ClientWriteError::ForwardToLeader(_))) => {
+                    let reason = format!("the round's entry was not committed: {}", why(&error));
+                    return lost(bodies.len(), &reason);
+                }
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(format!(
+                    "the round's entry was not committed: {}",
+                    why(&error)
+                )),
+                Err(_) => Err("the round's entry was not committed".to_owned()),
+            },
+        };
+        if let Some(entry) = taken.first_mut() {
+            *entry = Taken::Known(first);
+        }
+        return taken;
+    }
+}
+
 async fn run(raft: Raft<Config, Bridge>, epoch: u64, mut queue: mpsc::UnboundedReceiver<Round>) {
     let mut lanes: HashMap<u16, oneshot::Receiver<()>> = HashMap::new();
+    let mut rounds = Vec::new();
     while let Some(round) = queue.recv().await {
-        let commit = match &round.body {
-            Some(body) => {
-                quorum_heard(&raft).await;
-                let (responder, committed, applied) = ProgressResponder::new();
-                let proposal = Proposal(wrap(epoch, body));
-                match raft.client_write_ff(proposal, Some(responder)).await {
-                    Ok(()) => Ok(Some((committed, applied))),
-                    Err(error) => Err(format!("the group refused the round: {error}")),
-                }
-            }
-            None => Ok(None),
-        };
-        let (finished, next) = oneshot::channel();
-        let earlier = lanes.insert(round.lane, next);
-        tokio::spawn(async move {
-            let outcome = match commit {
-                Ok(Some((committed, applied))) => match committed.await {
-                    Ok(_) => Ok(()),
-                    // Not committed: the write's own result says why.
-                    Err(_) => Err(match applied.await {
-                        Ok(Err(error)) => format!("the round's entry was not committed: {error}"),
-                        _ => "the round's entry was not committed".to_owned(),
-                    }),
-                },
-                Ok(None) => Ok(()),
-                Err(reason) => Err(reason),
+        rounds.push(round);
+        while rounds.len() < BATCH
+            && let Ok(round) = queue.try_recv()
+        {
+            rounds.push(round);
+        }
+        let bodies: Vec<&[u8]> = rounds
+            .iter()
+            .filter_map(|round| round.body.as_deref())
+            .collect();
+        let mut taken = if bodies.is_empty() {
+            Vec::new()
+        } else {
+            let until = tokio::time::Instant::now().checked_add(HOLD);
+            offer(&raft, epoch, &bodies, until).await
+        }
+        .into_iter();
+        for round in rounds.drain(..) {
+            let entry = if round.body.is_some() {
+                taken
+                    .next()
+                    .unwrap_or_else(|| Taken::Known(Err("the round was not offered".to_owned())))
+            } else {
+                Taken::Known(Ok(()))
             };
-            if let Some(earlier) = earlier {
-                // A failed earlier round still lets the lane go on.
-                let _done = earlier.await;
-            }
-            (round.done)(outcome);
-            let _next = finished.send(());
-        });
+            let (finished, next) = oneshot::channel();
+            let earlier = lanes.insert(round.lane, next);
+            tokio::spawn(complete(round.done, entry, earlier, finished));
+        }
     }
+}
+
+/// Reports a round's outcome once its entry's is known and the earlier
+/// round of its lane reported, then lets the lane's next one report.
+async fn complete(
+    done: Committed,
+    entry: Taken,
+    earlier: Option<oneshot::Receiver<()>>,
+    finished: oneshot::Sender<()>,
+) {
+    let outcome = entry.outcome().await;
+    if let Some(earlier) = earlier {
+        // A failed earlier round still lets the lane go on.
+        let _done = earlier.await;
+    }
+    done(outcome);
+    let _next = finished.send(());
 }

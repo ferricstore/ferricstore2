@@ -226,6 +226,10 @@ impl Member {
             // `ballot` keeps it from voting until it caught up, and the
             // leader never lowers its commit point (ADR-019).
             allow_log_reversion: Some(true),
+            // A member that heard no leader asks the others before it stands,
+            // so one cut off from a leader they still hear does not come back
+            // in a higher term and unseat it (ADR-018).
+            enable_pre_vote: Some(true),
             ..openraft::Config::default()
         }
         .validate()

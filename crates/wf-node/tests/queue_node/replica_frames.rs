@@ -10,7 +10,7 @@ use std::path::Path;
 use wf_application::commands::queue::{CreateFlows, NewFlow, QueueService};
 use wf_node::composition::QueueNode;
 
-use super::replica::{MEMBERS, assert_states, peers, serving, snapshotted};
+use super::replica::{MEMBERS, assert_states, peers, refused, serving, snapshotted};
 use super::replica_trim::{open_framed, segments, trim};
 use super::{TestResult, call, directory};
 
@@ -36,7 +36,7 @@ fn heavy(node: &QueueNode, prefix: &str, count: usize) -> TestResult {
             priority: 0,
             flows,
         };
-        call(|reply| node.create(request, reply))??;
+        call(|reply| node.create(request, reply))?.map_err(|error| refused(node, &error))?;
     }
     Ok(())
 }

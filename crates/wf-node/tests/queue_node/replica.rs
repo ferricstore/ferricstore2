@@ -110,11 +110,12 @@ pub(super) fn serving(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResu
                 *id,
                 node.route().map(|route| (route.leader, route.term)),
                 node.poisoned(),
+                node.lost(),
             )
         })
         .collect();
     Err(format!(
-        "no member serves {probe}: (member, (leader, term), poisoned) {seen:?}, last refusal {refused:?}"
+        "no member serves {probe}: (member, (leader, term), poisoned, lost) {seen:?}, last refusal {refused:?}"
     )
     .into())
 }
@@ -307,6 +308,14 @@ pub(super) fn snapshotted(path: &Path, id: u64) -> TestResult {
     Err(format!("member {id} took no snapshot").into())
 }
 
+/// A refusal from `node`, with why a lost round stopped it if one did.
+pub(super) fn refused(node: &QueueNode, error: &ServiceError) -> String {
+    match node.lost() {
+        Some(lost) => format!("{error:?}: a round was lost ({lost})"),
+        None => format!("{error:?}"),
+    }
+}
+
 /// Creates `prefix0..` through `node` and completes the Flows it claims.
 pub(super) fn batch(
     node: &QueueNode,
@@ -315,7 +324,7 @@ pub(super) fn batch(
     done: usize,
 ) -> TestResult<Vec<String>> {
     for chunk in ids(prefix, count).chunks(5) {
-        create(node, chunk)??;
+        create(node, chunk)?.map_err(|error| refused(node, &error))?;
     }
     if done == 0 {
         return Ok(Vec::new());
