@@ -101,7 +101,7 @@ impl Bridge {
             epoch,
             position: Arc::new(Mutex::new((None, StoredMembership::default()))),
             store,
-            current: Arc::default(),
+            current: Current::default(),
             offered: Arc::default(),
             metrics: Arc::new(OnceLock::new()),
         }
@@ -119,8 +119,9 @@ impl Bridge {
 
     /// Streams stored snapshot `id` into the machine, a part at a time on a
     /// blocking thread; one received (`adopt` names the position it was
-    /// announced with, which its head must name too) is then adopted. The
-    /// machine and the applied position become its.
+    /// announced with, which its head must name too) is then adopted unless
+    /// a newer one is held. The machine and the applied position become
+    /// its.
     async fn install(&self, id: u64, adopt: Option<&SnapshotMetaOf<Config>>) -> io::Result<()> {
         let store = Arc::clone(&self.store);
         let (meta, length, source) = aside(move || {
@@ -141,14 +142,10 @@ impl Bridge {
             }));
         })
         .await?;
-        if adopt.is_some() {
-            let store = Arc::clone(&self.store);
-            aside(move || store.adopt(id).map_err(|error| failed(&error))).await?;
-        }
         *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
             (meta.last_log_id, meta.last_membership.clone());
         let stored = Stored::new(Arc::clone(&self.store), id, length);
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some((meta, stored));
+        self.current.keep((meta, stored), adopt.is_some()).await?;
         Ok(())
     }
 
@@ -164,9 +161,7 @@ impl Bridge {
     fn newer(&self, meta: &SnapshotMetaOf<Config>) -> bool {
         let held = self
             .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
+            .get()
             .and_then(|(held, _)| held.last_log_id.map(|log_id| log_id.index));
         meta.last_log_id.map(|log_id| log_id.index) > held
     }
@@ -201,7 +196,7 @@ impl Bridge {
             meta,
             source: Some(source),
             store: Arc::clone(&self.store),
-            current: Arc::clone(&self.current),
+            current: self.current.clone(),
         })
     }
 
@@ -322,7 +317,7 @@ impl RaftStateMachine<Config> for Bridge {
             meta: SnapshotMeta::default(),
             source: None,
             store: Arc::clone(&self.store),
-            current: Arc::clone(&self.current),
+            current: self.current.clone(),
         });
         ready(capture)
     }
@@ -339,13 +334,9 @@ impl RaftStateMachine<Config> for Bridge {
     }
 
     fn get_current_snapshot(&mut self) -> impl Future<Output = io::Result<Option<Taken>>> + Send {
-        let current = self
+        ready(Ok(self
             .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        ready(Ok(
-            current.map(|(meta, snapshot)| Snapshot { meta, snapshot })
-        ))
+            .get()
+            .map(|(meta, snapshot)| Snapshot { meta, snapshot })))
     }
 }

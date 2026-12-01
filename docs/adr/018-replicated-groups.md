@@ -161,7 +161,13 @@ machine's cores.
    members for a newer snapshot than its own, at most at its applied
    position (peer kind 7), keeps the first one offered as its own (saved,
    sent to members its log no longer reaches, and restored from at
-   restart) and drops its log behind it as a follower does. Before, only
+   restart) and drops its log behind it as a follower does. A member
+   adopts one snapshot at a time and never one older than the snapshot it
+   holds (1 Dec): a follower's build may end after the member installed a
+   newer snapshot from the leader and purged its log behind it (`OpenRaft`
+   then ignores the build), and adopting the build's older file removed
+   the newer one, so the member could not restart (its machine restored
+   behind its purged log). Before, only
    followers took snapshots, so a member that kept leading kept every
    entry on disk and in memory. A follower's snapshot holds committed
    entries only, which every member's log shares, so it stands for the

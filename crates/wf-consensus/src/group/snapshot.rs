@@ -161,7 +161,8 @@ pub(super) async fn aside<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(other)?
 }
 
-/// Writes `capture` as snapshot `meta` into `store` and adopts it.
+/// Writes `capture` as snapshot `meta` into `store`, finished but not yet
+/// adopted.
 fn store_capture(
     store: &Arc<dyn SnapshotStore>,
     meta: &SnapshotMetaOf<Config>,
@@ -173,12 +174,48 @@ fn store_capture(
     // The sink itself, so its parts reach the store (ADR-022).
     capture.write_to(&mut *sink).map_err(other)?;
     let length = sink.finish().map_err(other)?;
-    store.adopt(id).map_err(other)?;
     Ok(Stored::new(Arc::clone(store), id, length))
 }
 
+/// A snapshot as the bridge holds it: its metadata and its file.
+pub(super) type Held = (SnapshotMetaOf<Config>, Stored);
+
 /// The newest snapshot, shared by the bridge and its builders.
-pub(super) type Current = Arc<Mutex<Option<(SnapshotMetaOf<Config>, Stored)>>>;
+#[derive(Clone, Default)]
+pub(super) struct Current {
+    held: Arc<Mutex<Option<Held>>>,
+    /// Taken to adopt a snapshot. A follower's build may end after it
+    /// installed a newer snapshot from the leader (`OpenRaft` ignores the
+    /// build then); adopting the build's older one would remove the newer
+    /// one the log was purged behind, and the member could not restart.
+    adopting: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Current {
+    /// The snapshot held, if any.
+    pub(super) fn get(&self) -> Option<Held> {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Holds `held` and, when `adopt`, adopts its file in its store, unless
+    /// the snapshot held is newer; returns the one held then.
+    pub(super) async fn keep(&self, held: Held, adopt: bool) -> io::Result<Held> {
+        let _turn = self.adopting.lock().await;
+        let index = |meta: &SnapshotMetaOf<Config>| meta.last_log_id.map(|log_id| log_id.index);
+        if let Some(newer) = self.get().filter(|(meta, _)| index(meta) > index(&held.0)) {
+            return Ok(newer);
+        }
+        if adopt {
+            let adopted = held.1.clone();
+            aside(move || adopted.store.adopt(adopted.id).map_err(other)).await?;
+        }
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(held.clone());
+        Ok(held)
+    }
+}
 
 /// Where a snapshot being built comes from.
 pub(super) enum Source {
@@ -199,6 +236,8 @@ pub(crate) struct Capture {
 impl RaftSnapshotBuilder<Config> for Capture {
     type SnapshotData = Stored;
 
+    /// The snapshot built, adopted and held; or, when a newer one was
+    /// installed while it was built, that one.
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<Config, Stored>, io::Error> {
         let meta = self.meta.clone();
         let stored = match self.source.take().ok_or_else(invalid)? {
@@ -208,17 +247,9 @@ impl RaftSnapshotBuilder<Config> for Capture {
                 let meta = meta.clone();
                 aside(move || store_capture(&store, &meta, capture)).await?
             }
-            Source::Offered(stored) => {
-                let adopted = stored.clone();
-                aside(move || adopted.store.adopt(adopted.id).map_err(other)).await?;
-                stored
-            }
+            Source::Offered(stored) => stored,
         };
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some((meta.clone(), stored.clone()));
-        Ok(Snapshot {
-            meta,
-            snapshot: stored,
-        })
+        let (meta, snapshot) = self.current.keep((meta, stored), true).await?;
+        Ok(Snapshot { meta, snapshot })
     }
 }

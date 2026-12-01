@@ -1,10 +1,10 @@
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::async_runtime::watch::WatchSender;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
-use openraft::storage::RaftSnapshotBuilder;
+use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{Snapshot, SnapshotMeta, StoredMembership};
 use wf_ports::consensus::log::{
     Applied, Capture, Captured, ConsensusLogError, EntryId, ReplicatedMachine, SnapshotSource,
@@ -97,11 +97,14 @@ fn captured(bridge: &Bridge) -> Option<(Option<u64>, bool)> {
 }
 
 /// The bridge holds `snapshot` as its newest.
-fn hold(bridge: &Bridge, snapshot: Taken) {
-    *bridge
-        .current
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some((snapshot.meta, snapshot.snapshot));
+fn hold(bridge: &Bridge, snapshot: Taken) -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(
+        bridge
+            .current
+            .keep((snapshot.meta, snapshot.snapshot), false),
+    )?;
+    Ok(())
 }
 
 /// A leader's machine holds rounds not yet committed, so it builds only
@@ -116,7 +119,7 @@ fn a_leader_builds_only_from_a_newer_offered_snapshot() -> TestResult {
     bridge.offer(at(&store, 5));
     assert_eq!(captured(&bridge), Some((Some(5), false)));
     assert!(bridge.capture().is_none());
-    hold(&bridge, at(&store, 10));
+    hold(&bridge, at(&store, 10))?;
     bridge.offer(at(&store, 10));
     assert!(bridge.capture().is_none());
     bridge.offer(at(&store, 11));
@@ -151,7 +154,48 @@ fn a_follower_s_snapshot_is_a_stored_file() -> TestResult {
     let mut rest = Vec::new();
     source.read_to_end(&mut rest)?;
     assert_eq!(rest, b"captured");
-    assert!(bridge.current.lock().is_ok_and(|current| current.is_some()));
+    assert!(bridge.current.get().is_some());
+    Ok(())
+}
+
+/// Stores snapshot `index` as a finished file of `store`, its head naming
+/// that index; returns how `OpenRaft` would hand it to an install.
+fn received(store: &Arc<dyn SnapshotStore>, index: u64) -> TestResult<Taken> {
+    let Snapshot { meta, .. } = at(store, index);
+    let mut sink = store.create(index)?;
+    snapshot::write_head(&mut sink, &meta)?;
+    sink.write_all(b"installed")?;
+    let length = sink.finish()?;
+    Ok(Snapshot {
+        meta,
+        snapshot: Stored::new(Arc::clone(store), index, length),
+    })
+}
+
+/// A follower's build captured at 40 may end after it installed the
+/// leader's snapshot at 52 and purged its log behind it (`OpenRaft` then
+/// ignores the build): the older snapshot is not adopted over the newer,
+/// so a restart restores 52 and the member keeps 52 to send.
+#[test]
+fn a_build_that_ends_after_a_newer_install_keeps_the_newer() -> TestResult {
+    let (bridge, _machine) = bridge(false)?;
+    let store = bridge.store();
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let older = at(&store, 40);
+    bridge
+        .position
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .0 = older.meta.last_log_id;
+    let mut capture = bridge.capture().ok_or("no capture")?;
+    let newer = received(&store, 52)?;
+    let mut installing = bridge.clone();
+    runtime.block_on(installing.install_snapshot(&newer.meta, newer.snapshot.clone()))?;
+    let built = runtime.block_on(capture.build_snapshot())?;
+    assert_eq!(built.meta, newer.meta);
+    assert_eq!(store.newest()?, Some(52));
+    let held = runtime.block_on(bridge.clone().get_current_snapshot())?;
+    assert_eq!(held.map(|held| held.meta), Some(newer.meta));
     Ok(())
 }
 

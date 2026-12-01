@@ -69160,3 +69160,39 @@ snapshot in many small frames: once in each of the two runs since 1 Dec,
 none on 30 Nov. Pre-vote lets a member stand only once a majority heard
 no leader for its election timeout, so both followers missed the
 leader's heartbeats for about a second; why is not recorded yet.
+
+### A build that ends after a newer install no longer replaces it (1 Dec)
+
+The member that did not start in the 9433ac5 run showed its cause in the
+next stress run, now that the error is kept (run of f048ee9 with election
+logging, copy 11): in
+`replica::a_member_the_leader_s_log_no_longer_reaches_installs_a_snapshot`,
+member 1 refused to start with `state machine is behind the purged logs:
+last_applied(T2-N1.40) < last_purged_log_id(T3-N2.52)`. Its directory
+held only snapshot 40, written four seconds after member 3 held 52: the
+member, restarted behind the leader, began a snapshot of its own at 40,
+installed the leader's 52 meanwhile and purged its log behind it, and
+then its build ended. `OpenRaft` ignores a build older than the snapshot
+it holds, but the bridge had already adopted the build's file, and the
+store, as its port says, removes every other snapshot when it adopts one:
+52 was gone, and the next start restored 40 behind a log that begins at
+53. The member also held 40 as the snapshot to send, which its log no
+longer follows.
+
+Fixed in the bridge, where the older snapshot is chosen, not in the
+store, whose contract (adopting makes a snapshot the newest) stays: a
+build or an install adopts and holds its snapshot in turn (an async lock,
+so no runtime thread waits on the adoption's directory sync) and not when
+the snapshot held is newer; the build then returns the one held, which
+`OpenRaft` ignores as not newer. A finished file not adopted is removed by
+the next adoption or when the store opens. RED:
+`machine::tests::a_build_that_ends_after_a_newer_install_keeps_the_newer`
+captures at 40, installs 52, then ends the build; the build returned 40
+and the store's newest was 40.
+
+Design review (AGENTS.md, done here): the guard compares last indices, as
+`newer` does for offered snapshots; the lock is Tokio's, held across one
+`spawn_blocking` adoption, and only installs and builds wait on it, so
+reads of the snapshot held (`get_current_snapshot`, `newer`) never do;
+restore at start takes the same path without adopting.
+
