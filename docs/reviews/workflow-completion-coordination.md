@@ -69398,3 +69398,31 @@ or its wait to apply (5 s) running out. The refusal is the safe answer;
 the test asks for an answer at once. The `peer` files lost their ends,
 as above; with the waiter, the next recorded run keeps them.
 
+
+### What the recorded stress run of 38e41ba showed (2 Dec)
+
+Recorded, with the waiter and the batched writer: look 3, liveness 698,
+harness 0 (the recorded run before them: 5 and 1,002). A failed test's
+file now ends where the test ended: the `replica_reads` failure's file
+ends with its members stopping as the test dropped them, and the `peer`
+and `cluster` files span their tests.
+
+Both remaining kinds come down to a member's core that answers late. In
+`replica_reads`, member 1 was elected in the group's third round and its
+heartbeats to member 2 missed their deadlines for the 2 s until the
+test's first read on member 2: member 2 had taken member 1's vote but
+had not learned that member 1 won, so it knew no leader and refused the
+read as `Reroute` at once (`read_point` finds no leader). In `peer`, the
+restarted member stood in term after term (13 to 20) while the member
+that voted for it granted each vote 1 to 2 s after it was asked, by then
+for a term the candidate had left, so no round finished; that voter, the
+wiped member, took the test's pre-vote probe at 09:58:25.5 into its core
+only at 27.4, past the probe's 1 s wait, so the test saw no vote. A vote
+is answered only once saved, and saved votes took 0.1 to 2 s under this
+load in the runs of 2 Dec, so these are the slow saves the purge entry
+left open; this run did not time the saves. Every answer given was a
+safe one (a refusal, a vote not granted in time), and no acknowledged
+write was lost. The `cluster` failure ("members did not apply 63") is a
+wait as well. The consensus group tests run their members on one
+runtime, so their lines name no member, only `OpenRaft`'s own ids where
+it writes them.
