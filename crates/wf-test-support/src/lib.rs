@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod events;
 pub mod fault;
 pub mod ports;
 pub mod resources;

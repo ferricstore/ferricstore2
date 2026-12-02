@@ -1,6 +1,6 @@
 //! The consensus log port as `OpenRaft`'s log store: appends report durability through
-//! `OpenRaft`'s flush callback from the entry log's notifier thread; votes,
-//! truncations and purges return once durable.
+//! `OpenRaft`'s flush callback from the entry log's notifier thread; votes and
+//! truncations return once durable, purges once in order (ADR-018).
 
 use std::fmt::Debug;
 use std::future::{Future, ready};

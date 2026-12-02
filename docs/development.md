@@ -62,6 +62,22 @@ The full run takes about 15 minutes on GitHub's runners; on a Mac whose
 security scan holds each fresh test binary, the same checks no longer fit
 in two hours.
 
+A replica test's events are recorded only when asked (ADR-018). With
+`WF_TEST_EVENTS` set to a directory, each test process that starts a
+replicated group (a `queue_node` test's node directory, a consensus `group`
+test's runtime) writes its info events to a file of its own there,
+`events-<pid>-<nanos>.log`, and prints that path to standard error, which
+nextest shows for a failed test. They include `OpenRaft`'s elections, votes
+and leader changes. Each line names its thread; a member's runtime threads are
+`wf-group-<id>`. A thread of the recording's own writes the file: written
+from the members' threads, it slowed them past their leases under stress.
+Under `cargo test` a binary's tests share one process and so one file; run
+them under nextest, one process per test:
+
+```bash
+WF_TEST_EVENTS=/tmp/wf-events cargo nextest run -p wf-node --test queue_node replica_frames
+```
+
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
 workflow parity. Architecture checks enforce 400 physical lines per production

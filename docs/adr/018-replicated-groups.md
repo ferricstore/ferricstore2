@@ -169,7 +169,9 @@ machine's cores.
    lease and a follower took over, losing the leader's rounds in flight.
    The purge is in order with every later change at once, and the
    segments behind it go on the entry log's notifier thread once it is
-   durable. A member
+   durable. A test process records `OpenRaft`'s events to a file when
+   asked (`WF_TEST_EVENTS`, see `docs/development.md`), each naming the
+   member whose runtime thread emitted it. A member
    adopts one snapshot at a time and never one older than the snapshot it
    holds (1 Dec): a follower's build may end after the member installed a
    newer snapshot from the leader and purged its log behind it (`OpenRaft`

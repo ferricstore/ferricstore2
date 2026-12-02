@@ -69302,3 +69302,48 @@ running out and no harness failure (30 Nov: 8, 486 and 3; 071afe9: 3,
 vote once every member had answered, at `peer.rs:367`) did not show:
 both are waits, and the instrumentation printed tens of thousands of
 slow votes to the tests' stderr from the members' threads.
+
+### A replica test's events, recorded when asked (2 Dec)
+
+The instrumentation that found the purge holding the core is kept, off
+unless asked, so the next stress failure can be read the same way. With
+`WF_TEST_EVENTS` set to a directory, a test process that starts a
+replicated group (`queue_node`'s `directory`, the consensus `group`
+tests' `runtime`) records its info events, `OpenRaft`'s elections, votes
+and leader changes among them, to a file of its own there and prints the
+path to standard error (`wf_test_support::events`). It keeps what made
+the temporary version usable under stress: a thread of its own writes
+the file, and the members' threads only hand it formatted lines. Debug
+events stay disabled: the subscriber's level is info, so a debug span
+costs one check of the global level, as it does unrecorded. (The
+temporary version compiled debug out with `tracing`'s `max_level_info`
+feature, which would have applied to every test build; the level filter
+does the same at run time.) Each line names its thread, and a member's
+runtime is now named for it (`wf-group-<id>`, was `wf-group` for every
+member). `tracing` and `tracing-subscriber` become dependencies of
+`wf-test-support` only (dev, the policy and ADR-018 say so); `tracing`
+is the version `OpenRaft` already uses. The log store's module doc said
+purges return once durable; it now says what 0424483 made true.
+
+Not kept: the time of each log store call that held the core. As an
+event from `wf-consensus` it needs a runtime macro, which the
+architecture checker refuses without an audit gate (production code
+logs nothing today); that is a decision about the node's own logging,
+not about tests. The temporary version printed it from the members'
+threads.
+
+Test: `events::a_recorded_process_writes_info_events_with_their_thread`
+(a test binary of its own, since the recording is the process's global
+subscriber) records an info event from a thread named `wf-group-3` and
+not a debug one, finds debug disabled, and a second call records
+nothing more and makes no file. RED with the module stubbed (nothing
+recorded).
+
+Design review (AGENTS.md, done here): with nothing asked, a test makes
+one environment lookup per node directory or runtime and nothing else.
+Under `cargo test` a binary's tests share a process, so they share the
+first test's file; `docs/development.md` says to run under nextest, one
+process per test, as the stress run does. The writer's channel is
+unbounded: a recorded test holds its lines until the writer catches up,
+which is test memory only. Nothing in a production build installs a
+subscriber, so a node's events go nowhere, as before.

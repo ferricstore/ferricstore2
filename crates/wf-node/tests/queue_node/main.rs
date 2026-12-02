@@ -68,7 +68,10 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 static NEXT_PATH: AtomicU64 = AtomicU64::new(0);
 
+/// A fresh directory for one test's node; the test process records its
+/// events when asked (`WF_TEST_EVENTS`, ADR-018).
 fn directory(tag: &str) -> TestResult<PathBuf> {
+    let _recorded = wf_test_support::events::record_if_asked()?;
     let suffix = NEXT_PATH.fetch_add(1, Ordering::SeqCst);
     let path =
         std::env::temp_dir().join(format!("wf-queue-node-{}-{suffix}-{tag}", unique_process()));

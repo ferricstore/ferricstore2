@@ -149,6 +149,9 @@ normal = []
 dev = []
 external_normal = [
   { name = "tempfile", version = "=3.27.0", features = [], default_features = true },
+  # ADR-018: a test process records `OpenRaft`'s events when asked.
+  { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
+  { name = "tracing-subscriber", version = "=0.3.23", features = ["fmt", "registry", "std"], default_features = false },
 ]
 
 [packages.wf-parity-tests]

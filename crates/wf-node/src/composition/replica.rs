@@ -161,7 +161,9 @@ impl QueueNode {
             router: Arc::downgrade(&started.router),
             role,
         });
-        let runtime = supervision::runtime("wf-group").ok_or(NodeError::Thread)?;
+        // Named for its member, so an event says which member emitted it.
+        let runtime =
+            supervision::runtime(&format!("wf-group-{}", replica.id)).ok_or(NodeError::Thread)?;
         let member = MemberConfig {
             id: replica.id,
             peers: replica.peers,

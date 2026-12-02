@@ -14,8 +14,10 @@ mod suite;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// A multi-thread Tokio runtime for `OpenRaft`.
+/// A multi-thread Tokio runtime for `OpenRaft`; the test process records
+/// its events when asked (`WF_TEST_EVENTS`).
 fn runtime() -> TestResult<tokio::runtime::Runtime> {
+    let _recorded = wf_test_support::events::record_if_asked()?;
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_time()

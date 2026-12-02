@@ -59,6 +59,10 @@ mimalloc = { version = "=0.1.52", default-features = false }
 futures-util = { version = "=0.3.34", default-features = false }
 openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "rt-multi-thread", "sync"] }
+# ADR-018: a test process records OpenRaft's events when asked
+# (wf-test-support only; the same tracing OpenRaft emits them through).
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "registry", "std"] }
 redb = { version = "=4.4.0", git = "https://github.com/cberner/redb", rev = "7061f7e60d4573311c0636e161d417b93e9fd2b1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
