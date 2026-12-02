@@ -71,7 +71,7 @@ nextest shows for a failed test. They include `OpenRaft`'s elections, votes
 and leader changes. Each line names its thread; a member's runtime threads are
 `wf-group-<id>`. A thread of the recording's own writes the file: written
 from the members' threads, it slowed them past their leases under stress.
-The test's own thread waits as it ends, up to ten seconds, until the lines
+The test's own thread waits as it ends, up to thirty seconds, until the lines
 queued before then are written, so a failed test's file keeps its last
 events.
 Under `cargo test` a binary's tests share one process and so one file; run

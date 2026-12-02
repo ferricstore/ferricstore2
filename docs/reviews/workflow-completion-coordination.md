@@ -69426,3 +69426,43 @@ write was lost. The `cluster` failure ("members did not apply 63") is a
 wait as well. The consensus group tests run their members on one
 runtime, so their lines name no member, only `OpenRaft`'s own ids where
 it writes them.
+
+### Why a saved vote took seconds under stress (2 Dec)
+
+Timed with a temporary patch, not kept: each durable wait (vote, voter
+mark, truncation) as the time behind the writer's earlier steps and its
+own write and sync, every writer cycle's write and sync, and segment
+removals, recorded through `WF_TEST_EVENTS`, once with the replica tests
+one at a time and once in the full stress run of 11ebe4f (look 6,
+liveness 948).
+
+Alone, a vote is saved in 7.9 ms (p50; p99 16.5, max 27), nearly all of
+it its own write and `F_FULLFSYNC`. Under stress it took 304 ms at p50,
+782 at p90, 1.6 s at p99 and 7.8 s at most; a quarter of the 196,000
+saves took 500 ms or more, the shortest election timeout. A vote does
+not wait behind batched appends: its time behind earlier steps is 0.0 ms
+at p50 and 0.4 at p90 (417 at p99; a segment removal accounts for 41 of
+the 6,220 waits over 100 ms). Its own cycle is the time, about half the
+write of its 46 bytes (p50 120 ms, p99 1.0 s) and half the sync (127 ms,
+1.1 s). Between 350 and 1,080 logs synced in each minute, one for every
+member of every running test, and the disk finished at least 350 syncs
+a second among them (the count misses each log's last 2 s). Votes were
+up to a third of those syncs: a test saved
+47 votes under stress and 11 alone, since every round a slow vote loses
+starts another.
+
+The write waits because it grows the segment file. Measured apart (N
+processes each writing 46 bytes and syncing their own file with
+`F_FULLFSYNC`, 8 s, two rounds): with 64, an append waited 31 to 33 ms
+at p50 (220 at p99) and the disk finished 556 to 590 cycles a second;
+writing into space set aside beforehand waited 0.0 ms (0.3 to 0.5 at
+p99) and the disk finished 826 to 958. With 256: 35 to 37 ms against
+0.0, and 1,586 to 1,732 cycles a second against 2,468 to 2,523. With one
+process both take 4.2 ms a cycle, as a node on its own disk does, where
+a vote costs a sync or two.
+
+So the look failures left, `peer.rs:367` (4 in this run, a 5 s window
+for a vote) and `cluster`'s "members did not apply" (2), are the disk's
+syncs shared among some 700 logs, not a core held past its own sync.
+Nothing changed but `docs/development.md`, which said a recorded test's
+thread waits up to ten seconds; it waits thirty since 38e41ba.
