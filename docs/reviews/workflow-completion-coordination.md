@@ -69590,3 +69590,19 @@ creation does. Positioned writes use `std::os::unix::fs::FileExt`, which
 `read_at` already used; Linux and macOS are measured separately above,
 and the Linux numbers are from Linux kernels (Docker's VM; GitHub's
 runner in ADR-027), not native hardware here.
+
+### pin-project-lite 0.2.19: every earlier version yanked (2 Dec)
+
+The gate of 50ee94a (segments set their space aside) failed on both
+hosts in `wf-architecture-tests`' `visibility` test, before reaching
+anything that change touches: its fixture crate resolves a fresh
+lockfile offline, and `pin-project-lite` (Tokio's dependency) 0.2.17,
+the workspace's pin, had been yanked, as had 0.2.14 to 0.2.18; 0.2.19
+was published on 2 Dec. So main fails the same way once the index knows
+the yanks, and `deny.toml` denies yanked crates. `Cargo.lock` now pins
+0.2.19 (`cargo update -p pin-project-lite --precise 0.2.19`), within
+Tokio's `^0.2.11`; a transitive patch version, so no ADR.
+
+RED: the `visibility` test on the old lock with a fresh index ("version
+0.2.17 is yanked"). After: it passes, the workspace checks with every
+target, and cargo-deny reports advisories, bans, licenses and sources ok.
