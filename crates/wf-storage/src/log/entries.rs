@@ -8,10 +8,11 @@
 //! Opening replays them in order from the highest purge: an older purge's
 //! mark can outlive the entries after it, which a later purge removed with
 //! their segments. Appends report durability through a
-//! completion called by the notifier thread; truncations, votes, purges and
-//! the mark return once durable. A purge also removes the segments before
-//! the oldest kept entry, after writing the vote, the mark and the purge
-//! again so they outlive those segments. Entries since the last purge
+//! completion called by the notifier thread; truncations, votes and the
+//! mark return once durable. A purge returns at once, and once it is
+//! durable the notifier thread removes the segments before the oldest kept
+//! entry: the purge writes the vote, the mark and the purge again so they
+//! outlive those segments. Entries since the last purge
 //! are kept for readers: the newest in memory up to a window, the rest read
 //! back from their blocks (ADR-024, [`kept`]).
 
@@ -340,11 +341,17 @@ impl EntryLog {
         Ok(())
     }
 
-    /// Drops the entries up to `upto` and removes the segments that hold
-    /// only those; returns once durable.
+    /// Drops the entries up to `upto` at once and, once that is durable,
+    /// removes the segments that hold only those, on the notifier thread:
+    /// a purge never waits for the disk. `OpenRaft` purges on the member's
+    /// core and asks only that a purge leaves no hole; one that waited for
+    /// its sync stopped the member's heartbeats for as long as the disk
+    /// took. Its record is in order with every later change at once, so a
+    /// vote saved after it outlives it; until it is durable a restart finds
+    /// the entries again, behind the snapshot that let them go.
     ///
     /// # Errors
-    /// The group log's refusals.
+    /// The group log's refusals of the purge's record.
     pub fn purge(&self, upto: EntryId) -> Result<(), EntryLogError> {
         let vote = self.vote();
         let mut records = vec![codec::purge(upto)];
@@ -352,7 +359,7 @@ impl EntryLog {
         records.extend(self.voter().then(codec::voter));
         // The markers land in this segment or a later one.
         let markers = self.log.current_segment();
-        self.write_durably(records)?;
+        let sequence = self.log.append_batch(records)?;
         let keep_from = {
             let mut state = self.state();
             state.purge(upto);
@@ -361,7 +368,19 @@ impl EntryLog {
                 .front()
                 .map_or(markers, |kept| kept.segment.min(markers))
         };
-        self.log.remove_before(keep_from)?;
+        let log = Arc::clone(&self.log);
+        self.notifier.notify(
+            sequence,
+            Box::new(move |durable| {
+                // Not an entry: nothing reads it back.
+                let _position = log.position(sequence);
+                // A removal that fails leaves valid segments, which the
+                // next purge removes; a closed log removes none.
+                if durable.is_ok() {
+                    let _removed = log.remove_before(keep_from);
+                }
+            }),
+        );
         Ok(())
     }
 

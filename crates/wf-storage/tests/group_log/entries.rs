@@ -99,7 +99,13 @@ fn a_purge_removes_whole_segments_and_keeps_the_vote() -> TestResult {
         }
         let before = std::fs::read_dir(&path)?.count();
         log.purge(id(1, 30))?;
-        let after = std::fs::read_dir(&path)?.count();
+        // The segments go once the purge is durable, off this thread.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut after = std::fs::read_dir(&path)?.count();
+        while after >= before && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after = std::fs::read_dir(&path)?.count();
+        }
         assert!(after < before, "{before} segments, then {after}");
         assert_eq!(log.bounds(), (Some(id(1, 30)), Some(id(1, 39))));
         assert_eq!(kept(&log, 0..31), Vec::new());

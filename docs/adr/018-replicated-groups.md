@@ -161,7 +161,15 @@ machine's cores.
    members for a newer snapshot than its own, at most at its applied
    position (peer kind 7), keeps the first one offered as its own (saved,
    sent to members its log no longer reaches, and restored from at
-   restart) and drops its log behind it as a follower does. A member
+   restart) and drops its log behind it as a follower does. A purge of
+   the entry log never waits for the disk (2 Dec): `OpenRaft` purges on
+   the member's core, and a purge that returned once durable held the
+   core for its sync, which took up to 3.6 s under the stress run's load,
+   so a leader purging behind its snapshot sent no heartbeat past its
+   lease and a follower took over, losing the leader's rounds in flight.
+   The purge is in order with every later change at once, and the
+   segments behind it go on the entry log's notifier thread once it is
+   durable. A member
    adopts one snapshot at a time and never one older than the snapshot it
    holds (1 Dec): a follower's build may end after the member installed a
    newer snapshot from the leader and purged its log behind it (`OpenRaft`

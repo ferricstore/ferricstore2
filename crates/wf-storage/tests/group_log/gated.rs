@@ -187,3 +187,23 @@ pub(super) fn open_gated(path: &Path, gate: &Arc<Gate>) -> TestResult<Arc<GroupL
     };
     Ok(Arc::new(GroupLog::open_with(Arc::new(storage), LIMITS)?.0))
 }
+
+/// An entry log over gated storage whose segments hold `segment_bytes`.
+pub(super) fn open_gated_entries(
+    path: &Path,
+    gate: &Arc<Gate>,
+    segment_bytes: u64,
+) -> TestResult<wf_storage::log::EntryLog> {
+    let storage = GatedStorage {
+        inner: DirectoryStorage::open(path)?,
+        gate: Arc::clone(gate),
+    };
+    let limits = GroupLogLimits {
+        max_segment_bytes: segment_bytes,
+        ..GroupLogLimits::default()
+    };
+    Ok(wf_storage::log::EntryLog::open_with(
+        Arc::new(storage),
+        limits,
+    )?)
+}

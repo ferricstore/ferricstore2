@@ -96,7 +96,10 @@ pub trait ConsensusLog: Send + Sync {
     /// The storage's refusal or failure.
     fn truncate_after(&self, after: Option<u64>) -> Result<(), ConsensusLogError>;
 
-    /// Drops the entries up to `upto`; returns once durable.
+    /// Drops the entries up to `upto` at once, in order with every later
+    /// change; it need not be durable when it returns (a restart before it
+    /// is may find those entries again), so it never holds the caller on
+    /// the disk.
     ///
     /// # Errors
     /// The storage's refusal or failure.

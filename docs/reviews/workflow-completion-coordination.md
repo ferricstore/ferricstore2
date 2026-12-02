@@ -69233,3 +69233,60 @@ those members so much that 134 of its 160 runs elected no leader in 20 s
 nothing of that test. The next run records `OpenRaft`'s events for every
 replica test with debug and trace compiled out and a filter decided once
 per callsite, to keep that cost small; the run shows whether it did.
+
+### Why a leader lost its rounds to an election: its purge held the core (2 Dec)
+
+The lost round refused as `NotLeader` (once in each stress run since
+1 Dec, in `replica_frames` and `replica_parts`) is explained. With
+`OpenRaft`'s info events and the time of each of the log store's
+blocking calls recorded (temporary instrumentation, not committed), the
+run of a250cae had five such lost rounds, and in each one a purge held a
+member's core for 1.3 to 3.6 s, the leader's own among them, right
+before both members saved new votes. In copy 12 the leader (member 1)
+purged for 2.2 s (23:57:11.2 to 13.3) and both members voted within the
+next 1.5 s. `OpenRaft` awaits `purge` on the member's core, and the entry
+log's purge returned only once its record was durable: under the stress
+run's disk load a sync took seconds, the leader's core sent no heartbeat
+and counted no answer for longer than its 1 s lease, the follower stood
+once it heard nothing, and the leader, its lease gone, granted the vote,
+so its rounds in flight were refused as `NotLeader` and it stopped (status
+75 in the binary). Votes waited as long (`save_vote` 0.1 to 2 s), but a
+vote is saved in an election already under way.
+
+`OpenRaft` asks of a purge only that it leaves no hole. The entry log's
+purge now appends its record (the purge, the vote and the voter mark)
+and drops the entries in memory at once, and returns; the notifier thread
+waits for that record to be durable and then removes the segments before
+the oldest kept entry (the writer removes them only after every earlier
+append is durable, as before). The record is in order with every later
+change at once, so a vote saved after the purge outlives it; a restart
+before it is durable finds the purged entries again, behind the snapshot
+that let them go, which a purge that never happened leaves too. The port
+(`ConsensusLog::purge`) says so. RED:
+`entries_purge::a_purge_returns_before_its_sync_and_its_segments_go_once_durable`
+holds the log's syncs and expects the purge to return within 2 s: it did
+not return until the sync was let go. The test also checks that the
+segments stay until the purge is durable, go after, and that a vote saved
+after it is the one a reopen finds.
+`entries::a_purge_removes_whole_segments_and_keeps_the_vote` counted the
+segments as the purge returned; it now waits up to 5 s for them to go,
+as removal happens off the caller's thread.
+
+Design review (AGENTS.md, done here): the removal runs on the notifier
+thread, so the completions of appends queued behind it wait for it (a
+removal of whole segments, after the syncs they wait for anyway) rather
+than the core; a removal that fails leaves valid segments for the next
+purge, as before; a closed log refuses the record, so the purge fails as
+before, and removes nothing once closed. Truncations and votes still
+return once durable: a vote must be, and a truncation happens only when a
+follower's log conflicts with its leader's.
+
+The instrumentation's cost was measured on the way: a test process that
+wrote `OpenRaft`'s events to a file from the member's threads (even info
+only, with debug and trace compiled out) slowed so much that most replica
+tests elected no leader in 20 s (1,917 waits ran out in one run), because
+each write waited tens of milliseconds behind the other processes'
+syncs. Written from a thread of their own, no test failed that way again
+(842 waits ran out in that run, under heavier load than the earlier
+ones: the consensus tests, which record nothing, ran out three to ten
+times as often as before).

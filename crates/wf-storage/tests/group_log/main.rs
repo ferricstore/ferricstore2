@@ -18,6 +18,7 @@ mod concurrency;
 mod crash;
 mod entries;
 mod entries_on_disk;
+mod entries_purge;
 mod faults;
 mod gated;
 mod recovery;
