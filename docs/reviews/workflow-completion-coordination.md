@@ -69347,3 +69347,54 @@ process per test, as the stress run does. The writer's channel is
 unbounded: a recorded test holds its lines until the writer catches up,
 which is test memory only. Nothing in a production build installs a
 subscriber, so a node's events go nowhere, as before.
+
+### A failed test's last events are kept; what the stress runs of 1d4bec0 showed (2 Dec)
+
+The recording lost a failed test's last events: its process exits once
+the test's thread ended, and lines still queued for the writer thread
+went with it. A test that queued 20,000 lines and failed left 12,635 in
+its file. In the recorded stress run below, the file of a `peer` failure
+stops at the first member's stop, 12 s before the test failed, though
+the test stopped and started members after it (each an info event): the
+writer had fallen that far behind. The `replica_reads` file stops 8 s
+before its failure. A thread that asks for the recording (the test's
+own: `directory`, `runtime`) now holds a waiter that, as the thread
+ends, sends a marker after its lines and waits for the writer to answer
+it, at most 30 s (a stalled disk holds a failed test no longer). libtest
+joins a test's thread before it reports, so the lines are written before
+the process exits. And the writer takes everything queued while it
+wrote into one write (at most 4,096 lines), so it falls behind less:
+each write waits behind the other processes' syncs. RED:
+`events::tests::a_thread_that_asked_ends_once_its_lines_are_written`
+writes through a writer that takes 1 ms a write; the thread that queued
+100 lines ended with none written. A test that queued 20,000 lines and
+failed now leaves all 20,000.
+
+Design review (AGENTS.md, done here): new are `Message` (a line or a
+waiter's marker, in one queue so the marker follows the lines before it),
+`Drain` (the waiter, in a thread local of the thread that asked, so the
+members' threads never wait) and the module's unit tests beside it
+(`events/tests.rs`). A waiter's drop cannot panic: a writer that is gone
+refuses the marker, and the wait is bounded. A batch is at most 4,096
+lines, so a writer that falls behind still writes as it goes.
+
+The stress runs of 1d4bec0. With nothing recorded (the change records
+nothing then; it names the group's runtime threads): look 5, liveness
+483, harness 0, at load 5 rising to 13 (the run of 0424483: 0, 300 and
+0, load 5 to 10). The five are the two kinds the entry above said did
+not show again: `replica_reads` refused a follower's read as `Reroute`
+(3) and `peer` saw no vote within 5 s once every member had answered, at
+`peer.rs:367` (2). They are not new with this change, which alters
+nothing the members do. Recorded, the replica reads and the consensus
+tests alone: look 0, liveness 4; the full set: look 5, liveness 1,002
+(recording costs the members time), the same two kinds plus `cluster`'s
+floor of 30 acknowledged writes under loss (25 and 28; every safety
+check before it held). The recorded `replica_reads` failure shows no
+election: member 1 led from the start, its heartbeats and replication to
+both followers missed their deadlines from 2 s after it was elected, no
+vote changed after, and the follower's read was refused about 8 s later,
+which is the reader's ask for the leader's read index (2 s, asked twice)
+or its wait to apply (5 s) running out. The refusal is the safe answer;
+the test asks for an answer at once. The `peer` files lost their ends,
+as above; with the waiter, the next recorded run keeps them.
+

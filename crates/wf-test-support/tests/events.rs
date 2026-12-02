@@ -4,48 +4,49 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
-use std::time::{Duration, Instant};
-
 use wf_test_support::events::record_in;
 use wf_test_support::resources::TestResources;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// The file at `path` once it holds `wanted`.
-fn once_written(path: &Path, wanted: &str) -> TestResult<String> {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        let text = std::fs::read_to_string(path)?;
-        if text.contains(wanted) {
-            return Ok(text);
-        }
-        if Instant::now() > until {
-            return Err(format!("{} never held {wanted:?}: {text:?}", path.display()).into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
+/// How many events the emitting thread sends.
+const EVENTS: usize = 10_000;
 
 /// `OpenRaft`'s info events reach the file with the thread that emitted
-/// them (a group's runtime thread names its member); its debug events are
-/// not even enabled, so its spans cost what they cost unrecorded; a second
-/// call in the process records nothing more.
+/// them (a group's runtime thread names its member), every one of them by
+/// the time a thread that asked for the recording ends: a failed test's
+/// process exits once its thread ended, and lines still queued were lost.
+/// Its debug events are not even enabled, so its spans cost what they cost
+/// unrecorded; a second recording makes no second file.
 #[test]
 fn a_recorded_process_writes_info_events_with_their_thread() -> TestResult {
     let root = TestResources::new()?;
     let path = record_in(root.path())?.ok_or("the process was not recorded")?;
+    let directory = root.path().to_path_buf();
     std::thread::Builder::new()
         .name("wf-group-3".to_owned())
-        .spawn(|| {
+        .spawn(move || -> std::io::Result<Option<std::path::PathBuf>> {
+            let again = record_in(&directory)?;
             tracing::debug!(target: "openraft", "a debug event");
-            tracing::info!(target: "openraft", "an election");
+            for round in 0..EVENTS {
+                tracing::info!(target: "openraft", round, "an election");
+            }
+            Ok(again)
         })?
         .join()
-        .map_err(|_| "the emitting thread failed")?;
-    let text = once_written(&path, "an election")?;
-    assert!(text.contains("wf-group-3"), "{text}");
-    assert!(!text.contains("a debug event"), "{text}");
+        .map_err(|_| "the emitting thread failed")??;
+    // What the file held as the thread ended, not what the writer adds
+    // while it is read.
+    let ended = usize::try_from(std::fs::metadata(&path)?.len())?;
+    let bytes = std::fs::read(&path)?;
+    let text = String::from_utf8_lossy(bytes.get(..ended).unwrap_or(&bytes));
+    assert_eq!(text.matches("an election").count(), EVENTS);
+    assert!(
+        text.contains("wf-group-3"),
+        "{}",
+        text.lines().next().unwrap_or("")
+    );
+    assert!(!text.contains("a debug event"));
     assert!(!tracing::enabled!(target: "openraft", tracing::Level::DEBUG));
     let again = TestResources::new()?;
     assert_eq!(record_in(again.path())?, None);
