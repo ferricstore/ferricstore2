@@ -107,6 +107,9 @@ impl SegmentStorage for GatedStorage {
     fn remove(&self, segment: u64) -> io::Result<()> {
         self.inner.remove(segment)
     }
+    fn exclusive(&self) -> io::Result<Box<dyn Send>> {
+        self.inner.exclusive()
+    }
 }
 
 impl SegmentWriter for GatedWriter {
@@ -116,6 +119,9 @@ impl SegmentWriter for GatedWriter {
     fn sync(&mut self) -> io::Result<()> {
         self.gate.sync();
         self.inner.sync()
+    }
+    fn seal(&mut self) -> io::Result<()> {
+        self.inner.seal()
     }
 }
 

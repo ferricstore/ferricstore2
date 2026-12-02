@@ -111,18 +111,23 @@ fn records_the_snapshot_holds_are_skipped_when_old_segments_survive() -> TestRes
     std::fs::create_dir(&saved)?;
     let held = {
         let node = open_with(&directory, small(4, 0))?;
-        let held = busy_node(&node)?;
-        for segment in files(&directory.join("log"), ".wfgl")? {
-            std::fs::copy(&segment, saved.join(segment.file_name().ok_or("name")?))?;
-        }
+        busy_node(&node)?
+    };
+    // Copied once the node closed cleanly: each segment then holds its
+    // blocks only, as one a rotation moved past does, not the zeros the
+    // newest sets aside while it runs (ADR-027).
+    for segment in files(&directory.join("log"), ".wfgl")? {
+        std::fs::copy(&segment, saved.join(segment.file_name().ok_or("name")?))?;
+    }
+    {
+        let node = open_with(&directory, small(4, 0))?;
         node.snapshot()?;
         assert!(
             create(&node, &refs(&ids("late", 10)))?
                 .iter()
                 .all(Result::is_ok)
         );
-        held
-    };
+    }
     let mut restored = 0;
     for segment in files(&saved, ".wfgl")? {
         let back = directory

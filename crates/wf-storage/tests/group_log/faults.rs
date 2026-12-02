@@ -83,6 +83,9 @@ impl SegmentStorage for FaultyStorage {
         }
         self.inner.remove(segment)
     }
+    fn exclusive(&self) -> io::Result<Box<dyn Send>> {
+        self.inner.exclusive()
+    }
 }
 
 impl SegmentWriter for FaultyWriter {
@@ -100,6 +103,9 @@ impl SegmentWriter for FaultyWriter {
             return Err(injected("sync"));
         }
         self.inner.sync()
+    }
+    fn seal(&mut self) -> io::Result<()> {
+        self.inner.seal()
     }
 }
 

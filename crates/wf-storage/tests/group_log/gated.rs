@@ -152,6 +152,9 @@ impl SegmentStorage for GatedStorage {
     fn remove(&self, segment: u64) -> io::Result<()> {
         self.inner.remove(segment)
     }
+    fn exclusive(&self) -> io::Result<Box<dyn Send>> {
+        self.inner.exclusive()
+    }
 }
 
 impl SegmentWriter for GatedWriter {
@@ -161,6 +164,9 @@ impl SegmentWriter for GatedWriter {
     fn sync(&mut self) -> io::Result<()> {
         self.gate.sync()?;
         self.inner.sync()
+    }
+    fn seal(&mut self) -> io::Result<()> {
+        self.inner.seal()
     }
 }
 
@@ -181,11 +187,20 @@ pub(super) const LIMITS: GroupLogLimits = GroupLogLimits {
 };
 
 pub(super) fn open_gated(path: &Path, gate: &Arc<Gate>) -> TestResult<Arc<GroupLog>> {
+    open_gated_with(path, gate, LIMITS)
+}
+
+/// A log over gated storage with `limits`.
+pub(super) fn open_gated_with(
+    path: &Path,
+    gate: &Arc<Gate>,
+    limits: GroupLogLimits,
+) -> TestResult<Arc<GroupLog>> {
     let storage = GatedStorage {
         inner: DirectoryStorage::open(path)?,
         gate: Arc::clone(gate),
     };
-    Ok(Arc::new(GroupLog::open_with(Arc::new(storage), LIMITS)?.0))
+    Ok(Arc::new(GroupLog::open_with(Arc::new(storage), limits)?.0))
 }
 
 /// An entry log over gated storage whose segments hold `segment_bytes`.

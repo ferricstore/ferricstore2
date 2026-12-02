@@ -3,19 +3,19 @@
 //! Appenders queue items under one lock and wake the writer; while the queued
 //! records hold the byte limit or more, an appender waits for the writer to
 //! take them (ADR-017). The writer takes everything queued and handles it in
-//! order: consecutive batches are written
-//! with one write and one sync, a rotation starts a new segment after the
-//! earlier batches are durable, and a removal deletes segments before a
-//! checkpoint. After each step it publishes the last sequence handled; waiters
-//! block on that. A failed write, sync or segment creation is published once
-//! and stops the writer, and later appends are refused. A failed removal is
-//! reported to its caller only: the extra segments are still valid.
+//! order: consecutive batches are written with one write and one sync, a
+//! rotation starts a new segment after the earlier batches are durable, and
+//! a removal deletes segments before a checkpoint. After each step it
+//! publishes the last sequence handled; waiters block on that. A failed
+//! write, sync or segment creation is published once and stops the writer,
+//! and later appends are refused. A failed removal is reported to its caller
+//! only: the extra segments are still valid.
 //!
-//! Dropping the log lets the writer handle what is queued, then stop.
-//! Closing it (its owner stopping) is final at once: queued items are
-//! dropped unwritten, appenders and waiters are refused, and the writer
-//! stops before its next write, rotation or removal; only a write already
-//! under way finishes.
+//! Dropping the log lets the writer handle what is queued, give back the
+//! space set aside after the appends, then stop. Closing it (its owner
+//! stopping) is final at once: queued items are dropped unwritten,
+//! appenders and waiters are refused, and the writer stops before its next
+//! write, rotation or removal; only a write already under way finishes.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -260,6 +260,7 @@ pub(super) struct Writer {
     pub(super) oldest: u64,
     pub(super) max_block_bytes: usize,
     pub(super) max_segment_bytes: u64,
+    pub(super) _held: Box<dyn Send>,
 }
 
 impl Writer {
@@ -269,6 +270,7 @@ impl Writer {
             .segment
             .checked_add(1)
             .ok_or(GroupLogError::Uncertain)?;
+        self.current.seal().map_err(|_| GroupLogError::Uncertain)?;
         self.current = self
             .storage
             .create(next)
@@ -286,7 +288,7 @@ impl Writer {
         (batches, sequences): (&[Vec<Vec<u8>>], &[u64]),
     ) -> Result<(), GroupLogError> {
         shared.open()?;
-        let (bytes, placed) = block::encode(batches, self.max_block_bytes)?;
+        let (mut bytes, mut placed) = block::encode(batches, self.max_block_bytes, self.length)?;
         let added = u64::try_from(bytes.len()).map_err(|_| GroupLogError::TooLarge)?;
         let grown = self
             .length
@@ -294,11 +296,13 @@ impl Writer {
             .ok_or(GroupLogError::TooLarge)?;
         if self.length > 0 && grown > self.max_segment_bytes {
             self.rotate(shared)?;
+            (bytes, placed) = block::encode(batches, self.max_block_bytes, 0)?;
         }
         self.current
             .append(&bytes)
-            .and_then(|()| self.current.sync())
             .map_err(|_| GroupLogError::Uncertain)?;
+        shared.open()?; // Closed meanwhile: never acknowledged, so no sync.
+        self.current.sync().map_err(|_| GroupLogError::Uncertain)?;
         shared
             .positions
             .record(sequences, &placed, (self.segment, self.length));
@@ -382,14 +386,14 @@ pub(super) fn spawn(shared: Arc<Shared>, writer: Writer) -> Result<JoinHandle<()
 fn run(shared: &Shared, mut writer: Writer) {
     loop {
         let (items, closing) = shared.take();
-        if items.is_empty() {
-            return;
-        }
         if let Err(failure) = writer.handle(shared, items) {
             shared.fail(failure);
             return;
         }
         if closing {
+            if shared.open().is_ok() {
+                let _sealed = writer.current.seal();
+            }
             return;
         }
     }

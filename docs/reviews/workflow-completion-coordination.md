@@ -69466,3 +69466,127 @@ for a vote) and `cluster`'s "members did not apply" (2), are the disk's
 syncs shared among some 700 logs, not a core held past its own sync.
 Nothing changed but `docs/development.md`, which said a recorded test's
 thread waits up to ten seconds; it waits thirty since 38e41ba.
+
+### Log segments set their space aside (2 Dec)
+
+The vote timing above found half of a saved vote's time under stress in
+the write of its 46 bytes, which grew the segment file. On Linux a data
+sync that changes a file's length also commits the journal. Measured
+apart first (the user: measure on Linux, build it if it helps there):
+zeros written ahead of the appends made a write and its sync 2 to 3
+times faster for one process on ext4, on GitHub's runner and in Docker's
+VM, and kept macOS writes from waiting under many processes' syncs
+(ADR-027 has the table).
+
+ADR-027: a segment writes zeros after a write that grows its file (as
+many bytes as it holds, 64 KiB to 1 MiB), and writes are positioned
+instead of appended, so later syncs change no length. Before the next
+segment is created, and as the log is dropped cleanly, the segment is cut
+to its last block and synced (`SegmentWriter::seal`), so only the last
+segment ever ends in zeros; a closed log leaves its segments as they are
+and the next open cuts the zeros with the torn tail. Writes into space
+already in the file reach the disk in any order, so block format 3
+carries the offset at which its write began: recovery cuts a bad block
+followed by a valid block of the same write, as a torn last write, and
+still refuses one followed by a later write's block. Format 2 logs are
+refused at open, as format 1 logs were.
+
+The first stress run of this change found a log refused at its next open
+(`cluster::loss_cuts_and_restarts_keep_every_acknowledged_write_once_everywhere`:
+`Log(Corrupt { segment: 0, offset: 2816 })`). A stopping member closes
+its log and the test reopens the directory at once; the closed log's
+writer still finishes the write in hand (ADR-018). Appended, those bytes
+could only land after the new log's; positioned, with the zeros after
+them, they land where the old writer meant them, over what the new log
+had cut and written. So an open now takes an exclusive lock on the
+directory's `lock` file (`SegmentStorage::exclusive`, `flock` through
+`File::try_lock`, waiting up to 60 s) before recovery reads anything,
+and the writer thread holds it until it stops; a closed writer also
+skips the sync of a write it will never acknowledge, so a reopen waits
+about one write. The same lock keeps two processes off one data
+directory.
+
+The node tests then showed two more consequences. Three tests measured
+what the node logged by summing the log files' lengths, which now count
+the zeros set aside (`log_growth::a_change_logs_about_one_payload...`
+failed: "the last ten changes logged 133336 bytes, the first ten 0");
+one helper in `queue_node/main.rs` now counts each file up to its last
+nonzero byte, for all three. And
+`snapshot::records_the_snapshot_holds_are_skipped_when_old_segments_survive`
+copied the live segments while the node ran, then restored those the
+snapshot removed: the copy of the newest segment kept its zeros, and
+restored as an earlier segment it was refused as damage. No crash leaves
+that (a segment is cut and synced before the next one is created), so
+recovery stays strict and the test copies the segments after closing the
+node cleanly, then reopens it to take the snapshot; its assertions are
+unchanged.
+
+Tests (RED first):
+`reserved::small_appends_leave_the_segment_length_alone` (the length
+after a small append is the length after the first; a clean close cuts
+nothing at the next open) failed with "append 1 grew the file";
+`reserved::a_last_write_missing_an_earlier_block_is_cut_not_refused`
+(two batches written as two blocks of one write over gated storage, the
+first block's bytes zeroed: the log opens with the earlier write only,
+and the next append follows the cut with no stale block returning)
+failed with `Corrupt { segment: 0, offset: 41 }`;
+`close::an_open_waits_for_a_closed_log_s_writer` (a closed log's writer
+held in its sync, a second open of the directory: it must not return
+until the writer is let go, then finds the held write) failed with
+"opened while the closed log's writer held its write". After: the
+`wf-storage`, `wf-node` and `wf-consensus` tests pass (1,427, with the
+snapshot test and the helper above), the `wf-storage` ones among them the crash tests (SIGKILL while
+appending and while rotating 1 KiB segments), the injected torn-write,
+sync, create and truncate faults, and the format-version refusal.
+
+A/B (`GroupLog::append` and `wait_durable` against 8514d1b, alternating,
+three rounds of 5 s; records a second; measured before the lock, which
+is taken at open, and the closed check before a sync, one atomic load):
+
+| | 8514d1b | this change |
+|---|---|---|
+| Linux ext4 (Docker's VM), 1 appender, 46 B | 1,921 to 3,454 | 6,082 to 8,558 |
+| same, 4 KiB | 1,775 to 2,662 | 7,189 to 8,610 |
+| same, 16 appenders on one log | 33,897 to 43,230 | 63,832 to 88,977 |
+| same, 16 processes each with a log | 13,135 to 13,697 | 18,677 to 22,278 |
+| macOS APFS, 1 appender, 46 B (p50 wait) | 4.16 to 4.48 ms | 4.14 to 4.34 ms |
+| same, 16 appenders on one log (10 s, four rounds) | 1,875 to 2,051 | 1,706 to 2,133 |
+| same, 16 processes (10 s, four rounds) | 433 to 475 | 683 to 727 |
+
+On Linux the p50 wait of one appender fell from 0.25 to 0.47 ms to 0.11
+to 0.15 ms, and its p99 from 0.8 to 2.9 ms to 0.19 to 0.36 ms. On macOS
+one process gains nothing (`F_FULLFSYNC` is the cost); with 16 processes
+the p50 wait fell from 28 to 33 ms to 13 to 18 ms. In 5 s runs the
+16-process p99 on macOS was worse (214 to 432 ms against 105 to 124),
+from the 16 first writes setting space aside together; in 10 s runs it
+was 104 to 122 ms against 91 to 254.
+
+Stress (16 copies x 10 rounds, every replica test), back to back with
+8514d1b at load 10 to 13: liveness 340 against 504. The consensus group
+tests (`cluster`, `peer`), which wait on elections and so on saved votes,
+failed 3 times against 144; the queue node's replica tests 337 against
+360. To look at: 4 against 1. Three are `replica_reads` follower reads
+refused with `Reroute` (a follower that knew no leader yet, or whose read
+index or apply wait ran out), a safe answer, the test's wait: 0 in
+8514d1b's run here, 0 to 3 in today's earlier runs of main. The fourth is
+a snapshot file missing as a round was written ("snapshot 162: No such
+file or directory"), seen on 29 Nov. 8514d1b's one was a round whose
+entry was not committed. The first run of this change, before the lock:
+liveness 357, look 7, among them the refused log above.
+
+Design review (AGENTS.md, done here): new are the test module
+`tests/group_log/reserved.rs`, the test helper `gated::open_gated_with`,
+the required trait methods `SegmentWriter::seal` and
+`SegmentStorage::exclusive` (required, so a wrapping storage cannot skip
+them: the three test wrappers forward them), the directory's `lock`
+file, the test helper `log_bytes` in `queue_node/main.rs` (it replaces
+three copies) and ADR-027. A write is acknowledged only after its sync,
+as before. What recovery may cut grows from the last block to the last
+write, the one write a crash can tear; a block of a later write after
+bad bytes still refuses. Stale blocks cannot come back after a cut, since recovery
+truncates the file there and the writer sets fresh zeros aside. A failed
+seal at rotation fences the log (`Uncertain`), as a failed segment
+creation does. Positioned writes use `std::os::unix::fs::FileExt`, which
+`read_at` already used; Linux and macOS are measured separately above,
+and the Linux numbers are from Linux kernels (Docker's VM; GitHub's
+runner in ADR-027), not native hardware here.

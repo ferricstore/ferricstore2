@@ -12,11 +12,15 @@
 //! deletes the older segments, oldest first, so a crash leaves only a missing
 //! prefix.
 //!
+//! A segment writes zeros ahead of its appends, so an append's sync changes
+//! no file length, and gives the space back before the next segment starts
+//! and as the log closes cleanly (ADR-027).
+//!
 //! Recovery keeps every complete block. A bad end of the last segment is a
-//! torn tail from the final unsynced write and is cut. Damage anywhere else, or
-//! a missing middle segment, refuses to open instead of dropping acknowledged
-//! records. A failed write, sync or segment creation fences the log until it
-//! is reopened.
+//! torn tail from the final unsynced write and is cut, with any space set
+//! aside after it. Damage anywhere else, or a missing middle segment, refuses
+//! to open instead of dropping acknowledged records. A failed write, sync or
+//! segment creation fences the log until it is reopened.
 
 mod block;
 mod positions;
@@ -77,7 +81,9 @@ pub struct Recovered {
     pub records: Vec<Vec<u8>>,
     /// Where each record is, by position in `records`.
     pub positions: Vec<Position>,
-    /// Bytes of torn tail cut from the end of the last segment.
+    /// Bytes cut from the end of the last segment: a torn tail, and the
+    /// space set aside after the appends when the log did not close
+    /// cleanly (ADR-027).
     pub truncated_bytes: u64,
     /// The segments present, oldest first.
     pub segments: Vec<u64>,
@@ -183,6 +189,11 @@ impl GroupLog {
         if !usable {
             return Err(GroupLogError::TooLarge);
         }
+        // Held by the writer thread, so a closed log's writer finishes its
+        // write in hand before this log reads or writes the segments.
+        let held = storage
+            .exclusive()
+            .map_err(|_| GroupLogError::Unavailable)?;
         let opened = recovery::recover(storage.as_ref(), limits.max_block_bytes)?;
         let (Some(&oldest), Some(&segment)) = (opened.segments.first(), opened.segments.last())
         else {
@@ -196,6 +207,7 @@ impl GroupLog {
             oldest,
             max_block_bytes: limits.max_block_bytes,
             max_segment_bytes: limits.max_segment_bytes,
+            _held: held,
         };
         let shared = Arc::new(Shared::new(segment, limits.max_queued_bytes));
         let handle = writer::spawn(Arc::clone(&shared), writer)?;

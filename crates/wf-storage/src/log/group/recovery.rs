@@ -1,7 +1,10 @@
 //! Opening the group log: every segment is read in order. Segment numbers
 //! must be contiguous; removed checkpoints leave only a missing prefix. Only
-//! the last segment may end in a torn tail, which is cut; damage anywhere
-//! else refuses to open.
+//! the last segment may end in a torn tail, which is cut: the last write's
+//! blocks reach the disk in any order, so a block of that write after a bad
+//! one is part of the tail (ADR-027). Damage anywhere else refuses to open.
+//! The cut also removes the space set aside after the appends, so the
+//! writer continues from the last whole block.
 
 use super::storage::{SegmentStorage, SegmentWriter};
 use super::{GroupLogError, Position, block};

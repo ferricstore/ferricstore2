@@ -1,21 +1,24 @@
 //! Block framing for the group log.
 //!
-//! A block is a 24-byte header followed by its payload. The header is the
-//! magic `FWGL`, format version `2`, three zero bytes, the payload length
-//! `u32`, the record count `u32`, the CRC32 (IEEE) of those 16 header bytes
-//! and the payload, and four zero bytes. The payload is each record as a
-//! `u32` length and its bytes. Integers are big-endian.
+//! A block is a 32-byte header followed by its payload. The header is the
+//! magic `FWGL`, format version `3`, three zero bytes, the payload length
+//! `u32`, the record count `u32`, the offset in its segment where the write
+//! that holds the block began `u64`, the CRC32 (IEEE) of those 24 header
+//! bytes and the payload, and four zero bytes. The payload is each record
+//! as a `u32` length and its bytes. Integers are big-endian.
 //!
 //! Version 1 sealed blocks with SHA-256; the checksum only has to catch torn
 //! and damaged writes, which CRC32 does at a fraction of the cost (ADR-015).
-//! A block header of another version is never this writer's torn write,
-//! so recovery refuses it instead of cutting it.
+//! Version 2 had no write's offset: written into space set aside, a write's
+//! blocks reach the disk in any order, and the offset tells a torn last
+//! write from damage (ADR-027). A block header of another version is never
+//! this writer's torn write, so recovery refuses it instead of cutting it.
 
 use super::GroupLogError;
 
 const MAGIC: [u8; 4] = *b"FWGL";
-const VERSION: u8 = 2;
-const FIELDS_BYTES: usize = 16;
+const VERSION: u8 = 3;
+const FIELDS_BYTES: usize = 24;
 const CHECKSUM_BYTES: usize = 8;
 const HEADER_BYTES: usize = FIELDS_BYTES + CHECKSUM_BYTES;
 const RECORD_PREFIX_BYTES: usize = 4;
@@ -37,12 +40,14 @@ fn payload_bytes(lengths: &[usize]) -> Option<usize> {
 /// bytes, and the record's index in the block.
 pub(super) type Placed = (usize, u32);
 
-/// Encodes queued batches as consecutive blocks, packing whole batches into
-/// each block up to `max_block_bytes`, and where each batch went. Records
-/// are copied once, straight into the output.
+/// Encodes queued batches as consecutive blocks of one write that begins at
+/// `write_start` in its segment, packing whole batches into each block up
+/// to `max_block_bytes`, and where each batch went. Records are copied
+/// once, straight into the output.
 pub(super) fn encode(
     batches: &[Vec<Vec<u8>>],
     max_block_bytes: usize,
+    write_start: u64,
 ) -> Result<(Vec<u8>, Vec<Placed>), GroupLogError> {
     let mut sizes = Vec::new();
     let mut block_bytes = HEADER_BYTES;
@@ -92,7 +97,7 @@ pub(super) fn encode(
             taken = taken.checked_add(length).ok_or(GroupLogError::TooLarge)?;
             next_batch = batch_starts.next();
         }
-        push_block(all.by_ref().take(count), count, &mut out)?;
+        push_block(all.by_ref().take(count), (count, write_start), &mut out)?;
     }
     Ok((out, placed))
 }
@@ -115,14 +120,14 @@ pub(super) const BLOCK_HEADER_BYTES: usize = HEADER_BYTES;
 /// The records of the whole valid block `bytes`; `None` when it is not one.
 pub(super) fn read(bytes: &[u8], max_block_bytes: usize) -> Option<Vec<Vec<u8>>> {
     match block(bytes, max_block_bytes) {
-        Ok((records, size)) if size == bytes.len() => Some(records),
+        Ok((records, size, _)) if size == bytes.len() => Some(records),
         _ => None,
     }
 }
 
 fn push_block<'a>(
     records: impl Iterator<Item = &'a Vec<u8>>,
-    count: usize,
+    (count, write_start): (usize, u64),
     out: &mut Vec<u8>,
 ) -> Result<(), GroupLogError> {
     let start = out.len();
@@ -148,7 +153,8 @@ fn push_block<'a>(
         .into_iter()
         .chain([VERSION, 0, 0, 0])
         .chain(payload_length.to_be_bytes())
-        .chain(count.to_be_bytes());
+        .chain(count.to_be_bytes())
+        .chain(write_start.to_be_bytes());
     let block = out.get_mut(start..).ok_or(GroupLogError::TooLarge)?;
     for (slot, byte) in block.iter_mut().zip(header) {
         *slot = byte;
@@ -172,22 +178,23 @@ fn crc(fields: &[u8], payload: &[u8]) -> u32 {
 /// and its index in the block), and the length of the valid prefix.
 pub(super) type Scanned = (Vec<Vec<u8>>, Vec<Placed>, usize);
 
-/// Recovers every complete block from `bytes`; bytes after the valid prefix
-/// are a torn tail.
+/// Recovers every complete block from `bytes`, one segment; the bytes
+/// after the valid prefix are a torn tail: the rest of the last write,
+/// whose blocks reach the disk in any order, and space set aside after it.
 ///
 /// # Errors
-/// The offset of a damaged block that precedes a valid one, or of a whole
-/// block in another format version.
+/// The offset of a damaged block that precedes a block of a later write,
+/// or of a whole block in another format version.
 pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<Scanned, usize> {
     let mut records = Vec::new();
     let mut placed = Vec::new();
     let mut offset = 0_usize;
     while let Some(rest) = bytes.get(offset..).filter(|rest| !rest.is_empty()) {
         let (block_records, size) = match parse(rest, max_block_bytes) {
-            Parsed::Block(block_records, size) => (block_records, size),
+            Parsed::Block(block_records, size, _) => (block_records, size),
             Parsed::Foreign => return Err(offset),
             Parsed::Invalid => {
-                if later_block(rest, max_block_bytes) {
+                if later_write(rest, offset, max_block_bytes) {
                     return Err(offset);
                 }
                 return Ok((records, placed, offset));
@@ -202,24 +209,31 @@ pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<Scanned, usiz
     Ok((records, placed, offset))
 }
 
-/// Whether a valid block starts anywhere after the first byte of `bytes`.
-fn later_block(bytes: &[u8], max_block_bytes: usize) -> bool {
-    bytes
-        .windows(MAGIC.len())
+/// Whether a valid block of a write that began after `at` starts after the
+/// first byte of `rest`, the segment from `at`. Only the last write can be
+/// torn: the writer syncs each write before the next, so bad bytes before
+/// a later write's block were synced, and are damage.
+fn later_write(rest: &[u8], at: usize, max_block_bytes: usize) -> bool {
+    let at = u64::try_from(at).unwrap_or(u64::MAX);
+    rest.windows(MAGIC.len())
         .enumerate()
         .skip(1)
         .filter(|(_, window)| *window == MAGIC)
         .any(|(start, _)| {
-            bytes
-                .get(start..)
-                .is_some_and(|rest| matches!(parse(rest, max_block_bytes), Parsed::Block(..)))
+            rest.get(start..).is_some_and(|block| {
+                matches!(
+                    parse(block, max_block_bytes),
+                    Parsed::Block(_, _, write_start) if write_start > at
+                )
+            })
         })
 }
 
 /// One parsed position of a segment.
 enum Parsed {
-    /// A whole valid block: its records and encoded size.
-    Block(Vec<Vec<u8>>, usize),
+    /// A whole valid block: its records, encoded size and where its write
+    /// began.
+    Block(Vec<Vec<u8>>, usize, u64),
     /// A block header of another format version.
     Foreign,
     /// Not a whole valid block: damage or a torn tail.
@@ -229,39 +243,25 @@ enum Parsed {
 /// Parses one block at the start of `bytes`.
 fn parse(bytes: &[u8], max_block_bytes: usize) -> Parsed {
     match block(bytes, max_block_bytes) {
-        Ok((records, size)) => Parsed::Block(records, size),
+        Ok((records, size, write_start)) => Parsed::Block(records, size, write_start),
         Err(foreign) if foreign => Parsed::Foreign,
         Err(_) => Parsed::Invalid,
     }
 }
 
-/// A valid block's records and size; `Err(true)` for a header that names
-/// another version, `Err(false)` otherwise.
-fn block(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize), bool> {
+/// A valid block's records, size and where its write began; `Err(true)`
+/// for a header that names another version, `Err(false)` otherwise.
+fn block(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize, u64), bool> {
     let (fields, rest) = bytes.split_at_checked(FIELDS_BYTES).ok_or(false)?;
-    let [
-        m0,
-        m1,
-        m2,
-        m3,
-        version,
-        r0,
-        r1,
-        r2,
-        l0,
-        l1,
-        l2,
-        l3,
-        c0,
-        c1,
-        c2,
-        c3,
-    ] = <[u8; FIELDS_BYTES]>::try_from(fields).map_err(|_| false)?;
-    if [m0, m1, m2, m3] != MAGIC || [r0, r1, r2] != [0, 0, 0] {
+    let (magic, after) = fields.split_first_chunk::<4>().ok_or(false)?;
+    let (&[version, r0, r1, r2], after) = after.split_first_chunk::<4>().ok_or(false)?;
+    let (length, after) = after.split_first_chunk::<4>().ok_or(false)?;
+    let (count, after) = after.split_first_chunk::<4>().ok_or(false)?;
+    let (write_start, _) = after.split_first_chunk::<8>().ok_or(false)?;
+    if *magic != MAGIC || [r0, r1, r2] != [0, 0, 0] {
         return Err(false);
     }
-    let payload_length =
-        usize::try_from(u32::from_be_bytes([l0, l1, l2, l3])).map_err(|_| false)?;
+    let payload_length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| false)?;
     if version != VERSION {
         // This writer's torn tail carries its own version (the header goes
         // out before the payload), so another version is never a tail.
@@ -280,9 +280,9 @@ fn block(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize), 
     if expected != *stored {
         return Err(false);
     }
-    let count = usize::try_from(u32::from_be_bytes([c0, c1, c2, c3])).map_err(|_| false)?;
+    let count = usize::try_from(u32::from_be_bytes(*count)).map_err(|_| false)?;
     let records = records(payload, count).ok_or(false)?;
-    Ok((records, size))
+    Ok((records, size, u64::from_be_bytes(*write_start)))
 }
 
 fn records(mut payload: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {

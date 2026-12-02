@@ -7,7 +7,7 @@ use wf_application::commands::flow::{self, FlowService, Term};
 use wf_node::composition::{QueueNode, QueueNodeConfig};
 use wf_storage::log::GroupLogLimits;
 
-use super::{TestResult, call, directory, open, open_with};
+use super::{TestResult, call, directory, log_bytes, open, open_with};
 
 fn map(entries: &[(&str, Term)]) -> Term {
     Term::Map(
@@ -21,14 +21,6 @@ fn map(entries: &[(&str, Term)]) -> Term {
 fn run(node: &QueueNode, name: &str, entries: &[(&str, Term)]) -> TestResult<Term> {
     let command = flow::parse(name, &map(entries))?;
     Ok(call(|reply| node.execute(command, reply))??)
-}
-
-fn log_bytes(path: &std::path::Path) -> TestResult<u64> {
-    let mut total = 0;
-    for entry in std::fs::read_dir(path.join("log"))? {
-        total += entry?.metadata()?.len();
-    }
-    Ok(total)
 }
 
 fn create(node: &QueueNode) -> TestResult<Term> {

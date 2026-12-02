@@ -22,6 +22,7 @@ mod entries_purge;
 mod faults;
 mod gated;
 mod recovery;
+mod reserved;
 mod rotation;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

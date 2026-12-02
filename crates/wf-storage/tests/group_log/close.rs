@@ -64,3 +64,34 @@ fn a_closed_log_refuses_its_waiters_at_once_and_changes_nothing_more() -> TestRe
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+/// A log opened on the segments of a closed log waits until that log's
+/// writer has finished the write in hand: the write lands where it was
+/// meant to, which the new log could by then have cut and written over
+/// (ADR-027; seen under stress as a log refused at its next open).
+#[test]
+fn an_open_waits_for_a_closed_log_s_writer() -> TestResult {
+    let directory = directory("close-reopen")?;
+    let path = directory.join("log");
+    let gate = Gate::new();
+    let _release = Release(Arc::clone(&gate));
+    let log = open_gated(&path, &gate)?;
+    let _held = log.append(b"held".to_vec())?;
+    assert!(gate.started(1), "the writer holds the write");
+    log.close();
+    let reopened = {
+        let path = path.clone();
+        started(move || GroupLog::open(&path, LIMITS).map(|(log, opened)| (log, opened.records)))
+    };
+    assert!(
+        reopened.recv_timeout(Duration::from_millis(300)).is_err(),
+        "opened while the closed log's writer held its write"
+    );
+    gate.set(Sync::Pass);
+    let (reopened, records) = reopened.recv_timeout(Duration::from_secs(10))??;
+    assert_eq!(records, vec![b"held".to_vec()]);
+    drop(reopened);
+    drop(log);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}

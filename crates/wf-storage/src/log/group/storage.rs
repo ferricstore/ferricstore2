@@ -2,14 +2,23 @@
 //!
 //! [`DirectoryStorage`] keeps each segment as `{number:020}.wfgl` in one
 //! directory. Creating and removing a segment syncs the directory so the
-//! change survives a crash. Tests wrap it to inject failures.
+//! change survives a crash. A segment writes zeros ahead of its appends, so
+//! an append's sync changes no file length (ADR-027). Tests wrap it to
+//! inject failures.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const SUFFIX: &str = ".wfgl";
 const DIGITS: usize = 20;
+/// The file whose lock keeps one log at a time writing the directory.
+const LOCK: &str = "lock";
+/// How long an open waits for another log's writer: under stress a write
+/// and its sync took seconds.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// Storage for the group log's segments. Every method is called from one
 /// thread at a time: recovery first, then the writer thread.
@@ -62,6 +71,16 @@ pub trait SegmentStorage: Send + Sync + 'static {
     /// # Errors
     /// Returns the storage's I/O error.
     fn remove(&self, segment: u64) -> io::Result<()>;
+
+    /// Waits until no other log writes these segments, and keeps them this
+    /// log's until the returned value is dropped: a closed log's writer
+    /// finishes the write in hand (ADR-018), whose positioned bytes must
+    /// not land on what a newer log wrote there (ADR-027).
+    ///
+    /// # Errors
+    /// Returns the storage's I/O error, and `WouldBlock` when another log
+    /// keeps them longer than an open waits.
+    fn exclusive(&self) -> io::Result<Box<dyn Send>>;
 }
 
 /// The open end of the current segment.
@@ -77,6 +96,14 @@ pub trait SegmentWriter: Send {
     /// # Errors
     /// Returns the storage's I/O error.
     fn sync(&mut self) -> io::Result<()>;
+
+    /// Gives back the space set aside after the appended bytes, durably, so
+    /// the segment holds its blocks only: before the next segment is
+    /// created, and as the log closes cleanly (ADR-027).
+    ///
+    /// # Errors
+    /// Returns the storage's I/O error.
+    fn seal(&mut self) -> io::Result<()>;
 }
 
 /// Segments as files in one directory.
@@ -125,17 +152,83 @@ fn segment_number(name: &str) -> Option<u64> {
     all_digits.then(|| digits.parse().ok()).flatten()
 }
 
+/// Zeros a segment writes ahead of its appends: as many bytes as it holds,
+/// within these bounds, so a small log stays small and a busy one changes
+/// its file's length once a mebibyte. On Linux a sync that changes the
+/// length also commits the journal, 2 to 3 times a small append's write
+/// and sync (ADR-027).
+const AHEAD: (u64, u64) = (64 * 1024, 1024 * 1024);
+
+static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+
+fn too_long() -> io::Error {
+    io::Error::other("segment length overflows")
+}
+
 struct FileWriter {
     file: File,
+    /// Where the next append goes.
+    end: u64,
+    /// The file's length: the appended bytes and the zeros after them.
+    length: u64,
+}
+
+impl FileWriter {
+    fn new(file: File) -> io::Result<Self> {
+        let length = file.metadata()?.len();
+        Ok(Self {
+            file,
+            end: length,
+            length,
+        })
+    }
+
+    /// Writes zeros from the end of the file to past the appended bytes.
+    fn set_aside(&mut self) -> io::Result<()> {
+        let target = self
+            .end
+            .checked_add(self.end.clamp(AHEAD.0, AHEAD.1))
+            .ok_or_else(too_long)?;
+        let mut at = self.length.max(self.end);
+        while at < target {
+            let left = usize::try_from(target.saturating_sub(at)).unwrap_or(usize::MAX);
+            let zeros = ZEROS.get(..left.min(ZEROS.len())).unwrap_or(&ZEROS);
+            self.file.write_all_at(zeros, at)?;
+            at = at
+                .checked_add(u64::try_from(zeros.len()).map_err(|_| too_long())?)
+                .ok_or_else(too_long)?;
+        }
+        self.length = at;
+        Ok(())
+    }
 }
 
 impl SegmentWriter for FileWriter {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.write_all(bytes)
+        self.file.write_all_at(bytes, self.end)?;
+        self.end = self
+            .end
+            .checked_add(u64::try_from(bytes.len()).map_err(|_| too_long())?)
+            .ok_or_else(too_long)?;
+        if self.end > self.length {
+            // This write grew the file: its sync commits the length anyway.
+            self.set_aside()?;
+        }
+        Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
         self.file.sync_data()
+    }
+
+    fn seal(&mut self) -> io::Result<()> {
+        if self.length > self.end {
+            self.file.set_len(self.end)?;
+            // The length is metadata; sealing is rare.
+            self.file.sync_all()?;
+            self.length = self.end;
+        }
+        Ok(())
     }
 }
 
@@ -157,24 +250,25 @@ impl SegmentStorage for DirectoryStorage {
     fn read_at(&self, segment: u64, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         let file = File::open(self.segment_path(segment))?;
         let mut bytes = vec![0; length];
-        std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, offset)?;
+        file.read_exact_at(&mut bytes, offset)?;
         Ok(bytes)
     }
 
     fn create(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {
         let file = OpenOptions::new()
-            .append(true)
+            .write(true)
             .create_new(true)
             .open(self.segment_path(segment))?;
         sync_directory(&self.directory)?;
-        Ok(Box::new(FileWriter { file }))
+        Ok(Box::new(FileWriter::new(file)?))
     }
 
     fn reopen(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {
+        // Recovery cut everything after the last whole block.
         let file = OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(self.segment_path(segment))?;
-        Ok(Box::new(FileWriter { file }))
+        Ok(Box::new(FileWriter::new(file)?))
     }
 
     fn truncate(&self, segment: u64, length: u64) -> io::Result<()> {
@@ -188,5 +282,26 @@ impl SegmentStorage for DirectoryStorage {
     fn remove(&self, segment: u64) -> io::Result<()> {
         fs::remove_file(self.segment_path(segment))?;
         sync_directory(&self.directory)
+    }
+
+    fn exclusive(&self) -> io::Result<Box<dyn Send>> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.directory.join(LOCK))?;
+        let until = Instant::now().checked_add(LOCK_WAIT);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Box::new(file)),
+                Err(TryLockError::WouldBlock)
+                    if until.is_some_and(|until| Instant::now() < until) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => return Err(ErrorKind::WouldBlock.into()),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
     }
 }

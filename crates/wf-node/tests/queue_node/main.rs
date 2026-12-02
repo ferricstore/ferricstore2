@@ -88,6 +88,22 @@ fn unique_process() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
+/// Bytes the node's log holds: each file up to its last nonzero byte,
+/// since the newest segment keeps zeros set aside after its blocks
+/// (ADR-027) and a file's length counts them.
+fn log_bytes(path: &Path) -> TestResult<u64> {
+    let mut total = 0;
+    for entry in std::fs::read_dir(path.join("log"))? {
+        let bytes = std::fs::read(entry?.path())?;
+        let used = bytes
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |last| last + 1);
+        total += u64::try_from(used)?;
+    }
+    Ok(total)
+}
+
 fn open(path: &Path, shards: u16) -> TestResult<QueueNode> {
     open_with(
         path,

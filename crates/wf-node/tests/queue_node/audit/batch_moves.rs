@@ -9,7 +9,7 @@ use wf_application::commands::flow::Term;
 use wf_node::composition::QueueNode;
 
 use super::{claimed, events, field, get, int, map, ok, refusal, run, text};
-use crate::{TestResult, directory, open};
+use crate::{TestResult, directory, log_bytes, open};
 
 const P: &str = "tenant-batch";
 
@@ -187,14 +187,6 @@ fn a_shared_batch_payload_gives_each_flow_its_own_reference() -> TestResult {
             .all(|record| super::sorted(&field(record, "payload")) == super::sorted(&payload))
     );
     Ok(())
-}
-
-fn log_bytes(path: &std::path::Path) -> TestResult<u64> {
-    let mut total = 0;
-    for entry in std::fs::read_dir(path.join("log"))? {
-        total += entry?.metadata()?.len();
-    }
-    Ok(total)
 }
 
 /// Elixir: "`flow_transition_many` shared payload is encoded once in the

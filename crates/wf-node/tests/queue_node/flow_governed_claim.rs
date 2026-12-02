@@ -10,15 +10,7 @@ use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{ClaimedFlow, QueueService, ServiceError};
 use wf_node::composition::QueueNode;
 
-use super::{TestResult, call, directory, open};
-
-fn log_bytes(path: &std::path::Path) -> TestResult<u64> {
-    let mut total = 0;
-    for entry in std::fs::read_dir(path.join("log"))? {
-        total += entry?.metadata()?.len();
-    }
-    Ok(total)
-}
+use super::{TestResult, call, directory, log_bytes, open};
 
 fn map(entries: Vec<(&str, Term)>) -> Term {
     Term::Map(
