@@ -69290,3 +69290,15 @@ syncs. Written from a thread of their own, no test failed that way again
 (842 waits ran out in that run, under heavier load than the earlier
 ones: the consensus tests, which record nothing, ran out three to ten
 times as often as before).
+
+The stress runs after 0424483. With the instrumentation (a run apart from
+the one before the fix, same tests): no purge held a core past 100 ms
+(1,477 had before), and no round was lost (5 refused as `NotLeader`
+before). Without it, on main (load 5 at its start, 10 over the quarter
+hour before): no failure to look at, for the first time, 300 waits
+running out and no harness failure (30 Nov: 8, 486 and 3; 071afe9: 3,
+294 and 0). The two kinds that showed only in the instrumented runs
+(`replica_reads` refused a follower's read as `Reroute`; `peer` saw no
+vote once every member had answered, at `peer.rs:367`) did not show:
+both are waits, and the instrumentation printed tens of thousands of
+slow votes to the tests' stderr from the members' threads.
