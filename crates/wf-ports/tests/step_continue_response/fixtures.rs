@@ -2,6 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use wf_domain::claim::{Claim, ClaimRecord, DueOrder, ScopedRecordId};
 use wf_domain::lease::{LeaseGuard, LeaseToken};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::batch::{BatchItem, GroupView};
 use wf_domain::workflow::indexed::{
     EntryOrder, IndexedBatchItem, IndexedGroupView, decide_indexed_batch,
@@ -89,9 +90,9 @@ pub(super) fn with_legacy_step<T>(
             next_run_at: record.next_run_at(),
             run_state: Some(b"authorize".to_vec()),
             lease: record.lease().cloned(),
-            payload: Some(b"old".to_vec()),
-            result: Some(b"res\0\xff".to_vec()),
-            error: Some(Vec::new()),
+            payload: Some(FlowValue::from(b"old".to_vec())),
+            result: Some(FlowValue::from(b"res\0\xff".to_vec())),
+            error: Some(FlowValue::from(Vec::new())),
             latest_kind: wf_domain::history::EventKind::Claimed,
             latest_version: 1,
             latest_fence: wf_types::version::Fence::new(0),

@@ -1,4 +1,5 @@
 use super::*;
+use wf_domain::workflow::FlowValue;
 
 #[test]
 fn touched_indexed_matches_complete_mutation_plans() -> Result<(), Box<dyn Error>> {
@@ -57,7 +58,12 @@ fn touched_indexed_matches_complete_mutation_plans() -> Result<(), Box<dyn Error
                 EventKind::Transitioned
             );
             assert_eq!(
-                changed.write().ok_or("write absent")?.record.payload(),
+                changed
+                    .write()
+                    .ok_or("write absent")?
+                    .record
+                    .payload()
+                    .and_then(FlowValue::bytes),
                 Some(b"new".as_slice())
             );
             assert_eq!(old.version(), 1);

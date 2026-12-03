@@ -26,7 +26,7 @@ pub(in crate::supervision::shard::state) fn version_bytes<'a>(
         _ => (record.error(), meta.error_version),
     };
     match current {
-        Some(bytes) if stored == version => Some(Cow::Borrowed(bytes)),
+        Some(value) if stored == version => image::value_bytes(store, value),
         _ => meta
             .retained(kind, b"", version)
             .and_then(|kept| image::kept_bytes(store, kept)),

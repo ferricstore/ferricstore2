@@ -11,6 +11,7 @@ use wf_domain::history::{EventKind, HistoryEntry};
 use wf_domain::policy::complete::{
     CompletePolicyValue, PolicySchemaCharge, PolicySchemaLimits, decode_complete_policy_value_v2,
 };
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::request::{
@@ -280,7 +281,11 @@ pub(super) fn seed(
                     workflow_type: owner.record.workflow_type().to_vec(),
                     state: owner.record.state().to_vec(),
                     run_at: owner.record.next_run_at(),
-                    payload: owner.record.payload().map(<[u8]>::to_vec),
+                    payload: owner
+                        .record
+                        .payload()
+                        .and_then(FlowValue::bytes)
+                        .map(<[u8]>::to_vec),
                 }),
             },
         })

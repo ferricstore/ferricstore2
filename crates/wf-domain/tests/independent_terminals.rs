@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::{Claim, ScopedRecordId};
 use wf_domain::history::EventKind;
@@ -417,7 +418,7 @@ fn independent_terminal_limits_and_owned_results() -> TestResult {
             assert_eq!(changed.record.workflow_type(), b"r");
             assert_eq!(changed.record.run_state(), Some(b"queued".as_slice()));
             assert_eq!(
-                changed.record.result(),
+                changed.record.result().and_then(FlowValue::bytes),
                 with_value.then_some([7; 256].as_slice())
             );
             assert_eq!(changed.record.state(), b"completed");
@@ -442,7 +443,10 @@ fn independent_terminal_limits_and_owned_results() -> TestResult {
     for value in [None, Some(Vec::new()), Some(vec![0, 255])] {
         let results = accepted(owned_pair(10_000, value.clone())?)?.into_results();
         assert_eq!(
-            write(success(&results, 0)?)?.record.result(),
+            write(success(&results, 0)?)?
+                .record
+                .result()
+                .and_then(FlowValue::bytes),
             value.as_deref()
         );
     }

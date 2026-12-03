@@ -6,6 +6,7 @@ use crate::lease::{LeaseGuard, LeaseToken};
 use crate::policy::RetryOverride;
 use crate::retry::{JitterSample, PolicyRetry, Retry, RetryTime};
 use crate::value::Counter;
+use crate::workflow::FlowValue;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -183,8 +184,8 @@ fn installed_retry_overflow_and_restored_result_preservation_are_atomic() -> Tes
     let record = queued()?;
     let (_, write, _) = reduce(Some(&record), &claim_command(&record)?)?.into_parts();
     let mut running = write.ok_or("fixture claim missing")?.record;
-    running.result = Some(b"retained-result".to_vec());
-    running.error = Some(b"old-error".to_vec());
+    running.result = Some(FlowValue::from(b"retained-result".to_vec()));
+    running.error = Some(FlowValue::from(b"old-error".to_vec()));
     let retry = PolicyRetry {
         guard: LeaseGuard {
             token: running
@@ -223,7 +224,10 @@ fn installed_retry_overflow_and_restored_result_preservation_are_atomic() -> Tes
     running.attempts = 0;
     let plan = reduce(Some(&running), &command)?;
     let next = &plan.write().ok_or("retry write missing")?.record;
-    assert_eq!(next.result(), Some(b"retained-result".as_slice()));
+    assert_eq!(
+        next.result().and_then(FlowValue::bytes),
+        Some(b"retained-result".as_slice())
+    );
     assert_eq!(next.error(), None);
     assert_eq!(next.lease(), None);
     Ok(())

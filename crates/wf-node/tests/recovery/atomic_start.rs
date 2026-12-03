@@ -7,6 +7,7 @@ use super::{
 use std::path::Path;
 use wf_domain::history::EventKind;
 use wf_domain::policy::complete::{PolicySchemaCharge, PolicySchemaLimits};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::control::{EntryIdentity, EntryStamp};
 use wf_ports::log::RecordBatchApplyError::{Encoding, Workspace};
@@ -172,7 +173,10 @@ fn atomic_start_committed_recovery_preserves_original_after_completion() -> Test
                 .ok_or("current absent")?;
             assert_eq!(current.record.state(), b"completed");
             assert_eq!(current.record.version(), 2);
-            assert_eq!(current.record.result(), Some(b"done".as_slice()));
+            assert_eq!(
+                current.record.result().and_then(FlowValue::bytes),
+                Some(b"done".as_slice())
+            );
             assert!(current.record.lease().is_none());
             drop(tx);
             assert_eq!(

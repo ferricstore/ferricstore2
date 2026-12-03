@@ -1,6 +1,7 @@
 //! Independent complete canonical bytes and immutable state after ordinary apply.
 
 use std::io::Cursor;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::caller::{MutationFieldValue, MutationInput, normalize_core_mutation};
 use wf_domain::workflow::request::{RequestScope, RetainedStatus};
@@ -283,7 +284,10 @@ fn maximum_inline_policy_and_binary_scope_snapshot_roundtrip() -> TestResult {
             &RecordId::new(b"large".to_vec())?,
         )?
         .ok_or("large record absent")?;
-    assert_eq!(record.record.payload(), Some(vec![7; f::MIB].as_slice()));
+    assert_eq!(
+        record.record.payload().and_then(FlowValue::bytes),
+        Some(vec![7; f::MIB].as_slice())
+    );
     drop(tx);
     drop(restored_state);
     assert_eq!(s::raw(&restored)?, s::installed(&authority)?);

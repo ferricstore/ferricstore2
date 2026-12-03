@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::apply::{
     ClaimApplyView, ClaimDecision, ClaimEncoding, ClaimEnvelope, ClaimQuery, ClaimRejection,
@@ -275,7 +276,7 @@ fn source_future_due_boundary_preserves_empty_and_singleton_claims() -> TestResu
     assert_eq!(
         (
             record.state(),
-            record.payload(),
+            record.payload().and_then(FlowValue::bytes),
             record.created_at(),
             record.next_run_at()
         ),
@@ -361,7 +362,10 @@ fn source_leased_and_terminal_records_are_absent_from_later_claims() -> TestResu
     let kind = b"flow-invariant-type";
     let mut record = test_record(id, kind, b"queued", Some(b"payload".to_vec()), 1_000, 1_000)?;
     let created = (b"queued".as_slice(), Some(b"payload".as_slice()));
-    assert_eq!((record.state(), record.payload()), created);
+    assert_eq!(
+        (record.state(), record.payload().and_then(FlowValue::bytes)),
+        created
+    );
     let scope = test_scope()?;
     let partitions = [PartitionId::new(b"p".to_vec())?];
     let outcomes = BTreeMap::new();
@@ -389,7 +393,10 @@ fn source_leased_and_terminal_records_are_absent_from_later_claims() -> TestResu
             assert_eq!(outcome, Outcome::Changed);
             record = write.ok_or("source completion has no write")?.record;
             let completed = (b"completed".as_slice(), Some(b"done".as_slice()));
-            assert_eq!((record.state(), record.result()), completed);
+            assert_eq!(
+                (record.state(), record.result().and_then(FlowValue::bytes)),
+                completed
+            );
             control = completion_control.next();
             continue;
         }

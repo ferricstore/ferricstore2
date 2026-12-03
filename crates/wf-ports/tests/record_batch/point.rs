@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::workflow::Operation;
 use wf_domain::workflow::batch::{ApplyError, GroupView};
@@ -312,7 +313,8 @@ fn point_record_batch_fresh_preserves_owner_and_legacy_gate() -> TestResult {
             .write()
             .ok_or("write absent")?
             .record
-            .payload(),
+            .payload()
+            .and_then(FlowValue::bytes),
         Some(b"v".as_slice())
     );
     assert_eq!(outcome.response(), [0]);

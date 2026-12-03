@@ -13,8 +13,8 @@ mod view;
 
 pub use include::{DEFAULT_PAYLOAD_MAX_BYTES, Include, Values};
 pub use retained::{
-    RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT, Retained, RetainedKey,
-    RetainedMap, StoredValue, ValueFiles,
+    Placed, RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT, Retained,
+    RetainedKey, RetainedMap, StoredValue, ValueFiles,
 };
 pub use view::{View, attached, hydrated, payload_fields};
 
@@ -93,6 +93,9 @@ pub struct FlowMeta {
     /// A stored value given as the payload (`payload_ref`, audit gap G16);
     /// it replaces the record's own payload until a command sets one.
     pub payload_ref: Option<Vec<u8>>,
+    /// The holds of the current values on disk (ADR-029); images name the
+    /// places, which the record keeps.
+    pub placed: Placed,
 }
 
 impl Default for FlowMeta {
@@ -124,6 +127,7 @@ impl Default for FlowMeta {
             retained_unlogged: Vec::new(),
             value_refs: BTreeMap::new(),
             payload_ref: None,
+            placed: Placed::default(),
         }
     }
 }

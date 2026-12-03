@@ -11,10 +11,10 @@ use crate::state::{key, value};
 use redb::ReadableTable;
 use wf_domain::claim::{DueOrder, LaneKey};
 use wf_domain::history::HistoryEntry;
-use wf_domain::workflow::WorkflowRecord;
 use wf_domain::workflow::admission::record_bytes;
 use wf_domain::workflow::indexed::{IndexDelta, IndexRows, OrderingMetadata};
 use wf_domain::workflow::request::RequestScope;
+use wf_domain::workflow::{FlowValue, WorkflowRecord};
 use wf_ports::state::{GroupApplyTransaction, StateTransactionError};
 use wf_types::identity::{PartitionId, RecordId};
 
@@ -289,16 +289,16 @@ fn record_size(
     if record.next_run_at().is_some() {
         bytes = total(bytes, [8])?;
     }
-    for value in [
-        record.run_state(),
-        record.payload(),
-        record.result(),
-        record.error(),
+    for length in [
+        record.run_state().map(<[u8]>::len),
+        record.payload().map(FlowValue::len),
+        record.result().map(FlowValue::len),
+        record.error().map(FlowValue::len),
     ]
     .into_iter()
     .flatten()
     {
-        bytes = total(bytes, [4, value.len()])?;
+        bytes = total(bytes, [4, length])?;
     }
     if let Some(lease) = record.lease() {
         bytes = total(

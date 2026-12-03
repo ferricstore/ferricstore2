@@ -2,6 +2,7 @@
 
 use super::{TestResult, key, optional, raw};
 use wf_domain::history::{EventKind, HistoryEntry};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::{RequestScope, RetainedMetadata};
 use wf_ports::state::StoredWorkflowRecord;
 
@@ -55,7 +56,7 @@ pub(in super::super) fn record_wire(
         bytes.extend_from_slice(&lease.deadline.get().to_be_bytes());
     }
     for value in [row.payload(), row.result(), row.error()] {
-        optional(&mut bytes, value)?;
+        optional(&mut bytes, value.and_then(FlowValue::bytes))?;
     }
     let (kind, version, fence) = row.latest_event_witness();
     bytes.push(event(kind)?);
@@ -150,7 +151,7 @@ pub(in super::super) fn receipt(
         bytes.push(owner.ordering.priority);
         bytes.extend_from_slice(&owner.ordering.state_enter_seq.to_be_bytes());
         for value in [row.payload(), row.result(), row.error()] {
-            optional(&mut bytes, value)?;
+            optional(&mut bytes, value.and_then(FlowValue::bytes))?;
         }
     }
     Ok(bytes)

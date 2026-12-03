@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use wf_domain::workflow::{FlowValue, OnDisk};
+
 use super::FlowMeta;
 
 /// A replaced payload in [`FlowMeta::retained`].
@@ -87,6 +89,61 @@ impl std::fmt::Debug for StoredValue {
     }
 }
 
+/// The holds of a Flow's current payload, result and error on disk
+/// (ADR-029), by kind, each beside the record's place for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed([Option<Arc<StoredValue>>; 3]);
+
+impl Placed {
+    /// The slot of a payload, result or error kind.
+    #[must_use]
+    pub const fn slot(kind: u8) -> Option<usize> {
+        match kind {
+            RETAINED_PAYLOAD => Some(0),
+            RETAINED_RESULT => Some(1),
+            RETAINED_ERROR => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Holds the value in `slot` on disk.
+    pub fn set(&mut self, slot: usize, stored: Arc<StoredValue>) {
+        if let Some(held) = self.0.get_mut(slot) {
+            *held = Some(stored);
+        }
+    }
+
+    /// The hold of the value in `slot` at `place`, taken out.
+    pub fn take(&mut self, slot: usize, place: OnDisk) -> Option<Arc<StoredValue>> {
+        let held = self.0.get_mut(slot)?;
+        held.as_ref().filter(|stored| at(stored, place))?;
+        held.take()
+    }
+
+    /// Whether no value is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    /// Drops the holds of values the record no longer has on disk where
+    /// they are.
+    pub fn keep(&mut self, places: [Option<OnDisk>; 3]) {
+        for (held, place) in self.0.iter_mut().zip(places) {
+            if held
+                .as_ref()
+                .is_some_and(|stored| place.is_none_or(|place| !at(stored, place)))
+            {
+                *held = None;
+            }
+        }
+    }
+}
+
+fn at(stored: &StoredValue, place: OnDisk) -> bool {
+    (stored.file, stored.offset, stored.length) == (place.file, place.offset, place.length)
+}
+
 impl FlowMeta {
     /// Keeps a replaced version for as long as the Flow lives: Elixir keeps
     /// a replaced value readable after its events leave the history, until
@@ -100,6 +157,24 @@ impl FlowMeta {
         let key = (kind, name.to_vec(), version);
         self.retained_unlogged.push(key.clone());
         self.retained.insert(key, Retained::Bytes(bytes.to_vec()));
+    }
+
+    /// Keeps a replaced current value, as [`Self::retain`] does its bytes.
+    /// One on disk (ADR-029) stays there: its hold passes to the kept
+    /// version, which waits for an after-image as any new one does.
+    pub fn retain_value(&mut self, key: (u8, &[u8], u64), value: &FlowValue) {
+        match value {
+            FlowValue::Bytes(bytes) => self.retain(key, bytes),
+            FlowValue::OnDisk(place) => {
+                let (kind, name, version) = key;
+                let held = Placed::slot(kind).and_then(|slot| self.placed.take(slot, **place));
+                if let (Some(stored), true) = (held, version != 0) {
+                    let key = (kind, name.to_vec(), version);
+                    self.retained_unlogged.push(key.clone());
+                    self.retained.insert(key, Retained::Stored(stored));
+                }
+            }
+        }
     }
 
     /// A kept version, if any.

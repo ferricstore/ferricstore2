@@ -1,6 +1,7 @@
 //! Prospective cumulative read/scratch caps and authentic same-writer traversal.
 
 use std::path::Path;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::apply::{ClaimQuery, ClaimStates};
 use wf_domain::claim::{DueOrder, LaneKey, PartitionFilter};
@@ -89,7 +90,11 @@ fn point_budgets(store: &mut RedbStateStore) -> TestResult {
         let result = tx.record(scope.tenant(), &partition, &id);
         if success {
             assert_eq!(
-                result?.ok_or("record absent")?.record.payload(),
+                result?
+                    .ok_or("record absent")?
+                    .record
+                    .payload()
+                    .and_then(FlowValue::bytes),
                 Some([0, 255].as_slice())
             );
         } else {
@@ -371,7 +376,10 @@ fn owned_after_donors(path: &Path) -> TestResult {
     drop(store);
     drop(scope);
     assert_eq!(record.record.id().as_bytes(), b"a");
-    assert_eq!(record.record.payload(), Some([0, 255].as_slice()));
+    assert_eq!(
+        record.record.payload().and_then(FlowValue::bytes),
+        Some([0, 255].as_slice())
+    );
     assert!(policy == fixtures::rich_policy()?);
     assert_eq!(policy.encoded().len(), 134);
     Ok(())

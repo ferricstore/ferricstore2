@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use wf_domain::workflow::FlowValue;
 
 use sha2::{Digest, Sha256};
 use wf_domain::claim::{ClaimRecord, DueOrder, LaneKey, LaneOrder};
@@ -52,7 +53,7 @@ pub(super) fn altered(
             next_run_at: due.map(TimestampMillis::new),
             run_state: None,
             lease: None,
-            payload: Some(vec![0, 255]),
+            payload: Some(FlowValue::from(vec![0, 255])),
             result: None,
             error: None,
             latest_kind: EventKind::Created,
@@ -83,7 +84,7 @@ pub(super) fn running() -> TestResult<StoredWorkflowRecord> {
                 token: LeaseToken::new(b"token".to_vec())?,
                 deadline: TimestampMillis::new(50),
             }),
-            payload: Some(vec![0, 255]),
+            payload: Some(FlowValue::from(vec![0, 255])),
             result: None,
             error: None,
             latest_kind: EventKind::Claimed,
@@ -377,7 +378,7 @@ fn large_record() -> TestResult<StoredWorkflowRecord> {
             next_run_at: Some(TimestampMillis::new(10)),
             run_state: None,
             lease: None,
-            payload: Some(vec![7; fixtures::MIB]),
+            payload: Some(FlowValue::from(vec![7; fixtures::MIB])),
             result: None,
             error: None,
             latest_kind: EventKind::Created,
@@ -474,7 +475,7 @@ fn large_profile(dir: &Path) -> TestResult {
     drop(wire);
     drop(snapshot);
     assert_eq!(
-        retained_record.record.payload(),
+        retained_record.record.payload().and_then(FlowValue::bytes),
         Some(vec![7; fixtures::MIB].as_slice())
     );
     assert_eq!(retained_policy.generation(), 7);

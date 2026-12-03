@@ -13,6 +13,7 @@ use wf_domain::policy::complete::{
 use wf_domain::policy::definition::{
     FieldPatch, PolicyPatch, StateChange, StateMode, StatePolicyPatch,
 };
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::request::{
@@ -284,7 +285,11 @@ pub(super) fn seed(
                     workflow_type: row.record.workflow_type().to_vec(),
                     state: row.record.state().to_vec(),
                     run_at: row.record.next_run_at(),
-                    payload: row.record.payload().map(<[u8]>::to_vec),
+                    payload: row
+                        .record
+                        .payload()
+                        .and_then(FlowValue::bytes)
+                        .map(<[u8]>::to_vec),
                 }),
             },
         })

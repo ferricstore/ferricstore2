@@ -11,6 +11,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::request::{RetainedStatus, gate::PointGateView};
 use wf_domain::workflow::restoration::WorkflowRecordData;
@@ -26,7 +27,7 @@ fn initialized(path: &Path) -> TestResult<(f::Cohort, f::Cohort, Vec<u8>, Vec<u8
     let s = f::scope()?;
     let mut store = f::create(path, &s, &[b"p"], Some(f::policy(b"job", &[b"q"], false)?))?;
     let mut first = f::data(b"head", b"job", b"q", 0, Some(0))?;
-    first.payload = Some(vec![0xa5; 131_072]);
+    first.payload = Some(FlowValue::from(vec![0xa5; 131_072]));
     let head = f::owner(
         &s,
         b"p",
@@ -64,7 +65,7 @@ fn initialized(path: &Path) -> TestResult<(f::Cohort, f::Cohort, Vec<u8>, Vec<u8
                 token: LeaseToken::new(b"worker:25:1".to_vec())?,
                 deadline: TimestampMillis::new(30025),
             }),
-            payload: Some(vec![0xa5; 131_072]),
+            payload: Some(FlowValue::from(vec![0xa5; 131_072])),
             latest_kind: EventKind::Claimed,
             latest_version: 2,
             latest_fence: Fence::new(1),

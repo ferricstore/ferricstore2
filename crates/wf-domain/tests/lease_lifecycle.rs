@@ -10,6 +10,7 @@ use wf_domain::history::EventKind::{
     Cancelled, Claimed, Completed, Created, Failed, LeaseExtended,
 };
 use wf_domain::lease::{ExtendLease, LeaseToken};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{
     Cancel, CommittedCommand, Create, Operation, Outcome, Terminal, Transition, reduce,
 };
@@ -208,7 +209,7 @@ fn source_completed_record_preserves_transition_cancel_and_extension_errors() ->
         let record = &scenario.record;
         assert_eq!(record.state(), b"completed");
         assert_eq!((record.version(), record.fence().get()), (3, 1));
-        assert_eq!(record.result(), result);
+        assert_eq!(record.result().and_then(FlowValue::bytes), result);
         assert_eq!((record.lease(), record.next_run_at()), (None, None));
         let before = (record.clone(), scenario.history.clone());
         for (operation, expected) in [
@@ -344,7 +345,10 @@ fn source_fail_and_unleased_cancel_remove_due_work_and_reject_stale_fail() -> Te
         let (state, body, version, fence) = expected;
         assert_eq!(scenario.apply(1_500, operation)?, Outcome::Changed);
         let record = &scenario.record;
-        assert_eq!((record.state(), record.error()), (state, Some(body)));
+        assert_eq!(
+            (record.state(), record.error().and_then(FlowValue::bytes)),
+            (state, Some(body))
+        );
         assert_eq!((record.version(), record.fence().get()), (version, fence));
         assert_eq!((record.lease(), record.next_run_at()), (None, None));
         assert_eq!(record.lease_deadline().get(), 0);

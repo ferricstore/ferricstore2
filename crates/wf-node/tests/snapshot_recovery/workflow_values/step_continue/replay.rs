@@ -2,6 +2,7 @@ use super::{fixtures as s, *};
 use wf_domain::history::EventKind;
 use wf_domain::lease::LeaseGuard;
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::Operation;
 use wf_storage::transaction::WorkflowValueTransactionError;
 use wf_types::version::TimestampMillis;
@@ -151,7 +152,10 @@ fn payload_case(limits: &Limits, stored: bool, payload: Option<&[u8]>) -> TestRe
         (2, 2, 1)
     );
     assert_eq!(record.record.run_state(), Some(b"charge".as_slice()));
-    assert_eq!(record.record.payload(), payload.or(Some(b"old")));
+    assert_eq!(
+        record.record.payload().and_then(FlowValue::bytes),
+        payload.or(Some(b"old"))
+    );
     assert_eq!(
         record.record.lease().ok_or("Step lease")?.token.as_bytes(),
         b"worker:200:2"

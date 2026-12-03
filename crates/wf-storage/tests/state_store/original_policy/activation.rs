@@ -4,6 +4,7 @@ use std::path::Path;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
 use wf_domain::policy::complete::{PolicySchemaCharge, RawFlowPolicyValue as Raw};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::{ClientIntent, RequestScope, RetainedStatus};
 use wf_domain::workflow::restoration::WorkflowRecordData;
 use wf_ports::log::prepare_public_mutation;
@@ -14,13 +15,13 @@ use wf_types::version::{Fence, TimestampMillis};
 
 fn first(s: &RequestScope, priority: u8) -> TestResult<StoredWorkflowRecord> {
     let mut data = f::data(b"first", b"job", b"queued", 1000, Some(5000))?;
-    data.payload = Some(b"first".to_vec());
+    data.payload = Some(FlowValue::from(b"first".to_vec()));
     f::owner(s, b"p", data, priority, 0)
 }
 
 fn second(s: &RequestScope, priority: u8) -> TestResult<StoredWorkflowRecord> {
     let mut data = f::data(b"second", b"job", b"queued", 1001, Some(2000))?;
-    data.payload = Some(b"second".to_vec());
+    data.payload = Some(FlowValue::from(b"second".to_vec()));
     f::owner(s, b"p", data, priority, 1_u128 << 32)
 }
 
@@ -30,7 +31,7 @@ fn second_running(s: &RequestScope, priority: u8) -> TestResult<StoredWorkflowRe
         b"p",
         WorkflowRecordData {
             state: b"running".to_vec(),
-            payload: Some(b"second".to_vec()),
+            payload: Some(FlowValue::from(b"second".to_vec())),
             version: 2,
             fence: Fence::new(1),
             updated_at: TimestampMillis::new(2000),
@@ -57,7 +58,7 @@ fn first_running(s: &RequestScope, priority: u8) -> TestResult<StoredWorkflowRec
         b"p",
         WorkflowRecordData {
             state: b"running".to_vec(),
-            payload: Some(b"first".to_vec()),
+            payload: Some(FlowValue::from(b"first".to_vec())),
             version: 2,
             fence: Fence::new(1),
             updated_at: TimestampMillis::new(5101),
@@ -284,7 +285,7 @@ pub(super) fn complete_running(
         b"p",
         WorkflowRecordData {
             state: b"completed".to_vec(),
-            payload: Some(b"second".to_vec()),
+            payload: Some(FlowValue::from(b"second".to_vec())),
             version: 3,
             fence: Fence::new(1),
             updated_at: TimestampMillis::new(5100),

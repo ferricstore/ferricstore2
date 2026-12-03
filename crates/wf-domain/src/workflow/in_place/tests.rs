@@ -6,6 +6,7 @@ use super::super::*;
 use super::{InPlaceDecision, decide_in_place};
 use crate::claim::Claim;
 use crate::lease::{LeaseGuard, LeaseToken};
+use crate::workflow::FlowValue;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -159,7 +160,10 @@ fn a_completion_in_place_keeps_the_record_s_own_buffers() -> TestResult {
     let queued_now = queued(None, Some(b"payload"))?;
     let mut record = changed(reduce(Some(&queued_now), &claim(b"queued", 0, 1, false)?)?)?;
     let id = record.id().as_bytes().as_ptr();
-    let payload = record.payload().map(<[u8]>::as_ptr);
+    let payload = record
+        .payload()
+        .and_then(FlowValue::bytes)
+        .map(<[u8]>::as_ptr);
     let command = finish(&record, b"token", false)?;
     let InPlaceDecision::Change(change) = decide_in_place(&record, &command)? else {
         return Err("the completion changes nothing".into());
@@ -167,6 +171,12 @@ fn a_completion_in_place_keeps_the_record_s_own_buffers() -> TestResult {
     change.apply(&mut record, &command);
     assert_eq!(record.state(), b"completed");
     assert!(std::ptr::eq(record.id().as_bytes().as_ptr(), id));
-    assert_eq!(record.payload().map(<[u8]>::as_ptr), payload);
+    assert_eq!(
+        record
+            .payload()
+            .and_then(FlowValue::bytes)
+            .map(<[u8]>::as_ptr),
+        payload
+    );
     Ok(())
 }

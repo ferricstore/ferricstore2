@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 use wf_domain::policy::complete::{PolicySchemaCharge, RawFlowPolicyValue as Raw};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::{RetainedStatus, gate::PointGateView};
 use wf_ports::log::{
     OriginalPolicySetPointInspection, inspect_original_policy_set_point_frame_bounded,
@@ -53,7 +54,7 @@ fn initialized(path: &Path) -> TestResult<(f::Cohort, f::Cohort, Vec<u8>, Vec<u8
     let s = f::scope()?;
     let mut store = f::create(path, &[], 64)?;
     let mut data = f::data(b"head", b"job", b"q", 0, Some(0))?;
-    data.payload = Some(vec![0xa5; 131_072]);
+    data.payload = Some(FlowValue::from(vec![0xa5; 131_072]));
     let head = f::owner(&s, b"p", data, 0, 0)?;
     let follower = f::owner(
         &s,

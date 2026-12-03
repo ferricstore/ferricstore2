@@ -1,6 +1,7 @@
 //! Actual mode, field, mixed-history and retained identity contracts.
 
 use wf_domain::lease::LeaseGuard;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::RetainedStatus;
 use wf_domain::workflow::{Cancel, Terminal, Transition};
 use wf_ports::blob::OriginalValueRefKind::{Error, Payload, Result as ResultValue};
@@ -205,7 +206,10 @@ fn stored_publication_mixed_aliases_and_every_history_survive_reopen() -> TestRe
     );
     let mut reopened = open(&path)?;
     assert_eq!(
-        current(&mut reopened, b"i")?.record.payload(),
+        current(&mut reopened, b"i")?
+            .record
+            .payload()
+            .and_then(FlowValue::bytes),
         Some(typed.as_slice())
     );
     assert_eq!(

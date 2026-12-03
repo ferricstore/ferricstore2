@@ -12,8 +12,8 @@ use super::validation::{
     require_transition_lease, retry_run_state, terminal_state, validate_run_at,
 };
 use super::{
-    Cancel, CommittedCommand, DomainError, MAX_EXACT_MILLIS, Outcome, StepContinue, Terminal,
-    Transition, TransitionPlan, WorkflowRecord,
+    Cancel, CommittedCommand, DomainError, FlowValue, MAX_EXACT_MILLIS, Outcome, StepContinue,
+    Terminal, Transition, TransitionPlan, WorkflowRecord,
 };
 
 pub(super) fn transition_record(
@@ -53,7 +53,7 @@ pub(super) fn transition_record(
     next.next_run_at = Some(run_at);
     next.lease = None;
     if let Some(payload) = &transition.payload {
-        next.payload = Some(payload.clone());
+        next.payload = Some(FlowValue::Bytes(payload.clone()));
     }
     Ok(changed_plan(
         Some(record),
@@ -106,7 +106,7 @@ pub(super) fn step_continue_record(
     lease.token = token;
     lease.deadline = deadline;
     if let Some(payload) = &step.payload {
-        next.payload = Some(payload.clone());
+        next.payload = Some(FlowValue::Bytes(payload.clone()));
     }
     Ok(changed_plan(
         Some(record),
@@ -175,12 +175,12 @@ pub(super) fn terminal_change(
     record.next_run_at = None;
     record.lease = None;
     if let Some(payload) = &terminal.payload {
-        record.payload = Some(payload.clone());
+        record.payload = Some(FlowValue::Bytes(payload.clone()));
     }
     if kind == EventKind::Completed {
-        record.result.clone_from(&terminal.value);
+        record.result = terminal.value.clone().map(FlowValue::Bytes);
     } else {
-        record.error.clone_from(&terminal.value);
+        record.error = terminal.value.clone().map(FlowValue::Bytes);
     }
 }
 
@@ -257,7 +257,7 @@ pub(super) fn cancel_record(
     next.updated_at = command.now;
     next.next_run_at = None;
     next.lease = None;
-    next.error.clone_from(&cancel.error);
+    next.error = cancel.error.clone().map(FlowValue::Bytes);
     Ok(changed_plan(
         Some(record),
         next,

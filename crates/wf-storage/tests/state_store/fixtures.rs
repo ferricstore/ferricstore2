@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use wf_domain::workflow::FlowValue;
 
 use redb::{Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use sha2::{Digest, Sha256};
@@ -577,7 +578,7 @@ pub(super) fn record(
                 next_run_at: due.map(TimestampMillis::new),
                 run_state: None,
                 lease: None,
-                payload: Some(vec![0, 255]),
+                payload: Some(FlowValue::from(vec![0, 255])),
                 result: None,
                 error: None,
                 latest_kind: EventKind::Created,

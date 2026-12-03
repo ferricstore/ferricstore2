@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::DueOrder;
 use wf_domain::history::EventKind;
@@ -253,7 +254,10 @@ fn validate_created_record(
     assert_eq!(record.id(), &item.item.command.id);
     assert_eq!(record.workflow_type(), b"job");
     assert_eq!(record.state(), b"queued");
-    assert_eq!(record.payload(), Some(item.item.command.id.as_bytes()));
+    assert_eq!(
+        record.payload().and_then(FlowValue::bytes),
+        Some(item.item.command.id.as_bytes())
+    );
     assert_eq!(
         (record.version(), record.fence().get(), record.attempts()),
         (1, 0, 0)

@@ -2,6 +2,7 @@
 //! that an engine provides complete authority, atomic publication or durability.
 
 use std::cell::{Cell, RefCell};
+use wf_domain::workflow::FlowValue;
 
 use super::{TestResult, clock, sample_record, scope};
 use wf_domain::claim::apply::{ClaimQuery, ClaimStates};
@@ -398,9 +399,18 @@ fn record_bytes(owner: &StoredWorkflowRecord) -> usize {
         + record
             .lease()
             .map_or(0, |lease| lease.worker.len() + lease.token.as_bytes().len())
-        + record.payload().map_or(0, <[u8]>::len)
-        + record.result().map_or(0, <[u8]>::len)
-        + record.error().map_or(0, <[u8]>::len)
+        + record
+            .payload()
+            .and_then(FlowValue::bytes)
+            .map_or(0, <[u8]>::len)
+        + record
+            .result()
+            .and_then(FlowValue::bytes)
+            .map_or(0, <[u8]>::len)
+        + record
+            .error()
+            .and_then(FlowValue::bytes)
+            .map_or(0, <[u8]>::len)
 }
 
 fn query() -> ClaimQuery<'static> {

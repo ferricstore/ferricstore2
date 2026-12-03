@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::{Claim, ClaimRecord, DueOrder, LaneKey, ScopedRecordId};
 use wf_domain::history::EventKind;
@@ -135,7 +136,10 @@ fn touched_fresh_matches_complete_output() -> TestResult {
     };
     let item = &batch.batch().items()[0];
     let record = &item.plan().write().ok_or("write absent")?.record;
-    assert_eq!(record.payload(), Some(b"v".as_slice()));
+    assert_eq!(
+        record.payload().and_then(FlowValue::bytes),
+        Some(b"v".as_slice())
+    );
     assert_eq!(record.version(), 1);
     assert_eq!(
         item.plan().history().ok_or("history absent")?.kind,

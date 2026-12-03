@@ -7,7 +7,7 @@ use crate::log::DecodedRequest;
 use wf_domain::history::EventKind;
 use wf_domain::workflow::batch::ScopedPlan;
 use wf_domain::workflow::control::ControlPlan;
-use wf_domain::workflow::{Operation, Outcome};
+use wf_domain::workflow::{FlowValue, Operation, Outcome};
 
 pub(super) fn value_effect(
     decoded: &DecodedRequest<'_>,
@@ -80,7 +80,8 @@ pub(super) fn value_effect(
         charge.spend(1)?;
         if let Some(left) = supplied {
             charge.spend(1)?;
-            let right = actual.ok_or(E::InvalidChanges)?;
+            // A value on disk (ADR-029) never reaches a publication.
+            let right = actual.and_then(FlowValue::bytes).ok_or(E::InvalidChanges)?;
             if left.len() != right.len() {
                 return Err(E::InvalidChanges);
             }

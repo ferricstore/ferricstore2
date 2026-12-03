@@ -8,6 +8,7 @@ use wf_domain::workflow::request::{ClientIntent, RetainedStatus};
 use wf_domain::workflow::{Outcome, WorkflowRecord};
 use wf_types::version::TimestampMillis;
 
+use crate::log::common::inline_value;
 use crate::log::{CodecError, reader::Reader, writer::Writer};
 
 pub(in crate::log) mod scan;
@@ -179,7 +180,7 @@ fn write_record(
     writer.byte(metadata.priority)?;
     writer.write(&metadata.state_enter_seq.to_be_bytes())?;
     for value in [record.payload(), record.result(), record.error()] {
-        writer.optional(value, |writer, bytes| {
+        writer.optional(inline_value(value)?, |writer, bytes| {
             writer.raw(bytes, admission.inline_bytes())
         })?;
     }

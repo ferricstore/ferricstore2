@@ -9,6 +9,7 @@ use wf_domain::policy::complete::{
     CompletePolicyValue, PolicySchemaCharge, decode_complete_policy_value_v2,
 };
 use wf_domain::retention::ResolvedRetention;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::request::{ClientIntent, RequestScope, RetainedMetadata, RetainedStatus};
@@ -228,7 +229,11 @@ pub(super) fn seed(
                     workflow_type: row.record.workflow_type().to_vec(),
                     state: row.record.state().to_vec(),
                     run_at: row.record.next_run_at(),
-                    payload: row.record.payload().map(<[u8]>::to_vec),
+                    payload: row
+                        .record
+                        .payload()
+                        .and_then(FlowValue::bytes)
+                        .map(<[u8]>::to_vec),
                 }),
             },
         })

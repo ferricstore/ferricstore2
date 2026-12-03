@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use wf_domain::workflow::FlowValue;
 
 use sha2::{Digest, Sha256};
 use wf_domain::claim::DueOrder;
@@ -441,7 +442,10 @@ fn atomic_start_original_reply_survives_completion_and_lost_delivery() -> TestRe
     assert_eq!(owner.record.state(), b"completed");
     assert_eq!(owner.record.version(), 2);
     assert!(owner.record.lease().is_none());
-    assert_eq!(owner.record.result(), Some(b"done".as_slice()));
+    assert_eq!(
+        owner.record.result().and_then(FlowValue::bytes),
+        Some(b"done".as_slice())
+    );
     let histories = completed
         .iter()
         .filter(|(key, _)| key.get(6) == Some(&5) && !before.contains_key(*key))

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::ClientIntent;
 use wf_types::version::{CommittedTime, HlcTimestamp, TimestampMillis};
 
@@ -46,6 +47,15 @@ pub(super) fn singleton_header<'input>(
         intent,
         stamp,
     })
+}
+
+/// A record value's bytes for an encoding that carries them inline: a
+/// value the node keeps on disk (ADR-029) never reaches these records, and
+/// one that did is refused rather than written as something else.
+pub(crate) fn inline_value(value: Option<&FlowValue>) -> Result<Option<&[u8]>, CodecError> {
+    value
+        .map(|value| value.bytes().ok_or(CodecError::Malformed))
+        .transpose()
 }
 
 /// Borrows supported Normal profile/scope/stamp facts without validating its body.

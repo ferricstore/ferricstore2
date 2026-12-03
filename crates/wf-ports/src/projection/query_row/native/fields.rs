@@ -8,6 +8,7 @@ use crate::state::{WorkflowRecordPolicyObservation as Policy, WorkflowRecordPoli
 use wf_domain::{
     metadata::record::{OriginalRecordMetadata as M, OriginalRecordMetadataField as F},
     policy::complete::BorrowedPolicyIndexedFields as Config,
+    workflow::FlowValue,
 };
 
 pub(super) struct OwnedIndexedConfiguration {
@@ -22,18 +23,18 @@ pub(super) fn minimum(source: &WorkflowRecordPolicyReadSnapshot) -> Result<usize
     let mut size = std::mem::size_of::<WorkflowRecordPolicyReadSnapshot>();
     if let Some(capture) = &source.record.capture {
         let record = &capture.record.record;
-        for bytes in [
-            record.id().as_bytes(),
-            record.workflow_type(),
-            record.state(),
-            capture.record.partition.as_bytes(),
-            record.payload().unwrap_or_default(),
-            record.result().unwrap_or_default(),
-            record.error().unwrap_or_default(),
-            record.run_state().unwrap_or_default(),
-            &capture.metadata,
+        for length in [
+            record.id().as_bytes().len(),
+            record.workflow_type().len(),
+            record.state().len(),
+            capture.record.partition.as_bytes().len(),
+            record.payload().map_or(0, FlowValue::len),
+            record.result().map_or(0, FlowValue::len),
+            record.error().map_or(0, FlowValue::len),
+            record.run_state().map_or(0, <[u8]>::len),
+            capture.metadata.len(),
         ] {
-            size = add(size, bytes.len())?;
+            size = add(size, length)?;
         }
         if let Some(lease) = record.lease() {
             size = add(size, add(lease.worker.len(), lease.token.as_bytes().len())?)?;

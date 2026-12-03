@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::ScopedRecordId;
 use wf_domain::workflow::admission::{AdmissionError, AdmissionLimits};
@@ -344,7 +345,7 @@ fn independent_transition_limits_and_ownership_are_cumulative() -> TestResult {
             for index in 0..2 {
                 let written = write(success(&results, index)?)?;
                 assert_eq!(
-                    written.record.payload(),
+                    written.record.payload().and_then(FlowValue::bytes),
                     payload.then_some([7; 256].as_slice())
                 );
                 assert_eq!(written.record.version(), u64::try_from(index)? + 2);

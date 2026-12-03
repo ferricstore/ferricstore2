@@ -1,5 +1,6 @@
 //! Creation-time lifecycle and explicit restoration controls.
 use super::*;
+use wf_domain::workflow::FlowValue;
 
 #[test]
 fn captured_active_override_infinity_and_live_policy_changes() -> TestResult {
@@ -215,7 +216,7 @@ fn restoration_moves_owners_and_rejects_incoherent_lifecycle() -> TestResult {
         next_run_at: None,
         run_state: None,
         lease: None,
-        payload: Some(payload),
+        payload: Some(FlowValue::Bytes(payload)),
         result: None,
         error: None,
         latest_kind: EventKind::ChildrenSpawned,
@@ -227,7 +228,10 @@ fn restoration_moves_owners_and_rejects_incoherent_lifecycle() -> TestResult {
     assert!(core.lease().is_none());
     assert_eq!(core.state().as_ptr(), state_pointer);
     assert_eq!(
-        core.payload().ok_or("missing payload")?.as_ptr(),
+        core.payload()
+            .and_then(FlowValue::bytes)
+            .ok_or("missing payload")?
+            .as_ptr(),
         payload_pointer
     );
     let entry = ClaimRecord {

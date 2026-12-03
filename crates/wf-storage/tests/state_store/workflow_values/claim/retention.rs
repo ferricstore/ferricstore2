@@ -1,5 +1,6 @@
 use super::{fixtures as s, *};
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::active::{ActiveValueKind, ActiveValueRef};
 use wf_ports::blob::WorkflowValueBindingKnowledge;
 use wf_types::identity::{PartitionId, RecordId};
@@ -37,7 +38,7 @@ fn retained_case(stored: bool, payload: Option<&[u8]>) -> TestResult {
         ),
         (2, 1, 0)
     );
-    assert_eq!(record.record.payload(), payload);
+    assert_eq!(record.record.payload().and_then(FlowValue::bytes), payload);
     let lease = record.record.lease().ok_or("claimed lease")?;
     assert_eq!(lease.token.as_bytes(), b"worker:2000:1");
     assert_eq!(lease.deadline.get(), 32000);

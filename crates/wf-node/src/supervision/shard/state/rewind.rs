@@ -22,9 +22,9 @@ use wf_application::commands::flow::rewind::{self, Rewind};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::history::EventKind;
-use wf_domain::workflow::WorkflowRecord;
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
+use wf_domain::workflow::{FlowValue, WorkflowRecord};
 use wf_storage::cold::ColdStore;
 use wf_types::version::{Fence, TimestampMillis};
 
@@ -66,13 +66,13 @@ fn restore(
     (meta, store): (&mut FlowMeta, &ColdStore),
     kind: u8,
     named: Option<u64>,
-    current: Option<&[u8]>,
-) -> Result<Option<Vec<u8>>, ServiceError> {
+    current: Option<&FlowValue>,
+) -> Result<Option<FlowValue>, ServiceError> {
     let stored = *slot(meta, kind);
-    if let (Some(wanted), Some(bytes)) = (named, current)
+    if let (Some(wanted), Some(value)) = (named, current)
         && wanted == stored
     {
-        return Ok(Some(bytes.to_vec()));
+        return Ok(Some(value.clone()));
     }
     let restored = match named {
         None => None,
@@ -84,14 +84,14 @@ fn restore(
             Some((wanted, bytes.into_owned()))
         }
     };
-    if let Some(bytes) = current {
-        meta.retain((kind, b"", stored), bytes);
+    if let Some(value) = current {
+        meta.retain_value((kind, b"", stored), value);
     }
     let Some((wanted, bytes)) = restored else {
         return Ok(None);
     };
     *slot(meta, kind) = wanted;
-    Ok(Some(bytes))
+    Ok(Some(FlowValue::Bytes(bytes)))
 }
 
 /// The payload, result and error an event named; a `reason` replaces the
@@ -118,10 +118,10 @@ fn restore_all(
     let error = match &request.reason {
         Some(reason) => {
             if let Some(old) = record.error() {
-                meta.retain((RETAINED_ERROR, &b""[..], meta.error_version), old);
+                meta.retain_value((RETAINED_ERROR, &b""[..], meta.error_version), old);
             }
             meta.error_version = next;
-            Some(reason.clone())
+            Some(FlowValue::Bytes(reason.clone()))
         }
         None => restore(
             (meta, store),
@@ -134,7 +134,7 @@ fn restore_all(
 }
 
 /// A rewind's payload, result and error.
-type Restored = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+type Restored = (Option<FlowValue>, Option<FlowValue>, Option<FlowValue>);
 
 /// The named values an event referenced, current or kept; the current
 /// ones it leaves out or replaces are kept.

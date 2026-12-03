@@ -2,6 +2,7 @@
 
 use sha2::{Digest, Sha256};
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::RequestScope;
 use wf_ports::blob::{
     OriginalValuePartition, OriginalValueRefKind, original_binary_stored_len,
@@ -155,7 +156,10 @@ pub(super) fn publish(
                     step,
                     (
                         index,
-                        field.ok_or(Error::InvalidChanges)?,
+                        // A value on disk (ADR-029) never reaches this store.
+                        field
+                            .and_then(FlowValue::bytes)
+                            .ok_or(Error::InvalidChanges)?,
                         matches!(publication.intent_version, 9 | 11 | 22),
                     ),
                     &mut publication.charge,

@@ -10,7 +10,7 @@ use crate::value::InputField;
 use super::active::ActiveValueError;
 use super::admission::{AdmissionLimits, record_bytes};
 use super::validation::{require_nonempty, terminal_state, validate_run_at};
-use super::{DomainError, MAX_EXACT_MILLIS, WorkflowRecord};
+use super::{DomainError, FlowValue, MAX_EXACT_MILLIS, WorkflowRecord};
 
 /// Explicit canonical fields and full latest-event witness supplied by an outer decoder.
 pub struct WorkflowRecordData {
@@ -36,12 +36,12 @@ pub struct WorkflowRecordData {
     pub run_state: Option<Vec<u8>>,
     /// Actual optional lease; physical running does not imply presence.
     pub lease: Option<Lease>,
-    /// Inline payload, preserving absent versus empty.
-    pub payload: Option<Vec<u8>>,
-    /// Inline result.
-    pub result: Option<Vec<u8>>,
-    /// Inline error.
-    pub error: Option<Vec<u8>>,
+    /// Payload, preserving absent versus empty.
+    pub payload: Option<FlowValue>,
+    /// Result.
+    pub result: Option<FlowValue>,
+    /// Error.
+    pub error: Option<FlowValue>,
     /// Explicit event label, never inferred from state.
     pub latest_kind: EventKind,
     /// Explicit event version, checked against current version.

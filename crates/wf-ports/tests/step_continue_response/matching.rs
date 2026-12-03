@@ -1,4 +1,5 @@
 use super::{fixtures as f, *};
+use wf_domain::workflow::FlowValue;
 
 fn check_alternative(to: &[u8], payload: Option<&[u8]>, original: &[u8]) -> TestResult {
     f::with_step(to, payload, |decision| {
@@ -59,9 +60,18 @@ fn check_legacy_fields() -> TestResult {
             (record.created_at().get(), record.updated_at().get()),
             (7, 2)
         );
-        assert_eq!(record.payload(), Some(b"old".as_slice()));
-        assert_eq!(record.result(), Some(b"res\0\xff".as_slice()));
-        assert_eq!(record.error(), Some(b"".as_slice()));
+        assert_eq!(
+            record.payload().and_then(FlowValue::bytes),
+            Some(b"old".as_slice())
+        );
+        assert_eq!(
+            record.result().and_then(FlowValue::bytes),
+            Some(b"res\0\xff".as_slice())
+        );
+        assert_eq!(
+            record.error().and_then(FlowValue::bytes),
+            Some(b"".as_slice())
+        );
         assert_eq!(
             record.lease().ok_or("legacy lease")?.token.as_bytes(),
             b"w\0\xff:2:1"

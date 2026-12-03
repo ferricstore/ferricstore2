@@ -1,6 +1,7 @@
 use super::{fixtures as f, *};
 use wf_domain::claim::Claim;
 use wf_domain::value::DomainError;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{Create, WorkflowRecord, reduce};
 
 fn running() -> TestResult<WorkflowRecord> {
@@ -55,7 +56,10 @@ fn step_codec_feeds_existing_guarded_step_reduction() -> TestResult {
         (b"running".as_slice(), Some(b"charge".as_slice()))
     );
     assert_eq!((next.version(), next.fence().get()), (3, 2));
-    assert_eq!(next.payload(), Some(b"\0\xff".as_slice()));
+    assert_eq!(
+        next.payload().and_then(FlowValue::bytes),
+        Some(b"\0\xff".as_slice())
+    );
     assert_eq!(
         next.lease().ok_or("Step lease")?.token.as_bytes(),
         b"worker:2:2"

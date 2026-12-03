@@ -5,6 +5,7 @@
 use wf_application::commands::flow::schedule::guard::Expect;
 use wf_application::commands::queue::ServiceError;
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_types::version::TimestampMillis;
 
 use super::super::super::command::Logged;
@@ -35,7 +36,7 @@ impl ShardState {
         let mut definition = stored.definition;
         definition.next_run_at_ms = Some(now);
         data.next_run_at = Some(TimestampMillis::new(now));
-        data.payload = Some(definition.encode());
+        data.payload = Some(FlowValue::Bytes(definition.encode()));
         let meta = self.meta_of(key);
         let logged = self
             .rewrite(key, data, meta, (EventKind::Transitioned, now))

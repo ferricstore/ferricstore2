@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use wf_domain::history::EventKind;
 use wf_domain::retry::{Retry, RetryTime};
 use wf_domain::value::{DomainError, InputField};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::batch::{BatchDecision, BatchItem, BatchRejection, decide_group_batch};
 use wf_domain::workflow::indexed::{
     EntryOrder, IndexRejection, IndexRows, IndexedBatchItem, IndexedDecision, decide_indexed_batch,
@@ -345,7 +346,10 @@ fn source_atomic_start_preserves_first_step_and_returned_retry_guard() -> TestRe
     assert_ne!(lease.token.as_bytes(), []);
     assert_eq!(lease.deadline.get(), 8_000);
     assert_eq!(record.next_run_at(), Some(TimestampMillis::new(8_000)));
-    assert_eq!(record.payload(), Some(ORDER_PAYLOAD));
+    assert_eq!(
+        record.payload().and_then(FlowValue::bytes),
+        Some(ORDER_PAYLOAD)
+    );
     let retained = (rows.clone(), fifo.clone(), parallel.clone());
     let duplicate = source_start_command(
         id,
@@ -401,8 +405,8 @@ fn source_atomic_start_preserves_first_step_and_returned_retry_guard() -> TestRe
     assert_eq!(read.state(), b"reserve_inventory");
     assert_eq!(read.run_state(), None);
     assert_eq!(read.next_run_at(), Some(TimestampMillis::new(2_000)));
-    assert_eq!(read.payload(), Some(ORDER_PAYLOAD));
-    assert_eq!(read.error(), Some(RETRY_ERROR));
+    assert_eq!(read.payload(), Some(&FlowValue::from(ORDER_PAYLOAD)));
+    assert_eq!(read.error().and_then(FlowValue::bytes), Some(RETRY_ERROR));
     Ok(())
 }
 

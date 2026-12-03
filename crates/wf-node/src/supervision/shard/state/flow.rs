@@ -16,7 +16,7 @@ use wf_application::commands::flow::policy;
 use wf_application::commands::flow::record::{FlowMeta, Include, NamedValue, View};
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Partition, ServiceError};
-use wf_domain::workflow::{self, CommittedCommand, Create, Operation};
+use wf_domain::workflow::{self, CommittedCommand, Create, FlowValue, Operation};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
 
@@ -344,7 +344,7 @@ impl ShardState {
             && meta.parent_flow_id == create.parent_flow_id
             && meta.root_flow_id.clone().unwrap_or_else(|| key.1.clone()) == root
             && meta.correlation_id == create.correlation_id;
-        let payload = record.payload() == create.payload.as_deref();
+        let payload = self.same_value(record.payload(), create.payload.as_deref());
         let matches = if record.version() > 1 {
             // Changed since: compare only what no later command changes, and
             // the payload while the created one is still in place.
@@ -366,6 +366,20 @@ impl ShardState {
             Err(ServiceError::rejected(
                 "ERR flow idempotency conflict".to_owned(),
             ))
+        }
+    }
+
+    /// Whether a Flow's value holds `bytes`, reading it back when on disk
+    /// (ADR-029); one that cannot be read does not match.
+    fn same_value(&self, value: Option<&FlowValue>, bytes: Option<&[u8]>) -> bool {
+        match (value, bytes) {
+            (None, None) => true,
+            (Some(value), Some(bytes)) => {
+                value.len() == bytes.len()
+                    && image::value_bytes(self.cold_store(), value)
+                        .is_some_and(|stored| *stored == *bytes)
+            }
+            _ => false,
         }
     }
 }
