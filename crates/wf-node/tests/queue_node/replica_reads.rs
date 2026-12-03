@@ -4,8 +4,10 @@
 //! still go to the leader.
 
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use wf_application::commands::flow::{self, FlowService, Term};
+use wf_application::commands::flow::{self, FlowCommand, FlowService, Term};
 use wf_application::commands::queue::ServiceError;
 use wf_node::composition::QueueNode;
 
@@ -52,30 +54,35 @@ pub(super) fn state(node: &QueueNode, id: &str) -> TestResult<Result<Term, Servi
     Ok(found.map(|flow| flow.get(b"state").cloned().unwrap_or(Term::Nil)))
 }
 
-fn queried(node: &QueueNode) -> TestResult<Result<usize, ServiceError>> {
-    // The SDK failover test's query.
+/// The SDK failover test's query.
+fn query() -> TestResult<FlowCommand> {
     let query = "FROM runs WHERE partition_key = @partition AND type = @type \
                  AND state = @state ORDER BY updated_at_ms ASC LIMIT 100 RETURN RECORDS";
-    let result = run(
-        node,
-        "FLOW.QUERY",
-        vec![
-            ("version", Term::text("FQL1")),
-            ("query", Term::text(query)),
-            (
-                "params",
-                object(vec![
-                    ("partition", Term::text("p")),
-                    ("type", Term::text("reads")),
-                    ("state", Term::text("ready")),
-                ]),
-            ),
-        ],
-    )?;
-    Ok(result.map(|term| match term.get(b"records") {
+    let entries = vec![
+        ("version", Term::text("FQL1")),
+        ("query", Term::text(query)),
+        (
+            "params",
+            object(vec![
+                ("partition", Term::text("p")),
+                ("type", Term::text("reads")),
+                ("state", Term::text("ready")),
+            ]),
+        ),
+    ];
+    Ok(flow::parse("FLOW.QUERY", &object(entries))?)
+}
+
+fn records(result: Result<Term, ServiceError>) -> Result<usize, ServiceError> {
+    result.map(|term| match term.get(b"records") {
         Some(Term::List(records)) => records.len(),
         _ => 0,
-    }))
+    })
+}
+
+fn queried(node: &QueueNode) -> TestResult<Result<usize, ServiceError>> {
+    let command = query()?;
+    Ok(records(call(|reply| node.execute(command, reply))?))
 }
 
 #[test]
@@ -129,5 +136,37 @@ fn a_member_without_a_quorum_answers_no_read() -> TestResult {
     nodes.clear();
     assert_eq!(state(&last, "kept")?, Err(ServiceError::Reroute));
     assert_eq!(queried(&last)?, Err(ServiceError::Reroute));
+    Ok(())
+}
+
+/// A read that arrives before its member knows a leader (an election under
+/// way, or the elected leader's first heartbeat not there yet) waits for
+/// one for up to 5 s, as a role change does (ADR-020), rather than refusing
+/// at once: member 1 opens alone, the read arrives, then the others open
+/// and the group elects a leader. Refused after that wait, the group took
+/// longer to open and elect (a loaded machine): a wait that ran out.
+#[test]
+fn a_read_waits_for_its_member_to_know_a_leader() -> TestResult {
+    let path = directory("replica-reads-unled")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    let first = open(&path, 1, &peers)?;
+    let (sender, answer) = mpsc::channel();
+    let asked = Instant::now();
+    first.execute(
+        query()?,
+        Box::new(move |result| {
+            let _delivered = sender.send(result);
+        }),
+    );
+    nodes.insert(1, first);
+    for id in [2, 3] {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let answered = records(answer.recv_timeout(Duration::from_secs(20))?);
+    if answered == Err(ServiceError::Reroute) && asked.elapsed() >= Duration::from_secs(5) {
+        return Err("no leader".into());
+    }
+    assert_eq!(answered, Ok(0));
     Ok(())
 }

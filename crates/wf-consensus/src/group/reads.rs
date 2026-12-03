@@ -2,13 +2,14 @@
 //! everything the leader had committed when the read arrived. It asks the
 //! leader for its read index (the leader first confirms with a quorum that
 //! it still leads: `ReadPolicy::ReadIndex`), then waits for its own applied
-//! position to reach that index. Reads that arrive while an ask is under
-//! way share the next one, so a burst of reads costs one round trip.
+//! position to reach that index. A member that knows no leader yet (an
+//! election under way, or the elected leader's first heartbeat not there
+//! yet) waits for one before it asks. Reads that arrive while an ask is
+//! under way share the next one, so a burst of reads costs one round trip.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, ReadPolicy};
 use tokio::sync::mpsc;
 
@@ -17,6 +18,9 @@ use super::machine::Bridge;
 use super::peer::{Link, read_index};
 use super::wire::{self, Recipient};
 
+/// How long a read waits for this member to know a leader, as a role
+/// change does (ADR-020).
+const ELECTED: Duration = Duration::from_secs(5);
 /// How long a read waits for the leader's read index.
 const ASK: Duration = Duration::from_secs(2);
 /// How long a read waits for this member to apply through the read index.
@@ -83,12 +87,21 @@ async fn run(asking: Asking, mut waiting: mpsc::UnboundedReceiver<Current>) {
     }
 }
 
-/// The leader's read index: asked over a link kept per leader, or this
-/// member's own when it leads. A kept connection is dead once the leader's
-/// process restarted, and an exchange that fails drops it, so a failure on
-/// one is asked again over a new one.
+/// The leader's read index, once this member knows a leader: asked over a
+/// link kept per leader, or this member's own when it leads. A kept
+/// connection is dead once the leader's process restarted, and an exchange
+/// that fails drops it, so a failure on one is asked again over a new one.
 async fn read_point(asking: &Asking, group: u64, links: &mut BTreeMap<u64, Link>) -> Option<u64> {
-    let leader = asking.raft.metrics().borrow_watched().current_leader?;
+    let leader = asking
+        .raft
+        .wait(Some(ELECTED))
+        .metrics(
+            |metrics| metrics.current_leader.is_some(),
+            "a leader for a read",
+        )
+        .await
+        .ok()?
+        .current_leader?;
     if leader == asking.own {
         let (read, _) = asking
             .raft

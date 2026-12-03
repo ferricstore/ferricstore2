@@ -69606,3 +69606,65 @@ Tokio's `^0.2.11`; a transitive patch version, so no ADR.
 RED: the `visibility` test on the old lock with a fresh index ("version
 0.2.17 is yanked"). After: it passes, the workspace checks with every
 target, and cargo-deny reports advisories, bans, licenses and sources ok.
+
+### A follower read waits for its member to know a leader (3 Dec)
+
+The replica stress runs refused a follower read in `replica_reads` 17
+times in 8 of the runs kept since 28 Nov, each `Err(Reroute)` where the
+test expected an answer. The recorded run of 38e41ba showed why: the
+member had granted the winner its vote but had not yet heard that it won (its
+heartbeats were late under load), so it knew no leader, and the reader
+refused at once (`read_point` found no leader). A role change already
+asks again while no leader is known, for up to 5 s (ADR-020); a read did
+not.
+
+The reader now waits for its member to know a leader, up to 5 s
+(`ELECTED`, through `OpenRaft`'s metrics wait), before it asks for the
+read index as before. Nothing else changes: the read index still comes
+from the leader after it confirms with a quorum, and a member that knows
+no leader by then, cannot reach it, or falls 5 s behind answers
+`reroute`, never a stale read. A client that reached a member during an
+election now gets its answer once the election ends, instead of a
+refusal to retry elsewhere, where no member would lead either. ADR-018's
+read rule says so.
+
+Test (RED first):
+`replica_reads::a_read_waits_for_its_member_to_know_a_leader` (member 1
+opens alone, a query arrives on it, then members 2 and 3 open and the
+group elects a leader: the query must be answered; refused after the 5 s
+wait it returns "no leader", a wait that ran out) failed on main with
+`left: Err(Reroute)`, `right: Ok(0)` within 0.5 s. After: the
+`wf-consensus` and `wf-node` tests pass (896), with clippy, rustfmt and
+`cargo arch`.
+`a_member_without_a_quorum_answers_no_read` still refuses: its lone
+member waits out the 5 s when it knows no leader.
+
+Stress (16 copies x 10 rounds, every replica test), back to back with
+51a6e3d at load 7 to 13, then the change again after the test's fix
+below:
+
+| | 51a6e3d | this change | again |
+|---|---|---|---|
+| look | 3 | 49 | 1 |
+| refused reads in the two earlier `replica_reads` tests | 3 | 0 | 0 |
+| consensus group tests (`cluster`, `peer`) | 5 | 0 | 0 |
+| liveness, the new test aside | 388 | 371 | 309 |
+| the new test | | 49 (look) | 41 (liveness) |
+
+In the first run the new test failed its assertion 49 times: under that
+load its group took longer than the read's 5 s wait to open two members
+and elect, so the read was refused after waiting. The test now tells the
+two apart: refused after the wait, it returns "no leader", which the
+stress summary counts as a wait that ran out; refused sooner, as on
+main, it fails its assertion. The second run had 41 such waits and no
+early refusal. Its one look is a lost round in `replica_parts` ("the
+round's entry was not committed"), a kind 8514d1b showed on 2 Dec.
+
+Design review (AGENTS.md, done here): new are the constant `ELECTED` in
+`group/reads.rs` and the test above (with the query split into `query`
+and `records` so a test can send one without waiting). No new module,
+dependency, thread or type. A read waits up to 5 s longer before a
+refusal when no leader is known; reads that arrive meanwhile queue
+behind it and share the next ask, as before. Linux and macOS: the change
+is a wait on the member's metrics, no platform code; measured here on
+macOS only.
