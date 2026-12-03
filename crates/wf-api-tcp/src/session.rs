@@ -6,6 +6,7 @@
 //! request order; lanes are independent. The service calls back after the
 //! decision is durable, from any thread.
 
+mod budget;
 mod cluster;
 mod connection;
 mod deadline;
@@ -53,8 +54,12 @@ pub struct ServerInfo {
     pub health: bool,
 }
 
-/// The listener's guards, as Elixir's `maxclients` and
-/// `native_frame_assembly_timeout_ms`.
+/// The listener's guards, as Elixir's `maxclients`,
+/// `native_frame_assembly_timeout_ms`, `native_idle_timeout_ms`,
+/// `native_send_timeout_ms`, `native_max_response_bytes`,
+/// `native_max_outbound_bytes_per_connection`,
+/// `native_max_global_inbound_buffer_bytes` and
+/// `native_max_global_outbound_bytes`, with their defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Connections {
     /// Connections held at once; the listener takes the next one only when
@@ -65,6 +70,24 @@ pub struct Connections {
     /// not finished in time closes the connection, since the stream
     /// cannot be resynced.
     pub frame_timeout: std::time::Duration,
+    /// How long a connection with no request in flight may send nothing
+    /// before it is closed.
+    pub idle_timeout: std::time::Duration,
+    /// How long one write of replies may wait for the client to read
+    /// before the connection is closed.
+    pub send_timeout: std::time::Duration,
+    /// The largest reply body; a larger one is answered with a bad
+    /// request instead.
+    pub max_response_bytes: u32,
+    /// Reply bytes one connection may have waiting to be written; a reply
+    /// past it closes the connection.
+    pub max_outbound_bytes: u64,
+    /// Request body bytes every connection together may have in flight;
+    /// past it a connection's reader waits, as past its own (ADR-017).
+    pub node_inbound_bytes: u32,
+    /// Reply bytes every connection together may have waiting to be
+    /// written; a reply past it closes its connection.
+    pub node_outbound_bytes: u64,
 }
 
 impl Default for Connections {
@@ -72,6 +95,12 @@ impl Default for Connections {
         Self {
             max: 10_000,
             frame_timeout: std::time::Duration::from_secs(15),
+            idle_timeout: std::time::Duration::from_secs(90),
+            send_timeout: std::time::Duration::from_secs(15),
+            max_response_bytes: 64 * 1024 * 1024,
+            max_outbound_bytes: 128 * 1024 * 1024,
+            node_inbound_bytes: 256 * 1024 * 1024,
+            node_outbound_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -112,6 +141,7 @@ impl Default for InFlight {
 /// as its own task on the current Tokio runtime.
 pub async fn serve(listener: TcpListener, service: Arc<dyn NodeService>, info: Arc<ServerInfo>) {
     let clients = AtomicU64::new(0);
+    let node = budget::Node::new(&info.connections);
     let slots = Arc::new(Semaphore::new(
         usize::try_from(info.connections.max.max(1)).unwrap_or(1),
     ));
@@ -134,6 +164,7 @@ pub async fn serve(listener: TcpListener, service: Arc<dyn NodeService>, info: A
             info: Arc::clone(&info),
             client_id,
             closed: Cancellation::new(),
+            node: Arc::clone(&node),
         };
         tokio::spawn(async move {
             connection::run(stream, context).await;

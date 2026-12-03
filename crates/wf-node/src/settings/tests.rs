@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use super::{advertised_port, ignored, read};
+use wf_api_tcp::session::{Connections, InFlight};
+
+use super::{advertised_port, connections, ignored, read};
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -83,4 +86,64 @@ fn clients_are_told_the_advertised_port() {
         advertised_port(&malformed, 6388),
         Err("FERRICSTORE_NATIVE_ADVERTISE_PORT needs a port number, not \"70000\"".to_owned())
     );
+}
+
+/// The connection limits are read under Elixir's names, each a positive
+/// number; absent, Elixir's defaults hold.
+#[test]
+fn connection_limits_are_read_under_elixir_s_names() -> Result<(), String> {
+    assert_eq!(
+        connections(&given(&[]))?,
+        (Connections::default(), InFlight::default())
+    );
+    let (guards, in_flight) = connections(&given(&[
+        ("FERRICSTORE_MAX_CONNECTIONS", "500"),
+        ("FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS", "1000"),
+        ("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", "2000"),
+        ("FERRICSTORE_NATIVE_SEND_TIMEOUT_MS", "3000"),
+        ("FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES", "4096"),
+        (
+            "FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION",
+            "8192",
+        ),
+        (
+            "FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES",
+            "16384",
+        ),
+        ("FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES", "32768"),
+        ("FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION", "64"),
+        (
+            "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
+            "65536",
+        ),
+    ]))?;
+    assert_eq!(
+        guards,
+        Connections {
+            max: 500,
+            frame_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(2),
+            send_timeout: Duration::from_secs(3),
+            max_response_bytes: 4096,
+            max_outbound_bytes: 8192,
+            node_inbound_bytes: 16_384,
+            node_outbound_bytes: 32_768,
+        }
+    );
+    assert_eq!(
+        in_flight,
+        InFlight {
+            requests: 64,
+            bytes: 65_536,
+        }
+    );
+    for refused in ["0", "-5", "ten"] {
+        assert_eq!(
+            connections(&given(&[("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", refused)])),
+            Err(format!(
+                "FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS needs a positive number, not {refused:?}"
+            ))
+        );
+    }
+    Ok(())
 }

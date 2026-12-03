@@ -60,6 +60,8 @@ pub struct Handshake<'a> {
     pub compact: bool,
     /// Negotiated compact codecs, by name.
     pub selected: &'a [&'a str],
+    /// The largest reply body the server sends (`limits.max_response_bytes`).
+    pub max_response_bytes: u32,
 }
 
 pub(super) fn text(value: &str) -> Value {
@@ -115,7 +117,10 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
                 ("max_frame_bytes", int(16 * 1024 * 1024)),
                 ("max_lane_queue", int(1024)),
                 ("max_pipeline_commands", int(1024)),
-                ("max_response_bytes", int(64 * 1024 * 1024)),
+                (
+                    "max_response_bytes",
+                    int(u64::from(handshake.max_response_bytes)),
+                ),
             ]),
         ),
         (

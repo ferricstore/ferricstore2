@@ -26,6 +26,7 @@ mod clock;
 mod cluster;
 mod compact_create;
 mod connection_guards;
+mod connection_limits;
 mod flow;
 mod handshake;
 mod lanes;

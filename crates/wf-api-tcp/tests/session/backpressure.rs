@@ -31,7 +31,7 @@ fn busy() -> Typed {
     ])
 }
 
-fn create_many(id: &str) -> TestResult<Vec<u8>> {
+pub(super) fn create_many(id: &str) -> TestResult<Vec<u8>> {
     encode(&map(&[
         ("type", bin("jobs")),
         ("state", bin("queued")),

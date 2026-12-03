@@ -4,9 +4,13 @@
 //! `FERRICSTORE_*` settings the node does not read are named at start.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::time::Duration;
+
+use wf_api_tcp::session::{Connections, InFlight};
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 23] = [
+pub const FLAGS: [(&str, &str); 32] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -30,6 +34,36 @@ pub const FLAGS: [(&str, &str); 23] = [
     ("--snapshot-every", "FERRICSTORE_SNAPSHOT_EVERY"),
     ("--keep-logs", "FERRICSTORE_KEEP_LOGS"),
     ("--node-name", "FERRICSTORE_NODE_NAME"),
+    (
+        "--frame-timeout-ms",
+        "FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS",
+    ),
+    ("--idle-timeout-ms", "FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS"),
+    ("--send-timeout-ms", "FERRICSTORE_NATIVE_SEND_TIMEOUT_MS"),
+    (
+        "--max-response-bytes",
+        "FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES",
+    ),
+    (
+        "--max-outbound-bytes",
+        "FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION",
+    ),
+    (
+        "--max-node-inbound-bytes",
+        "FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES",
+    ),
+    (
+        "--max-node-outbound-bytes",
+        "FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES",
+    ),
+    (
+        "--max-in-flight",
+        "FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION",
+    ),
+    (
+        "--max-in-flight-bytes",
+        "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
+    ),
 ];
 
 /// Elixir's names for settings the node has under its own, each with the
@@ -90,6 +124,75 @@ pub fn advertised_port(settings: &BTreeMap<String, String>, listening: u16) -> R
             .parse()
             .map_err(|_| format!("{NAME} needs a port number, not {value:?}"))
     })
+}
+
+/// The connection limits the settings give, under Elixir's names, with
+/// Elixir's defaults.
+///
+/// # Errors
+/// A limit that is not a positive number.
+pub fn connections(settings: &BTreeMap<String, String>) -> Result<(Connections, InFlight), String> {
+    let defaults = Connections::default();
+    let millis = |name: &str, default: Duration| {
+        positive::<u64>(settings, name).map(|ms| ms.map_or(default, Duration::from_millis))
+    };
+    let bytes = |name: &str, default: u64| positive(settings, name).map(|n| n.unwrap_or(default));
+    let size = |name: &str, default: u32| positive(settings, name).map(|n| n.unwrap_or(default));
+    let guards = Connections {
+        max: size("FERRICSTORE_MAX_CONNECTIONS", defaults.max)?,
+        frame_timeout: millis(
+            "FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS",
+            defaults.frame_timeout,
+        )?,
+        idle_timeout: millis("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", defaults.idle_timeout)?,
+        send_timeout: millis("FERRICSTORE_NATIVE_SEND_TIMEOUT_MS", defaults.send_timeout)?,
+        max_response_bytes: size(
+            "FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES",
+            defaults.max_response_bytes,
+        )?,
+        max_outbound_bytes: bytes(
+            "FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION",
+            defaults.max_outbound_bytes,
+        )?,
+        node_inbound_bytes: size(
+            "FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES",
+            defaults.node_inbound_bytes,
+        )?,
+        node_outbound_bytes: bytes(
+            "FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES",
+            defaults.node_outbound_bytes,
+        )?,
+    };
+    let in_flight = InFlight::default();
+    let in_flight = InFlight {
+        requests: size(
+            "FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION",
+            in_flight.requests,
+        )?,
+        bytes: size(
+            "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
+            in_flight.bytes,
+        )?,
+    };
+    Ok((guards, in_flight))
+}
+
+/// The setting `name`, a number above zero, if given.
+fn positive<T: FromStr + PartialOrd + Default>(
+    settings: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<Option<T>, String> {
+    settings
+        .get(name)
+        .map(|value| {
+            value
+                .trim()
+                .parse::<T>()
+                .ok()
+                .filter(|number| *number > T::default())
+                .ok_or_else(|| format!("{name} needs a positive number, not {value:?}"))
+        })
+        .transpose()
 }
 
 #[cfg(test)]

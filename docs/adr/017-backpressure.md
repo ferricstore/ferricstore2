@@ -60,3 +60,38 @@ parks thousands of claims on one connection should use more connections.
 
 Not decided here: limits from measured drain rates instead of fixed item
 counts, and a node-wide memory budget.
+
+## Amendment: Elixir's connection limits, and the node's share (4 Dec)
+
+A comparison with Elixir's native listener found the node without its
+connection limits. The node now keeps them, under Elixir's setting names
+and defaults (`wf-node` `settings::connections`, `wf-api-tcp`
+`session::budget`):
+
+- **Idle timeout** (`FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS`, 90 s): a
+  connection with no request in flight that sends nothing for it is
+  closed; one waiting on a request (a blocking claim) is not.
+- **Send timeout** (`FERRICSTORE_NATIVE_SEND_TIMEOUT_MS`, 15 s): a write
+  of replies the client does not take within it closes the connection.
+- **Response limit** (`FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES`, 64 MiB,
+  the value the handshake announces): a larger reply is answered with a
+  bad request, "ERR native response byte limit exceeded". Replies are no
+  longer bounded by the 16 MiB request frame limit, which the handshake
+  never said.
+- **Outbound limits** (`FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION`,
+  128 MiB; `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES`, 512 MiB): a reply
+  that would pass a connection's or the node's bytes waiting to be written
+  closes its connection, as Elixir's does.
+- **The node's inbound share** (`FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`,
+  256 MiB): request bytes in flight across every connection. Past it a
+  connection's reader waits, as past its own limit, where Elixir closed
+  or answered busy: holding a reader back keeps this ADR's one answer to
+  a client sending faster than the node drains.
+
+The frame deadline and each connection's in-flight requests and bytes are
+settings too (`FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS`,
+`FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION`,
+`FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION`). Every limit
+is a positive number. Elixir's lane, chunk, pipeline and session budgets
+have no counterpart: the node serves no chunked frames or subscriptions,
+and a connection's in-flight limits bound its lanes and pipelines.

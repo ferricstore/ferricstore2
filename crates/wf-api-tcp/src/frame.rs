@@ -280,8 +280,13 @@ impl Header {
     /// Appends the reply frame for this request: the same lane, opcode and
     /// request id, the response version, `flags` and `body`.
     ///
+    /// A reply may be longer than a request frame ([`MAX_BODY_BYTES`]): the
+    /// session bounds replies by its response limit, as Elixir's
+    /// `native_max_response_bytes` does.
+    ///
     /// # Errors
-    /// Refuses a body longer than [`MAX_BODY_BYTES`]; nothing is appended.
+    /// Refuses a body too long for the frame's `u32` length; nothing is
+    /// appended.
     pub fn encode_response(
         &self,
         flags: u8,
@@ -289,9 +294,7 @@ impl Header {
         out: &mut Vec<u8>,
     ) -> Result<(), FrameError> {
         let body_len = u32::try_from(body.len())
-            .ok()
-            .filter(|length| *length <= MAX_BODY_BYTES)
-            .ok_or_else(|| FrameError::TooLarge(u64::try_from(body.len()).unwrap_or(u64::MAX)))?;
+            .map_err(|_| FrameError::TooLarge(u64::try_from(body.len()).unwrap_or(u64::MAX)))?;
         out.reserve(HEADER_LEN.saturating_add(body.len()));
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&[RESPONSE_VERSION, flags]);

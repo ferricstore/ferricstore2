@@ -19,6 +19,10 @@
 //! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |
 //! | `--max-new-backlog`, `--max-backlog` | `FERRICSTORE_MAX_NEW_BACKLOG`, `FERRICSTORE_MAX_BACKLOG` | ADR-017 |
 //! | `--max-connections` | `FERRICSTORE_MAX_CONNECTIONS` | `10000` (Elixir's `maxclients`) |
+//! | `--frame-timeout-ms`, `--idle-timeout-ms`, `--send-timeout-ms` | `FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS`, `FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS`, `FERRICSTORE_NATIVE_SEND_TIMEOUT_MS` | `15000`, `90000`, `15000` |
+//! | `--max-response-bytes`, `--max-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES`, `FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION` | 64 MiB, 128 MiB |
+//! | `--max-node-inbound-bytes`, `--max-node-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`, `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES` | 256 MiB, 512 MiB |
+//! | `--max-in-flight`, `--max-in-flight-bytes` | `FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION`, `FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION` | `4096`, 64 MiB |
 //! | `--discovery` | `FERRICSTORE_DISCOVERY` | `none`; `static`, `dns` (see `configuration`) |
 //! | `--cluster-nodes` | `FERRICSTORE_CLUSTER_NODES` | for `static` |
 //! | `--node-id` | `FERRICSTORE_NODE_ID` | from the advertised host |
@@ -88,7 +92,8 @@ struct Options {
     health_port: Option<u16>,
     threads: Option<usize>,
     client_clock: bool,
-    max_connections: Option<u32>,
+    /// The listener's guards and each connection's in-flight limits.
+    limits: (Connections, InFlight),
     config: QueueNodeConfig,
     snapshot_every: u64,
     keep_logs: u64,
@@ -163,7 +168,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         health_port: number(settings, "FERRICSTORE_HEALTH_PORT")?,
         threads: number(settings, "FERRICSTORE_THREADS")?,
         client_clock,
-        max_connections: number(settings, "FERRICSTORE_MAX_CONNECTIONS")?,
+        limits: settings::connections(settings)?,
         config,
         snapshot_every: number(settings, "FERRICSTORE_SNAPSHOT_EVERY")?.unwrap_or(100_000),
         keep_logs: number(settings, "FERRICSTORE_KEEP_LOGS")?.unwrap_or(1_000),
@@ -202,15 +207,11 @@ fn server_info(options: &Options, port: u16) -> ServerInfo {
         port: options.advertise_port.unwrap_or(port),
         shard_count: options.config.shards,
         client_clock: options.client_clock,
-        in_flight: InFlight::default(),
+        in_flight: options.limits.1,
         members: endpoints(options.cluster.as_ref()),
-        // At most `--max-connections` at once (audit gap G67).
-        connections: Connections {
-            max: options
-                .max_connections
-                .unwrap_or(Connections::default().max),
-            ..Connections::default()
-        },
+        // At most `--max-connections` at once (audit gap G67), and
+        // Elixir's other connection limits (`settings::connections`).
+        connections: options.limits.0,
         health: options.health_port.is_some(),
     }
 }

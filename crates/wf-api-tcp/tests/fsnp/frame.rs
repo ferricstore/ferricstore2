@@ -63,21 +63,16 @@ fn refuses_bad_magic_version_and_oversized_bodies() {
 }
 
 #[test]
-fn a_reply_longer_than_a_frame_is_refused_whole() -> TestResult {
-    // Elixir: "successful responses over their byte budget become bounded
-    // errors": the frame writer refuses the body, appends nothing, and the
-    // connection sends `ERR reply exceeds the frame limit` instead.
+fn a_reply_may_be_longer_than_a_request_frame() -> TestResult {
+    // Elixir bounds replies by `native_max_response_bytes` (64 MiB), not by
+    // the request frame limit (16 MiB): the session refuses a reply over
+    // its response limit (`session::connection_limits`), the frame writer
+    // only one too long for its length field.
     let header = Header::parse_request(request_header(0x0202, 0))?;
-    let limit = usize::try_from(MAX_BODY_BYTES)?;
+    let longer = usize::try_from(MAX_BODY_BYTES)? + 1;
     let mut out = Vec::new();
-    header.encode_response(0, &vec![0; limit], &mut out)?;
-    assert_eq!(out.len(), HEADER_LEN + limit);
-    let mut out = Vec::new();
-    assert_eq!(
-        header.encode_response(0, &vec![0; limit + 1], &mut out),
-        Err(FrameError::TooLarge(u64::from(MAX_BODY_BYTES) + 1))
-    );
-    assert_eq!(out, []);
+    header.encode_response(0, &vec![0; longer], &mut out)?;
+    assert_eq!(out.len(), HEADER_LEN + longer);
     Ok(())
 }
 

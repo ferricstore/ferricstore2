@@ -70111,3 +70111,54 @@ printed `READY ... shards=4` and named `FERRICSTORE_MAX_MEMORY`; with
 Design review (AGENTS.md, done here): one new module (`settings`, the
 flag table moved into it so the known names have one home); no
 dependency. Platform independent.
+
+### Elixir's connection limits: idle and send timeouts, response and outbound bytes, the node's share (4 Dec)
+
+The comparison of Elixir's settings with the node's found the native
+listener's protections missing: a connection waited for its next frame
+forever (Elixir closes one idle 90 s with nothing in flight), a client
+that stopped reading held its connection forever (Elixir's 15 s send
+timeout closes it), replies waiting to be written had no bound (Elixir:
+128 MiB a connection, 512 MiB the node, past which it closes), and
+request bytes were bounded per connection only (10,000 connections of
+64 MiB each). And the handshake announced `max_response_bytes` 64 MiB
+while the frame writer refused any reply over the 16 MiB request frame
+limit.
+
+ADR-017's amendment: `session::budget` (new) holds the node's request
+bytes as permits beside each connection's, and each connection's and the
+node's reply bytes waiting, charged when a reply is queued and given back
+when it is written or dropped; a reply past either closes the connection.
+The writer gives up a write after the send timeout and sets the
+connection closing; the reader stops at its next wait. The reader closes
+a connection idle for the idle timeout with nothing in flight. A reply
+over the response limit becomes a bad request in Elixir's words, and the
+frame writer bounds replies by the `u32` length only. The handshake
+announces the configured response limit. `settings::connections` reads
+the limits under Elixir's names. Waiting for the closing signal uses
+`std::future::poll_fn` (`unless_closing`), as `tokio::select!` needs a
+macro feature and the runtime takes none.
+
+Tests (RED first), `session::connection_limits` (ported from Elixir's
+`connection_decode_budget_test.exs` where it has one):
+`a_connection_silent_past_its_idle_timeout_is_closed`,
+`a_reply_over_the_response_byte_limit_is_a_bad_request`,
+`a_reply_past_the_connection_s_outbound_limit_closes_it`,
+`a_reply_past_the_node_s_outbound_limit_closes_its_connection`,
+`a_client_that_stops_reading_is_closed_after_the_send_timeout` (32 echoes
+of 1 MiB, nothing read for a second: the end comes before all were read)
+and `past_the_node_s_inbound_limit_a_reader_waits_for_bytes_to_leave`
+failed; `the_idle_timeout_spares_a_connection_with_a_request_in_flight`
+passed before and after, as the guard for the idle rule.
+`settings::tests::connection_limits_are_read_under_elixir_s_names` failed
+against a stub returning the defaults. The frame test that a reply over
+16 MiB is refused became `a_reply_may_be_longer_than_a_request_frame`.
+After: the `wf-api-tcp` tests (96), the `wf-node` unit tests and the
+architecture tests pass.
+
+Design review (AGENTS.md, done here): one new module, `session::budget`
+(the node's and a connection's byte limits, beside `connection`, which it
+keeps under 400 lines); `settings` was classified in architecture/policy.toml
+with the commit that made it. No new dependency or thread; the node's
+budget is one `Arc` the listener makes and every connection shares.
+Platform independent; measured on macOS only.

@@ -29,11 +29,12 @@ fn guards(frame_timeout_ms: u64, max: u32) -> Connections {
     Connections {
         max,
         frame_timeout: Duration::from_millis(frame_timeout_ms),
+        ..Connections::default()
     }
 }
 
 /// Whether the server closed `stream` (a read sees the end or a reset).
-fn closed(stream: &mut TcpStream) -> TestResult<bool> {
+pub(super) fn closed(stream: &mut TcpStream) -> TestResult<bool> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut byte = [0_u8; 1];
     match stream.read(&mut byte) {

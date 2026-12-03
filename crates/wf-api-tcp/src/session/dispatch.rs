@@ -21,6 +21,8 @@ pub(super) struct Context {
     pub(super) client_id: u64,
     /// Set when the connection stops reading; cancels its waiting claims.
     pub(super) closed: Cancellation,
+    /// What every connection shares of the node's limits.
+    pub(super) node: Arc<super::budget::Node>,
 }
 
 impl Context {
@@ -107,6 +109,7 @@ fn handshake_reply(context: &Context, negotiated: Negotiated, reply: ReplyTo) {
         client_id: context.client_id,
         compact: negotiated.claim_jobs || negotiated.ok_list,
         selected: &selected,
+        max_response_bytes: context.info.connections.max_response_bytes,
     });
     match body {
         Ok(body) => reply.send(0, &body),
