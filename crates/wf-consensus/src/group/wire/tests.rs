@@ -49,7 +49,7 @@ fn requests_read_back_as_sent() {
             },
             Entry {
                 log_id: codec::log_id(id(3, 6)),
-                payload: EntryPayload::Normal(Proposal(b"round".to_vec())),
+                payload: EntryPayload::Normal(Proposal::new(b"round")),
             },
             Entry {
                 log_id: codec::log_id(id(3, 7)),
@@ -216,7 +216,7 @@ fn an_append_larger_than_a_frame_goes_in_parts_that_follow_each_other() {
     let entries: Vec<_> = (5..15)
         .map(|index| Entry {
             log_id: codec::log_id(id(3, index)),
-            payload: EntryPayload::Normal(Proposal(vec![7; 100])),
+            payload: EntryPayload::Normal(Proposal::new(&[7; 100])),
         })
         .collect();
     let append = AppendEntriesRequest {

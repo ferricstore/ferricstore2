@@ -10,9 +10,15 @@ use openraft::type_config::alias::LogIdOf;
 use super::super::{Config, codec};
 use super::{Recipient, invalid, put_bytes, put_log_id, put_u64, put_vote};
 
+/// Bytes an entry takes in a request besides its own: its log id (a tag,
+/// then term, node and index) and its length.
+const ENTRY_HEAD: usize = 1 + 24 + 4;
+
 /// An append for `recipient` as requests of at most `limit` bytes each:
 /// its entries in order, each request's previous log id the last entry of
-/// the one before; one without entries is one request.
+/// the one before; one without entries is one request. Each request is
+/// sized first and each entry's bytes, shared with the log, are copied
+/// into it once.
 ///
 /// # Errors
 /// An entry too large for the format or, with the request around it, for
@@ -22,46 +28,61 @@ pub(crate) fn encode_append(
     append: &AppendEntriesRequest<Config>,
     limit: usize,
 ) -> io::Result<Vec<Vec<u8>>> {
-    let head = |prev: Option<&LogIdOf<Config>>, count: u32| {
-        let mut out = Vec::new();
+    let head = |prev: Option<&LogIdOf<Config>>, capacity: usize| {
+        let mut out = Vec::with_capacity(capacity);
         put_u64(&mut out, recipient.group);
         put_u64(&mut out, recipient.member);
         out.push(1);
         put_vote(&mut out, &append.vote);
         put_log_id(&mut out, prev);
         put_log_id(&mut out, append.leader_commit.as_ref());
-        out.extend_from_slice(&count.to_be_bytes());
         out
     };
-    // A previous log id, when present, adds its term, node and index.
-    let fixed = head(None, 0).len().saturating_add(24);
-    let mut requests = Vec::new();
-    let mut prev = append.prev_log_id;
-    let mut part: (Option<LogIdOf<Config>>, u32, Vec<u8>) = (prev, 0, Vec::new());
-    for entry in &append.entries {
-        let mut one = Vec::new();
-        put_log_id(&mut one, Some(&entry.log_id));
-        put_bytes(&mut one, &codec::encode(entry)?)?;
-        if fixed.saturating_add(one.len()) > limit {
+    // A previous log id, when present, adds its term, node and index; the
+    // entry count follows.
+    let fixed = head(None, 0).len().saturating_add(24).saturating_add(4);
+    let encoded = append
+        .entries
+        .iter()
+        .map(codec::encode)
+        .collect::<io::Result<Vec<_>>>()?;
+    // Where each request's entries end, and their bytes.
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut taken = 0_usize;
+    for (at, bytes) in encoded.iter().enumerate() {
+        let one = ENTRY_HEAD.saturating_add(bytes.len());
+        if fixed.saturating_add(one) > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a log entry does not fit the peer frame limit",
             ));
         }
         // An empty part takes the entry: it fits alone, as checked above.
-        if fixed.saturating_add(part.2.len()).saturating_add(one.len()) > limit {
-            let (start, count, entries) = std::mem::replace(&mut part, (prev, 0, Vec::new()));
-            let mut request = head(start.as_ref(), count);
-            request.extend_from_slice(&entries);
-            requests.push(request);
+        if taken > 0 && fixed.saturating_add(taken).saturating_add(one) > limit {
+            parts.push((at, taken));
+            taken = 0;
         }
-        part.1 = part.1.checked_add(1).ok_or_else(invalid)?;
-        part.2.extend_from_slice(&one);
-        prev = Some(entry.log_id);
+        taken = taken.saturating_add(one);
     }
-    let (start, count, entries) = part;
-    let mut request = head(start.as_ref(), count);
-    request.extend_from_slice(&entries);
-    requests.push(request);
+    parts.push((encoded.len(), taken));
+    let mut requests = Vec::with_capacity(parts.len());
+    let mut prev = append.prev_log_id;
+    let mut first = 0;
+    for (end, taken) in parts {
+        let entries = append.entries.get(first..end).unwrap_or_default();
+        let count = u32::try_from(entries.len()).map_err(|_| invalid())?;
+        let mut request = head(prev.as_ref(), fixed.saturating_add(taken));
+        request.extend_from_slice(&count.to_be_bytes());
+        for (entry, bytes) in entries
+            .iter()
+            .zip(encoded.get(first..end).unwrap_or_default())
+        {
+            put_log_id(&mut request, Some(&entry.log_id));
+            put_bytes(&mut request, bytes)?;
+            prev = Some(entry.log_id);
+        }
+        requests.push(request);
+        first = end;
+    }
     Ok(requests)
 }

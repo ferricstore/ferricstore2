@@ -76,3 +76,13 @@ The key (128 bytes) is now the largest cost of a Flow on disk. One
 allocation holding partition and id with a thin pointer would save about
 48 bytes and an allocation a Flow, but needs `unsafe` or a new crate and
 changes how every index looks a Flow up; it is left for later.
+
+## Not taken: catalog members told apart by entry sequence (3 Dec)
+
+Members of one update time were ordered by key, so a claim of hundreds of
+Flows in one round compared their ids. Members `(update time, entry
+sequence, key)` compared numbers instead, but on three members CPU was
+level (leader 11.3 against 11.2 ms per 1k Flows, followers 7.3 each way)
+and RSS 90 to 110 MB higher: the catalog's cost is reaching the B-trees'
+nodes, about the same in both builds, not comparing keys. Members stay
+16 bytes (review log, 3 Dec).

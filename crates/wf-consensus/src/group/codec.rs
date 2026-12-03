@@ -3,10 +3,12 @@
 //! An entry's bytes start with its payload kind: `0` blank, `1` a proposal
 //! (its bytes follow), `2` a membership (the joint configurations, each a
 //! count and its voters, then every member). A vote is its term, node and a
-//! committed byte. Integers are big-endian.
+//! committed byte. Integers are big-endian. A proposal holds its entry's
+//! bytes, so encoding and decoding one shares them.
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::Arc;
 
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::type_config::alias::{EntryOf, LogIdOf, MembershipOf, VoteOf};
@@ -53,21 +55,38 @@ fn put_ids(out: &mut Vec<u8>, ids: &BTreeSet<u64>) -> Option<()> {
     Some(())
 }
 
-/// An entry's payload as bytes.
-pub(super) fn encode(entry: &EntryOf<Config>) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
+/// An entry's payload as bytes: a proposal's own, shared.
+pub(super) fn encode(entry: &EntryOf<Config>) -> io::Result<Arc<[u8]>> {
     match &entry.payload {
-        EntryPayload::Blank => out.push(BLANK),
-        EntryPayload::Normal(proposal) => {
-            out.push(NORMAL);
-            out.extend_from_slice(&proposal.0);
-        }
+        EntryPayload::Blank => Ok(Arc::from([BLANK].as_slice())),
+        EntryPayload::Normal(proposal) => Ok(Arc::clone(proposal.entry())),
         EntryPayload::Membership(membership) => {
-            out.push(MEMBERSHIP);
+            let mut out = vec![MEMBERSHIP];
             put_membership(&mut out, membership)?;
+            Ok(out.into())
         }
     }
-    Ok(out)
+}
+
+/// The bytes of a proposal's entry: its kind, then `parts` one after
+/// another, written once into the shared allocation.
+pub(super) fn normal(parts: &[&[u8]]) -> Arc<[u8]> {
+    let kind = [NORMAL];
+    let all = || std::iter::once(kind.as_slice()).chain(parts.iter().copied());
+    let length = all().fold(0_usize, |length, part| length.saturating_add(part.len()));
+    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, length).collect();
+    let Some(mut rest) = Arc::get_mut(&mut bytes) else {
+        // A fresh allocation has no other owner; this is never taken.
+        return all().collect::<Vec<_>>().concat().into();
+    };
+    for part in all() {
+        let Some((head, tail)) = std::mem::take(&mut rest).split_at_mut_checked(part.len()) else {
+            break;
+        };
+        head.copy_from_slice(part);
+        rest = tail;
+    }
+    bytes
 }
 
 /// A membership: its joint configurations, each a count and its voters,
@@ -117,12 +136,12 @@ pub(super) fn membership(bytes: &[u8]) -> Option<MembershipOf<Config>> {
     Membership::new(configs, members).ok()
 }
 
-/// The entry with `id` whose payload is `bytes`.
-pub(super) fn decode(id: EntryId, bytes: &[u8]) -> io::Result<EntryOf<Config>> {
+/// The entry with `id` whose payload is `bytes`; a proposal shares them.
+pub(super) fn decode(id: EntryId, bytes: &Arc<[u8]>) -> io::Result<EntryOf<Config>> {
     let (&kind, rest) = bytes.split_first().ok_or_else(|| invalid("entry"))?;
     let payload = match kind {
         BLANK if rest.is_empty() => EntryPayload::Blank,
-        NORMAL => EntryPayload::Normal(Proposal(rest.to_vec())),
+        NORMAL => EntryPayload::Normal(Proposal::from_entry(Arc::clone(bytes))),
         MEMBERSHIP => {
             EntryPayload::Membership(membership(rest).ok_or_else(|| invalid("membership"))?)
         }

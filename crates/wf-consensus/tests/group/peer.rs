@@ -129,7 +129,7 @@ async fn write(members: &BTreeMap<u64, Member>, value: u32) -> TestResult<u64> {
         let member = members.get(&id).ok_or("leader missing")?;
         match member
             .raft
-            .client_write(Proposal(value.to_be_bytes().to_vec()))
+            .client_write(Proposal::new(&value.to_be_bytes()))
             .await
         {
             Ok(written) => return Ok(written.log_id.index),

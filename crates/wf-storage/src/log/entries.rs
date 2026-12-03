@@ -244,7 +244,7 @@ impl EntryLog {
     /// A gap, and the group log's refusals; `done` is then not called.
     pub fn append(
         &self,
-        entries: Vec<(EntryId, Vec<u8>)>,
+        entries: Vec<(EntryId, Arc<[u8]>)>,
         done: Durable,
     ) -> Result<(), EntryLogError> {
         let mut state = self.state();
@@ -273,7 +273,7 @@ impl EntryLog {
                 chunk_bytes = 0;
             }
             chunk_bytes = chunk_bytes.saturating_add(size);
-            chunk.push((id, bytes.into()));
+            chunk.push((id, bytes));
             records.push(record);
         }
         if !records.is_empty() {

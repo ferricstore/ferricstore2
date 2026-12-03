@@ -76,15 +76,12 @@ pub trait ConsensusLog: Send + Sync {
 
     /// Appends entries that follow the last one (or replace a suffix from an
     /// index already held); readers see them at once and `done` is called
-    /// once they are durable.
+    /// once they are durable. The log keeps each entry's bytes shared, so
+    /// a reader gets the allocation the appender gave.
     ///
     /// # Errors
     /// A gap, or the storage's refusal; `done` is then not called.
-    fn append(
-        &self,
-        entries: Vec<(EntryId, Vec<u8>)>,
-        done: Durable,
-    ) -> Result<(), ConsensusLogError>;
+    fn append(&self, entries: Vec<Entry>, done: Durable) -> Result<(), ConsensusLogError>;
 
     /// The kept entries with indexes in `range`, in order.
     fn entries(&self, range: Range<u64>) -> Vec<Entry>;

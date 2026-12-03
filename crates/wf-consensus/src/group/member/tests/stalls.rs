@@ -58,11 +58,7 @@ impl ConsensusLog for Stalling {
         ConsensusLog::save_voter(&self.log)
     }
 
-    fn append(
-        &self,
-        entries: Vec<(EntryId, Vec<u8>)>,
-        done: Durable,
-    ) -> Result<(), ConsensusLogError> {
+    fn append(&self, entries: Vec<Entry>, done: Durable) -> Result<(), ConsensusLogError> {
         if self.hold.swap(false, Ordering::SeqCst) {
             self.stalled.store(true, Ordering::SeqCst);
             std::thread::sleep(STALL);

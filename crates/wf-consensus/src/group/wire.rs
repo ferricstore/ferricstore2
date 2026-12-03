@@ -31,6 +31,7 @@ mod recipient;
 mod tests;
 
 use std::io;
+use std::sync::Arc;
 
 use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
@@ -283,7 +284,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
             let mut entries = Vec::new();
             for _ in 0..count {
                 let id = reader.entry_id()?.ok_or_else(invalid)?;
-                entries.push(codec::decode(id, reader.bytes()?)?);
+                entries.push(codec::decode(id, &Arc::from(reader.bytes()?))?);
             }
             Request::Append(AppendEntriesRequest {
                 vote,

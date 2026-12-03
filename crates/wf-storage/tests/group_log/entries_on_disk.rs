@@ -37,7 +37,7 @@ fn append(log: &EntryLog, term: u64, range: std::ops::Range<u64>) -> TestResult 
         let (sender, durable) = mpsc::channel();
         let entries = chunk
             .iter()
-            .map(|index| (id(term, *index), bytes(term, *index)))
+            .map(|index| (id(term, *index), bytes(term, *index).into()))
             .collect();
         log.append(
             entries,

@@ -10,6 +10,7 @@ mod log_store;
 mod machine;
 mod member;
 mod peer;
+mod proposal;
 mod proposer;
 mod reads;
 mod roles;
@@ -18,8 +19,6 @@ mod snapshot;
 mod testing;
 mod wire;
 
-use std::fmt;
-
 use openraft::vote::RaftLeaderId;
 use openraft::{OptionalSend, impls};
 
@@ -27,20 +26,11 @@ pub use join::serve_member;
 pub use log_store::LogStore;
 pub use member::{Changed, Member, MemberConfig, MemberError};
 pub use peer::{Link, MAX_FRAME_BYTES, Peers, serve};
+pub use proposal::Proposal;
 pub use proposer::{Committed, Proposer};
 pub use reads::{Current, Reader};
 pub use roles::Role;
 pub use snapshot::Stored;
-
-/// An entry's application bytes: one shard round's changes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Proposal(pub Vec<u8>);
-
-impl fmt::Display for Proposal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "proposal of {} bytes", self.0.len())
-    }
-}
 
 /// A replicated group's `OpenRaft` types, written out as
 /// `openraft::declare_raft_types!` would with these choices: node ids are

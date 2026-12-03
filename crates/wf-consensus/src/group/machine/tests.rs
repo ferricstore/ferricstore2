@@ -298,7 +298,7 @@ fn another_member_s_round_with_the_same_epoch_is_applied() -> TestResult {
             node,
             index: 4,
         }),
-        payload: openraft::EntryPayload::Normal(super::super::Proposal(super::wrap(7, b"round"))),
+        payload: openraft::EntryPayload::Normal(super::wrap(7, b"round")),
     };
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let mut pending = Vec::new();

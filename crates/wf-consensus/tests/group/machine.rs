@@ -158,7 +158,9 @@ fn record(image: &mut Image, entry: EntryOf<Config>) {
     image.applied = Some(entry.log_id);
     match entry.payload {
         EntryPayload::Blank => {}
-        EntryPayload::Normal(proposal) => image.proposals.push((entry.log_id.index, proposal.0)),
+        EntryPayload::Normal(proposal) => image
+            .proposals
+            .push((entry.log_id.index, proposal.bytes().to_vec())),
         EntryPayload::Membership(membership) => {
             image.membership = StoredMembership::new(Some(entry.log_id), membership);
         }

@@ -148,7 +148,7 @@ impl Group {
             let Some(member) = self.router.member(leader) else {
                 continue;
             };
-            let proposal = Proposal(value.to_vec());
+            let proposal = Proposal::new(value);
             match tokio::time::timeout(wait, member.client_write(proposal)).await {
                 Ok(Ok(written)) => return Ok(written.log_id.index),
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {

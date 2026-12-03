@@ -245,3 +245,25 @@ Kept: a follower's snapshot costs the leader no pause and no memory, the
 parts it fetches are only those it lacks (ADR-023), and on Linux the chain
 takes milliseconds once every 100,000 entries. Its gap, a leader with no
 follower to snapshot, is closed by refusing a cluster of one (ADR-019).
+
+## Amendment: an entry's bytes are shared, not copied (3 Dec)
+
+A leader spent about 1.6 ms of CPU per 1k Flows in its group runtime
+(profiled under the SDK queue benchmark: 11.4 ms in all, against 9.0 for
+a node of its own), a third of it copying entries: a round's bytes were
+copied to wrap them with the epoch, to encode the entry for the log, into
+the log's kept copy and into its record; then, for each member, decoded
+from the log into a new proposal and copied three times into the
+request; and the leader's machine decoded each of its own entries only to
+skip it.
+
+A `Proposal` now holds its entry as the entry log keeps it (its kind, then
+the epoch and the round's bytes) in one shared allocation (`Arc<[u8]>`),
+written once when the round is proposed. Encoding an entry for the log
+shares it, the log keeps the allocation it was given (the consensus log
+port takes `Arc<[u8]>`), and decoding an entry the log returns shares it
+again, for replication and the machine alike. A member's request is sized
+first and each entry is copied into it once. A follower copies an entry
+once out of the request it received. The bytes on the wire and in the
+log's files are unchanged, so members on either side of the change work
+together.

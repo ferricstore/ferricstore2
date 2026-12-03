@@ -36,8 +36,8 @@ use openraft::{Instant, Raft, RaftMetrics};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 
+use super::Config;
 use super::machine::{Bridge, wrap};
-use super::{Config, Proposal};
 
 /// How recently a quorum must have acknowledged this leader for it to
 /// propose: half its lease (`election_timeout_max`, set in `member`), so a
@@ -187,7 +187,7 @@ async fn offer(
         let mut taken = Vec::with_capacity(bodies.len());
         for body in bodies {
             let (responder, committed, applied) = ProgressResponder::new();
-            writes.push((Proposal(wrap(epoch, body)), Some(responder)));
+            writes.push((wrap(epoch, body), Some(responder)));
             taken.push(Taken::Waiting(committed, applied));
         }
         let request = raft.write_many(writes);

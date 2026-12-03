@@ -69920,3 +69920,83 @@ snapshot store opened.
 
 Design review (AGENTS.md, done here): a helper (`remove_gone_or`) and the
 id rule; no new module or dependency. Platform independent.
+
+### Catalog members told apart by entry sequence: measured, not taken (3 Dec)
+
+The catalog cost a follower about 14% of its CPU (main df1fd04, profile
+under the SDK queue benchmark: inserts 605 ms, removals 661 ms of 9.15 s,
+the B-tree searches over `(u64, Key)` members 446 ms of it). A claim of
+hundreds of Flows in one round gives them one update time, and members of
+one update time were ordered by key, so each comparison between them read
+both keys' ids. Tried: members `(update time, entry sequence, key)`, the
+sequence the removal schedule and the FIFO lanes order by. A measurement
+of the set operations alone said 25 to 35% less at 500 Flows a round.
+
+On three members (2.4M Flows, three alternating pairs against df1fd04):
+leader 11.4, 11.3, 11.3 against 11.1, 11.2, 11.3 ms per 1k Flows,
+followers 7.3 each way, RSS 90 to 110 MB more (a member is 24 bytes, from
+16). Profiles of both: `memcmp` under the catalog 286 to 159 ms, but the
+B-tree searches about 440 ms in each: the cost is reaching the trees'
+nodes, not comparing keys. Not taken: no CPU gained for 8 bytes a Flow.
+The set measurement's keys and nodes fit in cache; a shard's do not. The
+patch and the profiles are kept outside the repo.
+
+### A replicated entry's bytes are shared from proposal to log to request (3 Dec)
+
+Why a leader costs more than a node of its own, measured on main df1fd04
+(release build with line tables, the SDK queue benchmark's 4 clients,
+2.4M Flows, macOS Time Profiler over 12 s, two runs each, alternating):
+a node of its own 9.12 and 8.95 ms of CPU per 1k Flows (274k and 292k
+Flows/s), a group's leader 11.45 and 11.39 (100k and 103k Flows/s). Per
+1k Flows by thread (each thread group's share of the profile times the
+run's CPU): the shard threads 7.55 alone against 8.67 leading, the group
+runtime 1.55 (the completer's 0.23 alone does what part of it does), the
+client runtime 0.70 against 0.67, the log writer 0.23 against 0.30. The
+shards' extra 1.1 ms is spread over the work a node of its own does too
+(creates, moving finished Flows to disk, claims, the allocator's fresh
+pages), as the leader runs at a third of the rate for three times as
+long; no one cause. The group runtime's work is the group's own: 31% of
+it (597 of 1,923 ms) was `memmove`, a round's bytes copied about 15
+times: wrapped with the process epoch, encoded for the log, kept by the
+entry log and copied into its record; then for each member decoded from
+the log into a new proposal (176 ms for two members) and copied three
+times into the request (`codec::encode`, the entry, the request); and
+the leader's machine decoded each of its own entries only to skip it
+(79 ms).
+
+ADR-018's amendment: a `Proposal` holds its entry as the entry log keeps
+it (kind, epoch, round bytes) in one `Arc<[u8]>`, written once
+(`codec::normal`). The log store hands it to the log, which keeps it (the
+consensus log port's `append` takes `Arc<[u8]>`), and an entry decoded
+from the log shares it, for replication and for the machine. A member's
+request is sized first and each entry copied into it once
+(`encode_append`). A follower copies an entry once out of the request it
+received. Bytes on the wire and in the log files are unchanged.
+
+Test (RED first): `group::shared::an_entry_read_back_shares_the_bytes_it_was_proposed_with`
+(a proposal appended through the log store over the entry log and read
+back: the same bytes at the same address) failed with "the entry read
+back is a copy of the proposal's bytes", run against the old proposal
+given only the accessors the test uses (`Proposal::new`, `bytes`). After:
+it passes; the `wf-consensus`, `wf-storage` and `wf-ports` tests pass
+(1,032), the wire tests among them (an append in parts reads back as the
+whole, and as `encode_request` writes it).
+
+Profile of the change's leader (same benchmark): the group runtime's
+`memmove` 597 to 260 ms, the runtime 1.56 to 1.27 ms per 1k Flows. A/B
+against df1fd04 (three members, 2.4M Flows, 4 clients, six alternating
+pairs in two sets): leader 11.2, 11.3, 11.1, 11.3, 11.3, 11.3 against
+10.9, 11.0, 11.1, 11.0, 11.0, 11.1 ms per 1k Flows (lower in five pairs,
+level in one); followers level (7.3 to 7.4 against 7.3 to 7.5); RSS level.
+macOS only; the change is platform independent.
+
+Stress (`stress-replica.sh`, 16 copies x 10 rounds, the same tests as
+the run in the entry on parts above): look 0, liveness 594 (that run 614);
+one in `cluster::loss_cuts_and_restarts_keep_every_acknowledged_write_once_everywhere`,
+"write outcome unknown", a wait under loss.
+
+Design review (AGENTS.md, done here): new are `group::proposal`
+(`Proposal`'s field private, its entry bytes shared), `codec::normal`,
+and the port's `append` taking shared bytes; no new dependency or thread.
+The kind byte stays the codec's; the proposal holds it so the log and the
+wire need no other copy.

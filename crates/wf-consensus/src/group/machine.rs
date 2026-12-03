@@ -33,8 +33,8 @@ use openraft::{EntryPayload, OptionalSend, RaftMetrics, Snapshot, SnapshotMeta, 
 use tokio::sync::oneshot;
 use wf_ports::consensus::log::{Applied, ReplicatedMachine, SnapshotStore};
 
-use super::Config;
 use super::snapshot::{self, Capture, Current, Source, Stored, aside};
+use super::{Config, Proposal};
 
 /// A snapshot as `OpenRaft` hands it around.
 pub(super) type Taken = SnapshotOf<Config, Stored>;
@@ -43,11 +43,8 @@ pub(super) type Taken = SnapshotOf<Config, Stored>;
 const EPOCH_BYTES: usize = 8;
 
 /// A proposal's bytes: `epoch`, then `body`.
-pub(super) fn wrap(epoch: u64, body: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(body.len().saturating_add(EPOCH_BYTES));
-    bytes.extend_from_slice(&epoch.to_be_bytes());
-    bytes.extend_from_slice(body);
-    bytes
+pub(super) fn wrap(epoch: u64, body: &[u8]) -> Proposal {
+    Proposal::of(&[&epoch.to_be_bytes(), body])
 }
 
 fn split(bytes: &[u8]) -> Option<(u64, &[u8])> {
@@ -252,7 +249,7 @@ impl Bridge {
         match entry.payload {
             EntryPayload::Normal(proposal) => {
                 let (epoch, body) =
-                    split(&proposal.0).ok_or_else(|| failed(&"malformed proposal"))?;
+                    split(proposal.bytes()).ok_or_else(|| failed(&"malformed proposal"))?;
                 // Only this process's own rounds were applied as decided:
                 // members started at once can share an epoch.
                 let own = entry.log_id.leader_id.node_id == self.id && epoch == self.epoch;

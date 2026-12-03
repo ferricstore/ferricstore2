@@ -10,6 +10,7 @@ mod machine;
 mod memory;
 mod network;
 mod peer;
+mod shared;
 mod suite;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

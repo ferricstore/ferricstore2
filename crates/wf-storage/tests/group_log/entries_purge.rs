@@ -27,7 +27,7 @@ fn append(log: &EntryLog, range: std::ops::Range<u64>) -> TestResult {
     for index in range {
         let (sender, durable) = mpsc::channel();
         log.append(
-            vec![(id(index), vec![u8::try_from(index % 251)?; 2048])],
+            vec![(id(index), vec![u8::try_from(index % 251)?; 2048].into())],
             Box::new(move |outcome| {
                 let _sent = sender.send(outcome);
             }),

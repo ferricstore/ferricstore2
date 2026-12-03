@@ -36,7 +36,7 @@ impl ConsensusLog for EntryLog {
 
     fn append(
         &self,
-        entries: Vec<(EntryId, Vec<u8>)>,
+        entries: Vec<(EntryId, Arc<[u8]>)>,
         done: wf_ports::consensus::log::Durable,
     ) -> Result<(), ConsensusLogError> {
         Self::append(
