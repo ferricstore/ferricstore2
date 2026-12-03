@@ -69668,3 +69668,69 @@ refusal when no leader is known; reads that arrive meanwhile queue
 behind it and share the next ask, as before. Linux and macOS: the change
 is a wait on the member's metrics, no platform code; measured here on
 macOS only.
+
+### Why a leader took over 30 s to trim its log under stress (3 Dec)
+
+The most frequent liveness failures of the replica stress run are the
+trim waits: `replica_trim::a_leader_that_keeps_leading_trims_its_log`
+(118 to 137 of 160 in the runs of 3 Dec) and
+`replica_frames::a_member_installs_a_snapshot_larger_than_a_frame` (77
+to 107), both in the shared `trim` helper ("member 1 keeps no snapshot
+or still keeps 0.wfgl"). In 158 of the 163 such failures of the second
+run above (1a92501) the leader still kept its first segment: it had not
+adopted a snapshot in 30 s. These tests take a snapshot every 20
+entries in 4 KiB segments; a node takes one every 100,000 entries
+(`FERRICSTORE_SNAPSHOT_EVERY`).
+
+Timed with a temporary patch, not kept (each step of a follower's build,
+the leader's fetch and adoption, each segment removal, recorded through
+`WF_TEST_EVENTS`), alone and in a recorded stress run of 2c5260a (look
+1, "members did not apply 66", a wait; liveness 563; load 15 to 18):
+
+| p50 / p90 | alone | stress |
+|---|---|---|
+| a follower's build | 27 / 130 ms | 4.6 / 20.5 s |
+| of it, finishing the file | 9 / 56 ms | 2.1 / 17.0 s |
+| of it, the file's sync | 5 / 13 ms | 0.17 / 0.59 s |
+| of it, adopting the file | 12 / 17 ms | 1.2 / 7.4 s |
+| the leader's fetch of it | 18 / 25 ms | 2.4 / 10.6 s |
+| the leader's adoption | 5 / 17 ms | 1.0 / 5.7 s |
+| first poll to first adoption, per test | 0.2 s | 11 to 15 / 33 to 35 s |
+
+The shard export and the writing of the body take no time; finishing
+and adopting take it, beyond their syncs. A snapshot file passes about
+eight file system steps in a row (create, write growing the file, sync,
+rename to finished, rename to adopted, directory sync, removal of the
+older files), on the follower and again on the leader for its copy.
+Measured apart (`metabench.py`, one process doing those steps while N
+processes each write 46 bytes into space set aside and sync their own
+file, 15 s a case), on macOS each step waits for the syncs before it:
+
+| p50, ms | write | file sync | rename | rename | directory sync | unlink |
+|---|---|---|---|---|---|---|
+| macOS APFS, alone | 0.2 | 4.5 | 0.2 | 0.2 | 4.5 | 0.3 |
+| same, 64 processes | 277 | 104 | 76 | 72 | 84 | 48 |
+| same, 256 processes | 281 | 88 | 136 | 87 | 108 | 42 |
+| Linux ext4 (Docker's VM), 256 processes | 0.0 | 8.3 | 0.0 | 0.0 | 8.3 | 0.0 |
+
+So under the stress run (some 700 logs syncing on one disk) a leader
+waits seconds for each snapshot file, twice, and a snapshot every 20
+entries does not keep up with the test's 30 s; alone, and on Linux under
+the same synthetic load, the chain takes milliseconds. No acknowledged
+write was lost and nothing refused; these are waits.
+
+How other Raft systems trim: every member snapshots its own applied
+state and drops its log behind it, and snapshots are rare (etcd every
+10,000 to 100,000 entries, keeping 5,000 for slow followers; HashiCorp
+Raft every 8,192, keeping 10,240; `OpenRaft` 0.9 by default every
+5,000). Where the state is a durable engine (TiKV, CockroachDB), the log
+is truncated behind what the members applied and a snapshot is generated
+only for a follower the log no longer reaches. Our leader cannot snapshot itself, since its
+shards are ahead of the log (ADR-018 phase 3); Kafka's KRaft controller,
+whose in-memory state also runs ahead of its log, keeps an in-memory
+snapshot at each offset it appends, so it can return to the last
+committed one. With a
+snapshot every 100,000 entries, a chain of seconds costs a node nothing;
+no change is made. Scripts and reports:
+`~/repos/ferricstore2-parity-rig/trim-timing/` (`trim_patch.py`,
+`trim_report.py`, `chain.py`, `metabench.py`).
