@@ -10,6 +10,7 @@
 //! | `--host` | `FERRICSTORE_BIND_HOST` | `127.0.0.1` |
 //! | `--port` | `FERRICSTORE_NATIVE_PORT` | `6388` (0 picks one) |
 //! | `--advertise-host` | `FERRICSTORE_ADVERTISE_HOST` | `FERRICSTORE_NODE_NAME` (`--node-name`), `HOSTNAME`, then the bind host |
+//! | `--advertise-port` | `FERRICSTORE_NATIVE_ADVERTISE_PORT` | the port listened on |
 //! | `--peer-port` | `FERRICSTORE_PEER_PORT` | `7388` |
 //! | `--health-port` | `FERRICSTORE_HEALTH_PORT` | off |
 //! | `--shards` | `FERRICSTORE_SHARDS` | `16` |
@@ -24,6 +25,11 @@
 //! | `--cluster-role` | `FERRICSTORE_CLUSTER_ROLE` | `voter`; `replica` takes every entry and answers reads but never votes (ADR-020) |
 //! | `--dns-name`, `--cluster-size` | `FERRICSTORE_DNS_NAME`, `FERRICSTORE_CLUSTER_SIZE` | for `dns` |
 //! | `--snapshot-every`, `--keep-logs` | `FERRICSTORE_SNAPSHOT_EVERY`, `FERRICSTORE_KEEP_LOGS` | `100000`, `1000` |
+//!
+//! Elixir's names for the same settings are read too:
+//! `FERRICSTORE_SHARD_COUNT`, `FERRICSTORE_MAXCLIENTS` and
+//! `FERRICSTORE_NATIVE_ADVERTISE_HOST`. The `FERRICSTORE_*` settings the node
+//! does not read are named on standard error at start (`settings`).
 //!
 //! A replicated member exits with status 75 once a lost round stops it, for
 //! its supervisor to restart it (ADR-018). Once listening it prints `READY
@@ -41,6 +47,7 @@ use wf_api_tcp::session::{Connections, Endpoint, InFlight, ServerInfo, serve};
 use wf_application::commands::flow::NodeService;
 use wf_node::composition::{Admission, QueueNode, QueueNodeConfig, Replica};
 use wf_node::configuration::{self, Cluster, Local};
+use wf_node::settings;
 use wf_node::supervision::health;
 
 /// The node allocates on every request; mimalloc's per-thread free lists
@@ -48,43 +55,20 @@ use wf_node::supervision::health;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Each flag and the variable it overrides.
-const FLAGS: [(&str, &str); 22] = [
-    ("--data-dir", "FERRICSTORE_DATA_DIR"),
-    ("--host", "FERRICSTORE_BIND_HOST"),
-    ("--port", "FERRICSTORE_NATIVE_PORT"),
-    ("--advertise-host", "FERRICSTORE_ADVERTISE_HOST"),
-    ("--peer-port", "FERRICSTORE_PEER_PORT"),
-    ("--health-port", "FERRICSTORE_HEALTH_PORT"),
-    ("--shards", "FERRICSTORE_SHARDS"),
-    ("--threads", "FERRICSTORE_THREADS"),
-    ("--retention-ms", "FERRICSTORE_RETENTION_MS"),
-    ("--client-clock", "FERRICSTORE_CLIENT_CLOCK"),
-    ("--max-new-backlog", "FERRICSTORE_MAX_NEW_BACKLOG"),
-    ("--max-backlog", "FERRICSTORE_MAX_BACKLOG"),
-    ("--max-connections", "FERRICSTORE_MAX_CONNECTIONS"),
-    ("--discovery", "FERRICSTORE_DISCOVERY"),
-    ("--cluster-nodes", "FERRICSTORE_CLUSTER_NODES"),
-    ("--node-id", "FERRICSTORE_NODE_ID"),
-    ("--cluster-role", "FERRICSTORE_CLUSTER_ROLE"),
-    ("--dns-name", "FERRICSTORE_DNS_NAME"),
-    ("--cluster-size", "FERRICSTORE_CLUSTER_SIZE"),
-    ("--snapshot-every", "FERRICSTORE_SNAPSHOT_EVERY"),
-    ("--keep-logs", "FERRICSTORE_KEEP_LOGS"),
-    ("--node-name", "FERRICSTORE_NODE_NAME"),
-];
-
-/// The environment's settings, then the flags over them.
+/// The environment's settings, Elixir's names read as the node's, then the
+/// flags over them.
 fn settings(arguments: &[String]) -> Result<BTreeMap<String, String>, String> {
-    let mut settings: BTreeMap<String, String> = std::env::vars()
-        .filter(|(name, _)| name.starts_with("FERRICSTORE_") || name == "HOSTNAME")
-        .collect();
+    let mut settings = settings::read(
+        std::env::vars()
+            .filter(|(name, _)| name.starts_with("FERRICSTORE_") || name == "HOSTNAME")
+            .collect(),
+    )?;
     let mut pairs = arguments.iter();
     while let Some(flag) = pairs.next() {
         let value = pairs
             .next()
             .ok_or_else(|| format!("{flag} needs a value"))?;
-        let (_, name) = FLAGS
+        let (_, name) = settings::FLAGS
             .iter()
             .find(|(known, _)| *known == flag)
             .ok_or_else(|| format!("unknown flag {flag}"))?;
@@ -98,6 +82,8 @@ struct Options {
     bind_host: String,
     advertise_host: String,
     port: u16,
+    /// The client port clients are told, when not the one listened on.
+    advertise_port: Option<u16>,
     peer_port: u16,
     health_port: Option<u16>,
     threads: Option<usize>,
@@ -138,6 +124,10 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         .or_else(|| text("HOSTNAME"))
         .unwrap_or_else(|| bind_host.clone());
     let port = number(settings, "FERRICSTORE_NATIVE_PORT")?.unwrap_or(6388);
+    let advertise_port = settings
+        .get("FERRICSTORE_NATIVE_ADVERTISE_PORT")
+        .map(|_| settings::advertised_port(settings, port))
+        .transpose()?;
     let peer_port = number(settings, "FERRICSTORE_PEER_PORT")?.unwrap_or(7388);
     let client_clock = match text("FERRICSTORE_CLIENT_CLOCK").as_deref() {
         None | Some("false") => false,
@@ -158,7 +148,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
     };
     let local = Local {
         host: advertise_host.clone(),
-        port,
+        port: advertise_port.unwrap_or(port),
         peer_port,
     };
     let lookup = |name: &str| settings.get(name).cloned();
@@ -168,6 +158,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         bind_host,
         advertise_host,
         port,
+        advertise_port,
         peer_port,
         health_port: number(settings, "FERRICSTORE_HEALTH_PORT")?,
         threads: number(settings, "FERRICSTORE_THREADS")?,
@@ -208,7 +199,7 @@ fn server_info(options: &Options, port: u16) -> ServerInfo {
             |cluster| format!("ferricstore2-{}", cluster.id),
         ),
         host: options.advertise_host.clone(),
-        port,
+        port: options.advertise_port.unwrap_or(port),
         shard_count: options.config.shards,
         client_clock: options.client_clock,
         in_flight: InFlight::default(),
@@ -309,9 +300,27 @@ const POISONED: u8 = 75;
 /// what to do follow.
 const LOST: &str = "a replicated round was lost";
 
+/// Names on standard error the `FERRICSTORE_*` settings the node does not
+/// read, as an Elixir node's configuration carried over may hold.
+fn report_ignored(settings: &BTreeMap<String, String>) {
+    let ignored = settings::ignored(settings);
+    if ignored.is_empty() {
+        return;
+    }
+    let mut stderr = std::io::stderr();
+    // A failure to warn does not stop the node.
+    let _reported = write!(
+        stderr,
+        "ferricstore2: these settings are not read by this node: {}",
+        ignored.join(", ")
+    )
+    .and_then(|()| stderr.write_all(b"\n"));
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match settings(&arguments)
+        .inspect(report_ignored)
         .and_then(|settings| options(&settings))
         .and_then(run)
     {

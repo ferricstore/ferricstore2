@@ -70077,3 +70077,37 @@ read; 100,001 refused; two arrays of 50,001 in one refused) failed
 reading 100,001. After: the `wf-api-tcp` tests pass (89).
 
 Design review (AGENTS.md, done here): two constants. Platform independent.
+
+### Elixir's names for shared settings, and an advertised port (4 Dec)
+
+The comparison of Elixir's settings with the node's (entry above) found
+an Elixir node's configuration silently ignored where the node names a
+setting differently: `FERRICSTORE_SHARD_COUNT`, `FERRICSTORE_MAXCLIENTS`
+and `FERRICSTORE_NATIVE_ADVERTISE_HOST` (the node reads
+`FERRICSTORE_SHARDS`, `FERRICSTORE_MAX_CONNECTIONS`,
+`FERRICSTORE_ADVERTISE_HOST`), and every Elixir setting the node has no
+use for passed without a word. Elixir's `FERRICSTORE_NATIVE_ADVERTISE_PORT`,
+the client port told to clients behind a NAT or a Kubernetes node port,
+had no counterpart.
+
+A `settings` module (the flags moved there from the binary) reads
+Elixir's three names as the node's, from the environment before the flags
+(a flag still wins); both names with different values refuse to start
+rather than guess. At start the node names on standard error the
+`FERRICSTORE_*` settings it does not read. `FERRICSTORE_NATIVE_ADVERTISE_PORT`
+(`--advertise-port`) is the port the handshake and `SHARDS` give for this
+node, and its own entry in a cluster's member list. deploy/README.md says
+so.
+
+Tests (RED first, against the module with each function passing its
+input through): `settings::tests::elixir_names_are_read_as_the_node_s`,
+`both_names_of_a_setting_disagreeing_are_refused`,
+`settings_the_node_does_not_read_are_named` and
+`clients_are_told_the_advertised_port` failed; after, they pass. A debug
+node started with `FERRICSTORE_SHARD_COUNT=4 FERRICSTORE_MAX_MEMORY=1gb`
+printed `READY ... shards=4` and named `FERRICSTORE_MAX_MEMORY`; with
+`--shards 8` as well, the flag won.
+
+Design review (AGENTS.md, done here): one new module (`settings`, the
+flag table moved into it so the known names have one home); no
+dependency. Platform independent.

@@ -97,3 +97,17 @@ for id in 1 2 3; do
   ferricstore2 --data-dir data/n$id &
 done
 ```
+
+## Settings from an Elixir node
+
+A node reads Elixir's names for the settings it shares:
+`FERRICSTORE_SHARD_COUNT` (`FERRICSTORE_SHARDS`), `FERRICSTORE_MAXCLIENTS`
+(`FERRICSTORE_MAX_CONNECTIONS`) and `FERRICSTORE_NATIVE_ADVERTISE_HOST`
+(`FERRICSTORE_ADVERTISE_HOST`); both names with different values refuse to
+start. At start it names on standard error the `FERRICSTORE_*` settings it
+does not read, such as Elixir's storage and Raft tuning, which this node's
+own design replaces.
+
+Behind a NAT or a Kubernetes node port, `FERRICSTORE_NATIVE_ADVERTISE_PORT`
+is the client port the node tells clients (in the handshake and `SHARDS`)
+in place of the one it listens on.

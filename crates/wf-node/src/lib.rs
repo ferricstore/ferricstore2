@@ -13,5 +13,6 @@
 pub mod composition;
 pub mod configuration;
 pub mod recovery;
+pub mod settings;
 pub mod shutdown;
 pub mod supervision;

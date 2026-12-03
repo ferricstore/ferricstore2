@@ -113,7 +113,7 @@ modules = { worker = true, handler = true, shutdown = true, client = false }
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports", "wf-application", "wf-storage", "wf-consensus", "wf-projection", "wf-wire", "wf-api-http", "wf-api-tcp", "wf-worker"]
 dev = ["wf-test-support"]
-modules = { configuration = true, composition = true, supervision = true, shutdown = true, recovery = true }
+modules = { configuration = true, composition = true, supervision = true, shutdown = true, recovery = true, settings = true }
 # ADR-011: src/main.rs is the node binary.
 binaries = ["main"]
 external_normal = [
