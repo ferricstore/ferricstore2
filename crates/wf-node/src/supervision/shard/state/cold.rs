@@ -185,19 +185,25 @@ fn encode(key: &Key, entry: &Entry, store: &ColdStore) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The Flow a cold image holds, with the creation `sequence` its stub kept.
-fn decode(bytes: &[u8], sequence: u64) -> Option<Box<Entry>> {
+/// The Flow a cold image holds, its key included, and its history; a
+/// snapshot part carries the image as it is (ADR-022).
+pub(super) fn image_parts(bytes: &[u8]) -> Option<(image::Restored, History)> {
     let (length, rest) = bytes.split_first_chunk::<4>()?;
     let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
     let (record, rest) = rest.split_at_checked(length)?;
     let (count, rest) = rest.split_first_chunk::<4>()?;
     let (last, packed) = rest.split_first_chunk::<4>()?;
-    let restored = image::decode_one(record)?;
     let history = History::from_packed(
         packed.to_vec(),
         u32::from_be_bytes(*count),
         u32::from_be_bytes(*last),
     )?;
+    Some((image::decode_one(record)?, history))
+}
+
+/// The Flow a cold image holds, with the creation `sequence` its stub kept.
+fn decode(bytes: &[u8], sequence: u64) -> Option<Box<Entry>> {
+    let (restored, history) = image_parts(bytes)?;
     Some(Box::new(Entry {
         record: restored.record,
         priority: restored.priority,

@@ -310,3 +310,77 @@ fn a_leader_fetches_only_the_parts_it_does_not_hold() -> TestResult {
     eventually_states(nodes.get(&a).ok_or("no a")?, "k-", &completed)?;
     Ok(())
 }
+
+/// The images in member `id`'s cold files, as they are written there: each
+/// record a `u32` length, a `u32` checksum, then the image.
+fn cold_images(path: &Path, id: u64) -> TestResult<Vec<Vec<u8>>> {
+    let mut images = Vec::new();
+    for entry in std::fs::read_dir(path.join(format!("n{id}")).join("cold"))? {
+        let mut bytes = std::fs::read(entry?.path())?.into_iter();
+        loop {
+            let header: Vec<u8> = bytes.by_ref().take(8).collect();
+            let Some(length) = header.first_chunk::<4>() else {
+                break;
+            };
+            let length = usize::try_from(u32::from_be_bytes(*length))?;
+            images.push(bytes.by_ref().take(length).collect());
+        }
+    }
+    Ok(images)
+}
+
+/// Every part file of member `id`, as one run of bytes.
+fn part_bytes(path: &Path, id: u64) -> TestResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let parts = path
+        .join(format!("n{id}"))
+        .join("group-snapshots")
+        .join("parts");
+    for entry in std::fs::read_dir(parts)? {
+        match std::fs::read(entry?.path()) {
+            Ok(part) => bytes.extend(part),
+            // The store removes a part no snapshot names any more.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(bytes)
+}
+
+/// A finished Flow goes into a part as its cold file holds it: the export
+/// copies the image a snapshot needs instead of reading it back into a
+/// Flow and encoding that again, the most of a follower's snapshot work.
+#[test]
+fn a_part_holds_finished_flows_as_their_cold_files_do() -> TestResult {
+    let path = directory("replica-parts-cold")?;
+    let peers = peers()?;
+    let nodes = open_all(&path, &peers)?;
+    let a = serving(&nodes, "probe-a")?;
+    let follower = MEMBERS
+        .iter()
+        .copied()
+        .find(|id| *id != a)
+        .ok_or("no follower")?;
+    batch(nodes.get(&a).ok_or("no leader")?, "c-", FINISHED, FINISHED)?;
+    let start = newest(&path, follower)?.map_or(0, |(number, _)| number);
+    let first = snapshot_after(&path, (follower, &nodes), start)?;
+    let second = snapshot_after(&path, (follower, &nodes), first.0)?;
+    snapshot_after(&path, (follower, &nodes), second.0)?;
+    let parts = part_bytes(&path, follower)?;
+    let images = cold_images(&path, follower)?;
+    let copied = images
+        .iter()
+        .filter(|image| {
+            parts
+                .windows(image.len())
+                .any(|window| window == image.as_slice())
+        })
+        .count();
+    assert!(
+        copied >= 64,
+        "{copied} of {} cold images are in the parts ({} bytes)",
+        images.len(),
+        parts.len()
+    );
+    Ok(())
+}

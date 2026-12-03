@@ -69766,3 +69766,82 @@ Design review (AGENTS.md, done here): nothing new but the refusal and its
 test; the error is a startup configuration error like the others in the
 module, and a node already running is not affected (the check runs when
 the settings are read). Platform independent.
+
+### A follower's snapshot copies finished Flows as their cold files hold them (3 Dec)
+
+Where a follower's CPU goes, measured on a three-member group (main
+6e01361, release build with line tables, the SDK queue benchmark's 4
+clients on the leader, 2.4M Flows): the follower spent 7.8 ms per 1k
+Flows and the leader 11.4. macOS's Time Profiler on the follower, a 12 s
+window under load (`prof_replica.py`, `tp_report.py` in the rig): 7.07 s
+on CPU, 79% in the shard threads, 14% on the Raft runtime (the snapshot
+writer, appends), 5% in the log writer and under 2% in the cold writer.
+In the shards: replaying committed changes 2.54 s, a snapshot export
+2.01 s, freeing the replayed records 0.54 s. Replay is `decide` (2.39 s),
+the same call the leader decides with; the domain decision in it is
+small (the plan and the new record, about 0.2 s), the rest keeps the
+shard's indexes: the B-trees keyed by update time and key (the query
+catalog) 1.1 s, hashing keys for the records map 0.5 s, history. A
+follower answers reads, so it keeps every index the leader does.
+
+Snapshots every 100,000 entries against none (`snap_ab.py`, two
+alternating pairs): follower 7.76 and 7.67 against 6.71 and 6.76 ms per
+1k Flows, the leader level. Of the export's time, reading each finished
+Flow back from its cold file (two reads and a checksum, 0.98 s, 0.82 s
+of it `pread`) and encoding it again as an image with its history as
+events (0.63 s) were most: a Flow already written to a cold file was
+read, decoded and written again in another format.
+
+ADR-022's amendment: a part's finished block carries the cold image as
+the cold file holds it (record and packed history), and the export reads
+a part's images with `ColdStore::read_each`, one read for each run of
+records adjacent in one file (up to 1 MiB), each image checked as a
+single read checks it. Install decodes the image as a cold read does
+(`cold::image_parts`) and restores the Flow with its history
+(`reinstate`). Snapshot files and parts change format (`WFGSNP03`,
+`WFGPRT02`): files from before are refused rather than misread.
+
+Tests (RED first): `cold_files::images_read_together_come_back_in_order_as_read_alone`
+(runs across two files, out of order, a location twice, none, a damaged
+record refused) did not compile (`read_each` missing);
+`replica_parts::a_part_holds_finished_flows_as_their_cold_files_do`
+(after three follower snapshots of 200 finished Flows, at least 64 cold
+images appear byte for byte in the parts) failed with "0 of 200 cold
+images are in the parts". After: the `wf-storage`, `wf-consensus` and
+`wf-node` tests pass (1,501), the parts tests among them, which restart a
+follower from such a snapshot and have the leader fetch only parts it
+lacks.
+
+Alternating runs against 6e01361 (`ab_replica.py`, 2.4M Flows, 4
+clients, snapshots every 100,000 entries), two sets of three pairs: the
+follower 7.8, 7.6, 7.6 and 7.7, 7.9, 7.8 against 7.1, 7.1, 7.1 and 7.2,
+7.0, 7.3 ms per 1k Flows, lower in every pair; the leader level (11.3 to
+11.7 on both sides). Throughput followed the machine's load (other
+sessions compiling, load 5 to 23) and is not compared.
+
+Stress (16 copies x 10 rounds, every replica test). With its new parts
+test, twice, against 6e01361: liveness 600 and 620 against 415, the parts
+tests' followers taking no first snapshot in 60 s about twice as often;
+the new test adds a snapshot-heavy group to every copy, on a disk where
+each step of a snapshot file waits behind the logs' syncs (the trim
+review above), and those runs were at load 11 to 15 against 8 to 11.
+With the new test left out, back to back with 6e01361 at similar load:
+liveness 388 against 402, the three earlier parts tests 115 against 106.
+Looks: none, then one (a lost round, "the round's entry was not
+committed", the kind 8514d1b showed), then two in
+`a_leader_fetches_only_the_parts_it_does_not_hold` (a reopened member's
+snapshot store did not open: a part temp file a stopping store renamed
+meanwhile; on main as well, fixed two entries below). 6e01361's runs had
+one look each, a follower read refused before its wait was out (fixed in
+the next entry).
+
+Design review (AGENTS.md, done here): new are `ColdStore::read_each` (in
+`cold/runs.rs`, `cold.rs` being near its line limit), `cold::image_parts`
+(the cold decode split so install gets the key), the finished block's
+cold image and the two format versions. The cold image is the bytes the
+cold file checksums, checked on read as before; install decodes it with
+the code that reads cold Flows, so one decoder serves both. A Flow loaded
+for a round (warm) is copied from disk too: a change takes it out of its
+stub, so a warm Flow's disk image is its current one. A leader's request
+path does not change. Platform independent (`FileExt::read_exact_at`, as
+`read` used); measured on macOS only.

@@ -46,7 +46,9 @@ use parts::Parts;
 use sink::Sink;
 use source::{Source, references};
 
-const MAGIC: &[u8; 8] = b"WFGSNP02";
+/// 03 since 3 Dec: a replicated node's finished blocks carry cold images
+/// (ADR-022), so files from before are refused rather than misread.
+const MAGIC: &[u8; 8] = b"WFGSNP03";
 const ADOPTED: &str = ".gsnap";
 const FINISHED: &str = ".gsnap.done";
 const TEMP: &str = ".gsnap.tmp";

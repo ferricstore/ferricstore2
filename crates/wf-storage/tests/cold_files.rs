@@ -90,6 +90,54 @@ fn a_damaged_or_wrong_location_is_refused() -> TestResult {
     Ok(())
 }
 
+/// A snapshot copies the images of many finished Flows, mostly written one
+/// after another: read together, each run of adjacent records is one read,
+/// and each image is checked as a single read checks it.
+#[test]
+fn images_read_together_come_back_in_order_as_read_alone() -> TestResult {
+    let path = directory("together")?;
+    let store = ColdStore::open(&path)?;
+    let mut first = store.writer()?;
+    let mut second = store.writer()?;
+    let mut locations = Vec::new();
+    for index in 0..40_u8 {
+        let writer = if index % 7 == 3 {
+            &mut second
+        } else {
+            &mut first
+        };
+        locations.push(writer.append(&vec![index; usize::from(index) * 50])?);
+    }
+    first.flush()?;
+    second.flush()?;
+    // Out of file order in places, a location twice, and one left out.
+    let mut asked: Vec<Location> = locations.iter().rev().take(5).copied().collect();
+    asked.extend(locations.iter().skip(2).copied());
+    asked.push(locations[10]);
+    let mut together = Vec::new();
+    store.read_each(&asked, |image| together.push(image.to_vec()))?;
+    let alone = asked
+        .iter()
+        .map(|location| store.read(*location))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(together, alone);
+    let mut none = 0;
+    store.read_each(&[], |_| none += 1)?;
+    assert_eq!(none, 0);
+    let damaged = locations[20];
+    let file = path.join(format!("{:020}.cold", damaged.file));
+    let mut bytes = std::fs::read(&file)?;
+    let inside = usize::try_from(damaged.offset)? + 8;
+    if let Some(byte) = bytes.get_mut(inside) {
+        *byte ^= 0xFF;
+    }
+    std::fs::write(&file, &bytes)?;
+    let reopened = ColdStore::open(&path)?;
+    let refused = reopened.read_each(&locations, |_| ());
+    assert!(matches!(refused, Err(ColdError::Corrupt)), "{refused:?}");
+    Ok(())
+}
+
 #[test]
 fn a_sealed_file_goes_with_its_last_stub_and_not_before() -> TestResult {
     let path = directory("release")?;

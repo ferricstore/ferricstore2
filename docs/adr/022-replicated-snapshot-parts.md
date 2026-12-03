@@ -85,3 +85,29 @@ GB of parts written once. Alternating runs (seven pairs): follower CPU
 in every pair. A first version had the leader count its new finished
 Flows for exports it never takes (leader 11.3 to 11.6 ms); with leaders
 counting none, 11.7 to 11.5, lower in each of three pairs.
+
+## Amendment: finished Flows copied as their cold files hold them (3 Dec)
+
+A follower's profile (three members, 2.4M Flows, 4 clients) still spent
+a third of its shards' time in the export: each finished Flow's image was
+read back (two reads and a checksum), decoded into a Flow and encoded
+again, its history as events. With snapshots against without them, a
+follower's CPU was 7.72 against 6.73 ms per 1k Flows.
+
+- **A finished block carries the cold image.** After its removal and
+  cold location comes the Flow's image as its cold file holds it (the
+  record and its packed history), copied, not decoded. Install decodes it
+  as a cold read does and restores the Flow with that history.
+- **Runs read at once.** The export reads a part's images with
+  `ColdStore::read_each`: each run of records adjacent in one file (the
+  Flows finished since the last export mostly are) is one read of up to
+  1 MiB, each image checked against its length and checksum as a single
+  read checks it.
+- The stored formats change again (snapshot files `WFGSNP03`, parts
+  `WFGPRT02`), so files from before are refused rather than misread; only
+  test and benchmark data exist.
+
+Alternating runs against 6e01361 (three pairs): follower CPU 7.6 to 7.8
+against 7.1 ms per 1k Flows, lower in every pair; the leader level at
+11.4 to 11.5. The review entry "A follower's snapshot copies finished
+Flows as their cold files hold them" has the profile and the stress run.

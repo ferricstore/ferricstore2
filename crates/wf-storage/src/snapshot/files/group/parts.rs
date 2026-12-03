@@ -19,7 +19,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::{at, create_durably, number, sync_directory};
 
-const MAGIC: &[u8; 8] = b"WFGPRT01";
+/// 02 since 3 Dec, with the snapshot files' 03.
+const MAGIC: &[u8; 8] = b"WFGPRT02";
 const SUFFIX: &str = ".part";
 const TEMP: &str = ".part.tmp";
 /// The magic bytes, the length and the CRC32.

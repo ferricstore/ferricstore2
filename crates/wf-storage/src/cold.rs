@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 mod queue;
+mod runs;
 mod writer;
 
 pub use queue::{ColdBatch, ColdQueue, MAX_FILE_BYTES};

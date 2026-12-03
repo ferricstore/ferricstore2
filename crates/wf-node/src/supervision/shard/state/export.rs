@@ -9,8 +9,9 @@
 //! Flows, an empty block, its finished Flows, an empty block, the trailer.
 //! Finished Flows go in parts the snapshot store keeps apart: the parts of
 //! earlier exports are named again, and the Flows finished since go in new
-//! ones, each a finished block (removal, cold location, record), read back
-//! from their cold files once. Install skips a finished Flow that left.
+//! ones, each a finished block (removal, cold location, then its cold image
+//! copied as its cold file holds it, each run of adjacent images read at
+//! once). Install skips a finished Flow that left.
 
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -21,7 +22,7 @@ use wf_storage::cold::Location;
 use super::super::Part;
 use super::super::image::{self, Kept, blocks, listed};
 use super::records::Placed;
-use super::{Entry, Key, ShardState};
+use super::{Entry, Key, ShardState, cold, flow_key};
 
 /// Records an install restores between moving finished Flows to disk.
 const COOL_EVERY: usize = 1024;
@@ -49,24 +50,17 @@ pub(crate) enum Exported {
     Reuse(Vec<u64>, mpsc::Sender<bool>),
 }
 
-/// A Flow for the image: held in memory, or read from its cold file.
-enum Held<'a> {
-    Here(&'a Entry),
-    Loaded(Box<Entry>),
-}
-
-impl Held<'_> {
-    fn entry(&self) -> &Entry {
-        match self {
-            Self::Here(entry) => entry,
-            Self::Loaded(entry) => entry,
-        }
-    }
-}
-
-fn frame(out: &mut Vec<u8>, block: &[u8]) -> Option<()> {
-    out.extend_from_slice(&u32::try_from(block.len()).ok()?.to_be_bytes());
-    out.extend_from_slice(block);
+/// Frames the finished block of a Flow due for removal at `removal`,
+/// whose cold `image` is at `location`, onto `out`.
+fn finished_block(
+    out: &mut Vec<u8>,
+    (removal, location): (u64, Location),
+    image: &[u8],
+) -> Option<()> {
+    let length = image.len().checked_add(listed::FINISHED_IDENTITY)?;
+    out.extend_from_slice(&u32::try_from(length).ok()?.to_be_bytes());
+    listed::encode_finished(out, removal, location);
+    out.extend_from_slice(image);
     Some(())
 }
 
@@ -85,23 +79,6 @@ impl ShardState {
             ),
             Kept::All(self.cold_store()),
         )
-    }
-
-    /// The finished block of the stub under `key`, framed onto `out`.
-    fn finished_block(&self, out: &mut Vec<u8>, key: &Key) -> Option<()> {
-        let (removal, location, held) = match self.records.get(&**key)? {
-            Placed::Warm(entry, stub) => (stub.removal, stub.location(), Held::Here(entry)),
-            Placed::Cold(stub) => (
-                stub.removal,
-                stub.location(),
-                Held::Loaded(self.load(stub).ok()?),
-            ),
-            Placed::Hot(_) => return None,
-        };
-        let mut block = Vec::new();
-        listed::encode_finished(&mut block, removal, location);
-        self.encode_entry(&mut block, key, held.entry())?;
-        frame(out, &block)
     }
 
     /// Sends the shard to `send`; `None` when a Flow cannot be read or
@@ -181,18 +158,48 @@ impl ShardState {
     }
 
     /// The finished blocks of `keys` from `start` until about
-    /// [`PART_BYTES`], and where they stop.
+    /// [`PART_BYTES`], and where they stop: each Flow's cold image as its
+    /// cold file holds it, each run of adjacent images read at once.
     fn part_from(&self, keys: &[Key], start: usize) -> Option<(Vec<u8>, usize)> {
-        let mut part = Vec::new();
-        let mut end = start;
+        let mut finished = Vec::new();
+        let mut bytes: usize = 0;
         for key in keys.get(start..)? {
-            self.finished_block(&mut part, key)?;
-            end = end.checked_add(1)?;
-            if part.len() >= PART_BYTES {
+            let stub = match self.records.get(&**key)? {
+                Placed::Warm(_, stub) | Placed::Cold(stub) => stub,
+                Placed::Hot(_) => return None,
+            };
+            let location = stub.location();
+            finished.push((stub.removal, location));
+            bytes = bytes
+                .saturating_add(usize::try_from(location.length).ok()?)
+                .saturating_add(listed::FINISHED_IDENTITY);
+            if bytes >= PART_BYTES {
                 break;
             }
         }
-        Some((part, end))
+        let locations: Vec<Location> = finished.iter().map(|(_, location)| *location).collect();
+        let mut part = Vec::with_capacity(bytes.saturating_add(finished.len().saturating_mul(4)));
+        let mut identities = finished.iter();
+        let mut framed = true;
+        self.cold_store()
+            .read_each(&locations, |image| {
+                framed &= identities
+                    .next()
+                    .and_then(|identity| finished_block(&mut part, *identity, image))
+                    .is_some();
+            })
+            .ok()?;
+        let end = start.checked_add(finished.len())?;
+        framed.then_some((part, end))
+    }
+
+    /// Restores the finished Flow whose cold image a part carried.
+    fn restore_finished(&mut self, image: &[u8]) -> Option<()> {
+        let (restored, history) = cold::image_parts(image)?;
+        let key = flow_key(restored.partition, restored.id);
+        let meta = restored.meta.map(Box::new);
+        self.reinstate(key, (restored.record, restored.priority, meta, history));
+        Some(())
     }
 
     /// Builds a fresh shard from the blocks `next` yields, as
@@ -226,8 +233,7 @@ impl ShardState {
         let kept = listed::decode_section(&block()?)?;
         let gone: HashSet<(u64, Location)> = kept.gone.into_iter().collect();
         let mut restored: usize = 0;
-        let mut restore = |fresh: &mut Self, record| {
-            fresh.restore(record);
+        let mut counted = |fresh: &mut Self| {
             restored = restored.wrapping_add(1);
             if restored.is_multiple_of(COOL_EVERY) {
                 fresh.cool();
@@ -239,16 +245,18 @@ impl ShardState {
             if record.is_empty() {
                 break;
             }
-            restore(&mut fresh, blocks::record(&record)?);
+            fresh.restore(blocks::record(&record)?);
+            counted(&mut fresh);
         }
         loop {
             let finished = block()?;
             if finished.is_empty() {
                 break;
             }
-            let (removal, location, record) = listed::decode_finished(&finished)?;
+            let (removal, location, image) = listed::decode_finished(&finished)?;
             if removal >= kept.low && !gone.contains(&(removal, location)) {
-                restore(&mut fresh, record);
+                fresh.restore_finished(image)?;
+                counted(&mut fresh);
             }
         }
         let trailer = blocks::trailer(&block()?)?;

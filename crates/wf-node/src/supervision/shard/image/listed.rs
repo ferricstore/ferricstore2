@@ -4,12 +4,14 @@
 //! written before that left out of removal order, each as its removal and
 //! cold location. A stub file chunk is a `u64` count and that many stubs in
 //! the stub encoding. A replicated member's finished block (ADR-022) is a
-//! finished Flow's removal and cold location, then its record.
+//! finished Flow's removal and cold location, then its cold image as its
+//! cold file holds it (the record and its packed history), copied, not
+//! decoded and encoded again.
 
 use wf_storage::cold::Location;
 
 use super::super::command::{Malformed, Reader};
-use super::{Restored, StubImage, blocks, decode_stub};
+use super::{StubImage, decode_stub};
 
 /// A shard's stubs as its image names them.
 pub(crate) struct Listed {
@@ -71,7 +73,10 @@ pub(crate) fn decode_section(block: &[u8]) -> Option<Listed> {
     reader.0.is_empty().then_some(listed)
 }
 
-/// Writes a finished block's identity; its record follows.
+/// The bytes of a finished block's identity.
+pub(crate) const FINISHED_IDENTITY: usize = 32;
+
+/// Writes a finished block's identity; its cold image follows.
 pub(crate) fn encode_finished(out: &mut Vec<u8>, removal: u64, location: Location) {
     for number in [
         removal,
@@ -83,9 +88,9 @@ pub(crate) fn encode_finished(out: &mut Vec<u8>, removal: u64, location: Locatio
     }
 }
 
-/// A finished block's removal, cold location and record; `None` unless it
-/// is exactly those.
-pub(crate) fn decode_finished(block: &[u8]) -> Option<(u64, Location, Restored)> {
+/// A finished block's removal, cold location and cold image; `None` when
+/// the identity is cut short.
+pub(crate) fn decode_finished(block: &[u8]) -> Option<(u64, Location, &[u8])> {
     let mut reader = Reader(block);
     let removal = reader.u64().ok()?;
     let location = Location {
@@ -93,5 +98,5 @@ pub(crate) fn decode_finished(block: &[u8]) -> Option<(u64, Location, Restored)>
         offset: reader.u64().ok()?,
         length: u32::try_from(reader.u64().ok()?).ok()?,
     };
-    Some((removal, location, blocks::record(reader.0)?))
+    Some((removal, location, reader.0))
 }
