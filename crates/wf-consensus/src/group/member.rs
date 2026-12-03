@@ -75,6 +75,39 @@ fn failed(error: &impl fmt::Display) -> MemberError {
     MemberError(error.to_string())
 }
 
+/// The most entries a leader sends a member in one request; the log store
+/// ends a request's read at its byte budget first when rounds are large
+/// (`LogStore`). `OpenRaft`'s default, 300, held a group's commits to 300
+/// entries a round trip to a member (ADR-018, 3 Dec).
+const PAYLOAD_ENTRIES: u64 = 4_096;
+
+/// The group's `OpenRaft` settings, keeping `keep_logs` entries behind a
+/// snapshot.
+fn raft_config(keep_logs: u64) -> Result<openraft::Config, MemberError> {
+    openraft::Config {
+        heartbeat_interval: 100,
+        election_timeout_min: 500,
+        election_timeout_max: 1_000,
+        // Followers take snapshots themselves (`snapshots`).
+        snapshot_policy: SnapshotPolicy::Never,
+        max_in_snapshot_log_to_keep: keep_logs,
+        // A member that lost its data comes back with an empty log; the
+        // leader then starts its progress for it over instead of
+        // stopping. OpenRaft warns that such a member may vote unsafely:
+        // `ballot` keeps it from voting until it caught up, and the
+        // leader never lowers its commit point (ADR-019).
+        allow_log_reversion: Some(true),
+        // A member that heard no leader asks the others before it stands,
+        // so one cut off from a leader they still hear does not come back
+        // in a higher term and unseat it (ADR-018).
+        enable_pre_vote: Some(true),
+        max_payload_entries: PAYLOAD_ENTRIES,
+        ..openraft::Config::default()
+    }
+    .validate()
+    .map_err(|error| failed(&error))
+}
+
 /// Called once with a role change's outcome: the refusal's reply text when
 /// it was refused.
 pub type Changed = Box<dyn FnOnce(Result<(), String>) + Send>;
@@ -213,27 +246,7 @@ impl Member {
             keep_logs,
             max_frame_bytes,
         } = config;
-        let raft_config = openraft::Config {
-            heartbeat_interval: 100,
-            election_timeout_min: 500,
-            election_timeout_max: 1_000,
-            // Followers take snapshots themselves (`snapshots`).
-            snapshot_policy: SnapshotPolicy::Never,
-            max_in_snapshot_log_to_keep: keep_logs,
-            // A member that lost its data comes back with an empty log; the
-            // leader then starts its progress for it over instead of
-            // stopping. OpenRaft warns that such a member may vote unsafely:
-            // `ballot` keeps it from voting until it caught up, and the
-            // leader never lowers its commit point (ADR-019).
-            allow_log_reversion: Some(true),
-            // A member that heard no leader asks the others before it stands,
-            // so one cut off from a leader they still hear does not come back
-            // in a higher term and unseat it (ADR-018).
-            enable_pre_vote: Some(true),
-            ..openraft::Config::default()
-        }
-        .validate()
-        .map_err(|error| failed(&error))?;
+        let raft_config = raft_config(keep_logs)?;
         let closing = (Arc::clone(&log), Arc::clone(&store));
         let bridge = Bridge::new(Arc::clone(&machine), (id, epoch()), Arc::clone(&store));
         runtime

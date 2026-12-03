@@ -267,3 +267,23 @@ first and each entry is copied into it once. A follower copies an entry
 once out of the request it received. The bytes on the wire and in the
 log's files are unchanged, so members on either side of the change work
 together.
+
+## Amendment: a request carries up to 4,096 entries and 16 MiB (3 Dec)
+
+`OpenRaft` sends a member at most `max_payload_entries` entries a request
+and waits for the answer before the next; its default is 300. Under the
+SDK queue benchmark a leader wrote about 7,500 entries a second of about
+7.5 KiB each (one a shard round), and a member's round trip (its append
+and sync) under load let 300 entries through at about that rate: the
+group committed no faster, and every client waited on it. A group of
+three ran at about 100k Flows a second where one node of its own ran at
+280k.
+
+A request now carries up to 4,096 entries (`member::PAYLOAD_ENTRIES`),
+and the log store ends a read for one at 16 MiB of entry bytes
+(`log_store::REQUEST_BYTES`, the last entry crossing it, at least one),
+through `OpenRaft`'s `limited_get_log_entries`, so a request of large
+rounds stays bounded where 300 of them were not. An entry is still one
+round: a prototype that put each batch's rounds in one entry gained no
+more, and would have changed what the snapshot cadence's entry count
+means.

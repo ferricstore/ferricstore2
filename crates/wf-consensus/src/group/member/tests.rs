@@ -9,7 +9,7 @@ use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use super::super::MAX_FRAME_BYTES;
 use super::super::testing::{Machine, Root, TestResult, runtime};
-use super::{Member, MemberConfig, due, watch};
+use super::{Member, MemberConfig, due, raft_config, watch};
 
 mod stalls;
 
@@ -25,6 +25,15 @@ fn a_snapshot_is_due_every_so_many_applied_entries() {
     // A snapshot past the applied entries (installed from the leader) is
     // not followed by another at once.
     assert!(!due(10, 30, 20));
+}
+
+/// A leader sends a member up to 4,096 entries a request: with `OpenRaft`'s
+/// 300, a group's commits waited for 300 entries a round trip, half the
+/// rate the SDK benchmark reaches (ADR-018, 3 Dec).
+#[test]
+fn a_leader_sends_a_member_up_to_4096_entries_a_request() -> TestResult {
+    assert_eq!(raft_config(1_000)?.max_payload_entries, 4_096);
+    Ok(())
 }
 
 /// A stopped member's log and snapshot store take no more changes, so its

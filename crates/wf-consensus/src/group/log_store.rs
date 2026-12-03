@@ -1,6 +1,8 @@
 //! The consensus log port as `OpenRaft`'s log store: appends report durability through
 //! `OpenRaft`'s flush callback from the entry log's notifier thread; votes and
-//! truncations return once durable, purges once in order (ADR-018).
+//! truncations return once durable, purges once in order (ADR-018). A read
+//! for a member's request ends at [`REQUEST_BYTES`], so the request stays
+//! bounded however large its rounds.
 
 use std::fmt::Debug;
 use std::future::{Future, ready};
@@ -11,10 +13,16 @@ use std::sync::Arc;
 use openraft::OptionalSend;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
-use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError};
+use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryId};
 
 use super::Config;
 use super::codec;
+
+/// The entry bytes a read for one member's request takes: entries are taken
+/// until they reach it, the last one crossing it, at least one.
+const REQUEST_BYTES: usize = 16 * 1024 * 1024;
+/// Entries read from the log at a time while a request's budget lasts.
+const READ_ENTRIES: u64 = 64;
 
 fn failed(error: ConsensusLogError) -> io::Error {
     io::Error::other(error)
@@ -67,6 +75,47 @@ impl LogStore {
     }
 }
 
+/// Decodes `chunk`'s entries into `read` while the bytes taken, `bytes`
+/// before, are under [`REQUEST_BYTES`]; returns the bytes taken after.
+fn taken(
+    chunk: Vec<(EntryId, Arc<[u8]>)>,
+    (read, mut bytes): (&mut Vec<EntryOf<Config>>, usize),
+) -> io::Result<usize> {
+    for (id, entry) in chunk {
+        if bytes >= REQUEST_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(entry.len());
+        read.push(codec::decode(id, &entry)?);
+    }
+    Ok(bytes)
+}
+
+impl LogStore {
+    /// The entries in `range` from its start until they reach
+    /// [`REQUEST_BYTES`], read [`READ_ENTRIES`] at a time; fewer where the
+    /// log ends.
+    fn budgeted(&self, range: Range<u64>) -> io::Result<Vec<EntryOf<Config>>> {
+        let mut read = Vec::new();
+        let mut bytes = 0_usize;
+        let mut next = range.start;
+        while next < range.end && bytes < REQUEST_BYTES {
+            let upto = next.saturating_add(READ_ENTRIES).min(range.end);
+            let chunk = self.log.entries(next..upto);
+            let Some(last) = chunk.last().map(|(id, _)| id.index) else {
+                break;
+            };
+            bytes = taken(chunk, (&mut read, bytes))?;
+            // The log holds no more past a short chunk.
+            if last.saturating_add(1) < upto {
+                break;
+            }
+            next = upto;
+        }
+        Ok(read)
+    }
+}
+
 // The port answers synchronously, so each method returns a ready future.
 impl RaftLogReader<Config> for LogStore {
     fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
@@ -80,6 +129,14 @@ impl RaftLogReader<Config> for LogStore {
                 .map(|(id, bytes)| codec::decode(id, &bytes))
                 .collect(),
         )
+    }
+
+    fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> impl Future<Output = Result<Vec<EntryOf<Config>>, io::Error>> + Send {
+        ready(self.budgeted(start..end))
     }
 
     fn read_vote(

@@ -70000,3 +70000,58 @@ Design review (AGENTS.md, done here): new are `group::proposal`
 and the port's `append` taking shared bytes; no new dependency or thread.
 The kind byte stays the codec's; the proposal holds it so the log and the
 wire need no other copy.
+
+### A leader sends a member up to 4,096 entries a request (3 Dec)
+
+Looking for the leader's cost per entry (each shard round is one entry),
+a temporary count on c26d207 under the SDK queue benchmark (three
+members, 2.4M Flows, 4 clients) found 194k entries a run, 7.5 KiB each,
+offered in 54k batches (3.6 entries a batch, at most 74), about 7,500
+entries and 2,100 batches a second. A prototype that put each batch's
+rounds in one entry (the follower routes records by key, so it needed no
+change) doubled throughput with snapshots off in both arms: 102k to 212k
+Flows a second, leader 11.0 to 10.0 ms per 1k Flows, followers 6.8 to
+5.2, leader RSS 1,819 to 1,221 MB. Not per-entry work, then: `OpenRaft`
+sends a member at most `max_payload_entries` entries a request (default
+300) and waits for its answer, and with a member's append and sync under
+load that held the group to about 7,500 entries a second. Raising it to
+4,096 alone, no batching (two pairs, snapshots off): 105k to 227k Flows a
+second, leader 10.9 to 10.2, followers 7.0 to 5.3, leader RSS 1,849 to
+1,234 MB. The batched prototype gained no more and would have changed
+what the snapshot cadence's entry count means; it was not taken (patch
+kept outside the repo).
+
+ADR-018's amendment: `member::PAYLOAD_ENTRIES` is 4,096, and the log store
+answers `OpenRaft`'s read for a request (`limited_get_log_entries`) with
+entries up to 16 MiB of bytes (`REQUEST_BYTES`, the last crossing it, at
+least one), read 64 at a time, so a request of large rounds stays bounded
+where 300 of them were not. The group's settings moved into
+`member::raft_config` so a test can read them.
+
+Tests (RED first): `member::tests::a_leader_sends_a_member_up_to_4096_entries_a_request`
+failed with `left: 300, right: 4096`;
+`group::shared::a_read_for_a_request_stops_at_its_byte_budget` (40
+entries of 1 MiB: a read for all of them takes 16, the last alone one, a
+small range whole) failed returning all 40. After: they pass; the
+`wf-consensus` tests pass (48), `OpenRaft`'s storage suite among them.
+
+A/B against c26d207 with the default snapshot cadence (three members,
+2.4M Flows, 4 clients, three alternating pairs): 114k, 115k, 153k
+against 208k, 201k, 210k Flows a second; leader 11.3, 11.1, 11.2 against
+10.3, 10.6, 11.0 ms per 1k Flows; followers 6.9, 7.3, 6.9 against 5.5,
+5.7, 5.5; leader RSS 1,748, 1,861, 1,569 against 1,291, 1,369, 1,299 MB,
+followers 1,966, 1,905, 1,489 against 1,368, 1,309, 1,311. A member that
+falls behind gets more per request (up to 16 MiB), so catches up in fewer
+round trips. macOS only; the setting is platform independent.
+
+Stress (`stress-replica.sh`, 16 copies x 10 rounds), back to back with
+c26d207 on the same tests: look 0 each; liveness 696 against 648 (c26d207
+earlier today: 594). The difference is spread: the snapshot parts tests
+299 against 277, `replica_reads::a_read_waits_for_its_member_to_know_a_leader`
+105 against 85, `replica_trim` 146 against 136, the rest level; the
+consensus `cluster` and `peer` tests, which set their own `OpenRaft`
+settings and so keep 300, moved by as much (7 against 4). No new kind.
+
+Design review (AGENTS.md, done here): one `OpenRaft` setting, a byte
+budget on the replication read and the settings in a function; no new
+module, dependency or thread.
