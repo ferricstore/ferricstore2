@@ -188,7 +188,8 @@ machine's cores.
    whenever the log grew was the other way; it stops writes at every
    handover, where a fetch costs one snapshot's transfer per
    `snapshot_every` entries. A leader whose followers take no snapshots
-   (or that leads alone) still keeps its whole log. It asks over one kept
+   (or that leads alone) still keeps its whole log, so a cluster of one
+   member is refused at start (ADR-019, 3 Dec). It asks over one kept
    connection per member, and a snapshot is saved on a blocking thread, so
    a save does not hold up the runtime that sends heartbeats; a stopping
    member waits (up to 10 s) for such work, so a stopped node writes
@@ -215,3 +216,32 @@ survives one member's loss with no acknowledged write lost.
 
 Not decided here: membership changes of a running group. Roles of the
 listed members, and changing them while the group runs: ADR-020.
+
+## Alternatives considered for a leader's snapshots (3 Dec)
+
+A leader keeps a follower's snapshot rather than taking its own, since its
+shards are ahead of the log. Other designs, weighed after the stress run
+of 3 Dec showed the chain taking seconds on a loaded macOS disk (the
+review entry "Why a leader took over 30 s to trim its log under stress"):
+
+- **A second state of committed rounds on the leader**, as Kafka's KRaft
+  controller does: it decides on in-memory state that runs ahead of its
+  log, rolls that back to the last committed offset when needed, and
+  writes snapshots from images a loader builds of committed records only.
+  Our followers are that committed state already; on the leader it would
+  hold every Flow twice (a follower's snapshot was 1.25 GB at 2.4M Flows,
+  ADR-022) and apply every round twice. KRaft's metadata is small.
+- **The leader's shards stop at a barrier and image themselves** at the
+  position the barrier gives, as a single node does (ADR-013), the
+  snapshot kept once that position is committed: no follower needed, but
+  every shard pauses at each snapshot (under 0.4 s per million live Flows
+  by ADR-013's measurement) and holds its image in memory.
+- **Shard state that can be captured without copying** (persistent maps,
+  or versioned records exported while requests continue): pauses of about
+  a barrier, at the cost of rewriting every shard structure and slower
+  operations on each.
+
+Kept: a follower's snapshot costs the leader no pause and no memory, the
+parts it fetches are only those it lacks (ADR-023), and on Linux the chain
+takes milliseconds once every 100,000 entries. Its gap, a leader with no
+follower to snapshot, is closed by refusing a cluster of one (ADR-019).

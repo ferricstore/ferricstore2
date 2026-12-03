@@ -69734,3 +69734,35 @@ snapshot every 100,000 entries, a chain of seconds costs a node nothing;
 no change is made. Scripts and reports:
 `~/repos/ferricstore2-parity-rig/trim-timing/` (`trim_patch.py`,
 `trim_report.py`, `chain.py`, `metabench.py`).
+
+### A cluster of one member is refused at start (3 Dec)
+
+The trim review above left one gap: a group's leader drops its log only
+behind another member's snapshot (ADR-018), so a leader with no other
+member keeps its whole log, on disk and as the entry log's index in
+memory, for as long as it runs. A cluster of one is the only setup where
+no other member ever exists (with more members, the followers and
+replicas take snapshots), and it cannot grow into more, since a running
+group cannot change its size (ADR-019, `deploy/README.md`); a lone node
+belongs in single-node mode, which snapshots itself (ADR-013).
+`wf_node::configuration::cluster` now refuses a member list of fewer than
+two (`static` with one entry, `dns` with `FERRICSTORE_CLUSTER_SIZE=1`),
+naming `FERRICSTORE_DISCOVERY=none`. The repository's cluster setups
+(deploy files, `tests/cluster/failover.py`) and the SDKs' cluster tests
+list three members.
+
+The comparison with Kafka's KRaft controller that led here (a second
+committed state on the leader; a barrier image of the leader's shards;
+shard state captured without copying) is recorded in ADR-018 as the
+alternatives considered, with the reasons the follower snapshot stays.
+
+Test (RED first): `configuration::tests::a_cluster_of_one_member_is_refused`
+(a static list of one and a StatefulSet of one must be refused, naming
+`FERRICSTORE_DISCOVERY=none`) failed with `Ok(Some(Cluster { id: 1, ...
+}))`. After: the configuration tests pass. No consensus, replica or
+storage code changed, so no stress run.
+
+Design review (AGENTS.md, done here): nothing new but the refusal and its
+test; the error is a startup configuration error like the others in the
+module, and a node already running is not affected (the check runs when
+the settings are read). Platform independent.

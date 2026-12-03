@@ -29,7 +29,12 @@ and answers `GET /health/live` and `GET /health/ready` on
   `<name>-<ordinal>.<FERRICSTORE_DNS_NAME>` with ids ordinal + 1. Raft needs
   stable member identities, so `dns` uses pod names, not the A records of
   whatever pods answer now (Elixir's DNS polling) and not IPs. Gossip,
-  Consul and etcd wait for changing the size of a running group.
+  Consul and etcd wait for changing the size of a running group. A cluster
+  needs two or more members (3 Dec): a group's leader drops its log only
+  behind another member's snapshot (ADR-018), so a cluster of one would
+  keep its whole log forever and cannot grow; it is refused at start,
+  naming `FERRICSTORE_DISCOVERY=none`, a single node that snapshots
+  itself.
 - **Names resolve per connection:** peers are `host:port` strings resolved
   on each connection.
 - **Formation:** the lowest member (the lowest voter, with the voters alone,

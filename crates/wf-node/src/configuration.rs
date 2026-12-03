@@ -15,6 +15,10 @@
 //!   `<base>-<ordinal>.<FERRICSTORE_DNS_NAME>`; a member's id is its ordinal
 //!   plus 1, and a node's base and ordinal come from its own pod name.
 //!
+//! A cluster has two or more members: a group's leader drops its log only
+//! behind another member's snapshot (ADR-018), so a cluster of one would
+//! keep its whole log; a single node snapshots itself.
+//!
 //! Names stay names: members resolve them on each connection, so a pod that
 //! restarts with a new address is found again. Ports default to the node's
 //! own client and peer ports.
@@ -101,6 +105,16 @@ pub fn cluster(settings: Settings<'_>, local: &Local) -> Result<Option<Cluster>,
             ));
         }
     };
+    // A leader drops its log only behind another member's snapshot
+    // (ADR-018), and a running group cannot grow (ADR-019).
+    if found.members.len() < 2 {
+        return Err(
+            "a cluster of one member would keep its whole log forever, since its \
+             leader drops it only behind another member's snapshot: list two or more \
+             members, or run a single node with FERRICSTORE_DISCOVERY=none"
+                .to_owned(),
+        );
+    }
     let role = settings("FERRICSTORE_CLUSTER_ROLE").unwrap_or_default();
     let voter = match role.trim() {
         "" | "voter" => true,
@@ -292,6 +306,32 @@ mod tests {
             ("FERRICSTORE_DNS_NAME", "fs-headless"),
         ]);
         assert!(cluster(&unsized_pods, &local("fs-0")).is_err());
+    }
+
+    /// A group's leader drops its log only behind another member's snapshot
+    /// (ADR-018), and a running group cannot change its size (ADR-019), so a
+    /// cluster of one member would keep its whole log forever: refused,
+    /// naming the single node, which snapshots itself.
+    #[test]
+    fn a_cluster_of_one_member_is_refused() {
+        let listed = settings(&[
+            ("FERRICSTORE_DISCOVERY", "static"),
+            ("FERRICSTORE_CLUSTER_NODES", "a"),
+        ]);
+        let pods = settings(&[
+            ("FERRICSTORE_DISCOVERY", "dns"),
+            ("FERRICSTORE_DNS_NAME", "fs-headless"),
+            ("FERRICSTORE_CLUSTER_SIZE", "1"),
+        ]);
+        for (one, host) in [(&listed, "a"), (&pods, "fs-0")] {
+            let refused = cluster(one, &local(host));
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.contains("FERRICSTORE_DISCOVERY=none")),
+                "{refused:?}"
+            );
+        }
     }
 
     /// A member joins as a voter unless `FERRICSTORE_CLUSTER_ROLE` makes it

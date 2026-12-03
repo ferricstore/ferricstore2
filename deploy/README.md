@@ -21,6 +21,10 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0
 | `static` | `FERRICSTORE_CLUSTER_NODES=host[:port[:peer_port]],...`, the same list on every member; ids are positions from 1 | `FERRICSTORE_NODE_ID`, or the entry whose host is `FERRICSTORE_ADVERTISE_HOST` (default: `FERRICSTORE_NODE_NAME`, then `HOSTNAME`) |
 | `dns` | the `FERRICSTORE_CLUSTER_SIZE` pods of a Kubernetes StatefulSet, `<name>-<ordinal>.<FERRICSTORE_DNS_NAME>` | its own pod name (`HOSTNAME`) |
 
+A cluster has two or more members; a node started with a list of one, or
+`FERRICSTORE_CLUSTER_SIZE=1`, refuses to start (its log would never be
+trimmed). Run a lone node with `FERRICSTORE_DISCOVERY=none`.
+
 Members reach each other on the peer port (`FERRICSTORE_PEER_PORT`, 7388)
 and resolve names on every connection, so a pod that restarts with a new IP
 is found again. Clients connect to any member on the native port
