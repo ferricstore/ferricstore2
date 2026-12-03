@@ -4,7 +4,7 @@ use std::fmt;
 
 use wf_types::bounds::MAX_API_KEY_BYTES;
 
-use super::{CommittedCommand, Operation, WorkflowRecord};
+use super::{CommittedCommand, FlowValue, Operation, WorkflowRecord};
 
 /// Hard source-compatible configured inline-value ceiling.
 pub const MAX_INLINE_BYTES: usize = 512 * 1_024 * 1_024;
@@ -112,9 +112,13 @@ impl AdmissionLimits {
     }
 
     pub(super) fn check_value(self, bytes: &[u8]) -> Result<(), AdmissionError> {
-        if bytes.len() > self.inline_bytes {
+        self.check_length(bytes.len())
+    }
+
+    fn check_length(self, length: usize) -> Result<(), AdmissionError> {
+        if length > self.inline_bytes {
             Err(AdmissionError::ValueTooLarge {
-                bytes: bytes.len(),
+                bytes: length,
                 maximum: self.inline_bytes,
             })
         } else {
@@ -289,18 +293,18 @@ pub fn record_bytes(
 ) -> Result<usize, AdmissionError> {
     let mut total = record.id().as_bytes().len();
     let values = [
-        Some(record.workflow_type()),
-        Some(record.state()),
-        record.run_state(),
-        record.payload(),
-        record.result(),
-        record.error(),
-        record.lease().map(|lease| lease.worker.as_slice()),
-        record.lease().map(|lease| lease.token.as_bytes()),
+        Some(record.workflow_type().len()),
+        Some(record.state().len()),
+        record.run_state().map(<[u8]>::len),
+        record.payload().map(FlowValue::len),
+        record.result().map(FlowValue::len),
+        record.error().map(FlowValue::len),
+        record.lease().map(|lease| lease.worker.len()),
+        record.lease().map(|lease| lease.token.as_bytes().len()),
     ];
-    for value in values.iter().flatten() {
-        limits.check_value(value)?;
-        add(&mut total, value.len())?;
+    for length in values.into_iter().flatten() {
+        limits.check_length(length)?;
+        add(&mut total, length)?;
     }
     limits.check_total(total)?;
     Ok(total)

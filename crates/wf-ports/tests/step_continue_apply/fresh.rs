@@ -2,6 +2,7 @@ use super::{fixtures as f, *};
 use wf_domain::history::EventKind;
 use wf_domain::retry::{Retry, RetryTime};
 use wf_domain::value::DomainError;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::reduce;
 
 fn check_returned_guard(next: &WorkflowRecord) -> TestResult {
@@ -70,7 +71,10 @@ fn fresh_step_rotates_guard_and_retains_actual_reply() -> TestResult {
         next.latest_event_witness(),
         (EventKind::StepContinued, 3, Fence::new(2))
     );
-    assert_eq!(next.payload(), Some(b"\0\xff".as_slice()));
+    assert_eq!(
+        next.payload().and_then(FlowValue::bytes),
+        Some(b"\0\xff".as_slice())
+    );
     let lease = next.lease().ok_or("returned lease")?;
     assert_eq!(lease.token.as_bytes(), b"worker:2:2");
     assert_eq!(lease.deadline.get(), 30_002);
@@ -122,7 +126,10 @@ fn fresh_step_rotates_guard_and_retains_actual_reply() -> TestResult {
     ));
     check_returned_guard(next)?;
     assert_eq!(
-        (record.version(), record.payload()),
+        (
+            record.version(),
+            record.payload().and_then(FlowValue::bytes)
+        ),
         (2, Some(b"old".as_slice()))
     );
     Ok(())
@@ -148,7 +155,10 @@ fn fresh_step_preserves_equal_state_order_and_payload_presence() -> TestResult {
             .write()
             .ok_or("same-state write")?
             .record;
-        assert_eq!(next.payload(), payload.or(Some(b"old".as_slice())));
+        assert_eq!(
+            next.payload().and_then(FlowValue::bytes),
+            payload.or(Some(b"old".as_slice()))
+        );
         assert_eq!(
             (batch.consumed_ordinals(), batch.next_ordinal()),
             (0, Some(0))

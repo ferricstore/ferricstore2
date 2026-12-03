@@ -5,6 +5,7 @@
 use wf_domain::claim::Claim;
 use wf_domain::history::EventKind;
 use wf_domain::lease::LeaseToken;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{CommittedCommand, Create, Operation, Outcome, WorkflowStatus, reduce};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
@@ -41,7 +42,10 @@ fn create_records_source_initial_counters_due_time_and_history() -> TestResult {
     assert_eq!(record.created_at().get(), 1_000);
     assert_eq!(record.updated_at().get(), 1_000);
     assert_eq!(record.next_run_at(), Some(TimestampMillis::new(1_200)));
-    assert_eq!(record.payload(), Some(b"".as_slice()));
+    assert_eq!(
+        record.payload().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(record.result(), None);
     assert_eq!(record.error(), None);
     assert_eq!(record.lease(), None);
@@ -109,7 +113,10 @@ fn explicit_claim_checks_due_time_and_preserves_logical_run_state() -> TestResul
     let lease = running.lease().ok_or("claim must own a lease")?;
     assert_eq!(lease.worker, b"worker");
     assert_eq!(lease.token.as_bytes(), &[0, 255, b':']);
-    assert_eq!(running.payload(), Some(b"payload".as_slice()));
+    assert_eq!(
+        running.payload().and_then(FlowValue::bytes),
+        Some(b"payload".as_slice())
+    );
     assert_eq!(
         plan.history().ok_or("claim needs one event")?.kind,
         EventKind::Claimed

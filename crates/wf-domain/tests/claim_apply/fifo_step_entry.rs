@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use wf_domain::claim::{SelectionAction, SelectionRequest, StateFilter, select};
 use wf_domain::history::EventKind;
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::StepContinue;
 use wf_domain::workflow::indexed::{IndexRows, index_delta_for_policy_modes};
 
@@ -287,7 +288,7 @@ fn retry_step_entry(
     );
     assert_eq!(record.lease(), None);
     assert_eq!(record.next_run_at(), Some(TimestampMillis::new(2_200)));
-    assert_eq!(record.error(), Some(RETRY_ERROR));
+    assert_eq!(record.error().and_then(FlowValue::bytes), Some(RETRY_ERROR));
     Ok(())
 }
 

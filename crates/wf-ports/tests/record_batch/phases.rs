@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::Claim;
 use wf_domain::history::EventKind;
@@ -443,7 +444,10 @@ fn record_batch_fresh_keeps_decoded_owner_and_complete_authority() -> TestResult
     assert_eq!(record.id().as_bytes(), b"i");
     assert_eq!(record.workflow_type(), b"r");
     assert_eq!(record.state(), b"q");
-    assert_eq!(record.payload(), Some(b"v".as_slice()));
+    assert_eq!(
+        record.payload().and_then(FlowValue::bytes),
+        Some(b"v".as_slice())
+    );
     assert_eq!(record.version(), 1);
     assert_eq!(record.fence(), Fence::new(0));
     let history = item.plan().history().ok_or("history absent")?;

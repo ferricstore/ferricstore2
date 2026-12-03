@@ -17,6 +17,7 @@ use wf_application::commands::flow::record::RETAINED_ERROR;
 use wf_application::commands::flow::term::{Term, map};
 use wf_application::commands::flow::value_codec;
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_types::version::TimestampMillis;
@@ -132,9 +133,9 @@ impl ShardState {
             next_run_at: None,
             run_state: record.run_state().map(<[u8]>::to_vec),
             lease: None,
-            payload: record.payload().map(<[u8]>::to_vec),
-            result: record.result().map(<[u8]>::to_vec),
-            error: Some(error),
+            payload: record.payload().cloned(),
+            result: record.result().cloned(),
+            error: Some(FlowValue::Bytes(error)),
             latest_kind: EventKind::Failed,
             latest_version: version,
             latest_fence: record.fence(),
@@ -142,7 +143,7 @@ impl ShardState {
         let limits = AdmissionLimits::new(MAX_INLINE_BYTES, usize::MAX, 1).ok()?;
         let failed = restore_record(data, limits).ok()?;
         if let Some(old) = record.error() {
-            meta.retain((RETAINED_ERROR, &b""[..], meta.error_version), old);
+            meta.retain_value((RETAINED_ERROR, &b""[..], meta.error_version), old);
         }
         meta.error_version = version;
         meta.ttl_ms = None;

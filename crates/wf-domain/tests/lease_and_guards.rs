@@ -9,6 +9,7 @@ use wf_domain::claim::Claim;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{ExtendLease, LeaseGuard, LeaseToken};
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{
     Cancel, CommittedCommand, Create, MAX_EXACT_MILLIS, Operation, Outcome, Terminal, Transition,
     reduce,
@@ -179,7 +180,7 @@ fn cancel_enforces_guard_order_and_repeated_cancel_is_terminal_rejection() -> Te
     assert_eq!(scenario.record.next_run_at(), None);
     assert_eq!(scenario.record.lease_deadline().get(), 0);
     assert_eq!(
-        scenario.record.error(),
+        scenario.record.error().and_then(FlowValue::bytes),
         Some(b"cancelled by caller".as_slice())
     );
     let repeat = Cancel {

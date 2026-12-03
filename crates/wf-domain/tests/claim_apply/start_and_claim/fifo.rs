@@ -2,6 +2,7 @@
 
 use super::*;
 use wf_domain::claim::{SelectionAction, SelectionRequest, StateFilter, select};
+use wf_domain::workflow::FlowValue;
 
 fn claim_start_source(
     scope: (&[u8], &[u8]),
@@ -129,7 +130,10 @@ fn source_fifo_rejects_atomic_start_without_reserving_identity() -> TestResult {
     let lease = claimed.lease().ok_or("source claimed lease absent")?;
     assert_eq!(lease.worker, b"fifo-worker");
     assert_eq!(lease.deadline.get(), 31_000);
-    assert_eq!(claimed.payload(), Some(b"payload".as_slice()));
+    assert_eq!(
+        claimed.payload().and_then(FlowValue::bytes),
+        Some(b"payload".as_slice())
+    );
     assert_eq!(rows[id].1.state_enter_seq, 2_u128 << 32);
     let retained = (rows.clone(), fifo.clone(), parallel.clone());
     let step = CommittedCommand {

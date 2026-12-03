@@ -21,8 +21,9 @@ use wf_application::commands::flow::create::MaxActive;
 use wf_application::commands::flow::effect::Governance;
 use wf_application::commands::flow::meta::{Attributes, StateMeta};
 use wf_application::commands::flow::record::{
-    FlowMeta, NamedValue, Retained, RetainedKey, RetainedMap,
+    FlowMeta, NamedValue, Placed, Retained, RetainedKey, RetainedMap,
 };
+use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location};
 
 use super::super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
@@ -52,6 +53,22 @@ pub(crate) fn kept_bytes<'a>(store: &ColdStore, kept: &'a Retained) -> Option<Co
                 file: stored.file,
                 offset: stored.offset,
                 length: stored.length,
+            })
+            .ok()
+            .map(Cow::Owned),
+    }
+}
+
+/// The bytes of a payload, result or error, read from its file when on
+/// disk (ADR-029); `None` when that read fails.
+pub(crate) fn value_bytes<'a>(store: &ColdStore, value: &'a FlowValue) -> Option<Cow<'a, [u8]>> {
+    match value {
+        FlowValue::Bytes(bytes) => Some(Cow::Borrowed(bytes)),
+        FlowValue::OnDisk(place) => store
+            .read(Location {
+                file: place.file,
+                offset: place.offset,
+                length: place.length,
             })
             .ok()
             .map(Cow::Owned),
@@ -302,6 +319,8 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         retained: decode_retained(reader)?,
         retained_unlogged: Vec::new(),
         payload_ref: reader.optional_bin()?,
+        // The shard holds the files of the values the record has on disk.
+        placed: Placed::default(),
     })
 }
 

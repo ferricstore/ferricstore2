@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use wf_domain::workflow::FlowValue;
 
 use sha2::{Digest, Sha256};
 use wf_domain::claim::Claim;
@@ -486,7 +487,8 @@ fn assert_present_value_admission() -> TestResult {
                     .write()
                     .ok_or("write absent")?
                     .record
-                    .payload(),
+                    .payload()
+                    .and_then(FlowValue::bytes),
                 Some(b"v".as_slice())
             );
             assert_eq!(outcome.response(), [0]);

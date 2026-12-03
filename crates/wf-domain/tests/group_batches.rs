@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::{
     AuthoritativeClaimView, Claim, ClaimRecord, DueOrder, ScopedRecordId, SelectionRequest, select,
@@ -225,7 +226,8 @@ fn retry_many_preserves_order_attempts_and_atomic_late_guard_rejection() -> Test
         );
         assert!(
             next.iter()
-                .all(|record| record.error() == Some(b"retry-error".as_slice()))
+                .all(|record| record.error().and_then(FlowValue::bytes)
+                    == Some(b"retry-error".as_slice()))
         );
         assert!(
             next.iter()

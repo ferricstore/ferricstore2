@@ -1,6 +1,7 @@
 //! Actual decoded inputs drive coherent pure apply and original outcome replay.
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::apply::{
     ClaimApplyView, ClaimDecision, ClaimEncoding, ClaimRejection, ClaimWorkLimits,
@@ -496,7 +497,10 @@ fn actual_decoded_retained_claim_replays_before_changed_server_phase_inputs() ->
 fn assert_claim_record(record: &WorkflowRecord, original: &WorkflowRecord) -> TestResult {
     assert_eq!(record.id(), original.id());
     assert_eq!(record.workflow_type(), original.workflow_type());
-    assert_eq!(record.payload(), Some([0, 1, 255].as_slice()));
+    assert_eq!(
+        record.payload().and_then(FlowValue::bytes),
+        Some([0, 1, 255].as_slice())
+    );
     assert_eq!(record.created_at().get(), 5);
     assert_eq!(record.updated_at().get(), 11);
     assert_eq!(

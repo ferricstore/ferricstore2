@@ -5,6 +5,7 @@ use std::{io::Cursor, path::Path};
 use wf_domain::claim::apply::ClaimWorkLimits;
 use wf_domain::lease::{LeaseGuard, LeaseToken};
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::{ClientIntent, RetainedStatus};
 use wf_domain::workflow::{Operation, StepContinue};
 use wf_ports::consensus::{
@@ -332,8 +333,14 @@ fn verify(state: &mut RedbStateStore) -> TestResult {
         current.record.next_run_at(),
         Some(TimestampMillis::new(400))
     );
-    assert_eq!(current.record.payload(), Some(b"new".as_slice()));
-    assert_eq!(current.record.error(), Some(b"again".as_slice()));
+    assert_eq!(
+        current.record.payload().and_then(FlowValue::bytes),
+        Some(b"new".as_slice())
+    );
+    assert_eq!(
+        current.record.error().and_then(FlowValue::bytes),
+        Some(b"again".as_slice())
+    );
     let history = state.read_workflow_history_page(
         &scope,
         &PartitionId::new(b"p".to_vec())?,

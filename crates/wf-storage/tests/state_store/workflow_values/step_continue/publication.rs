@@ -1,6 +1,7 @@
 use super::{fixtures as f, *};
 use wf_domain::history::EventKind;
 use wf_domain::value::DomainError;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::batch::BatchRejection;
 use wf_domain::workflow::indexed::IndexRejection;
 use wf_ports::blob::WorkflowValueBindingKnowledge;
@@ -66,7 +67,10 @@ fn durable_step_publishes_rotated_core_full_history_refs_and_original_reply() ->
         (2, 2, 1)
     );
     assert_eq!(current.record.run_state(), Some(b"charge".as_slice()));
-    assert_eq!(current.record.payload(), Some(b"\0\xff".as_slice()));
+    assert_eq!(
+        current.record.payload().and_then(FlowValue::bytes),
+        Some(b"\0\xff".as_slice())
+    );
     let lease = current.record.lease().ok_or("rotated lease")?;
     assert_eq!(lease.token.as_bytes(), b"w:2:2");
     assert_eq!(lease.deadline.get(), 30_002);
@@ -148,7 +152,10 @@ fn durable_step_payload_presence_and_stale_rejection_preserve_atomic_units() -> 
             RetainedStatus::Accepted
         );
         let current = f::record(&mut store)?;
-        assert_eq!(current.record.payload(), Some(payload.unwrap_or(b"old")));
+        assert_eq!(
+            current.record.payload().and_then(FlowValue::bytes),
+            Some(payload.unwrap_or(b"old"))
+        );
         let stale = f::frame_named(b"stale", 3, Some(b"unpublished"), b"w:0:1")?;
         let rejected = f::retained(f::apply(&mut store, &stale, 2)?)?;
         assert_eq!(

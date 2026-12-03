@@ -5,6 +5,7 @@ use wf_domain::policy::complete::{PolicySchemaCharge, RawFlowPolicyValue as Raw}
 use wf_domain::policy::definition::{
     FieldPatch, PolicyPatch, StateChange, StateMode, StatePolicyPatch,
 };
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::RetainedOutcome;
 use wf_storage::transaction::{
     RecordBatchTransactionOutcome, apply_complete_core_policy_patch_transaction,
@@ -295,7 +296,7 @@ fn running(
     data.updated_at = TimestampMillis::new(now);
     data.next_run_at = Some(TimestampMillis::new(now + 30_000));
     data.run_state = Some(b"queued".to_vec());
-    data.payload = Some(id.to_vec());
+    data.payload = Some(FlowValue::from(id.to_vec()));
     data.lease = Some(Lease {
         worker: worker.to_vec(),
         token: LeaseToken::new(format!("{}:{now}:1", std::str::from_utf8(worker)?).into_bytes())?,
@@ -321,7 +322,7 @@ fn fifo_chain(path: &Path, priority: u8) -> TestResult {
         64,
     )?;
     let mut first_data = f::data(b"first", b"job", b"queued", 1000, Some(5000))?;
-    first_data.payload = Some(b"first".to_vec());
+    first_data.payload = Some(FlowValue::from(b"first".to_vec()));
     let first = f::owner(&scope, b"p", first_data, priority, 0)?;
     let foreign = f::owner(
         &scope,
@@ -338,7 +339,7 @@ fn fifo_chain(path: &Path, priority: u8) -> TestResult {
         1000,
     )?;
     let mut second_data = f::data(b"second", b"job", b"queued", 1001, Some(2000))?;
-    second_data.payload = Some(b"second".to_vec());
+    second_data.payload = Some(FlowValue::from(b"second".to_vec()));
     let second = f::owner(&scope, b"p", second_data, priority, 1_u128 << 32)?;
     f::seed(&mut store, &scope, std::slice::from_ref(&second), 1, 1001)?;
     drop(store);

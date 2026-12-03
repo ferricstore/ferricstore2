@@ -5,6 +5,7 @@ use std::path::Path;
 use wf_domain::claim::apply::ClaimRejection;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::request::RetainedStatus;
 use wf_domain::workflow::request::{RequestScope, RetainedOutcome};
@@ -134,9 +135,9 @@ fn claim_strict_reopen_checks_response_count_status_and_identity() -> TestResult
                 token: LeaseToken::new(b"worker:25:1".to_vec())?,
                 deadline: TimestampMillis::new(30025),
             }),
-            payload: Some(vec![0, 255]),
-            result: Some(Vec::new()),
-            error: Some(b"old".to_vec()),
+            payload: Some(FlowValue::from(vec![0, 255])),
+            result: Some(FlowValue::from(Vec::new())),
+            error: Some(FlowValue::from(b"old".to_vec())),
             latest_kind: EventKind::Claimed,
             latest_version: 2,
             latest_fence: Fence::new(1),
@@ -399,9 +400,9 @@ fn high_attempt_seed(path: &Path, s: &RequestScope) -> TestResult<StoredWorkflow
         b"p",
         WorkflowRecordData {
             attempts: 70_000,
-            payload: Some(vec![0, 255]),
-            result: Some(Vec::new()),
-            error: Some(b"old".to_vec()),
+            payload: Some(FlowValue::from(vec![0, 255])),
+            result: Some(FlowValue::from(Vec::new())),
+            error: Some(FlowValue::from(b"old".to_vec())),
             ..f::data(b"id", b"job", b"queued", 0, Some(0))?
         },
         original.ordering,

@@ -2,6 +2,7 @@
 
 use wf_domain::lease::{ExtendLease, LeaseGuard, LeaseToken};
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::caller::MutationFieldValue;
 use wf_domain::workflow::control::EntryIdentity;
 use wf_domain::workflow::indexed::{IndependentIndexedDecision, IndexedDecision};
@@ -63,7 +64,10 @@ fn value_effects_bind_exact_prepared_entry_and_operation_kinds() -> TestResult {
         assert!(step.plan().history().is_some());
         let record = &step.plan().write().ok_or("creation write absent")?.record;
         assert_eq!(record.version(), 1);
-        assert_eq!(record.payload(), Some(b"v".as_slice()));
+        assert_eq!(
+            record.payload().and_then(FlowValue::bytes),
+            Some(b"v".as_slice())
+        );
         let decoded = prepare(*profile, frame.as_bytes(), WORKSPACE)??;
         assert_eq!(
             plan.control()
@@ -131,7 +135,10 @@ fn value_effects_distinguish_omitted_empty_and_equal_replacements() -> TestResul
         assert!(step.plan().history().is_some());
         let write = step.plan().write().ok_or("transition has no write")?;
         assert_eq!(write.record.version(), 3);
-        assert_eq!(write.record.payload(), Some(expected_payload));
+        assert_eq!(
+            write.record.payload().and_then(FlowValue::bytes),
+            Some(expected_payload)
+        );
         let decoded = prepare(5, frame.as_bytes(), WORKSPACE)??;
         assert_eq!(decoded.value_bytes(0), Some([replacement, None]));
         let inspected = inspect_record_batch_value_effects(&decoded, &plan, WORKSPACE, WORKSPACE);
@@ -146,7 +153,10 @@ fn value_effects_distinguish_omitted_empty_and_equal_replacements() -> TestResul
         assert!(!effects.steps()[0].terminal());
         assert_eq!(records[0].version(), 2);
         assert_eq!(records[0].state(), b"running");
-        assert_eq!(records[0].payload(), Some(b"v".as_slice()));
+        assert_eq!(
+            records[0].payload().and_then(FlowValue::bytes),
+            Some(b"v".as_slice())
+        );
     }
     Ok(())
 }
@@ -242,9 +252,12 @@ fn value_effects_preserve_atomic_input_indices_and_kinds() -> TestResult {
         .write()
         .ok_or("retry write absent")?
         .record;
-    assert_eq!(retry.payload(), Some(b"p".as_slice()));
-    assert_eq!(retry.error(), Some(b"retry".as_slice()));
-    assert_eq!(records[3].payload(), Some(b"p".as_slice()));
+    assert_eq!(retry.payload(), Some(&FlowValue::from(b"p".as_slice())));
+    assert_eq!(retry.error(), Some(&FlowValue::from(b"retry".as_slice())));
+    assert_eq!(
+        records[3].payload().and_then(FlowValue::bytes),
+        Some(b"p".as_slice())
+    );
     Ok(())
 }
 

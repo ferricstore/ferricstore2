@@ -4,6 +4,7 @@ use wf_domain::history::EventKind;
 use wf_domain::lease::{LeaseGuard, LeaseToken};
 use wf_domain::policy::{Backoff, BackoffKind, RetryOverride};
 use wf_domain::retry::{JitterSample, PolicyRetry};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::{
@@ -131,7 +132,10 @@ fn core_record_vectors_roundtrip_reducer_and_latest_witness() -> TestResult {
         owner.record.latest_event_witness(),
         (EventKind::Created, 1, Fence::new(0))
     );
-    assert_eq!(owner.record.payload(), Some(b"".as_slice()));
+    assert_eq!(
+        owner.record.payload().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(owner.record.result(), None);
     assert_eq!(owner.record.error(), None);
     let running = changed(Some(&initial), 7, claim()?)?;
@@ -154,7 +158,10 @@ fn core_record_vectors_roundtrip_reducer_and_latest_witness() -> TestResult {
         completed.latest_event_witness(),
         (EventKind::Completed, 3, Fence::new(1))
     );
-    assert_eq!(completed.result(), Some(b"".as_slice()));
+    assert_eq!(
+        completed.result().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(completed.next_run_at(), None);
     roundtrip(completed, 3)?;
     let late = changed(Some(&initial), MAX_EXACT_MILLIS - 100, claim()?)?;
@@ -187,7 +194,10 @@ fn core_record_vectors_roundtrip_reducer_and_latest_witness() -> TestResult {
         (EventKind::Retry, 3, Fence::new(1))
     );
     assert_eq!(retried.attempts(), 1);
-    assert_eq!(retried.error(), Some(b"".as_slice()));
+    assert_eq!(
+        retried.error().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     roundtrip(retried, 5)?;
     terminal_creates_roundtrip()
 }

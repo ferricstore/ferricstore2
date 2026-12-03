@@ -14,6 +14,7 @@ use std::{
 };
 use wf_domain::policy::complete::PolicySchemaCharge;
 use wf_domain::policy::definition::StateMode;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::{RetainedStatus, gate::PointGateView};
 use wf_ports::log::{
     CompleteCorePolicyPatchPointInspection, inspect_complete_core_policy_patch_point,
@@ -33,7 +34,7 @@ fn initialized(path: &Path) -> TestResult<(f::Cohort, f::Cohort, Vec<u8>, Vec<u8
     let s = f::scope()?;
     let mut store = f::create(path, &s, &[b"p"], &[])?;
     let mut data = f::data(b"head", b"job", b"q", 0, Some(0))?;
-    data.payload = Some(vec![0xa5; 131_072]);
+    data.payload = Some(FlowValue::from(vec![0xa5; 131_072]));
     let head = f::owner(&s, b"p", data, 0, 0)?;
     let follower = f::owner(
         &s,

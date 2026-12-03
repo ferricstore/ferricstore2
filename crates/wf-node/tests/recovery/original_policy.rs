@@ -12,6 +12,7 @@ use wf_domain::policy::complete::{
     OriginalPolicySetFrameInput, OriginalPolicySetMapOrders, PolicySchemaCharge,
     RawFlowPolicyValue as Raw, prepare_original_policy_set_request,
 };
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::caller::{
     MutationFieldValue as V, MutationInput, normalize_core_mutation,
@@ -395,7 +396,10 @@ fn inspect(state: &mut RedbStateStore) -> TestResult {
         ),
         (b"u".as_slice(), b"completed".as_slice(), 3, 1)
     );
-    assert_eq!(row.record.payload(), Some([0, 255].as_slice()));
+    assert_eq!(
+        row.record.payload().and_then(FlowValue::bytes),
+        Some([0, 255].as_slice())
+    );
     assert!(row.record.lease().is_none());
     assert_eq!(
         (row.ordering.priority, row.ordering.state_enter_seq),

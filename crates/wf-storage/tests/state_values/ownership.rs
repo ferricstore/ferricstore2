@@ -1,6 +1,7 @@
 //! Exact point binding and prospective owned-field admission from frozen wire bytes.
 
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::MAX_EXACT_MILLIS;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::request::{ClientIntent, RequestScope, RetainedStatus};
@@ -74,10 +75,16 @@ fn assert_running(owner: &StoredWorkflowRecord) -> TestResult {
     assert_eq!(lease.worker, b"worker\0\xffxyz");
     assert_eq!(lease.token.as_bytes(), b"token\0\xffabcdef");
     assert_eq!(lease.deadline, TimestampMillis::new(20));
-    assert_eq!(record.payload(), Some(b"\0aaaaaaaaaaaaaaa\xff".as_slice()));
-    assert_eq!(record.result(), Some(b"\0bbbbbbbbbbbbbbbbb\xff".as_slice()));
     assert_eq!(
-        record.error(),
+        record.payload().and_then(FlowValue::bytes),
+        Some(b"\0aaaaaaaaaaaaaaa\xff".as_slice())
+    );
+    assert_eq!(
+        record.result().and_then(FlowValue::bytes),
+        Some(b"\0bbbbbbbbbbbbbbbbb\xff".as_slice())
+    );
+    assert_eq!(
+        record.error().and_then(FlowValue::bytes),
         Some(b"\0ccccccccccccccccccccc\xff".as_slice())
     );
     assert_eq!(
@@ -367,7 +374,10 @@ fn borrowed_scans_preserve_absence_empty_and_legacy_decoders() -> TestResult {
         decode_record(&bytes, expected.group(), expected.recovery(), limits, 147)?
     );
     drop(bytes);
-    assert_eq!(owner.record.payload(), Some(b"".as_slice()));
+    assert_eq!(
+        owner.record.payload().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(owner.record.result(), None);
     assert_eq!(owner.record.error(), None);
     assert_eq!(owner.record.run_state(), None);

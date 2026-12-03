@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::{Claim, ClaimRecord, DueOrder, ScopedRecordId};
 use wf_domain::lease::{LeaseGuard, LeaseToken};
@@ -148,7 +149,7 @@ fn assert_exact_replay(
     assert_eq!(plan.control().next().position(), log(1).index());
     assert_eq!(current_record.workflow_type(), b"other-type");
     assert_eq!(
-        current_record.payload(),
+        current_record.payload().and_then(FlowValue::bytes),
         Some(b"changed current payload".as_slice())
     );
     Ok(())
@@ -425,8 +426,14 @@ fn assert_current_retry_authority() -> TestResult {
                 .record;
             assert_eq!(record.state(), b"exhausted");
             assert_eq!(record.attempts(), 1);
-            assert_eq!(record.payload(), Some(b"".as_slice()));
-            assert_eq!(record.error(), Some(b"retry-error".as_slice()));
+            assert_eq!(
+                record.payload().and_then(FlowValue::bytes),
+                Some(b"".as_slice())
+            );
+            assert_eq!(
+                record.error().and_then(FlowValue::bytes),
+                Some(b"retry-error".as_slice())
+            );
             assert_eq!(outcome.response(), [0]);
         }
     }

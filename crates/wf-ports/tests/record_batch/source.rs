@@ -3,6 +3,7 @@
 //! UID suffixes and unspecified creation clocks use deterministic fixture values.
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::{Claim, ClaimRecord, DueOrder, ScopedRecordId};
 use wf_domain::lease::{LeaseGuard, LeaseToken};
@@ -292,7 +293,8 @@ fn pinned_fail_many_preserves_order_and_atomic_guard_rollback() -> TestResult {
         assert!(
             writes
                 .iter()
-                .all(|write| write.record.error() == Some(b"error-batch".as_slice()))
+                .all(|write| write.record.error().and_then(FlowValue::bytes)
+                    == Some(b"error-batch".as_slice()))
         );
         assert_eq!(
             batch
@@ -377,7 +379,8 @@ fn pinned_complete_many_preserves_order_and_atomic_guard_rollback() -> TestResul
         assert!(
             writes
                 .iter()
-                .all(|write| write.record.result() == Some(b"result-batch".as_slice()))
+                .all(|write| write.record.result().and_then(FlowValue::bytes)
+                    == Some(b"result-batch".as_slice()))
         );
         assert_eq!(
             batch

@@ -18,7 +18,7 @@ mod one;
 mod stored;
 
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
-pub(crate) use meta::{Kept, kept_bytes};
+pub(crate) use meta::{Kept, kept_bytes, value_bytes};
 pub(crate) use one::{
     SHARED as SHARED_PAYLOAD, decode_one, encode_one, payload_split, with_payload,
 };
@@ -29,9 +29,9 @@ use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
-use wf_domain::workflow::WorkflowRecord;
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
+use wf_domain::workflow::{FlowValue, WorkflowRecord};
 use wf_storage::cold::Location;
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
@@ -102,9 +102,14 @@ pub(crate) fn encode_record(
             out.extend_from_slice(&lease.deadline.get().to_be_bytes());
         }
     }
-    optional_bin(out, record.payload())?;
-    optional_bin(out, record.result())?;
-    optional_bin(out, record.error())?;
+    for value in [record.payload(), record.result(), record.error()] {
+        // A value on disk cannot be imaged yet (ADR-029).
+        let bytes = match value {
+            None => None,
+            Some(value) => Some(value.bytes()?),
+        };
+        optional_bin(out, bytes)?;
+    }
     let (kind, version, fence) = record.latest_event_witness();
     out.push(u8::try_from(KINDS.iter().position(|known| *known == kind)?).ok()?);
     out.extend_from_slice(&version.to_be_bytes());
@@ -158,9 +163,9 @@ fn decode_record(reader: &mut Reader<'_>, limits: AdmissionLimits) -> Result<Res
         }),
         _ => return Err(Malformed),
     };
-    let payload = reader.optional_bin()?;
-    let result = reader.optional_bin()?;
-    let error = reader.optional_bin()?;
+    let payload = reader.optional_bin()?.map(FlowValue::Bytes);
+    let result = reader.optional_bin()?.map(FlowValue::Bytes);
+    let error = reader.optional_bin()?.map(FlowValue::Bytes);
     let latest_kind = *KINDS.get(usize::from(reader.u8()?)).ok_or(Malformed)?;
     let latest_version = reader.u64()?;
     let latest_fence = Fence::new(reader.u64()?);

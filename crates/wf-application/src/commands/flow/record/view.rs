@@ -1,6 +1,6 @@
 //! A stored Flow as Elixir's `RecordProjection.public/1` shows it.
 
-use wf_domain::workflow::{WorkflowRecord, WorkflowStatus};
+use wf_domain::workflow::{FlowValue, WorkflowRecord, WorkflowStatus};
 use wf_types::version::TimestampMillis;
 
 use super::super::create::MaxActive;
@@ -29,9 +29,12 @@ pub struct View<'a> {
 
 /// Elixir's `ValueHydration.apply_value_result`: the value and its size, or
 /// its size and an omitted flag when it is above `max_bytes`.
-fn hydrate(entries: &mut Vec<(&str, Term)>, kind: &str, value: Option<&[u8]>, max_bytes: u64) {
-    if let Some(value) = value {
-        entries.extend(hydrated(kind, value, max_bytes));
+fn hydrate(entries: &mut Vec<(&str, Term)>, kind: &str, value: Option<&FlowValue>, max_bytes: u64) {
+    match value {
+        Some(FlowValue::Bytes(bytes)) => entries.extend(hydrated(kind, bytes, max_bytes)),
+        // Only a value above the largest `max_bytes` goes to disk.
+        Some(on_disk) => entries.extend(omitted(kind, on_disk.len())),
+        None => {}
     }
 }
 
@@ -42,26 +45,40 @@ fn hydrate(entries: &mut Vec<(&str, Term)>, kind: &str, value: Option<&[u8]>, ma
 #[must_use]
 pub fn hydrated(kind: &str, value: &[u8], max_bytes: u64) -> [(&'static str, Term); 2] {
     let size = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    let (field, size_field, omitted_field) = match kind {
+    if size > max_bytes {
+        return omitted(kind, value.len());
+    }
+    let (field, size_field, _) = fields(kind);
+    [
+        (field, value_codec::load(value)),
+        (size_field, Term::int(size)),
+    ]
+}
+
+/// A value's size and its omitted flag.
+fn omitted(kind: &str, length: usize) -> [(&'static str, Term); 2] {
+    let (_, size_field, omitted_field) = fields(kind);
+    let size = u64::try_from(length).unwrap_or(u64::MAX);
+    [
+        (omitted_field, Term::Bool(true)),
+        (size_field, Term::int(size)),
+    ]
+}
+
+/// The value, size and omitted fields of `kind`.
+fn fields(kind: &str) -> (&'static str, &'static str, &'static str) {
+    match kind {
         "payload" => ("payload", "payload_size", "payload_omitted"),
         "result" => ("result", "result_size", "result_omitted"),
         _ => ("error", "error_size", "error_omitted"),
-    };
-    let shown = if size > max_bytes {
-        (omitted_field, Term::Bool(true))
-    } else {
-        (field, value_codec::load(value))
-    };
-    [shown, (size_field, Term::int(size))]
+    }
 }
 
 /// A read's payload fields for `value`, read from the stored value a Flow
 /// names as its payload (audit gap G16).
 #[must_use]
 pub fn payload_fields(value: &[u8], max_bytes: u64) -> Vec<(&'static str, Term)> {
-    let mut entries = Vec::new();
-    hydrate(&mut entries, "payload", Some(value), max_bytes);
-    entries
+    hydrated("payload", value, max_bytes).to_vec()
 }
 
 /// An attached reference as `value_refs` shows it: no digest or version

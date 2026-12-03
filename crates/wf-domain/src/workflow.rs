@@ -10,6 +10,7 @@ pub use crate::value::DomainError;
 
 mod command;
 mod create_claim;
+mod flow_value;
 mod in_place;
 mod lifecycle;
 mod plan;
@@ -28,6 +29,7 @@ pub mod restoration;
 pub use command::{
     Cancel, CommittedCommand, Create, Operation, StartAndClaim, StepContinue, Terminal, Transition,
 };
+pub use flow_value::{FlowValue, OnDisk};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
 pub use plan::{Outcome, RecordWrite, TransitionPlan};
 
@@ -75,9 +77,9 @@ pub struct WorkflowRecord {
     next_run_at: Option<TimestampMillis>,
     run_state: Option<Vec<u8>>,
     lease: Option<Lease>,
-    payload: Option<Vec<u8>>,
-    result: Option<Vec<u8>>,
-    error: Option<Vec<u8>>,
+    payload: Option<FlowValue>,
+    result: Option<FlowValue>,
+    error: Option<FlowValue>,
     latest_event: LatestEvent,
 }
 
@@ -144,20 +146,20 @@ impl WorkflowRecord {
             .as_ref()
             .map_or(TimestampMillis::new(0), |lease| lease.deadline)
     }
-    /// Borrows optional inline payload; empty bytes remain present.
+    /// Borrows the optional payload; empty bytes remain present.
     #[must_use]
-    pub fn payload(&self) -> Option<&[u8]> {
-        self.payload.as_deref()
+    pub const fn payload(&self) -> Option<&FlowValue> {
+        self.payload.as_ref()
     }
-    /// Borrows optional successful result bytes.
+    /// Borrows the optional successful result.
     #[must_use]
-    pub fn result(&self) -> Option<&[u8]> {
-        self.result.as_deref()
+    pub const fn result(&self) -> Option<&FlowValue> {
+        self.result.as_ref()
     }
-    /// Borrows optional error bytes.
+    /// Borrows the optional error.
     #[must_use]
-    pub fn error(&self) -> Option<&[u8]> {
-        self.error.as_deref()
+    pub const fn error(&self) -> Option<&FlowValue> {
+        self.error.as_ref()
     }
     /// Reads the exact latest event witness without inferring it from state.
     #[must_use]

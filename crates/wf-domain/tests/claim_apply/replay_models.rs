@@ -1,6 +1,7 @@
 //! Replay/control composition and an independent bounded lease model.
 
 use std::collections::BTreeSet;
+use wf_domain::workflow::FlowValue;
 
 use super::*;
 
@@ -436,7 +437,11 @@ fn source_default_parallel_claim_returns_both_same_lane_records() -> TestResult 
         .into_iter()
         .map(|(id, now)| {
             let record = test_record(id, kind, b"queued", Some(id.to_vec()), now, 2_000)?;
-            let actual = (record.workflow_type(), record.state(), record.payload());
+            let actual = (
+                record.workflow_type(),
+                record.state(),
+                record.payload().and_then(FlowValue::bytes),
+            );
             assert_eq!(actual, (kind, b"queued".as_slice(), Some(id)));
             Ok(record)
         })

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
+use wf_domain::workflow::FlowValue;
 
 use wf_domain::claim::ScopedRecordId;
 use wf_domain::history::EventKind;
@@ -78,18 +79,18 @@ fn with_case(
                 token: LeaseToken::new(vec![0xFD; 256])?,
                 deadline: TimestampMillis::new(2_100),
             }),
-            payload: (!small).then(|| vec![0xA1; 65_536]),
+            payload: (!small).then(|| FlowValue::Bytes(vec![0xA1; 65_536])),
             result: if profile == 9 {
-                Some(vec![0xE7; 32])
+                Some(FlowValue::Bytes(vec![0xE7; 32]))
             } else if !fail && !small {
-                Some(vec![0xA2; 65_536])
+                Some(FlowValue::Bytes(vec![0xA2; 65_536]))
             } else {
                 None
             },
             error: if profile == 8 {
-                Some(vec![0xEC; 32])
+                Some(FlowValue::Bytes(vec![0xEC; 32]))
             } else if fail {
-                Some(vec![0xA2; 65_536])
+                Some(FlowValue::Bytes(vec![0xA2; 65_536]))
             } else {
                 None
             },
@@ -225,7 +226,10 @@ fn validate_values(
     profile: usize,
     fail: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let payload = record.payload().ok_or("terminal payload presence lost")?;
+    let payload = record
+        .payload()
+        .and_then(FlowValue::bytes)
+        .ok_or("terminal payload presence lost")?;
     let (length, byte) = match profile {
         2 => (65_536, 0xA1),
         3 => (0, 0),
@@ -234,9 +238,15 @@ fn validate_values(
     assert_eq!(payload.len(), length);
     assert!(payload.iter().all(|actual| *actual == byte));
     let (target, opposite) = if fail {
-        (record.error(), record.result())
+        (
+            record.error().and_then(FlowValue::bytes),
+            record.result().and_then(FlowValue::bytes),
+        )
     } else {
-        (record.result(), record.error())
+        (
+            record.result().and_then(FlowValue::bytes),
+            record.error().and_then(FlowValue::bytes),
+        )
     };
     if profile == 2 {
         assert_eq!(target, None);

@@ -1,5 +1,6 @@
 //! Frozen V6 response bytes and separate wire, owner and record-profile caps.
 
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::batch::BatchRejection;
 use wf_domain::workflow::indexed::IndexRejection;
@@ -529,7 +530,10 @@ fn profiled_record_limit_vs_corruption() -> TestResult {
     let owner = scanned.into_owned(527)?;
     drop(bytes);
     assert_eq!(owner, legacy);
-    assert_eq!(owner.record.payload(), Some(b"".as_slice()));
+    assert_eq!(
+        owner.record.payload().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(owner.record.next_run_at(), Some(TimestampMillis::new(7)));
     assert_eq!(owner.ordering.priority, 2);
     assert_eq!(owner.ordering.state_enter_seq, u128::MAX - 7);

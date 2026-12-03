@@ -6,6 +6,7 @@ use wf_domain::claim::{
     AuthoritativeClaimView, RecordIndex, SelectionAction, SelectionRequest, StateFilter, select,
 };
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::batch::BatchItem;
 use wf_domain::workflow::indexed::{
     EntryOrder, IndexDelta, IndexRows, IndexedBatchItem, IndexedBatchPlan, IndexedDecision,
@@ -320,7 +321,10 @@ pub(super) fn publish(
             assert_eq!(plan.consumed_ordinals(), u32::from(enters));
             let delta = plan.deltas().next().ok_or("missing publication delta")?;
             check_delta(scope, command, history.kind, &delta, predecessor)?;
-            assert_eq!(write.record.payload(), Some(command.id.as_bytes()));
+            assert_eq!(
+                write.record.payload().and_then(FlowValue::bytes),
+                Some(command.id.as_bytes())
+            );
             Ok(())
         },
     )

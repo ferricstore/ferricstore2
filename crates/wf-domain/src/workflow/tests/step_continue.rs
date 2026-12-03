@@ -1,6 +1,7 @@
 //! Atomic running-step guards, payload presence and returned lease ownership.
 
 use super::*;
+use crate::workflow::FlowValue;
 
 mod guards;
 mod indexed;
@@ -37,9 +38,9 @@ fn step_command(record: &WorkflowRecord) -> Result<CommittedCommand, DomainError
 fn step_continue_rotates_running_guard_once() -> TestResult {
     let mut record = step_running()?;
     record.attempts = 7;
-    record.payload = Some(b"old-payload".to_vec());
-    record.result = Some(b"retained-result".to_vec());
-    record.error = Some(b"retained-error".to_vec());
+    record.payload = Some(FlowValue::from(b"old-payload".to_vec()));
+    record.result = Some(FlowValue::from(b"retained-result".to_vec()));
+    record.error = Some(FlowValue::from(b"retained-error".to_vec()));
     let before = record.clone();
     let command = step_command(&record)?;
     let plan = reduce(Some(&record), &command)?;
@@ -154,7 +155,10 @@ fn step_continue_uses_returned_guard_for_retry() -> TestResult {
         (next.version(), next.fence(), next.attempts()),
         (4, continued.fence(), 1)
     );
-    assert_eq!(next.error(), Some(b"retry-error".as_slice()));
+    assert_eq!(
+        next.error().and_then(FlowValue::bytes),
+        Some(b"retry-error".as_slice())
+    );
     assert_eq!(
         plan.history().ok_or("retry history absent")?.kind,
         EventKind::Retry
@@ -173,9 +177,9 @@ fn step_continue_preserves_binary_owner_and_payload_presence() -> TestResult {
         .ok_or("fixture lease absent")?
         .worker
         .clone_from(&owner);
-    record.payload = Some(b"old".to_vec());
-    record.result = Some(b"result".to_vec());
-    record.error = Some(b"error".to_vec());
+    record.payload = Some(FlowValue::from(b"old".to_vec()));
+    record.result = Some(FlowValue::from(b"result".to_vec()));
+    record.error = Some(FlowValue::from(b"error".to_vec()));
     let before = record.clone();
     for payload in [None, Some(Vec::new()), Some(vec![0xff, 0])] {
         for worker in [None, Some(owner.clone())] {
@@ -193,7 +197,10 @@ fn step_continue_preserves_binary_owner_and_payload_presence() -> TestResult {
                 lease.token.as_bytes(),
                 &[0xff, 0, b':', b'x', b':', b'2', b':', b'2']
             );
-            assert_eq!(next.payload(), Some(payload.as_deref().unwrap_or(b"old")));
+            assert_eq!(
+                next.payload().and_then(FlowValue::bytes),
+                Some(payload.as_deref().unwrap_or(b"old"))
+            );
             assert_eq!(
                 (next.result(), next.error()),
                 (before.result(), before.error())

@@ -1,10 +1,10 @@
 //! Core record wire fields and complete borrowed validation before new owners.
 
 use wf_domain::history::EventKind;
-use wf_domain::workflow::WorkflowRecord;
 use wf_domain::workflow::admission::{AdmissionLimits, record_bytes};
 use wf_domain::workflow::indexed::OrderingMetadata;
 use wf_domain::workflow::request::RequestScope;
+use wf_domain::workflow::{FlowValue, WorkflowRecord};
 use wf_ports::state::StoredWorkflowRecord;
 use wf_types::identity::{GroupId, PartitionId, RecordId, RecoveryId};
 
@@ -193,9 +193,9 @@ pub(super) fn measure_fields(
     )?;
     for field in [
         record.run_state(),
-        record.payload(),
-        record.result(),
-        record.error(),
+        inline(record.payload())?,
+        inline(record.result())?,
+        inline(record.error())?,
     ] {
         add(&mut size, 1)?;
         if let Some(bytes) = field {
@@ -271,7 +271,7 @@ fn put_record(
         output.extend_from_slice(&lease.deadline.get().to_be_bytes());
     }
     for value in [record.payload(), record.result(), record.error()] {
-        put_optional(output, value)?;
+        put_optional(output, inline(value)?)?;
     }
     let (kind, version, fence) = record.latest_event_witness();
     output.push(event_tag_version(kind, format)?);
@@ -286,6 +286,14 @@ pub(super) fn event_tag(kind: EventKind) -> Result<u8, StateValueError> {
         .position(|event| *event == kind)
         .ok_or(StateValueError::InvalidValue)?;
     u8::try_from(tag).map_err(|_| StateValueError::LengthOverflow)
+}
+
+/// A value's bytes: this store keeps them inline, and a value a queue node
+/// keeps on disk (ADR-029) never reaches it.
+fn inline(value: Option<&FlowValue>) -> Result<Option<&[u8]>, StateValueError> {
+    value
+        .map(|value| value.bytes().ok_or(StateValueError::InvalidValue))
+        .transpose()
 }
 
 fn put_optional(output: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<(), StateValueError> {

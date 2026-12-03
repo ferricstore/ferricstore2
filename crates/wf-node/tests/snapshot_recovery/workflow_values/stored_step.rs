@@ -7,6 +7,7 @@ use super::{
 use std::{io::Cursor, path::Path};
 use wf_domain::claim::apply::ClaimWorkLimits;
 use wf_domain::lease::{LeaseGuard, LeaseToken};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::request::{ClientIntent, RetainedStatus};
 use wf_domain::workflow::{Operation, StepContinue};
 use wf_ports::consensus::{
@@ -349,7 +350,7 @@ fn verify(state: &mut RedbStateStore) -> TestResult {
     );
     assert_eq!(record.state(), b"running");
     assert_eq!(record.run_state(), Some(b"charge_card".as_slice()));
-    assert_eq!(record.payload(), Some(PAYLOAD));
+    assert_eq!(record.payload().and_then(FlowValue::bytes), Some(PAYLOAD));
     assert_eq!(record.lease().ok_or("lease")?.deadline.get(), 5201);
     assert_eq!(
         v::outcome(state, b"step")?.status(),

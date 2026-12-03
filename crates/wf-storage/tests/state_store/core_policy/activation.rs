@@ -1,6 +1,7 @@
 //! Original activation executes a real lease, policy publication and lease drain.
 
 use super::{TestResult, fixtures as f};
+use wf_domain::workflow::FlowValue;
 
 mod isolation;
 use std::path::Path;
@@ -18,13 +19,13 @@ use wf_types::version::{Fence, TimestampMillis};
 
 fn first(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
     let mut data = f::data(b"first", b"job", b"queued", 1000, Some(5000))?;
-    data.payload = Some(b"first".to_vec());
+    data.payload = Some(FlowValue::from(b"first".to_vec()));
     f::owner(s, b"p", data, 0, 0)
 }
 
 fn second(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
     let mut data = f::data(b"second", b"job", b"queued", 1001, Some(2000))?;
-    data.payload = Some(b"second".to_vec());
+    data.payload = Some(FlowValue::from(b"second".to_vec()));
     f::owner(s, b"p", data, 0, 1_u128 << 32)
 }
 
@@ -34,7 +35,7 @@ fn second_running(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
         b"p",
         WorkflowRecordData {
             state: b"running".to_vec(),
-            payload: Some(b"second".to_vec()),
+            payload: Some(FlowValue::from(b"second".to_vec())),
             version: 2,
             fence: Fence::new(1),
             updated_at: TimestampMillis::new(2000),
@@ -61,7 +62,7 @@ fn first_running(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
         b"p",
         WorkflowRecordData {
             state: b"running".to_vec(),
-            payload: Some(b"first".to_vec()),
+            payload: Some(FlowValue::from(b"first".to_vec())),
             version: 2,
             fence: Fence::new(1),
             updated_at: TimestampMillis::new(5101),
@@ -248,7 +249,7 @@ fn complete_running(path: &Path, s: &RequestScope, expected: &mut f::Cohort) -> 
         b"p",
         WorkflowRecordData {
             state: b"completed".to_vec(),
-            payload: Some(b"second".to_vec()),
+            payload: Some(FlowValue::from(b"second".to_vec())),
             version: 3,
             fence: Fence::new(1),
             updated_at: TimestampMillis::new(5100),

@@ -8,6 +8,7 @@ use wf_domain::workflow::{MAX_EXACT_MILLIS, Outcome, WorkflowRecord};
 use wf_types::identity::PartitionId;
 use wf_types::version::{LogIdentity, TimestampMillis};
 
+use crate::log::common::inline_value;
 use crate::log::{CodecError, writer::Writer};
 
 pub(super) fn write(
@@ -95,7 +96,7 @@ fn fields(
     writer.byte(metadata.priority)?;
     writer.write(&metadata.state_enter_seq.to_be_bytes())?;
     for value in [record.payload(), record.result(), record.error()] {
-        writer.optional(value, |writer, bytes| {
+        writer.optional(inline_value(value)?, |writer, bytes| {
             writer.raw(bytes, limits.inline_bytes())
         })?;
     }

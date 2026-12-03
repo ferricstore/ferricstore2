@@ -71,9 +71,9 @@ fn touched(record: &WorkflowRecord, now: u64) -> Option<WorkflowRecord> {
         next_run_at: record.next_run_at(),
         run_state: record.run_state().map(<[u8]>::to_vec),
         lease: record.lease().cloned(),
-        payload: record.payload().map(<[u8]>::to_vec),
-        result: record.result().map(<[u8]>::to_vec),
-        error: record.error().map(<[u8]>::to_vec),
+        payload: record.payload().cloned(),
+        result: record.result().cloned(),
+        error: record.error().cloned(),
         latest_kind,
         latest_version: version,
         latest_fence: record.fence(),
@@ -337,7 +337,9 @@ impl ShardState {
                     _ => (record.error(), meta.error_version),
                 };
                 if stored == version {
-                    bytes.map(<[u8]>::to_vec)
+                    bytes
+                        .and_then(|value| image::value_bytes(self.cold_store(), value))
+                        .map(Cow::into_owned)
                 } else {
                     // A replaced version (ADR-016 phase C), on disk or not.
                     meta.retained(kind, b"", version)

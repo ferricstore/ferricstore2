@@ -1,4 +1,5 @@
 use super::*;
+use wf_domain::workflow::FlowValue;
 
 #[test]
 fn independent_indexed_eight_mutations_and_policy_observations() -> TestResult {
@@ -107,7 +108,10 @@ fn assert_extension_then_failure() -> TestResult {
     assert_eq!(last.expected_version, Some(3));
     assert_eq!(last.record.version(), 4);
     assert_eq!(last.record.state(), b"failed");
-    assert_eq!(last.record.error(), Some([0, 255].as_slice()));
+    assert_eq!(
+        last.record.error().and_then(FlowValue::bytes),
+        Some([0, 255].as_slice())
+    );
     assert_eq!(
         plan.history_plans()
             .map(|p| p.plan().history().map(|h| h.kind))
@@ -300,7 +304,10 @@ fn independent_indexed_limits_lifetimes_and_publication_slots() -> TestResult {
         assert_eq!(results.len(), 2);
         for index in [0, 1] {
             let record = &write(success(&results, index)?)?.record;
-            assert_eq!(record.payload(), payload.then_some([7; 256].as_slice()));
+            assert_eq!(
+                record.payload().and_then(FlowValue::bytes),
+                payload.then_some([7; 256].as_slice())
+            );
             assert_eq!(record.id().as_bytes(), b"i");
             assert_eq!(record.workflow_type(), b"r");
         }

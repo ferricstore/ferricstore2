@@ -7,6 +7,7 @@ use super::{
 use sha2::{Digest, Sha256};
 use std::{io::Cursor, path::Path};
 use wf_domain::policy::complete::{PolicySchemaCharge, PolicySchemaLimits};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::control::{EntryIdentity, EntryStamp};
 use wf_ports::log::CodecLimits;
@@ -61,7 +62,10 @@ pub(super) fn seed(dir: &Path, complete: bool) -> TestResult<Vec<u8>> {
             .ok_or("completed base record absent")?;
         assert_eq!(current.record.state(), b"completed");
         assert_eq!(current.record.version(), 2);
-        assert_eq!(current.record.result(), Some(b"done".as_slice()));
+        assert_eq!(
+            current.record.result().and_then(FlowValue::bytes),
+            Some(b"done".as_slice())
+        );
         assert!(current.record.lease().is_none());
     }
     log.save_committed(f::at(if complete { 2 } else { 1 }))?;

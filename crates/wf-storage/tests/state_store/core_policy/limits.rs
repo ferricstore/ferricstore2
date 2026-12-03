@@ -9,6 +9,7 @@ use wf_domain::policy::complete::{
 };
 use wf_domain::policy::definition::StateMode;
 use wf_domain::policy::installation::PolicyLimits;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::admission::AdmissionLimits;
 use wf_domain::workflow::request::{RequestScope, RetainedStatus};
 use wf_ports::snapshot::{SnapshotError, SnapshotLimits, StateSnapshotStore};
@@ -91,7 +92,7 @@ fn canonical_and_catalog_work_limits_abort_complete_publication() -> TestResult 
         let id = format!("r-{ordinal:03}");
         let mut data = f::data(id.as_bytes(), b"foreign", b"q", 0, Some(0))?;
         if ordinal == 80 {
-            data.payload = Some(vec![0x5a; 131_072]);
+            data.payload = Some(FlowValue::from(vec![0x5a; 131_072]));
         }
         owners.push(f::owner(&s, b"p", data, 0, u128::from(ordinal))?);
     }

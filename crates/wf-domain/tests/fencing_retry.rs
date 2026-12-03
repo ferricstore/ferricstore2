@@ -10,6 +10,7 @@ mod support;
 use support::{Scenario, TestResult};
 use wf_domain::history::EventKind;
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{Operation, Outcome, Terminal, Transition, reduce};
 use wf_types::version::TimestampMillis;
 
@@ -27,7 +28,10 @@ fn complete_retry_after_committed_response_loss_is_noop_success() -> TestResult 
     assert_eq!(scenario.apply(1_200, operation)?, Outcome::LegacyNoop);
     assert_eq!(scenario.count(EventKind::Completed), 1);
     assert_eq!(scenario.record, committed);
-    assert_eq!(scenario.record.result(), Some(b"first-result".as_slice()));
+    assert_eq!(
+        scenario.record.result().and_then(FlowValue::bytes),
+        Some(b"first-result".as_slice())
+    );
     assert_eq!(scenario.record.updated_at().get(), 1_100);
     Ok(())
 }
@@ -46,7 +50,10 @@ fn fail_retry_after_committed_response_loss_is_noop_success() -> TestResult {
     assert_eq!(scenario.apply(2_200, operation)?, Outcome::LegacyNoop);
     assert_eq!(scenario.count(EventKind::Failed), 1);
     assert_eq!(scenario.record, committed);
-    assert_eq!(scenario.record.error(), Some(b"first-error".as_slice()));
+    assert_eq!(
+        scenario.record.error().and_then(FlowValue::bytes),
+        Some(b"first-error".as_slice())
+    );
     Ok(())
 }
 
@@ -68,7 +75,10 @@ fn transition_retry_after_committed_response_loss_is_noop_success() -> TestResul
     assert_eq!(scenario.apply(3_200, operation)?, Outcome::LegacyNoop);
     assert_eq!(scenario.count(EventKind::Transitioned), 1);
     assert_eq!(scenario.record, committed);
-    assert_eq!(scenario.record.payload(), Some(b"next-payload".as_slice()));
+    assert_eq!(
+        scenario.record.payload().and_then(FlowValue::bytes),
+        Some(b"next-payload".as_slice())
+    );
     assert_eq!(
         scenario.record.next_run_at(),
         Some(TimestampMillis::new(3_100))

@@ -9,6 +9,7 @@ use wf_domain::claim::Claim;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{LeaseGuard, LeaseToken};
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{Operation, Outcome, Terminal, Transition};
 use wf_types::version::TimestampMillis;
 
@@ -175,7 +176,10 @@ fn retry_returns_to_claimed_logical_state_and_keeps_zero_deadline() -> TestResul
     assert_eq!(scenario.record.state(), b"waiting");
     assert_eq!(scenario.record.run_state(), None);
     assert_eq!(scenario.record.next_run_at(), Some(TimestampMillis::new(0)));
-    assert_eq!(scenario.record.payload(), Some(b"".as_slice()));
+    assert_eq!(
+        scenario.record.payload().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(scenario.record.attempts(), 1);
     Ok(())
 }

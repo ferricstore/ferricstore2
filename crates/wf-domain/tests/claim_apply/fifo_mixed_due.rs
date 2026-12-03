@@ -5,6 +5,7 @@ use super::*;
 use std::collections::BTreeSet;
 use wf_domain::claim::{SelectionAction, SelectionRequest, StateFilter, select};
 use wf_domain::history::EventKind;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::indexed::IndexRows;
 
 const TYPE: &[u8] = b"flow-invariant-fifo-mixed-type:2";
@@ -85,7 +86,10 @@ fn mixed_fifo_policy_publishes_source_parallel_due_order() -> TestResult {
     assert_eq!(rows[IDS[0]].1.state_enter_seq, 1_u128 << 32);
     assert_eq!(rows[IDS[1]].1.state_enter_seq, 2_u128 << 32);
     assert_eq!((claimed.version(), claimed.fence().get()), (2, 1));
-    assert_eq!(claimed.payload(), Some(b"earlier due".as_slice()));
+    assert_eq!(
+        claimed.payload().and_then(FlowValue::bytes),
+        Some(b"earlier due".as_slice())
+    );
     Ok(())
 }
 
@@ -140,7 +144,7 @@ fn publish_mixed_due(
                         EventKind::Claimed,
                         40_000,
                         metadata.state_enter_seq,
-                        old.payload(),
+                        old.payload().and_then(FlowValue::bytes),
                         false,
                     )
                 }
@@ -153,7 +157,7 @@ fn publish_mixed_due(
             assert_eq!((metadata.priority, metadata.state_enter_seq), (0, sequence));
             assert_eq!(plan.consumed_ordinals(), u32::from(enters));
             assert_eq!(history.kind, kind);
-            assert_eq!(write.record.payload(), payload);
+            assert_eq!(write.record.payload().and_then(FlowValue::bytes), payload);
             assert_eq!(
                 write.record.next_run_at().map(TimestampMillis::get),
                 Some(due)

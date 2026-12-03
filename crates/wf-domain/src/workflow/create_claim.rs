@@ -13,7 +13,8 @@ use super::validation::{
     validate_run_at,
 };
 use super::{
-    CommittedCommand, Create, DomainError, Outcome, StartAndClaim, TransitionPlan, WorkflowRecord,
+    CommittedCommand, Create, DomainError, FlowValue, Outcome, StartAndClaim, TransitionPlan,
+    WorkflowRecord,
 };
 
 pub(super) fn create_record(
@@ -46,7 +47,7 @@ pub(super) fn create_record(
         next_run_at: Some(run_at),
         run_state: None,
         lease: None,
-        payload: create.payload.clone(),
+        payload: create.payload.clone().map(FlowValue::Bytes),
         result: None,
         error: None,
         latest_event: LatestEvent {
@@ -100,7 +101,7 @@ pub(super) fn start_and_claim_record(
             token,
             deadline,
         }),
-        payload: start.payload.clone(),
+        payload: start.payload.clone().map(FlowValue::Bytes),
         result: None,
         error: None,
         latest_event: LatestEvent {

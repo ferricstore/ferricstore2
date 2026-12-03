@@ -11,7 +11,7 @@ use super::plan::{changed_plan, changed_retry_plan, noop_plan};
 use super::validation::{
     next_version, require_running_lease, retry_run_state, terminal_state, validate_run_at,
 };
-use super::{CommittedCommand, DomainError, Outcome, TransitionPlan, WorkflowRecord};
+use super::{CommittedCommand, DomainError, FlowValue, Outcome, TransitionPlan, WorkflowRecord};
 
 fn duplicate_retry(record: &WorkflowRecord, fence: Fence, run_at: Option<TimestampMillis>) -> bool {
     if record.lease.is_some() || record.fence != fence {
@@ -62,9 +62,9 @@ pub(super) fn retry_record(
     next.updated_at = command.now;
     next.next_run_at = Some(retry.run_at.committed());
     next.lease = None;
-    next.error.clone_from(&retry.error);
+    next.error = retry.error.clone().map(FlowValue::Bytes);
     if let Some(payload) = &retry.payload {
-        next.payload = Some(payload.clone());
+        next.payload = Some(FlowValue::Bytes(payload.clone()));
     }
     Ok(changed_plan(
         Some(record),
@@ -127,9 +127,9 @@ pub(super) fn policy_retry_record(
     next.updated_at = command.now;
     next.next_run_at = next_run_at;
     next.lease = None;
-    next.error.clone_from(&retry.error);
+    next.error = retry.error.clone().map(FlowValue::Bytes);
     if let Some(payload) = &retry.payload {
-        next.payload = Some(payload.clone());
+        next.payload = Some(FlowValue::Bytes(payload.clone()));
     }
     let meta = RetryHistory {
         decision,

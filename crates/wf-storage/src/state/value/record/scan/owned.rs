@@ -2,6 +2,7 @@
 use super::super::super::copy;
 use super::{ScannedWorkflowRecord, StateValueError};
 use wf_domain::lease::{Lease, LeaseToken};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_ports::state::StoredWorkflowRecord;
 use wf_types::identity::{PartitionId, RecordId, TenantId};
@@ -53,9 +54,9 @@ impl ScannedWorkflowRecord<'_> {
                 next_run_at: self.next.map(TimestampMillis::new),
                 run_state: self.run_state.map(copy).transpose()?,
                 lease,
-                payload: self.payload.map(copy).transpose()?,
-                result: self.result.map(copy).transpose()?,
-                error: self.error.map(copy).transpose()?,
+                payload: self.payload.map(copy).transpose()?.map(FlowValue::Bytes),
+                result: self.result.map(copy).transpose()?.map(FlowValue::Bytes),
+                error: self.error.map(copy).transpose()?.map(FlowValue::Bytes),
                 latest_kind: self.latest.0,
                 latest_version: self.latest.1,
                 latest_fence: Fence::new(self.latest.2),

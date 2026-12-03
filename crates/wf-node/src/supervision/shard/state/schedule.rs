@@ -16,9 +16,9 @@ use wf_application::commands::flow::value_codec;
 use wf_application::commands::queue::ServiceError;
 use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
-use wf_domain::workflow::WorkflowRecord;
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
+use wf_domain::workflow::{FlowValue, WorkflowRecord};
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
@@ -73,9 +73,9 @@ fn data_of(record: &WorkflowRecord) -> WorkflowRecordData {
         next_run_at: record.next_run_at(),
         run_state: record.run_state().map(<[u8]>::to_vec),
         lease: record.lease().cloned(),
-        payload: record.payload().map(<[u8]>::to_vec),
-        result: record.result().map(<[u8]>::to_vec),
-        error: record.error().map(<[u8]>::to_vec),
+        payload: record.payload().cloned(),
+        result: record.result().cloned(),
+        error: record.error().cloned(),
         latest_kind: EventKind::Transitioned,
         latest_version: record.version(),
         latest_fence: record.fence(),
@@ -99,7 +99,12 @@ impl ShardState {
             version: record.version(),
             updated_at: record.updated_at().get(),
             attempts: record.attempts(),
-            definition: Definition::decode(record.payload().unwrap_or_default())?,
+            definition: Definition::decode(
+                record
+                    .payload()
+                    .and_then(FlowValue::bytes)
+                    .unwrap_or_default(),
+            )?,
         })
     }
 
@@ -238,7 +243,7 @@ impl ShardState {
         };
         let mut data = data;
         data.next_run_at = next;
-        data.payload = Some(definition.encode());
+        data.payload = Some(FlowValue::Bytes(definition.encode()));
         let mut meta = self.meta_of(key);
         meta.terminal_until = None;
         let logged = self.rewrite(key, data, meta, (kind, now))?;
@@ -335,22 +340,22 @@ impl ShardState {
             Apply::Reschedule { definition, run_at } => {
                 data.state = b"active".to_vec();
                 data.next_run_at = Some(TimestampMillis::new(run_at));
-                data.payload = Some(definition.encode());
+                data.payload = Some(FlowValue::Bytes(definition.encode()));
                 EventKind::Transitioned
             }
             Apply::Complete { definition, result } => {
                 data.state = b"completed".to_vec();
                 data.next_run_at = None;
-                data.payload = Some(definition.encode());
-                data.result = value_codec::store(&result);
+                data.payload = Some(FlowValue::Bytes(definition.encode()));
+                data.result = value_codec::store(&result).map(FlowValue::Bytes);
                 meta.terminal_until = Some(now.max(wall).saturating_add(meta.retention_ttl_ms));
                 EventKind::Completed
             }
             Apply::Fail { definition, error } => {
                 data.state = b"failed".to_vec();
                 data.next_run_at = None;
-                data.payload = Some(definition.encode());
-                data.error = value_codec::store(&error);
+                data.payload = Some(FlowValue::Bytes(definition.encode()));
+                data.error = value_codec::store(&error).map(FlowValue::Bytes);
                 meta.terminal_until = Some(now.max(wall).saturating_add(meta.retention_ttl_ms));
                 EventKind::Failed
             }

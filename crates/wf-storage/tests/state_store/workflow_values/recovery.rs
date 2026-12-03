@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
+use wf_domain::workflow::FlowValue;
 
 use redb::Durability;
 use wf_domain::policy::definition::{FieldPatch, PolicyPatch, StateChange, StatePolicyPatch};
@@ -338,7 +339,7 @@ fn value_binary_reopen_rejects_missing_current_value_binding() -> TestResult {
         crate::fixtures::driver_limits().codec.admission(),
         core.1.len(),
     )?;
-    assert_eq!(core.record.payload(), Some(b"A".as_slice()));
+    assert_eq!(core.record.payload(), Some(&stored(b"A")));
     let (key, mut damaged) = expected
         .iter()
         .find(|(key, _)| key.starts_with(b"FWPK\0\x01\x0a"))
@@ -429,7 +430,7 @@ fn value_binary_reopen_rejects_current_value_bytes_mismatch() -> TestResult {
         crate::fixtures::driver_limits().codec.admission(),
         core.1.len(),
     )?;
-    assert_eq!(core.record.payload(), Some(b"A".as_slice()));
+    assert_eq!(core.record.payload(), Some(&stored(b"A")));
     let immutable = expected
         .keys()
         .find(|key| key.starts_with(b"FWPK\0\x01\x08"))
@@ -479,4 +480,9 @@ fn value_binary_reopen_rejects_current_value_bytes_mismatch() -> TestResult {
     assert_eq!(error, Some(StateTransactionError::Corrupt));
     std::fs::remove_dir_all(directory)?;
     Ok(())
+}
+
+/// A record value holding `bytes` in memory.
+fn stored(bytes: &[u8]) -> FlowValue {
+    FlowValue::from(bytes)
 }

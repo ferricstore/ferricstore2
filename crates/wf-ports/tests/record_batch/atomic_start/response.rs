@@ -2,6 +2,7 @@
 
 use super::*;
 use std::mem::size_of;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::batch::ApplyError;
 use wf_domain::workflow::request::{RetainedMetadata, RetainedOutcome};
 use wf_ports::blob::{RecordBatchValueEffect, RecordBatchValueEffects};
@@ -41,7 +42,7 @@ fn check_atomic_postimage(
         || lease.worker.as_slice() != b"w\0\xff"
         || lease.token.as_bytes() != b"w\0\xff:17:1"
         || lease.deadline != TimestampMillis::new(18)
-        || record.payload() != payload
+        || record.payload().and_then(FlowValue::bytes) != payload
         || record.result().is_some()
         || record.error().is_some()
         || record.latest_event_witness() != (EventKind::Created, 1, Fence::new(1))

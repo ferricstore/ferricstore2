@@ -4,6 +4,7 @@
 use wf_domain::claim::Claim;
 use wf_domain::lease::{LeaseGuard, LeaseToken};
 use wf_domain::retry::{Retry, RetryTime};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::{
     CommittedCommand, Create, DomainError, Operation, Outcome, WorkflowRecord, reduce,
 };
@@ -143,8 +144,14 @@ fn generated_claim_reclaim_retry_sequences_match_fence_attempt_and_duplicate_mod
             assert_eq!(record.version(), version);
             assert_eq!(record.fence().get(), fence);
             assert_eq!(record.attempts(), attempts);
-            assert_eq!(record.payload(), Some([].as_slice()));
-            assert_eq!(record.error(), Some([step].as_slice()));
+            assert_eq!(
+                record.payload().and_then(FlowValue::bytes),
+                Some([].as_slice())
+            );
+            assert_eq!(
+                record.error().and_then(FlowValue::bytes),
+                Some([step].as_slice())
+            );
             assert!(record.lease().is_none());
             let duplicate = reduce(Some(&record), &retry)?;
             assert_eq!(duplicate.outcome(), Outcome::LegacyNoop);

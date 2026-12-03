@@ -5,6 +5,7 @@
 mod retry_policy_support;
 
 use std::collections::BTreeMap;
+use wf_domain::workflow::FlowValue;
 
 use retry_policy_support::{Scenario, TestResult, claim, configured};
 use wf_domain::history::EventKind;
@@ -297,8 +298,14 @@ fn retry_replaces_error_retains_payload_and_clears_run_state_and_lease() -> Test
     retry.error = Some(Vec::new());
     let fence = scenario.record.fence();
     scenario.apply(2_000, Operation::RetryWithPolicy(retry), None)?;
-    assert_eq!(scenario.record.payload(), Some(b"payload".as_slice()));
-    assert_eq!(scenario.record.error(), Some(b"".as_slice()));
+    assert_eq!(
+        scenario.record.payload().and_then(FlowValue::bytes),
+        Some(b"payload".as_slice())
+    );
+    assert_eq!(
+        scenario.record.error().and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
     assert_eq!(scenario.record.fence(), fence);
     assert_eq!(scenario.record.run_state(), None);
     assert_eq!(scenario.record.lease_deadline().get(), 0);
@@ -458,9 +465,9 @@ fn generated_retry_deadline_survives_core_record_restoration() -> TestResult {
             next_run_at: record.next_run_at(),
             run_state: record.run_state().map(<[u8]>::to_vec),
             lease: record.lease().cloned(),
-            payload: record.payload().map(<[u8]>::to_vec),
-            result: record.result().map(<[u8]>::to_vec),
-            error: record.error().map(<[u8]>::to_vec),
+            payload: record.payload().cloned(),
+            result: record.result().cloned(),
+            error: record.error().cloned(),
             latest_kind: event.kind,
             latest_version: event.version,
             latest_fence: event.fence,

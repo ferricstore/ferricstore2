@@ -5,6 +5,7 @@ use wf_domain::claim::apply::{
     ClaimObservedWindow, ClaimPlan, ClaimWindowEnd, decide_observed_claim,
 };
 use wf_domain::lease::ExtendLease;
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::batch::BatchItem;
 use wf_domain::workflow::indexed::{
     EntryOrder, IndexedBatchItem, IndexedDecision, TouchedIndexedGroupView, decide_indexed_batch,
@@ -21,7 +22,10 @@ fn activated_nonzero_fifo_priority_preserves_claim_and_lease_mutations() -> Test
             (2, 1, 0)
         );
         assert_eq!(running.run_state(), Some(b"queued".as_slice()));
-        assert_eq!(running.payload(), Some([0, 255].as_slice()));
+        assert_eq!(
+            running.payload().and_then(FlowValue::bytes),
+            Some([0, 255].as_slice())
+        );
         let extended = mutate_activated_head(
             &running,
             priority,
@@ -82,7 +86,10 @@ fn activated_nonzero_fifo_priority_preserves_claim_and_lease_mutations() -> Test
             ),
             (b"completed".as_slice(), 5, 2)
         );
-        assert_eq!(completed.result(), Some(b"done".as_slice()));
+        assert_eq!(
+            completed.result().and_then(FlowValue::bytes),
+            Some(b"done".as_slice())
+        );
         assert_eq!(
             (initial.version(), initial.fence().get(), initial.state()),
             (1, 0, b"queued".as_slice())

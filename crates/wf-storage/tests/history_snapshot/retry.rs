@@ -2,6 +2,7 @@ use super::{fixtures as f, *};
 use std::collections::BTreeMap;
 use wf_domain::policy::{Backoff, BackoffKind, InstalledRetryPolicy, RetryOverride};
 use wf_domain::retry::{JitterSample, PolicyRetry, RetryDecision};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::reduce_with_policy;
 
 #[test]
@@ -57,8 +58,18 @@ fn snapshot_preserves_retry_policy_and_optional_values() -> TestResult {
     };
     let bytes = f::encoded(&snapshot)?;
     assert_eq!(f::decoded(&bytes, f::limits()?)?, snapshot);
-    assert_eq!(snapshot.postimage.record.payload(), Some(b"".as_slice()));
-    assert_eq!(snapshot.postimage.record.error(), Some(b"retry".as_slice()));
+    assert_eq!(
+        snapshot
+            .postimage
+            .record
+            .payload()
+            .and_then(FlowValue::bytes),
+        Some(b"".as_slice())
+    );
+    assert_eq!(
+        snapshot.postimage.record.error().and_then(FlowValue::bytes),
+        Some(b"retry".as_slice())
+    );
     for payload in [None, Some(b"".as_slice()), Some(b"new".as_slice())] {
         let snapshot = f::step(payload)?;
         let bytes = f::encoded(&snapshot)?;

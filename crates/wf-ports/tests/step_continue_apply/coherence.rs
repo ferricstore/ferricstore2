@@ -1,6 +1,7 @@
 use super::{fixtures as f, *};
 use wf_domain::history::EventKind;
 use wf_domain::value::DomainError;
+use wf_domain::workflow::FlowValue;
 use wf_ports::state::{GroupApplyChanges, StateTransactionError};
 
 fn changes<'scope, 'current>(
@@ -34,7 +35,10 @@ fn step_changes_preserve_complete_accepted_units_and_refuse_crossed_authority() 
         let write = item.write().ok_or("accepted postimage")?;
         assert_eq!(write.expected_version, Some(2));
         assert_eq!(write.record.run_state(), Some(b"charge".as_slice()));
-        assert_eq!(write.record.payload(), Some(payload.unwrap_or(b"old")));
+        assert_eq!(
+            write.record.payload().and_then(FlowValue::bytes),
+            Some(payload.unwrap_or(b"old"))
+        );
         let history = item.history().ok_or("matching history")?;
         assert_eq!(history.kind, EventKind::StepContinued);
         assert_eq!((history.version, history.fence), (3, Fence::new(2)));
@@ -88,7 +92,10 @@ fn step_changes_preserve_complete_accepted_units_and_refuse_crossed_authority() 
         );
     }
     assert_eq!(
-        (record.version(), record.payload()),
+        (
+            record.version(),
+            record.payload().and_then(FlowValue::bytes)
+        ),
         (2, Some(b"old".as_slice()))
     );
     Ok(())

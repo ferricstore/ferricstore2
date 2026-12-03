@@ -11,6 +11,7 @@ use wf_domain::policy::complete::{
     CompletePolicyRequestError, PolicySchemaCharge,
 };
 use wf_domain::policy::definition::{FieldPatch, PolicyPatch, PolicyVersion};
+use wf_domain::workflow::FlowValue;
 use wf_domain::workflow::control::EntryIdentity;
 use wf_domain::workflow::request::{RequestScope, RetainedOutcome, RetainedStatus};
 use wf_ports::consensus::RaftMembershipLimits;
@@ -232,7 +233,10 @@ fn inspect(state: &mut RedbStateStore) -> TestResult {
         (record.record.version(), record.record.fence().get()),
         (3, 1)
     );
-    assert_eq!(record.record.payload(), Some([0, 255].as_slice()));
+    assert_eq!(
+        record.record.payload().and_then(FlowValue::bytes),
+        Some([0, 255].as_slice())
+    );
     assert!(record.record.lease().is_none());
     assert_eq!(
         (record.ordering.priority, record.ordering.state_enter_seq),

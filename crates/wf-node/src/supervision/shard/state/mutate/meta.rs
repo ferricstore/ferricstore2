@@ -71,7 +71,7 @@ pub(super) fn updated_meta(
     // C).
     if payload {
         if let Some(old) = previous.payload() {
-            next.retain((RETAINED_PAYLOAD, b"", current.payload_version), old);
+            next.retain_value((RETAINED_PAYLOAD, b"", current.payload_version), old);
         }
         next.payload_version = version;
         // A payload given now replaces a stored value named as one (G16).
@@ -79,13 +79,13 @@ pub(super) fn updated_meta(
     }
     if result {
         if let Some(old) = previous.result() {
-            next.retain((RETAINED_RESULT, b"", current.result_version), old);
+            next.retain_value((RETAINED_RESULT, b"", current.result_version), old);
         }
         next.result_version = version;
     }
     if error {
         if let Some(old) = previous.error() {
-            next.retain((RETAINED_ERROR, b"", current.error_version), old);
+            next.retain_value((RETAINED_ERROR, b"", current.error_version), old);
         }
         next.error_version = version;
     }

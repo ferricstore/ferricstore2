@@ -46,9 +46,9 @@ fn signaled(record: &WorkflowRecord, signal: &Signal, now: u64) -> Option<Workfl
         next_run_at: record.next_run_at(),
         run_state: record.run_state().map(<[u8]>::to_vec),
         lease: record.lease().cloned(),
-        payload: record.payload().map(<[u8]>::to_vec),
-        result: record.result().map(<[u8]>::to_vec),
-        error: record.error().map(<[u8]>::to_vec),
+        payload: record.payload().cloned(),
+        result: record.result().cloned(),
+        error: record.error().cloned(),
         // The domain has no `signaled` witness: a retry witness must not
         // survive it, and a move is a transition.
         latest_kind: match latest_kind {

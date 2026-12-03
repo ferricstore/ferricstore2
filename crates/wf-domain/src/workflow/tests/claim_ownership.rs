@@ -5,6 +5,7 @@ use super::{TestResult, TimestampMillis, WorkflowRecord, queued, reduce};
 use crate::claim::Claim;
 use crate::history::HistoryEntry;
 use crate::lease::{Lease, LeaseToken};
+use crate::workflow::FlowValue;
 use wf_types::identity::RecordId;
 
 #[test]
@@ -59,9 +60,9 @@ fn claim_ownership_record(
     record.updated_at = TimestampMillis::new(9);
     record.next_run_at = Some(TimestampMillis::new(50));
     record.run_state = saved.map(<[u8]>::to_vec);
-    record.payload = payload.map(<[u8]>::to_vec);
-    record.result = result.map(<[u8]>::to_vec);
-    record.error = error.map(<[u8]>::to_vec);
+    record.payload = payload.map(FlowValue::from);
+    record.result = result.map(FlowValue::from);
+    record.error = error.map(FlowValue::from);
     record.latest_event = LatestEvent {
         kind: EventKind::Created,
         version: 7,
@@ -82,8 +83,8 @@ fn claim_ownership_record(
 #[cfg(test)]
 mod cases {
     use super::{
-        Claim, CommittedCommand, EventKind, Fence, HistoryEntry, LatestEvent, Lease, LeaseToken,
-        Operation, Outcome, RecordId, TestResult, TimestampMillis, WorkflowRecord,
+        Claim, CommittedCommand, EventKind, Fence, FlowValue, HistoryEntry, LatestEvent, Lease,
+        LeaseToken, Operation, Outcome, RecordId, TestResult, TimestampMillis, WorkflowRecord,
         claim_ownership_record, reduce,
     };
 
@@ -132,9 +133,9 @@ mod cases {
                 token: LeaseToken::new(vec![255, 0, 4])?,
                 deadline: TimestampMillis::new(55),
             }),
-            payload: payload.map(<[u8]>::to_vec),
-            result: result.map(<[u8]>::to_vec),
-            error: error.map(<[u8]>::to_vec),
+            payload: payload.map(FlowValue::from),
+            result: result.map(FlowValue::from),
+            error: error.map(FlowValue::from),
             latest_event: LatestEvent {
                 kind: EventKind::Claimed,
                 version: 8,
