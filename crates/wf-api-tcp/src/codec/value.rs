@@ -6,10 +6,12 @@ use std::fmt;
 
 use super::Reader;
 
-/// Deepest accepted nesting of arrays and maps.
-const MAX_DEPTH: usize = 32;
-/// Most array items plus map entries accepted in one value.
-const MAX_ITEMS: usize = 1_000_000;
+/// Deepest accepted nesting of arrays and maps: Elixir's
+/// `native_max_value_depth`.
+const MAX_DEPTH: usize = 64;
+/// Most array items plus map entries accepted in one value: Elixir's
+/// `native_max_value_items`.
+const MAX_ITEMS: usize = 100_000;
 /// Smallest encoded value: a tag byte.
 const MIN_VALUE_BYTES: usize = 1;
 /// Smallest encoded map entry: a key length and a value tag.

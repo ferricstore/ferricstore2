@@ -58,6 +58,8 @@ fn malformed_values_are_refused() {
     }
 }
 
+/// Nesting is bounded as Elixir's `native_max_value_depth` (64) bounds it:
+/// 64 nested arrays decode, 65 do not.
 #[test]
 fn nesting_is_bounded() {
     let nested = |depth: usize| {
@@ -68,8 +70,35 @@ fn nesting_is_bounded() {
         out.push(0);
         out
     };
-    assert!(Value::decode_exact(&nested(32)).is_ok());
-    assert_eq!(Value::decode_exact(&nested(33)), Err(DecodeError::TooDeep));
+    assert!(Value::decode_exact(&nested(64)).is_ok());
+    assert_eq!(Value::decode_exact(&nested(65)), Err(DecodeError::TooDeep));
+}
+
+/// Items are bounded as Elixir's `native_max_value_items` (100,000) bounds
+/// them: array items and map entries counted over the whole value.
+#[test]
+fn items_are_bounded_over_the_whole_value() {
+    let array = |count: u32| {
+        let mut out = vec![5];
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend(std::iter::repeat_n(0, usize::try_from(count).unwrap_or(0)));
+        out
+    };
+    assert!(Value::decode_exact(&array(100_000)).is_ok());
+    let over = Value::decode_exact(&array(100_001));
+    assert!(
+        matches!(over, Err(DecodeError::TooManyItems)),
+        "100,001 items read"
+    );
+    // Two arrays of 50,001 under one: the counts add up past the budget.
+    let mut outer = vec![5, 0, 0, 0, 2];
+    outer.extend(array(50_001));
+    outer.extend(array(50_001));
+    let summed = Value::decode_exact(&outer);
+    assert!(
+        matches!(summed, Err(DecodeError::TooManyItems)),
+        "100,002 items read"
+    );
 }
 
 #[test]

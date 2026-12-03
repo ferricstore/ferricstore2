@@ -70055,3 +70055,25 @@ settings and so keep 300, moved by as much (7 against 4). No new kind.
 Design review (AGENTS.md, done here): one `OpenRaft` setting, a byte
 budget on the replication read and the settings in a function; no new
 module, dependency or thread.
+
+### A native value nests and counts as Elixir bounds it (4 Dec)
+
+A comparison of Elixir's settings and limits with the node's found the
+FSNP value decoder bounding values differently from Elixir's
+`native_max_value_depth` (64) and `native_max_value_items` (100,000):
+the node took 32 levels of nesting and 1,000,000 items. A payload nested
+33 to 64 levels deep was read by Elixir and refused by the node, and the
+node read ten times the items Elixir does in one value. No decision named
+the node's values (ADR-005's depth 32 bounds the intent hash, another
+encoding).
+
+The decoder now takes 64 levels and 100,000 items, counted over the whole
+value as Elixir counts them (array items and map entries).
+
+Tests (RED first): `codec::tests::nesting_is_bounded` (64 nested arrays
+read, 65 refused) failed reading 64; the new
+`codec::tests::items_are_bounded_over_the_whole_value` (100,000 items
+read; 100,001 refused; two arrays of 50,001 in one refused) failed
+reading 100,001. After: the `wf-api-tcp` tests pass (89).
+
+Design review (AGENTS.md, done here): two constants. Platform independent.
