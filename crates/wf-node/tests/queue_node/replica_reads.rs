@@ -170,3 +170,32 @@ fn a_read_waits_for_its_member_to_know_a_leader() -> TestResult {
     assert_eq!(answered, Ok(0));
     Ok(())
 }
+
+/// A read whose member knows a leader that stopped, or that no longer
+/// leads, asks again until the group elects another and that one answers,
+/// as a role change asks again (ADR-020): the leader stops right after a
+/// write, and a follower's read must still see the write. Refused after
+/// the 5 s wait, the election took longer (a loaded machine).
+#[test]
+fn a_read_asks_again_when_its_leader_stops() -> TestResult {
+    let path = directory("replica-reads-moved")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let led = serving(&nodes, "probe")?;
+    create(nodes.get(&led).ok_or("no leader")?, "kept")??;
+    let follower = MEMBERS
+        .into_iter()
+        .find(|id| *id != led)
+        .ok_or("no follower")?;
+    drop(nodes.remove(&led));
+    let asked = Instant::now();
+    let read = state(nodes.get(&follower).ok_or("no follower")?, "kept")?;
+    if read == Err(ServiceError::Reroute) && asked.elapsed() >= Duration::from_secs(5) {
+        return Err("no leader".into());
+    }
+    assert_eq!(read, Ok(Term::text("ready")));
+    Ok(())
+}

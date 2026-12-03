@@ -98,13 +98,13 @@ machine's cores.
   (the leader first confirms with a quorum that it still leads,
   OpenRaft's `ReadPolicy::ReadIndex`), waits until it applied through it,
   then reads its own shards, so it sees every write acknowledged before
-  the read arrived; reads that arrive during one ask share the next. A
-  member that knows no leader yet (an election under way, or the elected
-  leader's first heartbeat not there yet) waits for one for up to 5 s
-  before it asks, as a role change does (ADR-020; since 3 Dec, before
-  which it refused at once). A member that cannot get a read index (no
-  leader known by then, the leader unreachable, too far behind for 5 s)
-  answers `reroute` as before, never a stale read. The SDKs send a query without a routing key to any
+  the read arrived; reads that arrive during one ask share the next.
+  While a member knows no leader (an election under way, or the elected
+  leader's first heartbeat not there yet), or the one it asks does not
+  answer or no longer leads, it asks again, for up to 5 s, as a role
+  change does (ADR-020; since 3 Dec, before which it refused at once). A
+  member that gets no read index in that time, or that falls 5 s behind
+  it, answers `reroute` as before, never a stale read. The SDKs send a query without a routing key to any
   member, as Elixir answers queries on any node. A leader answers its own
   reads at once.
 - **Slot map.** The group holds every slot; `SHARDS` lists each shard's

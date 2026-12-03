@@ -2,13 +2,14 @@
 //! everything the leader had committed when the read arrived. It asks the
 //! leader for its read index (the leader first confirms with a quorum that
 //! it still leads: `ReadPolicy::ReadIndex`), then waits for its own applied
-//! position to reach that index. A member that knows no leader yet (an
-//! election under way, or the elected leader's first heartbeat not there
-//! yet) waits for one before it asks. Reads that arrive while an ask is
-//! under way share the next one, so a burst of reads costs one round trip.
+//! position to reach that index. While it knows no leader (an election
+//! under way, or the elected leader's first heartbeat not there yet), or
+//! the one it asks does not answer or no longer leads, it asks again, as a
+//! role change does (ADR-020). Reads that arrive while an ask is under way
+//! share the next one, so a burst of reads costs one round trip.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openraft::{Raft, ReadPolicy};
 use tokio::sync::mpsc;
@@ -18,11 +19,13 @@ use super::machine::Bridge;
 use super::peer::{Link, read_index};
 use super::wire::{self, Recipient};
 
-/// How long a read waits for this member to know a leader, as a role
-/// change does (ADR-020).
-const ELECTED: Duration = Duration::from_secs(5);
-/// How long a read waits for the leader's read index.
+/// How long a read looks for a leader that gives it a read index: one
+/// known and answering, as a role change asks for one (ADR-020).
+const LEADER: Duration = Duration::from_secs(5);
+/// How long one ask waits for the leader's read index.
 const ASK: Duration = Duration::from_secs(2);
+/// How long a read waits before it asks again.
+const AGAIN: Duration = Duration::from_millis(50);
 /// How long a read waits for this member to apply through the read index.
 const APPLY: Duration = Duration::from_secs(5);
 
@@ -38,8 +41,8 @@ pub struct Reader {
 impl Reader {
     /// Calls `done` with `true` once this member applied everything the
     /// leader had committed when this call was made, or with `false` when
-    /// that cannot be had: no leader known, the leader unreachable or no
-    /// longer leading, or this member too far behind.
+    /// that cannot be had: no leader known and answering within 5 s, or
+    /// this member too far behind.
     pub fn when_current(&self, done: Current) {
         if let Err(returned) = self.reads.send(done) {
             (returned.0)(false);
@@ -87,14 +90,34 @@ async fn run(asking: Asking, mut waiting: mpsc::UnboundedReceiver<Current>) {
     }
 }
 
-/// The leader's read index, once this member knows a leader: asked over a
-/// link kept per leader, or this member's own when it leads. A kept
+/// The leader's read index: asked again while no leader is known, or the
+/// one asked does not answer or no longer leads, for up to [`LEADER`].
+async fn read_point(asking: &Asking, group: u64, links: &mut BTreeMap<u64, Link>) -> Option<u64> {
+    let until = Instant::now().checked_add(LEADER)?;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if let Some(index) = ask(asking, (group, left), links).await {
+            return Some(index);
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        tokio::time::sleep(AGAIN).await;
+    }
+}
+
+/// The read index of the leader this member knows within `left`: asked
+/// over a link kept per leader, or this member's own when it leads. A kept
 /// connection is dead once the leader's process restarted, and an exchange
 /// that fails drops it, so a failure on one is asked again over a new one.
-async fn read_point(asking: &Asking, group: u64, links: &mut BTreeMap<u64, Link>) -> Option<u64> {
+async fn ask(
+    asking: &Asking,
+    (group, left): (u64, Duration),
+    links: &mut BTreeMap<u64, Link>,
+) -> Option<u64> {
     let leader = asking
         .raft
-        .wait(Some(ELECTED))
+        .wait(Some(left))
         .metrics(
             |metrics| metrics.current_leader.is_some(),
             "a leader for a read",
@@ -119,9 +142,10 @@ async fn read_point(asking: &Asking, group: u64, links: &mut BTreeMap<u64, Link>
         Link::to(address.clone(), recipient, asking.limit)
     });
     let kept = link.connected();
-    match read_index(link, ASK).await {
+    let wait = ASK.min(left.max(AGAIN));
+    match read_index(link, wait).await {
         Ok(index) => Some(index),
-        Err(_) if kept => read_index(link, ASK).await.ok(),
+        Err(_) if kept => read_index(link, wait).await.ok(),
         Err(_) => None,
     }
 }

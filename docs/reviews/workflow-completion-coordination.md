@@ -69845,3 +69845,42 @@ for a round (warm) is copied from disk too: a change takes it out of its
 stub, so a warm Flow's disk image is its current one. A leader's request
 path does not change. Platform independent (`FileExt::read_exact_at`, as
 `read` used); measured on macOS only.
+
+### A follower read asks again while its leader changes (3 Dec)
+
+The stress run of 6e01361 (main, with the follower read that waits for a
+leader) refused `replica_reads::a_read_waits_for_its_member_to_know_a_leader`'s
+read before its 5 s wait was out, once in 160 (`Err(Reroute)`, its
+assertion). The wait covered only a member that knew no leader: one that
+knew a leader asked it once (2 s on a new connection, twice on a kept
+one) and refused when that leader did not answer or no longer led, as
+happens while an election settles. A role change asks again in that case
+(ADR-020); a read did not.
+
+The reader now asks again, every 50 ms, while no leader is known or the
+one asked does not answer or refuses, reading which member leads before
+each ask, for up to 5 s in all (`LEADER`, which replaces `ELECTED`); each
+ask waits at most 2 s or what is left. The read index still comes from a
+leader that confirmed it leads with a quorum, and a member that gets none
+in 5 s, or falls 5 s behind it, answers `reroute`, never a stale read.
+ADR-018's read rule says so.
+
+Test (RED first): `replica_reads::a_read_asks_again_when_its_leader_stops`
+(a write acknowledged, the leader stopped, then a follower's read, which
+still names the stopped leader: it must see the write; refused after the
+5 s wait it returns "no leader", a wait that ran out) failed with
+`left: Err(Reroute)`, `right: Ok("ready")`, refused at once. After: the
+read tests pass; `a_member_without_a_quorum_answers_no_read` still
+refuses, after asking for 5 s.
+
+Stress (16 copies x 10 rounds, with the parts fix below, over the
+snapshot change above): look 0, liveness 614 (the snapshot change's runs
+with its new test: 600 and 620). The new test did not fail in 160 rounds;
+`a_read_waits_for_its_member_to_know_a_leader` failed only on its wait
+(84), never refused early, where each of 6e01361's two runs had one
+early refusal.
+
+Design review (AGENTS.md, done here): new are the constants `LEADER` and
+`AGAIN` and the split of `read_point` into the loop and one `ask`. No new
+module, dependency or thread; the loop sleeps on the group's runtime, as
+the role change's does. Platform independent.
