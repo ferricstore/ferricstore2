@@ -69884,3 +69884,39 @@ Design review (AGENTS.md, done here): new are the constants `LEADER` and
 `AGAIN` and the split of `read_point` into the loop and one `ask`. No new
 module, dependency or thread; the loop sleeps on the group's runtime, as
 the role change's does. Platform independent.
+
+### A part a stopping store still renames no longer fails the next open (3 Dec)
+
+The stress run of the snapshot change above without its new test had two
+looks in `replica_parts::a_leader_fetches_only_the_parts_it_does_not_hold`:
+a reopened member refused to start, its snapshot store failing to open
+on `parts/…01.part.tmp: No such file or directory`. A stopping member's
+snapshot work may still run after its stop gave up waiting (10 s,
+ADR-018), and a part it wrote is renamed from its temp file as its last
+step. The store opened next on the directory lists temp files and
+removes them: one renamed between the listing and the removal failed the
+open. Snapshot files already treat a file gone that way as removed (27
+Nov); parts did not. And the next part id counted only finished parts,
+so the late rename of temp `N` could land on part `N`, the id the new
+store gave out next.
+
+`Parts::open` now treats a temp file already gone as removed and counts
+temp ids when it picks the next id, so an id a stopped store had is not
+given out again; its late part is named by no kept snapshot and goes
+with the next adoption, as any such part does. The code was on main
+before the snapshot change; nothing there touches it.
+
+Test (RED first):
+`group_snapshot_parts::an_id_a_stopped_store_left_writing_is_not_given_out_again`
+(a parts directory with part 0 and the temp file of part 1, as a store
+stopped mid-write leaves it: the next part written must not be 1) failed
+with "part 1 reuses an id a stopped store had". The removal of a temp
+file that vanishes between listing and removal is a race no test here
+can time; it follows the snapshot files' rule (`GroupSnapshots::remove`).
+After: the storage tests pass.
+
+Stress: the run in the entry above, no look; every reopened member's
+snapshot store opened.
+
+Design review (AGENTS.md, done here): a helper (`remove_gone_or`) and the
+id rule; no new module or dependency. Platform independent.

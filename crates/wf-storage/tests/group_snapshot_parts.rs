@@ -204,3 +204,22 @@ fn a_parted_read_names_the_parts_the_reader_holds_and_sends_the_rest() -> TestRe
     assert_eq!(read(&[part])?, named);
     Ok(())
 }
+
+/// A stopping member's store may still rename a part it wrote as the store
+/// opened next on its directory cleans up (ADR-018: a stop waits for its
+/// snapshot work only so long): the temp file found may be gone by its
+/// removal, and the id it had is not given out again, so the late rename
+/// lands on no part the new store writes.
+#[test]
+fn an_id_a_stopped_store_left_writing_is_not_given_out_again() -> TestResult {
+    let path = directory("left")?;
+    let parts = path.join("parts");
+    std::fs::create_dir_all(&parts)?;
+    std::fs::write(parts.join(format!("{:020}.part", 0)), b"earlier")?;
+    std::fs::write(parts.join(format!("{:020}.part.tmp", 1)), b"in flight")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    let part = sink.part(&[3; 64])?.ok_or("the store keeps parts")?;
+    assert!(part > 1, "part {part} reuses an id a stopped store had");
+    Ok(())
+}

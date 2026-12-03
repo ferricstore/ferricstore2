@@ -81,6 +81,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Removes `path`; one already gone is fine.
+fn remove_gone_or(path: &std::path::Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 impl Parts {
     /// The parts in `directory`, which need not exist yet; removes temp
     /// parts a stopped process left.
@@ -90,13 +98,16 @@ impl Parts {
             next: AtomicU64::new(0),
             held: Mutex::new(HashMap::new()),
         };
+        // A stopping store's write may still rename its temp file (its
+        // stop waits for snapshot work only so long): one already gone is
+        // fine, and its id is not given out again, so a late rename lands
+        // on no part written here.
         let mut next = 0_u64;
         for (id, temp) in parts.listed()? {
+            next = next.max(id.saturating_add(1));
             if temp {
                 let path = parts.path(id, TEMP);
-                fs::remove_file(&path).map_err(at(&path))?;
-            } else {
-                next = next.max(id.saturating_add(1));
+                remove_gone_or(&path).map_err(at(&path))?;
             }
         }
         parts.next.store(next, Ordering::Relaxed);
