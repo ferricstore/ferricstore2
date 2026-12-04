@@ -70467,3 +70467,23 @@ Design review (AGENTS.md, done here):
 - No new dependency and no format change: a load is a group of the
   existing user records.
 - Platform independent; measured on macOS only.
+
+### Release binaries built in CI (4 Dec)
+
+The user asked for the node's binaries to be built in CI ("add the binaries
+creating in the ci"), the first step to an embedded node for the SDKs: the
+TypeScript SDK will start a released binary as a child process. A version tag
+`vX.Y.Z` now runs `.github/workflows/release.yml`: a draft job checks the tag
+names the workspace version and creates a draft pre-release; a build job per
+platform (`linux-x64` and `linux-arm64` on Ubuntu 22.04 for glibc 2.35,
+`darwin-arm64` on macOS 15, `darwin-x64` cross-built there) builds
+`cargo build --release --locked --bin ferricstore2`, starts each native build
+once with `scripts/release-smoke.sh` (an empty data directory, `--port 0`,
+waits for `READY`), and attaches a `.tar.gz` (the binary and LICENSE) with
+its SHA-256; a publish job attaches `SHA256SUMS` and publishes the release
+once every platform is up. It uses only `actions/checkout`, pinned as in
+`check.yml`, and the runners' `gh`. `deploy/README.md` names the archives.
+Verified here: the workflow parses (three jobs, four platforms), and the smoke
+script starts a local release build and stops it (`READY port=62405
+shards=16`). The workflow itself runs on the first tag; Windows is not built
+yet. No Rust source changed; no ADR (packaging, not architecture).
