@@ -4,6 +4,8 @@ Rust implementation of the reviewed workflow-only FerricStore design. The worksp
 
 The design preserves explicit durable workflow transitions, leases, fencing, retries and workflow queries. It does not port the general Redis-compatible database or replay arbitrary user code.
 
+Values above 64 KiB do not stay in memory. A running Flow's payload, result or error moves to disk once it has waited 2 s, and a finished Flow's values go with it to the cold files, as Elixir keeps values above `hot_cache_max_value_size` (64 KiB) on disk only. Reads are unchanged: inline up to 64 KiB, larger ones reported with their size and read with `FLOW.VALUE.MGET` ([ADR-029](docs/adr/029-big-values-on-disk.md)).
+
 ## Development
 
 Use [the development guide](docs/development.md) for setup and local/CI checks, [architecture enforcement](docs/architecture-enforcement.md) for dependency/module rules and [test infrastructure](docs/testing-infrastructure.md) for source integrity, deterministic helpers and the incomplete workflow-parity gate.

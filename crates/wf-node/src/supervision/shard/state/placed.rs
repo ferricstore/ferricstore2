@@ -102,6 +102,18 @@ const fn index(slot: ValueSlot) -> usize {
     }
 }
 
+/// Whether `slot` is on its way to disk, in a Flow's slots.
+fn sent_in(sent: [bool; 3], slot: ValueSlot) -> bool {
+    sent.get(index(slot)).copied().unwrap_or_default()
+}
+
+/// Marks `slot` on its way to disk, or not, in a Flow's slots.
+fn mark(sent: &mut [bool; 3], slot: ValueSlot, on: bool) {
+    if let Some(flag) = sent.get_mut(index(slot)) {
+        *flag = on;
+    }
+}
+
 /// Whether a Flow's values may go to disk while it stays in memory: a
 /// finished one goes to disk whole, and a schedule's poll reads its
 /// definition every second.
@@ -128,7 +140,7 @@ fn places(record: &WorkflowRecord) -> [Option<OnDisk>; 3] {
 fn unsent(record: &WorkflowRecord, sent: [bool; 3]) -> impl Iterator<Item = (ValueSlot, &[u8])> {
     ValueSlot::ALL
         .into_iter()
-        .filter(move |slot| !sent[index(*slot)])
+        .filter(move |slot| !sent_in(sent, *slot))
         .filter_map(|slot| big(record.value(slot)).map(|bytes| (slot, bytes)))
 }
 
@@ -204,7 +216,7 @@ impl ShardState {
             let placing = &mut self.cold.placing;
             let mut sent = placing.sent.get(&key).copied().unwrap_or_default();
             for (slot, bytes) in unsent(&entry.record, sent) {
-                sent[index(slot)] = true;
+                mark(&mut sent, slot, true);
                 placing.sending = placing.sending.saturating_add(bytes.len());
                 images.push((VALUES, bytes.to_vec()));
                 moving.push((Arc::clone(&key), slot, checksum(bytes), bytes.len()));
@@ -274,7 +286,7 @@ impl ShardState {
         let Some(sent) = placing.sent.get_mut(&moved.key) else {
             return;
         };
-        sent[index(moved.slot)] = false;
+        mark(sent, moved.slot, false);
         if sent.iter().all(|sent| !sent) {
             placing.sent.remove(&moved.key);
         }
