@@ -70663,3 +70663,16 @@ approved owner, `wf-node::supervision`; `tracing` in three runtime
 packages and `tracing-subscriber` in one, both already locked; no new
 format. Platform independent; measured on macOS only.
 
+### Stopping with standard input is a switch (4 Dec)
+
+Review of PR #3 (landed as 907cc51): `FERRICSTORE_STOP_WITH_STDIN` took
+only `true` or `false`, where the node's other on/off settings take
+Elixir's spellings (`1/true/yes/y/on`, `0/false/no/n/off`, ADR-030 step
+2). `settings::stop_with_stdin` now reads it as a switch;
+`settings::report_ignored` moved to `settings/report.rs` to keep
+`settings.rs` under 400 lines. `--client-clock`, a test and parity-probe
+setting, keeps `settings::boolean`. Test (RED first):
+`stop_with_stdin_is_a_switch` did not compile without the reader, and
+`yes` was refused before ("--stop-with-stdin needs true or false"). After:
+the settings tests (11) and the process tests (2) pass.
+

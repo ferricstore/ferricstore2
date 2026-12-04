@@ -40,7 +40,6 @@
 //! does not read are named on standard error at start.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -165,23 +164,6 @@ pub fn boolean(value: Option<&str>, flag: &str) -> Result<bool, String> {
     }
 }
 
-/// Names on standard error the `FERRICSTORE_*` settings the node does not
-/// read, as an Elixir node's configuration carried over may hold.
-pub fn report_ignored(settings: &BTreeMap<String, String>) {
-    let ignored = ignored(settings);
-    if ignored.is_empty() {
-        return;
-    }
-    let mut stderr = std::io::stderr();
-    // A failure to warn does not stop the node.
-    let _reported = write!(
-        stderr,
-        "ferricstore2: these settings are not read by this node: {}",
-        ignored.join(", ")
-    )
-    .and_then(|()| stderr.write_all(b"\n"));
-}
-
 /// The `FERRICSTORE_*` settings among `settings` the node does not read.
 #[must_use]
 pub fn ignored(settings: &BTreeMap<String, String>) -> Vec<String> {
@@ -278,6 +260,15 @@ pub fn access(settings: &BTreeMap<String, String>) -> Result<AccessSettings, Str
         protected_mode: switch(settings, "FERRICSTORE_PROTECTED_MODE", false)?,
         acl_auto_save: switch(settings, "FERRICSTORE_ACL_AUTO_SAVE", false)?,
     })
+}
+
+/// Whether the node stops once its standard input closes
+/// (`supervision::lifeline`), a switch like the others, off unless given.
+///
+/// # Errors
+/// A switch that is not one.
+pub fn stop_with_stdin(settings: &BTreeMap<String, String>) -> Result<bool, String> {
+    switch(settings, "FERRICSTORE_STOP_WITH_STDIN", false)
 }
 
 /// The log's level (ADR-031), `info` unless given.
@@ -391,6 +382,10 @@ fn positive<T: FromStr + PartialOrd + Default>(
         })
         .transpose()
 }
+
+mod report;
+
+pub use report::report_ignored;
 
 #[cfg(test)]
 mod tests;

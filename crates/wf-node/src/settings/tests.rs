@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use super::{
     AccessSettings, FLAGS, Level, TlsSettings, access, advertised_port, connections, ignored,
-    log_level, read, tls,
+    log_level, read, stop_with_stdin, tls,
 };
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -286,5 +286,21 @@ fn the_log_level_is_read_under_elixir_s_name() -> Result<(), String> {
         FLAGS.contains(&("--log-level", "FERRICSTORE_LOG_LEVEL")),
         "a flag over it"
     );
+    Ok(())
+}
+
+/// Stopping with standard input is a switch like the others, under the
+/// spellings Elixir's switches take.
+#[test]
+fn stop_with_stdin_is_a_switch() -> Result<(), String> {
+    assert!(!stop_with_stdin(&given(&[]))?);
+    for (text, on) in [("true", true), ("yes", true), ("1", true), ("off", false)] {
+        assert_eq!(
+            stop_with_stdin(&given(&[("FERRICSTORE_STOP_WITH_STDIN", text)]))?,
+            on,
+            "{text}"
+        );
+    }
+    assert!(stop_with_stdin(&given(&[("FERRICSTORE_STOP_WITH_STDIN", "maybe")])).is_err());
     Ok(())
 }

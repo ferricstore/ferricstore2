@@ -119,10 +119,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         text("FERRICSTORE_CLIENT_CLOCK").as_deref(),
         "--client-clock",
     )?;
-    let stop_with_stdin = settings::boolean(
-        text("FERRICSTORE_STOP_WITH_STDIN").as_deref(),
-        "--stop-with-stdin",
-    )?;
+    let stop_with_stdin = settings::stop_with_stdin(settings)?;
     let access = settings::access(settings)?;
     let defaults = QueueNodeConfig::default();
     let config = QueueNodeConfig {
