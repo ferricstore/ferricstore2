@@ -12,7 +12,8 @@
 //! its definition in memory. A snapshot names the place; a cold image and
 //! a portable image read the bytes back; a logged after-image names the
 //! value the Flow has, which every member and replay holds at that point
-//! of the log.
+//! of the log: in memory, or in the Flow's cold image on a member that
+//! demoted the finished Flow sooner than the leader.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -29,6 +30,9 @@ use wf_storage::cold::{ColdBatch, Location, checksum};
 use super::cold::Answer;
 use super::records::{Placed, PlacedMut};
 use super::{Entry, Key, Map, ShardState, flow_key};
+
+#[cfg(test)]
+mod tests;
 
 /// The cold writer's group for values on disk: the one kept versions use,
 /// whose files roll by size only.
@@ -314,7 +318,9 @@ impl ShardState {
     }
 
     /// The value in `slot` of the Flow under `partition` and `id`, as a
-    /// logged after-image names it.
+    /// logged after-image names it: from its cold image when this member
+    /// has the finished Flow on disk already, since demotion is each
+    /// member's own and the leader may still have held it.
     pub(super) fn current_value(
         &self,
         (partition, id): (&Partition, &[u8]),
@@ -323,7 +329,7 @@ impl ShardState {
         let key = flow_key(partition.clone(), id.to_vec());
         match self.records.get(&key)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => entry.record.value(slot).cloned(),
-            Placed::Cold(_) => None,
+            Placed::Cold(stub) => self.load(stub).ok()?.record.value(slot).cloned(),
         }
     }
 }

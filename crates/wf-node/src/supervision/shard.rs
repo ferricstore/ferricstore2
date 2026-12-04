@@ -252,8 +252,7 @@ fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
                 state: state.clone(),
                 priority: *priority,
             },
-            // Only its type, state and priority matter here, not a value
-            // it names as the Flow's own (ADR-029).
+            // Only its type, state and priority matter (ADR-029).
             Logged::Put { image: bytes, .. } => match image::decode_one_with(
                 bytes,
                 Some(&|_, _| Some(FlowValue::Bytes(Vec::new()))),

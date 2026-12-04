@@ -70373,3 +70373,23 @@ removed or reordered. The ledger re-pins those files' hashes (37 fields)
 and moves 208 assertion lines and texts to where the reformatting put them;
 nothing else in it changes. `cargo progress` passes again with the same
 counts as main: 4,222 linked, 1,681 unmatched, 1,655 unresolved.
+
+Landed by the main thread on top of AUTH (68b43e4), after its review (PR
+#1): an after-image naming the value a Flow has (`4`) failed to apply on a
+member that had the Flow on disk already. Demotion is each member's own:
+a finished Flow becomes a stub at the end of the first round after its
+member's cold writer answered, so a follower (or a member that installed a
+snapshot) may hold a finished Flow cold while the leader, still holding it
+with its payload placed, logs a rewind's after-image naming the payload;
+`current_value` answered `None` for a cold Flow, the apply failed, and
+replay would refuse to open (`NodeError::Replay`). RED first:
+`state::placed::tests::an_after_image_naming_a_value_finds_it_in_a_flow_this_member_has_on_disk`
+(a shard places a running Flow's payload, completes it, encodes the
+after-image a leader still holding it logs, demotes it, then applies that
+after-image) failed with `Err(Unavailable)`. Fix: `current_value` reads a
+cold Flow's value from its cold image, whose values are bytes; nothing
+changes on the common path. A single node's replay cannot meet it (it
+runs no more rounds between two entries than the run that logged them),
+hence the shard-level test. Not changed, noted in the PR: `put_on_disk`
+finds the same value by CRC32 and length, where the record's version
+would be exact.

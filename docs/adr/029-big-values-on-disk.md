@@ -68,7 +68,9 @@ seconds after the creates, and each snapshot copied the backlog again.
   a restore holds the file again; a cold image and a portable image
   (ADR-022) read the bytes back; a logged after-image names "the value the
   Flow has" (`4`), which every member and every replay holds at that point
-  of the log, from the change that set it. A member applying the image
+  of the log, from the change that set it: in memory, or in the Flow's
+  cold image where its member demoted the finished Flow sooner than the
+  leader (demotion is each member's own). A member applying the image
   takes its own copy, in memory or on disk.
 - **Every member moves its own values**, a follower as it applies the
   change that set them, a member installing a snapshot after its install.
