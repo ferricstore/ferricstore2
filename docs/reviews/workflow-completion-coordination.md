@@ -70356,3 +70356,10 @@ the record, in the Flow's fields as phase D keeps its versions'),
 `kept`) and `image::values` (the value tags), and the config field
 `value_disk_after`. No new dependency or thread; the cold writer and its
 files are phase D's.
+
+PR #1 follow-up (4 Dec): CI's panic ratchet (ADR-010) counted three
+indexings of a Flow's slots in `state::placed`; they read and mark through
+`get` and `get_mut` now. The README names values above 64 KiB going to
+disk, as the user asked. The main thread's review finding (an after-image
+naming a value on disk, applied where the Flow is cold) is fixed when it
+lands the PR.
