@@ -1,0 +1,317 @@
+//! Current values above 64 KiB on disk (ADR-029).
+//!
+//! A running Flow's payload, result or error larger than any read returns
+//! inline goes to the cold writer once it has waited in memory for the
+//! node's delay (`value_disk_after`), into the files kept versions use
+//! (ADR-016 phase D): a Flow done sooner takes it to disk once, in its own
+//! image, instead of twice. At most [`MAX_SENDING`] bytes a shard are on
+//! their way at once; the rest wait. Once durable, the record names where it is
+//! ([`FlowValue::OnDisk`]) and the Flow's fields hold its file
+//! ([`Placed`]); reads take the bytes from the file. A finished Flow's
+//! values go to disk inside its own image instead, and a schedule keeps
+//! its definition in memory. A snapshot names the place; a cold image and
+//! a portable image read the bytes back; a logged after-image names the
+//! value the Flow has, which every member and replay holds at that point
+//! of the log.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use wf_application::commands::flow::record::{
+    DEFAULT_PAYLOAD_MAX_BYTES, FlowMeta, Placed as Holds, StoredValue,
+};
+use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
+use wf_application::commands::queue::Partition;
+use wf_domain::workflow::{FlowValue, OnDisk, ValueSlot, WorkflowRecord, WorkflowStatus};
+use wf_storage::cold::{ColdBatch, Location, checksum};
+
+use super::cold::Answer;
+use super::records::{Placed, PlacedMut};
+use super::{Entry, Key, Map, ShardState, flow_key};
+
+/// The cold writer's group for values on disk: the one kept versions use,
+/// whose files roll by size only.
+const VALUES: u64 = u64::MAX;
+
+/// Bytes of values a shard has on their way to disk at most, so a burst
+/// of them waits in the Flows instead of in copies for the writer.
+const MAX_SENDING: usize = 64 * 1024 * 1024;
+
+/// A value handed to the writer, with where it is once durable (`None`
+/// when it was not written).
+pub(super) struct Moving {
+    key: Key,
+    slot: ValueSlot,
+    /// The CRC32 of the bytes written, to find the same value.
+    check: u32,
+    length: usize,
+    location: Option<Location>,
+}
+
+/// A shard's values waiting to go to disk and those on their way.
+pub(super) struct Placing {
+    delay: Duration,
+    /// Flows with a big value in memory, each once, by when it was noted.
+    waiting: VecDeque<(Instant, Key)>,
+    noted: HashSet<Key, foldhash::fast::RandomState>,
+    /// The slots on their way, by Flow, and their bytes.
+    sent: Map<Key, [bool; 3]>,
+    sending: usize,
+}
+
+impl Placing {
+    pub(super) fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            waiting: VecDeque::new(),
+            noted: HashSet::default(),
+            sent: Map::default(),
+            sending: 0,
+        }
+    }
+
+    pub(super) const fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    fn note(&mut self, key: &Key) {
+        if self.noted.insert(Arc::clone(key)) {
+            self.waiting.push_back((Instant::now(), Arc::clone(key)));
+        }
+    }
+
+    /// The next Flow whose wait is over, while there is room on the way.
+    fn next_due(&mut self, now: Instant) -> Option<Key> {
+        let (noted, _) = self.waiting.front()?;
+        if self.sending >= MAX_SENDING || noted.checked_add(self.delay).is_some_and(|due| due > now)
+        {
+            return None;
+        }
+        let (_, key) = self.waiting.pop_front()?;
+        self.noted.remove(&key);
+        Some(key)
+    }
+}
+
+const fn index(slot: ValueSlot) -> usize {
+    match slot {
+        ValueSlot::Payload => 0,
+        ValueSlot::Result => 1,
+        ValueSlot::Error => 2,
+    }
+}
+
+/// Whether a Flow's values may go to disk while it stays in memory: a
+/// finished one goes to disk whole, and a schedule's poll reads its
+/// definition every second.
+fn stays(record: &WorkflowRecord) -> bool {
+    !matches!(
+        record.status(),
+        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+    ) && record.workflow_type() != SCHEDULE_TYPE.as_bytes()
+}
+
+/// A value in memory larger than any read returns inline.
+fn big(value: Option<&FlowValue>) -> Option<&[u8]> {
+    value.and_then(FlowValue::bytes).filter(|bytes| {
+        u64::try_from(bytes.len()).is_ok_and(|length| length > DEFAULT_PAYLOAD_MAX_BYTES)
+    })
+}
+
+/// Where the record's values are on disk, by slot.
+fn places(record: &WorkflowRecord) -> [Option<OnDisk>; 3] {
+    ValueSlot::ALL.map(|slot| record.value(slot).and_then(FlowValue::on_disk))
+}
+
+/// The record's big values in memory not on their way to disk yet.
+fn unsent(record: &WorkflowRecord, sent: [bool; 3]) -> impl Iterator<Item = (ValueSlot, &[u8])> {
+    ValueSlot::ALL
+        .into_iter()
+        .filter(move |slot| !sent[index(*slot)])
+        .filter_map(|slot| big(record.value(slot)).map(|bytes| (slot, bytes)))
+}
+
+/// Puts the value `moved` names on disk at `place` when the record still
+/// holds those bytes, holding the file with what `hold` makes.
+fn put_on_disk(
+    entry: &mut Entry,
+    (moved, place): (&Moving, OnDisk),
+    hold: impl FnOnce() -> (Arc<StoredValue>, FlowMeta),
+) -> bool {
+    let placed = entry
+        .record
+        .put_on_disk(moved.slot, place, |bytes| checksum(bytes) == moved.check);
+    if placed {
+        let (stored, defaults) = hold();
+        entry
+            .meta
+            .get_or_insert_with(|| Box::new(defaults))
+            .placed
+            .set(index(moved.slot), stored);
+    }
+    placed
+}
+
+/// Gives `entry` the holds in `from` of the values its record still has on
+/// disk where they were; the rest go when `from` does.
+pub(super) fn carry(entry: &mut Entry, mut from: Holds, defaults: impl FnOnce() -> FlowMeta) {
+    from.keep(places(&entry.record));
+    if from.is_empty() {
+        return;
+    }
+    let meta = entry.meta.get_or_insert_with(|| Box::new(defaults()));
+    for slot in ValueSlot::ALL {
+        if let Some(place) = entry.record.value(slot).and_then(FlowValue::on_disk)
+            && let Some(stored) = from.take(index(slot), place)
+        {
+            meta.placed.set(index(slot), stored);
+        }
+    }
+}
+
+impl ShardState {
+    /// Before a Flow is stored: drops the holds of values it no longer has
+    /// on disk, and notes it when a big value may go there.
+    pub(super) fn note_values(&mut self, key: &Key, entry: &mut Entry) {
+        if let Some(meta) = entry.meta.as_deref_mut()
+            && !meta.placed.is_empty()
+        {
+            meta.placed.keep(places(&entry.record));
+        }
+        let record = &entry.record;
+        if ValueSlot::ALL
+            .iter()
+            .any(|slot| big(record.value(*slot)).is_some())
+            && stays(record)
+        {
+            self.cold.placing.note(key);
+        }
+    }
+
+    /// Hands the big values that waited long enough to the cold writer.
+    pub(super) fn place(&mut self) {
+        let now = Instant::now();
+        let mut images = Vec::new();
+        let mut moving = Vec::new();
+        while let Some(key) = self.cold.placing.next_due(now) {
+            let Some(Placed::Hot(entry)) = self.records.get(&*key) else {
+                continue;
+            };
+            if !stays(&entry.record) {
+                continue;
+            }
+            let placing = &mut self.cold.placing;
+            let mut sent = placing.sent.get(&key).copied().unwrap_or_default();
+            for (slot, bytes) in unsent(&entry.record, sent) {
+                sent[index(slot)] = true;
+                placing.sending = placing.sending.saturating_add(bytes.len());
+                images.push((VALUES, bytes.to_vec()));
+                moving.push((Arc::clone(&key), slot, checksum(bytes), bytes.len()));
+            }
+            if sent.iter().any(|sent| *sent) {
+                placing.sent.insert(key, sent);
+            }
+        }
+        if images.is_empty() {
+            return;
+        }
+        let sender = self.cold.acks.0.clone();
+        self.cold.in_flight = self.cold.in_flight.saturating_add(1);
+        self.cold.queue.send(ColdBatch {
+            images,
+            done: Box::new(move |result| {
+                // Not written: the values stay in memory.
+                let mut locations = result.map(Vec::into_iter).ok();
+                let moved = moving
+                    .into_iter()
+                    .map(|(key, slot, check, length)| Moving {
+                        key,
+                        slot,
+                        check,
+                        length,
+                        location: locations.as_mut().and_then(Iterator::next),
+                    })
+                    .collect();
+                // A stopped shard no longer needs its answer.
+                drop(sender.send(Answer::Placed(moved)));
+            }),
+        });
+    }
+
+    /// Turns values whose bytes are durable into places on disk; a value
+    /// no longer held as it was gives its hold back.
+    pub(super) fn settle_placed(&mut self, moved: Vec<Moving>) {
+        let defaults = self.defaults();
+        for moved in moved {
+            self.answered_placed(&moved);
+            let Some(location) = moved.location else {
+                continue;
+            };
+            let place = OnDisk {
+                file: location.file,
+                offset: location.offset,
+                length: location.length,
+            };
+            let files = Arc::clone(&self.cold.files);
+            let placed = match self.records.get_mut(&*moved.key) {
+                Some(PlacedMut::Hot(entry)) => put_on_disk(entry, (&moved, place), || {
+                    let stored = StoredValue::new((place.file, place.offset, place.length), files);
+                    (Arc::new(stored), defaults.clone())
+                }),
+                _ => false,
+            };
+            if !placed {
+                drop(self.cold.store.release(location.file, 1));
+            }
+        }
+    }
+
+    /// A value handed to the writer is no longer on its way.
+    fn answered_placed(&mut self, moved: &Moving) {
+        let placing = &mut self.cold.placing;
+        placing.sending = placing.sending.saturating_sub(moved.length);
+        let Some(sent) = placing.sent.get_mut(&moved.key) else {
+            return;
+        };
+        sent[index(moved.slot)] = false;
+        if sent.iter().all(|sent| !sent) {
+            placing.sent.remove(&moved.key);
+        }
+    }
+
+    /// Holds the files of the values a Flow restored from a snapshot has on
+    /// disk, as their places name them.
+    pub(super) fn hold_placed(&self, record: &WorkflowRecord, meta: &mut Option<Box<FlowMeta>>) {
+        let places = places(record);
+        if places.iter().all(Option::is_none) {
+            return;
+        }
+        let defaults = self.defaults();
+        let meta = meta.get_or_insert_with(|| Box::new(defaults));
+        for (slot, place) in places.into_iter().enumerate() {
+            if let Some(place) = place {
+                self.cold.store.hold(place.file, 1);
+                let stored = StoredValue::new(
+                    (place.file, place.offset, place.length),
+                    Arc::clone(&self.cold.files),
+                );
+                meta.placed.set(slot, Arc::new(stored));
+            }
+        }
+    }
+
+    /// The value in `slot` of the Flow under `partition` and `id`, as a
+    /// logged after-image names it.
+    pub(super) fn current_value(
+        &self,
+        (partition, id): (&Partition, &[u8]),
+        slot: ValueSlot,
+    ) -> Option<FlowValue> {
+        let key = flow_key(partition.clone(), id.to_vec());
+        match self.records.get(&key)? {
+            Placed::Hot(entry) | Placed::Warm(entry, _) => entry.record.value(slot).cloned(),
+            Placed::Cold(_) => None,
+        }
+    }
+}

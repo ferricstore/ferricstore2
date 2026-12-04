@@ -30,6 +30,7 @@ impl ShardState {
             self.answered(answer);
         }
         self.spill();
+        self.place();
         let demoted = std::mem::take(&mut self.cold.demote);
         let mut images = Vec::new();
         let mut pending = Vec::new();
@@ -90,6 +91,7 @@ impl ShardState {
         match answer {
             Answer::Cold(acks) => self.settle(acks),
             Answer::Kept(moved) => self.settle_kept(moved),
+            Answer::Placed(moved) => self.settle_placed(moved),
         }
     }
 

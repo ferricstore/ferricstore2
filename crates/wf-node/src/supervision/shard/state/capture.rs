@@ -126,7 +126,9 @@ impl ShardState {
     /// Stores a record from a snapshot image, indexed like any other.
     pub(crate) fn restore(&mut self, restored: Restored) {
         let key = flow_key(restored.partition, restored.id);
-        let meta = restored.meta.map(Box::new);
+        let mut meta = restored.meta.map(Box::new);
+        // A snapshot names where values on disk are (ADR-029).
+        self.hold_placed(&restored.record, &mut meta);
         match restored.history {
             Some(events) => {
                 let cap = meta

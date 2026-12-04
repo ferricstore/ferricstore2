@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use wf_application::commands::flow::record::{RetainedKey, ValueFiles};
 use wf_application::commands::queue::ServiceError;
@@ -103,11 +104,12 @@ impl Deref for Seen<'_> {
 pub(super) enum Answer {
     Cold(Vec<Ack>),
     Kept(Vec<Moved>),
+    Placed(Vec<super::placed::Moving>),
 }
 
 /// The cold store and writer, and the bytes of kept versions a running
 /// Flow keeps in memory before they go to disk (ADR-016 phase D).
-pub(crate) type Handles = (Arc<ColdStore>, Arc<ColdQueue>, u64);
+pub(crate) type Handles = (Arc<ColdStore>, Arc<ColdQueue>, (u64, Duration));
 
 /// One shard's link to the cold files and the Flows of this round to move
 /// or restore.
@@ -127,6 +129,8 @@ pub(super) struct Cold {
     pub(super) moving: Map<Key, BTreeSet<RetainedKey>>,
     /// Flows that turned terminal this round.
     pub(super) demote: Vec<Key>,
+    /// Values to put on disk (ADR-029).
+    pub(super) placing: super::placed::Placing,
     /// One shared copy of each type and state name.
     names: names::Names,
     /// Stubs for snapshots to write once (ADR-021).
@@ -140,11 +144,11 @@ impl Cold {
         (
             Arc::clone(&self.store),
             Arc::clone(&self.queue),
-            self.budget,
+            (self.budget, self.placing.delay()),
         )
     }
 
-    pub(super) fn new((store, queue, budget): Handles) -> Self {
+    pub(super) fn new((store, queue, (budget, delay)): Handles) -> Self {
         Self {
             files: Arc::new(Files(Arc::clone(&store))),
             store,
@@ -155,6 +159,7 @@ impl Cold {
             kept: Vec::new(),
             moving: Map::default(),
             demote: Vec::new(),
+            placing: super::placed::Placing::new(delay),
             names: names::Names::default(),
             listed: listed::Listed::default(),
         }

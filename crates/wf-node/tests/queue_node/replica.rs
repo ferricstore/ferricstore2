@@ -25,6 +25,8 @@ pub(super) fn config() -> QueueNodeConfig {
         // Replaced payloads go to disk, so an image carries them from there
         // (ADR-016 phase D).
         kept_memory_bytes: 0,
+        // Big values go to disk at the end of their round (ADR-029).
+        value_disk_after: std::time::Duration::ZERO,
         ..QueueNodeConfig::default()
     }
 }
@@ -50,7 +52,7 @@ pub(super) fn open_as(
 
 /// Opens member `id`; a follower snapshots every `snapshot_every` entries
 /// and keeps no log behind its snapshot.
-fn open_with(
+pub(super) fn open_with(
     path: &Path,
     id: u64,
     peers: &BTreeMap<u64, SocketAddr>,

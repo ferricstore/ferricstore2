@@ -40,7 +40,7 @@ fn field(term: &Term, key: &str) -> Term {
     term.get(key.as_bytes()).cloned().unwrap_or(Term::Nil)
 }
 
-fn cold_bytes(path: &Path) -> TestResult<u64> {
+pub(super) fn cold_bytes(path: &Path) -> TestResult<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(path.join("cold"))? {
         total += entry?.metadata()?.len();
@@ -48,7 +48,7 @@ fn cold_bytes(path: &Path) -> TestResult<u64> {
     Ok(total)
 }
 
-fn cold_files(path: &Path) -> TestResult<Vec<std::ffi::OsString>> {
+pub(super) fn cold_files(path: &Path) -> TestResult<Vec<std::ffi::OsString>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(path.join("cold"))? {
         names.push(entry?.file_name());
@@ -57,7 +57,7 @@ fn cold_files(path: &Path) -> TestResult<Vec<std::ffi::OsString>> {
 }
 
 /// Bytes in the cold files not among `before`.
-fn new_cold_bytes(path: &Path, before: &[std::ffi::OsString]) -> TestResult<u64> {
+pub(super) fn new_cold_bytes(path: &Path, before: &[std::ffi::OsString]) -> TestResult<u64> {
     let mut total = 0;
     for entry in std::fs::read_dir(path.join("cold"))? {
         let entry = entry?;
@@ -69,7 +69,7 @@ fn new_cold_bytes(path: &Path, before: &[std::ffi::OsString]) -> TestResult<u64>
 }
 
 /// Every snapshot file's bytes.
-fn snapshot_bytes(path: &Path) -> TestResult<Vec<u8>> {
+pub(super) fn snapshot_bytes(path: &Path) -> TestResult<Vec<u8>> {
     let mut bytes = Vec::new();
     for entry in std::fs::read_dir(path.join("snapshots"))? {
         bytes.extend(std::fs::read(entry?.path())?);
@@ -79,7 +79,7 @@ fn snapshot_bytes(path: &Path) -> TestResult<Vec<u8>> {
 
 /// Waits until the cold files hold at least `bytes`, then for the shard
 /// to take the writer's answer.
-fn wait_for_cold(path: &Path, bytes: u64) -> TestResult {
+pub(super) fn wait_for_cold(path: &Path, bytes: u64) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(10);
     while cold_bytes(path)? < bytes {
         if Instant::now() > deadline {

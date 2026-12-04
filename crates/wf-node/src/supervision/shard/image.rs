@@ -16,13 +16,15 @@ pub(crate) mod listed;
 mod meta;
 mod one;
 mod stored;
+mod values;
 
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
 pub(crate) use meta::{Kept, kept_bytes, value_bytes};
 pub(crate) use one::{
-    SHARED as SHARED_PAYLOAD, decode_one, encode_one, payload_split, with_payload,
+    SHARED as SHARED_PAYLOAD, decode_one, decode_one_with, encode_one, payload_split, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
+pub(crate) use values::Current;
 
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::record::FlowMeta;
@@ -31,7 +33,7 @@ use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
-use wf_domain::workflow::{FlowValue, WorkflowRecord};
+use wf_domain::workflow::{ValueSlot, WorkflowRecord};
 use wf_storage::cold::Location;
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
@@ -103,12 +105,7 @@ pub(crate) fn encode_record(
         }
     }
     for value in [record.payload(), record.result(), record.error()] {
-        // A value on disk cannot be imaged yet (ADR-029).
-        let bytes = match value {
-            None => None,
-            Some(value) => Some(value.bytes()?),
-        };
-        optional_bin(out, bytes)?;
+        values::encode(out, value, kept)?;
     }
     let (kind, version, fence) = record.latest_event_witness();
     out.push(u8::try_from(KINDS.iter().position(|known| *known == kind)?).ok()?);
@@ -139,7 +136,13 @@ pub(crate) type Parts<'a> = (
     Option<&'a [HistoryEvent]>,
 );
 
-fn decode_record(reader: &mut Reader<'_>, limits: AdmissionLimits) -> Result<Restored, Malformed> {
+/// Reads one record; one a logged after-image names its values in takes
+/// them from `current`.
+fn decode_record(
+    reader: &mut Reader<'_>,
+    limits: AdmissionLimits,
+    current: Option<Current<'_>>,
+) -> Result<Restored, Malformed> {
     let partition = Partition::parse(reader.bin()?);
     let id = reader.bin()?.to_vec();
     let priority = reader.u8()?;
@@ -163,9 +166,10 @@ fn decode_record(reader: &mut Reader<'_>, limits: AdmissionLimits) -> Result<Res
         }),
         _ => return Err(Malformed),
     };
-    let payload = reader.optional_bin()?.map(FlowValue::Bytes);
-    let result = reader.optional_bin()?.map(FlowValue::Bytes);
-    let error = reader.optional_bin()?.map(FlowValue::Bytes);
+    let key = (&partition, id.as_slice());
+    let payload = values::decode(reader, (key, ValueSlot::Payload), current)?;
+    let result = values::decode(reader, (key, ValueSlot::Result), current)?;
+    let error = values::decode(reader, (key, ValueSlot::Error), current)?;
     let latest_kind = *KINDS.get(usize::from(reader.u8()?)).ok_or(Malformed)?;
     let latest_version = reader.u64()?;
     let latest_fence = Fence::new(reader.u64()?);
@@ -222,7 +226,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Image> {
     let count = reader.u64().ok()?;
     let mut records = Vec::new();
     for _ in 0..count {
-        records.push(decode_record(&mut reader, limits).ok()?);
+        records.push(decode_record(&mut reader, limits, None).ok()?);
     }
     let blocks::Head {
         shared,

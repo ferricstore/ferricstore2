@@ -14,6 +14,22 @@ pub struct OnDisk {
     pub length: u32,
 }
 
+/// Which of a record's values: its payload, result or error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueSlot {
+    /// The payload.
+    Payload,
+    /// The successful result.
+    Result,
+    /// The error.
+    Error,
+}
+
+impl ValueSlot {
+    /// Every slot, in the order images write them.
+    pub const ALL: [Self; 3] = [Self::Payload, Self::Result, Self::Error];
+}
+
 /// A payload, result or error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowValue {
