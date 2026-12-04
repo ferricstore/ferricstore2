@@ -5,7 +5,7 @@ worker_port_module = "client"
 worker_wire_modules = ["client::http", "client::tcp"]
 # ADR-010: runtime effect owners. Test sources and tooling packages are exempt.
 filesystem_packages = ["wf-storage"]
-durable_sync_modules = ["wf-storage::cold", "wf-storage::log::store", "wf-storage::log::group", "wf-storage::state::redb::store", "wf-storage::state::redb::snapshot::stage", "wf-storage::snapshot::files"]
+durable_sync_modules = ["wf-storage::acl_file", "wf-storage::cold", "wf-storage::log::store", "wf-storage::log::group", "wf-storage::state::redb::store", "wf-storage::state::redb::snapshot::stage", "wf-storage::snapshot::files"]
 # ADR-011: the group log writer thread.
 # ADR-018: the entry log's durability notifier.
 thread_owner_modules = ["wf-storage::log::group::writer", "wf-storage::log::entries::notifier", "wf-storage::cold::queue", "wf-node::supervision"]
@@ -48,7 +48,7 @@ external_normal = [
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports"]
 dev = ["wf-test-support"]
-modules = { log = true, state = true, transaction = true, snapshot = true, blob = true, cold = true }
+modules = { log = true, state = true, transaction = true, snapshot = true, blob = true, cold = true, acl_file = true }
 external_normal = [
   # ADR-015: group log block checksums.
   { name = "crc32fast", version = "=1.5.5", features = ["std"], default_features = false },

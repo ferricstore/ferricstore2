@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod acl_file;
 pub mod blob;
 pub mod cold;
 pub mod log;

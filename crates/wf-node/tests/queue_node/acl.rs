@@ -3,12 +3,15 @@
 //! and a hash Elixir made checks here; users survive a restart; `default`
 //! cannot be removed.
 
+use std::path::Path;
+use std::time::{Duration, Instant};
 use wf_application::authorization::AccessService;
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
-use wf_node::composition::QueueNode;
 
-use super::{TestResult, call, directory, open};
+use wf_node::composition::{QueueNode, QueueNodeConfig};
+
+use super::{TestResult, call, directory, open, open_with};
 
 /// `secret` hashed as Elixir's `Acl.Password.hash/1` hashes it, with a
 /// fixed salt (Python's `hashlib.pbkdf2_hmac`).
@@ -112,5 +115,149 @@ fn a_user_without_a_password_signs_in_with_any() -> TestResult {
     acl(&node, &["SETUSER", "carol", "off"])??;
     assert!(!authenticates(&node, "carol", "anything")?);
     assert!(!authenticates(&node, "nobody", "anything")?);
+    Ok(())
+}
+
+/// The text a refused `ACL` subcommand answers with.
+fn refusal(node: &QueueNode, args: &[&str]) -> TestResult<String> {
+    match acl(node, args)? {
+        Ok(term) => Err(format!("{args:?} answered {term:?}").into()),
+        Err(error) => Ok(error.to_string()),
+    }
+}
+
+fn write_acl_file(path: &Path, contents: &str) -> TestResult {
+    std::fs::write(path.join("acl.conf"), contents)?;
+    Ok(())
+}
+
+#[test]
+fn acl_save_writes_acl_conf_and_load_replaces_the_users_with_it() -> TestResult {
+    // Elixir's `ACL SAVE` and `ACL LOAD`: `<data dir>/acl.conf`, a user a
+    // line as `ACL LIST` shows it, comments skipped; a load is logged, so
+    // it survives a restart.
+    let path = directory("acl-save-load")?;
+    let node = open(&path, 4)?;
+    acl(
+        &node,
+        &["SETUSER", "alice", "on", ">secret", "+@flow", "~*"],
+    )??;
+    assert_eq!(acl(&node, &["SAVE"])??, Term::text("OK"));
+    let saved = std::fs::read_to_string(path.join("acl.conf"))?;
+    assert!(
+        saved.lines().any(
+            |line| line.starts_with("user alice on #pbkdf2-sha256$100000$")
+                && line.contains(" ~* resetchannels ")
+                && line.contains(" +flow.create ")
+        ),
+        "{saved}"
+    );
+    assert!(
+        saved
+            .lines()
+            .any(|line| line == "user default on nopass ~* &* +@all"),
+        "{saved}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path.join("acl.conf"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "password hashes stay the owner's");
+    }
+    write_acl_file(
+        &path,
+        &format!(
+            "# FerricStore ACL configuration\n# FerricStore ACL auth epoch 3\n\n\
+             # FerricStore ACL user auth epoch ZGVmYXVsdA 0\nuser default on nopass ~* &* +@all\n\n\
+             # FerricStore ACL user auth epoch Ym9i 2\nuser bob on #{ELIXIR_HASH} ~* +@all\n"
+        ),
+    )?;
+    assert_eq!(acl(&node, &["LOAD"])??, Term::text("OK"));
+    assert_eq!(
+        node.user(b"alice"),
+        None,
+        "a user the file does not name goes"
+    );
+    assert!(authenticates(&node, "bob", "secret")?);
+    drop(node);
+    let node = open(&path, 4)?;
+    assert!(
+        authenticates(&node, "bob", "secret")?,
+        "the load was logged"
+    );
+    assert_eq!(node.user(b"alice"), None);
+    Ok(())
+}
+
+#[test]
+fn acl_load_is_all_or_nothing() -> TestResult {
+    // Elixir validates every line first and keeps the users on a refusal.
+    let path = directory("acl-load-refused")?;
+    let node = open(&path, 4)?;
+    assert_eq!(
+        refusal(&node, &["LOAD"])?,
+        "ERR There is no ACL file to load"
+    );
+    acl(&node, &["SETUSER", "alice", "on", ">secret", "+@all", "~*"])??;
+    for (contents, refused) in [
+        (
+            "user bob on nopass ~* +@all\n",
+            "ERR ACL file must contain a 'default' user definition",
+        ),
+        (
+            "user default on nopass ~* +@all\nuser bob on >secret\n",
+            "ERR Invalid ACL line 2: plaintext passwords (>) are not allowed in ACL files, use #<hash>",
+        ),
+        (
+            "user default on nopass ~* +@all\nuser default off\n",
+            "ERR Invalid ACL line 2: duplicate user 'default'",
+        ),
+        (
+            "user default on nopass ~* +@all\nmember bob\n",
+            "ERR Invalid ACL line 2: expected 'user <username> <rules...>'",
+        ),
+    ] {
+        write_acl_file(&path, contents)?;
+        assert_eq!(refusal(&node, &["LOAD"])?, refused, "{contents:?}");
+        assert!(
+            node.user(b"alice").is_some(),
+            "nothing changed: {contents:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn with_auto_save_a_change_writes_acl_conf() -> TestResult {
+    // Elixir's `FERRICSTORE_ACL_AUTO_SAVE`: off by default.
+    let path = directory("acl-auto-save")?;
+    let node = open_with(
+        &path,
+        QueueNodeConfig {
+            shards: 4,
+            acl_auto_save: true,
+            ..QueueNodeConfig::default()
+        },
+    )?;
+    acl(&node, &["SETUSER", "carol", "on", "nopass", "+@all", "~*"])??;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let saved = std::fs::read_to_string(path.join("acl.conf")).unwrap_or_default();
+        if saved.lines().any(|line| line.starts_with("user carol on")) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no acl.conf naming carol: {saved:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let off = directory("acl-no-auto-save")?;
+    let node = open(&off, 4)?;
+    acl(&node, &["SETUSER", "carol", "on", "nopass", "+@all", "~*"])??;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!off.join("acl.conf").exists(), "off by default");
     Ok(())
 }

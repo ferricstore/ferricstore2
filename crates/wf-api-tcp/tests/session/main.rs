@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use wf_api_tcp::session::{Connections, Endpoint, InFlight, ServerInfo, serve};
+use wf_api_tcp::session::{ClientRules, Connections, Endpoint, InFlight, ServerInfo, serve};
 use wf_application::commands::flow::effect::denial::Denial;
 use wf_application::commands::flow::{FlowCommand, FlowService, NodeService, Term};
 use wf_application::commands::queue::{
@@ -328,6 +328,38 @@ fn listening(
     members: BTreeMap<u64, Endpoint>,
     connections: Connections,
 ) -> TestResult<Running> {
+    serving_as(service, |port| ServerInfo {
+        client_clock,
+        in_flight,
+        members,
+        connections,
+        ..info(port)
+    })
+}
+
+/// The test node listening on `port`, with every setting at its default.
+fn info(port: u16) -> ServerInfo {
+    ServerInfo {
+        node: "test-node".into(),
+        host: "127.0.0.1".into(),
+        port,
+        shard_count: 4,
+        client_clock: false,
+        in_flight: InFlight::default(),
+        members: BTreeMap::new(),
+        connections: Connections::default(),
+        health: false,
+        tls_port: None,
+        clients: ClientRules::default(),
+    }
+}
+
+/// Serves `service` on a loopback port, as `info` describes it once the
+/// port is known.
+fn serving_as(
+    service: Arc<dyn NodeService>,
+    info: impl FnOnce(u16) -> ServerInfo,
+) -> TestResult<Running> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_io()
@@ -335,20 +367,7 @@ fn listening(
         .build()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address = listener.local_addr()?;
-    let info = ServerInfo {
-        node: "test-node".into(),
-        host: "127.0.0.1".into(),
-        port: address.port(),
-        shard_count: 4,
-        client_clock,
-        in_flight,
-        members,
-        connections,
-        health: false,
-        tls_port: None,
-        require_tls: false,
-    };
-    runtime.spawn(serve(listener, service, Arc::new(info)));
+    runtime.spawn(serve(listener, service, Arc::new(info(address.port()))));
     Ok(Running {
         _runtime: runtime,
         address,

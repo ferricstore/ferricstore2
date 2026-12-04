@@ -70,11 +70,11 @@ fn create(
 /// A change to one user on shard 0 (ADR-030), answered once durable.
 fn user(
     state: &mut ShardState,
-    (name, change): (&[u8], state::UserChange),
+    change: state::UserChange,
     logged: &mut Vec<Logged>,
     done: Done<wf_application::commands::flow::Term>,
 ) -> Finish {
-    let (result, change) = state.user_command(name, change);
+    let (result, change) = state.user_command(change);
     logged.extend(change);
     Box::new(move |durable| done(durable.and(result)))
 }
@@ -260,7 +260,7 @@ pub(super) fn handle(
         Request::Schedule { op, done } => schedule(state, (op, now), logged, done),
         Request::Read { read, done } => tally(state, now, &read, done),
         Request::GovernanceList { command, done } => governance_list(state, now, &command, done),
-        Request::User { name, change, done } => user(state, (&name, change), logged, done),
+        Request::User { change, done } => user(state, change, logged, done),
         Request::Policy { command, done } => {
             let (result, change) = state.policy_command(command);
             logged.extend(change);

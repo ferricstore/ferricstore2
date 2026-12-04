@@ -60,8 +60,18 @@ pub struct ServerInfo {
     pub health: bool,
     /// The advertised TLS port, when the node serves TLS (ADR-028).
     pub tls_port: Option<u16>,
-    /// Whether the plain port refuses every connection (ADR-028).
+    /// Which clients the listener turns away.
+    pub clients: ClientRules,
+}
+
+/// Which clients the listener turns away (ADR-028, ADR-030).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientRules {
+    /// The plain port refuses every connection (ADR-028).
     pub require_tls: bool,
+    /// Clients on other hosts are turned away while no user has a password
+    /// (Elixir's protected mode; ADR-030).
+    pub protected_mode: bool,
 }
 
 /// The listener's guards, as Elixir's `maxclients`,
@@ -233,7 +243,7 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         tokio::spawn(async move {
             match tls {
                 Some(tls) => secured(stream, &tls, context).await,
-                None if context.info.require_tls => refuse_plaintext(stream).await,
+                None if context.info.clients.require_tls => refuse_plaintext(stream).await,
                 None => {
                     let (reader, writer) = stream.into_split();
                     connection::run(reader, writer, context).await;
@@ -257,6 +267,15 @@ async fn secured(stream: TcpStream, tls: &Tls, context: dispatch::Context) {
 /// Tells a plaintext client TLS is required, as Elixir does (an error on
 /// lane 0, opcode 0 and request 0), and closes its connection.
 async fn refuse_plaintext(mut stream: TcpStream) {
+    if let Some(out) = refusal("ERR TLS required: plaintext connections are not permitted") {
+        // The connection closes either way.
+        let _sent = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;
+    }
+}
+
+/// The frame a connection refused before its first request gets: an error
+/// on lane 0, opcode 0 and request 0, as Elixir sends it.
+fn refusal(text: &str) -> Option<Vec<u8>> {
     let header = frame::Header {
         flags: 0,
         lane: 0,
@@ -265,14 +284,7 @@ async fn refuse_plaintext(mut stream: TcpStream) {
         body_len: 0,
     };
     let mut out = Vec::new();
-    let refused = response::error(
-        response::STATUS_ERROR,
-        "ERR TLS required: plaintext connections are not permitted",
-    );
-    if let Ok(body) = refused
-        && header.encode_response(0, &body, &mut out).is_ok()
-    {
-        // The connection closes either way.
-        let _sent = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;
-    }
+    let body = response::error(response::STATUS_ERROR, text).ok()?;
+    header.encode_response(0, &body, &mut out).ok()?;
+    Some(out)
 }

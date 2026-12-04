@@ -22,6 +22,9 @@ use super::connection::ReplyTo;
 use super::dispatch::Context;
 use super::generic;
 
+#[cfg(test)]
+mod tests;
+
 /// Attempts a client address may make for one user in a window.
 const MAX_ATTEMPTS: u32 = 10;
 /// The window attempts count in.
@@ -73,6 +76,18 @@ impl Limiter {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(peer, user.to_vec()));
     }
+}
+
+/// What protected mode tells a client it turns away, in Elixir's words.
+pub(super) const PROTECTED: &str = "DENIED FerricStore is running in protected mode because \
+     protected mode is enabled and no password is configured for the default user. Connections \
+     are only accepted from localhost.";
+
+/// Whether protected mode turns `peer` away: it is on, the client is on
+/// another host, and no enabled user has a password (`auth_required` as
+/// the connection opened; Elixir's `check_protected_mode`).
+pub(super) fn protected_refuses(protected: bool, peer: IpAddr, auth_required: bool) -> bool {
+    protected && !peer.to_canonical().is_loopback() && !auth_required
 }
 
 /// The username and password of an `AUTH` frame, opcode or text; `None`

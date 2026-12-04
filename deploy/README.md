@@ -3,7 +3,7 @@
 A node runs alone or as one member of a replicated group (three members
 survive the loss of one). Every setting is a `FERRICSTORE_*` environment
 variable, and each has a flag that overrides it (the table at the top of
-`crates/wf-node/src/main.rs` lists them).
+`crates/wf-node/src/settings.rs` lists them).
 
 ## One node
 
@@ -136,6 +136,11 @@ the URL (`ferric://alice:secret@host:6388`). To require a password of
 everyone, give `default` one or turn it off
 (`ACL SETUSER default off`), as `default` without a password signs in
 with any. Users are replicated through the group and survive restarts.
+`ACL SAVE` writes them to `acl.conf` in the data directory, in Elixir's
+format, and `ACL LOAD` replaces them with that file's, all or nothing;
+`FERRICSTORE_ACL_AUTO_SAVE=true` saves after every change.
+`FERRICSTORE_PROTECTED_MODE=true` turns clients on other hosts away while
+no user has a password (off by default, on in Elixir).
 Pair passwords with TLS: `AUTH` sends the password as the client typed
 it. Key patterns other than `~*` are refused until the node matches
 them.

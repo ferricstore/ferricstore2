@@ -1,6 +1,7 @@
 //! Starting the threads both node modes share (ADR-011, ADR-018): the
 //! waiter thread, one thread per shard and the router over them.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
@@ -27,7 +28,7 @@ pub(crate) struct Started {
 impl Started {
     pub(crate) fn new(
         mut states: Vec<ShardState>,
-        config: &QueueNodeConfig,
+        (config, directory): (&QueueNodeConfig, &Path),
         sink: Sink,
         role: Role,
     ) -> Result<Self, NodeError> {
@@ -77,8 +78,11 @@ impl Started {
             poisoned,
             claim_turn: std::sync::atomic::AtomicUsize::new(0),
             reader: OnceLock::new(),
-            access: super::access::Access::new(users, passwords),
+            access: super::access::Access::new(users, passwords, directory.to_path_buf()),
         });
+        if config.acl_auto_save {
+            router.access.save_on_change();
+        }
         let _set = release_router.set(Arc::downgrade(&router));
         Ok(Self {
             router,

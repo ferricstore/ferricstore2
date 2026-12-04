@@ -7,8 +7,9 @@
 //! changed, and lets a node that never stored a user skip the lock.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use super::session::{Credential, Session};
 use super::user::User;
@@ -62,17 +63,41 @@ impl Catalog {
     }
 }
 
+/// What runs after every change: a node saving the users' file.
+struct Hook(Box<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for Hook {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Hook")
+    }
+}
+
 /// The node-wide view of the users.
 #[derive(Debug, Default)]
 pub struct Users {
     catalog: RwLock<Catalog>,
     /// Changes made, counted under the write lock; 0 while none was.
     changes: AtomicU64,
+    hook: OnceLock<Hook>,
 }
 
 impl Users {
     fn read(&self) -> RwLockReadGuard<'_, Catalog> {
         self.catalog.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `hook` after every later change, once its lock is let go (a
+    /// node saving the users' file, Elixir's auto-save); a second is
+    /// ignored.
+    pub fn on_change(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        // A view keeps its first hook.
+        let _kept = self.hook.set(Hook(hook));
+    }
+
+    fn changed(&self) {
+        if let Some(Hook(hook)) = self.hook.get() {
+            hook();
+        }
     }
 
     /// Keeps `user` under `name`, or removes `name` for `None`.
@@ -88,6 +113,8 @@ impl Users {
             }
         }
         self.changes.fetch_add(1, Ordering::AcqRel);
+        drop(catalog);
+        self.changed();
     }
 
     /// Keeps exactly `users`, as a snapshot install leaves them; a user
@@ -101,12 +128,30 @@ impl Users {
         }
         catalog.users = fresh;
         self.changes.fetch_add(1, Ordering::AcqRel);
+        drop(catalog);
+        self.changed();
     }
 
     /// The user `name`; `default` is the default user until changed.
     #[must_use]
     pub fn get(&self, name: &[u8]) -> Option<User> {
         self.read().kept(name).map(|(user, _)| user.clone())
+    }
+
+    /// Every user, `default` among them, by name.
+    #[must_use]
+    pub fn all(&self) -> Vec<(Vec<u8>, User)> {
+        let catalog = self.read();
+        let mut all: Vec<(Vec<u8>, User)> = catalog
+            .users
+            .iter()
+            .map(|(name, kept)| (name.clone(), kept.user.clone()))
+            .collect();
+        if !catalog.users.contains_key(b"default".as_slice()) {
+            all.push((b"default".to_vec(), User::default_user()));
+        }
+        all.sort_by(|left, right| left.0.cmp(&right.0));
+        all
     }
 
     /// Every user's name, `default` among them.

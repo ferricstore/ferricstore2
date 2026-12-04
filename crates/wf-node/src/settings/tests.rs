@@ -5,7 +5,9 @@ use wf_api_tcp::session::{Connections, InFlight};
 
 use std::path::PathBuf;
 
-use super::{TlsSettings, advertised_port, connections, ignored, read, tls};
+use super::{
+    AccessSettings, TlsSettings, access, advertised_port, connections, ignored, read, tls,
+};
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -198,8 +200,8 @@ fn tls_asked_for_in_part_is_refused() {
             "FERRICSTORE_REQUIRE_TLS needs FERRICSTORE_NATIVE_TLS_PORT",
         ),
         (
-            vec![port, cert, key, ("FERRICSTORE_REQUIRE_TLS", "yes")],
-            "FERRICSTORE_REQUIRE_TLS needs true or false, not \"yes\"",
+            vec![port, cert, key, ("FERRICSTORE_REQUIRE_TLS", "maybe")],
+            "FERRICSTORE_REQUIRE_TLS must be a boolean: true/false, 1/0, yes/no, or on/off",
         ),
     ] {
         assert_eq!(
@@ -208,4 +210,63 @@ fn tls_asked_for_in_part_is_refused() {
             "{settings:?}"
         );
     }
+}
+
+/// Protected mode and saving the users after each change, under Elixir's
+/// names, both off unless asked for (the user's choice for protected mode,
+/// on in Elixir).
+#[test]
+fn access_switches_are_read_under_elixir_s_names() -> Result<(), String> {
+    assert_eq!(
+        access(&given(&[]))?,
+        AccessSettings {
+            protected_mode: false,
+            acl_auto_save: false,
+        }
+    );
+    let read = access(&given(&[
+        ("FERRICSTORE_PROTECTED_MODE", "true"),
+        ("FERRICSTORE_ACL_AUTO_SAVE", "yes"),
+    ]))?;
+    assert_eq!(
+        read,
+        AccessSettings {
+            protected_mode: true,
+            acl_auto_save: true,
+        }
+    );
+    assert!(access(&given(&[("FERRICSTORE_PROTECTED_MODE", "maybe")])).is_err());
+    Ok(())
+}
+
+/// A switch takes Elixir's spellings: 1, true, yes, y, on and 0, false, no,
+/// n, off, in any case, with spaces around.
+#[test]
+fn a_switch_takes_elixir_s_spellings() -> Result<(), String> {
+    for (text, on) in [
+        ("1", true),
+        ("TRUE", true),
+        (" yes ", true),
+        ("y", true),
+        ("On", true),
+        ("0", false),
+        ("False", false),
+        ("no", false),
+        ("N", false),
+        ("off", false),
+    ] {
+        let read = access(&given(&[("FERRICSTORE_PROTECTED_MODE", text)]))?;
+        assert_eq!(read.protected_mode, on, "{text:?}");
+    }
+    let tls_on = tls(&given(&[
+        ("FERRICSTORE_NATIVE_TLS_PORT", "6389"),
+        ("FERRICSTORE_NATIVE_TLS_CERT_FILE", "/tls/server.crt"),
+        ("FERRICSTORE_NATIVE_TLS_KEY_FILE", "/tls/server.key"),
+        ("FERRICSTORE_REQUIRE_TLS", "1"),
+    ]))?;
+    assert!(
+        tls_on.is_some_and(|tls| tls.required),
+        "REQUIRE_TLS as Elixir reads it"
+    );
+    Ok(())
 }

@@ -256,11 +256,22 @@ async fn first_byte<R: AsyncRead + Unpin>(
 /// Runs one connection, read from `reader` and written to `writer` (a TCP
 /// socket's halves, or a TLS stream's), until the client closes it, sends
 /// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
-pub(super) async fn run<R, W>(mut reader: R, writer: W, mut context: Context)
+pub(super) async fn run<R, W>(mut reader: R, mut writer: W, mut context: Context)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    // Protected mode turns clients on other hosts away while no user has a
+    // password (ADR-030).
+    let auth_required = context.session.auth_pending();
+    let protected = context.info.clients.protected_mode;
+    if super::auth::protected_refuses(protected, context.peer, auth_required) {
+        if let Some(out) = super::refusal(super::auth::PROTECTED) {
+            // The connection closes either way.
+            let _sent = writer.write_all(&out).await;
+        }
+        return;
+    }
     let guards: Connections = context.info.connections;
     let (outgoing, replies) = unbounded_channel();
     let outbound = Outbound::new(guards.max_outbound_bytes, Arc::clone(&context.node));

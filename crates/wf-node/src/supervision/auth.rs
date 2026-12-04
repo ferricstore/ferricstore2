@@ -1,14 +1,20 @@
 //! The password thread (ADR-030): hashes and checks passwords with
 //! PBKDF2-SHA256, 100,000 rounds, in Elixir's format
-//! (`pbkdf2-sha256$<rounds>$<salt>$<digest>`, unpadded base64url), one job
-//! at a time, off the shards and the async runtime: each check takes tens
-//! of milliseconds by design.
+//! (`pbkdf2-sha256$<rounds>$<salt>$<digest>`, unpadded base64url), and
+//! writes and reads the users' file (`ACL SAVE`, `ACL LOAD`, auto-save),
+//! one job at a time, off the shards and the async runtime: each check
+//! takes tens of milliseconds by design. Auto-saves queued together write
+//! once, after the jobs queued with them.
 
 use std::num::NonZeroU32;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
+use wf_application::authorization::base64url::{decode, encode};
+use wf_application::authorization::{Users, file};
+use wf_storage::acl_file;
 
 /// Rounds a new hash takes, as Elixir's.
 const ROUNDS: u32 = 100_000;
@@ -22,7 +28,11 @@ pub(crate) const STAND_IN: &str =
     "pbkdf2-sha256$100000$cpGVdTNT-nWd6GJx7sm_Gg$bDf4QhZYOM8ME3eAiDzF51dtMn48mUNTHxD97UILLog";
 const SALT_BYTES: usize = 16;
 const DIGEST_BYTES: usize = 32;
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// A save's answer: the error in Elixir's words when not saved.
+type Saved = Box<dyn FnOnce(Result<(), String>) + Send>;
+/// A read's answer: the file, or why not in Elixir's words.
+type Loaded = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 
 /// A job for the password thread.
 pub(crate) enum Job {
@@ -38,15 +48,35 @@ pub(crate) enum Job {
         password: Vec<u8>,
         done: Box<dyn FnOnce(Option<String>) + Send>,
     },
+    /// Writes `contents` as the users' file in `directory` (`ACL SAVE`).
+    Save {
+        directory: PathBuf,
+        contents: Vec<u8>,
+        done: Saved,
+    },
+    /// Reads the users' file in `directory` (`ACL LOAD`).
+    Load { directory: PathBuf, done: Loaded },
+    /// Writes `users` as they are by then (auto-save).
+    AutoSave {
+        directory: PathBuf,
+        users: Arc<Users>,
+    },
 }
+
+/// An auto-save waiting for the jobs queued with it.
+type Pending = Option<(PathBuf, Arc<Users>)>;
 
 impl Job {
     /// Answers the job as failed: a check does not match, a hash is not
     /// made.
     pub(crate) fn fail(self) {
+        let gone = || "ERR ACL thread unavailable".to_owned();
         match self {
             Self::Check { done, .. } => done(false),
             Self::Hash { done, .. } => done(None),
+            Self::Save { done, .. } => done(Err(gone())),
+            Self::Load { done, .. } => done(Err(gone())),
+            Self::AutoSave { .. } => {}
         }
     }
 }
@@ -58,17 +88,53 @@ pub(crate) fn start() -> Option<mpsc::Sender<Job>> {
     let _detached = super::spawn("wf-auth".into(), move || {
         let random = SystemRandom::new();
         while let Ok(job) = jobs.recv() {
-            match job {
-                Job::Check {
-                    hash,
-                    password,
-                    done,
-                } => done(check(&hash, &password)),
-                Job::Hash { password, done } => done(hash(&random, &password)),
+            let mut pending = None;
+            run(job, &random, &mut pending);
+            while let Ok(next) = jobs.try_recv() {
+                run(next, &random, &mut pending);
+            }
+            if let Some((directory, users)) = pending {
+                auto_save(&directory, &users);
             }
         }
     })?;
     Some(sender)
+}
+
+fn run(job: Job, random: &SystemRandom, pending: &mut Pending) {
+    match job {
+        Job::Check {
+            hash,
+            password,
+            done,
+        } => done(check(&hash, &password)),
+        Job::Hash { password, done } => done(hash(random, &password)),
+        Job::Save {
+            directory,
+            contents,
+            done,
+        } => done(
+            acl_file::save(&directory, &contents)
+                .map_err(|error| format!("ERR ACL save failed: {error}")),
+        ),
+        Job::Load { directory, done } => {
+            done(acl_file::read(&directory).map_err(|error| error.to_string()));
+        }
+        Job::AutoSave { directory, users } => *pending = Some((directory, users)),
+    }
+}
+
+/// Writes the users as they are now.
+fn auto_save(directory: &Path, users: &Users) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let contents = file::render(&users.all(), &file::timestamp(now));
+    // A failed auto-save leaves the last file; the node has no log to tell
+    // yet, and the next change tries again.
+    let _saved = acl_file::save(directory, contents.as_bytes());
 }
 
 /// Whether `password` is the one `stored` was made from.
@@ -116,59 +182,9 @@ fn hash(random: &SystemRandom, password: &[u8]) -> Option<String> {
     ))
 }
 
-/// Unpadded base64url.
-fn encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(4).div_ceil(3));
-    for chunk in bytes.chunks(3) {
-        let [a, b, c] = [0, 1, 2].map(|at| chunk.get(at).copied().unwrap_or(0));
-        let bits = u32::from(a) << 16 | u32::from(b) << 8 | u32::from(c);
-        for (index, shift) in [18_u32, 12, 6, 0].into_iter().enumerate() {
-            if index <= chunk.len() {
-                let six = usize::try_from(bits >> shift & 0x3F).unwrap_or(0);
-                out.push(char::from(ALPHABET.get(six).copied().unwrap_or(b'A')));
-            }
-        }
-    }
-    out
-}
-
-/// Unpadded base64url read back; `None` for any other character.
-fn decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len().saturating_mul(3) / 4);
-    let mut bits: u32 = 0;
-    let mut held: u32 = 0;
-    for byte in text.bytes() {
-        let six = u32::try_from(ALPHABET.iter().position(|letter| *letter == byte)?).ok()?;
-        bits = bits << 6 | six;
-        held = held.saturating_add(6);
-        if held >= 8 {
-            held = held.saturating_sub(8);
-            out.push(u8::try_from(bits >> held & 0xFF).ok()?);
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{check, decode, encode, hash};
-
-    #[test]
-    fn base64url_reads_back_as_written() {
-        for bytes in [
-            &b""[..],
-            b"f",
-            b"fo",
-            b"foo",
-            b"foob",
-            b"fooba",
-            b"foobar",
-            &[0xFB, 0xFF, 0xFE],
-        ] {
-            assert_eq!(decode(&encode(bytes)).as_deref(), Some(bytes));
-        }
-        assert_eq!(encode(&[0xFB, 0xFF]), "-_8");
-    }
+    use super::{check, hash};
 
     #[test]
     fn a_hash_checks_its_password_only() {

@@ -156,7 +156,7 @@ impl QueueNode {
             poisoned: Arc::new(AtomicBool::new(false)),
             lost: Arc::clone(&lost),
         };
-        let started = Started::new(states, &config, sink, role.clone())?;
+        let started = Started::new(states, (&config, directory), sink, role.clone())?;
         let machine = Arc::new(machine::Replicas {
             router: Arc::downgrade(&started.router),
             role,

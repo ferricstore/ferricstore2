@@ -5,7 +5,9 @@
 //! or none (a key pattern but `*` is refused: the node does not match
 //! them yet). Rules apply in order, as `ACL SETUSER` gives them.
 
+pub mod base64url;
 mod categories;
+pub mod file;
 mod rules;
 mod session;
 mod user;

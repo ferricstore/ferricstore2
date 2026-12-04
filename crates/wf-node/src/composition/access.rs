@@ -1,7 +1,10 @@
 //! The node's users for its transports (ADR-030): the view shard 0 keeps
 //! current, passwords checked and hashed on the password thread, and the
-//! `ACL` subcommands, whose changes shard 0 decides and logs.
+//! `ACL` subcommands, whose changes shard 0 decides and logs; `ACL SAVE`,
+//! `ACL LOAD` and auto-save write and read `acl.conf` on the password
+//! thread.
 
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,18 +24,49 @@ use super::router::Router;
 /// Shard 0, which keeps the users.
 const OWNER: usize = 0;
 
-/// The node's users and its password thread.
+/// The node's users, its password thread and the directory of its users'
+/// file.
 pub(crate) struct Access {
     pub(crate) users: Arc<Users>,
     jobs: Mutex<mpsc::Sender<Job>>,
+    directory: PathBuf,
 }
 
 impl Access {
-    pub(crate) fn new(users: Arc<Users>, jobs: mpsc::Sender<Job>) -> Self {
+    pub(crate) fn new(users: Arc<Users>, jobs: mpsc::Sender<Job>, directory: PathBuf) -> Self {
         Self {
             users,
             jobs: Mutex::new(jobs),
+            directory,
         }
+    }
+
+    /// Saves the users after every later change (Elixir's
+    /// `FERRICSTORE_ACL_AUTO_SAVE`). The view holds the hook, so the hook
+    /// holds the view weakly.
+    pub(crate) fn save_on_change(&self) {
+        let jobs = Mutex::new(
+            self.jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        );
+        let directory = self.directory.clone();
+        let users = Arc::downgrade(&self.users);
+        self.users.on_change(Box::new(move || {
+            let Some(users) = users.upgrade() else {
+                return;
+            };
+            let job = Job::AutoSave {
+                directory: directory.clone(),
+                users,
+            };
+            // The thread is gone only once the node stops.
+            let _sent = jobs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(job);
+        }));
     }
 
     /// Hands `job` to the password thread; one it can no longer take
@@ -147,7 +181,13 @@ fn run(router: &Arc<Router>, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Ter
                 .map(|name| Term::text(name))
                 .collect(),
         ))),
-        ("SETUSER" | "DELUSER" | "GETUSER" | "LIST" | "USERS" | "WHOAMI" | "CAT", _) => {
+        ("SAVE", []) => save(router, reply),
+        ("LOAD", []) => load(router, reply),
+        (
+            "SETUSER" | "DELUSER" | "GETUSER" | "LIST" | "USERS" | "WHOAMI" | "CAT" | "SAVE"
+            | "LOAD",
+            _,
+        ) => {
             reply(Err(rejected(format!(
                 "ERR wrong number of arguments for 'acl|{}' command",
                 subcommand.to_ascii_lowercase()
@@ -193,8 +233,7 @@ fn set_user(router: &Arc<Router>, name: Vec<u8>, texts: &[Vec<u8>], reply: Reply
             Some(rules) => router.send(
                 OWNER,
                 Request::User {
-                    name,
-                    change: UserChange::Set(rules),
+                    change: UserChange::Set(name, rules),
                     done: reply,
                 },
             ),
@@ -243,8 +282,7 @@ fn delete_users(router: &Arc<Router>, mut names: Vec<Vec<u8>>, removed: u64, rep
     router.send(
         OWNER,
         Request::User {
-            name,
-            change: UserChange::Delete,
+            change: UserChange::Delete(name),
             done: Box::new(move |result| match result {
                 Ok(Term::Int(count)) => {
                     let count = u64::try_from(count).unwrap_or(0);
@@ -255,4 +293,45 @@ fn delete_users(router: &Arc<Router>, mut names: Vec<Vec<u8>>, removed: u64, rep
             }),
         },
     );
+}
+
+/// `ACL SAVE`: the users as they are, written to `acl.conf` on the
+/// password thread.
+fn save(router: &Arc<Router>, reply: Reply<Term>) {
+    let access = &router.access;
+    let contents = authorization::file::render(
+        &access.users.all(),
+        &authorization::file::timestamp(wall_ms()),
+    );
+    access.send(Job::Save {
+        directory: access.directory.clone(),
+        contents: contents.into_bytes(),
+        done: Box::new(move |saved| reply(saved.map(|()| Term::text("OK")).map_err(rejected))),
+    });
+}
+
+/// `ACL LOAD`: `acl.conf` read and checked whole on the password thread,
+/// then shard 0 replaces the users with its own as one logged change.
+fn load(router: &Arc<Router>, reply: Reply<Term>) {
+    let next = Arc::clone(router);
+    router.access.send(Job::Load {
+        directory: router.access.directory.clone(),
+        done: Box::new(move |read| {
+            let users = read
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|_| "ERR Invalid ACL file contents".to_owned())
+                })
+                .and_then(|text| authorization::file::parse(&text));
+            match users {
+                Ok(users) => next.send(
+                    OWNER,
+                    Request::User {
+                        change: UserChange::Load(users),
+                        done: reply,
+                    },
+                ),
+                Err(error) => reply(Err(rejected(error))),
+            }
+        }),
+    });
 }

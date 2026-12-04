@@ -13,7 +13,7 @@ use std::time::Duration;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-use wf_api_tcp::session::{Connections, InFlight, ServerInfo, Tls, serve_listeners};
+use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo, Tls, serve_listeners};
 
 use super::connection_guards::closed;
 use super::typed::{Typed, at, reply};
@@ -61,7 +61,10 @@ fn secured(require_tls: bool, client_ca: bool) -> TestResult<Secured> {
         connections: Connections::default(),
         health: false,
         tls_port: Some(tls_address.port()),
-        require_tls,
+        clients: ClientRules {
+            require_tls,
+            protected_mode: false,
+        },
     };
     runtime.spawn(serve_listeners(
         plain,

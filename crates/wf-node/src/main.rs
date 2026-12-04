@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use wf_api_tcp::session::{Connections, Endpoint, InFlight, ServerInfo, Tls, serve_listeners};
+use wf_api_tcp::session::{
+    ClientRules, Connections, Endpoint, InFlight, ServerInfo, Tls, serve_listeners,
+};
 use wf_application::commands::flow::NodeService;
 use wf_node::composition::{Admission, QueueNode, QueueNodeConfig, Replica};
 use wf_node::configuration::{self, Cluster, Local};
@@ -65,6 +67,8 @@ struct Options {
     limits: (Connections, InFlight),
     /// The TLS listener's settings, when TLS is on (ADR-028).
     tls: Option<settings::TlsSettings>,
+    /// Protected mode and auto-save (ADR-030).
+    access: settings::AccessSettings,
     config: QueueNodeConfig,
     snapshot_every: u64,
     keep_logs: u64,
@@ -110,6 +114,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         Some("true") => true,
         Some(other) => return Err(format!("--client-clock needs true or false, not {other}")),
     };
+    let access = settings::access(settings)?;
     let defaults = QueueNodeConfig::default();
     let config = QueueNodeConfig {
         shards: number(settings, "FERRICSTORE_SHARDS")?.unwrap_or(defaults.shards),
@@ -120,6 +125,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
                 .unwrap_or(defaults.admission.new_work),
             other: number(settings, "FERRICSTORE_MAX_BACKLOG")?.unwrap_or(defaults.admission.other),
         },
+        acl_auto_save: access.acl_auto_save,
         ..defaults
     };
     let local = Local {
@@ -141,6 +147,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         client_clock,
         limits: settings::connections(settings)?,
         tls: settings::tls(settings)?,
+        access,
         config,
         snapshot_every: number(settings, "FERRICSTORE_SNAPSHOT_EVERY")?.unwrap_or(100_000),
         keep_logs: number(settings, "FERRICSTORE_KEEP_LOGS")?.unwrap_or(1_000),
@@ -186,7 +193,10 @@ fn server_info(options: &Options, (port, tls_port): (u16, Option<u16>)) -> Serve
         connections: options.limits.0,
         health: options.health_port.is_some(),
         tls_port,
-        require_tls: options.tls.as_ref().is_some_and(|tls| tls.required),
+        clients: ClientRules {
+            require_tls: options.tls.as_ref().is_some_and(|tls| tls.required),
+            protected_mode: options.access.protected_mode,
+        },
     }
 }
 

@@ -181,10 +181,13 @@ impl User {
         }
     }
 
-    /// The canonical rules: on or off, password, keys, channels, commands,
-    /// expiry.
+    /// The canonical rules, in the order Elixir's formatter writes them: on
+    /// or off, expiry, password, keys, channels, commands.
     fn rules(&self) -> String {
         let mut rules = vec![if self.enabled { "on" } else { "off" }.to_owned()];
+        if let Some(at) = self.expires_at_ms {
+            rules.push(format!("expireat:{at}"));
+        }
         rules.push(
             self.password
                 .as_ref()
@@ -205,7 +208,7 @@ impl User {
                 rules.extend(
                     self.denied
                         .iter()
-                        .map(|command| format!("-{}", command.to_ascii_lowercase())),
+                        .map(|command| format!("-{}", rule_name(command))),
                 );
             }
             Commands::Only(allowed) => {
@@ -213,12 +216,9 @@ impl User {
                 rules.extend(
                     allowed
                         .iter()
-                        .map(|command| format!("+{}", command.to_ascii_lowercase())),
+                        .map(|command| format!("+{}", rule_name(command))),
                 );
             }
-        }
-        if let Some(at) = self.expires_at_ms {
-            rules.push(format!("expireat:{at}"));
         }
         rules.join(" ")
     }
@@ -248,5 +248,19 @@ impl User {
     #[must_use]
     pub fn describe(&self, name: &[u8]) -> String {
         format!("user {} {}", String::from_utf8_lossy(name), self.rules())
+    }
+}
+
+/// A command as a rule names it, as Elixir's
+/// `format_acl_command_rule_name`: lower case, an `ACL` or `CLIENT`
+/// subcommand after `|`.
+fn rule_name(command: &str) -> String {
+    match command.split_once('.') {
+        Some((parent @ ("ACL" | "CLIENT"), subcommand)) => format!(
+            "{}|{}",
+            parent.to_ascii_lowercase(),
+            subcommand.to_ascii_lowercase()
+        ),
+        _ => command.to_ascii_lowercase(),
     }
 }

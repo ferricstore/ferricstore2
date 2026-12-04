@@ -70393,3 +70393,77 @@ runs no more rounds between two entries than the run that logged them),
 hence the shard-level test. Not changed, noted in the PR: `put_on_disk`
 finds the same value by CRC32 and length, where the record's version
 would be exact.
+
+### ACL SAVE and LOAD, auto-save, protected mode (4 Dec)
+
+ADR-030 step 2. The user chose protected mode off by default ("off by
+deafult users need to set it up"). Elixir has it on.
+
+What it does:
+- `FERRICSTORE_PROTECTED_MODE` turns a client on another host away with
+  Elixir's `DENIED` frame (lane 0, opcode 0, request 0) while no enabled
+  user has a password. It is checked as the connection opens, after a TLS
+  handshake, against the decision `require_auth` takes.
+- `ACL SAVE` writes `<data dir>/acl.conf` and `ACL LOAD` reads it, on the
+  password thread, through the new `wf-storage::acl_file`. The file is
+  written whole: a new file readable only by its owner, synced, renamed
+  over the last, then the directory synced. A symbolic link in its place
+  is neither read nor replaced, and files over 50 MB are not read.
+- `wf-application::authorization::file` reads and writes Elixir's format:
+  - a `#` line is a comment, Elixir's auth-epoch lines included;
+  - a name that is not one plain token is written `user64 b<base64url>`;
+  - a plaintext password, a duplicate user, a malformed line and a file
+    without `default` are refused in Elixir's words.
+- `ACL LOAD` replaces the users as one logged group on shard 0, so it is
+  all or nothing on every member and across a restart.
+- `FERRICSTORE_ACL_AUTO_SAVE` saves the file after every change, on every
+  member, through a hook on the users' view. Auto-saves queued together
+  write once.
+- Switches take Elixir's spellings (`1/true/yes/y/on`, `0/false/no/n/off`),
+  `FERRICSTORE_REQUIRE_TLS` included. The test that refused `yes` now
+  refuses `maybe`.
+- Replay and replicas send a group holding users or policies to shard 0.
+  Before, only single changes went there, and a load's group would have
+  gone by its names' partitions.
+- Rule lines now match Elixir's formatter: `expireat:` follows on/off, and
+  an `ACL` or `CLIENT` subcommand is written `acl|whoami`. This applies to
+  the step 1 line test, `ACL LIST` and the file alike. Stored users still
+  read back, since either form parses.
+
+Tests (RED first):
+- New code failed against stubs:
+  - the application's file round trip and `Users::all`;
+  - the protected-mode decision, `session::auth::tests`;
+  - the node's `acl_save_writes_acl_conf_and_load_replaces_the_users_with_it`,
+    `acl_load_is_all_or_nothing` and `with_auto_save_a_change_writes_acl_conf`
+    (`ACL LOAD` answered "unknown subcommand 'load'").
+- The settings tests and `wf-storage`'s `acl_file` tests did not compile
+  against the stubs.
+- A test client always connects from this host. So the refusal is tested
+  as a decision, with addresses on other hosts, plus a served loopback
+  client. Its frame is the one `REQUIRE_TLS`'s test checks byte for byte.
+
+After: the application's authorization tests (12), the transport tests
+(14 unit, 75 session), the node's settings (9) and `acl` (7) tests, and
+`wf-storage`'s `acl_file` tests (3) pass.
+
+End to end, a debug node on 0.0.0.0 with `--protected-mode`:
+- A Python SDK client from this machine's network address was turned
+  away. A raw socket read the 303-byte frame with Elixir's `DENIED` text,
+  then the close; the SDK reports the close, as it does for TLS required.
+- A loopback client was served. It set `alice` up and ran `ACL SAVE`,
+  whose file held her line, then `ACL LOAD`.
+- After that, the network client got `NOAUTH` without credentials and
+  `PONG` as alice.
+
+Design review (AGENTS.md, done here):
+- New modules: `wf-storage::acl_file`, a durable-sync module, and
+  `wf-application::authorization::{file, base64url}`. base64url moved from
+  the password thread so both sides share it.
+- The password thread takes the file jobs; no new thread.
+- `Users::on_change` holds the auto-save hook. The hook holds the view
+  weakly, so they make no cycle.
+- `Started::new` takes the data directory.
+- No new dependency and no format change: a load is a group of the
+  existing user records.
+- Platform independent; measured on macOS only.

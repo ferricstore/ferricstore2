@@ -59,10 +59,15 @@ passwords are already hashes. Hashes use Elixir's format
    keys runs no keyed command; a key pattern other than `*` is refused at
    `SETUSER` until patterns are matched, so the node never grants more
    than Elixir would.
-2. **Protected mode and bootstrap.** `FERRICSTORE_PROTECTED_MODE` (on by
-   default, as Elixir's); `FERRICSTORE_ACL_FILE`, an `acl.conf` imported
-   when the catalog is empty (a Kubernetes secret's first users);
-   `ACL SAVE` and `ACL LOAD`.
+2. **Protected mode and the users' file.** `FERRICSTORE_PROTECTED_MODE`
+   turns clients on other hosts away, with Elixir's `DENIED` frame, while
+   no enabled user has a password. It is off by default: the user decided
+   so on 4 Dec ("off by deafult users need to set it up"). Elixir has it on.
+   `ACL SAVE` and `ACL LOAD` write and read `<data dir>/acl.conf` in
+   Elixir's format. `FERRICSTORE_ACL_AUTO_SAVE`, off as in Elixir, saves
+   the file after every change, on every member. Elixir imports no file at
+   start, and neither does the node: with protected mode off, the first
+   users are made over the network, or loaded from a file with `ACL LOAD`.
 
 ## Consequences
 
@@ -89,3 +94,34 @@ Step 1 (4 Dec):
   frame after its credentials change; Elixir pushes the close at once.
 - Users ride shard 0's governance records: no new log, snapshot or
   replication format.
+
+Step 2 (4 Dec):
+
+- Protected mode is checked when a connection opens, after a TLS
+  handshake, against the same decision `require_auth` takes. A client on
+  this host (127.0.0.0/8, `::1`, or an IPv4-mapped loopback address) is
+  always served.
+- `acl.conf`:
+  - It has Elixir's format, and the two read each other's files. A `#`
+    line is a comment, so Elixir's auth-epoch lines are skipped.
+  - A name that is not one plain token is written `user64 b<base64url>`.
+  - Plaintext passwords, duplicate users and a file without `default` are
+    refused in Elixir's words.
+  - It is written whole: a new file readable only by its owner, synced,
+    renamed over the last, then the directory synced. A symbolic link in
+    its place is neither read nor replaced, and files over 50 MB are not
+    read.
+- `ACL LOAD`:
+  - The file is read and checked on the password thread. Shard 0 then
+    replaces the users as one logged group, so a load is all or nothing on
+    every member and across a restart.
+  - A user whose credentials the file leaves unchanged keeps its sessions.
+- Auto-save:
+  - Each member writes its own file once the change is stored in its view.
+  - Saves queued together write once; Elixir waits 1 s instead.
+  - A failed auto-save goes unreported, since the node has no log yet. The
+    next change tries again.
+- Switches now take Elixir's spellings (`1/true/yes/y/on`,
+  `0/false/no/n/off`), `FERRICSTORE_REQUIRE_TLS` included.
+- Grouped changes now go to shard 0 when they hold users or policies,
+  both on replay and on a replica. Before this, only single changes did.

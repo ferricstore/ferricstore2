@@ -126,6 +126,18 @@ fn unheld(logged: Logged, cut: &Cut) -> Option<Logged> {
     }
 }
 
+/// The shard a change is applied on: policies and users are shard 0's,
+/// whichever log holds them (ADR-030); any other change its partition's.
+fn owner(change: &Logged, shards: u16) -> Option<usize> {
+    let users = wf_application::commands::flow::governance::Kind::User.tag();
+    if matches!(change, Logged::Policy { .. })
+        || matches!(change, Logged::Governance { kind, .. } if *kind == users)
+    {
+        return Some(0);
+    }
+    shard_index(change.partition()?, shards)
+}
+
 /// Routes a logged change to the shards owning its Flows; a sweep is split
 /// into one sweep per shard.
 pub(crate) fn by_shard(logged: Logged, shards: u16) -> Option<Vec<(usize, Logged)>> {
@@ -133,7 +145,7 @@ pub(crate) fn by_shard(logged: Logged, shards: u16) -> Option<Vec<(usize, Logged
         // Each shard's part of a group stays one change.
         let mut parts: Vec<(usize, Vec<Logged>)> = Vec::new();
         for change in changes {
-            let index = shard_index(change.partition()?, shards)?;
+            let index = owner(&change, shards)?;
             match parts.iter_mut().find(|(owner, _)| *owner == index) {
                 Some((_, part)) => part.push(change),
                 None => parts.push((index, vec![change])),
@@ -146,16 +158,8 @@ pub(crate) fn by_shard(logged: Logged, shards: u16) -> Option<Vec<(usize, Logged
                 .collect(),
         );
     }
-    // Policies and users are shard 0's, whichever log holds them
-    // (ADR-030).
-    let users = wf_application::commands::flow::governance::Kind::User.tag();
-    if matches!(logged, Logged::Policy { .. })
-        || matches!(logged, Logged::Governance { kind, .. } if kind == users)
-    {
-        return Some(vec![(0, logged)]);
-    }
     let Logged::Expire { now, keys } = logged else {
-        let index = shard_index(logged.partition()?, shards)?;
+        let index = owner(&logged, shards)?;
         return Some(vec![(index, logged)]);
     };
     let mut parts: Vec<(usize, Logged)> = Vec::new();

@@ -23,6 +23,7 @@
 //! | `--max-node-inbound-bytes`, `--max-node-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`, `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES` | 256 MiB, 512 MiB |
 //! | `--tls-port`, `--tls-cert-file`, `--tls-key-file` | `FERRICSTORE_NATIVE_TLS_PORT`, `FERRICSTORE_NATIVE_TLS_CERT_FILE`, `FERRICSTORE_NATIVE_TLS_KEY_FILE` | off; all three or none (ADR-028) |
 //! | `--tls-ca-cert-file`, `--advertise-tls-port`, `--require-tls` | `FERRICSTORE_NATIVE_TLS_CA_CERT_FILE`, `FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT`, `FERRICSTORE_REQUIRE_TLS` | no client certificates, the TLS port bound, `false` |
+//! | `--protected-mode`, `--acl-auto-save` | `FERRICSTORE_PROTECTED_MODE`, `FERRICSTORE_ACL_AUTO_SAVE` | `false`, `false` (ADR-030) |
 //! | `--max-in-flight`, `--max-in-flight-bytes` | `FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION`, `FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION` | `4096`, 64 MiB |
 //! | `--discovery` | `FERRICSTORE_DISCOVERY` | `none`; `static`, `dns` (see `configuration`) |
 //! | `--cluster-nodes` | `FERRICSTORE_CLUSTER_NODES` | for `static` |
@@ -44,7 +45,7 @@ use std::time::Duration;
 use wf_api_tcp::session::{Connections, InFlight};
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 38] = [
+pub const FLAGS: [(&str, &str); 40] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -107,6 +108,8 @@ pub const FLAGS: [(&str, &str); 38] = [
         "FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT",
     ),
     ("--require-tls", "FERRICSTORE_REQUIRE_TLS"),
+    ("--protected-mode", "FERRICSTORE_PROTECTED_MODE"),
+    ("--acl-auto-save", "FERRICSTORE_ACL_AUTO_SAVE"),
 ];
 
 /// Elixir's names for settings the node has under its own, each with the
@@ -220,6 +223,47 @@ pub fn connections(settings: &BTreeMap<String, String>) -> Result<(Connections, 
     Ok((guards, in_flight))
 }
 
+/// Protected mode and saving the users after each change (ADR-030).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessSettings {
+    /// Clients on other hosts turned away while no user has a password.
+    pub protected_mode: bool,
+    /// Every change to the users writes `acl.conf`.
+    pub acl_auto_save: bool,
+}
+
+/// The access switches under Elixir's names, both off unless asked for
+/// (protected mode is on in Elixir; off here by the user's choice).
+///
+/// # Errors
+/// A switch that is not one.
+pub fn access(settings: &BTreeMap<String, String>) -> Result<AccessSettings, String> {
+    Ok(AccessSettings {
+        protected_mode: switch(settings, "FERRICSTORE_PROTECTED_MODE", false)?,
+        acl_auto_save: switch(settings, "FERRICSTORE_ACL_AUTO_SAVE", false)?,
+    })
+}
+
+/// The switch `name` under Elixir's spellings (`1`, `true`, `yes`, `y`,
+/// `on`; `0`, `false`, `no`, `n`, `off`; any case), `default` when not
+/// given.
+fn switch(settings: &BTreeMap<String, String>, name: &str, default: bool) -> Result<bool, String> {
+    let Some(value) = settings
+        .get(name)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(default);
+    };
+    match value.as_str() {
+        "1" | "true" | "yes" | "y" | "on" => Ok(true),
+        "0" | "false" | "no" | "n" | "off" => Ok(false),
+        _ => Err(format!(
+            "{name} must be a boolean: true/false, 1/0, yes/no, or on/off"
+        )),
+    }
+}
+
 /// The TLS listener's settings (ADR-028).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsSettings {
@@ -257,11 +301,7 @@ pub fn tls(settings: &BTreeMap<String, String>) -> Result<Option<TlsSettings>, S
             .filter(|value| !value.trim().is_empty())
             .cloned()
     };
-    let required = match text(REQUIRE).as_deref().map(str::trim) {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(other) => return Err(format!("{REQUIRE} needs true or false, not {other:?}")),
-    };
+    let required = switch(settings, REQUIRE, false)?;
     let Some(port) = positive::<u16>(settings, PORT)? else {
         if let Some(name) = [CERT, KEY, CA, ADVERTISE]
             .into_iter()

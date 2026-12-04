@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
-use wf_api_tcp::session::{Connections, InFlight};
+use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo};
 use wf_application::authorization::{
     AccessService, Credential, Refusal, Session, User, Users, parse_rule,
 };
@@ -25,7 +25,7 @@ use wf_application::commands::queue::{
 
 use super::connection_guards::closed;
 use super::typed::{Typed, at, bin, encode, map, reply};
-use super::{Client, Running, Scripted, TestResult, listening};
+use super::{Client, Running, Scripted, TestResult, info, listening, serving_as};
 
 const PING: u16 = 0x0003;
 const AUTH: u16 = 0x0002;
@@ -303,5 +303,25 @@ fn a_session_closes_once_its_user_s_credentials_change() -> TestResult {
     guarded.alice(&["on"])?;
     other.send(COMMAND_EXEC, 0, 0, &get)?;
     assert!(closed(&mut other.stream)?, "off, then on");
+    Ok(())
+}
+
+#[test]
+fn in_protected_mode_a_client_on_this_host_is_served() -> TestResult {
+    // Elixir's protected mode turns away clients on other hosts while no
+    // user has a password, and serves this host's. Tests connect from this
+    // host only; the refusal is `session::auth`'s own test.
+    let guarded = Arc::new(Guarded {
+        users: Users::default(),
+    });
+    let running = serving_as(guarded, |port| ServerInfo {
+        clients: ClientRules {
+            protected_mode: true,
+            ..ClientRules::default()
+        },
+        ..info(port)
+    })?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(reply(&client.call(PING, 0, 0, &[])?.body)?.0, 0);
     Ok(())
 }

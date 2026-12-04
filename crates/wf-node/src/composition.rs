@@ -88,6 +88,9 @@ pub struct QueueNodeConfig {
     /// How long a running Flow's value above 64 KiB stays in memory before
     /// it goes to disk (ADR-029).
     pub value_disk_after: Duration,
+    /// Whether every change to the users writes `acl.conf` (Elixir's
+    /// `FERRICSTORE_ACL_AUTO_SAVE`; ADR-030).
+    pub acl_auto_save: bool,
 }
 
 impl Default for QueueNodeConfig {
@@ -104,6 +107,7 @@ impl Default for QueueNodeConfig {
             admission: Admission::default(),
             kept_memory_bytes: KEPT_MEMORY_BYTES,
             value_disk_after: VALUE_DISK_AFTER,
+            acl_auto_save: false,
         }
     }
 }
@@ -260,7 +264,7 @@ impl QueueNode {
                 .unwrap_or(0)
                 .min(config.log.max_record_bytes),
         };
-        let started = Started::new(states, &config, sink, Role::single())?;
+        let started = Started::new(states, (&config, directory), sink, Role::single())?;
         let router = Arc::clone(&started.router);
         let (snapshot_stop, snapshotter) = start_snapshots(&snapshots, &router)?;
         let (schedule_jobs, scheduling) = start_schedules(&router, config.schedule_poll)?;
