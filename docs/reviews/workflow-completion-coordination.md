@@ -70487,3 +70487,78 @@ Verified here: the workflow parses (three jobs, four platforms), and the smoke
 script starts a local release build and stops it (`READY port=62405
 shards=16`). The workflow itself runs on the first tag; Windows is not built
 yet. No Rust source changed; no ADR (packaging, not architecture).
+
+### Key patterns (ADR-030 step 3, 4 Dec)
+
+Found by running the five SDKs' suites against main (7dfce5e) and the
+base before AUTH (1b689bd), on each SDK's latest main. The general suites
+gave the same results on both (Python 47 passed, Go 39, Java 22 of 37,
+TypeScript 29, Elixir 21 of 35); every failure left is a surface the node
+does not serve (KV, Pub/Sub, streams, transactions, `CLIENT SETNAME`),
+except one. The SDKs' TLS and AUTH fixtures, run against the node as each
+SDK's CI runs them against Elixir, passed their TLS checks (Python's
+server verification and plaintext refusal, Go's mTLS refusals of a
+missing client certificate and a wrong server name) and their sign-in
+checks (TypeScript's anonymous and wrong-password refusals, Go's admin
+after a protected restart). The one failure left in every SDK's ACL test
+(Python, TypeScript, Go and Elixir) was `ACL SETUSER ... ~prefix*`: each
+restricts a user to a prefix and expects a Flow query outside it to be
+`NOPERM`, which step 1 refused as a rule.
+
+What it does:
+- `authorization::pattern`: Elixir's `~glob`, `%R~glob` and `%W~glob`,
+  matched as Elixir's compiled expression matches them (`*`, `?`,
+  classes with `^` and ranges, a backslash as itself, a glob that would
+  not compile matched as written), except that `*` and `?` take a
+  newline. Up to 4,096 patterns a user, 4,096 bytes each, in Elixir's
+  words; a pattern after every key narrows to the patterns. A pattern
+  that is not one plain word is written `key64:<mode>:b<base64url>`, as
+  Elixir's formatter writes it, in the stored user and in `acl.conf`.
+- `authorization::keys`: the keys each command touches, as Elixir's
+  `native/commands.ex` `keys/2` and `NativeAstParser` derive them, and
+  whether it reads or writes them, as `KeyDiscovery` lists Flow
+  commands. A batch is checked per Flow where it lands, where Elixir
+  checks only a batch partition when given.
+- The transport checks a command's keys once it read it, at each of the
+  nine places a command reaches the node: the typed and text commands,
+  claims, pipelines, and the compact create, claim and complete frames.
+  Without users the check is one atomic load; keys are read only for a
+  user with patterns.
+- `ACL GETUSER` shows the keys as Elixir's `format_keys`. Channel patterns
+  other than `&*` stay refused.
+
+Tests (RED first):
+- `wf-api-tcp`'s `session::auth::keys` (3 tests) failed against main:
+  `ACL SETUSER` refused `~p:*`.
+- The node's `key_patterns_are_kept_shown_enforced_and_saved` failed:
+  `GETUSER` showed no keys.
+- The application's `pattern` (5) and `keys` (4) tests did not compile
+  against main.
+- Two tests that used `~flow:*` as a rule the node cannot keep now use
+  `&news`; one that expected `check` to refuse a keyless user's Flow
+  command now asks `key_rules`.
+
+After: the application's authorization tests (21), the transport's session
+tests (78) and the node's `acl` tests (8) pass.
+
+End to end, a release build against each SDK's latest main:
+- The Elixir SDK's `FQL planner enforces command, explain, partition, and
+  catalog ACLs` passes (Elixir 22 of 35, from 21), and so does the
+  TypeScript deployment test `enforces query command and partition ACLs
+  without exposing index metadata`.
+- Go's security bootstrap passes: a reader limited to `~secure:allowed:*`,
+  `ACL SAVE`, then a restart with protected mode, required TLS and client
+  certificates, where the admin signs in over mTLS.
+- Go's and Python's ACL tests now get past the patterns and stop at KV
+  `SET` (opcode 0x0102), which the node does not serve.
+- The five general suites show no other change.
+
+Not run: the replica stress. No consensus, replica or storage code
+changed; a stored user is still its rule line.
+
+Design review (AGENTS.md, done here): two new modules in
+`wf-application::authorization` (`pattern`, `keys`; no I/O), one more
+`AccessService` method with a default, and a check in `wf-api-tcp` before
+each hand-off to the node. No new thread, format or dependency. Platform
+independent; measured on macOS only.
+

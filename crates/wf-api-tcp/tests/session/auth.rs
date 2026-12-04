@@ -16,7 +16,7 @@ use std::sync::Arc;
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo};
 use wf_application::authorization::{
-    AccessService, Credential, Refusal, Session, User, Users, parse_rule,
+    AccessService, Credential, KeyRules, Refusal, Session, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
@@ -33,6 +33,8 @@ const HELLO: u16 = 0x0001;
 const COMMAND_EXEC: u16 = 0x0100;
 const STATUS_AUTH: u16 = 2;
 const STATUS_NOPERM: u16 = 3;
+
+mod keys;
 
 /// alice's rules: `+@flow -flow.policy.set`, a stand-in hash.
 const ALICE: [&str; 5] = [
@@ -106,6 +108,10 @@ impl AccessService for Guarded {
 
     fn user(&self, name: &[u8]) -> Option<User> {
         self.users.get(name)
+    }
+
+    fn key_rules(&self, session: &Session) -> KeyRules {
+        self.users.key_rules(session)
     }
 
     /// The password thread's answer, with `secret` standing for alice's

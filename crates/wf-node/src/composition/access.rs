@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::{
-    self, AccessService, Credential, Refusal, Rule, Session, User, Users, parse_rule,
+    self, AccessService, Credential, KeyRules, Refusal, Rule, Session, User, Users, parse_rule,
 };
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{Reply, ServiceError};
@@ -118,6 +118,12 @@ impl AccessService for QueueNode {
         self.router.as_ref()?.access.users.get(name)
     }
 
+    fn key_rules(&self, session: &Session) -> KeyRules {
+        self.router.as_ref().map_or(KeyRules::All, |router| {
+            router.access.users.key_rules(session)
+        })
+    }
+
     fn authenticate(&self, name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
         let Some(router) = self.router.as_ref() else {
             return reply(Err(ServiceError::Unavailable));
@@ -209,7 +215,7 @@ fn describe(user: &User) -> Term {
             "passwords",
             Term::List(user.password().map(Term::text).into_iter().collect()),
         ),
-        ("keys", Term::text(if user.all_keys() { "~*" } else { "" })),
+        ("keys", Term::text(&user.key_rules().describe())),
         ("rules", Term::text(line.trim_start_matches("user  "))),
     ])
 }

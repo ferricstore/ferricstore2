@@ -98,7 +98,7 @@ fn users_are_listed_removed_and_named() -> TestResult {
     assert!(!node.session().auth_pending());
     assert!(acl(&node, &["DELUSER", "default"])?.is_err());
     // A rule the node cannot keep is refused whole.
-    let refused = acl(&node, &["SETUSER", "carol", "on", "~flow:*"])?;
+    let refused = acl(&node, &["SETUSER", "carol", "on", "&news"])?;
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(node.user(b"carol"), None);
     Ok(())
@@ -259,5 +259,53 @@ fn with_auto_save_a_change_writes_acl_conf() -> TestResult {
     acl(&node, &["SETUSER", "carol", "on", "nopass", "+@all", "~*"])??;
     std::thread::sleep(Duration::from_millis(200));
     assert!(!off.join("acl.conf").exists(), "off by default");
+    Ok(())
+}
+
+#[test]
+fn key_patterns_are_kept_shown_enforced_and_saved() -> TestResult {
+    // ADR-030 step 3: `~`, `%R~` and `%W~` as Elixir keeps them; one that
+    // is not a plain word is encoded in the file, as Elixir's formatter.
+    let path = directory("acl-keys")?;
+    let node = open(&path, 4)?;
+    acl(
+        &node,
+        &[
+            "SETUSER",
+            "carol",
+            "on",
+            ">secret",
+            "+@flow",
+            "~p:*",
+            "%R~with space",
+        ],
+    )??;
+    let shown = "~p:* key64:read:bd2l0aCBzcGFjZQ";
+    let user = acl(&node, &["GETUSER", "carol"])??;
+    assert_eq!(user.get(b"keys"), Some(&Term::text(shown)));
+    let session = call(|reply| node.authenticate(b"carol", b"secret".to_vec(), reply))??
+        .ok_or("carol did not sign in")?;
+    let rules = node.key_rules(&session);
+    assert_eq!(rules.check("FLOW.CREATE", &[b"p:1"]), Ok(()));
+    assert!(rules.check("FLOW.CREATE", &[b"q:1"]).is_err());
+    assert_eq!(rules.check("FLOW.GET", &[b"with space"]), Ok(()));
+    assert!(
+        rules.check("FLOW.CREATE", &[b"with space"]).is_err(),
+        "%R~ grants reads only"
+    );
+    assert_eq!(acl(&node, &["SAVE"])??, Term::text("OK"));
+    let saved = std::fs::read_to_string(path.join("acl.conf"))?;
+    assert!(
+        saved
+            .lines()
+            .any(|line| line.starts_with("user carol ") && line.contains(&format!(" {shown} "))),
+        "{saved}"
+    );
+    let kept = node.user(b"carol");
+    assert_eq!(acl(&node, &["LOAD"])??, Term::text("OK"));
+    assert_eq!(node.user(b"carol"), kept, "loaded back whole");
+    drop(node);
+    let node = open(&path, 4)?;
+    assert_eq!(node.user(b"carol"), kept, "kept across a restart");
     Ok(())
 }

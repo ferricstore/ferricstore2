@@ -160,6 +160,9 @@ format, and `ACL LOAD` replaces them with that file's, all or nothing;
 `FERRICSTORE_ACL_AUTO_SAVE=true` saves after every change.
 `FERRICSTORE_PROTECTED_MODE=true` turns clients on other hosts away while
 no user has a password (off by default, on in Elixir).
-Pair passwords with TLS: `AUTH` sends the password as the client typed
-it. Key patterns other than `~*` are refused until the node matches
-them.
+Key patterns limit a user to some partitions: `~orders:*` reads and
+writes Flows whose partition (or id, without one) starts with `orders:`,
+`%R~` grants reads only and `%W~` writes only. A command over every
+partition, such as a claim or query that names no partition, needs a
+pattern taking `*`. Pair passwords with TLS: `AUTH` sends the password as
+the client typed it.

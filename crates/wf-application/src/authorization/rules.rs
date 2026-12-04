@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use super::categories::CATEGORIES;
+use super::pattern::{self, Grant, KeyPattern, MAX_PATTERN_BYTES};
 
 /// The longest password a rule may carry, as Elixir's.
 const MAX_PASSWORD_BYTES: usize = 4_096;
@@ -42,6 +43,8 @@ pub enum Rule {
     RemoveCommand(String),
     /// `allkeys` or `~*`.
     AllKeys,
+    /// `~glob`, `%R~glob` or `%W~glob` (ADR-030 step 3).
+    KeyPattern(KeyPattern),
     /// `resetkeys`.
     ResetKeys,
     /// `allchannels` or `&*`.
@@ -113,8 +116,8 @@ fn hash(rule: &str, hash: &str) -> Result<Rule, String> {
 ///
 /// # Errors
 /// An unknown rule, category or command, a malformed hash or expiry, a
-/// password too long, or a key or channel pattern but `*`, in Elixir's
-/// words where it has them.
+/// password or key pattern too long, or a channel pattern but `*`, in
+/// Elixir's words where it has them.
 pub fn parse_rule(text: &[u8]) -> Result<Rule, String> {
     if let Some(password) = text.strip_prefix(b">") {
         if password.len() > MAX_PASSWORD_BYTES {
@@ -123,6 +126,20 @@ pub fn parse_rule(text: &[u8]) -> Result<Rule, String> {
             ));
         }
         return Ok(Rule::Password(password.to_vec()));
+    }
+    if let Some((grant, glob)) = key_rule(text) {
+        let glob = std::str::from_utf8(glob)
+            .map_err(|_| "ERR ACL key pattern must be valid UTF-8".to_owned())?;
+        if glob.len() > MAX_PATTERN_BYTES {
+            return Err(format!(
+                "ERR ACL key pattern exceeds {MAX_PATTERN_BYTES} bytes"
+            ));
+        }
+        return Ok(if grant == Grant::ReadWrite && glob == "*" {
+            Rule::AllKeys
+        } else {
+            Rule::KeyPattern(KeyPattern::new(glob.to_owned(), grant))
+        });
     }
     let rule =
         std::str::from_utf8(text).map_err(|_| "ERR ACL rule must be valid UTF-8".to_owned())?;
@@ -133,7 +150,7 @@ pub fn parse_rule(text: &[u8]) -> Result<Rule, String> {
         "reset" => Rule::Reset,
         "allcommands" | "+@all" => Rule::AllCommands,
         "nocommands" | "-@all" => Rule::NoCommands,
-        "allkeys" | "~*" => Rule::AllKeys,
+        "allkeys" => Rule::AllKeys,
         "resetkeys" => Rule::ResetKeys,
         "allchannels" | "&*" => Rule::AllChannels,
         "resetchannels" => Rule::ResetChannels,
@@ -161,10 +178,10 @@ fn other(rule: &str) -> Result<Rule, String> {
     if let Some(name) = rule.strip_prefix("-@") {
         return category_rule(rule, name).map(Rule::RemoveCategory);
     }
-    if rule.starts_with('~') || rule.starts_with('%') || rule.starts_with('&') {
+    if rule.starts_with('&') {
         return Err(refused(
             rule,
-            "key patterns other than '*' are not supported by this node",
+            "channel patterns other than '*' are not supported by this node",
         ));
     }
     if let Some(name) = rule.strip_prefix('+') {
@@ -174,4 +191,28 @@ fn other(rule: &str) -> Result<Rule, String> {
         return command(rule, name).map(Rule::RemoveCommand);
     }
     Err(refused(rule, "Syntax error"))
+}
+
+/// A key pattern rule's grant and glob.
+fn key_rule(text: &[u8]) -> Option<(Grant, &[u8])> {
+    [
+        (b"%R~".as_slice(), Grant::Read),
+        (b"%W~".as_slice(), Grant::Write),
+        (b"~".as_slice(), Grant::ReadWrite),
+    ]
+    .into_iter()
+    .find_map(|(prefix, grant)| text.strip_prefix(prefix).map(|glob| (grant, glob)))
+}
+
+/// A rule as a kept user or the users' file writes it: as [`parse_rule`]
+/// reads it, or a key pattern encoded as Elixir's formatter encodes one
+/// that is not one plain word.
+///
+/// # Errors
+/// As [`parse_rule`], or an encoded pattern that does not decode.
+pub(super) fn parse_kept(text: &[u8]) -> Result<Rule, String> {
+    match std::str::from_utf8(text).ok().and_then(pattern::decode) {
+        Some(decoded) => parse_rule(decoded?.as_bytes()),
+        None => parse_rule(text),
+    }
 }

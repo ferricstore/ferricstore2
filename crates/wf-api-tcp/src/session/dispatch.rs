@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use wf_application::authorization::{Refusal, Session};
+use wf_application::authorization::{KeyRules, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::queue::{Cancellation, ServiceError};
 
@@ -47,14 +47,23 @@ impl Context {
     /// authenticate; `NOPERM` for a command or keys outside the user's
     /// rules.
     pub(super) fn check(&self, command: &str) -> Result<(), ServiceError> {
-        self.service
-            .check(&self.session, command)
-            .map_err(|refusal| match refusal {
-                Refusal::NoAuth => {
-                    ServiceError::NoAuth("NOAUTH Authentication required.".to_owned())
-                }
-                Refusal::NoPerm(text) => ServiceError::NoPerm(text),
-            })
+        self.service.check(&self.session, command).map_err(refused)
+    }
+
+    /// Whether the connection's user may touch the keys `command` names
+    /// (ADR-030 step 3), read only for a user with key patterns.
+    ///
+    /// # Errors
+    /// `NOPERM` for a key outside the user's patterns.
+    pub(super) fn check_keys<'k>(
+        &self,
+        command: &str,
+        keys: impl FnOnce() -> Vec<&'k [u8]>,
+    ) -> Result<(), ServiceError> {
+        match self.service.key_rules(&self.session) {
+            KeyRules::All => Ok(()),
+            rules @ KeyRules::Patterns(_) => rules.check(command, &keys()).map_err(refused),
+        }
     }
 
     fn clock(&self, args: Term) -> Term {
@@ -63,6 +72,13 @@ impl Context {
         } else {
             flow::without_client_time(&args)
         }
+    }
+}
+
+fn refused(refusal: Refusal) -> ServiceError {
+    match refusal {
+        Refusal::NoAuth => ServiceError::NoAuth("NOAUTH Authentication required.".to_owned()),
+        Refusal::NoPerm(text) => ServiceError::NoPerm(text),
     }
 }
 

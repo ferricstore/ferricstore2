@@ -2,12 +2,15 @@
 //! (`FerricstoreServer.Acl`) keeps them: a user is on or off, has one
 //! password hash or none, may run all commands or a set of them less
 //! explicit denials, by name and by Elixir's categories, and has all keys
-//! or none (a key pattern but `*` is refused: the node does not match
-//! them yet). Rules apply in order, as `ACL SETUSER` gives them.
+//! or those its patterns take (step 3: `~`, `%R~` and `%W~` globs, each
+//! Flow command checked against the partitions or ids it touches). Rules
+//! apply in order, as `ACL SETUSER` gives them.
 
 pub mod base64url;
 mod categories;
 pub mod file;
+pub mod keys;
+mod pattern;
 mod rules;
 mod session;
 mod user;
@@ -16,6 +19,7 @@ mod users;
 #[cfg(test)]
 mod tests;
 
+pub use pattern::{Grant, KeyPattern, KeyRules, MAX_PATTERN_BYTES, MAX_PATTERNS};
 pub use rules::{Rule, parse_rule};
 pub use session::{Credential, Session};
 pub use user::User;
@@ -50,6 +54,13 @@ pub trait AccessService: Send + Sync {
     /// Why not: authentication first, or no permission.
     fn check(&self, _session: &Session, _command: &str) -> Result<(), Refusal> {
         Ok(())
+    }
+
+    /// The keys `session`'s user may touch (ADR-030 step 3): every key
+    /// without users. A transport checks a command's keys against them
+    /// once it read the command.
+    fn key_rules(&self, _session: &Session) -> KeyRules {
+        KeyRules::All
     }
 
     /// Signs in as `name` with `password`: the session when it is an

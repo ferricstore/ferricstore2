@@ -4,7 +4,10 @@
 
 use std::collections::BTreeSet;
 
-use super::rules::{Rule, category, parse_rule};
+use std::sync::Arc;
+
+use super::pattern::{KeyRules, MAX_PATTERNS};
+use super::rules::{Rule, category, parse_kept};
 
 /// The commands a user may run before its denials.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +23,7 @@ pub struct User {
     password: Option<String>,
     commands: Commands,
     denied: BTreeSet<String>,
-    all_keys: bool,
+    keys: KeyRules,
     all_channels: bool,
     expires_at_ms: Option<u64>,
 }
@@ -35,13 +38,13 @@ impl User {
     /// A user `ACL SETUSER` makes: off, no password, no commands, keys or
     /// channels.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             enabled: false,
             password: None,
             commands: Commands::Only(BTreeSet::new()),
             denied: BTreeSet::new(),
-            all_keys: false,
+            keys: KeyRules::none(),
             all_channels: false,
             expires_at_ms: None,
         }
@@ -56,7 +59,7 @@ impl User {
             password: None,
             commands: Commands::All,
             denied: BTreeSet::new(),
-            all_keys: true,
+            keys: KeyRules::All,
             all_channels: true,
             expires_at_ms: None,
         }
@@ -89,11 +92,10 @@ impl User {
             && self.expires_at_ms == other.expires_at_ms
     }
 
-    /// Whether the user may touch every key; a user without may run no
-    /// keyed command.
+    /// The keys the user may touch (ADR-030 step 3).
     #[must_use]
-    pub const fn all_keys(&self) -> bool {
-        self.all_keys
+    pub fn key_rules(&self) -> KeyRules {
+        self.keys.clone()
     }
 
     /// Whether the user may run `command`, upper case as Elixir names it.
@@ -109,10 +111,16 @@ impl User {
     /// Applies `rules` in order.
     ///
     /// # Errors
-    /// A password rule not yet hashed: a shard keeps hashes only.
+    /// A password rule not yet hashed (a shard keeps hashes only), or more
+    /// key patterns than Elixir keeps.
     pub fn apply(&mut self, rules: &[Rule]) -> Result<(), String> {
         for rule in rules {
             self.apply_one(rule)?;
+        }
+        if self.keys.patterns().len() > MAX_PATTERNS {
+            return Err(format!(
+                "ERR ACL rules contain more than {MAX_PATTERNS} key patterns"
+            ));
         }
         Ok(())
     }
@@ -138,8 +146,13 @@ impl User {
             Rule::RemoveCategory(name) => self.category(name, false),
             Rule::AddCommand(command) => self.command(command, true),
             Rule::RemoveCommand(command) => self.command(command, false),
-            Rule::AllKeys => self.all_keys = true,
-            Rule::ResetKeys => self.all_keys = false,
+            Rule::AllKeys => self.keys = KeyRules::All,
+            Rule::ResetKeys => self.keys = KeyRules::none(),
+            // A pattern after every key narrows to the patterns, as Elixir's.
+            Rule::KeyPattern(pattern) => match &mut self.keys {
+                KeyRules::All => self.keys = KeyRules::Patterns(Arc::new(vec![pattern.clone()])),
+                KeyRules::Patterns(patterns) => Arc::make_mut(patterns).push(pattern.clone()),
+            },
             Rule::AllChannels => self.all_channels = true,
             Rule::ResetChannels => self.all_channels = false,
             Rule::ExpireAt(at) => self.expires_at_ms = Some(*at),
@@ -193,7 +206,13 @@ impl User {
                 .as_ref()
                 .map_or_else(|| "nopass".to_owned(), |hash| format!("#{hash}")),
         );
-        rules.push(if self.all_keys { "~*" } else { "resetkeys" }.to_owned());
+        match &self.keys {
+            KeyRules::Patterns(patterns) if !patterns.is_empty() => {
+                rules.extend(patterns.iter().map(super::KeyPattern::token));
+            }
+            KeyRules::Patterns(_) => rules.push("resetkeys".to_owned()),
+            KeyRules::All => rules.push("~*".to_owned()),
+        }
         rules.push(
             if self.all_channels {
                 "&*"
@@ -237,7 +256,7 @@ impl User {
         let rules = bytes
             .split(|byte| *byte == b' ')
             .filter(|rule| !rule.is_empty())
-            .map(parse_rule)
+            .map(parse_kept)
             .collect::<Result<Vec<_>, _>>()?;
         let mut user = Self::new();
         user.apply(&rules)?;

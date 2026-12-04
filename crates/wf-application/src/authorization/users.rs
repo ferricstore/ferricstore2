@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
+use super::pattern::KeyRules;
 use super::session::{Credential, Session};
 use super::user::User;
 
@@ -236,7 +237,8 @@ impl Users {
     /// [`Refusal::NoAuth`] before authentication when the connection had
     /// to authenticate, or once the session's credentials changed;
     /// [`Refusal::NoPerm`] for a user unknown, off, expired, or without the
-    /// command or, for a Flow command, the keys.
+    /// command; its keys are checked once the command is read
+    /// ([`Users::key_rules`]).
     pub fn check(&self, session: &Session, command: &str, now_ms: u64) -> Result<(), Refusal> {
         if session.auth_pending() {
             return Err(Refusal::NoAuth);
@@ -268,12 +270,17 @@ impl Users {
                 command.to_ascii_lowercase()
             )));
         }
-        if command.starts_with("FLOW.") && !found.all_keys() {
-            return Err(Refusal::NoPerm(
-                "NOPERM this user has no permissions to access one of the keys mentioned in the command"
-                    .to_owned(),
-            ));
-        }
         Ok(())
+    }
+
+    /// The keys `session`'s user may touch (ADR-030 step 3): every key on a
+    /// node that never stored a user, none for a user no longer kept.
+    pub fn key_rules(&self, session: &Session) -> KeyRules {
+        if self.changes.load(Ordering::Acquire) == 0 {
+            return KeyRules::All;
+        }
+        self.read()
+            .kept(session.user())
+            .map_or_else(KeyRules::none, |(user, _)| user.key_rules())
     }
 }

@@ -39,7 +39,7 @@ followers alike. Passwords are hashed and checked on a dedicated thread
 never on a shard or the async runtime; a shard decides on rules whose
 passwords are already hashes. Hashes use Elixir's format
 (`pbkdf2-sha256$100000$<salt>$<digest>`, base64url), so an exported
-`acl.conf` loads unchanged. In two steps, each gated:
+`acl.conf` loads unchanged. In three steps, each gated:
 
 1. **Users, authentication and authorization.** Elixir's user model (on
    or off, one password hash or none, allowed commands as all or a set
@@ -57,8 +57,8 @@ passwords are already hashes. Hashes use Elixir's format
    `acl_management` true in `FERRICSTORE.CAPABILITIES`. Keys: a user with
    all keys may run Flow commands as its command rules allow; one with no
    keys runs no keyed command; a key pattern other than `*` is refused at
-   `SETUSER` until patterns are matched, so the node never grants more
-   than Elixir would.
+   `SETUSER` until patterns are matched (step 3), so the node never grants
+   more than Elixir would.
 2. **Protected mode and the users' file.** `FERRICSTORE_PROTECTED_MODE`
    turns clients on other hosts away, with Elixir's `DENIED` frame, while
    no enabled user has a password. It is off by default: the user decided
@@ -68,6 +68,30 @@ passwords are already hashes. Hashes use Elixir's format
    the file after every change, on every member. Elixir imports no file at
    start, and neither does the node: with protected mode off, the first
    users are made over the network, or loaded from a file with `ACL LOAD`.
+3. **Key patterns.** Every SDK's ACL test restricts a user to a prefix
+   (`~prefix*`) and expects Flow commands outside it refused with
+   `NOPERM`, which step 1 could not express. Elixir's `~glob`, `%R~glob`
+   (reads) and `%W~glob` (writes) are kept, up to 4,096 a user of up to
+   4,096 bytes each, in Elixir's words. A pattern given while the user has
+   every key narrows it to the patterns; `resetkeys` clears them. Once a
+   transport has read a Flow command, it checks the keys the command
+   touches against them:
+   - a Flow's partition, or its id when it has none; a partition named
+     `GLOBAL` is every partition;
+   - a batch, each of its Flows where it lands; a spawn, the parent and
+     each child's partition;
+   - a policy command, its type; a governance record, its scope; a new
+     approval, its id, Flow and scope; a new schedule, its id and its
+     target's partition or id;
+   - `*` for a get or history without a partition, a claim naming none, a
+     query not pinned to one, and commands over every partition (lists,
+     the overview, retention cleanup, `FLOW.VALUE.MGET`,
+     `FLOW.QUERY.INDEXES`, schedule and approval commands by id). Only a
+     pattern taking `*` covers it.
+
+   A command reading its keys needs a pattern granting reads, one writing
+   them a pattern granting writes, as Elixir's `KeyDiscovery` lists the
+   Flow commands (a command it does not list needs both).
 
 ## Consequences
 
@@ -125,3 +149,33 @@ Step 2 (4 Dec):
   `0/false/no/n/off`), `FERRICSTORE_REQUIRE_TLS` included.
 - Grouped changes now go to shard 0 when they hold users or policies,
   both on replay and on a replica. Before this, only single changes did.
+
+Step 3 (4 Dec):
+
+- A glob matches as Elixir's compiled expression does: `*` any run, `?`
+  one byte, `[...]` a class with `^` and ranges, every other byte itself
+  (a backslash too), and a glob Elixir could not compile is matched as
+  written. Unlike Elixir's expression, `*` and `?` also take a newline,
+  as a Redis glob does.
+- Where the node and Elixir differ, the node grants less, never more:
+  - A batch is checked per Flow where it lands; Elixir checks only the
+    batch partition when one is given.
+  - `~*` is `allkeys`, so a pattern after it, in the same or a later
+    `SETUSER`, narrows to that pattern; Elixir keeps `*` as a pattern
+    beside it.
+  - A point query by run id alone touches `*`; Elixir checks the id's
+    auto bucket. A get or history without a partition touches `*` in
+    both.
+- A pattern that is not one plain word is written
+  `key64:<mode>:b<base64url>`, as Elixir's formatter writes it, in
+  `acl.conf` and in the stored user, and both read it back. `ACL GETUSER`
+  shows the keys as Elixir's `format_keys`.
+- A user with patterns is stored as its rule line, as before; a node from
+  before this step keeps the record but leaves the user out of its view,
+  so in a group of mixed versions that user cannot sign in on the older
+  members (it fails closed).
+- Costs: a command's keys are read only for a user with patterns. Without
+  users that is one atomic load; with users, one more read of the view
+  per command, and one match per key and pattern.
+- Channel patterns other than `&*` stay refused: the node serves no
+  Pub/Sub.

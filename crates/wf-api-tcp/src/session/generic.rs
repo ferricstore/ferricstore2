@@ -2,6 +2,7 @@
 //! becomes the command's options, the application reads them, and the reply
 //! is the term the node answers with.
 
+use wf_application::authorization::keys;
 use wf_application::commands::flow::{self, claim};
 use wf_application::commands::queue::ServiceError;
 
@@ -24,6 +25,9 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
         Ok(parsed) => parsed,
         Err(error) => return refuse(reply, &error.to_string()),
     };
+    if let Err(refusal) = context.check_keys(name, || keys::claimed(&parsed.request)) {
+        return failed(reply, &refusal);
+    }
     if parsed.request.block_ms.is_some() {
         parsed.request.cancellation = Some(context.closed.clone());
     }
@@ -78,6 +82,9 @@ pub(super) fn run(context: &Context, name: &str, args: flow::Term, reply: ReplyT
         Ok(command) => command,
         Err(error) => return failed(reply, &error),
     };
+    if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+        return failed(reply, &refusal);
+    }
     context.service.execute(
         command,
         Box::new(move |result| match result {

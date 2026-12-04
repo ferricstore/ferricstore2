@@ -6,6 +6,7 @@
 //! item failed, a list of `ok` or `[error, message]` per item. Options the
 //! service does not implement are refused by name.
 
+use wf_application::authorization::keys;
 use wf_application::commands::flow::claim;
 use wf_application::commands::queue::{
     ClaimFlows, ClaimGovernance, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, NewFlow,
@@ -129,6 +130,9 @@ pub(super) fn create_many(
         priority,
         flows,
     };
+    if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::created(&request)) {
+        return super::generic::failed(reply, &refusal);
+    }
     let (single_ok, compact) = (parsed.ok_on_success, negotiated.ok_list);
     context.service.create(
         request,
@@ -235,6 +239,9 @@ pub(super) fn claim_due(
         records: None,
         governance: ClaimGovernance::default(),
     };
+    if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&request)) {
+        return super::generic::failed(reply, &refusal);
+    }
     let (shape, compact) = (parsed.shape, negotiated.claim_jobs);
     context.service.claim(
         request,
@@ -284,6 +291,10 @@ pub(super) fn complete_many(
     let Some(completions) = completions else {
         return refuse(reply, "ERR flow fencing_token must not be negative");
     };
+    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || keys::completed(&completions))
+    {
+        return super::generic::failed(reply, &refusal);
+    }
     let single_ok = parsed.ok_on_success || !parsed.independent;
     let compact = negotiated.ok_list;
     context.service.complete(

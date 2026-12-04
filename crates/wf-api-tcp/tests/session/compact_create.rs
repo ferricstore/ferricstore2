@@ -15,7 +15,7 @@ const CREATE_MANY: u16 = 0x020F;
 
 /// Independence markers as the SDK writes them.
 const DEFAULT: u8 = 0;
-const INDEPENDENT: u8 = 2;
+pub(super) const INDEPENDENT: u8 = 2;
 
 fn binary(out: &mut Vec<u8>, bytes: &[u8]) -> TestResult {
     out.extend(u32::try_from(bytes.len())?.to_be_bytes());
@@ -25,7 +25,7 @@ fn binary(out: &mut Vec<u8>, bytes: &[u8]) -> TestResult {
 
 /// The batch partition field of a compact body.
 #[derive(Clone, Copy)]
-enum Batch<'a> {
+pub(super) enum Batch<'a> {
     /// Tags `0x90` and `0x9E` have no field.
     Absent,
     /// Tag `0x96` without a partition.
@@ -34,7 +34,7 @@ enum Batch<'a> {
     Key(&'a str),
 }
 
-fn body(
+pub(super) fn body(
     tag: u8,
     partition: Batch<'_>,
     independent: u8,

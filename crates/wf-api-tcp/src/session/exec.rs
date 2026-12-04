@@ -4,6 +4,7 @@
 //! commands as theirs do (ADR-020); other commands are not part of this
 //! workflow server.
 
+use wf_application::authorization::keys;
 use wf_application::commands::flow::text::{self, Parsed};
 use wf_application::commands::flow::{Term, claim};
 use wf_application::commands::queue::ServiceError;
@@ -117,12 +118,21 @@ pub(super) fn run(context: &Context, payload: &Term, done: Done) {
         ))));
     }
     match text::parse_with_clock(name, args, context.info.client_clock) {
-        Ok(Parsed::Command(command)) => context.service.execute(command, done),
+        Ok(Parsed::Command(command)) => {
+            let named = String::from_utf8_lossy(&upper);
+            match context.check_keys(&named, || keys::flow(&command)) {
+                Ok(()) => context.service.execute(command, done),
+                Err(refusal) => done(Err(refusal)),
+            }
+        }
         Ok(Parsed::Claim(typed, map)) => {
             let mut parsed = match claim::parse(typed, &map) {
                 Ok(parsed) => parsed,
                 Err(error) => return done(Err(error)),
             };
+            if let Err(refusal) = context.check_keys(typed, || keys::claimed(&parsed.request)) {
+                return done(Err(refusal));
+            }
             if parsed.request.block_ms.is_some() {
                 parsed.request.cancellation = Some(context.closed.clone());
             }

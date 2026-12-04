@@ -16,7 +16,8 @@ const COMPLETE_MANY: u16 = 0x0210;
 
 const SDK_CREATE_MANY: &[u8] = include_bytes!("../fsnp/fixtures/sdk_create_many_request.bin");
 const SDK_CLAIM_DUE: &[u8] = include_bytes!("../fsnp/fixtures/sdk_claim_due_request.bin");
-const SDK_COMPLETE_MANY: &[u8] = include_bytes!("../fsnp/fixtures/sdk_complete_many_request.bin");
+pub(super) const SDK_COMPLETE_MANY: &[u8] =
+    include_bytes!("../fsnp/fixtures/sdk_complete_many_request.bin");
 
 fn job(worker: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (

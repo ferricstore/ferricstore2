@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use wf_application::authorization::keys;
 use wf_application::commands::flow::{self, Term, claim};
 use wf_application::commands::queue::ServiceError;
 
@@ -115,7 +116,10 @@ fn run(context: &Context, command: &PipelineCommand, done: Box<dyn FnOnce(Outcom
         Some(Opcode::Ping) => done(Ok(pong(&command.body))),
         Some(Opcode::Flow(name)) => match context.admit(command.body.clone()) {
             Ok(args) => match flow::parse(name, &args) {
-                Ok(parsed) => context.service.execute(parsed, done),
+                Ok(parsed) => match context.check_keys(name, || keys::flow(&parsed)) {
+                    Ok(()) => context.service.execute(parsed, done),
+                    Err(refusal) => done(Err(refusal)),
+                },
                 Err(error) => done(Err(error)),
             },
             Err(late) => done(Err(late.error())),
@@ -132,6 +136,11 @@ fn run(context: &Context, command: &PipelineCommand, done: Box<dyn FnOnce(Outcom
             };
             match claim::parse(name, &args) {
                 Ok(parsed) => {
+                    if let Err(refusal) =
+                        context.check_keys(name, || keys::claimed(&parsed.request))
+                    {
+                        return done(Err(refusal));
+                    }
                     let shape = parsed.shape;
                     context.service.claim(
                         parsed.request,

@@ -10,7 +10,7 @@ const PIPELINE: u16 = 0x000E;
 const COMMAND_EXEC: u16 = 0x0100;
 const QUERY: u16 = 0x0231;
 
-fn command(opcode: i64, request: i64, body: Typed) -> Typed {
+pub(super) fn command(opcode: i64, request: i64, body: Typed) -> Typed {
     map(&[
         ("opcode", Typed::Int(opcode)),
         ("lane_id", Typed::Int(1)),
@@ -41,7 +41,7 @@ fn text(request: i64, name: &str, args: &[&str]) -> Typed {
     )
 }
 
-fn pipeline(atomicity: Option<Typed>, commands: Vec<Typed>) -> TestResult<Vec<u8>> {
+pub(super) fn pipeline(atomicity: Option<Typed>, commands: Vec<Typed>) -> TestResult<Vec<u8>> {
     let mut entries = vec![("commands", Typed::List(commands))];
     if let Some(atomicity) = atomicity {
         entries.push(("atomicity", atomicity));
@@ -62,7 +62,7 @@ fn bad_request(message: &str) -> TestResult<Vec<u8>> {
 }
 
 /// Each item's status and value.
-fn items(body: &[u8]) -> TestResult<Vec<(Typed, Typed)>> {
+pub(super) fn items(body: &[u8]) -> TestResult<Vec<(Typed, Typed)>> {
     let (status, value) = reply(body)?;
     assert_eq!(status, 0, "{value:?}");
     let Typed::List(items) = value else {

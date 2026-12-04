@@ -1,5 +1,5 @@
 use super::base64url::{decode, encode};
-use super::{Credential, Refusal, Rule, Session, User, Users, file, parse_rule};
+use super::{Credential, KeyRules, Refusal, Rule, Session, User, Users, file, parse_rule};
 
 const HASH: &str = "pbkdf2-sha256$100000$c2FsdA$ZGlnZXN0";
 const OTHER: &str = "pbkdf2-sha256$100000$c2FsdA$b3RoZXI";
@@ -18,9 +18,10 @@ fn a_new_user_may_run_nothing() {
     let user = User::new();
     assert!(!user.enabled());
     assert!(!user.allows("FLOW.CREATE"));
-    assert!(!user.all_keys());
+    assert_eq!(user.key_rules(), KeyRules::none());
     let default = User::default_user();
-    assert!(default.enabled() && default.allows("FLOW.CREATE") && default.all_keys());
+    assert!(default.enabled() && default.allows("FLOW.CREATE"));
+    assert_eq!(default.key_rules(), KeyRules::All);
     assert!(default.password().is_none());
 }
 
@@ -36,7 +37,8 @@ fn rules_grant_and_deny_by_category_and_command() -> Result<(), String> {
         "+@flow",
         "-flow.policy.set",
     ])?)?;
-    assert!(user.enabled() && user.all_keys());
+    assert!(user.enabled());
+    assert_eq!(user.key_rules(), KeyRules::All);
     assert_eq!(user.password(), Some(HASH));
     assert!(user.allows("FLOW.CREATE") && user.allows("FLOW.QUERY"));
     assert!(!user.allows("FLOW.POLICY.SET"), "taken away by name");
@@ -47,21 +49,22 @@ fn rules_grant_and_deny_by_category_and_command() -> Result<(), String> {
     assert!(user.allows("FLOW.CREATE"));
     user.apply(&rules(&["+acl|whoami", "nopass", "resetkeys", "off"])?)?;
     assert!(user.allows("ACL.WHOAMI"), "`|` names a subcommand");
-    assert!(user.password().is_none() && !user.all_keys() && !user.enabled());
+    assert!(user.password().is_none() && !user.enabled());
+    assert_eq!(user.key_rules(), KeyRules::none());
     user.apply(&rules(&["reset"])?)?;
     assert!(!user.allows("FLOW.CREATE"));
     Ok(())
 }
 
 /// What the node cannot enforce or does not know is refused, in Elixir's
-/// words where it has them: a key pattern but `*`, an unknown category or
-/// command, a plaintext password that reached a shard unhashed.
+/// words where it has them: a channel pattern but `*`, an unknown category
+/// or command, a plaintext password that reached a shard unhashed.
 #[test]
 fn rules_the_node_cannot_keep_are_refused() {
     for (rule, refusal) in [
         (
-            "~flow:*",
-            "ERR Error in ACL SETUSER modifier '~flow:*': key patterns other than '*' are not supported by this node",
+            "&news",
+            "ERR Error in ACL SETUSER modifier '&news': channel patterns other than '*' are not supported by this node",
         ),
         (
             "+@nosuch",
@@ -242,8 +245,10 @@ fn commands_are_checked_against_the_user() -> Result<(), String> {
     change(&users, b"keyless", &["on", "nopass", "+@all"])?;
     let keyless = signed_in(&users, b"keyless")?;
     assert_eq!(users.check(&keyless, "CLUSTER.ROLE", 0), Ok(()));
+    // Its keys are checked once the command is read: none.
+    assert_eq!(users.check(&keyless, "FLOW.GET", 0), Ok(()));
     assert_eq!(
-        users.check(&keyless, "FLOW.GET", 0),
+        users.key_rules(&keyless).check("FLOW.GET", &[b"p:1"]),
         Err(Refusal::NoPerm(
             "NOPERM this user has no permissions to access one of the keys mentioned in the command"
                 .to_owned()

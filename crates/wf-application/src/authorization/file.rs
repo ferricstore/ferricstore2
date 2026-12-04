@@ -9,7 +9,7 @@
 use jiff::Timestamp;
 
 use super::base64url;
-use super::rules::parse_rule;
+use super::rules::parse_kept;
 use super::user::User;
 
 /// `ms` since the Unix epoch as the header names a save: ISO 8601, UTC.
@@ -99,7 +99,7 @@ fn parse_line(text: &str) -> Result<(Vec<u8>, User), String> {
     };
     let rules = texts
         .iter()
-        .map(|text| parse_rule(text.as_bytes()))
+        .map(|text| parse_kept(text.as_bytes()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(unprefixed)?;
     let mut user = User::new();
