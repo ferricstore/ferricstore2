@@ -143,8 +143,8 @@ Step 2 (4 Dec):
 - Auto-save:
   - Each member writes its own file once the change is stored in its view.
   - Saves queued together write once; Elixir waits 1 s instead.
-  - A failed auto-save goes unreported, since the node has no log yet. The
-    next change tries again.
+  - A failed auto-save is logged as a warning, in Elixir's words, since
+    ADR-031; the next change tries again.
 - Switches now take Elixir's spellings (`1/true/yes/y/on`,
   `0/false/no/n/off`), `FERRICSTORE_REQUIRE_TLS` included.
 - Grouped changes now go to shard 0 when they hold users or policies,

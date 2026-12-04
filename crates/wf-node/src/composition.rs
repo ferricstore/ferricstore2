@@ -201,6 +201,7 @@ impl QueueNode {
         if config.shards == 0 || config.shards > SLOTS {
             return Err(NodeError::InvalidShards);
         }
+        let opening = std::time::Instant::now();
         let files = SnapshotFiles::open(&directory.join("snapshots"))?;
         let mut stubs = StubFiles::open(&directory.join("stubs"))?;
         let (cold, mut states) = cold::shards(directory, &config)?;
@@ -228,6 +229,12 @@ impl QueueNode {
         };
         let log = Arc::new(log);
         let newest_marker = replay(&mut states, &recovered.records, config.shards, cut.as_mut())?;
+        tracing::info!(
+            "opened from snapshot {:?} and {} logged records in {} ms",
+            cut.as_ref().map(|cut| cut.id),
+            recovered.records.len(),
+            opening.elapsed().as_millis()
+        );
         cold::tidy(&cold, &mut states, &named)?;
         let (next, base) = match &cut {
             Some(cut) => (cut.id.max(newest_marker), cut.base),

@@ -6,6 +6,7 @@ pub(crate) mod auth;
 pub(crate) mod completer;
 pub mod health;
 pub mod lifeline;
+pub mod log;
 pub(crate) mod scheduler;
 pub(crate) mod shard;
 pub(crate) mod snapshots;

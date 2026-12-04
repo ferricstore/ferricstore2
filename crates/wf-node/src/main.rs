@@ -6,9 +6,10 @@
 //!
 //! A replicated member exits with status 75 once a lost round stops it, for
 //! its supervisor to restart it (ADR-018). Once listening it prints `READY
-//! port=<port> shards=<n>`, and ` tls_port=<port>` when it serves TLS.
-//! Started with `--stop-with-stdin true`, as an application starts it as
-//! its child, it stops once its standard input closes.
+//! port=<port> shards=<n>`, and ` tls_port=<port>` when it serves TLS. Its
+//! log goes to standard error (ADR-031). Started with `--stop-with-stdin
+//! true`, as an application starts it as its child, it stops once its
+//! standard input closes.
 
 #![forbid(unsafe_code)]
 
@@ -267,14 +268,12 @@ fn run(options: Options) -> Result<(), String> {
         let info = server_info(&options, (port, advertised_tls));
         let mut stdout = std::io::stdout();
         let tls_ready = tls_port.map_or_else(String::new, |tls| format!(" tls_port={tls}"));
-        write!(
-            stdout,
-            "READY port={port} shards={}{tls_ready}",
-            options.config.shards
-        )
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|error| error.to_string())?;
+        let shards = options.config.shards;
+        write!(stdout, "READY port={port} shards={shards}{tls_ready}")
+            .and_then(|()| stdout.write_all(b"\n"))
+            .and_then(|()| stdout.flush())
+            .map_err(|error| error.to_string())?;
+        tracing::info!("serving on port {port}{tls_ready}, {shards} shards");
         let service: Arc<dyn NodeService> = Arc::clone(&node) as Arc<dyn NodeService>;
         let server = tokio::spawn(serve_listeners(listener, secured, service, Arc::new(info)));
         let stdin = options.stop_with_stdin.then(lifeline::watch_stdin);
@@ -345,7 +344,10 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match settings(&arguments)
         .inspect(settings::report_ignored)
-        .and_then(|settings| options(&settings))
+        .and_then(|settings| {
+            wf_node::supervision::log::start(settings::log_level(&settings)?)?;
+            options(&settings)
+        })
         .and_then(run)
     {
         Ok(()) => ExitCode::SUCCESS,

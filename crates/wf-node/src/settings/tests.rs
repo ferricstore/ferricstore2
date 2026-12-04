@@ -6,7 +6,8 @@ use wf_api_tcp::session::{Connections, InFlight};
 use std::path::PathBuf;
 
 use super::{
-    AccessSettings, TlsSettings, access, advertised_port, connections, ignored, read, tls,
+    AccessSettings, FLAGS, Level, TlsSettings, access, advertised_port, connections, ignored,
+    log_level, read, tls,
 };
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -267,6 +268,23 @@ fn a_switch_takes_elixir_s_spellings() -> Result<(), String> {
     assert!(
         tls_on.is_some_and(|tls| tls.required),
         "REQUIRE_TLS as Elixir reads it"
+    );
+    Ok(())
+}
+
+/// The log's level under Elixir's name and spellings, `info` unless given;
+/// a level Elixir would take as `info` is refused here.
+#[test]
+fn the_log_level_is_read_under_elixir_s_name() -> Result<(), String> {
+    assert_eq!(log_level(&given(&[]))?, Level::Info);
+    assert_eq!(
+        log_level(&given(&[("FERRICSTORE_LOG_LEVEL", "warn")]))?,
+        Level::Warning
+    );
+    assert!(log_level(&given(&[("FERRICSTORE_LOG_LEVEL", "loud")])).is_err());
+    assert!(
+        FLAGS.contains(&("--log-level", "FERRICSTORE_LOG_LEVEL")),
+        "a flag over it"
     );
     Ok(())
 }

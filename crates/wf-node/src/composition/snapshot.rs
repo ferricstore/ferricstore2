@@ -266,7 +266,10 @@ impl Snapshots {
         if let Some(router) = router.upgrade() {
             // A failed snapshot leaves the log as it was; the next check
             // tries again.
-            let _attempt = self.take(&router);
+            match self.take(&router) {
+                Ok(id) => tracing::info!("snapshot {id} taken"),
+                Err(error) => tracing::warn!("a snapshot failed: {error}"),
+            }
         }
     }
 

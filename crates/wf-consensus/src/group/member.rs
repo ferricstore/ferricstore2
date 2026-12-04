@@ -8,6 +8,7 @@
 //! adds the replicas (`roles`, ADR-020).
 
 mod fetch;
+mod watch;
 
 /// How long [`Member::shutdown`] waits for its Raft to stop.
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -19,9 +20,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
-use openraft::{Raft, RaftMetrics, SnapshotPolicy};
+use openraft::{Raft, SnapshotPolicy};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
@@ -135,32 +135,6 @@ fn epoch() -> u64 {
         .map_or(1, |elapsed| {
             u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
         })
-}
-
-/// Demotes the machine on every change of what this member knows while it
-/// does not lead, or leads without voting (the machine's demote does
-/// nothing while it follows). A leader demoted to a replica stops taking
-/// writes at once but leads on until what it proposed is committed, then
-/// hands leadership on (`roles::keep`), so none of its rounds is lost.
-async fn watch(
-    mut metrics: WatchReceiverOf<Config, RaftMetrics<Config>>,
-    id: u64,
-    machine: Arc<dyn ReplicatedMachine>,
-) {
-    loop {
-        // Whatever was seen before: a leadership too brief for this task to
-        // see may still have promoted the machine.
-        let serves = {
-            let seen = metrics.borrow_watched();
-            seen.current_leader == Some(id) && roles::held(&seen, id) == Some(Role::Voter)
-        };
-        if !serves {
-            machine.demote();
-        }
-        if metrics.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 /// Whether a member that applied entries up to `applied`, with its newest
@@ -298,7 +272,7 @@ impl Member {
             )),
             runtime.spawn(proposing),
             runtime.spawn(reading),
-            runtime.spawn(watch(raft.metrics(), id, machine)),
+            runtime.spawn(watch::watch(raft.metrics(), id, machine)),
         ];
         Ok((
             Self {

@@ -25,6 +25,7 @@
 //! | `--tls-port`, `--tls-cert-file`, `--tls-key-file` | `FERRICSTORE_NATIVE_TLS_PORT`, `FERRICSTORE_NATIVE_TLS_CERT_FILE`, `FERRICSTORE_NATIVE_TLS_KEY_FILE` | off; all three or none (ADR-028) |
 //! | `--tls-ca-cert-file`, `--advertise-tls-port`, `--require-tls` | `FERRICSTORE_NATIVE_TLS_CA_CERT_FILE`, `FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT`, `FERRICSTORE_REQUIRE_TLS` | no client certificates, the TLS port bound, `false` |
 //! | `--protected-mode`, `--acl-auto-save` | `FERRICSTORE_PROTECTED_MODE`, `FERRICSTORE_ACL_AUTO_SAVE` | `false`, `false` (ADR-030) |
+//! | `--log-level` | `FERRICSTORE_LOG_LEVEL` | `info`; Elixir's `debug`, `notice`, `warning`, `error` (ADR-031) |
 //! | `--max-in-flight`, `--max-in-flight-bytes` | `FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION`, `FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION` | `4096`, 64 MiB |
 //! | `--discovery` | `FERRICSTORE_DISCOVERY` | `none`; `static`, `dns` (see `configuration`) |
 //! | `--cluster-nodes` | `FERRICSTORE_CLUSTER_NODES` | for `static` |
@@ -46,8 +47,10 @@ use std::time::Duration;
 
 use wf_api_tcp::session::{Connections, InFlight};
 
+use crate::supervision::log::Level;
+
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 41] = [
+pub const FLAGS: [(&str, &str); 42] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -113,6 +116,7 @@ pub const FLAGS: [(&str, &str); 41] = [
     ("--require-tls", "FERRICSTORE_REQUIRE_TLS"),
     ("--protected-mode", "FERRICSTORE_PROTECTED_MODE"),
     ("--acl-auto-save", "FERRICSTORE_ACL_AUTO_SAVE"),
+    ("--log-level", "FERRICSTORE_LOG_LEVEL"),
 ];
 
 /// Elixir's names for settings the node has under its own, each with the
@@ -274,6 +278,17 @@ pub fn access(settings: &BTreeMap<String, String>) -> Result<AccessSettings, Str
         protected_mode: switch(settings, "FERRICSTORE_PROTECTED_MODE", false)?,
         acl_auto_save: switch(settings, "FERRICSTORE_ACL_AUTO_SAVE", false)?,
     })
+}
+
+/// The log's level (ADR-031), `info` unless given.
+///
+/// # Errors
+/// A level Elixir does not name.
+pub fn log_level(settings: &BTreeMap<String, String>) -> Result<Level, String> {
+    settings
+        .get("FERRICSTORE_LOG_LEVEL")
+        .filter(|value| !value.trim().is_empty())
+        .map_or(Ok(Level::Info), |value| Level::parse(value))
 }
 
 /// The switch `name` under Elixir's spellings (`1`, `true`, `yes`, `y`,

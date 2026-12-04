@@ -16,6 +16,8 @@ tokio = { workspace = true, features = ["time"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
 tokio-rustls.workspace = true
+# ADR-031: refused connections and sign-ins go to the node's log.
+tracing.workspace = true
 wf-types.workspace = true
 wf-domain.workspace = true
 wf-wire.workspace = true

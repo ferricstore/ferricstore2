@@ -11,6 +11,7 @@ use crate::CheckResult;
 use crate::policy::{Package, Policy};
 
 mod effects;
+mod events;
 mod purity;
 
 pub(crate) struct Context<'a> {
@@ -497,11 +498,20 @@ impl<'ast> Visit<'ast> for Inspector<'_, '_> {
             .segments
             .last()
             .map(|segment| segment.ident.to_string());
+        // ADR-031: `tracing`'s event macros, named in full, are reviewed;
+        // their arguments are inspected below.
+        let event = events::is_event(&mac.path);
+        let name = if event {
+            Some("tracing".to_owned())
+        } else {
+            name
+        };
         if self.context.classification.runtime
             && !self.test
-            && name
-                .as_deref()
-                .is_none_or(|name| !["vec", "format", "write", "matches"].contains(&name))
+            && name.as_deref().is_none_or(|name| {
+                !["vec", "format", "write", "matches", "tracing"].contains(&name)
+                    || (name == "tracing" && !event)
+            })
         {
             self.report("unreviewed runtime macro/generated code requires an audit gate");
         }

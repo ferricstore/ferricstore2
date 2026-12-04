@@ -256,6 +256,7 @@ impl Inspector<'_, '_> {
         match name {
             Some("format" | "vec" | "write") => self.inspect_list_macro(mac, name),
             Some("matches") => self.inspect_matches_macro(mac),
+            Some("tracing") => self.inspect_event_macro(mac),
             _ => {}
         }
     }
@@ -278,6 +279,16 @@ impl Inspector<'_, '_> {
             self.report("uninspectable approved expression macro");
         }
         for expression in &arguments {
+            self.visit_expr(expression);
+        }
+    }
+
+    fn inspect_event_macro(&mut self, mac: &syn::Macro) {
+        let Ok(arguments) = syn::parse2::<super::events::EventArguments>(mac.tokens.clone()) else {
+            self.report("uninspectable approved expression macro");
+            return;
+        };
+        for expression in &arguments.0 {
             self.visit_expr(expression);
         }
     }

@@ -148,8 +148,11 @@ fn committed(
     let outcome = match committed {
         Ok(()) => Ok(()),
         Err(reason) => {
-            // Only the first lost round's reason is kept.
-            let _first = lost.set(reason);
+            // Only the first lost round's reason is kept, and logged.
+            if lost.set(reason).is_ok() {
+                let reason = lost.get().map_or("", String::as_str);
+                tracing::error!("a replicated round was lost ({reason}); the node stops");
+            }
             poisoned.store(true, Ordering::Release);
             Err(ServiceError::Unavailable)
         }

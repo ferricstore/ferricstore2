@@ -70605,3 +70605,61 @@ Design review (AGENTS.md, done here): one module in `wf-node::supervision`
 (a thread and a flag, no I/O but standard input), one setting, the binary's
 stop loop; no format, consensus or storage change, no new dependency, no ADR
 (process lifecycle, not architecture). Platform independent; checked on macOS.
+
+### The node's log (ADR-031, 4 Dec)
+
+Second on the plan the user approved after the SDK suites ("k do it").
+The node reported nothing it survived: a failed ACL auto-save, a failed
+snapshot, a Flow on disk that could not be read; nor how long opening
+took, nor who leads its group.
+
+What it does:
+- `wf-node::supervision::log` installs the process's `tracing` subscriber
+  at start, at `FERRICSTORE_LOG_LEVEL` (`--log-level`, Elixir's spellings;
+  an unknown level refuses the start where Elixir takes `info`).
+- Events are formatted on the thread that emits them, then queued for a
+  `wf-log` thread that writes standard error. The queue holds 16,384
+  lines and never makes a thread wait; a full queue drops and counts, and
+  the count is written once the writer catches up.
+- `OpenRaft`'s events are kept to errors except under `debug`: its
+  warnings repeat every heartbeat (ten a second) while a member is
+  unreachable, as the three-member run below showed.
+- First events: what the node opened from and how long it took (a lone
+  node), the port it serves, each snapshot, each member's leader and term
+  as they change (`wf-consensus`'s member watcher), a failed ACL
+  auto-save in Elixir's words, a failed snapshot, a Flow on disk that
+  could not be read, a lost round before the node stops; at `debug`,
+  failed TLS handshakes, refused plaintext and protected-mode clients and
+  failed sign-ins (the user's name escaped as a string).
+- The architecture checker approves `tracing::trace!` through
+  `tracing::error!`, named in full, as reviewed runtime macros, and
+  inspects their settings, fields and format arguments as it inspects
+  `format!`'s. A bare or other crate's `info!`, `tracing::event!` and a
+  malformed event are refused. The policy adds `tracing` to `wf-node`,
+  `wf-consensus` and `wf-api-tcp`, and `tracing-subscriber` to `wf-node`,
+  at the versions the workspace already locks.
+
+Tests (RED first):
+- The checker's `log_events` tests failed: every event was "unreviewed
+  runtime macro", and an effect hidden in one went unseen.
+- The log's tests (levels, a full queue, the lines at each level) and the
+  settings test did not compile before the module and setting existed.
+- End to end, a node with auto-save whose `acl.conf` is a symbolic link,
+  then `ACL SETUSER`: main (6b14d22) wrote nothing on standard error; this
+  build wrote the open and serving lines and `WARN ... ACL auto-save
+  failed: ACL file path is a symlink, refusing for security`.
+- A three-member group on this machine: each member logged term 1's
+  leader; stopping it, the others logged the new leader in term 2.
+  `OpenRaft`'s heartbeat warnings to the stopped member came ten a second,
+  hence the error-only default for its events.
+
+After: the log's tests (3), the settings tests (10) and the checker's
+tests (63) pass, and `cargo arch` passes on the workspace. The member's
+watcher moved to `group/member/watch.rs`, keeping `member.rs` under 400
+lines.
+
+Design review (AGENTS.md, done here): one new thread (`wf-log`) in the
+approved owner, `wf-node::supervision`; `tracing` in three runtime
+packages and `tracing-subscriber` in one, both already locked; no new
+format. Platform independent; measured on macOS only.
+

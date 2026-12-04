@@ -143,7 +143,12 @@ pub(super) async fn authenticate(
         Ok(credentials) => credentials,
         Err(error) => return generic::failed(reply, &error),
     };
+    let shown = String::from_utf8_lossy(&user).into_owned();
     if let Err(wait) = context.limiter.permit(context.peer, &user) {
+        tracing::debug!(
+            "sign-in as {shown:?} from {} refused: too many attempts",
+            context.peer
+        );
         let text = format!("ERR too many authentication attempts; retry after {wait} ms");
         return generic::failed(reply, &ServiceError::NoAuth(text));
     }
@@ -162,7 +167,10 @@ pub(super) async fn authenticate(
             context.session = session;
             generic::send(reply, &Term::text("OK"));
         }
-        Ok(Ok(None)) => generic::failed(reply, &ServiceError::NoAuth(WRONGPASS.to_owned())),
+        Ok(Ok(None)) => {
+            tracing::debug!("sign-in as {shown:?} from {} failed", context.peer);
+            generic::failed(reply, &ServiceError::NoAuth(WRONGPASS.to_owned()));
+        }
         Ok(Err(error)) => generic::failed(reply, &error),
         Err(_) => generic::failed(reply, &ServiceError::Unavailable),
     }

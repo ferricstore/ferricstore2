@@ -278,12 +278,16 @@ impl ShardState {
     }
 
     pub(super) fn load(&self, stub: &Stub) -> Result<Box<Entry>, ServiceError> {
+        let unreadable = |why: &dyn std::fmt::Display| {
+            tracing::warn!("a Flow on disk could not be read: {why}");
+            ServiceError::Unavailable
+        };
         let bytes = self
             .cold
             .store
             .read(stub.location())
-            .map_err(|_| ServiceError::Unavailable)?;
-        decode(&bytes, stub.sequence).ok_or(ServiceError::Unavailable)
+            .map_err(|error| unreadable(&error))?;
+        decode(&bytes, stub.sequence).ok_or_else(|| unreadable(&"its image did not decode"))
     }
 
     /// Loads the cold Flow under `key`, if any, for this round.

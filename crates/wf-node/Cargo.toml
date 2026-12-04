@@ -22,6 +22,9 @@ mimalloc.workspace = true
 # ADR-018: the replicated group's runtime uses timers.
 tokio = { workspace = true, features = ["time"] }
 sha2.workspace = true
+# ADR-031: the node's log.
+tracing.workspace = true
+tracing-subscriber.workspace = true
 wf-types.workspace = true
 wf-domain.workspace = true
 wf-ports.workspace = true

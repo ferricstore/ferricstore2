@@ -112,7 +112,7 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
         <super::super::Config as TypeConfigExt>::watch_channel(metrics.clone());
     let machine = Arc::new(Counted::default());
     let runtime = runtime()?;
-    let watching = runtime.spawn(watch(watched, 1, Arc::clone(&machine) as _));
+    let watching = runtime.spawn(watch::watch(watched, 1, Arc::clone(&machine) as _));
     let demoted = |at_least: usize| -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < until {

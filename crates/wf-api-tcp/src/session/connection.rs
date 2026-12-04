@@ -266,6 +266,7 @@ where
     let auth_required = context.session.auth_pending();
     let protected = context.info.clients.protected_mode;
     if super::auth::protected_refuses(protected, context.peer, auth_required) {
+        tracing::debug!("client {} refused: protected mode", context.peer);
         if let Some(out) = super::refusal(super::auth::PROTECTED) {
             // The connection closes either way.
             let _sent = writer.write_all(&out).await;

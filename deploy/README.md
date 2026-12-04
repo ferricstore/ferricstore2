@@ -144,6 +144,24 @@ settings: each tells clients this node's TLS port (or
 part refuses to start. The peer port between members is plaintext: keep
 it on a private network.
 
+## Logs
+
+The node logs to standard error, where its supervisor collects it;
+`READY` stays on standard output. `FERRICSTORE_LOG_LEVEL` (`--log-level`)
+takes Elixir's levels: `debug`, `info` (the default), `notice`, `warning`
+and `error`. At `info` a node logs:
+
+- what it opened from and how long that took;
+- the port it serves;
+- each snapshot;
+- each change of leader in its group.
+
+At `warning` and above it logs failures it survives, such as an ACL
+auto-save that could not write `acl.conf`. Failed TLS handshakes,
+refused clients and failed sign-ins are logged at `debug`, as are
+`OpenRaft`'s warnings, which repeat ten times a second while a member is
+unreachable.
+
 ## Users and AUTH
 
 Users are Elixir's ACL users, managed with `ACL SETUSER`, `DELUSER`,

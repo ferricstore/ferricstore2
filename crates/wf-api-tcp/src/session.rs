@@ -258,15 +258,23 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
 /// frame deadline.
 async fn secured(stream: TcpStream, tls: &Tls, context: dispatch::Context) {
     let deadline = context.info.connections.frame_timeout;
-    if let Ok(Ok(stream)) = tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
-        let (reader, writer) = tokio::io::split(stream);
-        connection::run(reader, writer, context).await;
+    let peer = context.peer;
+    match tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
+        Ok(Ok(stream)) => {
+            let (reader, writer) = tokio::io::split(stream);
+            connection::run(reader, writer, context).await;
+        }
+        Ok(Err(error)) => tracing::debug!("TLS handshake with {peer} failed: {error}"),
+        Err(_) => tracing::debug!("TLS handshake with {peer} timed out"),
     }
 }
 
 /// Tells a plaintext client TLS is required, as Elixir does (an error on
 /// lane 0, opcode 0 and request 0), and closes its connection.
 async fn refuse_plaintext(mut stream: TcpStream) {
+    if let Ok(peer) = stream.peer_addr() {
+        tracing::debug!("plaintext client {} refused: TLS is required", peer.ip());
+    }
     if let Some(out) = refusal("ERR TLS required: plaintext connections are not permitted") {
         // The connection closes either way.
         let _sent = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;

@@ -132,9 +132,11 @@ fn auto_save(directory: &Path, users: &Users) {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
     let contents = file::render(&users.all(), &file::timestamp(now));
-    // A failed auto-save leaves the last file; the node has no log to tell
-    // yet, and the next change tries again.
-    let _saved = acl_file::save(directory, contents.as_bytes());
+    // A failed auto-save leaves the last file, and the next change tries
+    // again. Elixir's warning.
+    if let Err(error) = acl_file::save(directory, contents.as_bytes()) {
+        tracing::warn!("ACL auto-save failed: {error}");
+    }
 }
 
 /// Whether `password` is the one `stored` was made from.

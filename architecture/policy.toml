@@ -71,6 +71,8 @@ external_normal = [
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },
   # ADR-018: Raft traffic between members.
   { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  # ADR-031: a member's leadership changes go to the node's log.
+  { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
 ]
 external_dev = [
   { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
@@ -105,6 +107,8 @@ external_normal = [
   { name = "rustls", version = "=0.23.46", features = ["ring", "std", "tls12"], default_features = false },
   { name = "rustls-pki-types", version = "=1.16.0", features = ["std"], default_features = false },
   { name = "tokio-rustls", version = "=0.26.6", features = ["ring", "tls12"], default_features = false },
+  # ADR-031: refused connections and sign-ins go to the node's log.
+  { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
 ]
 
 [packages.wf-worker]
@@ -130,6 +134,9 @@ external_normal = [
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },
   # ADR-018: the replicated group's runtime uses timers.
   { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  # ADR-031: the node's log, `OpenRaft`'s events among its lines.
+  { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
+  { name = "tracing-subscriber", version = "=0.3.23", features = ["fmt", "registry", "std"], default_features = false },
 ]
 external_dev = [
   { name = "redb", version = "=4.4.0", features = ["std"], default_features = false, source = "git+https://github.com/cberner/redb?rev=7061f7e60d4573311c0636e161d417b93e9fd2b1" },

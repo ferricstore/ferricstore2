@@ -29,6 +29,7 @@ pub fn watch_stdin() -> Arc<AtomicBool> {
                     Ok(_) | Err(_) => {}
                 }
             }
+            tracing::info!("standard input closed: the node stops");
             flag.store(true, Ordering::Release);
         });
     closed
