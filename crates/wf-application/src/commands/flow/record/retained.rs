@@ -90,9 +90,10 @@ impl std::fmt::Debug for StoredValue {
 }
 
 /// The holds of a Flow's current payload, result and error on disk
-/// (ADR-029), by kind, each beside the record's place for it.
+/// (ADR-029), by kind, each beside the record's place for it. Boxed, so a
+/// Flow with none on disk spends one pointer on them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Placed([Option<Arc<StoredValue>>; 3]);
+pub struct Placed(Option<Box<[Option<Arc<StoredValue>>; 3]>>);
 
 impl Placed {
     /// The slot of a payload, result or error kind.
@@ -108,34 +109,51 @@ impl Placed {
 
     /// Holds the value in `slot` on disk.
     pub fn set(&mut self, slot: usize, stored: Arc<StoredValue>) {
-        if let Some(held) = self.0.get_mut(slot) {
+        if let Some(held) = self.0.get_or_insert_default().get_mut(slot) {
             *held = Some(stored);
         }
     }
 
     /// The hold of the value in `slot` at `place`, taken out.
     pub fn take(&mut self, slot: usize, place: OnDisk) -> Option<Arc<StoredValue>> {
-        let held = self.0.get_mut(slot)?;
+        let held = self.0.as_mut()?.get_mut(slot)?;
         held.as_ref().filter(|stored| at(stored, place))?;
-        held.take()
+        let stored = held.take();
+        self.tidy();
+        stored
     }
 
     /// Whether no value is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(Option::is_none)
+        self.0.is_none()
     }
 
     /// Drops the holds of values the record no longer has on disk where
     /// they are.
     pub fn keep(&mut self, places: [Option<OnDisk>; 3]) {
-        for (held, place) in self.0.iter_mut().zip(places) {
+        let Some(holds) = self.0.as_mut() else {
+            return;
+        };
+        for (held, place) in holds.iter_mut().zip(places) {
             if held
                 .as_ref()
                 .is_some_and(|stored| place.is_none_or(|place| !at(stored, place)))
             {
                 *held = None;
             }
+        }
+        self.tidy();
+    }
+
+    /// No box once nothing is held.
+    fn tidy(&mut self) {
+        if self
+            .0
+            .as_deref()
+            .is_some_and(|holds| holds.iter().all(Option::is_none))
+        {
+            self.0 = None;
         }
     }
 }
@@ -196,5 +214,15 @@ impl FlowMeta {
         self.values
             .get(name)
             .map_or(kept, |value| value.version.max(kept))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Placed;
+
+    #[test]
+    fn a_flow_with_no_value_on_disk_spends_one_pointer_on_their_holds() {
+        assert_eq!(size_of::<Placed>(), size_of::<usize>());
     }
 }

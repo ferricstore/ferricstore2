@@ -70201,3 +70201,82 @@ configuration: certificate chain, key, optional client CA) and three
 dependencies (ADR-028); `serve_listeners` shares one `Shared` (slots,
 the node's budget, client numbers) between the two accept loops; no new
 thread. Platform independent; measured on macOS only.
+
+### A running Flow's values above 64 KiB go to disk once they wait (ADR-029, 4 Dec)
+
+Why: the embedded spike (an application holding the node in its own
+process, `claude/embedded-spike`) kept every big value in memory, and a
+dhat profile of 1,000 Flows with a 2 MiB payload and result, 100 agents,
+showed 1,620 MiB live at the peak: 640 MiB of snapshot captures copying
+the records' values, 386 MiB of the records' own, 270 MiB of log copies
+and 292 MiB on the way to the cold files. A backlog of 1,000 such Flows
+held 6.7 GB until worked.
+
+Change, in two commits:
+- `refactor(domain)`: `WorkflowRecord`'s payload, result and error are a
+  `FlowValue` (the bytes, or `OnDisk`: file, offset, length, boxed so the
+  record is no bigger). Record rebuilds share a value instead of copying
+  it; reads of a value on disk go through the cold store; the redb store
+  and the log codecs refuse one instead of writing it as something else.
+- `feat(node)`: a running Flow's value above 64 KiB that is still in
+  memory `value_disk_after` (2 s) after the change that set it goes to the
+  cold writer (the files kept versions use), at most 64 MiB a shard at
+  once; once durable the record names its place and `FlowMeta::placed`
+  holds the file. Snapshots name the place (image tag 3), cold and portable
+  images read the bytes back, a logged after-image names the value the
+  Flow has (tag 4), resolved from the Flow's own record on apply. A value
+  replaced while on disk becomes a kept version holding the same file.
+
+TDD: `big_values.rs` (4 tests) failed first with "cold files hold 0 of
+100000 bytes" (three of them; the fourth, values up to 64 KiB staying in
+memory, passed before and after). Built first at the end of each round,
+as ADR-029 proposed; the spike measured that worse (below), and
+`a_big_value_of_a_flow_done_at_once_goes_to_disk_once` then failed with
+"300335 bytes on disk for a 100000-byte payload and result" before the
+delay. `a_flow_with_no_value_on_disk_spends_one_pointer_on_their_holds`
+failed with 24 against 8 before `Placed` was boxed. After: the 9
+big-value tests and `replica_big_values` (members each move their own; a
+member installing a snapshot gets the bytes and moves them) pass, and
+wf-domain, wf-application, wf-ports, wf-storage, wf-api-tcp, wf-node and
+wf-architecture-tests pass (2,753); clippy clean.
+
+Measured (macOS, background priority, main c26d207 against the change,
+alternating):
+- The first build (end of round), 100 agents x 2 MiB: peak footprint 4.4
+  and 5.2 GB against 1.6 and 1.8; 2,943 MiB live. Each payload went to a
+  value file, was read back and written again in its Flow's image, the
+  cold writer fell behind and every queue before it grew. Rejected.
+- The change, 100 agents x 2 MiB, peak live (dhat): 1,464, 1,114, 1,156
+  MiB against 1,620, 1,544, 1,250.
+- Backlog, 1,000 x 2 MiB then 100 workers: footprint 4 s after the creates
+  1.0 and 2.0 GB against 6.7 and 6.7; peak while worked 6.0 and 4.8 GB
+  against 7.6 and 7.3; data directory 4.7 and 6.6 GB against 9.8 and 10.2
+  (snapshots no longer copy the backlog); 102 and 93 Flows/s against 94.
+- Server, small values (`ab.sh`, 400k Flows, 4 clients, six pairs): 262.5k
+  to 273.7k Flows/s against 249.6k to 273.0k, CPU 7.8 to 8.0 ms per 1k
+  against 7.8 to 8.1, RSS 404 to 463 MB against 413 to 438. Idle after
+  1.6M Flows (`mem.sh`): footprint 850 and 861 MB against 908 and 844.
+- Stress (`stress-replica.sh`, 16 copies x 10 rounds): look 6, liveness
+  5; every look in wf-consensus's `cluster`/`peer` tests, a leader change
+  mid-test ("ForwardToLeader ... NotLeader", "member 3 did not take the
+  log through 21"). The same run on main c26d207 (under heavier load,
+  load average 100 to 265 against 3 to 6): look 20, liveness 68, with the
+  same tests and errors. No wf-node replica test looked.
+- `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` clean.
+
+Not done: admission by bytes; named values; the snapshot capture's copies
+of values in memory and the replay's transient memory on reopen (the 1M
+small Flows reopen: 259 MiB live after it settles, as before closing, but
+688 MiB at its peak, which the allocator keeps), separate changes.
+
+Design review (AGENTS.md, done here, no independent review): new are
+`wf_domain::workflow::{FlowValue, OnDisk, ValueSlot}` (pure data; the
+domain carries the place, never a file or a hold),
+`WorkflowRecord::{value, put_on_disk}` (moves bytes to a place only when
+the caller's check accepts the bytes it holds, so the value never
+changes), `wf_application::commands::flow::record::Placed` (holds beside
+the record, in the Flow's fields as phase D keeps its versions'),
+`wf-node` `state::placed` (queue, delay, cap, settle; its own module, as
+`kept`) and `image::values` (the value tags), and the config field
+`value_disk_after`. No new dependency or thread; the cold writer and its
+files are phase D's.

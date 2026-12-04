@@ -92,7 +92,7 @@ pub(crate) fn head(block: &[u8]) -> Option<Head> {
 /// accepts.
 pub(crate) fn record(block: &[u8]) -> Option<Restored> {
     let mut reader = Reader(block);
-    let record = decode_record(&mut reader, limits()?).ok()?;
+    let record = decode_record(&mut reader, limits()?, None).ok()?;
     reader.0.is_empty().then_some(record)
 }
 

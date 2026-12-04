@@ -3,7 +3,7 @@
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 
 use super::super::command::Reader;
-use super::{Kept, Parts, Restored, decode_record, encode_record};
+use super::{Current, Kept, Parts, Restored, decode_record, encode_record};
 use wf_application::commands::queue::Partition;
 
 /// Encodes one record alone: a logged after-image carries the kept value
@@ -23,9 +23,15 @@ pub(crate) fn encode_one(
 
 /// Decodes a record encoded by [`encode_one`].
 pub(crate) fn decode_one(bytes: &[u8]) -> Option<Restored> {
+    decode_one_with(bytes, None)
+}
+
+/// Decodes a logged after-image: a value it names as the Flow's own is
+/// taken from `current` (ADR-029).
+pub(crate) fn decode_one_with(bytes: &[u8], current: Option<Current<'_>>) -> Option<Restored> {
     let limits = AdmissionLimits::new(MAX_INLINE_BYTES, usize::MAX, 1).ok()?;
     let mut reader = Reader(bytes);
-    let restored = decode_record(&mut reader, limits).ok()?;
+    let restored = decode_record(&mut reader, limits, current).ok()?;
     reader.0.is_empty().then_some(restored)
 }
 

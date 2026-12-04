@@ -31,6 +31,7 @@ use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{
     ClaimFlows, ClaimedFlow, CompleteFlow, ItemOutcome, NewFlow, Partition, ServiceError,
 };
+use wf_domain::workflow::FlowValue;
 
 use super::completer::Finish;
 use super::waiters::{Arrival, Waiters};
@@ -245,7 +246,12 @@ fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
                 state: state.clone(),
                 priority: *priority,
             },
-            Logged::Put { image: bytes, .. } => match image::decode_one(bytes) {
+            // Only its type, state and priority matter here, not a value
+            // it names as the Flow's own (ADR-029).
+            Logged::Put { image: bytes, .. } => match image::decode_one_with(
+                bytes,
+                Some(&|_, _| Some(FlowValue::Bytes(Vec::new()))),
+            ) {
                 Some(restored) => Arrival {
                     flow_type: restored.record.workflow_type().to_vec(),
                     state: restored.record.state().to_vec(),

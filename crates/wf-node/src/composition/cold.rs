@@ -33,7 +33,7 @@ pub(super) fn shards(
                 (
                     Arc::clone(&cold),
                     Arc::clone(&queue),
-                    config.kept_memory_bytes,
+                    (config.kept_memory_bytes, config.value_disk_after),
                 ),
             )
         })

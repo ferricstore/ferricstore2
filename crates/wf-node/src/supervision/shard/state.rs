@@ -29,6 +29,7 @@ mod kept;
 mod key;
 mod mutate;
 mod ordered;
+mod placed;
 mod policy;
 mod query;
 mod records;
@@ -248,7 +249,10 @@ impl ShardState {
                 );
                 Ok(Outcome::Changed)
             }
-            Logged::Put { image: bytes, .. } => match image::decode_one(bytes) {
+            Logged::Put { image: bytes, .. } => match image::decode_one_with(
+                bytes,
+                Some(&|key, slot| self.current_value(key, slot)),
+            ) {
                 Some(restored) => {
                     // An after-image carries the events its change appended
                     // and the value versions it kept.

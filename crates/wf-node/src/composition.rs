@@ -57,6 +57,9 @@ const SCHEDULE_POLL: Duration = Duration::from_secs(1);
 /// Bytes of replaced value versions a running Flow keeps in memory by
 /// default (ADR-016 phase D): a dozen or so typical payloads.
 const KEPT_MEMORY_BYTES: u64 = 16 * 1024;
+/// How long a value above 64 KiB stays in memory before it goes to disk:
+/// a Flow done by then never writes it twice (ADR-029).
+const VALUE_DISK_AFTER: Duration = Duration::from_secs(2);
 
 /// How often the snapshot thread checks whether a snapshot is due.
 const SNAPSHOT_CHECK: Duration = Duration::from_millis(250);
@@ -81,6 +84,9 @@ pub struct QueueNodeConfig {
     /// Bytes of replaced value versions a running Flow keeps in memory;
     /// beyond them its versions go to disk (ADR-016 phase D).
     pub kept_memory_bytes: u64,
+    /// How long a running Flow's value above 64 KiB stays in memory before
+    /// it goes to disk (ADR-029).
+    pub value_disk_after: Duration,
 }
 
 impl Default for QueueNodeConfig {
@@ -96,6 +102,7 @@ impl Default for QueueNodeConfig {
             schedule_poll: Some(SCHEDULE_POLL),
             admission: Admission::default(),
             kept_memory_bytes: KEPT_MEMORY_BYTES,
+            value_disk_after: VALUE_DISK_AFTER,
         }
     }
 }

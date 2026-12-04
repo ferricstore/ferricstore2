@@ -10,6 +10,7 @@ use wf_domain::workflow::{
 
 use super::events::History;
 use super::fifo;
+use super::placed;
 use super::{Entry, Key, ShardState};
 
 fn terminal(state: &[u8]) -> bool {
@@ -175,9 +176,16 @@ impl ShardState {
                 version: boxed.record.version(),
                 entered: entered(fifo::logical_state(&boxed.record), &record),
             };
+            // The holds of values still on disk pass to the new fields.
+            let held = boxed
+                .meta
+                .as_deref_mut()
+                .map(|meta| std::mem::take(&mut meta.placed))
+                .unwrap_or_default();
             boxed.record = record;
             boxed.priority = priority;
             boxed.meta = meta;
+            placed::carry(&mut boxed, held, || self.defaults());
             (boxed, Some(before))
         } else {
             let entry = Entry {
@@ -336,7 +344,8 @@ impl ShardState {
         self.take_entry(&stored)
     }
 
-    fn insert(&mut self, key: Key, entry: Box<Entry>) {
+    fn insert(&mut self, key: Key, mut entry: Box<Entry>) {
+        self.note_values(&key, &mut entry);
         self.index(&key, &entry);
         self.schedule_removal(&key, &entry);
         self.schedule_deadline(&key, &entry);

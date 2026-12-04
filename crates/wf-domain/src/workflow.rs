@@ -29,7 +29,7 @@ pub mod restoration;
 pub use command::{
     Cancel, CommittedCommand, Create, Operation, StartAndClaim, StepContinue, Terminal, Transition,
 };
-pub use flow_value::{FlowValue, OnDisk};
+pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
 pub use plan::{Outcome, RecordWrite, TransitionPlan};
 
@@ -160,6 +160,40 @@ impl WorkflowRecord {
     #[must_use]
     pub const fn error(&self) -> Option<&FlowValue> {
         self.error.as_ref()
+    }
+    /// Borrows the value in `slot`.
+    #[must_use]
+    pub const fn value(&self, slot: ValueSlot) -> Option<&FlowValue> {
+        match slot {
+            ValueSlot::Payload => self.payload.as_ref(),
+            ValueSlot::Result => self.result.as_ref(),
+            ValueSlot::Error => self.error.as_ref(),
+        }
+    }
+    /// Names where the value in `slot` is on disk instead of holding its
+    /// bytes, when `same` accepts the bytes it holds (ADR-029): the value
+    /// stays what it was, only its bytes move. Returns whether it moved.
+    pub fn put_on_disk(
+        &mut self,
+        slot: ValueSlot,
+        place: OnDisk,
+        same: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        let value = match slot {
+            ValueSlot::Payload => &mut self.payload,
+            ValueSlot::Result => &mut self.result,
+            ValueSlot::Error => &mut self.error,
+        };
+        match value {
+            Some(FlowValue::Bytes(bytes))
+                if usize::try_from(place.length).is_ok_and(|length| length == bytes.len())
+                    && same(bytes) =>
+            {
+                *value = Some(FlowValue::OnDisk(Box::new(place)));
+                true
+            }
+            _ => false,
+        }
     }
     /// Reads the exact latest event witness without inferring it from state.
     #[must_use]
