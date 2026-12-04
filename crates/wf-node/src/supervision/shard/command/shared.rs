@@ -67,9 +67,26 @@ fn run(changes: &[Logged], max_bytes: usize) -> usize {
     length.max(1)
 }
 
+/// The run's record, in a buffer of its exact size (ADR-032). Each image
+/// holds the run's payload as `1`, its length and its bytes, and is logged
+/// with the one-byte mark in their place, so the size follows from the
+/// lengths and each image is split once, as it is written.
 fn encode(run: &[Logged]) -> Option<Vec<u8>> {
     let shared = run.first().and_then(payload)?;
-    let mut out = vec![RUN];
+    // The tag, the payload as a binary, and the count.
+    let mut size = shared.len().checked_add(9)?;
+    for change in run {
+        let Logged::Put { partition, image } = change else {
+            return None;
+        };
+        let elided = image.len().checked_sub(shared.len())?.checked_sub(4)?;
+        size = size
+            .checked_add(partition.name().len())?
+            .checked_add(elided)?
+            .checked_add(8)?;
+    }
+    let mut out = Vec::with_capacity(size);
+    out.push(RUN);
     bin(&mut out, shared)?;
     out.extend_from_slice(&u32::try_from(run.len()).ok()?.to_be_bytes());
     for change in run {

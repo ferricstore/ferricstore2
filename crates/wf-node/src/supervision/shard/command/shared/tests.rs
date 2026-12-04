@@ -93,3 +93,20 @@ fn a_run_whose_image_lacks_the_mark_does_not_read() -> Result<(), &'static str> 
     assert_eq!(Logged::decode(&record), None);
     Ok(())
 }
+
+#[test]
+fn a_run_s_record_is_encoded_into_a_buffer_of_its_exact_size() -> Result<(), String> {
+    let changes = run().ok_or("no run")?;
+    let logged = records(&changes, usize::MAX).ok_or("not encoded")?;
+    let [record] = logged.as_slice() else {
+        return Err("not one record".into());
+    };
+    if record.capacity() != record.len() {
+        return Err(format!(
+            "{} bytes held in a buffer of {}",
+            record.len(),
+            record.capacity()
+        ));
+    }
+    Ok(())
+}

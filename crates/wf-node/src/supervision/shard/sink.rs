@@ -69,8 +69,13 @@ fn append(log: &GroupLog, logged: &[Logged], max_bytes: usize, previous: u64) ->
 /// payload is one record however long: the proposal holds the round
 /// whole either way.
 pub(crate) fn proposal(logged: &[Logged]) -> Option<Vec<u8>> {
-    let mut body = Vec::new();
-    for record in command::records(logged, usize::MAX)? {
+    let records = command::records(logged, usize::MAX)?;
+    let size = records.iter().try_fold(0_usize, |total, record| {
+        total.checked_add(record.len().checked_add(4)?)
+    })?;
+    // In a buffer of its exact size, as each record is (ADR-032).
+    let mut body = Vec::with_capacity(size);
+    for record in records {
         body.extend_from_slice(&u32::try_from(record.len()).ok()?.to_be_bytes());
         body.extend_from_slice(&record);
     }

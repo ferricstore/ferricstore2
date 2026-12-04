@@ -4,7 +4,7 @@
 use wf_application::commands::queue::Partition;
 
 use super::{
-    GOVERNANCE, GROUP, Logged, Malformed, POLICY, PUT, RUN, Reader, SHARED, bin, decode,
+    GOVERNANCE, GROUP, Logged, Malformed, Out, POLICY, PUT, RUN, Reader, SHARED, bin, decode,
     optional_bin, optional_u64, shared,
 };
 
@@ -56,18 +56,20 @@ pub(super) fn decode_stored(tag: u8, reader: &mut Reader<'_>) -> Result<Option<L
 }
 
 /// Writes a record that stores state as logged; nothing for any other.
-pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
+pub(super) fn encode(logged: &Logged, out: &mut impl Out) -> Option<()> {
     match logged {
         Logged::Put { partition, image } => {
-            out.push(PUT);
+            out.byte(PUT);
             bin(out, partition.name())?;
             bin(out, image)?;
         }
         Logged::Group(changes) => {
-            out.push(GROUP);
-            out.extend_from_slice(&u32::try_from(changes.len()).ok()?.to_be_bytes());
+            out.byte(GROUP);
+            out.put(&u32::try_from(changes.len()).ok()?.to_be_bytes());
+            // Each change written in place, after its length.
             for change in changes {
-                bin(out, &change.encode()?)?;
+                out.put(&u32::try_from(change.encoded_len()?).ok()?.to_be_bytes());
+                change.write(out)?;
             }
         }
         Logged::Shared {
@@ -76,7 +78,7 @@ pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
             bytes,
             expires_at,
         } => {
-            out.push(SHARED);
+            out.byte(SHARED);
             bin(out, partition.name())?;
             bin(out, reference)?;
             bin(out, bytes)?;
@@ -87,9 +89,9 @@ pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
             generation,
             policy,
         } => {
-            out.push(POLICY);
+            out.byte(POLICY);
             bin(out, flow_type)?;
-            out.extend_from_slice(&generation.to_be_bytes());
+            out.put(&generation.to_be_bytes());
             bin(out, policy)?;
         }
         Logged::Governance {
@@ -98,9 +100,9 @@ pub(super) fn encode(logged: &Logged, out: &mut Vec<u8>) -> Option<()> {
             name,
             value,
         } => {
-            out.push(GOVERNANCE);
+            out.byte(GOVERNANCE);
             bin(out, partition.name())?;
-            out.push(*kind);
+            out.byte(*kind);
             bin(out, name)?;
             optional_bin(out, value.as_deref())?;
         }

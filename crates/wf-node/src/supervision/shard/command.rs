@@ -26,11 +26,15 @@ const GOVERNANCE: u8 = 11;
 /// After-images sharing one payload, logged with it once (perf note P1).
 const RUN: u8 = 12;
 
+mod out;
 mod shared;
 mod stored;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use shared::records;
 
+pub(super) use out::{Count, Out, bin, optional_bin, optional_u64};
 use stored::decode_stored;
 
 /// One logged change to one Flow.
@@ -121,9 +125,24 @@ impl Logged {
         }
     }
 
-    /// Encodes the change; `None` when a field is longer than `u32::MAX`.
+    /// Encodes the change into a buffer of its exact size, so a big value
+    /// waiting to be written takes its own bytes and no more (ADR-032);
+    /// `None` when a field is longer than `u32::MAX`.
     pub(crate) fn encode(&self) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.encoded_len()?);
+        self.write(&mut out)?;
+        Some(out)
+    }
+
+    /// The length of the change's record.
+    fn encoded_len(&self) -> Option<usize> {
+        let mut count = Count(0);
+        self.write(&mut count)?;
+        Some(count.0)
+    }
+
+    /// Writes the change's record to `out`.
+    fn write(&self, out: &mut impl Out) -> Option<()> {
         match self {
             Self::Create {
                 now,
@@ -135,13 +154,13 @@ impl Logged {
                 payload,
                 priority,
             } => {
-                out.push(CREATE);
-                head(&mut out, *now, partition, id)?;
-                bin(&mut out, flow_type)?;
-                bin(&mut out, state)?;
-                optional_u64(&mut out, *run_at);
-                optional_bin(&mut out, payload.as_deref())?;
-                out.push(*priority);
+                out.byte(CREATE);
+                head(out, *now, partition, id)?;
+                bin(out, flow_type)?;
+                bin(out, state)?;
+                optional_u64(out, *run_at);
+                optional_bin(out, payload.as_deref())?;
+                out.byte(*priority);
             }
             Self::Claim {
                 now,
@@ -153,12 +172,12 @@ impl Logged {
                 lease_ms,
                 reclaim,
             } => {
-                out.push(if *reclaim { RECLAIM } else { CLAIM });
-                head(&mut out, *now, partition, id)?;
-                bin(&mut out, expected_state)?;
-                bin(&mut out, worker)?;
-                bin(&mut out, token)?;
-                out.extend_from_slice(&lease_ms.to_be_bytes());
+                out.byte(if *reclaim { RECLAIM } else { CLAIM });
+                head(out, *now, partition, id)?;
+                bin(out, expected_state)?;
+                bin(out, worker)?;
+                bin(out, token)?;
+                out.put(&lease_ms.to_be_bytes());
             }
             Self::Complete {
                 now,
@@ -168,35 +187,35 @@ impl Logged {
                 fence,
                 result,
             } => {
-                out.push(COMPLETE);
-                head(&mut out, *now, partition, id)?;
-                bin(&mut out, token)?;
-                out.extend_from_slice(&fence.to_be_bytes());
-                optional_bin(&mut out, result.as_deref())?;
+                out.byte(COMPLETE);
+                head(out, *now, partition, id)?;
+                bin(out, token)?;
+                out.put(&fence.to_be_bytes());
+                optional_bin(out, result.as_deref())?;
             }
             Self::Put { .. }
             | Self::Group(_)
             | Self::Shared { .. }
             | Self::Policy { .. }
             | Self::Governance { .. } => {
-                stored::encode(self, &mut out)?;
+                stored::encode(self, out)?;
             }
             Self::Marker { snapshot, shard } => {
-                out.push(MARKER);
-                out.extend_from_slice(&snapshot.to_be_bytes());
-                out.extend_from_slice(&shard.to_be_bytes());
+                out.byte(MARKER);
+                out.put(&snapshot.to_be_bytes());
+                out.put(&shard.to_be_bytes());
             }
             Self::Expire { now, keys } => {
-                out.push(EXPIRE);
-                out.extend_from_slice(&now.to_be_bytes());
-                out.extend_from_slice(&u32::try_from(keys.len()).ok()?.to_be_bytes());
+                out.byte(EXPIRE);
+                out.put(&now.to_be_bytes());
+                out.put(&u32::try_from(keys.len()).ok()?.to_be_bytes());
                 for (partition, id) in keys {
-                    bin(&mut out, partition.name())?;
-                    bin(&mut out, id)?;
+                    bin(out, partition.name())?;
+                    bin(out, id)?;
                 }
             }
         }
-        Some(out)
+        Some(())
     }
 
     /// Decodes one record; `None` when it is not exactly one valid change.
@@ -279,37 +298,10 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
     }
 }
 
-fn head(out: &mut Vec<u8>, now: u64, partition: &Partition, id: &[u8]) -> Option<()> {
-    out.extend_from_slice(&now.to_be_bytes());
+fn head(out: &mut impl Out, now: u64, partition: &Partition, id: &[u8]) -> Option<()> {
+    out.put(&now.to_be_bytes());
     bin(out, partition.name())?;
     bin(out, id)
-}
-
-pub(super) fn bin(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
-    out.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
-    out.extend_from_slice(bytes);
-    Some(())
-}
-
-pub(super) fn optional_bin(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Option<()> {
-    match bytes {
-        None => out.push(0),
-        Some(bytes) => {
-            out.push(1);
-            bin(out, bytes)?;
-        }
-    }
-    Some(())
-}
-
-pub(super) fn optional_u64(out: &mut Vec<u8>, value: Option<u64>) {
-    match value {
-        None => out.push(0),
-        Some(value) => {
-            out.push(1);
-            out.extend_from_slice(&value.to_be_bytes());
-        }
-    }
 }
 
 pub(super) struct Reader<'a>(pub(super) &'a [u8]);
