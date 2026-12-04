@@ -2332,44 +2332,44 @@
         {
           "scenario_id": "m1-23e4645b7b46c5b7-atomic-start",
           "rust_file": "crates/wf-domain/tests/claim_apply/start_and_claim.rs",
-          "rust_file_sha256": "f446390907989b26b52c27853e224b266a8a48746841c30202a027efb2ba3e65",
+          "rust_file_sha256": "2413ea8599f39314ab626fc7c83bbe521eef28df85394ed7f5a40118a3c4e1d0",
           "rust_module": "",
           "rust_function": "source_atomic_start_creates_leased_running_execution",
           "assertions": [
             {
               "source_line": 37,
               "source_text": "assert {:ok, record} =",
-              "rust_line": 277,
+              "rust_line": 278,
               "rust_text": "assert!(result.is_ok(), \"{result:?}\");"
             },
             {
               "source_line": 45,
               "source_text": "assert record.state == \"running\"",
-              "rust_line": 279,
+              "rust_line": 280,
               "rust_text": "assert_eq!(record.state(), b\"running\");"
             },
             {
               "source_line": 46,
               "source_text": "assert record.run_state == \"queued\"",
-              "rust_line": 280,
+              "rust_line": 281,
               "rust_text": "assert_eq!(record.run_state(), Some(b\"queued\".as_slice()));"
             },
             {
               "source_line": 47,
               "source_text": "assert record.lease_owner == \"validation-worker\"",
-              "rust_line": 282,
+              "rust_line": 283,
               "rust_text": "assert_eq!(lease.worker, b\"validation-worker\");"
             },
             {
               "source_line": 48,
               "source_text": "assert is_binary(record.lease_token)",
-              "rust_line": 283,
+              "rust_line": 284,
               "rust_text": "assert_ne!(lease.token.as_bytes(), []);"
             },
             {
               "source_line": 49,
               "source_text": "assert record.lease_deadline_ms == now + 30_000",
-              "rust_line": 284,
+              "rust_line": 285,
               "rust_text": "assert_eq!(lease.deadline.get(), 31_000);"
             }
           ],
@@ -2518,26 +2518,26 @@
         {
           "scenario_id": "m1-8ad5a4d7b9e59aa1",
           "rust_file": "crates/wf-domain/tests/fencing_retry.rs",
-          "rust_file_sha256": "591f29a76fca1a0af7b7ab9ae4f0a3927d93810b01d823b18426a43aa6df0e0c",
+          "rust_file_sha256": "e87febab8f0114b707631b290b705a62fe07674dcb2613f4e1a6bd6894a8493c",
           "rust_module": "",
           "rust_function": "complete_retry_after_committed_response_loss_is_noop_success",
           "assertions": [
             {
               "source_line": 45,
               "source_text": "assert :ok = FerricStore.flow_complete(id, claimed.lease_token, opts)",
-              "rust_line": 25,
+              "rust_line": 26,
               "rust_text": "assert_eq!(scenario.apply(1_100, operation.clone())?, Outcome::Changed);"
             },
             {
               "source_line": 47,
               "source_text": "assert :ok =",
-              "rust_line": 27,
+              "rust_line": 28,
               "rust_text": "assert_eq!(scenario.apply(1_200, operation)?, Outcome::LegacyNoop);"
             },
             {
               "source_line": 50,
               "source_text": "assert history_event_count(id, claimed.partition_key, \"completed\") == 1",
-              "rust_line": 28,
+              "rust_line": 29,
               "rust_text": "assert_eq!(scenario.count(EventKind::Completed), 1);"
             }
           ],
@@ -2557,26 +2557,26 @@
         {
           "scenario_id": "m1-7dee0331572ef4c4",
           "rust_file": "crates/wf-domain/tests/fencing_retry.rs",
-          "rust_file_sha256": "591f29a76fca1a0af7b7ab9ae4f0a3927d93810b01d823b18426a43aa6df0e0c",
+          "rust_file_sha256": "e87febab8f0114b707631b290b705a62fe07674dcb2613f4e1a6bd6894a8493c",
           "rust_module": "",
           "rust_function": "fail_retry_after_committed_response_loss_is_noop_success",
           "assertions": [
             {
               "source_line": 65,
               "source_text": "assert :ok = FerricStore.flow_fail(id, claimed.lease_token, opts)",
-              "rust_line": 44,
+              "rust_line": 48,
               "rust_text": "assert_eq!(scenario.apply(2_100, operation.clone())?, Outcome::Changed);"
             },
             {
               "source_line": 66,
               "source_text": "assert :ok = FerricStore.flow_fail(id, claimed.lease_token, Keyword.put(opts, :now_ms, 2_200))",
-              "rust_line": 46,
+              "rust_line": 50,
               "rust_text": "assert_eq!(scenario.apply(2_200, operation)?, Outcome::LegacyNoop);"
             },
             {
               "source_line": 67,
               "source_text": "assert history_event_count(id, claimed.partition_key, \"failed\") == 1",
-              "rust_line": 47,
+              "rust_line": 51,
               "rust_text": "assert_eq!(scenario.count(EventKind::Failed), 1);"
             }
           ],
@@ -2596,26 +2596,26 @@
         {
           "scenario_id": "m1-57bb245681edfa80",
           "rust_file": "crates/wf-domain/tests/fencing_retry.rs",
-          "rust_file_sha256": "591f29a76fca1a0af7b7ab9ae4f0a3927d93810b01d823b18426a43aa6df0e0c",
+          "rust_file_sha256": "e87febab8f0114b707631b290b705a62fe07674dcb2613f4e1a6bd6894a8493c",
           "rust_module": "",
           "rust_function": "transition_retry_after_committed_response_loss_is_noop_success",
           "assertions": [
             {
               "source_line": 83,
               "source_text": "assert :ok = FerricStore.flow_transition(id, \"running\", \"waiting\", opts)",
-              "rust_line": 66,
+              "rust_line": 73,
               "rust_text": "assert_eq!(scenario.apply(3_100, operation.clone())?, Outcome::Changed);"
             },
             {
               "source_line": 85,
               "source_text": "assert :ok =",
-              "rust_line": 68,
+              "rust_line": 75,
               "rust_text": "assert_eq!(scenario.apply(3_200, operation)?, Outcome::LegacyNoop);"
             },
             {
               "source_line": 93,
               "source_text": "assert history_event_count(id, claimed.partition_key, \"transitioned\") == 1",
-              "rust_line": 69,
+              "rust_line": 76,
               "rust_text": "assert_eq!(scenario.count(EventKind::Transitioned), 1);"
             }
           ],
@@ -2635,38 +2635,38 @@
         {
           "scenario_id": "m1-093dafce3f08d6c3",
           "rust_file": "crates/wf-domain/tests/fencing_retry.rs",
-          "rust_file_sha256": "591f29a76fca1a0af7b7ab9ae4f0a3927d93810b01d823b18426a43aa6df0e0c",
+          "rust_file_sha256": "e87febab8f0114b707631b290b705a62fe07674dcb2613f4e1a6bd6894a8493c",
           "rust_module": "",
           "rust_function": "retry_retry_is_guarded_by_latest_history_event",
           "assertions": [
             {
               "source_line": 109,
               "source_text": "assert :ok = FerricStore.flow_retry(id, claimed.lease_token, retry_opts)",
-              "rust_line": 90,
+              "rust_line": 100,
               "rust_text": "assert_eq!(scenario.apply(4_100, operation.clone())?, Outcome::Changed);"
             },
             {
               "source_line": 111,
               "source_text": "assert :ok =",
-              "rust_line": 92,
+              "rust_line": 102,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 118,
               "source_text": "assert history_event_count(id, claimed.partition_key, \"retry\") == 1",
-              "rust_line": 96,
+              "rust_line": 106,
               "rust_text": "assert_eq!(scenario.count(EventKind::Retry), 1);"
             },
             {
               "source_line": 120,
               "source_text": "assert :ok =",
-              "rust_line": 99,
+              "rust_line": 109,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 127,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 117,
+              "rust_line": 127,
               "rust_text": "assert_eq!(error.to_string(), \"ERR stale flow lease\");"
             }
           ],
@@ -2686,26 +2686,26 @@
         {
           "scenario_id": "m1-21028e29c3421d3a",
           "rust_file": "crates/wf-domain/tests/fencing_retry.rs",
-          "rust_file_sha256": "591f29a76fca1a0af7b7ab9ae4f0a3927d93810b01d823b18426a43aa6df0e0c",
+          "rust_file_sha256": "e87febab8f0114b707631b290b705a62fe07674dcb2613f4e1a6bd6894a8493c",
           "rust_module": "",
           "rust_function": "retry_retry_without_explicit_run_at_preserves_original_policy_schedule",
           "assertions": [
             {
               "source_line": 147,
               "source_text": "assert :ok = FerricStore.flow_retry(id, claimed.lease_token, retry_opts)",
-              "rust_line": 129,
+              "rust_line": 139,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 149,
               "source_text": "assert :ok =",
-              "rust_line": 142,
+              "rust_line": 152,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 156,
               "source_text": "assert history_event_count(id, claimed.partition_key, \"retry\") == 1",
-              "rust_line": 154,
+              "rust_line": 164,
               "rust_text": "assert_eq!(scenario.count(EventKind::Retry), 1);"
             }
           ],
@@ -2726,20 +2726,20 @@
         {
           "scenario_id": "m1-eea318ca431453d0",
           "rust_file": "crates/wf-domain/tests/fencing_retry.rs",
-          "rust_file_sha256": "591f29a76fca1a0af7b7ab9ae4f0a3927d93810b01d823b18426a43aa6df0e0c",
+          "rust_file_sha256": "e87febab8f0114b707631b290b705a62fe07674dcb2613f4e1a6bd6894a8493c",
           "rust_module": "",
           "rust_function": "same_fence_does_not_allow_different_terminal_effect",
           "assertions": [
             {
               "source_line": 164,
               "source_text": "assert :ok =",
-              "rust_line": 169,
+              "rust_line": 179,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 172,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 194,
+              "rust_line": 204,
               "rust_text": "assert_eq!(error.to_string(), \"ERR stale flow lease\");"
             }
           ],
@@ -4784,26 +4784,26 @@
         {
           "scenario_id": "m1-62328c799831fd82",
           "rust_file": "crates/wf-domain/tests/claim_apply/replay_models.rs",
-          "rust_file_sha256": "8c54fb27dee88c328066b7796aec2feefbb4cf350c5dc24da19458cf23f20893",
+          "rust_file_sha256": "d392f759b25c03db9b49ed873ca06b7392c86021e1e0125046bf8e0fd4246e96",
           "rust_module": "",
           "rust_function": "source_default_parallel_claim_returns_both_same_lane_records",
           "assertions": [
             {
               "source_line": 13,
               "source_text": "assert :ok =",
-              "rust_line": 440,
+              "rust_line": 445,
               "rust_text": "assert_eq!(actual, (kind, b\"queued\".as_slice(), Some(id)));"
             },
             {
               "source_line": 25,
               "source_text": "assert {:ok, claimed} =",
-              "rust_line": 485,
+              "rust_line": 490,
               "rust_text": "assert!(matches!("
             },
             {
               "source_line": 35,
               "source_text": "assert MapSet.new(Enum.map(claimed, & &1.id)) == MapSet.new([first_id, second_id])",
-              "rust_line": 506,
+              "rust_line": 511,
               "rust_text": "assert_eq!(actual, BTreeSet::from(ids));"
             }
           ],
@@ -5362,20 +5362,20 @@
         {
           "scenario_id": "m1-587581adc9eb0ceb",
           "rust_file": "crates/wf-domain/tests/claim_apply/main.rs",
-          "rust_file_sha256": "8af3f6eacbee806e9f73ecf0fb5c7861b50757d3c5ad6bd7b6d8e38a55c1fea2",
+          "rust_file_sha256": "4c5b54f1c289f9fab81259a29a20ff93e72f3f68b1228a64db89c1e1ae99d9c0",
           "rust_module": "",
           "rust_function": "source_fifo_activation_preserves_populated_state_entry_order",
           "assertions": [
             {
               "source_line": 783,
               "source_text": "assert {:ok, [%{id: ^first_id}]} =",
-              "rust_line": 538,
+              "rust_line": 545,
               "rust_text": "assert_eq!(selected, (1, ids[0]));"
             },
             {
               "source_line": 792,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 542,
+              "rust_line": 549,
               "rust_text": "assert_eq!((claim.batch().is_none(), claim.stop()), empty);"
             }
           ],
@@ -5446,44 +5446,44 @@
         {
           "scenario_id": "m1-f2f7a6b246087607",
           "rust_file": "crates/wf-domain/tests/claim_apply/fifo_step_entry.rs",
-          "rust_file_sha256": "8df04cc5f150d032622f63091e87ecac27f5f9aab837bbdafd804c2f73a44386",
+          "rust_file_sha256": "db60aabb379923dbe82bc8142ae9818a16be42ad03ca4ff9985f365bb80d21ce",
           "rust_module": "",
           "rust_function": "fifo_step_continue_preserves_entry_before_activation",
           "assertions": [
             {
               "source_line": 857,
               "source_text": "assert :ok =",
-              "rust_line": 388,
+              "rust_line": 389,
               "rust_text": "assert!(created.is_ok(), \"{created:?}\");"
             },
             {
               "source_line": 866,
               "source_text": "assert :ok =",
-              "rust_line": 397,
+              "rust_line": 398,
               "rust_text": "assert!(created.is_ok(), \"{created:?}\");"
             },
             {
               "source_line": 875,
               "source_text": "assert {:ok, [claimed]} =",
-              "rust_line": 407,
+              "rust_line": 408,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 884,
               "source_text": "assert {:ok, continued} =",
-              "rust_line": 422,
+              "rust_line": 423,
               "rust_text": "assert!(continued.is_ok(), \"{continued:?}\");"
             },
             {
               "source_line": 896,
               "source_text": "assert :ok =",
-              "rust_line": 431,
+              "rust_line": 432,
               "rust_text": "assert!(retried.is_ok(), \"{retried:?}\");"
             },
             {
               "source_line": 907,
               "source_text": "assert {:ok, [%{id: ^waiting_id}]} =",
-              "rust_line": 452,
+              "rust_line": 453,
               "rust_text": "assert_eq!("
             }
           ],
@@ -5566,32 +5566,32 @@
         {
           "scenario_id": "m1-945df5266fddc8cb-atomic-start",
           "rust_file": "crates/wf-domain/tests/claim_apply/start_and_claim/fifo.rs",
-          "rust_file_sha256": "6bb556fa41e1453dacc38d1862cea1d2837b6ce040bcb6361efb489d1b46eb87",
+          "rust_file_sha256": "185831ee989f9ada8ca7ea7d5abe8533d3ebbcad4f8375675d56611b5a26bc1f",
           "rust_module": "",
           "rust_function": "source_fifo_rejects_atomic_start_without_reserving_identity",
           "assertions": [
             {
               "source_line": 1067,
               "source_text": "assert {:error, \"ERR flow direct running entry is not supported for fifo state\"} =",
-              "rust_line": 93,
+              "rust_line": 94,
               "rust_text": "assert_eq!(refused, IndexRejection::DirectRunningFifoEntry);"
             },
             {
               "source_line": 1074,
               "source_text": "assert :ok =",
-              "rust_line": 114,
+              "rust_line": 115,
               "rust_text": "assert!(created.is_ok(), \"{created:?}\");"
             },
             {
               "source_line": 1084,
               "source_text": "assert {:ok, [claimed]} =",
-              "rust_line": 126,
+              "rust_line": 127,
               "rust_text": "assert_eq!(count, 1);"
             },
             {
               "source_line": 1093,
               "source_text": "assert {:error, \"ERR flow direct running entry is not supported for fifo state\"} =",
-              "rust_line": 152,
+              "rust_line": 156,
               "rust_text": "assert_eq!(refused, IndexRejection::DirectRunningFifoEntry);"
             }
           ],
@@ -5633,32 +5633,32 @@
         {
           "scenario_id": "m1-bea9ae0f6f1e970c-indexed-mixed-due",
           "rust_file": "crates/wf-domain/tests/claim_apply/fifo_mixed_due.rs",
-          "rust_file_sha256": "b9ec68e8c6487ded24bf6a569e55e7e3201bc64c8c19022dc87a3413fba87d50",
+          "rust_file_sha256": "ef141b8a56762f486d4cebfe977293728f464ff0e9fcb455228736004c4b0b41",
           "rust_module": "",
           "rust_function": "mixed_fifo_policy_publishes_source_parallel_due_order",
           "assertions": [
             {
               "source_line": 1117,
               "source_text": "assert :ok =",
-              "rust_line": 57,
+              "rust_line": 58,
               "rust_text": "assert!(created_later.is_ok(), \"{created_later:?}\");"
             },
             {
               "source_line": 1127,
               "source_text": "assert :ok =",
-              "rust_line": 71,
+              "rust_line": 72,
               "rust_text": "assert!(created_earlier.is_ok(), \"{created_earlier:?}\");"
             },
             {
               "source_line": 1137,
               "source_text": "assert {:ok, [claimed]} =",
-              "rust_line": 74,
+              "rust_line": 75,
               "rust_text": "assert_eq!(count, 1);"
             },
             {
               "source_line": 1146,
               "source_text": "assert claimed.id == earlier_due_id",
-              "rust_line": 76,
+              "rust_line": 77,
               "rust_text": "assert_eq!(claimed.id().as_bytes(), IDS[1]);"
             }
           ],
@@ -5701,38 +5701,38 @@
         {
           "scenario_id": "m1-0bf563deac76e307",
           "rust_file": "crates/wf-domain/tests/claim_apply/main.rs",
-          "rust_file_sha256": "8af3f6eacbee806e9f73ecf0fb5c7861b50757d3c5ad6bd7b6d8e38a55c1fea2",
+          "rust_file_sha256": "4c5b54f1c289f9fab81259a29a20ff93e72f3f68b1228a64db89c1e1ae99d9c0",
           "rust_module": "",
           "rust_function": "source_leased_and_terminal_records_are_absent_from_later_claims",
           "assertions": [
             {
               "source_line": 1250,
               "source_text": "assert :ok =",
-              "rust_line": 364,
-              "rust_text": "assert_eq!((record.state(), record.payload()), created);"
+              "rust_line": 365,
+              "rust_text": "assert_eq!("
             },
             {
               "source_line": 1259,
               "source_text": "assert {:ok, [claimed]} =",
-              "rust_line": 440,
+              "rust_line": 447,
               "rust_text": "assert_eq!(batch.batch().items().len(), 1);"
             },
             {
               "source_line": 1267,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 444,
+              "rust_line": 451,
               "rust_text": "assert_eq!((claim.batch().is_none(), claim.stop()), empty);"
             },
             {
               "source_line": 1275,
               "source_text": "assert :ok =",
-              "rust_line": 389,
+              "rust_line": 393,
               "rust_text": "assert_eq!(outcome, Outcome::Changed);"
             },
             {
               "source_line": 1282,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 444,
+              "rust_line": 451,
               "rust_text": "assert_eq!((claim.batch().is_none(), claim.stop()), empty);"
             }
           ],
@@ -5752,32 +5752,32 @@
         {
           "scenario_id": "m1-4bda857b47effb76",
           "rust_file": "crates/wf-domain/tests/claim_apply/main.rs",
-          "rust_file_sha256": "8af3f6eacbee806e9f73ecf0fb5c7861b50757d3c5ad6bd7b6d8e38a55c1fea2",
+          "rust_file_sha256": "4c5b54f1c289f9fab81259a29a20ff93e72f3f68b1228a64db89c1e1ae99d9c0",
           "rust_module": "",
           "rust_function": "source_future_due_boundary_preserves_empty_and_singleton_claims",
           "assertions": [
             {
               "source_line": 1295,
               "source_text": "assert :ok =",
-              "rust_line": 275,
+              "rust_line": 276,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 1304,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 340,
+              "rust_line": 341,
               "rust_text": "assert!(claim.batch().is_none());"
             },
             {
               "source_line": 1312,
               "source_text": "assert {:ok, [claimed]} =",
-              "rust_line": 343,
+              "rust_line": 344,
               "rust_text": "assert_eq!(batch.batch().items().len(), 1);"
             },
             {
               "source_line": 1320,
               "source_text": "assert claimed.id == id",
-              "rust_line": 348,
+              "rust_line": 349,
               "rust_text": "assert_eq!(write.record.id(), record.id());"
             }
           ],
@@ -24683,38 +24683,38 @@
         {
           "scenario_id": "m1-67e5682f41dbbb5b",
           "rust_file": "crates/wf-domain/tests/independent_transitions.rs",
-          "rust_file_sha256": "952827f26aa356314566f23ed78d2f40898ea9507327379e4c266893902e764c",
+          "rust_file_sha256": "0450a8f2fe3283ca2c638888cdd068a4c08cc8476c310f7f01f46911b2b3f221",
           "rust_module": "",
           "rust_function": "independent_transition_many_keeps_success_after_stale_guard",
           "assertions": [
             {
               "source_line": 560,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 138,
+              "rust_line": 139,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 560,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 139,
+              "rust_line": 140,
               "rust_text": "assert_eq!(plan.results()[0], Err(DomainError::StaleLease));"
             },
             {
               "source_line": 560,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 140,
+              "rust_line": 141,
               "rust_text": "assert_eq!(DomainError::StaleLease.to_string(), \"ERR stale flow lease\");"
             },
             {
               "source_line": 573,
               "source_text": "assert {:ok, %{state: \"queued\"}} = FerricStore.flow_get(id_a, partition_key: partition)",
-              "rust_line": 141,
+              "rust_line": 142,
               "rust_text": "assert_eq!(bad.state(), b\"queued\");"
             },
             {
               "source_line": 574,
               "source_text": "assert {:ok, %{state: \"ready\"}} = FerricStore.flow_get(id_b, partition_key: partition)",
-              "rust_line": 148,
+              "rust_line": 149,
               "rust_text": "assert_eq!(written.record.state(), b\"ready\");"
             }
           ],
@@ -24732,32 +24732,32 @@
         {
           "scenario_id": "m1-5c2bdf9abea86479",
           "rust_file": "crates/wf-domain/tests/independent_transitions.rs",
-          "rust_file_sha256": "952827f26aa356314566f23ed78d2f40898ea9507327379e4c266893902e764c",
+          "rust_file_sha256": "0450a8f2fe3283ca2c638888cdd068a4c08cc8476c310f7f01f46911b2b3f221",
           "rust_module": "",
           "rust_function": "independent_transition_pipeline_preserves_duplicate_order",
           "assertions": [
             {
               "source_line": 583,
               "source_text": "assert {:ok, %{state: \"queued\"}} =",
-              "rust_line": 162,
+              "rust_line": 163,
               "rust_text": "assert_eq!(record.state(), b\"queued\");"
             },
             {
               "source_line": 591,
               "source_text": "assert [:ok, :ok] =",
-              "rust_line": 180,
+              "rust_line": 181,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 597,
               "source_text": "assert {:ok, %{state: \"processing\", version: 3}} =",
-              "rust_line": 187,
+              "rust_line": 188,
               "rust_text": "assert_eq!(last.record.state(), b\"processing\");"
             },
             {
               "source_line": 597,
               "source_text": "assert {:ok, %{state: \"processing\", version: 3}} =",
-              "rust_line": 188,
+              "rust_line": 189,
               "rust_text": "assert_eq!(last.record.version(), 3);"
             }
           ],
@@ -24785,20 +24785,20 @@
         {
           "scenario_id": "m1-88c6507d3eccfe8c",
           "rust_file": "crates/wf-ports/tests/record_batch/source.rs",
-          "rust_file_sha256": "471062123a766b48a8d6ce65f99ddad2f591f01e47e0fbde20a2dca2769a49fc",
+          "rust_file_sha256": "c28864ffbf08d5bcb087ad370316f14139f9174404997ba256c22bf1c76a79d8",
           "rust_module": "",
           "rust_function": "pinned_complete_many_preserves_order_and_atomic_guard_rollback",
           "assertions": [
             {
               "source_line": 795,
               "source_text": "assert Enum.map(completed, & &1.id) == Enum.map(items, & &1.id)",
-              "rust_line": 363,
+              "rust_line": 365,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 796,
               "source_text": "assert Enum.all?(completed, &(&1.state == \"completed\"))",
-              "rust_line": 370,
+              "rust_line": 372,
               "rust_text": "assert_eq!("
             }
           ],
@@ -24816,32 +24816,32 @@
         {
           "scenario_id": "m1-6286a35397e402f7",
           "rust_file": "crates/wf-ports/tests/record_batch/source.rs",
-          "rust_file_sha256": "471062123a766b48a8d6ce65f99ddad2f591f01e47e0fbde20a2dca2769a49fc",
+          "rust_file_sha256": "c28864ffbf08d5bcb087ad370316f14139f9174404997ba256c22bf1c76a79d8",
           "rust_module": "",
           "rust_function": "pinned_complete_many_preserves_order_and_atomic_guard_rollback",
           "assertions": [
             {
               "source_line": 845,
               "source_text": "assert fetched_a.state == \"running\"",
-              "rust_line": 411,
+              "rust_line": 414,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 846,
               "source_text": "assert fetched_b.state == \"running\"",
-              "rust_line": 411,
+              "rust_line": 414,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 847,
               "source_text": "assert fetched_a.version == 2",
-              "rust_line": 418,
+              "rust_line": 421,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 848,
               "source_text": "assert fetched_b.version == 2",
-              "rust_line": 418,
+              "rust_line": 421,
               "rust_text": "assert_eq!("
             }
           ],
@@ -24939,38 +24939,38 @@
         {
           "scenario_id": "m1-2f84fe8c1b8f4eb7",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_completed_record_preserves_transition_cancel_and_extension_errors",
           "assertions": [
             {
               "source_line": 143,
               "source_text": "assert {:ok, completed} =",
-              "rust_line": 195,
+              "rust_line": 196,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 149,
               "source_text": "assert completed.state == \"completed\"",
-              "rust_line": 209,
+              "rust_line": 210,
               "rust_text": "assert_eq!(record.state(), b\"completed\");"
             },
             {
               "source_line": 151,
               "source_text": "assert {:error, \"ERR flow is terminal; use FLOW.REWIND\"} =",
-              "rust_line": 247,
+              "rust_line": 248,
               "rust_text": "assert_eq!(error.to_string(), expected);"
             },
             {
               "source_line": 156,
               "source_text": "assert {:error, \"ERR flow is terminal; use FLOW.REWIND\"} =",
-              "rust_line": 247,
+              "rust_line": 248,
               "rust_text": "assert_eq!(error.to_string(), expected);"
             },
             {
               "source_line": 160,
               "source_text": "assert still_completed.state == \"completed\"",
-              "rust_line": 251,
+              "rust_line": 252,
               "rust_text": "assert_eq!(record.state(), b\"completed\");"
             }
           ],
@@ -25009,122 +25009,122 @@
         {
           "scenario_id": "m1-e1a8cf7f619f136a",
           "rust_file": "crates/wf-domain/tests/retry_policy_transitions.rs",
-          "rust_file_sha256": "ae22be6c7b15795ea06418ab570f9c3bd6bc6c7f9bda95dee5ac52379c0c5c06",
+          "rust_file_sha256": "e26f95768e97d2db719a225963a72de799d53334c6121f8a164ab54d487da9bd",
           "rust_module": "",
           "rust_function": "flow_retry_returns_to_claimed_run_state_with_computed_backoff",
           "assertions": [
             {
               "source_line": 607,
               "source_text": "assert claimed.state == \"running\"",
-              "rust_line": 82,
+              "rust_line": 83,
               "rust_text": "assert_eq!(scenario.record.state(), b\"running\");"
             },
             {
               "source_line": 608,
               "source_text": "assert claimed.run_state == \"charge_card\"",
-              "rust_line": 83,
+              "rust_line": 84,
               "rust_text": "assert_eq!(scenario.record.run_state(), Some(b\"charge_card\".as_slice()));"
             },
             {
               "source_line": 621,
               "source_text": "assert retried.state == \"charge_card\"",
-              "rust_line": 95,
+              "rust_line": 96,
               "rust_text": "assert_eq!(scenario.record.state(), b\"charge_card\");"
             },
             {
               "source_line": 622,
               "source_text": "assert retried.attempts == 1",
-              "rust_line": 96,
+              "rust_line": 97,
               "rust_text": "assert_eq!(scenario.record.attempts(), 1);"
             },
             {
               "source_line": 623,
               "source_text": "assert retried.next_run_at_ms == 3_000",
-              "rust_line": 97,
+              "rust_line": 98,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 624,
               "source_text": "assert retried.lease_token == nil",
-              "rust_line": 101,
+              "rust_line": 102,
               "rust_text": "assert_eq!(scenario.record.lease(), None);"
             },
             {
               "source_line": 631,
               "source_text": "assert retry_fields[\"retry_decision\"] == \"scheduled\"",
-              "rust_line": 105,
+              "rust_line": 106,
               "rust_text": "assert_eq!(meta.decision.as_str(), \"scheduled\");"
             },
             {
               "source_line": 632,
               "source_text": "assert retry_fields[\"retry_run_state\"] == \"charge_card\"",
-              "rust_line": 106,
+              "rust_line": 107,
               "rust_text": "assert_eq!(meta.run_state, b\"charge_card\");"
             },
             {
               "source_line": 633,
               "source_text": "assert retry_fields[\"retry_next_run_at_ms\"] == \"3000\"",
-              "rust_line": 107,
+              "rust_line": 108,
               "rust_text": "assert_eq!(meta.next_run_at, Some(TimestampMillis::new(3_000)));"
             },
             {
               "source_line": 634,
               "source_text": "assert retry_fields[\"retry_max_retries\"] == \"3\"",
-              "rust_line": 108,
+              "rust_line": 109,
               "rust_text": "assert_eq!(meta.policy.max_retries, 3);"
             },
             {
               "source_line": 635,
               "source_text": "assert retry_fields[\"retry_backoff_kind\"] == \"exponential\"",
-              "rust_line": 109,
+              "rust_line": 110,
               "rust_text": "assert_eq!(meta.policy.backoff.kind.as_str(), \"exponential\");"
             },
             {
               "source_line": 636,
               "source_text": "assert retry_fields[\"retry_backoff_base_ms\"] == \"1000\"",
-              "rust_line": 110,
+              "rust_line": 111,
               "rust_text": "assert_eq!(meta.policy.backoff.base_ms, 1_000);"
             },
             {
               "source_line": 637,
               "source_text": "assert retry_fields[\"retry_backoff_max_ms\"] == \"30000\"",
-              "rust_line": 111,
+              "rust_line": 112,
               "rust_text": "assert_eq!(meta.policy.backoff.max_ms, 30_000);"
             },
             {
               "source_line": 638,
               "source_text": "assert retry_fields[\"retry_jitter_pct\"] == \"0\"",
-              "rust_line": 112,
+              "rust_line": 113,
               "rust_text": "assert_eq!(meta.policy.backoff.jitter_pct, 0);"
             },
             {
               "source_line": 639,
               "source_text": "assert retry_fields[\"retry_exhausted_to\"] == \"payment_failed\"",
-              "rust_line": 113,
+              "rust_line": 114,
               "rust_text": "assert_eq!(meta.policy.exhausted_to, b\"payment_failed\");"
             },
             {
               "source_line": 641,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 114,
+              "rust_line": 115,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 649,
               "source_text": "assert {:ok, [reclaimed]} =",
-              "rust_line": 120,
+              "rust_line": 121,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 657,
               "source_text": "assert reclaimed.id == id",
-              "rust_line": 124,
+              "rust_line": 125,
               "rust_text": "assert_eq!(scenario.record.id().as_bytes(), b\"policy-fixture\");"
             },
             {
               "source_line": 658,
               "source_text": "assert reclaimed.run_state == \"charge_card\"",
-              "rust_line": 125,
+              "rust_line": 126,
               "rust_text": "assert_eq!(scenario.record.run_state(), Some(b\"charge_card\".as_slice()));"
             }
           ],
@@ -25142,44 +25142,44 @@
         {
           "scenario_id": "m1-78839ca2df54b42f",
           "rust_file": "crates/wf-domain/tests/retry_policy_transitions.rs",
-          "rust_file_sha256": "ae22be6c7b15795ea06418ab570f9c3bd6bc6c7f9bda95dee5ac52379c0c5c06",
+          "rust_file_sha256": "e26f95768e97d2db719a225963a72de799d53334c6121f8a164ab54d487da9bd",
           "rust_module": "",
           "rust_function": "flow_retry_exhausts_to_configured_active_state",
           "assertions": [
             {
               "source_line": 690,
               "source_text": "assert exhausted.state == \"payment_failed\"",
-              "rust_line": 135,
+              "rust_line": 136,
               "rust_text": "assert_eq!(scenario.record.state(), b\"payment_failed\");"
             },
             {
               "source_line": 691,
               "source_text": "assert exhausted.attempts == 1",
-              "rust_line": 136,
+              "rust_line": 137,
               "rust_text": "assert_eq!(scenario.record.attempts(), 1);"
             },
             {
               "source_line": 692,
               "source_text": "assert exhausted.next_run_at_ms == 2_000",
-              "rust_line": 137,
+              "rust_line": 138,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 693,
               "source_text": "assert exhausted.lease_token == nil",
-              "rust_line": 141,
+              "rust_line": 142,
               "rust_text": "assert_eq!(scenario.record.lease(), None);"
             },
             {
               "source_line": 695,
               "source_text": "assert {:ok, [manual]} =",
-              "rust_line": 144,
+              "rust_line": 145,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 703,
               "source_text": "assert manual.id == id",
-              "rust_line": 148,
+              "rust_line": 149,
               "rust_text": "assert_eq!(scenario.record.id().as_bytes(), b\"policy-fixture\");"
             }
           ],
@@ -25197,38 +25197,38 @@
         {
           "scenario_id": "m1-537f7338ecf1c648",
           "rust_file": "crates/wf-domain/tests/retry_policy_transitions.rs",
-          "rust_file_sha256": "ae22be6c7b15795ea06418ab570f9c3bd6bc6c7f9bda95dee5ac52379c0c5c06",
+          "rust_file_sha256": "e26f95768e97d2db719a225963a72de799d53334c6121f8a164ab54d487da9bd",
           "rust_module": "",
           "rust_function": "flow_retry_terminal_exhaustion_keeps_stable_audit_metadata",
           "assertions": [
             {
               "source_line": 735,
               "source_text": "assert exhausted.state == \"failed\"",
-              "rust_line": 171,
+              "rust_line": 172,
               "rust_text": "assert_eq!(scenario.record.state(), b\"failed\");"
             },
             {
               "source_line": 736,
               "source_text": "assert exhausted.next_run_at_ms == nil",
-              "rust_line": 172,
+              "rust_line": 173,
               "rust_text": "assert_eq!(scenario.record.next_run_at(), None);"
             },
             {
               "source_line": 743,
               "source_text": "assert retry_fields[\"retry_decision\"] == \"exhausted\"",
-              "rust_line": 175,
+              "rust_line": 176,
               "rust_text": "assert_eq!(meta.decision.as_str(), \"exhausted\");"
             },
             {
               "source_line": 744,
               "source_text": "assert retry_fields[\"retry_next_run_at_ms\"] == \"\"",
-              "rust_line": 176,
+              "rust_line": 177,
               "rust_text": "assert_eq!(meta.next_run_at, None);"
             },
             {
               "source_line": 745,
               "source_text": "assert retry_fields[\"retry_exhausted_to\"] == \"failed\"",
-              "rust_line": 177,
+              "rust_line": 178,
               "rust_text": "assert_eq!(meta.policy.exhausted_to, b\"failed\");"
             }
           ],
@@ -25351,20 +25351,20 @@
         {
           "scenario_id": "m1-1222bd491908472b",
           "rust_file": "crates/wf-ports/tests/record_batch/source.rs",
-          "rust_file_sha256": "471062123a766b48a8d6ce65f99ddad2f591f01e47e0fbde20a2dca2769a49fc",
+          "rust_file_sha256": "c28864ffbf08d5bcb087ad370316f14139f9174404997ba256c22bf1c76a79d8",
           "rust_module": "",
           "rust_function": "pinned_fail_many_preserves_order_and_atomic_guard_rollback",
           "assertions": [
             {
               "source_line": 44,
               "source_text": "assert Enum.map(failed, & &1.id) == Enum.map(items, & &1.id)",
-              "rust_line": 278,
+              "rust_line": 279,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 45,
               "source_text": "assert Enum.all?(failed, &(&1.state == \"failed\"))",
-              "rust_line": 285,
+              "rust_line": 286,
               "rust_text": "assert_eq!("
             }
           ],
@@ -25382,32 +25382,32 @@
         {
           "scenario_id": "m1-dab579f2989c77fd",
           "rust_file": "crates/wf-ports/tests/record_batch/source.rs",
-          "rust_file_sha256": "471062123a766b48a8d6ce65f99ddad2f591f01e47e0fbde20a2dca2769a49fc",
+          "rust_file_sha256": "c28864ffbf08d5bcb087ad370316f14139f9174404997ba256c22bf1c76a79d8",
           "rust_module": "",
           "rust_function": "pinned_fail_many_preserves_order_and_atomic_guard_rollback",
           "assertions": [
             {
               "source_line": 90,
               "source_text": "assert fetched_a.state == \"running\"",
-              "rust_line": 327,
+              "rust_line": 329,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 91,
               "source_text": "assert fetched_b.state == \"running\"",
-              "rust_line": 327,
+              "rust_line": 329,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 92,
               "source_text": "assert fetched_a.version == 2",
-              "rust_line": 334,
+              "rust_line": 336,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 93,
               "source_text": "assert fetched_b.version == 2",
-              "rust_line": 334,
+              "rust_line": 336,
               "rust_text": "assert_eq!("
             }
           ],
@@ -25450,128 +25450,128 @@
         {
           "scenario_id": "m1-4963f0d0a4e54c1e",
           "rust_file": "crates/wf-domain/tests/independent_terminals.rs",
-          "rust_file_sha256": "18aaf12796c34175a424d14cf119a472e2989535ae89595f4641aeaf913e0463",
+          "rust_file_sha256": "821efa0a1508d29a006e6b63b0431861566e3d4752841e0a4840975f3245fa9a",
           "rust_module": "",
           "rust_function": "independent_terminal_many_preserves_per_item_success",
           "assertions": [
             {
               "source_line": 329,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 227,
+              "rust_line": 228,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 329,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 228,
+              "rust_line": 229,
               "rust_text": "assert_eq!(plan.results()[0], Err(DomainError::StaleLease));"
             },
             {
               "source_line": 329,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 229,
+              "rust_line": 230,
               "rust_text": "assert_eq!(DomainError::StaleLease.to_string(), \"ERR stale flow lease\");"
             },
             {
               "source_line": 348,
               "source_text": "assert {:ok, %{state: \"running\"}} =",
-              "rust_line": 230,
+              "rust_line": 231,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 351,
               "source_text": "assert {:ok, %{state: \"completed\"}} =",
-              "rust_line": 246,
+              "rust_line": 247,
               "rust_text": "assert_eq!(changed.record.state(), state);"
             },
             {
               "source_line": 370,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 227,
+              "rust_line": 228,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 370,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 228,
+              "rust_line": 229,
               "rust_text": "assert_eq!(plan.results()[0], Err(DomainError::StaleLease));"
             },
             {
               "source_line": 370,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 229,
+              "rust_line": 230,
               "rust_text": "assert_eq!(DomainError::StaleLease.to_string(), \"ERR stale flow lease\");"
             },
             {
               "source_line": 390,
               "source_text": "assert {:ok, %{state: \"running\"}} =",
-              "rust_line": 230,
+              "rust_line": 231,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 393,
               "source_text": "assert {:ok, %{state: \"queued\"}} =",
-              "rust_line": 246,
+              "rust_line": 247,
               "rust_text": "assert_eq!(changed.record.state(), state);"
             },
             {
               "source_line": 412,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 227,
+              "rust_line": 228,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 412,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 228,
+              "rust_line": 229,
               "rust_text": "assert_eq!(plan.results()[0], Err(DomainError::StaleLease));"
             },
             {
               "source_line": 412,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 229,
+              "rust_line": 230,
               "rust_text": "assert_eq!(DomainError::StaleLease.to_string(), \"ERR stale flow lease\");"
             },
             {
               "source_line": 431,
               "source_text": "assert {:ok, %{state: \"running\"}} =",
-              "rust_line": 230,
+              "rust_line": 231,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 434,
               "source_text": "assert {:ok, %{state: \"failed\"}} =",
-              "rust_line": 246,
+              "rust_line": 247,
               "rust_text": "assert_eq!(changed.record.state(), state);"
             },
             {
               "source_line": 450,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 227,
+              "rust_line": 228,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 450,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 228,
+              "rust_line": 229,
               "rust_text": "assert_eq!(plan.results()[0], Err(DomainError::StaleLease));"
             },
             {
               "source_line": 450,
               "source_text": "assert {:ok, [{:error, \"ERR stale flow lease\"}, :ok]} =",
-              "rust_line": 229,
+              "rust_line": 230,
               "rust_text": "assert_eq!(DomainError::StaleLease.to_string(), \"ERR stale flow lease\");"
             },
             {
               "source_line": 461,
               "source_text": "assert {:ok, %{state: \"queued\"}} =",
-              "rust_line": 230,
+              "rust_line": 231,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 464,
               "source_text": "assert {:ok, %{state: \"cancelled\"}} =",
-              "rust_line": 246,
+              "rust_line": 247,
               "rust_text": "assert_eq!(changed.record.state(), state);"
             }
           ],
@@ -25619,80 +25619,80 @@
         {
           "scenario_id": "m1-a765ee1199887142",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_fail_and_unleased_cancel_remove_due_work_and_reject_stale_fail",
           "assertions": [
             {
               "source_line": 747,
               "source_text": "assert {:ok, [claimed]} =",
-              "rust_line": 282,
+              "rust_line": 283,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 756,
               "source_text": "assert claimed.id == fail_id",
-              "rust_line": 294,
+              "rust_line": 295,
               "rust_text": "assert_eq!(failed.record.id(), &RecordId::new(fail_id.to_vec())?);"
             },
             {
               "source_line": 758,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 309,
+              "rust_line": 310,
               "rust_text": "assert_eq!(error.to_string(), \"ERR stale flow lease\");"
             },
             {
               "source_line": 765,
               "source_text": "assert {:ok, failed} =",
-              "rust_line": 345,
+              "rust_line": 346,
               "rust_text": "assert_eq!(scenario.apply(1_500, operation)?, Outcome::Changed);"
             },
             {
               "source_line": 772,
               "source_text": "assert failed.state == \"failed\"",
-              "rust_line": 347,
-              "rust_text": "assert_eq!((record.state(), record.error()), (state, Some(body)));"
+              "rust_line": 348,
+              "rust_text": "assert_eq!("
             },
             {
               "source_line": 775,
               "source_text": "assert failed.lease_token == nil",
-              "rust_line": 349,
+              "rust_line": 353,
               "rust_text": "assert_eq!((record.lease(), record.next_run_at()), (None, None));"
             },
             {
               "source_line": 776,
               "source_text": "assert failed.next_run_at_ms == nil",
-              "rust_line": 349,
+              "rust_line": 353,
               "rust_text": "assert_eq!((record.lease(), record.next_run_at()), (None, None));"
             },
             {
               "source_line": 778,
               "source_text": "assert {:ok, cancelled} =",
-              "rust_line": 345,
+              "rust_line": 346,
               "rust_text": "assert_eq!(scenario.apply(1_500, operation)?, Outcome::Changed);"
             },
             {
               "source_line": 785,
               "source_text": "assert cancelled.state == \"cancelled\"",
-              "rust_line": 347,
-              "rust_text": "assert_eq!((record.state(), record.error()), (state, Some(body)));"
+              "rust_line": 348,
+              "rust_text": "assert_eq!("
             },
             {
               "source_line": 788,
               "source_text": "assert cancelled.next_run_at_ms == nil",
-              "rust_line": 349,
+              "rust_line": 353,
               "rust_text": "assert_eq!((record.lease(), record.next_run_at()), (None, None));"
             },
             {
               "source_line": 790,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 367,
+              "rust_line": 371,
               "rust_text": "assert_eq!(plan.outcome(), Outcome::NotEligible);"
             },
             {
               "source_line": 799,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 367,
+              "rust_line": 371,
               "rust_text": "assert_eq!(plan.outcome(), Outcome::NotEligible);"
             }
           ],
@@ -26001,38 +26001,38 @@
         {
           "scenario_id": "m1-538a6ff12c1e8b33",
           "rust_file": "crates/wf-domain/tests/independent_terminals.rs",
-          "rust_file_sha256": "18aaf12796c34175a424d14cf119a472e2989535ae89595f4641aeaf913e0463",
+          "rust_file_sha256": "821efa0a1508d29a006e6b63b0431861566e3d4752841e0a4840975f3245fa9a",
           "rust_module": "",
           "rust_function": "independent_terminal_pipeline_preserves_success_error_success",
           "assertions": [
             {
               "source_line": 609,
               "source_text": "assert [:ok, {:error, _reason}, :ok] =",
-              "rust_line": 285,
+              "rust_line": 286,
               "rust_text": "assert_eq!(plan.results().len(), 3);"
             },
             {
               "source_line": 609,
               "source_text": "assert [:ok, {:error, _reason}, :ok] =",
-              "rust_line": 286,
+              "rust_line": 287,
               "rust_text": "assert_eq!(plan.results()[1], Err(DomainError::StaleLease));"
             },
             {
               "source_line": 631,
               "source_text": "assert {:ok, %{state: \"completed\"}} =",
-              "rust_line": 293,
+              "rust_line": 294,
               "rust_text": "assert_eq!(changed.record.state(), b\"completed\");"
             },
             {
               "source_line": 634,
               "source_text": "assert {:ok, %{state: \"running\"}} =",
-              "rust_line": 287,
+              "rust_line": 288,
               "rust_text": "assert_eq!(records[1].state(), b\"running\");"
             },
             {
               "source_line": 637,
               "source_text": "assert {:ok, %{state: \"completed\"}} =",
-              "rust_line": 293,
+              "rust_line": 294,
               "rust_text": "assert_eq!(changed.record.state(), b\"completed\");"
             }
           ],
@@ -26055,38 +26055,38 @@
         {
           "scenario_id": "m1-e0a28881c94ae756",
           "rust_file": "crates/wf-domain/tests/independent_terminals.rs",
-          "rust_file_sha256": "18aaf12796c34175a424d14cf119a472e2989535ae89595f4641aeaf913e0463",
+          "rust_file_sha256": "821efa0a1508d29a006e6b63b0431861566e3d4752841e0a4840975f3245fa9a",
           "rust_module": "",
           "rust_function": "independent_terminal_duplicate_complete_is_one_write",
           "assertions": [
             {
               "source_line": 721,
               "source_text": "assert [:ok, :ok] =",
-              "rust_line": 322,
+              "rust_line": 323,
               "rust_text": "assert_eq!(plan.results().len(), 2);"
             },
             {
               "source_line": 721,
               "source_text": "assert [:ok, :ok] =",
-              "rust_line": 324,
+              "rust_line": 325,
               "rust_text": "assert_eq!(first.plan().outcome(), Outcome::Changed);"
             },
             {
               "source_line": 721,
               "source_text": "assert [:ok, :ok] =",
-              "rust_line": 330,
+              "rust_line": 331,
               "rust_text": "assert_eq!(second.plan().outcome(), Outcome::LegacyNoop);"
             },
             {
               "source_line": 724,
               "source_text": "assert {:ok, %{state: \"completed\"}} =",
-              "rust_line": 328,
+              "rust_line": 329,
               "rust_text": "assert_eq!(changed.record.state(), b\"completed\");"
             },
             {
               "source_line": 729,
               "source_text": "assert Enum.count(history, fn {_event_id, fields} ->",
-              "rust_line": 334,
+              "rust_line": 335,
               "rust_text": "assert_eq!("
             }
           ],
@@ -26628,20 +26628,20 @@
         {
           "scenario_id": "m1-ab0be7e9b8c01099",
           "rust_file": "crates/wf-domain/tests/retry_policy_transitions.rs",
-          "rust_file_sha256": "ae22be6c7b15795ea06418ab570f9c3bd6bc6c7f9bda95dee5ac52379c0c5c06",
+          "rust_file_sha256": "e26f95768e97d2db719a225963a72de799d53334c6121f8a164ab54d487da9bd",
           "rust_module": "",
           "rust_function": "stored_state_retry_policy_drives_retry_exhaustion_without_command_override",
           "assertions": [
             {
               "source_line": 425,
               "source_text": "assert exhausted.state == \"payment_failed\"",
-              "rust_line": 41,
+              "rust_line": 42,
               "rust_text": "assert_eq!(scenario.record.state(), b\"payment_failed\");"
             },
             {
               "source_line": 426,
               "source_text": "assert exhausted.next_run_at_ms == 2_000",
-              "rust_line": 42,
+              "rust_line": 43,
               "rust_text": "assert_eq!("
             }
           ],
@@ -26659,20 +26659,20 @@
         {
           "scenario_id": "m1-579ae5ad18ea20b4",
           "rust_file": "crates/wf-domain/tests/retry_policy_transitions.rs",
-          "rust_file_sha256": "ae22be6c7b15795ea06418ab570f9c3bd6bc6c7f9bda95dee5ac52379c0c5c06",
+          "rust_file_sha256": "e26f95768e97d2db719a225963a72de799d53334c6121f8a164ab54d487da9bd",
           "rust_module": "",
           "rust_function": "command_retry_policy_overrides_stored_state_policy",
           "assertions": [
             {
               "source_line": 462,
               "source_text": "assert retried.state == \"charge_card\"",
-              "rust_line": 70,
+              "rust_line": 71,
               "rust_text": "assert_eq!(scenario.record.state(), b\"charge_card\");"
             },
             {
               "source_line": 463,
               "source_text": "assert retried.next_run_at_ms == 7_000",
-              "rust_line": 71,
+              "rust_line": 72,
               "rust_text": "assert_eq!("
             }
           ],
@@ -27074,50 +27074,50 @@
         {
           "scenario_id": "m1-d9078b362e9f0d80",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_reclaim_boundary_preserves_claim_and_explicit_reclaim_scenarios",
           "assertions": [
             {
               "source_line": 772,
               "source_text": "assert first.lease_deadline_ms == 1_050",
-              "rust_line": 30,
+              "rust_line": 31,
               "rust_text": "assert_eq!(scenario.record.lease_deadline().get(), 1_050);"
             },
             {
               "source_line": 774,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 42,
+              "rust_line": 43,
               "rust_text": "assert_eq!(early.outcome(), Outcome::NotEligible);"
             },
             {
               "source_line": 783,
               "source_text": "assert {:ok, [second]} =",
-              "rust_line": 46,
+              "rust_line": 47,
               "rust_text": "assert_eq!(scenario.apply(1_050, reclaim)?, Outcome::Changed);"
             },
             {
               "source_line": 792,
               "source_text": "assert second.id == id",
-              "rust_line": 47,
+              "rust_line": 48,
               "rust_text": "assert_eq!(scenario.record.id(), &expected_id);"
             },
             {
               "source_line": 793,
               "source_text": "assert second.lease_owner == \"worker-b\"",
-              "rust_line": 50,
+              "rust_line": 51,
               "rust_text": "assert_eq!(lease.worker, b\"worker-b\");"
             },
             {
               "source_line": 794,
               "source_text": "assert second.version == 3",
-              "rust_line": 51,
+              "rust_line": 52,
               "rust_text": "assert_eq!(scenario.record.version(), 3);"
             },
             {
               "source_line": 795,
               "source_text": "assert second.lease_token != first.lease_token",
-              "rust_line": 52,
+              "rust_line": 53,
               "rust_text": "assert_ne!(lease.token, first.token);"
             }
           ],
@@ -27136,38 +27136,38 @@
         {
           "scenario_id": "m1-284e6d5206fd4919",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_reclaim_boundary_preserves_claim_and_explicit_reclaim_scenarios",
           "assertions": [
             {
               "source_line": 812,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 42,
+              "rust_line": 43,
               "rust_text": "assert_eq!(early.outcome(), Outcome::NotEligible);"
             },
             {
               "source_line": 820,
               "source_text": "assert {:ok, [second]} =",
-              "rust_line": 46,
+              "rust_line": 47,
               "rust_text": "assert_eq!(scenario.apply(1_050, reclaim)?, Outcome::Changed);"
             },
             {
               "source_line": 828,
               "source_text": "assert second.id == id",
-              "rust_line": 47,
+              "rust_line": 48,
               "rust_text": "assert_eq!(scenario.record.id(), &expected_id);"
             },
             {
               "source_line": 829,
               "source_text": "assert second.lease_owner == \"worker-b\"",
-              "rust_line": 50,
+              "rust_line": 51,
               "rust_text": "assert_eq!(lease.worker, b\"worker-b\");"
             },
             {
               "source_line": 830,
               "source_text": "assert second.lease_token != first.lease_token",
-              "rust_line": 52,
+              "rust_line": 53,
               "rust_text": "assert_ne!(lease.token, first.token);"
             }
           ],
@@ -27186,56 +27186,56 @@
         {
           "scenario_id": "m1-16b7387e060b86f8",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_extension_preserves_ownership_deadline_and_reclaim_ineligibility",
           "assertions": [
             {
               "source_line": 847,
               "source_text": "assert {:ok, extended} =",
-              "rust_line": 95,
+              "rust_line": 96,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 854,
               "source_text": "assert extended.state == \"running\"",
-              "rust_line": 108,
+              "rust_line": 109,
               "rust_text": "assert_eq!(record.state(), b\"running\");"
             },
             {
               "source_line": 855,
               "source_text": "assert extended.version == claimed.version + 1",
-              "rust_line": 109,
+              "rust_line": 110,
               "rust_text": "assert_eq!(record.version(), 3);"
             },
             {
               "source_line": 856,
               "source_text": "assert extended.lease_token == claimed.lease_token",
-              "rust_line": 111,
+              "rust_line": 112,
               "rust_text": "assert_eq!(lease.token, claimed.token);"
             },
             {
               "source_line": 857,
               "source_text": "assert extended.fencing_token == claimed.fencing_token",
-              "rust_line": 112,
+              "rust_line": 113,
               "rust_text": "assert_eq!(record.fence(), claimed.fence);"
             },
             {
               "source_line": 858,
               "source_text": "assert extended.lease_deadline_ms == 1_520",
-              "rust_line": 113,
+              "rust_line": 114,
               "rust_text": "assert_eq!(record.lease_deadline().get(), 1_520);"
             },
             {
               "source_line": 860,
               "source_text": "assert {:ok, []} =",
-              "rust_line": 138,
+              "rust_line": 139,
               "rust_text": "assert_eq!(early.outcome(), Outcome::NotEligible);"
             },
             {
               "source_line": 868,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 154,
+              "rust_line": 155,
               "rust_text": "assert_eq!(error.to_string(), \"ERR stale flow lease\");"
             }
           ],
@@ -27254,20 +27254,20 @@
         {
           "scenario_id": "m1-becdbf189214b351",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_extension_preserves_ownership_deadline_and_reclaim_ineligibility",
           "assertions": [
             {
               "source_line": 900,
               "source_text": "assert extended.version == claimed.version + 1",
-              "rust_line": 109,
+              "rust_line": 110,
               "rust_text": "assert_eq!(record.version(), 3);"
             },
             {
               "source_line": 901,
               "source_text": "assert extended.lease_deadline_ms == 1_520",
-              "rust_line": 113,
+              "rust_line": 114,
               "rust_text": "assert_eq!(record.lease_deadline().get(), 1_520);"
             }
           ],
@@ -27286,80 +27286,80 @@
         {
           "scenario_id": "m1-4b2f9d1ceaa255e1",
           "rust_file": "crates/wf-domain/tests/lease_and_guards.rs",
-          "rust_file_sha256": "2438c3971cd187cd21f922a06c013047e46c7b2d6649d58557121f682d8141c9",
+          "rust_file_sha256": "0a768453f70b9220b2e6bc85783d371e8a1f0d84cacbe352a2989601451ad41f",
           "rust_module": "",
           "rust_function": "source_reclaim_takeover_fences_old_worker_and_preserves_three_history_rows",
           "assertions": [
             {
               "source_line": 908,
               "source_text": "assert {:ok, _} = flow_create_and_get(id, type: type, run_at_ms: 1_000)",
-              "rust_line": 502,
+              "rust_line": 503,
               "rust_text": "assert_eq!(outcome, Outcome::Changed);"
             },
             {
               "source_line": 910,
               "source_text": "assert {:ok, [first]} =",
-              "rust_line": 507,
+              "rust_line": 508,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 918,
               "source_text": "assert {:ok, [second]} =",
-              "rust_line": 521,
+              "rust_line": 522,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 926,
               "source_text": "assert second.id == id",
-              "rust_line": 533,
+              "rust_line": 534,
               "rust_text": "assert_eq!(scenario.record.id(), &id);"
             },
             {
               "source_line": 927,
               "source_text": "assert second.lease_owner == \"worker-b\"",
-              "rust_line": 538,
+              "rust_line": 539,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 928,
               "source_text": "assert second.fencing_token == first.fencing_token + 1",
-              "rust_line": 546,
+              "rust_line": 547,
               "rust_text": "assert_eq!(scenario.record.fence().get(), first.fence.get() + 1);"
             },
             {
               "source_line": 929,
               "source_text": "assert second.lease_token != first.lease_token",
-              "rust_line": 547,
+              "rust_line": 548,
               "rust_text": "assert_ne!(scenario.guard()?.token, first.token);"
             },
             {
               "source_line": 931,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 562,
+              "rust_line": 563,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 937,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 562,
+              "rust_line": 563,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 946,
               "source_text": "assert history",
-              "rust_line": 573,
+              "rust_line": 574,
               "rust_text": "assert_eq!(scenario.count(EventKind::Created), 1);"
             },
             {
               "source_line": 946,
               "source_text": "assert history",
-              "rust_line": 574,
+              "rust_line": 575,
               "rust_text": "assert_eq!(scenario.count(EventKind::Claimed), 2);"
             },
             {
               "source_line": 950,
               "source_text": "assert Enum.any?(history, fn {_event_id, fields} ->",
-              "rust_line": 575,
+              "rust_line": 576,
               "rust_text": "assert_eq!("
             }
           ],
@@ -27377,20 +27377,20 @@
         {
           "scenario_id": "m1-9466123fbaacecff",
           "rust_file": "crates/wf-domain/tests/lease_lifecycle.rs",
-          "rust_file_sha256": "f95a9529a90dad8a63554fca464e301671da0f2babed2d2dde3ab0e1f1e26498",
+          "rust_file_sha256": "5d050aa7fdc4c817f5929f96fa7f76dceaef03b226d9779a5295f01b1e8cc3db",
           "rust_module": "",
           "rust_function": "source_completed_record_preserves_transition_cancel_and_extension_errors",
           "assertions": [
             {
               "source_line": 969,
               "source_text": "assert {:ok, _completed} =",
-              "rust_line": 195,
+              "rust_line": 196,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 975,
               "source_text": "assert {:error, \"ERR stale flow lease\"} =",
-              "rust_line": 247,
+              "rust_line": 248,
               "rust_text": "assert_eq!(error.to_string(), expected);"
             }
           ],
@@ -28186,110 +28186,110 @@
         {
           "scenario_id": "m1-1186468cb4da234a-atomic-start",
           "rust_file": "crates/wf-domain/tests/claim_apply/start_and_claim.rs",
-          "rust_file_sha256": "f446390907989b26b52c27853e224b266a8a48746841c30202a027efb2ba3e65",
+          "rust_file_sha256": "2413ea8599f39314ab626fc7c83bbe521eef28df85394ed7f5a40118a3c4e1d0",
           "rust_module": "",
           "rust_function": "source_atomic_start_preserves_first_step_and_returned_retry_guard",
           "assertions": [
             {
               "source_line": 1326,
               "source_text": "assert {:ok, started} =",
-              "rust_line": 335,
+              "rust_line": 336,
               "rust_text": "assert!(result.is_ok(), \"{result:?}\");"
             },
             {
               "source_line": 1335,
               "source_text": "assert started.id == id",
-              "rust_line": 337,
+              "rust_line": 338,
               "rust_text": "assert_eq!(record.id().as_bytes(), id);"
             },
             {
               "source_line": 1336,
               "source_text": "assert started.type == type",
-              "rust_line": 338,
+              "rust_line": 339,
               "rust_text": "assert_eq!(record.workflow_type(), workflow_type);"
             },
             {
               "source_line": 1337,
               "source_text": "assert started.state == \"running\"",
-              "rust_line": 339,
+              "rust_line": 340,
               "rust_text": "assert_eq!(record.state(), b\"running\");"
             },
             {
               "source_line": 1338,
               "source_text": "assert started.run_state == \"reserve_inventory\"",
-              "rust_line": 340,
+              "rust_line": 341,
               "rust_text": "assert_eq!(record.run_state(), Some(b\"reserve_inventory\".as_slice()));"
             },
             {
               "source_line": 1339,
               "source_text": "assert started.attempts == 1",
-              "rust_line": 341,
+              "rust_line": 342,
               "rust_text": "assert_eq!(record.attempts(), 1);"
             },
             {
               "source_line": 1340,
               "source_text": "assert started.fencing_token == 1",
-              "rust_line": 342,
+              "rust_line": 343,
               "rust_text": "assert_eq!(record.fence().get(), 1);"
             },
             {
               "source_line": 1341,
               "source_text": "assert started.lease_owner == \"contract-start-worker\"",
-              "rust_line": 344,
+              "rust_line": 345,
               "rust_text": "assert_eq!(lease.worker, b\"contract-start-worker\");"
             },
             {
               "source_line": 1342,
               "source_text": "assert is_binary(started.lease_token)",
-              "rust_line": 345,
+              "rust_line": 346,
               "rust_text": "assert_ne!(lease.token.as_bytes(), []);"
             },
             {
               "source_line": 1343,
               "source_text": "assert started.lease_deadline_ms == now_ms + 7_000",
-              "rust_line": 346,
+              "rust_line": 347,
               "rust_text": "assert_eq!(lease.deadline.get(), 8_000);"
             },
             {
               "source_line": 1344,
               "source_text": "assert started.next_run_at_ms == now_ms + 7_000",
-              "rust_line": 347,
+              "rust_line": 348,
               "rust_text": "assert_eq!(record.next_run_at(), Some(TimestampMillis::new(8_000)));"
             },
             {
               "source_line": 1346,
               "source_text": "assert {:error, \"ERR flow already exists\"} =",
-              "rust_line": 368,
+              "rust_line": 372,
               "rust_text": "assert_eq!("
             },
             {
               "source_line": 1353,
               "source_text": "assert :ok =",
-              "rust_line": 396,
+              "rust_line": 400,
               "rust_text": "assert!(retried.is_ok(), \"{retried:?}\");"
             },
             {
               "source_line": 1361,
               "source_text": "assert {:ok, retried} = FerricStore.flow_get(id, partition_key: partition)",
-              "rust_line": 399,
+              "rust_line": 403,
               "rust_text": "assert!(read.is_some());"
             },
             {
               "source_line": 1362,
               "source_text": "assert retried.state == \"reserve_inventory\"",
-              "rust_line": 401,
+              "rust_line": 405,
               "rust_text": "assert_eq!(read.state(), b\"reserve_inventory\");"
             },
             {
               "source_line": 1363,
               "source_text": "assert retried.run_state == nil",
-              "rust_line": 402,
+              "rust_line": 406,
               "rust_text": "assert_eq!(read.run_state(), None);"
             },
             {
               "source_line": 1364,
               "source_text": "assert retried.next_run_at_ms == now_ms + 1_000",
-              "rust_line": 403,
+              "rust_line": 407,
               "rust_text": "assert_eq!(read.next_run_at(), Some(TimestampMillis::new(2_000)));"
             }
           ],

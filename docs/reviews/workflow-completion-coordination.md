@@ -70363,3 +70363,13 @@ indexings of a Flow's slots in `state::placed`; they read and mark through
 disk, as the user asked. The main thread's review finding (an after-image
 naming a value on disk, applied where the Flow is cold) is fixed when it
 lands the PR.
+
+Then `cargo progress` failed in CI: 13 counterpart test files pinned in
+tests/parity/workflow-progress.json changed when their accessors moved to
+`FlowValue` (`payload()` to `payload().and_then(FlowValue::bytes)`, and
+the same for results and errors). Reviewed here: each mapped assertion
+compares the same bytes as before, and no assertion macro was added,
+removed or reordered. The ledger re-pins those files' hashes (37 fields)
+and moves 208 assertion lines and texts to where the reformatting put them;
+nothing else in it changes. `cargo progress` passes again with the same
+counts as main: 4,222 linked, 1,681 unmatched, 1,655 unresolved.
