@@ -1,0 +1,144 @@
+name: Release binaries
+
+# A version tag builds the node binary for each platform, starts it once,
+# and attaches it with its checksum to a draft GitHub release, published
+# once every platform is up. `workflow_dispatch` rebuilds an existing tag.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and release (for example v0.1.0)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  RUSTUP_TOOLCHAIN: 1.99.0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  draft:
+    name: Draft the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: The tag names the workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::tag $TAG does not name the workspace version $version"
+            exit 1
+          fi
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
+              --title "ferricstore2 $TAG" \
+              --notes "Node binaries for macOS and Linux, one archive a platform, each with its SHA-256. ferricstore2 is pre-release: see the README for its status."
+          fi
+
+  build:
+    name: ${{ matrix.platform }}
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Built on Ubuntu 22.04 so the binary runs on glibc 2.35 and newer.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            platform: linux-x64
+            native: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            platform: linux-arm64
+            native: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+            platform: darwin-arm64
+            native: true
+          # Cross-built on Apple silicon; it cannot start there.
+          - target: x86_64-apple-darwin
+            os: macos-15
+            platform: darwin-x64
+            native: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.99.0 --profile minimal --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --bin ferricstore2 --target ${{ matrix.target }}
+      - name: Start the binary once
+        if: matrix.native
+        run: bash scripts/release-smoke.sh target/${{ matrix.target }}/release/ferricstore2
+      - name: Package
+        id: package
+        run: |
+          name="ferricstore2-$TAG-${{ matrix.platform }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/ferricstore2" LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          cat "dist/$name.tar.gz.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Attach to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.package.outputs.name }}
+        run: gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256"
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Attach SHA256SUMS and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern '*.tar.gz.sha256' --dir sums
+          cat sums/*.sha256 > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber SHA256SUMS
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false

@@ -5,6 +5,25 @@ survive the loss of one). Every setting is a `FERRICSTORE_*` environment
 variable, and each has a flag that overrides it (the table at the top of
 `crates/wf-node/src/main.rs` lists them).
 
+## Getting a binary
+
+Each version tag `vX.Y.Z` (matching the workspace version) runs the
+`Release binaries` workflow: it builds `ferricstore2` for `linux-x64`,
+`linux-arm64` (both on Ubuntu 22.04, so glibc 2.35 or newer), `darwin-arm64`
+and `darwin-x64`, starts each native build once (`scripts/release-smoke.sh`),
+and publishes the GitHub release with one archive a platform,
+`ferricstore2-vX.Y.Z-<platform>.tar.gz`, its `.sha256`, and `SHA256SUMS`.
+Releases are marked pre-release while the README says the node is incomplete.
+
+```sh
+curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.0/ferricstore2-v0.1.0-linux-x64.tar.gz
+curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.0/SHA256SUMS
+grep linux-x64 SHA256SUMS | shasum -a 256 -c
+tar -xzf ferricstore2-v0.1.0-linux-x64.tar.gz
+```
+
+To rebuild an existing tag, run the workflow by hand with that tag.
+
 ## One node
 
 ```sh
