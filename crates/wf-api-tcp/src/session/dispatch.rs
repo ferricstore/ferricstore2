@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use wf_application::authorization::{Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::queue::{Cancellation, ServiceError};
 
@@ -23,6 +24,12 @@ pub(super) struct Context {
     pub(super) closed: Cancellation,
     /// What every connection shares of the node's limits.
     pub(super) node: Arc<super::budget::Node>,
+    /// The connection's user (ADR-030): `default` until it authenticates.
+    pub(super) session: Session,
+    /// The client's address, which authentication attempts count by.
+    pub(super) peer: std::net::IpAddr,
+    /// Authentication attempts, shared by every connection.
+    pub(super) limiter: Arc<super::auth::Limiter>,
 }
 
 impl Context {
@@ -31,6 +38,23 @@ impl Context {
     /// client's `now_ms` unless the server trusts client clocks (ADR-015).
     pub(super) fn admit(&self, args: Term) -> Result<Term, Late> {
         deadline::admit(args).map(|args| self.clock(args))
+    }
+
+    /// Whether the connection's user may run `command` (ADR-030).
+    ///
+    /// # Errors
+    /// `NOAUTH` before authentication when the connection had to
+    /// authenticate; `NOPERM` for a command or keys outside the user's
+    /// rules.
+    pub(super) fn check(&self, command: &str) -> Result<(), ServiceError> {
+        self.service
+            .check(&self.session, command)
+            .map_err(|refusal| match refusal {
+                Refusal::NoAuth => {
+                    ServiceError::NoAuth("NOAUTH Authentication required.".to_owned())
+                }
+                Refusal::NoPerm(text) => ServiceError::NoPerm(text),
+            })
     }
 
     fn clock(&self, args: Term) -> Term {
@@ -110,6 +134,7 @@ fn handshake_reply(context: &Context, negotiated: Negotiated, reply: ReplyTo) {
         compact: negotiated.claim_jobs || negotiated.ok_list,
         selected: &selected,
         max_response_bytes: context.info.connections.max_response_bytes,
+        auth_required: context.session.auth_pending(),
     });
     match body {
         Ok(body) => reply.send(0, &body),
@@ -158,6 +183,28 @@ fn shards_reply(context: &Context, reply: ReplyTo) {
     }
 }
 
+/// The command an opcode runs, as the user's rules name it; `None` for the
+/// handshake, `AUTH` and `QUIT`, which run before authentication, and for
+/// `COMMAND_EXEC` and `PIPELINE`, whose commands are checked one by one.
+fn checked_name(opcode: Opcode) -> Option<&'static str> {
+    Some(match opcode {
+        Opcode::Options
+        | Opcode::Hello
+        | Opcode::Startup
+        | Opcode::Auth
+        | Opcode::Quit
+        | Opcode::CommandExec
+        | Opcode::Pipeline => return None,
+        Opcode::Shards => "SHARDS",
+        Opcode::Ping => "PING",
+        Opcode::FlowCreateMany => "FLOW.CREATE_MANY",
+        Opcode::FlowClaimDue => "FLOW.CLAIM_DUE",
+        Opcode::FlowReclaim => "FLOW.RECLAIM",
+        Opcode::FlowCompleteMany => "FLOW.COMPLETE_MANY",
+        Opcode::Flow(name) | Opcode::Cluster(name) => name,
+    })
+}
+
 /// Handles one request; the reply may be sent later from another thread.
 pub(super) fn handle(
     context: &Context,
@@ -173,8 +220,17 @@ pub(super) fn handle(
         );
         return Next::Continue;
     }
-    match Opcode::from_code(header.opcode) {
+    let opcode = Opcode::from_code(header.opcode);
+    if let Some(command) = opcode.and_then(checked_name)
+        && let Err(refusal) = context.check(command)
+    {
+        generic::failed(reply, &refusal);
+        return Next::Continue;
+    }
+    match opcode {
         Some(Opcode::Options) => handshake_reply(context, *negotiated, reply),
+        // The connection reader answers `AUTH` before dispatch.
+        Some(Opcode::Auth) => refuse(reply, "ERR native AUTH was not read"),
         // HELLO negotiates as STARTUP does (audit gap G63).
         Some(opcode @ (Opcode::Hello | Opcode::Startup)) => {
             let command = if opcode == Opcode::Hello {

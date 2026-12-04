@@ -270,6 +270,12 @@ pub trait FlowService: Send + Sync {
 
 /// Everything a transport needs from the node: the queue fast path and the
 /// other Flow commands.
-pub trait NodeService: super::queue::QueueService + FlowService {}
+pub trait NodeService:
+    super::queue::QueueService + FlowService + crate::authorization::AccessService
+{
+}
 
-impl<T: super::queue::QueueService + FlowService> NodeService for T {}
+impl<T> NodeService for T where
+    T: super::queue::QueueService + FlowService + crate::authorization::AccessService
+{
+}

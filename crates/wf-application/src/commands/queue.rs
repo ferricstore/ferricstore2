@@ -210,6 +210,11 @@ pub enum ServiceError {
     Query(Box<super::flow::query::Failure>),
     /// A structured governance refusal (ADR-014 step 14).
     Governance(Box<super::flow::effect::denial::Denial>),
+    /// The connection must authenticate first (`NOAUTH`), or its
+    /// credentials were refused (`WRONGPASS`), with Elixir's text (ADR-030).
+    NoAuth(String),
+    /// The user may not run the command (`NOPERM`), with Elixir's text.
+    NoPerm(String),
 }
 
 impl ServiceError {
@@ -239,7 +244,10 @@ impl fmt::Display for ServiceError {
             Self::Reroute => {
                 formatter.write_str("REROUTE this member does not lead the slot; refresh SHARDS")
             }
-            Self::Rejected(text) | Self::BadRequest(text) => formatter.write_str(text),
+            Self::Rejected(text)
+            | Self::BadRequest(text)
+            | Self::NoAuth(text)
+            | Self::NoPerm(text) => formatter.write_str(text),
             Self::Query(failure) => formatter.write_str(failure.message()),
             Self::Governance(denial) => {
                 formatter.write_str(&String::from_utf8_lossy(denial.message()))

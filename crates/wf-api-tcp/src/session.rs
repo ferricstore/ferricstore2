@@ -6,6 +6,7 @@
 //! request order; lanes are independent. The service calls back after the
 //! decision is durable, from any thread.
 
+mod auth;
 mod budget;
 mod cluster;
 mod connection;
@@ -154,6 +155,7 @@ struct Shared {
     slots: Arc<Semaphore>,
     node: Arc<budget::Node>,
     clients: AtomicU64,
+    limiter: Arc<auth::Limiter>,
 }
 
 impl Shared {
@@ -164,12 +166,13 @@ impl Shared {
             )),
             node: budget::Node::new(&info.connections),
             clients: AtomicU64::new(0),
+            limiter: Arc::new(auth::Limiter::default()),
             service,
             info,
         })
     }
 
-    fn context(&self) -> dispatch::Context {
+    fn context(&self, peer: std::net::IpAddr) -> dispatch::Context {
         let client_id = self
             .clients
             .fetch_add(1, Ordering::Relaxed)
@@ -180,6 +183,9 @@ impl Shared {
             client_id,
             closed: Cancellation::new(),
             node: Arc::clone(&self.node),
+            session: self.service.session(),
+            peer,
+            limiter: Arc::clone(&self.limiter),
         }
     }
 }
@@ -215,14 +221,14 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         let Ok(slot) = Arc::clone(&shared.slots).acquire_owned().await else {
             return;
         };
-        let Ok((stream, _peer)) = listener.accept().await else {
+        let Ok((stream, peer)) = listener.accept().await else {
             return;
         };
         // Small request and reply frames should leave at once.
         if stream.set_nodelay(true).is_err() {
             continue;
         }
-        let context = shared.context();
+        let context = shared.context(peer.ip());
         let tls = tls.clone();
         tokio::spawn(async move {
             match tls {

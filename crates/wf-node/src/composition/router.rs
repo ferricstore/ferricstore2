@@ -46,6 +46,8 @@ pub(crate) struct Router {
     /// A group member's reader, set once the member started; none for a
     /// node on its own (ADR-018).
     pub(crate) reader: OnceLock<Reader>,
+    /// The users and the password thread (ADR-030).
+    pub(crate) access: super::access::Access,
 }
 
 /// Called once with whether the shards may answer a read.

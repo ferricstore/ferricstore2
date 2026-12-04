@@ -70201,3 +70201,79 @@ configuration: certificate chain, key, optional client CA) and three
 dependencies (ADR-028); `serve_listeners` shares one `Shared` (slots,
 the node's budget, client numbers) between the two accept loops; no new
 thread. Platform independent; measured on macOS only.
+
+### Users, AUTH and ACL (4 Dec)
+
+The second half of the user's request ("i want tls and auth"), ADR-030
+step 1. The application layer gained `authorization`: Elixir's user
+(on or off, one password hash, commands as all or a set less denials by
+name and by Elixir's categories, generated from
+`command_categories.ex` @54c3bb998; all keys or none; an expiry), its
+rules and error texts, the canonical rule line a user is kept as, and the
+node-wide `Users` view. A user is a governance record of a new kind
+(`Kind::User`, tag 5) on shard 0, which decides `ACL SETUSER` and
+`DELUSER` and logs them, so the group replicates users and snapshots
+hold them; replay routes the kind to shard 0; storing one puts it in the
+view on leader and followers alike, and a snapshot install replaces the
+view whole. Passwords are hashed and checked on a new `wf-auth` thread
+(PBKDF2-SHA256, 100,000 rounds, ring 0.17.14, already linked for TLS, now
+a dependency of `wf-node` too), in Elixir's format, so a hash Elixir made
+checks here. The transport answers `AUTH` (opcode 0x0002 and as text)
+before dispatch and waits for its answer before the next frame; every
+opcode and every `COMMAND_EXEC`/pipeline command is checked against the
+session's user (`NOAUTH`, `NOPERM`, statuses 2 and 3); `ACL` runs
+through `COMMAND_EXEC`; failed attempts are limited per client address
+and user (10 a minute); frames before authentication are capped at
+64 KiB; the handshake says `auth_required`; `acl_management` is true.
+
+As Elixir, whether a connection must authenticate is decided as it
+opens: some enabled user has a password. The Python SDK's security test
+sets users up with passwords on its unauthenticated admin connection and
+goes on using it; a first version that checked the rule per command
+refused the admin's next call with `NOAUTH`, found by the end-to-end run
+below. Elixir also closes a session whose user changed; here each user's
+credentials (password, on or off, expiry) carry a revision, a session
+closes at its next frame once its user's revision moved or the user was
+removed (so `off` then `on` does not revive it), and a permission change
+applies to the session's next command without closing it. A count of
+changes read without the lock lets each frame see that nothing changed,
+and a node that never stored a user checks no command under a lock. As
+Elixir, a user without a password (`nopass`, `default` until changed)
+signs in with any, and a refused or password-less sign-in checks a
+stand-in hash so it takes as long as one with a password. Key patterns
+other than `~*` are refused at `SETUSER`, so the node never grants more
+than Elixir would.
+
+Tests (RED first). Part 1: the application tests did not compile (no
+`authorization` module). Part 2: the node's `acl` tests failed (3)
+against the trait's defaults. Part 3: the transport's `session::auth`
+tests failed (4) before `AUTH` and the checks were wired. Then, after
+the first end-to-end run:
+`a_connection_opened_before_any_password_keeps_running_as_default`
+(status 2, `NOAUTH`, where 0 was expected) and
+`a_session_closes_once_its_user_s_credentials_change` (the session stayed
+open after its password changed) failed in `session::auth`, and
+`a_user_without_a_password_signs_in_with_any` failed in the node's `acl`
+tests. After: the application's authorization tests (9), the node's
+`acl` tests (4) and password-thread tests (2), and the `wf-api-tcp` tests
+pass. End to end: a debug node, the Python SDK as `default` setting
+`alice` up (`on >secret +@all ~*`) and listing users on the same
+connection; `reader` (`-@all +ping`) pinging and refused `ACL LIST`
+with Elixir's `NOPERM`; `default` signing in with any password; then the
+queue benchmark at `ferric://alice:secret@` (20,000 Flows created,
+claimed and completed); without credentials `NOAUTH Authentication
+required.`, with a wrong password `WRONGPASS`.
+
+Not ported: Elixir pushes the close to a session whose user changed;
+here an idle session, or one whose claim is waiting, closes at its next
+frame, after that claim answers. Step 2 (protected mode, an `acl.conf`
+imported into an empty catalog, `ACL SAVE` and `LOAD`) follows.
+
+Design review (AGENTS.md, done here): new are `wf-application`'s
+`authorization` (rules, user, users, session; no I/O), `wf-node`'s
+`supervision::auth` (the password thread, started with the node, ending
+with its channel), `composition::access` (the node's `AccessService` and
+the `ACL` subcommands) and the shard's users state, and `wf-api-tcp`'s
+`session::auth`. One new thread, in the approved module. Users ride the
+existing governance records, so the log, snapshot and replication
+formats are unchanged. Platform independent; measured on macOS only.

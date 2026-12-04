@@ -55,7 +55,7 @@ impl Request {
             Self::Create { done, .. } | Self::Complete { done, .. } => done(Err(error)),
             Self::Claim { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),
-            Self::Flow { done, .. } => done(Err(error)),
+            Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
             Self::FlowBatch { done, .. }
             | Self::CreateBatch { done, .. }
             | Self::RunSteps { done, .. } => done(Err(error)),

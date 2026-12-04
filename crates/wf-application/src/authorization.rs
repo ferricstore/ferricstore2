@@ -1,1 +1,79 @@
-//! Private authorization implementation boundary.
+//! Users and what they may run (ADR-030), as Elixir's ACL
+//! (`FerricstoreServer.Acl`) keeps them: a user is on or off, has one
+//! password hash or none, may run all commands or a set of them less
+//! explicit denials, by name and by Elixir's categories, and has all keys
+//! or none (a key pattern but `*` is refused: the node does not match
+//! them yet). Rules apply in order, as `ACL SETUSER` gives them.
+
+mod categories;
+mod rules;
+mod session;
+mod user;
+mod users;
+
+#[cfg(test)]
+mod tests;
+
+pub use rules::{Rule, parse_rule};
+pub use session::{Credential, Session};
+pub use user::User;
+pub use users::{Refusal, Users};
+
+use crate::commands::flow::Term;
+use crate::commands::queue::{Reply, ServiceError};
+
+/// What a transport asks of the node's users (ADR-030). Without users
+/// (the defaults) no connection authenticates and `default` may run
+/// everything.
+pub trait AccessService: Send + Sync {
+    /// A new connection's session.
+    fn session(&self) -> Session {
+        Session::default()
+    }
+
+    /// Whether `session` still holds; the connection closes once it does
+    /// not, as Elixir closes a session whose user changed.
+    fn current(&self, _session: &mut Session) -> bool {
+        true
+    }
+
+    /// The user `name` as the node keeps it now.
+    fn user(&self, name: &[u8]) -> Option<User> {
+        (name == b"default").then(User::default_user)
+    }
+
+    /// Whether `session` may run `command`.
+    ///
+    /// # Errors
+    /// Why not: authentication first, or no permission.
+    fn check(&self, _session: &Session, _command: &str) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// Signs in as `name` with `password`: the session when it is an
+    /// active user's password, or the user has none.
+    fn authenticate(&self, _name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
+        drop(password);
+        reply(Ok(None));
+    }
+
+    /// Runs `ACL` with `args` (the subcommand first) for user `caller`.
+    fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
+        drop((caller, args));
+        reply(Err(ServiceError::rejected(
+            "ERR unknown command 'ACL'".to_owned(),
+        )));
+    }
+}
+
+/// Elixir's category names, lower case, as `ACL CAT` lists them.
+#[must_use]
+pub fn category_names() -> Vec<String> {
+    let mut names: Vec<String> = categories::CATEGORIES
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .chain(std::iter::once("all".to_owned()))
+        .collect();
+    names.sort();
+    names
+}

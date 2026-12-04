@@ -38,6 +38,8 @@ fn refused(error: ServiceError) -> (&'static str, Term) {
         ServiceError::Governance(denial) => ("error", denial.payload()),
         ServiceError::BadRequest(message) => ("bad_request", Term::Bin(message.into_bytes())),
         ServiceError::Busy => ("busy", text(&error)),
+        ServiceError::NoAuth(message) => ("auth", Term::Bin(message.into_bytes())),
+        ServiceError::NoPerm(message) => ("noperm", Term::Bin(message.into_bytes())),
         ServiceError::Reroute => ("reroute", text(&error)),
         other => ("error", text(&other)),
     }

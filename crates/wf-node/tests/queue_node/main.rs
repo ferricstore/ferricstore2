@@ -15,6 +15,7 @@ use wf_application::commands::queue::{
 };
 use wf_node::composition::{QueueNode, QueueNodeConfig};
 
+mod acl;
 mod audit;
 mod backpressure;
 mod blocking;

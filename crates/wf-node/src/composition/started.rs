@@ -26,7 +26,7 @@ pub(crate) struct Started {
 
 impl Started {
     pub(crate) fn new(
-        states: Vec<ShardState>,
+        mut states: Vec<ShardState>,
         config: &QueueNodeConfig,
         sink: Sink,
         role: Role,
@@ -38,6 +38,12 @@ impl Started {
             waiter_handle.run(&waiter_receiver);
         })
         .ok_or(NodeError::Thread)?;
+        // Shard 0 keeps the users; the view starts from what it restored.
+        let users = Arc::new(wf_application::authorization::Users::default());
+        if let Some(first) = states.first_mut() {
+            first.keep_users(Arc::clone(&users));
+        }
+        let passwords = supervision::auth::start().ok_or(NodeError::Thread)?;
         let release_router = Arc::new(OnceLock::new());
         let running = credit::running::opened(states.first());
         let poisoned = match &sink {
@@ -71,6 +77,7 @@ impl Started {
             poisoned,
             claim_turn: std::sync::atomic::AtomicUsize::new(0),
             reader: OnceLock::new(),
+            access: super::access::Access::new(users, passwords),
         });
         let _set = release_router.set(Arc::downgrade(&router));
         Ok(Self {

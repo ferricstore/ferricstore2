@@ -24,7 +24,7 @@ fn capabilities_name_what_this_node_serves() -> TestResult {
             (
                 0,
                 map(&[
-                    ("acl_management", Typed::Bool(false)),
+                    ("acl_management", Typed::Bool(true)),
                     ("flow_observability", Typed::Bool(true)),
                     ("health", Typed::Bool(false)),
                     ("namespace_management", Typed::Bool(false)),

@@ -47,7 +47,10 @@ impl ShardState {
         command.select(&records, wall)
     }
 
-    fn store_governance(&mut self, key: (Kind, Vec<u8>), value: Option<Vec<u8>>) {
+    pub(super) fn store_governance(&mut self, key: (Kind, Vec<u8>), value: Option<Vec<u8>>) {
+        if key.0 == Kind::User {
+            self.show_user(&key.1, value.as_deref());
+        }
         match value {
             Some(bytes) => {
                 self.governance.insert(key, bytes);

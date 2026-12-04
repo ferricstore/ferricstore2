@@ -1,0 +1,234 @@
+//! The node's users as every connection reads them (ADR-030): shard 0
+//! keeps the catalog and puts each change here once it is stored, on a
+//! leader and on followers alike. Each user's credentials (password, on or
+//! off, expiry) carry a revision, so a session made against them ends once
+//! they change, while a permission change applies to its next command. A
+//! count of changes, read without the lock, tells a connection nothing
+//! changed, and lets a node that never stored a user skip the lock.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+
+use super::session::{Credential, Session};
+use super::user::User;
+
+/// A user and the revision of its credentials.
+#[derive(Debug)]
+struct Kept {
+    user: User,
+    revision: u64,
+}
+
+/// The users and the last revision given.
+#[derive(Debug, Default)]
+struct Catalog {
+    users: BTreeMap<Vec<u8>, Kept>,
+    revisions: u64,
+}
+
+/// The `default` user before any change, at revision 0.
+static DEFAULT: User = User::default_user();
+
+impl Catalog {
+    /// User `name` and its revision; `default` is the default user until
+    /// changed.
+    fn kept(&self, name: &[u8]) -> Option<(&User, u64)> {
+        match self.users.get(name) {
+            Some(kept) => Some((&kept.user, kept.revision)),
+            None => (name == b"default").then_some((&DEFAULT, 0)),
+        }
+    }
+
+    /// The revision `user` takes as `name`: the one it has while its
+    /// credentials stay, a new one otherwise.
+    fn revision(&mut self, name: &[u8], user: &User) -> u64 {
+        let kept = self
+            .kept(name)
+            .filter(|(kept, _)| kept.same_credentials(user))
+            .map(|(_, revision)| revision);
+        kept.unwrap_or_else(|| {
+            self.revisions = self.revisions.saturating_add(1);
+            self.revisions
+        })
+    }
+
+    /// Whether connections opening now must authenticate: some enabled
+    /// user has a password, as Elixir's `has_configured_users?`.
+    fn auth_required(&self) -> bool {
+        self.users
+            .values()
+            .any(|kept| kept.user.enabled() && kept.user.password().is_some())
+    }
+}
+
+/// The node-wide view of the users.
+#[derive(Debug, Default)]
+pub struct Users {
+    catalog: RwLock<Catalog>,
+    /// Changes made, counted under the write lock; 0 while none was.
+    changes: AtomicU64,
+}
+
+impl Users {
+    fn read(&self) -> RwLockReadGuard<'_, Catalog> {
+        self.catalog.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps `user` under `name`, or removes `name` for `None`.
+    pub fn put(&self, name: &[u8], user: Option<User>) {
+        let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+        match user {
+            Some(user) => {
+                let revision = catalog.revision(name, &user);
+                catalog.users.insert(name.to_vec(), Kept { user, revision });
+            }
+            None => {
+                catalog.users.remove(name);
+            }
+        }
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Keeps exactly `users`, as a snapshot install leaves them; a user
+    /// whose credentials stay keeps its sessions.
+    pub fn replace(&self, users: impl IntoIterator<Item = (Vec<u8>, User)>) {
+        let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+        let mut fresh = BTreeMap::new();
+        for (name, user) in users {
+            let revision = catalog.revision(&name, &user);
+            fresh.insert(name, Kept { user, revision });
+        }
+        catalog.users = fresh;
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The user `name`; `default` is the default user until changed.
+    #[must_use]
+    pub fn get(&self, name: &[u8]) -> Option<User> {
+        self.read().kept(name).map(|(user, _)| user.clone())
+    }
+
+    /// Every user's name, `default` among them.
+    #[must_use]
+    pub fn names(&self) -> Vec<Vec<u8>> {
+        let catalog = self.read();
+        let mut names: Vec<Vec<u8>> = catalog.users.keys().cloned().collect();
+        if !catalog.users.contains_key(b"default".as_slice()) {
+            names.push(b"default".to_vec());
+        }
+        names.sort();
+        names
+    }
+
+    /// A new connection's session: `default`, asked to authenticate once
+    /// some enabled user has a password.
+    #[must_use]
+    pub fn open(&self) -> Session {
+        let catalog = self.read();
+        Session {
+            user: None,
+            revision: catalog.kept(b"default").map_or(0, |(_, revision)| revision),
+            seen: self.changes.load(Ordering::Acquire),
+            auth_required: catalog.auth_required(),
+        }
+    }
+
+    /// What signing in as `name` at `now_ms` takes, and the session it
+    /// makes.
+    #[must_use]
+    pub fn credential(&self, name: &[u8], now_ms: u64) -> Credential {
+        let catalog = self.read();
+        let Some((user, revision)) = catalog.kept(name).filter(|(user, _)| user.active(now_ms))
+        else {
+            return Credential::Refused;
+        };
+        let session = Session {
+            user: Some(name.to_vec()),
+            revision,
+            seen: self.changes.load(Ordering::Acquire),
+            auth_required: false,
+        };
+        match user.password() {
+            None => Credential::Open(session),
+            Some(hash) => Credential::Hash(hash.to_owned(), session),
+        }
+    }
+
+    /// Whether `session` still holds, noting the changes it has now seen:
+    /// false once its user's credentials changed or the user was removed.
+    /// Without a change since, it answers without the lock.
+    pub fn current(&self, session: &mut Session) -> bool {
+        if self.changes.load(Ordering::Acquire) == session.seen {
+            return true;
+        }
+        let catalog = self.read();
+        let current = catalog
+            .kept(session.user())
+            .is_some_and(|(_, revision)| revision == session.revision);
+        if current {
+            session.seen = self.changes.load(Ordering::Acquire);
+        }
+        current
+    }
+}
+
+/// Why a command is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The connection must authenticate first: `NOAUTH`.
+    NoAuth,
+    /// The user may not: `NOPERM`, in Elixir's words.
+    NoPerm(String),
+}
+
+impl Users {
+    /// Whether `session` may run `command` at `now_ms`, read under the
+    /// view's lock without copying a user. A node that never stored a user
+    /// answers without the lock: `default` runs everything.
+    ///
+    /// # Errors
+    /// [`Refusal::NoAuth`] before authentication when the connection had
+    /// to authenticate, or once the session's credentials changed;
+    /// [`Refusal::NoPerm`] for a user unknown, off, expired, or without the
+    /// command or, for a Flow command, the keys.
+    pub fn check(&self, session: &Session, command: &str, now_ms: u64) -> Result<(), Refusal> {
+        if session.auth_pending() {
+            return Err(Refusal::NoAuth);
+        }
+        if self.changes.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let catalog = self.read();
+        let name = session.user();
+        let found = catalog.kept(name);
+        if found.is_some_and(|(_, revision)| revision != session.revision) {
+            return Err(Refusal::NoAuth);
+        }
+        let found = found.map(|(user, _)| user);
+        let shown = String::from_utf8_lossy(name);
+        let Some(found) = found else {
+            return Err(Refusal::NoPerm(format!(
+                "NOPERM user '{shown}' does not exist"
+            )));
+        };
+        if !found.active(now_ms) {
+            return Err(Refusal::NoPerm(format!(
+                "NOPERM user '{shown}' is disabled or expired"
+            )));
+        }
+        if !found.allows(command) {
+            return Err(Refusal::NoPerm(format!(
+                "NOPERM this user has no permissions to run the '{}' command",
+                command.to_ascii_lowercase()
+            )));
+        }
+        if command.starts_with("FLOW.") && !found.all_keys() {
+            return Err(Refusal::NoPerm(
+                "NOPERM this user has no permissions to access one of the keys mentioned in the command"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}

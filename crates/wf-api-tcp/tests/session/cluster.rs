@@ -206,3 +206,6 @@ fn promote_and_demote_refuse_what_names_no_member() -> TestResult {
     assert_eq!(refusal(&refused.body)?, (1, bin(last)));
     Ok(())
 }
+
+/// No users: every connection is the default user (ADR-030).
+impl wf_application::authorization::AccessService for Roles {}

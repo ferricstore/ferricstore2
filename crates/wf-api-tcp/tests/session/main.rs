@@ -20,6 +20,7 @@ use wf_application::commands::queue::{
 };
 use wf_domain::value::DomainError;
 
+mod auth;
 mod backpressure;
 mod capabilities;
 mod clock;
@@ -417,3 +418,6 @@ impl Client {
         Ok(reply)
     }
 }
+
+/// No users: every connection is the default user (ADR-030).
+impl wf_application::authorization::AccessService for Scripted {}

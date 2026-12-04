@@ -1,0 +1,307 @@
+//! Authentication and ACL on a connection (ADR-030), as Elixir's native
+//! server: once a user has a password, every command but the handshake,
+//! `AUTH` and `COMMAND_EXEC` is refused with `NOAUTH` until the connection
+//! authenticates; `AUTH` (opcode 0x0002, or as text) with a wrong password
+//! is `WRONGPASS` and failures are limited; a command outside the user's
+//! rules is `NOPERM`; the handshake says `auth_required`; frames are capped
+//! at 64 KiB until then. Whether a connection must authenticate is decided
+//! as it opens, as Elixir's `require_auth`; a session closes once its
+//! user's credentials change, while a permission change applies to the
+//! next command. The service here holds a real view of the users and
+//! takes `secret` as alice's password.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
+use wf_api_tcp::session::{Connections, InFlight};
+use wf_application::authorization::{
+    AccessService, Credential, Refusal, Session, User, Users, parse_rule,
+};
+use wf_application::commands::flow::{FlowCommand, FlowService, Term};
+use wf_application::commands::queue::{
+    ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService, Reply,
+};
+
+use super::connection_guards::closed;
+use super::typed::{Typed, at, bin, encode, map, reply};
+use super::{Client, Running, Scripted, TestResult, listening};
+
+const PING: u16 = 0x0003;
+const AUTH: u16 = 0x0002;
+const HELLO: u16 = 0x0001;
+const COMMAND_EXEC: u16 = 0x0100;
+const STATUS_AUTH: u16 = 2;
+const STATUS_NOPERM: u16 = 3;
+
+/// alice's rules: `+@flow -flow.policy.set`, a stand-in hash.
+const ALICE: [&str; 5] = [
+    "on",
+    "#pbkdf2-sha256$1$AA$AA",
+    "+@flow",
+    "-flow.policy.set",
+    "~*",
+];
+
+/// The scripted service with a real view of the users.
+struct Guarded {
+    users: Users,
+}
+
+impl Guarded {
+    /// With alice.
+    fn new() -> TestResult<Arc<Self>> {
+        let guarded = Arc::new(Self {
+            users: Users::default(),
+        });
+        guarded.alice(&ALICE)?;
+        Ok(guarded)
+    }
+
+    /// alice as these rules make her, changed from what she was.
+    fn alice(&self, rules: &[&str]) -> TestResult {
+        let rules = rules
+            .iter()
+            .map(|rule| parse_rule(rule.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut alice = self.users.get(b"alice").unwrap_or_default();
+        alice.apply(&rules)?;
+        self.users.put(b"alice", Some(alice));
+        Ok(())
+    }
+}
+
+impl QueueService for Guarded {
+    fn create(&self, request: CreateFlows, reply: Reply<Vec<ItemOutcome>>) {
+        Scripted.create(request, reply);
+    }
+
+    fn claim(&self, request: ClaimFlows, reply: Reply<Vec<ClaimedFlow>>) {
+        Scripted.claim(request, reply);
+    }
+
+    fn complete(&self, completions: Vec<CompleteFlow>, reply: Reply<Vec<ItemOutcome>>) {
+        Scripted.complete(completions, reply);
+    }
+}
+
+impl FlowService for Guarded {
+    fn execute(&self, command: FlowCommand, reply: Reply<Term>) {
+        Scripted.execute(command, reply);
+    }
+}
+
+impl AccessService for Guarded {
+    fn session(&self) -> Session {
+        self.users.open()
+    }
+
+    fn current(&self, session: &mut Session) -> bool {
+        self.users.current(session)
+    }
+
+    fn check(&self, session: &Session, command: &str) -> Result<(), Refusal> {
+        self.users.check(session, command, 0)
+    }
+
+    fn user(&self, name: &[u8]) -> Option<User> {
+        self.users.get(name)
+    }
+
+    /// The password thread's answer, with `secret` standing for alice's
+    /// hash.
+    fn authenticate(&self, name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
+        reply(Ok(match self.users.credential(name, 0) {
+            Credential::Refused => None,
+            Credential::Open(session) => Some(session),
+            Credential::Hash(_, session) => (password == b"secret").then_some(session),
+        }));
+    }
+
+    fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
+        let whoami = args
+            .first()
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"WHOAMI"));
+        reply(Ok(if whoami {
+            Term::Bin(caller.to_vec())
+        } else {
+            Term::Nil
+        }));
+    }
+}
+
+fn guarded() -> TestResult<Running> {
+    Ok(serving(Guarded::new()?)?.0)
+}
+
+fn serving(guarded: Arc<Guarded>) -> TestResult<(Running, Arc<Guarded>)> {
+    let running = listening(
+        false,
+        InFlight::default(),
+        Arc::clone(&guarded) as Arc<_>,
+        BTreeMap::new(),
+        Connections::default(),
+    )?;
+    Ok((running, guarded))
+}
+
+fn exec(command: &str, args: &[&str]) -> TestResult<Vec<u8>> {
+    encode(&map(&[
+        ("command", bin(command)),
+        (
+            "args",
+            Typed::List(args.iter().map(|arg| bin(arg)).collect()),
+        ),
+    ]))
+}
+
+fn auth(client: &mut Client, user: &str, password: &str) -> TestResult<(u16, Typed)> {
+    let body = encode(&map(&[
+        ("username", bin(user)),
+        ("password", bin(password)),
+    ]))?;
+    reply(&client.call(AUTH, 0, 0, &body)?.body)
+}
+
+fn message(value: &Typed) -> TestResult<Typed> {
+    Ok(at(value, &["message"])?.clone())
+}
+
+#[test]
+fn before_authenticating_a_command_is_refused_with_noauth() -> TestResult {
+    let running = guarded()?;
+    let mut client = Client::connect(&running)?;
+    let (status, refused) = reply(&client.call(PING, 0, 0, &[])?.body)?;
+    assert_eq!(status, STATUS_AUTH);
+    assert_eq!(message(&refused)?, bin("NOAUTH Authentication required."));
+    let (status, _) = reply(
+        &client
+            .call(COMMAND_EXEC, 0, 0, &exec("FLOW.GET", &["f1"])?)?
+            .body,
+    )?;
+    assert_eq!(status, STATUS_AUTH, "the text form is checked too");
+    // The handshake passes, and says authentication is required.
+    let (status, hello) = reply(&client.call(HELLO, 0, 0, &encode(&map(&[]))?)?.body)?;
+    assert_eq!(status, 0);
+    assert_eq!(at(&hello, &["auth_required"])?, &Typed::Bool(true));
+    Ok(())
+}
+
+#[test]
+fn auth_with_the_password_lets_the_user_s_commands_through() -> TestResult {
+    let running = guarded()?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(auth(&mut client, "alice", "secret")?, (0, bin("OK")));
+    assert_eq!(
+        reply(&client.call(PING, 0, 0, &[])?.body)?.0,
+        STATUS_NOPERM,
+        "PING is not @flow"
+    );
+    let whoami = client.call(COMMAND_EXEC, 0, 0, &exec("ACL", &["WHOAMI"])?)?;
+    assert_eq!(reply(&whoami.body)?.0, STATUS_NOPERM, "ACL is @admin");
+    let (status, refused) = reply(
+        &client
+            .call(COMMAND_EXEC, 0, 0, &exec("FLOW.POLICY.SET", &[])?)?
+            .body,
+    )?;
+    assert_eq!(status, STATUS_NOPERM);
+    assert_eq!(
+        message(&refused)?,
+        bin("NOPERM this user has no permissions to run the 'flow.policy.set' command")
+    );
+    // AUTH as text, on another connection.
+    let mut other = Client::connect(&running)?;
+    let authed = other.call(COMMAND_EXEC, 0, 0, &exec("AUTH", &["alice", "secret"])?)?;
+    assert_eq!(reply(&authed.body)?, (0, bin("OK")));
+    Ok(())
+}
+
+#[test]
+fn a_wrong_password_is_wrongpass_and_failures_are_limited() -> TestResult {
+    // Elixir: 10 attempts a minute per client address and user.
+    let running = guarded()?;
+    let mut client = Client::connect(&running)?;
+    let (status, refused) = auth(&mut client, "alice", "wrong")?;
+    assert_eq!(status, STATUS_AUTH);
+    assert_eq!(
+        message(&refused)?,
+        bin("WRONGPASS invalid username-password pair or user is disabled.")
+    );
+    for _ in 1..10 {
+        auth(&mut client, "alice", "wrong")?;
+    }
+    let (status, limited) = auth(&mut client, "alice", "secret")?;
+    assert_eq!(status, STATUS_AUTH);
+    let Typed::Bin(text) = message(&limited)? else {
+        return Err("no message".into());
+    };
+    assert!(
+        text.starts_with(b"ERR too many authentication attempts; retry after "),
+        "{}",
+        String::from_utf8_lossy(&text)
+    );
+    Ok(())
+}
+
+#[test]
+fn before_authenticating_a_frame_over_64_kib_closes_the_connection() -> TestResult {
+    // Elixir's `native_unauthenticated_max_frame_bytes`.
+    let running = guarded()?;
+    let mut client = Client::connect(&running)?;
+    client.send(PING, 0, FLAG_CUSTOM_PAYLOAD, &vec![0; 64 * 1024 + 1])?;
+    assert!(closed(&mut client.stream)?, "the frame was read");
+    Ok(())
+}
+
+#[test]
+fn a_connection_opened_before_any_password_keeps_running_as_default() -> TestResult {
+    // Elixir decides `require_auth` as a connection opens: the SDK's
+    // admin connection sets users up with passwords and goes on.
+    let (running, guarded) = serving(Arc::new(Guarded {
+        users: Users::default(),
+    }))?;
+    let mut admin = Client::connect(&running)?;
+    assert_eq!(reply(&admin.call(PING, 0, 0, &[])?.body)?.0, 0);
+    guarded.alice(&ALICE)?;
+    assert_eq!(
+        reply(&admin.call(PING, 0, 0, &[])?.body)?.0,
+        0,
+        "opened before the password: still default"
+    );
+    let (_, hello) = reply(&admin.call(HELLO, 0, 0, &encode(&map(&[]))?)?.body)?;
+    assert_eq!(at(&hello, &["auth_required"])?, &Typed::Bool(false));
+    let mut later = Client::connect(&running)?;
+    assert_eq!(reply(&later.call(PING, 0, 0, &[])?.body)?.0, STATUS_AUTH);
+    let (_, hello) = reply(&later.call(HELLO, 0, 0, &encode(&map(&[]))?)?.body)?;
+    assert_eq!(at(&hello, &["auth_required"])?, &Typed::Bool(true));
+    Ok(())
+}
+
+#[test]
+fn a_session_closes_once_its_user_s_credentials_change() -> TestResult {
+    // Elixir closes a session whose user changed; here a permission
+    // change applies to the next command and a credential change closes.
+    let (running, guarded) = serving(Guarded::new()?)?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(auth(&mut client, "alice", "secret")?, (0, bin("OK")));
+    let get = exec("FLOW.GET", &["f1"])?;
+    let (status, _) = reply(&client.call(COMMAND_EXEC, 0, 0, &get)?.body)?;
+    assert!(status != STATUS_AUTH && status != STATUS_NOPERM, "{status}");
+    guarded.alice(&["-flow.get"])?;
+    let (status, _) = reply(&client.call(COMMAND_EXEC, 0, 0, &get)?.body)?;
+    assert_eq!(
+        status, STATUS_NOPERM,
+        "the permission change applies at once"
+    );
+    guarded.alice(&["#pbkdf2-sha256$1$AQ$AQ"])?;
+    client.send(COMMAND_EXEC, 0, 0, &get)?;
+    assert!(closed(&mut client.stream)?, "the password changed");
+    // Turned off and on again, the old session does not come back.
+    let mut other = Client::connect(&running)?;
+    assert_eq!(auth(&mut other, "alice", "secret")?, (0, bin("OK")));
+    guarded.alice(&["off"])?;
+    guarded.alice(&["on"])?;
+    other.send(COMMAND_EXEC, 0, 0, &get)?;
+    assert!(closed(&mut other.stream)?, "off, then on");
+    Ok(())
+}

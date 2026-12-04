@@ -39,6 +39,7 @@ mod signal;
 mod steps;
 mod store;
 mod timeout;
+mod users;
 mod value;
 
 pub(crate) use batch::{BatchItems, BatchReplies, Unit};
@@ -49,6 +50,7 @@ pub(crate) use export::Exported;
 pub(crate) use key::{Key, Map, Parts, flow_key};
 pub(crate) use policy::{PolicyCommand, PolicyReply};
 pub(crate) use schedule::{ScheduleOp, ScheduleReply};
+pub(crate) use users::UserChange;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -109,6 +111,8 @@ pub(crate) struct ShardState {
     held: value::Held,
     /// Governance records by kind and name, stored (ADR-014 step 15).
     governance: BTreeMap<(Kind, Vec<u8>), Vec<u8>>,
+    /// The node-wide view of the users, on shard 0 (ADR-030).
+    users: Option<Arc<wf_application::authorization::Users>>,
     /// Credits of Flows that left `running`, to release (ADR-014 step 15).
     credit_releases: Vec<wf_application::commands::flow::effect::Credit>,
     /// Schedules whose targets finished this round, to wake (audit G47).
@@ -170,6 +174,7 @@ impl ShardState {
             shared: Map::default(),
             held: value::Held::default(),
             governance: BTreeMap::new(),
+            users: None,
             credit_releases: Vec::new(),
             schedule_wakes: Vec::new(),
             tags: Map::default(),

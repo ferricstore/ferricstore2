@@ -2,6 +2,7 @@
 //! completion thread that releases replies after the log sync, the waiter
 //! thread for blocking claims and the snapshot thread.
 
+pub(crate) mod auth;
 pub(crate) mod completer;
 pub mod health;
 pub(crate) mod scheduler;

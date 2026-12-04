@@ -256,7 +256,7 @@ async fn first_byte<R: AsyncRead + Unpin>(
 /// Runs one connection, read from `reader` and written to `writer` (a TCP
 /// socket's halves, or a TLS stream's), until the client closes it, sends
 /// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
-pub(super) async fn run<R, W>(mut reader: R, writer: W, context: Context)
+pub(super) async fn run<R, W>(mut reader: R, writer: W, mut context: Context)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -300,6 +300,15 @@ where
         let Ok(length) = usize::try_from(header.body_len) else {
             break;
         };
+        // A session whose user's credentials changed or that was removed
+        // ends, as Elixir closes it; before authentication a frame is
+        // small: the handshake or `AUTH` (ADR-030).
+        if !context.service.current(&mut context.session)
+            || (context.session.auth_pending()
+                && length > super::auth::UNAUTHENTICATED_MAX_FRAME_BYTES)
+        {
+            break;
+        }
         let Some(Some(permits)) = unless_closing(limits.admit(length), &mut closing).await else {
             break;
         };
@@ -322,6 +331,10 @@ where
             outbound: Arc::clone(&outbound),
             max_response: guards.max_response_bytes,
         };
+        if let Some(credentials) = super::auth::credentials(&header, &body) {
+            super::auth::authenticate(&mut context, credentials, reply).await;
+            continue;
+        }
         if dispatch::handle(&context, &mut negotiated, &header, &body, reply) == Next::Quit {
             break;
         }

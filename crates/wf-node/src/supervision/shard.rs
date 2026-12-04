@@ -128,6 +128,12 @@ pub(crate) enum Request {
         command: state::PolicyCommand,
         done: Done<state::PolicyReply>,
     },
+    /// A change to one user on shard 0 (ADR-030).
+    User {
+        name: Vec<u8>,
+        change: state::UserChange,
+        done: Done<Term>,
+    },
     /// A schedule operation (ADR-014 step 13).
     Schedule {
         op: state::ScheduleOp,

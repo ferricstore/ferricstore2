@@ -1,0 +1,40 @@
+//! What a connection holds of its user (ADR-030).
+
+/// A connection's user: `default` until it authenticates, the revision of
+/// the credentials it authenticated against, the changes to the users it
+/// has seen, and whether it had to authenticate when it opened (Elixir's
+/// `require_auth`, decided then: a connection opened before any password
+/// goes on as `default`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Session {
+    pub(super) user: Option<Vec<u8>>,
+    pub(super) revision: u64,
+    pub(super) seen: u64,
+    pub(super) auth_required: bool,
+}
+
+impl Session {
+    /// The user the connection runs as.
+    #[must_use]
+    pub fn user(&self) -> &[u8] {
+        self.user.as_deref().unwrap_or(b"default")
+    }
+
+    /// Whether the connection must authenticate before anything but the
+    /// handshake and `AUTH`.
+    #[must_use]
+    pub const fn auth_pending(&self) -> bool {
+        self.auth_required && self.user.is_none()
+    }
+}
+
+/// What signing in as a user takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Credential {
+    /// Unknown, off or expired: no password signs in.
+    Refused,
+    /// No password (Elixir's `nopass`): any signs in.
+    Open(Session),
+    /// The password this hash was made from.
+    Hash(String, Session),
+}

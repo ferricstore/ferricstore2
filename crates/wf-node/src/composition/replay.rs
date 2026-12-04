@@ -146,8 +146,12 @@ pub(crate) fn by_shard(logged: Logged, shards: u16) -> Option<Vec<(usize, Logged
                 .collect(),
         );
     }
-    // Policies are shard 0's, whichever log holds them.
-    if matches!(logged, Logged::Policy { .. }) {
+    // Policies and users are shard 0's, whichever log holds them
+    // (ADR-030).
+    let users = wf_application::commands::flow::governance::Kind::User.tag();
+    if matches!(logged, Logged::Policy { .. })
+        || matches!(logged, Logged::Governance { kind, .. } if kind == users)
+    {
         return Some(vec![(0, logged)]);
     }
     let Logged::Expire { now, keys } = logged else {

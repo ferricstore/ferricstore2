@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod admission;
-mod authorization;
+pub mod authorization;
 pub mod commands;
 pub mod error;
 pub mod governance;

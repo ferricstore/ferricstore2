@@ -29,6 +29,8 @@ const RESPONSE_VERSION: u8 = 0x81;
 pub enum Opcode {
     /// Capability negotiation.
     Hello,
+    /// `AUTH` (ADR-030).
+    Auth,
     /// Liveness check.
     Ping,
     /// Orderly close.
@@ -130,8 +132,9 @@ const FLOW_COMMANDS: [(&str, u16); 62] = [
     ("FLOW.QUERY", 0x0231),
 ];
 
-const OPCODES: [(Opcode, u16); 12] = [
+const OPCODES: [(Opcode, u16); 13] = [
     (Opcode::Hello, 0x0001),
+    (Opcode::Auth, 0x0002),
     (Opcode::Shards, 0x0007),
     (Opcode::Ping, 0x0003),
     (Opcode::Quit, 0x0009),

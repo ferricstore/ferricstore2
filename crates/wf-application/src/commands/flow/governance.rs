@@ -36,6 +36,8 @@ pub enum Kind {
     Budget,
     /// A limit, by scope.
     Limit,
+    /// An ACL user, by name, kept on shard 0 (ADR-030).
+    User,
 }
 
 impl Kind {
@@ -47,6 +49,7 @@ impl Kind {
             Self::Circuit => 2,
             Self::Budget => 3,
             Self::Limit => 4,
+            Self::User => 5,
         }
     }
 
@@ -58,6 +61,7 @@ impl Kind {
             2 => Some(Self::Circuit),
             3 => Some(Self::Budget),
             4 => Some(Self::Limit),
+            5 => Some(Self::User),
             _ => None,
         }
     }

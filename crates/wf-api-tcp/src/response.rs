@@ -23,6 +23,12 @@ pub const STATUS_ERROR: u16 = 1;
 /// Overload status: nothing ran and the client may retry after
 /// `retry_after_ms` (ADR-017).
 pub const STATUS_BUSY: u16 = 4;
+
+/// Authentication required or refused (ADR-030).
+pub const STATUS_AUTH: u16 = 2;
+
+/// The user may not run the command (ADR-030).
+pub const STATUS_NOPERM: u16 = 3;
 /// Not led here: nothing ran; the client refreshes `SHARDS` and retries
 /// (ADR-018).
 pub const STATUS_REROUTE: u16 = 5;
@@ -101,6 +107,8 @@ pub fn service_error(failure: &ServiceError) -> Result<Vec<u8>, ReplyTooLong> {
     match failure {
         ServiceError::Query(failure) => typed(failure.status(), &value(&failure.payload())),
         ServiceError::Governance(denial) => typed(STATUS_ERROR, &value(&denial.payload())),
+        ServiceError::NoAuth(message) => error(STATUS_AUTH, message),
+        ServiceError::NoPerm(message) => error(STATUS_NOPERM, message),
         ServiceError::BadRequest(message) => {
             let map = Value::Map(vec![
                 (b"code".to_vec(), text(b"bad_request")),

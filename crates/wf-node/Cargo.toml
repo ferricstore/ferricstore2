@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 foldhash.workspace = true
+# ADR-030: PBKDF2 password hashes and their salts.
+ring.workspace = true
 mimalloc.workspace = true
 # ADR-018: the replicated group's runtime uses timers.
 tokio = { workspace = true, features = ["time"] }

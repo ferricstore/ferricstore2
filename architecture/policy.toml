@@ -35,7 +35,7 @@ external_normal = [
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports"]
 dev = ["wf-test-support"]
-modules = { commands = true, queries = true, error = true, governance = true, authorization = false, admission = false, intent = false, routing = false, reconciliation = false }
+modules = { commands = true, queries = true, error = true, governance = true, authorization = true, admission = false, intent = false, routing = false, reconciliation = false }
 external_normal = [
   # ADR-015: hardware CRC32 for routing buckets and slots.
   { name = "crc32fast", version = "=1.5.5", features = ["std"], default_features = false },
@@ -123,6 +123,8 @@ binaries = ["main"]
 external_normal = [
   # ADR-015: randomly seeded hash maps on the shard's hot paths.
   { name = "foldhash", version = "=0.2.0", features = ["std"], default_features = false },
+  # ADR-030: PBKDF2 password hashes and their salts.
+  { name = "ring", version = "=0.17.14", features = ["alloc"], default_features = false },
   # ADR-015: the binary's global allocator.
   { name = "mimalloc", version = "=0.1.52", features = [], default_features = false },
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },

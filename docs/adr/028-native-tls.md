@@ -53,4 +53,4 @@ serves plaintext on its plain port, as Elixir's does.
 
 Not decided here: TLS between group members (the peer port), which
 Elixir leaves to distribution's own TLS settings, and authentication,
-which ADR-029 takes up.
+which ADR-030 takes up.

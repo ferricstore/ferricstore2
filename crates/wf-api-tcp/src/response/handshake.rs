@@ -62,6 +62,8 @@ pub struct Handshake<'a> {
     pub selected: &'a [&'a str],
     /// The largest reply body the server sends (`limits.max_response_bytes`).
     pub max_response_bytes: u32,
+    /// Whether connections must authenticate first (ADR-030).
+    pub auth_required: bool,
 }
 
 pub(super) fn text(value: &str) -> Value {
@@ -210,7 +212,7 @@ pub fn handshake(handshake: &Handshake<'_>) -> Result<Vec<u8>, ReplyTooLong> {
         ("slots", int(1024)),
     ]);
     let reply = map(vec![
-        ("auth_required", Value::Bool(false)),
+        ("auth_required", Value::Bool(handshake.auth_required)),
         (
             "backpressure",
             map(vec![

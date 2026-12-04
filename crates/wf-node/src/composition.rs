@@ -7,6 +7,7 @@
 //! Flow to the shard that owns its partition; claims run in the private
 //! `claim` module.
 
+mod access;
 mod admission;
 mod claim;
 mod cleanup;

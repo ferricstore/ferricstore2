@@ -1,0 +1,154 @@
+//! `AUTH` on a connection (ADR-030), as Elixir's native server answers it:
+//! by opcode (a map of `username`, `default` when absent, and `password`)
+//! or as text (`AUTH password` or `AUTH username password`). The reader
+//! waits for the password thread's answer before the next frame, so the
+//! commands sent after `AUTH` see its outcome. Attempts are limited per
+//! client address and user (Elixir's `AuthRateLimiter`: 10 a minute), a
+//! success clearing them; and frames are capped at 64 KiB until the
+//! connection authenticates.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use wf_application::commands::flow::Term;
+use wf_application::commands::queue::ServiceError;
+
+use crate::frame::{Header, Opcode};
+use crate::request;
+
+use super::connection::ReplyTo;
+use super::dispatch::Context;
+use super::generic;
+
+/// Attempts a client address may make for one user in a window.
+const MAX_ATTEMPTS: u32 = 10;
+/// The window attempts count in.
+const WINDOW: Duration = Duration::from_secs(60);
+/// Addresses and users kept; past it, ended windows are forgotten.
+const MAX_ENTRIES: usize = 10_000;
+/// The largest frame before authentication, as Elixir's
+/// `native_unauthenticated_max_frame_bytes`.
+pub(super) const UNAUTHENTICATED_MAX_FRAME_BYTES: usize = 64 * 1024;
+
+const WRONGPASS: &str = "WRONGPASS invalid username-password pair or user is disabled.";
+
+/// A username and a password.
+type Credentials = (Vec<u8>, Vec<u8>);
+/// Attempts by client address and user: how many, since when.
+type Attempts = HashMap<(IpAddr, Vec<u8>), (u32, Instant)>;
+
+/// Authentication attempts by client address and user.
+#[derive(Debug, Default)]
+pub(super) struct Limiter {
+    attempts: Mutex<Attempts>,
+}
+
+impl Limiter {
+    /// Counts an attempt; the milliseconds to wait when there were too
+    /// many.
+    fn permit(&self, peer: IpAddr, user: &[u8]) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        if attempts.len() >= MAX_ENTRIES {
+            attempts.retain(|_, (_, since)| now.saturating_duration_since(*since) < WINDOW);
+        }
+        let (count, since) = attempts.entry((peer, user.to_vec())).or_insert((0, now));
+        if now.saturating_duration_since(*since) >= WINDOW {
+            (*count, *since) = (0, now);
+        }
+        if *count >= MAX_ATTEMPTS {
+            let left = WINDOW.saturating_sub(now.saturating_duration_since(*since));
+            return Err(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+        }
+        *count = count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Clears the attempts of a client address and user that succeeded.
+    fn success(&self, peer: IpAddr, user: &[u8]) {
+        self.attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(peer, user.to_vec()));
+    }
+}
+
+/// The username and password of an `AUTH` frame, opcode or text; `None`
+/// for any other frame, `Some(Err)` for a malformed `AUTH`.
+pub(super) fn credentials(
+    header: &Header,
+    body: &[u8],
+) -> Option<Result<Credentials, ServiceError>> {
+    let bad = |text: &str| Err(ServiceError::NoAuth(text.to_owned()));
+    if header.opcode == Opcode::Auth.code() {
+        let Ok(payload) = request::options("AUTH", body) else {
+            return Some(bad("ERR native AUTH requires username/password binaries"));
+        };
+        let user = match payload.get(b"username") {
+            None => b"default".to_vec(),
+            Some(Term::Bin(user)) => user.clone(),
+            Some(_) => return Some(bad("ERR native AUTH requires username/password binaries")),
+        };
+        return Some(match payload.get(b"password") {
+            Some(Term::Bin(password)) => Ok((user, password.clone())),
+            _ => bad("ERR native AUTH requires username/password binaries"),
+        });
+    }
+    if header.opcode != Opcode::CommandExec.code() {
+        return None;
+    }
+    let payload = request::options("COMMAND_EXEC", body).ok()?;
+    let Some(Term::Bin(name)) = payload.get(b"command") else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case(b"AUTH") {
+        return None;
+    }
+    Some(match payload.get(b"args") {
+        Some(Term::List(args)) => match args.as_slice() {
+            [Term::Bin(password)] => Ok((b"default".to_vec(), password.clone())),
+            [Term::Bin(user), Term::Bin(password)] => Ok((user.clone(), password.clone())),
+            _ => bad("ERR wrong number of arguments for 'auth' command"),
+        },
+        _ => bad("ERR wrong number of arguments for 'auth' command"),
+    })
+}
+
+/// Answers an `AUTH`: the password thread checks the password, and the
+/// connection takes the user's session once it matches; a failed `AUTH`
+/// leaves the session as it was.
+pub(super) async fn authenticate(
+    context: &mut Context,
+    credentials: Result<Credentials, ServiceError>,
+    reply: ReplyTo,
+) {
+    let (user, password) = match credentials {
+        Ok(credentials) => credentials,
+        Err(error) => return generic::failed(reply, &error),
+    };
+    if let Err(wait) = context.limiter.permit(context.peer, &user) {
+        let text = format!("ERR too many authentication attempts; retry after {wait} ms");
+        return generic::failed(reply, &ServiceError::NoAuth(text));
+    }
+    let (sender, answer) = tokio::sync::oneshot::channel();
+    context.service.authenticate(
+        &user,
+        password,
+        Box::new(move |checked| {
+            // The connection may have closed meanwhile.
+            let _sent = sender.send(checked);
+        }),
+    );
+    match answer.await {
+        Ok(Ok(Some(session))) => {
+            context.limiter.success(context.peer, &user);
+            context.session = session;
+            generic::send(reply, &Term::text("OK"));
+        }
+        Ok(Ok(None)) => generic::failed(reply, &ServiceError::NoAuth(WRONGPASS.to_owned())),
+        Ok(Err(error)) => generic::failed(reply, &error),
+        Err(_) => generic::failed(reply, &ServiceError::Unavailable),
+    }
+}

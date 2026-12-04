@@ -124,3 +124,18 @@ settings: each tells clients this node's TLS port (or
 `FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT`) for every member. TLS asked for in
 part refuses to start. The peer port between members is plaintext: keep
 it on a private network.
+
+## Users and AUTH
+
+Users are Elixir's ACL users, managed with `ACL SETUSER`, `DELUSER`,
+`GETUSER`, `LIST`, `USERS`, `WHOAMI` and `CAT` (the SDKs' `acl_*` calls).
+A node starts with only `default`, which may run everything without a
+password. Once an enabled user has a password, a connection opened after
+it must `AUTH` before anything but the handshake; clients put the user in
+the URL (`ferric://alice:secret@host:6388`). To require a password of
+everyone, give `default` one or turn it off
+(`ACL SETUSER default off`), as `default` without a password signs in
+with any. Users are replicated through the group and survive restarts.
+Pair passwords with TLS: `AUTH` sends the password as the client typed
+it. Key patterns other than `~*` are refused until the node matches
+them.

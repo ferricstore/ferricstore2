@@ -28,7 +28,7 @@ fn rejected(text: impl Into<String>) -> ServiceError {
 /// `capabilities()` reads, naming what this node serves (audit gap G73).
 fn capabilities(context: &Context) -> Term {
     wf_application::commands::flow::term::map(vec![
-        ("acl_management", Term::Bool(false)),
+        ("acl_management", Term::Bool(true)),
         ("flow_observability", Term::Bool(true)),
         ("health", Term::Bool(context.info.health)),
         ("namespace_management", Term::Bool(false)),
@@ -36,6 +36,37 @@ fn capabilities(context: &Context) -> Term {
         ("sdk", Term::Bool(true)),
         ("telemetry", Term::Bool(false)),
     ])
+}
+
+/// The `ACL` subcommands Elixir's categories name on their own.
+const ACL_SUBCOMMANDS: [&[u8]; 9] = [
+    b"CAT", b"DELUSER", b"GETUSER", b"LIST", b"LOAD", b"LOG", b"SAVE", b"SETUSER", b"WHOAMI",
+];
+
+/// The name a text command is checked by (ADR-030): `ACL.<SUBCOMMAND>`
+/// where Elixir's categories name it, else the command.
+fn checked(upper: &[u8], args: &[Term]) -> String {
+    if upper == b"ACL"
+        && let Some(Term::Bin(sub)) = args.first()
+    {
+        let sub = sub.to_ascii_uppercase();
+        if ACL_SUBCOMMANDS.contains(&sub.as_slice()) {
+            return format!("ACL.{}", String::from_utf8_lossy(&sub));
+        }
+    }
+    String::from_utf8_lossy(upper).into_owned()
+}
+
+/// `ACL` with its subcommand and arguments, as the connection's user.
+fn acl(context: &Context, args: &[Term], done: Done) {
+    let mut texts = Vec::with_capacity(args.len());
+    for arg in args {
+        let Term::Bin(text) = arg else {
+            return done(Err(rejected("ERR ACL arguments must be binaries")));
+        };
+        texts.push(text.clone());
+    }
+    context.service.acl(context.session.user(), texts, done);
 }
 
 /// Runs one text command from its `{command, args}` map.
@@ -52,6 +83,12 @@ pub(super) fn run(context: &Context, payload: &Term, done: Done) {
         Some(_) => return done(Err(rejected("ERR native COMMAND_EXEC args must be a list"))),
     };
     let upper = name.to_ascii_uppercase();
+    if let Err(refusal) = context.check(&checked(&upper, args)) {
+        return done(Err(refusal));
+    }
+    if upper == b"ACL" {
+        return acl(context, args, done);
+    }
     // PING answers here as its own opcode does; SDKs send it as text to
     // check a connection (audit gap G61).
     if upper == b"PING" {
