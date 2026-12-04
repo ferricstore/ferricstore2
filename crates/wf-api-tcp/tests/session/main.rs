@@ -35,6 +35,7 @@ mod no_reply;
 mod options;
 mod pipeline_rules;
 mod queue;
+mod tls;
 mod topology;
 mod typed;
 
@@ -343,6 +344,8 @@ fn listening(
         members,
         connections,
         health: false,
+        tls_port: None,
+        require_tls: false,
     };
     runtime.spawn(serve(listener, service, Arc::new(info)));
     Ok(Running {

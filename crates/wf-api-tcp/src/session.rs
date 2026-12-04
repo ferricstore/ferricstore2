@@ -14,16 +14,21 @@ mod dispatch;
 mod exec;
 mod generic;
 mod pipeline;
+mod tls;
 mod translate;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::{frame, response};
 use tokio::sync::Semaphore;
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::Cancellation;
+
+pub use tls::Tls;
 
 /// What the handshake tells clients about this server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +57,10 @@ pub struct ServerInfo {
     /// Whether the node serves a health port, as
     /// `FERRICSTORE.CAPABILITIES` tells (audit gap G73).
     pub health: bool,
+    /// The advertised TLS port, when the node serves TLS (ADR-028).
+    pub tls_port: Option<u16>,
+    /// Whether the plain port refuses every connection (ADR-028).
+    pub require_tls: bool,
 }
 
 /// The listener's guards, as Elixir's `maxclients`,
@@ -137,18 +146,73 @@ impl Default for InFlight {
     }
 }
 
+/// What every listener shares: the connection slots, the node's byte
+/// limits and the client numbers.
+struct Shared {
+    service: Arc<dyn NodeService>,
+    info: Arc<ServerInfo>,
+    slots: Arc<Semaphore>,
+    node: Arc<budget::Node>,
+    clients: AtomicU64,
+}
+
+impl Shared {
+    fn new(service: Arc<dyn NodeService>, info: Arc<ServerInfo>) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Arc::new(Semaphore::new(
+                usize::try_from(info.connections.max.max(1)).unwrap_or(1),
+            )),
+            node: budget::Node::new(&info.connections),
+            clients: AtomicU64::new(0),
+            service,
+            info,
+        })
+    }
+
+    fn context(&self) -> dispatch::Context {
+        let client_id = self
+            .clients
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        dispatch::Context {
+            service: Arc::clone(&self.service),
+            info: Arc::clone(&self.info),
+            client_id,
+            closed: Cancellation::new(),
+            node: Arc::clone(&self.node),
+        }
+    }
+}
+
+/// Accepts connections on the plain `listener` and, with `tls`, on its TLS
+/// listener, sharing one connection limit and the node's byte limits
+/// (ADR-028), until the plain listener fails.
+pub async fn serve_listeners(
+    listener: TcpListener,
+    tls: Option<(TcpListener, Arc<Tls>)>,
+    service: Arc<dyn NodeService>,
+    info: Arc<ServerInfo>,
+) {
+    let shared = Shared::new(service, info);
+    if let Some((secured, tls)) = tls {
+        tokio::spawn(accept(secured, Some(tls), Arc::clone(&shared)));
+    }
+    accept(listener, None, shared).await;
+}
+
 /// Accepts connections on `listener` until it fails; each connection runs
 /// as its own task on the current Tokio runtime.
 pub async fn serve(listener: TcpListener, service: Arc<dyn NodeService>, info: Arc<ServerInfo>) {
-    let clients = AtomicU64::new(0);
-    let node = budget::Node::new(&info.connections);
-    let slots = Arc::new(Semaphore::new(
-        usize::try_from(info.connections.max.max(1)).unwrap_or(1),
-    ));
+    serve_listeners(listener, None, service, info).await;
+}
+
+/// Takes `listener`'s connections, through `tls` when given, until it
+/// fails.
+async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared>) {
     loop {
         // At the limit the listener waits for a connection to close before
         // it takes the next (audit gap G67).
-        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
+        let Ok(slot) = Arc::clone(&shared.slots).acquire_owned().await else {
             return;
         };
         let Ok((stream, _peer)) = listener.accept().await else {
@@ -158,17 +222,51 @@ pub async fn serve(listener: TcpListener, service: Arc<dyn NodeService>, info: A
         if stream.set_nodelay(true).is_err() {
             continue;
         }
-        let client_id = clients.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let context = dispatch::Context {
-            service: Arc::clone(&service),
-            info: Arc::clone(&info),
-            client_id,
-            closed: Cancellation::new(),
-            node: Arc::clone(&node),
-        };
+        let context = shared.context();
+        let tls = tls.clone();
         tokio::spawn(async move {
-            connection::run(stream, context).await;
+            match tls {
+                Some(tls) => secured(stream, &tls, context).await,
+                None if context.info.require_tls => refuse_plaintext(stream).await,
+                None => {
+                    let (reader, writer) = stream.into_split();
+                    connection::run(reader, writer, context).await;
+                }
+            }
             drop(slot);
         });
+    }
+}
+
+/// Runs a connection after its TLS handshake, which must end within the
+/// frame deadline.
+async fn secured(stream: TcpStream, tls: &Tls, context: dispatch::Context) {
+    let deadline = context.info.connections.frame_timeout;
+    if let Ok(Ok(stream)) = tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
+        let (reader, writer) = tokio::io::split(stream);
+        connection::run(reader, writer, context).await;
+    }
+}
+
+/// Tells a plaintext client TLS is required, as Elixir does (an error on
+/// lane 0, opcode 0 and request 0), and closes its connection.
+async fn refuse_plaintext(mut stream: TcpStream) {
+    let header = frame::Header {
+        flags: 0,
+        lane: 0,
+        opcode: 0,
+        request_id: 0,
+        body_len: 0,
+    };
+    let mut out = Vec::new();
+    let refused = response::error(
+        response::STATUS_ERROR,
+        "ERR TLS required: plaintext connections are not permitted",
+    );
+    if let Ok(body) = refused
+        && header.encode_response(0, &body, &mut out).is_ok()
+    {
+        // The connection closes either way.
+        let _sent = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;
     }
 }

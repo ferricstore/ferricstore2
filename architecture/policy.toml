@@ -101,6 +101,10 @@ dev = ["wf-test-support"]
 modules = { frame = true, request = true, response = true, session = true, codec = false, listener = false }
 external_normal = [
   { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  # ADR-028: TLS for the native port, rustls with the ring provider.
+  { name = "rustls", version = "=0.23.46", features = ["ring", "std", "tls12"], default_features = false },
+  { name = "rustls-pki-types", version = "=1.16.0", features = ["std"], default_features = false },
+  { name = "tokio-rustls", version = "=0.26.6", features = ["ring", "tls12"], default_features = false },
 ]
 
 [packages.wf-worker]

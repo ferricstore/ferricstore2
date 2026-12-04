@@ -20,9 +20,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
@@ -145,8 +143,8 @@ struct Lane {
 
 /// Writes replies in lane order until the connection closes, a write is
 /// not taken within `send_timeout`, or the connection is set closing.
-async fn write_loop(
-    mut writer: OwnedWriteHalf,
+async fn write_loop<W: AsyncWrite + Unpin>(
+    mut writer: W,
     mut replies: UnboundedReceiver<Outgoing>,
     (send_timeout, outbound): (Duration, Arc<Outbound>),
 ) {
@@ -241,8 +239,8 @@ impl Limits {
 
 /// Reads the first byte of the next frame: false once the client closed,
 /// or sent nothing for `idle` with nothing in flight.
-async fn first_byte(
-    reader: &mut OwnedReadHalf,
+async fn first_byte<R: AsyncRead + Unpin>(
+    reader: &mut R,
     first: &mut u8,
     (idle, limits): (Duration, &Limits),
 ) -> bool {
@@ -255,11 +253,15 @@ async fn first_byte(
     }
 }
 
-/// Runs one connection until the client closes it, sends `QUIT` or sends a
-/// frame that is not FSNP, or a limit closes it.
-pub(super) async fn run(stream: TcpStream, context: Context) {
+/// Runs one connection, read from `reader` and written to `writer` (a TCP
+/// socket's halves, or a TLS stream's), until the client closes it, sends
+/// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
+pub(super) async fn run<R, W>(mut reader: R, writer: W, context: Context)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let guards: Connections = context.info.connections;
-    let (mut reader, writer) = stream.into_split();
     let (outgoing, replies) = unbounded_channel();
     let outbound = Outbound::new(guards.max_outbound_bytes, Arc::clone(&context.node));
     let writer = tokio::spawn(write_loop(

@@ -2,15 +2,49 @@
 //! flag over it. Elixir's names for the same settings are read as the
 //! node's, so an Elixir node's configuration carries over, and the
 //! `FERRICSTORE_*` settings the node does not read are named at start.
+//!
+//! | Flag | Variable | Default |
+//! |---|---|---|
+//! | `--data-dir` | `FERRICSTORE_DATA_DIR` | required |
+//! | `--host` | `FERRICSTORE_BIND_HOST` | `127.0.0.1` |
+//! | `--port` | `FERRICSTORE_NATIVE_PORT` | `6388` (0 picks one) |
+//! | `--advertise-host` | `FERRICSTORE_ADVERTISE_HOST` | `FERRICSTORE_NODE_NAME` (`--node-name`), `HOSTNAME`, then the bind host |
+//! | `--advertise-port` | `FERRICSTORE_NATIVE_ADVERTISE_PORT` | the port listened on |
+//! | `--peer-port` | `FERRICSTORE_PEER_PORT` | `7388` |
+//! | `--health-port` | `FERRICSTORE_HEALTH_PORT` | off |
+//! | `--shards` | `FERRICSTORE_SHARDS` | `16` |
+//! | `--threads` | `FERRICSTORE_THREADS` | Tokio's |
+//! | `--retention-ms` | `FERRICSTORE_RETENTION_MS` | 7 days |
+//! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |
+//! | `--max-new-backlog`, `--max-backlog` | `FERRICSTORE_MAX_NEW_BACKLOG`, `FERRICSTORE_MAX_BACKLOG` | ADR-017 |
+//! | `--max-connections` | `FERRICSTORE_MAX_CONNECTIONS` | `10000` (Elixir's `maxclients`) |
+//! | `--frame-timeout-ms`, `--idle-timeout-ms`, `--send-timeout-ms` | `FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS`, `FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS`, `FERRICSTORE_NATIVE_SEND_TIMEOUT_MS` | `15000`, `90000`, `15000` |
+//! | `--max-response-bytes`, `--max-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES`, `FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION` | 64 MiB, 128 MiB |
+//! | `--max-node-inbound-bytes`, `--max-node-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`, `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES` | 256 MiB, 512 MiB |
+//! | `--tls-port`, `--tls-cert-file`, `--tls-key-file` | `FERRICSTORE_NATIVE_TLS_PORT`, `FERRICSTORE_NATIVE_TLS_CERT_FILE`, `FERRICSTORE_NATIVE_TLS_KEY_FILE` | off; all three or none (ADR-028) |
+//! | `--tls-ca-cert-file`, `--advertise-tls-port`, `--require-tls` | `FERRICSTORE_NATIVE_TLS_CA_CERT_FILE`, `FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT`, `FERRICSTORE_REQUIRE_TLS` | no client certificates, the TLS port bound, `false` |
+//! | `--max-in-flight`, `--max-in-flight-bytes` | `FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION`, `FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION` | `4096`, 64 MiB |
+//! | `--discovery` | `FERRICSTORE_DISCOVERY` | `none`; `static`, `dns` (see `configuration`) |
+//! | `--cluster-nodes` | `FERRICSTORE_CLUSTER_NODES` | for `static` |
+//! | `--node-id` | `FERRICSTORE_NODE_ID` | from the advertised host |
+//! | `--cluster-role` | `FERRICSTORE_CLUSTER_ROLE` | `voter`; `replica` takes every entry and answers reads but never votes (ADR-020) |
+//! | `--dns-name`, `--cluster-size` | `FERRICSTORE_DNS_NAME`, `FERRICSTORE_CLUSTER_SIZE` | for `dns` |
+//! | `--snapshot-every`, `--keep-logs` | `FERRICSTORE_SNAPSHOT_EVERY`, `FERRICSTORE_KEEP_LOGS` | `100000`, `1000` |
+//!
+//! Elixir's names for the same settings are read too:
+//! `FERRICSTORE_SHARD_COUNT`, `FERRICSTORE_MAXCLIENTS` and
+//! `FERRICSTORE_NATIVE_ADVERTISE_HOST`. The `FERRICSTORE_*` settings the node
+//! does not read are named on standard error at start.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
 use wf_api_tcp::session::{Connections, InFlight};
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 32] = [
+pub const FLAGS: [(&str, &str); 38] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -64,6 +98,15 @@ pub const FLAGS: [(&str, &str); 32] = [
         "--max-in-flight-bytes",
         "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
     ),
+    ("--tls-port", "FERRICSTORE_NATIVE_TLS_PORT"),
+    ("--tls-cert-file", "FERRICSTORE_NATIVE_TLS_CERT_FILE"),
+    ("--tls-key-file", "FERRICSTORE_NATIVE_TLS_KEY_FILE"),
+    ("--tls-ca-cert-file", "FERRICSTORE_NATIVE_TLS_CA_CERT_FILE"),
+    (
+        "--advertise-tls-port",
+        "FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT",
+    ),
+    ("--require-tls", "FERRICSTORE_REQUIRE_TLS"),
 ];
 
 /// Elixir's names for settings the node has under its own, each with the
@@ -175,6 +218,73 @@ pub fn connections(settings: &BTreeMap<String, String>) -> Result<(Connections, 
         )?,
     };
     Ok((guards, in_flight))
+}
+
+/// The TLS listener's settings (ADR-028).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsSettings {
+    /// The port the TLS listener binds.
+    pub port: u16,
+    /// The PEM certificate chain.
+    pub cert: PathBuf,
+    /// The PEM private key.
+    pub key: PathBuf,
+    /// The PEM CA whose certificates clients must hold; none asks none.
+    pub ca: Option<PathBuf>,
+    /// The TLS port clients are told, when not the one bound.
+    pub advertise_port: Option<u16>,
+    /// Whether the plain port refuses every connection.
+    pub required: bool,
+}
+
+/// The TLS listener the settings ask for, under Elixir's names; `None`
+/// for none.
+///
+/// # Errors
+/// TLS asked for in part (a port without a certificate and key, files
+/// without a port, TLS required without a TLS port), or a malformed
+/// value: a node does not fall back to plaintext unasked.
+pub fn tls(settings: &BTreeMap<String, String>) -> Result<Option<TlsSettings>, String> {
+    const PORT: &str = "FERRICSTORE_NATIVE_TLS_PORT";
+    const CERT: &str = "FERRICSTORE_NATIVE_TLS_CERT_FILE";
+    const KEY: &str = "FERRICSTORE_NATIVE_TLS_KEY_FILE";
+    const CA: &str = "FERRICSTORE_NATIVE_TLS_CA_CERT_FILE";
+    const ADVERTISE: &str = "FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT";
+    const REQUIRE: &str = "FERRICSTORE_REQUIRE_TLS";
+    let text = |name: &str| {
+        settings
+            .get(name)
+            .filter(|value| !value.trim().is_empty())
+            .cloned()
+    };
+    let required = match text(REQUIRE).as_deref().map(str::trim) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => return Err(format!("{REQUIRE} needs true or false, not {other:?}")),
+    };
+    let Some(port) = positive::<u16>(settings, PORT)? else {
+        if let Some(name) = [CERT, KEY, CA, ADVERTISE]
+            .into_iter()
+            .find(|name| text(name).is_some())
+        {
+            return Err(format!("{name} needs {PORT}"));
+        }
+        if required {
+            return Err(format!("{REQUIRE} needs {PORT}"));
+        }
+        return Ok(None);
+    };
+    let (Some(cert), Some(key)) = (text(CERT), text(KEY)) else {
+        return Err(format!("{PORT} needs {CERT} and {KEY}"));
+    };
+    Ok(Some(TlsSettings {
+        port,
+        cert: PathBuf::from(cert),
+        key: PathBuf::from(key),
+        ca: text(CA).map(PathBuf::from),
+        advertise_port: positive(settings, ADVERTISE)?,
+        required,
+    }))
 }
 
 /// The setting `name`, a number above zero, if given.

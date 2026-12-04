@@ -26,6 +26,9 @@ pub struct Topology<'a> {
     pub epoch: u64,
     /// `leader`, or `leader_unknown` while a group elects one.
     pub hint: &'a str,
+    /// The TLS port, when the node serves TLS (ADR-028); every member of a
+    /// group is given the same TLS settings.
+    pub tls_port: Option<u16>,
 }
 
 /// Each shard's first and last slot.
@@ -49,11 +52,12 @@ fn ranges(shard_count: u16) -> Vec<(u16, u16, u16)> {
 /// Refuses names longer than `u32::MAX` bytes.
 pub fn shards(topology: &Topology<'_>) -> Result<Vec<u8>, ReplyTooLong> {
     let port = int(u64::from(topology.port));
-    let endpoint = map(vec![
-        ("host", text(topology.host)),
-        ("native_port", port.clone()),
-        ("node", text(topology.node)),
-    ]);
+    let mut endpoint = vec![("host", text(topology.host)), ("native_port", port.clone())];
+    if let Some(tls_port) = topology.tls_port {
+        endpoint.push(("native_tls_port", int(u64::from(tls_port))));
+    }
+    endpoint.push(("node", text(topology.node)));
+    let endpoint = map(endpoint);
     let ranges = ranges(topology.shard_count)
         .into_iter()
         .map(|(shard, first, last)| {

@@ -12,6 +12,10 @@ workspace = true
 
 [dependencies]
 tokio = { workspace = true, features = ["time"] }
+# ADR-028: TLS for the native port.
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
 wf-types.workspace = true
 wf-domain.workspace = true
 wf-wire.workspace = true

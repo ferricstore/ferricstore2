@@ -70162,3 +70162,42 @@ keeps under 400 lines); `settings` was classified in architecture/policy.toml
 with the commit that made it. No new dependency or thread; the node's
 budget is one `Arc` the listener makes and every connection shares.
 Platform independent; measured on macOS only.
+
+### TLS on the native port (4 Dec)
+
+The user asked for TLS and authentication after the comparison of
+Elixir's settings with the node's (entries above). ADR-028: a second
+listener under Elixir's TLS settings, rustls 0.23.46 with the ring
+provider through tokio-rustls 0.26.6, PEM files through rustls-pki-types
+1.16.0; client certificates with a CA; plaintext refused with Elixir's
+error frame when TLS is required; the slot table's endpoints carry
+`native_tls_port`; TLS asked for in part refuses to start. The connection
+became generic over its halves, so plain TCP keeps its own unlocked
+halves. deny.toml allows ISC and BSD-3-Clause and ring's two older
+duplicates; architecture/policy.toml lists the three crates for
+`wf-api-tcp`. Test fixtures: a CA, server and client certificate
+(ECDSA P-256, valid until 2126, the CA's key discarded) under
+`crates/wf-api-tcp/tests/session/fixtures/tls`.
+
+Tests (RED first, against a `Tls` that loaded nothing and a
+`serve_listeners` that served the plain port only): `session::tls`
+`a_client_speaks_the_protocol_over_tls` (TLS 1.3 agreed; the plain port
+still serves), `with_a_ca_only_a_client_holding_a_certificate_it_signed_is_served`,
+`with_tls_required_a_plaintext_connection_is_told_and_closed` (Elixir's
+frame, byte for byte) and `the_slot_table_names_the_tls_port` failed;
+`settings::tests::tls_is_read_under_elixir_s_names` and
+`tls_asked_for_in_part_is_refused` failed against a stub. After: the
+`wf-api-tcp` tests (100), the `wf-node` unit tests, the architecture
+tests and cargo-deny's licences, bans and sources pass. End to end: a
+debug node with TLS required (the fixtures' certificate) and the Python
+SDK's queue benchmark at `ferrics://localhost` with `SSL_CERT_FILE` the
+fixtures' CA: 20,000 Flows created, claimed and completed; the same
+benchmark at `ferric://` was refused. The node's settings table moved
+from the binary's documentation to `settings`', which keeps the binary
+under 400 lines.
+
+Design review (AGENTS.md, done here): new are `session::tls` (the TLS
+configuration: certificate chain, key, optional client CA) and three
+dependencies (ADR-028); `serve_listeners` shares one `Shared` (slots,
+the node's budget, client numbers) between the two accept loops; no new
+thread. Platform independent; measured on macOS only.

@@ -136,6 +136,7 @@ fn shards_reply(context: &Context, reply: ReplyTo) {
         shard_count: info.shard_count,
         epoch,
         hint,
+        tls_port: info.tls_port,
     };
     let topology = match (route, leader) {
         (Some(route), Some(member)) => response::Topology {
@@ -145,6 +146,7 @@ fn shards_reply(context: &Context, reply: ReplyTo) {
             shard_count: info.shard_count,
             epoch: route.term,
             hint: "leader",
+            tls_port: info.tls_port,
         },
         (Some(route), None) => own(route.term, "leader_unknown"),
         // The handshake's epoch: one node's table never changes while it runs.

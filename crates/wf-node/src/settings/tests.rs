@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use wf_api_tcp::session::{Connections, InFlight};
 
-use super::{advertised_port, connections, ignored, read};
+use std::path::PathBuf;
+
+use super::{TlsSettings, advertised_port, connections, ignored, read, tls};
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -146,4 +148,64 @@ fn connection_limits_are_read_under_elixir_s_names() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// TLS is read under Elixir's names: a port with a certificate and key,
+/// optionally a CA, an advertised port and TLS required.
+#[test]
+fn tls_is_read_under_elixir_s_names() -> Result<(), String> {
+    assert_eq!(tls(&given(&[]))?, None);
+    let read = tls(&given(&[
+        ("FERRICSTORE_NATIVE_TLS_PORT", "6389"),
+        ("FERRICSTORE_NATIVE_TLS_CERT_FILE", "/tls/server.crt"),
+        ("FERRICSTORE_NATIVE_TLS_KEY_FILE", "/tls/server.key"),
+        ("FERRICSTORE_NATIVE_TLS_CA_CERT_FILE", "/tls/ca.crt"),
+        ("FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT", "56421"),
+        ("FERRICSTORE_REQUIRE_TLS", "true"),
+    ]))?;
+    assert_eq!(
+        read,
+        Some(TlsSettings {
+            port: 6389,
+            cert: PathBuf::from("/tls/server.crt"),
+            key: PathBuf::from("/tls/server.key"),
+            ca: Some(PathBuf::from("/tls/ca.crt")),
+            advertise_port: Some(56421),
+            required: true,
+        })
+    );
+    Ok(())
+}
+
+/// TLS asked for in part refuses to start: a node never serves plaintext
+/// where TLS was meant.
+#[test]
+fn tls_asked_for_in_part_is_refused() {
+    let port = ("FERRICSTORE_NATIVE_TLS_PORT", "6389");
+    let cert = ("FERRICSTORE_NATIVE_TLS_CERT_FILE", "/tls/server.crt");
+    let key = ("FERRICSTORE_NATIVE_TLS_KEY_FILE", "/tls/server.key");
+    for (settings, refusal) in [
+        (
+            vec![port, cert],
+            "FERRICSTORE_NATIVE_TLS_PORT needs FERRICSTORE_NATIVE_TLS_CERT_FILE and FERRICSTORE_NATIVE_TLS_KEY_FILE",
+        ),
+        (
+            vec![cert, key],
+            "FERRICSTORE_NATIVE_TLS_CERT_FILE needs FERRICSTORE_NATIVE_TLS_PORT",
+        ),
+        (
+            vec![("FERRICSTORE_REQUIRE_TLS", "true")],
+            "FERRICSTORE_REQUIRE_TLS needs FERRICSTORE_NATIVE_TLS_PORT",
+        ),
+        (
+            vec![port, cert, key, ("FERRICSTORE_REQUIRE_TLS", "yes")],
+            "FERRICSTORE_REQUIRE_TLS needs true or false, not \"yes\"",
+        ),
+    ] {
+        assert_eq!(
+            tls(&given(&settings)),
+            Err(refusal.to_owned()),
+            "{settings:?}"
+        );
+    }
 }

@@ -111,3 +111,16 @@ own design replaces.
 Behind a NAT or a Kubernetes node port, `FERRICSTORE_NATIVE_ADVERTISE_PORT`
 is the client port the node tells clients (in the handshake and `SHARDS`)
 in place of the one it listens on.
+
+## TLS
+
+`FERRICSTORE_NATIVE_TLS_PORT` with `FERRICSTORE_NATIVE_TLS_CERT_FILE` and
+`FERRICSTORE_NATIVE_TLS_KEY_FILE` (PEM) serves the native protocol over TLS
+1.3 or 1.2 on a second port; `FERRICSTORE_NATIVE_TLS_CA_CERT_FILE` asks
+every client for a certificate that CA signed, and
+`FERRICSTORE_REQUIRE_TLS=true` turns plaintext clients away. Clients
+connect with `ferrics://`. Give every member of a group the same TLS
+settings: each tells clients this node's TLS port (or
+`FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT`) for every member. TLS asked for in
+part refuses to start. The peer port between members is plaintext: keep
+it on a private network.
