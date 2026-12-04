@@ -288,24 +288,24 @@ impl Writer {
         (batches, sequences): (&[Vec<Vec<u8>>], &[u64]),
     ) -> Result<(), GroupLogError> {
         shared.open()?;
-        let (mut bytes, mut placed) = block::encode(batches, self.max_block_bytes, self.length)?;
-        let added = u64::try_from(bytes.len()).map_err(|_| GroupLogError::TooLarge)?;
+        let mut encoded = block::encode(batches, self.max_block_bytes, self.length)?;
+        let added = u64::try_from(encoded.len()).map_err(|_| GroupLogError::TooLarge)?;
         let grown = self
             .length
             .checked_add(added)
             .ok_or(GroupLogError::TooLarge)?;
         if self.length > 0 && grown > self.max_segment_bytes {
             self.rotate(shared)?;
-            (bytes, placed) = block::encode(batches, self.max_block_bytes, 0)?;
+            encoded = block::encode(batches, self.max_block_bytes, 0)?;
         }
         self.current
-            .append(&bytes)
+            .append_all(&encoded.pieces())
             .map_err(|_| GroupLogError::Uncertain)?;
         shared.open()?; // Closed meanwhile: never acknowledged, so no sync.
         self.current.sync().map_err(|_| GroupLogError::Uncertain)?;
         shared
             .positions
-            .record(sequences, &placed, (self.segment, self.length));
+            .record(sequences, &encoded.placed, (self.segment, self.length));
         self.length = self
             .length
             .checked_add(added)

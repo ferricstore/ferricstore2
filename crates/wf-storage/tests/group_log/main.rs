@@ -21,6 +21,7 @@ mod entries_on_disk;
 mod entries_purge;
 mod faults;
 mod gated;
+mod in_place;
 mod recovery;
 mod reserved;
 mod rotation;

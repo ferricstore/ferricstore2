@@ -16,6 +16,11 @@
 
 use super::GroupLogError;
 
+mod pieces;
+
+pub(super) use pieces::Encoded;
+use pieces::{Builder, IN_PLACE_BYTES};
+
 const MAGIC: [u8; 4] = *b"FWGL";
 const VERSION: u8 = 3;
 const FIELDS_BYTES: usize = 24;
@@ -40,30 +45,28 @@ fn payload_bytes(lengths: &[usize]) -> Option<usize> {
 /// bytes, and the record's index in the block.
 pub(super) type Placed = (usize, u32);
 
-/// Encodes queued batches as consecutive blocks of one write that begins at
-/// `write_start` in its segment, packing whole batches into each block up
-/// to `max_block_bytes`, and where each batch went. Records are copied
-/// once, straight into the output.
-pub(super) fn encode(
+/// Each block of a write: how many records it holds and its payload's
+/// bytes; whole batches, packed up to `max_block_bytes`.
+fn block_sizes(
     batches: &[Vec<Vec<u8>>],
     max_block_bytes: usize,
-    write_start: u64,
-) -> Result<(Vec<u8>, Vec<Placed>), GroupLogError> {
+) -> Result<Vec<(usize, usize)>, GroupLogError> {
     let mut sizes = Vec::new();
-    let mut block_bytes = HEADER_BYTES;
+    let mut payload = 0_usize;
     let mut records = 0_usize;
     for batch in batches {
         let batch_bytes = payload_bytes(&batch.iter().map(Vec::len).collect::<Vec<_>>())
             .ok_or(GroupLogError::TooLarge)?;
-        let joined = block_bytes
-            .checked_add(batch_bytes)
+        let joined = HEADER_BYTES
+            .checked_add(payload)
+            .and_then(|bytes| bytes.checked_add(batch_bytes))
             .ok_or(GroupLogError::TooLarge)?;
         if records > 0 && joined > max_block_bytes {
-            sizes.push(records);
+            sizes.push((records, payload));
             records = 0;
-            block_bytes = HEADER_BYTES;
+            payload = 0;
         }
-        block_bytes = block_bytes
+        payload = payload
             .checked_add(batch_bytes)
             .ok_or(GroupLogError::TooLarge)?;
         records = records
@@ -71,23 +74,42 @@ pub(super) fn encode(
             .ok_or(GroupLogError::TooLarge)?;
     }
     if records > 0 {
-        sizes.push(records);
+        sizes.push((records, payload));
     }
-    let mut out = Vec::with_capacity(
-        batches
-            .iter()
-            .flatten()
-            .map(|record| record.len().saturating_add(RECORD_PREFIX_BYTES))
-            .fold(0_usize, usize::saturating_add)
-            .saturating_add(sizes.len().saturating_mul(HEADER_BYTES)),
-    );
+    Ok(sizes)
+}
+
+/// Encodes queued batches as consecutive blocks of one write that begins at
+/// `write_start` in its segment, packing whole batches into each block up
+/// to `max_block_bytes`, and where each batch went. A short record is
+/// copied once, into the write's buffer; a big one is not copied at all.
+pub(super) fn encode(
+    batches: &[Vec<Vec<u8>>],
+    max_block_bytes: usize,
+    write_start: u64,
+) -> Result<Encoded<'_>, GroupLogError> {
+    let sizes = block_sizes(batches, max_block_bytes)?;
+    let copied = batches
+        .iter()
+        .flatten()
+        .map(|record| {
+            let copied = if record.len() < IN_PLACE_BYTES {
+                record.len()
+            } else {
+                0
+            };
+            copied.saturating_add(RECORD_PREFIX_BYTES)
+        })
+        .fold(0_usize, usize::saturating_add)
+        .saturating_add(sizes.len().saturating_mul(HEADER_BYTES));
+    let mut write = Builder::new(copied);
     let mut placed = Vec::with_capacity(batches.len());
     let mut batch_starts = batches.iter().map(Vec::len);
     let mut next_batch = batch_starts.next();
     let mut all = batches.iter().flatten();
-    for count in sizes {
+    for (count, payload_length) in sizes {
         // Each batch starting in this block is placed at its offset.
-        let block_start = out.len();
+        let block_start = write.written();
         let mut taken = 0_usize;
         while let Some(length) = next_batch.filter(|_| taken < count) {
             placed.push((
@@ -97,9 +119,13 @@ pub(super) fn encode(
             taken = taken.checked_add(length).ok_or(GroupLogError::TooLarge)?;
             next_batch = batch_starts.next();
         }
-        push_block(all.by_ref().take(count), (count, write_start), &mut out)?;
+        push_block(
+            all.by_ref().take(count),
+            (count, payload_length, write_start),
+            &mut write,
+        )?;
     }
-    Ok((out, placed))
+    Ok(write.finish(placed))
 }
 
 /// The size of the block whose header starts `header` (at least
@@ -127,41 +153,47 @@ pub(super) fn read(bytes: &[u8], max_block_bytes: usize) -> Option<Vec<Vec<u8>>>
 
 fn push_block<'a>(
     records: impl Iterator<Item = &'a Vec<u8>>,
-    (count, write_start): (usize, u64),
-    out: &mut Vec<u8>,
+    (count, payload_length, write_start): (usize, usize, u64),
+    write: &mut Builder<'a>,
 ) -> Result<(), GroupLogError> {
-    let start = out.len();
-    out.resize(
-        start
-            .checked_add(HEADER_BYTES)
-            .ok_or(GroupLogError::TooLarge)?,
-        0,
-    );
-    for record in records {
-        let length = u32::try_from(record.len()).map_err(|_| GroupLogError::TooLarge)?;
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(record);
-    }
-    let payload_length = out
-        .len()
-        .checked_sub(start)
-        .and_then(|block| block.checked_sub(HEADER_BYTES))
-        .ok_or(GroupLogError::TooLarge)?;
     let payload_length = u32::try_from(payload_length).map_err(|_| GroupLogError::TooLarge)?;
     let count = u32::try_from(count).map_err(|_| GroupLogError::TooLarge)?;
+    let mut fields = [0_u8; FIELDS_BYTES];
     let header = MAGIC
         .into_iter()
         .chain([VERSION, 0, 0, 0])
         .chain(payload_length.to_be_bytes())
         .chain(count.to_be_bytes())
         .chain(write_start.to_be_bytes());
-    let block = out.get_mut(start..).ok_or(GroupLogError::TooLarge)?;
-    for (slot, byte) in block.iter_mut().zip(header) {
+    for (slot, byte) in fields.iter_mut().zip(header) {
         *slot = byte;
     }
-    let (fields, rest) = block.split_at_mut(FIELDS_BYTES);
-    let (checksum, payload) = rest.split_at_mut(CHECKSUM_BYTES);
-    for (slot, byte) in checksum.iter_mut().zip(crc(fields, payload).to_be_bytes()) {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&fields);
+    write.buffer.extend_from_slice(&fields);
+    let checksum_at = write.buffer.len();
+    write.buffer.extend_from_slice(&[0; CHECKSUM_BYTES]);
+    // The payload is hashed a run of the buffer at a time, so a block of
+    // short records is hashed in one call, as when it was all copied.
+    let mut unhashed = write.buffer.len();
+    for record in records {
+        let length = u32::try_from(record.len()).map_err(|_| GroupLogError::TooLarge)?;
+        write.buffer.extend_from_slice(&length.to_be_bytes());
+        if record.len() < IN_PLACE_BYTES {
+            write.buffer.extend_from_slice(record);
+        } else {
+            hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
+            hasher.update(record);
+            write.in_place(record);
+            unhashed = write.buffer.len();
+        }
+    }
+    hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
+    let checksum = write
+        .buffer
+        .get_mut(checksum_at..)
+        .ok_or(GroupLogError::TooLarge)?;
+    for (slot, byte) in checksum.iter_mut().zip(hasher.finalize().to_be_bytes()) {
         *slot = byte;
     }
     Ok(())

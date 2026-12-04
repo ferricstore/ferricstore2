@@ -7,7 +7,7 @@
 //! inject failures.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, IoSlice, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -91,6 +91,20 @@ pub trait SegmentWriter: Send {
     /// Returns the storage's I/O error; some of `bytes` may have been written.
     fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
 
+    /// Appends `pieces` one after another: one write, its big records
+    /// handed over where they are instead of copied into one buffer
+    /// (ADR-032).
+    ///
+    /// # Errors
+    /// Returns the storage's I/O error; some of the pieces may have been
+    /// written.
+    fn append_all(&mut self, pieces: &[&[u8]]) -> io::Result<()> {
+        for piece in pieces {
+            self.append(piece)?;
+        }
+        Ok(())
+    }
+
     /// Makes every appended byte durable.
     ///
     /// # Errors
@@ -165,6 +179,23 @@ fn too_long() -> io::Error {
     io::Error::other("segment length overflows")
 }
 
+/// Writes `pieces` from `at` in one vectored write: the kernel takes them
+/// as one range, as one buffer, so a piece ending mid-page does not read
+/// that page back first (ADR-032).
+fn write_pieces_at(file: &mut File, pieces: &[&[u8]], at: u64) -> io::Result<()> {
+    file.seek(SeekFrom::Start(at))?;
+    let mut slices: Vec<IoSlice<'_>> = pieces.iter().map(|piece| IoSlice::new(piece)).collect();
+    let mut rest = slices.as_mut_slice();
+    while !rest.is_empty() {
+        let wrote = file.write_vectored(rest)?;
+        if wrote == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut rest, wrote);
+    }
+    Ok(())
+}
+
 struct FileWriter {
     file: File,
     /// Where the next append goes.
@@ -205,11 +236,23 @@ impl FileWriter {
 
 impl SegmentWriter for FileWriter {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file.write_all_at(bytes, self.end)?;
-        self.end = self
-            .end
-            .checked_add(u64::try_from(bytes.len()).map_err(|_| too_long())?)
+        self.append_all(&[bytes])
+    }
+
+    fn append_all(&mut self, pieces: &[&[u8]]) -> io::Result<()> {
+        if let [bytes] = pieces {
+            self.file.write_all_at(bytes, self.end)?;
+        } else {
+            write_pieces_at(&mut self.file, pieces, self.end)?;
+        }
+        let added = pieces
+            .iter()
+            .try_fold(0_u64, |total, piece| {
+                total.checked_add(u64::try_from(piece.len()).ok()?)
+            })
             .ok_or_else(too_long)?;
+        self.end = self.end.checked_add(added).ok_or_else(too_long)?;
+        // Space is set aside once a write, after all its pieces.
         if self.end > self.length {
             // This write grew the file: its sync commits the length anyway.
             self.set_aside()?;
