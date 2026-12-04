@@ -16,6 +16,7 @@
 //! | `--threads` | `FERRICSTORE_THREADS` | Tokio's |
 //! | `--retention-ms` | `FERRICSTORE_RETENTION_MS` | 7 days |
 //! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |
+//! | `--stop-with-stdin` | `FERRICSTORE_STOP_WITH_STDIN` | `false`; `true` stops the node once its standard input closes, for a node an application starts as its child (`supervision::lifeline`) |
 //! | `--max-new-backlog`, `--max-backlog` | `FERRICSTORE_MAX_NEW_BACKLOG`, `FERRICSTORE_MAX_BACKLOG` | ADR-017 |
 //! | `--max-connections` | `FERRICSTORE_MAX_CONNECTIONS` | `10000` (Elixir's `maxclients`) |
 //! | `--frame-timeout-ms`, `--idle-timeout-ms`, `--send-timeout-ms` | `FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS`, `FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS`, `FERRICSTORE_NATIVE_SEND_TIMEOUT_MS` | `15000`, `90000`, `15000` |
@@ -38,6 +39,7 @@
 //! does not read are named on standard error at start.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -45,7 +47,7 @@ use std::time::Duration;
 use wf_api_tcp::session::{Connections, InFlight};
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 40] = [
+pub const FLAGS: [(&str, &str); 41] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -57,6 +59,7 @@ pub const FLAGS: [(&str, &str); 40] = [
     ("--threads", "FERRICSTORE_THREADS"),
     ("--retention-ms", "FERRICSTORE_RETENTION_MS"),
     ("--client-clock", "FERRICSTORE_CLIENT_CLOCK"),
+    ("--stop-with-stdin", "FERRICSTORE_STOP_WITH_STDIN"),
     ("--max-new-backlog", "FERRICSTORE_MAX_NEW_BACKLOG"),
     ("--max-backlog", "FERRICSTORE_MAX_BACKLOG"),
     ("--max-connections", "FERRICSTORE_MAX_CONNECTIONS"),
@@ -144,6 +147,35 @@ pub fn read(mut settings: BTreeMap<String, String>) -> Result<BTreeMap<String, S
         }
     }
     Ok(settings)
+}
+
+/// A `true` or `false` setting; `false` when absent.
+///
+/// # Errors
+/// Any other value, naming `flag`.
+pub fn boolean(value: Option<&str>, flag: &str) -> Result<bool, String> {
+    match value {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(other) => Err(format!("{flag} needs true or false, not {other}")),
+    }
+}
+
+/// Names on standard error the `FERRICSTORE_*` settings the node does not
+/// read, as an Elixir node's configuration carried over may hold.
+pub fn report_ignored(settings: &BTreeMap<String, String>) {
+    let ignored = ignored(settings);
+    if ignored.is_empty() {
+        return;
+    }
+    let mut stderr = std::io::stderr();
+    // A failure to warn does not stop the node.
+    let _reported = write!(
+        stderr,
+        "ferricstore2: these settings are not read by this node: {}",
+        ignored.join(", ")
+    )
+    .and_then(|()| stderr.write_all(b"\n"));
 }
 
 /// The `FERRICSTORE_*` settings among `settings` the node does not read.

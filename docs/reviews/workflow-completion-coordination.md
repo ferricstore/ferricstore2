@@ -70562,3 +70562,46 @@ Design review (AGENTS.md, done here): two new modules in
 each hand-off to the node. No new thread, format or dependency. Platform
 independent; measured on macOS only.
 
+
+### A node started as a child stops when its standard input closes (4 Dec)
+
+Why: the user asked whether the embedded node (`FerricStoreClient.embedded()`,
+TS SDK 0.17.0, this repo's v0.1.0 binary) works when the application shuts
+down "and such". Checked with the published SDK and binary: retention removed
+a completed Flow on time while the application was idle (the shards sweep
+every 250 ms on the node's clock), and a Flow due while the application was
+down was claimed right after its restart. But an application ended by
+`kill -9` or a plain `kill` (Node's default SIGTERM runs no exit hook) left
+its node running, re-parented to launchd, holding the data directory: the
+application's next start waited 30 s and failed ("another node may hold its
+data directory"), and the orphan never stopped.
+
+Change: `--stop-with-stdin` (`FERRICSTORE_STOP_WITH_STDIN`, default `false`).
+When `true`, `supervision::lifeline::watch_stdin` reads standard input on a
+thread of its own to its end; the binary's wait loop (which already watched
+for a lost round, ADR-018) then returns, the listeners stop and the node is
+dropped, closing its log as a clean stop does, and the process exits 0. The
+process that started the node holds the other end of the pipe, and the
+operating system closes it however that process ends. Off by default: a node
+a service manager starts often has standard input at `/dev/null`, which reads
+as closed at once. `settings::boolean` parses it and `--client-clock`;
+`settings::report_ignored` moved out of `main.rs` (line cap).
+
+TDD: `tests/process` runs the binary. Told to, it must stop within 10 s of its
+standard input closing and the next node must open the same data directory:
+RED on main 6b14d22 ("still running 10 s after its standard input closed");
+not told to, it must keep running (passed before and after). After: both pass,
+with the binary's and the settings tests, clippy and the panic ratchet.
+
+End to end on macOS with the TS SDK change that uses it (the node started with
+a stdin pipe and `FERRICSTORE_STOP_WITH_STDIN=true`): `kill -9` and `kill` of
+the application each stopped the node within a second, and the restarted
+application's node was ready in 14 to 15 ms with the Flow it held, whose
+expired lease another worker then reclaimed. The same SDK with the v0.1.0
+binary still works (the setting is named as not read, and `stop()` falls back
+to SIGTERM after 2 s).
+
+Design review (AGENTS.md, done here): one module in `wf-node::supervision`
+(a thread and a flag, no I/O but standard input), one setting, the binary's
+stop loop; no format, consensus or storage change, no new dependency, no ADR
+(process lifecycle, not architecture). Platform independent; checked on macOS.

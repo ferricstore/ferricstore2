@@ -7,6 +7,8 @@
 //! A replicated member exits with status 75 once a lost round stops it, for
 //! its supervisor to restart it (ADR-018). Once listening it prints `READY
 //! port=<port> shards=<n>`, and ` tls_port=<port>` when it serves TLS.
+//! Started with `--stop-with-stdin true`, as an application starts it as
+//! its child, it stops once its standard input closes.
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wf_api_tcp::session::{
     ClientRules, Connections, Endpoint, InFlight, ServerInfo, Tls, serve_listeners,
@@ -23,7 +26,7 @@ use wf_application::commands::flow::NodeService;
 use wf_node::composition::{Admission, QueueNode, QueueNodeConfig, Replica};
 use wf_node::configuration::{self, Cluster, Local};
 use wf_node::settings;
-use wf_node::supervision::health;
+use wf_node::supervision::{health, lifeline};
 
 /// The node allocates on every request; mimalloc's per-thread free lists
 /// cost far less than the system allocator (ADR-015).
@@ -63,6 +66,8 @@ struct Options {
     health_port: Option<u16>,
     threads: Option<usize>,
     client_clock: bool,
+    /// Stop once standard input closes: a node an application started.
+    stop_with_stdin: bool,
     /// The listener's guards and each connection's in-flight limits.
     limits: (Connections, InFlight),
     /// The TLS listener's settings, when TLS is on (ADR-028).
@@ -109,11 +114,14 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         .map(|_| settings::advertised_port(settings, port))
         .transpose()?;
     let peer_port = number(settings, "FERRICSTORE_PEER_PORT")?.unwrap_or(7388);
-    let client_clock = match text("FERRICSTORE_CLIENT_CLOCK").as_deref() {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(other) => return Err(format!("--client-clock needs true or false, not {other}")),
-    };
+    let client_clock = settings::boolean(
+        text("FERRICSTORE_CLIENT_CLOCK").as_deref(),
+        "--client-clock",
+    )?;
+    let stop_with_stdin = settings::boolean(
+        text("FERRICSTORE_STOP_WITH_STDIN").as_deref(),
+        "--stop-with-stdin",
+    )?;
     let access = settings::access(settings)?;
     let defaults = QueueNodeConfig::default();
     let config = QueueNodeConfig {
@@ -145,6 +153,7 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         health_port: number(settings, "FERRICSTORE_HEALTH_PORT")?,
         threads: number(settings, "FERRICSTORE_THREADS")?,
         client_clock,
+        stop_with_stdin,
         limits: settings::connections(settings)?,
         tls: settings::tls(settings)?,
         access,
@@ -268,9 +277,12 @@ fn run(options: Options) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
         let service: Arc<dyn NodeService> = Arc::clone(&node) as Arc<dyn NodeService>;
         let server = tokio::spawn(serve_listeners(listener, secured, service, Arc::new(info)));
-        let reason = poisoned(node).await;
+        let stdin = options.stop_with_stdin.then(lifeline::watch_stdin);
+        let lost = stopped(node, stdin).await;
         server.abort();
-        Err(format!("{LOST} ({reason}); restart the node"))
+        lost.map_or(Ok(()), |reason| {
+            Err(format!("{LOST} ({reason}); restart the node"))
+        })
     })
 }
 
@@ -300,13 +312,25 @@ fn open(options: &Options) -> Result<QueueNode, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Returns why, once a lost round stopped the node (fail-stop, ADR-018).
-async fn poisoned(node: Arc<QueueNode>) -> String {
-    while !node.poisoned() {
+/// Waits for the node to stop: why, once a lost round stopped it
+/// (fail-stop, ADR-018); nothing once its standard input closed, when it
+/// was told to stop with it.
+async fn stopped(node: Arc<QueueNode>, stdin: Option<Arc<AtomicBool>>) -> Option<String> {
+    loop {
+        if node.poisoned() {
+            return Some(
+                node.lost()
+                    .unwrap_or_else(|| "no reason was kept".to_owned()),
+            );
+        }
+        if stdin
+            .as_ref()
+            .is_some_and(|closed| closed.load(Ordering::Acquire))
+        {
+            return None;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    node.lost()
-        .unwrap_or_else(|| "no reason was kept".to_owned())
 }
 
 /// The exit status of a node a lost round stopped, for its supervisor to
@@ -317,27 +341,10 @@ const POISONED: u8 = 75;
 /// what to do follow.
 const LOST: &str = "a replicated round was lost";
 
-/// Names on standard error the `FERRICSTORE_*` settings the node does not
-/// read, as an Elixir node's configuration carried over may hold.
-fn report_ignored(settings: &BTreeMap<String, String>) {
-    let ignored = settings::ignored(settings);
-    if ignored.is_empty() {
-        return;
-    }
-    let mut stderr = std::io::stderr();
-    // A failure to warn does not stop the node.
-    let _reported = write!(
-        stderr,
-        "ferricstore2: these settings are not read by this node: {}",
-        ignored.join(", ")
-    )
-    .and_then(|()| stderr.write_all(b"\n"));
-}
-
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match settings(&arguments)
-        .inspect(report_ignored)
+        .inspect(settings::report_ignored)
         .and_then(|settings| options(&settings))
         .and_then(run)
     {
