@@ -237,18 +237,38 @@ impl Limits {
     }
 }
 
+/// How often a connection waiting for its next frame checks that its
+/// session still holds (ADR-030): a session whose user's credentials
+/// changed, or whose user was removed, closes within this, idle or with a
+/// claim waiting, as Elixir pushes the close.
+const SESSION_CHECK: Duration = Duration::from_secs(1);
+
 /// Reads the first byte of the next frame: false once the client closed,
-/// or sent nothing for `idle` with nothing in flight.
+/// sent nothing for `idle` with nothing in flight, or `holds` says its
+/// session no longer does.
 async fn first_byte<R: AsyncRead + Unpin>(
     reader: &mut R,
     first: &mut u8,
     (idle, limits): (Duration, &Limits),
+    holds: &mut impl FnMut() -> bool,
 ) -> bool {
+    let mut waited = Duration::ZERO;
     loop {
-        match timeout(idle, reader.read_exact(std::slice::from_mut(first))).await {
-            Ok(read) => return read.is_ok(),
-            Err(_) if limits.idle() => return false,
-            Err(_) => {}
+        let tick = SESSION_CHECK
+            .min(idle.saturating_sub(waited))
+            .max(Duration::from_millis(1));
+        if let Ok(read) = timeout(tick, reader.read_exact(std::slice::from_mut(first))).await {
+            return read.is_ok();
+        }
+        if !holds() {
+            return false;
+        }
+        waited = waited.saturating_add(tick);
+        if waited >= idle {
+            if limits.idle() {
+                return false;
+            }
+            waited = Duration::ZERO;
         }
     }
 }
@@ -294,7 +314,12 @@ where
             break;
         };
         let started = unless_closing(
-            first_byte(&mut reader, first, (guards.idle_timeout, &limits)),
+            first_byte(
+                &mut reader,
+                first,
+                (guards.idle_timeout, &limits),
+                &mut || context.service.current(&mut context.session),
+            ),
             &mut closing,
         )
         .await;

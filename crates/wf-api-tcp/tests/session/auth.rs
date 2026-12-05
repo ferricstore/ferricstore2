@@ -313,6 +313,22 @@ fn a_session_closes_once_its_user_s_credentials_change() -> TestResult {
 }
 
 #[test]
+fn an_idle_session_closes_once_its_user_s_credentials_change() -> TestResult {
+    // Elixir pushes the close to a session whose user changed. A connection
+    // waiting for its next frame, idle or with a claim waiting, closes
+    // within a second, so a waiting claim cannot answer a revoked user.
+    let (running, guarded) = serving(Guarded::new()?)?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(auth(&mut client, "alice", "secret")?, (0, bin("OK")));
+    guarded.alice(&["#pbkdf2-sha256$1$AQ$AQ"])?;
+    assert!(
+        closed(&mut client.stream)?,
+        "closed with no frame sent after the change"
+    );
+    Ok(())
+}
+
+#[test]
 fn in_protected_mode_a_client_on_this_host_is_served() -> TestResult {
     // Elixir's protected mode turns away clients on other hosts while no
     // user has a password, and serves this host's. Tests connect from this

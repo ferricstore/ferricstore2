@@ -114,8 +114,11 @@ Step 1 (4 Dec):
   takes the view's read lock for its check; Elixir checks a per-
   connection cache instead. A sign-in costs one PBKDF2 check (tens of
   milliseconds), one at a time on the password thread.
-- An idle session, or one whose claim is waiting, closes at its next
-  frame after its credentials change; Elixir pushes the close at once.
+- An idle session, or one whose claim is waiting, closes within a second
+  after its credentials change: a connection waiting for its next frame
+  checks its session every second (5 Dec). Elixir pushes the close at
+  once. Closing cancels the session's waiting claims, so none answers a
+  revoked user.
 - Users ride shard 0's governance records: no new log, snapshot or
   replication format.
 
