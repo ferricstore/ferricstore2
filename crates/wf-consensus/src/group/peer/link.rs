@@ -185,12 +185,14 @@ impl RaftNetworkV2<Config> for Link {
             error => StreamingError::Unreachable(unreachable(&error)),
         };
         let Snapshot { meta, snapshot } = snapshot;
-        let body = self
-            .encode(&Request::Snapshot(vote, meta, snapshot.length()))
-            .map_err(streaming)?;
         let source = aside(move || snapshot.open())
             .await
             .map_err(|error| StreamingError::Unreachable(unreachable(&error)))?;
+        // The length of the file as opened: a later write of the same
+        // snapshot may have replaced the one this holder finished.
+        let body = self
+            .encode(&Request::Snapshot(vote, meta, source.length()))
+            .map_err(streaming)?;
         match self.call(&body, Some(source), deadline).await {
             Ok(Response::Snapshot(taken)) => Ok(taken),
             Ok(_) => Err(streaming(mismatched())),

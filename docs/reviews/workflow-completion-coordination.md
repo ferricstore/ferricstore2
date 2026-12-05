@@ -70752,3 +70752,26 @@ cancels its waiting claims. Test (RED first):
 `an_idle_session_closes_once_its_user_s_credentials_change` waits up to
 2 s for the close with no frame sent.
 
+### A later write of a snapshot replaces a finished one left behind (5 Dec)
+
+The fix for two writes of one group snapshot at once (411c7cd) went too
+far. Each write keeping a temp file of its own was right. Keeping the
+first finished file instead of replacing it was wrong: a finished file an
+earlier write left (a follower's snapshot the member fetched and never
+adopted, whose part copies were since collected) then won over the
+member's own later build of the same index. The member adopted the stale
+file, and `replica_parts::a_member_that_led_writes_every_finished_flow_once_it_follows`
+failed with "member 1 took no snapshot after 45": once in main's CI on
+macOS, on both platforms in the next gate, and 3 times in 10 locally on
+411c7cd.
+
+Fix: the last write to finish renames over the finished file, as before
+411c7cd, and each write keeps its own temp file, so the two writes at
+once neither truncate each other nor find their file gone. A send of a
+snapshot announces the length of the file it opened (`peer/link.rs`), not
+the length its holder recorded, since a later write may have replaced
+that file. Test (RED first): `a_later_write_replaces_a_finished_snapshot_left_behind`
+read back the stale bytes on 411c7cd. After: the group snapshot tests
+(15) pass, and the replica_parts test passed 10 times in 10 (411c7cd: 7
+in 10).
+

@@ -122,21 +122,11 @@ impl Sink {
         if self.is_closed() {
             return Err(closed());
         }
-        // Linked only when no write of this snapshot finished first; a later
-        // one keeps the first's file and answers with its length.
-        let inlined = match fs::hard_link(&self.temp, &self.finished) {
-            Ok(()) => self.inlined,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut length = [0; 8];
-                File::open(&self.finished)?.read_exact_at(&mut length, 24)?;
-                u64::from_be_bytes(length)
-            }
-            Err(error) => return Err(error),
-        };
+        // The last write of a snapshot to finish replaces any finished file
+        // of it: one an earlier write left may name parts since collected.
+        fs::rename(&self.temp, &self.finished)?;
         self.renamed = true;
-        // Left behind, the temp file goes when the store next opens.
-        drop(fs::remove_file(&self.temp));
-        Ok(inlined)
+        Ok(self.inlined)
     }
 }
 

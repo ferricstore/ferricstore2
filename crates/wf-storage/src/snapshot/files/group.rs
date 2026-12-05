@@ -20,9 +20,9 @@
 //!
 //! Two writes of one snapshot may run at once: a member's build of index N
 //! and its fetch of a follower's snapshot of N once it leads. Each writes a
-//! temp file of its own, and finishing links it to the finished name only
-//! when no write of that snapshot finished first; a later one keeps the
-//! first's file and answers with its length.
+//! temp file of its own, and the last to finish replaces the finished file,
+//! as a later write replaces one an earlier write left (whose parts may be
+//! gone). A reader takes a snapshot's length from the file it opens.
 //!
 //! A snapshot costs one file sync (when finished) and one directory sync
 //! (when adopted), and a sync for each part it writes: a finished file

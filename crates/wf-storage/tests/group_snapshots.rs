@@ -248,3 +248,22 @@ fn two_writes_of_one_snapshot_at_once_each_finish_whole() -> TestResult {
     std::fs::remove_dir_all(path)?;
     Ok(())
 }
+
+/// A finished snapshot an earlier write left (fetched from a follower and
+/// never adopted, its part copies since collected) is replaced by a later
+/// write of the same snapshot, whose bytes read back. Keeping the first
+/// instead let a member adopt the stale file (CI, 5 Dec: a member that led
+/// "took no snapshot after 45").
+#[test]
+fn a_later_write_replaces_a_finished_snapshot_left_behind() -> TestResult {
+    let path = directory("left-finished")?;
+    let store = GroupSnapshots::open(&path)?;
+    write(&store, 70, &[b"fetched, never adopted"])?;
+    write(&store, 70, &[b"built here"])?;
+    assert_eq!(read(&store, 70)?, b"built here");
+    store.adopt(70)?;
+    assert_eq!(store.newest()?, Some(70));
+    assert_eq!(read(&store, 70)?, b"built here");
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
