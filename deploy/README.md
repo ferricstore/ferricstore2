@@ -16,10 +16,10 @@ and publishes the GitHub release with one archive a platform,
 Releases are marked pre-release while the README says the node is incomplete.
 
 ```sh
-curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.3/ferricstore2-v0.1.3-linux-x64.tar.gz
-curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.3/SHA256SUMS
+curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.4/ferricstore2-v0.1.4-linux-x64.tar.gz
+curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.4/SHA256SUMS
 grep linux-x64 SHA256SUMS | shasum -a 256 -c
-tar -xzf ferricstore2-v0.1.3-linux-x64.tar.gz
+tar -xzf ferricstore2-v0.1.4-linux-x64.tar.gz
 ```
 
 To rebuild an existing tag, run the workflow by hand with that tag.
