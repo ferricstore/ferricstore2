@@ -70775,3 +70775,70 @@ read back the stale bytes on 411c7cd. After: the group snapshot tests
 (15) pass, and the replica_parts test passed 10 times in 10 (411c7cd: 7
 in 10).
 
+
+### A value waiting to be written is held once on the write path (ADR-032, 5 Dec)
+
+Why: the embedded spike's agent-like run (400 Flows, 2 MiB payloads, 100 in
+flight, each held 10 to 30 s) peaked at 592 to 744 MiB live. Logged records
+waiting for the log writer held 260 to 388 MiB of it, each a 2 MiB record in a
+4 MiB buffer (a create's priority byte after its payload doubled the `Vec`).
+A write's block buffer, which copied its records, held 28 to 96 MiB more. The
+user asked for the change to apply to server and embedded alike, "make sure
+server is not hit by this".
+
+Change, in two commits:
+- `perf(node)`: `Logged::encode` counts a record (`command/out.rs`: `Out`,
+  `Count`), then writes it into a buffer of that size. A group writes its
+  changes in place after their lengths. A run of after-images sharing a
+  payload is sized from lengths (each image split once, as before), and a
+  round's proposal from its records. The bytes are unchanged.
+- `perf(storage)`: a write is pieces (`group/block/pieces.rs`): a buffer
+  holding block headers, record lengths and records under 64 KiB, and each
+  record of 64 KiB or more as itself. `SegmentWriter::append_all` takes them
+  in order (by default one `append` each). The file writer writes a write of
+  several pieces in one vectored write from its end, one range as the one
+  buffer was, and sets space aside once. The CRC is hashed a run of the buffer at
+  a time, so a block of short records is still one hash call and one append.
+  The segment format is unchanged.
+
+TDD (RED on main 7dfce5e): `command/tests.rs` ("change 0: 2097213 bytes held in
+a buffer of 4194424"; a round's proposal 18,874,846 in 33,555,472);
+`shared/tests.rs` (a run's record 1,422 in 2,010);
+`group_log/in_place.rs` (a 1 MiB record inside one 1,048,646-byte append). The
+main thread's review added a test that a write torn in any piece (before, in
+or after a big record) is cut at the reopen with the records before it kept.
+That test guards the change; it was not RED. A test that the file writer's
+vectored write of a write's pieces reads back, by position and after a
+reopen, was added with that write. After, on 39cc248: wf-storage (411,
+group log 46), wf-node unit (41), the architecture tests (63+4+3+1),
+workspace clippy, the panic ratchet and strict rustdoc pass.
+
+Measured (macOS, background priority, alternating; ADR-032 has the tables):
+- Spike peak live (dhat): 744, 514 and 534 MiB on main against 368, 416 and
+  346 on this change. The records waiting are at their size, and the write's
+  block copy is gone.
+- Short records under mimalloc, from change to block: about 100 ns against
+  180. The block encoder alone: 26.1 against 23.1 ns a 150-byte record
+  (median of 4).
+- Durable appends of big records: a first build wrote each piece with its
+  own `pwrite` and ran 15 to 30% slower than main at 256 KiB and 1 MiB (the
+  replica stress pairs flagged it in `replica_frames`, whose consensus
+  entries pass 64 KiB); one vectored write restored parity.
+- Server, small values (`ab.sh`, eight pairs, each binary first in four):
+  30.2k Flows/s median against main's 27.7k, CPU 21.8 against 23.1 ms per 1k
+  Flows. Loaded machine; no gain claimed, no slowdown shown.
+- Embedded over TCP (TS SDK), node peak RSS at the default inbound limit:
+  median 551 against 614 MiB across five pairs.
+- Replica stress, three pairs (look and liveness, main against this change):
+  15/18 against 34/218, 19/20 against 27/37 (this change first), 14/0
+  against 21/33 (final build, on 39cc248). The looks are the same kinds on
+  both arms. replica_frames recovered with the vectored write. This change
+  is still a little worse in all three, in tests that see only the
+  short-record path; no mechanism found, so the main thread runs its
+  quieter pair before landing.
+
+Design review (AGENTS.md, done here, no independent review): new are
+`command/out.rs` (an encoding sink, crate-private), `group/block/pieces.rs` (a
+write as pieces, crate-private) and `SegmentWriter::append_all`, a public trait
+method with a default that keeps every existing writer working. No new thread,
+dependency or format. Platform independent; measured on macOS only.
