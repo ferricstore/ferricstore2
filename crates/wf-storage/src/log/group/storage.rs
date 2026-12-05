@@ -182,16 +182,19 @@ fn too_long() -> io::Error {
 /// Writes `pieces` from `at` in one vectored write: the kernel takes them
 /// as one range, as one buffer, so a piece ending mid-page does not read
 /// that page back first (ADR-032).
-fn write_pieces_at(file: &mut File, pieces: &[&[u8]], at: u64) -> io::Result<()> {
+fn write_pieces_at(file: &mut (impl Write + Seek), pieces: &[&[u8]], at: u64) -> io::Result<()> {
     file.seek(SeekFrom::Start(at))?;
     let mut slices: Vec<IoSlice<'_>> = pieces.iter().map(|piece| IoSlice::new(piece)).collect();
     let mut rest = slices.as_mut_slice();
     while !rest.is_empty() {
-        let wrote = file.write_vectored(rest)?;
-        if wrote == 0 {
-            return Err(ErrorKind::WriteZero.into());
+        // Interrupted before it wrote anything, a write is tried again, as
+        // `write_all_at` does.
+        match file.write_vectored(rest) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(wrote) => IoSlice::advance_slices(&mut rest, wrote),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        IoSlice::advance_slices(&mut rest, wrote);
     }
     Ok(())
 }
@@ -348,3 +351,6 @@ impl SegmentStorage for DirectoryStorage {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

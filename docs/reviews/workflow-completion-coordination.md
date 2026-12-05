@@ -70842,3 +70842,19 @@ Design review (AGENTS.md, done here, no independent review): new are
 write as pieces, crate-private) and `SegmentWriter::append_all`, a public trait
 method with a default that keeps every existing writer working. No new thread,
 dependency or format. Platform independent; measured on macOS only.
+
+### An interrupted vectored write is tried again (5 Dec)
+
+Why: the main thread's review of ADR-032 (PR #4). `write_pieces_at`, the
+file writer's one vectored write of a write's pieces, returned
+`ErrorKind::Interrupted` from `write_vectored` instead of trying again, as
+`write_all_at` does. A signal landing during a write of big records would
+then fail the write: the log takes that as `Uncertain` and stops. Change:
+`write_pieces_at` tries an interrupted write again. It now takes any
+`Write + Seek`, so a test can interrupt it. TDD (`group/storage/tests.rs`):
+`an_interrupted_vectored_write_is_tried_again` failed first ("Error:
+Kind(Interrupted)"). `a_vectored_write_taking_part_of_the_pieces_goes_on_
+with_the_rest` guards the advance over partial writes and passed before and
+after. After: those pass, with the group log's tests (46), the architecture
+tests, wf-storage clippy and the panic ratchet. No format, thread or
+dependency change.
