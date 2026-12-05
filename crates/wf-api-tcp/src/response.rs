@@ -87,6 +87,23 @@ fn value(term: &Term) -> Value {
     }
 }
 
+/// The `GOAWAY` event a stopping server pushes (ADR-033), as Elixir's
+/// `notify_native_goaway` sends it: why, the milliseconds its clients have
+/// to go, and that they should connect again.
+///
+/// # Errors
+/// Never in practice: every part is short.
+pub fn goaway(grace_ms: u64) -> Result<Vec<u8>, ReplyTooLong> {
+    typed(
+        STATUS_OK,
+        &Value::Map(vec![
+            (b"reason".to_vec(), text(b"server_shutdown")),
+            (b"grace_ms".to_vec(), handshake::int(grace_ms)),
+            (b"reconnect".to_vec(), Value::Bool(true)),
+        ]),
+    )
+}
+
 /// A success reply carrying an application [`Term`] (ADR-014).
 ///
 /// # Errors

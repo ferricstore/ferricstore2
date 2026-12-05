@@ -14,14 +14,14 @@
 //! (`budget`); a reply over the response limit is answered with a bad
 //! request.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 use wf_application::commands::queue::ServiceError;
@@ -31,6 +31,10 @@ use crate::frame::{FLAG_NO_REPLY, HEADER_LEN, Header};
 use super::budget::{Charge, Node, Outbound};
 use super::dispatch::{self, Context, Negotiated, Next};
 use super::{Connections, InFlight};
+
+mod writer;
+
+use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
 const BODY_CHUNK: usize = 64 * 1024;
@@ -133,58 +137,6 @@ async fn unless_closing<F: Future>(
         Poll::Pending
     })
     .await
-}
-
-#[derive(Default)]
-struct Lane {
-    next: u64,
-    held: BTreeMap<u64, (Vec<u8>, (Permits, Charge))>,
-}
-
-/// Writes replies in lane order until the connection closes, a write is
-/// not taken within `send_timeout`, or the connection is set closing.
-async fn write_loop<W: AsyncWrite + Unpin>(
-    mut writer: W,
-    mut replies: UnboundedReceiver<Outgoing>,
-    (send_timeout, outbound): (Duration, Arc<Outbound>),
-) {
-    let mut closing = outbound.closing();
-    let mut lanes: HashMap<u32, Lane> = HashMap::new();
-    let mut buffer = Vec::new();
-    let mut written: Vec<(Permits, Charge)> = Vec::new();
-    loop {
-        let Some(Some(first)) = unless_closing(async { replies.recv().await }, &mut closing).await
-        else {
-            return;
-        };
-        let mut ready = vec![first];
-        while let Ok(more) = replies.try_recv() {
-            ready.push(more);
-        }
-        for outgoing in ready {
-            let lane = lanes.entry(outgoing.lane).or_default();
-            lane.held
-                .insert(outgoing.order, (outgoing.frame, outgoing.held));
-            while let Some((frame, held)) = lane.held.remove(&lane.next) {
-                buffer.extend_from_slice(&frame);
-                written.push(held);
-                lane.next = lane.next.saturating_add(1);
-            }
-        }
-        if !buffer.is_empty() {
-            if !matches!(
-                timeout(send_timeout, writer.write_all(&buffer)).await,
-                Ok(Ok(()))
-            ) {
-                outbound.close();
-                return;
-            }
-            buffer.clear();
-        }
-        // The replies left: their requests' permits go back to the reader,
-        // their bytes to the outbound limits.
-        written.clear();
-    }
 }
 
 /// The connection's in-flight limits, and its share of the node's, as
@@ -300,6 +252,7 @@ where
         writer,
         replies,
         (guards.send_timeout, Arc::clone(&outbound)),
+        context.stop.clone(),
     ));
     let mut closing = outbound.closing();
     let mut orders: HashMap<u32, u64> = HashMap::new();

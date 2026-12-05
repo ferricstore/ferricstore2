@@ -1,6 +1,7 @@
 //! FSNP v1 sessions over TCP (ADR-011).
 //!
-//! [`serve`] accepts connections and runs each one as a task. A connection
+//! [`Server`] accepts connections and runs each one as a task, until it is
+//! stopped (ADR-033); [`serve`] until its listener fails. A connection
 //! reads frames, dispatches each to the queue service without waiting for
 //! it, and a writer task sends the replies. Replies on one lane leave in
 //! request order; lanes are independent. The service calls back after the
@@ -15,6 +16,7 @@ mod dispatch;
 mod exec;
 mod generic;
 mod pipeline;
+mod stop;
 mod tls;
 mod translate;
 
@@ -29,6 +31,7 @@ use tokio::sync::Semaphore;
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::Cancellation;
 
+pub use stop::Server;
 pub use tls::Tls;
 
 /// What the handshake tells clients about this server.
@@ -166,10 +169,11 @@ struct Shared {
     node: Arc<budget::Node>,
     clients: AtomicU64,
     limiter: Arc<auth::Limiter>,
+    stop: stop::Stop,
 }
 
 impl Shared {
-    fn new(service: Arc<dyn NodeService>, info: Arc<ServerInfo>) -> Arc<Self> {
+    fn new(service: Arc<dyn NodeService>, info: Arc<ServerInfo>, stop: stop::Stop) -> Arc<Self> {
         Arc::new(Self {
             slots: Arc::new(Semaphore::new(
                 usize::try_from(info.connections.max.max(1)).unwrap_or(1),
@@ -179,6 +183,7 @@ impl Shared {
             limiter: Arc::new(auth::Limiter::default()),
             service,
             info,
+            stop,
         })
     }
 
@@ -196,6 +201,7 @@ impl Shared {
             session: self.service.session(),
             peer,
             limiter: Arc::clone(&self.limiter),
+            stop: self.stop.clone(),
         }
     }
 }
@@ -209,7 +215,7 @@ pub async fn serve_listeners(
     service: Arc<dyn NodeService>,
     info: Arc<ServerInfo>,
 ) {
-    let shared = Shared::new(service, info);
+    let shared = Shared::new(service, info, stop::Stop::never());
     if let Some((secured, tls)) = tls {
         tokio::spawn(accept(secured, Some(tls), Arc::clone(&shared)));
     }
@@ -223,15 +229,18 @@ pub async fn serve(listener: TcpListener, service: Arc<dyn NodeService>, info: A
 }
 
 /// Takes `listener`'s connections, through `tls` when given, until it
-/// fails.
+/// fails or the server stops taking them, and then closes it.
 async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared>) {
+    let mut closing = Box::pin(shared.stop.clone().closing());
     loop {
         // At the limit the listener waits for a connection to close before
         // it takes the next (audit gap G67).
-        let Ok(slot) = Arc::clone(&shared.slots).acquire_owned().await else {
+        let slots = Arc::clone(&shared.slots);
+        let Some(Ok(slot)) = stop::until(slots.acquire_owned(), closing.as_mut()).await else {
             return;
         };
-        let Ok((stream, peer)) = listener.accept().await else {
+        let Some(Ok((stream, peer))) = stop::until(listener.accept(), closing.as_mut()).await
+        else {
             return;
         };
         // Small request and reply frames should leave at once.

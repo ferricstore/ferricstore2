@@ -30,6 +30,9 @@ pub(super) struct Context {
     pub(super) peer: std::net::IpAddr,
     /// Authentication attempts, shared by every connection.
     pub(super) limiter: Arc<super::auth::Limiter>,
+    /// The server's stop, which its connections tell their clients of
+    /// (ADR-033).
+    pub(super) stop: super::stop::Stop,
 }
 
 impl Context {

@@ -9,7 +9,9 @@
 //! port=<port> shards=<n>`, and ` tls_port=<port>` when it serves TLS. Its
 //! log goes to standard error (ADR-031). Started with `--stop-with-stdin
 //! true`, as an application starts it as its child, it stops once its
-//! standard input closes.
+//! standard input closes. Sent `SIGTERM` or `SIGINT`, it stops taking
+//! connections, tells its clients to go (`GOAWAY`), waits for them up to
+//! `--shutdown-grace-ms` and exits with status 0 (ADR-033).
 
 #![forbid(unsafe_code)]
 
@@ -19,15 +21,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use wf_api_tcp::session::{
-    ClientRules, Connections, Endpoint, InFlight, ServerInfo, Tls, serve_listeners,
-};
+use wf_api_tcp::session::{ClientRules, Connections, Endpoint, InFlight, Server, ServerInfo, Tls};
 use wf_application::commands::flow::NodeService;
 use wf_node::composition::{Admission, QueueNode, QueueNodeConfig, Replica};
 use wf_node::configuration::{self, Cluster, Local};
 use wf_node::settings;
-use wf_node::supervision::{health, lifeline};
+use wf_node::supervision::health;
+use wf_node::supervision::lifeline::{self, Stop};
 
 /// The node allocates on every request; mimalloc's per-thread free lists
 /// cost far less than the system allocator (ADR-015).
@@ -69,6 +71,8 @@ struct Options {
     client_clock: bool,
     /// Stop once standard input closes: a node an application started.
     stop_with_stdin: bool,
+    /// How long a node sent a stop signal waits for its clients to go.
+    shutdown_grace: Duration,
     /// The listener's guards and each connection's in-flight limits.
     limits: (Connections, InFlight),
     /// The TLS listener's settings, when TLS is on (ADR-028).
@@ -152,6 +156,9 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         threads: number(settings, "FERRICSTORE_THREADS")?,
         client_clock,
         stop_with_stdin,
+        shutdown_grace: Duration::from_millis(
+            number(settings, "FERRICSTORE_SHUTDOWN_GRACE_MS")?.unwrap_or(2_000),
+        ),
         limits: settings::connections(settings)?,
         tls: settings::tls(settings)?,
         access,
@@ -234,13 +241,16 @@ fn run(options: Options) -> Result<(), String> {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
+        // Not ready once the node stops, so a balancer sends it nothing new.
+        let serving = Arc::new(AtomicBool::new(true));
         if let Some(health_port) = options.health_port {
             let address = format!("{}:{health_port}", options.bind_host);
             let health = tokio::net::TcpListener::bind(&address)
                 .await
                 .map_err(|error| format!("{address}: {error}"))?;
-            let probed = Arc::clone(&node);
-            tokio::spawn(health::serve(health, Arc::new(move || probed.ready())));
+            let (probed, serving) = (Arc::clone(&node), Arc::clone(&serving));
+            let ready = move || serving.load(Ordering::Acquire) && probed.ready();
+            tokio::spawn(health::serve(health, Arc::new(ready)));
         }
         let secured = match (&options.tls, tls) {
             (Some(settings), Some(tls)) => {
@@ -272,13 +282,26 @@ fn run(options: Options) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         tracing::info!("serving on port {port}{tls_ready}, {shards} shards");
         let service: Arc<dyn NodeService> = Arc::clone(&node) as Arc<dyn NodeService>;
-        let server = tokio::spawn(serve_listeners(listener, secured, service, Arc::new(info)));
+        let server = Server::start(listener, secured, service, Arc::new(info));
         let stdin = options.stop_with_stdin.then(lifeline::watch_stdin);
-        let lost = stopped(node, stdin).await;
-        server.abort();
-        lost.map_or(Ok(()), |reason| {
-            Err(format!("{LOST} ({reason}); restart the node"))
-        })
+        let signals = lifeline::watch_signals()?;
+        let lost = || {
+            node.poisoned().then(|| {
+                node.lost()
+                    .unwrap_or_else(|| "no reason was kept".to_owned())
+            })
+        };
+        match lifeline::stopped(lost, stdin, signals).await {
+            Stop::Lost(reason) => Err(format!("{LOST} ({reason}); restart the node")),
+            Stop::InputClosed => Ok(()),
+            Stop::Signaled(_) => {
+                serving.store(false, Ordering::Release);
+                let grace = options.shutdown_grace;
+                let open = server.drain(grace).await;
+                tracing::info!("stopped with {open} connections still open");
+                Ok(())
+            }
+        }
     })
 }
 
@@ -306,27 +329,6 @@ fn open(options: &Options) -> Result<QueueNode, String> {
     };
     QueueNode::open_replicated(&options.data_dir, options.config, replica)
         .map_err(|error| error.to_string())
-}
-
-/// Waits for the node to stop: why, once a lost round stopped it
-/// (fail-stop, ADR-018); nothing once its standard input closed, when it
-/// was told to stop with it.
-async fn stopped(node: Arc<QueueNode>, stdin: Option<Arc<AtomicBool>>) -> Option<String> {
-    loop {
-        if node.poisoned() {
-            return Some(
-                node.lost()
-                    .unwrap_or_else(|| "no reason was kept".to_owned()),
-            );
-        }
-        if stdin
-            .as_ref()
-            .is_some_and(|closed| closed.load(Ordering::Acquire))
-        {
-            return None;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
 }
 
 /// The exit status of a node a lost round stopped, for its supervisor to

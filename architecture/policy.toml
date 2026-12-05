@@ -132,8 +132,9 @@ external_normal = [
   # ADR-015: the binary's global allocator.
   { name = "mimalloc", version = "=0.1.52", features = [], default_features = false },
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },
-  # ADR-018: the replicated group's runtime uses timers.
-  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  # ADR-018: the replicated group's runtime uses timers. ADR-033: the
+  # binary stops cleanly on SIGTERM and SIGINT.
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "signal", "sync", "time"], default_features = false },
   # ADR-031: the node's log, `OpenRaft`'s events among its lines.
   { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
   { name = "tracing-subscriber", version = "=0.3.23", features = ["fmt", "registry", "std"], default_features = false },

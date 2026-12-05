@@ -20,7 +20,7 @@ foldhash.workspace = true
 ring.workspace = true
 mimalloc.workspace = true
 # ADR-018: the replicated group's runtime uses timers.
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["signal", "time"] }
 sha2.workspace = true
 # ADR-031: the node's log.
 tracing.workspace = true

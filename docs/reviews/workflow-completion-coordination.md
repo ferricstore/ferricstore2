@@ -70858,3 +70858,52 @@ with_the_rest` guards the advance over partial writes and passed before and
 after. After: those pass, with the group log's tests (46), the architecture
 tests, wf-storage clippy and the panic ratchet. No format, thread or
 dependency change.
+
+### A node sent SIGTERM tells its clients to go, then stops (ADR-033, 5 Dec)
+
+Why: the user asked ("Yes", 5 Dec) after the v0.1.3 smoke showed the node
+exit with status 143 on `SIGTERM`: no handler, connections cut with
+requests in flight, `/health/ready` still 200 to the end.
+
+What it does, as Elixir's `prep_stop`:
+- `SIGTERM` or `SIGINT` (`supervision::lifeline::watch_signals`) marks the
+  node not ready, closes the listeners, and sends every open connection
+  `GOAWAY` (0x000A, lane 0, request 0) with Elixir's map: `reason`
+  `server_shutdown`, `grace_ms`, `reconnect` true.
+- Connections still answer what their clients send after `GOAWAY`.
+- The stop ends once every connection closed, or when
+  `--shutdown-grace-ms` (`FERRICSTORE_SHUTDOWN_GRACE_MS`, 2,000, Elixir's
+  `shutdown_grace_ms`) passed. Elixir sleeps the whole grace once any
+  connection is open.
+- Then the node exits with status 0.
+- New: `wf-api-tcp::session::Server` (`start`, `drain`); the connection's
+  writer moved to `connection/writer.rs`, and it sends the `GOAWAY`.
+- Tokio's `signal` feature for `wf-node` (policy; `signal-hook-registry`,
+  MIT/Apache-2.0, cargo-deny passes).
+- The embedded node's stop on a closed standard input is unchanged.
+
+Tests (RED first):
+- `wf-node`'s `process` tests:
+  - `a_node_sent_sigterm_tells_its_clients_to_go_and_exits_cleanly`
+    failed: no `GOAWAY` came before the stop.
+  - `a_node_whose_client_stays_exits_cleanly_once_its_grace_passed`
+    failed: `SIGINT` ended the process, wait status 2.
+- `wf-api-tcp`'s `session::stop` (3 tests) did not compile against main,
+  which had no `Server`. They check:
+  - the `GOAWAY` frame and its map;
+  - that no new connection is taken while the open one is still answered;
+  - an end as soon as the client went;
+  - a client that stays is waited for only the grace;
+  - an idle server stops at once.
+- `wf-architecture-tests` `only_the_node_takes_tokio_s_signal_handling` refuses Tokio's `signal` feature
+  in `wf-api-tcp` and `wf-consensus`.
+
+After: session tests 82, process tests 4, architecture tests, workspace
+clippy, fmt, the panic ratchet, cargo-deny and the docs build pass.
+
+Design review (AGENTS.md, done here, no independent review):
+- one new public type, `Server`;
+- one new setting;
+- one new dependency feature, reviewed in the policy;
+- no new thread: the signals are Tokio tasks on the node's runtime;
+- no format change.

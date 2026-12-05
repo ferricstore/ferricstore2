@@ -3,11 +3,14 @@
 //! input closes, which the operating system does however the process that
 //! started it ends, `kill -9` included, and the next node opens the same
 //! data directory at once. Not told to, it keeps running, as a node a
-//! service manager starts with no standard input must.
+//! service manager starts with no standard input must. A service manager
+//! stops it with `SIGTERM` (or `SIGINT`): it tells its clients to go
+//! (`GOAWAY`), waits for them up to its grace and exits cleanly (ADR-033).
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +37,15 @@ fn data_dir(tag: &str) -> TestResult<PathBuf> {
 /// Starts the node on a free port and waits for its `READY` line; standard
 /// input is a pipe this test holds.
 fn start(dir: &Path, stop_with_stdin: bool) -> TestResult<Child> {
+    launch(dir, stop_with_stdin, &[]).map(|(child, _)| child)
+}
+
+/// Starts the node with `settings` too, and the port it serves.
+fn launch(
+    dir: &Path,
+    stop_with_stdin: bool,
+    settings: &[(&str, &str)],
+) -> TestResult<(Child, u16)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
         .args(["--data-dir"])
         .arg(dir)
@@ -42,6 +54,7 @@ fn start(dir: &Path, stop_with_stdin: bool) -> TestResult<Child> {
             "FERRICSTORE_STOP_WITH_STDIN",
             if stop_with_stdin { "true" } else { "false" },
         )
+        .envs(settings.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -49,12 +62,16 @@ fn start(dir: &Path, stop_with_stdin: bool) -> TestResult<Child> {
     let stdout = child.stdout.take().ok_or("no standard output")?;
     let mut line = String::new();
     BufReader::new(stdout).read_line(&mut line)?;
-    if !line.starts_with("READY port=") {
+    let port = line
+        .strip_prefix("READY port=")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port| port.parse().ok());
+    let Some(port) = port else {
         let _killed = child.kill();
         let _waited = child.wait();
         return Err(format!("the node did not start: {line:?}").into());
-    }
-    Ok(child)
+    };
+    Ok((child, port))
 }
 
 /// The child's exit status once it exits within `limit`.
@@ -103,6 +120,86 @@ fn a_node_not_told_to_keeps_running_when_its_standard_input_closes() -> TestResu
     let status = exited_within(&mut node, Duration::from_secs(2))?;
     stop(node)?;
     assert_eq!(status, None, "exited after its standard input closed");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// Sends the child `signal` (`TERM`, `INT`) as a service manager does.
+fn signal(child: &Child, signal: &str) -> TestResult {
+    let status = Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg(child.id().to_string())
+        .status()?;
+    if !status.success() {
+        return Err(format!("kill -{signal} failed: {status}").into());
+    }
+    Ok(())
+}
+
+/// A client connected to `port` that the node answered a `PING` on.
+fn served(port: u16) -> TestResult<TcpStream> {
+    let mut client = TcpStream::connect(("127.0.0.1", port))?;
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut ping = b"FSNP\x01\x00".to_vec();
+    ping.extend_from_slice(&0_u32.to_be_bytes());
+    ping.extend_from_slice(&0x0003_u16.to_be_bytes());
+    ping.extend_from_slice(&1_u64.to_be_bytes());
+    ping.extend_from_slice(&0_u32.to_be_bytes());
+    client.write_all(&ping)?;
+    assert_eq!(next_opcode(&mut client)?, 0x0003);
+    Ok(client)
+}
+
+/// The opcode of the next frame the node sends `client`.
+fn next_opcode(client: &mut TcpStream) -> TestResult<u16> {
+    let mut header = [0_u8; 24];
+    client.read_exact(&mut header)?;
+    let field = |range: std::ops::Range<usize>| header.get(range).ok_or("short header");
+    let mut body = vec![0; usize::try_from(u32::from_be_bytes(field(20..24)?.try_into()?))?];
+    client.read_exact(&mut body)?;
+    Ok(u16::from_be_bytes(field(10..12)?.try_into()?))
+}
+
+#[test]
+fn a_node_sent_sigterm_tells_its_clients_to_go_and_exits_cleanly() -> TestResult {
+    let dir = data_dir("sigterm")?;
+    let (mut node, port) = launch(&dir, false, &[])?;
+    let mut client = served(port)?;
+    signal(&node, "TERM")?;
+    let goaway = next_opcode(&mut client);
+    drop(client);
+    let status = exited_within(&mut node, Duration::from_secs(10))?;
+    if status.is_none() {
+        stop(node)?;
+    }
+    assert_eq!(goaway.ok(), Some(0x000A), "no GOAWAY before the stop");
+    assert_eq!(
+        status.map(|status| status.success()),
+        Some(true),
+        "{status:?}"
+    );
+    // The data directory is free again: the next node opens it at once.
+    let next = start(&dir, false)?;
+    stop(next)?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_node_whose_client_stays_exits_cleanly_once_its_grace_passed() -> TestResult {
+    let dir = data_dir("grace")?;
+    let (mut node, port) = launch(&dir, false, &[("FERRICSTORE_SHUTDOWN_GRACE_MS", "300")])?;
+    let _client = served(port)?;
+    signal(&node, "INT")?;
+    let status = exited_within(&mut node, Duration::from_secs(10))?;
+    if status.is_none() {
+        stop(node)?;
+    }
+    assert_eq!(
+        status.map(|status| status.success()),
+        Some(true),
+        "{status:?}"
+    );
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

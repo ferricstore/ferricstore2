@@ -162,6 +162,16 @@ refused clients and failed sign-ins are logged at `debug`, as are
 `OpenRaft`'s warnings, which repeat ten times a second while a member is
 unreachable.
 
+## Stopping
+
+Stop the node with `SIGTERM` (or `SIGINT`). It answers `/health/ready` with
+503, stops taking connections, tells each client to go (`GOAWAY`, which the
+SDKs follow by finishing what they sent and reconnecting), waits until they
+have gone or `FERRICSTORE_SHUTDOWN_GRACE_MS` (`--shutdown-grace-ms`, 2000)
+passed, and exits with status 0. Nothing acknowledged is lost either way:
+a reply leaves only once its change is durable. Give the supervisor a stop
+timeout above the grace; Kubernetes' default of 30 s is.
+
 ## Users and AUTH
 
 Users are Elixir's ACL users, managed with `ACL SETUSER`, `DELUSER`,

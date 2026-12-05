@@ -36,6 +36,7 @@ mod no_reply;
 mod options;
 mod pipeline_rules;
 mod queue;
+mod stop;
 mod tls;
 mod topology;
 mod typed;
@@ -255,7 +256,7 @@ impl FlowService for Scripted {
 
 /// A running listener on an ephemeral port; dropping it stops the runtime.
 struct Running {
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
     address: SocketAddr,
 }
 
@@ -368,10 +369,7 @@ fn serving_as(
     let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let address = listener.local_addr()?;
     runtime.spawn(serve(listener, service, Arc::new(info(address.port()))));
-    Ok(Running {
-        _runtime: runtime,
-        address,
-    })
+    Ok(Running { runtime, address })
 }
 
 /// A blocking FSNP client.

@@ -17,6 +17,7 @@
 //! | `--retention-ms` | `FERRICSTORE_RETENTION_MS` | 7 days |
 //! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |
 //! | `--stop-with-stdin` | `FERRICSTORE_STOP_WITH_STDIN` | `false`; `true` stops the node once its standard input closes, for a node an application starts as its child (`supervision::lifeline`) |
+//! | `--shutdown-grace-ms` | `FERRICSTORE_SHUTDOWN_GRACE_MS` | `2000`, Elixir's `shutdown_grace_ms`: how long a node sent `SIGTERM` or `SIGINT` waits for its clients to go (ADR-033) |
 //! | `--max-new-backlog`, `--max-backlog` | `FERRICSTORE_MAX_NEW_BACKLOG`, `FERRICSTORE_MAX_BACKLOG` | ADR-017 |
 //! | `--max-connections` | `FERRICSTORE_MAX_CONNECTIONS` | `10000` (Elixir's `maxclients`) |
 //! | `--frame-timeout-ms`, `--idle-timeout-ms`, `--send-timeout-ms` | `FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS`, `FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS`, `FERRICSTORE_NATIVE_SEND_TIMEOUT_MS` | `15000`, `90000`, `15000` |
@@ -49,7 +50,7 @@ use wf_api_tcp::session::{Connections, InFlight};
 use crate::supervision::log::Level;
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 42] = [
+pub const FLAGS: [(&str, &str); 43] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -62,6 +63,7 @@ pub const FLAGS: [(&str, &str); 42] = [
     ("--retention-ms", "FERRICSTORE_RETENTION_MS"),
     ("--client-clock", "FERRICSTORE_CLIENT_CLOCK"),
     ("--stop-with-stdin", "FERRICSTORE_STOP_WITH_STDIN"),
+    ("--shutdown-grace-ms", "FERRICSTORE_SHUTDOWN_GRACE_MS"),
     ("--max-new-backlog", "FERRICSTORE_MAX_NEW_BACKLOG"),
     ("--max-backlog", "FERRICSTORE_MAX_BACKLOG"),
     ("--max-connections", "FERRICSTORE_MAX_CONNECTIONS"),

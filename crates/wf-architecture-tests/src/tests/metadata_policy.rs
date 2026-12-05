@@ -412,3 +412,31 @@ fn public_credit_shared_frame_type_does_not_allow_synchronization_effects() -> C
     }
     Ok(())
 }
+
+/// ADR-033: Tokio's signal handling is reviewed for the node binary's
+/// package alone; another runtime package that turns it on is refused.
+#[test]
+fn only_the_node_takes_tokio_s_signal_handling() -> CheckResult<()> {
+    let original = metadata()?;
+    for package in ["wf-api-tcp", "wf-consensus"] {
+        let mut changed = original.clone();
+        let edge = package_mut(&mut changed, package)?["dependencies"]
+            .as_array_mut()
+            .ok_or("missing dependencies")?
+            .iter_mut()
+            .find(|edge| edge["name"] == "tokio" && edge["kind"].is_null())
+            .ok_or("missing Tokio edge")?;
+        let features = edge["features"]
+            .as_array_mut()
+            .ok_or("missing Tokio features")?;
+        features.push(json!("signal"));
+        let findings = graph::check(&changed, &policy()?, &root()?)?;
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.contains(&format!("{package} -> tokio: unreviewed"))),
+            "{package} took Tokio's signal handling: {findings:?}"
+        );
+    }
+    Ok(())
+}
