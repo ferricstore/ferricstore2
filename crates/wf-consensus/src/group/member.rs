@@ -5,7 +5,8 @@
 //! member whose log lacks the mark that it votes asks the others what they
 //! hold before it votes, and a fresh group is formed by its lowest-numbered
 //! voter once every other member reports an empty log (`join`); its leader
-//! adds the replicas (`roles`, ADR-020).
+//! adds the replicas (`roles`, ADR-020). A leader told to stop hands
+//! leadership on first (ADR-034).
 
 mod fetch;
 mod watch;
@@ -18,6 +19,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -125,6 +127,9 @@ pub struct Member {
     group: (BTreeMap<u64, String>, u32, bool),
     /// Closed first as the member stops.
     stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
+    /// Set once the member is told to stop: as a leader, it hands
+    /// leadership on (ADR-034).
+    stepping: Arc<AtomicBool>,
 }
 
 /// A process's epoch: the wall clock in nanoseconds when it starts, so a
@@ -257,8 +262,13 @@ impl Member {
         };
         let listed = peers.keys().copied().collect();
         let group = (peers.clone(), max_frame_bytes, voter);
+        let stepping = Arc::new(AtomicBool::new(false));
         let tasks = vec![
-            runtime.spawn(roles::keep(raft.clone(), listed, id)),
+            runtime.spawn(roles::keep(
+                raft.clone(),
+                listed,
+                (id, Arc::clone(&stepping)),
+            )),
             runtime.spawn(snapshots(
                 (raft.clone(), bridge),
                 (peers.clone(), own, max_frame_bytes),
@@ -283,6 +293,7 @@ impl Member {
                 reader,
                 group,
                 stores: closing,
+                stepping,
             },
             proposer,
         ))
@@ -338,6 +349,17 @@ impl Member {
         self.runtime.spawn(async move {
             done(roles::asked(&raft, (own, &peers, limit), (member, role)).await);
         });
+    }
+
+    /// Tells the member it stops (ADR-034): as a leader, once every entry
+    /// it appended is committed, it hands leadership to the most
+    /// up-to-date voter. The member that leads then, once one other than
+    /// this one does within `wait`; blocks until then. The node stops
+    /// taking writes before it calls this, so no round is refused.
+    #[must_use]
+    pub fn hand_over(&self, wait: Duration) -> Option<u64> {
+        self.stepping.store(true, Ordering::Release);
+        roles::handed(&self.raft, self.id, wait)
     }
 
     /// Stops the member: its Raft, listener, proposer and watcher. Its log

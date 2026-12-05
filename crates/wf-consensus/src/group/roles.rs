@@ -3,9 +3,12 @@
 //! committed entry but never vote. The voters form a group (`join`); its
 //! leader then adds every other listed member as a learner, and changes
 //! one member's role at a time when asked, which needs no joint
-//! configuration.
+//! configuration. A leader that is stopping, or that no longer votes,
+//! hands leadership to the most up-to-date voter (ADR-034).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
@@ -203,6 +206,10 @@ where
 /// append.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 
+/// How often a stopping member looks, so it hands leadership on soon
+/// after its last round is committed (ADR-034).
+const LOOK_STOPPING: Duration = Duration::from_millis(20);
+
 /// How long a leader waits for a hand-off it asked for before it asks
 /// again.
 const HAND_AGAIN: Duration = Duration::from_millis(500);
@@ -213,13 +220,17 @@ const SETTLED: Duration = Duration::from_millis(200);
 
 /// What a leader still owes its group: the listed members missing from
 /// the membership, and the voter to hand leadership to when it leads
-/// without voting. `OpenRaft` steps down only a leader removed from the
+/// without voting or is `stopping` (ADR-034). `OpenRaft` steps down only a leader removed from the
 /// membership; one demoted, and so kept as a learner, would lead on, so it
 /// hands leadership to the most up-to-date voter once its demotion is
 /// committed and so is every entry it appended (its machine stopped taking
 /// writes when it was demoted, so a round it decided is not lost). Nothing
 /// while member `own` does not lead.
-fn owed<SM>(raft: &Raft<Config, SM>, listed: &BTreeSet<u64>, own: u64) -> (Vec<u64>, Option<u64>)
+fn owed<SM>(
+    raft: &Raft<Config, SM>,
+    listed: &BTreeSet<u64>,
+    (own, stopping): (u64, bool),
+) -> (Vec<u64>, Option<u64>)
 where
     SM: RaftStateMachine<Config>,
 {
@@ -236,14 +247,17 @@ where
         .collect();
     let committed = metrics.committed_membership_config == metrics.membership_config
         && metrics.cluster_committed.map(|log_id| log_id.index) == metrics.last_log_index;
-    let hand_to = if committed && held(&metrics, own) != Some(Role::Voter) {
+    let hand_to = if committed && (stopping || held(&metrics, own) != Some(Role::Voter)) {
         let matched = |voter: &u64| {
             metrics
                 .replication
                 .as_ref()
                 .and_then(|replication| replication.get(voter).copied().flatten())
         };
-        membership.voter_ids().max_by_key(matched)
+        membership
+            .voter_ids()
+            .filter(|voter| *voter != own)
+            .max_by_key(matched)
     } else {
         None
     };
@@ -254,10 +268,14 @@ where
 /// the membership as a learner (one that started late, or one a leader
 /// elected before it added it left out: the voters formed the group, so a
 /// missing member is a replica), and hands leadership on when it leads
-/// without voting ([`owed`]). Looks every [`LOOK_EVERY`]; returns once
+/// without voting or once it is `stopping` ([`owed`]). Looks every
+/// [`LOOK_EVERY`], every [`LOOK_STOPPING`] once stopping; returns once
 /// `raft` stops.
-pub(super) async fn keep<SM>(raft: Raft<Config, SM>, listed: BTreeSet<u64>, own: u64)
-where
+pub(super) async fn keep<SM>(
+    raft: Raft<Config, SM>,
+    listed: BTreeSet<u64>,
+    (own, stopping): (u64, Arc<AtomicBool>),
+) where
     SM: RaftStateMachine<Config>,
 {
     // Since when every entry was committed while this member led without
@@ -269,11 +287,12 @@ where
     // asked again on every look while it is under way.
     let mut handed: Option<Instant> = None;
     loop {
-        tokio::time::sleep(LOOK_EVERY).await;
+        let stops = stopping.load(Ordering::Acquire);
+        tokio::time::sleep(if stops { LOOK_STOPPING } else { LOOK_EVERY }).await;
         if raft.metrics().borrow_watched().running_state.is_err() {
             return;
         }
-        let (missing, hand_to) = owed(&raft, &listed, own);
+        let (missing, hand_to) = owed(&raft, &listed, (own, stops));
         for member in missing {
             // Refused while a change is still being committed, or before
             // this leader committed an entry of its own term: looked at
@@ -289,5 +308,24 @@ where
                 return;
             }
         }
+    }
+}
+
+/// The member that leads once one other than `own` does, within `wait`;
+/// `None` when none did.
+pub(super) fn handed<SM>(raft: &Raft<Config, SM>, own: u64, wait: Duration) -> Option<u64>
+where
+    SM: RaftStateMachine<Config>,
+{
+    let until = Instant::now().checked_add(wait)?;
+    loop {
+        let leader = raft.metrics().borrow_watched().current_leader;
+        if leader.is_some_and(|leader| leader != own) {
+            return leader;
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }

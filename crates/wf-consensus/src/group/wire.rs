@@ -19,7 +19,8 @@
 //! length, its bytes following as for kind `4`. Kind `8` asks the leader
 //! for its read index; its answer is `8` and the index. Kind `9` asks the
 //! leader to give a member a role (ADR-020): the member's id and `1` for
-//! voter or `0` for replica; its answer is `9`. A vote is its term, node
+//! voter or `0` for replica; its answer is `9`. Kind `10` asks a member to
+//! take over leadership (ADR-034, `transfer`). A vote is its term, node
 //! and committed byte; an optional log id is a presence byte and the id's
 //! term, node and index; an entry is its id, its payload length and payload
 //! (`codec::encode`). Conflict hints are not sent; they are optional.
@@ -29,12 +30,14 @@ mod reader;
 mod recipient;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 use std::io;
 use std::sync::Arc;
 
 use openraft::raft::{
-    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
 
@@ -74,6 +77,8 @@ pub(crate) enum Request {
     ReadIndex,
     /// Gives member `.0` role `.1`, asked of the leader (ADR-020).
     Change(u64, Role),
+    /// Asks a member to take over leadership (ADR-034).
+    TransferLeader(TransferLeaderRequest<Config>),
 }
 
 /// What a member holds: its last log index and the term it knows, and the
@@ -107,6 +112,8 @@ pub(crate) enum Response {
     ReadIndex(u64),
     /// To a role change: committed.
     Changed,
+    /// To a hand-over of leadership.
+    Transferred(TransferLeaderResponse<Config>),
 }
 
 fn invalid() -> io::Error {
@@ -191,6 +198,10 @@ pub(crate) fn encode_request(recipient: Recipient, request: &Request) -> io::Res
                 put_u64(&mut out, *part);
             }
         }
+        Request::TransferLeader(transfer) => {
+            out.push(10);
+            transfer::put_request(&mut out, transfer);
+        }
         Request::Vote(vote) | Request::PreVote(vote) => {
             out.push(if matches!(request, Request::Vote(_)) {
                 2
@@ -261,6 +272,10 @@ pub(crate) fn encode_response(response: &Response) -> io::Result<Vec<u8>> {
             put_u64(&mut out, *index);
         }
         Response::Changed => out.push(9),
+        Response::Transferred(transferred) => {
+            out.push(10);
+            transfer::put_response(&mut out, transferred);
+        }
     }
     Ok(out)
 }
@@ -316,6 +331,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
             }
             Request::Newest { after, upto, held }
         }
+        10 => Request::TransferLeader(transfer::read_request(&mut reader)?),
         kind @ (2 | 3) => {
             let vote = VoteRequest::new(reader.vote()?, reader.log_id()?);
             if kind == 2 {
@@ -374,6 +390,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
         }),
         8 => Response::ReadIndex(reader.u64()?),
         9 => Response::Changed,
+        10 => Response::Transferred(transfer::read_response(&mut reader)?),
         _ => return Err(invalid()),
     };
     reader.done(response)

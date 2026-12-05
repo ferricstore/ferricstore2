@@ -12,7 +12,8 @@ use std::time::Duration;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError};
 use openraft::network::{RPCOption, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::{OptionalSend, Snapshot};
@@ -168,6 +169,20 @@ impl RaftNetworkV2<Config> for Link {
         let body = self.encode(&Request::PreVote(rpc))?;
         match self.call(&body, None, option.hard_ttl()).await? {
             Response::Vote(vote) => Ok(vote),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// A leader handing on asks the member it chose, and tells the others
+    /// (ADR-034).
+    async fn transfer_leader(
+        &mut self,
+        rpc: TransferLeaderRequest<Config>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<Config>, RPCError<Config>> {
+        let body = self.encode(&Request::TransferLeader(rpc))?;
+        match self.call(&body, None, option.hard_ttl()).await? {
+            Response::Transferred(transferred) => Ok(transferred),
             _ => Err(mismatched()),
         }
     }

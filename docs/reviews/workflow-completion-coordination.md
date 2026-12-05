@@ -70907,3 +70907,61 @@ Design review (AGENTS.md, done here, no independent review):
 - one new dependency feature, reviewed in the policy;
 - no new thread: the signals are Tokio tasks on the node's runtime;
 - no format change.
+
+### A leader told to stop hands leadership on first (ADR-034, 5 Dec)
+
+Why: the user asked how this node's Raft compares with other products. A
+planned stop that hands leadership on first was the one gap: etcd,
+`CockroachDB`, Redpanda, `YugabyteDB`, `MongoDB` and `KRaft` all do it. The
+user said "Yes let's go".
+
+Found on the way: `Link` never implemented `OpenRaft`'s `transfer_leader`
+RPC, and `OpenRaft`'s default answers "not implemented".
+- Every hand-off fell back to the leader stepping down after an election
+  timeout.
+- That includes ADR-020's hand-off by a leader demoted to replica.
+- A first build of this change was therefore slower than a plain stop:
+  1.7–2.0 s against 1.53–1.84 s.
+
+What it does:
+- Wire kind `10` (`wire::transfer`) carries the request and its three
+  answers. `Link::transfer_leader` sends it; the member server passes it to
+  `Raft::handle_transfer_leader`. A member that may have lost its log
+  refuses it, as it refuses votes.
+- `QueueNode::hand_over(wait)`:
+  - the shards stop deciding client requests (a new role, `STOPPING`, that
+    a later promotion does not undo) and go quiet;
+  - `Member::hand_over` marks the member stopping;
+  - `roles::keep` looks every 20 ms. Once everything appended has been
+    committed for 200 ms, it hands leadership to the most up-to-date other
+    voter;
+  - it returns the new leader once one other than this member leads.
+- The binary calls it on a stop signal, before ADR-033's drain.
+
+Tests (RED first):
+- `peer::a_member_answers_a_transfer_request` failed with "Unreachable:
+  transfer_leader not implemented".
+- `queue_node::replica_handover` did not compile against main (no
+  `hand_over`). It has 2 tests:
+  - a leader written to throughout its hand-off loses no round, refuses
+    only with `reroute`, and keeps every acknowledged write on the new
+    leader;
+  - a follower hands nothing on (it returns its leader), and neither does
+    a lone node (`None`).
+- `wire::a_hand_over_and_its_answers_read_back_as_sent`.
+
+Measured, three members over loopback, five runs each:
+
+| Stop | Leadership moved | New leader's first write |
+|---|---|---|
+| Drop the leader | — | 1.53–1.84 s |
+| Hand-over | 280–292 ms | 289–301 ms |
+
+After: `wf-consensus` tests 37, the node's replica tests 31, process tests
+4, workspace clippy, the architecture tests and the panic ratchet pass.
+
+Design review (AGENTS.md, done here, no independent review):
+- one new wire kind, which old members refuse as malformed, so a mixed
+  group falls back to an election as before;
+- one new public method each on `QueueNode` and `Member`;
+- no new thread, dependency or setting.

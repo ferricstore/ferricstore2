@@ -192,10 +192,15 @@ where
                 .map_or_else(|error| failed(&error), Response::Append)
         }
         // A member that may have lost its log gives no vote (ADR-019): the
-        // candidate counts it as unreachable.
-        Request::Vote(_) | Request::PreVote(_) if !ballot.votes() => {
+        // candidate counts it as unreachable. Nor does it take over
+        // leadership, which needs its own vote (ADR-034).
+        Request::Vote(_) | Request::PreVote(_) | Request::TransferLeader(_) if !ballot.votes() => {
             Response::Failed(NOT_VOTING.to_owned())
         }
+        Request::TransferLeader(transfer) => raft
+            .handle_transfer_leader(transfer)
+            .await
+            .map_or_else(|error| failed(&error), Response::Transferred),
         Request::Vote(vote) => raft
             .vote(vote)
             .await

@@ -165,7 +165,8 @@ unreachable.
 ## Stopping
 
 Stop the node with `SIGTERM` (or `SIGINT`). It answers `/health/ready` with
-503, stops taking connections, tells each client to go (`GOAWAY`, which the
+503; a group's leader hands leadership to another member first (about
+0.3 s, no election), and the node then stops taking connections, tells each client to go (`GOAWAY`, which the
 SDKs follow by finishing what they sent and reconnecting), waits until they
 have gone or `FERRICSTORE_SHUTDOWN_GRACE_MS` (`--shutdown-grace-ms`, 2000)
 passed, and exits with status 0. Nothing acknowledged is lost either way:

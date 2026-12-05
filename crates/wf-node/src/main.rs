@@ -11,7 +11,8 @@
 //! true`, as an application starts it as its child, it stops once its
 //! standard input closes. Sent `SIGTERM` or `SIGINT`, it stops taking
 //! connections, tells its clients to go (`GOAWAY`), waits for them up to
-//! `--shutdown-grace-ms` and exits with status 0 (ADR-033).
+//! `--shutdown-grace-ms` and exits with status 0 (ADR-033); a group's
+//! leader first hands leadership on (ADR-034).
 
 #![forbid(unsafe_code)]
 
@@ -296,7 +297,10 @@ fn run(options: Options) -> Result<(), String> {
             Stop::InputClosed => Ok(()),
             Stop::Signaled(_) => {
                 serving.store(false, Ordering::Release);
-                let grace = options.shutdown_grace;
+                // A leader hands leadership on first, so its group elects no
+                // one (ADR-034); its clients are sent to the new leader.
+                let (stepping, grace) = (Arc::clone(&node), options.shutdown_grace);
+                let _leads = tokio::task::spawn_blocking(move || stepping.hand_over(grace)).await;
                 let open = server.drain(grace).await;
                 tracing::info!("stopped with {open} connections still open");
                 Ok(())

@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use openraft::impls::{Entry, EntryPayload, Membership, Vote};
-use openraft::raft::{AppendEntriesRequest, AppendError, VoteRequest, VoteResponse};
+use openraft::raft::{
+    AppendEntriesRequest, AppendError, TransferLeaderError, TransferLeaderRequest, VoteRequest,
+    VoteResponse,
+};
 use openraft::type_config::alias::SnapshotOf;
 use openraft::{Snapshot, SnapshotMeta, StoredMembership};
 use wf_ports::consensus::log::EntryId;
@@ -279,4 +282,38 @@ fn an_append_larger_than_a_frame_goes_in_parts_that_follow_each_other() {
             .ok(),
         Some(1)
     );
+}
+
+/// A request to take over leadership and each answer read back as sent
+/// (ADR-034).
+#[test]
+fn a_hand_over_and_its_answers_read_back_as_sent() -> std::io::Result<()> {
+    let recipient = Recipient {
+        group: 7,
+        member: 2,
+    };
+    for last in [None, Some(codec::log_id(id(3, 9)))] {
+        let request = TransferLeaderRequest::new(Vote::new_committed(3, 1), 2, last);
+        let bytes = encode_request(recipient, &Request::TransferLeader(request.clone()))?;
+        let (to, read) = decode_request(&bytes)?;
+        assert_eq!(to, recipient);
+        assert!(matches!(read, Request::TransferLeader(read) if read == request));
+    }
+    let answers = [
+        Ok(()),
+        Err(TransferLeaderError::VoteChanged {
+            expected: Vote::new_committed(3, 1),
+            actual: Vote::new(4, 3),
+        }),
+        Err(TransferLeaderError::LogNotFlushed {
+            expected: Some(codec::log_id(id(3, 9))),
+            actual: None,
+        }),
+    ];
+    for answer in answers {
+        let bytes = encode_response(&Response::Transferred(answer.clone()))?;
+        let read = decode_response(&bytes)?;
+        assert!(matches!(read, Response::Transferred(read) if read == answer));
+    }
+    Ok(())
 }

@@ -92,6 +92,29 @@ pub(super) struct Replicas {
     pub(super) role: Role,
 }
 
+impl Replicas {
+    /// The node stops (ADR-034): its shards decide no more client requests
+    /// and go quiet, as on a demotion, and are not promoted again.
+    pub(super) fn stop_serving(&self) {
+        self.role.stop();
+        quiet(&self.router);
+    }
+}
+
+/// Tells every shard to go quiet: it stops its timers and leases.
+fn quiet(router: &Weak<Router>) {
+    if let Some(router) = router.upgrade() {
+        for index in 0..router.shards.len() {
+            router.send(
+                index,
+                Request::Quiet {
+                    done: Box::new(drop),
+                },
+            );
+        }
+    }
+}
+
 /// A committed round's changes, by shard.
 fn changes(router: &Router, proposals: &[Arc<[u8]>]) -> Option<Vec<Vec<Logged>>> {
     let mut per_shard: Vec<Vec<Logged>> = (0..router.shards.len()).map(|_| Vec::new()).collect();
@@ -179,16 +202,7 @@ impl ReplicatedMachine for Replicas {
             return;
         }
         self.role.follow();
-        if let Some(router) = self.router.upgrade() {
-            for index in 0..router.shards.len() {
-                router.send(
-                    index,
-                    Request::Quiet {
-                        done: Box::new(drop),
-                    },
-                );
-            }
-        }
+        quiet(&self.router);
     }
 }
 

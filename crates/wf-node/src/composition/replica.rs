@@ -59,6 +59,8 @@ pub(crate) struct Group {
     runtime: Option<tokio::runtime::Runtime>,
     /// Why the first lost round was lost.
     lost: Arc<OnceLock<String>>,
+    /// The node as the group's machine.
+    machine: Arc<machine::Replicas>,
 }
 
 impl Group {
@@ -161,6 +163,7 @@ impl QueueNode {
             router: Arc::downgrade(&started.router),
             role,
         });
+        let replicas = Arc::clone(&machine);
         // Named for its member, so an event says which member emitted it.
         let runtime =
             supervision::runtime(&format!("wf-group-{}", replica.id)).ok_or(NodeError::Thread)?;
@@ -205,8 +208,22 @@ impl QueueNode {
                 member: Some(member),
                 runtime: Some(runtime),
                 lost,
+                machine: replicas,
             }),
         })
+    }
+
+    /// Hands leadership on before the node stops (ADR-034): its shards
+    /// decide no more client requests, which go to the leader instead, and
+    /// as its group's leader it hands leadership to the most up-to-date
+    /// voter once every round it decided is committed. The member that
+    /// leads then, once one other than this node does within `wait`;
+    /// `None` for a node that is not replicated. Blocks until then.
+    #[must_use]
+    pub fn hand_over(&self, wait: std::time::Duration) -> Option<u64> {
+        let group = self.group.as_ref()?;
+        group.machine.stop_serving();
+        group.member.as_ref()?.hand_over(wait)
     }
 
     /// The member that leads this node's group, as this member knows it;

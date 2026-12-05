@@ -56,6 +56,7 @@ mod reclaim;
 mod replica;
 mod replica_big_values;
 mod replica_frames;
+mod replica_handover;
 mod replica_lease;
 mod replica_parts;
 mod replica_reads;

@@ -3,6 +3,8 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use openraft::network::{RPCOption, RaftNetworkV2};
+use openraft::raft::TransferLeaderRequest;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, SnapshotMeta, SnapshotPolicy, StoredMembership};
 use tokio::net::{TcpListener, TcpStream};
@@ -316,6 +318,27 @@ fn a_leader_answers_a_read_index_request() -> TestResult {
         let mut link = Link::to(served.address.clone(), served.own, LIMIT);
         let index = read_index(&mut link, Duration::from_secs(5)).await?;
         assert!(index >= applied);
+        served.stop().await
+    })
+}
+
+/// A member answers a leader's request to hand leadership on (ADR-034):
+/// `OpenRaft`'s default network refused every one as not implemented, so
+/// a leader handing on waited out an election timeout instead.
+#[test]
+fn a_member_answers_a_transfer_request() -> TestResult {
+    let root = Root::new();
+    runtime()?.block_on(async {
+        let served = served(&root).await?;
+        served.snapshot().await?;
+        let mut link = Link::to(served.address.clone(), served.own, LIMIT);
+        // For another member: this one only takes note.
+        let from = openraft::impls::Vote::new_committed(0, 2);
+        let request = TransferLeaderRequest::<Config>::new(from, 2, None);
+        let answer = link
+            .transfer_leader(request, RPCOption::new(Duration::from_secs(5)))
+            .await?;
+        assert_eq!(answer, Ok(()));
         served.stop().await
     })
 }
