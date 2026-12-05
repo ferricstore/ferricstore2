@@ -9,10 +9,12 @@ use std::sync::Arc;
 use super::{ColdStore, ColdWriter, Location};
 
 /// Images to write for one shard round, with the hour of removal each
-/// Flow's file is chosen by, and where the locations go once durable.
+/// Flow's file is chosen by, and where the locations go once durable. An
+/// image is shared, so the shard that sent it can tell whether what it
+/// holds is still exactly those bytes when the answer comes.
 pub struct ColdBatch {
     /// Removal hour and image, in order.
-    pub images: Vec<(u64, Vec<u8>)>,
+    pub images: Vec<(u64, Arc<Vec<u8>>)>,
     /// Called once with the images' locations, in order, after they are
     /// durable; or with the error that stopped them.
     pub done: Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>,

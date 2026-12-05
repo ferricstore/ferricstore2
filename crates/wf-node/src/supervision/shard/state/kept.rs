@@ -17,7 +17,7 @@ use std::sync::Arc;
 use wf_application::commands::flow::record::{Retained, RetainedKey, StoredValue, ValueFiles};
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowStatus;
-use wf_storage::cold::{ColdBatch, ColdStore, Location, checksum};
+use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use super::super::image::StoredEntry;
 use super::cold::Answer;
@@ -37,8 +37,8 @@ const VALUES: u64 = u64::MAX;
 pub(super) struct Moved {
     key: Key,
     kept: RetainedKey,
-    /// The CRC32 of the bytes written, to find the same version.
-    check: u32,
+    /// The bytes written, to find exactly the same version.
+    bytes: Arc<Vec<u8>>,
     location: Option<Location>,
 }
 
@@ -116,8 +116,9 @@ impl ShardState {
                 continue;
             }
             for (kept, bytes) in resident {
-                images.push((VALUES, bytes.to_vec()));
-                moving.push((Arc::clone(&key), kept.clone(), checksum(bytes)));
+                let bytes = Arc::new(bytes.to_vec());
+                images.push((VALUES, Arc::clone(&bytes)));
+                moving.push((Arc::clone(&key), kept.clone(), bytes));
             }
         }
         if images.is_empty() {
@@ -139,10 +140,10 @@ impl ShardState {
                 let mut locations = result.map(Vec::into_iter).ok();
                 let moved = moving
                     .into_iter()
-                    .map(|(key, kept, check)| Moved {
+                    .map(|(key, kept, bytes)| Moved {
                         key,
                         kept,
-                        check,
+                        bytes,
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
@@ -169,7 +170,7 @@ impl ShardState {
             };
             let same = |version: &Retained| {
                 matches!(version, Retained::Bytes(bytes)
-                    if checksum(bytes) == moved.check
+                    if *bytes == *moved.bytes
                         && u32::try_from(bytes.len()) == Ok(location.length))
             };
             match version {

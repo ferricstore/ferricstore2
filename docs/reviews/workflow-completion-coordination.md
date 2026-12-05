@@ -70721,3 +70721,34 @@ A restart now takes less memory than the run that wrote the data, and the
 log tail is a small part of it. The older peak came before snapshots were
 streamed (27 Nov) and the finished-Flow index shrank (ADR-026). Not taken.
 
+### Values on their way to disk are told apart by their bytes (5 Dec)
+
+A review nit from PR #1 (big values on disk, ADR-029): when the cold
+writer answered, the shard checked that the Flow still held the value it
+sent by comparing a CRC32 and the length. A value changed meanwhile, to
+other bytes of the same length and CRC32, was placed: the Flow then
+pointed at the old bytes on disk and read them back. Kept versions
+(ADR-016 phase D) did the same. The record's version, suggested in the
+nit, would be exact but too strict: claims and lease extensions change it
+without touching values, so busy Flows' values would never be placed.
+
+Fix: `ColdBatch` images are shared (`Arc<Vec<u8>>`), so the shard keeps
+the bytes it sent without a second copy and compares them when the
+answer comes. Test (RED first):
+`a_value_changed_on_its_way_to_disk_is_not_placed_even_with_its_old_checksum`
+forges a same-length, same-CRC32 value by patching four bytes, gives it to
+the Flow as an after-image while the old one is on its way, and expects
+the new bytes still held after the answer.
+
+### A session whose user changed closes within a second (5 Dec)
+
+ADR-030 step 1 left a gap: a session closed at its next frame after its
+user's credentials changed, where Elixir pushes the close at once. That
+was more than idleness: a blocking claim waiting on a revoked user's
+connection could still answer it with Flows. A connection waiting for its
+next frame now checks its session every second (`SESSION_CHECK`; the idle
+timeout keeps its meaning), and closes once it no longer holds. Closing
+cancels its waiting claims. Test (RED first):
+`an_idle_session_closes_once_its_user_s_credentials_change` waits up to
+2 s for the close with no frame sent.
+

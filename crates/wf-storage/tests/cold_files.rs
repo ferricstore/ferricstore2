@@ -196,7 +196,9 @@ fn a_file_filled_within_one_writer_round_keeps_its_images() -> TestResult {
     let store = ColdStore::open(&path)?;
     let queue = ColdQueue::spawn_sized(&store, 16)?;
     let (sender, receiver) = std::sync::mpsc::channel();
-    let images: Vec<(u64, Vec<u8>)> = (1..=3_u8).map(|byte| (u64::MAX, vec![byte; 32])).collect();
+    let images: Vec<(u64, std::sync::Arc<Vec<u8>>)> = (1..=3_u8)
+        .map(|byte| (u64::MAX, std::sync::Arc::new(vec![byte; 32])))
+        .collect();
     queue.send(ColdBatch {
         images: images.clone(),
         done: Box::new(move |located| drop(sender.send(located))),
@@ -204,7 +206,7 @@ fn a_file_filled_within_one_writer_round_keeps_its_images() -> TestResult {
     let locations = receiver.recv()??;
     assert_eq!(locations.len(), 3);
     for (location, (_, image)) in locations.iter().zip(&images) {
-        assert_eq!(&store.read(*location)?, image, "{location:?}");
+        assert_eq!(&store.read(*location)?, &**image, "{location:?}");
     }
     Ok(())
 }

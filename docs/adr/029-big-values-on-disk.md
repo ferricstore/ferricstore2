@@ -143,3 +143,13 @@ either arm's spread). Idle after 1.6M Flows (`mem.sh`): footprint 908 and
 844 MB against 850 and 861. A Flow's fields grow by one pointer for the
 holds; its record not at all (both checked by tests). macOS only; the
 change is platform independent.
+
+Amendment (5 Dec): a value on its way to disk is placed only when the Flow
+still holds exactly the bytes written. The writer and the shard share
+those bytes until the shard settles the answer, and the shard compares
+them, where a CRC32 of the bytes was compared before. A value changed
+meanwhile to other bytes of the same length and CRC32 was placed, and
+the Flow read back its old bytes. Kept versions (ADR-016) are checked the
+same way. The shared bytes live from the write until the shard settles,
+within the 64 MiB a shard sends at once.
+

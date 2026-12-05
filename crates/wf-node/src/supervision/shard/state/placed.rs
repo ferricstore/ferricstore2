@@ -25,7 +25,7 @@ use wf_application::commands::flow::record::{
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::{FlowValue, OnDisk, ValueSlot, WorkflowRecord, WorkflowStatus};
-use wf_storage::cold::{ColdBatch, Location, checksum};
+use wf_storage::cold::{ColdBatch, Location};
 
 use super::cold::Answer;
 use super::records::{Placed, PlacedMut};
@@ -47,9 +47,9 @@ const MAX_SENDING: usize = 64 * 1024 * 1024;
 pub(super) struct Moving {
     key: Key,
     slot: ValueSlot,
-    /// The CRC32 of the bytes written, to find the same value.
-    check: u32,
-    length: usize,
+    /// The bytes written, to find exactly the same value: a checksum told
+    /// other bytes of the same length and CRC32 for it.
+    bytes: Arc<Vec<u8>>,
     location: Option<Location>,
 }
 
@@ -157,7 +157,7 @@ fn put_on_disk(
 ) -> bool {
     let placed = entry
         .record
-        .put_on_disk(moved.slot, place, |bytes| checksum(bytes) == moved.check);
+        .put_on_disk(moved.slot, place, |bytes| bytes == moved.bytes.as_slice());
     if placed {
         let (stored, defaults) = hold();
         entry
@@ -222,8 +222,9 @@ impl ShardState {
             for (slot, bytes) in unsent(&entry.record, sent) {
                 mark(&mut sent, slot, true);
                 placing.sending = placing.sending.saturating_add(bytes.len());
-                images.push((VALUES, bytes.to_vec()));
-                moving.push((Arc::clone(&key), slot, checksum(bytes), bytes.len()));
+                let bytes = Arc::new(bytes.to_vec());
+                images.push((VALUES, Arc::clone(&bytes)));
+                moving.push((Arc::clone(&key), slot, bytes));
             }
             if sent.iter().any(|sent| *sent) {
                 placing.sent.insert(key, sent);
@@ -241,11 +242,10 @@ impl ShardState {
                 let mut locations = result.map(Vec::into_iter).ok();
                 let moved = moving
                     .into_iter()
-                    .map(|(key, slot, check, length)| Moving {
+                    .map(|(key, slot, bytes)| Moving {
                         key,
                         slot,
-                        check,
-                        length,
+                        bytes,
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
@@ -286,7 +286,7 @@ impl ShardState {
     /// A value handed to the writer is no longer on its way.
     fn answered_placed(&mut self, moved: &Moving) {
         let placing = &mut self.cold.placing;
-        placing.sending = placing.sending.saturating_sub(moved.length);
+        placing.sending = placing.sending.saturating_sub(moved.bytes.len());
         let Some(sent) = placing.sent.get_mut(&moved.key) else {
             return;
         };

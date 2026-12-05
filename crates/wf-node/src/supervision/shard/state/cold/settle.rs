@@ -10,6 +10,10 @@ use super::super::records::Placed;
 use super::super::{Key, ShardState};
 use super::{Answer, HOUR_MS, Slot, values};
 
+/// A finished Flow's image for the writer (its removal hour and bytes),
+/// its version and its removal time.
+type Encoded = ((u64, std::sync::Arc<Vec<u8>>), u64, u64);
+
 /// A durable image of a Flow that finished, as the writer thread answers.
 pub(in super::super) struct Ack {
     key: Key,
@@ -95,7 +99,7 @@ impl ShardState {
         }
     }
 
-    fn encode_cold(&self, key: &Key) -> Option<((u64, Vec<u8>), u64, u64)> {
+    fn encode_cold(&self, key: &Key) -> Option<Encoded> {
         let Some(Placed::Hot(entry)) = self.records.get(&**key) else {
             return None;
         };
@@ -105,7 +109,11 @@ impl ShardState {
         }
         let (removal, _) = self.removal_slot(entry)?;
         let bytes = super::encode(key, entry, &self.cold.store)?;
-        Some(((removal / HOUR_MS, bytes), entry.record.version(), removal))
+        Some((
+            (removal / HOUR_MS, std::sync::Arc::new(bytes)),
+            entry.record.version(),
+            removal,
+        ))
     }
 
     /// Turns Flows whose images are durable into stubs; a Flow changed

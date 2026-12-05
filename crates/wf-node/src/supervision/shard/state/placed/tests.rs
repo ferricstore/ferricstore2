@@ -19,6 +19,8 @@ use super::super::super::image::{self, Kept};
 use super::super::records::Placed;
 use super::super::{ShardState, flow_key};
 
+mod collision;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Above the largest value a read returns inline (64 KiB).
