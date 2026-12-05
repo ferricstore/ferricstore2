@@ -18,6 +18,12 @@
 //! differ from what was written. Opening the directory removes temp and
 //! finished files left by a stopped process.
 //!
+//! Two writes of one snapshot may run at once: a member's build of index N
+//! and its fetch of a follower's snapshot of N once it leads. Each writes a
+//! temp file of its own, and finishing links it to the finished name only
+//! when no write of that snapshot finished first; a later one keeps the
+//! first's file and answers with its length.
+//!
 //! A snapshot costs one file sync (when finished) and one directory sync
 //! (when adopted), and a sync for each part it writes: a finished file
 //! that a crash loses is one the restart would have removed, and an older
@@ -36,7 +42,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore};
@@ -76,6 +82,23 @@ fn corrupt(id: u64) -> io::Error {
     )
 }
 
+/// Removes every write's temp file in `directory`; one already gone is
+/// fine.
+fn remove_temps(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory).map_err(at(directory))? {
+        let path = entry.map_err(at(directory))?.path();
+        if !path.to_str().is_some_and(|name| name.ends_with(TEMP)) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(at(&path)(error));
+        }
+    }
+    Ok(())
+}
+
 /// The directory of a group's snapshots.
 #[derive(Clone, Debug)]
 pub struct GroupSnapshots {
@@ -83,6 +106,8 @@ pub struct GroupSnapshots {
     /// Set once the store is closed; shared with its sinks.
     closed: Arc<AtomicBool>,
     parts: Arc<Parts>,
+    /// Numbers each write's temp file.
+    writes: Arc<AtomicU64>,
 }
 
 impl GroupSnapshots {
@@ -98,15 +123,15 @@ impl GroupSnapshots {
             directory: directory.to_path_buf(),
             closed: Arc::new(AtomicBool::new(false)),
             parts: Arc::new(Parts::open(directory.join("parts"))?),
+            writes: Arc::new(AtomicU64::new(0)),
         };
         // A file already gone is fine: a stopped store's last step (a rename
         // under way as it closed) may move it meanwhile.
-        for suffix in [TEMP, FINISHED] {
-            for id in snapshots.ids(suffix)? {
-                let path = snapshots.path(id, suffix);
-                snapshots.remove(id, suffix).map_err(at(&path))?;
-            }
+        for id in snapshots.ids(FINISHED)? {
+            let path = snapshots.path(id, FINISHED);
+            snapshots.remove(id, FINISHED).map_err(at(&path))?;
         }
+        remove_temps(directory)?;
         snapshots.collect()?;
         Ok(snapshots)
     }
@@ -160,11 +185,11 @@ impl GroupSnapshots {
         if self.is_closed() {
             return Err(closed());
         }
-        let temp = self.path(id, TEMP);
+        let write = self.writes.fetch_add(1, Ordering::Relaxed);
+        let temp = self.path(id, &format!(".{write}{TEMP}"));
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&temp)?;
         file.write_all(MAGIC)?;
         file.write_all(&id.to_be_bytes())?;

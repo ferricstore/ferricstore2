@@ -70676,3 +70676,48 @@ setting, keeps `settings::boolean`. Test (RED first):
 `yes` was refused before ("--stop-with-stdin needs true or false"). After:
 the settings tests (11) and the process tests (2) pass.
 
+### Two writes of one group snapshot at once (5 Dec)
+
+Found by the replica stress run on main 907cc51 (look 1 in 1,600): in
+`replica_parts::a_follower_s_snapshot_writes_only_the_flows_finished_since_its_last`
+the leader stopped on a lost round, "the group refused the round: when
+Write Snapshot(None): ... group snapshot: snapshot 80: No such file or
+directory". Members snapshot at the same indexes, so a member that began
+building its snapshot of index 80 as a follower and then led could fetch
+a follower's snapshot of 80 while its build ran. Both writes used one temp
+file, `80.gsnap.tmp`, opened with truncation: the second cut the first's
+bytes, and the later finish found the file renamed away. `OpenRaft`'s core
+stopped on the storage error, and the member fail-stopped (ADR-018);
+safety held.
+
+Fix (`wf-storage::snapshot::files::group`):
+- Each write has a temp file of its own, numbered by the store
+  (`{id}.{n}.gsnap.tmp`, created new). Opening the store removes every
+  temp file.
+- Finishing links the temp file to the finished name. A write that finds
+  a finished file of its snapshot (another write finished first) keeps
+  that file and answers with its length, so what its caller holds
+  matches the file. Two writes of one index hold the same committed state.
+
+Test (RED first): `two_writes_of_one_snapshot_at_once_each_finish_whole`
+failed with the stress run's message ("group snapshot: snapshot 80: No such
+file or directory"); after, the group snapshot tests (14) pass.
+
+### Replay a segment at a time: measured, not taken (5 Dec)
+
+The third item of the plan the user approved on 4 Dec: bound the memory a
+restart takes, after an older measurement (1M Flows, 323 MB before close,
+759 MB after reopen). Built as a draft (local branch
+`claude/bounded-replay`: the log hands replay each segment's records, and
+every shard cools after each segment), then measured on main ce5f85a with
+1M finished Flows under the defaults:
+
+- a live node after the run holds 768 MB;
+- reopening peaks at 527-563 MB: the snapshot and stub load 507 MB of it,
+  the 62 MB log tail about 17 MB, cooling after replay 62 MB;
+- the draft peaked at 579 MB and opened 30-60 ms slower.
+
+A restart now takes less memory than the run that wrote the data, and the
+log tail is a small part of it. The older peak came before snapshots were
+streamed (27 Nov) and the finished-Flow index shrank (ADR-026). Not taken.
+

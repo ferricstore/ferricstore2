@@ -181,3 +181,70 @@ fn a_closed_store_leaves_its_directory_as_it_was() -> TestResult {
     assert_eq!(read(&store, 3)?, b"adopted");
     Ok(())
 }
+
+/// Two writes of the same snapshot at once, as a member's own build of
+/// index N and its fetch of a follower's snapshot of index N meet once it
+/// leads: each finishes whole, and the snapshot reads back as one of them.
+/// They shared a temp file, so the second truncated the first's and the
+/// later finish found the file renamed away (stress, 5 Dec: a leader
+/// stopped on "snapshot 80: No such file or directory").
+#[test]
+fn two_writes_of_one_snapshot_at_once_each_finish_whole() -> TestResult {
+    let path = directory("same-id")?;
+    let store = GroupSnapshots::open(&path)?;
+    for first_finishes_first in [true, false] {
+        let id = if first_finishes_first { 80 } else { 81 };
+        let mut first = store.create(id)?;
+        first.write_all(b"built by this member")?;
+        let mut second = store.create(id)?;
+        second.write_all(b"fetched from a follower")?;
+        first.write_all(b", whole")?;
+        let (finished_first, finished_second) = if first_finishes_first {
+            (first.finish(), second.finish())
+        } else {
+            let second = second.finish();
+            (first.finish(), second)
+        };
+        assert!(finished_first.is_ok(), "{finished_first:?}");
+        assert!(finished_second.is_ok(), "{finished_second:?}");
+        let bytes = read(&store, id)?;
+        assert!(
+            bytes == b"built by this member, whole" || bytes == b"fetched from a follower",
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    assert!(
+        names(&path)?
+            .iter()
+            .all(|name| !name.ends_with(".gsnap.tmp")),
+        "no temp file left: {:?}",
+        names(&path)?
+    );
+    // A write left by a store that closed goes when the store next opens;
+    // the adopted snapshot stays.
+    store.adopt(81)?;
+    let mut left = store.create(82)?;
+    left.write_all(b"cut short")?;
+    store.close();
+    drop(left);
+    assert!(
+        names(&path)?
+            .iter()
+            .any(|name| name.ends_with(".gsnap.tmp"))
+    );
+    let reopened = GroupSnapshots::open(&path)?;
+    assert!(
+        names(&path)?
+            .iter()
+            .all(|name| !name.ends_with(".gsnap.tmp")),
+        "{:?}",
+        names(&path)?
+    );
+    assert_eq!(reopened.newest()?, Some(81));
+    assert!(
+        read(&reopened, 81)?.starts_with(b"built") || read(&reopened, 81)?.starts_with(b"fetched")
+    );
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
