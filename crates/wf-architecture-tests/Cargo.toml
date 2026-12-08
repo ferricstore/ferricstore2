@@ -12,7 +12,7 @@ description = "M0 dependency, syntax, safety, and visibility architecture checks
 workspace = true
 
 [dependencies]
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 syn = { version = "=2.0.119", features = ["full", "visit"] }
 toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
 
