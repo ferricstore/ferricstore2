@@ -167,8 +167,9 @@ pub(super) type Asker<'a> = (u64, &'a std::collections::BTreeMap<u64, String>, u
 
 /// Gives member `member` `role`: on `raft` when the asking member leads,
 /// otherwise asked of the leader it knows. While no leader is known, or
-/// the one asked no longer leads or does not answer (a leadership just
-/// changing), it asks again for up to [`TRY_FOR`].
+/// the one asked (this one included) no longer leads or does not answer (a
+/// leadership just changing), it asks again for up to [`TRY_FOR`]: a
+/// change already made then answers at once, as the member holds its role.
 ///
 /// # Errors
 /// The leader's refusal, or still no leader known or answering.
@@ -184,9 +185,14 @@ where
     loop {
         let leader = raft.metrics().borrow_watched().current_leader;
         let outcome = match leader {
+            // A leader handing leadership on still sees itself leading,
+            // though its Raft refuses the change as led elsewhere.
             Some(leader) if leader == own => {
                 let (member, role) = change_asked;
-                return change(raft, member, role).await;
+                match change(raft, member, role).await {
+                    Err(refusal) if refusal == LEADER_CHANGED => Err(Asked::Again(refusal)),
+                    outcome => outcome.map_err(Asked::Refused),
+                }
             }
             Some(leader) => ask_leader((peers, limit), leader, change_asked).await,
             None => Err(Asked::Again("ERR no leader is known; try again".to_owned())),

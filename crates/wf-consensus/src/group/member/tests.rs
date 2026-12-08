@@ -176,3 +176,89 @@ fn a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason() -> Tes
     assert!(reason.ends_with("(NotLeader)"), "{reason}");
     Ok(())
 }
+
+/// Starts member `id` of the group `peers` lists on `listener`, a voter
+/// or a replica, over fresh stores under `root`.
+fn started(
+    runtime: &tokio::runtime::Runtime,
+    root: &Root,
+    (id, voter): (u64, bool),
+    (peers, listener): (&BTreeMap<u64, String>, std::net::TcpListener),
+) -> TestResult<(Member, super::super::proposer::Proposer)> {
+    let store = Arc::new(GroupSnapshots::open(
+        &root.path().join(format!("snapshots-{id}")),
+    )?);
+    let log = Arc::new(EntryLog::open(
+        &root.path().join(format!("log-{id}")),
+        GroupLogLimits::default(),
+    )?);
+    let config = MemberConfig {
+        id,
+        peers: peers.clone(),
+        voter,
+        listener,
+        snapshot_every: 0,
+        keep_logs: 10,
+        max_frame_bytes: MAX_FRAME_BYTES,
+    };
+    let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
+    Ok(Member::start(
+        runtime.handle(),
+        config,
+        stores,
+        Arc::new(Machine),
+    )?)
+}
+
+/// A leader handing leadership on still sees itself leading, and its Raft
+/// refuses the change as led elsewhere: the member asks again, as when the
+/// leader it asked stopped leading, rather than answer that the leader
+/// changed. Here the hand-off, to no member, lapses within an election
+/// timeout and the only voter leads again and makes the change.
+#[test]
+fn a_change_asked_of_a_leader_handing_on_is_made_once_a_member_leads() -> TestResult {
+    use super::super::roles::{Role, held};
+    use openraft::type_config::async_runtime::watch::WatchReceiver;
+
+    let root = Root::new();
+    let runtime = runtime()?;
+    let listeners = [
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+        std::net::TcpListener::bind("127.0.0.1:0")?,
+    ];
+    let peers = BTreeMap::from([
+        (1, listeners[0].local_addr()?.to_string()),
+        (2, listeners[1].local_addr()?.to_string()),
+    ]);
+    let [first, second] = listeners;
+    let (voter, _voter_proposer) = started(&runtime, &root, (1, true), (&peers, first))?;
+    let (replica, _replica_proposer) = started(&runtime, &root, (2, false), (&peers, second))?;
+    let formed = || {
+        let metrics = voter.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        metrics.current_leader == Some(1)
+            && held(&metrics, 2) == Some(Role::Replica)
+            && metrics.committed_membership_config == metrics.membership_config
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !formed() {
+        if std::time::Instant::now() > until {
+            return Err("member 1 never led with member 2 added".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    runtime.block_on(voter.raft.trigger().transfer_leader(9))?;
+    assert_eq!(voter.leader(), Some(1), "it still sees itself leading");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    voter.change(
+        (2, Role::Voter),
+        Box::new(move |outcome| {
+            let _sent = sender.send(outcome);
+        }),
+    );
+    let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10))?;
+    replica.shutdown();
+    voter.shutdown();
+    assert_eq!(outcome, Ok(()));
+    Ok(())
+}

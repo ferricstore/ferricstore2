@@ -54,7 +54,11 @@ every member next to the voter sets).
   proposed (Elixir's validation case). Any member takes them: a member that
   does not lead asks the leader (peer kind 9: the member and the role), as
   it asks for a read index, and asks again while no leader is known or the
-  one it asked no longer leads or does not answer (an election under way). Promoting a voter or demoting a replica changes
+  one it asked no longer leads or does not answer (an election under way).
+  So does a member that still sees itself leading while it hands leadership
+  on, which its Raft refuses as led elsewhere; a change already made then
+  answers `OK`, since the member holds its role (found under load by
+  `demoted_voters_stop_voting_and_the_last_voter_stays`, 8 Dec). Promoting a voter or demoting a replica changes
   nothing and answers `OK`. Demoting the last voter is refused, since a
   group without one can never elect a leader. A change while another is
   still being committed, before a new leader committed an entry of its own

@@ -70965,3 +70965,41 @@ Design review (AGENTS.md, done here, no independent review):
   group falls back to an election as before;
 - one new public method each on `QueueNode` and `Member`;
 - no new thread, dependency or setting.
+
+### A leader handing on asks again for a role change (8 Dec)
+
+Found: `replica_roles::demoted_voters_stop_voting_and_the_last_voter_stays`
+failed under load, 5 and then 6 times in 160 on main, always at the same
+step. A demoted former leader was asked to demote the new leader, and it
+answered "ERR the group's leader changed; try again".
+
+Cause: `roles::asked` makes a change itself when its own view has it
+leading. A leader handing leadership on (`transfer_leader`) keeps its vote,
+so its metrics still name it the leader, but its Raft refuses every write
+as `ForwardToLeader` (`LeadershipTransfer`). A replica hears of the new
+leader only by replication, so under load its view lagged the hand-off.
+`asked` asks again when the leader it asked answers that it no longer
+leads, but it returned that same refusal at once when it had made the
+change itself.
+
+Fix: that refusal from the member's own change is also tried again for up
+to five seconds (`TRY_FOR`). A change that was in fact made then answers
+`OK`, since `change` first checks the role the member already holds. ADR-020
+says so.
+
+Tests (RED first): `member::a_change_asked_of_a_leader_handing_on_is_made_once_a_member_leads`.
+A lone voter with one replica is told to hand leadership to no member,
+then is asked to promote the replica. Before the fix it failed with
+exactly the flake's answer. Now the hand-off lapses within an election
+timeout, the voter leads again, and the promotion is made (about 0.9 s).
+
+Stress (`TESTS='replica_(roles|handover)'`, 16 copies x 10 rounds, back to
+back, each arm in its own worktree):
+
+| Arm | Fails |
+|---|---|
+| main 32c9010 | 6 / 160, all at `replica_roles.rs:198` |
+| fix | 0 / 160 |
+
+Design review (done here): no new wire kind, setting, thread or public
+API; one match arm in `roles::asked`.
