@@ -2,13 +2,13 @@
 
 use wf_types::version::{Fence, TimestampMillis};
 
-use crate::value::small_bytes::SmallBytes;
+use crate::value::small_bytes::TokenBytes;
 use crate::value::{DomainError, InputField};
 
 /// Opaque bytes supplied by named claims or derived by the apply-selected phase.
 /// Named Claim/Reclaim inputs remain explicitly supplied; tokens are never parsed.
 #[derive(Clone, Eq, PartialEq)]
-pub struct LeaseToken(SmallBytes);
+pub struct LeaseToken(TokenBytes);
 
 impl std::fmt::Debug for LeaseToken {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,7 +25,7 @@ impl LeaseToken {
         if bytes.is_empty() {
             Err(DomainError::EmptyValue(InputField::LeaseToken))
         } else {
-            Ok(Self(SmallBytes::from_vec(bytes)))
+            Ok(Self(TokenBytes::from_vec(bytes)))
         }
     }
 
@@ -38,7 +38,7 @@ impl LeaseToken {
         if bytes.is_empty() {
             Err(DomainError::EmptyValue(InputField::LeaseToken))
         } else {
-            Ok(Self(SmallBytes::from_slice(bytes)))
+            Ok(Self(TokenBytes::from_slice(bytes)))
         }
     }
 
