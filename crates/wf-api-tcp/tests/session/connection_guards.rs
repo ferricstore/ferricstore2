@@ -35,7 +35,12 @@ fn guards(frame_timeout_ms: u64, max: u32) -> Connections {
 
 /// Whether the server closed `stream` (a read sees the end or a reset).
 pub(super) fn closed(stream: &mut TcpStream) -> TestResult<bool> {
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    // macOS refuses the option (EINVAL) on a socket its peer reset; the
+    // read below then answers at once.
+    match stream.set_read_timeout(Some(Duration::from_secs(2))) {
+        Err(error) if error.kind() != ErrorKind::InvalidInput => return Err(error.into()),
+        _ => {}
+    }
     let mut byte = [0_u8; 1];
     match stream.read(&mut byte) {
         Ok(0) => Ok(true),
@@ -132,5 +137,22 @@ fn the_listener_takes_no_connection_past_its_limit_until_one_closes() -> TestRes
     second.set_read_timeout(Some(Duration::from_secs(5)))?;
     second.read_exact(&mut header)?;
     assert_eq!(header.get(12..20), Some(&9_u64.to_be_bytes()[..]));
+    Ok(())
+}
+
+#[test]
+fn a_connection_the_server_reset_reads_as_closed() -> TestResult {
+    // macOS refuses a socket option (EINVAL) on a socket its peer reset,
+    // which the auth tests met on CI (9 Dec) after a session closed with
+    // bytes unread: `closed` must still see the close.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    let (server, _) = listener.accept()?;
+    client.write_all(b"unread")?;
+    std::thread::sleep(Duration::from_millis(50));
+    // Closing with bytes unread resets the connection.
+    drop(server);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(closed(&mut client)?, "a reset connection is closed");
     Ok(())
 }
