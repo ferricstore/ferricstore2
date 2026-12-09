@@ -32,6 +32,7 @@ pub struct Link {
     pub(super) recipient: Recipient,
     pub(super) stream: Option<BufReader<TcpStream>>,
     pub(super) read_buf: Vec<u8>,
+    pub(super) write_buf: Vec<u8>,
     /// The largest frame either side sends.
     pub(super) limit: u32,
 }
@@ -122,6 +123,23 @@ impl Link {
         wire::encode_request(self.recipient, request)
             .map_err(|error| RPCError::Unreachable(unreachable(&error)))
     }
+
+    async fn send_append_parts(
+        &mut self,
+        parts: Vec<Vec<u8>>,
+        deadline: Duration,
+    ) -> Result<AppendResult<Config>, RPCError<Config>> {
+        let mut result = Ok(None);
+        for part in parts {
+            match self.call(&part, None, deadline).await? {
+                Response::Append(Ok(matched)) => result = Ok(matched),
+                // A part refused: the parts after it would not follow.
+                Response::Append(Err(error)) => return Ok(Err(error)),
+                _ => return Err(mismatched()),
+            }
+        }
+        Ok(result)
+    }
 }
 
 fn mismatched() -> RPCError<Config> {
@@ -136,19 +154,26 @@ impl RaftNetworkV2<Config> for Link {
         rpc: AppendEntriesRequest<Config>,
         option: RPCOption,
     ) -> Result<AppendResult<Config>, RPCError<Config>> {
+        const MAX_RETAINED_WRITE: usize = 4 * 1024 * 1024;
         let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
-        let parts = wire::encode_append(self.recipient, &rpc, limit)
-            .map_err(|error| RPCError::Unreachable(unreachable(&error)))?;
-        let mut result = Ok(None);
-        for part in parts {
-            match self.call(&part, None, option.hard_ttl()).await? {
-                Response::Append(Ok(matched)) => result = Ok(matched),
-                // A part refused: the parts after it would not follow.
-                Response::Append(Err(error)) => return Ok(Err(error)),
-                _ => return Err(mismatched()),
-            }
+        let deadline = option.hard_ttl();
+        let mut single = std::mem::take(&mut self.write_buf);
+        let encoded = wire::encode_append_into(self.recipient, &rpc, limit, &mut single);
+        let result = match encoded {
+            Err(error) => Err(RPCError::Unreachable(unreachable(&error))),
+            Ok(None) => match self.call(&single, None, deadline).await {
+                Ok(Response::Append(answer)) => Ok(answer),
+                Ok(_) => Err(mismatched()),
+                Err(error) => Err(error),
+            },
+            Ok(Some(parts)) => self.send_append_parts(parts, deadline).await,
+        };
+        single.clear();
+        if single.capacity() > MAX_RETAINED_WRITE {
+            single.shrink_to(MAX_RETAINED_WRITE);
         }
-        Ok(result)
+        self.write_buf = single;
+        result
     }
 
     async fn vote(

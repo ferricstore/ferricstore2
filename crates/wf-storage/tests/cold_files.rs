@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wf_storage::cold::{ColdBatch, ColdError, ColdQueue, ColdStore, Location, checksum};
+use wf_storage::cold::{
+    ColdBatch, ColdError, ColdQueue, ColdStore, Location, PackedColdBatch, checksum,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -290,5 +292,44 @@ fn a_file_still_held_at_a_restart_waits_for_a_snapshot_after_its_release() -> Te
     let next = store.snapshot_begins().ok_or("snapshots are kept for")?;
     store.snapshot_written(next)?;
     assert_eq!(store.files()?, Vec::<u64>::new());
+    Ok(())
+}
+
+#[test]
+fn packed_cold_batches_write_hold_roll_and_refuse_malformed() -> TestResult {
+    let path = directory("packed-cold")?;
+    let store = ColdStore::open(&path)?;
+    let queue = ColdQueue::spawn_sized(&store, 40)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let img_a = vec![b'A'; 20];
+    let img_b = vec![b'B'; 25];
+    let img_c = vec![b'C'; 20];
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&img_a);
+    bytes.extend_from_slice(&img_b);
+    bytes.extend_from_slice(&img_c);
+    queue.send_packed(PackedColdBatch {
+        bytes,
+        items: vec![(100, 20), (100, 25), (100, 20)],
+        done: Box::new(move |res| {
+            drop(tx.send(res));
+        }),
+    });
+    let locs = rx.recv()??;
+    assert_eq!(locs.len(), 3);
+    assert_eq!(store.read(locs[0])?, img_a);
+    assert_eq!(store.read(locs[1])?, img_b);
+    assert_eq!(store.read(locs[2])?, img_c);
+    // Truncated packed batch is refused and releases any appended holds.
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    queue.send_packed(PackedColdBatch {
+        bytes: vec![1, 2, 3],
+        items: vec![(100, 4)],
+        done: Box::new(move |res| {
+            drop(tx2.send(res));
+        }),
+    });
+    assert!(rx2.recv()?.is_err());
+    drop(queue);
     Ok(())
 }

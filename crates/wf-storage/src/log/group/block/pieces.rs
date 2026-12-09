@@ -10,16 +10,26 @@ use super::Placed;
 /// A record at least this long goes to its segment from where it is, not
 /// copied into its write's buffer (ADR-032); shorter ones are copied, so a
 /// write of short records is still one append.
-pub(super) const IN_PLACE_BYTES: usize = 64 * 1024;
+pub(in super::super) const IN_PLACE_BYTES: usize = 64 * 1024;
 
 /// Largest retained scratch buffer capacity across flush rounds (4 MiB).
 const MAX_RETAINED_BUFFER: usize = 4 * 1024 * 1024;
+
+/// One planned block within a write: the range of batches it covers, total
+/// record count, and payload bytes.
+#[derive(Clone, Copy)]
+pub(super) struct BlockPlan {
+    pub(super) first_batch: usize,
+    pub(super) end_batch: usize,
+    pub(super) records: usize,
+    pub(super) payload: usize,
+}
 
 /// Reusable scratch buffers held by the group log writer thread across rounds.
 #[derive(Default)]
 pub(in super::super) struct Scratch {
     pub(super) buffer: Vec<u8>,
-    pub(super) sizes: Vec<(usize, usize)>,
+    pub(super) blocks: Vec<BlockPlan>,
     pub(in super::super) placed: Vec<Placed>,
 }
 
@@ -30,9 +40,9 @@ impl Scratch {
         if self.buffer.capacity() > MAX_RETAINED_BUFFER {
             self.buffer.shrink_to(MAX_RETAINED_BUFFER);
         }
-        self.sizes.clear();
-        if self.sizes.capacity() > 1024 {
-            self.sizes.shrink_to(1024);
+        self.blocks.clear();
+        if self.blocks.capacity() > 1024 {
+            self.blocks.shrink_to(1024);
         }
         self.placed.clear();
         if self.placed.capacity() > 4096 {

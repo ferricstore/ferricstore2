@@ -15,12 +15,12 @@
 //! this writer's torn write, so recovery refuses it instead of cutting it.
 
 use super::GroupLogError;
-use super::record::{Batch, RecordRef};
+use super::record::{Batch, BatchKind};
 
 mod pieces;
 
-use pieces::{Builder, IN_PLACE_BYTES};
-pub(super) use pieces::{Encoded, Scratch};
+use pieces::{BlockPlan, Builder};
+pub(super) use pieces::{Encoded, IN_PLACE_BYTES, Scratch};
 
 const MAGIC: [u8; 4] = *b"FWGL";
 const VERSION: u8 = 3;
@@ -45,38 +45,51 @@ pub(super) fn batch_fits(
 /// bytes, and the record's index in the block.
 pub(super) type Placed = (usize, u32);
 
-/// Fills `sizes` with `(records, payload_bytes)` for each block of a write:
-/// whole batches, packed up to `max_block_bytes`.
-fn block_sizes(
+/// Plans consecutive blocks covering `batches` up to `max_block_bytes` per
+/// block in O(batches) using each batch's precomputed metadata.
+fn plan_blocks(
     batches: &[Batch],
     max_block_bytes: usize,
-    sizes: &mut Vec<(usize, usize)>,
-) -> Result<(), GroupLogError> {
-    sizes.clear();
+    blocks: &mut Vec<BlockPlan>,
+) -> Result<usize, GroupLogError> {
+    blocks.clear();
+    let mut first_batch = 0_usize;
     let mut payload = 0_usize;
     let mut records = 0_usize;
-    for batch in batches {
-        let batch_bytes = batch.payload_bytes().ok_or(GroupLogError::TooLarge)?;
+    let mut copied = 0_usize;
+    for (index, batch) in batches.iter().enumerate() {
+        copied = copied.saturating_add(batch.copied_bytes());
         let joined = HEADER_BYTES
             .checked_add(payload)
-            .and_then(|bytes| bytes.checked_add(batch_bytes))
+            .and_then(|bytes| bytes.checked_add(batch.payload_bytes))
             .ok_or(GroupLogError::TooLarge)?;
         if records > 0 && joined > max_block_bytes {
-            sizes.push((records, payload));
+            blocks.push(BlockPlan {
+                first_batch,
+                end_batch: index,
+                records,
+                payload,
+            });
+            first_batch = index;
             records = 0;
             payload = 0;
         }
         payload = payload
-            .checked_add(batch_bytes)
+            .checked_add(batch.payload_bytes)
             .ok_or(GroupLogError::TooLarge)?;
         records = records
-            .checked_add(batch.len())
+            .checked_add(batch.records)
             .ok_or(GroupLogError::TooLarge)?;
     }
     if records > 0 {
-        sizes.push((records, payload));
+        blocks.push(BlockPlan {
+            first_batch,
+            end_batch: batches.len(),
+            records,
+            payload,
+        });
     }
-    Ok(())
+    Ok(copied.saturating_add(blocks.len().saturating_mul(HEADER_BYTES)))
 }
 
 /// Encodes queued batches into `scratch` as consecutive blocks of one write
@@ -90,46 +103,26 @@ pub(super) fn encode_into<'a>(
     write_start: u64,
     scratch: &'a mut Scratch,
 ) -> Result<Encoded<'a>, GroupLogError> {
-    block_sizes(batches, max_block_bytes, &mut scratch.sizes)?;
-    let copied = batches
-        .iter()
-        .flat_map(Batch::iter)
-        .map(|record| {
-            let len = record.len();
-            let copied = if len < IN_PLACE_BYTES {
-                len
-            } else if let RecordRef::Prefixed(prefix, _) = record {
-                prefix.len()
-            } else {
-                0
-            };
-            copied.saturating_add(RECORD_PREFIX_BYTES)
-        })
-        .fold(0_usize, usize::saturating_add)
-        .saturating_add(scratch.sizes.len().saturating_mul(HEADER_BYTES));
+    let copied = plan_blocks(batches, max_block_bytes, &mut scratch.blocks)?;
     scratch.placed.clear();
     scratch.placed.reserve(batches.len());
     let mut write = Builder::new(&mut scratch.buffer, copied);
-    let mut batch_starts = batches.iter().map(Batch::len);
-    let mut next_batch = batch_starts.next();
-    let mut all = batches.iter().flat_map(Batch::iter);
-    for &(count, payload_length) in &scratch.sizes {
-        // Each batch starting in this block is placed at its offset.
+    for &plan in &scratch.blocks {
+        let slice = batches
+            .get(plan.first_batch..plan.end_batch)
+            .unwrap_or_default();
         let block_start = write.written();
         let mut taken = 0_usize;
-        while let Some(length) = next_batch.filter(|_| taken < count) {
+        for batch in slice {
             scratch.placed.push((
                 block_start,
                 u32::try_from(taken).map_err(|_| GroupLogError::TooLarge)?,
             ));
-            taken = taken.checked_add(length).ok_or(GroupLogError::TooLarge)?;
-            next_batch = batch_starts.next();
+            taken = taken
+                .checked_add(batch.records)
+                .ok_or(GroupLogError::TooLarge)?;
         }
-        push_block(
-            all.by_ref().take(count),
-            (count, payload_length, write_start),
-            &mut write,
-        )?;
+        push_block(slice, (plan.records, plan.payload, write_start), &mut write)?;
     }
     Ok(write.finish())
 }
@@ -157,8 +150,96 @@ pub(super) fn read(bytes: &[u8], max_block_bytes: usize) -> Option<Vec<Vec<u8>>>
     }
 }
 
+fn push_slice<'rec>(
+    slice: &'rec [u8],
+    write: &mut Builder<'_, 'rec>,
+    hasher: &mut crc32fast::Hasher,
+    unhashed: &mut usize,
+) -> Result<(), GroupLogError> {
+    let length = u32::try_from(slice.len()).map_err(|_| GroupLogError::TooLarge)?;
+    write.buffer.extend_from_slice(&length.to_be_bytes());
+    if slice.len() < IN_PLACE_BYTES {
+        write.buffer.extend_from_slice(slice);
+    } else {
+        hasher.update(write.buffer.get(*unhashed..).unwrap_or_default());
+        hasher.update(slice);
+        write.in_place(slice);
+        *unhashed = write.buffer.len();
+    }
+    Ok(())
+}
+
+fn push_batch<'rec>(
+    batch: &'rec Batch,
+    write: &mut Builder<'_, 'rec>,
+    hasher: &mut crc32fast::Hasher,
+    unhashed: &mut usize,
+) -> Result<(), GroupLogError> {
+    match &batch.kind {
+        BatchKind::Owned(records) if !batch.has_in_place => {
+            for record in records {
+                let len = u32::try_from(record.len()).map_err(|_| GroupLogError::TooLarge)?;
+                write.buffer.extend_from_slice(&len.to_be_bytes());
+                write.buffer.extend_from_slice(record);
+            }
+        }
+        BatchKind::Owned(records) => {
+            for record in records {
+                push_slice(record, write, hasher, unhashed)?;
+            }
+        }
+        BatchKind::Packed { bytes, lengths } if !batch.has_in_place => {
+            let mut rest = bytes.as_slice();
+            for &len in lengths {
+                let size = usize::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
+                let (record, after) = rest.split_at_checked(size).ok_or(GroupLogError::TooLarge)?;
+                write.buffer.extend_from_slice(&len.to_be_bytes());
+                write.buffer.extend_from_slice(record);
+                rest = after;
+            }
+        }
+        BatchKind::Packed { bytes, lengths } => {
+            let mut rest = bytes.as_slice();
+            for &len in lengths {
+                let size = usize::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
+                let (record, after) = rest.split_at_checked(size).ok_or(GroupLogError::TooLarge)?;
+                push_slice(record, write, hasher, unhashed)?;
+                rest = after;
+            }
+        }
+        BatchKind::Prefixed(records) => {
+            push_prefixed(records, batch.has_in_place, write, hasher, unhashed)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_prefixed<'rec>(
+    records: &'rec [([u8; super::record::PREFIX_BYTES], std::sync::Arc<[u8]>)],
+    has_in_place: bool,
+    write: &mut Builder<'_, 'rec>,
+    hasher: &mut crc32fast::Hasher,
+    unhashed: &mut usize,
+) -> Result<(), GroupLogError> {
+    for (prefix, body) in records {
+        let len = prefix.len().saturating_add(body.len());
+        let length = u32::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
+        write.buffer.extend_from_slice(&length.to_be_bytes());
+        write.buffer.extend_from_slice(prefix);
+        if !has_in_place || len < IN_PLACE_BYTES {
+            write.buffer.extend_from_slice(body);
+        } else {
+            hasher.update(write.buffer.get(*unhashed..).unwrap_or_default());
+            hasher.update(body);
+            write.in_place(body);
+            *unhashed = write.buffer.len();
+        }
+    }
+    Ok(())
+}
+
 fn push_block<'rec>(
-    records: impl Iterator<Item = RecordRef<'rec>>,
+    batches: &'rec [Batch],
     (count, payload_length, write_start): (usize, usize, u64),
     write: &mut Builder<'_, 'rec>,
 ) -> Result<(), GroupLogError> {
@@ -176,35 +257,9 @@ fn push_block<'rec>(
     write.buffer.extend_from_slice(&fields);
     let checksum_at = write.buffer.len();
     write.buffer.extend_from_slice(&[0; CHECKSUM_BYTES]);
-    // The payload is hashed a run of the buffer at a time, so a block of
-    // short records is hashed in one call, as when it was all copied.
     let mut unhashed = write.buffer.len();
-    for record in records {
-        let len = record.len();
-        let length = u32::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
-        write.buffer.extend_from_slice(&length.to_be_bytes());
-        match record {
-            RecordRef::Slice(slice) if len < IN_PLACE_BYTES => {
-                write.buffer.extend_from_slice(slice);
-            }
-            RecordRef::Slice(slice) => {
-                hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
-                hasher.update(slice);
-                write.in_place(slice);
-                unhashed = write.buffer.len();
-            }
-            RecordRef::Prefixed(prefix, body) if len < IN_PLACE_BYTES => {
-                write.buffer.extend_from_slice(prefix);
-                write.buffer.extend_from_slice(body);
-            }
-            RecordRef::Prefixed(prefix, body) => {
-                write.buffer.extend_from_slice(prefix);
-                hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
-                hasher.update(body);
-                write.in_place(body);
-                unhashed = write.buffer.len();
-            }
-        }
+    for batch in batches {
+        push_batch(batch, write, &mut hasher, &mut unhashed)?;
     }
     hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
     let checksum = write
@@ -259,10 +314,6 @@ pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<Scanned, usiz
     Ok((records, placed, offset))
 }
 
-/// Whether a valid block of a write that began after `at` starts after the
-/// first byte of `rest`, the segment from `at`. Only the last write can be
-/// torn: the writer syncs each write before the next, so bad bytes before
-/// a later write's block were synced, and are damage.
 fn later_write(rest: &[u8], at: usize, max_block_bytes: usize) -> bool {
     let at = u64::try_from(at).unwrap_or(u64::MAX);
     rest.windows(MAGIC.len())
@@ -279,18 +330,12 @@ fn later_write(rest: &[u8], at: usize, max_block_bytes: usize) -> bool {
         })
 }
 
-/// One parsed position of a segment.
 enum Parsed {
-    /// A whole valid block: its records, encoded size and where its write
-    /// began.
     Block(Vec<Vec<u8>>, usize, u64),
-    /// A block header of another format version.
     Foreign,
-    /// Not a whole valid block: damage or a torn tail.
     Invalid,
 }
 
-/// Parses one block at the start of `bytes`.
 fn parse(bytes: &[u8], max_block_bytes: usize) -> Parsed {
     match block(bytes, max_block_bytes) {
         Ok((records, size, write_start)) => Parsed::Block(records, size, write_start),
@@ -299,8 +344,6 @@ fn parse(bytes: &[u8], max_block_bytes: usize) -> Parsed {
     }
 }
 
-/// A valid block's records, size and where its write began; `Err(true)`
-/// for a header that names another version, `Err(false)` otherwise.
 fn block(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize, u64), bool> {
     let (fields, rest) = bytes.split_at_checked(FIELDS_BYTES).ok_or(false)?;
     let (magic, after) = fields.split_first_chunk::<4>().ok_or(false)?;
@@ -313,8 +356,6 @@ fn block(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize, u
     }
     let payload_length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| false)?;
     if version != VERSION {
-        // This writer's torn tail carries its own version (the header goes
-        // out before the payload), so another version is never a tail.
         return Err(true);
     }
     let (stored, rest) = rest.split_at_checked(CHECKSUM_BYTES).ok_or(false)?;

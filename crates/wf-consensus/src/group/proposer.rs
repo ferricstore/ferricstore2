@@ -103,6 +103,7 @@ pub type Committed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 struct Round {
     lane: u16,
+    has_proposal: bool,
     proposal: Option<Proposal>,
     done: Committed,
 }
@@ -137,6 +138,7 @@ impl Proposer {
     pub fn propose_prepared(&self, lane: u16, proposal: Option<Proposal>, done: Committed) {
         if let Err(returned) = self.rounds.send(Round {
             lane,
+            has_proposal: proposal.is_some(),
             proposal,
             done,
         }) {
@@ -292,9 +294,9 @@ async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Roun
             rounds.push(round);
         }
         proposals.clear();
-        for round in &rounds {
-            if let Some(proposal) = &round.proposal {
-                proposals.push(proposal.clone());
+        for round in &mut rounds {
+            if let Some(proposal) = round.proposal.take() {
+                proposals.push(proposal);
             }
         }
         let mut taken = if proposals.is_empty() {
@@ -305,7 +307,7 @@ async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Roun
         }
         .into_iter();
         for round in rounds.drain(..) {
-            let entry = if round.proposal.is_some() {
+            let entry = if round.has_proposal {
                 taken
                     .next()
                     .unwrap_or_else(|| Taken::Known(Err("the round was not offered".to_owned())))

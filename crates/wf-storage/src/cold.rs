@@ -29,7 +29,7 @@ mod queue;
 mod runs;
 mod writer;
 
-pub use queue::{ColdBatch, ColdQueue, MAX_FILE_BYTES};
+pub use queue::{ColdBatch, ColdQueue, MAX_FILE_BYTES, PackedColdBatch};
 pub use writer::ColdWriter;
 
 const SUFFIX: &str = ".cold";

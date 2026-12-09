@@ -30,6 +30,7 @@ impl Link {
             recipient,
             stream: None,
             read_buf: Vec::new(),
+            write_buf: Vec::new(),
             limit,
         }
     }

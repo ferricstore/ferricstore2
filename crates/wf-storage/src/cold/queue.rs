@@ -20,12 +20,42 @@ pub struct ColdBatch {
     pub done: Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>,
 }
 
+/// Packed images for one shard round: all images concatenated in `bytes`,
+/// each entry in `items` naming its `(removal_hour, byte_length)`. Avoids
+/// per-image `Arc<Vec<u8>>` allocations and cross-thread frees.
+pub struct PackedColdBatch {
+    /// Concatenated cold images in order.
+    pub bytes: Vec<u8>,
+    /// Removal hour and byte length of each image, in order.
+    pub items: Vec<(u64, u32)>,
+    /// Called once with the images' locations, in order, after they are
+    /// durable; or with the error that stopped them.
+    pub done: Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>,
+}
+
+/// Completion callback for a queued cold batch.
+type Done = Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>;
+
+enum QueuedBatch {
+    Shared(ColdBatch),
+    Packed(PackedColdBatch),
+}
+
+impl QueuedBatch {
+    fn fail(self, error: io::Error) {
+        match self {
+            Self::Shared(batch) => (batch.done)(Err(error)),
+            Self::Packed(batch) => (batch.done)(Err(error)),
+        }
+    }
+}
+
 /// Most bytes one cold file takes before the next starts.
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The cold writer thread's queue.
 pub struct ColdQueue {
-    sender: Option<std::sync::mpsc::Sender<ColdBatch>>,
+    sender: Option<std::sync::mpsc::Sender<QueuedBatch>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -43,7 +73,7 @@ impl ColdQueue {
     /// # Errors
     /// The thread did not start.
     pub fn spawn_sized(store: &Arc<ColdStore>, max_file_bytes: u64) -> io::Result<Self> {
-        let (sender, receiver) = std::sync::mpsc::channel::<ColdBatch>();
+        let (sender, receiver) = std::sync::mpsc::channel::<QueuedBatch>();
         let store = Arc::clone(store);
         let thread = std::thread::Builder::new()
             .name("wf-cold".into())
@@ -56,12 +86,22 @@ impl ColdQueue {
 
     /// Queues one batch; its `done` gets an error when the thread is gone.
     pub fn send(&self, batch: ColdBatch) {
+        self.enqueue(QueuedBatch::Shared(batch));
+    }
+
+    /// Queues one flat packed batch; its `done` gets an error when the
+    /// thread is gone.
+    pub fn send_packed(&self, batch: PackedColdBatch) {
+        self.enqueue(QueuedBatch::Packed(batch));
+    }
+
+    fn enqueue(&self, batch: QueuedBatch) {
         let refused = match &self.sender {
             Some(sender) => sender.send(batch).err().map(|returned| returned.0),
             None => Some(batch),
         };
         if let Some(batch) = refused {
-            (batch.done)(Err(io::Error::other("the cold writer stopped")));
+            batch.fail(io::Error::other("the cold writer stopped"));
         }
     }
 }
@@ -129,42 +169,100 @@ fn release_all(store: &ColdStore, locations: &[Location]) {
     }
 }
 
+/// Appends one queued batch's images into `writers`, returning its completion
+/// callback, locations appended so far, and any error encountered.
+fn append_batch(
+    store: &Arc<ColdStore>,
+    (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
+    holds: &mut PendingHolds,
+    batch: QueuedBatch,
+) -> (Done, Vec<Location>, Option<io::Error>) {
+    match batch {
+        QueuedBatch::Shared(batch) => {
+            let mut locations = Vec::with_capacity(batch.images.len());
+            let mut failure = None;
+            for (hour, image) in &batch.images {
+                match append_to(store, (writers, max_file_bytes), holds, *hour, image) {
+                    Ok(location) => {
+                        holds.add(location.file);
+                        locations.push(location);
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            (batch.done, locations, failure)
+        }
+        QueuedBatch::Packed(batch) => {
+            let mut locations = Vec::with_capacity(batch.items.len());
+            let mut failure = None;
+            let mut rest = batch.bytes.as_slice();
+            for &(hour, len) in &batch.items {
+                let Ok(size) = usize::try_from(len) else {
+                    failure = Some(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "packed cold image length overflows",
+                    ));
+                    break;
+                };
+                let Some((image, after)) = rest.split_at_checked(size) else {
+                    failure = Some(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "packed cold batch truncated",
+                    ));
+                    break;
+                };
+                rest = after;
+                match append_to(store, (writers, max_file_bytes), holds, hour, image) {
+                    Ok(location) => {
+                        holds.add(location.file);
+                        locations.push(location);
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            if failure.is_none() && !rest.is_empty() {
+                failure = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "packed cold batch has trailing bytes",
+                ));
+            }
+            (batch.done, locations, failure)
+        }
+    }
+}
+
 /// One round of the writer: every queued batch, one sync per file.
 fn write_round(
     store: &Arc<ColdStore>,
     (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
-    batches: Vec<ColdBatch>,
+    batches: Vec<QueuedBatch>,
 ) {
-    let mut placed: Vec<(ColdBatch, Vec<Location>, Option<io::Error>)> =
+    let mut placed: Vec<(Done, Vec<Location>, Option<io::Error>)> =
         Vec::with_capacity(batches.len());
     let mut holds = PendingHolds::default();
-    for mut batch in batches {
-        let images = std::mem::take(&mut batch.images);
-        let mut locations = Vec::with_capacity(images.len());
-        let mut failure = None;
-        for (hour, image) in &images {
-            match append_to(store, (writers, max_file_bytes), &mut holds, *hour, image) {
-                Ok(location) => {
-                    holds.add(location.file);
-                    locations.push(location);
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
-        placed.push((batch, locations, failure));
+    for batch in batches {
+        placed.push(append_batch(
+            store,
+            (writers, max_file_bytes),
+            &mut holds,
+            batch,
+        ));
     }
     holds.flush_all(store);
     let synced = writers
         .values_mut()
         .try_for_each(ColdWriter::sync)
         .map_err(|error| error.kind());
-    for (batch, locations, failure) in placed {
+    for (done, locations, failure) in placed {
         let error = match (&synced, failure) {
             (Ok(()), None) => {
-                (batch.done)(Ok(locations));
+                done(Ok(locations));
                 continue;
             }
             (Ok(()), Some(error)) => error,
@@ -172,7 +270,7 @@ fn write_round(
         };
         // Not handed out: nothing points at what was appended.
         release_all(store, &locations);
-        (batch.done)(Err(error));
+        done(Err(error));
     }
     // Flows removed in past hours no longer join their files.
     let current = wall_hour();
@@ -215,7 +313,7 @@ fn append_to(
 
 fn write_loop(
     store: &Arc<ColdStore>,
-    receiver: &std::sync::mpsc::Receiver<ColdBatch>,
+    receiver: &std::sync::mpsc::Receiver<QueuedBatch>,
     max_file_bytes: u64,
 ) {
     let mut writers: BTreeMap<u64, ColdWriter> = BTreeMap::new();

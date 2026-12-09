@@ -44,7 +44,9 @@ use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
 
 use super::roles::Role;
 use super::{Config, codec, snapshot};
+#[cfg(test)]
 pub(crate) use append::encode_append;
+pub(crate) use append::encode_append_into;
 use reader::Reader;
 pub(crate) use recipient::{Recipient, group_id};
 #[cfg(test)]

@@ -34,8 +34,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use record::Batch;
 pub(super) use record::PREFIX_BYTES;
+use record::{Batch, RawBatch};
 pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
 use writer::{Item, Shared, Writer};
 
@@ -188,7 +188,7 @@ impl GroupLog {
     ) -> Result<(Self, Recovered), GroupLogError> {
         let usable = limits.max_record_bytes > 0
             && limits.max_segment_bytes > 0
-            && block::batch_fits([limits.max_record_bytes], limits.max_block_bytes) == Some(true);
+            && Batch::single_fits(limits.max_record_bytes, limits.max_block_bytes) == Some(true);
         if !usable {
             return Err(GroupLogError::TooLarge);
         }
@@ -248,7 +248,23 @@ impl GroupLog {
     /// # Errors
     /// Refuses an empty or oversized batch, a closed log and a fenced log.
     pub fn append_batch(&self, records: Vec<Vec<u8>>) -> Result<u64, GroupLogError> {
-        self.enqueue_batch(Batch::Owned(records))
+        self.enqueue_batch(RawBatch::Owned(records))
+    }
+
+    /// Queues records packed contiguously in `bytes`, with `lengths` holding
+    /// each record's byte length in order, and returns the batch's sequence
+    /// for [`Self::wait_durable`]. Recovery replays them whole or not at all,
+    /// identically to [`Self::append_batch`].
+    ///
+    /// # Errors
+    /// Refuses an empty batch, mismatched `bytes`/`lengths` totals, an
+    /// oversized record or batch, a closed log, and a fenced log.
+    pub fn append_packed_batch(
+        &self,
+        bytes: Vec<u8>,
+        lengths: Vec<u32>,
+    ) -> Result<u64, GroupLogError> {
+        self.enqueue_batch(RawBatch::Packed { bytes, lengths })
     }
 
     /// Queues records whose fixed prefix and shared body are written directly
@@ -257,11 +273,11 @@ impl GroupLog {
         &self,
         records: Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>,
     ) -> Result<u64, GroupLogError> {
-        self.enqueue_batch(Batch::Prefixed(records))
+        self.enqueue_batch(RawBatch::Prefixed(records))
     }
 
-    fn enqueue_batch(&self, batch: Batch) -> Result<u64, GroupLogError> {
-        batch.validate(self.limits.max_record_bytes, self.limits.max_block_bytes)?;
+    fn enqueue_batch(&self, batch: RawBatch) -> Result<u64, GroupLogError> {
+        let batch = batch.validate(self.limits.max_record_bytes, self.limits.max_block_bytes)?;
         self.shared.enqueue(Item::Batch(batch))
     }
 

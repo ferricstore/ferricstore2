@@ -22,6 +22,7 @@ mod entries_purge;
 mod faults;
 mod gated;
 mod in_place;
+mod packed;
 mod recovery;
 mod reserved;
 mod rotation;

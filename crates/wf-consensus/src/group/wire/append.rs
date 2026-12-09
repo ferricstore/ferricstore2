@@ -4,8 +4,9 @@
 
 use std::io;
 
+use openraft::EntryPayload;
 use openraft::raft::AppendEntriesRequest;
-use openraft::type_config::alias::LogIdOf;
+use openraft::type_config::alias::{EntryOf, LogIdOf};
 
 use super::super::{Config, codec};
 use super::{Recipient, invalid, put_bytes, put_log_id, put_u64, put_vote};
@@ -19,71 +20,163 @@ const ENTRY_HEAD: usize = 1 + 24 + 4;
 const BASE_HEAD: usize = 8 + 8 + 1 + 17 + 1 + 1 + 4;
 /// Body bytes of a present log id (term, node, index).
 const LOG_ID_BODY: usize = 24;
+/// Static payload for a blank entry (`codec::BLANK`).
+const BLANK_PAYLOAD: [u8; 1] = [0];
 
-/// An append for `recipient` as requests of at most `limit` bytes each:
-/// its entries in order, each request's previous log id the last entry of
-/// the one before; one without entries is one request. Each request is
-/// sized first and each entry's bytes, shared with the log, are copied
-/// into it once.
+/// An entry's wire payload without cloning `Proposal`'s `Arc`.
+enum EntryBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl EntryBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+fn entry_bytes(entry: &EntryOf<Config>) -> io::Result<EntryBytes<'_>> {
+    match &entry.payload {
+        EntryPayload::Blank => Ok(EntryBytes::Borrowed(&BLANK_PAYLOAD)),
+        EntryPayload::Normal(proposal) => Ok(EntryBytes::Borrowed(proposal.entry())),
+        EntryPayload::Membership(membership) => {
+            let mut out = vec![2];
+            codec::put_membership(&mut out, membership)?;
+            Ok(EntryBytes::Owned(out))
+        }
+    }
+}
+
+fn write_head(
+    out: &mut Vec<u8>,
+    recipient: Recipient,
+    append: &AppendEntriesRequest<Config>,
+    prev: Option<&LogIdOf<Config>>,
+) {
+    put_u64(out, recipient.group);
+    put_u64(out, recipient.member);
+    out.push(1);
+    put_vote(out, &append.vote);
+    put_log_id(out, prev);
+    put_log_id(out, append.leader_commit.as_ref());
+}
+
+/// Encodes `append` directly into reusable `out` when it fits in one frame
+/// (returning `Ok(None)`), or splits it into multiple frames (returning
+/// `Ok(Some(parts))`) when entries exceed `limit`. Avoids `Arc::clone` on
+/// proposals and avoids allocating per RPC on the single-frame fast path.
 ///
 /// # Errors
 /// An entry too large for the format or, with the request around it, for
 /// `limit`.
-pub(crate) fn encode_append(
+pub(crate) fn encode_append_into(
     recipient: Recipient,
     append: &AppendEntriesRequest<Config>,
     limit: usize,
-) -> io::Result<Vec<Vec<u8>>> {
-    let head = |prev: Option<&LogIdOf<Config>>, capacity: usize| {
-        let mut out = Vec::with_capacity(capacity);
-        put_u64(&mut out, recipient.group);
-        put_u64(&mut out, recipient.member);
-        out.push(1);
-        put_vote(&mut out, &append.vote);
-        put_log_id(&mut out, prev);
-        put_log_id(&mut out, append.leader_commit.as_ref());
-        out
-    };
+    out: &mut Vec<u8>,
+) -> io::Result<Option<Vec<Vec<u8>>>> {
     let commit_extra = if append.leader_commit.is_some() {
+        LOG_ID_BODY
+    } else {
+        0
+    };
+    let prev_extra = if append.prev_log_id.is_some() {
         LOG_ID_BODY
     } else {
         0
     };
     // Heartbeat fast path: no entries to encode or partition.
     if append.entries.is_empty() {
-        let prev_extra = if append.prev_log_id.is_some() {
-            LOG_ID_BODY
-        } else {
-            0
-        };
         let capacity = BASE_HEAD
             .saturating_add(prev_extra)
             .saturating_add(commit_extra);
-        let mut request = head(append.prev_log_id.as_ref(), capacity);
-        request.extend_from_slice(&0_u32.to_be_bytes());
-        return Ok(vec![request]);
+        out.clear();
+        out.reserve(capacity);
+        write_head(out, recipient, append, append.prev_log_id.as_ref());
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        return Ok(None);
     }
-    // Upper bound on the header size when `prev_log_id` is present.
+    // Upper bound on header size when `prev_log_id` is present.
     let fixed = BASE_HEAD
         .saturating_add(LOG_ID_BODY)
         .saturating_add(commit_extra);
-    let encoded = append
-        .entries
-        .iter()
-        .map(codec::encode)
-        .collect::<io::Result<Vec<_>>>()?;
-    // Where each request's entries end, and their bytes.
-    let mut parts: Vec<(usize, usize)> = Vec::new();
-    let mut taken = 0_usize;
-    for (at, bytes) in encoded.iter().enumerate() {
-        let one = ENTRY_HEAD.saturating_add(bytes.len());
+    // Check whether all entries fit in one frame without allocating a Vec of
+    // payloads (zero Arc clones for normal proposals!).
+    let mut total_entries_bytes = 0_usize;
+    let mut has_membership = false;
+    let mut fits_one = true;
+    for entry in &append.entries {
+        let len = match &entry.payload {
+            EntryPayload::Blank => BLANK_PAYLOAD.len(),
+            EntryPayload::Normal(proposal) => proposal.entry().len(),
+            EntryPayload::Membership(_) => {
+                has_membership = true;
+                fits_one = false;
+                break;
+            }
+        };
+        let one = ENTRY_HEAD.saturating_add(len);
         if fixed.saturating_add(one) > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a log entry does not fit the peer frame limit",
             ));
         }
-        // An empty part takes the entry: it fits alone, as checked above.
+        total_entries_bytes = total_entries_bytes.saturating_add(one);
+        if fixed.saturating_add(total_entries_bytes) > limit {
+            fits_one = false;
+            break;
+        }
+    }
+    if fits_one && !has_membership {
+        let count = u32::try_from(append.entries.len()).map_err(|_| invalid())?;
+        let capacity = BASE_HEAD
+            .saturating_add(prev_extra)
+            .saturating_add(commit_extra)
+            .saturating_add(total_entries_bytes);
+        out.clear();
+        out.reserve(capacity);
+        write_head(out, recipient, append, append.prev_log_id.as_ref());
+        out.extend_from_slice(&count.to_be_bytes());
+        for entry in &append.entries {
+            put_log_id(out, Some(&entry.log_id));
+            let bytes = match &entry.payload {
+                EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
+                EntryPayload::Normal(proposal) => proposal.entry(),
+                EntryPayload::Membership(_) => return Err(invalid()),
+            };
+            put_bytes(out, bytes)?;
+        }
+        return Ok(None);
+    }
+    encode_append_parts(recipient, append, limit, fixed).map(Some)
+}
+
+/// Multi-part or membership-bearing append encoding.
+fn encode_append_parts(
+    recipient: Recipient,
+    append: &AppendEntriesRequest<Config>,
+    limit: usize,
+    fixed: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    let encoded = append
+        .entries
+        .iter()
+        .map(entry_bytes)
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut taken = 0_usize;
+    for (at, bytes) in encoded.iter().enumerate() {
+        let one = ENTRY_HEAD.saturating_add(bytes.as_slice().len());
+        if fixed.saturating_add(one) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a log entry does not fit the peer frame limit",
+            ));
+        }
         if taken > 0 && fixed.saturating_add(taken).saturating_add(one) > limit {
             parts.push((at, taken));
             taken = 0;
@@ -97,18 +190,39 @@ pub(crate) fn encode_append(
     for (end, taken) in parts {
         let entries = append.entries.get(first..end).unwrap_or_default();
         let count = u32::try_from(entries.len()).map_err(|_| invalid())?;
-        let mut request = head(prev.as_ref(), fixed.saturating_add(taken));
+        let mut request = Vec::with_capacity(fixed.saturating_add(taken));
+        write_head(&mut request, recipient, append, prev.as_ref());
         request.extend_from_slice(&count.to_be_bytes());
         for (entry, bytes) in entries
             .iter()
             .zip(encoded.get(first..end).unwrap_or_default())
         {
             put_log_id(&mut request, Some(&entry.log_id));
-            put_bytes(&mut request, bytes)?;
+            put_bytes(&mut request, bytes.as_slice())?;
             prev = Some(entry.log_id);
         }
         requests.push(request);
         first = end;
     }
     Ok(requests)
+}
+
+/// An append for `recipient` as requests of at most `limit` bytes each:
+/// its entries in order, each request's previous log id the last entry of
+/// the one before; one without entries is one request.
+///
+/// # Errors
+/// An entry too large for the format or, with the request around it, for
+/// `limit`.
+#[cfg(test)]
+pub(crate) fn encode_append(
+    recipient: Recipient,
+    append: &AppendEntriesRequest<Config>,
+    limit: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    let mut single = Vec::new();
+    match encode_append_into(recipient, append, limit, &mut single)? {
+        None => Ok(vec![single]),
+        Some(parts) => Ok(parts),
+    }
 }

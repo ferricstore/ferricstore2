@@ -1,128 +1,235 @@
-//! Queued batches for the group log: either owned record buffers or
-//! fixed-prefix + shared-body records (zero-copy entry log appends).
+//! Queued batches for the group log: owned record buffers, packed flat
+//! record buffers (`append_packed_batch`), or fixed-prefix + shared-body
+//! records (zero-copy entry log appends).
 
 use std::sync::Arc;
+
+use super::GroupLogError;
+use super::block::{self, BLOCK_HEADER_BYTES, IN_PLACE_BYTES};
 
 /// Length of an entry log record header (`'E'`, term, node, index).
 pub(in super::super) const PREFIX_BYTES: usize = 25;
 
-/// One record borrowed from a [`Batch`].
-#[derive(Clone, Copy)]
-pub(super) enum RecordRef<'a> {
-    /// One contiguous slice.
-    Slice(&'a [u8]),
-    /// A fixed prefix followed by a shared body slice.
-    Prefixed(&'a [u8; PREFIX_BYTES], &'a [u8]),
-}
+/// Record length prefix in the block payload (`u32`).
+const RECORD_PREFIX_BYTES: usize = 4;
 
-impl RecordRef<'_> {
-    /// Total byte length of this record.
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Slice(bytes) => bytes.len(),
-            Self::Prefixed(prefix, body) => prefix.len().saturating_add(body.len()),
-        }
-    }
-}
-
-/// One queued batch of records.
-pub(super) enum Batch {
+/// Raw unvalidated batch variants accepted from callers.
+pub(super) enum RawBatch {
     /// Owned record buffers (`GroupLog::append_batch`).
     Owned(Vec<Vec<u8>>),
+    /// One flat buffer of concatenated records plus each record's byte length
+    /// (`GroupLog::append_packed_batch`).
+    Packed { bytes: Vec<u8>, lengths: Vec<u32> },
     /// Fixed-prefix + shared-body records (`EntryLog::append`).
     Prefixed(Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>),
 }
 
-impl Batch {
-    /// Whether the batch is non-empty and every record and total payload fit
-    /// within `limits`.
+/// Validated batch payload ready for the group log writer.
+pub(super) enum BatchKind {
+    Owned(Vec<Vec<u8>>),
+    Packed { bytes: Vec<u8>, lengths: Vec<u32> },
+    Prefixed(Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>),
+}
+
+/// One validated batch queued for the writer, carrying precomputed metadata
+/// so the writer thread never re-scans records for sizing.
+pub(super) struct Batch {
+    pub(super) kind: BatchKind,
+    /// Total encoded payload bytes (record bytes + 4-byte length prefix each).
+    pub(super) payload_bytes: usize,
+    /// Number of records in this batch.
+    pub(super) records: usize,
+    /// Whether any record in this batch reaches `IN_PLACE_BYTES`.
+    pub(super) has_in_place: bool,
+}
+
+impl RawBatch {
+    /// Validates limits in a single pass and builds a [`Batch`] with
+    /// precomputed payload metadata.
     pub(super) fn validate(
-        &self,
+        self,
         max_record_bytes: usize,
         max_block_bytes: usize,
-    ) -> Result<(), super::GroupLogError> {
-        if self.len() == 0 {
-            return Err(super::GroupLogError::EmptyBatch);
-        }
-        let fits = match self {
-            Self::Owned(records) => records
-                .iter()
-                .all(|record| record.len() <= max_record_bytes),
-            Self::Prefixed(records) => records.iter().all(|(prefix, body)| {
-                prefix
-                    .len()
-                    .checked_add(body.len())
-                    .is_some_and(|len| len <= max_record_bytes)
-            }),
+    ) -> Result<Batch, GroupLogError> {
+        let (kind, payload_bytes, records, has_in_place) = match self {
+            Self::Owned(records) => {
+                let (payload, in_place) = validate_lengths(
+                    records.iter().map(Vec::len),
+                    max_record_bytes,
+                    max_block_bytes,
+                )?;
+                let count = records.len();
+                (BatchKind::Owned(records), payload, count, in_place)
+            }
+            Self::Packed { bytes, lengths } => {
+                let (payload, in_place) =
+                    validate_packed(&bytes, &lengths, max_record_bytes, max_block_bytes)?;
+                let count = lengths.len();
+                (
+                    BatchKind::Packed { bytes, lengths },
+                    payload,
+                    count,
+                    in_place,
+                )
+            }
+            Self::Prefixed(records) => {
+                let (payload, in_place) =
+                    validate_prefixed(&records, max_record_bytes, max_block_bytes)?;
+                let count = records.len();
+                (BatchKind::Prefixed(records), payload, count, in_place)
+            }
         };
-        if !fits
-            || super::block::batch_fits(self.iter().map(|r| r.len()), max_block_bytes) != Some(true)
-        {
-            return Err(super::GroupLogError::TooLarge);
-        }
-        Ok(())
+        Ok(Batch {
+            kind,
+            payload_bytes,
+            records,
+            has_in_place,
+        })
     }
+}
 
-    /// Number of records in this batch.
-    pub(super) const fn len(&self) -> usize {
-        match self {
-            Self::Owned(records) => records.len(),
-            Self::Prefixed(records) => records.len(),
-        }
+fn validate_lengths(
+    lengths: impl ExactSizeIterator<Item = usize>,
+    max_record_bytes: usize,
+    max_block_bytes: usize,
+) -> Result<(usize, bool), GroupLogError> {
+    if lengths.len() == 0 {
+        return Err(GroupLogError::EmptyBatch);
     }
+    let mut payload = 0_usize;
+    let mut has_in_place = false;
+    for len in lengths {
+        if len > max_record_bytes {
+            return Err(GroupLogError::TooLarge);
+        }
+        has_in_place |= len >= IN_PLACE_BYTES;
+        payload = len
+            .checked_add(RECORD_PREFIX_BYTES)
+            .and_then(|framed| payload.checked_add(framed))
+            .ok_or(GroupLogError::TooLarge)?;
+    }
+    if payload
+        .checked_add(BLOCK_HEADER_BYTES)
+        .is_none_or(|block_bytes| block_bytes > max_block_bytes)
+    {
+        return Err(GroupLogError::TooLarge);
+    }
+    Ok((payload, has_in_place))
+}
 
+fn validate_packed(
+    bytes: &[u8],
+    lengths: &[u32],
+    max_record_bytes: usize,
+    max_block_bytes: usize,
+) -> Result<(usize, bool), GroupLogError> {
+    if lengths.is_empty() {
+        return Err(GroupLogError::EmptyBatch);
+    }
+    let mut total_bytes = 0_usize;
+    let mut has_in_place = false;
+    for &len_u32 in lengths {
+        let len = usize::try_from(len_u32).map_err(|_| GroupLogError::TooLarge)?;
+        if len > max_record_bytes {
+            return Err(GroupLogError::TooLarge);
+        }
+        has_in_place |= len >= IN_PLACE_BYTES;
+        total_bytes = total_bytes
+            .checked_add(len)
+            .ok_or(GroupLogError::TooLarge)?;
+    }
+    if total_bytes != bytes.len() {
+        return Err(GroupLogError::TooLarge);
+    }
+    let prefixes = lengths
+        .len()
+        .checked_mul(RECORD_PREFIX_BYTES)
+        .ok_or(GroupLogError::TooLarge)?;
+    let payload = total_bytes
+        .checked_add(prefixes)
+        .ok_or(GroupLogError::TooLarge)?;
+    if payload
+        .checked_add(BLOCK_HEADER_BYTES)
+        .is_none_or(|block_bytes| block_bytes > max_block_bytes)
+    {
+        return Err(GroupLogError::TooLarge);
+    }
+    Ok((payload, has_in_place))
+}
+
+fn validate_prefixed(
+    records: &[([u8; PREFIX_BYTES], Arc<[u8]>)],
+    max_record_bytes: usize,
+    max_block_bytes: usize,
+) -> Result<(usize, bool), GroupLogError> {
+    if records.is_empty() {
+        return Err(GroupLogError::EmptyBatch);
+    }
+    let mut payload = 0_usize;
+    let mut has_in_place = false;
+    for (prefix, body) in records {
+        let len = prefix
+            .len()
+            .checked_add(body.len())
+            .ok_or(GroupLogError::TooLarge)?;
+        if len > max_record_bytes {
+            return Err(GroupLogError::TooLarge);
+        }
+        has_in_place |= len >= IN_PLACE_BYTES;
+        payload = len
+            .checked_add(RECORD_PREFIX_BYTES)
+            .and_then(|framed| payload.checked_add(framed))
+            .ok_or(GroupLogError::TooLarge)?;
+    }
+    if payload
+        .checked_add(BLOCK_HEADER_BYTES)
+        .is_none_or(|block_bytes| block_bytes > max_block_bytes)
+    {
+        return Err(GroupLogError::TooLarge);
+    }
+    Ok((payload, has_in_place))
+}
+
+impl Batch {
     /// Record bytes plus each record's 4-byte length prefix.
-    pub(super) fn queued_bytes(&self) -> usize {
-        match self {
-            Self::Owned(records) => records.iter().fold(0_usize, |total, record| {
-                total.saturating_add(record.len()).saturating_add(4)
+    pub(super) const fn queued_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+
+    /// Bytes of this batch that are copied into `Builder.buffer` (excluding
+    /// records written in place via vectored I/O).
+    pub(super) fn copied_bytes(&self) -> usize {
+        if !self.has_in_place {
+            return self.payload_bytes;
+        }
+        match &self.kind {
+            BatchKind::Owned(records) => records
+                .iter()
+                .fold(0_usize, |total, record| add_copied(total, record.len(), 0)),
+            BatchKind::Packed { lengths, .. } => lengths.iter().fold(0_usize, |total, &len| {
+                add_copied(total, usize::try_from(len).unwrap_or(usize::MAX), 0)
             }),
-            Self::Prefixed(records) => records.iter().fold(0_usize, |total, (prefix, body)| {
-                total
-                    .saturating_add(prefix.len())
-                    .saturating_add(body.len())
-                    .saturating_add(4)
-            }),
+            BatchKind::Prefixed(records) => {
+                records.iter().fold(0_usize, |total, (prefix, body)| {
+                    add_copied(total, prefix.len().saturating_add(body.len()), prefix.len())
+                })
+            }
         }
     }
 
-    /// Payload bytes of this batch (length prefixes included), or `None` on overflow.
-    pub(super) fn payload_bytes(&self) -> Option<usize> {
-        match self {
-            Self::Owned(records) => records.iter().try_fold(0_usize, |total, record| {
-                total.checked_add(record.len().checked_add(4)?)
-            }),
-            Self::Prefixed(records) => records.iter().try_fold(0_usize, |total, (prefix, body)| {
-                let len = prefix.len().checked_add(body.len())?;
-                total.checked_add(len.checked_add(4)?)
-            }),
-        }
-    }
-
-    /// Iterates the records of this batch without copying.
-    pub(super) fn iter(&self) -> BatchIter<'_> {
-        match self {
-            Self::Owned(records) => BatchIter::Owned(records.iter()),
-            Self::Prefixed(records) => BatchIter::Prefixed(records.iter()),
-        }
+    /// Ensures `block::batch_fits` agrees on a single-record limit check.
+    pub(super) fn single_fits(record_bytes: usize, max_block_bytes: usize) -> Option<bool> {
+        block::batch_fits([record_bytes], max_block_bytes)
     }
 }
 
-/// Iterator over [`RecordRef`] items in a [`Batch`].
-pub(super) enum BatchIter<'a> {
-    Owned(std::slice::Iter<'a, Vec<u8>>),
-    Prefixed(std::slice::Iter<'a, ([u8; PREFIX_BYTES], Arc<[u8]>)>),
-}
-
-impl<'a> Iterator for BatchIter<'a> {
-    type Item = RecordRef<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Owned(iter) => iter.next().map(|record| RecordRef::Slice(record)),
-            Self::Prefixed(iter) => iter
-                .next()
-                .map(|(prefix, body)| RecordRef::Prefixed(prefix, body)),
-        }
-    }
+const fn add_copied(total: usize, len: usize, in_place_prefix: usize) -> usize {
+    let copied = if len < IN_PLACE_BYTES {
+        len
+    } else {
+        in_place_prefix
+    };
+    total
+        .saturating_add(copied)
+        .saturating_add(RECORD_PREFIX_BYTES)
 }
