@@ -1,0 +1,185 @@
+//! Zero-per-item-allocation claim selection writing directly into a
+//! [`PackedClaimedFlows`] reply slab and the round's flat [`RoundLog`].
+
+use wf_application::commands::queue::{ClaimFlows, PackedClaimedFlows, Partition};
+
+use super::super::super::command::RoundLog;
+use super::super::store::ClaimArgs;
+use super::super::{Key, ShardState};
+use super::Mode;
+use super::select::{first_reclaim, worker_text, write_claim_token};
+
+impl ShardState {
+    /// Claims up to `limit` ungoverned Flows (without attached record terms)
+    /// directly into a [`PackedClaimedFlows`] slab, appending WAL records into
+    /// `log` with zero per-Flow `Vec<u8>` allocations for ids, partitions,
+    /// tokens, run states, or log records.
+    pub(crate) fn claim_packed(
+        &mut self,
+        now: u64,
+        request: &ClaimFlows,
+        limit: usize,
+        partitions: Option<&[Partition]>,
+        log: &mut RoundLog,
+    ) -> PackedClaimedFlows {
+        let wall = now;
+        let now = request.now_ms.unwrap_or(wall);
+        let mut claimed = PackedClaimedFlows::new();
+        if !request.running_only() {
+            self.time_out_followers_into((wall, now), request, partitions, log);
+        }
+        let mut token_buf = Vec::with_capacity(request.worker.len().saturating_add(24));
+        let mut step = |state: &mut Self, mode: Mode, wanted: usize| {
+            let has_work = match mode {
+                Mode::Due => state.ready > 0,
+                Mode::Expired => state.leased > 0,
+            };
+            let room = limit.saturating_sub(claimed.len()).min(wanted);
+            if has_work && room > 0 {
+                state.take_packed(
+                    (wall, now),
+                    request,
+                    mode,
+                    room,
+                    partitions,
+                    (&mut claimed, &mut token_buf, log),
+                );
+            }
+        };
+        if request.running_only() {
+            step(self, Mode::Expired, limit);
+        } else {
+            match request.reclaim {
+                None => step(self, Mode::Due, limit),
+                Some(ratio) if ratio == 0 || limit == 1 => {
+                    step(self, Mode::Due, limit);
+                    step(self, Mode::Expired, limit);
+                }
+                Some(ratio) => {
+                    step(self, Mode::Expired, first_reclaim(limit, ratio));
+                    step(self, Mode::Due, limit);
+                    step(self, Mode::Expired, limit);
+                }
+            }
+        }
+        claimed
+    }
+
+    fn time_out_followers_into(
+        &mut self,
+        (wall, now): (u64, u64),
+        request: &ClaimFlows,
+        partitions: Option<&[Partition]>,
+        log: &mut RoundLog,
+    ) {
+        if !self.any_overdue(now) || self.lanes.is_empty() {
+            return;
+        }
+        let followers: Vec<Key> = self
+            .matching(request, Mode::Due)
+            .filter(|(queue, _)| {
+                self.names
+                    .name(queue.type_id)
+                    .zip(self.names.name(queue.state_id))
+                    .is_some_and(|(flow_type, state)| self.fifo(flow_type, state))
+            })
+            .flat_map(|(queue, _)| self.lane_followers(queue, request, partitions))
+            .filter(|key| self.overdue(key, now))
+            .collect();
+        for key in followers {
+            log.extend(self.time_out_one(wall, now, &key));
+        }
+    }
+
+    fn take_packed(
+        &mut self,
+        (wall, now): (u64, u64),
+        request: &ClaimFlows,
+        mode: Mode,
+        limit: usize,
+        partitions: Option<&[Partition]>,
+        (claimed, token_buf, log): (&mut PackedClaimedFlows, &mut Vec<u8>, &mut RoundLog),
+    ) {
+        let mut wanted = limit;
+        loop {
+            let before = claimed.len();
+            let timed_out = self.take_once_packed(
+                (wall, now),
+                request,
+                mode,
+                wanted,
+                partitions,
+                (claimed, token_buf, log),
+            );
+            let got = claimed.len().saturating_sub(before);
+            if timed_out == 0 || got >= wanted {
+                return;
+            }
+            wanted = wanted.saturating_sub(got);
+        }
+    }
+
+    fn take_once_packed(
+        &mut self,
+        (wall, now): (u64, u64),
+        request: &ClaimFlows,
+        mode: Mode,
+        limit: usize,
+        partitions: Option<&[Partition]>,
+        (claimed, token_buf, log): (&mut PackedClaimedFlows, &mut Vec<u8>, &mut RoundLog),
+    ) -> usize {
+        let candidates = self.candidates(now, request, mode, limit, partitions);
+        if candidates.is_empty() {
+            return 0;
+        }
+        if claimed.is_empty() {
+            claimed.items.reserve(candidates.len());
+            claimed.data.reserve(candidates.len().saturating_mul(64));
+        }
+        let worker = worker_text(&request.worker);
+        let any_overdue = self.any_overdue(now);
+        let reclaim = mode == Mode::Expired;
+        let mut timed_out = 0_usize;
+        for (key, state_id, fence, _) in candidates {
+            if any_overdue && self.overdue(&key, now) {
+                let change = self.time_out_one(wall, now, &key);
+                timed_out = timed_out.saturating_add(usize::from(change.is_some()));
+                log.extend(change);
+                continue;
+            }
+            let Some(expected_state) = self.names.name(state_id).cloned() else {
+                continue;
+            };
+            write_claim_token(token_buf, &worker, now, fence.saturating_add(1));
+            let Ok(Some(pushed)) = self.apply_claim_direct_with(
+                ClaimArgs {
+                    key: Some(&key),
+                    now,
+                    partition: &key.0,
+                    id: &key.1,
+                    expected_state: &expected_state,
+                    worker: &request.worker,
+                    token: token_buf,
+                    lease_ms: request.lease_ms,
+                    reclaim,
+                },
+                |new_fence, run_state| {
+                    claimed.push(&key.1, key.0.name(), token_buf, new_fence, run_state)
+                },
+            ) else {
+                continue;
+            };
+            if pushed.is_some() {
+                log.push_claim_raw(
+                    now,
+                    &key.0,
+                    &key.1,
+                    (&expected_state, &request.worker, token_buf),
+                    request.lease_ms,
+                    reclaim,
+                );
+            }
+        }
+        timed_out
+    }
+}

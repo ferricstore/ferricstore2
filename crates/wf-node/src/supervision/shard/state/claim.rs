@@ -1,6 +1,7 @@
 //! Claim selection on one shard (ADR-013): due Flows, expired leases, and
 //! Elixir's order between them.
 
+mod packed;
 mod select;
 
 use std::cmp::Reverse;

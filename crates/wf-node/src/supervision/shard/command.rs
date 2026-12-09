@@ -33,9 +33,7 @@ mod stored;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use raw::{
-    encode_claim_raw, encode_complete_raw, encode_create_raw, raw_create_arrival, raw_is_create,
-};
+pub(crate) use raw::{RoundLog, encode_claim_raw, raw_create_arrival};
 pub(crate) use shared::{records, take_records};
 
 pub(super) use out::{Count, Out, bin, optional_bin, optional_u64};

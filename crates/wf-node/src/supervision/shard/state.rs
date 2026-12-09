@@ -323,21 +323,19 @@ impl ShardState {
                 run_at,
                 payload,
                 priority,
-            } => self
-                .apply_create_direct(
-                    store::CreateArgs {
-                        now: *now,
-                        partition: partition.clone(),
-                        id: id.clone(),
-                        flow_type,
-                        state,
-                        run_at: *run_at,
-                        payload: payload.clone(),
-                        priority: *priority,
-                    },
-                    false,
-                )
-                .map(|(outcome, _)| outcome),
+            } => self.apply_create_direct(
+                store::CreateArgs {
+                    now: *now,
+                    partition: partition.clone(),
+                    id: id.clone(),
+                    flow_type,
+                    state,
+                    run_at: *run_at,
+                    payload: payload.clone(),
+                    priority: *priority,
+                },
+                None,
+            ),
             Logged::Claim {
                 now,
                 partition,
@@ -370,19 +368,17 @@ impl ShardState {
                 token,
                 fence,
                 result,
-            } => self
-                .apply_complete_direct(
-                    store::CompleteArgs {
-                        now: *now,
-                        partition,
-                        id,
-                        token,
-                        fence: *fence,
-                        result: result.clone(),
-                    },
-                    false,
-                )
-                .map(|(outcome, _)| outcome),
+            } => self.apply_complete_direct(
+                store::CompleteArgs {
+                    now: *now,
+                    partition,
+                    id,
+                    token,
+                    fence: *fence,
+                    result: result.clone(),
+                },
+                None,
+            ),
             _ => Ok(Outcome::NotEligible),
         }
     }

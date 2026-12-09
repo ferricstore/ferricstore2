@@ -51,14 +51,21 @@ fn push_decimal(out: &mut Vec<u8>, mut value: u64) {
     out.extend_from_slice(digits.get(start..).unwrap_or_default());
 }
 
+/// Formats `<worker>:<now>:<lease_fence>` into a reusable byte buffer.
+pub(super) fn write_claim_token(out: &mut Vec<u8>, worker: &[u8], now: u64, lease_fence: u64) {
+    out.clear();
+    out.reserve(worker.len().saturating_add(24));
+    out.extend_from_slice(worker);
+    out.push(b':');
+    push_decimal(out, now);
+    out.push(b':');
+    push_decimal(out, lease_fence);
+}
+
 /// Formats `<worker>:<now>:<lease_fence>` directly into a byte buffer.
 pub(super) fn claim_token(worker: &[u8], now: u64, lease_fence: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(worker.len().saturating_add(24));
-    out.extend_from_slice(worker);
-    out.push(b':');
-    push_decimal(&mut out, now);
-    out.push(b':');
-    push_decimal(&mut out, lease_fence);
+    write_claim_token(&mut out, worker, now, lease_fence);
     out
 }
 

@@ -9,7 +9,7 @@ use wf_application::commands::queue::ServiceError;
 
 use super::super::completer::Finish;
 use super::super::waiters::Arrival;
-use super::command::{self, Logged};
+use super::command::{self, Logged, RoundLog};
 use super::handle::handle;
 use super::image;
 use super::inbox::{RecvStatus, ShardReceiver};
@@ -70,19 +70,28 @@ fn committed_now(previous: u64) -> u64 {
     wall.max(previous)
 }
 
-/// Whether any change in `logged` created or put a Flow.
-fn has_create(logged: &[Logged]) -> bool {
-    logged.iter().any(|change| match change {
-        Logged::Create { .. } | Logged::Put { .. } => true,
-        Logged::Raw(bytes) => command::raw_is_create(bytes),
-        _ => false,
-    })
+fn push_unique_arrival(arrivals: &mut Vec<Arrival>, arrival: Arrival) {
+    if !arrivals.contains(&arrival) {
+        arrivals.push(arrival);
+    }
 }
 
 /// The queues that gained Flows in a round, for parked claims.
-fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
+fn arrivals(log: &RoundLog) -> Vec<Arrival> {
     let mut arrivals: Vec<Arrival> = Vec::new();
-    for change in logged {
+    for raw in log.raw_slices() {
+        if let Some((flow_type, state, priority)) = command::raw_create_arrival(raw) {
+            push_unique_arrival(
+                &mut arrivals,
+                Arrival {
+                    flow_type,
+                    state,
+                    priority,
+                },
+            );
+        }
+    }
+    for change in &log.other {
         let arrival = match change {
             Logged::Create {
                 flow_type,
@@ -113,9 +122,7 @@ fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
             },
             _ => continue,
         };
-        if !arrivals.contains(&arrival) {
-            arrivals.push(arrival);
-        }
+        push_unique_arrival(&mut arrivals, arrival);
     }
     arrivals
 }
@@ -194,7 +201,7 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
     let mut failed = false;
     let mut published = Published::from_state(&state);
     let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
-    let mut logged: Vec<Logged> = Vec::new();
+    let mut log = RoundLog::default();
     let mut finishes: Vec<Finish> = Vec::new();
     loop {
         reset_buf(&mut round);
@@ -210,12 +217,12 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
         }
         now = committed_now(now);
         let serving = links.role.serves();
-        reset_buf(&mut logged);
+        log.reset();
         if !failed && serving {
-            logged.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
-            logged.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
+            log.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
+            log.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
         }
-        if round.is_empty() && logged.is_empty() && !state.has_credit_releases() {
+        if round.is_empty() && log.is_empty() && !state.has_credit_releases() {
             state.cool();
             continue;
         }
@@ -229,12 +236,12 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
                 &mut state,
                 (links.index, now),
                 request,
-                (&mut logged, &links.renew),
+                (&mut log, &links.renew),
             ) {
                 finishes.push(finish);
             }
         }
-        logged.extend(state.settle_children(now));
+        log.extend(state.settle_children(now));
         let credits = state.take_credit_releases();
         if !credits.is_empty() && serving {
             finishes.push(release_once_durable(Arc::clone(&links.release), credits));
@@ -245,9 +252,9 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
         }
         published.sync(&links.summary, &state);
         let freed = state.take_freed();
-        if !freed.is_empty() || has_create(&logged) {
+        if !freed.is_empty() || log.has_create() {
             links.waiters.arrived_on(usize::from(links.index), || {
-                let mut arrived = arrivals(&logged);
+                let mut arrived = arrivals(&log);
                 arrived.extend(freed);
                 arrived
             });
@@ -255,11 +262,11 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
         let pending = if failed {
             None
         } else {
-            links.sink.take(std::mem::take(&mut logged), sequence)
+            links.sink.take_round(std::mem::take(&mut log), sequence)
         };
         match &pending {
             Some(Pending::Appended(covered)) => sequence = *covered,
-            Some(Pending::Proposed(_)) => {}
+            Some(Pending::Proposed(_) | Pending::Prepared(_)) => {}
             None => failed = true,
         }
         let round_finishes = std::mem::take(&mut finishes);

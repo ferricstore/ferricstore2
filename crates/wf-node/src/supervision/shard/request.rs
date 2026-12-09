@@ -12,8 +12,10 @@ impl Request {
     pub(crate) fn weight(&self) -> usize {
         let items = match self {
             Self::Create { items, .. } => items.len(),
+            Self::CreatePacked { items, .. } => items.len(),
             Self::CreateBatch { items, .. } => items.len(),
             Self::Complete { items, .. } => items.len(),
+            Self::CompletePacked { items, .. } => items.len(),
             Self::FlowBatch { items, .. } => items.len(),
             Self::RunSteps { items, .. } => items.len(),
             Self::ValueRead { refs, .. } => refs.len(),
@@ -52,8 +54,12 @@ impl Request {
     /// Answers it with `error` without running it.
     pub(crate) fn fail(self, error: ServiceError) {
         match self {
-            Self::Create { done, .. } | Self::Complete { done, .. } => done.fail(error),
+            Self::Create { done, .. }
+            | Self::CreatePacked { done, .. }
+            | Self::Complete { done, .. }
+            | Self::CompletePacked { done, .. } => done.fail(error),
             Self::Claim { done, .. } => done(Err(error)),
+            Self::ClaimPacked { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
             Self::FlowBatch { done, .. }

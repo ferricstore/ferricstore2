@@ -8,13 +8,14 @@ use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
 use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::queue::{
-    CompleteFlow, ItemOutcome, NewFlow, Partition, ServiceError,
+    CompleteFlow, ItemOutcome, NewFlow, PackedCompleteItem, PackedCreateItem, Partition,
+    ServiceError,
 };
 
 use wf_domain::workflow::Outcome;
 
 use super::super::completer::Finish;
-use super::command::Logged;
+use super::command::{Logged, RoundLog};
 use super::state::{self, Captured, ShardState};
 use super::{Done, RenewFirst, Request};
 
@@ -23,13 +24,29 @@ fn complete(
     state: &mut ShardState,
     now: u64,
     items: Vec<(usize, CompleteFlow, Partition)>,
-    logged: &mut Vec<Logged>,
+    log: &mut RoundLog,
 ) -> Vec<(usize, ItemOutcome)> {
     items
         .into_iter()
         .map(|(position, completion, partition)| {
-            let (outcome, change) = state.complete(now, completion, &partition);
-            logged.extend(change);
+            let outcome = state.complete_into(now, completion, &partition, log);
+            (position, outcome)
+        })
+        .collect()
+}
+
+/// Completes fast-path Flows directly from a shared packed byte slab.
+fn complete_packed(
+    state: &mut ShardState,
+    now: u64,
+    data: &[u8],
+    items: Vec<(usize, PackedCompleteItem, Partition)>,
+    log: &mut RoundLog,
+) -> Vec<(usize, ItemOutcome)> {
+    items
+        .into_iter()
+        .map(|(position, item, partition)| {
+            let outcome = state.complete_packed_into(now, data, &item, &partition, log);
             (position, outcome)
         })
         .collect()
@@ -40,11 +57,11 @@ fn cleanup(
     state: &mut ShardState,
     (wall, now_ms): (u64, Option<u64>),
     limit: u64,
-    logged: &mut Vec<Logged>,
+    log: &mut RoundLog,
     done: Done<Cleaned>,
 ) -> Finish {
     let (cleaned, changes) = state.cleanup(wall, now_ms.unwrap_or(wall), limit);
-    logged.extend(changes);
+    log.extend(changes);
     Finish::boxed(move |durable| done(durable.map(|()| cleaned)))
 }
 
@@ -54,49 +71,61 @@ fn create(
     now: u64,
     shape: (&[u8], &[u8], Option<u64>, u8),
     items: Vec<(usize, NewFlow, Partition)>,
-    logged: &mut Vec<Logged>,
+    log: &mut RoundLog,
 ) -> Vec<(usize, ItemOutcome)> {
     items
         .into_iter()
         .map(|(position, flow, partition)| {
-            let (outcome, change) = state.create(now, shape, flow, partition);
-            logged.extend(change);
+            let outcome = state.create_into(now, shape, flow, partition, log);
             (position, outcome)
         })
         .collect()
 }
 
-/// A schedule request on this shard; replies once durable.
+/// Creates fast-path Flows directly from a shared packed byte slab.
+fn create_packed(
+    state: &mut ShardState,
+    now: u64,
+    data: &[u8],
+    shape: (&[u8], &[u8], Option<u64>, u8),
+    items: Vec<(usize, PackedCreateItem, Partition)>,
+    log: &mut RoundLog,
+) -> Vec<(usize, ItemOutcome)> {
+    items
+        .into_iter()
+        .map(|(position, item, partition)| {
+            let outcome = state.create_packed_into(now, data, shape, &item, partition, log);
+            (position, outcome)
+        })
+        .collect()
+}
+
 /// A change to one user on shard 0 (ADR-030), answered once durable.
 fn user(
     state: &mut ShardState,
     change: state::UserChange,
-    logged: &mut Vec<Logged>,
+    log: &mut RoundLog,
     done: Done<wf_application::commands::flow::Term>,
 ) -> Finish {
     let (result, change) = state.user_command(change);
-    logged.extend(change);
+    log.extend(change);
     Finish::boxed(move |durable| done(durable.and(result)))
 }
 
+/// A schedule request on this shard; replies once durable.
 fn schedule(
     state: &mut ShardState,
     (op, now): (state::ScheduleOp, u64),
-    logged: &mut Vec<Logged>,
+    log: &mut RoundLog,
     done: Done<state::ScheduleReply>,
 ) -> Finish {
     let (result, changes) = state.schedule_op(op, now);
-    logged.extend(changes);
+    log.extend(changes);
     Finish::boxed(move |durable| done(durable.and(result)))
 }
 
 /// A claim, governed or not; its Flows are answered once durable.
-fn claim(
-    state: &mut ShardState,
-    now: u64,
-    request: Request,
-    logged: &mut Vec<Logged>,
-) -> Option<Finish> {
+fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog) -> Option<Finish> {
     let Request::Claim {
         request,
         limit,
@@ -113,7 +142,7 @@ fn claim(
         (limit, credits.as_deref()),
         partitions.as_deref(),
     );
-    logged.extend(taken.logged);
+    log.extend(taken.logged);
     Some(Finish::Claim(done, taken.claimed))
 }
 
@@ -141,11 +170,11 @@ fn capture(
     state: &mut ShardState,
     (index, now): (u16, u64),
     snapshot: (u64, Option<u64>),
-    logged: &mut Vec<Logged>,
+    log: &mut RoundLog,
     done: Done<Captured>,
 ) -> Finish {
     let image = state.image(now, snapshot);
-    logged.push(Logged::Marker {
+    log.push(Logged::Marker {
         snapshot: snapshot.0,
         shard: index,
     });
@@ -196,38 +225,15 @@ fn role_change(state: &mut ShardState, now: u64, request: Request) {
     }
 }
 
-/// Applies one request; returns what to call after the round is durable, or
-/// `None` when it was answered already.
-pub(super) fn handle(
+/// Applies one non-queue Flow or batch request (`Flow`, `Policy`, `RunSteps`,
+/// `ValueRead`, `CreateBatch`, `FlowBatch`).
+fn handle_extended(
     state: &mut ShardState,
-    (index, now): (u16, u64),
+    now: u64,
     request: Request,
-    (logged, renew): (&mut Vec<Logged>, &RenewFirst),
+    (log, renew): (&mut RoundLog, &RenewFirst),
 ) -> Option<Finish> {
-    let finish: Finish = match request {
-        Request::Capture { snapshot, done } => capture(state, (index, now), snapshot, logged, done),
-        Request::Create {
-            flow_type,
-            state: initial,
-            run_at_ms,
-            priority,
-            items,
-            done,
-        } => {
-            let shape = (&*flow_type, &*initial, run_at_ms, priority);
-            let outcomes = create(state, now, shape, items, logged);
-            Finish::Outcomes(done, outcomes)
-        }
-        request @ Request::Claim { .. } => claim(state, now, request, logged)?,
-        Request::Peek {
-            request,
-            limit,
-            partitions,
-            done,
-        } => {
-            done(state.peek(now, &request, limit, partitions.as_deref()));
-            return None;
-        }
+    let finish = match request {
         Request::Flow {
             command,
             partition,
@@ -245,26 +251,17 @@ pub(super) fn handle(
                 ));
             }
             let (result, change) = state.execute(now, *command, partition);
-            logged.extend(change);
+            log.extend(change);
             Finish::Flow(done, result)
         }
-        Request::Cleanup {
-            now_ms,
-            limit,
-            done,
-        } => cleanup(state, (now, now_ms), limit, logged, done),
-        Request::Schedule { op, done } => schedule(state, (op, now), logged, done),
-        Request::Read { read, done } => tally(state, now, &read, done),
-        Request::GovernanceList { command, done } => governance_list(state, now, &command, done),
-        Request::User { change, done } => user(state, change, logged, done),
         Request::Policy { command, done } => {
             let (result, change) = state.policy_command(command);
-            logged.extend(change);
+            log.extend(change);
             Finish::boxed(move |durable| done(durable.and(result)))
         }
         Request::RunSteps { spec, items, done } => {
             let (outcomes, changes) = state.run_steps(now, &spec, items);
-            logged.extend(changes);
+            log.extend(changes);
             Finish::boxed(move |durable| done(durable.map(|()| outcomes)))
         }
         Request::ValueRead {
@@ -277,18 +274,104 @@ pub(super) fn handle(
         }
         Request::CreateBatch { items, unit, done } => {
             let (replies, changes) = state.create_batch(now, items, unit);
-            logged.extend(changes);
+            log.extend(changes);
             Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
         Request::FlowBatch { items, unit, done } => {
             let (replies, changes) = state.mutate_batch(now, items, unit);
-            logged.extend(changes);
+            log.extend(changes);
             Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
-        Request::Complete { items, done } => {
-            let outcomes = complete(state, now, items, logged);
+        other => {
+            other.fail(ServiceError::Unavailable);
+            return None;
+        }
+    };
+    Some(finish)
+}
+
+/// Applies one request; returns what to call after the round is durable, or
+/// `None` when it was answered already.
+pub(super) fn handle(
+    state: &mut ShardState,
+    (index, now): (u16, u64),
+    request: Request,
+    (log, renew): (&mut RoundLog, &RenewFirst),
+) -> Option<Finish> {
+    let finish: Finish = match request {
+        Request::Capture { snapshot, done } => capture(state, (index, now), snapshot, log, done),
+        Request::Create {
+            flow_type,
+            state: initial,
+            run_at_ms,
+            priority,
+            items,
+            done,
+        } => {
+            let shape = (&*flow_type, &*initial, run_at_ms, priority);
+            let outcomes = create(state, now, shape, items, log);
             Finish::Outcomes(done, outcomes)
         }
+        Request::CreatePacked {
+            data,
+            flow_type,
+            state: initial,
+            run_at_ms,
+            priority,
+            items,
+            done,
+        } => {
+            let shape = (
+                flow_type.slice(&data),
+                initial.slice(&data),
+                run_at_ms,
+                priority,
+            );
+            let outcomes = create_packed(state, now, &data, shape, items, log);
+            Finish::Outcomes(done, outcomes)
+        }
+        request @ Request::Claim { .. } => claim(state, now, request, log)?,
+        Request::ClaimPacked {
+            request,
+            limit,
+            partitions,
+            done,
+        } => {
+            let claimed = state.claim_packed(now, &request, limit, partitions.as_deref(), log);
+            Finish::ClaimPacked(done, claimed)
+        }
+        Request::Peek {
+            request,
+            limit,
+            partitions,
+            done,
+        } => {
+            done(state.peek(now, &request, limit, partitions.as_deref()));
+            return None;
+        }
+        Request::Cleanup {
+            now_ms,
+            limit,
+            done,
+        } => cleanup(state, (now, now_ms), limit, log, done),
+        Request::Schedule { op, done } => schedule(state, (op, now), log, done),
+        Request::Read { read, done } => tally(state, now, &read, done),
+        Request::GovernanceList { command, done } => governance_list(state, now, &command, done),
+        Request::User { change, done } => user(state, change, log, done),
+        Request::Complete { items, done } => {
+            let outcomes = complete(state, now, items, log);
+            Finish::Outcomes(done, outcomes)
+        }
+        Request::CompletePacked { data, items, done } => {
+            let outcomes = complete_packed(state, now, &data, items, log);
+            Finish::Outcomes(done, outcomes)
+        }
+        request @ (Request::Flow { .. }
+        | Request::Policy { .. }
+        | Request::RunSteps { .. }
+        | Request::ValueRead { .. }
+        | Request::CreateBatch { .. }
+        | Request::FlowBatch { .. }) => return handle_extended(state, now, request, (log, renew)),
         request @ (Request::Replay { .. }
         | Request::Live { .. }
         | Request::Quiet { .. }

@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Reply, ServiceError};
+use wf_application::commands::queue::{
+    ClaimFlows, ClaimedFlow, PackedClaimedFlows, Reply, ServiceError,
+};
 
 use super::super::QueueNode;
 use super::super::claim;
@@ -21,6 +23,30 @@ fn wall_ms() -> u64 {
 }
 
 impl QueueNode {
+    /// Runs an ungoverned packed claim directly through [`claim::start_packed`]
+    /// when `records` is absent, falling back to [`Self::governed_claim`] when
+    /// governance or record terms are needed.
+    pub(in crate::composition) fn governed_claim_packed(
+        &self,
+        router: &Arc<Router>,
+        request: ClaimFlows,
+        reply: Reply<PackedClaimedFlows>,
+    ) {
+        if request.records.is_none()
+            && !request.governance.given
+            && running::governed(&router.running, &request, router.shards.len()).is_none()
+        {
+            return claim::start_packed(router, request, reply);
+        }
+        self.governed_claim(
+            router,
+            request,
+            Box::new(move |result| {
+                reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
+            }),
+        );
+    }
+
     /// Runs a claim naming a limit on the schedule thread, after checking
     /// its options as `optional_governance_limit/8` does.
     pub(in crate::composition) fn governed_claim(

@@ -29,7 +29,8 @@ use wf_application::commands::flow::policy::Installed;
 use wf_application::commands::flow::start::RunSteps;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{
-    ClaimFlows, ClaimedFlow, CompleteFlow, NewFlow, Partition, ServiceError,
+    ByteSpan, ClaimFlows, ClaimedFlow, CompleteFlow, NewFlow, PackedClaimedFlows,
+    PackedCompleteItem, PackedCreateItem, Partition, ServiceError,
 };
 
 use super::completer::OutcomeDone;
@@ -57,6 +58,16 @@ pub(crate) enum Request {
         items: Vec<(usize, NewFlow, Partition)>,
         done: OutcomeDone,
     },
+    /// Create Flows from a shared packed slab; zero per-item `Vec<u8>` allocs.
+    CreatePacked {
+        data: Arc<[u8]>,
+        flow_type: ByteSpan,
+        state: ByteSpan,
+        run_at_ms: Option<u64>,
+        priority: u8,
+        items: Vec<(usize, PackedCreateItem, Partition)>,
+        done: OutcomeDone,
+    },
     /// Claim up to `limit` due Flows from this shard.
     Claim {
         request: Arc<ClaimFlows>,
@@ -65,6 +76,13 @@ pub(crate) enum Request {
         /// A governed claim's credits, one per Flow taken (ADR-014 step 15).
         credits: Option<Arc<CreditPool>>,
         done: Done<Vec<ClaimedFlow>>,
+    },
+    /// Claim up to `limit` due Flows directly into a packed reply slab.
+    ClaimPacked {
+        request: Arc<ClaimFlows>,
+        limit: usize,
+        partitions: Option<Arc<[Partition]>>,
+        done: Done<PackedClaimedFlows>,
     },
     /// Count what a claim could take now; answered at once, not after a sync.
     Peek {
@@ -84,6 +102,12 @@ pub(crate) enum Request {
     /// Complete Flows; items keep their request position.
     Complete {
         items: Vec<(usize, CompleteFlow, Partition)>,
+        done: OutcomeDone,
+    },
+    /// Complete Flows from a shared packed slab; zero per-item `Vec<u8>` allocs.
+    CompletePacked {
+        data: Arc<[u8]>,
+        items: Vec<(usize, PackedCompleteItem, Partition)>,
         done: OutcomeDone,
     },
     /// A batch's creates on this shard, decided in `unit`s (audit gaps G2

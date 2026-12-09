@@ -23,7 +23,10 @@ use crate::supervision::waiters::{Parked, Wake};
 use super::admission::Class;
 use super::router::{Router, split};
 
+mod packed;
 mod phased;
+
+pub(crate) use packed::start_packed;
 
 /// Most claim rounds in one attempt.
 const MAX_ROUNDS: u8 = 4;

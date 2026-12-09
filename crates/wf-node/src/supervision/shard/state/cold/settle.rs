@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
 use wf_domain::workflow::FlowValue;
-use wf_storage::cold::{ColdBatch, ColdStore, Location};
+use wf_storage::cold::{ColdStore, Location, PackedColdBatch};
 
 use super::super::super::image::{self, Kept};
 use super::super::records::Placed;
@@ -21,11 +21,16 @@ fn value_encoded_len(value: Option<&FlowValue>) -> usize {
     }
 }
 
-/// A cold image: the record's after-image without history, as a `u32`
-/// length and bytes, then the packed history as it is in memory (event
-/// count and newest offset as `u32`, then its bytes), encoded directly into
-/// one pre-sized buffer without intermediate copies or reallocations.
-fn encode_image(key: &Key, entry: &Entry, store: &ColdStore) -> Option<Vec<u8>> {
+/// Appends one cold image directly into `out`: the record's after-image
+/// without history (`u32` length + bytes), then the packed history (`count`,
+/// `last`, bytes). Returns the appended byte length, truncating `out` on
+/// failure.
+fn encode_image_into(
+    out: &mut Vec<u8>,
+    key: &Key,
+    entry: &Entry,
+    store: &ColdStore,
+) -> Option<u32> {
     let (packed, count, last) = entry.history.packed();
     let record = &entry.record;
     let estimated = 128_usize
@@ -39,23 +44,39 @@ fn encode_image(key: &Key, entry: &Entry, store: &ColdStore) -> Option<Vec<u8>> 
         .saturating_add(value_encoded_len(record.error()))
         .saturating_add(packed.len())
         .saturating_add(if entry.meta.is_some() { 128 } else { 0 });
-    let mut out = Vec::with_capacity(estimated);
+    let start = out.len();
+    out.reserve(estimated);
     out.extend_from_slice(&[0_u8; 4]);
-    image::encode_record(
-        &mut out,
+    let encoded = image::encode_record(
+        out,
         &key.0,
         &key.1,
         entry.priority,
         (record, entry.meta.as_deref(), None),
         Kept::All(store),
-    )?;
-    let record_len = out.len().checked_sub(4)?;
-    let prefix = u32::try_from(record_len).ok()?.to_be_bytes();
-    out.get_mut(..4)?.copy_from_slice(&prefix);
+    );
+    if encoded.is_none() {
+        out.truncate(start);
+        return None;
+    }
+    let header_end = start.checked_add(4)?;
+    let record_len = out.len().checked_sub(header_end)?;
+    let Ok(record_u32) = u32::try_from(record_len) else {
+        out.truncate(start);
+        return None;
+    };
+    if let Some(slot) = out.get_mut(start..header_end) {
+        slot.copy_from_slice(&record_u32.to_be_bytes());
+    }
     out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&last.to_be_bytes());
     out.extend_from_slice(packed);
-    Some(out)
+    let total = out.len().checked_sub(start)?;
+    let Ok(len) = u32::try_from(total) else {
+        out.truncate(start);
+        return None;
+    };
+    Some(len)
 }
 
 /// A stub from already-interned `(flow_type, state)` ids.
@@ -81,9 +102,9 @@ pub(super) fn stub_with_ids(
     }
 }
 
-/// A finished Flow's image for the writer (its removal hour and bytes),
-/// its version and its removal time.
-type Encoded = ((u64, std::sync::Arc<Vec<u8>>), u64, u64);
+/// A finished Flow's packed metadata: `(removal_hour, image_len)`, version,
+/// and removal time.
+type Encoded = ((u64, u32), u64, u64);
 
 /// A durable image of a Flow that finished, as the writer thread answers.
 pub(in super::super) struct Ack {
@@ -125,25 +146,30 @@ impl ShardState {
         }
         self.spill();
         self.place();
+        if self.cold.demote.is_empty() {
+            return;
+        }
         let mut demoted = std::mem::take(&mut self.cold.demote);
-        let mut images = Vec::with_capacity(demoted.len());
+        let mut bytes = Vec::with_capacity(demoted.len().saturating_mul(384));
+        let mut items = Vec::with_capacity(demoted.len());
         let mut pending = Vec::with_capacity(demoted.len());
         for key in demoted.drain(..) {
-            if let Some((hour_image, version, removal)) = self.encode_cold(&key) {
-                images.push(hour_image);
+            if let Some((hour_len, version, removal)) = self.encode_cold_into(&mut bytes, &key) {
+                items.push(hour_len);
                 pending.push((key, version, removal));
             }
         }
         if demoted.capacity() <= 4096 {
             self.cold.demote = demoted;
         }
-        if images.is_empty() {
+        if items.is_empty() {
             return;
         }
         let sender = self.cold.acks.0.clone();
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
-        self.cold.queue.send(ColdBatch {
-            images,
+        self.cold.queue.send_packed(PackedColdBatch {
+            bytes,
+            items,
             done: Box::new(move |result| {
                 let acks = match result {
                     Ok(locations) => pending
@@ -192,7 +218,7 @@ impl ShardState {
         }
     }
 
-    fn encode_cold(&self, key: &Key) -> Option<Encoded> {
+    fn encode_cold_into(&self, out: &mut Vec<u8>, key: &Key) -> Option<Encoded> {
         let Some(Placed::Hot(entry)) = self.records.get(key) else {
             return None;
         };
@@ -201,12 +227,8 @@ impl ShardState {
             return None;
         }
         let (removal, _) = self.removal_slot(entry)?;
-        let bytes = encode_image(key, entry, &self.cold.store)?;
-        Some((
-            (removal / HOUR_MS, std::sync::Arc::new(bytes)),
-            entry.record.version(),
-            removal,
-        ))
+        let len = encode_image_into(out, key, entry, &self.cold.store)?;
+        Some(((removal / HOUR_MS, len), entry.record.version(), removal))
     }
 
     /// Turns Flows whose images are durable into stubs; a Flow changed

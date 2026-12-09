@@ -6,7 +6,9 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::queue::{ClaimedFlow, ItemOutcome, Reply, ServiceError};
+use wf_application::commands::queue::{
+    ClaimedFlow, ItemOutcome, PackedClaimedFlows, Reply, ServiceError,
+};
 use wf_storage::log::GroupLog;
 
 use super::shard::Done;
@@ -100,6 +102,7 @@ impl OutcomeDone {
 pub(crate) enum Finish {
     Outcomes(OutcomeDone, Vec<(usize, ItemOutcome)>),
     Claim(Done<Vec<ClaimedFlow>>, Vec<ClaimedFlow>),
+    ClaimPacked(Done<PackedClaimedFlows>, PackedClaimedFlows),
     Flow(Done<Term>, Result<Term, ServiceError>),
     Boxed(Box<dyn FnOnce(Result<(), ServiceError>) + Send>),
 }
@@ -113,6 +116,7 @@ impl Finish {
         match self {
             Self::Outcomes(done, outcomes) => done.deliver(durable.map(|()| outcomes)),
             Self::Claim(done, claimed) => done(durable.map(|()| claimed)),
+            Self::ClaimPacked(done, claimed) => done(durable.map(|()| claimed)),
             Self::Flow(done, result) => done(durable.and(result)),
             Self::Boxed(done) => done(durable),
         }

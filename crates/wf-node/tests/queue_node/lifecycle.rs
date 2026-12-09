@@ -1,9 +1,16 @@
 //! Create, claim and complete with the Elixir server's outcomes.
 
-use wf_application::commands::queue::ServiceError;
+use std::sync::Arc;
+
+use wf_application::commands::queue::{
+    ByteSpan, PackedCompleteFlows, PackedCompleteItem, PackedCreateFlows, PackedCreateItem,
+    QueueService, ServiceError,
+};
 use wf_domain::value::DomainError;
 
-use super::{TestResult, claim, complete, completion, create, directory, open};
+use super::{
+    TestResult, call, claim, claim_request, complete, completion, create, directory, open,
+};
 
 #[test]
 fn a_flow_is_created_claimed_and_completed() -> TestResult {
@@ -76,5 +83,100 @@ fn a_node_opens_in_a_data_directory_that_does_not_exist_yet() -> TestResult {
     let path = directory("lifecycle-fresh")?.join("data");
     let node = open(&path, 2)?;
     assert!(create(&node, &["f1"])?.iter().all(Result::is_ok));
+    Ok(())
+}
+
+fn push_span(slab: &mut Vec<u8>, bytes: &[u8]) -> ByteSpan {
+    let start = u32::try_from(slab.len()).unwrap_or(u32::MAX);
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    slab.extend_from_slice(bytes);
+    ByteSpan::new(start, len)
+}
+
+fn packed_roundtrip(
+    node: &impl QueueService,
+    partition: Option<&[u8]>,
+    count: usize,
+    with_bodies: bool,
+) -> TestResult {
+    let mut create_buf = Vec::new();
+    let flow_type = push_span(&mut create_buf, b"jobs");
+    let state = push_span(&mut create_buf, b"queued");
+    let batch_partition = partition.map(|bytes| push_span(&mut create_buf, bytes));
+    let items: Vec<PackedCreateItem> = (0..count)
+        .map(|i| {
+            let prefix = if partition.is_some() { "part" } else { "auto" };
+            let id = push_span(&mut create_buf, format!("{prefix}-{i}").as_bytes());
+            let payload =
+                with_bodies.then(|| push_span(&mut create_buf, format!("payload-{i}").as_bytes()));
+            PackedCreateItem {
+                id,
+                partition: None,
+                payload,
+            }
+        })
+        .collect();
+    let outcomes = call(|reply| {
+        node.create_many_packed(
+            PackedCreateFlows {
+                data: Arc::from(create_buf),
+                flow_type,
+                state,
+                partition: batch_partition,
+                run_at_ms: None,
+                priority: 0,
+                items,
+            },
+            reply,
+        );
+    })??;
+    assert_eq!(outcomes, vec![Ok(()); count]);
+    let mut req = claim_request(count.saturating_add(8));
+    if let Some(bytes) = partition {
+        req.partitions = Some(vec![bytes.to_vec()]);
+    }
+    let claimed = call(|reply| node.claim_due_packed(req, reply))??;
+    assert_eq!(claimed.len(), count);
+    let mut done_buf = Vec::new();
+    let done_partition = partition.map(|bytes| push_span(&mut done_buf, bytes));
+    let done_items: Vec<PackedCompleteItem> = claimed
+        .items
+        .iter()
+        .map(|item| PackedCompleteItem {
+            id: push_span(&mut done_buf, claimed.item_id(item)),
+            partition: None,
+            lease_token: push_span(&mut done_buf, claimed.item_lease_token(item)),
+            fence: item.fence,
+            result: with_bodies.then(|| push_span(&mut done_buf, b"ok")),
+        })
+        .collect();
+    let completed = call(|reply| {
+        node.complete_many_packed(
+            PackedCompleteFlows {
+                data: Arc::from(done_buf),
+                partition: done_partition,
+                items: done_items,
+            },
+            reply,
+        );
+    })??;
+    assert_eq!(completed, vec![Ok(()); count]);
+    Ok(())
+}
+
+#[test]
+fn packed_create_claim_complete_roundtrip_and_restart() -> TestResult {
+    let directory = directory("lifecycle-packed")?;
+    let node = open(&directory, 4)?;
+    packed_roundtrip(&node, None, 20, true)?;
+    packed_roundtrip(&node, Some(b"tenant-1"), 8, false)?;
+    drop(node);
+    let reopened = open(&directory, 4)?;
+    let mut any_req = claim_request(32);
+    any_req.any_partition = true;
+    let after_restart = call(|reply| reopened.claim_due_packed(any_req, reply))??;
+    assert!(after_restart.is_empty());
+    drop(reopened);
+    std::fs::remove_dir_all(directory)?;
     Ok(())
 }
