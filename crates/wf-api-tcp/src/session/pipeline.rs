@@ -153,6 +153,7 @@ fn run(context: &Context, command: &PipelineCommand, done: Box<dyn FnOnce(Outcom
             }
         }
         Some(Opcode::CommandExec) => super::exec::run(context, &command.body, done),
+        Some(Opcode::Kv(name)) => super::kv::native(context, name, command.body.clone(), done),
         _ => done(Err(ServiceError::rejected(format!(
             "ERR FSNP opcode {:#06x} is not supported in a pipeline by this server",
             command.opcode

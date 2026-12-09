@@ -15,6 +15,7 @@ mod deadline;
 mod dispatch;
 mod exec;
 mod generic;
+mod kv;
 mod pipeline;
 mod stop;
 mod tls;

@@ -43,6 +43,7 @@ impl Request {
     pub(crate) fn reads_only(&self) -> bool {
         match self {
             Self::Flow { command, .. } => command.reads_only(),
+            Self::Kv { command, .. } => command.reads_only(),
             Self::Policy { command, .. } => matches!(command, PolicyCommand::Get(_)),
             Self::Read { .. } | Self::GovernanceList { .. } | Self::ValueRead { .. } => true,
             _ => false,
@@ -55,7 +56,9 @@ impl Request {
             Self::Create { done, .. } | Self::Complete { done, .. } => done(Err(error)),
             Self::Claim { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),
-            Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
+            Self::Flow { done, .. } | Self::User { done, .. } | Self::Kv { done, .. } => {
+                done(Err(error));
+            }
             Self::FlowBatch { done, .. }
             | Self::CreateBatch { done, .. }
             | Self::RunSteps { done, .. } => done(Err(error)),

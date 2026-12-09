@@ -298,13 +298,23 @@ impl KeyRules {
     /// # Errors
     /// `NOPERM` naming the keys.
     pub fn check(&self, command: &str, keys: &[&[u8]]) -> Result<(), Refusal> {
+        if let Self::Patterns(_) = self
+            && command == "FLOW.SCHEDULE.CREATE"
+            && keys.contains(&keys::GLOBAL)
+        {
+            return Err(Refusal::NoPerm(SCHEDULE_REFUSED.to_owned()));
+        }
+        self.check_access(keys::access(command), keys)
+    }
+
+    /// Whether a command doing `access` may touch every one of `keys`.
+    ///
+    /// # Errors
+    /// `NOPERM` naming the keys.
+    pub fn check_access(&self, access: Access, keys: &[&[u8]]) -> Result<(), Refusal> {
         let Self::Patterns(patterns) = self else {
             return Ok(());
         };
-        if command == "FLOW.SCHEDULE.CREATE" && keys.contains(&keys::GLOBAL) {
-            return Err(Refusal::NoPerm(SCHEDULE_REFUSED.to_owned()));
-        }
-        let access = keys::access(command);
         let taken = |key: &[u8], wanted: fn(Grant) -> bool| {
             patterns
                 .iter()

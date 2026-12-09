@@ -28,6 +28,7 @@ mod governance;
 mod index;
 mod kept;
 mod key;
+pub(crate) mod keys;
 mod mutate;
 mod ordered;
 mod placed;
@@ -146,6 +147,8 @@ pub(crate) struct ShardState {
     cursor_key: [u8; 32],
     /// Finished Flows' cold files (ADR-016).
     cold: cold::Cold,
+    /// Keys whose slot this shard owns (ADR-036).
+    keys: keys::Keys,
 }
 
 fn valid_id(id: &[u8]) -> Result<(), ServiceError> {
@@ -192,6 +195,7 @@ impl ShardState {
             catalog: Map::default(),
             cursor_key: query::cursor_key(),
             cold: cold::Cold::new(cold),
+            keys: keys::Keys::default(),
         }
     }
 
@@ -292,6 +296,10 @@ impl ShardState {
                 .map(|change| self.apply(change))
                 .find(Result::is_err)
                 .unwrap_or(Ok(Outcome::Changed)),
+            Logged::Key(change) => {
+                self.apply_key(change);
+                Ok(Outcome::Changed)
+            }
             Logged::Create { .. } | Logged::Claim { .. } | Logged::Complete { .. } => return None,
         })
     }
@@ -308,6 +316,7 @@ impl ShardState {
             | Logged::Group(_)
             | Logged::Policy { .. }
             | Logged::Governance { .. }
+            | Logged::Key(_)
             | Logged::Marker { .. } => return Ok(Outcome::NotEligible),
             Logged::Create {
                 now,

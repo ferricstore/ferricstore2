@@ -51,6 +51,7 @@ mod flow_text;
 mod flow_text_batches;
 mod flow_value;
 mod kept_on_disk;
+mod kv;
 mod lifecycle;
 mod log_growth;
 mod reclaim;

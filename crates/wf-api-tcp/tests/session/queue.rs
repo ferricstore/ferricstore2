@@ -155,7 +155,8 @@ fn unsupported_commands_and_flags_are_refused_explicitly() -> TestResult {
     let running = start()?;
     let mut client = Client::connect(&running)?;
     let (status, value) =
-        super::typed::reply(&client.call(0x0101, 1, 0, &encode(&map(&[]))?)?.body)?;
+        // LOCK: a key-value opcode this server does not serve yet (ADR-036).
+        super::typed::reply(&client.call(0x0107, 1, 0, &encode(&map(&[]))?)?.body)?;
     assert_eq!(status, STATUS_ERROR);
     let message = super::typed::at(&value, &["message"])?;
     assert!(

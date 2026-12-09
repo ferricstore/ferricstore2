@@ -2,7 +2,7 @@
 
 Rust implementation of the reviewed workflow-only FerricStore design. The workspace, test support and quality checks are implemented, with a partial pure M1 domain core, source-derived tests, a synchronous durable log, transactional state, atomic applied membership/control, bounded committed startup replay, complete indexed state snapshots and repeatable protected snapshot advancement. Explicitly upgraded state owners support trusted received-snapshot recovery beyond the local log tail. Accepted Raft callbacks, the consensus runtime and HTTP/TCP listeners remain incomplete. Preserved Elixir tests are mandatory acceptance inputs.
 
-The design preserves explicit durable workflow transitions, leases, fencing, retries and workflow queries. It does not port the general Redis-compatible database or replay arbitrary user code.
+The design preserves explicit durable workflow transitions, leases, fencing, retries and workflow queries. It ports the string and key expiry commands the SDKs send next to Flows (ADR-036), but not the rest of the Redis-compatible database, and it does not replay arbitrary user code.
 
 Values above 64 KiB do not stay in memory. A running Flow's payload, result or error moves to disk once it has waited 2 s, and a finished Flow's values go with it to the cold files, as Elixir keeps values above `hot_cache_max_value_size` (64 KiB) on disk only. Reads are unchanged: inline up to 64 KiB, larger ones reported with their size and read with `FLOW.VALUE.MGET` ([ADR-029](docs/adr/029-big-values-on-disk.md)).
 

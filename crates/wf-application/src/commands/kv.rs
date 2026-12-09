@@ -172,10 +172,16 @@ pub fn check_value(bytes: &[u8]) -> Result<(), ServiceError> {
     }
 }
 
-/// Runs key-value commands; implemented by the node.
+/// Runs key-value commands; implemented by the node. A service without
+/// keys refuses them as Elixir refuses an unknown command.
 pub trait KvService: Send + Sync {
     /// Decides `command` and replies once its changes are durable.
-    fn kv(&self, command: KvCommand, reply: super::queue::Reply<Term>);
+    fn kv(&self, command: KvCommand, reply: super::queue::Reply<Term>) {
+        drop(command);
+        reply(Err(ServiceError::rejected(
+            "ERR key-value commands are not supported by this server".to_owned(),
+        )));
+    }
 }
 
 #[cfg(test)]

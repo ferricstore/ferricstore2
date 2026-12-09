@@ -7,6 +7,7 @@
 
 mod compact;
 mod compact_create;
+mod compact_kv;
 mod compact_many;
 mod handshake;
 mod term;
@@ -16,6 +17,7 @@ use std::fmt;
 
 pub use compact::{claim_due, complete_many};
 pub use compact_create::compact_create_many;
+pub use compact_kv::compact_kv;
 pub use compact_many::{is_compact, many_options};
 pub use handshake::handshake;
 pub use term::{Pipeline, PipelineCommand, options, pipeline};

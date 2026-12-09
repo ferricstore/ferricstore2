@@ -53,6 +53,7 @@ impl ShardState {
         out.extend_from_slice(&stubs.section);
         self.encode_holdings(&mut out)?;
         image::encode_stored(&mut out, &self.kept_on_disk())?;
+        image::encode_keys(&mut out, now, self.keys().entries())?;
         Some(Captured {
             image: out,
             chunks: stubs.chunks,

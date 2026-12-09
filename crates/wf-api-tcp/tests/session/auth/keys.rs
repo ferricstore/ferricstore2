@@ -4,6 +4,8 @@
 //! needs a pattern of the user's taking it: one granting reads for a read,
 //! writes for a write. alice may read and write `p:*` and read `r:*`.
 
+use std::sync::Arc;
+
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 
 use super::super::compact_create::{Batch, INDEPENDENT, body};
@@ -191,5 +193,57 @@ fn claims_and_batches_touch_every_partition_they_name() -> TestResult {
         STATUS_NOPERM,
         "the SDK's completions name Flows outside p:*"
     );
+    Ok(())
+}
+
+#[test]
+fn a_key_value_command_reads_or_writes_its_keys_as_elixir_lists_them() -> TestResult {
+    let guarded = Guarded::new()?;
+    guarded.alice(&["resetkeys", "~p:*", "%R~r:*", "+@all"])?;
+    let (running, _) = serving(Arc::clone(&guarded))?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(auth(&mut client, "alice", "secret")?, (0, bin("OK")));
+    let mut text = |args: &[&str]| -> TestResult<u16> {
+        let (name, rest) = args.split_first().ok_or("a command")?;
+        let (status, value) = reply(&client.call(COMMAND_EXEC, 0, 0, &exec(name, rest)?)?.body)?;
+        if status == STATUS_NOPERM {
+            assert_eq!(message(&value)?, bin(KEYS));
+        }
+        Ok(status)
+    };
+    // `r:*` is read only: reads pass, writes and read-writes do not.
+    for allowed in [
+        &["GET", "r:1"][..],
+        &["MGET", "p:1", "r:1"],
+        &["TTL", "r:1"],
+        &["SET", "p:1", "v", "GET"],
+        &["DEL", "p:1", "p:2"],
+    ] {
+        assert_eq!(text(allowed)?, 0, "{allowed:?}");
+    }
+    for refused in [
+        &["SET", "r:1", "v"][..],
+        &["SET", "r:1", "v", "NX"],
+        &["INCR", "r:1"],
+        &["DEL", "p:1", "r:1"],
+        &["GET", "q:1"],
+        &["EXPIRE", "r:1", "10"],
+    ] {
+        assert_eq!(text(refused)?, STATUS_NOPERM, "{refused:?}");
+    }
+    // The native opcodes and the SDK's compact MGET check alike.
+    assert_eq!(typed(&mut client, 0x0101, &[("key", bin("r:1"))])?, 0);
+    assert_eq!(
+        typed(
+            &mut client,
+            0x0102,
+            &[("key", bin("r:1")), ("value", bin("v"))]
+        )?,
+        STATUS_NOPERM
+    );
+    let mut mget = vec![0x94, 2, 0, 0, 0, 1, 0, 0, 0, 3];
+    mget.extend_from_slice(b"q:1");
+    let refused = client.call(0x0104, 0, FLAG_CUSTOM_PAYLOAD, &mget)?;
+    assert_eq!(reply(&refused.body)?.0, STATUS_NOPERM);
     Ok(())
 }

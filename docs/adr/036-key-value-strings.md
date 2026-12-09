@@ -55,9 +55,11 @@ What Elixir defines, and this node keeps:
   a record routes by its key's slot, so a changed shard count still finds
   the owner.
 - **Expiry is lazy and swept.** A read takes a key past its expiry time
-  as missing, on a leader and a follower alike. The leader removes
-  expired keys with a logged sweep, at most 1,000 per round, so the
-  memory comes back and followers forget them too.
+  as missing, on a leader and a follower alike. The serving member
+  removes expired keys, earliest first, with a logged sweep of at most
+  4,096 per round (the bound finished Flows' removals take), so the
+  memory comes back and followers forget them too; a follower never
+  sweeps on its own.
 - **Snapshots carry the keys** as a last section after the kept versions,
   in local images and in a replicated export's trailer. An image without
   the section (written before this ADR) restores with no keys.
@@ -66,7 +68,15 @@ What Elixir defines, and this node keeps:
   order (`MGET`) or adds them (`DEL`, `UNLINK`, `EXISTS`).
 - **ACL:** the commands carry Elixir's categories (`@read` or `@write`,
   `@string` or `@keyspace`) and are checked against the user's key
-  patterns.
+  patterns as Elixir's `KeyDiscovery` lists them: reads (`GET`, `MGET`,
+  `EXISTS`, `STRLEN`, `GETRANGE`, `TTL` and its kin, `TYPE`) need a
+  pattern granting reads; `SETEX`, `PSETEX`, `MSET`, `DEL`, `UNLINK` and
+  a `SET` without `NX`, `XX`, `GET`, `KEEPTTL`, `IFEQ` or `IFNE` need one
+  granting writes; the rest need both.
+- **Transport:** the TCP adapter reads the native opcodes' typed maps,
+  the SDKs' compact `MGET` and `MSET` bodies (tag `0x94`, mode 2 or 1, at
+  most 100,000 keys or pairs), `COMMAND_EXEC` text, and the native
+  opcodes inside a typed `PIPELINE`.
 
 Phase 1 commands:
 

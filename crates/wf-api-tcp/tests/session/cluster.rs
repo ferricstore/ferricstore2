@@ -209,3 +209,5 @@ fn promote_and_demote_refuse_what_names_no_member() -> TestResult {
 
 /// No users: every connection is the default user (ADR-030).
 impl wf_application::authorization::AccessService for Roles {}
+
+impl wf_application::commands::kv::KvService for Roles {}

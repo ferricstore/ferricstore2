@@ -30,6 +30,7 @@ mod connection_guards;
 mod connection_limits;
 mod flow;
 mod handshake;
+mod kv;
 mod lanes;
 mod negotiation;
 mod no_reply;
@@ -440,3 +441,10 @@ impl Client {
 
 /// No users: every connection is the default user (ADR-030).
 impl wf_application::authorization::AccessService for Scripted {}
+
+/// A key-value command answers how the session read it (ADR-036).
+impl wf_application::commands::kv::KvService for Scripted {
+    fn kv(&self, command: wf_application::commands::kv::KvCommand, reply: Reply<Term>) {
+        reply(Ok(Term::Bin(format!("{command:?}").into_bytes())));
+    }
+}

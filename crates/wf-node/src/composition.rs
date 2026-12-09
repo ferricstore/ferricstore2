@@ -19,6 +19,7 @@ mod fork;
 mod gather;
 mod governance;
 mod info;
+mod kv;
 mod policy;
 mod queue;
 mod reads;

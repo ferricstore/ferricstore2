@@ -160,6 +160,7 @@ pub(crate) fn load(
         for restored in decoded.records {
             state_for(states, &restored.partition, shards)?.restore(restored);
         }
+        super::replay::restore_keys(states, decoded.keys, shards)?;
         lows.push(decoded.listed.low);
         gone.extend(decoded.listed.gone);
         after.push((decoded.holdings, decoded.stored));
