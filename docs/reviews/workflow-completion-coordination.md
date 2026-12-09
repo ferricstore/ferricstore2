@@ -71133,3 +71133,16 @@ only through a design the user decides on, which names what it is for in
 this workflow store. The withdrawn code stays on branch
 `claude/kv-strings` for reference. npm `latest` goes back to 0.1.8 and
 0.2.0 is deprecated; the GitHub release v0.2.0 is marked withdrawn.
+
+### Key-value decision (9 Dec)
+
+`docs/notes/key-value-design.md` sets out what key-value would be for in
+this workflow store and four options. The user decided: ferricstore2 stays
+workflow-only, since the workflow engine is what makes it different, and
+Redis compatibility is not worth its cost now; it may come later through
+its own decision and ADR. Partition state (option B) stays a design until
+an app needs it. A Gemini 4 Neon performance review of option B (xhigh)
+is folded into the note; it also found two things in today's code that
+hold for every command (a leader answers reads without confirming it
+still leads; frames are read from the bare socket), recorded in the
+note's section 10 and not yet acted on.
