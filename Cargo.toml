@@ -118,5 +118,5 @@ debug = false
 
 [profile.release]
 overflow-checks = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
