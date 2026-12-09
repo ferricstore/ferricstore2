@@ -17,22 +17,26 @@ fn terminal(entry: &Entry) -> bool {
     )
 }
 
+pub(super) fn removal_slot_of(retention_ms: u64, entry: &Entry) -> Option<(u64, u64)> {
+    if let Some(until) = entry.meta.as_ref().and_then(|meta| meta.terminal_until) {
+        return terminal(entry).then_some((until, entry.sequence));
+    }
+    terminal(entry).then(|| {
+        (
+            entry.record.updated_at().get().saturating_add(
+                entry
+                    .meta
+                    .as_ref()
+                    .map_or(retention_ms, |meta| meta.retention_ttl_ms),
+            ),
+            entry.sequence,
+        )
+    })
+}
+
 impl ShardState {
     pub(super) fn removal_slot(&self, entry: &Entry) -> Option<(u64, u64)> {
-        if let Some(until) = entry.meta.as_ref().and_then(|meta| meta.terminal_until) {
-            return terminal(entry).then_some((until, entry.sequence));
-        }
-        terminal(entry).then(|| {
-            (
-                entry.record.updated_at().get().saturating_add(
-                    entry
-                        .meta
-                        .as_ref()
-                        .map_or(self.retention_ms, |meta| meta.retention_ttl_ms),
-                ),
-                entry.sequence,
-            )
-        })
+        removal_slot_of(self.retention_ms, entry)
     }
 
     pub(super) fn schedule_removal(&mut self, key: &Key, entry: &Entry) {

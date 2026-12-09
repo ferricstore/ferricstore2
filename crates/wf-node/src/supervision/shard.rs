@@ -56,8 +56,8 @@ pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
 pub(crate) enum Request {
     /// Create Flows of one type and state; items keep their request position.
     Create {
-        flow_type: Vec<u8>,
-        state: Vec<u8>,
+        flow_type: Arc<[u8]>,
+        state: Arc<[u8]>,
         run_at_ms: Option<u64>,
         priority: u8,
         items: Vec<(usize, NewFlow, Partition)>,

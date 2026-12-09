@@ -71,7 +71,7 @@ fn running(status: WorkflowStatus) -> bool {
 impl ShardState {
     /// Notes a Flow that kept new versions this round.
     pub(super) fn kept_new(&mut self, key: &Key) {
-        self.cold.kept.push(Arc::clone(key));
+        self.cold.kept.push(key.clone());
     }
 
     /// Hands the versions of Flows that keep more than the budget in memory
@@ -79,7 +79,7 @@ impl ShardState {
     pub(super) fn spill(&mut self) {
         let mut noted = std::mem::take(&mut self.cold.kept);
         let mut seen = HashSet::new();
-        noted.retain(|key| seen.insert(Arc::clone(key)));
+        noted.retain(|key| seen.insert(key.clone()));
         let mut images = Vec::new();
         let mut moving = Vec::new();
         let in_flight = &self.cold.moving;
@@ -118,7 +118,7 @@ impl ShardState {
             for (kept, bytes) in resident {
                 let bytes = Arc::new(bytes.to_vec());
                 images.push((VALUES, Arc::clone(&bytes)));
-                moving.push((Arc::clone(&key), kept.clone(), bytes));
+                moving.push((key.clone(), kept.clone(), bytes));
             }
         }
         if images.is_empty() {
@@ -127,7 +127,7 @@ impl ShardState {
         for (key, kept, _) in &moving {
             self.cold
                 .moving
-                .entry(Arc::clone(key))
+                .entry(key.clone())
                 .or_default()
                 .insert(kept.clone());
         }

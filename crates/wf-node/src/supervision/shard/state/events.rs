@@ -11,6 +11,8 @@
 //! next run time plus one (0 for none); priority; the payload, result and
 //! error reference versions (0 for none); a retry flag with the audit.
 
+mod direct;
+
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_domain::history::RetryHistory;
 use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
@@ -29,9 +31,9 @@ const BACKOFFS: [BackoffKind; 4] = [
 /// Encoded events, oldest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct History {
-    bytes: Vec<u8>,
-    count: u32,
-    last_start: u32,
+    pub(super) bytes: Vec<u8>,
+    pub(super) count: u32,
+    pub(super) last_start: u32,
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {
@@ -289,7 +291,7 @@ impl History {
         while u64::from(self.count) > cap.max(1) && self.drop_first() {}
     }
 
-    fn drop_first(&mut self) -> bool {
+    pub(super) fn drop_first(&mut self) -> bool {
         let mut cursor = Cursor(&self.bytes);
         if decode(&mut cursor).is_none() {
             return false;
@@ -305,7 +307,7 @@ impl History {
 
     /// The time of the newest event, or 0 with none: the field after its
     /// kind byte.
-    fn last_at(&self) -> u64 {
+    pub(super) fn last_at(&self) -> u64 {
         let start = usize::try_from(self.last_start).unwrap_or(usize::MAX);
         match self.bytes.get(start..) {
             Some(last) if self.count > 0 => {

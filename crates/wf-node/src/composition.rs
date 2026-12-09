@@ -307,14 +307,23 @@ impl QueueNode {
 
     fn per_shard<T>(
         router: &Router,
-        items: impl IntoIterator<Item = (Vec<u8>, Option<Vec<u8>>, T)>,
+        total: usize,
+        items: impl IntoIterator<Item = T>,
+        key: impl Fn(&T) -> (&[u8], Option<&[u8]>),
     ) -> Vec<Vec<(usize, T, Partition)>> {
+        let shards = router.shards.len();
+        let initial = if total >= shards && shards > 0 {
+            total.checked_div(shards).unwrap_or(0).saturating_add(2)
+        } else {
+            0
+        };
         let mut per_shard: Vec<Vec<(usize, T, Partition)>> =
-            (0..router.shards.len()).map(|_| Vec::new()).collect();
-        for (position, (id, partition, item)) in items.into_iter().enumerate() {
-            let partition = Partition::for_new_flow(&id, partition.as_deref());
-            if let Some(items) = per_shard.get_mut(router.route(&partition)) {
-                items.push((position, item, partition));
+            (0..shards).map(|_| Vec::with_capacity(initial)).collect();
+        for (position, item) in items.into_iter().enumerate() {
+            let (id, explicit) = key(&item);
+            let partition = Partition::for_new_flow(id, explicit);
+            if let Some(bucket) = per_shard.get_mut(router.route(&partition)) {
+                bucket.push((position, item, partition));
             }
         }
         per_shard

@@ -9,7 +9,6 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::iter::Peekable;
-use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use wf_application::commands::flow::history;
@@ -25,27 +24,20 @@ use super::catalog::Members;
 use super::{Key, Parts, ShardState};
 
 /// One catalog set's members in walk order.
-type Ordered<'a> = Peekable<Box<dyn Iterator<Item = &'a (u64, Key)> + 'a>>;
+type Ordered<'a> = Peekable<Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a>>;
 
 /// `members` in `direction`, from update time `start` on when a cursor
-/// gives one. `floor` is the least key of the set's partition, so the range
-/// takes every member of that update time.
-fn ordered<'a>(
-    members: &'a Members,
-    start: Option<u64>,
-    direction: Direction,
-    floor: &Key,
-) -> Ordered<'a> {
-    let walked: Box<dyn Iterator<Item = &'a (u64, Key)> + 'a> = match (direction, start) {
+/// gives one.
+fn ordered<'a>(members: &'a Members, start: Option<u64>, direction: Direction) -> Ordered<'a> {
+    let walked: Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a> = match (direction, start)
+    {
         (Direction::Asc, None) => Box::new(members.iter()),
-        (Direction::Asc, Some(time)) => Box::new(members.range((time, Arc::clone(floor))..)),
+        (Direction::Asc, Some(time)) => Box::new(members.range((time, 0)..)),
         // A cursor's update time fits an `i64`, so the bound past it does
         // not saturate.
-        (Direction::Desc, Some(time)) => Box::new(
-            members
-                .range(..(time.saturating_add(1), Arc::clone(floor)))
-                .rev(),
-        ),
+        (Direction::Desc, Some(time)) => {
+            Box::new(members.range(..(time.saturating_add(1), 0)).rev())
+        }
         (Direction::Desc, None) => Box::new(members.iter().rev()),
     };
     walked.peekable()
@@ -56,7 +48,7 @@ fn ordered<'a>(
 fn next_time(heads: &mut [Ordered<'_>], direction: Direction) -> Option<u64> {
     let times = heads
         .iter_mut()
-        .filter_map(|head| head.peek().map(|(time, _)| *time));
+        .filter_map(|head| head.peek().map(|((time, _), _)| *time));
     match direction {
         Direction::Asc => times.min(),
         Direction::Desc => times.max(),
@@ -80,7 +72,7 @@ pub(super) fn cursor_key() -> cursor::Key {
 fn taken<'a>(heads: &mut [Ordered<'a>], time: u64) -> Vec<&'a Key> {
     let mut keys = Vec::new();
     for head in heads {
-        while let Some((_, key)) = head.next_if(|(updated, _)| *updated == time) {
+        while let Some((_, key)) = head.next_if(|((updated, _), _)| *updated == time) {
             keys.push(key);
         }
     }
@@ -147,10 +139,16 @@ impl ShardState {
         };
         self.catalog
             .iter()
-            .filter(|(flow_type, _)| allowed(types.as_ref(), flow_type))
-            .flat_map(|(_, by_state)| by_state.iter())
-            .filter(|(state, _)| allowed(states.as_ref(), state))
-            .filter_map(|(_, by_partition)| by_partition.get(partition))
+            .filter_map(|((type_id, state_id), by_partition)| {
+                let flow_type = self.names.name(*type_id)?.as_ref();
+                let state = self.names.name(*state_id)?.as_ref();
+                if !allowed(types.as_ref(), flow_type) || !allowed(states.as_ref(), state) {
+                    return None;
+                }
+                by_partition
+                    .get(partition)
+                    .filter(|members| !members.is_empty())
+            })
             .collect()
     }
 
@@ -165,11 +163,10 @@ impl ShardState {
         now: u64,
     ) -> Result<Term, Failure> {
         let mut walk = Walk::new(query, self.cursor_key, now)?;
-        let floor: Key = Arc::new((partition.clone(), Vec::new()));
         let mut heads: Vec<Ordered<'_>> = self
             .query_sets(query, partition)
             .into_iter()
-            .map(|members| ordered(members, walk.start(), direction, &floor))
+            .map(|members| ordered(members, walk.start(), direction))
             .collect();
         while let Some(time) = next_time(&mut heads, direction) {
             let rows = taken(&mut heads, time)

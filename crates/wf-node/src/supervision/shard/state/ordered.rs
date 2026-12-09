@@ -8,6 +8,8 @@ mod set;
 #[cfg(test)]
 mod tests;
 
+pub(super) use set::OrderedMap;
+#[cfg(test)]
 pub(super) use set::Set;
 
 use std::collections::BTreeMap;
@@ -61,8 +63,35 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         chunk.get(at).map(|(_, value)| value)
     }
 
+    /// Appends `(key, value)` past the end of the last chunk in O(1), opening
+    /// a fresh tail chunk if the last one is full.
+    fn push_tail(&mut self, key: K, value: V) {
+        self.len = self.len.saturating_add(1);
+        if let Some((_, entries)) = self.chunks.iter_mut().next_back()
+            && entries.len() < CHUNK
+        {
+            entries.push((key, value));
+            return;
+        }
+        let mut fresh = Vec::with_capacity(CHUNK);
+        fresh.push((key, value));
+        self.close(fresh);
+    }
+
     /// Stores `value` under `key`, returning the value it replaced.
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        // Fast path for monotonic or near-end inserts (removal schedule and
+        // completed catalog): inspect the last chunk directly without walking
+        // `chunks` by key comparison.
+        if let Some((last_key, entries)) = self.chunks.iter().next_back() {
+            if entries.last().is_some_and(|(tail, _)| *tail < key) {
+                self.push_tail(key, value);
+                return None;
+            }
+            if *last_key <= key {
+                return self.insert_in_last(key, value);
+            }
+        }
         // One lookup, and no copy of a chunk's key unless it spills.
         let Some((chunk, entries)) = self.chunks.range_mut(..=&key).next_back() else {
             // Before every chunk: the first one now starts at `key`.
@@ -98,6 +127,38 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         };
         let chunk = chunk.clone();
         self.spill(&chunk, spilled);
+        None
+    }
+
+    /// Inserts `key` inside the last chunk when `key >= last_chunk_key` and
+    /// `key <= last_entry_key`; since there is no next chunk, any spill opens
+    /// a new tail chunk directly.
+    fn insert_in_last(&mut self, key: K, value: V) -> Option<V> {
+        let (_, entries) = self.chunks.iter_mut().next_back()?;
+        let at = match entries.binary_search_by(|(held, _)| held.cmp(&key)) {
+            Ok(at) => {
+                return entries
+                    .get_mut(at)
+                    .map(|(_, held)| std::mem::replace(held, value));
+            }
+            Err(at) => at,
+        };
+        self.len = self.len.saturating_add(1);
+        if entries.len() < CHUNK {
+            entries.insert(at, (key, value));
+            return None;
+        }
+        let spilled = if at < entries.len()
+            && let Some(last) = entries.pop()
+        {
+            entries.insert(at, (key, value));
+            last
+        } else {
+            (key, value)
+        };
+        let mut after = Vec::with_capacity(CHUNK);
+        after.push(spilled);
+        self.close(after);
         None
     }
 
@@ -202,7 +263,13 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         ordered
     }
 
+    /// The entries in order, taken.
+    fn into_entries(self) -> impl Iterator<Item = (K, V)> {
+        self.chunks.into_values().flatten()
+    }
+
     /// The keys in order, taken.
+    #[cfg(test)]
     fn into_keys(self) -> impl Iterator<Item = K> {
         self.chunks.into_values().flatten().map(|(key, _)| key)
     }

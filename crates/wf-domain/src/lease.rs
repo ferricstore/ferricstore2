@@ -28,6 +28,18 @@ impl LeaseToken {
         }
     }
 
+    /// Checks a nonempty binary token borrowed from a slice, allocating exact size.
+    ///
+    /// # Errors
+    /// Returns the exact source empty-token rejection for an empty input.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, DomainError> {
+        if bytes.is_empty() {
+            Err(DomainError::EmptyValue(InputField::LeaseToken))
+        } else {
+            Ok(Self(Box::from(bytes)))
+        }
+    }
+
     /// Borrows the opaque token bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

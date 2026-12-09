@@ -5,120 +5,138 @@
 //! It plays the part of Elixir's per-state index sorted sets. Every stored
 //! Flow is in it, kept in step by [`ShardState::index`] and
 //! [`ShardState::unindex`], so it is rebuilt with the records on replay and
-//! from snapshots. A state count is the size of its sets; an attribute read
-//! visits the Flows of its type and state and leaves out terminal Flows
-//! whose retention has ended.
+//! from snapshots. Entries are keyed by `(updated_at, sequence)` so B-tree
+//! and chunk searches compare only integers with zero `Arc` derefs or byte
+//! comparisons.
 
 use super::Map;
-use super::ordered::Set;
+use super::cold::names::STATE_RUNNING;
+use super::ordered::OrderedMap;
 
 use wf_application::commands::flow::info::{Counter, Kind, Read, Seen, Tally};
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::queue::Partition;
 
-use super::{Entry, Key, RUNNING, ShardState};
+use super::{Entry, Key, ShardState};
 
-/// One partition's Flows of a type and state, by update time and id.
-/// Each member shares the Flow's key, so an insert copies no id
-/// (ADR-015); one set holds one partition, so it sorts by id. Members
-/// are added near the end, so the set's chunks stay full (ADR-026).
-pub(super) type Members = Set<(u64, Key)>;
-/// Type, then state, then partition, to the Flows there.
-pub(super) type Catalog = Map<Vec<u8>, Map<Vec<u8>, Map<Partition, Members>>>;
+/// One partition's Flows of a type and state, by update time and shard
+/// sequence. Members are added near the end, so chunks stay full (ADR-026).
+pub(super) type Members = OrderedMap<(u64, u64), Key>;
+/// Interned `(type_id, state_id)` then partition, to the Flows there.
+pub(super) type Catalog = Map<(u32, u32), Map<Partition, Members>>;
 
 static NO_ATTRIBUTES: Attributes = Attributes::new();
 
-fn place(entry: &Entry) -> (&[u8], &[u8], u64) {
-    let record = &entry.record;
-    (
-        record.workflow_type(),
-        record.state(),
-        record.updated_at().get(),
-    )
+/// Inserts `key` at `(updated, sequence)` under `(type_id, state_id, partition)`.
+pub(super) fn catalog_insert_in(
+    catalog: &mut Catalog,
+    (type_id, state_id): (u32, u32),
+    key: &Key,
+    (updated, sequence): (u64, u64),
+) {
+    if let Some(members) = catalog
+        .get_mut(&(type_id, state_id))
+        .and_then(|partitions| partitions.get_mut(&key.0))
+    {
+        members.insert((updated, sequence), key.clone());
+        return;
+    }
+    catalog
+        .entry((type_id, state_id))
+        .or_default()
+        .entry(key.0.clone())
+        .or_default()
+        .insert((updated, sequence), key.clone());
+}
+
+/// Removes `(updated, sequence)` under `(type_id, state_id, partition)`;
+/// empty inner maps stay transiently to avoid churn and are pruned on
+/// snapshot/export.
+pub(super) fn catalog_remove_in(
+    catalog: &mut Catalog,
+    (type_id, state_id): (u32, u32),
+    partition: &Partition,
+    (updated, sequence): (u64, u64),
+) {
+    if let Some(members) = catalog
+        .get_mut(&(type_id, state_id))
+        .and_then(|partitions| partitions.get_mut(partition))
+    {
+        members.remove(&(updated, sequence));
+    }
 }
 
 impl ShardState {
     pub(super) fn catalog_insert(&mut self, key: &Key, entry: &Entry) {
-        self.catalog_insert_at(key, place(entry));
+        catalog_insert_in(
+            &mut self.catalog,
+            (entry.type_id, entry.state_id),
+            key,
+            (entry.record.updated_at().get(), entry.sequence),
+        );
     }
 
-    /// Adds the member `key` placed by type, state and update time.
-    pub(super) fn catalog_insert_at(
+    /// Adds `key` placed by interned type/state ids, update time, and sequence.
+    pub(super) fn catalog_insert_id(
         &mut self,
+        (type_id, state_id): (u32, u32),
         key: &Key,
-        (flow_type, state, updated): (&[u8], &[u8], u64),
+        (updated, sequence): (u64, u64),
     ) {
-        // The usual case finds every level present, so nothing is copied
-        // but the member.
-        if let Some(members) = self
-            .catalog
-            .get_mut(flow_type)
-            .and_then(|states| states.get_mut(state))
-            .and_then(|partitions| partitions.get_mut(&key.0))
-        {
-            members.insert((updated, key.clone()));
-            return;
-        }
-        self.catalog
-            .entry(flow_type.to_vec())
-            .or_default()
-            .entry(state.to_vec())
-            .or_default()
-            .entry(key.0.clone())
-            .or_default()
-            .insert((updated, key.clone()));
+        catalog_insert_in(
+            &mut self.catalog,
+            (type_id, state_id),
+            key,
+            (updated, sequence),
+        );
     }
 
     pub(super) fn catalog_remove(&mut self, key: &Key, entry: &Entry) {
-        self.catalog_remove_at(key, place(entry));
+        catalog_remove_in(
+            &mut self.catalog,
+            (entry.type_id, entry.state_id),
+            &key.0,
+            (entry.record.updated_at().get(), entry.sequence),
+        );
     }
 
-    /// Removes the member `key` placed by type, state and update time.
-    pub(super) fn catalog_remove_at(
+    /// Removes the member placed by interned type/state ids, partition, update
+    /// time, and sequence.
+    pub(super) fn catalog_remove_id(
         &mut self,
-        key: &Key,
-        (flow_type, state, updated): (&[u8], &[u8], u64),
+        (type_id, state_id): (u32, u32),
+        partition: &Partition,
+        (updated, sequence): (u64, u64),
     ) {
-        let Some(states) = self.catalog.get_mut(flow_type) else {
-            return;
-        };
-        if let Some(partitions) = states.get_mut(state) {
-            let emptied = partitions.get_mut(&key.0).is_some_and(|members| {
-                members.remove(&(updated, key.clone()));
-                members.is_empty()
-            });
-            if emptied {
-                partitions.remove(&key.0);
-            }
-            if partitions.is_empty() {
-                states.remove(state);
-            }
-        }
-        if states.is_empty() {
-            self.catalog.remove(flow_type);
-        }
+        catalog_remove_in(
+            &mut self.catalog,
+            (type_id, state_id),
+            partition,
+            (updated, sequence),
+        );
     }
 
-    /// The Flows `read` visits: its type's states and partitions in scope.
+    /// The Flows `read` visits: its type's non-empty states and partitions in
+    /// scope.
     fn visited<'a>(
         &'a self,
         read: &'a Read,
-    ) -> impl Iterator<Item = (&'a [u8], &'a Partition, &'a Members)> + 'a {
+    ) -> impl Iterator<Item = (u32, &'a [u8], &'a Partition, &'a Members)> + 'a {
+        let type_id = self.names.lookup(&read.flow_type);
         let wanted = read.states();
         self.catalog
-            .get(&read.flow_type)
-            .into_iter()
-            .flatten()
-            .filter(move |(state, _)| {
-                wanted
-                    .as_ref()
-                    .is_none_or(|wanted| wanted.contains(&state.as_slice()))
+            .iter()
+            .filter(move |((t, _), _)| type_id == Some(*t))
+            .filter_map(move |((_, state_id), partitions)| {
+                let state = self.names.name(*state_id)?.as_ref();
+                let allowed = wanted.as_ref().is_none_or(|wanted| wanted.contains(&state));
+                allowed.then_some((*state_id, state, partitions))
             })
-            .flat_map(move |(state, partitions)| {
+            .flat_map(move |(state_id, state, partitions)| {
                 partitions
                     .iter()
-                    .filter(|(partition, _)| read.covers(partition))
-                    .map(move |(partition, members)| (state.as_slice(), partition, members))
+                    .filter(|(partition, members)| !members.is_empty() && read.covers(partition))
+                    .map(move |(partition, members)| (state_id, state, partition, members))
             })
     }
 
@@ -126,11 +144,7 @@ impl ShardState {
     /// which a restore added to out of order (ADR-026).
     pub(crate) fn pack_indexes(&mut self) {
         self.expiries.pack();
-        let sets = self
-            .catalog
-            .values_mut()
-            .flat_map(Map::values_mut)
-            .flat_map(Map::values_mut);
+        let sets = self.catalog.values_mut().flat_map(Map::values_mut);
         for members in sets {
             members.pack();
         }
@@ -148,9 +162,9 @@ impl ShardState {
             Kind::Stats { filters, .. } => filters.is_empty(),
             Kind::Names { .. } | Kind::Values { .. } => false,
         };
-        for (state, _, members) in self.visited(read) {
+        for (state_id, state, _, members) in self.visited(read) {
             if counts_only {
-                let leased = self.leased_among(state, members);
+                let leased = self.leased_among(state_id, members);
                 let flows = u64::try_from(members.len()).unwrap_or(u64::MAX);
                 counter.add_count(state, flows, leased);
             } else {
@@ -179,8 +193,8 @@ impl ShardState {
     }
 
     /// Leased Flows among running members; only running Flows hold leases.
-    fn leased_among(&self, state: &[u8], members: &Members) -> u64 {
-        if state != RUNNING {
+    fn leased_among(&self, state_id: u32, members: &Members) -> u64 {
+        if state_id != STATE_RUNNING {
             return 0;
         }
         let leased = members

@@ -31,7 +31,7 @@ use super::{Entry, Key, Map, Parts, ShardState};
 const HOUR_MS: u64 = 3_600_000;
 
 mod listed;
-mod names;
+pub(super) mod names;
 mod parts;
 mod settle;
 
@@ -131,8 +131,6 @@ pub(super) struct Cold {
     pub(super) demote: Vec<Key>,
     /// Values to put on disk (ADR-029).
     pub(super) placing: super::placed::Placing,
-    /// One shared copy of each type and state name.
-    names: names::Names,
     /// Stubs for snapshots to write once (ADR-021).
     listed: listed::Listed,
 }
@@ -160,7 +158,6 @@ impl Cold {
             moving: Map::default(),
             demote: Vec::new(),
             placing: super::placed::Placing::new(delay),
-            names: names::Names::default(),
             listed: listed::Listed::default(),
         }
     }
@@ -206,12 +203,17 @@ pub(super) fn image_parts(bytes: &[u8]) -> Option<(image::Restored, History)> {
     Some((image::decode_one(record)?, history))
 }
 
-/// The Flow a cold image holds, with the creation `sequence` its stub kept.
-fn decode(bytes: &[u8], sequence: u64) -> Option<Box<Entry>> {
+/// The Flow a cold image holds, with the creation `sequence` and interned
+/// `(type_id, state_id)` its stub kept.
+fn decode(bytes: &[u8], sequence: u64, (type_id, state_id): (u32, u32)) -> Option<Box<Entry>> {
     let (restored, history) = image_parts(bytes)?;
+    let key = super::flow_key(restored.partition, restored.id);
     Some(Box::new(Entry {
+        key,
         record: restored.record,
         priority: restored.priority,
+        type_id,
+        state_id,
         sequence,
         meta: restored.meta.map(Box::new),
         history,
@@ -287,7 +289,8 @@ impl ShardState {
             .store
             .read(stub.location())
             .map_err(|error| unreadable(&error))?;
-        decode(&bytes, stub.sequence).ok_or_else(|| unreadable(&"its image did not decode"))
+        decode(&bytes, stub.sequence, (stub.flow_type, stub.state))
+            .ok_or_else(|| unreadable(&"its image did not decode"))
     }
 
     /// Loads the cold Flow under `key`, if any, for this round.
@@ -338,13 +341,11 @@ impl ShardState {
     }
 
     fn unindex_stub(&mut self, key: &Key, stub: &Stub) {
-        let names = &self.cold.names;
-        if let (Some(flow_type), Some(state)) = (
-            names.name(stub.flow_type).cloned(),
-            names.name(stub.state).cloned(),
-        ) {
-            self.catalog_remove_at(key, (&flow_type, &state, stub.updated_at));
-        }
+        self.catalog_remove_id(
+            (stub.flow_type, stub.state),
+            &key.0,
+            (stub.updated_at, stub.sequence),
+        );
         self.expiries.remove(&(stub.removal, stub.sequence));
     }
 
@@ -362,23 +363,11 @@ impl ShardState {
         &mut self,
         location: Location,
         (flow_type, state): (&[u8], &[u8]),
-        (updated_at, sequence, priority, removal): (u64, u64, u8, u64),
-        (history, values): (u64, u64),
+        fields: (u64, u64, u8, u64),
+        counts: (u64, u64),
     ) -> Option<Stub> {
-        Some(Stub {
-            file: location.file,
-            offset: location.offset,
-            length: location.length,
-            flow_type: self.cold.names.id(flow_type)?,
-            state: self.cold.names.id(state)?,
-            updated_at,
-            sequence,
-            priority,
-            removal,
-            history: u32::try_from(history).unwrap_or(u32::MAX),
-            values: u32::try_from(values).unwrap_or(u32::MAX),
-            listed: false,
-        })
+        let ids = (self.names.id(flow_type)?, self.names.id(state)?);
+        Some(settle::stub_with_ids(location, ids, fields, counts))
     }
 
     pub(super) fn cold_store(&self) -> &ColdStore {

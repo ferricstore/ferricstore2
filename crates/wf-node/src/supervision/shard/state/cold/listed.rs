@@ -5,7 +5,6 @@
 //! them.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use wf_storage::cold::Location;
 
@@ -101,7 +100,7 @@ impl ShardState {
         self.records
             .stubs()
             .filter(|(_, stub)| !stub.listed)
-            .map(|(key, _)| Arc::clone(key))
+            .map(|(key, _)| key.clone())
             .collect()
     }
 
@@ -138,7 +137,7 @@ impl ShardState {
         let mut handed = Vec::new();
         let mut failed = false;
         let fresh = self.take_fresh();
-        let (listed, names) = (&mut self.cold.listed, &self.cold.names);
+        let (listed, names) = (&mut self.cold.listed, &self.names);
         for key in fresh {
             let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) else {
                 continue;

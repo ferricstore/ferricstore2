@@ -213,12 +213,7 @@ pub(super) fn handle(
             items,
             done,
         } => {
-            let shape = (
-                flow_type.as_slice(),
-                initial.as_slice(),
-                run_at_ms,
-                priority,
-            );
+            let shape = (&*flow_type, &*initial, run_at_ms, priority);
             let outcomes = create(state, now, shape, items, logged);
             Box::new(move |durable| done(durable.map(|()| outcomes)))
         }

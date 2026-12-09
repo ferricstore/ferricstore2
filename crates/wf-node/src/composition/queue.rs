@@ -30,28 +30,32 @@ impl QueueService for QueueNode {
             priority,
             flows,
         } = request;
-        // Only `FLOW.FORK` makes fork lanes (ADR-035).
-        let reserved = flows
-            .iter()
-            .try_for_each(|flow| fork::reject_reserved(&flow_type, flow.partition.as_deref()));
-        if let Err(error) = reserved {
-            return reply(Err(error));
-        }
         let total = flows.len();
-        let per_shard = Self::per_shard(
-            router,
-            flows
-                .into_iter()
-                .map(|flow| (flow.id.clone(), flow.partition.clone(), flow)),
-        );
-        let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
-        if parts == 0 {
+        if total == 0 {
             reply(Ok(Vec::new()));
             return;
         }
+        // Only `FLOW.FORK` makes fork lanes (ADR-035): check `flow_type` once
+        // for the batch, then only explicit partitions per item.
+        if let Err(error) = fork::reject_reserved(&flow_type, None) {
+            return reply(Err(error));
+        }
+        for flow in &flows {
+            if let Some(partition) = flow.partition.as_deref()
+                && let Err(error) = fork::reject_reserved(&[], Some(partition))
+            {
+                return reply(Err(error));
+            }
+        }
+        let per_shard = Self::per_shard(router, total, flows, |flow| {
+            (&flow.id, flow.partition.as_deref())
+        });
+        let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
         if let Err(error) = router.admit(occupied(&per_shard), Class::New) {
             return reply(Err(error));
         }
+        let flow_type: Arc<[u8]> = Arc::from(flow_type);
+        let state: Arc<[u8]> = Arc::from(state);
         let gather = Arc::new(ItemGather::new(total, parts, reply));
         for (index, items) in per_shard
             .into_iter()
@@ -62,8 +66,8 @@ impl QueueService for QueueNode {
             router.send(
                 index,
                 Request::Create {
-                    flow_type: flow_type.clone(),
-                    state: state.clone(),
+                    flow_type: Arc::clone(&flow_type),
+                    state: Arc::clone(&state),
                     run_at_ms,
                     priority,
                     items,
@@ -91,16 +95,9 @@ impl QueueService for QueueNode {
             return reply(Err(error));
         }
         let total = completions.len();
-        let per_shard = Self::per_shard(
-            router,
-            completions.into_iter().map(|completion| {
-                (
-                    completion.id.clone(),
-                    completion.partition.clone(),
-                    completion,
-                )
-            }),
-        );
+        let per_shard = Self::per_shard(router, total, completions, |completion| {
+            (&completion.id, completion.partition.as_deref())
+        });
         let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
         if parts == 0 {
             reply(Ok(Vec::new()));

@@ -5,7 +5,6 @@
 //! that left a part out of removal order.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use super::super::super::image;
 use super::super::{Key, ShardState};
@@ -53,7 +52,7 @@ impl ShardState {
         for key in keys {
             if let Some(stub) = stub_mut(&mut self.records, key).filter(|stub| stub.listed) {
                 stub.listed = false;
-                self.cold.listed.fresh.push(Arc::clone(key));
+                self.cold.listed.fresh.push(key.clone());
             }
         }
     }

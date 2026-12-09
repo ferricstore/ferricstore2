@@ -79,9 +79,9 @@ impl Placing {
         self.delay
     }
 
-    fn note(&mut self, key: &Key) {
-        if self.noted.insert(Arc::clone(key)) {
-            self.waiting.push_back((Instant::now(), Arc::clone(key)));
+    pub(super) fn note(&mut self, key: &Key) {
+        if self.noted.insert(key.clone()) {
+            self.waiting.push_back((Instant::now(), key.clone()));
         }
     }
 
@@ -224,7 +224,7 @@ impl ShardState {
                 placing.sending = placing.sending.saturating_add(bytes.len());
                 let bytes = Arc::new(bytes.to_vec());
                 images.push((VALUES, Arc::clone(&bytes)));
-                moving.push((Arc::clone(&key), slot, bytes));
+                moving.push((key.clone(), slot, bytes));
             }
             if sent.iter().any(|sent| *sent) {
                 placing.sent.insert(key, sent);

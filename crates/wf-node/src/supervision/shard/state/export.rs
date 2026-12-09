@@ -109,6 +109,7 @@ impl ShardState {
     ) -> Option<()> {
         send(Exported::Block(section)).then_some(())?;
         self.records.shrink();
+        self.prune_empty_indexes();
         let mut hot: Vec<(&Key, &Entry)> = self.records.in_memory().collect();
         hot.sort_unstable_by_key(|(_, entry)| entry.sequence);
         for (key, entry) in hot {

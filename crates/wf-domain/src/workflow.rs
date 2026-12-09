@@ -10,6 +10,7 @@ pub use crate::value::DomainError;
 
 mod command;
 mod create_claim;
+mod direct;
 mod flow_value;
 mod in_place;
 mod lifecycle;
@@ -28,6 +29,9 @@ pub mod restoration;
 
 pub use command::{
     Cancel, CommittedCommand, Create, Operation, StartAndClaim, StepContinue, Terminal, Transition,
+};
+pub use direct::{
+    DirectClaim, DirectComplete, DirectCreate, claim_in_place, complete_in_place, create_direct,
 };
 pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};

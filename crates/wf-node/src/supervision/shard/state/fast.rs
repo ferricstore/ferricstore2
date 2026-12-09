@@ -9,6 +9,7 @@ use wf_domain::workflow::Outcome;
 
 use super::super::command::Logged;
 use super::ShardState;
+use super::store::{CompleteArgs, CreateArgs};
 
 impl ShardState {
     /// Creates one Flow; returns its outcome and the change to log.
@@ -24,18 +25,34 @@ impl ShardState {
         if let Err(error) = self.fifo_guard((flow_type, state), false, priority, Some(explicit)) {
             return (Err(error), None);
         }
-        let logged = Logged::Create {
+        let payload = flow.payload.map(value_codec::escape);
+        let applied = self.apply_create_direct(CreateArgs {
             now,
-            partition,
-            id: flow.id,
-            flow_type: flow_type.to_vec(),
-            state: state.to_vec(),
+            partition: partition.clone(),
+            id: flow.id.clone(),
+            flow_type,
+            state,
             run_at,
-            // Escaped like any stored value (audit gap G5).
-            payload: flow.payload.map(value_codec::escape),
+            payload: payload.clone(),
             priority,
-        };
-        settle(self.apply(&logged), logged)
+        });
+        match applied {
+            Ok(Outcome::Changed) => (
+                Ok(()),
+                Some(Logged::Create {
+                    now,
+                    partition,
+                    id: flow.id,
+                    flow_type: flow_type.to_vec(),
+                    state: state.to_vec(),
+                    run_at,
+                    payload,
+                    priority,
+                }),
+            ),
+            Ok(_) => (Ok(()), None),
+            Err(error) => (Err(error), None),
+        }
     }
 
     /// Completes one claimed Flow; returns its outcome and the change to log.
@@ -53,23 +70,29 @@ impl ShardState {
                 return (Err(exceeded), self.time_out_one(now, now, &key));
             }
         }
-        let logged = Logged::Complete {
+        let result = completion.result.map(value_codec::escape);
+        let applied = self.apply_complete_direct(CompleteArgs {
             now,
-            partition,
-            id: completion.id,
-            token: completion.lease_token,
+            partition: &partition,
+            id: &completion.id,
+            token: &completion.lease_token,
             fence: completion.fence,
-            result: completion.result.map(value_codec::escape),
-        };
-        settle(self.apply(&logged), logged)
-    }
-}
-
-/// An item outcome, and the change to log when the reducer changed the record.
-fn settle(applied: Result<Outcome, ServiceError>, logged: Logged) -> (ItemOutcome, Option<Logged>) {
-    match applied {
-        Ok(Outcome::Changed) => (Ok(()), Some(logged)),
-        Ok(_) => (Ok(()), None),
-        Err(error) => (Err(error), None),
+            result: result.clone(),
+        });
+        match applied {
+            Ok(Outcome::Changed) => (
+                Ok(()),
+                Some(Logged::Complete {
+                    now,
+                    partition,
+                    id: completion.id,
+                    token: completion.lease_token,
+                    fence: completion.fence,
+                    result,
+                }),
+            ),
+            Ok(_) => (Ok(()), None),
+            Err(error) => (Err(error), None),
+        }
     }
 }

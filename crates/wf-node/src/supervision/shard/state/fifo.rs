@@ -23,7 +23,7 @@ use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 use wf_domain::workflow::WorkflowRecord;
 
 use super::super::super::waiters::Arrival;
-use super::{Entry, Key, Queue, RUNNING, ShardState};
+use super::{Entry, Key, QueueKey, RUNNING, ShardState};
 
 /// Lanes by type and logical state, then partition: members as
 /// [`member`] orders them.
@@ -69,7 +69,7 @@ impl ShardState {
     }
 
     /// Whether lanes are kept for `flow_type`.
-    fn laned(&self, flow_type: &[u8]) -> bool {
+    pub(super) fn laned(&self, flow_type: &[u8]) -> bool {
         !self.policies.is_empty()
             && self.policy(flow_type).is_some_and(|installed| {
                 installed
@@ -144,6 +144,9 @@ impl ShardState {
 
     /// Removes a Flow from its lane; a removed head frees the lane.
     pub(super) fn lane_remove(&mut self, key: &Key, entry: &Entry) {
+        if self.lanes.is_empty() {
+            return;
+        }
         let record = &entry.record;
         let lane = (
             record.workflow_type().to_vec(),
@@ -215,13 +218,20 @@ impl ShardState {
     /// the request may claim from, as Elixir's bounded follower scan.
     pub(super) fn lane_followers(
         &self,
-        queue: &Queue,
+        queue: QueueKey,
         request: &ClaimFlows,
         partitions: Option<&[Partition]>,
     ) -> Vec<Key> {
-        let lanes = self
-            .lanes
-            .get(&(queue.flow_type.clone(), queue.state.clone()));
+        if self.lanes.is_empty() {
+            return Vec::new();
+        }
+        let (Some(flow_type), Some(state)) = (
+            self.names.name(queue.type_id),
+            self.names.name(queue.state_id),
+        ) else {
+            return Vec::new();
+        };
+        let lanes = self.lanes.get(&(flow_type.to_vec(), state.to_vec()));
         lanes
             .into_iter()
             .flatten()
@@ -240,17 +250,20 @@ impl ShardState {
     /// slots; `None` when `queue` is not a FIFO state.
     pub(super) fn lane_heads<'a>(
         &'a self,
-        queue: &Queue,
+        queue: QueueKey,
         now: u64,
         request: &ClaimFlows,
         partitions: Option<&[Partition]>,
     ) -> Option<Vec<((u64, u64), &'a Key)>> {
-        if !self.fifo(&queue.flow_type, &queue.state) {
+        if self.policies.is_empty() {
             return None;
         }
-        let lanes = self
-            .lanes
-            .get(&(queue.flow_type.clone(), queue.state.clone()));
+        let flow_type = self.names.name(queue.type_id)?;
+        let state = self.names.name(queue.state_id)?;
+        if !self.fifo(flow_type, state) {
+            return None;
+        }
+        let lanes = self.lanes.get(&(flow_type.to_vec(), state.to_vec()));
         let mut heads = Vec::new();
         for (partition, members) in lanes.into_iter().flatten() {
             if !request.allows(partitions, partition) {
@@ -262,7 +275,7 @@ impl ShardState {
             let Some((key, entry)) = self.hot_kv(head) else {
                 continue;
             };
-            let waiting = entry.record.state() == queue.state.as_slice()
+            let waiting = entry.state_id == queue.state_id
                 && entry.record.lease().is_none()
                 && entry.priority == queue.priority;
             match entry.record.next_run_at() {

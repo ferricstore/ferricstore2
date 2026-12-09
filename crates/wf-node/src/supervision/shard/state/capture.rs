@@ -26,6 +26,7 @@ impl ShardState {
         (snapshot, written): (u64, Option<u64>),
     ) -> Option<Captured> {
         self.records.shrink();
+        self.prune_empty_indexes();
         let mut out = Vec::new();
         {
             let mut entries: Vec<(&Key, &Entry)> = self.records.in_memory().collect();
@@ -113,7 +114,11 @@ impl ShardState {
             (image.updated_at, sequence, image.priority, image.removal),
             (image.history, image.values),
         )?;
-        self.catalog_insert_at(&key, (&image.flow_type, &image.state, image.updated_at));
+        self.catalog_insert_id(
+            (stub.flow_type, stub.state),
+            &key,
+            (image.updated_at, sequence),
+        );
         self.expiries.insert((image.removal, sequence), key.clone());
         self.cold_store().hold(image.location.file, 1);
         // Restored from a stub file (ADR-021); a replicated member's

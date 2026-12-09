@@ -8,7 +8,30 @@ use wf_storage::cold::{ColdBatch, Location};
 
 use super::super::records::Placed;
 use super::super::{Key, ShardState};
-use super::{Answer, HOUR_MS, Slot, values};
+use super::{Answer, HOUR_MS, Stub, values};
+
+/// A stub from already-interned `(flow_type, state)` ids.
+pub(super) fn stub_with_ids(
+    loc: Location,
+    (flow_type, state): (u32, u32),
+    (updated_at, sequence, priority, removal): (u64, u64, u8, u64),
+    (history, values): (u64, u64),
+) -> Stub {
+    Stub {
+        file: loc.file,
+        offset: loc.offset,
+        length: loc.length,
+        flow_type,
+        state,
+        updated_at,
+        sequence,
+        priority,
+        removal,
+        history: u32::try_from(history).unwrap_or(u32::MAX),
+        values: u32::try_from(values).unwrap_or(u32::MAX),
+        listed: false,
+    }
+}
 
 /// A finished Flow's image for the writer (its removal hour and bytes),
 /// its version and its removal time.
@@ -20,6 +43,25 @@ pub(in super::super) struct Ack {
     version: u64,
     location: Location,
     removal: u64,
+}
+
+fn make_stub(retention_ms: u64, ack: &Ack, entry: &super::super::Entry) -> Option<Stub> {
+    let matches = entry.record.version() == ack.version
+        && super::super::retention::removal_slot_of(retention_ms, entry).map(|(until, _)| until)
+            == Some(ack.removal);
+    matches.then(|| {
+        stub_with_ids(
+            ack.location,
+            (entry.type_id, entry.state_id),
+            (
+                entry.record.updated_at().get(),
+                entry.sequence,
+                entry.priority,
+                ack.removal,
+            ),
+            (u64::from(entry.history.len()), u64::from(values(entry))),
+        )
+    })
 }
 
 impl ShardState {
@@ -119,43 +161,16 @@ impl ShardState {
     /// Turns Flows whose images are durable into stubs; a Flow changed
     /// since keeps memory and its image is dropped.
     fn settle(&mut self, acks: Vec<Ack>) {
+        let retention_ms = self.retention_ms;
         for ack in acks {
-            let fields = match self.records.get(&*ack.key) {
-                Some(Placed::Hot(entry))
-                    if entry.record.version() == ack.version
-                        && self.removal_slot(entry).map(|(until, _)| until)
-                            == Some(ack.removal) =>
-                {
-                    Some((
-                        entry.record.workflow_type().to_vec(),
-                        entry.record.state().to_vec(),
-                        (
-                            entry.record.updated_at().get(),
-                            entry.sequence,
-                            entry.priority,
-                        ),
-                        (u64::from(entry.history.len()), u64::from(values(entry))),
-                    ))
-                }
-                _ => None,
-            };
-            let Some((flow_type, state, (updated, sequence, priority), counts)) = fields else {
+            let demoted = self.records.demote_if(ack.key.clone(), |entry| {
+                make_stub(retention_ms, &ack, entry)
+            });
+            if demoted {
+                self.listed(ack.key);
+            } else {
                 drop(self.cold.store.release(ack.location.file, 1));
-                continue;
-            };
-            let Some(stub) = self.stub(
-                ack.location,
-                (&flow_type, &state),
-                (updated, sequence, priority, ack.removal),
-                counts,
-            ) else {
-                // Every name number taken: the Flow stays in memory.
-                drop(self.cold.store.release(ack.location.file, 1));
-                continue;
-            };
-            self.records
-                .insert(std::sync::Arc::clone(&ack.key), Slot::Cold(stub));
-            self.listed(ack.key);
+            }
         }
     }
 }

@@ -12,7 +12,9 @@ use std::borrow::Borrow;
 use std::hash::Hash;
 
 use super::cold::{Slot, Stub};
+use super::key::{KeyLookup, KeyRef};
 use super::{Entry, Key, Map};
+use wf_application::commands::queue::Partition;
 
 /// A slot found by key: in memory only, loaded beside its stub for this
 /// round, or a stub.
@@ -147,6 +149,56 @@ impl<H, S> Records<H, S> {
     /// does not look among the stubs.
     pub(super) fn put_hot(&mut self, key: Key, hot: H) {
         self.hot.insert(key, hot);
+    }
+
+    /// Mutable borrow of a hot slot by borrowed `(partition, id)` without
+    /// allocating a `Key` or probing stubs.
+    pub(super) fn hot_mut_ref(&mut self, partition: &Partition, id: &[u8]) -> Option<&mut H> {
+        let lookup = KeyRef(partition, id);
+        self.hot.get_mut(&lookup as &dyn KeyLookup)
+    }
+
+    /// Mutable borrow of a hot slot by `&Key` without probing stubs.
+    pub(super) fn hot_mut_key(&mut self, key: &Key) -> Option<&mut H> {
+        self.hot.get_mut(key)
+    }
+
+    /// Whether a stub exists for `(partition, id)`; fast-returns `false` when
+    /// no stubs are held.
+    pub(super) fn has_stub_ref(&self, partition: &Partition, id: &[u8]) -> bool {
+        if self.stubbed.is_empty() {
+            return false;
+        }
+        let lookup = KeyRef(partition, id);
+        self.stubbed.contains_key(&lookup as &dyn KeyLookup)
+    }
+
+    /// Inserts a hot slot only when `key` is absent, in a single map lookup.
+    pub(super) fn try_insert_hot(&mut self, key: Key, hot: H) -> Result<&mut H, H> {
+        use std::collections::hash_map::Entry as MapEntry;
+        match self.hot.entry(key) {
+            MapEntry::Occupied(_) => Err(hot),
+            MapEntry::Vacant(vacant) => Ok(vacant.insert(hot)),
+        }
+    }
+
+    /// Demotes a hot entry to a stub in one `hot` map lookup (avoiding
+    /// `get` + `remove`): calls `make_stub` with the hot value; if `Some`,
+    /// removes it from `hot` and stores the stub in `stubbed`.
+    pub(super) fn demote_if(&mut self, key: Key, make_stub: impl FnOnce(&H) -> Option<S>) -> bool {
+        use std::collections::hash_map::Entry as MapEntry;
+        match self.hot.entry(key) {
+            MapEntry::Occupied(occupied) => {
+                let Some(stub) = make_stub(occupied.get()) else {
+                    return false;
+                };
+                let (stored, _) = occupied.remove_entry();
+                self.unload(&stored);
+                self.stubbed.insert(stored, stub);
+                true
+            }
+            MapEntry::Vacant(_) => false,
+        }
     }
 
     /// Stores a stub under `key`, which leaves memory only, and drops a

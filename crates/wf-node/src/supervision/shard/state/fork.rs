@@ -207,9 +207,12 @@ impl ShardState {
     fn group_keys(&self, group: &Group, partition: &Partition) -> Vec<Key> {
         self.catalog
             .iter()
-            .filter(|(flow_type, _)| group.holds(flow_type))
-            .flat_map(|(_, states)| states.values())
-            .filter_map(|partitions| partitions.get(partition))
+            .filter(|((type_id, _), _)| {
+                self.names
+                    .name(*type_id)
+                    .is_some_and(|flow_type| group.holds(flow_type))
+            })
+            .filter_map(|(_, partitions)| partitions.get(partition))
             .flat_map(|members| members.iter().map(|(_, key)| key.clone()))
             .take(fork::MAX_GROUP_RUNS)
             .collect()

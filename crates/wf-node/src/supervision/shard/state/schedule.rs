@@ -23,6 +23,7 @@ use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
 use super::super::command::Logged;
+use super::cold::names::STATE_RUNNING;
 use super::{Key, ShardState, query};
 
 mod control;
@@ -134,12 +135,14 @@ impl ShardState {
 
     /// Every schedule on this shard.
     pub(crate) fn schedules(&self) -> Vec<Stored> {
+        let Some(type_id) = self.names.lookup(SCHEDULE_TYPE.as_bytes()) else {
+            return Vec::new();
+        };
         let keys: Vec<Key> = self
             .catalog
-            .get(SCHEDULE_TYPE.as_bytes())
-            .into_iter()
-            .flat_map(|states| states.values())
-            .flat_map(|partitions| partitions.values())
+            .iter()
+            .filter(|((t, _), _)| *t == type_id)
+            .flat_map(|(_, partitions)| partitions.values())
             .flat_map(|members| members.iter().map(|(_, key)| key.clone()))
             .collect();
         keys.iter().filter_map(|key| self.stored(key)).collect()
@@ -301,12 +304,16 @@ impl ShardState {
     /// The keys of schedules due by `now`, and of fires whose lease ran out,
     /// at most `limit`.
     pub(crate) fn due_schedules(&self, now: u64, limit: usize) -> Vec<Key> {
+        let Some(type_id) = self.names.lookup(SCHEDULE_TYPE.as_bytes()) else {
+            return Vec::new();
+        };
+        let active_id = self.names.lookup(b"active");
         let mut due: Vec<(u64, u64, Key)> = self
             .queues
             .iter()
             .filter(|(queue, _)| {
-                queue.flow_type.as_slice() == SCHEDULE_TYPE.as_bytes()
-                    && matches!(queue.state.as_slice(), b"active" | b"running")
+                queue.type_id == type_id
+                    && (queue.state_id == STATE_RUNNING || active_id == Some(queue.state_id))
             })
             .flat_map(|(_, slots)| slots.range(..=(now, u64::MAX)))
             .map(|((at, sequence), key)| (*at, *sequence, key.clone()))

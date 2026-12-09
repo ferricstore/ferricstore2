@@ -1,6 +1,10 @@
 //! Storing a Flow's new state (ADR-014): one place keeps the claim and
 //! removal indexes and the history in step with every write.
 
+mod direct;
+
+pub(super) use direct::{ClaimApplied, ClaimArgs, CompleteArgs, CreateArgs};
+
 use wf_application::commands::flow::history::{self, HistoryEvent};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::ServiceError;
@@ -15,6 +19,30 @@ use super::{Entry, Key, ShardState};
 
 fn terminal(state: &[u8]) -> bool {
     matches!(state, b"completed" | b"failed" | b"cancelled")
+}
+
+fn record_history(
+    entry: &mut Entry,
+    partition: &wf_application::commands::queue::Partition,
+    appended: &[HistoryEvent],
+) {
+    let cap = entry
+        .meta
+        .as_deref()
+        .map_or_else(history::default_cap, |meta| meta.history_max_events);
+    if appended.is_empty() {
+        entry.history.push_record(
+            &entry.record,
+            entry.priority,
+            entry.meta.as_deref(),
+            partition,
+            cap,
+        );
+        return;
+    }
+    for event in appended {
+        entry.history.push(event, cap);
+    }
 }
 
 /// What storing a Flow's new state reads of its previous one.
@@ -168,6 +196,8 @@ impl ShardState {
         previous: Option<Box<Entry>>,
         appended: &[HistoryEvent],
     ) {
+        let type_id = self.names.id(record.workflow_type()).unwrap_or(u32::MAX);
+        let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
         // The Flow keeps its box across changes.
         let (boxed, before) = if let Some(mut boxed) = previous {
             let before = Before {
@@ -184,13 +214,18 @@ impl ShardState {
                 .unwrap_or_default();
             boxed.record = record;
             boxed.priority = priority;
+            boxed.type_id = type_id;
+            boxed.state_id = state_id;
             boxed.meta = meta;
             placed::carry(&mut boxed, held, || self.defaults());
             (boxed, Some(before))
         } else {
             let entry = Entry {
+                key: key.clone(),
                 record,
                 priority,
+                type_id,
+                state_id,
                 sequence: 0,
                 meta,
                 history: History::default(),
@@ -244,6 +279,7 @@ impl ShardState {
         );
         let version = entry.record.version();
         change.apply(&mut entry.record, command);
+        entry.state_id = self.names.id(entry.record.state()).unwrap_or(u32::MAX);
         let before = Before {
             terminal: was_terminal,
             running: was_running,
@@ -276,19 +312,7 @@ impl ShardState {
             boxed.sequence = self.sequence();
         }
         if before.is_none_or(|before| boxed.record.version() > before.version) {
-            let defaults = FlowMeta {
-                history_max_events: history::default_cap(),
-                ..FlowMeta::default()
-            };
-            let entry = &mut *boxed;
-            let flow_meta = entry.meta.as_deref().unwrap_or(&defaults);
-            if appended.is_empty() {
-                let event = HistoryEvent::of(&entry.record, entry.priority, flow_meta, &key.0);
-                entry.history.push(&event, flow_meta.history_max_events);
-            }
-            for event in appended {
-                entry.history.push(event, flow_meta.history_max_events);
-            }
+            record_history(&mut boxed, &key.0, appended);
         }
         if let Some(meta) = boxed.meta.as_deref()
             && (!meta.value_refs.is_empty() || meta.payload_ref.is_some())
@@ -308,11 +332,16 @@ impl ShardState {
             Some(previous) => previous.sequence,
             None => self.sequence(),
         };
+        let type_id = self.names.id(record.workflow_type()).unwrap_or(u32::MAX);
+        let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
         self.insert(
-            key,
+            key.clone(),
             Box::new(Entry {
+                key,
                 record,
                 priority,
+                type_id,
+                state_id,
                 sequence,
                 meta,
                 history: events,

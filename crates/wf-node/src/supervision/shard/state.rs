@@ -57,14 +57,11 @@ pub(crate) use users::UserChange;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cold::names::{Names, STATE_RUNNING};
 use events::History;
 use wf_application::commands::flow::{governance::Kind, policy::Installed, record::FlowMeta};
 use wf_application::commands::queue::{MAX_FLOW_ID_BYTES, Partition, ServiceError};
-use wf_domain::claim::Claim;
-use wf_domain::lease::{LeaseGuard, LeaseToken};
-use wf_domain::workflow::{CommittedCommand, Create, Operation, Outcome, Terminal, WorkflowRecord};
-use wf_types::identity::RecordId;
-use wf_types::version::{Fence, TimestampMillis};
+use wf_domain::workflow::{Outcome, WorkflowRecord};
 
 use super::command::Logged;
 use super::image;
@@ -73,8 +70,11 @@ use super::image;
 const RUNNING: &[u8] = b"running";
 
 struct Entry {
+    key: Key,
     record: WorkflowRecord,
     priority: u8,
+    type_id: u32,
+    state_id: u32,
     sequence: u64,
     /// Fields beyond the lifecycle record; `None` for a Flow made by the
     /// queue fast path, which has the defaults (ADR-014).
@@ -83,11 +83,11 @@ struct Entry {
     history: History,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Queue {
-    flow_type: Vec<u8>,
-    state: Vec<u8>,
-    priority: u8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct QueueKey {
+    pub(super) type_id: u32,
+    pub(super) state_id: u32,
+    pub(super) priority: u8,
 }
 
 /// Records of one shard and their due index.
@@ -97,7 +97,10 @@ pub(crate) struct ShardState {
     /// apart from those in memory (ADR-025).
     records: records::Table,
     /// Due time and creation sequence to record key, per queue.
-    queues: Map<Queue, BTreeMap<(u64, u64), Key>>,
+    queues: Map<QueueKey, BTreeMap<(u64, u64), Key>>,
+    /// Interned type and state names shared by hot entries, stubs, queues,
+    /// and catalog keys.
+    names: Names,
     /// Removal time and creation sequence to key, for terminal records,
     /// in full chunks (ADR-026).
     expiries: ordered::Ordered<(u64, u64), Key>,
@@ -156,10 +159,6 @@ fn valid_id(id: &[u8]) -> Result<(), ServiceError> {
     }
 }
 
-fn token(bytes: &[u8]) -> Result<LeaseToken, ServiceError> {
-    LeaseToken::new(bytes.to_vec()).map_err(ServiceError::Domain)
-}
-
 impl ShardState {
     /// An empty shard that keeps terminal records for `retention_ms`, on
     /// disk in `cold` (ADR-016).
@@ -167,6 +166,7 @@ impl ShardState {
         Self {
             records: records::Table::default(),
             queues: Map::default(),
+            names: Names::default(),
             expiries: ordered::Ordered::default(),
             retention_ms,
             next_sequence: 0,
@@ -222,9 +222,12 @@ impl ShardState {
 
     /// The earliest lease deadline of a running Flow, `u64::MAX` with none.
     pub(crate) fn earliest_lease(&self) -> u64 {
+        if self.leased == 0 {
+            return u64::MAX;
+        }
         self.queues
             .iter()
-            .filter(|(queue, _)| queue.state == RUNNING)
+            .filter(|(queue, _)| queue.state_id == STATE_RUNNING)
             .filter_map(|(_, due)| due.first_key_value().map(|((deadline, _), _)| *deadline))
             .min()
             .unwrap_or(u64::MAX)
@@ -301,14 +304,7 @@ impl ShardState {
         if let Some(applied) = self.apply_stored(logged) {
             return applied;
         }
-        let (now, partition, id, operation, priority) = match logged {
-            Logged::Expire { .. }
-            | Logged::Shared { .. }
-            | Logged::Put { .. }
-            | Logged::Group(_)
-            | Logged::Policy { .. }
-            | Logged::Governance { .. }
-            | Logged::Marker { .. } => return Ok(Outcome::NotEligible),
+        match logged {
             Logged::Create {
                 now,
                 partition,
@@ -318,69 +314,56 @@ impl ShardState {
                 run_at,
                 payload,
                 priority,
-            } => {
-                let create = Create {
-                    workflow_type: flow_type.clone(),
-                    state: state.clone(),
-                    run_at: run_at.map(TimestampMillis::new),
-                    payload: payload.clone(),
-                };
-                (
-                    now,
-                    partition,
-                    id,
-                    Operation::Create(create),
-                    Some(*priority),
-                )
-            }
+            } => self.apply_create_direct(store::CreateArgs {
+                now: *now,
+                partition: partition.clone(),
+                id: id.clone(),
+                flow_type,
+                state,
+                run_at: *run_at,
+                payload: payload.clone(),
+                priority: *priority,
+            }),
             Logged::Claim {
                 now,
                 partition,
                 id,
                 expected_state,
                 worker,
-                token: lease,
+                token,
                 lease_ms,
                 reclaim,
-            } => {
-                let claim = Claim {
-                    expected_state: expected_state.clone(),
-                    worker: worker.clone(),
-                    token: token(lease)?,
+            } => self
+                .apply_claim_direct(store::ClaimArgs {
+                    now: *now,
+                    partition,
+                    id,
+                    expected_state,
+                    worker,
+                    token,
                     lease_ms: *lease_ms,
-                };
-                let operation = if *reclaim {
-                    Operation::Reclaim(claim)
-                } else {
-                    Operation::Claim(claim)
-                };
-                (now, partition, id, operation, None)
-            }
+                    reclaim: *reclaim,
+                })
+                .map(|applied| match applied {
+                    store::ClaimApplied::Changed { .. } => Outcome::Changed,
+                    store::ClaimApplied::NotEligible => Outcome::NotEligible,
+                }),
             Logged::Complete {
                 now,
                 partition,
                 id,
-                token: lease,
+                token,
                 fence,
                 result,
-            } => {
-                let terminal = Terminal {
-                    guard: LeaseGuard {
-                        token: token(lease)?,
-                        fence: Fence::new(*fence),
-                    },
-                    payload: None,
-                    value: result.clone(),
-                };
-                (now, partition, id, Operation::Complete(terminal), None)
-            }
-        };
-        valid_id(id)?;
-        let command = CommittedCommand {
-            id: RecordId::new(id.clone()).map_err(|_| ServiceError::InvalidId)?,
-            now: TimestampMillis::new(*now),
-            operation,
-        };
-        self.decide(flow_key(partition.clone(), id.clone()), &command, priority)
+            } => self.apply_complete_direct(store::CompleteArgs {
+                now: *now,
+                partition,
+                id,
+                token,
+                fence: *fence,
+                result: result.clone(),
+            }),
+            _ => Ok(Outcome::NotEligible),
+        }
     }
 }

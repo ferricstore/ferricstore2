@@ -35,7 +35,7 @@ fn terminal(state: &[u8]) -> bool {
 
 impl ShardState {
     /// The deadline slot of a live Flow with an active-time limit.
-    fn deadline_slot(entry: &Entry) -> Option<(u64, u64)> {
+    pub(super) fn deadline_slot(entry: &Entry) -> Option<(u64, u64)> {
         let Some(MaxActive::Ms(limit)) = entry.meta.as_ref()?.max_active_ms else {
             return None;
         };
