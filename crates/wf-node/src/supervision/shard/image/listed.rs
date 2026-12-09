@@ -54,6 +54,46 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Listed, Malformed> {
     Ok(Listed { low, gone })
 }
 
+pub(super) fn validate(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    // `low`.
+    reader.take(8)?;
+    let count = reader.u64()?;
+    for _ in 0..count {
+        // `removal`, `file`, `offset`.
+        reader.take(24)?;
+        u32::try_from(reader.u64()?).map_err(|_| Malformed)?;
+    }
+    Ok(())
+}
+
+fn validate_stub(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    reader.bin()?;
+    reader.bin()?;
+    // `file` (8) + `offset` (8).
+    reader.take(16)?;
+    u32::try_from(reader.u64()?).map_err(|_| Malformed)?;
+    reader.bin()?;
+    reader.bin()?;
+    // `updated_at` (8) + `priority` (1) + `removal` (8) + `history` (8) + `values` (8).
+    reader.take(33)?;
+    Ok(())
+}
+
+/// Validates a stub file chunk without allocating; returns `true` iff
+/// [`decode_chunk`] would return `Some`.
+pub(crate) fn validate_chunk(bytes: &[u8]) -> bool {
+    let mut reader = Reader(bytes);
+    let Ok(count) = reader.u64() else {
+        return false;
+    };
+    for _ in 0..count {
+        if validate_stub(&mut reader).is_err() {
+            return false;
+        }
+    }
+    reader.0.is_empty()
+}
+
 /// The stubs of one stub file chunk; `None` unless it is exactly a count
 /// and that many stubs.
 pub(crate) fn decode_chunk(bytes: &[u8]) -> Option<Vec<StubImage>> {

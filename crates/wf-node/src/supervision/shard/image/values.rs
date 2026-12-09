@@ -24,18 +24,23 @@ pub(crate) type Current<'a> = &'a dyn Fn((&Partition, &[u8]), ValueSlot) -> Opti
 /// Appends one value: a value on disk as a snapshot names it, as an
 /// after-image names it, or its bytes read back for an image that holds
 /// the whole Flow; `None` when those cannot be read.
+#[inline]
 pub(super) fn encode(out: &mut Vec<u8>, value: Option<&FlowValue>, kept: Kept<'_>) -> Option<()> {
     match (value, kept) {
         (None, _) => out.push(0),
         (Some(FlowValue::Bytes(bytes)), _) => {
-            out.push(1);
-            bin(out, bytes)?;
+            let [l0, l1, l2, l3] = u32::try_from(bytes.len()).ok()?.to_be_bytes();
+            out.extend_from_slice(&[1, l0, l1, l2, l3]);
+            out.extend_from_slice(bytes);
         }
         (Some(FlowValue::OnDisk(place)), Kept::Resident) => {
-            out.push(ON_DISK);
-            out.extend_from_slice(&place.file.to_be_bytes());
-            out.extend_from_slice(&place.offset.to_be_bytes());
-            out.extend_from_slice(&place.length.to_be_bytes());
+            let [f0, f1, f2, f3, f4, f5, f6, f7] = place.file.to_be_bytes();
+            let [o0, o1, o2, o3, o4, o5, o6, o7] = place.offset.to_be_bytes();
+            let [l0, l1, l2, l3] = place.length.to_be_bytes();
+            out.extend_from_slice(&[
+                ON_DISK, f0, f1, f2, f3, f4, f5, f6, f7, o0, o1, o2, o3, o4, o5, o6, o7, l0, l1,
+                l2, l3,
+            ]);
         }
         (Some(FlowValue::OnDisk(_)), Kept::Unlogged(_)) => out.push(THE_FLOWS),
         (Some(FlowValue::OnDisk(place)), Kept::All(store)) => {
@@ -51,6 +56,23 @@ pub(super) fn encode(out: &mut Vec<u8>, value: Option<&FlowValue>, kept: Kept<'_
         }
     }
     Some(())
+}
+
+/// Validates one value slot without allocating; returns the byte length when
+/// present (matching `FlowValue::len`). `THE_FLOWS` is rejected because full
+/// snapshot images decode with `current = None`.
+#[inline]
+pub(super) fn validate(reader: &mut Reader<'_>) -> Result<Option<usize>, Malformed> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.bin()?.len())),
+        ON_DISK => {
+            reader.take(16)?;
+            let length = u32::from_be_bytes(reader.array()?);
+            Ok(Some(usize::try_from(length).unwrap_or(usize::MAX)))
+        }
+        _ => Err(Malformed),
+    }
 }
 
 /// Reads one value of the Flow under `key`; one an after-image names takes

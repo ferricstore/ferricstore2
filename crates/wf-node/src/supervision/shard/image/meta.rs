@@ -116,6 +116,52 @@ fn term(out: &mut Vec<u8>, value: &Term) -> Option<()> {
     value.encode(out)
 }
 
+fn encode_maps(out: &mut Vec<u8>, meta: &FlowMeta) -> Option<()> {
+    if meta.attributes.is_empty() {
+        out.extend_from_slice(&[6, 0, 0, 0, 0]);
+    } else {
+        let attributes = meta
+            .attributes
+            .iter()
+            .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
+            .collect();
+        term(out, &Term::Map(attributes))?;
+    }
+    if meta.state_meta.is_empty() {
+        out.extend_from_slice(&[6, 0, 0, 0, 0]);
+    } else {
+        let state_meta = meta
+            .state_meta
+            .iter()
+            .map(|(state, entries)| {
+                let entries = entries
+                    .iter()
+                    .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
+                    .collect();
+                (state.as_bytes().to_vec(), Term::Map(entries))
+            })
+            .collect();
+        term(out, &Term::Map(state_meta))?;
+    }
+    Some(())
+}
+
+fn encode_retained(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Option<()> {
+    if meta.retained.is_empty() {
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        return Some(());
+    }
+    let versions = selected(meta, kept)?;
+    out.extend_from_slice(&u32::try_from(versions.len()).ok()?.to_be_bytes());
+    for ((kind, name, version), version_bytes) in versions {
+        out.push(*kind);
+        bin(out, name)?;
+        out.extend_from_slice(&version.to_be_bytes());
+        bin(out, &version_bytes)?;
+    }
+    Some(())
+}
+
 pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Option<()> {
     for lineage in [
         &meta.parent_flow_id,
@@ -136,24 +182,7 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
     }
     out.extend_from_slice(&meta.history_hot_max_events.to_be_bytes());
     out.extend_from_slice(&meta.history_max_events.to_be_bytes());
-    let attributes = meta
-        .attributes
-        .iter()
-        .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
-        .collect();
-    term(out, &Term::Map(attributes))?;
-    let state_meta = meta
-        .state_meta
-        .iter()
-        .map(|(state, entries)| {
-            let entries = entries
-                .iter()
-                .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
-                .collect();
-            (state.as_bytes().to_vec(), Term::Map(entries))
-        })
-        .collect();
-    term(out, &Term::Map(state_meta))?;
+    encode_maps(out, meta)?;
     out.extend_from_slice(&u32::try_from(meta.values.len()).ok()?.to_be_bytes());
     for (name, value) in &meta.values {
         bin(out, name)?;
@@ -174,12 +203,16 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
         bin(out, key)?;
         bin(out, digest)?;
     }
-    let groups = meta
-        .child_groups
-        .iter()
-        .map(|(id, group)| (id.clone(), group.term()))
-        .collect();
-    term(out, &Term::Map(groups))?;
+    if meta.child_groups.is_empty() {
+        out.extend_from_slice(&[6, 0, 0, 0, 0]);
+    } else {
+        let groups = meta
+            .child_groups
+            .iter()
+            .map(|(id, group)| (id.clone(), group.term()))
+            .collect();
+        term(out, &Term::Map(groups))?;
+    }
     optional_bin(out, meta.rewound_to.as_deref())?;
     out.extend_from_slice(
         &u32::try_from(meta.indexed_attributes.len())
@@ -203,14 +236,7 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
     }
     // Kept value versions (ADR-016 phase C): kind, name, version, term
     // flag and bytes each.
-    let versions = selected(meta, kept)?;
-    out.extend_from_slice(&u32::try_from(versions.len()).ok()?.to_be_bytes());
-    for ((kind, name, version), version_bytes) in versions {
-        out.push(*kind);
-        bin(out, name)?;
-        out.extend_from_slice(&version.to_be_bytes());
-        bin(out, &version_bytes)?;
-    }
+    encode_retained(out, meta, kept)?;
     // A stored value as the payload (audit gap G16).
     optional_bin(out, meta.payload_ref.as_deref())?;
     Some(())

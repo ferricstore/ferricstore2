@@ -1,0 +1,241 @@
+//! Zero-allocation structural validator for [`super::decode`] (ADR-013/016).
+//!
+//! Enforces every structural, bounds, tag, UTF-8, nesting-depth, and domain
+//! invariant that [`super::decode`] checks via `restore_record`, `meta::decode`,
+//! and `history::decode`, without allocating `WorkflowRecord`, `FlowMeta`,
+//! `HistoryEvent`, or section `Vec`s during snapshot capture.
+
+mod meta;
+#[cfg(test)]
+mod tests;
+
+use wf_domain::history::EventKind;
+use wf_domain::workflow::MAX_EXACT_MILLIS;
+use wf_domain::workflow::admission::MAX_INLINE_BYTES;
+use wf_types::bounds::MAX_RECORD_ID_BYTES;
+
+use super::super::command::{Malformed, Reader};
+use super::super::state::events::kind_of;
+use super::{KINDS, listed, values};
+
+/// Borrows an optional length-prefixed binary without allocating.
+#[inline]
+pub(super) fn optional_bin_slice<'a>(
+    reader: &mut Reader<'a>,
+) -> Result<Option<&'a [u8]>, Malformed> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => reader.bin().map(Some),
+        _ => Err(Malformed),
+    }
+}
+
+/// Validates a whole shard image without allocating; returns `true` iff
+/// [`super::decode`] would return `Some`.
+pub(crate) fn validate(bytes: &[u8]) -> bool {
+    validate_inner(bytes).is_ok()
+}
+
+fn validate_inner(bytes: &[u8]) -> Result<(), Malformed> {
+    let mut reader = Reader(bytes);
+    let count = reader.u64()?;
+    for _ in 0..count {
+        validate_record(&mut reader)?;
+    }
+    validate_head(&mut reader)?;
+    listed::validate(&mut reader)?;
+    validate_holdings(&mut reader)?;
+    validate_stored(&mut reader)?;
+    if reader.0.is_empty() {
+        Ok(())
+    } else {
+        Err(Malformed)
+    }
+}
+
+fn validate_record(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    let _partition = reader.bin()?;
+    let id = reader.bin()?;
+    if id.is_empty() || id.len() > MAX_RECORD_ID_BYTES {
+        return Err(Malformed);
+    }
+    let _priority = reader.u8()?;
+    let workflow_type = reader.bin()?;
+    let state = reader.bin()?;
+    if workflow_type.is_empty() || state.is_empty() {
+        return Err(Malformed);
+    }
+    let version = reader.u64()?;
+    let fence = reader.u64()?;
+    let _attempts = reader.u64()?;
+    let created_at = reader.u64()?;
+    let updated_at = reader.u64()?;
+    if created_at > MAX_EXACT_MILLIS || updated_at > MAX_EXACT_MILLIS {
+        return Err(Malformed);
+    }
+    let next_run_at = reader.optional_u64()?;
+    let run_state = optional_bin_slice(reader)?;
+    if run_state.is_some_and(<[u8]>::is_empty) {
+        return Err(Malformed);
+    }
+    let lease = match reader.u8()? {
+        0 => None,
+        1 => {
+            let worker = reader.bin()?;
+            let token = reader.bin()?;
+            let deadline = reader.u64()?;
+            if worker.is_empty() || token.is_empty() || deadline > MAX_EXACT_MILLIS {
+                return Err(Malformed);
+            }
+            Some((worker.len(), token.len(), deadline))
+        }
+        _ => return Err(Malformed),
+    };
+    let payload_len = values::validate(reader)?;
+    let result_len = values::validate(reader)?;
+    let error_len = values::validate(reader)?;
+    let latest_kind = *KINDS.get(usize::from(reader.u8()?)).ok_or(Malformed)?;
+    let latest_version = reader.u64()?;
+    let latest_fence = reader.u64()?;
+    let is_terminal = matches!(state, b"completed" | b"failed" | b"cancelled");
+    if version == 0
+        || latest_version != version
+        || latest_fence != fence
+        || (state != b"running" && lease.is_some())
+        || (is_terminal && next_run_at.is_some() && latest_kind != EventKind::Created)
+        || lease.is_some_and(|(_, _, deadline)| next_run_at != Some(deadline))
+    {
+        return Err(Malformed);
+    }
+    let mut total = id.len();
+    for length in [
+        Some(workflow_type.len()),
+        Some(state.len()),
+        run_state.map(<[u8]>::len),
+        payload_len,
+        result_len,
+        error_len,
+        lease.map(|(worker, _, _)| worker),
+        lease.map(|(_, token, _)| token),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if length > MAX_INLINE_BYTES {
+            return Err(Malformed);
+        }
+        total = total.checked_add(length).ok_or(Malformed)?;
+    }
+    match reader.u8()? {
+        0 => {}
+        1 => meta::validate(reader)?,
+        _ => return Err(Malformed),
+    }
+    match reader.u8()? {
+        0 => {}
+        1 => validate_history(reader)?,
+        _ => return Err(Malformed),
+    }
+    Ok(())
+}
+
+fn validate_history(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    let count = u32::from_be_bytes(reader.array()?);
+    for _ in 0..count {
+        let _kind = kind_of(reader.u8()?).ok_or(Malformed)?;
+        // `at` and `version`.
+        reader.take(16)?;
+        reader.bin()?;
+        // `fence` and `attempts`.
+        reader.take(16)?;
+        match reader.u8()? {
+            0 => {}
+            1 => {
+                reader.bin()?;
+                reader.take(8)?;
+            }
+            _ => return Err(Malformed),
+        }
+        reader.optional_u64()?;
+        reader.u8()?;
+        reader.optional_u64()?;
+        reader.optional_u64()?;
+        reader.optional_u64()?;
+        match reader.u8()? {
+            0 => {}
+            1 => validate_retry(reader)?,
+            _ => return Err(Malformed),
+        }
+        for _ in 0..7 {
+            optional_bin_slice(reader)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_retry(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    match reader.u8()? {
+        0 | 1 => {}
+        _ => return Err(Malformed),
+    }
+    reader.bin()?;
+    reader.optional_u64()?;
+    // `max_retries` (u16).
+    reader.take(2)?;
+    if reader.u8()? >= 4 {
+        return Err(Malformed);
+    }
+    // `base_ms` (8) + `max_ms` (8) + `jitter_pct` (1).
+    reader.take(17)?;
+    reader.bin()?;
+    Ok(())
+}
+
+fn validate_head(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    let shared_count = reader.u64()?;
+    for _ in 0..shared_count {
+        reader.bin()?;
+        reader.bin()?;
+        reader.bin()?;
+        reader.optional_u64()?;
+    }
+    let policy_count = reader.u64()?;
+    for _ in 0..policy_count {
+        reader.bin()?;
+        reader.take(8)?;
+        reader.bin()?;
+    }
+    let governance_count = reader.u64()?;
+    for _ in 0..governance_count {
+        reader.u8()?;
+        reader.bin()?;
+        reader.bin()?;
+    }
+    Ok(())
+}
+
+fn validate_holdings(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    let count = reader.u64()?;
+    for _ in 0..count {
+        reader.bin()?;
+        reader.bin()?;
+        let refs = reader.u64()?;
+        for _ in 0..refs {
+            reader.bin()?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_stored(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    let count = reader.u64()?;
+    for _ in 0..count {
+        reader.bin()?;
+        reader.bin()?;
+        reader.u8()?;
+        reader.bin()?;
+        // `version` (8) + `file` (8) + `offset` (8) + `length` (4).
+        reader.take(28)?;
+    }
+    Ok(())
+}

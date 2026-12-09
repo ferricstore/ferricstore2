@@ -380,11 +380,11 @@ fn capture(router: &Router, id: u64, written: Option<u64>) -> Result<Vec<Capture
     for _ in 0..shards {
         let (index, captured) = receiver.recv().map_err(|_| NodeError::Capture)?;
         let captured = captured.map_err(|_| NodeError::Capture)?;
-        let decodes = image::decode(&captured.image).is_some()
+        let decodes = image::validate(&captured.image)
             && captured
                 .chunks
                 .iter()
-                .all(|(_, chunk)| image::listed::decode_chunk(chunk).is_some());
+                .all(|(_, chunk)| image::listed::validate_chunk(chunk));
         if !decodes {
             return Err(NodeError::SnapshotImage);
         }

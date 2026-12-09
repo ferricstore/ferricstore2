@@ -16,6 +16,7 @@ pub(crate) mod listed;
 mod meta;
 mod one;
 mod stored;
+mod validate;
 mod values;
 
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
@@ -25,6 +26,7 @@ pub(crate) use one::{
     payload_split, peek_arrival, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
+pub(crate) use validate::validate;
 pub(crate) use values::Current;
 
 use wf_application::commands::flow::history::HistoryEvent;
@@ -51,6 +53,28 @@ pub(crate) struct Restored {
     pub(crate) history: Option<Vec<HistoryEvent>>,
 }
 
+fn write_five_u64(out: &mut Vec<u8>, values: [u64; 5]) {
+    let mut buf = [0_u8; 40];
+    for (slot, value) in buf.as_chunks_mut::<8>().0.iter_mut().zip(values) {
+        *slot = value.to_be_bytes();
+    }
+    out.extend_from_slice(&buf);
+}
+
+fn write_witness(out: &mut Vec<u8>, kind: u8, version: u64, fence: u64, empty_tail: bool) {
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = version.to_be_bytes();
+    let [f0, f1, f2, f3, f4, f5, f6, f7] = fence.to_be_bytes();
+    if empty_tail {
+        out.extend_from_slice(&[
+            kind, v0, v1, v2, v3, v4, v5, v6, v7, f0, f1, f2, f3, f4, f5, f6, f7, 0, 0,
+        ]);
+    } else {
+        out.extend_from_slice(&[
+            kind, v0, v1, v2, v3, v4, v5, v6, v7, f0, f1, f2, f3, f4, f5, f6, f7,
+        ]);
+    }
+}
+
 /// Appends one record; `None` when a field is longer than `u32::MAX` or its
 /// event kind has no code.
 pub(crate) fn encode_record(
@@ -66,15 +90,16 @@ pub(crate) fn encode_record(
     out.push(priority);
     bin(out, record.workflow_type())?;
     bin(out, record.state())?;
-    for number in [
-        record.version(),
-        record.fence().get(),
-        record.attempts(),
-        record.created_at().get(),
-        record.updated_at().get(),
-    ] {
-        out.extend_from_slice(&number.to_be_bytes());
-    }
+    write_five_u64(
+        out,
+        [
+            record.version(),
+            record.fence().get(),
+            record.attempts(),
+            record.created_at().get(),
+            record.updated_at().get(),
+        ],
+    );
     optional_u64(out, record.next_run_at().map(TimestampMillis::get));
     optional_bin(out, record.run_state())?;
     match record.lease() {
@@ -86,13 +111,15 @@ pub(crate) fn encode_record(
             out.extend_from_slice(&lease.deadline.get().to_be_bytes());
         }
     }
-    for value in [record.payload(), record.result(), record.error()] {
-        values::encode(out, value, kept)?;
-    }
+    values::encode(out, record.payload(), kept)?;
+    values::encode(out, record.result(), kept)?;
+    values::encode(out, record.error(), kept)?;
     let (kind, version, fence) = record.latest_event_witness();
-    out.push(event_kind_code(kind));
-    out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&fence.get().to_be_bytes());
+    if flow_meta.is_none() && events.is_none() {
+        write_witness(out, event_kind_code(kind), version, fence.get(), true);
+        return Some(());
+    }
+    write_witness(out, event_kind_code(kind), version, fence.get(), false);
     match flow_meta {
         None => out.push(0),
         Some(flow_meta) => {
