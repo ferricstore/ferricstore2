@@ -4,7 +4,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::EventKind;
 use crate::lease::{ExtendLease, LeaseToken};
-use crate::small_bytes::SmallBytes;
+use crate::value::small_bytes::SmallBytes;
 use crate::value::{Counter, InputField};
 
 use super::plan::{changed_plan, noop_plan};

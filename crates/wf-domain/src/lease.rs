@@ -2,7 +2,7 @@
 
 use wf_types::version::{Fence, TimestampMillis};
 
-use crate::small_bytes::SmallBytes;
+use crate::value::small_bytes::SmallBytes;
 use crate::value::{DomainError, InputField};
 
 /// Opaque bytes supplied by named claims or derived by the apply-selected phase.

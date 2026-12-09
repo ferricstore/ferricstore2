@@ -5,8 +5,8 @@ use wf_types::version::{Fence, TimestampMillis};
 use crate::history::{EventKind, RetryHistory};
 use crate::policy::{BackoffKind, InstalledRetryPolicy, resolve};
 use crate::retry::{PolicyRetry, Retry, RetryDecision, RetryTime, source_retry_jitter};
-use crate::small_bytes::SmallBytes;
 use crate::value::Counter;
+use crate::value::small_bytes::SmallBytes;
 
 use super::plan::{changed_plan, changed_retry_plan, noop_plan};
 use super::validation::{

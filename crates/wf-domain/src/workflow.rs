@@ -6,8 +6,8 @@ use wf_types::version::{Fence, TimestampMillis};
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::Lease;
 use crate::policy::InstalledRetryPolicy;
-use crate::small_bytes::SmallBytes;
 pub use crate::value::DomainError;
+use crate::value::small_bytes::SmallBytes;
 
 mod command;
 mod create_claim;

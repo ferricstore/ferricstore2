@@ -104,7 +104,7 @@ fn start_shards(
     let mut links = Vec::with_capacity(states.len());
     let mut threads = Vec::with_capacity(states.len());
     for (index, state) in states.into_iter().enumerate() {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = shard::inbox::channel();
         let summary = Arc::new(ShardSummary::new(
             state.ready(),
             state.leased(),

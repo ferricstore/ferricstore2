@@ -1,18 +1,18 @@
 //! Routes requests to shard threads and splits claims over them.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError, shard_for_slot};
 use wf_consensus::group::Reader;
 
 use crate::supervision::shard::role::Role;
-use crate::supervision::shard::{Request, ShardSummary};
+use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
 /// The node's connection to one shard thread.
 pub(crate) struct ShardLink {
-    pub(crate) requests: mpsc::Sender<Request>,
+    pub(crate) requests: ShardSender,
     pub(crate) summary: Arc<ShardSummary>,
 }
 
@@ -101,7 +101,7 @@ impl Router {
                 shard.summary.backlog.fetch_add(weight, Ordering::Relaxed);
                 if let Err(returned) = shard.requests.send(request) {
                     shard.summary.backlog.fetch_sub(weight, Ordering::Relaxed);
-                    refuse(returned.0);
+                    refuse(returned);
                 }
             }
             None => refuse(request),

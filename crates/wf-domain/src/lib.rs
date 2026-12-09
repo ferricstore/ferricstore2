@@ -8,8 +8,6 @@
 
 #![forbid(unsafe_code)]
 
-mod small_bytes;
-
 pub mod claim;
 pub mod governance;
 pub mod history;

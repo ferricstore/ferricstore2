@@ -12,6 +12,7 @@ pub(crate) mod command;
 mod driver;
 mod handle;
 pub(crate) mod image;
+pub(crate) mod inbox;
 mod request;
 pub(crate) mod role;
 pub(crate) mod sink;
@@ -40,6 +41,7 @@ use state::Peeked;
 use state::credit::CreditPool;
 
 pub(crate) use driver::{ShardSummary, run};
+pub(crate) use inbox::ShardSender;
 
 /// Called once with the request's result after it is durable.
 pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;

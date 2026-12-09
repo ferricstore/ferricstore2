@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::effect::Credit;
@@ -13,6 +12,7 @@ use super::super::waiters::Arrival;
 use super::command::{self, Logged};
 use super::handle::handle;
 use super::image;
+use super::inbox::{RecvStatus, ShardReceiver};
 use super::sink::Pending;
 use super::state::{self, ShardState};
 use super::{Links, Releases, Request, Wakes};
@@ -188,7 +188,7 @@ fn reset_buf<T>(buf: &mut Vec<T>) {
 }
 
 /// The shard thread's loop; returns when every sender is gone.
-pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &Links) {
+pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links) {
     let mut now = 0;
     let mut sequence = 0;
     let mut failed = false;
@@ -198,16 +198,9 @@ pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &L
     let mut finishes: Vec<Finish> = Vec::new();
     loop {
         reset_buf(&mut round);
-        match requests.recv_timeout(IDLE_TICK) {
-            Ok(first) => round.push(first),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        while !round.is_empty() && round.len() < MAX_REQUESTS_PER_ROUND {
-            match requests.try_recv() {
-                Ok(request) => round.push(request),
-                Err(_) => break,
-            }
+        match requests.recv_batch(&mut round, MAX_REQUESTS_PER_ROUND, IDLE_TICK) {
+            RecvStatus::Batch | RecvStatus::Timeout => {}
+            RecvStatus::Disconnected => break,
         }
         let taken = round.iter().fold(0_usize, |total, request| {
             total.saturating_add(request.weight())

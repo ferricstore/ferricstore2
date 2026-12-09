@@ -3,6 +3,7 @@
 use std::fmt;
 
 mod original_flow;
+pub(crate) mod small_bytes;
 
 pub(crate) use original_flow::decode_fixed_bytes;
 pub(crate) use original_flow::decode_original_flow_value_bounded;

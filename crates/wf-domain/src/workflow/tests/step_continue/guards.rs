@@ -144,7 +144,7 @@ fn step_continue_checks_numeric_boundaries() -> TestResult {
     ] {
         let mut current = record.clone();
         current.fence = Fence::new(fence);
-        current.run_state = logical.map(crate::small_bytes::SmallBytes::from_vec);
+        current.run_state = logical.map(crate::value::small_bytes::SmallBytes::from_vec);
         let mut command = step_command(&current)?;
         command.now = TimestampMillis::new(now);
         let Operation::StepContinue(step) = &mut command.operation else {

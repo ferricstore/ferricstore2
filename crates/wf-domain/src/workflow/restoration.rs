@@ -5,8 +5,8 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::Lease;
-use crate::small_bytes::SmallBytes;
 use crate::value::InputField;
+use crate::value::small_bytes::SmallBytes;
 
 use super::active::ActiveValueError;
 use super::admission::{AdmissionLimits, record_bytes};

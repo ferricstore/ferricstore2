@@ -48,15 +48,18 @@ fn claim_ownership_record(
     reclaim: bool,
 ) -> Result<WorkflowRecord, Box<dyn std::error::Error>> {
     let mut record = queued()?;
-    record.state =
-        crate::small_bytes::SmallBytes::from_slice(if reclaim { b"running" } else { &[255, 0, 2] });
+    record.state = crate::value::small_bytes::SmallBytes::from_slice(if reclaim {
+        b"running"
+    } else {
+        &[255, 0, 2]
+    });
     record.version = 7;
     record.fence = Fence::new(11);
     record.attempts = 13;
     record.created_at = TimestampMillis::new(4);
     record.updated_at = TimestampMillis::new(9);
     record.next_run_at = Some(TimestampMillis::new(50));
-    record.run_state = saved.map(crate::small_bytes::SmallBytes::from_slice);
+    record.run_state = saved.map(crate::value::small_bytes::SmallBytes::from_slice);
     record.payload = payload.map(FlowValue::from);
     record.result = result.map(FlowValue::from);
     record.error = error.map(FlowValue::from);
@@ -112,19 +115,21 @@ mod cases {
         };
         let expected = WorkflowRecord {
             id: RecordId::new(b"counter-boundary".to_vec())?,
-            workflow_type: crate::small_bytes::SmallBytes::from_slice(b"type"),
-            state: crate::small_bytes::SmallBytes::from_slice(b"running"),
+            workflow_type: crate::value::small_bytes::SmallBytes::from_slice(b"type"),
+            state: crate::value::small_bytes::SmallBytes::from_slice(b"running"),
             version: 8,
             fence: Fence::new(12),
             attempts: 13,
             created_at: TimestampMillis::new(4),
             updated_at: TimestampMillis::new(50),
             next_run_at: Some(TimestampMillis::new(55)),
-            run_state: Some(crate::small_bytes::SmallBytes::from_slice(if reclaim {
-                expected_saved
-            } else {
-                &[255, 0, 2]
-            })),
+            run_state: Some(crate::value::small_bytes::SmallBytes::from_slice(
+                if reclaim {
+                    expected_saved
+                } else {
+                    &[255, 0, 2]
+                },
+            )),
             lease: Some(Lease {
                 worker: vec![0, 255, 3],
                 token: LeaseToken::new(vec![255, 0, 4])?,

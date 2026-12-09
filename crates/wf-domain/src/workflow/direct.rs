@@ -8,7 +8,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::{Lease, LeaseToken};
-use crate::small_bytes::SmallBytes;
+use crate::value::small_bytes::SmallBytes;
 use crate::value::{Counter, DomainError, InputField};
 
 use super::plan::mark_event;
