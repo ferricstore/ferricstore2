@@ -1,97 +1,127 @@
-//! A Flow's history kept as one compact byte stream (ADR-014 step 4).
+//! A Flow's history kept inline for short lifecycles and packed as a compact
+//! LEB128 byte stream when spilled or loaded from disk (ADR-014 step 4).
 //!
-//! Every Flow, including those of the queue fast path, gets an event per
-//! record version, so the in-memory form matters: events are packed with
-//! LEB128 integers into one `Vec<u8>` and decoded only when `FLOW.HISTORY`
-//! reads them. The stream also remembers where its last event starts, so a
-//! change can log its own event without decoding the rest.
-//!
-//! Event layout: kind code, then `at`, version, fence and attempts as
-//! LEB128; state as length and bytes; a lease flag with owner and deadline;
-//! next run time plus one (0 for none); priority; the payload, result and
-//! error reference versions (0 for none); a retry flag with the audit.
+//! Short Create -> Claim -> Complete lifecycles live inline inside [`History`]
+//! (96 bytes, zero heap allocation, zero varint encoding while hot) and encode
+//! directly into cold batches on demotion. Any longer or richer history spills
+//! seamlessly into [`EncodedHistory`].
 
 mod direct;
+mod inline;
+mod packed;
+#[cfg(test)]
+mod tests;
 
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
-use wf_domain::history::RetryHistory;
-use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
-use wf_domain::retry::RetryDecision;
-use wf_types::version::TimestampMillis;
 
 use super::super::image::{KINDS, event_kind_code};
+use direct::INITIAL_HISTORY_CAP;
+use inline::{FastEvent, INLINE_BUF, INLINE_EVENTS, encode_fast_event, materialize_inline};
+use packed::EncodedHistory;
 
-const BACKOFFS: [BackoffKind; 4] = [
-    BackoffKind::None,
-    BackoffKind::Fixed,
-    BackoffKind::Linear,
-    BackoffKind::Exponential,
-];
-
-/// Encoded events, oldest first.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct History {
-    pub(super) bytes: Vec<u8>,
-    pub(super) count: u32,
-    pub(super) last_start: u32,
+#[derive(Clone, Debug)]
+enum Repr {
+    Inline {
+        base_at: u64,
+        events: [FastEvent; INLINE_EVENTS],
+        len: u8,
+        buf_len: u8,
+        priority: u8,
+        buf: [u8; INLINE_BUF],
+    },
+    Encoded(EncodedHistory),
 }
 
-fn varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let [low, ..] = value.to_le_bytes();
-        let byte = low & 0x7F;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
+/// Flow history events, oldest first: kept inline for short fast-path
+/// lifecycles and spilled to packed LEB128 bytes otherwise.
+#[derive(Clone, Debug)]
+pub(crate) struct History(Repr);
+
+impl Default for History {
+    fn default() -> Self {
+        Self(Repr::Inline {
+            base_at: 0,
+            events: [FastEvent::EMPTY; INLINE_EVENTS],
+            len: 0,
+            buf_len: 0,
+            priority: 0,
+            buf: [0_u8; INLINE_BUF],
+        })
     }
 }
 
-fn bytes(out: &mut Vec<u8>, value: &[u8]) {
-    varint(out, u64::try_from(value.len()).unwrap_or(u64::MAX));
-    out.extend_from_slice(value);
-}
-
-/// The stream ended inside a value.
-struct Truncated;
-
-struct Cursor<'a>(&'a [u8]);
-
-impl<'a> Cursor<'a> {
-    fn u8(&mut self) -> Option<u8> {
-        let (&byte, rest) = self.0.split_first()?;
-        self.0 = rest;
-        Some(byte)
-    }
-
-    fn varint(&mut self) -> Option<u64> {
-        let mut value = 0_u64;
-        for shift in (0..64).step_by(7) {
-            let byte = self.u8()?;
-            value |= u64::from(byte & 0x7F).checked_shl(shift)?;
-            if byte & 0x80 == 0 {
-                return Some(value);
+impl PartialEq for History {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (
+                Repr::Inline {
+                    base_at: left_base,
+                    events: left_events,
+                    len: left_len,
+                    buf_len: left_buf_len,
+                    priority: left_priority,
+                    buf: left_buf,
+                },
+                Repr::Inline {
+                    base_at: right_base,
+                    events: right_events,
+                    len: right_len,
+                    buf_len: right_buf_len,
+                    priority: right_priority,
+                    buf: right_buf,
+                },
+            ) => {
+                if left_len != right_len {
+                    return false;
+                }
+                if *left_len == 0 {
+                    return true;
+                }
+                let n = usize::from(*left_len);
+                let bn = usize::from(*left_buf_len);
+                left_base == right_base
+                    && left_priority == right_priority
+                    && left_buf_len == right_buf_len
+                    && left_events.get(..n) == right_events.get(..n)
+                    && left_buf.get(..bn) == right_buf.get(..bn)
+            }
+            (Repr::Encoded(left), Repr::Encoded(right)) => left == right,
+            (
+                Repr::Inline {
+                    base_at,
+                    events,
+                    len,
+                    priority,
+                    buf,
+                    ..
+                },
+                Repr::Encoded(encoded),
+            )
+            | (
+                Repr::Encoded(encoded),
+                Repr::Inline {
+                    base_at,
+                    events,
+                    len,
+                    priority,
+                    buf,
+                    ..
+                },
+            ) => {
+                if u32::from(*len) != encoded.count {
+                    return false;
+                }
+                if *len == 0 {
+                    return encoded.bytes.is_empty() && encoded.last_start == 0;
+                }
+                materialize_inline(*base_at, events, *len, *priority, buf, encoded.bytes.len())
+                    == *encoded
             }
         }
-        None
-    }
-
-    fn bytes(&mut self) -> Option<&'a [u8]> {
-        let length = usize::try_from(self.varint()?).ok()?;
-        let (head, rest) = self.0.split_at_checked(length)?;
-        self.0 = rest;
-        Some(head)
-    }
-
-    /// A value stored plus one, with 0 for none.
-    fn optional(&mut self) -> Result<Option<u64>, Truncated> {
-        self.varint()
-            .map(|value| value.checked_sub(1))
-            .ok_or(Truncated)
     }
 }
+
+impl Eq for History {}
 
 /// The domain event kinds by their index, then 14 for `value_put`.
 pub(crate) const fn kind_code(kind: HistoryKind) -> u8 {
@@ -115,243 +145,155 @@ pub(crate) fn kind_of(code: u8) -> Option<HistoryKind> {
     }
 }
 
-fn encode(out: &mut Vec<u8>, event: &HistoryEvent) -> Option<()> {
-    out.push(kind_code(event.kind));
-    for number in [event.at, event.version, event.fence, event.attempts] {
-        varint(out, number);
-    }
-    bytes(out, &event.state);
-    match &event.lease {
-        None => out.push(0),
-        Some((owner, deadline)) => {
-            out.push(1);
-            bytes(out, owner);
-            varint(out, *deadline);
-        }
-    }
-    varint(out, event.next_run_at.map_or(0, |at| at.saturating_add(1)));
-    out.push(event.priority);
-    for version in event.refs {
-        varint(out, version.unwrap_or(0));
-    }
-    match &event.retry {
-        None => out.push(0),
-        Some(retry) => {
-            out.push(1);
-            encode_retry(out, retry)?;
-        }
-    }
-    // A bit per present extra (value references, attributes, state
-    // metadata), then each one's JSON.
-    let mut present = 0_u8;
-    for (bit, extra) in event.extras.iter().enumerate() {
-        if extra.is_some() {
-            present |= 1_u8.checked_shl(u32::try_from(bit).ok()?)?;
-        }
-    }
-    out.push(present);
-    for extra in event.extras.iter().flatten() {
-        bytes(out, extra);
-    }
-    Some(())
-}
-
-fn encode_retry(out: &mut Vec<u8>, retry: &RetryHistory) -> Option<()> {
-    out.push(match retry.decision {
-        RetryDecision::Scheduled => 0,
-        RetryDecision::Exhausted => 1,
-    });
-    bytes(out, &retry.run_state);
-    varint(
-        out,
-        retry.next_run_at.map_or(0, |at| at.get().saturating_add(1)),
-    );
-    let policy = &retry.policy;
-    varint(out, u64::from(policy.max_retries));
-    out.push(
-        u8::try_from(
-            BACKOFFS
-                .iter()
-                .position(|kind| *kind == policy.backoff.kind)?,
-        )
-        .ok()?,
-    );
-    varint(out, policy.backoff.base_ms);
-    varint(out, policy.backoff.max_ms);
-    out.push(policy.backoff.jitter_pct);
-    bytes(out, &policy.exhausted_to);
-    Some(())
-}
-
-fn decode_retry(cursor: &mut Cursor<'_>) -> Option<RetryHistory> {
-    let decision = match cursor.u8()? {
-        0 => RetryDecision::Scheduled,
-        1 => RetryDecision::Exhausted,
-        _ => return None,
-    };
-    let run_state = cursor.bytes()?.to_vec();
-    let next_run_at = cursor.optional().ok()?.map(TimestampMillis::new);
-    let max_retries = u16::try_from(cursor.varint()?).ok()?;
-    let kind = *BACKOFFS.get(usize::from(cursor.u8()?))?;
-    let base_ms = cursor.varint()?;
-    let max_ms = cursor.varint()?;
-    let jitter_pct = cursor.u8()?;
-    let exhausted_to = cursor.bytes()?.to_vec();
-    Some(RetryHistory {
-        decision,
-        run_state,
-        next_run_at,
-        policy: RetryPolicy {
-            max_retries,
-            backoff: Backoff {
-                kind,
-                base_ms,
-                max_ms,
-                jitter_pct,
-            },
-            exhausted_to,
-        },
-    })
-}
-
-fn decode(cursor: &mut Cursor<'_>) -> Option<HistoryEvent> {
-    let kind = kind_of(cursor.u8()?)?;
-    let at = cursor.varint()?;
-    let version = cursor.varint()?;
-    let fence = cursor.varint()?;
-    let attempts = cursor.varint()?;
-    let state = cursor.bytes()?.to_vec();
-    let lease = match cursor.u8()? {
-        0 => None,
-        1 => Some((cursor.bytes()?.to_vec(), cursor.varint()?)),
-        _ => return None,
-    };
-    let next_run_at = cursor.optional().ok()?;
-    let priority = cursor.u8()?;
-    let refs = [
-        cursor.optional().ok()?,
-        cursor.optional().ok()?,
-        cursor.optional().ok()?,
-    ];
-    let refs = refs.map(|version| version.map(|value| value.saturating_add(1)));
-    let retry = match cursor.u8()? {
-        0 => None,
-        1 => Some(decode_retry(cursor)?),
-        _ => return None,
-    };
-    let present = cursor.u8()?;
-    let mut extras: [Option<Vec<u8>>; 7] = Default::default();
-    for (bit, extra) in extras.iter_mut().enumerate() {
-        if present & 1_u8.checked_shl(u32::try_from(bit).ok()?)? != 0 {
-            *extra = Some(cursor.bytes()?.to_vec());
-        }
-    }
-    Some(HistoryEvent {
-        kind,
-        at,
-        version,
-        state,
-        fence,
-        attempts,
-        lease,
-        next_run_at,
-        priority,
-        refs,
-        retry,
-        extras,
-    })
-}
-
 impl History {
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        matches!(self.0, Repr::Inline { .. })
+    }
+
+    /// Materializes `self` into [`EncodedHistory`] if inline, then runs `f`.
+    fn with_encoded<R>(&mut self, f: impl FnOnce(&mut EncodedHistory) -> R) -> R {
+        match &mut self.0 {
+            Repr::Encoded(encoded) => f(encoded),
+            Repr::Inline {
+                base_at,
+                events,
+                len,
+                priority,
+                buf,
+                ..
+            } => {
+                let cap = if *len > 0 { INITIAL_HISTORY_CAP } else { 0 };
+                let mut encoded = materialize_inline(*base_at, events, *len, *priority, buf, cap);
+                let result = f(&mut encoded);
+                self.0 = Repr::Encoded(encoded);
+                result
+            }
+        }
+    }
+
     /// Appends an event, then drops the oldest beyond `cap`.
     pub(crate) fn push(&mut self, event: &HistoryEvent, cap: u64) {
-        let start = self.bytes.len();
-        let mut encoded = Vec::with_capacity(64);
-        // Event ids rise, as Elixir's stream ids do: an event stamped before
-        // the last one (a claim whose time is behind the Flow's) takes the
-        // last one's time (audit gap G23).
-        let floor = self.last_at();
-        let written = if event.at < floor {
-            let mut later = event.clone();
-            later.at = floor;
-            encode(&mut encoded, &later)
-        } else {
-            encode(&mut encoded, event)
-        };
-        if written.is_none() {
-            return;
-        }
-        // Most Flows keep a few events: grow exactly instead of doubling.
-        self.bytes.reserve_exact(encoded.len());
-        self.bytes.extend_from_slice(&encoded);
-        self.last_start = u32::try_from(start).unwrap_or(u32::MAX);
-        self.count = self.count.saturating_add(1);
-        while u64::from(self.count) > cap.max(1) && self.drop_first() {}
-    }
-
-    pub(super) fn drop_first(&mut self) -> bool {
-        let mut cursor = Cursor(&self.bytes);
-        if decode(&mut cursor).is_none() {
-            return false;
-        }
-        let length = self.bytes.len().saturating_sub(cursor.0.len());
-        self.bytes.drain(..length);
-        self.count = self.count.saturating_sub(1);
-        self.last_start = self
-            .last_start
-            .saturating_sub(u32::try_from(length).unwrap_or(u32::MAX));
-        true
-    }
-
-    /// The time of the newest event, or 0 with none: the field after its
-    /// kind byte.
-    pub(super) fn last_at(&self) -> u64 {
-        let start = usize::try_from(self.last_start).unwrap_or(usize::MAX);
-        match self.bytes.get(start..) {
-            Some(last) if self.count > 0 => {
-                let mut cursor = Cursor(last);
-                cursor.u8().and_then(|_| cursor.varint()).unwrap_or(0)
-            }
-            _ => 0,
-        }
+        self.with_encoded(|encoded| encoded.push(event, cap));
     }
 
     /// How many events are kept.
-    pub(crate) const fn len(&self) -> u32 {
-        self.count
+    pub(crate) fn len(&self) -> u32 {
+        match &self.0 {
+            Repr::Inline { len, .. } => u32::from(*len),
+            Repr::Encoded(encoded) => encoded.count,
+        }
     }
 
     /// Every event, oldest first; stops at the first undecodable one.
     pub(crate) fn events(&self) -> Vec<HistoryEvent> {
-        let mut cursor = Cursor(&self.bytes);
-        let mut events = Vec::with_capacity(usize::try_from(self.count).unwrap_or(0));
-        while !cursor.0.is_empty() {
-            match decode(&mut cursor) {
-                Some(event) => events.push(event),
-                None => break,
-            }
+        match &self.0 {
+            Repr::Inline {
+                base_at,
+                events,
+                len,
+                priority,
+                buf,
+                ..
+            } => events
+                .iter()
+                .take(usize::from(*len))
+                .map(|event| event.to_history_event(*base_at, *priority, buf))
+                .collect(),
+            Repr::Encoded(encoded) => encoded.events(),
         }
-        events
     }
 
     /// The newest `count` events, oldest first.
     pub(crate) fn last_n(&self, count: usize) -> Vec<HistoryEvent> {
-        let mut events = self.events();
-        let skip = events.len().saturating_sub(count);
-        events.drain(..skip);
-        events
+        match &self.0 {
+            Repr::Inline {
+                base_at,
+                events,
+                len,
+                priority,
+                buf,
+                ..
+            } => {
+                let total = usize::from(*len);
+                let skip = total.saturating_sub(count);
+                events
+                    .iter()
+                    .take(total)
+                    .skip(skip)
+                    .map(|event| event.to_history_event(*base_at, *priority, buf))
+                    .collect()
+            }
+            Repr::Encoded(encoded) => {
+                let mut events = encoded.events();
+                let skip = events.len().saturating_sub(count);
+                events.drain(..skip);
+                events
+            }
+        }
     }
 
     /// The newest event.
     pub(crate) fn last(&self) -> Option<HistoryEvent> {
-        let start = usize::try_from(self.last_start).ok()?;
-        decode(&mut Cursor(self.bytes.get(start..)?))
+        match &self.0 {
+            Repr::Inline {
+                base_at,
+                events,
+                len,
+                priority,
+                buf,
+                ..
+            } => usize::from(*len)
+                .checked_sub(1)
+                .and_then(|idx| events.get(idx))
+                .map(|event| event.to_history_event(*base_at, *priority, buf)),
+            Repr::Encoded(encoded) => encoded.last(),
+        }
     }
 
-    /// The packed form: bytes, event count and the newest event's offset,
-    /// written to a cold file as they are (ADR-016).
-    pub(crate) fn packed(&self) -> (&[u8], u32, u32) {
-        (&self.bytes, self.count, self.last_start)
+    /// Upper-bound byte estimate for [`Self::encode_packed_into`].
+    pub(crate) fn packed_estimate(&self) -> usize {
+        match &self.0 {
+            Repr::Inline { len, buf_len, .. } => 8_usize
+                .saturating_add(usize::from(*len).saturating_mul(48))
+                .saturating_add(usize::from(*buf_len)),
+            Repr::Encoded(encoded) => 8_usize.saturating_add(encoded.bytes.len()),
+        }
+    }
+
+    /// Appends the packed cold-file form (`count`, `last_start`, stream bytes)
+    /// directly into `out` with zero intermediate heap allocation (ADR-016).
+    pub(crate) fn encode_packed_into(&self, out: &mut Vec<u8>) {
+        match &self.0 {
+            Repr::Inline {
+                base_at,
+                events,
+                len,
+                priority,
+                buf,
+                ..
+            } => {
+                let count = u32::from(*len);
+                out.extend_from_slice(&count.to_be_bytes());
+                let last_slot = out.len();
+                out.extend_from_slice(&[0_u8; 4]);
+                let stream_start = out.len();
+                let mut last_start = 0_u32;
+                for event in events.iter().take(usize::from(*len)) {
+                    last_start =
+                        u32::try_from(out.len().saturating_sub(stream_start)).unwrap_or(u32::MAX);
+                    encode_fast_event(out, *base_at, *priority, buf, event);
+                }
+                if let Some(slot) = out.get_mut(last_slot..stream_start) {
+                    slot.copy_from_slice(&last_start.to_be_bytes());
+                }
+            }
+            Repr::Encoded(encoded) => {
+                out.extend_from_slice(&encoded.count.to_be_bytes());
+                out.extend_from_slice(&encoded.last_start.to_be_bytes());
+                out.extend_from_slice(&encoded.bytes);
+            }
+        }
     }
 
     /// A history from its packed form; `None` when the count or offset do
@@ -359,11 +301,11 @@ impl History {
     pub(crate) fn from_packed(bytes: Vec<u8>, count: u32, last_start: u32) -> Option<Self> {
         let fits = usize::try_from(last_start)
             .is_ok_and(|start| start < bytes.len() || (bytes.is_empty() && start == 0));
-        (fits && (count > 0) != bytes.is_empty()).then_some(Self {
+        (fits && (count > 0) != bytes.is_empty()).then_some(Self(Repr::Encoded(EncodedHistory {
             bytes,
             count,
             last_start,
-        })
+        })))
     }
 
     /// A history of these events, in order.

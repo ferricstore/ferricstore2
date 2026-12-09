@@ -1,7 +1,7 @@
 //! Direct zero-intermediate history encoding from a live [`WorkflowRecord`]
-//! straight into [`History::bytes`], avoiding `FlowMeta::default()`,
-//! `HistoryEvent` field clones, temporary stack copies, and per-event
-//! reallocations on the Create -> Claim -> Complete hot path.
+//! into [`History`], storing short Create -> Claim -> Complete lifecycles
+//! inline with zero heap allocation and spilling seamlessly to packed varint
+//! bytes when needed.
 
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::record::FlowMeta;
@@ -9,15 +9,14 @@ use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowRecord;
 
 use super::super::super::image::event_kind_code;
-use super::History;
+use super::inline::try_push_inline;
+use super::{EncodedHistory, History};
 
-/// Initial capacity reserved on a Flow's first history event: fits the
-/// standard 3-event Create -> Claim -> Complete lifecycle in a single
-/// 128-byte allocator bin with zero reallocations before cooling to a stub.
-const INITIAL_HISTORY_CAP: usize = 128;
+/// Initial capacity reserved when a Flow materializes its packed history stream.
+pub(super) const INITIAL_HISTORY_CAP: usize = 128;
 
 #[inline]
-fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+pub(super) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         let [low, ..] = value.to_le_bytes();
         out.push((low & 0x7F) | 0x80);
@@ -28,12 +27,12 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 #[inline]
-fn write_bytes(out: &mut Vec<u8>, value: &[u8]) {
+pub(super) fn write_bytes(out: &mut Vec<u8>, value: &[u8]) {
     write_varint(out, u64::try_from(value.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(value);
 }
 
-fn has_extras(meta: &FlowMeta) -> bool {
+pub(super) fn has_extras(meta: &FlowMeta) -> bool {
     !meta.values.is_empty()
         || !meta.value_refs.is_empty()
         || !meta.attributes.is_empty()
@@ -75,14 +74,41 @@ fn encode_direct(
     write_varint(out, record.result().map_or(0, |_| rv));
     write_varint(out, record.error().map_or(0, |_| ev));
     // No retry audit and no extras on the direct path.
-    out.push(0);
-    out.push(0);
+    out.extend_from_slice(&[0, 0]);
+}
+
+fn push_record_encoded(
+    encoded: &mut EncodedHistory,
+    record: &WorkflowRecord,
+    priority: u8,
+    meta: Option<&FlowMeta>,
+    cap: u64,
+) {
+    let at = record.updated_at().get().max(encoded.last_at());
+    let start = encoded.bytes.len();
+    let lease_extra = record
+        .lease()
+        .map_or(0, |lease| lease.worker.len().saturating_add(12));
+    let needed = 28_usize
+        .saturating_add(record.state().len())
+        .saturating_add(lease_extra);
+    if start == 0 {
+        encoded
+            .bytes
+            .reserve_exact(INITIAL_HISTORY_CAP.max(needed.saturating_add(64)));
+    } else if encoded.bytes.capacity().saturating_sub(start) < needed {
+        encoded.bytes.reserve(needed);
+    }
+    encode_direct(&mut encoded.bytes, record, priority, meta, at);
+    encoded.last_start = u32::try_from(start).unwrap_or(u32::MAX);
+    encoded.count = encoded.count.saturating_add(1);
+    while u64::from(encoded.count) > cap.max(1) && encoded.drop_first() {}
 }
 
 impl History {
-    /// Encodes and appends the history event for `record`'s latest version
-    /// directly into `self.bytes` without constructing an intermediate
-    /// `HistoryEvent` when `meta` has no JSON extras.
+    /// Records `record`'s latest version in `self`: stays inline with zero
+    /// heap allocation for short fast-path lifecycles and spills seamlessly
+    /// to packed varint bytes otherwise.
     pub(crate) fn push_record(
         &mut self,
         record: &WorkflowRecord,
@@ -91,25 +117,11 @@ impl History {
         partition: &Partition,
         cap: u64,
     ) {
+        if try_push_inline(self, record, priority, meta, cap) {
+            return;
+        }
         if meta.is_none_or(|m| !has_extras(m)) {
-            let at = record.updated_at().get().max(self.last_at());
-            let start = self.bytes.len();
-            let lease_extra = record
-                .lease()
-                .map_or(0, |lease| lease.worker.len().saturating_add(12));
-            let needed = 28_usize
-                .saturating_add(record.state().len())
-                .saturating_add(lease_extra);
-            if start == 0 {
-                self.bytes
-                    .reserve_exact(INITIAL_HISTORY_CAP.max(needed.saturating_add(64)));
-            } else if self.bytes.capacity().saturating_sub(start) < needed {
-                self.bytes.reserve(needed);
-            }
-            encode_direct(&mut self.bytes, record, priority, meta, at);
-            self.last_start = u32::try_from(start).unwrap_or(u32::MAX);
-            self.count = self.count.saturating_add(1);
-            while u64::from(self.count) > cap.max(1) && self.drop_first() {}
+            self.with_encoded(|encoded| push_record_encoded(encoded, record, priority, meta, cap));
             return;
         }
         let defaults = FlowMeta {

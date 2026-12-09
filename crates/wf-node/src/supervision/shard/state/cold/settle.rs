@@ -30,7 +30,6 @@ fn encode_image_into(
     entry: &Entry,
     store: &ColdStore,
 ) -> Option<u32> {
-    let (packed, count, last) = entry.history.packed();
     let record = &entry.record;
     let estimated = 128_usize
         .saturating_add(key.0.name().len())
@@ -41,7 +40,7 @@ fn encode_image_into(
         .saturating_add(value_encoded_len(record.payload()))
         .saturating_add(value_encoded_len(record.result()))
         .saturating_add(value_encoded_len(record.error()))
-        .saturating_add(packed.len())
+        .saturating_add(entry.history.packed_estimate())
         .saturating_add(if entry.meta.is_some() { 128 } else { 0 });
     let start = out.len();
     out.reserve(estimated);
@@ -67,9 +66,7 @@ fn encode_image_into(
     if let Some(slot) = out.get_mut(start..header_end) {
         slot.copy_from_slice(&record_u32.to_be_bytes());
     }
-    out.extend_from_slice(&count.to_be_bytes());
-    out.extend_from_slice(&last.to_be_bytes());
-    out.extend_from_slice(packed);
+    entry.history.encode_packed_into(out);
     let total = out.len().checked_sub(start)?;
     let Ok(len) = u32::try_from(total) else {
         out.truncate(start);
@@ -113,19 +110,23 @@ pub(in super::super) struct Ack {
     removal: u64,
 }
 
-fn make_stub(retention_ms: u64, ack: &Ack, entry: &super::super::Entry) -> Option<Stub> {
-    let matches = entry.record.version() == ack.version
+fn make_stub(
+    retention_ms: u64,
+    (version, location, removal): (u64, Location, u64),
+    entry: &super::super::Entry,
+) -> Option<Stub> {
+    let matches = entry.record.version() == version
         && super::super::retention::removal_slot_of(retention_ms, entry).map(|(until, _)| until)
-            == Some(ack.removal);
+            == Some(removal);
     matches.then(|| {
         stub_with_ids(
-            ack.location,
+            location,
             (entry.type_id, entry.state_id),
             (
                 entry.record.updated_at().get(),
                 entry.sequence,
                 entry.priority,
-                ack.removal,
+                removal,
             ),
             (u64::from(entry.history.len()), u64::from(values(entry))),
         )
@@ -237,14 +238,22 @@ impl ShardState {
     fn settle(&mut self, acks: Vec<Ack>) {
         self.reserve_listed(acks.len());
         let retention_ms = self.retention_ms;
+        let listing = self.lists_stubs();
         for ack in acks {
-            let demoted = self.records.demote_if(ack.key.clone(), |entry| {
-                make_stub(retention_ms, &ack, entry)
+            let Ack {
+                key,
+                version,
+                location,
+                removal,
+            } = ack;
+            let listed_key = listing.then(|| key.clone());
+            let demoted = self.records.demote_if(key, |entry| {
+                make_stub(retention_ms, (version, location, removal), entry)
             });
-            if demoted {
-                self.listed(ack.key);
-            } else {
-                drop(self.cold.store.release(ack.location.file, 1));
+            match (demoted, listed_key) {
+                (true, Some(key)) => self.listed(key),
+                (true, None) => {}
+                (false, _) => drop(self.cold.store.release(location.file, 1)),
             }
         }
     }
