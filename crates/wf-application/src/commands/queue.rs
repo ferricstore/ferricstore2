@@ -6,6 +6,8 @@
 //! Transports translate their own requests into these types and never touch
 //! shard state. Partition routing matches the Elixir server.
 
+mod packed;
+
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +18,10 @@ use super::flow::Term;
 use super::flow::record::Include;
 
 pub use crate::routing::{Partition, SLOTS, shard_for_slot, slot_for_tag};
+pub use packed::{
+    ByteSpan, PackedClaimedFlows, PackedClaimedItem, PackedCompleteFlows, PackedCompleteItem,
+    PackedCreateFlows, PackedCreateItem,
+};
 
 /// One Flow to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,11 +272,38 @@ pub trait QueueService: Send + Sync {
     /// Creates Flows; one outcome per Flow, in request order.
     fn create(&self, request: CreateFlows, reply: Reply<Vec<ItemOutcome>>);
 
+    /// Creates Flows from a packed batch buffer; defaults to unpacking into
+    /// [`Self::create`].
+    fn create_many_packed(&self, request: PackedCreateFlows, reply: Reply<Vec<ItemOutcome>>) {
+        self.create(request.into_unpacked(), reply);
+    }
+
     /// Claims up to `limit` due Flows.
     fn claim(&self, request: ClaimFlows, reply: Reply<Vec<ClaimedFlow>>);
 
+    /// Claims up to `limit` due Flows into a packed reply buffer; defaults to
+    /// packing the result of [`Self::claim`].
+    fn claim_due_packed(&self, request: ClaimFlows, reply: Reply<PackedClaimedFlows>) {
+        self.claim(
+            request,
+            Box::new(move |result| {
+                reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
+            }),
+        );
+    }
+
     /// Completes claimed Flows; one outcome per completion, in request order.
     fn complete(&self, completions: Vec<CompleteFlow>, reply: Reply<Vec<ItemOutcome>>);
+
+    /// Completes claimed Flows from a packed batch buffer; defaults to
+    /// unpacking into [`Self::complete`].
+    fn complete_many_packed(
+        &self,
+        completions: PackedCompleteFlows,
+        reply: Reply<Vec<ItemOutcome>>,
+    ) {
+        self.complete(completions.into_unpacked(), reply);
+    }
 
     /// Where a replicated node's group is led (ADR-018); `None` for a node
     /// that is not replicated.

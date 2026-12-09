@@ -7,9 +7,11 @@
 //! (`0` default, `1` false, `2` true), a return byte (`1` asks for a single
 //! `OK` on success) and the item count, then the items.
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::create_many::{CompactBatch, CompactItem};
-use wf_application::commands::queue::{CreateFlows, NewFlow};
+use wf_application::commands::queue::{PackedCreateFlows, PackedCreateItem};
 
 use crate::codec::Reader;
 
@@ -28,11 +30,11 @@ pub fn compact_create_many(body: &[u8]) -> Result<CreateMany, RequestError> {
 }
 
 /// A compact `FLOW.CREATE_MANY` decoded directly for either the independent
-/// queue fast path or the non-independent generic path without building
+/// packed queue fast path or the non-independent generic path without building
 /// intermediate [`Term`] maps.
 pub(crate) enum DirectCreateMany {
     Fast {
-        request: CreateFlows,
+        request: PackedCreateFlows,
         ok_on_success: bool,
     },
     Generic {
@@ -40,28 +42,27 @@ pub(crate) enum DirectCreateMany {
     },
 }
 
-fn read_fast_flows(
+fn read_packed_create_items(
     reader: &mut Reader<'_>,
     count: usize,
     item_partitions: bool,
-    shared_partition: Option<&[u8]>,
-) -> Option<Vec<NewFlow>> {
-    let mut flows = Vec::with_capacity(count);
+) -> Option<Vec<PackedCreateItem>> {
+    let mut items = Vec::with_capacity(count);
     for _ in 0..count {
-        let id = reader.bin()?.to_vec();
+        let id = reader.span()?;
         let partition = if item_partitions {
-            Some(reader.bin()?.to_vec())
+            Some(reader.span()?)
         } else {
-            shared_partition.map(<[u8]>::to_vec)
+            None
         };
-        let payload = Some(reader.bin()?.to_vec());
-        flows.push(NewFlow {
+        let payload = Some(reader.span()?);
+        items.push(PackedCreateItem {
             id,
             partition,
             payload,
         });
     }
-    reader.is_empty().then_some(flows)
+    reader.is_empty().then_some(items)
 }
 
 fn read_compact_items(
@@ -101,10 +102,10 @@ pub(crate) fn compact_create_many_direct(
         0x9E => (false, true),
         _ => return Err(invalid()),
     };
-    let flow_type = reader.bin().ok_or_else(invalid)?.to_vec();
-    let state = reader.bin().ok_or_else(invalid)?.to_vec();
-    let partition_key = if batch_partition {
-        reader.optional_bin().map_err(|_| invalid())?
+    let flow_type = reader.span().ok_or_else(invalid)?;
+    let state = reader.span().ok_or_else(invalid)?;
+    let partition = if batch_partition {
+        reader.optional_span().map_err(|_| invalid())?
     } else {
         None
     };
@@ -122,17 +123,19 @@ pub(crate) fn compact_create_many_direct(
     };
     let count = reader.count(MIN_ITEM_BYTES).ok_or_else(invalid)?;
     if independent {
-        let flows = read_fast_flows(&mut reader, count, item_partitions, partition_key)
-            .ok_or_else(invalid)?;
+        let items =
+            read_packed_create_items(&mut reader, count, item_partitions).ok_or_else(invalid)?;
         let run_at = u64::try_from(run_at_ms)
             .map_err(|_| RequestError::new("ERR flow run_at_ms must not be negative"))?;
         return Ok(DirectCreateMany::Fast {
-            request: CreateFlows {
+            request: PackedCreateFlows {
+                data: Arc::from(body),
                 flow_type,
                 state,
+                partition,
                 run_at_ms: Some(run_at),
                 priority: 0,
-                flows,
+                items,
             },
             ok_on_success,
         });
@@ -140,14 +143,14 @@ pub(crate) fn compact_create_many_direct(
     let items = read_compact_items(&mut reader, count, item_partitions).ok_or_else(invalid)?;
     Ok(DirectCreateMany::Generic {
         batch: CompactBatch {
-            flow_type,
-            state,
+            flow_type: flow_type.slice(body).to_vec(),
+            state: state.slice(body).to_vec(),
             now_ms: client_clock.then_some(now_ms),
             run_at_ms: Some(run_at_ms),
             priority: 0,
             independent: false,
             ok_on_success,
-            partition_key: partition_key.map(<[u8]>::to_vec),
+            partition_key: partition.map(|span| span.slice(body).to_vec()),
             items,
         },
     })

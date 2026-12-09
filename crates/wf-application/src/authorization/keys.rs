@@ -9,7 +9,9 @@ use crate::commands::flow::governance::{self, approval};
 use crate::commands::flow::info::Scope;
 use crate::commands::flow::{FlowCommand, Term};
 use crate::commands::flow::{fork, schedule};
-use crate::commands::queue::{ClaimFlows, CompleteFlow, CreateFlows};
+use crate::commands::queue::{
+    ClaimFlows, CompleteFlow, CreateFlows, PackedCompleteFlows, PackedCreateFlows,
+};
 use crate::routing::Partition;
 
 /// The key a command over every partition touches.
@@ -293,6 +295,16 @@ pub fn created(request: &CreateFlows) -> Vec<&[u8]> {
     )
 }
 
+/// The keys of a packed queue create: each Flow's partition or id.
+#[must_use]
+pub fn created_packed(request: &PackedCreateFlows) -> Vec<&[u8]> {
+    request
+        .items
+        .iter()
+        .map(|item| partition_or(request.item_partition(item), request.item_id(item)))
+        .collect()
+}
+
 /// The keys of queue completions: each Flow's partition or id.
 #[must_use]
 pub fn completed(completions: &[CompleteFlow]) -> Vec<&[u8]> {
@@ -302,6 +314,16 @@ pub fn completed(completions: &[CompleteFlow]) -> Vec<&[u8]> {
             .iter()
             .map(|flow| (flow.id.as_slice(), flow.partition.as_ref())),
     )
+}
+
+/// The keys of packed queue completions: each Flow's partition or id.
+#[must_use]
+pub fn completed_packed(completions: &PackedCompleteFlows) -> Vec<&[u8]> {
+    completions
+        .items
+        .iter()
+        .map(|item| partition_or(completions.item_partition(item), completions.item_id(item)))
+        .collect()
 }
 
 #[cfg(test)]

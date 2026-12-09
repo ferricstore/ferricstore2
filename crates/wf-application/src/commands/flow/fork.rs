@@ -210,6 +210,25 @@ pub fn lane(flow_type: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     (!base.is_empty() && !group.is_empty() && !arm.is_empty()).then_some((base, group, arm))
 }
 
+/// Whether `flow_type` carries the `#fork:` lane marker.
+#[must_use]
+pub fn has_fork_marker(flow_type: &[u8]) -> bool {
+    let mut rest = flow_type;
+    while let Some(pos) = rest.iter().position(|byte| *byte == b'#') {
+        let Some(candidate) = rest.get(pos..) else {
+            break;
+        };
+        if candidate.starts_with(TYPE_MARKER) {
+            return true;
+        }
+        let Some(next) = candidate.get(1..) else {
+            break;
+        };
+        rest = next;
+    }
+    false
+}
+
 /// Refuses a client's create in a fork partition or of a fork type: only
 /// `FLOW.FORK` makes fork lanes.
 ///
@@ -219,10 +238,7 @@ pub fn reject_reserved(flow_type: &[u8], partition_key: Option<&[u8]>) -> Result
     if partition_key.is_some_and(|key| key.starts_with(PARTITION_PREFIX)) {
         return Err(rejected("ERR flow partition_key is reserved for forks"));
     }
-    if flow_type
-        .windows(TYPE_MARKER.len())
-        .any(|window| window == TYPE_MARKER)
-    {
+    if has_fork_marker(flow_type) {
         return Err(rejected("ERR flow type is reserved for forks"));
     }
     Ok(())

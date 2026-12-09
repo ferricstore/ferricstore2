@@ -1,7 +1,9 @@
 //! Compact request bodies: `FLOW.CLAIM_DUE` (tag `0x91`) and
 //! `FLOW.COMPLETE_MANY` (tags `0x92`, and `0x93` for ok-on-success).
 
-use wf_application::commands::queue::CompleteFlow;
+use std::sync::Arc;
+
+use wf_application::commands::queue::{PackedCompleteFlows, PackedCompleteItem};
 
 use crate::codec::Reader;
 use crate::frame::FLAG_CUSTOM_PAYLOAD;
@@ -162,15 +164,15 @@ fn complete_item(reader: &mut Reader<'_>) -> Option<CompleteItem> {
     })
 }
 
-/// A compact `FLOW.COMPLETE_MANY` decoded directly into [`CompleteFlow`]s.
+/// A compact `FLOW.COMPLETE_MANY` decoded directly into a packed batch.
 pub(crate) struct DirectCompleteMany {
     pub(crate) independent: bool,
     pub(crate) ok_on_success: bool,
-    pub(crate) completions: Vec<CompleteFlow>,
+    pub(crate) completions: PackedCompleteFlows,
 }
 
-/// Decodes a compact `FLOW.COMPLETE_MANY` body directly into
-/// [`CompleteFlow`]s, skipping the intermediate [`CompleteItem`] vector.
+/// Decodes a compact `FLOW.COMPLETE_MANY` body directly into a single-slab
+/// [`PackedCompleteFlows`], eliminating per-item `Vec<u8>` allocations.
 pub(crate) fn complete_many_direct(
     flags: u8,
     body: &[u8],
@@ -185,7 +187,7 @@ pub(crate) fn complete_many_direct(
             ));
         }
     };
-    let shared_partition = reader.optional_bin().map_err(|_| invalid())?;
+    let partition = reader.optional_span().map_err(|_| invalid())?;
     let _now_ms = reader.i64().ok_or_else(invalid)?;
     let independent = match reader.u8().ok_or_else(invalid)? {
         0 | 1 | 4 => false,
@@ -193,12 +195,12 @@ pub(crate) fn complete_many_direct(
         _ => return Err(invalid()),
     };
     let count = reader.count(MIN_COMPLETE_ITEM_BYTES).ok_or_else(invalid)?;
-    let mut completions = Vec::with_capacity(count);
+    let mut items = Vec::with_capacity(count);
     let mut negative_fence = false;
     for _ in 0..count {
-        let id = owned(reader.bin()).ok_or_else(invalid)?;
-        let item_partition = reader.optional_bin().map_err(|_| invalid())?;
-        let lease_token = owned(reader.bin()).ok_or_else(invalid)?;
+        let id = reader.span().ok_or_else(invalid)?;
+        let item_partition = reader.optional_span().map_err(|_| invalid())?;
+        let lease_token = reader.span().ok_or_else(invalid)?;
         let fencing_token = reader.i64().ok_or_else(invalid)?;
         let fence = if let Ok(fence) = u64::try_from(fencing_token) {
             fence
@@ -207,9 +209,9 @@ pub(crate) fn complete_many_direct(
             0
         };
         if !negative_fence {
-            completions.push(CompleteFlow {
+            items.push(PackedCompleteItem {
                 id,
-                partition: item_partition.or(shared_partition).map(<[u8]>::to_vec),
+                partition: item_partition,
                 lease_token,
                 fence,
                 result: None,
@@ -227,6 +229,10 @@ pub(crate) fn complete_many_direct(
     Ok(DirectCompleteMany {
         independent,
         ok_on_success,
-        completions,
+        completions: PackedCompleteFlows {
+            data: Arc::from(body),
+            partition,
+            items,
+        },
     })
 }

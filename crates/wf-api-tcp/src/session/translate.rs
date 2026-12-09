@@ -9,7 +9,8 @@
 use wf_application::authorization::keys;
 use wf_application::commands::flow::{self, FlowCommand, claim};
 use wf_application::commands::queue::{
-    ClaimFlows, ClaimGovernance, ClaimedFlow, CreateFlows, ItemOutcome, NewFlow, ServiceError,
+    ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome, NewFlow, PackedClaimedFlows,
+    PackedCreateFlows, ServiceError,
 };
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header};
@@ -122,7 +123,7 @@ fn compact_create_many(context: &Context, negotiated: Negotiated, body: &[u8], r
         Ok(DirectCreateMany::Fast {
             request,
             ok_on_success,
-        }) => submit_create_many(context, request, ok_on_success, negotiated.ok_list, reply),
+        }) => submit_create_many_packed(context, request, ok_on_success, negotiated.ok_list, reply),
         Ok(DirectCreateMany::Generic { batch }) => {
             let batch = match flow::create_many::from_compact(batch) {
                 Ok(batch) => batch,
@@ -160,9 +161,26 @@ fn submit_create_many(
     );
 }
 
+fn submit_create_many_packed(
+    context: &Context,
+    request: PackedCreateFlows,
+    single_ok: bool,
+    compact_ok: bool,
+    reply: ReplyTo,
+) {
+    if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::created_packed(&request))
+    {
+        return super::generic::failed(reply, &refusal);
+    }
+    context.service.create_many_packed(
+        request,
+        Box::new(move |result| batch_reply(reply, result, single_ok, compact_ok)),
+    );
+}
+
 fn claim_reply(
     reply: ReplyTo,
-    result: Result<Vec<ClaimedFlow>, ServiceError>,
+    result: Result<PackedClaimedFlows, ServiceError>,
     shape: ClaimShape,
     compact: bool,
 ) {
@@ -172,11 +190,11 @@ fn claim_reply(
     };
     if compact {
         reply.send_with(FLAG_CUSTOM_PAYLOAD, |out| {
-            response::compact_claim_flows_into(&flows, shape, out)
+            response::compact_claim_packed_into(&flows, shape, out)
         });
     } else {
         reply.send_with(0, |out| {
-            response::typed_claim_flows_into(&flows, shape, out)
+            response::typed_claim_packed_into(&flows, shape, out)
         });
     }
 }
@@ -251,7 +269,7 @@ pub(super) fn claim_due(
         return super::generic::failed(reply, &refusal);
     }
     let (shape, compact) = (parsed.shape, negotiated.claim_jobs);
-    context.service.claim(
+    context.service.claim_due_packed(
         request,
         Box::new(move |result| claim_reply(reply, result, shape, compact)),
     );
@@ -272,13 +290,14 @@ pub(super) fn complete_many(
         Ok(parsed) => parsed,
         Err(error) => return refuse(reply, error.message()),
     };
-    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || keys::completed(&completions))
-    {
+    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || {
+        keys::completed_packed(&completions)
+    }) {
         return super::generic::failed(reply, &refusal);
     }
     let single_ok = ok_on_success || !independent;
     let compact = negotiated.ok_list;
-    context.service.complete(
+    context.service.complete_many_packed(
         completions,
         Box::new(move |result| batch_reply(reply, result, single_ok, compact)),
     );

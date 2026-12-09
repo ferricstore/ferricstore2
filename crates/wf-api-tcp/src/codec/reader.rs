@@ -1,5 +1,7 @@
 //! Bounded big-endian reads from untrusted bytes.
 
+use wf_application::commands::queue::ByteSpan;
+
 /// The input ended before a complete field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Truncated;
@@ -8,11 +10,19 @@ pub(crate) struct Truncated;
 /// instead of panicking when the input is too short.
 pub(crate) struct Reader<'a> {
     rest: &'a [u8],
+    base_len: usize,
 }
 
 impl<'a> Reader<'a> {
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes }
+        Self {
+            rest: bytes,
+            base_len: bytes.len(),
+        }
+    }
+
+    pub(crate) const fn offset(&self) -> usize {
+        self.base_len.saturating_sub(self.rest.len())
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
@@ -74,6 +84,29 @@ impl<'a> Reader<'a> {
                 .and_then(|length| self.take(length))
                 .map(Some)
                 .ok_or(Truncated),
+        }
+    }
+
+    /// A `u32`-length-prefixed binary recorded as a [`ByteSpan`] inside the
+    /// original input slice without copying bytes.
+    pub(crate) fn span(&mut self) -> Option<ByteSpan> {
+        let len = self.u32()?;
+        let start = u32::try_from(self.offset()).ok()?;
+        let _bytes = self.take(usize::try_from(len).ok()?)?;
+        Some(ByteSpan::new(start, len))
+    }
+
+    /// A compact optional binary recorded as a [`ByteSpan`] (`u32::MAX` means
+    /// absent) without copying bytes.
+    pub(crate) fn optional_span(&mut self) -> Result<Option<ByteSpan>, Truncated> {
+        match self.u32().ok_or(Truncated)? {
+            u32::MAX => Ok(None),
+            len => {
+                let start = u32::try_from(self.offset()).map_err(|_| Truncated)?;
+                let length = usize::try_from(len).map_err(|_| Truncated)?;
+                let _bytes = self.take(length).ok_or(Truncated)?;
+                Ok(Some(ByteSpan::new(start, len)))
+            }
         }
     }
 }

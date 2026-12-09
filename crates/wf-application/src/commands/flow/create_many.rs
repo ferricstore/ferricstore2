@@ -238,6 +238,10 @@ fn validate_shared(batch: &CompactBatch) -> Result<SharedCompact, FlowError> {
         batch.partition_key.as_deref(),
         MAX_PARTITION_KEY_BYTES,
     )?;
+    if batch.flow_type.as_slice() == super::schedule::SCHEDULE_TYPE.as_bytes() {
+        return Err(rejected("ERR flow type is reserved for internal use"));
+    }
+    super::fork::reject_reserved(&batch.flow_type, batch.partition_key.as_deref())?;
     Ok(SharedCompact {
         flow_type: batch.flow_type.clone(),
         state: batch.state.clone(),
@@ -253,7 +257,12 @@ fn build_compact_item(shared: &SharedCompact, item: CompactItem) -> Result<Creat
         return Err(rejected("ERR flow id must be a non-empty string"));
     }
     bounded("id", Some(&item.id), MAX_FLOW_ID_BYTES)?;
-    super::schedule::reject_reserved(&item.id, &shared.flow_type)?;
+    if item
+        .id
+        .starts_with(super::schedule::FLOW_ID_PREFIX.as_bytes())
+    {
+        return Err(rejected("ERR flow id is reserved for internal use"));
+    }
     let item_pk = match item.partition_key {
         Some(key) if key.is_empty() => {
             return Err(FlowError::flow(
@@ -263,11 +272,11 @@ fn build_compact_item(shared: &SharedCompact, item: CompactItem) -> Result<Creat
         }
         Some(key) => {
             bounded("partition_key", Some(&key), MAX_PARTITION_KEY_BYTES)?;
+            super::fork::reject_reserved(&shared.flow_type, Some(&key))?;
             Some(key)
         }
         None => shared.partition_key.clone(),
     };
-    super::fork::reject_reserved(&shared.flow_type, item_pk.as_deref())?;
     Ok(CreateFlow {
         id: item.id,
         flow_type: shared.flow_type.clone(),

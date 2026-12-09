@@ -1,7 +1,9 @@
 //! Direct wire encoders for FSNP v1 reply bodies (no intermediate `Value` tree).
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::queue::{ClaimedFlow, ItemOutcome as QueueOutcome, ServiceError};
+use wf_application::commands::queue::{
+    ItemOutcome as QueueOutcome, PackedClaimedFlows, PackedClaimedItem, ServiceError,
+};
 
 use crate::codec::{put_bin, put_len};
 use crate::request::ClaimShape;
@@ -229,13 +231,13 @@ fn write_compact_job(
     Ok(())
 }
 
-fn flow_as_job(flow: &ClaimedFlow) -> ClaimedJob<'_> {
+fn packed_as_job<'a>(flows: &'a PackedClaimedFlows, item: &PackedClaimedItem) -> ClaimedJob<'a> {
     ClaimedJob {
-        id: &flow.id,
-        partition: &flow.partition,
-        lease_token: &flow.lease_token,
-        fencing_token: i64::try_from(flow.fence).unwrap_or(i64::MAX),
-        run_state: &flow.run_state,
+        id: flows.item_id(item),
+        partition: flows.item_partition(item),
+        lease_token: flows.item_lease_token(item),
+        fencing_token: i64::try_from(item.fence).unwrap_or(i64::MAX),
+        run_state: flows.item_run_state(item),
     }
 }
 
@@ -268,12 +270,16 @@ pub(super) fn encode_compact_claim_jobs(
     encode_compact_iter(jobs.iter().copied(), shape, out)
 }
 
-pub(super) fn encode_compact_claim_flows(
-    flows: &[ClaimedFlow],
+pub(super) fn encode_compact_claim_packed(
+    flows: &PackedClaimedFlows,
     shape: ClaimShape,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
-    encode_compact_iter(flows.iter().map(flow_as_job), shape, out)
+    encode_compact_iter(
+        flows.items.iter().map(|item| packed_as_job(flows, item)),
+        shape,
+        out,
+    )
 }
 
 fn write_typed_job(
@@ -342,10 +348,14 @@ pub(super) fn encode_typed_claim_jobs(
     encode_typed_iter(jobs.iter().copied(), shape, out)
 }
 
-pub(super) fn encode_typed_claim_flows(
-    flows: &[ClaimedFlow],
+pub(super) fn encode_typed_claim_packed(
+    flows: &PackedClaimedFlows,
     shape: ClaimShape,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
-    encode_typed_iter(flows.iter().map(flow_as_job), shape, out)
+    encode_typed_iter(
+        flows.items.iter().map(|item| packed_as_job(flows, item)),
+        shape,
+        out,
+    )
 }

@@ -9,7 +9,9 @@ mod topology;
 use std::fmt;
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::queue::{ClaimedFlow, ItemOutcome as QueueOutcome, ServiceError};
+use wf_application::commands::queue::{
+    ItemOutcome as QueueOutcome, PackedClaimedFlows, ServiceError,
+};
 
 use crate::codec::{TooLong, Value};
 use crate::request::ClaimShape;
@@ -256,13 +258,13 @@ pub fn compact_claim_jobs(
     Ok(body)
 }
 
-/// Appends a compact claim reply directly from [`ClaimedFlow`]s into `out`.
-pub(crate) fn compact_claim_flows_into(
-    flows: &[ClaimedFlow],
+/// Appends a compact claim reply directly from [`PackedClaimedFlows`] into `out`.
+pub(crate) fn compact_claim_packed_into(
+    flows: &PackedClaimedFlows,
     shape: ClaimShape,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
-    encode::encode_compact_claim_flows(flows, shape, out)
+    encode::encode_compact_claim_packed(flows, shape, out)
 }
 
 /// The typed claim reply for connections that did not negotiate the compact
@@ -279,11 +281,11 @@ pub fn typed_claim_jobs(
     Ok(body)
 }
 
-/// Appends a typed claim reply directly from [`ClaimedFlow`]s into `out`.
-pub(crate) fn typed_claim_flows_into(
-    flows: &[ClaimedFlow],
+/// Appends a typed claim reply directly from [`PackedClaimedFlows`] into `out`.
+pub(crate) fn typed_claim_packed_into(
+    flows: &PackedClaimedFlows,
     shape: ClaimShape,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
-    encode::encode_typed_claim_flows(flows, shape, out)
+    encode::encode_typed_claim_packed(flows, shape, out)
 }
