@@ -88,6 +88,7 @@ impl RaftNetworkFactory<Config> for Peers {
                 member: target,
             },
             stream: None,
+            read_buf: Vec::new(),
             limit: self.limit,
         })
     }

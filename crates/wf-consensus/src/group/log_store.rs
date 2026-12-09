@@ -22,7 +22,7 @@ use super::codec;
 /// until they reach it, the last one crossing it, at least one.
 const REQUEST_BYTES: usize = 16 * 1024 * 1024;
 /// Entries read from the log at a time while a request's budget lasts.
-const READ_ENTRIES: u64 = 64;
+const READ_ENTRIES: u64 = 512;
 
 fn failed(error: ConsensusLogError) -> io::Error {
     io::Error::other(error)

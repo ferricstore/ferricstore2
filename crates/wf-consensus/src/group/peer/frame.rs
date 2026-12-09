@@ -5,13 +5,16 @@
 //! or writes the file a few chunks ahead of the connection, so neither end
 //! holds more of a snapshot than those chunks.
 
-use std::io::{self, Read, Write as _};
+use std::io::{self, IoSlice, Read, Write as _};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use wf_ports::consensus::log::{SnapshotSink, SnapshotSource};
 
+/// Read buffer capacity for peer TCP connections (64 KiB).
+pub(super) const READ_BUFFER_BYTES: usize = 64 * 1024;
+/// Largest retained per-connection frame scratch buffer (4 MiB).
+const MAX_RETAINED_FRAME: usize = 4 * 1024 * 1024;
 /// The most snapshot bytes one frame carries, below a smaller frame limit.
 const SNAPSHOT_CHUNK: usize = 1024 * 1024;
 /// Chunks between a snapshot's file and the connection.
@@ -21,24 +24,55 @@ fn invalid(problem: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, problem.to_owned())
 }
 
-/// Reads one frame of at most `limit` bytes.
-pub(super) async fn read_frame(stream: &mut TcpStream, limit: u32) -> io::Result<Vec<u8>> {
+/// Reads one frame of at most `limit` bytes into `body`, reusing its buffer.
+pub(super) async fn read_frame_into<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: u32,
+    body: &mut Vec<u8>,
+) -> io::Result<()> {
     let length = stream.read_u32().await?;
     if length > limit {
         return Err(invalid("peer frame too large"));
     }
-    let mut body = vec![0; usize::try_from(length).map_err(io::Error::other)?];
-    stream.read_exact(&mut body).await?;
+    let length = usize::try_from(length).map_err(io::Error::other)?;
+    if body.capacity() > MAX_RETAINED_FRAME && length <= MAX_RETAINED_FRAME {
+        body.clear();
+        body.shrink_to(MAX_RETAINED_FRAME);
+    }
+    body.resize(length, 0);
+    stream.read_exact(body).await?;
+    Ok(())
+}
+
+/// Reads one frame of at most `limit` bytes.
+pub(super) async fn read_frame<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    limit: u32,
+) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    read_frame_into(stream, limit, &mut body).await?;
     Ok(body)
 }
 
-/// Writes `body` as one frame.
-pub(super) async fn write_frame(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+/// Writes `body` as one length-prefixed frame using vectored I/O without
+/// copying `body`.
+pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    body: &[u8],
+) -> io::Result<()> {
     let length = u32::try_from(body.len()).map_err(io::Error::other)?;
-    let mut frame = Vec::with_capacity(body.len().saturating_add(4));
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(body);
-    stream.write_all(&frame).await
+    let header = length.to_be_bytes();
+    let mut slices = [IoSlice::new(&header), IoSlice::new(body)];
+    let mut rest = slices.as_mut_slice();
+    while !rest.is_empty() {
+        match stream.write_vectored(rest).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(wrote) => IoSlice::advance_slices(&mut rest, wrote),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// The snapshot bytes one frame carries under frame limit `limit`.
@@ -89,8 +123,8 @@ fn read_chunks(
 /// Writes `source`'s bytes as frames that fit frame limit `limit`. A read
 /// that fails (the file's check included) ends the stream short, so the
 /// receiver refuses it.
-pub(super) async fn send_source(
-    stream: &mut TcpStream,
+pub(super) async fn send_source<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     source: Box<dyn SnapshotSource>,
     limit: u32,
 ) -> io::Result<()> {
@@ -106,8 +140,8 @@ pub(super) async fn send_source(
 /// Reads the `length` snapshot bytes that follow on `stream`, sent as
 /// frames of at most `limit` bytes, into `sink`, and finishes it; a stream
 /// cut short drops it. Returns its length.
-pub(super) async fn receive_into(
-    stream: &mut TcpStream,
+pub(super) async fn receive_into<R: AsyncRead + Unpin>(
+    stream: &mut R,
     sink: Box<dyn SnapshotSink>,
     length: u64,
     limit: u32,
@@ -135,8 +169,8 @@ pub(super) async fn receive_into(
 
 /// Reads the `length` snapshot bytes that follow on `stream` and passes
 /// them on as they arrive.
-async fn forward(
-    stream: &mut TcpStream,
+async fn forward<R: AsyncRead + Unpin>(
+    stream: &mut R,
     (length, limit): (u64, u32),
     chunks: &mpsc::Sender<Vec<u8>>,
 ) -> io::Result<()> {
@@ -158,11 +192,16 @@ async fn forward(
 
 /// Reads and drops the `length` snapshot bytes that follow on `stream`,
 /// keeping the connection in step after a refused snapshot.
-pub(super) async fn skip(stream: &mut TcpStream, length: u64, limit: u32) -> io::Result<()> {
+pub(super) async fn skip<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    length: u64,
+    limit: u32,
+) -> io::Result<()> {
     let mut left = length;
+    let mut scratch = Vec::new();
     while left > 0 {
-        let part = read_frame(stream, limit).await?;
-        let size = u64::try_from(part.len()).map_err(io::Error::other)?;
+        read_frame_into(stream, limit, &mut scratch).await?;
+        let size = u64::try_from(scratch.len()).map_err(io::Error::other)?;
         if size == 0 || size > left {
             return Err(invalid("snapshot chunk does not fit the snapshot"));
         }

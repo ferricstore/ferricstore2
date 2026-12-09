@@ -243,9 +243,24 @@ impl Bridge {
 }
 
 impl Bridge {
+    fn commit_last_log_id(&self, last_log_id: &mut Option<LogIdOf<Config>>) {
+        if let Some(log_id) = last_log_id.take() {
+            self.position
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0 = Some(log_id);
+        }
+    }
+
     /// Takes one committed entry: other processes' proposals wait in
     /// `pending` for the machine; this member's blank entry promotes it.
-    async fn take(&self, entry: EntryOf<Config>, pending: &mut Vec<Arc<[u8]>>) -> io::Result<()> {
+    /// Updates `last_log_id` locally so a batch commits the position once.
+    async fn take_entry(
+        &self,
+        entry: EntryOf<Config>,
+        pending: &mut Vec<Arc<[u8]>>,
+        last_log_id: &mut Option<LogIdOf<Config>>,
+    ) -> io::Result<()> {
         match entry.payload {
             EntryPayload::Normal(proposal) => {
                 let (epoch, body) =
@@ -256,24 +271,49 @@ impl Bridge {
                 if !own {
                     pending.push(body.into());
                 }
+                *last_log_id = Some(entry.log_id);
             }
             EntryPayload::Blank => {
                 let leader = entry.log_id.leader_id;
                 if leader.node_id == self.id && self.leads_in(leader.term) {
+                    self.commit_last_log_id(last_log_id);
                     self.promote(leader.term, pending).await?;
                 }
+                *last_log_id = Some(entry.log_id);
             }
             EntryPayload::Membership(membership) => {
-                self.position
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .1 = StoredMembership::new(Some(entry.log_id), membership);
+                let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
+                position.0 = Some(entry.log_id);
+                position.1 = StoredMembership::new(Some(entry.log_id), membership);
+                *last_log_id = None;
             }
         }
-        self.position
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0 = Some(entry.log_id);
+        Ok(())
+    }
+
+    async fn drain_entries<Strm>(
+        &self,
+        entries: &mut Strm,
+        pending: &mut Vec<Arc<[u8]>>,
+        last_log_id: &mut Option<LogIdOf<Config>>,
+    ) -> io::Result<()>
+    where
+        Strm: Stream<Item = Result<EntryResponder<Config>, io::Error>> + Unpin + OptionalSend,
+    {
+        while let Some((entry, responder)) = entries.try_next().await? {
+            self.take_entry(entry, pending, last_log_id).await?;
+            if let Some(responder) = responder {
+                responder.send(());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    async fn take(&self, entry: EntryOf<Config>, pending: &mut Vec<Arc<[u8]>>) -> io::Result<()> {
+        let mut last_log_id = None;
+        self.take_entry(entry, pending, &mut last_log_id).await?;
+        self.commit_last_log_id(&mut last_log_id);
         Ok(())
     }
 }
@@ -291,12 +331,12 @@ impl RaftStateMachine<Config> for Bridge {
         Strm: Stream<Item = Result<EntryResponder<Config>, io::Error>> + Unpin + OptionalSend,
     {
         let mut pending: Vec<Arc<[u8]>> = Vec::new();
-        while let Some((entry, responder)) = entries.try_next().await? {
-            self.take(entry, &mut pending).await?;
-            if let Some(responder) = responder {
-                responder.send(());
-            }
-        }
+        let mut last_log_id = None;
+        let outcome = self
+            .drain_entries(&mut entries, &mut pending, &mut last_log_id)
+            .await;
+        self.commit_last_log_id(&mut last_log_id);
+        outcome?;
         self.flush(&mut pending).await
     }
 

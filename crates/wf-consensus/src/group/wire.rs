@@ -28,6 +28,7 @@
 mod append;
 mod reader;
 mod recipient;
+mod response;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -36,7 +37,7 @@ use std::io;
 use std::sync::Arc;
 
 use openraft::raft::{
-    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
     TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
@@ -46,6 +47,9 @@ use super::{Config, codec, snapshot};
 pub(crate) use append::encode_append;
 use reader::Reader;
 pub(crate) use recipient::{Recipient, group_id};
+#[cfg(test)]
+pub(crate) use response::encode_response;
+pub(crate) use response::{decode_response, encode_response_into};
 
 /// A request from one member to another.
 pub(crate) enum Request {
@@ -215,71 +219,6 @@ pub(crate) fn encode_request(recipient: Recipient, request: &Request) -> io::Res
     Ok(out)
 }
 
-/// A response as bytes.
-///
-/// # Errors
-/// A failure text too long for the format.
-pub(crate) fn encode_response(response: &Response) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    match response {
-        Response::Append(Ok(matched)) => {
-            out.push(0);
-            put_log_id(&mut out, matched.as_ref());
-        }
-        Response::Append(Err(AppendError::Conflict { log_id, .. })) => {
-            out.push(1);
-            put_log_id(&mut out, Some(log_id));
-        }
-        Response::Append(Err(AppendError::HigherVote(vote))) => {
-            out.push(2);
-            put_vote(&mut out, vote);
-        }
-        Response::Vote(vote) => {
-            out.push(3);
-            put_vote(&mut out, &vote.vote);
-            out.push(u8::from(vote.vote_granted));
-            put_log_id(&mut out, vote.last_log_id.as_ref());
-        }
-        Response::Failed(text) => {
-            out.push(4);
-            put_bytes(&mut out, text.as_bytes())?;
-        }
-        Response::Snapshot(taken) => {
-            out.push(5);
-            put_vote(&mut out, &taken.vote);
-        }
-        Response::Status(held) => {
-            out.push(6);
-            match held.last_log {
-                None => out.push(0),
-                Some(index) => {
-                    out.push(1);
-                    put_u64(&mut out, index);
-                }
-            }
-            put_u64(&mut out, held.term);
-            out.push(u8::from(held.voter));
-        }
-        Response::Newest(newest) => {
-            out.push(7);
-            out.push(u8::from(newest.is_some()));
-            if let Some((meta, length)) = newest {
-                put_snapshot(&mut out, meta, *length)?;
-            }
-        }
-        Response::ReadIndex(index) => {
-            out.push(8);
-            put_u64(&mut out, *index);
-        }
-        Response::Changed => out.push(9),
-        Response::Transferred(transferred) => {
-            out.push(10);
-            transfer::put_response(&mut out, transferred);
-        }
-    }
-    Ok(out)
-}
-
 /// A request and its recipient from their bytes.
 ///
 /// # Errors
@@ -295,8 +234,9 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
             let vote = reader.vote()?;
             let prev_log_id = reader.log_id()?;
             let leader_commit = reader.log_id()?;
-            let count = reader.u32()?;
-            let mut entries = Vec::new();
+            let count = usize::try_from(reader.u32()?).map_err(|_| invalid())?;
+            let max_entries = reader.0.len().checked_div(29).unwrap_or(0);
+            let mut entries = Vec::with_capacity(count.min(max_entries));
             for _ in 0..count {
                 let id = reader.entry_id()?.ok_or_else(invalid)?;
                 entries.push(codec::decode(id, &Arc::from(reader.bytes()?))?);
@@ -343,55 +283,4 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
         _ => return Err(invalid()),
     };
     reader.done((recipient, request))
-}
-
-/// A response from its bytes.
-///
-/// # Errors
-/// Bytes no member wrote.
-pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
-    let mut reader = Reader(bytes);
-    let response = match reader.u8()? {
-        0 => Response::Append(Ok(reader.log_id()?)),
-        1 => Response::Append(Err(AppendError::Conflict {
-            log_id: reader.log_id()?.ok_or_else(invalid)?,
-            hint: None,
-        })),
-        2 => Response::Append(Err(AppendError::HigherVote(reader.vote()?))),
-        3 => {
-            let vote = reader.vote()?;
-            let granted = reader.u8()? == 1;
-            Response::Vote(VoteResponse::new(vote, reader.log_id()?, granted))
-        }
-        4 => Response::Failed(String::from_utf8_lossy(reader.bytes()?).into_owned()),
-        5 => Response::Snapshot(SnapshotResponse::new(reader.vote()?)),
-        6 => {
-            let last_log = match reader.u8()? {
-                0 => None,
-                1 => Some(reader.u64()?),
-                _ => return Err(invalid()),
-            };
-            let term = reader.u64()?;
-            let voter = match reader.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(invalid()),
-            };
-            Response::Status(Held {
-                last_log,
-                term,
-                voter,
-            })
-        }
-        7 => Response::Newest(match reader.u8()? {
-            0 => None,
-            1 => Some(reader.snapshot()?),
-            _ => return Err(invalid()),
-        }),
-        8 => Response::ReadIndex(reader.u64()?),
-        9 => Response::Changed,
-        10 => Response::Transferred(transfer::read_response(&mut reader)?),
-        _ => return Err(invalid()),
-    };
-    reader.done(response)
 }

@@ -10,6 +10,7 @@ use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, ReadPolicy, Snapshot};
+use tokio::io::{AsyncRead, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
 
@@ -84,15 +85,21 @@ pub(in super::super) async fn serving<SM>(
 }
 
 async fn connection<SM>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     raft: Raft<Config, SM>,
     answering: Answering,
     (limit, store): Serving,
 ) where
     SM: RaftStateMachine<Config, SnapshotData = Stored>,
 {
+    let mut stream = BufReader::with_capacity(frame::READ_BUFFER_BYTES, stream);
+    let mut body = Vec::new();
+    let mut reply = Vec::new();
     let own = answering.own;
-    while let Ok(body) = frame::read_frame(&mut stream, limit).await {
+    while frame::read_frame_into(&mut stream, limit, &mut body)
+        .await
+        .is_ok()
+    {
         let (response, follows) = match wire::decode_request(&body) {
             Ok((recipient, Request::Snapshot(vote, meta, length))) if recipient == own => {
                 let Ok(stored) = receive(&mut stream, (&store, &meta, length), limit).await else {
@@ -112,10 +119,10 @@ async fn connection<SM>(
             Ok((_, request)) => handle(&raft, &answering, request).await,
             Err(error) => (Response::Failed(error.to_string()), None),
         };
-        let Ok(bytes) = wire::encode_response(&response) else {
+        if wire::encode_response_into(&response, &mut reply).is_err() {
             return;
-        };
-        if frame::write_frame(&mut stream, &bytes).await.is_err() {
+        }
+        if frame::write_frame(&mut stream, &reply).await.is_err() {
             return;
         }
         if let Some(follows) = follows {
@@ -139,8 +146,8 @@ fn misdirected(recipient: Recipient, own: Recipient) -> String {
 }
 
 /// Receives a snapshot with `meta` of `length` bytes into `store`.
-async fn receive(
-    stream: &mut TcpStream,
+async fn receive<R: AsyncRead + Unpin>(
+    stream: &mut R,
     (store, meta, length): (&Arc<dyn SnapshotStore>, &SnapshotMetaOf<Config>, u64),
     limit: u32,
 ) -> std::io::Result<Stored> {

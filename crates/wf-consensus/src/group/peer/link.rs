@@ -17,6 +17,7 @@ use openraft::raft::{
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::{OptionalSend, Snapshot};
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use wf_ports::consensus::log::{SnapshotSink, SnapshotSource};
 
@@ -29,7 +30,8 @@ use super::{CONNECT_TIMEOUT, SNAPSHOT_TIMEOUT, frame, unreachable};
 pub struct Link {
     pub(super) address: Option<String>,
     pub(super) recipient: Recipient,
-    pub(super) stream: Option<TcpStream>,
+    pub(super) stream: Option<BufReader<TcpStream>>,
+    pub(super) read_buf: Vec<u8>,
     /// The largest frame either side sends.
     pub(super) limit: u32,
 }
@@ -49,7 +51,7 @@ impl Link {
         self.stream.is_some()
     }
 
-    async fn connect(&self) -> io::Result<TcpStream> {
+    async fn connect(&self) -> io::Result<BufReader<TcpStream>> {
         let address = self
             .address
             .as_deref()
@@ -58,7 +60,7 @@ impl Link {
             .await
             .map_err(io::Error::other)??;
         stream.set_nodelay(true)?;
-        Ok(stream)
+        Ok(BufReader::with_capacity(frame::READ_BUFFER_BYTES, stream))
     }
 
     /// Sends the encoded request `body` and the snapshot bytes that follow
@@ -73,9 +75,9 @@ impl Link {
         if let Some(source) = follows {
             frame::send_source(&mut stream, source, self.limit).await?;
         }
-        let answer = frame::read_frame(&mut stream, self.limit).await?;
+        frame::read_frame_into(&mut stream, self.limit, &mut self.read_buf).await?;
         self.stream = Some(stream);
-        wire::decode_response(&answer)
+        wire::decode_response(&self.read_buf)
     }
 
     /// Reads the `length` snapshot bytes an answer announced into `sink`

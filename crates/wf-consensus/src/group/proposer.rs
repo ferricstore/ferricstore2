@@ -29,15 +29,17 @@ use std::time::Duration;
 use openraft::errors::{ClientWriteError, ForwardReason};
 use openraft::impls::ProgressResponder;
 use openraft::raft::ClientWriteResult;
-use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf, OneshotReceiverOf};
+use openraft::type_config::alias::{
+    CommittedLeaderIdOf, LogIdOf, OneshotReceiverOf, WatchReceiverOf,
+};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::vote::RaftLeaderId;
 use openraft::{Instant, Raft, RaftMetrics};
+use tokio::sync::mpsc;
 use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{mpsc, oneshot};
 
-use super::Config;
 use super::machine::{Bridge, wrap};
+use super::{Config, Proposal};
 
 /// How recently a quorum must have acknowledged this leader for it to
 /// propose: half its lease (`election_timeout_max`, set in `member`), so a
@@ -65,11 +67,13 @@ fn heard(metrics: &RaftMetrics<Config>) -> bool {
 }
 
 /// Waits until this member may propose ([`heard`]) or `until` passed.
-async fn quorum_heard(raft: &Raft<Config, Bridge>, until: Option<tokio::time::Instant>) {
-    let mut metrics = raft.metrics();
+async fn quorum_heard(
+    metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>,
+    until: Option<tokio::time::Instant>,
+) {
     loop {
-        let heard = heard(&metrics.borrow_watched());
-        if heard || until.is_none_or(|until| tokio::time::Instant::now() >= until) {
+        let is_heard = heard(&metrics.borrow_watched());
+        if is_heard || until.is_none_or(|until| tokio::time::Instant::now() >= until) {
             return;
         }
         // An acknowledgment republishes the metrics; look again shortly
@@ -99,20 +103,43 @@ pub type Committed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 struct Round {
     lane: u16,
-    body: Option<Vec<u8>>,
+    proposal: Option<Proposal>,
     done: Committed,
 }
 
 /// Hands rounds to the group in order; clones share the queue.
 #[derive(Clone)]
 pub struct Proposer {
+    epoch: u64,
     rounds: mpsc::UnboundedSender<Round>,
 }
 
 impl Proposer {
     /// Proposes `body` (none for a round without changes) on `lane`.
     pub fn propose(&self, lane: u16, body: Option<Vec<u8>>, done: Committed) {
-        if let Err(returned) = self.rounds.send(Round { lane, body, done }) {
+        let proposal = body.map(|bytes| wrap(self.epoch, &bytes));
+        self.propose_prepared(lane, proposal, done);
+    }
+
+    /// Wraps `parts` with this proposer's epoch into a shared [`Proposal`]
+    /// directly on the caller's thread for [`Self::propose_prepared`].
+    #[must_use]
+    pub fn prepare(&self, parts: &[&[u8]]) -> Proposal {
+        let epoch = self.epoch.to_be_bytes();
+        let mut all = Vec::with_capacity(parts.len().saturating_add(1));
+        all.push(epoch.as_slice());
+        all.extend_from_slice(parts);
+        Proposal::of(&all)
+    }
+
+    /// Proposes an already-prepared [`Proposal`] (none for a round without
+    /// changes) on `lane`.
+    pub fn propose_prepared(&self, lane: u16, proposal: Option<Proposal>, done: Committed) {
+        if let Err(returned) = self.rounds.send(Round {
+            lane,
+            proposal,
+            done,
+        }) {
             (returned.0.done)(Err("the group's proposer stopped".to_owned()));
         }
     }
@@ -124,7 +151,7 @@ pub(super) fn start(
     epoch: u64,
 ) -> (Proposer, impl Future<Output = ()> + Send + 'static) {
     let (rounds, queue) = mpsc::unbounded_channel();
-    (Proposer { rounds }, run(raft, epoch, queue))
+    (Proposer { epoch, rounds }, run(raft, queue))
 }
 
 /// A round's entry once the group answered its batch: the commit point and
@@ -156,8 +183,9 @@ impl Taken {
 }
 
 /// The leader this member is, in the term it leads, if it leads.
-fn leading(raft: &Raft<Config, Bridge>) -> Option<CommittedLeaderIdOf<Config>> {
-    let metrics = raft.metrics();
+fn leading(
+    metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>,
+) -> Option<CommittedLeaderIdOf<Config>> {
     let metrics = metrics.borrow_watched();
     (metrics.current_leader == Some(metrics.id) && metrics.vote.committed)
         .then(|| metrics.vote.leader_id.to_committed())
@@ -170,24 +198,24 @@ fn lost(count: usize, reason: &str) -> Vec<Taken> {
         .collect()
 }
 
-/// Offers `bodies` to the group as one batch, in the term this member leads
+/// Offers `proposals` to the group as one batch, in the term this member leads
 /// when it first offers them, and waits for the group's answer; a batch
 /// refused for the lease alone is offered again once a quorum heard the
-/// leader, until `until`. One [`Taken`] a body, in order.
+/// leader, until `until`. One [`Taken`] a proposal, in order.
 async fn offer(
     raft: &Raft<Config, Bridge>,
-    epoch: u64,
-    bodies: &[&[u8]],
+    metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>,
+    proposals: &[Proposal],
     until: Option<tokio::time::Instant>,
 ) -> Vec<Taken> {
-    let leader = leading(raft);
+    let leader = leading(metrics);
     loop {
-        quorum_heard(raft, until).await;
-        let mut writes = Vec::with_capacity(bodies.len());
-        let mut taken = Vec::with_capacity(bodies.len());
-        for body in bodies {
+        quorum_heard(metrics, until).await;
+        let mut writes = Vec::with_capacity(proposals.len());
+        let mut taken = Vec::with_capacity(proposals.len());
+        for proposal in proposals {
             let (responder, committed, applied) = ProgressResponder::new();
-            writes.push((wrap(epoch, body), Some(responder)));
+            writes.push((proposal.clone(), Some(responder)));
             taken.push(Taken::Waiting(committed, applied));
         }
         let request = raft.write_many(writes);
@@ -197,7 +225,7 @@ async fn offer(
         };
         if let Err(error) = request.await {
             return lost(
-                bodies.len(),
+                proposals.len(),
                 &format!("the group refused the round: {error}"),
             );
         }
@@ -205,7 +233,7 @@ async fn offer(
         // the batch, and a refusal reached its writes.
         if let Err(error) = raft.with_raft_state(|_| ()).await {
             return lost(
-                bodies.len(),
+                proposals.len(),
                 &format!("the group refused the round: {error}"),
             );
         }
@@ -227,7 +255,7 @@ async fn offer(
                 }
                 Ok(Err(error @ ClientWriteError::ForwardToLeader(_))) => {
                     let reason = format!("the round's entry was not committed: {}", why(&error));
-                    return lost(bodies.len(), &reason);
+                    return lost(proposals.len(), &reason);
                 }
                 Ok(Ok(_)) => Ok(()),
                 Ok(Err(error)) => Err(format!(
@@ -244,9 +272,18 @@ async fn offer(
     }
 }
 
-async fn run(raft: Raft<Config, Bridge>, epoch: u64, mut queue: mpsc::UnboundedReceiver<Round>) {
-    let mut lanes: HashMap<u16, oneshot::Receiver<()>> = HashMap::new();
+/// Runs one lane's completions in strict arrival order without per-round task spawns.
+async fn lane_loop(mut pending: mpsc::UnboundedReceiver<(Committed, Taken)>) {
+    while let Some((done, entry)) = pending.recv().await {
+        done(entry.outcome().await);
+    }
+}
+
+async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Round>) {
+    let mut metrics = raft.metrics();
+    let mut lanes: HashMap<u16, mpsc::UnboundedSender<(Committed, Taken)>> = HashMap::new();
     let mut rounds = Vec::new();
+    let mut proposals = Vec::new();
     while let Some(round) = queue.recv().await {
         rounds.push(round);
         while rounds.len() < BATCH
@@ -254,45 +291,35 @@ async fn run(raft: Raft<Config, Bridge>, epoch: u64, mut queue: mpsc::UnboundedR
         {
             rounds.push(round);
         }
-        let bodies: Vec<&[u8]> = rounds
-            .iter()
-            .filter_map(|round| round.body.as_deref())
-            .collect();
-        let mut taken = if bodies.is_empty() {
+        proposals.clear();
+        for round in &rounds {
+            if let Some(proposal) = &round.proposal {
+                proposals.push(proposal.clone());
+            }
+        }
+        let mut taken = if proposals.is_empty() {
             Vec::new()
         } else {
             let until = tokio::time::Instant::now().checked_add(HOLD);
-            offer(&raft, epoch, &bodies, until).await
+            offer(&raft, &mut metrics, &proposals, until).await
         }
         .into_iter();
         for round in rounds.drain(..) {
-            let entry = if round.body.is_some() {
+            let entry = if round.proposal.is_some() {
                 taken
                     .next()
                     .unwrap_or_else(|| Taken::Known(Err("the round was not offered".to_owned())))
             } else {
                 Taken::Known(Ok(()))
             };
-            let (finished, next) = oneshot::channel();
-            let earlier = lanes.insert(round.lane, next);
-            tokio::spawn(complete(round.done, entry, earlier, finished));
+            let lane = lanes.entry(round.lane).or_insert_with(|| {
+                let (sender, receiver) = mpsc::unbounded_channel();
+                drop(tokio::spawn(lane_loop(receiver)));
+                sender
+            });
+            if let Err(returned) = lane.send((round.done, entry)) {
+                (returned.0.0)(Err("the group's proposer stopped".to_owned()));
+            }
         }
     }
-}
-
-/// Reports a round's outcome once its entry's is known and the earlier
-/// round of its lane reported, then lets the lane's next one report.
-async fn complete(
-    done: Committed,
-    entry: Taken,
-    earlier: Option<oneshot::Receiver<()>>,
-    finished: oneshot::Sender<()>,
-) {
-    let outcome = entry.outcome().await;
-    if let Some(earlier) = earlier {
-        // A failed earlier round still lets the lane go on.
-        let _done = earlier.await;
-    }
-    done(outcome);
-    let _next = finished.send(());
 }

@@ -153,12 +153,28 @@ pub(super) fn decode(id: EntryId, bytes: &Arc<[u8]>) -> io::Result<EntryOf<Confi
     })
 }
 
-pub(super) fn vote_bytes(vote: &VoteOf<Config>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(17);
-    put_u64(&mut out, vote.leader_id.term);
-    put_u64(&mut out, vote.leader_id.node_id);
-    out.push(u8::from(vote.committed));
-    out
+pub(super) fn vote_bytes(vote: &VoteOf<Config>) -> [u8; 17] {
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = vote.leader_id.term.to_be_bytes();
+    let [n0, n1, n2, n3, n4, n5, n6, n7] = vote.leader_id.node_id.to_be_bytes();
+    [
+        t0,
+        t1,
+        t2,
+        t3,
+        t4,
+        t5,
+        t6,
+        t7,
+        n0,
+        n1,
+        n2,
+        n3,
+        n4,
+        n5,
+        n6,
+        n7,
+        u8::from(vote.committed),
+    ]
 }
 
 pub(super) fn vote(bytes: &[u8]) -> io::Result<VoteOf<Config>> {

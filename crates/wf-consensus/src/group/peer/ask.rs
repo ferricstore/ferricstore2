@@ -29,6 +29,7 @@ impl Link {
             address: Some(address),
             recipient,
             stream: None,
+            read_buf: Vec::new(),
             limit,
         }
     }
