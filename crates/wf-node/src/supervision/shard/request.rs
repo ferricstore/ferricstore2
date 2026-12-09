@@ -52,7 +52,7 @@ impl Request {
     /// Answers it with `error` without running it.
     pub(crate) fn fail(self, error: ServiceError) {
         match self {
-            Self::Create { done, .. } | Self::Complete { done, .. } => done(Err(error)),
+            Self::Create { done, .. } | Self::Complete { done, .. } => done.fail(error),
             Self::Claim { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),

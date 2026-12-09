@@ -10,9 +10,11 @@ pub(in super::super) use complete::CompleteArgs;
 use wf_application::commands::flow::history;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::value::{DomainError, InputField};
-use wf_domain::workflow::{self, DirectClaim, DirectCreate, MAX_EXACT_MILLIS, Outcome};
+use wf_domain::workflow::{self, DirectClaim, DirectCreate, FlowValue, MAX_EXACT_MILLIS, Outcome};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
+
+use super::super::super::command::{self, Logged};
 
 use super::super::catalog::{catalog_insert_in, catalog_remove_in};
 use super::super::cold::names::{STATE_RUNNING, is_terminal_id};
@@ -97,11 +99,13 @@ pub(super) fn missing_error(id: &[u8], now: u64, fence: Option<u64>) -> ServiceE
 impl ShardState {
     /// Creates one Flow directly in `records.hot` in a single hash-table
     /// lookup without building a `CommittedCommand` or discarding a
-    /// `HistoryEntry`.
+    /// `HistoryEntry`. When `encode_raw` is set, encodes the WAL record
+    /// directly from the stored entry with zero payload/field clones.
     pub(in super::super) fn apply_create_direct(
         &mut self,
         args: CreateArgs<'_>,
-    ) -> Result<Outcome, ServiceError> {
+        encode_raw: bool,
+    ) -> Result<(Outcome, Option<Logged>), ServiceError> {
         valid_id(&args.id)?;
         let record_id = RecordId::new(args.id.clone()).map_err(|_| ServiceError::InvalidId)?;
         let record = workflow::create_direct(
@@ -144,6 +148,18 @@ impl ShardState {
         let Ok(stored) = self.records.try_insert_hot(key.clone(), entry) else {
             return Err(ServiceError::Domain(DomainError::AlreadyExists));
         };
+        let raw = encode_raw
+            .then(|| {
+                command::encode_create_raw(
+                    args.now,
+                    &key.0,
+                    &key.1,
+                    (args.flow_type, args.state, args.run_at, args.priority),
+                    stored.record.payload().and_then(FlowValue::bytes),
+                )
+                .map(Logged::Raw)
+            })
+            .flatten();
         let queue_slot = Self::queue_slot(stored);
         let updated = stored.record.updated_at().get();
         let removal = removal_slot_of(self.retention_ms, stored);
@@ -178,7 +194,7 @@ impl ShardState {
         if needs_place || needs_lane {
             self.finish_create_rare(&key, needs_place, needs_lane);
         }
-        Ok(Outcome::Changed)
+        Ok((Outcome::Changed, raw))
     }
 
     fn finish_create_rare(&mut self, key: &Key, needs_place: bool, needs_lane: bool) {

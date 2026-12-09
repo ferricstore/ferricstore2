@@ -9,6 +9,7 @@
 //! the shard refuses everything until the node restarts and replays the log.
 
 pub(crate) mod command;
+mod driver;
 mod handle;
 pub(crate) mod image;
 mod request;
@@ -17,9 +18,7 @@ pub(crate) mod sink;
 pub(crate) mod state;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{Receiver, SyncSender};
 
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::effect::Credit;
@@ -29,25 +28,18 @@ use wf_application::commands::flow::policy::Installed;
 use wf_application::commands::flow::start::RunSteps;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{
-    ClaimFlows, ClaimedFlow, CompleteFlow, ItemOutcome, NewFlow, Partition, ServiceError,
+    ClaimFlows, ClaimedFlow, CompleteFlow, NewFlow, Partition, ServiceError,
 };
-use wf_domain::workflow::FlowValue;
 
-use super::completer::Finish;
-use super::waiters::{Arrival, Waiters};
+use super::completer::OutcomeDone;
+use super::waiters::Waiters;
 use command::Logged;
-use handle::handle;
 use role::Role;
-use sink::{Pending, Sink};
+use sink::Sink;
+use state::Peeked;
 use state::credit::CreditPool;
-use state::{Peeked, ShardState};
 
-/// Most requests one shard applies before appending.
-const MAX_REQUESTS_PER_ROUND: usize = 256;
-/// Most terminal records one round removes.
-const MAX_REMOVALS_PER_ROUND: usize = 4_096;
-/// How long an idle shard waits before it sweeps removals.
-const IDLE_TICK: Duration = Duration::from_millis(250);
+pub(crate) use driver::{ShardSummary, run};
 
 /// Called once with the request's result after it is durable.
 pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
@@ -61,7 +53,7 @@ pub(crate) enum Request {
         run_at_ms: Option<u64>,
         priority: u8,
         items: Vec<(usize, NewFlow, Partition)>,
-        done: Done<Vec<(usize, ItemOutcome)>>,
+        done: OutcomeDone,
     },
     /// Claim up to `limit` due Flows from this shard.
     Claim {
@@ -90,7 +82,7 @@ pub(crate) enum Request {
     /// Complete Flows; items keep their request position.
     Complete {
         items: Vec<(usize, CompleteFlow, Partition)>,
-        done: Done<Vec<(usize, ItemOutcome)>>,
+        done: OutcomeDone,
     },
     /// A batch's creates on this shard, decided in `unit`s (audit gaps G2
     /// and G27).
@@ -197,12 +189,8 @@ pub(crate) struct Links {
     pub(crate) sink: Sink,
     /// Whether the shard decides client requests (ADR-018).
     pub(crate) role: Role,
-    pub(crate) ready: Arc<AtomicU64>,
-    pub(crate) leased: Arc<AtomicU64>,
-    /// The earliest lease deadline, `u64::MAX` with none (audit gap G24).
-    pub(crate) expiry: Arc<AtomicU64>,
-    /// Due-indexed Flows by claim priority (audit gap G25).
-    pub(crate) by_priority: Arc<[AtomicU64; 3]>,
+    /// Cache-line-aligned routing/claim/admission counters published by this shard.
+    pub(crate) summary: Arc<ShardSummary>,
     pub(crate) waiters: Waiters,
     /// Delivers the credits of Flows that left `running` (ADR-014 step 15).
     pub(crate) release: Releases,
@@ -211,8 +199,6 @@ pub(crate) struct Links {
     /// Renews a governed Flow's credit lease before its lease is extended
     /// (audit G54).
     pub(crate) renew: RenewFirst,
-    /// Items sent to this shard and not yet taken (ADR-017).
-    pub(crate) backlog: Arc<AtomicUsize>,
 }
 
 /// Delivers limit credits for release.
@@ -225,175 +211,3 @@ pub(crate) type RenewFirst =
 
 /// Delivers finished targets' schedules to wake.
 pub(crate) type Wakes = Arc<dyn Fn(Vec<state::schedule::Wake>) + Send + Sync>;
-
-/// Committed time: the wall clock, never earlier than the previous round.
-fn committed_now(previous: u64) -> u64 {
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(previous);
-    wall.max(previous)
-}
-
-/// The queues that gained Flows in a round, for parked claims.
-fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
-    let mut arrivals: Vec<Arrival> = Vec::new();
-    for change in logged {
-        let arrival = match change {
-            Logged::Create {
-                flow_type,
-                state,
-                priority,
-                ..
-            } => Arrival {
-                flow_type: flow_type.clone(),
-                state: state.clone(),
-                priority: *priority,
-            },
-            // Only its type, state and priority matter (ADR-029).
-            Logged::Put { image: bytes, .. } => match image::decode_one_with(
-                bytes,
-                Some(&|_, _| Some(FlowValue::Bytes(Vec::new()))),
-            ) {
-                Some(restored) => Arrival {
-                    flow_type: restored.record.workflow_type().to_vec(),
-                    state: restored.record.state().to_vec(),
-                    priority: restored.priority,
-                },
-                None => continue,
-            },
-            _ => continue,
-        };
-        if !arrivals.contains(&arrival) {
-            arrivals.push(arrival);
-        }
-    }
-    arrivals
-}
-
-/// Releases `credits` once the round that freed them is durable.
-fn release_once_durable(release: Releases, credits: Vec<Credit>) -> Finish {
-    Box::new(move |durable: Result<(), ServiceError>| {
-        if durable.is_ok() {
-            release(credits);
-        }
-    })
-}
-
-fn wake_once_durable(wake: Wakes, wakes: Vec<state::schedule::Wake>) -> Finish {
-    Box::new(move |durable: Result<(), ServiceError>| {
-        if durable.is_ok() {
-            wake(wakes);
-        }
-    })
-}
-
-/// The shard thread's loop; returns when every sender is gone.
-pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &Links) {
-    let mut now = 0;
-    let mut sequence = 0;
-    let mut failed = false;
-    loop {
-        let mut round = match requests.recv_timeout(IDLE_TICK) {
-            Ok(first) => vec![first],
-            Err(RecvTimeoutError::Timeout) => Vec::new(),
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        while !round.is_empty() && round.len() < MAX_REQUESTS_PER_ROUND {
-            match requests.try_recv() {
-                Ok(request) => round.push(request),
-                Err(_) => break,
-            }
-        }
-        let taken = round.iter().fold(0_usize, |total, request| {
-            total.saturating_add(request.weight())
-        });
-        if taken > 0 {
-            links.backlog.fetch_sub(taken, Ordering::Relaxed);
-        }
-        now = committed_now(now);
-        // A follower applies its leader's rounds and answers reads
-        // (ADR-018).
-        let serving = links.role.serves();
-        let mut logged = Vec::new();
-        if !failed && serving {
-            logged.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
-            logged.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
-        }
-        if round.is_empty() && logged.is_empty() && !state.has_credit_releases() {
-            // Answers from the cold writer still turn Flows into stubs.
-            state.cool();
-            continue;
-        }
-        let mut finishes: Vec<Finish> = round
-            .into_iter()
-            .filter_map(|request| {
-                if !serving && !request.internal() && !request.reads_only() {
-                    request.fail(ServiceError::Reroute);
-                    return None;
-                }
-                handle(
-                    &mut state,
-                    (links.index, now),
-                    request,
-                    (&mut logged, &links.renew),
-                )
-            })
-            .collect();
-        // Parents of children that finished this round, on this shard.
-        logged.extend(state.settle_children(now));
-        // Credits of Flows that left `running` are released once durable.
-        let credits = state.take_credit_releases();
-        if !credits.is_empty() && serving {
-            finishes.push(release_once_durable(Arc::clone(&links.release), credits));
-        }
-        // Queued schedules whose targets finished wake once durable.
-        let wakes = state.take_schedule_wakes();
-        if !wakes.is_empty() && serving {
-            finishes.push(wake_once_durable(Arc::clone(&links.wake), wakes));
-        }
-        let pending = if failed {
-            None
-        } else {
-            links.sink.take(&logged, sequence)
-        };
-        match &pending {
-            Some(Pending::Appended(covered)) => sequence = *covered,
-            Some(Pending::Proposed(_)) => {}
-            None => failed = true,
-        }
-        // Flows loaded for the round go back to disk; Flows that finished
-        // move there (ADR-016).
-        state.cool();
-        links.ready.store(state.ready(), Ordering::Relaxed);
-        links.leased.store(state.leased(), Ordering::Relaxed);
-        links
-            .expiry
-            .store(state.earliest_lease(), Ordering::Relaxed);
-        for (published, count) in links.by_priority.iter().zip(state.ready_by_priority()) {
-            published.store(count, Ordering::Relaxed);
-        }
-        // A FIFO lane whose head left it has a new head to claim.
-        let freed = state.take_freed();
-        if !freed.is_empty()
-            || logged
-                .iter()
-                .any(|change| matches!(change, Logged::Create { .. } | Logged::Put { .. }))
-        {
-            links.waiters.arrived(|| {
-                let mut arrived = arrivals(&logged);
-                arrived.extend(freed);
-                arrived
-            });
-        }
-        match pending {
-            Some(pending) if !failed => links.sink.release(links.index, pending, finishes),
-            _ => {
-                for finish in finishes {
-                    finish(Err(ServiceError::Unavailable));
-                }
-            }
-        }
-    }
-}

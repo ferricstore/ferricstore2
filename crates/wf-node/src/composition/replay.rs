@@ -138,6 +138,23 @@ fn owner(change: &Logged, shards: u16) -> Option<usize> {
     shard_index(change.partition()?, shards)
 }
 
+/// Appends `logged` directly into `per_shard` without allocating a 1-element
+/// routing `Vec` for ordinary single-Flow changes (follower apply hot path).
+pub(crate) fn route_into(logged: Logged, shards: u16, per_shard: &mut [Vec<Logged>]) -> Option<()> {
+    match logged {
+        Logged::Group(_) | Logged::Expire { .. } => {
+            for (index, change) in by_shard(logged, shards)? {
+                per_shard.get_mut(index)?.push(change);
+            }
+        }
+        other => {
+            let index = owner(&other, shards)?;
+            per_shard.get_mut(index)?.push(other);
+        }
+    }
+    Some(())
+}
+
 /// Routes a logged change to the shards owning its Flows; a sweep is split
 /// into one sweep per shard.
 pub(crate) fn by_shard(logged: Logged, shards: u16) -> Option<Vec<(usize, Logged)>> {

@@ -45,11 +45,11 @@ pub(crate) enum Pending {
 
 /// Appends the round's changes in chunks that fit one log block; returns the
 /// sequence covering all of them, or `None` when an append failed.
-fn append(log: &GroupLog, logged: &[Logged], max_bytes: usize, previous: u64) -> Option<u64> {
+fn append(log: &GroupLog, logged: Vec<Logged>, max_bytes: usize, previous: u64) -> Option<u64> {
     let mut sequence = previous;
     let mut chunk: Vec<Vec<u8>> = Vec::new();
     let mut chunk_bytes = 0_usize;
-    for record in command::records(logged, max_bytes)? {
+    for record in command::take_records(logged, max_bytes)? {
         let size = record.len().saturating_add(4);
         if !chunk.is_empty() && chunk_bytes.saturating_add(size) > max_bytes {
             sequence = log.append_batch(std::mem::take(&mut chunk)).ok()?;
@@ -69,6 +69,12 @@ fn append(log: &GroupLog, logged: &[Logged], max_bytes: usize, previous: u64) ->
 /// payload is one record however long: the proposal holds the round
 /// whole either way.
 pub(crate) fn proposal(logged: &[Logged]) -> Option<Vec<u8>> {
+    if !logged
+        .iter()
+        .any(|change| matches!(change, Logged::Put { .. }))
+    {
+        return proposal_direct(logged);
+    }
     let records = command::records(logged, usize::MAX)?;
     let size = records.iter().try_fold(0_usize, |total, record| {
         total.checked_add(record.len().checked_add(4)?)
@@ -82,28 +88,49 @@ pub(crate) fn proposal(logged: &[Logged]) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// A proposal's records.
-pub(crate) fn records(mut body: &[u8]) -> Option<Vec<Vec<u8>>> {
+/// Writes non-`Put` changes directly into one exact-size proposal buffer
+/// without allocating intermediate per-record `Vec<u8>`s.
+fn proposal_direct(logged: &[Logged]) -> Option<Vec<u8>> {
+    let size = logged.iter().try_fold(0_usize, |total, change| {
+        total.checked_add(change.encoded_len()?.checked_add(4)?)
+    })?;
+    let mut body = Vec::with_capacity(size);
+    for change in logged {
+        let len = change.encoded_len()?;
+        body.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
+        change.write(&mut body)?;
+    }
+    Some(body)
+}
+
+/// A proposal's records as borrowed slices (zero allocations per record).
+pub(crate) fn record_slices(mut body: &[u8]) -> Option<Vec<&[u8]>> {
     let mut records = Vec::new();
     while let Some((length, rest)) = body.split_first_chunk::<4>() {
         let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
         let record = rest.get(..length)?;
-        records.push(record.to_vec());
+        records.push(record);
         body = rest.get(length..)?;
     }
     body.is_empty().then_some(records)
 }
 
+/// A proposal's records.
+#[cfg(test)]
+pub(crate) fn records(body: &[u8]) -> Option<Vec<Vec<u8>>> {
+    record_slices(body).map(|slices| slices.into_iter().map(<[u8]>::to_vec).collect())
+}
+
 impl Sink {
     /// Takes the round's changes; `None` when the sink failed for good.
-    pub(crate) fn take(&self, logged: &[Logged], previous: u64) -> Option<Pending> {
+    pub(crate) fn take(&self, logged: Vec<Logged>, previous: u64) -> Option<Pending> {
         match self {
             Self::Local {
                 log,
                 max_append_bytes,
                 ..
             } => append(log, logged, *max_append_bytes, previous).map(Pending::Appended),
-            Self::Group { .. } => proposal(logged).map(Pending::Proposed),
+            Self::Group { .. } => proposal(&logged).map(Pending::Proposed),
         }
     }
 
@@ -130,7 +157,7 @@ impl Sink {
 
 fn finish_all(finishes: Vec<Finish>, outcome: &Result<(), ServiceError>) {
     for finish in finishes {
-        finish(outcome.clone());
+        finish.call(outcome.clone());
     }
 }
 

@@ -5,6 +5,7 @@
 //! thread.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -28,14 +29,21 @@ const OWNER: usize = 0;
 /// file.
 pub(crate) struct Access {
     pub(crate) users: Arc<Users>,
+    pub(crate) acl_active: Arc<AtomicBool>,
     jobs: Mutex<mpsc::Sender<Job>>,
     directory: PathBuf,
 }
 
 impl Access {
-    pub(crate) fn new(users: Arc<Users>, jobs: mpsc::Sender<Job>, directory: PathBuf) -> Self {
+    pub(crate) fn new(
+        users: Arc<Users>,
+        acl_active: Arc<AtomicBool>,
+        jobs: mpsc::Sender<Job>,
+        directory: PathBuf,
+    ) -> Self {
         Self {
             users,
+            acl_active,
             jobs: Mutex::new(jobs),
             directory,
         }
@@ -110,7 +118,12 @@ impl AccessService for QueueNode {
 
     fn check(&self, session: &Session, command: &str) -> Result<(), Refusal> {
         self.router.as_ref().map_or(Ok(()), |router| {
-            router.access.users.check(session, command, wall_ms())
+            let now = if router.access.acl_active.load(Ordering::Acquire) {
+                wall_ms()
+            } else {
+                0
+            };
+            router.access.users.check(session, command, now)
         })
     }
 

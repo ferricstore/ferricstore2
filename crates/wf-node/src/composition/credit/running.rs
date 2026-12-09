@@ -6,6 +6,7 @@
 //! the policies at open and each policy set.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use wf_application::commands::flow::governance::policy::{
@@ -22,8 +23,13 @@ pub(crate) struct RunningPolicy {
     rules: Vec<(Vec<u8>, RunningLimit)>,
 }
 
-/// Every type's running-limit rules.
-pub(crate) type Running = RwLock<HashMap<Vec<u8>, RunningPolicy>>;
+/// Every type's running-limit rules, guarded by an atomic fast-path flag so
+/// ungoverned claims never touch the global `RwLock`.
+#[derive(Default)]
+pub(crate) struct Running {
+    has_rules: AtomicBool,
+    policies: RwLock<HashMap<Vec<u8>, RunningPolicy>>,
+}
 
 /// A policy's running-limit rules, if any state has one.
 fn rules(installed: &Installed) -> Option<RunningPolicy> {
@@ -55,7 +61,10 @@ pub(crate) fn opened(owner: Option<&crate::supervision::shard::state::ShardState
 
 /// Keeps `installed`'s rules, replacing the type's earlier ones.
 pub(crate) fn install(running: &Running, installed: &Installed) {
-    let mut held = running.write().unwrap_or_else(PoisonError::into_inner);
+    let mut held = running
+        .policies
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     match rules(installed) {
         Some(policy) => {
             held.insert(installed.flow_type.clone(), policy);
@@ -64,13 +73,20 @@ pub(crate) fn install(running: &Running, installed: &Installed) {
             held.remove(&installed.flow_type);
         }
     }
+    running.has_rules.store(!held.is_empty(), Ordering::Release);
 }
 
 /// How the type's policy governs `request`: the claimed states' rules
 /// joined (the lowest limit and lease size, strict if any rule is), or
 /// `None` when no claimed state has one.
 pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -> Option<Governed> {
-    let held = running.read().unwrap_or_else(PoisonError::into_inner);
+    if !running.has_rules.load(Ordering::Acquire) {
+        return None;
+    }
+    let held = running
+        .policies
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     let policy = held.get(&request.flow_type)?;
     let amount = u64::try_from(request.limit).unwrap_or(u64::MAX);
     let rules: Vec<&RunningLimit> = policy

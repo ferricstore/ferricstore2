@@ -9,11 +9,11 @@ use wf_application::commands::queue::{
     Reply, Route, ServiceError,
 };
 
+use crate::supervision::completer::{OutcomeDone, OutcomeGather};
 use crate::supervision::shard::Request;
 
 use super::QueueNode;
 use super::admission::{Class, occupied};
-use super::gather::ItemGather;
 
 impl QueueService for QueueNode {
     fn create(&self, request: CreateFlows, reply: Reply<Vec<ItemOutcome>>) {
@@ -56,13 +56,32 @@ impl QueueService for QueueNode {
         }
         let flow_type: Arc<[u8]> = Arc::from(flow_type);
         let state: Arc<[u8]> = Arc::from(state);
-        let gather = Arc::new(ItemGather::new(total, parts, reply));
+        if parts == 1 {
+            if let Some((index, items)) = per_shard
+                .into_iter()
+                .enumerate()
+                .find(|(_, items)| !items.is_empty())
+            {
+                router.send(
+                    index,
+                    Request::Create {
+                        flow_type,
+                        state,
+                        run_at_ms,
+                        priority,
+                        items,
+                        done: OutcomeDone::Direct(reply),
+                    },
+                );
+            }
+            return;
+        }
+        let gather = Arc::new(OutcomeGather::new(total, parts, reply));
         for (index, items) in per_shard
             .into_iter()
             .enumerate()
             .filter(|(_, items)| !items.is_empty())
         {
-            let part = Arc::clone(&gather);
             router.send(
                 index,
                 Request::Create {
@@ -71,7 +90,7 @@ impl QueueService for QueueNode {
                     run_at_ms,
                     priority,
                     items,
-                    done: Box::new(move |result| part.part(result)),
+                    done: OutcomeDone::Gathered(Arc::clone(&gather)),
                 },
             );
         }
@@ -106,18 +125,33 @@ impl QueueService for QueueNode {
         if let Err(error) = router.admit(occupied(&per_shard), Class::Other) {
             return reply(Err(error));
         }
-        let gather = Arc::new(ItemGather::new(total, parts, reply));
+        if parts == 1 {
+            if let Some((index, items)) = per_shard
+                .into_iter()
+                .enumerate()
+                .find(|(_, items)| !items.is_empty())
+            {
+                router.send(
+                    index,
+                    Request::Complete {
+                        items,
+                        done: OutcomeDone::Direct(reply),
+                    },
+                );
+            }
+            return;
+        }
+        let gather = Arc::new(OutcomeGather::new(total, parts, reply));
         for (index, items) in per_shard
             .into_iter()
             .enumerate()
             .filter(|(_, items)| !items.is_empty())
         {
-            let part = Arc::clone(&gather);
             router.send(
                 index,
                 Request::Complete {
                     items,
-                    done: Box::new(move |result| part.part(result)),
+                    done: OutcomeDone::Gathered(Arc::clone(&gather)),
                 },
             );
         }

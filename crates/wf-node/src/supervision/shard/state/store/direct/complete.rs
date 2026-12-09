@@ -4,9 +4,11 @@ use wf_application::commands::flow::history;
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::value::{DomainError, InputField};
-use wf_domain::workflow::{self, DirectComplete, Outcome};
+use wf_domain::workflow::{self, DirectComplete, FlowValue, Outcome};
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
+
+use super::super::super::super::command::{self, Logged};
 
 use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_COMPLETED;
@@ -39,11 +41,14 @@ fn has_terminal_hooks(meta: &FlowMeta) -> bool {
 
 impl ShardState {
     /// Completes one Flow directly in place inside `records.hot` with a
-    /// single hash lookup and zero `take_entry` / `insert` churn.
+    /// single hash lookup and zero `take_entry` / `insert` churn. When
+    /// `encode_raw` is set, encodes the WAL record directly from the stored
+    /// entry with zero result/field clones.
     pub(in super::super::super) fn apply_complete_direct(
         &mut self,
         args: CompleteArgs<'_>,
-    ) -> Result<Outcome, ServiceError> {
+        encode_raw: bool,
+    ) -> Result<(Outcome, Option<Logged>), ServiceError> {
         if args.token.is_empty() {
             return Err(ServiceError::Domain(DomainError::EmptyValue(
                 InputField::LeaseToken,
@@ -51,13 +56,13 @@ impl ShardState {
         }
         valid_id(args.id)?;
         if !self.lanes.is_empty() {
-            return self.apply_complete_via_decide(args);
+            return self.apply_complete_via_decide(args, encode_raw);
         }
         let Some(entry) = self.records.hot_mut_ref(args.partition, args.id) else {
-            return self.complete_cold_or_missing(args);
+            return self.complete_cold_or_missing(args, encode_raw);
         };
         if entry.meta.as_deref().is_some_and(has_terminal_hooks) {
-            return self.apply_complete_via_decide(args);
+            return self.apply_complete_via_decide(args, encode_raw);
         }
         let old = capture_old(entry, self.retention_ms);
         let outcome = workflow::complete_in_place(
@@ -72,9 +77,22 @@ impl ShardState {
         )
         .map_err(ServiceError::Domain)?;
         if outcome != Outcome::Changed {
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
         let key: Key = entry.key.clone();
+        let raw = encode_raw
+            .then(|| {
+                command::encode_complete_raw(
+                    args.now,
+                    &key.0,
+                    &key.1,
+                    args.token,
+                    args.fence,
+                    entry.record.result().and_then(FlowValue::bytes),
+                )
+                .map(Logged::Raw)
+            })
+            .flatten();
         if let Some((queue, slot)) = old.queue {
             queue_remove_in(
                 &mut self.queues,
@@ -122,15 +140,16 @@ impl ShardState {
             self.expiries.insert(slot, key.clone());
         }
         self.cold.demote.push(key);
-        Ok(Outcome::Changed)
+        Ok((Outcome::Changed, raw))
     }
 
     fn complete_cold_or_missing(
         &mut self,
         args: CompleteArgs<'_>,
-    ) -> Result<Outcome, ServiceError> {
+        encode_raw: bool,
+    ) -> Result<(Outcome, Option<Logged>), ServiceError> {
         if self.records.has_stub_ref(args.partition, args.id) {
-            return self.apply_complete_via_decide(args);
+            return self.apply_complete_via_decide(args, encode_raw);
         }
         Err(missing_error(args.id, args.now, Some(args.fence)))
     }
@@ -138,7 +157,8 @@ impl ShardState {
     fn apply_complete_via_decide(
         &mut self,
         args: CompleteArgs<'_>,
-    ) -> Result<Outcome, ServiceError> {
+        encode_raw: bool,
+    ) -> Result<(Outcome, Option<Logged>), ServiceError> {
         let terminal = wf_domain::workflow::Terminal {
             guard: wf_domain::lease::LeaseGuard {
                 token: wf_domain::lease::LeaseToken::from_slice(args.token)
@@ -154,6 +174,17 @@ impl ShardState {
             operation: wf_domain::workflow::Operation::Complete(terminal),
         };
         let key = flow_key(args.partition.clone(), args.id.to_vec());
-        self.decide(key, &command, None)
+        let outcome = self.decide(key.clone(), &command, None)?;
+        let raw = if encode_raw && outcome == Outcome::Changed {
+            let result = self
+                .hot(&key)
+                .and_then(|entry| entry.record.result())
+                .and_then(FlowValue::bytes);
+            command::encode_complete_raw(args.now, &key.0, &key.1, args.token, args.fence, result)
+                .map(Logged::Raw)
+        } else {
+            None
+        };
+        Ok((outcome, raw))
     }
 }

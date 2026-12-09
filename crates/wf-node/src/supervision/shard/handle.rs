@@ -28,7 +28,7 @@ fn complete(
     items
         .into_iter()
         .map(|(position, completion, partition)| {
-            let (outcome, change) = state.complete(now, completion, partition);
+            let (outcome, change) = state.complete(now, completion, &partition);
             logged.extend(change);
             (position, outcome)
         })
@@ -45,7 +45,7 @@ fn cleanup(
 ) -> Finish {
     let (cleaned, changes) = state.cleanup(wall, now_ms.unwrap_or(wall), limit);
     logged.extend(changes);
-    Box::new(move |durable| done(durable.map(|()| cleaned)))
+    Finish::boxed(move |durable| done(durable.map(|()| cleaned)))
 }
 
 /// Creates fast-path Flows of one shape; outcomes keep their positions.
@@ -76,7 +76,7 @@ fn user(
 ) -> Finish {
     let (result, change) = state.user_command(change);
     logged.extend(change);
-    Box::new(move |durable| done(durable.and(result)))
+    Finish::boxed(move |durable| done(durable.and(result)))
 }
 
 fn schedule(
@@ -87,7 +87,7 @@ fn schedule(
 ) -> Finish {
     let (result, changes) = state.schedule_op(op, now);
     logged.extend(changes);
-    Box::new(move |durable| done(durable.and(result)))
+    Finish::boxed(move |durable| done(durable.and(result)))
 }
 
 /// A claim, governed or not; its Flows are answered once durable.
@@ -114,14 +114,13 @@ fn claim(
         partitions.as_deref(),
     );
     logged.extend(taken.logged);
-    let claimed = taken.claimed;
-    Some(Box::new(move |durable| done(durable.map(|()| claimed))))
+    Some(Finish::Claim(done, taken.claimed))
 }
 
 /// This shard's part of a count or discovery read, once durable.
 fn tally(state: &ShardState, now: u64, read: &Read, done: Done<Tally>) -> Finish {
     let tally = state.tally(read, now);
-    Box::new(move |durable| done(durable.map(|()| tally)))
+    Finish::boxed(move |durable| done(durable.map(|()| tally)))
 }
 
 /// This shard's part of a governance listing, answered once the round's
@@ -133,7 +132,7 @@ fn governance_list(
     done: Done<Listed>,
 ) -> Finish {
     let listed = state.governance_select(command, now);
-    Box::new(move |durable| done(durable.map(|()| listed)))
+    Finish::boxed(move |durable| done(durable.map(|()| listed)))
 }
 
 /// A snapshot's capture: the shard's image, handed over once its marker is
@@ -150,7 +149,9 @@ fn capture(
         snapshot: snapshot.0,
         shard: index,
     });
-    Box::new(move |durable| done(durable.and_then(|()| image.ok_or(ServiceError::Unavailable))))
+    Finish::boxed(move |durable| {
+        done(durable.and_then(|()| image.ok_or(ServiceError::Unavailable)));
+    })
 }
 
 /// A replicated group's requests (ADR-018), answered at once: a follower's
@@ -215,7 +216,7 @@ pub(super) fn handle(
         } => {
             let shape = (&*flow_type, &*initial, run_at_ms, priority);
             let outcomes = create(state, now, shape, items, logged);
-            Box::new(move |durable| done(durable.map(|()| outcomes)))
+            Finish::Outcomes(done, outcomes)
         }
         request @ Request::Claim { .. } => claim(state, now, request, logged)?,
         Request::Peek {
@@ -236,7 +237,7 @@ pub(super) fn handle(
             // lease is extended (audit G54); the extension waits for it.
             if let Some(renewal) = state.unrenewed_extension(now, &command, &partition) {
                 let renew = Arc::clone(renew);
-                return Some(Box::new(
+                return Some(Finish::boxed(
                     move |durable: Result<(), ServiceError>| match durable {
                         Ok(()) => renew(renewal, command, partition, done),
                         Err(error) => done(Err(error)),
@@ -245,7 +246,7 @@ pub(super) fn handle(
             }
             let (result, change) = state.execute(now, *command, partition);
             logged.extend(change);
-            Box::new(move |durable| done(durable.and(result)))
+            Finish::Flow(done, result)
         }
         Request::Cleanup {
             now_ms,
@@ -259,12 +260,12 @@ pub(super) fn handle(
         Request::Policy { command, done } => {
             let (result, change) = state.policy_command(command);
             logged.extend(change);
-            Box::new(move |durable| done(durable.and(result)))
+            Finish::boxed(move |durable| done(durable.and(result)))
         }
         Request::RunSteps { spec, items, done } => {
             let (outcomes, changes) = state.run_steps(now, &spec, items);
             logged.extend(changes);
-            Box::new(move |durable| done(durable.map(|()| outcomes)))
+            Finish::boxed(move |durable| done(durable.map(|()| outcomes)))
         }
         Request::ValueRead {
             refs,
@@ -272,21 +273,21 @@ pub(super) fn handle(
             done,
         } => {
             let values = state.read_values(now, refs, max_bytes);
-            Box::new(move |durable| done(durable.map(|()| values)))
+            Finish::boxed(move |durable| done(durable.map(|()| values)))
         }
         Request::CreateBatch { items, unit, done } => {
             let (replies, changes) = state.create_batch(now, items, unit);
             logged.extend(changes);
-            Box::new(move |durable| done(durable.map(|()| replies)))
+            Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
         Request::FlowBatch { items, unit, done } => {
             let (replies, changes) = state.mutate_batch(now, items, unit);
             logged.extend(changes);
-            Box::new(move |durable| done(durable.map(|()| replies)))
+            Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
         Request::Complete { items, done } => {
             let outcomes = complete(state, now, items, logged);
-            Box::new(move |durable| done(durable.map(|()| outcomes)))
+            Finish::Outcomes(done, outcomes)
         }
         request @ (Request::Replay { .. }
         | Request::Live { .. }

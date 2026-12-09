@@ -71,7 +71,7 @@ impl Router {
         let full = shards.into_iter().any(|index| {
             self.shards
                 .get(index)
-                .is_some_and(|shard| shard.backlog.load(Ordering::Relaxed) >= limit)
+                .is_some_and(|shard| shard.summary.backlog.load(Ordering::Relaxed) >= limit)
         });
         if full {
             Err(ServiceError::Busy)

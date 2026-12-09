@@ -19,7 +19,7 @@ use crate::supervision::shard::sink;
 use crate::supervision::shard::state::Exported as Item;
 use crate::supervision::shard::{Part as Fed, Request};
 
-use super::super::replay::by_shard;
+use super::super::replay::route_into;
 use super::super::router::Router;
 
 fn machine_error(problem: &str) -> ConsensusLogError {
@@ -119,10 +119,8 @@ fn quiet(router: &Weak<Router>) {
 fn changes(router: &Router, proposals: &[Arc<[u8]>]) -> Option<Vec<Vec<Logged>>> {
     let mut per_shard: Vec<Vec<Logged>> = (0..router.shards.len()).map(|_| Vec::new()).collect();
     for proposal in proposals {
-        for record in sink::records(proposal)? {
-            for (index, change) in by_shard(Logged::decode(&record)?, router.shard_count)? {
-                per_shard.get_mut(index)?.push(change);
-            }
+        for record in sink::record_slices(proposal)? {
+            route_into(Logged::decode(record)?, router.shard_count, &mut per_shard)?;
         }
     }
     Some(per_shard)

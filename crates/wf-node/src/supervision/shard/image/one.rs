@@ -16,9 +16,21 @@ pub(crate) fn encode_one(
     record: Parts<'_>,
     kept: Kept<'_>,
 ) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(256);
     encode_record(&mut out, partition, id, priority, record, kept)?;
     Some(out)
+}
+
+/// Reads `(flow_type, state, priority)` from the header of a record encoded
+/// by [`encode_one`] without decoding the full record or metadata.
+pub(crate) fn peek_arrival(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u8)> {
+    let mut reader = Reader(bytes);
+    reader.bin().ok()?;
+    reader.bin().ok()?;
+    let priority = reader.u8().ok()?;
+    let flow_type = reader.bin().ok()?.to_vec();
+    let state = reader.bin().ok()?.to_vec();
+    Some((flow_type, state, priority))
 }
 
 /// Decodes a record encoded by [`encode_one`].

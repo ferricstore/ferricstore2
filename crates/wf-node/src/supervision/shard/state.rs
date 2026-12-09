@@ -56,6 +56,7 @@ pub(crate) use users::UserChange;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use cold::names::{Names, STATE_RUNNING};
 use events::History;
@@ -116,8 +117,8 @@ pub(crate) struct ShardState {
     held: value::Held,
     /// Governance records by kind and name, stored (ADR-014 step 15).
     governance: BTreeMap<(Kind, Vec<u8>), Vec<u8>>,
-    /// The node-wide view of the users, on shard 0 (ADR-030).
-    users: Option<Arc<wf_application::authorization::Users>>,
+    /// The node-wide view of the users and active flag, on shard 0 (ADR-030).
+    users: Option<(Arc<wf_application::authorization::Users>, Arc<AtomicBool>)>,
     /// Credits of Flows that left `running`, to release (ADR-014 step 15).
     credit_releases: Vec<wf_application::commands::flow::effect::Credit>,
     /// Schedules whose targets finished this round, to wake (audit G47).
@@ -295,6 +296,10 @@ impl ShardState {
                 .map(|change| self.apply(change))
                 .find(Result::is_err)
                 .unwrap_or(Ok(Outcome::Changed)),
+            Logged::Raw(bytes) => match Logged::decode(bytes) {
+                Some(decoded) => self.apply(&decoded),
+                None => Err(ServiceError::Unavailable),
+            },
             Logged::Create { .. } | Logged::Claim { .. } | Logged::Complete { .. } => return None,
         })
     }
@@ -314,16 +319,21 @@ impl ShardState {
                 run_at,
                 payload,
                 priority,
-            } => self.apply_create_direct(store::CreateArgs {
-                now: *now,
-                partition: partition.clone(),
-                id: id.clone(),
-                flow_type,
-                state,
-                run_at: *run_at,
-                payload: payload.clone(),
-                priority: *priority,
-            }),
+            } => self
+                .apply_create_direct(
+                    store::CreateArgs {
+                        now: *now,
+                        partition: partition.clone(),
+                        id: id.clone(),
+                        flow_type,
+                        state,
+                        run_at: *run_at,
+                        payload: payload.clone(),
+                        priority: *priority,
+                    },
+                    false,
+                )
+                .map(|(outcome, _)| outcome),
             Logged::Claim {
                 now,
                 partition,
@@ -355,14 +365,19 @@ impl ShardState {
                 token,
                 fence,
                 result,
-            } => self.apply_complete_direct(store::CompleteArgs {
-                now: *now,
-                partition,
-                id,
-                token,
-                fence: *fence,
-                result: result.clone(),
-            }),
+            } => self
+                .apply_complete_direct(
+                    store::CompleteArgs {
+                        now: *now,
+                        partition,
+                        id,
+                        token,
+                        fence: *fence,
+                        result: result.clone(),
+                    },
+                    false,
+                )
+                .map(|(outcome, _)| outcome),
             _ => Ok(Outcome::NotEligible),
         }
     }

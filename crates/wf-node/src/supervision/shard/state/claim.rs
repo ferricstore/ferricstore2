@@ -11,6 +11,7 @@ use select::{
     allows_state, claim_token, first_reclaim, modes, next_due, take_due, top_of, worker_text,
 };
 
+use super::super::command;
 use super::cold::names::STATE_RUNNING;
 use super::credit::CreditPool;
 use super::store::{ClaimApplied, ClaimArgs};
@@ -268,23 +269,21 @@ impl ShardState {
             else {
                 continue;
             };
-            let change = Logged::Claim {
-                now,
-                partition: key.0.clone(),
-                id: key.1.clone(),
-                expected_state: expected_state.to_vec(),
-                worker: request.worker.clone(),
-                token: lease_token.clone(),
-                lease_ms: request.lease_ms,
-                reclaim,
-            };
             let stamped = credits
                 .and_then(CreditPool::take)
                 .is_some_and(|credit| self.stamp_credit(&key, credit));
             let change = if stamped {
-                self.after_image_events(&key, 1).unwrap_or(change)
+                self.after_image_events(&key, 1).ok()
             } else {
-                change
+                command::encode_claim_raw(
+                    now,
+                    &key.0,
+                    &key.1,
+                    (&expected_state, &request.worker, &lease_token),
+                    request.lease_ms,
+                    reclaim,
+                )
+                .map(Logged::Raw)
             };
             let record = request.records.as_ref().and_then(|include| {
                 let term = self.record_term(&key, include)?;
@@ -298,7 +297,7 @@ impl ShardState {
                 run_state,
                 record,
             });
-            taken.logged.push(change);
+            taken.logged.extend(change);
         }
         timed_out
     }

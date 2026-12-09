@@ -165,22 +165,23 @@ impl Cold {
 
 /// A cold image: the record's after-image without history, as a `u32`
 /// length and bytes, then the packed history as it is in memory (event
-/// count and newest offset as `u32`, then its bytes), so a Flow goes to
-/// disk without decoding and encoding its events again.
+/// count and newest offset as `u32`, then its bytes), encoded directly into
+/// one pre-sized buffer without intermediate copies.
 fn encode(key: &Key, entry: &Entry, store: &ColdStore) -> Option<Vec<u8>> {
-    // Kept versions on disk are read back: a cold image holds the whole
-    // Flow, and the files they were in can go.
-    let record = image::encode_one(
+    let (packed, count, last) = entry.history.packed();
+    let mut out = Vec::with_capacity(packed.len().saturating_add(256));
+    out.extend_from_slice(&[0_u8; 4]);
+    image::encode_record(
+        &mut out,
         &key.0,
         &key.1,
         entry.priority,
         (&entry.record, entry.meta.as_deref(), None),
         Kept::All(store),
     )?;
-    let (packed, count, last) = entry.history.packed();
-    let mut out = Vec::with_capacity(record.len().saturating_add(packed.len()).saturating_add(12));
-    out.extend_from_slice(&u32::try_from(record.len()).ok()?.to_be_bytes());
-    out.extend_from_slice(&record);
+    let record_len = out.len().checked_sub(4)?;
+    let prefix = u32::try_from(record_len).ok()?.to_be_bytes();
+    out.get_mut(..4)?.copy_from_slice(&prefix);
     out.extend_from_slice(&count.to_be_bytes());
     out.extend_from_slice(&last.to_be_bytes());
     out.extend_from_slice(packed);

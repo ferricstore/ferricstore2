@@ -1,0 +1,285 @@
+//! The shard thread's event loop, summary publication, and waiter wakeup.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use wf_application::commands::flow::effect::Credit;
+use wf_application::commands::queue::ServiceError;
+
+use super::super::completer::Finish;
+use super::super::waiters::Arrival;
+use super::command::{self, Logged};
+use super::handle::handle;
+use super::image;
+use super::sink::Pending;
+use super::state::{self, ShardState};
+use super::{Links, Releases, Request, Wakes};
+
+/// Most requests one shard applies before appending.
+const MAX_REQUESTS_PER_ROUND: usize = 256;
+/// Most terminal records one round removes.
+const MAX_REMOVALS_PER_ROUND: usize = 4_096;
+/// How long an idle shard waits before it sweeps removals.
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// Cache-line-aligned per-shard atomic counters published after each round
+/// and read by routing/claim/admission paths without false sharing.
+#[repr(align(64))]
+pub(crate) struct ShardSummary {
+    /// Due-indexed Flows, published after each round.
+    pub(crate) ready: AtomicU64,
+    /// Leased running Flows, published after each round.
+    pub(crate) leased: AtomicU64,
+    /// The earliest lease deadline, `u64::MAX` with none.
+    pub(crate) expiry: AtomicU64,
+    /// Items sent and not yet taken by the shard (ADR-017).
+    pub(crate) backlog: AtomicUsize,
+    /// Bitmask of priorities 0..=2 with nonzero due-indexed Flows (audit G25).
+    pub(crate) priority_mask: AtomicU8,
+}
+
+impl ShardSummary {
+    pub(crate) fn new(ready: u64, leased: u64, expiry: u64, by_priority: [u64; 3]) -> Self {
+        Self {
+            ready: AtomicU64::new(ready),
+            leased: AtomicU64::new(leased),
+            expiry: AtomicU64::new(expiry),
+            backlog: AtomicUsize::new(0),
+            priority_mask: AtomicU8::new(priority_mask_of(by_priority)),
+        }
+    }
+}
+
+/// Bit `p` is set when `by_priority[p] > 0`.
+pub(crate) const fn priority_mask_of(by_priority: [u64; 3]) -> u8 {
+    let b0 = if by_priority[0] > 0 { 1_u8 } else { 0 };
+    let b1 = if by_priority[1] > 0 { 2_u8 } else { 0 };
+    let b2 = if by_priority[2] > 0 { 4_u8 } else { 0 };
+    b0 | b1 | b2
+}
+
+/// Committed time: the wall clock, never earlier than the previous round.
+fn committed_now(previous: u64) -> u64 {
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(previous);
+    wall.max(previous)
+}
+
+/// Whether any change in `logged` created or put a Flow.
+fn has_create(logged: &[Logged]) -> bool {
+    logged.iter().any(|change| match change {
+        Logged::Create { .. } | Logged::Put { .. } => true,
+        Logged::Raw(bytes) => command::raw_is_create(bytes),
+        _ => false,
+    })
+}
+
+/// The queues that gained Flows in a round, for parked claims.
+fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
+    let mut arrivals: Vec<Arrival> = Vec::new();
+    for change in logged {
+        let arrival = match change {
+            Logged::Create {
+                flow_type,
+                state,
+                priority,
+                ..
+            } => Arrival {
+                flow_type: flow_type.clone(),
+                state: state.clone(),
+                priority: *priority,
+            },
+            Logged::Raw(bytes) => match command::raw_create_arrival(bytes) {
+                Some((flow_type, state, priority)) => Arrival {
+                    flow_type,
+                    state,
+                    priority,
+                },
+                None => continue,
+            },
+            // Only its type, state and priority matter (ADR-029).
+            Logged::Put { image: bytes, .. } => match image::peek_arrival(bytes) {
+                Some((flow_type, state, priority)) => Arrival {
+                    flow_type,
+                    state,
+                    priority,
+                },
+                None => continue,
+            },
+            _ => continue,
+        };
+        if !arrivals.contains(&arrival) {
+            arrivals.push(arrival);
+        }
+    }
+    arrivals
+}
+
+/// Releases `credits` once the round that freed them is durable.
+fn release_once_durable(release: Releases, credits: Vec<Credit>) -> Finish {
+    Finish::boxed(move |durable: Result<(), ServiceError>| {
+        if durable.is_ok() {
+            release(credits);
+        }
+    })
+}
+
+fn wake_once_durable(wake: Wakes, wakes: Vec<state::schedule::Wake>) -> Finish {
+    Finish::boxed(move |durable: Result<(), ServiceError>| {
+        if durable.is_ok() {
+            wake(wakes);
+        }
+    })
+}
+
+/// Cached shard summary values so atomics are written only when changed.
+struct Published {
+    ready: u64,
+    leased: u64,
+    expiry: u64,
+    mask: u8,
+}
+
+impl Published {
+    fn from_state(state: &ShardState) -> Self {
+        Self {
+            ready: state.ready(),
+            leased: state.leased(),
+            expiry: state.earliest_lease(),
+            mask: priority_mask_of(state.ready_by_priority()),
+        }
+    }
+
+    fn sync(&mut self, summary: &ShardSummary, state: &ShardState) {
+        let ready = state.ready();
+        if ready != self.ready {
+            self.ready = ready;
+            summary.ready.store(ready, Ordering::Relaxed);
+        }
+        let leased = state.leased();
+        if leased != self.leased {
+            self.leased = leased;
+            summary.leased.store(leased, Ordering::Relaxed);
+        }
+        let expiry = state.earliest_lease();
+        if expiry != self.expiry {
+            self.expiry = expiry;
+            summary.expiry.store(expiry, Ordering::Relaxed);
+        }
+        let mask = priority_mask_of(state.ready_by_priority());
+        if mask != self.mask {
+            self.mask = mask;
+            summary.priority_mask.store(mask, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Keeps a reused round buffer bounded after occasional traffic spikes.
+fn reset_buf<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > 4096 {
+        buf.shrink_to(256);
+    }
+}
+
+/// The shard thread's loop; returns when every sender is gone.
+pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &Links) {
+    let mut now = 0;
+    let mut sequence = 0;
+    let mut failed = false;
+    let mut published = Published::from_state(&state);
+    let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
+    let mut logged: Vec<Logged> = Vec::new();
+    let mut finishes: Vec<Finish> = Vec::new();
+    loop {
+        reset_buf(&mut round);
+        match requests.recv_timeout(IDLE_TICK) {
+            Ok(first) => round.push(first),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        while !round.is_empty() && round.len() < MAX_REQUESTS_PER_ROUND {
+            match requests.try_recv() {
+                Ok(request) => round.push(request),
+                Err(_) => break,
+            }
+        }
+        let taken = round.iter().fold(0_usize, |total, request| {
+            total.saturating_add(request.weight())
+        });
+        if taken > 0 {
+            links.summary.backlog.fetch_sub(taken, Ordering::Relaxed);
+        }
+        now = committed_now(now);
+        let serving = links.role.serves();
+        reset_buf(&mut logged);
+        if !failed && serving {
+            logged.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
+            logged.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
+        }
+        if round.is_empty() && logged.is_empty() && !state.has_credit_releases() {
+            state.cool();
+            continue;
+        }
+        reset_buf(&mut finishes);
+        for request in round.drain(..) {
+            if !serving && !request.internal() && !request.reads_only() {
+                request.fail(ServiceError::Reroute);
+                continue;
+            }
+            if let Some(finish) = handle(
+                &mut state,
+                (links.index, now),
+                request,
+                (&mut logged, &links.renew),
+            ) {
+                finishes.push(finish);
+            }
+        }
+        logged.extend(state.settle_children(now));
+        let credits = state.take_credit_releases();
+        if !credits.is_empty() && serving {
+            finishes.push(release_once_durable(Arc::clone(&links.release), credits));
+        }
+        let wakes = state.take_schedule_wakes();
+        if !wakes.is_empty() && serving {
+            finishes.push(wake_once_durable(Arc::clone(&links.wake), wakes));
+        }
+        published.sync(&links.summary, &state);
+        let freed = state.take_freed();
+        if !freed.is_empty() || has_create(&logged) {
+            links.waiters.arrived_on(usize::from(links.index), || {
+                let mut arrived = arrivals(&logged);
+                arrived.extend(freed);
+                arrived
+            });
+        }
+        let pending = if failed {
+            None
+        } else {
+            links.sink.take(std::mem::take(&mut logged), sequence)
+        };
+        match &pending {
+            Some(Pending::Appended(covered)) => sequence = *covered,
+            Some(Pending::Proposed(_)) => {}
+            None => failed = true,
+        }
+        let round_finishes = std::mem::take(&mut finishes);
+        match pending {
+            Some(pending) if !failed => links.sink.release(links.index, pending, round_finishes),
+            _ => {
+                for finish in round_finishes {
+                    finish.call(Err(ServiceError::Unavailable));
+                }
+            }
+        }
+        // Flows loaded for the round go back to disk; Flows that finished
+        // move there (ADR-016), overlapping with log sync / Raft commit.
+        state.cool();
+    }
+}

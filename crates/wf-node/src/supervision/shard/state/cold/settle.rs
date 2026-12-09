@@ -77,14 +77,17 @@ impl ShardState {
         }
         self.spill();
         self.place();
-        let demoted = std::mem::take(&mut self.cold.demote);
-        let mut images = Vec::new();
-        let mut pending = Vec::new();
-        for key in demoted {
+        let mut demoted = std::mem::take(&mut self.cold.demote);
+        let mut images = Vec::with_capacity(demoted.len());
+        let mut pending = Vec::with_capacity(demoted.len());
+        for key in demoted.drain(..) {
             if let Some((hour_image, version, removal)) = self.encode_cold(&key) {
                 images.push(hour_image);
                 pending.push((key, version, removal));
             }
+        }
+        if demoted.capacity() <= 4096 {
+            self.cold.demote = demoted;
         }
         if images.is_empty() {
             return;

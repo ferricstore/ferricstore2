@@ -85,26 +85,41 @@ pub(crate) enum Message {
     Stop,
 }
 
+/// One shard's cache-line-aligned arrival epoch, so shard threads never
+/// contend on a shared write cache line.
+#[repr(align(64))]
+struct ShardEpoch(AtomicU64);
+
+/// Sums every shard's arrival epoch with `SeqCst` ordering for Dekker pairing
+/// with `parked`.
+fn sum_epochs(epochs: &[ShardEpoch]) -> u64 {
+    epochs.iter().fold(0_u64, |total, shard| {
+        total.wrapping_add(shard.0.load(Ordering::SeqCst))
+    })
+}
+
 /// The node's handle on the waiter thread, shared by shards and claims.
 #[derive(Clone)]
 pub(crate) struct Waiters {
     sender: Sender<Message>,
     parked: Arc<AtomicUsize>,
-    epoch: Arc<AtomicU64>,
+    epochs: Arc<[ShardEpoch]>,
 }
 
 impl Waiters {
-    pub(crate) fn new(sender: Sender<Message>) -> Self {
+    pub(crate) fn new(sender: Sender<Message>, shards: usize) -> Self {
+        let count = shards.max(1);
+        let epochs: Vec<ShardEpoch> = (0..count).map(|_| ShardEpoch(AtomicU64::new(0))).collect();
         Self {
             sender,
             parked: Arc::new(AtomicUsize::new(0)),
-            epoch: Arc::new(AtomicU64::new(0)),
+            epochs: Arc::from(epochs),
         }
     }
 
-    /// The epoch a claim reads before its attempt.
+    /// The epoch a blocking claim reads before its attempt.
     pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
+        sum_epochs(&self.epochs)
     }
 
     /// Parks a claim; a stopped thread resumes it as stopped.
@@ -116,10 +131,12 @@ impl Waiters {
         }
     }
 
-    /// Called by a shard after a round that created Flows; `arrivals` runs
-    /// only when a claim is parked.
-    pub(crate) fn arrived(&self, arrivals: impl FnOnce() -> Vec<Arrival>) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+    /// Called by shard `shard` after a round that created Flows; `arrivals`
+    /// runs only when a claim is parked.
+    pub(crate) fn arrived_on(&self, shard: usize, arrivals: impl FnOnce() -> Vec<Arrival>) {
+        if let Some(slot) = self.epochs.get(shard).or_else(|| self.epochs.first()) {
+            slot.0.fetch_add(1, Ordering::SeqCst);
+        }
         if self.parked.load(Ordering::SeqCst) > 0 {
             // Only a stopped node has no waiter thread.
             let _stopped = self.sender.send(Message::Arrived(arrivals()));
@@ -141,7 +158,7 @@ impl Waiters {
             by_type: HashMap::new(),
             timers: BTreeSet::new(),
             count: Arc::clone(&self.parked),
-            epoch: Arc::clone(&self.epoch),
+            epochs: Arc::clone(&self.epochs),
         };
         loop {
             let now = Instant::now();
@@ -180,13 +197,13 @@ struct Board {
     by_type: HashMap<Vec<u8>, Vec<u64>>,
     timers: BTreeSet<(Instant, u64)>,
     count: Arc<AtomicUsize>,
-    epoch: Arc<AtomicU64>,
+    epochs: Arc<[ShardEpoch]>,
 }
 
 impl Board {
     fn park(&mut self, parked: Parked) {
         self.count.fetch_add(1, Ordering::SeqCst);
-        let moved = self.epoch.load(Ordering::SeqCst) != parked.epoch;
+        let moved = sum_epochs(&self.epochs) != parked.epoch;
         let wake = if moved {
             Some(Wake::Retry)
         } else if self.parked.len() >= MAX_PARKED {

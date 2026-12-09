@@ -27,12 +27,16 @@ const GOVERNANCE: u8 = 11;
 const RUN: u8 = 12;
 
 mod out;
+mod raw;
 mod shared;
 mod stored;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use shared::records;
+pub(crate) use raw::{
+    encode_claim_raw, encode_complete_raw, encode_create_raw, raw_create_arrival, raw_is_create,
+};
+pub(crate) use shared::{records, take_records};
 
 pub(super) use out::{Count, Out, bin, optional_bin, optional_u64};
 use stored::decode_stored;
@@ -108,6 +112,9 @@ pub(crate) enum Logged {
         name: Vec<u8>,
         value: Option<Vec<u8>>,
     },
+    /// Already-encoded log record bytes from fast-path Create/Claim/Complete,
+    /// avoiding per-item `Logged` field clones and drop churn.
+    Raw(Vec<u8>),
 }
 
 impl Logged {
@@ -121,7 +128,7 @@ impl Logged {
             | Self::Shared { partition, .. }
             | Self::Governance { partition, .. } => Some(partition),
             Self::Group(changes) => changes.first().and_then(Self::partition),
-            Self::Expire { .. } | Self::Marker { .. } | Self::Policy { .. } => None,
+            Self::Expire { .. } | Self::Marker { .. } | Self::Policy { .. } | Self::Raw(_) => None,
         }
     }
 
@@ -129,20 +136,26 @@ impl Logged {
     /// waiting to be written takes its own bytes and no more (ADR-032);
     /// `None` when a field is longer than `u32::MAX`.
     pub(crate) fn encode(&self) -> Option<Vec<u8>> {
+        if let Self::Raw(bytes) = self {
+            return Some(bytes.clone());
+        }
         let mut out = Vec::with_capacity(self.encoded_len()?);
         self.write(&mut out)?;
         Some(out)
     }
 
     /// The length of the change's record.
-    fn encoded_len(&self) -> Option<usize> {
+    pub(super) fn encoded_len(&self) -> Option<usize> {
+        if let Self::Raw(bytes) = self {
+            return Some(bytes.len());
+        }
         let mut count = Count(0);
         self.write(&mut count)?;
         Some(count.0)
     }
 
     /// Writes the change's record to `out`.
-    fn write(&self, out: &mut impl Out) -> Option<()> {
+    pub(super) fn write(&self, out: &mut impl Out) -> Option<()> {
         match self {
             Self::Create {
                 now,
@@ -214,6 +227,7 @@ impl Logged {
                     bin(out, id)?;
                 }
             }
+            Self::Raw(bytes) => out.put(bytes),
         }
         Some(())
     }

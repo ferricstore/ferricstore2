@@ -30,6 +30,45 @@ pub(crate) fn records(logged: &[Logged], max_bytes: usize) -> Option<Vec<Vec<u8>
     Some(records)
 }
 
+/// Consumes `logged` into log records, moving already-encoded [`Logged::Raw`]
+/// buffers directly without re-encoding or cloning.
+pub(crate) fn take_records(logged: Vec<Logged>, max_bytes: usize) -> Option<Vec<Vec<u8>>> {
+    if !logged
+        .iter()
+        .any(|change| matches!(change, Logged::Put { .. }))
+    {
+        let mut out = Vec::with_capacity(logged.len());
+        for change in logged {
+            match change {
+                Logged::Raw(bytes) => out.push(bytes),
+                other => out.push(other.encode()?),
+            }
+        }
+        return Some(out);
+    }
+    let mut out = Vec::with_capacity(logged.len());
+    let mut index = 0_usize;
+    let mut items = logged;
+    while index < items.len() {
+        let slice = items.get(index..)?;
+        let length = run(slice, max_bytes);
+        if length > 1 {
+            let end = index.checked_add(length)?;
+            out.push(encode(items.get(index..end)?)?);
+            index = end;
+        } else {
+            let slot = items.get_mut(index)?;
+            let taken = std::mem::replace(slot, Logged::Raw(Vec::new()));
+            match taken {
+                Logged::Raw(bytes) => out.push(bytes),
+                other => out.push(other.encode()?),
+            }
+            index = index.saturating_add(1);
+        }
+    }
+    Some(out)
+}
+
 /// A change's payload when it is an after-image holding one.
 fn payload(change: &Logged) -> Option<&[u8]> {
     match change {

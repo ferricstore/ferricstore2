@@ -96,16 +96,19 @@ pub(crate) fn start(
         wait_ms: None,
         credits,
     });
-    attempt(router, run);
+    attempt(router, run, Some(holders));
 }
 
-fn attempt(router: &Router, mut run: Box<ClaimRun>) {
-    run.epoch = router.waiters.epoch();
+fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, u64)>>) {
+    if run.blocking != Blocking::No {
+        run.epoch = router.waiters.epoch();
+    }
     run.rounds = 0;
     run.timed = false;
     run.wait_ms = None;
     run.exhausted = vec![false; router.shards.len()];
-    let holders = router.holders(&run.request, run.partitions.as_deref());
+    let holders =
+        initial.unwrap_or_else(|| router.holders(&run.request, run.partitions.as_deref()));
     if holders.is_empty() {
         return settle(router, run);
     }
@@ -361,7 +364,7 @@ fn settle(router: &Router, run: Box<ClaimRun>) {
 fn resumed(run: Box<ClaimRun>, wake: Wake) {
     match wake {
         Wake::Retry => match run.router.upgrade() {
-            Some(router) => attempt(&router, run),
+            Some(router) => attempt(&router, run, None),
             None => fail(*run, ServiceError::Unavailable),
         },
         Wake::Expired | Wake::Cancelled => finish(*run),

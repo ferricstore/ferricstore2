@@ -21,7 +21,8 @@ mod values;
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
 pub(crate) use meta::{Kept, kept_bytes, value_bytes};
 pub(crate) use one::{
-    SHARED as SHARED_PAYLOAD, decode_one, decode_one_with, encode_one, payload_split, with_payload,
+    SHARED as SHARED_PAYLOAD, decode_one, decode_one_with, encode_one, payload_split, peek_arrival,
+    with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
 pub(crate) use values::Current;

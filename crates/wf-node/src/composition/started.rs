@@ -2,7 +2,7 @@
 //! waiter thread, one thread per shard and the router over them.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
@@ -10,7 +10,7 @@ use crate::supervision;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 use crate::supervision::shard::state::ShardState;
-use crate::supervision::shard::{self, Links};
+use crate::supervision::shard::{self, Links, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
 use super::router::{Router, ShardLink};
@@ -33,7 +33,7 @@ impl Started {
         role: Role,
     ) -> Result<Self, NodeError> {
         let (waiter_sender, waiter_receiver) = mpsc::channel();
-        let waiters = Waiters::new(waiter_sender);
+        let waiters = Waiters::new(waiter_sender, states.len());
         let waiter_handle = waiters.clone();
         let waiter = supervision::spawn("wf-waiters".into(), move || {
             waiter_handle.run(&waiter_receiver);
@@ -41,8 +41,9 @@ impl Started {
         .ok_or(NodeError::Thread)?;
         // Shard 0 keeps the users; the view starts from what it restored.
         let users = Arc::new(wf_application::authorization::Users::default());
+        let acl_active = Arc::new(AtomicBool::new(false));
         if let Some(first) = states.first_mut() {
-            first.keep_users(Arc::clone(&users));
+            first.keep_users(Arc::clone(&users), Arc::clone(&acl_active));
         }
         let passwords = supervision::auth::start().ok_or(NodeError::Thread)?;
         let release_router = Arc::new(OnceLock::new());
@@ -57,15 +58,11 @@ impl Started {
                 index: 0,
                 sink,
                 role: role.clone(),
-                ready: Arc::new(AtomicU64::new(0)),
-                leased: Arc::new(AtomicU64::new(0)),
-                expiry: Arc::new(AtomicU64::new(u64::MAX)),
-                by_priority: Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]),
+                summary: Arc::new(ShardSummary::new(0, 0, u64::MAX, [0; 3])),
                 waiters: waiters.clone(),
                 release: credit::releaser(Arc::clone(&release_router)),
                 wake: super::schedule::waker(Arc::clone(&release_router)),
                 renew: credit::renew_first(Arc::clone(&release_router)),
-                backlog: Arc::new(AtomicUsize::new(0)),
             },
         )?;
         let router = Arc::new(Router {
@@ -78,7 +75,12 @@ impl Started {
             poisoned,
             claim_turn: std::sync::atomic::AtomicUsize::new(0),
             reader: OnceLock::new(),
-            access: super::access::Access::new(users, passwords, directory.to_path_buf()),
+            access: super::access::Access::new(
+                users,
+                acl_active,
+                passwords,
+                directory.to_path_buf(),
+            ),
         });
         if config.acl_auto_save {
             router.access.save_on_change();
@@ -103,24 +105,21 @@ fn start_shards(
     let mut threads = Vec::with_capacity(states.len());
     for (index, state) in states.into_iter().enumerate() {
         let (sender, receiver) = mpsc::channel();
-        let ready = Arc::new(AtomicU64::new(state.ready()));
-        let leased = Arc::new(AtomicU64::new(state.leased()));
-        let expiry = Arc::new(AtomicU64::new(state.earliest_lease()));
-        let by_priority = Arc::new(state.ready_by_priority().map(AtomicU64::new));
-        let backlog = Arc::new(AtomicUsize::new(0));
+        let summary = Arc::new(ShardSummary::new(
+            state.ready(),
+            state.leased(),
+            state.earliest_lease(),
+            state.ready_by_priority(),
+        ));
         let shard_links = Links {
             index: u16::try_from(index).map_err(|_| NodeError::InvalidShards)?,
             sink: shared.sink.clone(),
             role: shared.role.clone(),
-            ready: Arc::clone(&ready),
-            leased: Arc::clone(&leased),
-            expiry: Arc::clone(&expiry),
-            by_priority: Arc::clone(&by_priority),
+            summary: Arc::clone(&summary),
             waiters: shared.waiters.clone(),
             release: Arc::clone(&shared.release),
             wake: Arc::clone(&shared.wake),
             renew: Arc::clone(&shared.renew),
-            backlog: Arc::clone(&backlog),
         };
         threads.push(
             supervision::spawn(format!("wf-shard-{index}"), move || {
@@ -130,11 +129,7 @@ fn start_shards(
         );
         links.push(ShardLink {
             requests: sender,
-            ready,
-            leased,
-            expiry,
-            by_priority,
-            backlog,
+            summary,
         });
     }
     Ok((links, threads))
