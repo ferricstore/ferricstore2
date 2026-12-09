@@ -71178,6 +71178,14 @@ before merge:
   lane tasks (same per-lane order).
 - Stress (16 copies x 10 rounds) on c138454: look 0, liveness 591 (main
   561-622). CI green on Ubuntu and macOS.
+- Stress again on 2dffa97, the reviewed head, with a build running beside
+  it: look 1, liveness 674. The look is
+  `peer::a_member_that_lost_its_log_settles_from_answers_given_at_different_times`
+  ("no vote once every member had answered"), which main's own runs show
+  too (ce5f85a, 5 Dec; a250cae, 2 Dec); this change does not touch it.
+- The gate caught the new parity and catalog tests' helpers asserting
+  outside a test function, which the macro audit refuses; they now return
+  errors instead.
 - Also fixed: `auth::a_session_closes_once_its_user_s_credentials_change`
   failed on macOS CI (9 Dec, EINVAL): macOS refuses a socket option on a
   socket its peer reset, so the test helper `closed` now reads instead

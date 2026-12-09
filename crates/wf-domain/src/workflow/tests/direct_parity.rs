@@ -120,19 +120,21 @@ const REFUSED: usize = 3;
 
 const IDS: [&[u8]; 3] = [b"counter-boundary", b"other", b"__ferricstore_schedule__:x"];
 
+/// Runs `direct` on a copy of `record` and checks it decided as the
+/// reducer does, and left the record the reducer writes (a refusal leaves it
+/// unchanged); the error names the first difference.
 fn same(
     record: &WorkflowRecord,
     command: &CommittedCommand,
     direct: impl FnOnce(&mut WorkflowRecord) -> Result<Outcome, crate::value::DomainError>,
     seen: &mut Seen,
-) {
+) -> Result<(), String> {
     let mut changed = record.clone();
     let decided = direct(&mut changed);
-    match reduce(Some(record), command) {
+    let (wanted, expected) = match reduce(Some(record), command) {
         Err(error) => {
-            assert_eq!(decided, Err(error), "{command:?} on {record:?}");
-            assert_eq!(&changed, record, "a refusal changes nothing");
             seen.add(REFUSED);
+            (Err(error), record.clone())
         }
         Ok(plan) => {
             let (outcome, write, _) = plan.into_parts();
@@ -141,11 +143,21 @@ fn same(
                 Outcome::LegacyNoop => REPEATED,
                 Outcome::NotEligible => SKIPPED,
             });
-            assert_eq!(decided, Ok(outcome), "{command:?} on {record:?}");
             let expected = write.map_or_else(|| record.clone(), |write| write.record);
-            assert_eq!(changed, expected, "{command:?} on {record:?}");
+            (Ok(outcome), expected)
         }
+    };
+    if decided != wanted {
+        return Err(format!(
+            "{command:?} on {record:?}: decided {decided:?}, the reducer {wanted:?}"
+        ));
     }
+    if changed != expected {
+        return Err(format!(
+            "{command:?} on {record:?}: left {changed:?}, the reducer {expected:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// One claim's inputs: id, expected state, worker, lease, now, reclaim.
@@ -208,7 +220,7 @@ fn a_direct_claim_decides_as_the_reducer_does() -> TestResult {
                 &command,
                 |changed| claim_in_place(changed, input),
                 &mut seen,
-            );
+            )?;
         }
     }
     assert!(seen.has(&[CHANGED, SKIPPED, REFUSED]), "{seen:?}");
@@ -271,7 +283,7 @@ fn a_direct_completion_decides_as_the_reducer_does() -> TestResult {
                 &command,
                 |changed| complete_in_place(changed, input),
                 &mut seen,
-            );
+            )?;
         }
     }
     assert!(seen.has(&[CHANGED, REPEATED, REFUSED]), "{seen:?}");

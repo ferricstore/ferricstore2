@@ -36,7 +36,7 @@ fn shard() -> TestResult<ShardState> {
 }
 
 /// Creates, claims and completes Flow `id` in `partition` at time 1 to 3.
-fn finish(shard: &mut ShardState, partition: &Partition, id: &[u8]) {
+fn finish(shard: &mut ShardState, partition: &Partition, id: &[u8]) -> TestResult {
     let create = Logged::Create {
         now: 1,
         partition: partition.clone(),
@@ -47,7 +47,6 @@ fn finish(shard: &mut ShardState, partition: &Partition, id: &[u8]) {
         payload: None,
         priority: 0,
     };
-    assert_eq!(shard.apply(&create), Ok(Outcome::Changed));
     let claim = Logged::Claim {
         now: 2,
         partition: partition.clone(),
@@ -58,7 +57,6 @@ fn finish(shard: &mut ShardState, partition: &Partition, id: &[u8]) {
         lease_ms: 60_000,
         reclaim: false,
     };
-    assert_eq!(shard.apply(&claim), Ok(Outcome::Changed));
     let complete = Logged::Complete {
         now: 3,
         partition: partition.clone(),
@@ -67,19 +65,25 @@ fn finish(shard: &mut ShardState, partition: &Partition, id: &[u8]) {
         fence: 1,
         result: None,
     };
-    assert_eq!(shard.apply(&complete), Ok(Outcome::Changed));
+    for change in [create, claim, complete] {
+        let outcome = shard.apply(&change);
+        if outcome != Ok(Outcome::Changed) {
+            return Err(format!("{change:?} decided {outcome:?}").into());
+        }
+    }
+    Ok(())
 }
 
 #[test]
 fn a_partition_no_flow_is_in_gives_its_number_back() -> TestResult {
     let mut shard = shard()?;
     let kept = Partition::parse(b"kept");
-    finish(&mut shard, &kept, b"stays");
+    finish(&mut shard, &kept, b"stays")?;
     let gone: Vec<Partition> = (0..100)
         .map(|at| Partition::parse(format!("order-{at}").as_bytes()))
         .collect();
     for partition in &gone {
-        finish(&mut shard, partition, b"f");
+        finish(&mut shard, partition, b"f")?;
     }
     let keys: Vec<(Partition, Vec<u8>)> = gone
         .iter()
@@ -100,7 +104,7 @@ fn a_partition_no_flow_is_in_gives_its_number_back() -> TestResult {
     // A number given back serves the next new partition, and the catalog
     // finds that partition's Flows under it.
     let fresh = Partition::parse(b"fresh");
-    finish(&mut shard, &fresh, b"new");
+    finish(&mut shard, &fresh, b"new")?;
     let id = shard.partitions.lookup(&fresh).ok_or("not numbered")?;
     assert_eq!(shard.partitions.get(id), Some(&fresh));
     let kept_id = shard.partitions.lookup(&kept).ok_or("kept lost")?;
