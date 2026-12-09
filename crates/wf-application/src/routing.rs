@@ -23,6 +23,7 @@ const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 /// formatting the bucket each time was 3% of busy CPU (ADR-015).
 struct AutoBuckets {
     names: [Vec<u8>; 256],
+    tags: [String; 256],
     slots: [u16; 256],
 }
 
@@ -30,17 +31,76 @@ fn auto_buckets() -> &'static AutoBuckets {
     static BUCKETS: OnceLock<AutoBuckets> = OnceLock::new();
     BUCKETS.get_or_init(|| {
         let bucket = |index: usize| u8::try_from(index).unwrap_or(u8::MAX);
+        let tags: [String; 256] = std::array::from_fn(|index| format!("fa:{}", bucket(index)));
+        let slots = std::array::from_fn(|index| {
+            tags.get(index)
+                .map_or(0, |tag| slot_for_tag(tag.as_bytes()))
+        });
         AutoBuckets {
             names: std::array::from_fn(|index| {
                 let mut name = AUTO_PREFIX.to_vec();
                 name.extend_from_slice(bucket(index).to_string().as_bytes());
                 name
             }),
-            slots: std::array::from_fn(|index| {
-                slot_for_tag(format!("fa:{}", bucket(index)).as_bytes())
-            }),
+            tags,
+            slots,
         }
     })
+}
+
+fn b64_char(index: u8) -> u8 {
+    BASE64URL
+        .get(usize::from(index & 0x3F))
+        .copied()
+        .unwrap_or(b'A')
+}
+
+fn b64_triple(a: u8, b: u8, c: u8) -> [u8; 4] {
+    [
+        b64_char(a.wrapping_shr(2)),
+        b64_char((a & 0x03).wrapping_shl(4) | b.wrapping_shr(4)),
+        b64_char((b & 0x0F).wrapping_shl(2) | c.wrapping_shr(6)),
+        b64_char(c & 0x3F),
+    ]
+}
+
+/// The 24-byte hash tag `f:<22-char base64url(sha256(name)[..16])>` on the
+/// stack, without heap allocation.
+fn named_tag_bytes(name: &[u8]) -> [u8; 24] {
+    let digest = Sha256::digest(name);
+    let head: [u8; 16] = digest
+        .get(..16)
+        .and_then(|slice| slice.try_into().ok())
+        .unwrap_or([0; 16]);
+    let [
+        b0,
+        b1,
+        b2,
+        b3,
+        b4,
+        b5,
+        b6,
+        b7,
+        b8,
+        b9,
+        b10,
+        b11,
+        b12,
+        b13,
+        b14,
+        b15,
+    ] = head;
+    let [c0, c1, c2, c3] = b64_triple(b0, b1, b2);
+    let [c4, c5, c6, c7] = b64_triple(b3, b4, b5);
+    let [c8, c9, c10, c11] = b64_triple(b6, b7, b8);
+    let [c12, c13, c14, c15] = b64_triple(b9, b10, b11);
+    let [c16, c17, c18, c19] = b64_triple(b12, b13, b14);
+    let c20 = b64_char(b15.wrapping_shr(2));
+    let c21 = b64_char((b15 & 0x03).wrapping_shl(4));
+    [
+        b'f', b':', c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17,
+        c18, c19, c20, c21,
+    ]
 }
 
 /// Where a Flow lives. Ordered so per-partition sets can hold whole keys.
@@ -86,17 +146,29 @@ impl Partition {
         }
     }
 
+    /// Appends the hash tag of the partition's keys (without braces) to `out`.
+    pub fn write_tag(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Auto(bucket) => {
+                if let Some(tag) = auto_buckets().tags.get(usize::from(*bucket)) {
+                    out.extend_from_slice(tag.as_bytes());
+                }
+            }
+            Self::Named(name) => out.extend_from_slice(&named_tag_bytes(name)),
+        }
+    }
+
     /// The hash tag of the partition's keys, without the braces.
     #[must_use]
     pub fn tag(&self) -> String {
         match self {
-            Self::Auto(bucket) => format!("fa:{bucket}"),
+            Self::Auto(bucket) => auto_buckets()
+                .tags
+                .get(usize::from(*bucket))
+                .cloned()
+                .unwrap_or_else(|| format!("fa:{bucket}")),
             Self::Named(name) => {
-                let digest = Sha256::digest(name);
-                format!(
-                    "f:{}",
-                    base64url_nopad(digest.get(..16).unwrap_or_default())
-                )
+                String::from_utf8(named_tag_bytes(name).to_vec()).unwrap_or_else(|_| String::new())
             }
         }
     }
@@ -110,7 +182,7 @@ impl Partition {
                 .get(usize::from(*bucket))
                 .copied()
                 .unwrap_or_else(|| slot_for_tag(self.tag().as_bytes())),
-            Self::Named(_) => slot_for_tag(self.tag().as_bytes()),
+            Self::Named(name) => slot_for_tag(&named_tag_bytes(name)),
         }
     }
 }
@@ -179,7 +251,13 @@ pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
 
 /// Base64 with the URL-safe alphabet and no padding.
 pub(crate) fn base64url_nopad(bytes: &[u8]) -> String {
-    let mut out = String::new();
+    let capacity = bytes
+        .len()
+        .saturating_mul(4)
+        .saturating_add(2)
+        .checked_div(3)
+        .unwrap_or(0);
+    let mut out = String::with_capacity(capacity);
     for chunk in bytes.chunks(3) {
         let (first, second, third) = match *chunk {
             [first, second, third] => (first, Some(second), Some(third)),

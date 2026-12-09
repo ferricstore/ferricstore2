@@ -9,6 +9,8 @@
 //! nothing per partition and replies per item (audit gap G27; Elixir's unit
 //! is the shard); an independent batch decides each item alone.
 
+use std::collections::HashSet;
+
 use super::FlowError;
 use super::mutate::{self, Mutation};
 use super::term::Term;
@@ -164,13 +166,11 @@ pub fn parse(name: &str, args: &Term) -> Result<ManyMutation, FlowError> {
         parsed.push(mutate::parse(single, &Term::Map(options))?);
     }
     if !independent {
-        let mut seen: Vec<(&[u8], Option<&[u8]>)> = Vec::new();
+        let mut seen: HashSet<(&[u8], Option<&[u8]>)> = HashSet::with_capacity(parsed.len());
         for mutation in &parsed {
-            let key = (mutation.id.as_slice(), mutation.partition_key.as_deref());
-            if seen.contains(&key) {
+            if !seen.insert((mutation.id.as_slice(), mutation.partition_key.as_deref())) {
                 return Err(rejected("ERR flow duplicate id in batch"));
             }
-            seen.push(key);
         }
     }
     Ok(ManyMutation {

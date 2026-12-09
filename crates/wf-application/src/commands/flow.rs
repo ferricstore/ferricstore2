@@ -160,22 +160,27 @@ impl FlowCommand {
 /// clock drops it before reading a client's command (ADR-015).
 #[must_use]
 pub fn without_client_time(args: &Term) -> Term {
+    let mut owned = args.clone();
+    strip_client_time(&mut owned);
+    owned
+}
+
+/// Removes `now_ms` from `args` (and from `items` and `children` lists) in
+/// place without cloning the term tree (ADR-015).
+pub fn strip_client_time(args: &mut Term) {
     let Term::Map(entries) = args else {
-        return args.clone();
+        return;
     };
-    Term::Map(
-        entries
-            .iter()
-            .filter(|(key, _)| key.as_slice() != b"now_ms")
-            .map(|(key, value)| match (key.as_slice(), value) {
-                (b"items" | b"children", Term::List(items)) => (
-                    key.clone(),
-                    Term::List(items.iter().map(without_client_time).collect()),
-                ),
-                _ => (key.clone(), value.clone()),
-            })
-            .collect(),
-    )
+    entries.retain(|(key, _)| key.as_slice() != b"now_ms");
+    for (key, value) in entries {
+        if matches!(key.as_slice(), b"items" | b"children")
+            && let Term::List(items) = value
+        {
+            for item in items {
+                strip_client_time(item);
+            }
+        }
+    }
 }
 
 /// Elixir's `Internal.reject_reserved_id/2`: a client may not read or
@@ -184,17 +189,15 @@ pub fn without_client_time(args: &Term) -> Term {
 /// refuse it while reading (`create::parse`) and single mutations in the
 /// domain (`reduce_profile`).
 fn public_ids(command: FlowCommand) -> Result<FlowCommand, FlowError> {
-    let ids: Vec<&[u8]> = match &command {
-        FlowCommand::Get(get) => vec![&get.id],
-        FlowCommand::Many(batch) => batch.items.iter().map(|item| item.id.as_slice()).collect(),
-        FlowCommand::Rewind(rewind) => vec![&rewind.id],
-        FlowCommand::SpawnChildren(spawn) => vec![&spawn.parent_id],
-        _ => Vec::new(),
+    let prefix = schedule::FLOW_ID_PREFIX.as_bytes();
+    let reserved = match &command {
+        FlowCommand::Get(get) => get.id.starts_with(prefix),
+        FlowCommand::Many(batch) => batch.items.iter().any(|item| item.id.starts_with(prefix)),
+        FlowCommand::Rewind(rewind) => rewind.id.starts_with(prefix),
+        FlowCommand::SpawnChildren(spawn) => spawn.parent_id.starts_with(prefix),
+        _ => false,
     };
-    if ids
-        .into_iter()
-        .any(|id| id.starts_with(schedule::FLOW_ID_PREFIX.as_bytes()))
-    {
+    if reserved {
         return Err(FlowError::rejected(
             "ERR flow id is reserved for internal use".to_owned(),
         ));

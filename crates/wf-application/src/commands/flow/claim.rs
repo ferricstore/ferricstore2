@@ -88,22 +88,40 @@ fn shape(value: Option<&Term>) -> Result<ClaimReturn, FlowError> {
                 .to_owned(),
         ));
     };
+    if let Some(fast) = fast_shape(text) {
+        return Ok(fast);
+    }
     let upper = String::from_utf8_lossy(text).to_uppercase();
-    let base = upper.replacen("JOB_", "JOBS_", 1).replace("_WITH_", "_");
-    let base = base.replace("_ATTRIBUTES", "_ATTRS");
-    Ok(match base.as_str() {
-        "RECORDS" | "RECORD" | "FULL" => ClaimReturn::Records,
-        "JOBS" | "JOB" => ClaimReturn::Jobs,
-        "JOBS_COMPACT" => ClaimReturn::JobsCompact,
-        "JOBS_COMPACT_ATTRS" => ClaimReturn::JobsCompactAttrs,
-        "JOBS_COMPACT_STATE" => ClaimReturn::JobsCompactState,
-        "JOBS_COMPACT_STATE_ATTRS" => ClaimReturn::JobsCompactStateAttrs,
-        _ => {
-            return Err(FlowError::rejected(
-                "ERR flow claim return must be records, jobs, or compact jobs".to_owned(),
-            ));
-        }
+    let base = upper
+        .replacen("JOB_", "JOBS_", 1)
+        .replace("_WITH_", "_")
+        .replace("_ATTRIBUTES", "_ATTRS");
+    fast_shape(base.as_bytes()).ok_or_else(|| {
+        FlowError::rejected(
+            "ERR flow claim return must be records, jobs, or compact jobs".to_owned(),
+        )
     })
+}
+
+fn fast_shape(text: &[u8]) -> Option<ClaimReturn> {
+    let cases: &[(&[u8], ClaimReturn)] = &[
+        (b"records", ClaimReturn::Records),
+        (b"record", ClaimReturn::Records),
+        (b"full", ClaimReturn::Records),
+        (b"jobs", ClaimReturn::Jobs),
+        (b"job", ClaimReturn::Jobs),
+        (b"jobs_compact", ClaimReturn::JobsCompact),
+        (b"jobs_compact_attrs", ClaimReturn::JobsCompactAttrs),
+        (b"jobs_compact_state", ClaimReturn::JobsCompactState),
+        (
+            b"jobs_compact_state_attrs",
+            ClaimReturn::JobsCompactStateAttrs,
+        ),
+    ];
+    cases
+        .iter()
+        .find(|(name, _)| text.eq_ignore_ascii_case(name))
+        .map(|(_, shape)| *shape)
 }
 
 /// Listed partitions, and whether every partition is allowed.
@@ -115,14 +133,26 @@ pub type Scope = (Option<Vec<Vec<u8>>>, bool);
 /// partition. Returns the listed partitions and whether any is allowed.
 #[must_use]
 pub fn scope(partition_key: Option<&[u8]>) -> Scope {
-    let Some(key) = partition_key else {
-        return (None, false);
-    };
-    match String::from_utf8_lossy(key).to_uppercase().as_str() {
-        "ANY" => (None, true),
-        "AUTO" => (None, false),
-        "GLOBAL" => (Some(Vec::new()), false),
-        _ => (Some(vec![key.to_vec()]), false),
+    match partition_key {
+        None => (None, false),
+        Some(key) if key.eq_ignore_ascii_case(b"ANY") => (None, true),
+        Some(key) if key.eq_ignore_ascii_case(b"AUTO") => (None, false),
+        Some(key) if key.eq_ignore_ascii_case(b"GLOBAL") => (Some(Vec::new()), false),
+        Some(key) => (Some(vec![key.to_vec()]), false),
+    }
+}
+
+/// Owned version of [`scope`] for a single client-named partition key.
+#[must_use]
+pub fn scope_owned(key: Vec<u8>) -> Scope {
+    if key.eq_ignore_ascii_case(b"ANY") {
+        (None, true)
+    } else if key.eq_ignore_ascii_case(b"AUTO") {
+        (None, false)
+    } else if key.eq_ignore_ascii_case(b"GLOBAL") {
+        (Some(Vec::new()), false)
+    } else {
+        (Some(vec![key]), false)
     }
 }
 

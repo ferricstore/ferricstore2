@@ -339,8 +339,7 @@ pub fn parse(name: &str, args: &Term) -> Result<Mutation, FlowError> {
             )));
         }
     }
-    let allowed: Vec<&str> = COMMON.iter().chain(extra).copied().collect();
-    let opts = Opts::new(name, args, &allowed)?;
+    let opts = Opts::new_with_extra(name, args, COMMON, extra)?;
     let id = id(&opts)?;
     let required_lease = !matches!(name, "FLOW.TRANSITION" | "FLOW.CANCEL");
     let lease_token = lease_token(&opts, required_lease)?;

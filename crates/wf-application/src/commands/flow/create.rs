@@ -34,12 +34,12 @@ const ALLOWED: &[&str] = &[
 ];
 
 pub(super) const MAX_TYPE_BYTES: usize = 128;
-const MAX_STATE_BYTES: usize = 64;
+pub(super) const MAX_STATE_BYTES: usize = 64;
 const MAX_CORRELATION_ID_BYTES: usize = 256;
 const MAX_REF_BYTES: usize = 256;
 /// Parent, root and correlation ids, as Elixir's references (audit gap G32).
 const MAX_LINEAGE_BYTES: usize = 4_096;
-const MAX_PARTITION_KEY_BYTES: usize = 256;
+pub(super) const MAX_PARTITION_KEY_BYTES: usize = 256;
 const MAX_HISTORY_HOT_MAX_EVENTS: u64 = 10_000;
 const MAX_HISTORY_MAX_EVENTS: u64 = 1_000_000;
 /// Longest accepted `max_active_ms`: 365 days.

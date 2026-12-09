@@ -194,12 +194,10 @@ pub fn parse_with_clock(
     let name = String::from_utf8_lossy(name).to_ascii_uppercase();
     if batch::is_batch(&name) {
         let args: Vec<Term> = args.iter().map(word).collect();
-        let map = batch::parse(&name, &args)?;
-        let map = if client_clock {
-            map
-        } else {
-            super::without_client_time(&map)
-        };
+        let mut map = batch::parse(&name, &args)?;
+        if !client_clock {
+            super::strip_client_time(&mut map);
+        }
         return super::parse(&name, &map).map(Parsed::Command);
     }
     if name == "FLOW.QUERY" {
@@ -233,12 +231,10 @@ pub fn parse_with_clock(
         claim_states(&mut options);
     }
     let named: Vec<(&str, &Term)> = form.positional.iter().copied().zip(positional).collect();
-    let map = with(&named, options);
-    let map = if client_clock {
-        map
-    } else {
-        super::without_client_time(&map)
-    };
+    let mut map = with(&named, options);
+    if !client_clock {
+        super::strip_client_time(&mut map);
+    }
     match form.name {
         "FLOW.POLICY.SET" => super::policy::parse_set_text(&map)
             .map(|set| Parsed::Command(FlowCommand::PolicySet(Box::new(set)))),

@@ -187,13 +187,26 @@ impl<'a> Opts<'a> {
     /// is ignored, except `return`, which only commands taking it accept;
     /// any other key is refused.
     pub fn new(command: &str, args: &'a Term, allowed: &[&str]) -> Result<Self, FlowError> {
+        Self::new_with_extra(command, args, allowed, &[])
+    }
+
+    /// As [`Self::new`], accepting keys in either `allowed` or `extra`
+    /// without allocating a combined slice.
+    pub fn new_with_extra(
+        command: &str,
+        args: &'a Term,
+        allowed: &[&str],
+        extra: &[&str],
+    ) -> Result<Self, FlowError> {
         let Term::Map(entries) = args else {
             return Err(FlowError::rejected(format!(
                 "ERR native {command} payload must be a map"
             )));
         };
         for (key, _) in entries {
-            if allowed.iter().any(|name| name.as_bytes() == key.as_slice()) {
+            if allowed.iter().any(|name| name.as_bytes() == key.as_slice())
+                || extra.iter().any(|name| name.as_bytes() == key.as_slice())
+            {
                 continue;
             }
             if key.as_slice() == b"return" {

@@ -9,9 +9,14 @@
 //! all fail, other groups are created. An independent batch decides each
 //! item alone. Ids repeat only in independent batches.
 
-use super::FlowError;
-use super::create::{self, CreateFlow};
+use std::collections::{BTreeMap, HashSet};
+
+use super::create::{
+    self, CreateFlow, MAX_PARTITION_KEY_BYTES, MAX_STATE_BYTES, MAX_TYPE_BYTES, bounded,
+};
+use super::meta::Attributes;
 use super::term::Term;
+use super::{FlowError, MAX_EXACT, MAX_FLOW_ID_BYTES, value_codec};
 use crate::commands::queue::ServiceError;
 
 /// Most items one batch takes.
@@ -117,19 +122,196 @@ pub fn parse(args: &Term) -> Result<CreateMany, FlowError> {
         parsed.push(create::parse(&Term::Map(options))?);
     }
     if !independent {
-        let mut seen: Vec<(&[u8], Option<&[u8]>)> = Vec::new();
-        for create in &parsed {
-            let key = (create.id.as_slice(), create.partition_key.as_deref());
-            if seen.contains(&key) {
-                return Err(rejected("ERR flow duplicate id in batch"));
-            }
-            seen.push(key);
-        }
+        check_unique(&parsed)?;
     }
     Ok(CreateMany {
         partition_key,
         independent,
         ok_on_success,
+        items: parsed,
+    })
+}
+
+/// One compact item to create without building intermediate [`Term`] maps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactItem {
+    /// Flow id.
+    pub id: Vec<u8>,
+    /// Per-item partition, if given.
+    pub partition_key: Option<Vec<u8>>,
+    /// Raw payload bytes, if any.
+    pub payload: Option<Vec<u8>>,
+}
+
+/// Compact `FLOW.CREATE_MANY` inputs decoded directly from the wire.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactBatch {
+    /// Flow type.
+    pub flow_type: Vec<u8>,
+    /// Initial state.
+    pub state: Vec<u8>,
+    /// Client clock reading (already stripped when client clocks are disabled).
+    pub now_ms: Option<i64>,
+    /// First eligible time.
+    pub run_at_ms: Option<i64>,
+    /// Claim priority.
+    pub priority: i64,
+    /// Items succeed or fail on their own.
+    pub independent: bool,
+    /// Reply with a single `OK` when every item succeeds.
+    pub ok_on_success: bool,
+    /// Batch-level partition key.
+    pub partition_key: Option<Vec<u8>>,
+    /// Items in request order.
+    pub items: Vec<CompactItem>,
+}
+
+fn non_neg_exact(key: &str, value: Option<i64>) -> Result<Option<u64>, FlowError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match u64::try_from(value) {
+        Ok(value) if value <= MAX_EXACT => Ok(Some(value)),
+        Ok(_) => Err(FlowError::flow(
+            key,
+            &format!("exceeds maximum {MAX_EXACT}"),
+        )),
+        Err(_) => Err(FlowError::flow(key, "must be a non-negative integer")),
+    }
+}
+
+fn check_unique(parsed: &[CreateFlow]) -> Result<(), FlowError> {
+    let mut seen: HashSet<(&[u8], Option<&[u8]>)> = HashSet::with_capacity(parsed.len());
+    for create in parsed {
+        if !seen.insert((create.id.as_slice(), create.partition_key.as_deref())) {
+            return Err(rejected("ERR flow duplicate id in batch"));
+        }
+    }
+    Ok(())
+}
+
+struct SharedCompact {
+    flow_type: Vec<u8>,
+    state: Vec<u8>,
+    now_ms: Option<u64>,
+    run_at_ms: Option<u64>,
+    priority: u8,
+    partition_key: Option<Vec<u8>>,
+}
+
+fn validate_shared(batch: &CompactBatch) -> Result<SharedCompact, FlowError> {
+    if let Some(ref key) = batch.partition_key
+        && key.is_empty()
+    {
+        return Err(FlowError::flow(
+            "partition_key",
+            "must be a non-empty string",
+        ));
+    }
+    if batch.items.is_empty() {
+        return Err(rejected("ERR flow items must be a non-empty list"));
+    }
+    if batch.items.len() > MAX_ITEMS {
+        return Err(rejected("ERR flow batch item count exceeds maximum 100000"));
+    }
+    if batch.flow_type.is_empty() {
+        return Err(FlowError::flow("type", "must be a non-empty string"));
+    }
+    bounded("type", Some(&batch.flow_type), MAX_TYPE_BYTES)?;
+    if batch.state.is_empty() {
+        return Err(FlowError::flow("state", "must be a non-empty string"));
+    }
+    bounded("state", Some(&batch.state), MAX_STATE_BYTES)?;
+    if batch.state.as_slice() == b"running" {
+        return Err(rejected(
+            "ERR flow running state is only entered by FLOW.CLAIM_DUE",
+        ));
+    }
+    let now_ms = non_neg_exact("now_ms", batch.now_ms)?;
+    let run_at_ms = non_neg_exact("run_at_ms", batch.run_at_ms)?.or(now_ms);
+    let priority = u8::try_from(batch.priority)
+        .ok()
+        .filter(|value| *value <= 2)
+        .ok_or_else(|| FlowError::flow("priority", "must be between 0 and 2"))?;
+    bounded(
+        "partition_key",
+        batch.partition_key.as_deref(),
+        MAX_PARTITION_KEY_BYTES,
+    )?;
+    Ok(SharedCompact {
+        flow_type: batch.flow_type.clone(),
+        state: batch.state.clone(),
+        now_ms,
+        run_at_ms,
+        priority,
+        partition_key: batch.partition_key.clone(),
+    })
+}
+
+fn build_compact_item(shared: &SharedCompact, item: CompactItem) -> Result<CreateFlow, FlowError> {
+    if item.id.is_empty() {
+        return Err(rejected("ERR flow id must be a non-empty string"));
+    }
+    bounded("id", Some(&item.id), MAX_FLOW_ID_BYTES)?;
+    super::schedule::reject_reserved(&item.id, &shared.flow_type)?;
+    let item_pk = match item.partition_key {
+        Some(key) if key.is_empty() => {
+            return Err(FlowError::flow(
+                "partition_key",
+                "must be a non-empty string or :global",
+            ));
+        }
+        Some(key) => {
+            bounded("partition_key", Some(&key), MAX_PARTITION_KEY_BYTES)?;
+            Some(key)
+        }
+        None => shared.partition_key.clone(),
+    };
+    super::fork::reject_reserved(&shared.flow_type, item_pk.as_deref())?;
+    Ok(CreateFlow {
+        id: item.id,
+        flow_type: shared.flow_type.clone(),
+        state: shared.state.clone(),
+        partition_key: item_pk,
+        payload: item.payload.map(value_codec::escape),
+        parent_flow_id: None,
+        root_flow_id: None,
+        correlation_id: None,
+        idempotent: false,
+        now_ms: shared.now_ms,
+        run_at_ms: shared.run_at_ms,
+        priority: shared.priority,
+        retention_ttl_ms: None,
+        max_active_ms: None,
+        history_hot_max_events: None,
+        history_max_events: None,
+        attributes: Attributes::new(),
+        state_meta: BTreeMap::new(),
+        values: BTreeMap::new(),
+        value_refs: BTreeMap::new(),
+        payload_ref: None,
+    })
+}
+
+/// Builds a [`CreateMany`] directly from a compact request without creating
+/// intermediate [`Term`] maps per item.
+///
+/// # Errors
+/// The Elixir server's refusal text for invalid options, items or duplicate
+/// ids.
+pub fn from_compact(batch: CompactBatch) -> Result<CreateMany, FlowError> {
+    let shared = validate_shared(&batch)?;
+    let mut parsed = Vec::with_capacity(batch.items.len());
+    for item in batch.items {
+        parsed.push(build_compact_item(&shared, item)?);
+    }
+    if !batch.independent {
+        check_unique(&parsed)?;
+    }
+    Ok(CreateMany {
+        partition_key: batch.partition_key,
+        independent: batch.independent,
+        ok_on_success: batch.ok_on_success,
         items: parsed,
     })
 }
