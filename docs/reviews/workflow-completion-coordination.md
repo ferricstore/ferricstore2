@@ -71058,3 +71058,64 @@ Differences from Elixir:
   stay in its Flow's slot (G11).
 - History records no payload reference, so the Flow's current one is used
   when the event held no payload.
+
+### Stops wake at once, `--version` and `--help`, daily advisories (9 Dec)
+
+Four small gaps found while releasing v0.1.5 to v0.1.7.
+
+**A stop started up to 200 ms late.** `lifeline::stopped` checked for a
+stop signal, closed standard input and a lost round every 200 ms. A leader
+sent `SIGTERM` thus began handing on up to 200 ms after the signal, which
+is most of the gap between the in-process hand-over (about 0.3 s) and the
+one between processes (about 0.6 s). Fix: the stop requests (`Requests`)
+wake the wait through a `Notify`, which keeps one wake-up while no one
+waits, so none is missed. A lost round has no wake-up of its own and is
+still checked every 200 ms (`LOST_CHECK`): that node stops with status 75
+for its supervisor to restart, and 200 ms there changes nothing.
+
+Tests (RED first, on a paused clock, so time moves only while every task
+sleeps): `lifeline::tests::a_stop_signal_ends_the_wait_at_once` and
+`closed_standard_input_ends_the_wait_at_once` waited 180 ms after the
+request before the fix and 0 after; `only_the_first_stop_signal_is_kept`.
+The paused clock is tokio's `test-util` feature on a dev-dependency edge,
+classified in `architecture/policy.toml`.
+
+**The binary had no `--version` or `--help`.** `ferricstore2 --version`
+answered "--version needs a value", as every flag took one. Fix:
+`settings::command_line` answers `--version` (`-V`) and `--help` (`-h`)
+before any setting is read, so a node that would not start still names
+itself; the usage lists every flag and its variable from `FLAGS`, so it
+cannot drift from them. The version is `env!("CARGO_PKG_VERSION")`. The
+architecture rules refused every `env!` in runtime code; they now approve
+`env!` of a `CARGO_PKG_*` constant named by a literal, fixed when the crate
+compiles, and still refuse any other name, a hint argument and
+`option_env!` (`runtime_rules::package_constants`, RED first). To keep
+`main.rs` within 400 lines, the TLS settings moved to `settings/tls.rs`
+and the number parser to `settings::number`, unchanged.
+
+Tests (RED first): the process tests `the_binary_names_its_version` and
+`the_binary_lists_its_flags_and_settings` exited 1 before; both run with a
+malformed `FERRICSTORE_NATIVE_PORT` that neither flag reads.
+`settings::tests::the_command_line_sets_settings_or_asks_for_the_version_or_usage`
+keeps "needs a value" and "unknown flag" as they were.
+
+**Nothing audited advisories between pushes.** Main's CI was red for about
+a day on the `serde_json` advisories, and the `serde` yank surfaced only in
+a release gate. `.github/workflows/advisories.yml` runs `cargo-deny check
+advisories` on main each morning and by hand.
+
+**The gate missed jobs that never got a runner** (outside this repo, in
+the parity rig's `ci-gate.sh`). On 8 Dec, GitHub cancelled the macOS job
+("not acquired by Runner"), and the gate neither reran it nor printed
+GATE-FAILED. Cause: under `pipefail`, `gh ... | grep -q ": cancelled"`
+fails whenever grep stops reading before gh has written its last line, and
+`set -e` then ended the script in the failure-log `grep` that matched
+nothing. Fix: the wait moved to `ci-gate-watch.sh`, with no pipe in a
+condition; it reruns only when every job that did not pass was cancelled,
+twice at most, never a failed or timed-out job. `ci-gate-watch.test.sh`
+drives it with a fake `gh` that writes its job lines apart; six scenarios,
+five of which failed against the old logic with exactly the 8 Dec output.
+
+Design review (done here): no wire, storage or consensus change, so no
+stress pair; one new dev-dependency feature and one narrowed architecture
+exception.

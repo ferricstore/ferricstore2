@@ -141,6 +141,8 @@ external_normal = [
 ]
 external_dev = [
   { name = "redb", version = "=4.4.0", features = ["std"], default_features = false, source = "git+https://github.com/cberner/redb?rev=7061f7e60d4573311c0636e161d417b93e9fd2b1" },
+  # The wait for a stop is tested on a paused clock (supervision::lifeline).
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "test-util"], default_features = false },
 ]
 
 [packages.wf-architecture-tests]

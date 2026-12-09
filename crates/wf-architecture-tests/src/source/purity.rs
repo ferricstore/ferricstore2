@@ -257,7 +257,18 @@ impl Inspector<'_, '_> {
             Some("format" | "vec" | "write") => self.inspect_list_macro(mac, name),
             Some("matches") => self.inspect_matches_macro(mac),
             Some("tracing") => self.inspect_event_macro(mac),
+            Some("env") => self.inspect_env_macro(mac),
             _ => {}
+        }
+    }
+
+    /// Only a Cargo package constant, named by a literal, is fixed when
+    /// the crate compiles; any other name reads the build machine.
+    fn inspect_env_macro(&mut self, mac: &syn::Macro) {
+        match syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+            Ok(name) if name.value().starts_with("CARGO_PKG_") => {}
+            Ok(_) => self.report("unreviewed runtime macro/generated code requires an audit gate"),
+            Err(_) => self.report("uninspectable approved expression macro"),
         }
     }
 

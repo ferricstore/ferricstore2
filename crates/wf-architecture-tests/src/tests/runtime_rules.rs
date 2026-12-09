@@ -1,6 +1,7 @@
 //! ADR-010 panic lints and runtime effect ownership rules.
 
 mod log_events;
+mod package_constants;
 
 use std::collections::BTreeMap;
 

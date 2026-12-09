@@ -203,3 +203,38 @@ fn a_node_whose_client_stays_exits_cleanly_once_its_grace_passed() -> TestResult
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+/// The binary's exit status and standard output, run with `arguments` and
+/// a setting it cannot read, which neither `--version` nor `--help` reads.
+fn asked(arguments: &[&str]) -> TestResult<(ExitStatus, String)> {
+    let output = Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
+        .args(arguments)
+        .env("FERRICSTORE_NATIVE_PORT", "not a port")
+        .stdin(Stdio::null())
+        .output()?;
+    Ok((output.status, String::from_utf8(output.stdout)?))
+}
+
+#[test]
+fn the_binary_names_its_version() -> TestResult {
+    let named = format!("ferricstore2 {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let (status, printed) = asked(&[flag])?;
+        assert!(status.success(), "{flag}: {status}");
+        assert_eq!(printed, named, "{flag}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_binary_lists_its_flags_and_settings() -> TestResult {
+    for flag in ["--help", "-h"] {
+        let (status, printed) = asked(&["--port", "0", flag])?;
+        assert!(status.success(), "{flag}: {status}");
+        assert!(printed.starts_with("Usage: ferricstore2 [--flag value]..."));
+        for line in ["--data-dir", "FERRICSTORE_DATA_DIR", "--version", "--help"] {
+            assert!(printed.contains(line), "{flag} misses {line}:\n{printed}");
+        }
+    }
+    Ok(())
+}

@@ -304,3 +304,22 @@ fn stop_with_stdin_is_a_switch() -> Result<(), String> {
     assert!(stop_with_stdin(&given(&[("FERRICSTORE_STOP_WITH_STDIN", "maybe")])).is_err());
     Ok(())
 }
+
+#[test]
+fn the_command_line_sets_settings_or_asks_for_the_version_or_usage() {
+    use super::{Asked, command_line};
+    let line = |arguments: &[&str]| {
+        command_line(&arguments.iter().map(|&a| a.to_owned()).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        line(&["--port", "0"]),
+        Ok(Asked::Run(vec![("FERRICSTORE_NATIVE_PORT", "0".into())]))
+    );
+    assert_eq!(line(&["--port"]), Err("--port needs a value".into()));
+    assert_eq!(line(&["--bogus", "1"]), Err("unknown flag --bogus".into()));
+    let version = format!("ferricstore2 {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(line(&["--bogus", "-V"]), Ok(Asked::Print(version)));
+    assert!(
+        matches!(line(&["--port", "-h"]), Ok(Asked::Print(usage)) if usage.contains("--peer-port"))
+    );
+}

@@ -40,6 +40,9 @@ the repository root. Normal RustSec fetching remains enabled. This location
 keeps audit writes within the workspace and changes no audit threshold.
 The wrapper requires exactly `cargo-deny 0.20.2`; missing or different versions
 fail with a setup message. It does not install tools or silently skip audits.
+`.github/workflows/advisories.yml` runs the advisory audit on main every morning
+(05:23 UTC, or by hand), so an advisory or yank published between pushes shows
+up the day it appears rather than at the next push.
 The wrapper queries installed Elixir/OTP versions with the same removed
 startup/code-path environment variables as the trusted verifier. Missing or
 different versions fail before Rust checks; no original collector runs here.

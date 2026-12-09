@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::Notify;
 
 /// Why the node stops.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,13 +26,38 @@ pub enum Stop {
     Signaled(&'static str),
 }
 
-/// Whether standard input has closed, set by a thread reading it to its
-/// end; never set when that thread cannot start. The thread is not joined:
-/// the process ends with it waiting.
-#[must_use]
-pub fn watch_stdin() -> Arc<AtomicBool> {
-    let closed = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&closed);
+/// What asked the node to stop: a stop signal, its standard input closing;
+/// each request wakes the wait for one (`stopped`) at once.
+#[derive(Debug, Default)]
+pub struct Requests {
+    signal: OnceLock<&'static str>,
+    input_closed: AtomicBool,
+    /// Holds one wake-up while no one waits, so none is missed.
+    wake: Notify,
+}
+
+impl Requests {
+    /// Keeps `name` when it is the first stop signal sent.
+    pub fn signaled(&self, name: &'static str) {
+        if self.signal.set(name).is_ok() {
+            tracing::info!("{name}: the node stops");
+            self.wake.notify_one();
+        }
+    }
+
+    /// Standard input closed.
+    pub fn input_closed(&self) {
+        tracing::info!("standard input closed: the node stops");
+        self.input_closed.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+}
+
+/// Reads standard input to its end on a thread of its own, then tells
+/// `requests` it closed; never does when that thread cannot start. The
+/// thread is not joined: the process ends with it waiting.
+pub fn watch_stdin(requests: &Arc<Requests>) {
+    let requests = Arc::clone(requests);
     // A node that cannot watch keeps running, as one not told to.
     let _watching = std::thread::Builder::new()
         .name("wf-stdin".into())
@@ -45,60 +71,55 @@ pub fn watch_stdin() -> Arc<AtomicBool> {
                     Ok(_) | Err(_) => {}
                 }
             }
-            tracing::info!("standard input closed: the node stops");
-            flag.store(true, Ordering::Release);
+            requests.input_closed();
         });
-    closed
 }
 
-/// The first stop signal the node is sent, `SIGTERM` or `SIGINT`, once it
-/// is: from here on neither ends the process, which stops as it is told.
-/// Called within a Tokio runtime with I/O on.
+/// Tells `requests` the first stop signal the node is sent, `SIGTERM` or
+/// `SIGINT`: from here on neither ends the process, which stops as it is
+/// told. Called within a Tokio runtime with I/O on.
 ///
 /// # Errors
 /// The operating system refused a signal's handler.
-pub fn watch_signals() -> Result<Arc<OnceLock<&'static str>>, String> {
-    let sent = Arc::new(OnceLock::new());
+pub fn watch_signals(requests: &Arc<Requests>) -> Result<(), String> {
     for (kind, name) in [
         (SignalKind::terminate(), "SIGTERM"),
         (SignalKind::interrupt(), "SIGINT"),
     ] {
         let signals = signal(kind).map_err(|error| format!("{name}: {error}"))?;
-        tokio::spawn(keep_first(signals, name, Arc::clone(&sent)));
+        tokio::spawn(keep(signals, name, Arc::clone(requests)));
     }
-    Ok(sent)
+    Ok(())
 }
 
-/// Keeps `name` in `first` when it is the first stop signal sent.
-async fn keep_first(mut signals: Signal, name: &'static str, first: Arc<OnceLock<&'static str>>) {
+/// Tells `requests` each `name` signal sent.
+async fn keep(mut signals: Signal, name: &'static str, requests: Arc<Requests>) {
     while signals.recv().await.is_some() {
-        if first.set(name).is_ok() {
-            tracing::info!("{name}: the node stops");
-        }
+        requests.signaled(name);
     }
 }
 
 /// Waits for the node to stop: `lost` says why once a lost round stopped
-/// it; `stdin`, when given, once standard input closed; `signals` once a
-/// signal came.
-pub async fn stopped(
-    lost: impl Fn() -> Option<String>,
-    stdin: Option<Arc<AtomicBool>>,
-    signals: Arc<OnceLock<&'static str>>,
-) -> Stop {
+/// it, checked every 200 ms as nothing wakes the wait for it; `requests`
+/// once a signal came or standard input closed, which ends the wait at
+/// once.
+pub async fn stopped(lost: impl Fn() -> Option<String>, requests: Arc<Requests>) -> Stop {
     loop {
         if let Some(reason) = lost() {
             return Stop::Lost(reason);
         }
-        if stdin
-            .as_ref()
-            .is_some_and(|closed| closed.load(Ordering::Acquire))
-        {
+        if requests.input_closed.load(Ordering::Acquire) {
             return Stop::InputClosed;
         }
-        if let Some(name) = signals.get() {
+        if let Some(name) = requests.signal.get() {
             return Stop::Signaled(name);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _woken = tokio::time::timeout(LOST_CHECK, requests.wake.notified()).await;
     }
 }
+
+/// How often the wait for a stop checks for a lost round.
+const LOST_CHECK: Duration = Duration::from_millis(200);
+
+#[cfg(test)]
+mod tests;

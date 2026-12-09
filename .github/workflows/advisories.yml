@@ -1,0 +1,41 @@
+name: Daily advisories
+
+# The per-push checks audit dependencies against the advisory database of
+# that day; a new advisory or a yanked crate published between pushes
+# would wait for the next push. This run audits main each morning, so it
+# shows up the day it is published.
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    name: cargo-deny advisories / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: 1.99.0
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Install repository-local audit tool
+        run: cargo +1.99.0 install cargo-deny --version 0.20.2 --locked --root .tools
+      - name: Audit against today's advisory database
+        run: .tools/bin/cargo-deny --locked --workspace check advisories

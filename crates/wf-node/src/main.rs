@@ -12,7 +12,8 @@
 //! standard input closes. Sent `SIGTERM` or `SIGINT`, it stops taking
 //! connections, tells its clients to go (`GOAWAY`), waits for them up to
 //! `--shutdown-grace-ms` and exits with status 0 (ADR-033); a group's
-//! leader first hands leadership on (ADR-034).
+//! leader first hands leadership on (ADR-034). `--version` and `--help`
+//! print and exit.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +29,7 @@ use wf_api_tcp::session::{ClientRules, Connections, Endpoint, InFlight, Server, 
 use wf_application::commands::flow::NodeService;
 use wf_node::composition::{Admission, QueueNode, QueueNodeConfig, Replica};
 use wf_node::configuration::{self, Cluster, Local};
-use wf_node::settings;
+use wf_node::settings::{self, Asked};
 use wf_node::supervision::health;
 use wf_node::supervision::lifeline::{self, Stop};
 
@@ -38,24 +39,18 @@ use wf_node::supervision::lifeline::{self, Stop};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The environment's settings, Elixir's names read as the node's, then the
-/// flags over them.
-fn settings(arguments: &[String]) -> Result<BTreeMap<String, String>, String> {
+/// flags' over them.
+fn settings(flags: Vec<(&str, String)>) -> Result<BTreeMap<String, String>, String> {
     let mut settings = settings::read(
         std::env::vars()
             .filter(|(name, _)| name.starts_with("FERRICSTORE_") || name == "HOSTNAME")
             .collect(),
     )?;
-    let mut pairs = arguments.iter();
-    while let Some(flag) = pairs.next() {
-        let value = pairs
-            .next()
-            .ok_or_else(|| format!("{flag} needs a value"))?;
-        let (_, name) = settings::FLAGS
-            .iter()
-            .find(|(known, _)| *known == flag)
-            .ok_or_else(|| format!("unknown flag {flag}"))?;
-        settings.insert((*name).to_owned(), value.clone());
-    }
+    settings.extend(
+        flags
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value)),
+    );
     Ok(settings)
 }
 
@@ -86,21 +81,6 @@ struct Options {
     cluster: Option<Cluster>,
 }
 
-fn number<T: std::str::FromStr>(
-    settings: &BTreeMap<String, String>,
-    name: &str,
-) -> Result<Option<T>, String> {
-    settings
-        .get(name)
-        .map(|value| {
-            value
-                .trim()
-                .parse()
-                .map_err(|_| format!("{name} needs a number, not {value:?}"))
-        })
-        .transpose()
-}
-
 fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
     let text = |name: &str| {
         settings
@@ -114,12 +94,12 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         .or_else(|| text("FERRICSTORE_NODE_NAME"))
         .or_else(|| text("HOSTNAME"))
         .unwrap_or_else(|| bind_host.clone());
-    let port = number(settings, "FERRICSTORE_NATIVE_PORT")?.unwrap_or(6388);
+    let port = settings::number(settings, "FERRICSTORE_NATIVE_PORT")?.unwrap_or(6388);
     let advertise_port = settings
         .get("FERRICSTORE_NATIVE_ADVERTISE_PORT")
         .map(|_| settings::advertised_port(settings, port))
         .transpose()?;
-    let peer_port = number(settings, "FERRICSTORE_PEER_PORT")?.unwrap_or(7388);
+    let peer_port = settings::number(settings, "FERRICSTORE_PEER_PORT")?.unwrap_or(7388);
     let client_clock = settings::boolean(
         text("FERRICSTORE_CLIENT_CLOCK").as_deref(),
         "--client-clock",
@@ -128,13 +108,14 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
     let access = settings::access(settings)?;
     let defaults = QueueNodeConfig::default();
     let config = QueueNodeConfig {
-        shards: number(settings, "FERRICSTORE_SHARDS")?.unwrap_or(defaults.shards),
-        retention_ms: number(settings, "FERRICSTORE_RETENTION_MS")?
+        shards: settings::number(settings, "FERRICSTORE_SHARDS")?.unwrap_or(defaults.shards),
+        retention_ms: settings::number(settings, "FERRICSTORE_RETENTION_MS")?
             .unwrap_or(defaults.retention_ms),
         admission: Admission {
-            new_work: number(settings, "FERRICSTORE_MAX_NEW_BACKLOG")?
+            new_work: settings::number(settings, "FERRICSTORE_MAX_NEW_BACKLOG")?
                 .unwrap_or(defaults.admission.new_work),
-            other: number(settings, "FERRICSTORE_MAX_BACKLOG")?.unwrap_or(defaults.admission.other),
+            other: settings::number(settings, "FERRICSTORE_MAX_BACKLOG")?
+                .unwrap_or(defaults.admission.other),
         },
         acl_auto_save: access.acl_auto_save,
         ..defaults
@@ -153,19 +134,20 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         port,
         advertise_port,
         peer_port,
-        health_port: number(settings, "FERRICSTORE_HEALTH_PORT")?,
-        threads: number(settings, "FERRICSTORE_THREADS")?,
+        health_port: settings::number(settings, "FERRICSTORE_HEALTH_PORT")?,
+        threads: settings::number(settings, "FERRICSTORE_THREADS")?,
         client_clock,
         stop_with_stdin,
         shutdown_grace: Duration::from_millis(
-            number(settings, "FERRICSTORE_SHUTDOWN_GRACE_MS")?.unwrap_or(2_000),
+            settings::number(settings, "FERRICSTORE_SHUTDOWN_GRACE_MS")?.unwrap_or(2_000),
         ),
         limits: settings::connections(settings)?,
         tls: settings::tls(settings)?,
         access,
         config,
-        snapshot_every: number(settings, "FERRICSTORE_SNAPSHOT_EVERY")?.unwrap_or(100_000),
-        keep_logs: number(settings, "FERRICSTORE_KEEP_LOGS")?.unwrap_or(1_000),
+        snapshot_every: settings::number(settings, "FERRICSTORE_SNAPSHOT_EVERY")?
+            .unwrap_or(100_000),
+        keep_logs: settings::number(settings, "FERRICSTORE_KEEP_LOGS")?.unwrap_or(1_000),
         cluster,
     })
 }
@@ -284,15 +266,18 @@ fn run(options: Options) -> Result<(), String> {
         tracing::info!("serving on port {port}{tls_ready}, {shards} shards");
         let service: Arc<dyn NodeService> = Arc::clone(&node) as Arc<dyn NodeService>;
         let server = Server::start(listener, secured, service, Arc::new(info));
-        let stdin = options.stop_with_stdin.then(lifeline::watch_stdin);
-        let signals = lifeline::watch_signals()?;
+        let requests = Arc::new(lifeline::Requests::default());
+        if options.stop_with_stdin {
+            lifeline::watch_stdin(&requests);
+        }
+        lifeline::watch_signals(&requests)?;
         let lost = || {
             node.poisoned().then(|| {
                 node.lost()
                     .unwrap_or_else(|| "no reason was kept".to_owned())
             })
         };
-        match lifeline::stopped(lost, stdin, signals).await {
+        match lifeline::stopped(lost, requests).await {
             Stop::Lost(reason) => Err(format!("{LOST} ({reason}); restart the node")),
             Stop::InputClosed => Ok(()),
             Stop::Signaled(_) => {
@@ -343,16 +328,27 @@ const POISONED: u8 = 75;
 /// what to do follow.
 const LOST: &str = "a replicated round was lost";
 
+/// Answers `--version` and `--help`, or runs the node as told.
+fn start(arguments: &[String]) -> Result<(), String> {
+    let flags = match settings::command_line(arguments)? {
+        Asked::Run(flags) => flags,
+        Asked::Print(text) => {
+            let mut stdout = std::io::stdout();
+            return stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(|error| error.to_string());
+        }
+    };
+    let settings = settings(flags)?;
+    settings::report_ignored(&settings);
+    wf_node::supervision::log::start(settings::log_level(&settings)?)?;
+    run(options(&settings)?)
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    match settings(&arguments)
-        .inspect(settings::report_ignored)
-        .and_then(|settings| {
-            wf_node::supervision::log::start(settings::log_level(&settings)?)?;
-            options(&settings)
-        })
-        .and_then(run)
-    {
+    match start(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             let status = if message.starts_with(LOST) {
