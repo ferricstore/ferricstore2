@@ -1,29 +1,71 @@
-//! The catalog's collections (ADR-026): a B-tree while few, as a queue's set
-//! that fills at one end and empties at the other mostly is, where a B-tree is
-//! cheaper; in full chunks once many, as a set of finished Flows growing at
-//! its end is, where chunks take about half the memory.
+//! The shard's sorted index collections (ADR-026): a sorted [`VecDeque`]
+//! while small (giving O(1) tail appends and O(1) front removals with zero
+//! B-tree leaf shifting), promoting to chunked [`Ordered`] once large so
+//! memory stays compact and middle lookups remain O(log N).
 
-use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
-use std::ops::RangeBounds;
+use std::collections::VecDeque;
+use std::ops::{Bound, RangeBounds};
 
-use super::Ordered;
+use super::{Ordered, deque_bounds};
 
-/// Members past which a collection moves to chunks.
-const MANY: usize = 1024;
-/// Members under which a collection in chunks moves back to a B-tree.
-const FEW: usize = 256;
+/// Members past which `OrderedMap` moves from a single deque to chunks.
+const MAP_MANY: usize = 256;
+/// Members under which `OrderedMap` in chunks moves back to a single deque.
+const MAP_FEW: usize = 64;
 
-/// Key-value entries in key order, B-tree while few and chunked once many.
+#[cfg(test)]
+const SET_MANY: usize = 1024;
+#[cfg(test)]
+const SET_FEW: usize = 256;
+
+/// Inserts `(key, value)` into a sorted [`VecDeque`], O(1) at either end.
+fn deque_insert<K: Ord, V>(deque: &mut VecDeque<(K, V)>, key: K, value: V) -> Option<V> {
+    if deque.back().is_none_or(|(last, _)| *last < key) {
+        deque.push_back((key, value));
+        return None;
+    }
+    if deque.front().is_some_and(|(first, _)| key < *first) {
+        deque.push_front((key, value));
+        return None;
+    }
+    match deque.binary_search_by(|(held, _)| held.cmp(&key)) {
+        Ok(at) => deque
+            .get_mut(at)
+            .map(|(_, held)| std::mem::replace(held, value)),
+        Err(at) => {
+            deque.insert(at, (key, value));
+            None
+        }
+    }
+}
+
+/// Removes `key` from a sorted [`VecDeque`], O(1) at either end.
+fn deque_remove<K: Ord, V>(deque: &mut VecDeque<(K, V)>, key: &K) -> Option<V> {
+    let removed = if deque.front().is_some_and(|(first, _)| first == key) {
+        deque.pop_front().map(|(_, value)| value)
+    } else if deque.back().is_some_and(|(last, _)| last == key) {
+        deque.pop_back().map(|(_, value)| value)
+    } else {
+        let at = deque.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
+        deque.remove(at).map(|(_, value)| value)
+    };
+    if deque.is_empty() && deque.capacity() > 64 {
+        deque.shrink_to(16);
+    }
+    removed
+}
+
+/// Key-value entries in key order: sorted deque while few, chunked once many.
 pub(in super::super) enum OrderedMap<K, V> {
-    Few(BTreeMap<K, V>),
+    Few(VecDeque<(K, V)>),
     Many(Ordered<K, V>),
 }
 
 impl<K, V> Default for OrderedMap<K, V> {
     fn default() -> Self {
-        Self::Few(BTreeMap::new())
+        Self::Few(VecDeque::new())
     }
 }
 
@@ -31,10 +73,10 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
     /// Stores `value` under `key`, returning any previous value.
     pub(in super::super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         match self {
-            Self::Few(map) => {
-                let replaced = map.insert(key, value);
-                if map.len() > MANY {
-                    let entries = std::mem::take(map).into_iter();
+            Self::Few(deque) => {
+                let replaced = deque_insert(deque, key, value);
+                if deque.len() > MAP_MANY {
+                    let entries = std::mem::take(deque);
                     *self = Self::Many(Ordered::from_sorted(entries));
                 }
                 replaced
@@ -46,10 +88,10 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
     /// Takes the entry under `key` out.
     pub(in super::super) fn remove(&mut self, key: &K) -> Option<V> {
         match self {
-            Self::Few(map) => map.remove(key),
+            Self::Few(deque) => deque_remove(deque, key),
             Self::Many(chunks) => {
                 let removed = chunks.remove(key);
-                if chunks.len() < FEW {
+                if chunks.len() < MAP_FEW {
                     let entries = std::mem::take(chunks).into_entries();
                     *self = Self::Few(entries.collect());
                 }
@@ -60,13 +102,20 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
 
     pub(in super::super) fn len(&self) -> usize {
         match self {
-            Self::Few(map) => map.len(),
+            Self::Few(deque) => deque.len(),
             Self::Many(chunks) => chunks.len(),
         }
     }
 
     pub(in super::super) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(in super::super) fn first_key_value(&self) -> Option<(&K, &V)> {
+        match self {
+            Self::Few(deque) => deque.front().map(|(key, value)| (key, value)),
+            Self::Many(chunks) => chunks.first_key_value(),
+        }
     }
 
     /// Fills its chunks after a restore added members out of order.
@@ -78,7 +127,7 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
 
     pub(in super::super) fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         match self {
-            Self::Few(map) => Walk::Few(map.iter()),
+            Self::Few(deque) => Walk::Few(deque.iter().map(|(key, value)| (key, value))),
             Self::Many(chunks) => Walk::Many(chunks.iter()),
         }
     }
@@ -88,7 +137,23 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
         range: R,
     ) -> impl DoubleEndedIterator<Item = (&K, &V)> {
         match self {
-            Self::Few(map) => Walk::Few(map.range(range)),
+            Self::Few(deque) => {
+                let start = range.start_bound().cloned();
+                let end = range.end_bound().cloned();
+                let empty = match (&start, &end) {
+                    (
+                        Bound::Included(low) | Bound::Excluded(low),
+                        Bound::Included(high) | Bound::Excluded(high),
+                    ) => low > high,
+                    _ => false,
+                };
+                let bounds = if empty {
+                    0..0
+                } else {
+                    deque_bounds(deque, &start, &end)
+                };
+                Walk::Few(deque.range(bounds).map(|(key, value)| (key, value)))
+            }
             Self::Many(chunks) => Walk::Many(chunks.range(range)),
         }
     }
@@ -115,7 +180,7 @@ impl<K: Ord + Clone> Set<K> {
         match self {
             Self::Few(set) => {
                 let added = set.insert(key);
-                if set.len() > MANY {
+                if set.len() > SET_MANY {
                     let keys = std::mem::take(set).into_iter().map(|key| (key, ()));
                     *self = Self::Many(Ordered::from_sorted(keys));
                 }
@@ -131,7 +196,7 @@ impl<K: Ord + Clone> Set<K> {
             Self::Few(set) => set.remove(key),
             Self::Many(chunks) => {
                 let removed = chunks.remove(key).is_some();
-                if chunks.len() < FEW {
+                if chunks.len() < SET_FEW {
                     *self = Self::Few(std::mem::take(chunks).into_keys().collect());
                 }
                 removed

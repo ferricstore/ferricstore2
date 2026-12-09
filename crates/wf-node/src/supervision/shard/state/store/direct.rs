@@ -60,6 +60,7 @@ pub(super) struct OldIndex {
     pub(super) queue: Option<(QueueKey, (u64, u64))>,
     pub(super) type_id: u32,
     pub(super) state_id: u32,
+    pub(super) part_id: u32,
     pub(super) updated: u64,
     pub(super) sequence: u64,
     pub(super) deadline: Option<(u64, u64)>,
@@ -71,6 +72,7 @@ pub(super) fn capture_old(entry: &Entry, retention_ms: u64) -> OldIndex {
         queue: ShardState::queue_slot(entry),
         type_id: entry.type_id,
         state_id: entry.state_id,
+        part_id: entry.part_id,
         updated: entry.record.updated_at().get(),
         sequence: entry.sequence,
         deadline: ShardState::deadline_slot(entry),
@@ -126,6 +128,7 @@ impl ShardState {
         }
         let type_id = self.names.id(record.workflow_type()).unwrap_or(u32::MAX);
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
+        let part_id = self.partitions.id(&args.partition);
         let sequence = self.sequence();
         let key = flow_key(args.partition, args.id);
         let mut entry = Box::new(Entry {
@@ -134,6 +137,7 @@ impl ShardState {
             priority: args.priority,
             type_id,
             state_id,
+            part_id,
             sequence,
             meta: None,
             history: History::default(),
@@ -168,7 +172,7 @@ impl ShardState {
         let needs_place = stored.record.payload().is_some_and(|v| v.len() > 64 * 1024);
         catalog_insert_in(
             &mut self.catalog,
-            (type_id, state_id),
+            (type_id, state_id, part_id),
             &key,
             (updated, sequence),
         );
@@ -282,8 +286,7 @@ impl ShardState {
         }
         catalog_remove_in(
             &mut self.catalog,
-            (old.type_id, old.state_id),
-            &key.0,
+            (old.type_id, old.state_id, old.part_id),
             (old.updated, old.sequence),
         );
         entry.state_id = STATE_RUNNING;
@@ -318,7 +321,7 @@ impl ShardState {
         }
         catalog_insert_in(
             &mut self.catalog,
-            (entry.type_id, STATE_RUNNING),
+            (entry.type_id, STATE_RUNNING, entry.part_id),
             key,
             (args.now, entry.sequence),
         );

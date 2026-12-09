@@ -141,9 +141,8 @@ impl ShardState {
         let keys: Vec<Key> = self
             .catalog
             .iter()
-            .filter(|((t, _), _)| *t == type_id)
-            .flat_map(|(_, partitions)| partitions.values())
-            .flat_map(|members| members.iter().map(|(_, key)| key.clone()))
+            .filter(|((t, _, _), _)| *t == type_id)
+            .flat_map(|(_, members)| members.iter().map(|(_, key)| key.clone()))
             .collect();
         keys.iter().filter_map(|key| self.stored(key)).collect()
     }

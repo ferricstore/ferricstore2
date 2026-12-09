@@ -329,7 +329,7 @@ impl ShardState {
         let key = flow_key(partition.clone(), id.to_vec());
         match self.records.get(&key)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => entry.record.value(slot).cloned(),
-            Placed::Cold(stub) => self.load(stub).ok()?.record.value(slot).cloned(),
+            Placed::Cold(stub) => self.load(partition, stub).ok()?.record.value(slot).cloned(),
         }
     }
 }

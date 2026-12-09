@@ -108,8 +108,7 @@ impl ShardState {
         }
         catalog_remove_in(
             &mut self.catalog,
-            (old.type_id, old.state_id),
-            &key.0,
+            (old.type_id, old.state_id, old.part_id),
             (old.updated, old.sequence),
         );
         if let Some(slot) = old.removal {
@@ -132,7 +131,7 @@ impl ShardState {
         );
         catalog_insert_in(
             &mut self.catalog,
-            (entry.type_id, STATE_COMPLETED),
+            (entry.type_id, STATE_COMPLETED, entry.part_id),
             &key,
             (args.now, entry.sequence),
         );

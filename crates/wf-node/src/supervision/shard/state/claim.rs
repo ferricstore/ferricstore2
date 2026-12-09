@@ -47,7 +47,7 @@ pub(crate) struct Peeked {
 /// A Flow a claim may take: its key, interned state id, fence and priority.
 pub(super) type Candidate = (Key, u32, u64, u8);
 
-pub(super) type Due = std::collections::BTreeMap<(u64, u64), Key>;
+pub(super) type Due = super::ordered::OrderedMap<(u64, u64), Key>;
 
 impl ShardState {
     /// Claims up to `limit` Flows in Elixir's order; returns them and the

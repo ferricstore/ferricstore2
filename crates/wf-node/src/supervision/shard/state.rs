@@ -58,7 +58,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use cold::names::{Names, STATE_RUNNING};
+use cold::names::{Names, Partitions, STATE_RUNNING};
 use events::History;
 use wf_application::commands::flow::{governance::Kind, policy::Installed, record::FlowMeta};
 use wf_application::commands::queue::{MAX_FLOW_ID_BYTES, Partition, ServiceError};
@@ -76,6 +76,7 @@ struct Entry {
     priority: u8,
     type_id: u32,
     state_id: u32,
+    part_id: u32,
     sequence: u64,
     /// Fields beyond the lifecycle record; `None` for a Flow made by the
     /// queue fast path, which has the defaults (ADR-014).
@@ -98,10 +99,12 @@ pub(crate) struct ShardState {
     /// apart from those in memory (ADR-025).
     records: records::Table,
     /// Due time and creation sequence to record key, per queue.
-    queues: Map<QueueKey, BTreeMap<(u64, u64), Key>>,
+    queues: Map<QueueKey, claim::Due>,
     /// Interned type and state names shared by hot entries, stubs, queues,
     /// and catalog keys.
     names: Names,
+    /// Interned partitions for integer-keyed catalog buckets.
+    partitions: Partitions,
     /// Removal time and creation sequence to key, for terminal records,
     /// in full chunks (ADR-026).
     expiries: ordered::Ordered<(u64, u64), Key>,
@@ -168,6 +171,7 @@ impl ShardState {
             records: records::Table::default(),
             queues: Map::default(),
             names: Names::default(),
+            partitions: Partitions::default(),
             expiries: ordered::Ordered::default(),
             retention_ms,
             next_sequence: 0,

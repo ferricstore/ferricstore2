@@ -205,15 +205,19 @@ impl ShardState {
     /// The keys of `group`'s runs on this shard, at most
     /// [`fork::MAX_GROUP_RUNS`].
     fn group_keys(&self, group: &Group, partition: &Partition) -> Vec<Key> {
+        let Some(target_part) = self.partitions.lookup(partition) else {
+            return Vec::new();
+        };
         self.catalog
             .iter()
-            .filter(|((type_id, _), _)| {
-                self.names
-                    .name(*type_id)
-                    .is_some_and(|flow_type| group.holds(flow_type))
+            .filter(|((type_id, _, part_id), _)| {
+                *part_id == target_part
+                    && self
+                        .names
+                        .name(*type_id)
+                        .is_some_and(|flow_type| group.holds(flow_type))
             })
-            .filter_map(|(_, partitions)| partitions.get(partition))
-            .flat_map(|members| members.iter().map(|(_, key)| key.clone()))
+            .flat_map(|(_, members)| members.iter().map(|(_, key)| key.clone()))
             .take(fork::MAX_GROUP_RUNS)
             .collect()
     }

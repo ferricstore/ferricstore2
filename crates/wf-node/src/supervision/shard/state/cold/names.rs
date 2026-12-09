@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use wf_application::commands::queue::Partition;
+
 use super::super::Map;
 
 /// Built-in state ids pre-interned at fixed numbers so hot transitions avoid
@@ -81,6 +83,37 @@ impl Names {
     /// The name numbered `id`.
     pub(in super::super) fn name(&self, id: u32) -> Option<&Arc<[u8]>> {
         self.names.get(usize::try_from(id).ok()?)
+    }
+}
+
+/// Interned shard partitions numbered by `u32` so catalog keys compare and
+/// hash integers instead of hashing partition bytes on every transition.
+#[derive(Default)]
+pub(in super::super) struct Partitions {
+    ids: Map<Partition, u32>,
+    partitions: Vec<Partition>,
+}
+
+impl Partitions {
+    /// The number of `partition`, interning it when new.
+    pub(in super::super) fn id(&mut self, partition: &Partition) -> u32 {
+        if let Some(&id) = self.ids.get(partition) {
+            return id;
+        }
+        let id = u32::try_from(self.partitions.len()).unwrap_or(u32::MAX);
+        self.partitions.push(partition.clone());
+        self.ids.insert(partition.clone(), id);
+        id
+    }
+
+    /// The number of `partition` if already interned, without mutating.
+    pub(in super::super) fn lookup(&self, partition: &Partition) -> Option<u32> {
+        self.ids.get(partition).copied()
+    }
+
+    /// The partition numbered `id`.
+    pub(in super::super) fn get(&self, id: u32) -> Option<&Partition> {
+        self.partitions.get(usize::try_from(id).ok()?)
     }
 }
 

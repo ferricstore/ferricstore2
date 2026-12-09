@@ -5,9 +5,9 @@
 //! It plays the part of Elixir's per-state index sorted sets. Every stored
 //! Flow is in it, kept in step by [`ShardState::index`] and
 //! [`ShardState::unindex`], so it is rebuilt with the records on replay and
-//! from snapshots. Entries are keyed by `(updated_at, sequence)` so B-tree
-//! and chunk searches compare only integers with zero `Arc` derefs or byte
-//! comparisons.
+//! from snapshots. Buckets are keyed by interned `(type_id, state_id, part_id)`
+//! integers and entries by `(updated_at, sequence)` so hot transitions hash
+//! only integers with zero `Partition` hashing, `Arc` derefs, or byte compares.
 
 use super::Map;
 use super::cold::names::STATE_RUNNING;
@@ -22,46 +22,33 @@ use super::{Entry, Key, ShardState};
 /// One partition's Flows of a type and state, by update time and shard
 /// sequence. Members are added near the end, so chunks stay full (ADR-026).
 pub(super) type Members = OrderedMap<(u64, u64), Key>;
-/// Interned `(type_id, state_id)` then partition, to the Flows there.
-pub(super) type Catalog = Map<(u32, u32), Map<Partition, Members>>;
+/// Interned `(type_id, state_id, part_id)` to the Flows there.
+pub(super) type Catalog = Map<(u32, u32, u32), Members>;
 
 static NO_ATTRIBUTES: Attributes = Attributes::new();
 
-/// Inserts `key` at `(updated, sequence)` under `(type_id, state_id, partition)`.
+/// Inserts `key` at `(updated, sequence)` under `(type_id, state_id, part_id)`.
 pub(super) fn catalog_insert_in(
     catalog: &mut Catalog,
-    (type_id, state_id): (u32, u32),
+    bucket: (u32, u32, u32),
     key: &Key,
     (updated, sequence): (u64, u64),
 ) {
-    if let Some(members) = catalog
-        .get_mut(&(type_id, state_id))
-        .and_then(|partitions| partitions.get_mut(&key.0))
-    {
-        members.insert((updated, sequence), key.clone());
-        return;
-    }
     catalog
-        .entry((type_id, state_id))
-        .or_default()
-        .entry(key.0.clone())
+        .entry(bucket)
         .or_default()
         .insert((updated, sequence), key.clone());
 }
 
-/// Removes `(updated, sequence)` under `(type_id, state_id, partition)`;
+/// Removes `(updated, sequence)` under `(type_id, state_id, part_id)`;
 /// empty inner maps stay transiently to avoid churn and are pruned on
 /// snapshot/export.
 pub(super) fn catalog_remove_in(
     catalog: &mut Catalog,
-    (type_id, state_id): (u32, u32),
-    partition: &Partition,
+    bucket: (u32, u32, u32),
     (updated, sequence): (u64, u64),
 ) {
-    if let Some(members) = catalog
-        .get_mut(&(type_id, state_id))
-        .and_then(|partitions| partitions.get_mut(partition))
-    {
+    if let Some(members) = catalog.get_mut(&bucket) {
         members.remove(&(updated, sequence));
     }
 }
@@ -70,7 +57,7 @@ impl ShardState {
     pub(super) fn catalog_insert(&mut self, key: &Key, entry: &Entry) {
         catalog_insert_in(
             &mut self.catalog,
-            (entry.type_id, entry.state_id),
+            (entry.type_id, entry.state_id, entry.part_id),
             key,
             (entry.record.updated_at().get(), entry.sequence),
         );
@@ -83,19 +70,19 @@ impl ShardState {
         key: &Key,
         (updated, sequence): (u64, u64),
     ) {
+        let part_id = self.partitions.id(&key.0);
         catalog_insert_in(
             &mut self.catalog,
-            (type_id, state_id),
+            (type_id, state_id, part_id),
             key,
             (updated, sequence),
         );
     }
 
-    pub(super) fn catalog_remove(&mut self, key: &Key, entry: &Entry) {
+    pub(super) fn catalog_remove(&mut self, entry: &Entry) {
         catalog_remove_in(
             &mut self.catalog,
-            (entry.type_id, entry.state_id),
-            &key.0,
+            (entry.type_id, entry.state_id, entry.part_id),
             (entry.record.updated_at().get(), entry.sequence),
         );
     }
@@ -108,12 +95,13 @@ impl ShardState {
         partition: &Partition,
         (updated, sequence): (u64, u64),
     ) {
-        catalog_remove_in(
-            &mut self.catalog,
-            (type_id, state_id),
-            partition,
-            (updated, sequence),
-        );
+        if let Some(part_id) = self.partitions.lookup(partition) {
+            catalog_remove_in(
+                &mut self.catalog,
+                (type_id, state_id, part_id),
+                (updated, sequence),
+            );
+        }
     }
 
     /// The Flows `read` visits: its type's non-empty states and partitions in
@@ -126,17 +114,17 @@ impl ShardState {
         let wanted = read.states();
         self.catalog
             .iter()
-            .filter(move |((t, _), _)| type_id == Some(*t))
-            .filter_map(move |((_, state_id), partitions)| {
-                let state = self.names.name(*state_id)?.as_ref();
-                let allowed = wanted.as_ref().is_none_or(|wanted| wanted.contains(&state));
-                allowed.then_some((*state_id, state, partitions))
-            })
-            .flat_map(move |(state_id, state, partitions)| {
-                partitions
-                    .iter()
-                    .filter(|(partition, members)| !members.is_empty() && read.covers(partition))
-                    .map(move |(partition, members)| (state_id, state, partition, members))
+            .filter_map(move |(&(t, state_id, part_id), members)| {
+                if type_id != Some(t) || members.is_empty() {
+                    return None;
+                }
+                let state = self.names.name(state_id)?.as_ref();
+                if !wanted.as_ref().is_none_or(|wanted| wanted.contains(&state)) {
+                    return None;
+                }
+                let partition = self.partitions.get(part_id)?;
+                read.covers(partition)
+                    .then_some((state_id, state, partition, members))
             })
     }
 
@@ -144,9 +132,11 @@ impl ShardState {
     /// which a restore added to out of order (ADR-026).
     pub(crate) fn pack_indexes(&mut self) {
         self.expiries.pack();
-        let sets = self.catalog.values_mut().flat_map(Map::values_mut);
-        for members in sets {
+        for members in self.catalog.values_mut() {
             members.pack();
+        }
+        for due in self.queues.values_mut() {
+            due.pack();
         }
     }
 

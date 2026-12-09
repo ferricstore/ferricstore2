@@ -2,10 +2,9 @@
 //! the FIFO lanes and catalog beside them (ADR-011, ADR-013, ADR-014 steps
 //! 9b and 11).
 
-use std::collections::BTreeMap;
-
 use wf_domain::workflow::WorkflowStatus;
 
+use super::claim::Due;
 use super::cold::names::STATE_RUNNING;
 use super::{Entry, Key, Map, QueueKey, ShardState};
 
@@ -36,7 +35,7 @@ pub(super) fn count_queue(
 
 /// Inserts `(slot, key)` into `queues[queue]` and increments counters.
 pub(super) fn queue_insert_in(
-    queues: &mut Map<QueueKey, BTreeMap<(u64, u64), Key>>,
+    queues: &mut Map<QueueKey, Due>,
     counters: &mut (&mut u64, &mut [u64; 3], &mut u64),
     queue: QueueKey,
     slot: (u64, u64),
@@ -50,7 +49,7 @@ pub(super) fn queue_insert_in(
 /// inner maps stay allocated transiently to avoid alloc/free oscillation and
 /// are pruned on snapshot/export.
 pub(super) fn queue_remove_in(
-    queues: &mut Map<QueueKey, BTreeMap<(u64, u64), Key>>,
+    queues: &mut Map<QueueKey, Due>,
     counters: &mut (&mut u64, &mut [u64; 3], &mut u64),
     queue: QueueKey,
     slot: (u64, u64),
@@ -101,7 +100,7 @@ impl ShardState {
     }
 
     pub(super) fn unindex(&mut self, key: &Key, entry: &Entry) {
-        self.catalog_remove(key, entry);
+        self.catalog_remove(entry);
         self.lane_remove(key, entry);
         if let Some((queue, slot)) = Self::queue_slot(entry) {
             queue_remove_in(
@@ -121,9 +120,6 @@ impl ShardState {
     /// Drops empty inner maps left by transient queue drains.
     pub(super) fn prune_empty_indexes(&mut self) {
         self.queues.retain(|_, due| !due.is_empty());
-        self.catalog.retain(|_, partitions| {
-            partitions.retain(|_, members| !members.is_empty());
-            !partitions.is_empty()
-        });
+        self.catalog.retain(|_, members| !members.is_empty());
     }
 }

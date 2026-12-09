@@ -132,6 +132,9 @@ impl ShardState {
     /// The catalog sets of `partition` in the types and states the query
     /// fixes.
     fn query_sets(&self, query: &Query, partition: &Partition) -> Vec<&Members> {
+        let Some(target_part) = self.partitions.lookup(partition) else {
+            return Vec::new();
+        };
         let types = query.only(&Field::Type);
         let states = query.only(&Field::State);
         let allowed = |wanted: Option<&Vec<&[u8]>>, value: &[u8]| {
@@ -139,15 +142,14 @@ impl ShardState {
         };
         self.catalog
             .iter()
-            .filter_map(|((type_id, state_id), by_partition)| {
-                let flow_type = self.names.name(*type_id)?.as_ref();
-                let state = self.names.name(*state_id)?.as_ref();
-                if !allowed(types.as_ref(), flow_type) || !allowed(states.as_ref(), state) {
+            .filter_map(|(&(type_id, state_id, part_id), members)| {
+                if part_id != target_part || members.is_empty() {
                     return None;
                 }
-                by_partition
-                    .get(partition)
-                    .filter(|members| !members.is_empty())
+                let flow_type = self.names.name(type_id)?.as_ref();
+                let state = self.names.name(state_id)?.as_ref();
+                (allowed(types.as_ref(), flow_type) && allowed(states.as_ref(), state))
+                    .then_some(members)
             })
             .collect()
     }

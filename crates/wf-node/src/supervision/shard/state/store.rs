@@ -220,12 +220,14 @@ impl ShardState {
             placed::carry(&mut boxed, held, || self.defaults());
             (boxed, Some(before))
         } else {
+            let part_id = self.partitions.id(&key.0);
             let entry = Entry {
                 key: key.clone(),
                 record,
                 priority,
                 type_id,
                 state_id,
+                part_id,
                 sequence: 0,
                 meta,
                 history: History::default(),
@@ -334,6 +336,7 @@ impl ShardState {
         };
         let type_id = self.names.id(record.workflow_type()).unwrap_or(u32::MAX);
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
+        let part_id = self.partitions.id(&key.0);
         self.insert(
             key.clone(),
             Box::new(Entry {
@@ -342,6 +345,7 @@ impl ShardState {
                 priority,
                 type_id,
                 state_id,
+                part_id,
                 sequence,
                 meta,
                 history: events,

@@ -205,8 +205,12 @@ pub(super) fn image_parts(bytes: &[u8]) -> Option<(image::Restored, History)> {
 }
 
 /// The Flow a cold image holds, with the creation `sequence` and interned
-/// `(type_id, state_id)` its stub kept.
-fn decode(bytes: &[u8], sequence: u64, (type_id, state_id): (u32, u32)) -> Option<Box<Entry>> {
+/// `(type_id, state_id, part_id)` its stub kept.
+fn decode(
+    bytes: &[u8],
+    sequence: u64,
+    (type_id, state_id, part_id): (u32, u32, u32),
+) -> Option<Box<Entry>> {
     let (restored, history) = image_parts(bytes)?;
     let key = super::flow_key(restored.partition, restored.id);
     Some(Box::new(Entry {
@@ -215,6 +219,7 @@ fn decode(bytes: &[u8], sequence: u64, (type_id, state_id): (u32, u32)) -> Optio
         priority: restored.priority,
         type_id,
         state_id,
+        part_id,
         sequence,
         meta: restored.meta.map(Box::new),
         history,
@@ -266,7 +271,7 @@ impl ShardState {
     pub(super) fn seen(&self, key: &Parts) -> Option<Seen<'_>> {
         match self.records.get(key)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Some(Seen::Here(entry)),
-            Placed::Cold(stub) => self.load(stub).ok().map(Seen::Loaded),
+            Placed::Cold(stub) => self.load(&key.0, stub).ok().map(Seen::Loaded),
         }
     }
 
@@ -275,12 +280,16 @@ impl ShardState {
         let (stored, slot) = self.records.get_key_value(key)?;
         let seen = match slot {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Seen::Here(entry),
-            Placed::Cold(stub) => Seen::Loaded(self.load(stub).ok()?),
+            Placed::Cold(stub) => Seen::Loaded(self.load(&stored.0, stub).ok()?),
         };
         Some((stored, seen))
     }
 
-    pub(super) fn load(&self, stub: &Stub) -> Result<Box<Entry>, ServiceError> {
+    pub(super) fn load(
+        &self,
+        partition: &wf_application::commands::queue::Partition,
+        stub: &Stub,
+    ) -> Result<Box<Entry>, ServiceError> {
         let unreadable = |why: &dyn std::fmt::Display| {
             tracing::warn!("a Flow on disk could not be read: {why}");
             ServiceError::Unavailable
@@ -290,7 +299,8 @@ impl ShardState {
             .store
             .read(stub.location())
             .map_err(|error| unreadable(&error))?;
-        decode(&bytes, stub.sequence, (stub.flow_type, stub.state))
+        let part_id = self.partitions.lookup(partition).unwrap_or(u32::MAX);
+        decode(&bytes, stub.sequence, (stub.flow_type, stub.state, part_id))
             .ok_or_else(|| unreadable(&"its image did not decode"))
     }
 
@@ -303,7 +313,7 @@ impl ShardState {
             return Ok(());
         };
         let stored = stored.clone();
-        let entry = self.load(stub)?;
+        let entry = self.load(&stored.0, stub)?;
         self.records.put_warm(stored, entry);
         Ok(())
     }
@@ -324,7 +334,7 @@ impl ShardState {
             Slot::Cold(stub) => {
                 // Callers load first; a read failing now drops the Flow's
                 // indexes rather than leaving them on no slot.
-                let loaded = self.load(&stub).ok();
+                let loaded = self.load(&stored.0, &stub).ok();
                 if loaded.is_none() {
                     self.unindex_stub(&stored, &stub);
                 }

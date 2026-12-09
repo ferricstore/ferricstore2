@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use super::{CHUNK, Ordered, Set};
+use super::{CHUNK, Ordered, OrderedMap, Set};
 
 /// A small deterministic generator, so a failure repeats.
 struct Steps(u64);
@@ -162,4 +162,44 @@ fn a_set_moves_to_chunks_when_many_and_back_when_few() {
     assert_eq!(set.len(), 200);
     assert!(set.iter().rev().eq(model.iter().rev()));
     assert!(!set.remove(&u64::MAX));
+}
+
+/// `OrderedMap` behaves identically to `BTreeMap` across `Few` (`VecDeque`)
+/// and `Many` (chunked) transitions, including front-drains and ranges.
+#[test]
+fn ordered_map_matches_btreemap_through_transitions() {
+    let mut map = OrderedMap::default();
+    let mut model = BTreeMap::new();
+    let mut steps = Steps(19);
+    for round in 0..8_000_u64 {
+        let key = steps.next(1_500);
+        if steps.next(3) == 0 {
+            assert_eq!(map.remove(&key), model.remove(&key), "round {round}");
+        } else {
+            assert_eq!(
+                map.insert(key, round),
+                model.insert(key, round),
+                "round {round}"
+            );
+        }
+        assert_eq!(map.first_key_value(), model.first_key_value());
+    }
+    assert!(matches!(map, OrderedMap::Many(_)));
+    assert!(map.iter().eq(model.iter()));
+    assert!(map.iter().rev().eq(model.iter().rev()));
+    assert!(map.range(200..900).eq(model.range(200..900)));
+    assert!(map.range(200..900).rev().eq(model.range(200..900).rev()));
+    assert_eq!(
+        map.range((Bound::Included(900), Bound::Excluded(200)))
+            .count(),
+        0
+    );
+    // Drain from the front all the way back through `Few` to empty.
+    let keys: Vec<u64> = model.keys().copied().collect();
+    for key in keys {
+        assert_eq!(map.remove(&key), model.remove(&key));
+    }
+    assert!(matches!(map, OrderedMap::Few(_)));
+    assert!(map.is_empty());
+    assert_eq!(map.first_key_value(), None);
 }

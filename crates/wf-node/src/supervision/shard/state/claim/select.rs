@@ -79,14 +79,16 @@ pub(super) fn next_due(
     request: &ClaimFlows,
     partitions: Option<&[Partition]>,
 ) -> Option<u64> {
-    let mut later = due.range((now.saturating_add(1), 0)..);
-    let first = later.clone().next().map(|((at, _), _)| *at)?;
-    let allowed = later
-        .by_ref()
-        .take(DUE_SCAN)
-        .find(|(_, key)| request.allows(partitions, &key.0))
-        .map(|((at, _), _)| *at);
-    Some(allowed.unwrap_or(first))
+    let mut first: Option<u64> = None;
+    for ((at, _), key) in due.range((now.saturating_add(1), 0)..).take(DUE_SCAN) {
+        if first.is_none() {
+            first = Some(*at);
+        }
+        if request.allows(partitions, &key.0) {
+            return Some(*at);
+        }
+    }
+    first
 }
 
 /// Reclaimed before due Flows: `ceil(limit * ratio / 100)`, at least one.
