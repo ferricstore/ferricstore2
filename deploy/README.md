@@ -16,11 +16,14 @@ and publishes the GitHub release with one archive a platform,
 Releases are marked pre-release while the README says the node is incomplete.
 
 ```sh
-curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.7/ferricstore2-v0.1.7-linux-x64.tar.gz
-curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.7/SHA256SUMS
+curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.8/ferricstore2-v0.1.8-linux-x64.tar.gz
+curl -LO https://github.com/ferricstore/ferricstore2/releases/download/v0.1.8/SHA256SUMS
 grep linux-x64 SHA256SUMS | shasum -a 256 -c
-tar -xzf ferricstore2-v0.1.7-linux-x64.tar.gz
+tar -xzf ferricstore2-v0.1.8-linux-x64.tar.gz
+./ferricstore2-v0.1.8-linux-x64/ferricstore2 --version
 ```
+
+`ferricstore2 --help` lists every flag and the variable it overrides.
 
 To rebuild an existing tag, run the workflow by hand with that tag.
 
