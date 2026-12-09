@@ -23,6 +23,7 @@ use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 use wf_domain::workflow::WorkflowRecord;
 
 use super::super::super::waiters::Arrival;
+use super::records::SlotId;
 use super::{Entry, Key, QueueKey, RUNNING, ShardState};
 
 /// Lanes by type and logical state, then partition: members as
@@ -248,13 +249,13 @@ impl ShardState {
 
     /// The heads of `queue`'s lanes a claim may take now, with their due
     /// slots; `None` when `queue` is not a FIFO state.
-    pub(super) fn lane_heads<'a>(
-        &'a self,
+    pub(super) fn lane_heads(
+        &self,
         queue: QueueKey,
         now: u64,
         request: &ClaimFlows,
         partitions: Option<&[Partition]>,
-    ) -> Option<Vec<((u64, u64), &'a Key)>> {
+    ) -> Option<Vec<((u64, u64), SlotId)>> {
         if self.policies.is_empty() {
             return None;
         }
@@ -272,7 +273,10 @@ impl ShardState {
             let Some((_, _, head)) = members.first() else {
                 continue;
             };
-            let Some((key, entry)) = self.hot_kv(head) else {
+            let Some(slot_id) = self.records.hot_slot_key(head) else {
+                continue;
+            };
+            let Some(entry) = self.records.slot(slot_id) else {
                 continue;
             };
             let waiting = entry.state_id == queue.state_id
@@ -280,7 +284,7 @@ impl ShardState {
                 && entry.priority == queue.priority;
             match entry.record.next_run_at() {
                 Some(due) if waiting && due.get() <= now => {
-                    heads.push(((due.get(), entry.sequence), key));
+                    heads.push(((due.get(), entry.sequence), slot_id));
                 }
                 _ => {}
             }

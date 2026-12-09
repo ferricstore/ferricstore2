@@ -203,3 +203,42 @@ fn ordered_map_matches_btreemap_through_transitions() {
     assert!(map.is_empty());
     assert_eq!(map.first_key_value(), None);
 }
+
+/// Out-of-order completions within the same millisecond (high-concurrency
+/// `(updated_at, creation_seq)` pattern) stay compact and match `BTreeMap`,
+/// and `replace` updates existing keys in place without inserting absent ones.
+#[test]
+fn same_millisecond_out_of_order_inserts_match_btreemap_and_stay_compact() {
+    let mut ordered = Ordered::default();
+    let mut model = BTreeMap::new();
+    let mut steps = Steps(42);
+    for ms in 0_u64..50 {
+        for _ in 0..200 {
+            let seq = steps.next(1_000_000);
+            let key = (ms, seq);
+            assert_eq!(ordered.insert(key, seq), model.insert(key, seq));
+        }
+    }
+    assert!(ordered.iter().eq(model.iter()));
+    assert!(ordered.iter().rev().eq(model.iter().rev()));
+    assert_eq!(ordered.first_key_value(), model.first_key_value());
+    assert!(
+        ordered.chunk_count() * CHUNK * 3 < ordered.len() * 4,
+        "{} chunks for {} entries",
+        ordered.chunk_count(),
+        ordered.len()
+    );
+    // Replace existing values in both closed chunks and tail; absent keys stay None.
+    let mut map = OrderedMap::default();
+    let mut expected = BTreeMap::new();
+    for key in 0_u64..700 {
+        map.insert(key, key);
+        expected.insert(key, key);
+    }
+    for key in [0_u64, 127, 128, 350, 699] {
+        assert_eq!(map.replace(&key, key + 1_000), Some(key));
+        expected.insert(key, key + 1_000);
+    }
+    assert_eq!(map.replace(&9_999, 1), None);
+    assert!(map.iter().eq(expected.iter()));
+}

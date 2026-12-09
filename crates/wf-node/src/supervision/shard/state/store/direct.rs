@@ -1,10 +1,10 @@
 //! Single-lookup in-place create on [`ShardState`] (ADR-015), plus shared
-//! snapshot helpers for in-place claim and complete submodules.
+//! preflight helpers for in-place claim and complete submodules.
 
 mod claim;
 mod complete;
 
-pub(in super::super) use claim::{ClaimApplied, ClaimArgs};
+pub(in super::super) use claim::{ClaimArgs, ClaimSlotArgs};
 pub(in super::super) use complete::CompleteArgs;
 
 use wf_application::commands::flow::history;
@@ -19,8 +19,7 @@ use super::super::catalog::catalog_insert_in;
 use super::super::cold::names::is_terminal_id;
 use super::super::events::History;
 use super::super::index::queue_insert_in;
-use super::super::retention::removal_slot_of;
-use super::super::{Entry, Key, QueueKey, ShardState, flow_key, valid_id};
+use super::super::{Entry, Key, ShardState, flow_key, valid_id};
 
 /// Inputs for [`ShardState::apply_create_direct`].
 pub(in super::super) struct CreateArgs<'a> {
@@ -32,35 +31,6 @@ pub(in super::super) struct CreateArgs<'a> {
     pub(in super::super) run_at: Option<u64>,
     pub(in super::super) payload: Option<Vec<u8>>,
     pub(in super::super) priority: u8,
-}
-
-/// Snapshot of an entry's indexed coordinates before an in-place mutation.
-pub(super) struct OldIndex {
-    pub(super) queue: Option<(QueueKey, (u64, u64))>,
-    pub(super) type_id: u32,
-    pub(super) state_id: u32,
-    pub(super) part_id: u32,
-    pub(super) updated: u64,
-    pub(super) sequence: u64,
-    pub(super) deadline: Option<(u64, u64)>,
-    pub(super) removal: Option<(u64, u64)>,
-}
-
-pub(super) fn capture_old(entry: &Entry, retention_ms: u64) -> OldIndex {
-    OldIndex {
-        queue: ShardState::queue_slot(entry),
-        type_id: entry.type_id,
-        state_id: entry.state_id,
-        part_id: entry.part_id,
-        updated: entry.record.updated_at().get(),
-        sequence: entry.sequence,
-        deadline: ShardState::deadline_slot(entry),
-        removal: if is_terminal_id(entry.state_id) {
-            removal_slot_of(retention_ms, entry)
-        } else {
-            None
-        },
-    }
 }
 
 /// Checks missing-record preflight errors in the exact order `reduce` does.
@@ -78,10 +48,10 @@ pub(super) fn missing_error(id: &[u8], now: u64, fence: Option<u64>) -> ServiceE
 }
 
 impl ShardState {
-    /// Creates one Flow directly in `records.hot` in a single hash-table
-    /// lookup without building a `CommittedCommand` or discarding a
-    /// `HistoryEntry`. When `log` is `Some`, appends the encoded WAL record
-    /// straight into `log`'s flat slab.
+    /// Creates one Flow directly inside `records`'s slab in a single
+    /// hash-table lookup without boxing `Entry`, building a `CommittedCommand`,
+    /// or discarding a `HistoryEntry`. When `log` is `Some`, appends the
+    /// encoded WAL record straight into `log`'s flat slab.
     pub(in super::super) fn apply_create_direct(
         &mut self,
         args: CreateArgs<'_>,
@@ -110,8 +80,7 @@ impl ShardState {
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
         let part_id = self.partitions.id(&key.0);
         let sequence = self.sequence();
-        let mut entry = Box::new(Entry {
-            key: key.clone(),
+        let mut entry = Entry {
             record,
             priority: args.priority,
             type_id,
@@ -120,7 +89,7 @@ impl ShardState {
             sequence,
             meta: None,
             history: History::default(),
-        });
+        };
         entry.history.push_record(
             &entry.record,
             entry.priority,
@@ -128,24 +97,29 @@ impl ShardState {
             &key.0,
             history::default_cap(),
         );
-        let Ok(stored) = self.records.try_insert_hot(key.clone(), entry) else {
+        let queue_slot = Self::queue_slot(&entry);
+        let updated = entry.record.updated_at().get();
+        let is_term = is_terminal_id(state_id);
+        let removal = is_term.then(|| (updated.saturating_add(self.retention_ms), sequence));
+        let needs_lane = !is_term && !self.policies.is_empty();
+        let needs_place = entry.record.payload().is_some_and(|v| v.len() > 64 * 1024);
+        let Ok(slot_id) = self.records.try_insert_hot(key.clone(), entry) else {
             return Err(ServiceError::Domain(DomainError::AlreadyExists));
         };
         if let Some(log) = log {
+            let payload = self
+                .records
+                .slot(slot_id)
+                .and_then(|stored| stored.record.payload())
+                .and_then(FlowValue::bytes);
             log.push_create_raw(
                 args.now,
                 &key.0,
                 &key.1,
                 (args.flow_type, args.state, args.run_at, args.priority),
-                stored.record.payload().and_then(FlowValue::bytes),
+                payload,
             );
         }
-        let queue_slot = Self::queue_slot(stored);
-        let updated = stored.record.updated_at().get();
-        let removal = removal_slot_of(self.retention_ms, stored);
-        let is_term = is_terminal_id(state_id);
-        let needs_lane = !is_term && !self.policies.is_empty();
-        let needs_place = stored.record.payload().is_some_and(|v| v.len() > 64 * 1024);
         catalog_insert_in(
             &mut self.catalog,
             (type_id, state_id, part_id),
@@ -162,7 +136,7 @@ impl ShardState {
                 ),
                 queue,
                 slot,
-                &key,
+                slot_id,
             );
         }
         if let Some(slot) = removal {

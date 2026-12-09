@@ -3,7 +3,7 @@
 
 mod direct;
 
-pub(super) use direct::{ClaimApplied, ClaimArgs, CompleteArgs, CreateArgs};
+pub(super) use direct::{ClaimArgs, ClaimSlotArgs, CompleteArgs, CreateArgs};
 
 use wf_application::commands::flow::history::{self, HistoryEvent};
 use wf_application::commands::flow::record::FlowMeta;
@@ -222,7 +222,6 @@ impl ShardState {
         } else {
             let part_id = self.partitions.id(&key.0);
             let entry = Entry {
-                key: key.clone(),
                 record,
                 priority,
                 type_id,
@@ -338,9 +337,8 @@ impl ShardState {
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
         let part_id = self.partitions.id(&key.0);
         self.insert(
-            key.clone(),
+            key,
             Box::new(Entry {
-                key,
                 record,
                 priority,
                 type_id,
@@ -361,8 +359,8 @@ impl ShardState {
 
     /// Removes a record and its index entries.
     pub(super) fn take_entry(&mut self, key: &Key) -> Option<Box<Entry>> {
-        let previous = self.take_slot(key)?;
-        self.unindex(key, &previous);
+        let (slot_id, previous) = self.take_slot_with_id(key)?;
+        self.unindex(key, slot_id, &previous);
         self.unschedule_removal(&previous);
         self.unschedule_deadline(&previous);
         Some(previous)
@@ -379,12 +377,11 @@ impl ShardState {
 
     fn insert(&mut self, key: Key, mut entry: Box<Entry>) {
         self.note_values(&key, &mut entry);
-        self.index(&key, &entry);
         self.schedule_removal(&key, &entry);
         self.schedule_deadline(&key, &entry);
         if terminal(entry.record.state()) {
             self.cold.demote.push(key.clone());
         }
-        self.records.insert(key, super::cold::Slot::Hot(entry));
+        self.index_and_put(key, *entry);
     }
 }

@@ -48,6 +48,20 @@ pub(in super::super) fn builtin_state_id(bytes: &[u8]) -> Option<u32> {
     }
 }
 
+/// Built-in state bytes for fixed state ids without touching `Names` or
+/// cloning `Arc<[u8]>`.
+#[inline]
+pub(in super::super) const fn builtin_state_bytes(state_id: u32) -> Option<&'static [u8]> {
+    match state_id {
+        STATE_RUNNING => Some(b"running"),
+        STATE_COMPLETED => Some(b"completed"),
+        STATE_FAILED => Some(b"failed"),
+        STATE_CANCELLED => Some(b"cancelled"),
+        STATE_QUEUED => Some(b"queued"),
+        _ => None,
+    }
+}
+
 /// Whether `state_id` is one of the terminal states (`completed`, `failed`,
 /// `cancelled`).
 pub(in super::super) const fn is_terminal_id(state_id: u32) -> bool {
@@ -98,12 +112,22 @@ pub(in super::super) struct Partitions {
     by_id: Vec<Option<Partition>>,
     /// Numbers given back, for the next new partitions.
     free: Vec<u32>,
+    /// One-entry MRU cache so single-partition shards skip hashing `Partition`
+    /// on every Create; cleared on [`Self::keep_only`].
+    last: Option<(Partition, u32)>,
 }
 
 impl Partitions {
     /// The number of `partition`, interning it when new.
+    #[inline]
     pub(in super::super) fn id(&mut self, partition: &Partition) -> u32 {
+        if let Some((cached, id)) = &self.last
+            && cached == partition
+        {
+            return *id;
+        }
         if let Some(&id) = self.ids.get(partition) {
+            self.last = Some((partition.clone(), id));
             return id;
         }
         let reused = self.free.pop().and_then(|id| {
@@ -117,11 +141,13 @@ impl Partitions {
             id
         });
         self.ids.insert(partition.clone(), id);
+        self.last = Some((partition.clone(), id));
         id
     }
 
     /// Gives back the number of every partition `used` does not name.
     pub(in super::super) fn keep_only(&mut self, used: impl IntoIterator<Item = u32>) {
+        self.last = None;
         let mut kept = vec![false; self.by_id.len()];
         for id in used {
             if let Some(slot) = usize::try_from(id).ok().and_then(|at| kept.get_mut(at)) {

@@ -1,19 +1,43 @@
 //! Zero-per-item-allocation claim selection writing directly into a
 //! [`PackedClaimedFlows`] reply slab and the round's flat [`RoundLog`].
 
+use std::sync::Arc;
+
 use wf_application::commands::queue::{ClaimFlows, PackedClaimedFlows, Partition};
 
 use super::super::super::command::RoundLog;
-use super::super::store::ClaimArgs;
+use super::super::store::ClaimSlotArgs;
 use super::super::{Key, ShardState};
 use super::Mode;
 use super::select::{first_reclaim, worker_text, write_claim_token};
 
+fn push_packed_claim(
+    claimed: &mut PackedClaimedFlows,
+    log: &mut RoundLog,
+    key: &Key,
+    (now, expected_state, worker, token, lease_ms, reclaim): (u64, &[u8], &[u8], &[u8], u64, bool),
+    (new_fence, run_state): (u64, &[u8]),
+) {
+    if claimed
+        .push(&key.1, key.0.name(), token, new_fence, run_state)
+        .is_some()
+    {
+        log.push_claim_raw(
+            now,
+            &key.0,
+            &key.1,
+            (expected_state, worker, token),
+            lease_ms,
+            reclaim,
+        );
+    }
+}
+
 impl ShardState {
     /// Claims up to `limit` ungoverned Flows (without attached record terms)
     /// directly into a [`PackedClaimedFlows`] slab, appending WAL records into
-    /// `log` with zero per-Flow `Vec<u8>` allocations for ids, partitions,
-    /// tokens, run states, or log records.
+    /// `log` with zero per-Flow `Vec<u8>` allocations, zero `Key` clones, and
+    /// zero `records.hot` hash probes.
     pub(crate) fn claim_packed(
         &mut self,
         now: u64,
@@ -28,7 +52,7 @@ impl ShardState {
         if !request.running_only() {
             self.time_out_followers_into((wall, now), request, partitions, log);
         }
-        let mut token_buf = Vec::with_capacity(request.worker.len().saturating_add(24));
+        let mut token_buf = std::mem::take(&mut self.token_scratch);
         let mut step = |state: &mut Self, mode: Mode, wanted: usize| {
             let has_work = match mode {
                 Mode::Due => state.ready > 0,
@@ -62,6 +86,8 @@ impl ShardState {
                 }
             }
         }
+        token_buf.clear();
+        self.token_scratch = token_buf;
         claimed
     }
 
@@ -128,12 +154,17 @@ impl ShardState {
         partitions: Option<&[Partition]>,
         (claimed, token_buf, log): (&mut PackedClaimedFlows, &mut Vec<u8>, &mut RoundLog),
     ) -> usize {
-        let candidates = self.candidates(now, request, mode, limit, partitions);
+        let mut candidates = std::mem::take(&mut self.claim_scratch);
+        self.candidates_into(now, request, mode, limit, partitions, &mut candidates);
         if candidates.is_empty() {
+            self.claim_scratch = candidates;
             return 0;
         }
         let per_item_fixed = request.worker.len().saturating_add(40);
-        let est_bytes = candidates.iter().fold(0_usize, |acc, (key, _, _, _)| {
+        let est_bytes = candidates.iter().fold(0_usize, |acc, candidate| {
+            let Some((key, _)) = self.records.slot_kv(candidate.slot) else {
+                return acc;
+            };
             acc.saturating_add(key.1.len())
                 .saturating_add(key.0.name().len())
                 .saturating_add(per_item_fixed)
@@ -143,47 +174,52 @@ impl ShardState {
         let worker = worker_text(&request.worker);
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
+        let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
         let mut timed_out = 0_usize;
-        for (key, state_id, fence, _) in candidates {
-            if any_overdue && self.overdue(&key, now) {
+        for candidate in &candidates {
+            if any_overdue && let Some(key) = self.overdue_slot(candidate.slot, now) {
                 let change = self.time_out_one(wall, now, &key);
                 timed_out = timed_out.saturating_add(usize::from(change.is_some()));
                 log.extend(change);
                 continue;
             }
-            let Some(expected_state) = self.names.name(state_id).cloned() else {
+            let Some(expected_state) =
+                self.resolve_state_bytes(candidate.state_id, &mut cached_state)
+            else {
                 continue;
             };
-            write_claim_token(token_buf, &worker, now, fence.saturating_add(1));
-            let Ok(Some(pushed)) = self.apply_claim_direct_with(
-                ClaimArgs {
-                    key: Some(&key),
+            write_claim_token(token_buf, &worker, now, candidate.fence.saturating_add(1));
+            let claimed_one = self.apply_claim_slot_with(
+                ClaimSlotArgs {
+                    slot: candidate.slot,
                     now,
-                    partition: &key.0,
-                    id: &key.1,
-                    expected_state: &expected_state,
+                    expected_state,
                     worker: &request.worker,
                     token: token_buf,
                     lease_ms: request.lease_ms,
                     reclaim,
                 },
-                |new_fence, run_state| {
-                    claimed.push(&key.1, key.0.name(), token_buf, new_fence, run_state)
+                |key, new_fence, run_state| {
+                    push_packed_claim(
+                        claimed,
+                        log,
+                        key,
+                        (
+                            now,
+                            expected_state,
+                            &request.worker,
+                            token_buf,
+                            request.lease_ms,
+                            reclaim,
+                        ),
+                        (new_fence, run_state),
+                    );
                 },
-            ) else {
-                continue;
-            };
-            if pushed.is_some() {
-                log.push_claim_raw(
-                    now,
-                    &key.0,
-                    &key.1,
-                    (&expected_state, &request.worker, token_buf),
-                    request.lease_ms,
-                    reclaim,
-                );
-            }
+            );
+            drop(claimed_one);
         }
+        candidates.clear();
+        self.claim_scratch = candidates;
         timed_out
     }
 }

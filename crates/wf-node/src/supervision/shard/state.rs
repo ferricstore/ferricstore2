@@ -71,7 +71,6 @@ use super::image;
 const RUNNING: &[u8] = b"running";
 
 struct Entry {
-    key: Key,
     record: WorkflowRecord,
     priority: u8,
     type_id: u32,
@@ -153,6 +152,10 @@ pub(crate) struct ShardState {
     cursor_key: [u8; 32],
     /// Finished Flows' cold files (ADR-016).
     cold: cold::Cold,
+    /// Reusable per-claim candidate buffer, shrunk on index pruning.
+    claim_scratch: Vec<claim::Candidate>,
+    /// Reusable lease-token formatting buffer for packed claims.
+    token_scratch: Vec<u8>,
 }
 
 fn valid_id(id: &[u8]) -> Result<(), ServiceError> {
@@ -197,6 +200,8 @@ impl ShardState {
             catalog: Map::default(),
             cursor_key: query::cursor_key(),
             cold: cold::Cold::new(cold),
+            claim_scratch: Vec::new(),
+            token_scratch: Vec::new(),
         }
     }
 
@@ -345,22 +350,17 @@ impl ShardState {
                 token,
                 lease_ms,
                 reclaim,
-            } => self
-                .apply_claim_direct(store::ClaimArgs {
-                    key: None,
-                    now: *now,
-                    partition,
-                    id,
-                    expected_state,
-                    worker,
-                    token,
-                    lease_ms: *lease_ms,
-                    reclaim: *reclaim,
-                })
-                .map(|applied| match applied {
-                    store::ClaimApplied::Changed { .. } => Outcome::Changed,
-                    store::ClaimApplied::NotEligible => Outcome::NotEligible,
-                }),
+            } => self.apply_claim_direct(store::ClaimArgs {
+                slot: None,
+                now: *now,
+                partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms: *lease_ms,
+                reclaim: *reclaim,
+            }),
             Logged::Complete {
                 now,
                 partition,

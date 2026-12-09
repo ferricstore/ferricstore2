@@ -1,4 +1,4 @@
-//! Single-lookup in-place claim and reclaim inside `records.hot`.
+//! Direct O(1) in-place claim and reclaim inside the shard's hot slab.
 
 use wf_application::commands::flow::history;
 use wf_application::commands::queue::{Partition, ServiceError};
@@ -7,17 +7,18 @@ use wf_domain::workflow::{self, DirectClaim, Outcome};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
 
-use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
+use super::super::super::catalog::{Catalog, catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_RUNNING;
 use super::super::super::index::{queue_insert_in, queue_remove_in};
-use super::super::super::{Key, QueueKey, ShardState, flow_key, valid_id};
-use super::{capture_old, missing_error};
+use super::super::super::records::SlotId;
+use super::super::super::{Entry, Key, Map, QueueKey, ShardState, claim::Due, flow_key, valid_id};
+use super::missing_error;
 
 /// Arguments for [`ShardState::apply_claim_direct`] and
 /// [`ShardState::apply_claim_direct_with`].
 #[derive(Clone, Copy)]
 pub(in super::super::super) struct ClaimArgs<'a> {
-    pub(in super::super::super) key: Option<&'a Key>,
+    pub(in super::super::super) slot: Option<SlotId>,
     pub(in super::super::super) now: u64,
     pub(in super::super::super) partition: &'a Partition,
     pub(in super::super::super) id: &'a [u8],
@@ -28,21 +29,165 @@ pub(in super::super::super) struct ClaimArgs<'a> {
     pub(in super::super::super) reclaim: bool,
 }
 
-/// Outcome of [`ShardState::apply_claim_direct`], carrying the claimed
-/// record's fence and run state so callers skip a second table lookup.
-pub(in super::super::super) enum ClaimApplied {
-    Changed { fence: u64, run_state: Vec<u8> },
-    NotEligible,
+/// Borrowed arguments for claiming a known hot [`SlotId`] directly with zero
+/// `Key` clones or hash-table probes.
+#[derive(Clone, Copy)]
+pub(in super::super::super) struct ClaimSlotArgs<'a> {
+    pub(in super::super::super) slot: SlotId,
+    pub(in super::super::super) now: u64,
+    pub(in super::super::super) expected_state: &'a [u8],
+    pub(in super::super::super) worker: &'a [u8],
+    pub(in super::super::super) token: &'a [u8],
+    pub(in super::super::super) lease_ms: u64,
+    pub(in super::super::super) reclaim: bool,
+}
+
+struct ClaimIndexes<'a> {
+    queues: &'a mut Map<QueueKey, Due>,
+    ready: &'a mut u64,
+    ready_by_priority: &'a mut [u64; 3],
+    leased: &'a mut u64,
+    catalog: &'a mut Catalog,
+}
+
+fn claim_entry_in_place<R>(
+    (slot_id, key, entry): (SlotId, &Key, &mut Entry),
+    indexes: ClaimIndexes<'_>,
+    claim: DirectClaim<'_>,
+    on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
+) -> Result<Option<R>, ServiceError> {
+    let old_state_id = entry.state_id;
+    let old_updated = entry.record.updated_at().get();
+    let old_due = ShardState::queue_due(entry);
+    let outcome =
+        workflow::claim_in_place(&mut entry.record, claim).map_err(ServiceError::Domain)?;
+    if outcome != Outcome::Changed {
+        return Ok(None);
+    }
+    let mut counters = (indexes.ready, indexes.ready_by_priority, indexes.leased);
+    if let Some(due) = old_due {
+        let old_queue = QueueKey {
+            type_id: entry.type_id,
+            state_id: old_state_id,
+            priority: entry.priority,
+        };
+        queue_remove_in(
+            indexes.queues,
+            &mut counters,
+            old_queue,
+            (due, entry.sequence),
+            slot_id,
+        );
+    }
+    catalog_remove_in(
+        indexes.catalog,
+        (entry.type_id, old_state_id, entry.part_id),
+        (old_updated, entry.sequence),
+    );
+    entry.state_id = STATE_RUNNING;
+    let cap = entry
+        .meta
+        .as_deref()
+        .map_or_else(history::default_cap, |meta| meta.history_max_events);
+    entry.history.push_record(
+        &entry.record,
+        entry.priority,
+        entry.meta.as_deref(),
+        &key.0,
+        cap,
+    );
+    if let Some(deadline) = entry.record.lease().map(|lease| lease.deadline.get()) {
+        let new_queue = QueueKey {
+            type_id: entry.type_id,
+            state_id: STATE_RUNNING,
+            priority: entry.priority,
+        };
+        queue_insert_in(
+            indexes.queues,
+            &mut counters,
+            new_queue,
+            (deadline, entry.sequence),
+            slot_id,
+        );
+    }
+    catalog_insert_in(
+        indexes.catalog,
+        (entry.type_id, STATE_RUNNING, entry.part_id),
+        key,
+        (entry.record.updated_at().get(), entry.sequence),
+    );
+    Ok(Some(on_changed(
+        key,
+        entry.record.fence().get(),
+        entry.record.run_state().unwrap_or_default(),
+    )))
 }
 
 impl ShardState {
-    /// Claims or reclaims one Flow directly in place inside `records.hot`
-    /// with a single hash lookup and zero `take_entry` / `insert` churn,
-    /// passing `(new_fence, run_state)` to `on_changed` without allocating.
+    /// Claims or reclaims one Flow by known hot [`SlotId`] with zero hash
+    /// probes and zero `Key` clones, passing `(&Key, new_fence, run_state)`
+    /// to `on_changed`.
+    pub(in super::super::super) fn apply_claim_slot_with<R>(
+        &mut self,
+        args: ClaimSlotArgs<'_>,
+        on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
+    ) -> Result<Option<R>, ServiceError> {
+        if args.token.is_empty() {
+            return Err(ServiceError::Domain(DomainError::EmptyValue(
+                InputField::LeaseToken,
+            )));
+        }
+        if !self.lanes.is_empty() {
+            let Some(key) = self.records.slot_kv(args.slot).map(|(k, _)| k.clone()) else {
+                return Ok(None);
+            };
+            return self.apply_claim_via_decide(
+                ClaimArgs {
+                    slot: Some(args.slot),
+                    now: args.now,
+                    partition: &key.0,
+                    id: &key.1,
+                    expected_state: args.expected_state,
+                    worker: args.worker,
+                    token: args.token,
+                    lease_ms: args.lease_ms,
+                    reclaim: args.reclaim,
+                },
+                on_changed,
+            );
+        }
+        let Some((key, entry)) = self.records.slot_kv_mut(args.slot) else {
+            return Ok(None);
+        };
+        valid_id(&key.1)?;
+        claim_entry_in_place(
+            (args.slot, key, entry),
+            ClaimIndexes {
+                queues: &mut self.queues,
+                ready: &mut self.ready,
+                ready_by_priority: &mut self.ready_by_priority,
+                leased: &mut self.leased,
+                catalog: &mut self.catalog,
+            },
+            DirectClaim {
+                id: &key.1,
+                now: TimestampMillis::new(args.now),
+                expected_state: args.expected_state,
+                worker: args.worker,
+                token: args.token,
+                lease_ms: args.lease_ms,
+                reclaim: args.reclaim,
+            },
+            on_changed,
+        )
+    }
+
+    /// Claims or reclaims one Flow directly in place inside the hot slab,
+    /// passing `(&Key, new_fence, run_state)` to `on_changed` without cloning.
     pub(in super::super::super) fn apply_claim_direct_with<R>(
         &mut self,
         args: ClaimArgs<'_>,
-        on_changed: impl FnOnce(u64, &[u8]) -> R,
+        on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
     ) -> Result<Option<R>, ServiceError> {
         if args.token.is_empty() {
             return Err(ServiceError::Domain(DomainError::EmptyValue(
@@ -53,16 +198,25 @@ impl ShardState {
         if !self.lanes.is_empty() {
             return self.apply_claim_via_decide(args, on_changed);
         }
-        let entry = match args.key {
-            Some(key) => self.records.hot_mut_key(key),
-            None => self.records.hot_mut_ref(args.partition, args.id),
+        let found = match args.slot {
+            Some(slot_id) => self
+                .records
+                .slot_kv_mut(slot_id)
+                .map(|(key, entry)| (slot_id, key, entry)),
+            None => self.records.hot_slot_kv_mut_ref(args.partition, args.id),
         };
-        let Some(entry) = entry else {
+        let Some(found) = found else {
             return self.claim_cold_or_missing(args, on_changed);
         };
-        let old = capture_old(entry, self.retention_ms);
-        let outcome = workflow::claim_in_place(
-            &mut entry.record,
+        claim_entry_in_place(
+            found,
+            ClaimIndexes {
+                queues: &mut self.queues,
+                ready: &mut self.ready,
+                ready_by_priority: &mut self.ready_by_priority,
+                leased: &mut self.leased,
+                catalog: &mut self.catalog,
+            },
             DirectClaim {
                 id: args.id,
                 now: TimestampMillis::new(args.now),
@@ -72,93 +226,27 @@ impl ShardState {
                 lease_ms: args.lease_ms,
                 reclaim: args.reclaim,
             },
+            on_changed,
         )
-        .map_err(ServiceError::Domain)?;
-        if outcome != Outcome::Changed {
-            return Ok(None);
-        }
-        let key = &entry.key;
-        if let Some((queue, slot)) = old.queue {
-            queue_remove_in(
-                &mut self.queues,
-                &mut (
-                    &mut self.ready,
-                    &mut self.ready_by_priority,
-                    &mut self.leased,
-                ),
-                queue,
-                slot,
-                key,
-            );
-        }
-        catalog_remove_in(
-            &mut self.catalog,
-            (old.type_id, old.state_id, old.part_id),
-            (old.updated, old.sequence),
-        );
-        entry.state_id = STATE_RUNNING;
-        let cap = entry
-            .meta
-            .as_deref()
-            .map_or_else(history::default_cap, |meta| meta.history_max_events);
-        entry.history.push_record(
-            &entry.record,
-            entry.priority,
-            entry.meta.as_deref(),
-            &key.0,
-            cap,
-        );
-        if let Some(deadline) = entry.record.lease().map(|lease| lease.deadline.get()) {
-            let new_queue = QueueKey {
-                type_id: entry.type_id,
-                state_id: STATE_RUNNING,
-                priority: entry.priority,
-            };
-            queue_insert_in(
-                &mut self.queues,
-                &mut (
-                    &mut self.ready,
-                    &mut self.ready_by_priority,
-                    &mut self.leased,
-                ),
-                new_queue,
-                (deadline, entry.sequence),
-                key,
-            );
-        }
-        catalog_insert_in(
-            &mut self.catalog,
-            (entry.type_id, STATE_RUNNING, entry.part_id),
-            key,
-            (args.now, entry.sequence),
-        );
-        Ok(Some(on_changed(
-            entry.record.fence().get(),
-            entry.record.run_state().unwrap_or_default(),
-        )))
     }
 
-    /// Claims or reclaims one Flow in place, materializing [`ClaimApplied`].
+    /// Claims or reclaims one Flow in place for logged replay.
     pub(in super::super::super) fn apply_claim_direct(
         &mut self,
         args: ClaimArgs<'_>,
-    ) -> Result<ClaimApplied, ServiceError> {
-        match self.apply_claim_direct_with(args, |fence, run_state| (fence, run_state.to_vec()))? {
-            Some((fence, run_state)) => Ok(ClaimApplied::Changed { fence, run_state }),
-            None => Ok(ClaimApplied::NotEligible),
+    ) -> Result<Outcome, ServiceError> {
+        match self.apply_claim_direct_with(args, |_, _, _| ())? {
+            Some(()) => Ok(Outcome::Changed),
+            None => Ok(Outcome::NotEligible),
         }
     }
 
     fn claim_cold_or_missing<R>(
         &mut self,
         args: ClaimArgs<'_>,
-        on_changed: impl FnOnce(u64, &[u8]) -> R,
+        on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
     ) -> Result<Option<R>, ServiceError> {
-        let has_stub = match args.key {
-            Some(key) => self.records.has_stub_key(key),
-            None => self.records.has_stub_ref(args.partition, args.id),
-        };
-        if has_stub {
+        if self.records.has_stub_ref(args.partition, args.id) {
             return self.apply_claim_via_decide(args, on_changed);
         }
         Err(missing_error(args.id, args.now, None))
@@ -167,7 +255,7 @@ impl ShardState {
     fn apply_claim_via_decide<R>(
         &mut self,
         args: ClaimArgs<'_>,
-        on_changed: impl FnOnce(u64, &[u8]) -> R,
+        on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
     ) -> Result<Option<R>, ServiceError> {
         let claim = wf_domain::claim::Claim {
             expected_state: args.expected_state.to_vec(),
@@ -190,10 +278,11 @@ impl ShardState {
         if self.decide(key.clone(), &command, None)? != Outcome::Changed {
             return Ok(None);
         }
-        let Some(entry) = self.hot(&key) else {
+        let Some((stored, entry)) = self.hot_kv(&key) else {
             return Ok(None);
         };
         Ok(Some(on_changed(
+            stored,
             entry.record.fence().get(),
             entry.record.run_state().unwrap_or_default(),
         )))

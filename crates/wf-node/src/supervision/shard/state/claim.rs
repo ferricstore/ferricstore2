@@ -4,19 +4,17 @@
 mod packed;
 mod select;
 
-use std::cmp::Reverse;
+use std::sync::Arc;
 
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition};
 
-use select::{
-    allows_state, claim_token, first_reclaim, modes, next_due, take_due, top_of, worker_text,
-};
+use select::{claim_token, first_reclaim, modes, next_due, top_of, worker_text};
 
 use super::super::command;
-use super::cold::names::STATE_RUNNING;
 use super::credit::CreditPool;
-use super::store::{ClaimApplied, ClaimArgs};
-use super::{Key, Logged, QueueKey, ShardState};
+use super::records::SlotId;
+use super::store::ClaimSlotArgs;
+use super::{Key, Logged, ShardState};
 
 /// Which index entries a claim step takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,10 +43,17 @@ pub(crate) struct Peeked {
     pub(crate) top: Option<(u8, usize)>,
 }
 
-/// A Flow a claim may take: its key, interned state id, fence and priority.
-pub(super) type Candidate = (Key, u32, u64, u8);
+/// A Flow a claim may take: its hot slab slot, interned state id, fence, and
+/// priority (`Copy`, 24 bytes, zero `Arc` refcounts).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Candidate {
+    pub(super) slot: SlotId,
+    pub(super) state_id: u32,
+    pub(super) fence: u64,
+    pub(super) priority: u8,
+}
 
-pub(super) type Due = super::ordered::OrderedMap<(u64, u64), Key>;
+pub(super) type Due = super::ordered::OrderedMap<(u64, u64), SlotId>;
 
 impl ShardState {
     /// Claims up to `limit` Flows in Elixir's order; returns them and the
@@ -117,15 +122,16 @@ impl ShardState {
         let mut available = 0_usize;
         let mut next: Option<u64> = None;
         let mut top = None;
+        let mut found = Vec::new();
         for mode in modes(request) {
-            let found = self.candidates(now, request, *mode, limit, partitions);
+            self.candidates_into(now, request, *mode, limit, partitions, &mut found);
             if *mode == Mode::Due {
                 top = top_of(&found);
             }
             available = available.saturating_add(found.len());
             let earliest = self
                 .matching(request, *mode)
-                .filter_map(|(_, due)| next_due(due, now, request, partitions))
+                .filter_map(|(_, due)| next_due(due, &self.records, now, request, partitions))
                 .min();
             next = match (next, earliest) {
                 (Some(earlier), Some(at)) => Some(earlier.min(at)),
@@ -137,39 +143,6 @@ impl ShardState {
             wait_ms: next.map(|at| at.saturating_sub(now)),
             top,
         }
-    }
-
-    fn state_matches(&self, request: &ClaimFlows, mode: Mode, state_id: u32) -> bool {
-        let running = state_id == STATE_RUNNING;
-        match mode {
-            Mode::Expired => running,
-            Mode::Due => {
-                !running
-                    && (request.states.is_empty()
-                        || self
-                            .names
-                            .name(state_id)
-                            .is_some_and(|name| allows_state(request, name)))
-            }
-        }
-    }
-
-    /// Queues of `mode` whose type, state and priority match the request.
-    fn matching<'a>(
-        &'a self,
-        request: &'a ClaimFlows,
-        mode: Mode,
-    ) -> impl Iterator<Item = (QueueKey, &'a Due)> {
-        let type_id = self.names.lookup(&request.flow_type);
-        self.queues.iter().filter_map(move |(&queue, due)| {
-            let matched = type_id == Some(queue.type_id)
-                && !due.is_empty()
-                && self.state_matches(request, mode, queue.state_id)
-                && request
-                    .priority
-                    .is_none_or(|priority| priority == queue.priority);
-            matched.then_some((queue, due))
-        })
     }
 
     /// Claims up to `limit` matching Flows; a Flow past its active-time
@@ -235,40 +208,42 @@ impl ShardState {
         partitions: Option<&[Partition]>,
         taken: &mut Taken,
     ) -> usize {
-        let candidates = self.candidates(now, request, mode, limit, partitions);
+        let mut candidates = std::mem::take(&mut self.claim_scratch);
+        self.candidates_into(now, request, mode, limit, partitions, &mut candidates);
         if candidates.is_empty() {
+            self.claim_scratch = candidates;
             return 0;
         }
         let worker = worker_text(&request.worker);
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
+        let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
         let mut timed_out = 0_usize;
-        for (key, state_id, fence, _) in candidates {
-            if any_overdue && self.overdue(&key, now) {
+        for candidate in &candidates {
+            if any_overdue && let Some(key) = self.overdue_slot(candidate.slot, now) {
                 let change = self.time_out_one(wall, now, &key);
                 timed_out = timed_out.saturating_add(usize::from(change.is_some()));
                 taken.logged.extend(change);
                 continue;
             }
-            let Some(expected_state) = self.names.name(state_id).cloned() else {
+            let Some(expected_state) =
+                self.resolve_state_bytes(candidate.state_id, &mut cached_state)
+            else {
                 continue;
             };
-            let lease_token = claim_token(&worker, now, fence.saturating_add(1));
-            let Ok(ClaimApplied::Changed {
-                fence: new_fence,
-                run_state,
-            }) = self.apply_claim_direct(ClaimArgs {
-                key: Some(&key),
-                now,
-                partition: &key.0,
-                id: &key.1,
-                expected_state: &expected_state,
-                worker: &request.worker,
-                token: &lease_token,
-                lease_ms: request.lease_ms,
-                reclaim,
-            })
-            else {
+            let lease_token = claim_token(&worker, now, candidate.fence.saturating_add(1));
+            let Ok(Some((key, new_fence, run_state))) = self.apply_claim_slot_with(
+                ClaimSlotArgs {
+                    slot: candidate.slot,
+                    now,
+                    expected_state,
+                    worker: &request.worker,
+                    token: &lease_token,
+                    lease_ms: request.lease_ms,
+                    reclaim,
+                },
+                |key, new_fence, run_state| (key.clone(), new_fence, run_state.to_vec()),
+            ) else {
                 continue;
             };
             let stamped = credits
@@ -281,7 +256,7 @@ impl ShardState {
                     now,
                     &key.0,
                     &key.1,
-                    (&expected_state, &request.worker, &lease_token),
+                    (expected_state, &request.worker, &lease_token),
                     request.lease_ms,
                     reclaim,
                 )
@@ -301,65 +276,8 @@ impl ShardState {
             });
             taken.logged.extend(change);
         }
+        candidates.clear();
+        self.claim_scratch = candidates;
         timed_out
-    }
-
-    fn candidate_of(&self, key: &Key, priority: u8) -> Option<Candidate> {
-        let entry = self.hot(key)?;
-        Some((
-            key.clone(),
-            entry.state_id,
-            entry.record.fence().get(),
-            priority,
-        ))
-    }
-
-    /// Index entries of `mode` matching the request whose time has come:
-    /// higher priority first, then due time or lease deadline, then creation
-    /// order.
-    fn candidates(
-        &self,
-        now: u64,
-        request: &ClaimFlows,
-        mode: Mode,
-        limit: usize,
-        partitions: Option<&[Partition]>,
-    ) -> Vec<Candidate> {
-        let mut matched = self.matching(request, mode);
-        let Some((first_queue, first_due)) = matched.next() else {
-            return Vec::new();
-        };
-        let second = matched.next();
-        // Common fast path: one non-FIFO queue is already sorted by (due, seq).
-        if second.is_none() && (mode != Mode::Due || self.policies.is_empty()) {
-            return take_due(first_due, now, request, partitions, limit)
-                .filter_map(|(_, key)| self.candidate_of(key, first_queue.priority))
-                .collect();
-        }
-        let mut found: Vec<(Reverse<u8>, (u64, u64), &Key)> = Vec::new();
-        for (queue, due) in std::iter::once((first_queue, first_due))
-            .chain(second)
-            .chain(matched)
-        {
-            if mode == Mode::Due
-                && let Some(heads) = self.lane_heads(queue, now, request, partitions)
-            {
-                found.extend(
-                    heads
-                        .into_iter()
-                        .map(|(slot, key)| (Reverse(queue.priority), slot, key)),
-                );
-                continue;
-            }
-            let eligible = take_due(due, now, request, partitions, limit)
-                .map(|(slot, key)| (Reverse(queue.priority), slot, key));
-            found.extend(eligible);
-        }
-        found.sort_unstable_by_key(|(priority, slot, _)| (*priority, *slot));
-        found.truncate(limit);
-        found
-            .into_iter()
-            .filter_map(|(Reverse(priority), _, key)| self.candidate_of(key, priority))
-            .collect()
     }
 }

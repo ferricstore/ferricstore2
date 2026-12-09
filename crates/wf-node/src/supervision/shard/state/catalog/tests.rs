@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use wf_application::commands::queue::Partition;
+use wf_application::commands::queue::{ClaimFlows, Partition};
 use wf_domain::workflow::Outcome;
 use wf_storage::cold::{ColdQueue, ColdStore};
 
-use super::super::super::command::Logged;
+use super::super::super::command::{Logged, RoundLog};
 use super::super::ShardState;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -111,5 +111,98 @@ fn a_partition_no_flow_is_in_gives_its_number_back() -> TestResult {
     assert_eq!(shard.partitions.get(kept_id), Some(&kept));
     let catalogued: Vec<u32> = shard.catalog.keys().map(|(_, _, part)| *part).collect();
     assert!(catalogued.contains(&id) && catalogued.contains(&kept_id));
+    Ok(())
+}
+
+/// Creates a queued Flow at time `now` in `partition`.
+fn create_queued(shard: &mut ShardState, partition: &Partition, id: &[u8], now: u64) -> TestResult {
+    let outcome = shard.apply(&Logged::Create {
+        now,
+        partition: partition.clone(),
+        id: id.to_vec(),
+        flow_type: b"jobs".to_vec(),
+        state: b"queued".to_vec(),
+        run_at: None,
+        payload: Some(b"p".to_vec()),
+        priority: 0,
+    });
+    if outcome != Ok(Outcome::Changed) {
+        return Err(format!("create decided {outcome:?}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn compacting_a_burst_relocates_live_queue_slots_without_stale_ids() -> TestResult {
+    let mut shard = shard()?;
+    let partition = Partition::Auto(0);
+    // Burst of 200 Flows: first 190 finish and expire; last 10 remain queued
+    // at high slab slots near the tail.
+    let mut expire_keys = Vec::with_capacity(190);
+    for idx in 0_u32..190 {
+        let id = format!("done-{idx:03}").into_bytes();
+        finish(&mut shard, &partition, &id)?;
+        expire_keys.push((partition.clone(), id));
+    }
+    for idx in 0_u32..10 {
+        let id = format!("live-{idx:03}").into_bytes();
+        create_queued(&mut shard, &partition, &id, 10)?;
+    }
+    let expired = shard.apply(&Logged::Expire {
+        now: 3 + 60_000,
+        keys: expire_keys,
+    });
+    assert_eq!(expired, Ok(Outcome::Changed));
+    assert!(shard.records.slab_free_len() >= 180);
+    shard.prune_empty_indexes();
+    assert_eq!(shard.records.slab_free_len(), 0);
+    assert!(
+        shard.records.slab_capacity() < 64,
+        "slab capacity stayed {}",
+        shard.records.slab_capacity()
+    );
+    // All 10 relocated live Flows remain claimable via claim_packed (using the
+    // updated SlotIds in `queues`) and completable end-to-end.
+    let request = ClaimFlows {
+        flow_type: b"jobs".to_vec(),
+        states: vec![b"queued".to_vec()],
+        worker: b"worker-1".to_vec(),
+        lease_ms: 30_000,
+        limit: 10,
+        reclaim: None,
+        priority: None,
+        partitions: None,
+        any_partition: true,
+        block_ms: None,
+        cancellation: None,
+        now_ms: None,
+        records: None,
+        governance: wf_application::commands::queue::ClaimGovernance::default(),
+    };
+    let mut log = RoundLog::default();
+    let claimed = shard.claim_packed(100, &request, 10, None, &mut log);
+    assert_eq!(claimed.len(), 10);
+    let mut ids: Vec<Vec<u8>> = Vec::with_capacity(10);
+    for item in &claimed.items {
+        let id = item.id.slice(&claimed.data).to_vec();
+        let token = item.lease_token.slice(&claimed.data).to_vec();
+        ids.push(id.clone());
+        let outcome = shard.apply(&Logged::Complete {
+            now: 101,
+            partition: partition.clone(),
+            id,
+            token,
+            fence: item.fence,
+            result: Some(b"ok".to_vec()),
+        });
+        assert_eq!(outcome, Ok(Outcome::Changed));
+    }
+    ids.sort();
+    let expected: Vec<Vec<u8>> = (0_u32..10)
+        .map(|idx| format!("live-{idx:03}").into_bytes())
+        .collect();
+    assert_eq!(ids, expected);
+    assert_eq!(shard.ready(), 0);
+    assert_eq!(shard.leased(), 0);
     Ok(())
 }

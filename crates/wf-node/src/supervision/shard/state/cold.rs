@@ -25,7 +25,7 @@ use super::super::image;
 use super::events::History;
 use super::kept::{Files, Moved};
 use super::key::KeyLookup;
-use super::records::{Placed, PlacedMut};
+use super::records::{Placed, PlacedMut, SlotId};
 use super::{Entry, Key, Map, ShardState};
 
 /// Flows removed in the same hour share files.
@@ -191,9 +191,7 @@ fn decode(
     (type_id, state_id, part_id): (u32, u32, u32),
 ) -> Option<Box<Entry>> {
     let (restored, history) = image_parts(bytes)?;
-    let key = super::flow_key(restored.partition, restored.id);
     Some(Box::new(Entry {
-        key,
         record: restored.record,
         priority: restored.priority,
         type_id,
@@ -293,15 +291,19 @@ impl ShardState {
         };
         let stored = stored.clone();
         let entry = self.load(&stored.0, stub)?;
-        self.records.put_warm(stored, entry);
+        self.records.put_warm_boxed(stored, entry);
         Ok(())
     }
 
-    /// Takes the Flow under `key` out of its slot to change it; its cold
-    /// image, if any, is no longer used.
-    pub(super) fn take_slot<Q: KeyLookup>(&mut self, key: &Q) -> Option<Box<Entry>> {
-        let (stored, slot) = self.records.remove_entry(key)?;
-        match slot {
+    /// Takes the Flow under `key` out of its slot to change it, returning its
+    /// prior hot [`SlotId`] when it was hot; its cold image, if any, is no
+    /// longer used.
+    pub(super) fn take_slot_with_id<Q: KeyLookup>(
+        &mut self,
+        key: &Q,
+    ) -> Option<(Option<SlotId>, Box<Entry>)> {
+        let (stored, slot_id, slot) = self.records.remove_entry_with_slot(key)?;
+        let entry = match slot {
             Slot::Hot(entry) => Some(entry),
             Slot::Warm(entry, stub) => {
                 // The removal the stub was given, in case the retention
@@ -321,7 +323,8 @@ impl ShardState {
                 self.forget(&stub);
                 loaded
             }
-        }
+        }?;
+        Some((slot_id, entry))
     }
 
     fn forget(&mut self, stub: &Stub) {

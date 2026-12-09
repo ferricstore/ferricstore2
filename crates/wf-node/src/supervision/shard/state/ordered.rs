@@ -17,11 +17,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Bound, RangeBounds};
 
 /// Entries a chunk holds at most.
-pub(super) const CHUNK: usize = 64;
+pub(super) const CHUNK: usize = 128;
 /// Where a full chunk splits for an entry inside it.
-const HALF: usize = 32;
+const HALF: usize = 64;
+/// Where a full `tail` splits on a non-monotonic insert, leaving room in the
+/// closed chunk and keeping recent entries inline in `tail` to prevent
+/// cascading same-millisecond spills.
+const TAIL_SPLIT: usize = 104;
 /// A chunk falling to this many entries joins a neighbour that has room.
-const SMALL: usize = 15;
+const SMALL: usize = 31;
 
 /// Entries by key, in chunks under the least key a chunk may hold: every
 /// entry of a chunk is at or after its key and before the next chunk's.
@@ -134,9 +138,10 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
             Put::Spilled(spilled) => {
                 self.len = self.len.saturating_add(1);
                 let mut fresh = VecDeque::with_capacity(CHUNK);
+                fresh.extend(self.tail.drain(TAIL_SPLIT..));
                 fresh.push_back(spilled);
-                let full = std::mem::replace(&mut self.tail, fresh);
-                self.close(full);
+                let closed = std::mem::replace(&mut self.tail, fresh);
+                self.close(closed);
                 None
             }
         }
@@ -171,6 +176,19 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         };
         after.push_back(spilled);
         self.close(after);
+    }
+
+    /// Replaces the value under an existing `key` in place without inserting.
+    pub(super) fn replace(&mut self, key: &K, value: V) -> Option<V> {
+        let entries =
+            if self.chunks.is_empty() || self.tail.front().is_some_and(|(first, _)| first <= key) {
+                &mut self.tail
+            } else {
+                self.chunks.range_mut(..=key).next_back()?.1
+            };
+        let at = entries.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
+        let (_, held) = entries.get_mut(at)?;
+        Some(std::mem::replace(held, value))
     }
 
     /// Takes the entry under `key` out.

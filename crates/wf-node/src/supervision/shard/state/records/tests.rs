@@ -125,11 +125,43 @@ fn a_flow_loaded_for_a_round_sits_beside_its_stub() {
 /// stub: 72 bytes (ADR-026).
 #[test]
 fn a_flow_on_disk_takes_a_bucket_of_72_bytes() {
-    let table: Table = Records::<Box<Entry>, Stub>::default();
+    let table: Table = Records::<Entry, Stub>::default();
     assert_eq!(table.len(), 0);
     assert!(
         size_of::<(Key, Stub)>() <= 72,
         "{}",
         size_of::<(Key, Stub)>()
     );
+}
+
+#[test]
+fn a_slab_reuses_freed_slots_and_compacts_after_a_burst() {
+    let mut records = Test::default();
+    let first_slot = records.put_hot(key(0), 0);
+    records.put_stubbed(key(0), "cold");
+    // LIFO reuse gives the freed slot back immediately.
+    let reused_slot = records.put_hot(key(1), 1);
+    assert_eq!(reused_slot, first_slot);
+    assert_eq!(records.slab_free_len(), 0);
+    // Burst of 1,000 hot entries where the first 990 demote, leaving 10 live
+    // entries at high slot indices near the tail.
+    for number in 2..1_000 {
+        let _ = records.put_hot(key(number), number);
+    }
+    for number in 1..990 {
+        records.put_stubbed(key(number), "cold");
+    }
+    assert!(records.slab_free_len() >= 980);
+    let mut moved = Vec::new();
+    records.compact(|old, new, &val| moved.push((old, new, val)));
+    assert_ne!(moved.len(), 0);
+    assert_eq!(records.slab_free_len(), 0);
+    assert!(records.slab_capacity() < 64, "{}", records.slab_capacity());
+    assert!(records.hot_capacity() < 64, "{}", records.hot_capacity());
+    for number in 990..1_000 {
+        let flow = key(number);
+        assert_eq!(records.find(&*flow), Some(Found::Hot(&number)));
+        let slot = records.hot_slot_key(&flow);
+        assert_eq!(slot.and_then(|id| records.slot(id)), Some(&number));
+    }
 }

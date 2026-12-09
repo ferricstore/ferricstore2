@@ -315,7 +315,10 @@ impl ShardState {
                     && (queue.state_id == STATE_RUNNING || active_id == Some(queue.state_id))
             })
             .flat_map(|(_, slots)| slots.range(..=(now, u64::MAX)))
-            .map(|((at, sequence), key)| (*at, *sequence, key.clone()))
+            .filter_map(|((at, sequence), &slot_id)| {
+                let (key, _) = self.records.slot_kv(slot_id)?;
+                Some((*at, *sequence, key.clone()))
+            })
             .collect();
         due.sort_unstable_by_key(|(at, sequence, _)| (*at, *sequence));
         due.into_iter().take(limit).map(|(_, _, key)| key).collect()

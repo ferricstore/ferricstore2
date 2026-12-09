@@ -81,9 +81,9 @@ pub(super) fn deque_bounds<K: Ord, V>(
 }
 
 /// Members past which `OrderedMap` moves from a single deque to chunks.
-const MAP_MANY: usize = 256;
+const MAP_MANY: usize = 512;
 /// Members under which `OrderedMap` in chunks moves back to a single deque.
-const MAP_FEW: usize = 64;
+const MAP_FEW: usize = 128;
 
 #[cfg(test)]
 const SET_MANY: usize = 1024;
@@ -121,7 +121,7 @@ fn deque_remove<K: Ord, V>(deque: &mut VecDeque<(K, V)>, key: &K) -> Option<V> {
         let at = deque.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
         deque.remove(at).map(|(_, value)| value)
     };
-    if deque.is_empty() && deque.capacity() > 64 {
+    if deque.is_empty() && deque.capacity() > 128 {
         deque.shrink_to(16);
     }
     removed
@@ -152,6 +152,18 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
                 replaced
             }
             Self::Many(chunks) => chunks.insert(key, value),
+        }
+    }
+
+    /// Replaces the value under an existing `key` in place without inserting.
+    pub(in super::super) fn replace(&mut self, key: &K, value: V) -> Option<V> {
+        match self {
+            Self::Few(deque) => {
+                let at = deque.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
+                let (_, held) = deque.get_mut(at)?;
+                Some(std::mem::replace(held, value))
+            }
+            Self::Many(chunks) => chunks.replace(key, value),
         }
     }
 
