@@ -8,12 +8,9 @@
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Borrow;
-use std::hash::Hash;
-
 use super::cold::{Slot, Stub};
-use super::key::{KeyLookup, KeyRef};
-use super::{Entry, Key, Map};
+use super::key::{KeyLookup, KeyMap, KeyRef};
+use super::{Entry, Key};
 use wf_application::commands::queue::Partition;
 
 /// A slot found by key: in memory only, loaded beside its stub for this
@@ -26,52 +23,54 @@ pub(super) enum Found<H, S> {
 }
 
 /// Slots in memory only (`H`) apart from stubs (`S`), by key, and the
-/// records of stubbed Flows loaded for this round.
+/// records of stubbed Flows loaded for this round. Uses [`KeyMap`] with
+/// [`Key`]'s precomputed randomly-seeded hash so lookups and rehashes do
+/// zero byte hashing.
 pub(super) struct Records<H, S> {
-    hot: Map<Key, H>,
-    stubbed: Map<Key, S>,
-    warm: Map<Key, H>,
+    hot: KeyMap<H>,
+    stubbed: KeyMap<S>,
+    warm: KeyMap<H>,
 }
 
 impl<H, S> Default for Records<H, S> {
     fn default() -> Self {
         Self {
-            hot: Map::default(),
-            stubbed: Map::default(),
-            warm: Map::default(),
+            hot: KeyMap::default(),
+            stubbed: KeyMap::default(),
+            warm: KeyMap::default(),
         }
     }
 }
 
 impl<H, S> Records<H, S> {
-    pub(super) fn find<Q>(&self, key: &Q) -> Option<Found<&H, &S>>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if let Some(hot) = self.hot.get(key) {
+    pub(super) fn find<Q: KeyLookup>(&self, key: &Q) -> Option<Found<&H, &S>> {
+        let lookup: &dyn KeyLookup = key;
+        if let Some(hot) = self.hot.get(lookup) {
             return Some(Found::Hot(hot));
         }
-        let stub = self.stubbed.get(key)?;
-        Some(match self.loaded(key) {
+        if self.stubbed.is_empty() {
+            return None;
+        }
+        let stub = self.stubbed.get(lookup)?;
+        Some(match self.loaded(lookup) {
             Some(warm) => Found::Warm(warm, stub),
             None => Found::Stubbed(stub),
         })
     }
 
-    pub(super) fn find_mut<Q>(&mut self, key: &Q) -> Option<Found<&mut H, &mut S>>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if let Some(hot) = self.hot.get_mut(key) {
+    pub(super) fn find_mut<Q: KeyLookup>(&mut self, key: &Q) -> Option<Found<&mut H, &mut S>> {
+        let lookup: &dyn KeyLookup = key;
+        if let Some(hot) = self.hot.get_mut(lookup) {
             return Some(Found::Hot(hot));
         }
-        let stub = self.stubbed.get_mut(key)?;
+        if self.stubbed.is_empty() {
+            return None;
+        }
+        let stub = self.stubbed.get_mut(lookup)?;
         let warm = if self.warm.is_empty() {
             None
         } else {
-            self.warm.get_mut(key)
+            self.warm.get_mut(lookup)
         };
         Some(match warm {
             Some(warm) => Found::Warm(warm, stub),
@@ -79,16 +78,16 @@ impl<H, S> Records<H, S> {
         })
     }
 
-    pub(super) fn find_key_value<Q>(&self, key: &Q) -> Option<(&Key, Found<&H, &S>)>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if let Some((stored, hot)) = self.hot.get_key_value(key) {
+    pub(super) fn find_key_value<Q: KeyLookup>(&self, key: &Q) -> Option<(&Key, Found<&H, &S>)> {
+        let lookup: &dyn KeyLookup = key;
+        if let Some((stored, hot)) = self.hot.get_key_value(lookup) {
             return Some((stored, Found::Hot(hot)));
         }
-        let (stored, stub) = self.stubbed.get_key_value(key)?;
-        Some(match self.loaded(key) {
+        if self.stubbed.is_empty() {
+            return None;
+        }
+        let (stored, stub) = self.stubbed.get_key_value(lookup)?;
+        Some(match self.loaded(stored) {
             Some(warm) => (stored, Found::Warm(warm, stub)),
             None => (stored, Found::Stubbed(stub)),
         })
@@ -96,11 +95,7 @@ impl<H, S> Records<H, S> {
 
     /// The record loaded for this round under `key`; most rounds load
     /// none, so the map is not probed then.
-    fn loaded<Q>(&self, key: &Q) -> Option<&H>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    fn loaded(&self, key: &dyn KeyLookup) -> Option<&H> {
         if self.warm.is_empty() {
             None
         } else {
@@ -108,35 +103,29 @@ impl<H, S> Records<H, S> {
         }
     }
 
-    pub(super) fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.hot.contains_key(key) || self.stubbed.contains_key(key)
+    pub(super) fn contains_key<Q: KeyLookup>(&self, key: &Q) -> bool {
+        let lookup: &dyn KeyLookup = key;
+        self.hot.contains_key(lookup)
+            || (!self.stubbed.is_empty() && self.stubbed.contains_key(lookup))
     }
 
     /// Takes the slot under `key` out.
-    pub(super) fn take<Q>(&mut self, key: &Q) -> Option<(Key, Found<H, S>)>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        if let Some((stored, hot)) = self.hot.remove_entry(key) {
+    pub(super) fn take<Q: KeyLookup>(&mut self, key: &Q) -> Option<(Key, Found<H, S>)> {
+        let lookup: &dyn KeyLookup = key;
+        if let Some((stored, hot)) = self.hot.remove_entry(lookup) {
             return Some((stored, Found::Hot(hot)));
         }
-        let (stored, stub) = self.stubbed.remove_entry(key)?;
-        Some(match self.unload(key) {
+        if self.stubbed.is_empty() {
+            return None;
+        }
+        let (stored, stub) = self.stubbed.remove_entry(lookup)?;
+        Some(match self.unload(&stored) {
             Some(warm) => (stored, Found::Warm(warm, stub)),
             None => (stored, Found::Stubbed(stub)),
         })
     }
 
-    fn unload<Q>(&mut self, key: &Q) -> Option<H>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    fn unload(&mut self, key: &Key) -> Option<H> {
         if self.warm.is_empty() {
             None
         } else {
@@ -154,13 +143,19 @@ impl<H, S> Records<H, S> {
     /// Mutable borrow of a hot slot by borrowed `(partition, id)` without
     /// allocating a `Key` or probing stubs.
     pub(super) fn hot_mut_ref(&mut self, partition: &Partition, id: &[u8]) -> Option<&mut H> {
-        let lookup = KeyRef(partition, id);
+        let lookup = KeyRef::new(partition, id);
         self.hot.get_mut(&lookup as &dyn KeyLookup)
     }
 
-    /// Mutable borrow of a hot slot by `&Key` without probing stubs.
+    /// Mutable borrow of a hot slot by `&Key` with zero byte hashing.
     pub(super) fn hot_mut_key(&mut self, key: &Key) -> Option<&mut H> {
         self.hot.get_mut(key)
+    }
+
+    /// Whether a stub exists for `key` using its precomputed hash; fast-returns
+    /// `false` when no stubs are held.
+    pub(super) fn has_stub_key(&self, key: &Key) -> bool {
+        !self.stubbed.is_empty() && self.stubbed.contains_key(key)
     }
 
     /// Whether a stub exists for `(partition, id)`; fast-returns `false` when
@@ -169,7 +164,7 @@ impl<H, S> Records<H, S> {
         if self.stubbed.is_empty() {
             return false;
         }
-        let lookup = KeyRef(partition, id);
+        let lookup = KeyRef::new(partition, id);
         self.stubbed.contains_key(&lookup as &dyn KeyLookup)
     }
 
@@ -287,19 +282,11 @@ impl<'a> From<Found<&'a Box<Entry>, &'a Stub>> for Placed<'a> {
 }
 
 impl Table {
-    pub(super) fn get<Q>(&self, key: &Q) -> Option<Placed<'_>>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub(super) fn get<Q: KeyLookup>(&self, key: &Q) -> Option<Placed<'_>> {
         self.find(key).map(Placed::from)
     }
 
-    pub(super) fn get_mut<Q>(&mut self, key: &Q) -> Option<PlacedMut<'_>>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub(super) fn get_mut<Q: KeyLookup>(&mut self, key: &Q) -> Option<PlacedMut<'_>> {
         Some(match self.find_mut(key)? {
             Found::Hot(entry) => PlacedMut::Hot(entry),
             Found::Warm(entry, stub) => PlacedMut::Warm(entry, stub),
@@ -307,20 +294,12 @@ impl Table {
         })
     }
 
-    pub(super) fn get_key_value<Q>(&self, key: &Q) -> Option<(&Key, Placed<'_>)>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub(super) fn get_key_value<Q: KeyLookup>(&self, key: &Q) -> Option<(&Key, Placed<'_>)> {
         self.find_key_value(key)
             .map(|(stored, found)| (stored, Placed::from(found)))
     }
 
-    pub(super) fn remove_entry<Q>(&mut self, key: &Q) -> Option<(Key, Slot)>
-    where
-        Key: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
+    pub(super) fn remove_entry<Q: KeyLookup>(&mut self, key: &Q) -> Option<(Key, Slot)> {
         let (stored, found) = self.take(key)?;
         let slot = match found {
             Found::Hot(entry) => Slot::Hot(entry),

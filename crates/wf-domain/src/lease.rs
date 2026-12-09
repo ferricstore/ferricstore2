@@ -2,12 +2,13 @@
 
 use wf_types::version::{Fence, TimestampMillis};
 
+use crate::small_bytes::SmallBytes;
 use crate::value::{DomainError, InputField};
 
 /// Opaque bytes supplied by named claims or derived by the apply-selected phase.
 /// Named Claim/Reclaim inputs remain explicitly supplied; tokens are never parsed.
 #[derive(Clone, Eq, PartialEq)]
-pub struct LeaseToken(Box<[u8]>);
+pub struct LeaseToken(SmallBytes);
 
 impl std::fmt::Debug for LeaseToken {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -24,11 +25,12 @@ impl LeaseToken {
         if bytes.is_empty() {
             Err(DomainError::EmptyValue(InputField::LeaseToken))
         } else {
-            Ok(Self(bytes.into_boxed_slice()))
+            Ok(Self(SmallBytes::from_vec(bytes)))
         }
     }
 
-    /// Checks a nonempty binary token borrowed from a slice, allocating exact size.
+    /// Checks a nonempty binary token borrowed from a slice, storing inline
+    /// when short and exact-size on the heap otherwise.
     ///
     /// # Errors
     /// Returns the exact source empty-token rejection for an empty input.
@@ -36,14 +38,14 @@ impl LeaseToken {
         if bytes.is_empty() {
             Err(DomainError::EmptyValue(InputField::LeaseToken))
         } else {
-            Ok(Self(Box::from(bytes)))
+            Ok(Self(SmallBytes::from_slice(bytes)))
         }
     }
 
     /// Borrows the opaque token bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.0.as_slice()
     }
 }
 

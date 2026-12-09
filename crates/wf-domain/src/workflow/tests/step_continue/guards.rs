@@ -24,7 +24,7 @@ fn step_continue_rejects_guards_without_a_plan() -> TestResult {
                 DomainError::StaleLease
             }
             1 => {
-                record.state = b"queued".to_vec();
+                record.state.set_slice(b"queued");
                 DomainError::StaleLease
             }
             2 => {
@@ -144,7 +144,7 @@ fn step_continue_checks_numeric_boundaries() -> TestResult {
     ] {
         let mut current = record.clone();
         current.fence = Fence::new(fence);
-        current.run_state = logical;
+        current.run_state = logical.map(crate::small_bytes::SmallBytes::from_vec);
         let mut command = step_command(&current)?;
         command.now = TimestampMillis::new(now);
         let Operation::StepContinue(step) = &mut command.operation else {

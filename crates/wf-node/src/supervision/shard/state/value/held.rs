@@ -101,7 +101,11 @@ impl ShardState {
     /// The Flow under `key` is gone: it holds nothing, and a moved value
     /// no Flow holds any more goes too.
     pub(in crate::supervision::shard::state) fn release(&mut self, key: &Parts) {
-        let Some(refs) = self.held.by_flow.remove(key) else {
+        if self.held.by_flow.is_empty() {
+            return;
+        }
+        let lookup: &dyn super::super::key::KeyLookup = key;
+        let Some(refs) = self.held.by_flow.remove(lookup) else {
             return;
         };
         for reference in refs {

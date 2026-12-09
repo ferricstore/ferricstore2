@@ -5,6 +5,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::Lease;
+use crate::small_bytes::SmallBytes;
 use crate::value::InputField;
 
 use super::active::ActiveValueError;
@@ -64,15 +65,15 @@ pub fn restore_record(
     validate_record_data(&data)?;
     let record = WorkflowRecord {
         id: data.id,
-        workflow_type: data.workflow_type,
-        state: data.state,
+        workflow_type: SmallBytes::from_vec_move(data.workflow_type),
+        state: SmallBytes::from_vec_move(data.state),
         version: data.version,
         fence: data.fence,
         attempts: data.attempts,
         created_at: data.created_at,
         updated_at: data.updated_at,
         next_run_at: data.next_run_at,
-        run_state: data.run_state,
+        run_state: data.run_state.map(SmallBytes::from_vec_move),
         lease: data.lease,
         payload: data.payload,
         result: data.result,

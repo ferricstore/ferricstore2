@@ -1,10 +1,49 @@
 //! One record alone: a logged after-image or a cold file's record.
 
+use wf_domain::history::EventKind;
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 
 use super::super::command::Reader;
 use super::{Current, Kept, Parts, Restored, decode_record, encode_record};
 use wf_application::commands::queue::Partition;
+
+/// Event kinds by their byte code; a kind missing here cannot be imaged.
+pub(crate) const KINDS: [EventKind; 14] = [
+    EventKind::Created,
+    EventKind::Claimed,
+    EventKind::Transitioned,
+    EventKind::StepContinued,
+    EventKind::Completed,
+    EventKind::Failed,
+    EventKind::Retry,
+    EventKind::LeaseExtended,
+    EventKind::Cancelled,
+    EventKind::ChildCompleted,
+    EventKind::ChildFailed,
+    EventKind::ChildCancelled,
+    EventKind::ChildrenCancelled,
+    EventKind::ChildrenSpawned,
+];
+
+/// Direct O(1) byte code for a domain [`EventKind`], matching [`KINDS`].
+pub(crate) const fn event_kind_code(kind: EventKind) -> u8 {
+    match kind {
+        EventKind::Created => 0,
+        EventKind::Claimed => 1,
+        EventKind::Transitioned => 2,
+        EventKind::StepContinued => 3,
+        EventKind::Completed => 4,
+        EventKind::Failed => 5,
+        EventKind::Retry => 6,
+        EventKind::LeaseExtended => 7,
+        EventKind::Cancelled => 8,
+        EventKind::ChildCompleted => 9,
+        EventKind::ChildFailed => 10,
+        EventKind::ChildCancelled => 11,
+        EventKind::ChildrenCancelled => 12,
+        EventKind::ChildrenSpawned => 13,
+    }
+}
 
 /// Encodes one record alone: a logged after-image carries the kept value
 /// versions no earlier one logged ([`Kept::Unlogged`]), a cold file all

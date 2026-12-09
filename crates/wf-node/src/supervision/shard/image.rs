@@ -21,8 +21,8 @@ mod values;
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
 pub(crate) use meta::{Kept, kept_bytes, value_bytes};
 pub(crate) use one::{
-    SHARED as SHARED_PAYLOAD, decode_one, decode_one_with, encode_one, payload_split, peek_arrival,
-    with_payload,
+    KINDS, SHARED as SHARED_PAYLOAD, decode_one, decode_one_with, encode_one, event_kind_code,
+    payload_split, peek_arrival, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
 pub(crate) use values::Current;
@@ -30,7 +30,6 @@ pub(crate) use values::Current;
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
-use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
@@ -40,24 +39,6 @@ use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
 use super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
-
-/// Event kinds by their byte code; a kind missing here cannot be imaged.
-pub(super) const KINDS: [EventKind; 14] = [
-    EventKind::Created,
-    EventKind::Claimed,
-    EventKind::Transitioned,
-    EventKind::StepContinued,
-    EventKind::Completed,
-    EventKind::Failed,
-    EventKind::Retry,
-    EventKind::LeaseExtended,
-    EventKind::Cancelled,
-    EventKind::ChildCompleted,
-    EventKind::ChildFailed,
-    EventKind::ChildCancelled,
-    EventKind::ChildrenCancelled,
-    EventKind::ChildrenSpawned,
-];
 
 /// One record of an image, ready to store in a shard.
 pub(crate) struct Restored {
@@ -109,7 +90,7 @@ pub(crate) fn encode_record(
         values::encode(out, value, kept)?;
     }
     let (kind, version, fence) = record.latest_event_witness();
-    out.push(u8::try_from(KINDS.iter().position(|known| *known == kind)?).ok()?);
+    out.push(event_kind_code(kind));
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&fence.get().to_be_bytes());
     match flow_meta {

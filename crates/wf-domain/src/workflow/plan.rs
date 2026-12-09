@@ -111,7 +111,7 @@ fn build_plan(
         version: record.version,
         fence: record.fence,
         attempts: record.attempts,
-        state: record.state.clone(),
+        state: record.state.to_vec(),
         next_run_at: record.next_run_at,
         lease_deadline: record.lease_deadline(),
         worker: record.lease.as_ref().map(|lease| lease.worker.clone()),

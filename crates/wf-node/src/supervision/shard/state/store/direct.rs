@@ -38,6 +38,7 @@ pub(in super::super) struct CreateArgs<'a> {
 /// Inputs for [`ShardState::apply_claim_direct`].
 #[derive(Clone, Copy)]
 pub(in super::super) struct ClaimArgs<'a> {
+    pub(in super::super) key: Option<&'a Key>,
     pub(in super::super) now: u64,
     pub(in super::super) partition: &'a Partition,
     pub(in super::super) id: &'a [u8],
@@ -115,22 +116,22 @@ impl ShardState {
             DirectCreate {
                 id: record_id,
                 now: TimestampMillis::new(args.now),
-                workflow_type: args.flow_type.to_vec(),
-                state: args.state.to_vec(),
+                workflow_type: args.flow_type,
+                state: args.state,
                 run_at: args.run_at.map(TimestampMillis::new),
                 payload: args.payload,
             },
         )
         .map_err(ServiceError::Domain)?;
-        if self.records.has_stub_ref(&args.partition, &args.id) {
-            self.warm(&(args.partition.clone(), args.id))?;
+        let key = flow_key(args.partition, args.id);
+        if self.records.has_stub_key(&key) {
+            self.warm(&key)?;
             return Err(ServiceError::Domain(DomainError::AlreadyExists));
         }
         let type_id = self.names.id(record.workflow_type()).unwrap_or(u32::MAX);
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
-        let part_id = self.partitions.id(&args.partition);
+        let part_id = self.partitions.id(&key.0);
         let sequence = self.sequence();
-        let key = flow_key(args.partition, args.id);
         let mut entry = Box::new(Entry {
             key: key.clone(),
             record,
@@ -250,7 +251,11 @@ impl ShardState {
         if !self.lanes.is_empty() {
             return self.apply_claim_via_decide(args);
         }
-        let Some(entry) = self.records.hot_mut_ref(args.partition, args.id) else {
+        let entry = match args.key {
+            Some(key) => self.records.hot_mut_key(key),
+            None => self.records.hot_mut_ref(args.partition, args.id),
+        };
+        let Some(entry) = entry else {
             return self.claim_cold_or_missing(args);
         };
         let old = capture_old(entry, self.retention_ms);
@@ -336,7 +341,11 @@ impl ShardState {
     }
 
     fn claim_cold_or_missing(&mut self, args: ClaimArgs<'_>) -> Result<ClaimApplied, ServiceError> {
-        if self.records.has_stub_ref(args.partition, args.id) {
+        let has_stub = match args.key {
+            Some(key) => self.records.has_stub_key(key),
+            None => self.records.has_stub_ref(args.partition, args.id),
+        };
+        if has_stub {
             return self.apply_claim_via_decide(args);
         }
         Err(missing_error(args.id, args.now, None))

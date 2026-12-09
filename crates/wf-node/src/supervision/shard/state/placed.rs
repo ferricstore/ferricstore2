@@ -207,6 +207,9 @@ impl ShardState {
 
     /// Hands the big values that waited long enough to the cold writer.
     pub(super) fn place(&mut self) {
+        if self.cold.placing.waiting.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let mut images = Vec::new();
         let mut moving = Vec::new();

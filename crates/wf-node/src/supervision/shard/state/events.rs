@@ -19,7 +19,7 @@ use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
 use wf_domain::retry::RetryDecision;
 use wf_types::version::TimestampMillis;
 
-use super::super::image::KINDS;
+use super::super::image::{KINDS, event_kind_code};
 
 const BACKOFFS: [BackoffKind; 4] = [
     BackoffKind::None,
@@ -94,14 +94,12 @@ impl<'a> Cursor<'a> {
 }
 
 /// The domain event kinds by their index, then 14 for `value_put`.
-pub(crate) fn kind_code(kind: HistoryKind) -> Option<u8> {
+pub(crate) const fn kind_code(kind: HistoryKind) -> u8 {
     match kind {
-        HistoryKind::Event(kind) => {
-            u8::try_from(KINDS.iter().position(|known| *known == kind)?).ok()
-        }
-        HistoryKind::ValuePut => Some(14),
-        HistoryKind::Signaled => Some(15),
-        HistoryKind::Rewound => Some(16),
+        HistoryKind::Event(kind) => event_kind_code(kind),
+        HistoryKind::ValuePut => 14,
+        HistoryKind::Signaled => 15,
+        HistoryKind::Rewound => 16,
     }
 }
 
@@ -118,7 +116,7 @@ pub(crate) fn kind_of(code: u8) -> Option<HistoryKind> {
 }
 
 fn encode(out: &mut Vec<u8>, event: &HistoryEvent) -> Option<()> {
-    out.push(kind_code(event.kind)?);
+    out.push(kind_code(event.kind));
     for number in [event.at, event.version, event.fence, event.attempts] {
         varint(out, number);
     }

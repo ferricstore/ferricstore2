@@ -349,6 +349,7 @@ impl ShardState {
                 reclaim,
             } => self
                 .apply_claim_direct(store::ClaimArgs {
+                    key: None,
                     now: *now,
                     partition,
                     id,

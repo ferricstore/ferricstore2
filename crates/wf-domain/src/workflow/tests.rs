@@ -160,7 +160,7 @@ fn legacy_duplicates_cannot_bypass_the_source_fence_input_limit() -> TestResult 
         ),
     ];
     for (state, operation) in cases {
-        record.state = state.to_vec();
+        record.state.set_slice(state);
         let before = record.clone();
         let command = CommittedCommand {
             id: record.id.clone(),

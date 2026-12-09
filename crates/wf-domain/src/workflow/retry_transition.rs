@@ -5,6 +5,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use crate::history::{EventKind, RetryHistory};
 use crate::policy::{BackoffKind, InstalledRetryPolicy, resolve};
 use crate::retry::{PolicyRetry, Retry, RetryDecision, RetryTime, source_retry_jitter};
+use crate::small_bytes::SmallBytes;
 use crate::value::Counter;
 
 use super::plan::{changed_plan, changed_retry_plan, noop_plan};
@@ -56,7 +57,7 @@ pub(super) fn retry_record(
         .ok_or(DomainError::CounterOverflow(Counter::Attempts))?;
     let mut next = record.clone();
     next.version = next_version(record)?;
-    next.state = retry_run_state(record).to_vec();
+    next.state.set_slice(retry_run_state(record));
     next.run_state = None;
     next.attempts = attempts;
     next.updated_at = command.now;
@@ -110,14 +111,22 @@ pub(super) fn policy_retry_record(
             };
             policy.next_run_at(command.now, attempts, jitter)?
         };
-        (run_state.to_vec(), Some(run_at), RetryDecision::Scheduled)
+        (
+            SmallBytes::from_slice(run_state),
+            Some(run_at),
+            RetryDecision::Scheduled,
+        )
     } else {
         let due = if terminal_state(&policy.exhausted_to) {
             None
         } else {
             Some(command.now)
         };
-        (policy.exhausted_to.clone(), due, RetryDecision::Exhausted)
+        (
+            SmallBytes::from_slice(&policy.exhausted_to),
+            due,
+            RetryDecision::Exhausted,
+        )
     };
     let mut next = record.clone();
     next.version = next_version(record)?;

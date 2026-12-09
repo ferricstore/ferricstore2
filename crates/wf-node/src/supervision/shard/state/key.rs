@@ -1,10 +1,10 @@
-//! A Flow's key and the hash map the shard's indexes use (ADR-015).
+//! A Flow's key and the hash maps the shard's indexes use (ADR-015).
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::Partition;
 
@@ -16,78 +16,203 @@ pub(crate) type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 /// [`Key`] by it without allocating one.
 pub(crate) type Parts = (Partition, Vec<u8>);
 
-/// Borrowed lookup view of a Flow key (`(&Partition, &[u8])`), hashing
-/// identically to [`Key`] and [`Parts`] so table probes allocate nothing.
+/// Process-wide randomly seeded foldhash state (ADR-015) used once when a
+/// [`Key`] or [`KeyRef`] is created so repeated table lookups and rehashes
+/// reuse the cached 64-bit hash with zero byte hashing.
+static KEY_HASHER: OnceLock<foldhash::fast::RandomState> = OnceLock::new();
+
+#[inline]
+pub(crate) fn hash_key_parts(partition: &Partition, id: &[u8]) -> u64 {
+    KEY_HASHER
+        .get_or_init(foldhash::fast::RandomState::default)
+        .hash_one((partition, id))
+}
+
+/// Pass-through hasher for [`KeyMap`], consuming the precomputed randomly
+/// seeded 64-bit hash written by [`Key`] / [`KeyLookup`].
+#[derive(Default)]
+pub(crate) struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = KEY_HASHER
+            .get_or_init(foldhash::fast::RandomState::default)
+            .hash_one(bytes);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// [`BuildHasher`] pairing with [`Key`]'s precomputed foldhash digest.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IdentityBuildHasher;
+
+impl BuildHasher for IdentityBuildHasher {
+    type Hasher = IdentityHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
+/// Hash map keyed by [`Key`] using its precomputed randomly-seeded hash so
+/// lookups, demotions, and `stubs` rehashes do zero byte hashing.
+pub(crate) type KeyMap<V> = HashMap<Key, V, IdentityBuildHasher>;
+
+/// Borrowed lookup view of a Flow key (`(&Partition, &[u8])`), exposing a
+/// precomputed randomly-seeded hash matching [`Key`].
 pub(crate) trait KeyLookup {
     /// The partition and Flow id bytes.
     fn key_parts(&self) -> (&Partition, &[u8]);
+    /// Randomly-seeded foldhash digest of `(partition, id)`.
+    fn key_hash(&self) -> u64;
 }
 
 impl PartialEq for dyn KeyLookup + '_ {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.key_parts() == other.key_parts()
+        self.key_hash() == other.key_hash() && self.key_parts() == other.key_parts()
     }
 }
 
 impl Eq for dyn KeyLookup + '_ {}
 
 impl Hash for dyn KeyLookup + '_ {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let (partition, id) = self.key_parts();
-        partition.hash(state);
-        id.hash(state);
+        state.write_u64(self.key_hash());
     }
 }
 
-/// Zero-allocation lookup pair borrowing `(&Partition, &[u8])`.
-pub(crate) struct KeyRef<'a>(pub(crate) &'a Partition, pub(crate) &'a [u8]);
+/// Zero-allocation lookup pair borrowing `(&Partition, &[u8])` with its hash
+/// computed once on construction so multi-table probes never re-hash.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyRef<'a> {
+    partition: &'a Partition,
+    id: &'a [u8],
+    hash: u64,
+}
+
+impl<'a> KeyRef<'a> {
+    #[inline]
+    pub(crate) fn new(partition: &'a Partition, id: &'a [u8]) -> Self {
+        Self {
+            partition,
+            id,
+            hash: hash_key_parts(partition, id),
+        }
+    }
+}
 
 impl KeyLookup for KeyRef<'_> {
+    #[inline]
     fn key_parts(&self) -> (&Partition, &[u8]) {
-        (self.0, self.1)
+        (self.partition, self.id)
     }
+
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        self.hash
+    }
+}
+
+impl KeyLookup for Parts {
+    #[inline]
+    fn key_parts(&self) -> (&Partition, &[u8]) {
+        (&self.0, self.1.as_slice())
+    }
+
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        hash_key_parts(&self.0, self.1.as_slice())
+    }
+}
+
+#[derive(Debug)]
+struct KeyInner {
+    hash: u64,
+    parts: Parts,
 }
 
 /// A Flow's partition and id, shared by the records table and every index
-/// that names the Flow, so an index entry costs a reference count instead
-/// of a copy of the id (ADR-015).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Key(Arc<Parts>);
+/// that names the Flow, carrying its precomputed randomly-seeded hash so an
+/// index entry costs a reference count and zero re-hashing (ADR-015).
+#[derive(Clone, Debug)]
+pub(crate) struct Key(Arc<KeyInner>);
 
 impl Deref for Key {
     type Target = Parts;
 
+    #[inline]
     fn deref(&self) -> &Parts {
-        &self.0
+        &self.0.parts
+    }
+}
+
+impl PartialEq for Key {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.hash == other.0.hash && self.0.parts == other.0.parts)
+    }
+}
+
+impl Eq for Key {}
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.parts.cmp(&other.0.parts)
     }
 }
 
 impl Hash for Key {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.0.hash(state);
-        self.0.1.as_slice().hash(state);
-    }
-}
-
-impl Borrow<Parts> for Key {
-    fn borrow(&self) -> &Parts {
-        &self.0
+        state.write_u64(self.0.hash);
     }
 }
 
 impl KeyLookup for Key {
+    #[inline]
     fn key_parts(&self) -> (&Partition, &[u8]) {
-        (&self.0.0, self.0.1.as_slice())
+        (&self.0.parts.0, self.0.parts.1.as_slice())
+    }
+
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        self.0.hash
     }
 }
 
 impl<'a> Borrow<dyn KeyLookup + 'a> for Key {
+    #[inline]
     fn borrow(&self) -> &(dyn KeyLookup + 'a) {
         self
     }
 }
 
-/// The key of the Flow `id` in `partition`.
+/// The key of the Flow `id` in `partition`, precomputing its seeded hash once.
 pub(crate) fn flow_key(partition: Partition, id: Vec<u8>) -> Key {
-    Key(Arc::new((partition, id)))
+    let hash = hash_key_parts(&partition, &id);
+    Key(Arc::new(KeyInner {
+        hash,
+        parts: (partition, id),
+    }))
 }

@@ -5,6 +5,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use crate::claim::Claim;
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::{Lease, LeaseToken};
+use crate::small_bytes::SmallBytes;
 use crate::value::{Counter, InputField};
 
 use super::plan::{changed_plan, noop_plan};
@@ -37,8 +38,8 @@ pub(super) fn create_record(
     }
     let next = WorkflowRecord {
         id: command.id.clone(),
-        workflow_type: create.workflow_type.clone(),
-        state: create.state.clone(),
+        workflow_type: SmallBytes::from_slice(&create.workflow_type),
+        state: SmallBytes::from_slice(&create.state),
         version: 1,
         fence: Fence::new(0),
         attempts: 0,
@@ -87,15 +88,15 @@ pub(super) fn start_and_claim_record(
     let token = LeaseToken::new(token)?;
     let next = WorkflowRecord {
         id: command.id.clone(),
-        workflow_type: start.workflow_type.clone(),
-        state: b"running".to_vec(),
+        workflow_type: SmallBytes::from_slice(&start.workflow_type),
+        state: SmallBytes::from_slice(b"running"),
         version: 1,
         fence: Fence::new(1),
         attempts: 1,
         created_at: command.now,
         updated_at: command.now,
         next_run_at: Some(deadline),
-        run_state: Some(start.state.clone()),
+        run_state: Some(SmallBytes::from_slice(&start.state)),
         lease: Some(Lease {
             worker: start.worker.clone(),
             token,
@@ -167,9 +168,9 @@ pub(super) fn claim_change(
 ) {
     let run_state = if reclaim {
         // Already `running`.
-        retry_run_state(record).to_vec()
+        SmallBytes::from_slice(retry_run_state(record))
     } else {
-        std::mem::replace(&mut record.state, b"running".to_vec())
+        std::mem::replace(&mut record.state, SmallBytes::from_slice(b"running"))
     };
     record.version = decided.version;
     record.fence = decided.fence;

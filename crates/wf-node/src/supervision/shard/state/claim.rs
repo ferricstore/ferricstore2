@@ -257,6 +257,7 @@ impl ShardState {
                 fence: new_fence,
                 run_state,
             }) = self.apply_claim_direct(ClaimArgs {
+                key: Some(&key),
                 now,
                 partition: &key.0,
                 id: &key.1,

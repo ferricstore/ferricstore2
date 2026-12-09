@@ -6,6 +6,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::Lease;
 use crate::policy::InstalledRetryPolicy;
+use crate::small_bytes::SmallBytes;
 pub use crate::value::DomainError;
 
 mod command;
@@ -71,15 +72,15 @@ pub enum WorkflowStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkflowRecord {
     id: RecordId,
-    workflow_type: Vec<u8>,
-    state: Vec<u8>,
+    workflow_type: SmallBytes,
+    state: SmallBytes,
     version: u64,
     fence: Fence,
     attempts: u64,
     created_at: TimestampMillis,
     updated_at: TimestampMillis,
     next_run_at: Option<TimestampMillis>,
-    run_state: Option<Vec<u8>>,
+    run_state: Option<SmallBytes>,
     lease: Option<Lease>,
     payload: Option<FlowValue>,
     result: Option<FlowValue>,

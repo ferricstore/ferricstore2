@@ -4,6 +4,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::EventKind;
 use crate::lease::{ExtendLease, LeaseToken};
+use crate::small_bytes::SmallBytes;
 use crate::value::{Counter, InputField};
 
 use super::plan::{changed_plan, noop_plan};
@@ -48,7 +49,7 @@ pub(super) fn transition_record(
     }
     let mut next = record.clone();
     next.version = next_version(record)?;
-    next.state.clone_from(&transition.to);
+    next.state.set_slice(&transition.to);
     next.updated_at = command.now;
     next.next_run_at = Some(run_at);
     next.lease = None;
@@ -99,7 +100,7 @@ pub(super) fn step_continue_record(
     let mut next = record.clone();
     next.version = version;
     next.fence = fence;
-    next.run_state = Some(step.to.clone());
+    next.run_state = Some(SmallBytes::from_slice(&step.to));
     next.updated_at = command.now;
     next.next_run_at = Some(deadline);
     let lease = next.lease.as_mut().ok_or(DomainError::StaleLease)?;
@@ -169,8 +170,7 @@ pub(super) fn terminal_change(
     (state, version): (&[u8], u64),
 ) {
     record.version = version;
-    record.state.clear();
-    record.state.extend_from_slice(state);
+    record.state.set_slice(state);
     record.updated_at = command.now;
     record.next_run_at = None;
     record.lease = None;
@@ -253,7 +253,7 @@ pub(super) fn cancel_record(
     require_transition_lease(record, cancel.lease_token.as_ref())?;
     let mut next = record.clone();
     next.version = next_version(record)?;
-    next.state = b"cancelled".to_vec();
+    next.state.set_slice(b"cancelled");
     next.updated_at = command.now;
     next.next_run_at = None;
     next.lease = None;

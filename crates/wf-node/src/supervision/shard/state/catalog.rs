@@ -190,7 +190,7 @@ impl ShardState {
         let leased = members
             .iter()
             .filter(|(_, key)| {
-                self.hot(key)
+                self.hot(*key)
                     .is_some_and(|entry| entry.record.lease().is_some())
             })
             .count();

@@ -8,6 +8,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::{Lease, LeaseToken};
+use crate::small_bytes::SmallBytes;
 use crate::value::{Counter, DomainError, InputField};
 
 use super::plan::mark_event;
@@ -17,17 +18,18 @@ use super::validation::{
 };
 use super::{FlowValue, MAX_EXACT_MILLIS, Outcome, WorkflowRecord};
 
-/// Owned inputs for [`create_direct`], moved straight into the new record.
+/// Inputs for [`create_direct`], storing short type/state bytes inline and
+/// moving `id` and `payload` straight into the new record.
 #[derive(Debug)]
-pub struct DirectCreate {
+pub struct DirectCreate<'a> {
     /// Validated record id.
     pub id: RecordId,
     /// Committed creation timestamp.
     pub now: TimestampMillis,
     /// Binary workflow type.
-    pub workflow_type: Vec<u8>,
+    pub workflow_type: &'a [u8],
     /// Initial state.
-    pub state: Vec<u8>,
+    pub state: &'a [u8],
     /// Optional scheduled run time (defaults to `now`).
     pub run_at: Option<TimestampMillis>,
     /// Optional initial payload.
@@ -86,17 +88,17 @@ fn preflight_id_now(id: &[u8], now: TimestampMillis) -> Result<(), DomainError> 
 /// Returns the exact refusal [`super::reduce`] returns for the same inputs.
 pub fn create_direct(
     existing: Option<&WorkflowRecord>,
-    input: DirectCreate,
+    input: DirectCreate<'_>,
 ) -> Result<WorkflowRecord, DomainError> {
     preflight_id_now(input.id.as_bytes(), input.now)?;
     if existing.is_some_and(|current| current.id != input.id) {
         return Err(DomainError::NotFound);
     }
-    require_nonempty(&input.workflow_type, InputField::Type)?;
+    require_nonempty(input.workflow_type, InputField::Type)?;
     if input.workflow_type == b"__ferricstore_schedule" {
         return Err(DomainError::ReservedType);
     }
-    require_nonempty(&input.state, InputField::State)?;
+    require_nonempty(input.state, InputField::State)?;
     if input.state == b"running" {
         return Err(DomainError::RunningTransition);
     }
@@ -107,8 +109,8 @@ pub fn create_direct(
     }
     Ok(WorkflowRecord {
         id: input.id,
-        workflow_type: input.workflow_type,
-        state: input.state,
+        workflow_type: SmallBytes::from_slice(input.workflow_type),
+        state: SmallBytes::from_slice(input.state),
         version: 1,
         fence: Fence::new(0),
         attempts: 0,
@@ -167,10 +169,10 @@ pub fn claim_in_place(
     let token = LeaseToken::from_slice(input.token)?;
     if input.reclaim {
         if record.run_state.as_deref().is_none_or(<[u8]>::is_empty) {
-            record.run_state = Some(retry_run_state(record).to_vec());
+            record.run_state = Some(SmallBytes::from_slice(retry_run_state(record)));
         }
     } else {
-        let previous = std::mem::replace(&mut record.state, b"running".to_vec());
+        let previous = std::mem::replace(&mut record.state, SmallBytes::from_slice(b"running"));
         record.run_state = Some(previous);
     }
     record.version = version;
@@ -219,8 +221,7 @@ pub fn complete_in_place(
     }
     let version = next_version(record)?;
     record.version = version;
-    record.state.clear();
-    record.state.extend_from_slice(b"completed");
+    record.state.set_slice(b"completed");
     record.updated_at = input.now;
     record.next_run_at = None;
     record.lease = None;

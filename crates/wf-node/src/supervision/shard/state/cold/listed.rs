@@ -66,6 +66,14 @@ impl ShardState {
         self.cold.listed.listing
     }
 
+    /// Reserves room in `fresh` for a batch of newly settled stubs.
+    pub(super) fn reserve_listed(&mut self, extra: usize) {
+        let listed = &mut self.cold.listed;
+        if listed.listing && !listed.lost {
+            listed.fresh.reserve(extra);
+        }
+    }
+
     /// Counts the stub just made under `key` for the next capture.
     pub(super) fn listed(&mut self, key: Key) {
         let listed = &mut self.cold.listed;

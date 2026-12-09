@@ -21,7 +21,7 @@ use super::super::state::events::{kind_code, kind_of};
 pub(super) fn encode(out: &mut Vec<u8>, events: &[HistoryEvent]) -> Option<()> {
     out.extend_from_slice(&u32::try_from(events.len()).ok()?.to_be_bytes());
     for event in events {
-        out.push(kind_code(event.kind)?);
+        out.push(kind_code(event.kind));
         for number in [event.at, event.version] {
             out.extend_from_slice(&number.to_be_bytes());
         }

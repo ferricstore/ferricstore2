@@ -4,11 +4,59 @@
 use std::time::Duration;
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
-use wf_storage::cold::{ColdBatch, Location};
+use wf_domain::workflow::FlowValue;
+use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
+use super::super::super::image::{self, Kept};
 use super::super::records::Placed;
-use super::super::{Key, ShardState};
+use super::super::{Entry, Key, ShardState};
 use super::{Answer, HOUR_MS, Stub, values};
+
+fn value_encoded_len(value: Option<&FlowValue>) -> usize {
+    match value {
+        None => 1,
+        Some(value) => value
+            .bytes()
+            .map_or(32, |bytes| bytes.len().saturating_add(5)),
+    }
+}
+
+/// A cold image: the record's after-image without history, as a `u32`
+/// length and bytes, then the packed history as it is in memory (event
+/// count and newest offset as `u32`, then its bytes), encoded directly into
+/// one pre-sized buffer without intermediate copies or reallocations.
+fn encode_image(key: &Key, entry: &Entry, store: &ColdStore) -> Option<Vec<u8>> {
+    let (packed, count, last) = entry.history.packed();
+    let record = &entry.record;
+    let estimated = 128_usize
+        .saturating_add(key.0.name().len())
+        .saturating_add(key.1.len())
+        .saturating_add(record.workflow_type().len())
+        .saturating_add(record.state().len())
+        .saturating_add(record.run_state().map_or(0, <[u8]>::len))
+        .saturating_add(value_encoded_len(record.payload()))
+        .saturating_add(value_encoded_len(record.result()))
+        .saturating_add(value_encoded_len(record.error()))
+        .saturating_add(packed.len())
+        .saturating_add(if entry.meta.is_some() { 128 } else { 0 });
+    let mut out = Vec::with_capacity(estimated);
+    out.extend_from_slice(&[0_u8; 4]);
+    image::encode_record(
+        &mut out,
+        &key.0,
+        &key.1,
+        entry.priority,
+        (record, entry.meta.as_deref(), None),
+        Kept::All(store),
+    )?;
+    let record_len = out.len().checked_sub(4)?;
+    let prefix = u32::try_from(record_len).ok()?.to_be_bytes();
+    out.get_mut(..4)?.copy_from_slice(&prefix);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.extend_from_slice(&last.to_be_bytes());
+    out.extend_from_slice(packed);
+    Some(out)
+}
 
 /// A stub from already-interned `(flow_type, state)` ids.
 pub(super) fn stub_with_ids(
@@ -145,7 +193,7 @@ impl ShardState {
     }
 
     fn encode_cold(&self, key: &Key) -> Option<Encoded> {
-        let Some(Placed::Hot(entry)) = self.records.get(&**key) else {
+        let Some(Placed::Hot(entry)) = self.records.get(key) else {
             return None;
         };
         // Schedules stay in memory: the poll reads them every second.
@@ -153,7 +201,7 @@ impl ShardState {
             return None;
         }
         let (removal, _) = self.removal_slot(entry)?;
-        let bytes = super::encode(key, entry, &self.cold.store)?;
+        let bytes = encode_image(key, entry, &self.cold.store)?;
         Some((
             (removal / HOUR_MS, std::sync::Arc::new(bytes)),
             entry.record.version(),
@@ -164,6 +212,7 @@ impl ShardState {
     /// Turns Flows whose images are durable into stubs; a Flow changed
     /// since keeps memory and its image is dropped.
     fn settle(&mut self, acks: Vec<Ack>) {
+        self.reserve_listed(acks.len());
         let retention_ms = self.retention_ms;
         for ack in acks {
             let demoted = self.records.demote_if(ack.key.clone(), |entry| {

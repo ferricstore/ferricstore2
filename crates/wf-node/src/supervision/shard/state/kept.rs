@@ -77,6 +77,9 @@ impl ShardState {
     /// Hands the versions of Flows that keep more than the budget in memory
     /// to the cold writer.
     pub(super) fn spill(&mut self) {
+        if self.cold.kept.is_empty() {
+            return;
+        }
         let mut noted = std::mem::take(&mut self.cold.kept);
         let mut seen = HashSet::new();
         noted.retain(|key| seen.insert(key.clone()));

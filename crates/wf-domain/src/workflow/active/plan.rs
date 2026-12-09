@@ -318,7 +318,7 @@ pub(super) fn apply_shadow(
     step: TimeoutStep<'_>,
     record: &mut ActiveRecord,
 ) -> Result<(), ApplyError> {
-    record.core.state = step.state.to_vec();
+    record.core.state.set_slice(step.state);
     record.core.version = step.version;
     record.core.updated_at = step.updated_at;
     record.core.next_run_at = step.next_run_at;

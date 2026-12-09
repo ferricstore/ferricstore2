@@ -21,11 +21,12 @@ use wf_application::commands::flow::record::{RetainedKey, ValueFiles};
 use wf_application::commands::queue::ServiceError;
 use wf_storage::cold::{ColdQueue, ColdStore, Location};
 
-use super::super::image::{self, Kept};
+use super::super::image;
 use super::events::History;
 use super::kept::{Files, Moved};
+use super::key::KeyLookup;
 use super::records::{Placed, PlacedMut};
-use super::{Entry, Key, Map, Parts, ShardState};
+use super::{Entry, Key, Map, ShardState};
 
 /// Flows removed in the same hour share files.
 const HOUR_MS: u64 = 3_600_000;
@@ -163,31 +164,6 @@ impl Cold {
     }
 }
 
-/// A cold image: the record's after-image without history, as a `u32`
-/// length and bytes, then the packed history as it is in memory (event
-/// count and newest offset as `u32`, then its bytes), encoded directly into
-/// one pre-sized buffer without intermediate copies.
-fn encode(key: &Key, entry: &Entry, store: &ColdStore) -> Option<Vec<u8>> {
-    let (packed, count, last) = entry.history.packed();
-    let mut out = Vec::with_capacity(packed.len().saturating_add(256));
-    out.extend_from_slice(&[0_u8; 4]);
-    image::encode_record(
-        &mut out,
-        &key.0,
-        &key.1,
-        entry.priority,
-        (&entry.record, entry.meta.as_deref(), None),
-        Kept::All(store),
-    )?;
-    let record_len = out.len().checked_sub(4)?;
-    let prefix = u32::try_from(record_len).ok()?.to_be_bytes();
-    out.get_mut(..4)?.copy_from_slice(&prefix);
-    out.extend_from_slice(&count.to_be_bytes());
-    out.extend_from_slice(&last.to_be_bytes());
-    out.extend_from_slice(packed);
-    Some(out)
-}
-
 /// The Flow a cold image holds, its key included, and its history; a
 /// snapshot part carries the image as it is (ADR-022).
 pub(super) fn image_parts(bytes: &[u8]) -> Option<(image::Restored, History)> {
@@ -243,7 +219,7 @@ pub(super) fn values(entry: &Entry) -> u32 {
 
 impl ShardState {
     /// The Flow under `key` when it is in memory.
-    pub(super) fn hot(&self, key: &Parts) -> Option<&Entry> {
+    pub(super) fn hot<Q: KeyLookup>(&self, key: &Q) -> Option<&Entry> {
         match self.records.get(key)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Some(entry),
             Placed::Cold(_) => None,
@@ -251,7 +227,7 @@ impl ShardState {
     }
 
     /// [`Self::hot`], to change in place.
-    pub(super) fn hot_mut(&mut self, key: &Parts) -> Option<&mut Entry> {
+    pub(super) fn hot_mut<Q: KeyLookup>(&mut self, key: &Q) -> Option<&mut Entry> {
         match self.records.get_mut(key)? {
             PlacedMut::Hot(entry) | PlacedMut::Warm(entry, _) => Some(entry),
             PlacedMut::Cold(_) => None,
@@ -259,7 +235,7 @@ impl ShardState {
     }
 
     /// The stored key and Flow under `key` when it is in memory.
-    pub(super) fn hot_kv(&self, key: &Parts) -> Option<(&Key, &Entry)> {
+    pub(super) fn hot_kv<Q: KeyLookup>(&self, key: &Q) -> Option<(&Key, &Entry)> {
         match self.records.get_key_value(key)? {
             (key, Placed::Hot(entry) | Placed::Warm(entry, _)) => Some((key, entry)),
             (_, Placed::Cold(_)) => None,
@@ -268,15 +244,15 @@ impl ShardState {
 
     /// The Flow under `key`, read from its cold file if needed; a cold
     /// image that cannot be read reads as missing.
-    pub(super) fn seen(&self, key: &Parts) -> Option<Seen<'_>> {
+    pub(super) fn seen<Q: KeyLookup>(&self, key: &Q) -> Option<Seen<'_>> {
         match self.records.get(key)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Some(Seen::Here(entry)),
-            Placed::Cold(stub) => self.load(&key.0, stub).ok().map(Seen::Loaded),
+            Placed::Cold(stub) => self.load(key.key_parts().0, stub).ok().map(Seen::Loaded),
         }
     }
 
     /// [`Self::seen`] with the stored key.
-    pub(super) fn seen_kv(&self, key: &Parts) -> Option<(&Key, Seen<'_>)> {
+    pub(super) fn seen_kv<Q: KeyLookup>(&self, key: &Q) -> Option<(&Key, Seen<'_>)> {
         let (stored, slot) = self.records.get_key_value(key)?;
         let seen = match slot {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Seen::Here(entry),
@@ -308,7 +284,7 @@ impl ShardState {
     ///
     /// # Errors
     /// Its image cannot be read.
-    pub(super) fn warm(&mut self, key: &Parts) -> Result<(), ServiceError> {
+    pub(super) fn warm<Q: KeyLookup>(&mut self, key: &Q) -> Result<(), ServiceError> {
         let Some((stored, Placed::Cold(stub))) = self.records.get_key_value(key) else {
             return Ok(());
         };
@@ -320,7 +296,7 @@ impl ShardState {
 
     /// Takes the Flow under `key` out of its slot to change it; its cold
     /// image, if any, is no longer used.
-    pub(super) fn take_slot(&mut self, key: &Parts) -> Option<Box<Entry>> {
+    pub(super) fn take_slot<Q: KeyLookup>(&mut self, key: &Q) -> Option<Box<Entry>> {
         let (stored, slot) = self.records.remove_entry(key)?;
         match slot {
             Slot::Hot(entry) => Some(entry),
@@ -361,7 +337,7 @@ impl ShardState {
     }
 
     /// Removes a cold Flow at the end of its retention.
-    pub(super) fn remove_cold(&mut self, key: &Parts) {
+    pub(super) fn remove_cold<Q: KeyLookup>(&mut self, key: &Q) {
         if let Some((stored, Slot::Cold(stub))) = self.records.remove_entry(key) {
             self.unindex_stub(&stored, &stub);
             self.forget(&stub);

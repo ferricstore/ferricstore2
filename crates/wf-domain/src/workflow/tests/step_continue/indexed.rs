@@ -172,7 +172,7 @@ fn step_continue_stamps_parallel_entry_and_rejects_running_fifo_entry() -> TestR
         (b"reserve".as_slice(), 0, true, true),
     ] {
         let mut record = step_running()?;
-        record.run_state = Some(from.to_vec());
+        record.run_state = Some(crate::small_bytes::SmallBytes::from_slice(from));
         let before = record.clone();
         let mut command = step_command(&record)?;
         let Operation::StepContinue(step) = &mut command.operation else {
