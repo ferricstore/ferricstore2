@@ -28,8 +28,9 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::group::{DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, SegmentStorage};
-use codec::Record;
+use super::group::{
+    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, SegmentStorage,
+};
 use kept::{Disk, State};
 pub use notifier::Durable;
 use notifier::Notifier;
@@ -83,15 +84,6 @@ pub struct EntryLog {
     log: Arc<GroupLog>,
 }
 
-fn segment_of(segments: &[u64], starts: &[usize], position: usize) -> u64 {
-    segments
-        .iter()
-        .zip(starts)
-        .take_while(|(_, start)| **start <= position)
-        .last()
-        .map_or(0, |(segment, _)| *segment)
-}
-
 impl EntryLog {
     /// Opens or creates the entry log in `directory`.
     ///
@@ -134,40 +126,7 @@ impl EntryLog {
     ) -> Result<Self, EntryLogError> {
         let (log, recovered) = GroupLog::open_with(storage, limits)?;
         log.track_positions();
-        // Replay starts from the highest purge. A purge removes the segments
-        // before its oldest kept entry, which can leave an older purge's
-        // mark ahead of entries whose predecessors went with them; its own
-        // mark comes after those entries.
-        let purged = recovered
-            .records
-            .iter()
-            .filter_map(|record| match codec::decode(record) {
-                Some(Record::Purge(upto)) => Some(upto),
-                _ => None,
-            })
-            .max_by_key(|upto| upto.index);
-        let mut state = State::new(window, purged);
-        for (position, record) in recovered.records.iter().enumerate() {
-            match codec::decode(record).ok_or(EntryLogError::Malformed { record: position })? {
-                // Purged; it was kept in a segment with later entries.
-                Record::Entry(id, _)
-                    if state.purged.is_some_and(|purged| id.index <= purged.index) => {}
-                Record::Entry(id, bytes) => {
-                    let segment = segment_of(&recovered.segments, &recovered.starts, position);
-                    let at = recovered
-                        .positions
-                        .get(position)
-                        .copied()
-                        .ok_or(EntryLogError::Malformed { record: position })?;
-                    state.push(id, bytes.into(), (segment, Disk::At(at)))?;
-                }
-                Record::Truncate(after) => state.truncate(after),
-                Record::Vote(vote) => state.vote = Some(vote),
-                Record::Purge(upto) => state.purge(upto),
-                Record::Voter => state.voter = true,
-            }
-        }
-        state.evict(&log);
+        let state = State::replay(&recovered, window, &log)?;
         let log = Arc::new(log);
         Ok(Self {
             notifier: Notifier::start(Arc::clone(&log))?,
@@ -261,20 +220,20 @@ impl EntryLog {
             .max_block_bytes
             .checked_div(2)
             .unwrap_or(0);
-        let mut chunk: Vec<(EntryId, Arc<[u8]>)> = Vec::new();
-        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut chunk: Vec<(EntryId, Arc<[u8]>)> = Vec::with_capacity(entries.len());
+        let mut records: Vec<([u8; PREFIX_BYTES], Arc<[u8]>)> = Vec::with_capacity(entries.len());
         let mut chunk_bytes = 0_usize;
         let mut sequence = None;
         for (id, bytes) in entries {
-            let record = codec::entry(id, &bytes);
-            let size = record.len().saturating_add(4);
+            let header = codec::entry_header(id);
+            let size = header.len().saturating_add(bytes.len()).saturating_add(4);
             if !records.is_empty() && chunk_bytes.saturating_add(size) > max_bytes {
                 sequence = Some(self.write_chunk(&mut state, &mut chunk, &mut records)?);
                 chunk_bytes = 0;
             }
             chunk_bytes = chunk_bytes.saturating_add(size);
+            records.push((header, Arc::clone(&bytes)));
             chunk.push((id, bytes));
-            records.push(record);
         }
         if !records.is_empty() {
             sequence = Some(self.write_chunk(&mut state, &mut chunk, &mut records)?);
@@ -292,10 +251,10 @@ impl EntryLog {
         &self,
         state: &mut State,
         chunk: &mut Vec<(EntryId, Arc<[u8]>)>,
-        records: &mut Vec<Vec<u8>>,
+        records: &mut Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>,
     ) -> Result<u64, EntryLogError> {
         let segment = self.log.current_segment();
-        let sequence = self.log.append_batch(std::mem::take(records))?;
+        let sequence = self.log.append_prefixed_batch(std::mem::take(records))?;
         for (index, (id, bytes)) in chunk.drain(..).enumerate() {
             let index = u32::try_from(index).map_err(|_| GroupLogError::TooLarge)?;
             state.push(id, bytes, (segment, Disk::Batch(sequence, index)))?;
@@ -316,7 +275,7 @@ impl EntryLog {
         let end = skip
             .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
             .min(state.entries.len());
-        let mut read = Vec::new();
+        let mut read = Vec::with_capacity(end.saturating_sub(skip));
         for at in skip..end {
             // An entry that cannot be read ends the run here.
             let (Some(id), Some(bytes)) = (
@@ -360,23 +319,27 @@ impl EntryLog {
         // The markers land in this segment or a later one.
         let markers = self.log.current_segment();
         let sequence = self.log.append_batch(records)?;
-        let keep_from = {
+        let (keep_from, forget_before) = {
             let mut state = self.state();
             state.purge(upto);
-            state
+            let keep_from = state
                 .entries
                 .front()
-                .map_or(markers, |kept| kept.segment.min(markers))
+                .map_or(markers, |kept| kept.segment.min(markers));
+            let forget_before = state
+                .oldest_batch_sequence()
+                .unwrap_or_else(|| sequence.saturating_add(1));
+            (keep_from, forget_before)
         };
         let log = Arc::clone(&self.log);
         self.notifier.notify(
             sequence,
             Box::new(move |durable| {
-                // Not an entry: nothing reads it back.
+                // Not an entry: nothing reads it back; also drop purged
+                // batches' tracked positions so `Positions` stays bounded.
                 let _position = log.position(sequence);
-                // A removal that fails leaves valid segments, which the
-                // next purge removes; a closed log removes none.
                 if durable.is_ok() {
+                    log.forget_positions_before(forget_before);
                     let _removed = log.remove_before(keep_from);
                 }
             }),

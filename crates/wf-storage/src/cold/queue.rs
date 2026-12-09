@@ -84,23 +84,68 @@ fn wall_hour() -> u64 {
         })
 }
 
+/// Batches `ColdStore::hold` counts per file within one write round so the
+/// store mutex is taken once per file instead of once per image.
+#[derive(Default)]
+struct PendingHolds {
+    counts: Vec<(u64, u64)>,
+}
+
+impl PendingHolds {
+    fn add(&mut self, file: u64) {
+        if let Some((_, count)) = self.counts.iter_mut().find(|(id, _)| *id == file) {
+            *count = count.saturating_add(1);
+        } else {
+            self.counts.push((file, 1));
+        }
+    }
+
+    fn flush_file(&mut self, store: &ColdStore, file: u64) {
+        if let Some(index) = self.counts.iter().position(|(id, _)| *id == file) {
+            let (_, count) = self.counts.swap_remove(index);
+            store.hold(file, count);
+        }
+    }
+
+    fn flush_all(&mut self, store: &ColdStore) {
+        for (file, count) in self.counts.drain(..) {
+            store.hold(file, count);
+        }
+    }
+}
+
+/// Releases every location in `locations`, batching counts per file.
+fn release_all(store: &ColdStore, locations: &[Location]) {
+    let mut counts: Vec<(u64, u64)> = Vec::new();
+    for location in locations {
+        if let Some((_, count)) = counts.iter_mut().find(|(id, _)| *id == location.file) {
+            *count = count.saturating_add(1);
+        } else {
+            counts.push((location.file, 1));
+        }
+    }
+    for (file, count) in counts {
+        drop(store.release(file, count));
+    }
+}
+
 /// One round of the writer: every queued batch, one sync per file.
 fn write_round(
     store: &Arc<ColdStore>,
     (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
     batches: Vec<ColdBatch>,
 ) {
-    let mut placed: Vec<(ColdBatch, Vec<Location>, Option<io::Error>)> = Vec::new();
+    let mut placed: Vec<(ColdBatch, Vec<Location>, Option<io::Error>)> =
+        Vec::with_capacity(batches.len());
+    let mut holds = PendingHolds::default();
     for mut batch in batches {
         let images = std::mem::take(&mut batch.images);
         let mut locations = Vec::with_capacity(images.len());
         let mut failure = None;
         for (hour, image) in &images {
-            match append_to(store, (writers, max_file_bytes), *hour, image) {
+            match append_to(store, (writers, max_file_bytes), &mut holds, *hour, image) {
                 Ok(location) => {
-                    // Counted at once: a file sealed full later in this
-                    // round still holds this image.
-                    store.hold(location.file, 1);
+                    holds.add(location.file);
                     locations.push(location);
                 }
                 Err(error) => {
@@ -111,6 +156,7 @@ fn write_round(
         }
         placed.push((batch, locations, failure));
     }
+    holds.flush_all(store);
     let synced = writers
         .values_mut()
         .try_for_each(ColdWriter::sync)
@@ -125,17 +171,20 @@ fn write_round(
             (Err(kind), _) => io::Error::new(*kind, "cold sync failed"),
         };
         // Not handed out: nothing points at what was appended.
-        for location in &locations {
-            drop(store.release(location.file, 1));
-        }
+        release_all(store, &locations);
         (batch.done)(Err(error));
     }
     // Flows removed in past hours no longer join their files.
     let current = wall_hour();
-    let past: Vec<u64> = writers.range(..current).map(|(hour, _)| *hour).collect();
-    for hour in past {
-        if let Some(writer) = writers.remove(&hour) {
-            drop(writer.seal());
+    if writers
+        .first_key_value()
+        .is_some_and(|(&hour, _)| hour < current)
+    {
+        let past: Vec<u64> = writers.range(..current).map(|(hour, _)| *hour).collect();
+        for hour in past {
+            if let Some(writer) = writers.remove(&hour) {
+                drop(writer.seal());
+            }
         }
     }
 }
@@ -143,6 +192,7 @@ fn write_round(
 fn append_to(
     store: &Arc<ColdStore>,
     (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
+    holds: &mut PendingHolds,
     hour: u64,
     image: &[u8],
 ) -> io::Result<Location> {
@@ -151,6 +201,9 @@ fn append_to(
         .is_some_and(|writer| writer.length() >= max_file_bytes)
         && let Some(full) = writers.remove(&hour)
     {
+        // Count held images in this file before sealing it so it is never
+        // mistaken for unused.
+        holds.flush_file(store, full.file());
         full.seal()?;
     }
     let writer = match writers.entry(hour) {

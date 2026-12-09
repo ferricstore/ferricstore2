@@ -247,14 +247,43 @@ impl ColdStore {
     /// The file is missing or unreadable, or the record there does not
     /// match its length and checksum.
     pub fn read(&self, location: Location) -> Result<Vec<u8>, ColdError> {
+        const SINGLE_READ_MAX: usize = 64 * 1024;
         let reader = self.reader(location.file)?;
+        let length = usize::try_from(location.length).map_err(|_| ColdError::Corrupt)?;
+        if length <= SINGLE_READ_MAX {
+            let total = usize::try_from(HEADER_BYTES)
+                .ok()
+                .and_then(|header| header.checked_add(length))
+                .ok_or(ColdError::Corrupt)?;
+            let mut buffer = vec![0_u8; total];
+            match reader.read_exact_at(&mut buffer, location.offset) {
+                Ok(()) => return Self::unpack_read(buffer, location.length),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(error) => return Err(ColdError::Io(error)),
+            }
+        }
+        Self::read_split(&reader, location, length)
+    }
+
+    fn unpack_read(mut buffer: Vec<u8>, expected_length: u32) -> Result<Vec<u8>, ColdError> {
+        let (header, rest) = buffer.split_first_chunk::<8>().ok_or(ColdError::Corrupt)?;
+        let [l0, l1, l2, l3, c0, c1, c2, c3] = *header;
+        if u32::from_be_bytes([l0, l1, l2, l3]) != expected_length
+            || crc32fast::hash(rest) != u32::from_be_bytes([c0, c1, c2, c3])
+        {
+            return Err(ColdError::Corrupt);
+        }
+        buffer.drain(..8);
+        Ok(buffer)
+    }
+
+    fn read_split(reader: &File, location: Location, length: usize) -> Result<Vec<u8>, ColdError> {
         let mut header = [0_u8; 8];
         reader.read_exact_at(&mut header, location.offset)?;
         let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
         if u32::from_be_bytes([l0, l1, l2, l3]) != location.length {
             return Err(ColdError::Corrupt);
         }
-        let length = usize::try_from(location.length).map_err(|_| ColdError::Corrupt)?;
         let mut image = vec![0_u8; length];
         let start = location
             .offset

@@ -24,6 +24,7 @@
 
 mod block;
 mod positions;
+mod record;
 mod recovery;
 mod storage;
 mod writer;
@@ -33,6 +34,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use record::Batch;
+pub(super) use record::PREFIX_BYTES;
 pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
 use writer::{Item, Shared, Writer};
 
@@ -185,7 +188,7 @@ impl GroupLog {
     ) -> Result<(Self, Recovered), GroupLogError> {
         let usable = limits.max_record_bytes > 0
             && limits.max_segment_bytes > 0
-            && block::batch_fits(&[limits.max_record_bytes], limits.max_block_bytes) == Some(true);
+            && block::batch_fits([limits.max_record_bytes], limits.max_block_bytes) == Some(true);
         if !usable {
             return Err(GroupLogError::TooLarge);
         }
@@ -208,6 +211,10 @@ impl GroupLog {
             max_block_bytes: limits.max_block_bytes,
             max_segment_bytes: limits.max_segment_bytes,
             _held: held,
+            inbox: Vec::new(),
+            pending: Vec::new(),
+            sequences: Vec::new(),
+            scratch: block::Scratch::default(),
         };
         let shared = Arc::new(Shared::new(segment, limits.max_queued_bytes));
         let handle = writer::spawn(Arc::clone(&shared), writer)?;
@@ -241,17 +248,21 @@ impl GroupLog {
     /// # Errors
     /// Refuses an empty or oversized batch, a closed log and a fenced log.
     pub fn append_batch(&self, records: Vec<Vec<u8>>) -> Result<u64, GroupLogError> {
-        if records.is_empty() {
-            return Err(GroupLogError::EmptyBatch);
-        }
-        let lengths: Vec<usize> = records.iter().map(Vec::len).collect();
-        let records_fit = lengths
-            .iter()
-            .all(|length| *length <= self.limits.max_record_bytes);
-        if !records_fit || block::batch_fits(&lengths, self.limits.max_block_bytes) != Some(true) {
-            return Err(GroupLogError::TooLarge);
-        }
-        self.shared.enqueue(Item::Batch(records))
+        self.enqueue_batch(Batch::Owned(records))
+    }
+
+    /// Queues records whose fixed prefix and shared body are written directly
+    /// into the block buffer without an intermediate copy (entry log).
+    pub(super) fn append_prefixed_batch(
+        &self,
+        records: Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>,
+    ) -> Result<u64, GroupLogError> {
+        self.enqueue_batch(Batch::Prefixed(records))
+    }
+
+    fn enqueue_batch(&self, batch: Batch) -> Result<u64, GroupLogError> {
+        batch.validate(self.limits.max_record_bytes, self.limits.max_block_bytes)?;
+        self.shared.enqueue(Item::Batch(batch))
     }
 
     /// Blocks until the item with `sequence` and every earlier one is handled.

@@ -41,10 +41,21 @@ fn id_at(bytes: &[u8], at: usize) -> Option<EntryId> {
     })
 }
 
+/// Fixed 25-byte entry record header: tag `'E'`, term, node, index (big-endian).
+pub(super) fn entry_header(id: EntryId) -> [u8; 25] {
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = id.term.to_be_bytes();
+    let [n0, n1, n2, n3, n4, n5, n6, n7] = id.node.to_be_bytes();
+    let [i0, i1, i2, i3, i4, i5, i6, i7] = id.index.to_be_bytes();
+    [
+        ENTRY, t0, t1, t2, t3, t4, t5, t6, t7, n0, n1, n2, n3, n4, n5, n6, n7, i0, i1, i2, i3, i4,
+        i5, i6, i7,
+    ]
+}
+
+#[cfg(test)]
 pub(super) fn entry(id: EntryId, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len().saturating_add(25));
-    out.push(ENTRY);
-    put_id(&mut out, id);
+    out.extend_from_slice(&entry_header(id));
     out.extend_from_slice(bytes);
     out
 }

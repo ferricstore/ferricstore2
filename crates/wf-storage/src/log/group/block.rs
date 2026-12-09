@@ -15,11 +15,12 @@
 //! this writer's torn write, so recovery refuses it instead of cutting it.
 
 use super::GroupLogError;
+use super::record::{Batch, RecordRef};
 
 mod pieces;
 
-pub(super) use pieces::Encoded;
 use pieces::{Builder, IN_PLACE_BYTES};
+pub(super) use pieces::{Encoded, Scratch};
 
 const MAGIC: [u8; 4] = *b"FWGL";
 const VERSION: u8 = 3;
@@ -28,35 +29,34 @@ const CHECKSUM_BYTES: usize = 8;
 const HEADER_BYTES: usize = FIELDS_BYTES + CHECKSUM_BYTES;
 const RECORD_PREFIX_BYTES: usize = 4;
 
-/// Whether records of these lengths fit in one block of `max_block_bytes`;
+/// Whether records of `lengths` fit in one block of `max_block_bytes`;
 /// `None` when the size overflows.
-pub(super) fn batch_fits(lengths: &[usize], max_block_bytes: usize) -> Option<bool> {
-    let payload = payload_bytes(lengths)?;
-    Some(payload.checked_add(HEADER_BYTES)? <= max_block_bytes)
-}
-
-fn payload_bytes(lengths: &[usize]) -> Option<usize> {
-    lengths.iter().try_fold(0_usize, |total, length| {
+pub(super) fn batch_fits(
+    lengths: impl IntoIterator<Item = usize>,
+    max_block_bytes: usize,
+) -> Option<bool> {
+    let payload = lengths.into_iter().try_fold(0_usize, |total, length| {
         total.checked_add(length.checked_add(RECORD_PREFIX_BYTES)?)
-    })
+    })?;
+    Some(payload.checked_add(HEADER_BYTES)? <= max_block_bytes)
 }
 
 /// Where a batch's first record went: its block's offset in the encoded
 /// bytes, and the record's index in the block.
 pub(super) type Placed = (usize, u32);
 
-/// Each block of a write: how many records it holds and its payload's
-/// bytes; whole batches, packed up to `max_block_bytes`.
+/// Fills `sizes` with `(records, payload_bytes)` for each block of a write:
+/// whole batches, packed up to `max_block_bytes`.
 fn block_sizes(
-    batches: &[Vec<Vec<u8>>],
+    batches: &[Batch],
     max_block_bytes: usize,
-) -> Result<Vec<(usize, usize)>, GroupLogError> {
-    let mut sizes = Vec::new();
+    sizes: &mut Vec<(usize, usize)>,
+) -> Result<(), GroupLogError> {
+    sizes.clear();
     let mut payload = 0_usize;
     let mut records = 0_usize;
     for batch in batches {
-        let batch_bytes = payload_bytes(&batch.iter().map(Vec::len).collect::<Vec<_>>())
-            .ok_or(GroupLogError::TooLarge)?;
+        let batch_bytes = batch.payload_bytes().ok_or(GroupLogError::TooLarge)?;
         let joined = HEADER_BYTES
             .checked_add(payload)
             .and_then(|bytes| bytes.checked_add(batch_bytes))
@@ -76,43 +76,49 @@ fn block_sizes(
     if records > 0 {
         sizes.push((records, payload));
     }
-    Ok(sizes)
+    Ok(())
 }
 
-/// Encodes queued batches as consecutive blocks of one write that begins at
-/// `write_start` in its segment, packing whole batches into each block up
-/// to `max_block_bytes`, and where each batch went. A short record is
-/// copied once, into the write's buffer; a big one is not copied at all.
-pub(super) fn encode(
-    batches: &[Vec<Vec<u8>>],
+/// Encodes queued batches into `scratch` as consecutive blocks of one write
+/// that begins at `write_start` in its segment, packing whole batches into
+/// each block up to `max_block_bytes`, and records where each batch went in
+/// `scratch.placed`. Short records are copied once into `scratch.buffer`;
+/// big records are written in place via vectored I/O.
+pub(super) fn encode_into<'a>(
+    batches: &'a [Batch],
     max_block_bytes: usize,
     write_start: u64,
-) -> Result<Encoded<'_>, GroupLogError> {
-    let sizes = block_sizes(batches, max_block_bytes)?;
+    scratch: &'a mut Scratch,
+) -> Result<Encoded<'a>, GroupLogError> {
+    block_sizes(batches, max_block_bytes, &mut scratch.sizes)?;
     let copied = batches
         .iter()
-        .flatten()
+        .flat_map(Batch::iter)
         .map(|record| {
-            let copied = if record.len() < IN_PLACE_BYTES {
-                record.len()
+            let len = record.len();
+            let copied = if len < IN_PLACE_BYTES {
+                len
+            } else if let RecordRef::Prefixed(prefix, _) = record {
+                prefix.len()
             } else {
                 0
             };
             copied.saturating_add(RECORD_PREFIX_BYTES)
         })
         .fold(0_usize, usize::saturating_add)
-        .saturating_add(sizes.len().saturating_mul(HEADER_BYTES));
-    let mut write = Builder::new(copied);
-    let mut placed = Vec::with_capacity(batches.len());
-    let mut batch_starts = batches.iter().map(Vec::len);
+        .saturating_add(scratch.sizes.len().saturating_mul(HEADER_BYTES));
+    scratch.placed.clear();
+    scratch.placed.reserve(batches.len());
+    let mut write = Builder::new(&mut scratch.buffer, copied);
+    let mut batch_starts = batches.iter().map(Batch::len);
     let mut next_batch = batch_starts.next();
-    let mut all = batches.iter().flatten();
-    for (count, payload_length) in sizes {
+    let mut all = batches.iter().flat_map(Batch::iter);
+    for &(count, payload_length) in &scratch.sizes {
         // Each batch starting in this block is placed at its offset.
         let block_start = write.written();
         let mut taken = 0_usize;
         while let Some(length) = next_batch.filter(|_| taken < count) {
-            placed.push((
+            scratch.placed.push((
                 block_start,
                 u32::try_from(taken).map_err(|_| GroupLogError::TooLarge)?,
             ));
@@ -125,7 +131,7 @@ pub(super) fn encode(
             &mut write,
         )?;
     }
-    Ok(write.finish(placed))
+    Ok(write.finish())
 }
 
 /// The size of the block whose header starts `header` (at least
@@ -151,23 +157,20 @@ pub(super) fn read(bytes: &[u8], max_block_bytes: usize) -> Option<Vec<Vec<u8>>>
     }
 }
 
-fn push_block<'a>(
-    records: impl Iterator<Item = &'a Vec<u8>>,
+fn push_block<'rec>(
+    records: impl Iterator<Item = RecordRef<'rec>>,
     (count, payload_length, write_start): (usize, usize, u64),
-    write: &mut Builder<'a>,
+    write: &mut Builder<'_, 'rec>,
 ) -> Result<(), GroupLogError> {
     let payload_length = u32::try_from(payload_length).map_err(|_| GroupLogError::TooLarge)?;
     let count = u32::try_from(count).map_err(|_| GroupLogError::TooLarge)?;
-    let mut fields = [0_u8; FIELDS_BYTES];
-    let header = MAGIC
-        .into_iter()
-        .chain([VERSION, 0, 0, 0])
-        .chain(payload_length.to_be_bytes())
-        .chain(count.to_be_bytes())
-        .chain(write_start.to_be_bytes());
-    for (slot, byte) in fields.iter_mut().zip(header) {
-        *slot = byte;
-    }
+    let [p0, p1, p2, p3] = payload_length.to_be_bytes();
+    let [c0, c1, c2, c3] = count.to_be_bytes();
+    let [w0, w1, w2, w3, w4, w5, w6, w7] = write_start.to_be_bytes();
+    let fields: [u8; FIELDS_BYTES] = [
+        MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], VERSION, 0, 0, 0, p0, p1, p2, p3, c0, c1, c2, c3,
+        w0, w1, w2, w3, w4, w5, w6, w7,
+    ];
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&fields);
     write.buffer.extend_from_slice(&fields);
@@ -177,15 +180,30 @@ fn push_block<'a>(
     // short records is hashed in one call, as when it was all copied.
     let mut unhashed = write.buffer.len();
     for record in records {
-        let length = u32::try_from(record.len()).map_err(|_| GroupLogError::TooLarge)?;
+        let len = record.len();
+        let length = u32::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
         write.buffer.extend_from_slice(&length.to_be_bytes());
-        if record.len() < IN_PLACE_BYTES {
-            write.buffer.extend_from_slice(record);
-        } else {
-            hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
-            hasher.update(record);
-            write.in_place(record);
-            unhashed = write.buffer.len();
+        match record {
+            RecordRef::Slice(slice) if len < IN_PLACE_BYTES => {
+                write.buffer.extend_from_slice(slice);
+            }
+            RecordRef::Slice(slice) => {
+                hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
+                hasher.update(slice);
+                write.in_place(slice);
+                unhashed = write.buffer.len();
+            }
+            RecordRef::Prefixed(prefix, body) if len < IN_PLACE_BYTES => {
+                write.buffer.extend_from_slice(prefix);
+                write.buffer.extend_from_slice(body);
+            }
+            RecordRef::Prefixed(prefix, body) => {
+                write.buffer.extend_from_slice(prefix);
+                hasher.update(write.buffer.get(unhashed..).unwrap_or_default());
+                hasher.update(body);
+                write.in_place(body);
+                unhashed = write.buffer.len();
+            }
         }
     }
     hasher.update(write.buffer.get(unhashed..).unwrap_or_default());

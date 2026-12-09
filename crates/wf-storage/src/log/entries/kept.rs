@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::super::group::{GroupLog, Position};
+use super::super::group::{GroupLog, Position, Recovered};
 use super::codec::{self, Record};
 use super::{EntryId, EntryLogError};
 
@@ -58,6 +58,51 @@ impl State {
             window,
             ..Self::default()
         }
+    }
+
+    /// Rebuilds the in-memory state by replaying recovered group log records
+    /// from the highest purge.
+    pub(super) fn replay(
+        recovered: &Recovered,
+        window: usize,
+        log: &GroupLog,
+    ) -> Result<Self, EntryLogError> {
+        let purged = recovered
+            .records
+            .iter()
+            .filter_map(|record| match codec::decode(record) {
+                Some(Record::Purge(upto)) => Some(upto),
+                _ => None,
+            })
+            .max_by_key(|upto| upto.index);
+        let mut state = Self::new(window, purged);
+        for (position, record) in recovered.records.iter().enumerate() {
+            match codec::decode(record).ok_or(EntryLogError::Malformed { record: position })? {
+                Record::Entry(id, _)
+                    if state.purged.is_some_and(|purged| id.index <= purged.index) => {}
+                Record::Entry(id, bytes) => {
+                    let segment = recovered
+                        .segments
+                        .iter()
+                        .zip(&recovered.starts)
+                        .take_while(|(_, start)| **start <= position)
+                        .last()
+                        .map_or(0, |(segment, _)| *segment);
+                    let at = recovered
+                        .positions
+                        .get(position)
+                        .copied()
+                        .ok_or(EntryLogError::Malformed { record: position })?;
+                    state.push(id, bytes.into(), (segment, Disk::At(at)))?;
+                }
+                Record::Truncate(after) => state.truncate(after),
+                Record::Vote(vote) => state.vote = Some(vote),
+                Record::Purge(upto) => state.purge(upto),
+                Record::Voter => state.voter = true,
+            }
+        }
+        state.evict(log);
+        Ok(state)
     }
 }
 
@@ -126,6 +171,14 @@ impl State {
         if self.purged.is_none_or(|purged| purged.index < upto.index) {
             self.purged = Some(upto);
         }
+    }
+
+    /// The oldest group log batch sequence still referenced by any kept entry.
+    pub(super) fn oldest_batch_sequence(&self) -> Option<u64> {
+        self.entries.iter().find_map(|kept| match kept.disk {
+            Disk::Batch(sequence, _) => Some(sequence),
+            Disk::At(_) => None,
+        })
     }
 
     /// Drops the bytes of the oldest entries in memory, down to the

@@ -2,6 +2,9 @@
 //! record lengths and short records, and big records handed to the segment
 //! where they are, so a big record waiting to be written is held once.
 
+use std::io;
+
+use super::super::storage::SegmentWriter;
 use super::Placed;
 
 /// A record at least this long goes to its segment from where it is, not
@@ -9,13 +12,41 @@ use super::Placed;
 /// write of short records is still one append.
 pub(super) const IN_PLACE_BYTES: usize = 64 * 1024;
 
-/// One write: its buffer (block headers, record lengths and short records)
-/// and its pieces in order, each a range of the buffer or a big record
-/// where it is (ADR-032), and where each batch went.
-pub(in super::super) struct Encoded<'a> {
-    buffer: Vec<u8>,
-    spans: Vec<Span<'a>>,
+/// Largest retained scratch buffer capacity across flush rounds (4 MiB).
+const MAX_RETAINED_BUFFER: usize = 4 * 1024 * 1024;
+
+/// Reusable scratch buffers held by the group log writer thread across rounds.
+#[derive(Default)]
+pub(in super::super) struct Scratch {
+    pub(super) buffer: Vec<u8>,
+    pub(super) sizes: Vec<(usize, usize)>,
     pub(in super::super) placed: Vec<Placed>,
+}
+
+impl Scratch {
+    /// Clears scratch buffers and trims oversized allocations after a spike.
+    pub(in super::super) fn reset(&mut self) {
+        self.buffer.clear();
+        if self.buffer.capacity() > MAX_RETAINED_BUFFER {
+            self.buffer.shrink_to(MAX_RETAINED_BUFFER);
+        }
+        self.sizes.clear();
+        if self.sizes.capacity() > 1024 {
+            self.sizes.shrink_to(1024);
+        }
+        self.placed.clear();
+        if self.placed.capacity() > 4096 {
+            self.placed.shrink_to(4096);
+        }
+    }
+}
+
+/// One write: its pieces in order, each a range of the scratch buffer or a
+/// big record where it is (ADR-032), and its total byte length.
+pub(in super::super) struct Encoded<'a> {
+    buffer: &'a [u8],
+    spans: Vec<Span<'a>>,
+    total_len: usize,
 }
 
 enum Span<'a> {
@@ -24,53 +55,71 @@ enum Span<'a> {
 }
 
 impl Encoded<'_> {
-    /// The write's bytes, piece by piece.
-    pub(in super::super) fn pieces(&self) -> Vec<&[u8]> {
-        self.spans
-            .iter()
-            .map(|span| match span {
-                Span::Buffer(start, end) => self.buffer.get(*start..*end).unwrap_or_default(),
-                Span::Record(record) => record,
-            })
-            .collect()
+    /// Writes all pieces to `writer` without allocating for the common
+    /// single-buffer case.
+    pub(in super::super) fn write_to(&self, writer: &mut dyn SegmentWriter) -> io::Result<()> {
+        match self.spans.as_slice() {
+            [] => Ok(()),
+            [Span::Buffer(start, end)] => {
+                let slice = self.buffer.get(*start..*end).unwrap_or_default();
+                writer.append_all(&[slice])
+            }
+            [Span::Record(record)] => writer.append_all(&[record]),
+            spans => {
+                let pieces: Vec<&[u8]> = spans
+                    .iter()
+                    .map(|span| match span {
+                        Span::Buffer(start, end) => {
+                            self.buffer.get(*start..*end).unwrap_or_default()
+                        }
+                        Span::Record(record) => record,
+                    })
+                    .collect();
+                writer.append_all(&pieces)
+            }
+        }
     }
 
-    /// The write's length.
-    pub(in super::super) fn len(&self) -> usize {
-        self.pieces()
-            .iter()
-            .fold(0_usize, |total, piece| total.saturating_add(piece.len()))
+    /// The write's total length in bytes.
+    pub(in super::super) const fn len(&self) -> usize {
+        self.total_len
     }
 }
 
-/// A write being encoded.
-pub(super) struct Builder<'a> {
-    pub(super) buffer: Vec<u8>,
-    spans: Vec<Span<'a>>,
+/// A write being encoded into a reusable buffer.
+pub(super) struct Builder<'buf, 'rec> {
+    pub(super) buffer: &'buf mut Vec<u8>,
+    spans: Vec<Span<'rec>>,
     /// Where the buffer's bytes not yet in a span start.
     open: usize,
     /// The bytes of the records written where they are.
     in_place: usize,
 }
 
-impl<'a> Builder<'a> {
-    /// A write whose buffer takes `copied` bytes.
-    pub(super) fn new(copied: usize) -> Self {
+impl<'buf, 'rec> Builder<'buf, 'rec> {
+    /// Begins a write in `buffer`, reserving `copied` bytes.
+    pub(super) fn new(buffer: &'buf mut Vec<u8>, copied: usize) -> Self {
+        buffer.clear();
+        buffer.reserve(copied);
         Self {
-            buffer: Vec::with_capacity(copied),
-            spans: Vec::new(),
+            buffer,
+            spans: Vec::with_capacity(1),
             open: 0,
             in_place: 0,
         }
     }
 
-    /// The write, its batches placed.
-    pub(super) fn finish(mut self, placed: Vec<Placed>) -> Encoded<'a> {
+    /// Finishes the write, borrowing `buffer` and big records for writing.
+    pub(super) fn finish(mut self) -> Encoded<'rec>
+    where
+        'buf: 'rec,
+    {
         self.close();
+        let total_len = self.written();
         Encoded {
-            buffer: self.buffer,
+            buffer: self.buffer.as_slice(),
             spans: self.spans,
-            placed,
+            total_len,
         }
     }
 
@@ -79,7 +128,7 @@ impl<'a> Builder<'a> {
         self.buffer.len().saturating_add(self.in_place)
     }
 
-    pub(super) fn in_place(&mut self, record: &'a [u8]) {
+    pub(super) fn in_place(&mut self, record: &'rec [u8]) {
         self.close();
         self.spans.push(Span::Record(record));
         self.in_place = self.in_place.saturating_add(record.len());
