@@ -67,16 +67,15 @@ fn packed_batches_split_blocks_rotate_segments_and_handle_big_records() -> TestR
     let mut expected = Vec::new();
     {
         let (log, _) = GroupLog::open(&path, limits)?;
-        let mut last = 0;
         for round in 0..4 {
             let tag = format!("round-{round}").into_bytes();
             let (bytes, lens) = pack(&[&tag, &big, &small]);
             expected.push(tag);
             expected.push(big.clone());
             expected.push(small.clone());
-            last = log.append_packed_batch(bytes, lens)?;
+            let last = log.append_packed_batch(bytes, lens)?;
+            log.wait_durable(last)?;
         }
-        log.wait_durable(last)?;
         assert!(log.current_segment() >= 1);
     }
     let (_log, recovered) = GroupLog::open(&path, limits)?;
