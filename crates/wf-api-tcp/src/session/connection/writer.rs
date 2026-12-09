@@ -14,7 +14,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-use super::super::budget::{Charge, Outbound, Permits};
+use super::super::budget::{ConnBudget, Held};
 use super::super::stop::{self, Stop};
 use super::Outgoing;
 
@@ -24,7 +24,7 @@ const MAX_IOVECS: usize = 64;
 #[derive(Default)]
 struct Lane {
     next: u64,
-    held: BTreeMap<u64, (Vec<u8>, (Permits, Charge))>,
+    held: BTreeMap<u64, (Vec<u8>, Held)>,
 }
 
 /// Per-lane ordering state with a hash-free fast path for lane 0.
@@ -83,7 +83,7 @@ fn push_ordered(
     lanes: &mut Lanes,
     outgoing: Outgoing,
     frames: &mut Vec<Vec<u8>>,
-    written: &mut Vec<(Permits, Charge)>,
+    written: &mut Vec<Held>,
 ) {
     let lane = lanes.get_mut(outgoing.lane);
     if outgoing.order == lane.next {
@@ -107,16 +107,67 @@ fn push_ordered(
     }
 }
 
+/// Attempts one immediate write of `bytes`, returning `Some(Ok(n))` or
+/// `Some(Err(e))` on readiness and `None` on `Poll::Pending`.
+async fn try_write_once<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Option<io::Result<usize>> {
+    std::future::poll_fn(|cx| match Pin::new(&mut *writer).poll_write(cx, bytes) {
+        Poll::Ready(res) => Poll::Ready(Some(res)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+/// Attempts one immediate vectored write of `slices`.
+async fn try_write_vectored_once<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    slices: &[IoSlice<'_>],
+) -> Option<io::Result<usize>> {
+    std::future::poll_fn(
+        |cx| match Pin::new(&mut *writer).poll_write_vectored(cx, slices) {
+            Poll::Ready(res) => Poll::Ready(Some(res)),
+            Poll::Pending => Poll::Ready(None),
+        },
+    )
+    .await
+}
+
+/// Writes `bytes` completely, skipping `tokio::time::timeout` (`Instant::now`)
+/// when the first non-blocking poll writes the entire slice.
+async fn write_all_timed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    send_timeout: Duration,
+) -> bool {
+    let mut offset = 0_usize;
+    if let Some(res) = try_write_once(writer, bytes).await {
+        match res {
+            Ok(0) | Err(_) => return false,
+            Ok(n) if n >= bytes.len() => return true,
+            Ok(n) => offset = n,
+        }
+    }
+    let rest = bytes.get(offset..).unwrap_or_default();
+    matches!(
+        timeout(send_timeout, writer.write_all(rest)).await,
+        Ok(Ok(()))
+    )
+}
+
 /// Writes every slice in `frames` without copying when `writer` supports
-/// vectored I/O (plain TCP) or coalescing into `coalesce` otherwise (TLS).
-async fn write_frames<W: AsyncWrite + Unpin>(
+/// vectored I/O (plain TCP) or coalescing into `coalesce` otherwise (TLS),
+/// avoiding `Instant::now()` when the first write completes synchronously.
+async fn write_frames_timed<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frames: &[Vec<u8>],
     coalesce: &mut Vec<u8>,
-) -> io::Result<()> {
+    send_timeout: Duration,
+) -> bool {
     match frames {
-        [] => Ok(()),
-        [single] => writer.write_all(single).await,
+        [] => true,
+        [single] => write_all_timed(writer, single, send_timeout).await,
         many if !writer.is_write_vectored() => {
             coalesce.clear();
             let total: usize = many.iter().map(Vec::len).sum();
@@ -124,64 +175,116 @@ async fn write_frames<W: AsyncWrite + Unpin>(
             for frame in many {
                 coalesce.extend_from_slice(frame);
             }
-            writer.write_all(coalesce).await
+            write_all_timed(writer, coalesce, send_timeout).await
         }
-        many => write_vectored_all(writer, many).await,
+        many => write_vectored_timed(writer, many, send_timeout).await,
     }
 }
 
-async fn write_vectored_all<W: AsyncWrite + Unpin>(
+fn fill_iovecs<'a>(
+    frames: &'a [Vec<u8>],
+    index: usize,
+    offset: usize,
+    slices: &mut [IoSlice<'a>; MAX_IOVECS],
+) -> (usize, usize) {
+    let mut count = 0_usize;
+    let mut total = 0_usize;
+    if let Some(first) = frames.get(index).and_then(|frame| frame.get(offset..))
+        && !first.is_empty()
+        && let Some(slot) = slices.get_mut(0)
+    {
+        *slot = IoSlice::new(first);
+        total = total.saturating_add(first.len());
+        count = 1;
+    }
+    let mut next_index = index.saturating_add(1);
+    while count < MAX_IOVECS
+        && let Some(frame) = frames.get(next_index)
+    {
+        if !frame.is_empty()
+            && let Some(slot) = slices.get_mut(count)
+        {
+            *slot = IoSlice::new(frame);
+            total = total.saturating_add(frame.len());
+            count = count.saturating_add(1);
+        }
+        next_index = next_index.saturating_add(1);
+    }
+    (count, total)
+}
+
+fn advance_cursor(frames: &[Vec<u8>], index: &mut usize, offset: &mut usize, mut wrote: usize) {
+    while wrote > 0 {
+        let Some(frame) = frames.get(*index) else {
+            break;
+        };
+        let rem = frame.len().saturating_sub(*offset);
+        if wrote >= rem {
+            wrote = wrote.saturating_sub(rem);
+            *index = index.saturating_add(1);
+            *offset = 0;
+        } else {
+            *offset = offset.saturating_add(wrote);
+            wrote = 0;
+        }
+    }
+}
+
+async fn write_vectored_timed<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frames: &[Vec<u8>],
-) -> io::Result<()> {
+    send_timeout: Duration,
+) -> bool {
     let mut index = 0_usize;
     let mut offset = 0_usize;
     let mut slices = [IoSlice::new(&[]); MAX_IOVECS];
-    while let Some(current) = frames.get(index) {
-        let mut count = 0_usize;
-        if let Some(first) = current.get(offset..)
-            && !first.is_empty()
-            && let Some(slot) = slices.get_mut(0)
-        {
-            *slot = IoSlice::new(first);
-            count = 1;
-        }
-        let mut next_index = index.saturating_add(1);
-        while count < MAX_IOVECS
-            && let Some(frame) = frames.get(next_index)
-        {
-            if !frame.is_empty()
-                && let Some(slot) = slices.get_mut(count)
-            {
-                *slot = IoSlice::new(frame);
-                count = count.saturating_add(1);
+    let (count, batch_bytes) = fill_iovecs(frames, index, offset, &mut slices);
+    if count == 0 {
+        return true;
+    }
+    if let Some(active) = slices.get(..count)
+        && let Some(res) = try_write_vectored_once(writer, active).await
+    {
+        match res {
+            Ok(0) | Err(_) => return false,
+            Ok(wrote) => {
+                advance_cursor(frames, &mut index, &mut offset, wrote);
+                if wrote >= batch_bytes && index >= frames.len() {
+                    return true;
+                }
             }
-            next_index = next_index.saturating_add(1);
         }
+    }
+    matches!(
+        timeout(
+            send_timeout,
+            write_vectored_rest(writer, frames, index, offset)
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn write_vectored_rest<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frames: &[Vec<u8>],
+    mut index: usize,
+    mut offset: usize,
+) -> io::Result<()> {
+    let mut slices = [IoSlice::new(&[]); MAX_IOVECS];
+    while frames.get(index).is_some() {
+        let (count, _) = fill_iovecs(frames, index, offset, &mut slices);
         let Some(active) = slices.get(..count) else {
             break;
         };
-        let mut wrote = writer.write_vectored(active).await?;
+        let wrote = writer.write_vectored(active).await?;
         if wrote == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "failed to write vectored frames",
             ));
         }
-        while wrote > 0 {
-            let Some(frame) = frames.get(index) else {
-                break;
-            };
-            let rem = frame.len().saturating_sub(offset);
-            if wrote >= rem {
-                wrote = wrote.saturating_sub(rem);
-                index = index.saturating_add(1);
-                offset = 0;
-            } else {
-                offset = offset.saturating_add(wrote);
-                wrote = 0;
-            }
-        }
+        advance_cursor(frames, &mut index, &mut offset, wrote);
     }
     Ok(())
 }
@@ -197,16 +300,16 @@ async fn wait_closed(mut closing: watch::Receiver<bool>) {
 pub(super) async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut replies: UnboundedReceiver<Outgoing>,
-    (send_timeout, outbound): (Duration, Arc<Outbound>),
+    (send_timeout, budget): (Duration, Arc<ConnBudget>),
     stop: Stop,
 ) {
-    let closing = outbound.closing();
+    let closing = budget.closing();
     let mut closed = Box::pin(wait_closed(closing));
     let mut told: Option<Told> = Some(Box::pin(stop.told()));
     let mut lanes = Lanes::default();
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut coalesce: Vec<u8> = Vec::new();
-    let mut written: Vec<(Permits, Charge)> = Vec::new();
+    let mut written: Vec<Held> = Vec::new();
     loop {
         let event = match replies.try_recv() {
             Ok(first) => Next::Reply(first),
@@ -229,26 +332,22 @@ pub(super) async fn write_loop<W: AsyncWrite + Unpin>(
             }
         }
         if !frames.is_empty() {
-            if !matches!(
-                timeout(
-                    send_timeout,
-                    write_frames(&mut writer, &frames, &mut coalesce)
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
-                outbound.close();
+            if !write_frames_timed(&mut writer, &frames, &mut coalesce, send_timeout).await {
+                budget.close();
                 return;
             }
             frames.clear();
         }
-        // Release the whole batch's outbound charge in one atomic update before
-        // returning request/byte permits to the reader.
-        let mut released = 0_u64;
-        for (_, charge) in &mut written {
-            released = released.saturating_add(charge.take_bytes());
+        let (mut reqs, mut conn_bytes, mut node_bytes, mut out_bytes) =
+            (0_usize, 0_usize, 0_usize, 0_u64);
+        for held in &mut written {
+            let (r, cb, nb, ob) = held.take_all();
+            reqs = reqs.saturating_add(r);
+            conn_bytes = conn_bytes.saturating_add(cb);
+            node_bytes = node_bytes.saturating_add(nb);
+            out_bytes = out_bytes.saturating_add(ob);
         }
-        outbound.release_batch(released);
+        budget.release_batch(reqs, conn_bytes, node_bytes, out_bytes);
         written.clear();
     }
 }

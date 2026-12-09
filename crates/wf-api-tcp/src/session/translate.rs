@@ -9,8 +9,8 @@
 use wf_application::authorization::keys;
 use wf_application::commands::flow::{self, FlowCommand, claim};
 use wf_application::commands::queue::{
-    ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome, NewFlow, PackedClaimedFlows,
-    PackedCreateFlows, ServiceError,
+    BatchOp, BatchOutcomes, ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome, NewFlow,
+    PackedClaimedFlows, ServiceError,
 };
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header};
@@ -36,6 +36,20 @@ fn millis(value: i64, field: &str) -> Result<u64, String> {
     u64::try_from(value).map_err(|_| format!("ERR flow {field} must not be negative"))
 }
 
+fn send_all_ok(reply: ReplyTo, count: usize, single_ok: bool, compact: bool) {
+    if single_ok {
+        reply.send_with_cap(0, 9, |out| response::ok_text_into(b"OK", out));
+    } else if compact {
+        reply.send_with_cap(FLAG_CUSTOM_PAYLOAD, 7, |out| {
+            response::compact_ok_list_into(count, out)
+        });
+    } else {
+        reply.send_with_cap(0, count.saturating_mul(7).saturating_add(7), |out| {
+            response::ok_text_list_into(count, out)
+        });
+    }
+}
+
 fn batch_reply(
     reply: ReplyTo,
     result: Result<Vec<ItemOutcome>, ServiceError>,
@@ -47,18 +61,33 @@ fn batch_reply(
         Err(error) => return super::generic::failed(reply, &error),
     };
     if outcomes.iter().all(Result::is_ok) {
-        if single_ok {
-            reply.send_with(0, |out| response::ok_text_into(b"OK", out));
-        } else if compact {
-            reply.send_with(FLAG_CUSTOM_PAYLOAD, |out| {
-                response::compact_ok_list_into(outcomes.len(), out)
-            });
-        } else {
-            reply.send_with(0, |out| response::ok_text_list_into(outcomes.len(), out));
-        }
+        send_all_ok(reply, outcomes.len(), single_ok, compact);
         return;
     }
-    reply.send_with(0, |out| response::queue_outcomes_into(&outcomes, out));
+    reply.send_with_cap(
+        0,
+        outcomes.len().saturating_mul(16).saturating_add(7),
+        |out| response::queue_outcomes_into(&outcomes, out),
+    );
+}
+
+fn batch_reply_fast(
+    reply: ReplyTo,
+    result: Result<BatchOutcomes, ServiceError>,
+    single_ok: bool,
+    compact: bool,
+) {
+    match result {
+        Ok(BatchOutcomes::AllOk(count)) => send_all_ok(reply, count, single_ok, compact),
+        Ok(BatchOutcomes::Items(outcomes)) => {
+            reply.send_with_cap(
+                0,
+                outcomes.len().saturating_mul(16).saturating_add(7),
+                |out| response::queue_outcomes_into(&outcomes, out),
+            );
+        }
+        Err(error) => super::generic::failed(reply, &error),
+    }
 }
 
 pub(super) fn create_many(
@@ -119,29 +148,11 @@ pub(super) fn create_many(
 }
 
 fn compact_create_many(context: &Context, negotiated: Negotiated, body: &[u8], reply: ReplyTo) {
-    match request::compact_create_many_direct(body, context.info.client_clock) {
-        Ok(DirectCreateMany::Fast {
-            request,
-            ok_on_success,
-        }) => submit_create_many_packed(context, request, ok_on_success, negotiated.ok_list, reply),
-        Ok(DirectCreateMany::Generic { batch }) => {
-            let batch = match flow::create_many::from_compact(batch) {
-                Ok(batch) => batch,
-                Err(error) => return super::generic::failed(reply, &error),
-            };
-            let command = FlowCommand::CreateMany(Box::new(batch));
-            if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::flow(&command)) {
-                return super::generic::failed(reply, &refusal);
-            }
-            context.service.execute(
-                command,
-                Box::new(move |result| match result {
-                    Ok(term) => super::generic::send(reply, &term),
-                    Err(error) => super::generic::failed(reply, &error),
-                }),
-            );
-        }
-        Err(error) => refuse(reply, error.message()),
+    let mut ops = Vec::new();
+    if let Some(BatchOp::CreatePacked { request, reply }) =
+        prepare_create_many_batch(context, negotiated, body, reply, &mut ops)
+    {
+        context.service.create_many_packed_fast(request, reply);
     }
 }
 
@@ -161,21 +172,65 @@ fn submit_create_many(
     );
 }
 
-fn submit_create_many_packed(
+/// Prepares a compact `FLOW.CREATE_MANY` as a [`BatchOp`] when it takes the
+/// packed fast path; handles errors and non-fast-path batches directly
+/// (flushing `ops` before dispatching a generic batch so order is preserved).
+pub(super) fn prepare_create_many_batch(
     context: &Context,
-    request: PackedCreateFlows,
-    single_ok: bool,
-    compact_ok: bool,
+    negotiated: Negotiated,
+    body: &[u8],
     reply: ReplyTo,
-) {
-    if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::created_packed(&request))
-    {
-        return super::generic::failed(reply, &refusal);
+    ops: &mut Vec<BatchOp>,
+) -> Option<BatchOp> {
+    match request::compact_create_many_direct(body, context.info.client_clock) {
+        Ok(DirectCreateMany::Fast {
+            request,
+            ok_on_success,
+        }) => {
+            if let Err(refusal) =
+                context.check_keys("FLOW.CREATE_MANY", || keys::created_packed(&request))
+            {
+                super::generic::failed(reply, &refusal);
+                return None;
+            }
+            let compact = negotiated.ok_list;
+            Some(BatchOp::CreatePacked {
+                request,
+                reply: Box::new(move |result| {
+                    batch_reply_fast(reply, result, ok_on_success, compact);
+                }),
+            })
+        }
+        Ok(DirectCreateMany::Generic { batch }) => {
+            let batch = match flow::create_many::from_compact(batch) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    super::generic::failed(reply, &error);
+                    return None;
+                }
+            };
+            let command = FlowCommand::CreateMany(Box::new(batch));
+            if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::flow(&command)) {
+                super::generic::failed(reply, &refusal);
+                return None;
+            }
+            if !ops.is_empty() {
+                context.service.dispatch_batch(ops);
+            }
+            context.service.execute(
+                command,
+                Box::new(move |result| match result {
+                    Ok(term) => super::generic::send(reply, &term),
+                    Err(error) => super::generic::failed(reply, &error),
+                }),
+            );
+            None
+        }
+        Err(error) => {
+            refuse(reply, error.message());
+            None
+        }
     }
-    context.service.create_many_packed(
-        request,
-        Box::new(move |result| batch_reply(reply, result, single_ok, compact_ok)),
-    );
 }
 
 fn claim_reply(
@@ -188,12 +243,22 @@ fn claim_reply(
         Ok(flows) => flows,
         Err(error) => return super::generic::failed(reply, &error),
     };
+    let cap = flows
+        .data
+        .len()
+        .saturating_add(
+            flows
+                .items
+                .len()
+                .saturating_mul(if compact { 28 } else { 38 }),
+        )
+        .saturating_add(16);
     if compact {
-        reply.send_with(FLAG_CUSTOM_PAYLOAD, |out| {
+        reply.send_with_cap(FLAG_CUSTOM_PAYLOAD, cap, |out| {
             response::compact_claim_packed_into(&flows, shape, out)
         });
     } else {
-        reply.send_with(0, |out| {
+        reply.send_with_cap(0, cap, |out| {
             response::typed_claim_packed_into(&flows, shape, out)
         });
     }
@@ -275,6 +340,40 @@ pub(super) fn claim_due(
     );
 }
 
+/// Prepares a compact `FLOW.COMPLETE_MANY` as a [`BatchOp`]; handles errors
+/// directly.
+pub(super) fn prepare_complete_many_batch(
+    context: &Context,
+    negotiated: Negotiated,
+    header: &Header,
+    body: &[u8],
+    reply: ReplyTo,
+) -> Option<BatchOp> {
+    let DirectCompleteMany {
+        independent,
+        ok_on_success,
+        completions,
+    } = match request::complete_many_direct(header.flags, body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            refuse(reply, error.message());
+            return None;
+        }
+    };
+    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || {
+        keys::completed_packed(&completions)
+    }) {
+        super::generic::failed(reply, &refusal);
+        return None;
+    }
+    let single_ok = ok_on_success || !independent;
+    let compact = negotiated.ok_list;
+    Some(BatchOp::CompletePacked {
+        completions,
+        reply: Box::new(move |result| batch_reply_fast(reply, result, single_ok, compact)),
+    })
+}
+
 pub(super) fn complete_many(
     context: &Context,
     negotiated: Negotiated,
@@ -282,23 +381,11 @@ pub(super) fn complete_many(
     body: &[u8],
     reply: ReplyTo,
 ) {
-    let DirectCompleteMany {
-        independent,
-        ok_on_success,
-        completions,
-    } = match request::complete_many_direct(header.flags, body) {
-        Ok(parsed) => parsed,
-        Err(error) => return refuse(reply, error.message()),
-    };
-    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || {
-        keys::completed_packed(&completions)
-    }) {
-        return super::generic::failed(reply, &refusal);
+    if let Some(BatchOp::CompletePacked { completions, reply }) =
+        prepare_complete_many_batch(context, negotiated, header, body, reply)
+    {
+        context
+            .service
+            .complete_many_packed_fast(completions, reply);
     }
-    let single_ok = ok_on_success || !independent;
-    let compact = negotiated.ok_list;
-    context.service.complete_many_packed(
-        completions,
-        Box::new(move |result| batch_reply(reply, result, single_ok, compact)),
-    );
 }

@@ -235,8 +235,13 @@ impl Sink {
     /// Releases the round's replies once its changes are durable.
     pub(crate) fn release(&self, shard: u16, pending: Pending, finishes: Vec<Finish>) {
         match (self, pending) {
-            (Self::Local { completions, .. }, Pending::Appended(sequence)) => {
-                release_local(completions, sequence, finishes);
+            (
+                Self::Local {
+                    log, completions, ..
+                },
+                Pending::Appended(sequence),
+            ) => {
+                release_local(log, completions, sequence, finishes);
             }
             (
                 Self::Group {
@@ -269,8 +274,17 @@ fn finish_all(finishes: Vec<Finish>, outcome: &Result<(), ServiceError>) {
     }
 }
 
-fn release_local(completions: &Sender<Completion>, sequence: u64, finishes: Vec<Finish>) {
+fn release_local(
+    log: &GroupLog,
+    completions: &Sender<Completion>,
+    sequence: u64,
+    finishes: Vec<Finish>,
+) {
     if finishes.is_empty() {
+        return;
+    }
+    if sequence == 0 && log.durable_through() == 0 {
+        finish_all(finishes, &Ok(()));
         return;
     }
     if let Err(returned) = completions.send(Completion { sequence, finishes }) {

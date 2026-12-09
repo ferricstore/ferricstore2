@@ -23,17 +23,18 @@
 //! segment creation fences the log until it is reopened.
 
 mod block;
+mod error;
 mod positions;
 mod record;
 mod recovery;
 mod storage;
 mod writer;
 
-use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+pub use error::GroupLogError;
 pub(super) use record::PREFIX_BYTES;
 use record::{Batch, RawBatch};
 pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
@@ -94,63 +95,6 @@ pub struct Recovered {
     /// `segments`.
     pub starts: Vec<usize>,
 }
-
-/// A refused open, append, wait, rotation or removal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GroupLogError {
-    /// Storage could not be listed, read or opened, or a removal failed.
-    Unavailable,
-    /// A write, sync, truncation or segment creation failed; later appends
-    /// are refused, and earlier appends that were not yet durable may or may
-    /// not survive a reopen.
-    Uncertain,
-    /// A damaged block in a segment that recovery may not cut.
-    Corrupt {
-        /// The damaged segment.
-        segment: u64,
-        /// Offset of the first damaged block in it.
-        offset: u64,
-    },
-    /// A segment between two present segments is missing.
-    MissingSegment {
-        /// The first missing segment.
-        segment: u64,
-    },
-    /// A record or batch exceeds the limits, or the limits are unusable.
-    TooLarge,
-    /// A batch has no records.
-    EmptyBatch,
-    /// A removal named a segment after the current one.
-    InvalidCheckpoint,
-    /// The log is shutting down.
-    Closed,
-}
-
-impl fmt::Display for GroupLogError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable => formatter.write_str("group log unavailable"),
-            Self::Uncertain => formatter.write_str("group log write or sync failed"),
-            Self::Corrupt { segment, offset } => {
-                write!(
-                    formatter,
-                    "group log segment {segment} corrupt at byte {offset}"
-                )
-            }
-            Self::MissingSegment { segment } => {
-                write!(formatter, "group log segment {segment} is missing")
-            }
-            Self::TooLarge => formatter.write_str("record or batch exceeds the group log limits"),
-            Self::EmptyBatch => formatter.write_str("group log batch has no records"),
-            Self::InvalidCheckpoint => {
-                formatter.write_str("group log checkpoint is after the current segment")
-            }
-            Self::Closed => formatter.write_str("group log is closed"),
-        }
-    }
-}
-
-impl std::error::Error for GroupLogError {}
 
 /// The open log. Dropping it writes and syncs every queued batch, then stops
 /// the writer; a closed log's writer stops on its own (`close`).
@@ -287,6 +231,12 @@ impl GroupLog {
     /// Returns the writer's failure if it failed before reaching `sequence`.
     pub fn wait_durable(&self, sequence: u64) -> Result<(), GroupLogError> {
         self.shared.wait(sequence)
+    }
+
+    /// Highest sequence already known to be durable (lock-free atomic read).
+    #[must_use]
+    pub fn durable_through(&self) -> u64 {
+        self.shared.durable_through()
     }
 
     /// Starts a new segment after every earlier append is durable, and returns

@@ -10,10 +10,10 @@ use crate::supervision;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 use crate::supervision::shard::state::ShardState;
-use crate::supervision::shard::{self, Links, ShardSummary};
+use crate::supervision::shard::{self, Links, ShardInbox, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
-use super::router::{Router, ShardLink};
+use super::router::{Router, ShardLink, auto_shard_table};
 use super::{NodeError, QueueNodeConfig, credit};
 
 /// The threads and router both node modes start: the waiter thread, one
@@ -34,9 +34,11 @@ impl Started {
     ) -> Result<Self, NodeError> {
         let (waiter_sender, waiter_receiver) = mpsc::channel();
         let waiters = Waiters::new(waiter_sender, states.len());
+        let inboxes: Vec<Arc<ShardInbox>> = (0..states.len()).map(|_| ShardInbox::new()).collect();
+        let waiter_inboxes = inboxes.clone();
         let waiter_handle = waiters.clone();
         let waiter = supervision::spawn("wf-waiters".into(), move || {
-            waiter_handle.run(&waiter_receiver);
+            waiter_handle.run(&waiter_receiver, &waiter_inboxes);
         })
         .ok_or(NodeError::Thread)?;
         // Shard 0 keeps the users; the view starts from what it restored.
@@ -54,6 +56,7 @@ impl Started {
         };
         let (links, shards) = start_shards(
             states,
+            inboxes,
             &Links {
                 index: 0,
                 sink,
@@ -68,6 +71,7 @@ impl Started {
         let router = Arc::new(Router {
             shards: links,
             shard_count: config.shards,
+            auto_shard: auto_shard_table(config.shards),
             waiters: waiters.clone(),
             running,
             admission: config.admission,
@@ -99,12 +103,13 @@ impl Started {
 /// waiters, append size and releases, and its own index and counters.
 fn start_shards(
     states: Vec<ShardState>,
+    inboxes: Vec<Arc<ShardInbox>>,
     shared: &Links,
 ) -> Result<(Vec<ShardLink>, Vec<JoinHandle<()>>), NodeError> {
     let mut links = Vec::with_capacity(states.len());
     let mut threads = Vec::with_capacity(states.len());
-    for (index, state) in states.into_iter().enumerate() {
-        let (sender, receiver) = mpsc::channel();
+    for (index, (state, inbox)) in states.into_iter().zip(inboxes).enumerate() {
+        let sender = ShardSender::new(Arc::clone(&inbox));
         let summary = Arc::new(ShardSummary::new(
             state.ready(),
             state.leased(),
@@ -123,7 +128,7 @@ fn start_shards(
         };
         threads.push(
             supervision::spawn(format!("wf-shard-{index}"), move || {
-                shard::run(state, &receiver, &shard_links);
+                shard::run(state, &inbox, &shard_links);
             })
             .ok_or(NodeError::Thread)?,
         );

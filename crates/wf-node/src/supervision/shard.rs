@@ -12,6 +12,7 @@ pub(crate) mod command;
 mod driver;
 mod handle;
 pub(crate) mod image;
+pub(crate) mod inbox;
 mod request;
 pub(crate) mod role;
 pub(crate) mod sink;
@@ -41,6 +42,39 @@ use state::Peeked;
 use state::credit::CreditPool;
 
 pub(crate) use driver::{ShardSummary, run};
+pub(crate) use inbox::{ShardInbox, ShardSender};
+
+/// Items carried by a [`Request::CreatePacked`] request: either per-item
+/// `(position, item, partition)` triples from a multi-shard split, or a whole
+/// single-partition batch moved directly without cloning the partition per item.
+pub(crate) enum PackedCreateItems {
+    PerItem(Vec<(usize, PackedCreateItem, Partition)>),
+    Shared(Partition, Vec<PackedCreateItem>),
+}
+
+impl PackedCreateItems {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::PerItem(items) => items.len(),
+            Self::Shared(_, items) => items.len(),
+        }
+    }
+}
+
+/// Items carried by a [`Request::CompletePacked`] request.
+pub(crate) enum PackedCompleteItems {
+    PerItem(Vec<(usize, PackedCompleteItem, Partition)>),
+    Shared(Partition, Vec<PackedCompleteItem>),
+}
+
+impl PackedCompleteItems {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::PerItem(items) => items.len(),
+            Self::Shared(_, items) => items.len(),
+        }
+    }
+}
 
 /// Called once with the request's result after it is durable.
 pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
@@ -63,7 +97,7 @@ pub(crate) enum Request {
         state: ByteSpan,
         run_at_ms: Option<u64>,
         priority: u8,
-        items: Vec<(usize, PackedCreateItem, Partition)>,
+        items: PackedCreateItems,
         done: OutcomeDone,
     },
     /// Claim up to `limit` due Flows from this shard.
@@ -105,7 +139,7 @@ pub(crate) enum Request {
     /// Complete Flows from a shared packed slab; zero per-item `Vec<u8>` allocs.
     CompletePacked {
         data: Arc<[u8]>,
-        items: Vec<(usize, PackedCompleteItem, Partition)>,
+        items: PackedCompleteItems,
         done: OutcomeDone,
     },
     /// A batch's creates on this shard, decided in `unit`s (audit gaps G2

@@ -8,7 +8,56 @@ use std::sync::Arc;
 
 pub use claimed::{PackedClaimedFlows, PackedClaimedItem};
 
-use super::{CompleteFlow, CreateFlows, NewFlow};
+use super::{CompleteFlow, CreateFlows, ItemOutcome, NewFlow, Reply};
+
+/// One fast-path write batch queued inside a pipelined dispatch burst.
+pub enum BatchOp {
+    /// Packed `FLOW.CREATE_MANY`.
+    CreatePacked {
+        /// Packed create batch.
+        request: PackedCreateFlows,
+        /// Reply callback.
+        reply: Reply<BatchOutcomes>,
+    },
+    /// Packed `FLOW.COMPLETE_MANY`.
+    CompletePacked {
+        /// Packed completion batch.
+        completions: PackedCompleteFlows,
+        /// Reply callback.
+        reply: Reply<BatchOutcomes>,
+    },
+}
+
+/// Outcome of a fast-path batch (`Create` or `Complete`), avoiding a per-item
+/// `Vec<ItemOutcome>` allocation on the common all-success hot path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchOutcomes {
+    /// Every item in the batch succeeded (`count` items).
+    AllOk(usize),
+    /// One or more items failed; outcomes are in request order.
+    Items(Vec<ItemOutcome>),
+}
+
+impl BatchOutcomes {
+    /// Converts a vector of item outcomes into the compact representation.
+    #[must_use]
+    pub fn from_vec(outcomes: Vec<ItemOutcome>) -> Self {
+        if outcomes.iter().all(Result::is_ok) {
+            Self::AllOk(outcomes.len())
+        } else {
+            Self::Items(outcomes)
+        }
+    }
+
+    /// Materializes a `Vec<ItemOutcome>` in request order.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<ItemOutcome> {
+        match self {
+            Self::AllOk(count) => vec![Ok(()); count],
+            Self::Items(outcomes) => outcomes,
+        }
+    }
+}
 
 /// A byte slice `[start .. start + len]` inside a batch's backing slab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
@@ -13,6 +12,7 @@ use super::super::waiters::Arrival;
 use super::command::{self, Logged, RoundLog};
 use super::handle::handle;
 use super::image;
+use super::inbox::{RecvOutcome, ShardInbox};
 use super::sink::Pending;
 use super::state::{self, ShardState};
 use super::{Links, Releases, Request, Wakes};
@@ -21,8 +21,6 @@ use super::{Links, Releases, Request, Wakes};
 const MAX_REQUESTS_PER_ROUND: usize = 256;
 /// Most terminal records one round removes.
 const MAX_REMOVALS_PER_ROUND: usize = 4_096;
-/// How long an idle shard waits before it sweeps removals.
-const IDLE_TICK: Duration = Duration::from_millis(250);
 
 /// Cache-line-aligned per-shard atomic counters published after each round
 /// and read by routing/claim/admission paths without false sharing.
@@ -194,27 +192,9 @@ fn reset_buf<T>(buf: &mut Vec<T>) {
     }
 }
 
-/// Waits up to `IDLE_TICK` for the first request, then drains up to
-/// `MAX_REQUESTS_PER_ROUND`; returns `false` once every sender has dropped.
-fn recv_round(requests: &Receiver<Request>, round: &mut Vec<Request>) -> bool {
-    match requests.recv_timeout(IDLE_TICK) {
-        Ok(first) => {
-            round.push(first);
-            while round.len() < MAX_REQUESTS_PER_ROUND {
-                match requests.try_recv() {
-                    Ok(more) => round.push(more),
-                    Err(_) => break,
-                }
-            }
-            true
-        }
-        Err(RecvTimeoutError::Timeout) => true,
-        Err(RecvTimeoutError::Disconnected) => false,
-    }
-}
-
-/// The shard thread's loop; returns when every sender is gone.
-pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &Links) {
+/// The shard thread's loop; returns when the router drops its sender.
+pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
+    inbox.bind_current_thread();
     let mut now = 0;
     let mut sequence = 0;
     let mut failed = false;
@@ -225,7 +205,7 @@ pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &L
     let mut last_raw_lens: usize = 0;
     loop {
         reset_buf(&mut round);
-        if !recv_round(requests, &mut round) {
+        if inbox.recv_round(&mut round, MAX_REQUESTS_PER_ROUND) == RecvOutcome::Disconnected {
             break;
         }
         let taken = round.iter().fold(0_usize, |total, request| {

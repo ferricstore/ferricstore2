@@ -150,6 +150,10 @@ impl Shared {
         self.wait_locked(sequence).map(drop)
     }
 
+    pub(in super::super) fn durable_through(&self) -> u64 {
+        self.durable_through.load(Ordering::Acquire)
+    }
+
     /// Waits for a rotation or removal and returns its result.
     pub(in super::super) fn outcome(&self, sequence: u64) -> Result<u64, GroupLogError> {
         let mut durable = self.wait_locked(sequence)?;

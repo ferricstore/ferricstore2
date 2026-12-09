@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use wf_application::authorization::{KeyRules, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
-use wf_application::commands::queue::{Cancellation, ServiceError};
+use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
 
 use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
 use crate::request::{self, RequestError, Startup};
@@ -220,6 +220,44 @@ fn checked_name(opcode: Opcode) -> Option<&'static str> {
         Opcode::FlowCompleteMany => "FLOW.COMPLETE_MANY",
         Opcode::Flow(name) | Opcode::Cluster(name) => name,
     })
+}
+
+/// Whether a frame can be coalesced into a pipelined [`BatchOp`] burst.
+pub(super) fn is_batchable_write(header: &Header) -> bool {
+    header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS) == 0
+        && header.flags & FLAG_CUSTOM_PAYLOAD != 0
+        && (header.opcode == Opcode::FlowCreateMany.code()
+            || header.opcode == Opcode::FlowCompleteMany.code())
+}
+
+/// Decodes a compact `FLOW.CREATE_MANY` or `FLOW.COMPLETE_MANY` frame into a
+/// [`BatchOp`] for wakeup-coalesced dispatch, or handles refusals/non-fast
+/// batches directly (flushing `ops` first to preserve strict request order).
+pub(super) fn push_batchable(
+    context: &Context,
+    negotiated: Negotiated,
+    header: &Header,
+    body: &[u8],
+    reply: ReplyTo,
+    ops: &mut Vec<BatchOp>,
+) {
+    let command = if header.opcode == Opcode::FlowCreateMany.code() {
+        "FLOW.CREATE_MANY"
+    } else {
+        "FLOW.COMPLETE_MANY"
+    };
+    if let Err(refusal) = context.check(command) {
+        generic::failed(reply, &refusal);
+        return;
+    }
+    let prepared = if header.opcode == Opcode::FlowCreateMany.code() {
+        translate::prepare_create_many_batch(context, negotiated, body, reply, ops)
+    } else {
+        translate::prepare_complete_many_batch(context, negotiated, header, body, reply)
+    };
+    if let Some(op) = prepared {
+        ops.push(op);
+    }
 }
 
 /// Handles one request; the reply may be sent later from another thread.

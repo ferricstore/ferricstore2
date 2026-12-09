@@ -16,10 +16,14 @@ use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::Cancellation;
 
+use super::shard::ShardInbox;
+
 /// Most claims parked at once; one more is refused.
 const MAX_PARKED: usize = 65_536;
 /// How often parked claims are checked for cancellation.
 const CANCEL_CHECK: Duration = Duration::from_millis(100);
+/// How often parked idle shards are woken to sweep removals and cold acks.
+const SHARD_IDLE_TICK: Duration = Duration::from_millis(250);
 
 /// What a parked claim does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +94,12 @@ pub(crate) enum Message {
 #[repr(align(64))]
 struct ShardEpoch(AtomicU64);
 
+fn wake_idle_shards(shards: &[Arc<ShardInbox>]) {
+    for shard in shards {
+        shard.wake_idle();
+    }
+}
+
 /// Sums every shard's arrival epoch with `SeqCst` ordering for Dekker pairing
 /// with `parked`.
 fn sum_epochs(epochs: &[ShardEpoch]) -> u64 {
@@ -149,9 +159,11 @@ impl Waiters {
         let _stopped = self.sender.send(Message::Stop);
     }
 
-    /// Runs the thread until [`Self::stop`].
-    pub(crate) fn run(&self, messages: &Receiver<Message>) {
+    /// Runs the thread until [`Self::stop`], also waking parked idle shards
+    /// every [`SHARD_IDLE_TICK`] so shards can use timer-free `thread::park()`.
+    pub(crate) fn run(&self, messages: &Receiver<Message>, shards: &[Arc<ShardInbox>]) {
         let mut checked = Instant::now();
+        let mut last_shard_tick = Instant::now();
         let mut board = Board {
             next: 0,
             parked: HashMap::new(),
@@ -163,11 +175,13 @@ impl Waiters {
         loop {
             let now = Instant::now();
             board.fire(now);
+            let until_tick = SHARD_IDLE_TICK.saturating_sub(last_shard_tick.elapsed());
             let timeout = board
                 .timers
                 .first()
                 .map_or(CANCEL_CHECK, |(at, _)| at.saturating_duration_since(now))
-                .min(CANCEL_CHECK);
+                .min(CANCEL_CHECK)
+                .min(until_tick);
             match messages.recv_timeout(timeout) {
                 Ok(Message::Park(parked)) => board.park(parked),
                 Ok(Message::Arrived(arrivals)) => board.arrived(&arrivals),
@@ -177,6 +191,10 @@ impl Waiters {
             if checked.elapsed() >= CANCEL_CHECK {
                 board.cancelled();
                 checked = Instant::now();
+            }
+            if last_shard_tick.elapsed() >= SHARD_IDLE_TICK {
+                wake_idle_shards(shards);
+                last_shard_tick = Instant::now();
             }
         }
         let ids: Vec<u64> = board.parked.keys().copied().collect();

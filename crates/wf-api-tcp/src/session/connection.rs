@@ -24,151 +24,31 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::queue::BatchOp;
 
-use crate::frame::{FLAG_NO_REPLY, HEADER_LEN, Header, Opcode};
-use crate::response::ReplyTooLong;
+use crate::frame::{Header, Opcode};
 
 use super::Connections;
-use super::budget::{Charge, Limits, Outbound, Permits};
+use super::budget::{ConnBudget, Permits};
 use super::dispatch::{self, Context, Negotiated, Next};
 
 mod reader;
+mod reply;
 mod writer;
 
 use reader::FrameReader;
+pub(super) use reply::{Outgoing, ReplyTo};
 use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
 const BODY_CHUNK: usize = 64 * 1024;
-/// The bad request a reply over the response limit becomes, in Elixir's
-/// words.
-const RESPONSE_LIMIT: &str = "ERR native response byte limit exceeded";
+/// Most consecutive buffered write-batch frames coalesced into one shard wake.
+const MAX_COALESCED_FRAMES: usize = 16;
 /// How often a connection waiting for its next frame checks that its
 /// session still holds (ADR-030): a session whose user's credentials
 /// changed, or whose user was removed, closes within this, idle or with a
 /// claim waiting, as Elixir pushes the close.
 const SESSION_CHECK: Duration = Duration::from_secs(1);
-
-/// A reply frame, or an empty frame for a request that wants no reply.
-pub(super) struct Outgoing {
-    lane: u32,
-    order: u64,
-    frame: Vec<u8>,
-    held: (Permits, Charge),
-}
-
-/// Where one request's reply goes.
-pub(super) struct ReplyTo {
-    outgoing: UnboundedSender<Outgoing>,
-    header: Header,
-    order: u64,
-    permits: Permits,
-    outbound: Arc<Outbound>,
-    max_response: u32,
-}
-
-impl ReplyTo {
-    /// Sends the reply frame: a body over the response limit becomes a bad
-    /// request, one too large for a frame an error, and a reply that would
-    /// pass the connection's or the node's outbound limit closes the
-    /// connection instead.
-    pub(super) fn send(self, flags: u8, body: &[u8]) {
-        let mut frame = Vec::new();
-        if self.header.flags & FLAG_NO_REPLY == 0 {
-            let over = u32::try_from(body.len()).map_or(true, |len| len > self.max_response);
-            if over {
-                frame = bad_request_frame(&self.header, RESPONSE_LIMIT);
-            } else {
-                frame = encoded(&self.header, flags, body);
-            }
-        }
-        self.finish(frame);
-    }
-
-    /// Encodes a reply body directly into a single framed `Vec<u8>` (with the
-    /// 24-byte header patched in place), avoiding an intermediate body copy.
-    pub(super) fn send_with(
-        self,
-        flags: u8,
-        encode: impl FnOnce(&mut Vec<u8>) -> Result<(), ReplyTooLong>,
-    ) {
-        let mut frame = Vec::new();
-        if self.header.flags & FLAG_NO_REPLY == 0 {
-            frame.extend_from_slice(&[0_u8; HEADER_LEN]);
-            let encoded = encode(&mut frame);
-            let body_len = frame.len().saturating_sub(HEADER_LEN);
-            let over = u32::try_from(body_len).map_or(true, |len| len > self.max_response);
-            if encoded.is_err() {
-                frame = error_frame(&self.header, "ERR reply exceeds the frame limit");
-            } else if over {
-                frame = bad_request_frame(&self.header, RESPONSE_LIMIT);
-            } else if let Ok(len) = u32::try_from(body_len)
-                && let Some(slot) = frame.get_mut(..HEADER_LEN)
-            {
-                slot.copy_from_slice(&self.header.response_header(flags, len));
-            } else {
-                frame = error_frame(&self.header, "ERR reply exceeds the frame limit");
-            }
-        }
-        self.finish(frame);
-    }
-
-    fn finish(self, frame: Vec<u8>) {
-        let bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-        let Some(charge) = self.outbound.charge_owned(bytes) else {
-            return;
-        };
-        // The writer is gone only when the connection closed.
-        let _closed = self.outgoing.send(Outgoing {
-            lane: self.header.lane,
-            order: self.order,
-            frame,
-            held: (self.permits, charge),
-        });
-    }
-}
-
-fn bad_request_frame(header: &Header, message: &str) -> Vec<u8> {
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&[0_u8; HEADER_LEN]);
-    if crate::response::service_error_into(
-        &ServiceError::BadRequest(message.to_owned()),
-        &mut frame,
-    )
-    .is_ok()
-        && let Ok(len) = u32::try_from(frame.len().saturating_sub(HEADER_LEN))
-        && let Some(slot) = frame.get_mut(..HEADER_LEN)
-    {
-        slot.copy_from_slice(&header.response_header(0, len));
-        return frame;
-    }
-    Vec::new()
-}
-
-fn error_frame(header: &Header, message: &str) -> Vec<u8> {
-    let mut frame = Vec::new();
-    frame.extend_from_slice(&[0_u8; HEADER_LEN]);
-    if crate::response::refusal_into(crate::response::STATUS_ERROR, "error", message, &mut frame)
-        .is_ok()
-        && let Ok(len) = u32::try_from(frame.len().saturating_sub(HEADER_LEN))
-        && let Some(slot) = frame.get_mut(..HEADER_LEN)
-    {
-        slot.copy_from_slice(&header.response_header(0, len));
-        return frame;
-    }
-    Vec::new()
-}
-
-/// The reply frame of `body` to `header`, or an error frame when it is
-/// too long for one.
-fn encoded(header: &Header, flags: u8, body: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::new();
-    if header.encode_response(flags, body, &mut frame).is_ok() {
-        return frame;
-    }
-    error_frame(header, "ERR reply exceeds the frame limit")
-}
 
 /// Runs `work` until it ends; `None` once the hoisted `closed` future resolves
 /// first.
@@ -215,6 +95,115 @@ async fn wait_closed(mut closing: watch::Receiver<bool>) {
     let _closed = closing.wait_for(|closing| *closing).await;
 }
 
+fn session_allows(context: &mut Context, length: usize) -> bool {
+    context.service.current(&mut context.session)
+        && !(context.session.auth_pending()
+            && length > super::auth::UNAUTHENTICATED_MAX_FRAME_BYTES)
+}
+
+/// Reads and admits the next frame, taking a synchronous fast path when the
+/// complete header and body are already sitting in `frames`.
+async fn read_admitted<R: AsyncRead + Unpin>(
+    context: &mut Context,
+    frames: &mut FrameReader<R>,
+    budget: &Arc<ConnBudget>,
+    guards: Connections,
+    closed: &mut Pin<Box<impl Future<Output = ()>>>,
+) -> Option<(Header, reader::BodyRef, Permits)> {
+    if let Some(peeked) = frames.peek_complete_buffered() {
+        let (header, length) = peeked.ok()?;
+        if !session_allows(context, length) {
+            return None;
+        }
+        let permits = if let Some(permits) = budget.try_admit(length) {
+            permits
+        } else {
+            unless_closing_pinned(budget.admit(length), closed.as_mut()).await??
+        };
+        let body_ref = frames.take_complete_buffered(length);
+        return Some((header, body_ref, permits));
+    }
+    let header = frames
+        .read_header(
+            (guards.idle_timeout, guards.frame_timeout),
+            budget,
+            &mut || context.service.current(&mut context.session),
+            closed,
+        )
+        .await?;
+    let length = usize::try_from(header.body_len).ok()?;
+    if !session_allows(context, length) {
+        return None;
+    }
+    let permits = if let Some(permits) = budget.try_admit(length) {
+        permits
+    } else {
+        unless_closing_pinned(budget.admit(length), closed.as_mut()).await??
+    };
+    let body_ref = frames.read_body(length, guards.frame_timeout).await?;
+    Some((header, body_ref, permits))
+}
+
+/// Coalesces consecutive buffered compact write batches (`CreateMany` /
+/// `CompleteMany`) into one `dispatch_batch` call so each touched shard is
+/// unparked once across the whole buffered burst.
+fn dispatch_coalesced_burst<R: AsyncRead + Unpin>(
+    context: &mut Context,
+    negotiated: Negotiated,
+    frames: &mut FrameReader<R>,
+    (budget, outgoing, orders, closing): (
+        &Arc<ConnBudget>,
+        &UnboundedSender<Outgoing>,
+        &mut Orders,
+        &watch::Receiver<bool>,
+    ),
+    first: (Header, reader::BodyRef, ReplyTo),
+    ops: &mut Vec<BatchOp>,
+) {
+    let (header, body_ref, reply) = first;
+    dispatch::push_batchable(
+        context,
+        negotiated,
+        &header,
+        frames.body_slice(&body_ref),
+        reply,
+        ops,
+    );
+    frames.release_body(body_ref);
+    let mut taken = 1_usize;
+    while taken < MAX_COALESCED_FRAMES && !*closing.borrow() {
+        let Some(Ok((next_header, length))) = frames.peek_complete_buffered() else {
+            break;
+        };
+        if !dispatch::is_batchable_write(&next_header) || !session_allows(context, length) {
+            break;
+        }
+        let Some(permits) = budget.try_admit(length) else {
+            break;
+        };
+        let next_body = frames.take_complete_buffered(length);
+        let next_reply = ReplyTo {
+            outgoing: outgoing.clone(),
+            header: next_header,
+            order: orders.next(next_header.lane),
+            permits,
+        };
+        dispatch::push_batchable(
+            context,
+            negotiated,
+            &next_header,
+            frames.body_slice(&next_body),
+            next_reply,
+            ops,
+        );
+        frames.release_body(next_body);
+        taken = taken.saturating_add(1);
+    }
+    if !ops.is_empty() {
+        context.service.dispatch_batch(ops);
+    }
+}
+
 async fn dispatch_frame<R: AsyncRead + Unpin>(
     context: &mut Context,
     negotiated: &mut Negotiated,
@@ -257,70 +246,37 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Protected mode turns clients on other hosts away while no user has a
-    // password (ADR-030).
     let auth_required = context.session.auth_pending();
     let protected = context.info.clients.protected_mode;
     if super::auth::protected_refuses(protected, context.peer, auth_required) {
         tracing::debug!("client {} refused: protected mode", context.peer);
         if let Some(out) = super::refusal(super::auth::PROTECTED) {
-            // The connection closes either way.
             let _sent = writer.write_all(&out).await;
         }
         return;
     }
     let guards: Connections = context.info.connections;
     let (outgoing, replies) = unbounded_channel();
-    let outbound = Outbound::new(guards.max_outbound_bytes, Arc::clone(&context.node));
+    let budget = ConnBudget::new(context.info.in_flight, guards, Arc::clone(&context.node));
     let writer = tokio::spawn(write_loop(
         writer,
         replies,
-        (guards.send_timeout, Arc::clone(&outbound)),
+        (guards.send_timeout, Arc::clone(&budget)),
         context.stop.clone(),
     ));
-    let closing_check = outbound.closing();
-    let mut closed = Box::pin(wait_closed(outbound.closing()));
+    let closing_check = budget.closing();
+    let mut closed = Box::pin(wait_closed(budget.closing()));
     let mut frames = FrameReader::new(reader);
     let mut orders = Orders::default();
     let mut negotiated = Negotiated::default();
-    let limits = Limits::new(context.info.in_flight, Arc::clone(&context.node));
+    let mut batch_ops: Vec<BatchOp> = Vec::with_capacity(MAX_COALESCED_FRAMES);
     loop {
         if *closing_check.borrow() {
             break;
         }
-        let Some(header) = frames
-            .read_header(
-                (guards.idle_timeout, guards.frame_timeout),
-                &limits,
-                &mut || context.service.current(&mut context.session),
-                &mut closed,
-            )
-            .await
+        let Some((header, body_ref, permits)) =
+            read_admitted(&mut context, &mut frames, &budget, guards, &mut closed).await
         else {
-            break;
-        };
-        let Ok(length) = usize::try_from(header.body_len) else {
-            break;
-        };
-        // A session whose user's credentials changed or that was removed
-        // ends, as Elixir closes it; before authentication a frame is
-        // small: the handshake or `AUTH` (ADR-030).
-        if !context.service.current(&mut context.session)
-            || (context.session.auth_pending()
-                && length > super::auth::UNAUTHENTICATED_MAX_FRAME_BYTES)
-        {
-            break;
-        }
-        let permits = if let Some(permits) = limits.try_admit(length) {
-            permits
-        } else if let Some(Some(permits)) =
-            unless_closing_pinned(limits.admit(length), closed.as_mut()).await
-        {
-            permits
-        } else {
-            break;
-        };
-        let Some(body_ref) = frames.read_body(length, guards.frame_timeout).await else {
             break;
         };
         let reply = ReplyTo {
@@ -328,9 +284,18 @@ where
             header,
             order: orders.next(header.lane),
             permits,
-            outbound: Arc::clone(&outbound),
-            max_response: guards.max_response_bytes,
         };
+        if dispatch::is_batchable_write(&header) && frames.peek_complete_buffered().is_some() {
+            dispatch_coalesced_burst(
+                &mut context,
+                negotiated,
+                &mut frames,
+                (&budget, &outgoing, &mut orders, &closing_check),
+                (header, body_ref, reply),
+                &mut batch_ops,
+            );
+            continue;
+        }
         if dispatch_frame(
             &mut context,
             &mut negotiated,
@@ -347,7 +312,5 @@ where
     }
     context.closed.cancel();
     drop(outgoing);
-    // The writer finishes once every pending reply has been sent or dropped;
-    // waiting claims give theirs up once they see the cancellation.
     let _finished = writer.await;
 }

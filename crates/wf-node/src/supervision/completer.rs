@@ -7,51 +7,101 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{
-    ClaimedFlow, ItemOutcome, PackedClaimedFlows, Reply, ServiceError,
+    BatchOutcomes, ClaimedFlow, ItemOutcome, PackedClaimedFlows, Reply, ServiceError,
 };
 use wf_storage::log::GroupLog;
 
 use super::shard::Done;
 
+/// One shard's per-item outcomes for a fast-path `Create` or `Complete` batch:
+/// zero allocations when every item succeeded (the 99.99% hot path).
+pub(crate) enum ShardOutcomes {
+    /// Every item handled by this shard succeeded (`count` items).
+    AllOk(usize),
+    /// `count` items handled, with sparse `(request_position, error)` failures.
+    WithErrors {
+        count: usize,
+        errors: Vec<(usize, ServiceError)>,
+    },
+}
+
+fn materialize_outcomes(total: usize, errors: Vec<(usize, ServiceError)>) -> BatchOutcomes {
+    let mut outcomes = vec![Ok(()); total];
+    for (position, error) in errors {
+        if let Some(slot) = outcomes.get_mut(position) {
+            *slot = Err(error);
+        }
+    }
+    BatchOutcomes::Items(outcomes)
+}
+
+impl ShardOutcomes {
+    fn into_batch_outcomes(self) -> BatchOutcomes {
+        match self {
+            Self::AllOk(count) => BatchOutcomes::AllOk(count),
+            Self::WithErrors { count, errors } => materialize_outcomes(count, errors),
+        }
+    }
+}
+
+/// Callback receiving either compact [`BatchOutcomes`] or materialized
+/// `Vec<ItemOutcome>`.
+pub(crate) enum OutcomeReply {
+    Batch(Reply<BatchOutcomes>),
+    Vec(Reply<Vec<ItemOutcome>>),
+}
+
+impl OutcomeReply {
+    fn send(self, result: Result<BatchOutcomes, ServiceError>) {
+        match self {
+            Self::Batch(reply) => reply(result),
+            Self::Vec(reply) => reply(result.map(BatchOutcomes::into_vec)),
+        }
+    }
+}
+
 struct FastOutcomes {
+    total: usize,
     remaining: usize,
     placed: usize,
-    outcomes: Vec<ItemOutcome>,
+    errors: Vec<(usize, ServiceError)>,
     failure: Option<ServiceError>,
-    reply: Option<Reply<Vec<ItemOutcome>>>,
+    reply: Option<OutcomeReply>,
 }
 
 impl FastOutcomes {
-    fn record(&mut self, outcomes: Vec<(usize, ItemOutcome)>) {
-        self.placed = self.placed.saturating_add(outcomes.len());
-        for (position, outcome) in outcomes {
-            if outcome.is_err()
-                && let Some(slot) = self.outcomes.get_mut(position)
-            {
-                *slot = outcome;
+    fn record(&mut self, outcomes: ShardOutcomes) {
+        match outcomes {
+            ShardOutcomes::AllOk(count) => {
+                self.placed = self.placed.saturating_add(count);
+            }
+            ShardOutcomes::WithErrors { count, errors } => {
+                self.placed = self.placed.saturating_add(count);
+                self.errors.extend(errors);
             }
         }
     }
 }
 
-/// Specialized gather for `ItemOutcome` batches: pre-fills `Vec<ItemOutcome>`
-/// with `Ok(())` so finishing moves the `Vec` directly without a second
-/// allocation or `Option` unwrap copy.
+/// Specialized gather for `ItemOutcome` batches: allocates zero per-item
+/// buffers when every item succeeds, materializing `Vec<ItemOutcome>` only if
+/// an item fails or the caller requested `Vec<ItemOutcome>`.
 pub(crate) struct OutcomeGather(Mutex<FastOutcomes>);
 
 impl OutcomeGather {
-    pub(crate) fn new(items: usize, parts: usize, reply: Reply<Vec<ItemOutcome>>) -> Self {
+    pub(crate) fn new(items: usize, parts: usize, reply: OutcomeReply) -> Self {
         Self(Mutex::new(FastOutcomes {
+            total: items,
             remaining: parts,
             placed: 0,
-            outcomes: vec![Ok(()); items],
+            errors: Vec::new(),
             failure: None,
             reply: Some(reply),
         }))
     }
 
     /// Records one shard's part; the last part sends the reply.
-    pub(crate) fn part(&self, result: Result<Vec<(usize, ItemOutcome)>, ServiceError>) {
+    pub(crate) fn part(&self, result: Result<ShardOutcomes, ServiceError>) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
             Ok(outcomes) => state.record(outcomes),
@@ -66,11 +116,15 @@ impl OutcomeGather {
         };
         let result = match state.failure.take() {
             Some(error) => Err(error),
-            None if state.placed == state.outcomes.len() => Ok(std::mem::take(&mut state.outcomes)),
-            None => Err(ServiceError::Unavailable),
+            None if state.placed != state.total => Err(ServiceError::Unavailable),
+            None if state.errors.is_empty() => Ok(BatchOutcomes::AllOk(state.total)),
+            None => Ok(materialize_outcomes(
+                state.total,
+                std::mem::take(&mut state.errors),
+            )),
         };
         drop(state);
-        reply(result);
+        reply.send(result);
     }
 }
 
@@ -78,16 +132,14 @@ impl OutcomeGather {
 /// directly to the caller's reply for single-shard batches, or through a
 /// shared `OutcomeGather` without per-shard closure boxing.
 pub(crate) enum OutcomeDone {
-    Direct(Reply<Vec<ItemOutcome>>),
+    Direct(OutcomeReply),
     Gathered(Arc<OutcomeGather>),
 }
 
 impl OutcomeDone {
-    pub(crate) fn deliver(self, result: Result<Vec<(usize, ItemOutcome)>, ServiceError>) {
+    pub(crate) fn deliver(self, result: Result<ShardOutcomes, ServiceError>) {
         match self {
-            Self::Direct(reply) => {
-                reply(result.map(|parts| parts.into_iter().map(|(_, outcome)| outcome).collect()));
-            }
+            Self::Direct(reply) => reply.send(result.map(ShardOutcomes::into_batch_outcomes)),
             Self::Gathered(gather) => gather.part(result),
         }
     }
@@ -100,7 +152,7 @@ impl OutcomeDone {
 /// A reply waiting for durability; concrete variants for the hot paths avoid
 /// per-request `Box<dyn FnOnce>` heap allocations.
 pub(crate) enum Finish {
-    Outcomes(OutcomeDone, Vec<(usize, ItemOutcome)>),
+    Outcomes(OutcomeDone, ShardOutcomes),
     Claim(Done<Vec<ClaimedFlow>>, Vec<ClaimedFlow>),
     ClaimPacked(Done<PackedClaimedFlows>, PackedClaimedFlows),
     Flow(Done<Term>, Result<Term, ServiceError>),
@@ -140,7 +192,7 @@ pub(crate) fn run(log: &GroupLog, completions: &Receiver<Completion>) {
                 .wait_durable(completion.sequence)
                 .map_err(|_| ServiceError::Unavailable);
             if outcome.is_ok() {
-                durable_up_to = completion.sequence;
+                durable_up_to = log.durable_through().max(completion.sequence);
             }
             outcome
         };

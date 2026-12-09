@@ -2,37 +2,58 @@
 //! on the shard state, adds it to the round's log, and returns what to call
 //! once the round is durable.
 
+mod role;
+
 use std::sync::Arc;
 
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
 use wf_application::commands::flow::info::{Read, Tally};
-use wf_application::commands::queue::{
-    CompleteFlow, ItemOutcome, NewFlow, PackedCompleteItem, PackedCreateItem, Partition,
-    ServiceError,
-};
+use wf_application::commands::queue::{CompleteFlow, NewFlow, Partition, ServiceError};
 
-use wf_domain::workflow::Outcome;
-
-use super::super::completer::Finish;
+use super::super::completer::{Finish, ShardOutcomes};
 use super::command::{Logged, RoundLog};
 use super::state::{self, Captured, ShardState};
-use super::{Done, RenewFirst, Request};
+use super::{Done, PackedCompleteItems, PackedCreateItems, RenewFirst, Request};
+use role::role_change;
 
-/// Completes fast-path Flows; outcomes keep their positions.
+/// Collects sparse errors from `items`, avoiding any allocation on all-OK.
+fn collect_outcomes<I>(
+    count: usize,
+    items: I,
+    mut run: impl FnMut(I::Item) -> (usize, Result<(), ServiceError>),
+) -> ShardOutcomes
+where
+    I: IntoIterator,
+{
+    let mut errors = Vec::new();
+    for item in items {
+        let (position, outcome) = run(item);
+        if let Err(error) = outcome {
+            errors.push((position, error));
+        }
+    }
+    if errors.is_empty() {
+        ShardOutcomes::AllOk(count)
+    } else {
+        ShardOutcomes::WithErrors { count, errors }
+    }
+}
+
+/// Completes fast-path Flows; outcomes keep their positions without allocating
+/// on the all-OK hot path.
 fn complete(
     state: &mut ShardState,
     now: u64,
     items: Vec<(usize, CompleteFlow, Partition)>,
     log: &mut RoundLog,
-) -> Vec<(usize, ItemOutcome)> {
-    items
-        .into_iter()
-        .map(|(position, completion, partition)| {
-            let outcome = state.complete_into(now, completion, &partition, log);
-            (position, outcome)
-        })
-        .collect()
+) -> ShardOutcomes {
+    collect_outcomes(items.len(), items, |(position, completion, partition)| {
+        (
+            position,
+            state.complete_into(now, completion, &partition, log),
+        )
+    })
 }
 
 /// Completes fast-path Flows directly from a shared packed byte slab.
@@ -40,16 +61,29 @@ fn complete_packed(
     state: &mut ShardState,
     now: u64,
     data: &[u8],
-    items: Vec<(usize, PackedCompleteItem, Partition)>,
+    items: PackedCompleteItems,
     log: &mut RoundLog,
-) -> Vec<(usize, ItemOutcome)> {
-    items
-        .into_iter()
-        .map(|(position, item, partition)| {
-            let outcome = state.complete_packed_into(now, data, &item, &partition, log);
-            (position, outcome)
-        })
-        .collect()
+) -> ShardOutcomes {
+    match items {
+        PackedCompleteItems::PerItem(items) => {
+            collect_outcomes(items.len(), items, |(position, item, partition)| {
+                (
+                    position,
+                    state.complete_packed_into(now, data, &item, &partition, log),
+                )
+            })
+        }
+        PackedCompleteItems::Shared(partition, items) => collect_outcomes(
+            items.len(),
+            items.into_iter().enumerate(),
+            |(position, item)| {
+                (
+                    position,
+                    state.complete_packed_into(now, data, &item, &partition, log),
+                )
+            },
+        ),
+    }
 }
 
 /// `FLOW.RETENTION_CLEANUP` on this shard; replies once durable.
@@ -65,21 +99,21 @@ fn cleanup(
     Finish::boxed(move |durable| done(durable.map(|()| cleaned)))
 }
 
-/// Creates fast-path Flows of one shape; outcomes keep their positions.
+/// Creates fast-path Flows of one shape; outcomes keep their positions without
+/// allocating on the all-OK hot path.
 fn create(
     state: &mut ShardState,
     now: u64,
     shape: (&[u8], &[u8], Option<u64>, u8),
     items: Vec<(usize, NewFlow, Partition)>,
     log: &mut RoundLog,
-) -> Vec<(usize, ItemOutcome)> {
-    items
-        .into_iter()
-        .map(|(position, flow, partition)| {
-            let outcome = state.create_into(now, shape, flow, partition, log);
-            (position, outcome)
-        })
-        .collect()
+) -> ShardOutcomes {
+    collect_outcomes(items.len(), items, |(position, flow, partition)| {
+        (
+            position,
+            state.create_into(now, shape, flow, partition, log),
+        )
+    })
 }
 
 /// Creates fast-path Flows directly from a shared packed byte slab.
@@ -88,16 +122,29 @@ fn create_packed(
     now: u64,
     data: &[u8],
     shape: (&[u8], &[u8], Option<u64>, u8),
-    items: Vec<(usize, PackedCreateItem, Partition)>,
+    items: PackedCreateItems,
     log: &mut RoundLog,
-) -> Vec<(usize, ItemOutcome)> {
-    items
-        .into_iter()
-        .map(|(position, item, partition)| {
-            let outcome = state.create_packed_into(now, data, shape, &item, partition, log);
-            (position, outcome)
-        })
-        .collect()
+) -> ShardOutcomes {
+    match items {
+        PackedCreateItems::PerItem(items) => {
+            collect_outcomes(items.len(), items, |(position, item, partition)| {
+                (
+                    position,
+                    state.create_packed_into(now, data, shape, &item, partition, log),
+                )
+            })
+        }
+        PackedCreateItems::Shared(partition, items) => collect_outcomes(
+            items.len(),
+            items.into_iter().enumerate(),
+            |(position, item)| {
+                (
+                    position,
+                    state.create_packed_into(now, data, shape, &item, partition.clone(), log),
+                )
+            },
+        ),
+    }
 }
 
 /// A change to one user on shard 0 (ADR-030), answered once durable.
@@ -181,48 +228,6 @@ fn capture(
     Finish::boxed(move |durable| {
         done(durable.and_then(|()| image.ok_or(ServiceError::Unavailable)));
     })
-}
-
-/// A replicated group's requests (ADR-018), answered at once: a follower's
-/// replay of committed changes, promotion and demotion, the policies to
-/// promote with, and a snapshot's export and installation.
-fn role_change(state: &mut ShardState, now: u64, request: Request) {
-    match request {
-        Request::Replay { changes, done } => {
-            let applied = changes
-                .iter()
-                .all(|change| state.apply(change) == Ok(Outcome::Changed));
-            done(if applied {
-                Ok(())
-            } else {
-                Err(ServiceError::Unavailable)
-            });
-        }
-        Request::Live { policies, done } => {
-            for installed in policies {
-                state.install_policy(installed);
-            }
-            state.go_live();
-            state.lead();
-            done(Ok(()));
-        }
-        Request::Quiet { done } => {
-            state.go_quiet();
-            done(Ok(()));
-        }
-        Request::Policies { done } => done(Ok(state.policies().cloned().collect())),
-        Request::Export { blocks, done } => {
-            let sent = state.export_to(now, &mut |item| blocks.send(item).is_ok());
-            // Dropped first: the writer stops reading on it before the answer.
-            drop(blocks);
-            done(sent.ok_or(ServiceError::Unavailable));
-        }
-        Request::Install { blocks, done } => {
-            let installed = state.install_from(&mut || blocks.recv().ok());
-            done(installed.ok_or(ServiceError::Unavailable));
-        }
-        other => other.fail(ServiceError::Unavailable),
-    }
 }
 
 /// Applies one non-queue Flow or batch request (`Flow`, `Policy`, `RunSteps`,

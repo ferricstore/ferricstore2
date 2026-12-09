@@ -1,27 +1,46 @@
 //! Routes requests to shard threads and splits claims over them.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError, shard_for_slot};
 use wf_consensus::group::Reader;
 
 use crate::supervision::shard::role::Role;
-use crate::supervision::shard::{Request, ShardSummary};
+use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
 /// The node's connection to one shard thread.
 pub(crate) struct ShardLink {
-    pub(crate) requests: Sender<Request>,
+    pub(crate) requests: ShardSender,
     pub(crate) summary: Arc<ShardSummary>,
 }
 
+/// Set of shards whose wakeup (`Thread::unpark`) was deferred during a
+/// pipelined dispatch burst; zero heap allocations for `<= 64` shards.
+#[derive(Default)]
+pub(crate) struct WakeMask {
+    low: u64,
+    high: Vec<usize>,
+}
+
+impl WakeMask {
+    fn mark(&mut self, index: usize) {
+        if let Some(bit) = 1_u64.checked_shl(u32::try_from(index).unwrap_or(u32::MAX)) {
+            self.low |= bit;
+        } else if !self.high.contains(&index) {
+            self.high.push(index);
+        }
+    }
+}
+
 /// Every shard, and the waiter thread. Dropping the last reference closes the
-/// shards' request channels.
+/// shards' request inboxes.
 pub(crate) struct Router {
     pub(crate) shards: Vec<ShardLink>,
     pub(crate) shard_count: u16,
+    /// Precomputed auto-bucket (`0..=255`) -> shard index table for O(1) routing.
+    pub(crate) auto_shard: [u16; 256],
     pub(crate) waiters: Waiters,
     /// Every type's running-limit rules (ADR-014 step 15).
     pub(crate) running: super::credit::running::Running,
@@ -47,6 +66,14 @@ pub(crate) type Readable = Box<dyn FnOnce(Result<(), ServiceError>) + Send>;
 
 pub(crate) fn shard_index(partition: &Partition, shards: u16) -> Option<usize> {
     shard_for_slot(partition.slot(), shards).map(usize::from)
+}
+
+/// Precomputes the owning shard index for every auto bucket `0..=255`.
+pub(crate) fn auto_shard_table(shards: u16) -> [u16; 256] {
+    std::array::from_fn(|bucket| {
+        let bucket = u8::try_from(bucket).unwrap_or(u8::MAX);
+        shard_for_slot(Partition::Auto(bucket).slot(), shards).unwrap_or(0)
+    })
 }
 
 /// Fails a request that never reached its shard.
@@ -100,17 +127,65 @@ impl Router {
                 // comes first.
                 let weight = request.weight();
                 shard.summary.backlog.fetch_add(weight, Ordering::Relaxed);
-                if let Err(returned) = shard.requests.send(request) {
+                if let Err(returned) = shard.requests.push(request, false) {
                     shard.summary.backlog.fetch_sub(weight, Ordering::Relaxed);
-                    refuse(returned.0);
+                    refuse(returned);
                 }
             }
             None => refuse(request),
         }
     }
 
+    /// Enqueues `request` on shard `index`, deferring `Thread::unpark` into
+    /// `wakes` so a burst wakes each touched shard at most once.
+    pub(crate) fn send_deferred(&self, index: usize, request: Request, wakes: &mut WakeMask) {
+        match self.shards.get(index) {
+            Some(shard) => {
+                let weight = request.weight();
+                shard.summary.backlog.fetch_add(weight, Ordering::Relaxed);
+                match shard.requests.push(request, true) {
+                    Ok(true) => wakes.mark(index),
+                    Ok(false) => {}
+                    Err(returned) => {
+                        shard.summary.backlog.fetch_sub(weight, Ordering::Relaxed);
+                        refuse(returned);
+                    }
+                }
+            }
+            None => refuse(request),
+        }
+    }
+
+    /// Unparks every shard recorded in `wakes` once and clears `wakes`.
+    pub(crate) fn flush_wakes(&self, wakes: &mut WakeMask) {
+        let mut mask = wakes.low;
+        wakes.low = 0;
+        while mask != 0 {
+            let bit = mask.trailing_zeros();
+            mask &= mask.wrapping_sub(1);
+            if let Ok(index) = usize::try_from(bit)
+                && let Some(shard) = self.shards.get(index)
+            {
+                shard.requests.unpark();
+            }
+        }
+        for index in wakes.high.drain(..) {
+            if let Some(shard) = self.shards.get(index) {
+                shard.requests.unpark();
+            }
+        }
+    }
+
     pub(crate) fn route(&self, partition: &Partition) -> usize {
-        shard_index(partition, self.shard_count).unwrap_or(0)
+        match partition {
+            Partition::Auto(bucket) => usize::from(
+                self.auto_shard
+                    .get(usize::from(*bucket))
+                    .copied()
+                    .unwrap_or(0),
+            ),
+            Partition::Named(_) => shard_index(partition, self.shard_count).unwrap_or(0),
+        }
     }
 
     /// Shards that may hold Flows the claim can take: the owners of its

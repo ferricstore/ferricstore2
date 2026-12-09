@@ -19,8 +19,8 @@ use super::flow::record::Include;
 
 pub use crate::routing::{Partition, SLOTS, shard_for_slot, slot_for_tag};
 pub use packed::{
-    ByteSpan, PackedClaimedFlows, PackedClaimedItem, PackedCompleteFlows, PackedCompleteItem,
-    PackedCreateFlows, PackedCreateItem,
+    BatchOp, BatchOutcomes, ByteSpan, PackedClaimedFlows, PackedClaimedItem, PackedCompleteFlows,
+    PackedCompleteItem, PackedCreateFlows, PackedCreateItem,
 };
 
 /// One Flow to create.
@@ -278,6 +278,15 @@ pub trait QueueService: Send + Sync {
         self.create(request.into_unpacked(), reply);
     }
 
+    /// Creates Flows from a packed batch buffer without allocating a per-item
+    /// outcome vector when every item succeeds.
+    fn create_many_packed_fast(&self, request: PackedCreateFlows, reply: Reply<BatchOutcomes>) {
+        self.create_many_packed(
+            request,
+            Box::new(move |result| reply(result.map(BatchOutcomes::from_vec))),
+        );
+    }
+
     /// Claims up to `limit` due Flows.
     fn claim(&self, request: ClaimFlows, reply: Reply<Vec<ClaimedFlow>>);
 
@@ -303,6 +312,34 @@ pub trait QueueService: Send + Sync {
         reply: Reply<Vec<ItemOutcome>>,
     ) {
         self.complete(completions.into_unpacked(), reply);
+    }
+
+    /// Completes claimed Flows from a packed batch buffer without allocating a
+    /// per-item outcome vector when every item succeeds.
+    fn complete_many_packed_fast(
+        &self,
+        completions: PackedCompleteFlows,
+        reply: Reply<BatchOutcomes>,
+    ) {
+        self.complete_many_packed(
+            completions,
+            Box::new(move |result| reply(result.map(BatchOutcomes::from_vec))),
+        );
+    }
+
+    /// Dispatches a burst of fast-path write batches in order, coalescing
+    /// per-shard wakeups so each touched shard is woken at most once.
+    fn dispatch_batch(&self, ops: &mut Vec<BatchOp>) {
+        for op in ops.drain(..) {
+            match op {
+                BatchOp::CreatePacked { request, reply } => {
+                    self.create_many_packed_fast(request, reply);
+                }
+                BatchOp::CompletePacked { completions, reply } => {
+                    self.complete_many_packed_fast(completions, reply);
+                }
+            }
+        }
     }
 
     /// Where a replicated node's group is led (ADR-018); `None` for a node

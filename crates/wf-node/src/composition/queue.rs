@@ -5,17 +5,17 @@ use std::sync::Arc;
 
 use wf_application::commands::flow::fork;
 use wf_application::commands::queue::{
-    ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, MemberRole,
-    PackedClaimedFlows, PackedCompleteFlows, PackedCreateFlows, PackedCreateItem, Partition,
-    QueueService, Reply, Route, ServiceError,
+    BatchOp, BatchOutcomes, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome,
+    MemberRole, PackedClaimedFlows, PackedCompleteFlows, PackedCreateFlows, PackedCreateItem,
+    Partition, QueueService, Reply, Route, ServiceError,
 };
 
-use crate::supervision::completer::{OutcomeDone, OutcomeGather};
-use crate::supervision::shard::Request;
+use crate::supervision::completer::{OutcomeDone, OutcomeGather, OutcomeReply, ShardOutcomes};
+use crate::supervision::shard::{PackedCompleteItems, PackedCreateItems, Request};
 
 use super::QueueNode;
 use super::admission::{Class, occupied};
-use super::router::Router;
+use super::router::{Router, WakeMask};
 
 /// Checks per-item explicit partitions in a packed create batch for reserved
 /// `#fork:` prefixes; returns whether any item carries its own partition.
@@ -30,6 +30,14 @@ fn check_packed_partitions(data: &[u8], items: &[PackedCreateItem]) -> Result<bo
     Ok(any)
 }
 
+fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut WakeMask>) {
+    if let Some(wakes) = wakes {
+        router.send_deferred(index, request, wakes);
+    } else {
+        router.send(index, request);
+    }
+}
+
 /// Dispatches non-empty per-shard buckets for an `ItemOutcome` batch, bypassing
 /// `OutcomeGather` on single-shard batches.
 fn dispatch_outcomes<T>(
@@ -37,16 +45,18 @@ fn dispatch_outcomes<T>(
     total: usize,
     per_shard: Vec<Vec<(usize, T, Partition)>>,
     class: Class,
-    reply: Reply<Vec<ItemOutcome>>,
+    reply: OutcomeReply,
+    mut wakes: Option<&mut WakeMask>,
     mut build: impl FnMut(Vec<(usize, T, Partition)>, OutcomeDone) -> Request,
 ) {
     let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
     if parts == 0 {
-        reply(Ok(Vec::new()));
+        OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0)));
         return;
     }
     if let Err(error) = router.admit(occupied(&per_shard), class) {
-        return reply(Err(error));
+        OutcomeDone::Direct(reply).fail(error);
+        return;
     }
     if parts == 1 {
         if let Some((index, items)) = per_shard
@@ -54,7 +64,12 @@ fn dispatch_outcomes<T>(
             .enumerate()
             .find(|(_, items)| !items.is_empty())
         {
-            router.send(index, build(items, OutcomeDone::Direct(reply)));
+            send_to(
+                router,
+                index,
+                build(items, OutcomeDone::Direct(reply)),
+                wakes,
+            );
         }
         return;
     }
@@ -64,9 +79,158 @@ fn dispatch_outcomes<T>(
         .enumerate()
         .filter(|(_, items)| !items.is_empty())
     {
-        router.send(
+        send_to(
+            router,
             index,
             build(items, OutcomeDone::Gathered(Arc::clone(&gather))),
+            wakes.as_deref_mut(),
+        );
+    }
+}
+
+impl QueueNode {
+    fn create_packed_inner(
+        &self,
+        request: PackedCreateFlows,
+        reply: OutcomeReply,
+        wakes: Option<&mut WakeMask>,
+    ) {
+        let Some(router) = self.router.as_ref() else {
+            return OutcomeDone::Direct(reply).fail(ServiceError::Unavailable);
+        };
+        if let Err(error) = router.serving() {
+            return OutcomeDone::Direct(reply).fail(error);
+        }
+        let total = request.items.len();
+        if total == 0 {
+            return OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0)));
+        }
+        if let Err(error) = fork::reject_reserved(request.flow_type(), request.partition()) {
+            return OutcomeDone::Direct(reply).fail(error);
+        }
+        let has_item_partition = match check_packed_partitions(&request.data, &request.items) {
+            Ok(any) => any,
+            Err(error) => return OutcomeDone::Direct(reply).fail(error),
+        };
+        let PackedCreateFlows {
+            data,
+            flow_type,
+            state,
+            partition: batch_partition,
+            run_at_ms,
+            priority,
+            items,
+        } = request;
+        if !has_item_partition && let Some(span) = batch_partition {
+            let partition = Partition::parse(span.slice(&data));
+            let shard = router.route(&partition);
+            if let Err(error) = router.admit(std::iter::once(shard), Class::New) {
+                return OutcomeDone::Direct(reply).fail(error);
+            }
+            send_to(
+                router,
+                shard,
+                Request::CreatePacked {
+                    data,
+                    flow_type,
+                    state,
+                    run_at_ms,
+                    priority,
+                    items: PackedCreateItems::Shared(partition, items),
+                    done: OutcomeDone::Direct(reply),
+                },
+                wakes,
+            );
+            return;
+        }
+        let per_shard = Self::per_shard_by(router, total, items, |item| {
+            Partition::for_new_flow(
+                item.id.slice(&data),
+                item.partition
+                    .or(batch_partition)
+                    .map(|span| span.slice(&data)),
+            )
+        });
+        dispatch_outcomes(
+            router,
+            total,
+            per_shard,
+            Class::New,
+            reply,
+            wakes,
+            |items, done| Request::CreatePacked {
+                data: Arc::clone(&data),
+                flow_type,
+                state,
+                run_at_ms,
+                priority,
+                items: PackedCreateItems::PerItem(items),
+                done,
+            },
+        );
+    }
+
+    fn complete_packed_inner(
+        &self,
+        completions: PackedCompleteFlows,
+        reply: OutcomeReply,
+        wakes: Option<&mut WakeMask>,
+    ) {
+        let Some(router) = self.router.as_ref() else {
+            return OutcomeDone::Direct(reply).fail(ServiceError::Unavailable);
+        };
+        if let Err(error) = router.serving() {
+            return OutcomeDone::Direct(reply).fail(error);
+        }
+        let total = completions.items.len();
+        if total == 0 {
+            return OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0)));
+        }
+        let PackedCompleteFlows {
+            data,
+            partition: batch_partition,
+            items,
+        } = completions;
+        if let Some(span) = batch_partition
+            && items.iter().all(|item| item.partition.is_none())
+        {
+            let partition = Partition::parse(span.slice(&data));
+            let shard = router.route(&partition);
+            if let Err(error) = router.admit(std::iter::once(shard), Class::Other) {
+                return OutcomeDone::Direct(reply).fail(error);
+            }
+            send_to(
+                router,
+                shard,
+                Request::CompletePacked {
+                    data,
+                    items: PackedCompleteItems::Shared(partition, items),
+                    done: OutcomeDone::Direct(reply),
+                },
+                wakes,
+            );
+            return;
+        }
+        let per_shard = Self::per_shard_by(router, total, items, |item| {
+            Partition::for_new_flow(
+                item.id.slice(&data),
+                item.partition
+                    .or(batch_partition)
+                    .map(|span| span.slice(&data)),
+            )
+        });
+        dispatch_outcomes(
+            router,
+            total,
+            per_shard,
+            Class::Other,
+            reply,
+            wakes,
+            |items, done| Request::CompletePacked {
+                data: Arc::clone(&data),
+                items: PackedCompleteItems::PerItem(items),
+                done,
+            },
         );
     }
 }
@@ -111,7 +275,8 @@ impl QueueService for QueueNode {
             total,
             per_shard,
             Class::New,
-            reply,
+            OutcomeReply::Vec(reply),
+            None,
             |items, done| Request::Create {
                 flow_type: Arc::clone(&flow_type),
                 state: Arc::clone(&state),
@@ -124,83 +289,11 @@ impl QueueService for QueueNode {
     }
 
     fn create_many_packed(&self, request: PackedCreateFlows, reply: Reply<Vec<ItemOutcome>>) {
-        let Some(router) = self.router.as_ref() else {
-            return reply(Err(ServiceError::Unavailable));
-        };
-        if let Err(error) = router.serving() {
-            return reply(Err(error));
-        }
-        let total = request.items.len();
-        if total == 0 {
-            reply(Ok(Vec::new()));
-            return;
-        }
-        if let Err(error) = fork::reject_reserved(request.flow_type(), request.partition()) {
-            return reply(Err(error));
-        }
-        let has_item_partition = match check_packed_partitions(&request.data, &request.items) {
-            Ok(any) => any,
-            Err(error) => return reply(Err(error)),
-        };
-        let PackedCreateFlows {
-            data,
-            flow_type,
-            state,
-            partition: batch_partition,
-            run_at_ms,
-            priority,
-            items,
-        } = request;
-        // Single-partition fast path: parse and route once for the whole batch.
-        if !has_item_partition && let Some(span) = batch_partition {
-            let partition = Partition::parse(span.slice(&data));
-            let shard = router.route(&partition);
-            if let Err(error) = router.admit(std::iter::once(shard), Class::New) {
-                return reply(Err(error));
-            }
-            let placed = items
-                .into_iter()
-                .enumerate()
-                .map(|(position, item)| (position, item, partition.clone()))
-                .collect();
-            router.send(
-                shard,
-                Request::CreatePacked {
-                    data,
-                    flow_type,
-                    state,
-                    run_at_ms,
-                    priority,
-                    items: placed,
-                    done: OutcomeDone::Direct(reply),
-                },
-            );
-            return;
-        }
-        let per_shard = Self::per_shard_by(router, total, items, |item| {
-            Partition::for_new_flow(
-                item.id.slice(&data),
-                item.partition
-                    .or(batch_partition)
-                    .map(|span| span.slice(&data)),
-            )
-        });
-        dispatch_outcomes(
-            router,
-            total,
-            per_shard,
-            Class::New,
-            reply,
-            |items, done| Request::CreatePacked {
-                data: Arc::clone(&data),
-                flow_type,
-                state,
-                run_at_ms,
-                priority,
-                items,
-                done,
-            },
-        );
+        self.create_packed_inner(request, OutcomeReply::Vec(reply), None);
+    }
+
+    fn create_many_packed_fast(&self, request: PackedCreateFlows, reply: Reply<BatchOutcomes>) {
+        self.create_packed_inner(request, OutcomeReply::Batch(reply), None);
     }
 
     fn claim(&self, request: ClaimFlows, reply: Reply<Vec<ClaimedFlow>>) {
@@ -239,7 +332,8 @@ impl QueueService for QueueNode {
             total,
             per_shard,
             Class::Other,
-            reply,
+            OutcomeReply::Vec(reply),
+            None,
             |items, done| Request::Complete { items, done },
         );
     }
@@ -249,65 +343,36 @@ impl QueueService for QueueNode {
         completions: PackedCompleteFlows,
         reply: Reply<Vec<ItemOutcome>>,
     ) {
-        let Some(router) = self.router.as_ref() else {
-            return reply(Err(ServiceError::Unavailable));
-        };
-        if let Err(error) = router.serving() {
-            return reply(Err(error));
-        }
-        let total = completions.items.len();
-        if total == 0 {
-            reply(Ok(Vec::new()));
-            return;
-        }
-        let PackedCompleteFlows {
-            data,
-            partition: batch_partition,
-            items,
-        } = completions;
-        if let Some(span) = batch_partition
-            && items.iter().all(|item| item.partition.is_none())
-        {
-            let partition = Partition::parse(span.slice(&data));
-            let shard = router.route(&partition);
-            if let Err(error) = router.admit(std::iter::once(shard), Class::Other) {
-                return reply(Err(error));
+        self.complete_packed_inner(completions, OutcomeReply::Vec(reply), None);
+    }
+
+    fn complete_many_packed_fast(
+        &self,
+        completions: PackedCompleteFlows,
+        reply: Reply<BatchOutcomes>,
+    ) {
+        self.complete_packed_inner(completions, OutcomeReply::Batch(reply), None);
+    }
+
+    fn dispatch_batch(&self, ops: &mut Vec<BatchOp>) {
+        let mut wakes = WakeMask::default();
+        for op in ops.drain(..) {
+            match op {
+                BatchOp::CreatePacked { request, reply } => {
+                    self.create_packed_inner(request, OutcomeReply::Batch(reply), Some(&mut wakes));
+                }
+                BatchOp::CompletePacked { completions, reply } => {
+                    self.complete_packed_inner(
+                        completions,
+                        OutcomeReply::Batch(reply),
+                        Some(&mut wakes),
+                    );
+                }
             }
-            let placed = items
-                .into_iter()
-                .enumerate()
-                .map(|(position, item)| (position, item, partition.clone()))
-                .collect();
-            router.send(
-                shard,
-                Request::CompletePacked {
-                    data,
-                    items: placed,
-                    done: OutcomeDone::Direct(reply),
-                },
-            );
-            return;
         }
-        let per_shard = Self::per_shard_by(router, total, items, |item| {
-            Partition::for_new_flow(
-                item.id.slice(&data),
-                item.partition
-                    .or(batch_partition)
-                    .map(|span| span.slice(&data)),
-            )
-        });
-        dispatch_outcomes(
-            router,
-            total,
-            per_shard,
-            Class::Other,
-            reply,
-            |items, done| Request::CompletePacked {
-                data: Arc::clone(&data),
-                items,
-                done,
-            },
-        );
+        if let Some(router) = self.router.as_ref() {
+            router.flush_wakes(&mut wakes);
+        }
     }
 
     fn route(&self) -> Option<Route> {
