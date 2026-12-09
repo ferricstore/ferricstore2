@@ -128,3 +128,168 @@ fn a_rounds_proposal_is_encoded_into_a_buffer_of_its_exact_size() -> Result<(), 
     }
     Ok(())
 }
+
+/// The fast path's records, each with its change: every optional field
+/// absent and present, empty and not, a claim and a reclaim.
+fn fast_records() -> Vec<(Vec<u8>, Logged)> {
+    let mut cases = Vec::new();
+    for (run_at, payload) in [
+        (None, None),
+        (Some(5), Some(vec![])),
+        (Some(0), Some(big())),
+    ] {
+        let change = Logged::Create {
+            now: 1,
+            partition: partition(),
+            id: b"flow-1".to_vec(),
+            flow_type: b"jobs".to_vec(),
+            state: b"ready".to_vec(),
+            run_at,
+            payload: payload.clone(),
+            priority: 2,
+        };
+        let shape = (b"jobs".as_slice(), b"ready".as_slice(), run_at, 2);
+        let raw =
+            super::raw::encode_create_raw(1, &partition(), b"flow-1", shape, payload.as_deref());
+        cases.push((raw.unwrap_or_default(), change));
+    }
+    for reclaim in [false, true] {
+        let change = Logged::Claim {
+            now: 2,
+            partition: partition(),
+            id: b"flow-1".to_vec(),
+            expected_state: b"ready".to_vec(),
+            worker: b"worker-1".to_vec(),
+            token: b"token-1".to_vec(),
+            lease_ms: 30_000,
+            reclaim,
+        };
+        let fields = (
+            b"ready".as_slice(),
+            b"worker-1".as_slice(),
+            b"token-1".as_slice(),
+        );
+        let raw = super::encode_claim_raw(2, &partition(), b"flow-1", fields, 30_000, reclaim);
+        cases.push((raw.unwrap_or_default(), change));
+    }
+    for result in [None, Some(vec![]), Some(big())] {
+        let change = Logged::Complete {
+            now: 3,
+            partition: partition(),
+            id: b"flow-1".to_vec(),
+            token: b"token-1".to_vec(),
+            fence: 4,
+            result: result.clone(),
+        };
+        let raw = super::raw::encode_complete_raw(
+            3,
+            &partition(),
+            b"flow-1",
+            b"token-1",
+            4,
+            result.as_deref(),
+        );
+        cases.push((raw.unwrap_or_default(), change));
+    }
+    cases
+}
+
+#[test]
+fn a_fast_path_record_is_byte_for_byte_its_change() -> Result<(), String> {
+    for (kind, (raw, change)) in fast_records().into_iter().enumerate() {
+        if Some(&raw) != change.encode().as_ref() {
+            return Err(format!("record {kind} differs from its change's encoding"));
+        }
+    }
+    Ok(())
+}
+
+/// Pushes `fast` into `round` the way the shard does, then `then`.
+fn round_of(then: Option<Logged>) -> super::RoundLog {
+    let mut round = super::RoundLog::default();
+    let shape = (b"jobs".as_slice(), b"ready".as_slice(), Some(5), 2);
+    round.push_create_raw(1, &partition(), b"flow-1", shape, Some(b"p"));
+    let fields = (
+        b"ready".as_slice(),
+        b"worker-1".as_slice(),
+        b"token-1".as_slice(),
+    );
+    round.push_claim_raw(2, &partition(), b"flow-1", fields, 30_000, false);
+    if let Some(change) = then {
+        round.push(change);
+    }
+    round.push_complete_raw(3, &partition(), b"flow-1", b"token-1", 4, None);
+    round
+}
+
+fn expected_round(then: Option<&Logged>) -> Option<Vec<Vec<u8>>> {
+    let create = Logged::Create {
+        now: 1,
+        partition: partition(),
+        id: b"flow-1".to_vec(),
+        flow_type: b"jobs".to_vec(),
+        state: b"ready".to_vec(),
+        run_at: Some(5),
+        payload: Some(b"p".to_vec()),
+        priority: 2,
+    };
+    let claim = Logged::Claim {
+        now: 2,
+        partition: partition(),
+        id: b"flow-1".to_vec(),
+        expected_state: b"ready".to_vec(),
+        worker: b"worker-1".to_vec(),
+        token: b"token-1".to_vec(),
+        lease_ms: 30_000,
+        reclaim: false,
+    };
+    let complete = Logged::Complete {
+        now: 3,
+        partition: partition(),
+        id: b"flow-1".to_vec(),
+        token: b"token-1".to_vec(),
+        fence: 4,
+        result: None,
+    };
+    let mut records = vec![create.encode()?, claim.encode()?];
+    if let Some(change) = then {
+        records.push(change.encode()?);
+    }
+    records.push(complete.encode()?);
+    Some(records)
+}
+
+#[test]
+fn a_packed_round_holds_its_changes_records_in_order() -> Result<(), String> {
+    let round = round_of(None);
+    let packed: Vec<Vec<u8>> = round.raw_slices().map(<[u8]>::to_vec).collect();
+    if !round.other.is_empty() || !round.has_create() {
+        return Err("a fast-path round stays packed and knows it created".into());
+    }
+    if Some(packed) != expected_round(None) {
+        return Err("the packed round differs from its changes' records".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mixed_round_keeps_its_records_in_order_in_logs_and_proposals() -> Result<(), String> {
+    let expire = Logged::Expire {
+        now: 4,
+        keys: vec![(partition(), b"flow-0".to_vec())],
+    };
+    let round = round_of(Some(expire.clone()));
+    if !round.raw_lens.is_empty() || !round.has_create() {
+        return Err("a mixed round moves its packed records ahead of the change".into());
+    }
+    let expected = expected_round(Some(&expire)).ok_or("not encoded")?;
+    let taken = super::take_records(round.other.clone(), usize::MAX);
+    if taken.as_ref() != Some(&expected) || super::records(&round.other, usize::MAX) != taken {
+        return Err("the mixed round's log records differ from its changes'".into());
+    }
+    let body = sink::proposal(&round.other).ok_or("no proposal")?;
+    if sink::records(&body) != Some(expected) {
+        return Err("the mixed round's proposal differs from its changes' records".into());
+    }
+    Ok(())
+}
