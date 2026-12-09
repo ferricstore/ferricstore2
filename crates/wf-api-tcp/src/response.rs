@@ -2,15 +2,16 @@
 //! typed value or a compact payload. Every shape here is byte-identical to
 //! the Elixir server for the replies captured in this crate's fixtures.
 
+mod encode;
 mod handshake;
 mod topology;
 
 use std::fmt;
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::queue::{ClaimedFlow, ItemOutcome as QueueOutcome, ServiceError};
 
-use crate::codec::{TooLong, Value, put_bin, put_len};
+use crate::codec::{TooLong, Value};
 use crate::request::ClaimShape;
 
 pub use handshake::{COMPACT_CODECS, Handshake, handshake};
@@ -70,23 +71,6 @@ fn text(bytes: &[u8]) -> Value {
     Value::Bin(bytes.to_vec())
 }
 
-fn value(term: &Term) -> Value {
-    match term {
-        Term::Nil => Value::Nil,
-        Term::Bool(value) => Value::Bool(*value),
-        Term::Int(value) => Value::Int(*value),
-        Term::Float(value) => Value::Float(*value),
-        Term::Bin(bytes) => Value::Bin(bytes.clone()),
-        Term::List(items) => Value::Arr(items.iter().map(value).collect()),
-        Term::Map(entries) => Value::Map(
-            entries
-                .iter()
-                .map(|(key, entry)| (key.clone(), value(entry)))
-                .collect(),
-        ),
-    }
-}
-
 /// The `GOAWAY` event a stopping server pushes (ADR-033), as Elixir's
 /// `notify_native_goaway` sends it: why, the milliseconds its clients have
 /// to go, and that they should connect again.
@@ -109,7 +93,14 @@ pub fn goaway(grace_ms: u64) -> Result<Vec<u8>, ReplyTooLong> {
 /// # Errors
 /// Refuses a part longer than `u32::MAX` bytes.
 pub fn term(term: &Term) -> Result<Vec<u8>, ReplyTooLong> {
-    typed(STATUS_OK, &value(term))
+    let mut body = Vec::new();
+    encode::encode_term(term, &mut body)?;
+    Ok(body)
+}
+
+/// Appends a success reply carrying `term` directly into `out`.
+pub(crate) fn term_into(term: &Term, out: &mut Vec<u8>) -> Result<(), ReplyTooLong> {
+    encode::encode_term(term, out)
 }
 
 /// The reply to a failed service call: a query failure's diagnostic map,
@@ -121,44 +112,17 @@ pub fn term(term: &Term) -> Result<Vec<u8>, ReplyTooLong> {
 /// # Errors
 /// Refuses a part longer than `u32::MAX` bytes.
 pub fn service_error(failure: &ServiceError) -> Result<Vec<u8>, ReplyTooLong> {
-    match failure {
-        ServiceError::Query(failure) => typed(failure.status(), &value(&failure.payload())),
-        ServiceError::Governance(denial) => typed(STATUS_ERROR, &value(&denial.payload())),
-        ServiceError::NoAuth(message) => error(STATUS_AUTH, message),
-        ServiceError::NoPerm(message) => error(STATUS_NOPERM, message),
-        ServiceError::BadRequest(message) => {
-            let map = Value::Map(vec![
-                (b"code".to_vec(), text(b"bad_request")),
-                (b"message".to_vec(), text(message.as_bytes())),
-                (b"retry_after_ms".to_vec(), Value::Int(0)),
-                (b"retryable".to_vec(), Value::Bool(false)),
-                (b"safe_to_retry".to_vec(), Value::Bool(false)),
-            ]);
-            typed(STATUS_BAD_REQUEST, &map)
-        }
-        ServiceError::Busy => {
-            let map = Value::Map(vec![
-                (b"code".to_vec(), text(b"busy")),
-                (b"message".to_vec(), text(failure.to_string().as_bytes())),
-                (b"retry_after_ms".to_vec(), Value::Int(BUSY_RETRY_AFTER_MS)),
-                (b"retryable".to_vec(), Value::Bool(true)),
-                (b"safe_to_retry".to_vec(), Value::Bool(true)),
-            ]);
-            typed(STATUS_BUSY, &map)
-        }
-        ServiceError::Reroute => {
-            let map = Value::Map(vec![
-                (b"code".to_vec(), text(b"reroute")),
-                (b"message".to_vec(), text(failure.to_string().as_bytes())),
-                (b"reason".to_vec(), text(b"not_leader")),
-                (b"retry_after_ms".to_vec(), Value::Int(0)),
-                (b"retryable".to_vec(), Value::Bool(true)),
-                (b"safe_to_retry".to_vec(), Value::Bool(true)),
-            ]);
-            typed(STATUS_REROUTE, &map)
-        }
-        other => error(STATUS_ERROR, &other.to_string()),
-    }
+    let mut body = Vec::new();
+    encode::encode_service_error(failure, &mut body)?;
+    Ok(body)
+}
+
+/// Appends a failed service call reply directly into `out`.
+pub(crate) fn service_error_into(
+    failure: &ServiceError,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    encode::encode_service_error(failure, out)
 }
 
 /// A success reply carrying `text`, such as `OK`.
@@ -166,7 +130,14 @@ pub fn service_error(failure: &ServiceError) -> Result<Vec<u8>, ReplyTooLong> {
 /// # Errors
 /// Refuses text longer than `u32::MAX` bytes.
 pub fn ok_text(bytes: &[u8]) -> Result<Vec<u8>, ReplyTooLong> {
-    typed(STATUS_OK, &text(bytes))
+    let mut body = Vec::new();
+    encode::encode_ok_text(bytes, &mut body)?;
+    Ok(body)
+}
+
+/// Appends a success reply carrying `bytes` directly into `out`.
+pub(crate) fn ok_text_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), ReplyTooLong> {
+    encode::encode_ok_text(bytes, out)
 }
 
 /// An error reply: `status` and the Elixir error map `{code, message,
@@ -184,14 +155,19 @@ pub fn error(status: u16, message: &str) -> Result<Vec<u8>, ReplyTooLong> {
 /// # Errors
 /// Refuses a message longer than `u32::MAX` bytes.
 pub fn refusal(status: u16, code: &str, message: &str) -> Result<Vec<u8>, ReplyTooLong> {
-    let map = Value::Map(vec![
-        (b"code".to_vec(), text(code.as_bytes())),
-        (b"message".to_vec(), text(message.as_bytes())),
-        (b"retry_after_ms".to_vec(), Value::Int(0)),
-        (b"retryable".to_vec(), Value::Bool(false)),
-        (b"safe_to_retry".to_vec(), Value::Bool(false)),
-    ]);
-    typed(status, &map)
+    let mut body = Vec::new();
+    encode::encode_refusal(status, code, message, 0, false, &mut body)?;
+    Ok(body)
+}
+
+/// Appends a non-retryable refusal reply directly into `out`.
+pub(crate) fn refusal_into(
+    status: u16,
+    code: &str,
+    message: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    encode::encode_refusal(status, code, message, 0, false, out)
 }
 
 /// The typed all-succeeded reply for `count` batch items: a list of `OK`.
@@ -199,7 +175,14 @@ pub fn refusal(status: u16, code: &str, message: &str) -> Result<Vec<u8>, ReplyT
 /// # Errors
 /// Refuses a count above `u32::MAX`.
 pub fn ok_text_list(count: usize) -> Result<Vec<u8>, ReplyTooLong> {
-    typed(STATUS_OK, &Value::Arr(vec![text(b"OK"); count]))
+    let mut body = Vec::new();
+    encode::encode_ok_text_list(count, &mut body)?;
+    Ok(body)
+}
+
+/// Appends a typed all-succeeded reply directly into `out`.
+pub(crate) fn ok_text_list_into(count: usize, out: &mut Vec<u8>) -> Result<(), ReplyTooLong> {
+    encode::encode_ok_text_list(count, out)
 }
 
 /// The compact all-succeeded reply for `count` batch items.
@@ -207,10 +190,14 @@ pub fn ok_text_list(count: usize) -> Result<Vec<u8>, ReplyTooLong> {
 /// # Errors
 /// Refuses a count above `u32::MAX`.
 pub fn compact_ok_list(count: usize) -> Result<Vec<u8>, ReplyTooLong> {
-    let mut body = STATUS_OK.to_be_bytes().to_vec();
-    body.push(COMPACT_OK_LIST);
-    put_len(count, &mut body)?;
+    let mut body = Vec::new();
+    encode::encode_compact_ok_list(count, &mut body)?;
     Ok(body)
+}
+
+/// Appends a compact all-succeeded reply directly into `out`.
+pub(crate) fn compact_ok_list_into(count: usize, out: &mut Vec<u8>) -> Result<(), ReplyTooLong> {
+    encode::encode_compact_ok_list(count, out)
 }
 
 /// The outcome of one batch item.
@@ -227,16 +214,17 @@ pub enum ItemOutcome<'a> {
 /// # Errors
 /// Refuses more than `u32::MAX` items or an over-long message.
 pub fn item_outcomes(outcomes: &[ItemOutcome<'_>]) -> Result<Vec<u8>, ReplyTooLong> {
-    let items = outcomes
-        .iter()
-        .map(|outcome| match outcome {
-            ItemOutcome::Ok => text(b"ok"),
-            ItemOutcome::Error(message) => {
-                Value::Arr(vec![text(b"error"), text(message.as_bytes())])
-            }
-        })
-        .collect();
-    typed(STATUS_OK, &Value::Arr(items))
+    let mut body = Vec::new();
+    encode::encode_item_outcomes(outcomes, &mut body)?;
+    Ok(body)
+}
+
+/// Appends per-item queue batch outcomes directly into `out`.
+pub(crate) fn queue_outcomes_into(
+    outcomes: &[QueueOutcome],
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    encode::encode_queue_outcomes(outcomes, out)
 }
 
 /// One claimed Flow in a claim reply.
@@ -263,28 +251,18 @@ pub fn compact_claim_jobs(
     jobs: &[ClaimedJob<'_>],
     shape: ClaimShape,
 ) -> Result<Vec<u8>, ReplyTooLong> {
-    let mut body = STATUS_OK.to_be_bytes().to_vec();
-    body.push(COMPACT_CLAIM_JOBS);
-    put_len(jobs.len(), &mut body)?;
-    for job in jobs {
-        put_bin(job.id, &mut body)?;
-        put_bin(job.partition, &mut body)?;
-        put_bin(job.lease_token, &mut body)?;
-        body.extend_from_slice(&job.fencing_token.to_be_bytes());
-        if matches!(
-            shape,
-            ClaimShape::JobsState | ClaimShape::JobsStateAttributes
-        ) {
-            put_bin(job.run_state, &mut body)?;
-        }
-        if matches!(
-            shape,
-            ClaimShape::JobsAttributes | ClaimShape::JobsStateAttributes
-        ) {
-            body.extend_from_slice(&EMPTY_ATTRIBUTES);
-        }
-    }
+    let mut body = Vec::new();
+    encode::encode_compact_claim_jobs(jobs, shape, &mut body)?;
     Ok(body)
+}
+
+/// Appends a compact claim reply directly from [`ClaimedFlow`]s into `out`.
+pub(crate) fn compact_claim_flows_into(
+    flows: &[ClaimedFlow],
+    shape: ClaimShape,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    encode::encode_compact_claim_flows(flows, shape, out)
 }
 
 /// The typed claim reply for connections that did not negotiate the compact
@@ -296,29 +274,16 @@ pub fn typed_claim_jobs(
     jobs: &[ClaimedJob<'_>],
     shape: ClaimShape,
 ) -> Result<Vec<u8>, ReplyTooLong> {
-    let rows = jobs
-        .iter()
-        .map(|job| {
-            let mut row = vec![
-                text(job.id),
-                text(job.partition),
-                text(job.lease_token),
-                Value::Int(job.fencing_token),
-            ];
-            if matches!(
-                shape,
-                ClaimShape::JobsState | ClaimShape::JobsStateAttributes
-            ) {
-                row.push(text(job.run_state));
-            }
-            if matches!(
-                shape,
-                ClaimShape::JobsAttributes | ClaimShape::JobsStateAttributes
-            ) {
-                row.push(Value::Map(Vec::new()));
-            }
-            Value::Arr(row)
-        })
-        .collect();
-    typed(STATUS_OK, &Value::Arr(rows))
+    let mut body = Vec::new();
+    encode::encode_typed_claim_jobs(jobs, shape, &mut body)?;
+    Ok(body)
+}
+
+/// Appends a typed claim reply directly from [`ClaimedFlow`]s into `out`.
+pub(crate) fn typed_claim_flows_into(
+    flows: &[ClaimedFlow],
+    shape: ClaimShape,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    encode::encode_typed_claim_flows(flows, shape, out)
 }

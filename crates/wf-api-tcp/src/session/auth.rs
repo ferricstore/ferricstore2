@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 
-use crate::frame::{Header, Opcode};
+use crate::frame::{FLAG_COMPRESSED, FLAG_MORE_CHUNKS, Header, Opcode};
 use crate::request;
 
 use super::connection::ReplyTo;
@@ -90,45 +90,65 @@ pub(super) fn protected_refuses(protected: bool, peer: IpAddr, auth_required: bo
     protected && !peer.to_canonical().is_loopback() && !auth_required
 }
 
-/// The username and password of an `AUTH` frame, opcode or text; `None`
-/// for any other frame, `Some(Err)` for a malformed `AUTH`.
-pub(super) fn credentials(
-    header: &Header,
-    body: &[u8],
-) -> Option<Result<Credentials, ServiceError>> {
-    let bad = |text: &str| Err(ServiceError::NoAuth(text.to_owned()));
+/// Result of inspecting an `AUTH` or `COMMAND_EXEC` frame so non-`AUTH`
+/// `COMMAND_EXEC` frames are not decoded twice.
+pub(super) enum Inspected {
+    Auth(Result<Credentials, ServiceError>),
+    Exec(Term),
+    Other,
+}
+
+/// Inspects an `AUTH` or `COMMAND_EXEC` frame, returning credentials for
+/// `AUTH`, the already-decoded payload for any other `COMMAND_EXEC` (when its
+/// flags are supported), or [`Inspected::Other`] to fall back to normal
+/// dispatch.
+pub(super) fn inspect(header: &Header, body: &[u8]) -> Inspected {
     if header.opcode == Opcode::Auth.code() {
-        let Ok(payload) = request::options("AUTH", body) else {
-            return Some(bad("ERR native AUTH requires username/password binaries"));
-        };
-        let user = match payload.get(b"username") {
-            None => b"default".to_vec(),
-            Some(Term::Bin(user)) => user.clone(),
-            Some(_) => return Some(bad("ERR native AUTH requires username/password binaries")),
-        };
-        return Some(match payload.get(b"password") {
-            Some(Term::Bin(password)) => Ok((user, password.clone())),
-            _ => bad("ERR native AUTH requires username/password binaries"),
-        });
+        return Inspected::Auth(parse_auth_opcode(body));
     }
     if header.opcode != Opcode::CommandExec.code() {
-        return None;
+        return Inspected::Other;
     }
-    let payload = request::options("COMMAND_EXEC", body).ok()?;
-    let Some(Term::Bin(name)) = payload.get(b"command") else {
-        return None;
+    let Ok(payload) = request::options("COMMAND_EXEC", body) else {
+        return Inspected::Other;
     };
-    if !name.eq_ignore_ascii_case(b"AUTH") {
-        return None;
+    if let Some(Term::Bin(name)) = payload.get(b"command")
+        && name.eq_ignore_ascii_case(b"AUTH")
+    {
+        return Inspected::Auth(parse_auth_exec(&payload));
     }
-    Some(match payload.get(b"args") {
+    if header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS) != 0 {
+        return Inspected::Other;
+    }
+    Inspected::Exec(payload)
+}
+
+fn parse_auth_opcode(body: &[u8]) -> Result<Credentials, ServiceError> {
+    let bad = |text: &str| Err(ServiceError::NoAuth(text.to_owned()));
+    let Ok(payload) = request::options("AUTH", body) else {
+        return bad("ERR native AUTH requires username/password binaries");
+    };
+    let user = match payload.get(b"username") {
+        None => b"default".to_vec(),
+        Some(Term::Bin(user)) => user.clone(),
+        Some(_) => return bad("ERR native AUTH requires username/password binaries"),
+    };
+    match payload.get(b"password") {
+        Some(Term::Bin(password)) => Ok((user, password.clone())),
+        _ => bad("ERR native AUTH requires username/password binaries"),
+    }
+}
+
+fn parse_auth_exec(payload: &Term) -> Result<Credentials, ServiceError> {
+    let bad = |text: &str| Err(ServiceError::NoAuth(text.to_owned()));
+    match payload.get(b"args") {
         Some(Term::List(args)) => match args.as_slice() {
             [Term::Bin(password)] => Ok((b"default".to_vec(), password.clone())),
             [Term::Bin(user), Term::Bin(password)] => Ok((user.clone(), password.clone())),
             _ => bad("ERR wrong number of arguments for 'auth' command"),
         },
         _ => bad("ERR wrong number of arguments for 'auth' command"),
-    })
+    }
 }
 
 /// Answers an `AUTH`: the password thread checks the password, and the

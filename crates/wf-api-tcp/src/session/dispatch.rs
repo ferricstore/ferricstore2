@@ -69,12 +69,11 @@ impl Context {
         }
     }
 
-    fn clock(&self, args: Term) -> Term {
-        if self.info.client_clock {
-            args
-        } else {
-            flow::without_client_time(&args)
+    fn clock(&self, mut args: Term) -> Term {
+        if !self.info.client_clock {
+            flow::strip_client_time(&mut args);
         }
+        args
     }
 }
 
@@ -126,10 +125,9 @@ pub(super) enum Next {
 
 /// Sends an `ERR ...` error map.
 pub(super) fn refuse(reply: ReplyTo, message: &str) {
-    reply.send(
-        0,
-        &response::error(STATUS_ERROR, message).unwrap_or_default(),
-    );
+    reply.send_with(0, |out| {
+        response::refusal_into(STATUS_ERROR, "error", message, out)
+    });
 }
 
 /// Sends a refused request's reply: a bad request's map with status 6,
@@ -269,13 +267,10 @@ pub(super) fn handle(
         Some(Opcode::Ping) => {
             let message = crate::request::options("PING", body)
                 .map_or_else(|_| Term::text("PONG"), |body| pipeline::pong(&body));
-            match response::term(&message) {
-                Ok(answer) => reply.send(0, &answer),
-                Err(_) => refuse(reply, "ERR reply exceeds the frame limit"),
-            }
+            reply.send_with(0, |out| response::term_into(&message, out));
         }
         Some(Opcode::Quit) => {
-            reply.send(0, &response::ok_text(b"OK").unwrap_or_default());
+            reply.send_with(0, |out| response::ok_text_into(b"OK", out));
             return Next::Quit;
         }
         Some(Opcode::FlowCreateMany) => {

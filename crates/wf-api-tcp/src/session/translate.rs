@@ -7,15 +7,14 @@
 //! service does not implement are refused by name.
 
 use wf_application::authorization::keys;
-use wf_application::commands::flow::claim;
+use wf_application::commands::flow::{self, FlowCommand, claim};
 use wf_application::commands::queue::{
-    ClaimFlows, ClaimGovernance, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, NewFlow,
-    ServiceError,
+    ClaimFlows, ClaimGovernance, ClaimedFlow, CreateFlows, ItemOutcome, NewFlow, ServiceError,
 };
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header};
-use crate::request::{self, ClaimShape, Partitions};
-use crate::response::{self, ClaimedJob};
+use crate::request::{self, ClaimShape, DirectCompleteMany, DirectCreateMany, Partitions};
+use crate::response;
 
 use super::connection::ReplyTo;
 use super::dispatch::{Context, Negotiated, refuse};
@@ -47,31 +46,18 @@ fn batch_reply(
         Err(error) => return super::generic::failed(reply, &error),
     };
     if outcomes.iter().all(Result::is_ok) {
-        let (flags, body) = if single_ok {
-            (0, response::ok_text(b"OK"))
+        if single_ok {
+            reply.send_with(0, |out| response::ok_text_into(b"OK", out));
         } else if compact {
-            (
-                FLAG_CUSTOM_PAYLOAD,
-                response::compact_ok_list(outcomes.len()),
-            )
+            reply.send_with(FLAG_CUSTOM_PAYLOAD, |out| {
+                response::compact_ok_list_into(outcomes.len(), out)
+            });
         } else {
-            (0, response::ok_text_list(outcomes.len()))
-        };
-        return reply.send(flags, &body.unwrap_or_default());
+            reply.send_with(0, |out| response::ok_text_list_into(outcomes.len(), out));
+        }
+        return;
     }
-    let messages: Vec<Option<String>> = outcomes
-        .iter()
-        .map(|outcome| outcome.as_ref().err().map(ToString::to_string))
-        .collect();
-    let items: Vec<response::ItemOutcome<'_>> = messages
-        .iter()
-        .map(|message| {
-            message
-                .as_deref()
-                .map_or(response::ItemOutcome::Ok, response::ItemOutcome::Error)
-        })
-        .collect();
-    reply.send(0, &response::item_outcomes(&items).unwrap_or_default());
+    reply.send_with(0, |out| response::queue_outcomes_into(&outcomes, out));
 }
 
 pub(super) fn create_many(
@@ -81,21 +67,13 @@ pub(super) fn create_many(
     body: &[u8],
     reply: ReplyTo,
 ) {
+    if request::is_compact(header.flags) {
+        return compact_create_many(context, negotiated, body, reply);
+    }
     // The queue fast path takes independent batches of `[id, partition,
-    // payload]` items; any other batch is the generic command (audit gap
-    // G2).
-    let compact = request::is_compact(header.flags);
-    let decoded = if compact {
-        request::compact_create_many(body)
-    } else {
-        request::create_many(body)
-    };
-    let parsed = match decoded {
+    // payload]` items; any other batch is the generic command (audit gap G2).
+    let parsed = match request::create_many(body) {
         Ok(parsed) if parsed.independent => parsed,
-        Ok(parsed) if compact => {
-            return super::generic::run(context, "FLOW.CREATE_MANY", parsed.options(), reply);
-        }
-        Err(error) if compact => return refuse(reply, error.message()),
         _ => {
             return super::generic::flow(context, "FLOW.CREATE_MANY", header.flags, body, reply);
         }
@@ -130,13 +108,55 @@ pub(super) fn create_many(
         priority,
         flows,
     };
+    submit_create_many(
+        context,
+        request,
+        parsed.ok_on_success,
+        negotiated.ok_list,
+        reply,
+    );
+}
+
+fn compact_create_many(context: &Context, negotiated: Negotiated, body: &[u8], reply: ReplyTo) {
+    match request::compact_create_many_direct(body, context.info.client_clock) {
+        Ok(DirectCreateMany::Fast {
+            request,
+            ok_on_success,
+        }) => submit_create_many(context, request, ok_on_success, negotiated.ok_list, reply),
+        Ok(DirectCreateMany::Generic { batch }) => {
+            let batch = match flow::create_many::from_compact(batch) {
+                Ok(batch) => batch,
+                Err(error) => return super::generic::failed(reply, &error),
+            };
+            let command = FlowCommand::CreateMany(Box::new(batch));
+            if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::flow(&command)) {
+                return super::generic::failed(reply, &refusal);
+            }
+            context.service.execute(
+                command,
+                Box::new(move |result| match result {
+                    Ok(term) => super::generic::send(reply, &term),
+                    Err(error) => super::generic::failed(reply, &error),
+                }),
+            );
+        }
+        Err(error) => refuse(reply, error.message()),
+    }
+}
+
+fn submit_create_many(
+    context: &Context,
+    request: CreateFlows,
+    single_ok: bool,
+    compact_ok: bool,
+    reply: ReplyTo,
+) {
     if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::created(&request)) {
         return super::generic::failed(reply, &refusal);
     }
-    let (single_ok, compact) = (parsed.ok_on_success, negotiated.ok_list);
     context.service.create(
         request,
-        Box::new(move |result| batch_reply(reply, result, single_ok, compact)),
+        Box::new(move |result| batch_reply(reply, result, single_ok, compact_ok)),
     );
 }
 
@@ -150,26 +170,14 @@ fn claim_reply(
         Ok(flows) => flows,
         Err(error) => return super::generic::failed(reply, &error),
     };
-    let jobs: Vec<ClaimedJob<'_>> = flows
-        .iter()
-        .map(|flow| ClaimedJob {
-            id: &flow.id,
-            partition: &flow.partition,
-            lease_token: &flow.lease_token,
-            fencing_token: i64::try_from(flow.fence).unwrap_or(i64::MAX),
-            run_state: &flow.run_state,
-        })
-        .collect();
     if compact {
-        reply.send(
-            FLAG_CUSTOM_PAYLOAD,
-            &response::compact_claim_jobs(&jobs, shape).unwrap_or_default(),
-        );
+        reply.send_with(FLAG_CUSTOM_PAYLOAD, |out| {
+            response::compact_claim_flows_into(&flows, shape, out)
+        });
     } else {
-        reply.send(
-            0,
-            &response::typed_claim_jobs(&jobs, shape).unwrap_or_default(),
-        );
+        reply.send_with(0, |out| {
+            response::typed_claim_flows_into(&flows, shape, out)
+        });
     }
 }
 
@@ -220,7 +228,7 @@ pub(super) fn claim_due(
     };
     let (partitions, any_partition) = match parsed.partitions {
         Partitions::Any => (None, false),
-        Partitions::One(partition) => claim::scope(Some(&partition)),
+        Partitions::One(partition) => claim::scope_owned(partition),
         Partitions::Many(partitions) => (Some(partitions), false),
     };
     let request = ClaimFlows {
@@ -249,21 +257,6 @@ pub(super) fn claim_due(
     );
 }
 
-fn completion(
-    id: Vec<u8>,
-    partition: Option<Vec<u8>>,
-    lease_token: Vec<u8>,
-    fencing_token: i64,
-) -> Option<CompleteFlow> {
-    Some(CompleteFlow {
-        id,
-        partition,
-        lease_token,
-        fence: u64::try_from(fencing_token).ok()?,
-        result: None,
-    })
-}
-
 pub(super) fn complete_many(
     context: &Context,
     negotiated: Negotiated,
@@ -271,31 +264,19 @@ pub(super) fn complete_many(
     body: &[u8],
     reply: ReplyTo,
 ) {
-    let parsed = match request::complete_many(header.flags, body) {
+    let DirectCompleteMany {
+        independent,
+        ok_on_success,
+        completions,
+    } = match request::complete_many_direct(header.flags, body) {
         Ok(parsed) => parsed,
         Err(error) => return refuse(reply, error.message()),
-    };
-    let shared_partition = parsed.partition_key;
-    let completions: Option<Vec<CompleteFlow>> = parsed
-        .items
-        .into_iter()
-        .map(|item| {
-            completion(
-                item.id,
-                item.partition_key.or_else(|| shared_partition.clone()),
-                item.lease_token,
-                item.fencing_token,
-            )
-        })
-        .collect();
-    let Some(completions) = completions else {
-        return refuse(reply, "ERR flow fencing_token must not be negative");
     };
     if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || keys::completed(&completions))
     {
         return super::generic::failed(reply, &refusal);
     }
-    let single_ok = parsed.ok_on_success || !parsed.independent;
+    let single_ok = ok_on_success || !independent;
     let compact = negotiated.ok_list;
     context.service.complete(
         completions,

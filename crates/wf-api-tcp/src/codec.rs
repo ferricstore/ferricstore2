@@ -7,7 +7,7 @@ mod reader;
 mod value;
 
 pub(crate) use reader::Reader;
-pub(crate) use value::{TooLong, Value, put_bin, put_len};
+pub(crate) use value::{TermDecodeError, TooLong, Value, decode_term_exact, put_bin, put_len};
 
 #[cfg(test)]
 mod tests;

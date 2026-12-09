@@ -2,45 +2,29 @@
 
 use wf_application::commands::flow::Term;
 
-use crate::codec::Value;
+use crate::codec::{TermDecodeError, decode_term_exact};
 
 use super::RequestError;
-
-fn term(value: Value) -> Result<Term, RequestError> {
-    Ok(match value {
-        Value::Nil => Term::Nil,
-        Value::Bool(value) => Term::Bool(value),
-        Value::Int(value) => Term::Int(value),
-        Value::Unsigned(value) => Term::Int(
-            i64::try_from(value)
-                .map_err(|_| RequestError::new(format!("ERR integer {value} is out of range")))?,
-        ),
-        Value::Float(value) => Term::Float(value),
-        Value::Bin(bytes) => Term::Bin(bytes),
-        Value::Arr(items) => Term::List(items.into_iter().map(term).collect::<Result<_, _>>()?),
-        Value::Map(entries) => Term::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| Ok((key, term(value)?)))
-                .collect::<Result<_, RequestError>>()?,
-        ),
-    })
-}
 
 /// Decodes a typed-map body of command `name`.
 ///
 /// # Errors
 /// Refuses a body that is not exactly one typed value, or not a map.
 pub fn options(name: &str, body: &[u8]) -> Result<Term, RequestError> {
-    let value = Value::decode_exact(body).map_err(|error| {
-        RequestError::new(format!("ERR native {name} payload is invalid: {error}"))
+    let term = decode_term_exact(body).map_err(|error| match error {
+        TermDecodeError::Wire(wire) => {
+            RequestError::new(format!("ERR native {name} payload is invalid: {wire}"))
+        }
+        TermDecodeError::UnsignedOutOfRange(value) => {
+            RequestError::new(format!("ERR integer {value} is out of range"))
+        }
     })?;
-    let Value::Map(_) = value else {
+    if !matches!(term, Term::Map(_)) {
         return Err(RequestError::new(format!(
             "ERR native {name} payload must be a map"
         )));
-    };
-    term(value)
+    }
+    Ok(term)
 }
 
 /// A decoded typed `PIPELINE` body.
@@ -83,59 +67,100 @@ pub fn pipeline(body: &[u8]) -> Result<Pipeline, RequestError> {
     let Term::Map(entries) = options("PIPELINE", body)? else {
         return Err(invalid());
     };
-    let field = |name: &[u8]| {
-        entries
-            .iter()
-            .find(|(key, _)| key.as_slice() == name)
-            .map(|(_, value)| value)
-    };
-    let same_shard = match field(b"atomicity") {
-        None => false,
-        Some(Term::Bin(mode)) => match mode.as_slice() {
-            b"none" | b"per_shard" => false,
-            b"same_shard" => true,
-            other => {
-                return Err(RequestError::bad(format!(
-                    "ERR native unsupported pipeline atomicity {}",
-                    String::from_utf8_lossy(other)
-                )));
+    let mut same_shard = false;
+    let mut pairs = false;
+    let mut raw_commands: Option<Vec<Term>> = None;
+    let mut saw_atomicity = false;
+    let mut saw_return = false;
+    let mut saw_commands = false;
+    for (key, value) in entries {
+        match key.as_slice() {
+            b"atomicity" if !saw_atomicity => {
+                saw_atomicity = true;
+                same_shard = parse_atomicity(&value)?;
             }
-        },
-        Some(_) => {
-            return Err(RequestError::bad(
-                "ERR native field atomicity must be binary",
-            ));
+            b"return" if !saw_return => {
+                saw_return = true;
+                pairs = matches!(
+                    value,
+                    Term::Bin(mode) if mode.as_slice() == b"pairs" || mode.as_slice() == b"compact"
+                );
+            }
+            b"commands" if !saw_commands => {
+                saw_commands = true;
+                if let Term::List(commands) = value {
+                    raw_commands = Some(commands);
+                }
+            }
+            _ => {}
         }
-    };
-    let pairs = matches!(
-        field(b"return"),
-        Some(Term::Bin(mode)) if mode.as_slice() == b"pairs" || mode.as_slice() == b"compact"
-    );
-    let Some(Term::List(commands)) = field(b"commands") else {
+    }
+    let Some(raw_commands) = raw_commands else {
         return Err(invalid());
     };
-    let commands = commands
-        .iter()
-        .map(|command| {
-            let number = |key: &[u8]| match command.get(key) {
-                Some(Term::Int(value)) => Some(*value),
-                _ => None,
-            };
-            Some(PipelineCommand {
-                opcode: u16::try_from(number(b"opcode")?).ok()?,
-                lane_id: number(b"lane_id").unwrap_or(0),
-                request_id: number(b"request_id").unwrap_or(0),
-                body: command
-                    .get(b"body")
-                    .cloned()
-                    .unwrap_or(Term::Map(Vec::new())),
-            })
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(invalid)?;
+    let mut commands = Vec::with_capacity(raw_commands.len());
+    for command in raw_commands {
+        commands.push(parse_pipeline_command(command).ok_or_else(invalid)?);
+    }
     Ok(Pipeline {
         commands,
         same_shard,
         pairs,
+    })
+}
+
+fn parse_atomicity(value: &Term) -> Result<bool, RequestError> {
+    match value {
+        Term::Bin(mode) => match mode.as_slice() {
+            b"none" | b"per_shard" => Ok(false),
+            b"same_shard" => Ok(true),
+            other => Err(RequestError::bad(format!(
+                "ERR native unsupported pipeline atomicity {}",
+                String::from_utf8_lossy(other)
+            ))),
+        },
+        _ => Err(RequestError::bad(
+            "ERR native field atomicity must be binary",
+        )),
+    }
+}
+
+fn parse_pipeline_command(command: Term) -> Option<PipelineCommand> {
+    let Term::Map(entries) = command else {
+        return None;
+    };
+    let mut opcode: Option<u16> = None;
+    let mut lane_id: Option<i64> = None;
+    let mut request_id: Option<i64> = None;
+    let mut body: Option<Term> = None;
+    for (key, value) in entries {
+        match key.as_slice() {
+            b"opcode" if opcode.is_none() => {
+                let Term::Int(raw) = value else {
+                    return None;
+                };
+                opcode = Some(u16::try_from(raw).ok()?);
+            }
+            b"lane_id" if lane_id.is_none() => {
+                if let Term::Int(raw) = value {
+                    lane_id = Some(raw);
+                }
+            }
+            b"request_id" if request_id.is_none() => {
+                if let Term::Int(raw) = value {
+                    request_id = Some(raw);
+                }
+            }
+            b"body" if body.is_none() => {
+                body = Some(value);
+            }
+            _ => {}
+        }
+    }
+    Some(PipelineCommand {
+        opcode: opcode?,
+        lane_id: lane_id.unwrap_or(0),
+        request_id: request_id.unwrap_or(0),
+        body: body.unwrap_or(Term::Map(Vec::new())),
     })
 }

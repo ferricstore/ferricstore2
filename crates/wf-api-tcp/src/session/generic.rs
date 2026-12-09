@@ -45,17 +45,11 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
 
 /// Sends a service error with its status and map.
 pub(super) fn failed(reply: ReplyTo, error: &ServiceError) {
-    match response::service_error(error) {
-        Ok(body) => reply.send(0, &body),
-        Err(_) => refuse(reply, "ERR reply exceeds the frame limit"),
-    }
+    reply.send_with(0, |out| response::service_error_into(error, out));
 }
 
 pub(super) fn send(reply: ReplyTo, term: &flow::Term) {
-    match response::term(term) {
-        Ok(body) => reply.send(0, &body),
-        Err(_) => refuse(reply, "ERR reply exceeds the frame limit"),
-    }
+    reply.send_with(0, |out| response::term_into(term, out));
 }
 
 /// Runs command `name` with a typed-map body, or a compact batch body when

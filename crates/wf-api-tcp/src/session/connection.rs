@@ -16,24 +16,27 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::timeout;
+use tokio::sync::watch;
 use wf_application::commands::queue::ServiceError;
 
-use crate::frame::{FLAG_NO_REPLY, HEADER_LEN, Header};
+use crate::frame::{FLAG_NO_REPLY, HEADER_LEN, Header, Opcode};
+use crate::response::ReplyTooLong;
 
-use super::budget::{Charge, Node, Outbound};
+use super::Connections;
+use super::budget::{Charge, Limits, Outbound, Permits};
 use super::dispatch::{self, Context, Negotiated, Next};
-use super::{Connections, InFlight};
 
+mod reader;
 mod writer;
 
+use reader::FrameReader;
 use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
@@ -41,14 +44,11 @@ const BODY_CHUNK: usize = 64 * 1024;
 /// The bad request a reply over the response limit becomes, in Elixir's
 /// words.
 const RESPONSE_LIMIT: &str = "ERR native response byte limit exceeded";
-
-/// A request's share of its connection's and the node's in-flight limits,
-/// given back when its reply is written or dropped.
-pub(super) struct Permits {
-    _request: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
-    _node: OwnedSemaphorePermit,
-}
+/// How often a connection waiting for its next frame checks that its
+/// session still holds (ADR-030): a session whose user's credentials
+/// changed, or whose user was removed, closes within this, idle or with a
+/// claim waiting, as Elixir pushes the close.
+const SESSION_CHECK: Duration = Duration::from_secs(1);
 
 /// A reply frame, or an empty frame for a request that wants no reply.
 pub(super) struct Outgoing {
@@ -77,17 +77,46 @@ impl ReplyTo {
         let mut frame = Vec::new();
         if self.header.flags & FLAG_NO_REPLY == 0 {
             let over = u32::try_from(body.len()).map_or(true, |len| len > self.max_response);
-            let refused = over.then(|| {
-                crate::response::service_error(&ServiceError::BadRequest(RESPONSE_LIMIT.to_owned()))
-                    .unwrap_or_default()
-            });
-            let (flags, body) = refused
-                .as_deref()
-                .map_or((flags, body), |refused| (0, refused));
-            frame = encoded(&self.header, flags, body);
+            if over {
+                frame = bad_request_frame(&self.header, RESPONSE_LIMIT);
+            } else {
+                frame = encoded(&self.header, flags, body);
+            }
         }
+        self.finish(frame);
+    }
+
+    /// Encodes a reply body directly into a single framed `Vec<u8>` (with the
+    /// 24-byte header patched in place), avoiding an intermediate body copy.
+    pub(super) fn send_with(
+        self,
+        flags: u8,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<(), ReplyTooLong>,
+    ) {
+        let mut frame = Vec::new();
+        if self.header.flags & FLAG_NO_REPLY == 0 {
+            frame.extend_from_slice(&[0_u8; HEADER_LEN]);
+            let encoded = encode(&mut frame);
+            let body_len = frame.len().saturating_sub(HEADER_LEN);
+            let over = u32::try_from(body_len).map_or(true, |len| len > self.max_response);
+            if encoded.is_err() {
+                frame = error_frame(&self.header, "ERR reply exceeds the frame limit");
+            } else if over {
+                frame = bad_request_frame(&self.header, RESPONSE_LIMIT);
+            } else if let Ok(len) = u32::try_from(body_len)
+                && let Some(slot) = frame.get_mut(..HEADER_LEN)
+            {
+                slot.copy_from_slice(&self.header.response_header(flags, len));
+            } else {
+                frame = error_frame(&self.header, "ERR reply exceeds the frame limit");
+            }
+        }
+        self.finish(frame);
+    }
+
+    fn finish(self, frame: Vec<u8>) {
         let bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
-        let Some(charge) = self.outbound.charge(bytes) else {
+        let Some(charge) = self.outbound.charge_owned(bytes) else {
             return;
         };
         // The writer is gone only when the connection closed.
@@ -100,6 +129,37 @@ impl ReplyTo {
     }
 }
 
+fn bad_request_frame(header: &Header, message: &str) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0_u8; HEADER_LEN]);
+    if crate::response::service_error_into(
+        &ServiceError::BadRequest(message.to_owned()),
+        &mut frame,
+    )
+    .is_ok()
+        && let Ok(len) = u32::try_from(frame.len().saturating_sub(HEADER_LEN))
+        && let Some(slot) = frame.get_mut(..HEADER_LEN)
+    {
+        slot.copy_from_slice(&header.response_header(0, len));
+        return frame;
+    }
+    Vec::new()
+}
+
+fn error_frame(header: &Header, message: &str) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0_u8; HEADER_LEN]);
+    if crate::response::refusal_into(crate::response::STATUS_ERROR, "error", message, &mut frame)
+        .is_ok()
+        && let Ok(len) = u32::try_from(frame.len().saturating_sub(HEADER_LEN))
+        && let Some(slot) = frame.get_mut(..HEADER_LEN)
+    {
+        slot.copy_from_slice(&header.response_header(0, len));
+        return frame;
+    }
+    Vec::new()
+}
+
 /// The reply frame of `body` to `header`, or an error frame when it is
 /// too long for one.
 fn encoded(header: &Header, flags: u8, body: &[u8]) -> Vec<u8> {
@@ -107,26 +167,16 @@ fn encoded(header: &Header, flags: u8, body: &[u8]) -> Vec<u8> {
     if header.encode_response(flags, body, &mut frame).is_ok() {
         return frame;
     }
-    frame.clear();
-    let error = crate::response::error(
-        crate::response::STATUS_ERROR,
-        "ERR reply exceeds the frame limit",
-    )
-    .unwrap_or_default();
-    if header.encode_response(0, &error, &mut frame).is_err() {
-        frame.clear();
-    }
-    frame
+    error_frame(header, "ERR reply exceeds the frame limit")
 }
 
-/// Runs `work` until it ends; `None` once the connection is set closing
+/// Runs `work` until it ends; `None` once the hoisted `closed` future resolves
 /// first.
-async fn unless_closing<F: Future>(
+pub(super) async fn unless_closing_pinned<F: Future>(
     work: F,
-    closing: &mut watch::Receiver<bool>,
+    mut closed: Pin<&mut impl Future<Output = ()>>,
 ) -> Option<F::Output> {
     let mut work = Box::pin(work);
-    let mut closed = Box::pin(closing.wait_for(|closing| *closing));
     std::future::poll_fn(|context| {
         if let Poll::Ready(output) = work.as_mut().poll(context) {
             return Poll::Ready(Some(output));
@@ -139,96 +189,70 @@ async fn unless_closing<F: Future>(
     .await
 }
 
-/// The connection's in-flight limits, and its share of the node's, as
-/// permits.
-struct Limits {
-    requests: Arc<Semaphore>,
-    max_requests: usize,
-    bytes: Arc<Semaphore>,
-    max_bytes: u32,
-    node: Arc<Node>,
+/// Per-lane sequence counter with a hash-free fast path for lane 0.
+#[derive(Default)]
+struct Orders {
+    lane0: u64,
+    other: HashMap<u32, u64>,
 }
 
-impl Limits {
-    fn new(limit: InFlight, node: Arc<Node>) -> Self {
-        let max_requests = usize::try_from(limit.requests.max(1)).unwrap_or(1);
-        let permits =
-            |count: u32| Arc::new(Semaphore::new(usize::try_from(count.max(1)).unwrap_or(1)));
-        Self {
-            requests: Arc::new(Semaphore::new(max_requests)),
-            max_requests,
-            bytes: permits(limit.bytes),
-            max_bytes: limit.bytes.max(1),
-            node,
+impl Orders {
+    fn next(&mut self, lane: u32) -> u64 {
+        if lane == 0 {
+            let order = self.lane0;
+            self.lane0 = self.lane0.saturating_add(1);
+            order
+        } else {
+            let next = self.other.entry(lane).or_insert(0);
+            let order = *next;
+            *next = next.saturating_add(1);
+            order
         }
-    }
-
-    /// Whether no request is in flight.
-    fn idle(&self) -> bool {
-        self.requests.available_permits() == self.max_requests
-    }
-
-    /// Waits for room for one request with a body of `length` bytes; a body
-    /// over a byte limit waits for all of it.
-    async fn admit(&self, length: usize) -> Option<Permits> {
-        let request = Arc::clone(&self.requests).acquire_owned().await.ok()?;
-        let length = u32::try_from(length).unwrap_or(u32::MAX);
-        let bytes = Arc::clone(&self.bytes)
-            .acquire_many_owned(length.clamp(1, self.max_bytes))
-            .await
-            .ok()?;
-        let node = Arc::clone(&self.node.inbound)
-            .acquire_many_owned(length.clamp(1, self.node.max_inbound))
-            .await
-            .ok()?;
-        Some(Permits {
-            _request: request,
-            _bytes: bytes,
-            _node: node,
-        })
     }
 }
 
-/// How often a connection waiting for its next frame checks that its
-/// session still holds (ADR-030): a session whose user's credentials
-/// changed, or whose user was removed, closes within this, idle or with a
-/// claim waiting, as Elixir pushes the close.
-const SESSION_CHECK: Duration = Duration::from_secs(1);
+async fn wait_closed(mut closing: watch::Receiver<bool>) {
+    let _closed = closing.wait_for(|closing| *closing).await;
+}
 
-/// Reads the first byte of the next frame: false once the client closed,
-/// sent nothing for `idle` with nothing in flight, or `holds` says its
-/// session no longer does.
-async fn first_byte<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    first: &mut u8,
-    (idle, limits): (Duration, &Limits),
-    holds: &mut impl FnMut() -> bool,
-) -> bool {
-    let mut waited = Duration::ZERO;
-    loop {
-        let tick = SESSION_CHECK
-            .min(idle.saturating_sub(waited))
-            .max(Duration::from_millis(1));
-        if let Ok(read) = timeout(tick, reader.read_exact(std::slice::from_mut(first))).await {
-            return read.is_ok();
-        }
-        if !holds() {
-            return false;
-        }
-        waited = waited.saturating_add(tick);
-        if waited >= idle {
-            if limits.idle() {
-                return false;
+async fn dispatch_frame<R: AsyncRead + Unpin>(
+    context: &mut Context,
+    negotiated: &mut Negotiated,
+    frames: &mut FrameReader<R>,
+    header: &Header,
+    body_ref: reader::BodyRef,
+    reply: ReplyTo,
+) -> Next {
+    if header.opcode == Opcode::Auth.code() || header.opcode == Opcode::CommandExec.code() {
+        match super::auth::inspect(header, frames.body_slice(&body_ref)) {
+            super::auth::Inspected::Auth(credentials) => {
+                frames.release_body(body_ref);
+                super::auth::authenticate(context, credentials, reply).await;
+                return Next::Continue;
             }
-            waited = Duration::ZERO;
+            super::auth::Inspected::Exec(payload) => {
+                frames.release_body(body_ref);
+                super::exec::exec_payload(context, &payload, reply);
+                return Next::Continue;
+            }
+            super::auth::Inspected::Other => {}
         }
     }
+    let next = dispatch::handle(
+        context,
+        negotiated,
+        header,
+        frames.body_slice(&body_ref),
+        reply,
+    );
+    frames.release_body(body_ref);
+    next
 }
 
 /// Runs one connection, read from `reader` and written to `writer` (a TCP
 /// socket's halves, or a TLS stream's), until the client closes it, sends
 /// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
-pub(super) async fn run<R, W>(mut reader: R, mut writer: W, mut context: Context)
+pub(super) async fn run<R, W>(reader: R, mut writer: W, mut context: Context)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -254,37 +278,25 @@ where
         (guards.send_timeout, Arc::clone(&outbound)),
         context.stop.clone(),
     ));
-    let mut closing = outbound.closing();
-    let mut orders: HashMap<u32, u64> = HashMap::new();
+    let closing_check = outbound.closing();
+    let mut closed = Box::pin(wait_closed(outbound.closing()));
+    let mut frames = FrameReader::new(reader);
+    let mut orders = Orders::default();
     let mut negotiated = Negotiated::default();
     let limits = Limits::new(context.info.in_flight, Arc::clone(&context.node));
     loop {
-        let mut header = [0_u8; HEADER_LEN];
-        // The first byte may take as long as the client likes while a
-        // request is in flight, the idle timeout otherwise; the rest of
-        // the header must follow within the frame deadline.
-        let Some((first, rest)) = header.split_first_mut() else {
-            break;
-        };
-        let started = unless_closing(
-            first_byte(
-                &mut reader,
-                first,
-                (guards.idle_timeout, &limits),
-                &mut || context.service.current(&mut context.session),
-            ),
-            &mut closing,
-        )
-        .await;
-        if started != Some(true)
-            || !matches!(
-                timeout(guards.frame_timeout, reader.read_exact(rest)).await,
-                Ok(Ok(_))
-            )
-        {
+        if *closing_check.borrow() {
             break;
         }
-        let Ok(header) = Header::parse_request(header) else {
+        let Some(header) = frames
+            .read_header(
+                (guards.idle_timeout, guards.frame_timeout),
+                &limits,
+                &mut || context.service.current(&mut context.session),
+                &mut closed,
+            )
+            .await
+        else {
             break;
         };
         let Ok(length) = usize::try_from(header.body_len) else {
@@ -299,33 +311,37 @@ where
         {
             break;
         }
-        let Some(Some(permits)) = unless_closing(limits.admit(length), &mut closing).await else {
+        let permits = if let Some(permits) = limits.try_admit(length) {
+            permits
+        } else if let Some(Some(permits)) =
+            unless_closing_pinned(limits.admit(length), closed.as_mut()).await
+        {
+            permits
+        } else {
             break;
         };
-        // Once admitted, the body must arrive within the deadline; it is
-        // read as it comes, not into a buffer of its declared length.
-        let mut body = Vec::with_capacity(length.min(BODY_CHUNK));
-        let mut taken = (&mut reader).take(u64::from(header.body_len));
-        let read = timeout(guards.frame_timeout, taken.read_to_end(&mut body)).await;
-        if !matches!(read, Ok(Ok(read)) if read == length) {
+        let Some(body_ref) = frames.read_body(length, guards.frame_timeout).await else {
             break;
-        }
-        let next = orders.entry(header.lane).or_insert(0);
-        let order = *next;
-        *next = next.saturating_add(1);
+        };
         let reply = ReplyTo {
             outgoing: outgoing.clone(),
             header,
-            order,
+            order: orders.next(header.lane),
             permits,
             outbound: Arc::clone(&outbound),
             max_response: guards.max_response_bytes,
         };
-        if let Some(credentials) = super::auth::credentials(&header, &body) {
-            super::auth::authenticate(&mut context, credentials, reply).await;
-            continue;
-        }
-        if dispatch::handle(&context, &mut negotiated, &header, &body, reply) == Next::Quit {
+        if dispatch_frame(
+            &mut context,
+            &mut negotiated,
+            &mut frames,
+            &header,
+            body_ref,
+            reply,
+        )
+        .await
+            == Next::Quit
+        {
             break;
         }
     }

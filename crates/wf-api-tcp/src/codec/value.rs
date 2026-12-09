@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use wf_application::commands::flow::Term;
+
 use super::Reader;
 
 /// Deepest accepted nesting of arrays and maps: Elixir's
@@ -172,6 +174,89 @@ fn decode(reader: &mut Reader<'_>, depth: usize, budget: &mut usize) -> Result<V
         7 => Value::Float(f64::from_bits(reader.u64().ok_or(DecodeError::Truncated)?)),
         8 => Value::Unsigned(reader.u64().ok_or(DecodeError::Truncated)?),
         other => return Err(DecodeError::UnknownTag(other)),
+    })
+}
+
+/// Why a typed wire value could not be decoded directly into an application
+/// [`Term`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TermDecodeError {
+    Wire(DecodeError),
+    UnsignedOutOfRange(u64),
+}
+
+/// Decodes one FSNP typed value spanning all of `bytes` directly into a
+/// [`Term`] without building an intermediate [`Value`] tree.
+pub(crate) fn decode_term_exact(bytes: &[u8]) -> Result<Term, TermDecodeError> {
+    let mut reader = Reader::new(bytes);
+    let mut budget = MAX_ITEMS;
+    let term = decode_term(&mut reader, MAX_DEPTH, &mut budget)?;
+    if reader.is_empty() {
+        Ok(term)
+    } else {
+        Err(TermDecodeError::Wire(DecodeError::TrailingBytes))
+    }
+}
+
+fn decode_term(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Term, TermDecodeError> {
+    let tag = reader
+        .u8()
+        .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+    Ok(match tag {
+        0 => Term::Nil,
+        1 => Term::Bool(true),
+        2 => Term::Bool(false),
+        3 => Term::Int(
+            reader
+                .i64()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?,
+        ),
+        4 => Term::Bin(
+            reader
+                .bin()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?
+                .to_vec(),
+        ),
+        5 => {
+            let (count, inner) = collection(reader, depth, budget, MIN_VALUE_BYTES)
+                .map_err(TermDecodeError::Wire)?;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(decode_term(reader, inner, budget)?);
+            }
+            Term::List(items)
+        }
+        6 => {
+            let (count, inner) = collection(reader, depth, budget, MIN_ENTRY_BYTES)
+                .map_err(TermDecodeError::Wire)?;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let key = reader
+                    .bin()
+                    .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?
+                    .to_vec();
+                entries.push((key, decode_term(reader, inner, budget)?));
+            }
+            Term::Map(entries)
+        }
+        7 => Term::Float(f64::from_bits(
+            reader
+                .u64()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?,
+        )),
+        8 => {
+            let value = reader
+                .u64()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+            let signed =
+                i64::try_from(value).map_err(|_| TermDecodeError::UnsignedOutOfRange(value))?;
+            Term::Int(signed)
+        }
+        other => return Err(TermDecodeError::Wire(DecodeError::UnknownTag(other))),
     })
 }
 

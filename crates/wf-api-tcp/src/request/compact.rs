@@ -1,6 +1,8 @@
 //! Compact request bodies: `FLOW.CLAIM_DUE` (tag `0x91`) and
 //! `FLOW.COMPLETE_MANY` (tags `0x92`, and `0x93` for ok-on-success).
 
+use wf_application::commands::queue::CompleteFlow;
+
 use crate::codec::Reader;
 use crate::frame::FLAG_CUSTOM_PAYLOAD;
 
@@ -157,5 +159,74 @@ fn complete_item(reader: &mut Reader<'_>) -> Option<CompleteItem> {
         partition_key: reader.optional_bin().ok()?.map(<[u8]>::to_vec),
         lease_token: owned(reader.bin())?,
         fencing_token: reader.i64()?,
+    })
+}
+
+/// A compact `FLOW.COMPLETE_MANY` decoded directly into [`CompleteFlow`]s.
+pub(crate) struct DirectCompleteMany {
+    pub(crate) independent: bool,
+    pub(crate) ok_on_success: bool,
+    pub(crate) completions: Vec<CompleteFlow>,
+}
+
+/// Decodes a compact `FLOW.COMPLETE_MANY` body directly into
+/// [`CompleteFlow`]s, skipping the intermediate [`CompleteItem`] vector.
+pub(crate) fn complete_many_direct(
+    flags: u8,
+    body: &[u8],
+) -> Result<DirectCompleteMany, RequestError> {
+    let invalid = || RequestError::new("ERR native compact FLOW.COMPLETE_MANY payload is invalid");
+    let (ok_on_success, mut reader) = match compact(flags, body) {
+        Some((COMPLETE_MANY_TAG, reader)) => (false, reader),
+        Some((COMPLETE_MANY_OK_TAG, reader)) => (true, reader),
+        _ => {
+            return Err(RequestError::new(
+                "ERR FLOW.COMPLETE_MANY requires the compact request payload",
+            ));
+        }
+    };
+    let shared_partition = reader.optional_bin().map_err(|_| invalid())?;
+    let _now_ms = reader.i64().ok_or_else(invalid)?;
+    let independent = match reader.u8().ok_or_else(invalid)? {
+        0 | 1 | 4 => false,
+        2 | 3 => true,
+        _ => return Err(invalid()),
+    };
+    let count = reader.count(MIN_COMPLETE_ITEM_BYTES).ok_or_else(invalid)?;
+    let mut completions = Vec::with_capacity(count);
+    let mut negative_fence = false;
+    for _ in 0..count {
+        let id = owned(reader.bin()).ok_or_else(invalid)?;
+        let item_partition = reader.optional_bin().map_err(|_| invalid())?;
+        let lease_token = owned(reader.bin()).ok_or_else(invalid)?;
+        let fencing_token = reader.i64().ok_or_else(invalid)?;
+        let fence = if let Ok(fence) = u64::try_from(fencing_token) {
+            fence
+        } else {
+            negative_fence = true;
+            0
+        };
+        if !negative_fence {
+            completions.push(CompleteFlow {
+                id,
+                partition: item_partition.or(shared_partition).map(<[u8]>::to_vec),
+                lease_token,
+                fence,
+                result: None,
+            });
+        }
+    }
+    if !reader.is_empty() {
+        return Err(invalid());
+    }
+    if negative_fence {
+        return Err(RequestError::new(
+            "ERR flow fencing_token must not be negative",
+        ));
+    }
+    Ok(DirectCompleteMany {
+        independent,
+        ok_on_success,
+        completions,
     })
 }

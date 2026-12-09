@@ -152,12 +152,17 @@ pub(super) fn exec(context: &Context, body: &[u8], reply: ReplyTo) {
         Ok(payload) => payload,
         Err(error) => return refuse_request(reply, &error),
     };
-    if let Err(late) = deadline::check(&payload) {
+    exec_payload(context, &payload, reply);
+}
+
+/// Runs an already-decoded `COMMAND_EXEC` payload.
+pub(super) fn exec_payload(context: &Context, payload: &Term, reply: ReplyTo) {
+    if let Err(late) = deadline::check(payload) {
         return late.refuse(reply);
     }
     run(
         context,
-        &payload,
+        payload,
         Box::new(move |outcome| match outcome {
             Ok(term) => generic::send(reply, &term),
             Err(error) => generic::failed(reply, &error),

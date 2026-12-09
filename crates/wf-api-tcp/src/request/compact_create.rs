@@ -8,6 +8,8 @@
 //! `OK` on success) and the item count, then the items.
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::create_many::{CompactBatch, CompactItem};
+use wf_application::commands::queue::{CreateFlows, NewFlow};
 
 use crate::codec::Reader;
 
@@ -23,6 +25,132 @@ const MIN_ITEM_BYTES: usize = 8;
 pub fn compact_create_many(body: &[u8]) -> Result<CreateMany, RequestError> {
     read(body)
         .ok_or_else(|| RequestError::new("ERR native compact FLOW.CREATE_MANY payload is invalid"))
+}
+
+/// A compact `FLOW.CREATE_MANY` decoded directly for either the independent
+/// queue fast path or the non-independent generic path without building
+/// intermediate [`Term`] maps.
+pub(crate) enum DirectCreateMany {
+    Fast {
+        request: CreateFlows,
+        ok_on_success: bool,
+    },
+    Generic {
+        batch: CompactBatch,
+    },
+}
+
+fn read_fast_flows(
+    reader: &mut Reader<'_>,
+    count: usize,
+    item_partitions: bool,
+    shared_partition: Option<&[u8]>,
+) -> Option<Vec<NewFlow>> {
+    let mut flows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = reader.bin()?.to_vec();
+        let partition = if item_partitions {
+            Some(reader.bin()?.to_vec())
+        } else {
+            shared_partition.map(<[u8]>::to_vec)
+        };
+        let payload = Some(reader.bin()?.to_vec());
+        flows.push(NewFlow {
+            id,
+            partition,
+            payload,
+        });
+    }
+    reader.is_empty().then_some(flows)
+}
+
+fn read_compact_items(
+    reader: &mut Reader<'_>,
+    count: usize,
+    item_partitions: bool,
+) -> Option<Vec<CompactItem>> {
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = reader.bin()?.to_vec();
+        let partition = if item_partitions {
+            Some(reader.bin()?.to_vec())
+        } else {
+            None
+        };
+        let payload = Some(reader.bin()?.to_vec());
+        items.push(CompactItem {
+            id,
+            partition_key: partition,
+            payload,
+        });
+    }
+    reader.is_empty().then_some(items)
+}
+
+/// Decodes a compact `FLOW.CREATE_MANY` body directly into its target command
+/// representation.
+pub(crate) fn compact_create_many_direct(
+    body: &[u8],
+    client_clock: bool,
+) -> Result<DirectCreateMany, RequestError> {
+    let invalid = || RequestError::new("ERR native compact FLOW.CREATE_MANY payload is invalid");
+    let mut reader = Reader::new(body);
+    let (batch_partition, item_partitions) = match reader.u8().ok_or_else(invalid)? {
+        0x90 => (false, false),
+        0x96 => (true, false),
+        0x9E => (false, true),
+        _ => return Err(invalid()),
+    };
+    let flow_type = reader.bin().ok_or_else(invalid)?.to_vec();
+    let state = reader.bin().ok_or_else(invalid)?.to_vec();
+    let partition_key = if batch_partition {
+        reader.optional_bin().map_err(|_| invalid())?
+    } else {
+        None
+    };
+    let now_ms = reader.i64().ok_or_else(invalid)?;
+    let run_at_ms = reader.i64().ok_or_else(invalid)?;
+    let independent = match reader.u8().ok_or_else(invalid)? {
+        0 | 1 => false,
+        2 => true,
+        _ => return Err(invalid()),
+    };
+    let ok_on_success = match reader.u8().ok_or_else(invalid)? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
+    let count = reader.count(MIN_ITEM_BYTES).ok_or_else(invalid)?;
+    if independent {
+        let flows = read_fast_flows(&mut reader, count, item_partitions, partition_key)
+            .ok_or_else(invalid)?;
+        let run_at = u64::try_from(run_at_ms)
+            .map_err(|_| RequestError::new("ERR flow run_at_ms must not be negative"))?;
+        return Ok(DirectCreateMany::Fast {
+            request: CreateFlows {
+                flow_type,
+                state,
+                run_at_ms: Some(run_at),
+                priority: 0,
+                flows,
+            },
+            ok_on_success,
+        });
+    }
+    let items = read_compact_items(&mut reader, count, item_partitions).ok_or_else(invalid)?;
+    Ok(DirectCreateMany::Generic {
+        batch: CompactBatch {
+            flow_type,
+            state,
+            now_ms: client_clock.then_some(now_ms),
+            run_at_ms: Some(run_at_ms),
+            priority: 0,
+            independent: false,
+            ok_on_success,
+            partition_key: partition_key.map(<[u8]>::to_vec),
+            items,
+        },
+    })
 }
 
 fn read(body: &[u8]) -> Option<CreateMany> {

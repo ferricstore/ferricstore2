@@ -20,11 +20,17 @@ use super::generic;
 
 type Outcome = Result<Term, ServiceError>;
 
+struct CommandMeta {
+    lane_id: i64,
+    opcode: u16,
+    request_id: i64,
+}
+
 struct Pending {
     outcomes: Vec<Option<Outcome>>,
     remaining: usize,
     reply: Option<ReplyTo>,
-    commands: Vec<PipelineCommand>,
+    meta: Vec<CommandMeta>,
     /// Answer `[status, value]` pairs instead of maps (audit gap G59).
     pairs: bool,
 }
@@ -46,7 +52,7 @@ fn refused(error: ServiceError) -> (&'static str, Term) {
     }
 }
 
-fn item(command: &PipelineCommand, outcome: Outcome, pairs: bool) -> Term {
+fn item(command: &CommandMeta, outcome: Outcome, pairs: bool) -> Term {
     let (status, value) = match outcome {
         Ok(value) => ("ok", value),
         Err(error) => refused(error),
@@ -78,7 +84,7 @@ fn settle(pending: &Mutex<Pending>, position: usize, outcome: Outcome) {
     let outcomes = std::mem::take(&mut state.outcomes);
     let pairs = state.pairs;
     let items: Vec<Term> = state
-        .commands
+        .meta
         .iter()
         .zip(outcomes)
         .map(|(command, outcome)| {
@@ -90,10 +96,8 @@ fn settle(pending: &Mutex<Pending>, position: usize, outcome: Outcome) {
         })
         .collect();
     drop(state);
-    match response::term(&Term::List(items)) {
-        Ok(body) => reply.send(0, &body),
-        Err(_) => refuse(reply, "ERR reply exceeds the frame limit"),
-    }
+    let reply_term = Term::List(items);
+    reply.send_with(0, |out| response::term_into(&reply_term, out));
 }
 
 /// `PING`'s reply: its `message`, or `PONG`, as Elixir's
@@ -104,7 +108,7 @@ pub(super) fn pong(body: &Term) -> Term {
         .unwrap_or_else(|| Term::text("PONG"))
 }
 
-fn run(context: &Context, command: &PipelineCommand, done: Box<dyn FnOnce(Outcome) + Send>) {
+fn run(context: &Context, command: PipelineCommand, done: Box<dyn FnOnce(Outcome) + Send>) {
     // A batch's typed-map body runs as its Flow command, as it does alone
     // (audit gap G58).
     let opcode = match Opcode::from_code(command.opcode) {
@@ -114,7 +118,7 @@ fn run(context: &Context, command: &PipelineCommand, done: Box<dyn FnOnce(Outcom
     };
     match opcode {
         Some(Opcode::Ping) => done(Ok(pong(&command.body))),
-        Some(Opcode::Flow(name)) => match context.admit(command.body.clone()) {
+        Some(Opcode::Flow(name)) => match context.admit(command.body) {
             Ok(args) => match flow::parse(name, &args) {
                 Ok(parsed) => match context.check_keys(name, || keys::flow(&parsed)) {
                     Ok(()) => context.service.execute(parsed, done),
@@ -130,7 +134,7 @@ fn run(context: &Context, command: &PipelineCommand, done: Box<dyn FnOnce(Outcom
             } else {
                 "FLOW.CLAIM_DUE"
             };
-            let args = match context.admit(command.body.clone()) {
+            let args = match context.admit(command.body) {
                 Ok(args) => args,
                 Err(late) => return done(Err(late.error())),
             };
@@ -204,19 +208,26 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
         );
     }
     if commands.is_empty() {
-        return match response::term(&Term::List(Vec::new())) {
-            Ok(body) => reply.send(0, &body),
-            Err(_) => refuse(reply, "ERR reply exceeds the frame limit"),
-        };
+        let empty = Term::List(Vec::new());
+        reply.send_with(0, |out| response::term_into(&empty, out));
+        return;
     }
+    let meta = commands
+        .iter()
+        .map(|command| CommandMeta {
+            lane_id: command.lane_id,
+            opcode: command.opcode,
+            request_id: command.request_id,
+        })
+        .collect();
     let pending = Arc::new(Mutex::new(Pending {
-        outcomes: commands.iter().map(|_| None).collect(),
+        outcomes: (0..commands.len()).map(|_| None).collect(),
         remaining: commands.len(),
         reply: Some(reply),
-        commands: commands.clone(),
+        meta,
         pairs,
     }));
-    for (position, command) in commands.iter().enumerate() {
+    for (position, command) in commands.into_iter().enumerate() {
         let part = Arc::clone(&pending);
         run(
             context,

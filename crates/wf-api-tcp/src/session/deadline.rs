@@ -51,20 +51,34 @@ impl Late {
             Self::Exceeded => (STATUS_ERROR, "deadline_exceeded"),
             Self::Invalid => (STATUS_BAD_REQUEST, "invalid_deadline"),
         };
-        reply.send(
-            0,
-            &response::refusal(status, code, self.message()).unwrap_or_default(),
-        );
+        reply.send_with(0, |out| {
+            response::refusal_into(status, code, self.message(), out)
+        });
     }
 }
 
-/// Checks the deadline `args` carry, if any.
+/// Checks the deadline `args` carry, if any, without reading the system clock
+/// unless a positive `deadline_ms` is present.
 pub(super) fn check(args: &Term) -> Result<(), Late> {
-    check_at(args, now_ms())
+    let Term::Map(entries) = args else {
+        return Ok(());
+    };
+    match entries.iter().find(|(key, _)| key.as_slice() == FIELD) {
+        None | Some((_, Term::Int(0))) => Ok(()),
+        Some((_, Term::Int(deadline))) if *deadline > 0 => {
+            if *deadline < now_ms() {
+                Err(Late::Exceeded)
+            } else {
+                Ok(())
+            }
+        }
+        Some(_) => Err(Late::Invalid),
+    }
 }
 
 /// Checks the deadline `args` carry against the server's clock at `now`
 /// (milliseconds since the epoch): it passed when it is before `now`.
+#[cfg(test)]
 fn check_at(args: &Term, now: i64) -> Result<(), Late> {
     let Term::Map(entries) = args else {
         return Ok(());
@@ -84,10 +98,22 @@ fn check_at(args: &Term, now: i64) -> Result<(), Late> {
 
 /// Checks the deadline `args` carry and takes it off them.
 pub(super) fn admit(mut args: Term) -> Result<Term, Late> {
-    check(&args)?;
-    if let Term::Map(entries) = &mut args {
-        entries.retain(|(key, _)| key.as_slice() != FIELD);
+    let Term::Map(entries) = &mut args else {
+        return Ok(args);
+    };
+    let Some(pos) = entries.iter().position(|(key, _)| key.as_slice() == FIELD) else {
+        return Ok(args);
+    };
+    match entries.get(pos) {
+        Some((_, Term::Int(0))) => {}
+        Some((_, Term::Int(deadline))) if *deadline > 0 => {
+            if *deadline < now_ms() {
+                return Err(Late::Exceeded);
+            }
+        }
+        _ => return Err(Late::Invalid),
     }
+    entries.retain(|(key, _)| key.as_slice() != FIELD);
     Ok(args)
 }
 
