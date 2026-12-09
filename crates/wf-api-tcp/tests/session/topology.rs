@@ -169,5 +169,3 @@ fn a_group_member_names_its_group_s_leader() -> TestResult {
 
 /// No users: every connection is the default user (ADR-030).
 impl wf_application::authorization::AccessService for Grouped {}
-
-impl wf_application::commands::kv::KvService for Grouped {}

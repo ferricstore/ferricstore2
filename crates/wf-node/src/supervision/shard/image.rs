@@ -12,7 +12,6 @@
 pub(crate) mod blocks;
 mod history;
 mod holdings;
-mod keys;
 pub(crate) mod listed;
 mod meta;
 mod one;
@@ -20,7 +19,6 @@ mod stored;
 mod values;
 
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
-pub(crate) use keys::{KeyImage, encode as encode_keys};
 pub(crate) use meta::{Kept, kept_bytes, value_bytes};
 pub(crate) use one::{
     SHARED as SHARED_PAYLOAD, decode_one, decode_one_with, encode_one, payload_split, with_payload,
@@ -238,7 +236,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Image> {
     let listed = listed::decode(&mut reader).ok()?;
     let holdings = holdings::decode(&mut reader).ok()?;
     let stored = stored::decode(&mut reader).ok()?;
-    let keys = keys::decode(&mut reader).ok()?;
     reader.0.is_empty().then_some(Image {
         records,
         shared,
@@ -247,7 +244,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Image> {
         listed,
         holdings,
         stored,
-        keys,
     })
 }
 
@@ -265,8 +261,6 @@ pub(crate) struct Image {
     pub(crate) holdings: Vec<Holding>,
     /// Kept versions on disk (ADR-016 phase D).
     pub(crate) stored: Vec<Stored>,
-    /// Keys and their entries (ADR-036).
-    pub(crate) keys: Vec<KeyImage>,
 }
 
 /// A finished Flow on disk as a shard image keeps it (ADR-016): where its

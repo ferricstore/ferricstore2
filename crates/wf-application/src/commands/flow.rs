@@ -278,20 +278,14 @@ pub trait FlowService: Send + Sync {
     fn execute(&self, command: FlowCommand, reply: Reply<Term>);
 }
 
-/// Everything a transport needs from the node: the queue fast path, the
-/// other Flow commands, users, and keys (ADR-036).
+/// Everything a transport needs from the node: the queue fast path and the
+/// other Flow commands.
 pub trait NodeService:
-    super::queue::QueueService
-    + FlowService
-    + crate::authorization::AccessService
-    + super::kv::KvService
+    super::queue::QueueService + FlowService + crate::authorization::AccessService
 {
 }
 
 impl<T> NodeService for T where
-    T: super::queue::QueueService
-        + FlowService
-        + crate::authorization::AccessService
-        + super::kv::KvService
+    T: super::queue::QueueService + FlowService + crate::authorization::AccessService
 {
 }

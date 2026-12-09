@@ -10,7 +10,6 @@
 //! binary is a `u32` length and bytes, an option a `0`/`1` byte then the
 //! value, and integers are big-endian.
 
-use wf_application::commands::kv::Change;
 use wf_application::commands::queue::Partition;
 
 const CREATE: u8 = 1;
@@ -26,12 +25,7 @@ const POLICY: u8 = 10;
 const GOVERNANCE: u8 = 11;
 /// After-images sharing one payload, logged with it once (perf note P1).
 const RUN: u8 = 12;
-/// A key's value, its removal and its expiry time (ADR-036).
-const KEY_SET: u8 = 13;
-const KEY_REMOVE: u8 = 14;
-const KEY_EXPIRY: u8 = 15;
 
-mod keys;
 mod out;
 mod shared;
 mod stored;
@@ -114,8 +108,6 @@ pub(crate) enum Logged {
         name: Vec<u8>,
         value: Option<Vec<u8>>,
     },
-    /// A key-value change as decided (ADR-036), routed by its key's slot.
-    Key(Change),
 }
 
 impl Logged {
@@ -129,7 +121,7 @@ impl Logged {
             | Self::Shared { partition, .. }
             | Self::Governance { partition, .. } => Some(partition),
             Self::Group(changes) => changes.first().and_then(Self::partition),
-            Self::Expire { .. } | Self::Marker { .. } | Self::Policy { .. } | Self::Key(_) => None,
+            Self::Expire { .. } | Self::Marker { .. } | Self::Policy { .. } => None,
         }
     }
 
@@ -208,7 +200,6 @@ impl Logged {
             | Self::Governance { .. } => {
                 stored::encode(self, out)?;
             }
-            Self::Key(change) => keys::encode(change, out)?,
             Self::Marker { snapshot, shard } => {
                 out.byte(MARKER);
                 out.put(&snapshot.to_be_bytes());
@@ -241,9 +232,6 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
     let tag = reader.u8()?;
     if let Some(logged) = decode_stored(tag, &mut reader)? {
         return Ok(logged);
-    }
-    if let Some(change) = keys::decode(tag, &mut reader)? {
-        return Ok(Logged::Key(change));
     }
     let now = reader.u64()?;
     if tag == MARKER {

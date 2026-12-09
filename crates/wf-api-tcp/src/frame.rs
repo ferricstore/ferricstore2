@@ -57,20 +57,7 @@ pub enum Opcode {
     Flow(&'static str),
     /// A member role command with an `args` list body, by name (ADR-020).
     Cluster(&'static str),
-    /// A key-value command with a typed-map body, or a compact one for
-    /// `MGET` and `MSET`, by name (ADR-036).
-    Kv(&'static str),
 }
-
-/// Key-value commands with native opcodes (ADR-036).
-const KV_COMMANDS: [(&str, u16); 6] = [
-    ("GET", 0x0101),
-    ("SET", 0x0102),
-    ("DEL", 0x0103),
-    ("MGET", 0x0104),
-    ("MSET", 0x0105),
-    ("CAS", 0x0106),
-];
 
 /// Member role commands whose `args` list the session reads (ADR-020).
 const CLUSTER_COMMANDS: [(&str, u16); 3] = [
@@ -168,11 +155,10 @@ impl Opcode {
     /// The native protocol code.
     #[must_use]
     pub fn code(self) -> u16 {
-        if let Self::Flow(name) | Self::Cluster(name) | Self::Kv(name) = self {
+        if let Self::Flow(name) | Self::Cluster(name) = self {
             return FLOW_COMMANDS
                 .iter()
                 .chain(&CLUSTER_COMMANDS)
-                .chain(&KV_COMMANDS)
                 .find(|(known, _)| *known == name)
                 .map_or(0, |(_, code)| *code);
         }
@@ -200,12 +186,6 @@ impl Opcode {
                     .iter()
                     .find(|(_, known)| *known == code)
                     .map(|(name, _)| Self::Cluster(name))
-            })
-            .or_else(|| {
-                KV_COMMANDS
-                    .iter()
-                    .find(|(_, known)| *known == code)
-                    .map(|(name, _)| Self::Kv(name))
             })
     }
 }

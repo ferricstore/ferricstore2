@@ -2,7 +2,6 @@
 //! value waiting to be written takes its own bytes and no more (ADR-032),
 //! and still reads back as the change.
 
-use wf_application::commands::kv::{Change, Value};
 use wf_application::commands::queue::Partition;
 
 use super::super::sink;
@@ -87,58 +86,7 @@ fn changes() -> Vec<Logged> {
             name: b"name".to_vec(),
             value: Some(big()),
         },
-        Logged::Key(Change::Set {
-            key: b"user:{7}".to_vec(),
-            value: Value::bytes(big()),
-            expires_at: Some(11),
-        }),
-        Logged::Key(Change::Set {
-            key: b"term".to_vec(),
-            value: Value {
-                bytes: b"encoded".to_vec(),
-                term: true,
-            },
-            expires_at: None,
-        }),
-        Logged::Group(vec![
-            Logged::Key(Change::Remove {
-                key: b"gone".to_vec(),
-            }),
-            Logged::Key(Change::Expiry {
-                key: b"ttl".to_vec(),
-                expires_at: None,
-            }),
-            Logged::Key(Change::Expiry {
-                key: b"ttl".to_vec(),
-                expires_at: Some(12),
-            }),
-        ]),
     ]
-}
-
-/// A key record with an empty key, a term flag other than 0 or 1, or bytes
-/// after it does not read back (ADR-036).
-#[test]
-fn a_malformed_key_record_is_refused() -> Result<(), String> {
-    let set = Logged::Key(Change::Set {
-        key: b"k".to_vec(),
-        value: Value::bytes(b"v".to_vec()),
-        expires_at: None,
-    });
-    let mut encoded = set.encode().ok_or("not encoded")?;
-    let flag = 1 + 4 + 1;
-    let mut bad_flag = encoded.clone();
-    *bad_flag.get_mut(flag).ok_or("short")? = 2;
-    let empty = Logged::Key(Change::Remove { key: Vec::new() })
-        .encode()
-        .ok_or("not encoded")?;
-    encoded.push(0);
-    for (name, record) in [("flag", bad_flag), ("empty", empty), ("trailing", encoded)] {
-        if Logged::decode(&record).is_some() {
-            return Err(format!("{name} record read back"));
-        }
-    }
-    Ok(())
 }
 
 #[test]

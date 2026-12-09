@@ -93,12 +93,6 @@ impl FlowService for Guarded {
     }
 }
 
-impl wf_application::commands::kv::KvService for Guarded {
-    fn kv(&self, command: wf_application::commands::kv::KvCommand, reply: Reply<Term>) {
-        wf_application::commands::kv::KvService::kv(&Scripted, command, reply);
-    }
-}
-
 impl AccessService for Guarded {
     fn session(&self) -> Session {
         self.users.open()

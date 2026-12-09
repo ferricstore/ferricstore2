@@ -1,13 +1,12 @@
 //! `COMMAND_EXEC` frames (ADR-014 step 9c): a FLOW command sent as text, with
 //! its arguments, runs exactly as its typed form would; the reply is the
-//! same term. `PING` answers as its own opcode does, the member role
-//! commands as theirs do (ADR-020), and the key-value commands run as
-//! ADR-036 reads them; other commands are refused.
+//! same term. `PING` answers as its own opcode does, and the member role
+//! commands as theirs do (ADR-020); other commands are not part of this
+//! workflow server.
 
 use wf_application::authorization::keys;
 use wf_application::commands::flow::text::{self, Parsed};
 use wf_application::commands::flow::{Term, claim};
-use wf_application::commands::kv;
 use wf_application::commands::queue::ServiceError;
 
 use crate::request;
@@ -111,10 +110,6 @@ pub(super) fn run(context: &Context, payload: &Term, done: Done) {
     }
     if cluster::is_cluster(&upper) {
         return cluster::run(context, &upper, args, done);
-    }
-    let text_name = String::from_utf8_lossy(&upper);
-    if kv::text::is_kv(&text_name) {
-        return super::kv::text(context, &text_name, args, done);
     }
     if !upper.starts_with(b"FLOW.") {
         return done(Err(rejected(format!(

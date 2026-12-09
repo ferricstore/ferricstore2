@@ -3,7 +3,6 @@
 use crate::commands::flow::claim;
 use crate::commands::flow::term::map;
 use crate::commands::flow::{self, Term};
-use crate::commands::kv::text as kv_text;
 use crate::commands::queue::{CompleteFlow, CreateFlows, NewFlow};
 
 use super::{Access, access, claimed, completed, created, flow as flow_keys};
@@ -174,56 +173,4 @@ fn commands_read_or_write_their_keys_as_elixir_lists_them() {
     assert_eq!(access("FLOW.CREATE"), Access::Write);
     assert_eq!(access("FLOW.CLAIM_DUE"), Access::Write);
     assert_eq!(access("FLOW.QUERY.INDEXES"), Access::ReadWrite);
-}
-
-#[test]
-fn key_value_commands_read_or_write_as_elixir_lists_them() -> TestResult {
-    let kv = |line: &str| -> TestResult<Access> {
-        let mut words = line.split(' ');
-        let name = words.next().unwrap_or_default().to_ascii_uppercase();
-        let args: Vec<Term> = words.map(text).collect();
-        Ok(super::kv(&kv_text::parse(&name, &args)?))
-    };
-    for read in [
-        "GET k",
-        "MGET a b",
-        "EXISTS k",
-        "STRLEN k",
-        "GETRANGE k 0 1",
-        "TTL k",
-        "PEXPIRETIME k",
-        "TYPE k",
-    ] {
-        assert_eq!(kv(read)?, Access::Read, "{read}");
-    }
-    for write in [
-        "SET k v",
-        "SET k v EX 10",
-        "SETEX k 10 v",
-        "PSETEX k 10 v",
-        "MSET a 1 b 2",
-        "DEL a b",
-        "UNLINK a",
-    ] {
-        assert_eq!(kv(write)?, Access::Write, "{write}");
-    }
-    for both in [
-        "SET k v NX",
-        "SET k v XX",
-        "SET k v GET",
-        "SET k v KEEPTTL",
-        "SET k v IFEQ old",
-        "SETNX k v",
-        "GETSET k v",
-        "MSETNX a 1",
-        "INCR k",
-        "APPEND k v",
-        "GETDEL k",
-        "GETEX k",
-        "EXPIRE k 10",
-        "PERSIST k",
-    ] {
-        assert_eq!(kv(both)?, Access::ReadWrite, "{both}");
-    }
-    Ok(())
 }

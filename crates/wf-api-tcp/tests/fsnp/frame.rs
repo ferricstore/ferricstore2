@@ -94,16 +94,11 @@ fn opcode_codes_match_the_native_protocol() {
         (Opcode::FlowCompleteMany, 0x0210),
         (Opcode::FlowReclaim, 0x0215),
         (Opcode::CommandExec, 0x0100),
-        (Opcode::Kv("GET"), 0x0101),
-        (Opcode::Kv("SET"), 0x0102),
-        (Opcode::Kv("DEL"), 0x0103),
-        (Opcode::Kv("MGET"), 0x0104),
-        (Opcode::Kv("MSET"), 0x0105),
-        (Opcode::Kv("CAS"), 0x0106),
     ] {
         assert_eq!(opcode.code(), code);
         assert_eq!(Opcode::from_code(code), Some(opcode));
     }
-    // LOCK and the other key-value opcodes are not served yet (ADR-036).
-    assert_eq!(Opcode::from_code(0x0107), None);
+    // Key-value commands are not part of this workflow-only server;
+    // COMMAND_EXEC carries FLOW text commands only (ADR-014 step 9c).
+    assert_eq!(Opcode::from_code(0x0101), None);
 }

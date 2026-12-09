@@ -95,7 +95,7 @@ impl ShardState {
         self.encode_tail(now, &mut first)?;
         send(Exported::Block(first)).then_some(())?;
         let stubs = self.export_stubs()?;
-        let exported = self.export_rest(now, stubs, send);
+        let exported = self.export_rest(stubs, send);
         if exported.is_none() {
             self.forget_parts();
         }
@@ -104,7 +104,6 @@ impl ShardState {
 
     fn export_rest(
         &mut self,
-        now: u64,
         (section, named, fresh): super::cold::Exporting,
         send: &mut dyn FnMut(Exported) -> bool,
     ) -> Option<()> {
@@ -136,7 +135,6 @@ impl ShardState {
         image::encode_stubs(&mut trailer, &[])?;
         self.encode_holdings(&mut trailer)?;
         image::encode_stored(&mut trailer, &[])?;
-        image::encode_keys(&mut trailer, now, self.keys().entries())?;
         send(Exported::Block(trailer)).then_some(())
     }
 
@@ -270,9 +268,6 @@ impl ShardState {
         }
         for kept in trailer.stored {
             fresh.restore_stored(kept.partition, kept.id, (kept.kept, kept.location));
-        }
-        for (key, entry) in trailer.keys {
-            fresh.restore_key(key, entry);
         }
         if !matches!(next(), Some(Part::Commit)) {
             return None;

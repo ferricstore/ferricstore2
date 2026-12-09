@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use wf_application::authorization::{KeyRules, Refusal, Session, keys};
+use wf_application::authorization::{KeyRules, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
-use wf_application::commands::kv::KvCommand;
 use wf_application::commands::queue::{Cancellation, ServiceError};
 
 use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
@@ -14,7 +13,7 @@ use crate::response::{self, COMPACT_CODECS, Handshake, STATUS_ERROR};
 use super::ServerInfo;
 use super::connection::ReplyTo;
 use super::deadline::{self, Late};
-use super::{cluster, exec, generic, kv, pipeline, translate};
+use super::{cluster, exec, generic, pipeline, translate};
 
 /// What every request of a connection shares.
 pub(super) struct Context {
@@ -67,20 +66,6 @@ impl Context {
         match self.service.key_rules(&self.session) {
             KeyRules::All => Ok(()),
             rules @ KeyRules::Patterns(_) => rules.check(command, &keys()).map_err(refused),
-        }
-    }
-
-    /// Whether the connection's user may do with its keys what a
-    /// key-value command does: read, write or both (ADR-036).
-    ///
-    /// # Errors
-    /// `NOPERM` for a key outside the user's patterns.
-    pub(super) fn check_kv(&self, command: &KvCommand) -> Result<(), ServiceError> {
-        match self.service.key_rules(&self.session) {
-            KeyRules::All => Ok(()),
-            rules @ KeyRules::Patterns(_) => rules
-                .check_access(keys::kv(command), &command.keys())
-                .map_err(refused),
         }
     }
 
@@ -235,7 +220,7 @@ fn checked_name(opcode: Opcode) -> Option<&'static str> {
         Opcode::FlowClaimDue => "FLOW.CLAIM_DUE",
         Opcode::FlowReclaim => "FLOW.RECLAIM",
         Opcode::FlowCompleteMany => "FLOW.COMPLETE_MANY",
-        Opcode::Flow(name) | Opcode::Cluster(name) | Opcode::Kv(name) => name,
+        Opcode::Flow(name) | Opcode::Cluster(name) => name,
     })
 }
 
@@ -307,7 +292,6 @@ pub(super) fn handle(
         Some(Opcode::Pipeline) => pipeline::pipeline(context, header.flags, body, reply),
         Some(Opcode::CommandExec) => exec::exec(context, body, reply),
         Some(Opcode::Cluster(name)) => cluster::frame(context, name, body, reply),
-        Some(Opcode::Kv(name)) => kv::frame(context, name, header.flags, body, reply),
         Some(Opcode::FlowCompleteMany) if header.flags & FLAG_CUSTOM_PAYLOAD == 0 => {
             generic::flow(context, "FLOW.COMPLETE_MANY", header.flags, body, reply);
         }

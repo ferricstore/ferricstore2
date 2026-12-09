@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::queue::{Partition, shard_for_slot, slot_for_key};
+use wf_application::commands::queue::Partition;
 use wf_domain::workflow::Outcome;
 
 use crate::supervision::shard::command::Logged;
@@ -38,13 +38,7 @@ impl Cut {
     /// Whether a change to `partition` at this point of the log is already
     /// in the snapshot.
     fn holds(&self, partition: &Partition) -> bool {
-        self.holds_index(shard_index(partition, self.shards))
-    }
-
-    /// Whether a change on shard `index` (under the snapshot's count) is
-    /// already in the snapshot.
-    fn holds_index(&self, index: Option<usize>) -> bool {
-        index
+        shard_index(partition, self.shards)
             .and_then(|index| self.seen.get(index))
             .is_some_and(|seen| !seen)
     }
@@ -125,9 +119,6 @@ fn unheld(logged: Logged, cut: &Cut) -> Option<Logged> {
                 .collect();
             (!changes.is_empty()).then_some(Logged::Group(changes))
         }
-        Logged::Key(change) => {
-            (!cut.holds_index(key_shard(change.key(), cut.shards))).then_some(Logged::Key(change))
-        }
         other => match other.partition() {
             Some(partition) if cut.holds(partition) => None,
             _ => Some(other),
@@ -135,34 +126,9 @@ fn unheld(logged: Logged, cut: &Cut) -> Option<Logged> {
     }
 }
 
-/// The shard owning `key` among `shards` (ADR-036).
-pub(crate) fn key_shard(key: &[u8], shards: u16) -> Option<usize> {
-    shard_for_slot(slot_for_key(key), shards).map(usize::from)
-}
-
-/// Restores a snapshot's keys, each on the shard owning its slot among
-/// `shards` (ADR-036).
-pub(crate) fn restore_keys(
-    states: &mut [ShardState],
-    keys: Vec<crate::supervision::shard::image::KeyImage>,
-    shards: u16,
-) -> Result<(), NodeError> {
-    for (key, entry) in keys {
-        key_shard(&key, shards)
-            .and_then(|index| states.get_mut(index))
-            .ok_or(NodeError::SnapshotImage)?
-            .restore_key(key, entry);
-    }
-    Ok(())
-}
-
 /// The shard a change is applied on: policies and users are shard 0's,
-/// whichever log holds them (ADR-030); a key change its key's; any other
-/// change its partition's.
+/// whichever log holds them (ADR-030); any other change its partition's.
 fn owner(change: &Logged, shards: u16) -> Option<usize> {
-    if let Logged::Key(change) = change {
-        return key_shard(change.key(), shards);
-    }
     let users = wf_application::commands::flow::governance::Kind::User.tag();
     if matches!(change, Logged::Policy { .. })
         || matches!(change, Logged::Governance { kind, .. } if *kind == users)

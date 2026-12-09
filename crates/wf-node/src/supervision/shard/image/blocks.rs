@@ -1,7 +1,7 @@
 //! A shard image as blocks, for a group snapshot (ADR-018 phase 3): its
 //! head (shared values, Flow type policies and governance records), each
-//! record on its own, an empty block, then its trailer (stubs, holdings,
-//! kept versions on disk and keys). A snapshot carries each shard this way, so
+//! record on its own, an empty block, then its trailer (stubs, holdings and
+//! kept versions on disk). A snapshot carries each shard this way, so
 //! neither its capture nor its install holds a shard's whole image; the
 //! whole-image layout of a node's own snapshots is the same sections
 //! around a count of records.
@@ -26,8 +26,6 @@ pub(crate) struct Trailer {
     pub(crate) stubs: Vec<StubImage>,
     pub(crate) holdings: Vec<Holding>,
     pub(crate) stored: Vec<Stored>,
-    /// Keys and their entries (ADR-036).
-    pub(crate) keys: Vec<super::KeyImage>,
 }
 
 /// Reads the shared values, policies and governance records.
@@ -67,7 +65,7 @@ pub(super) fn read_head(reader: &mut Reader<'_>) -> Option<Head> {
     })
 }
 
-/// Reads the stubs, holdings, kept versions on disk and keys.
+/// Reads the stubs, holdings and kept versions on disk.
 pub(super) fn read_trailer(reader: &mut Reader<'_>) -> Option<Trailer> {
     let stub_count = reader.u64().ok()?;
     let mut stubs = Vec::new();
@@ -76,12 +74,10 @@ pub(super) fn read_trailer(reader: &mut Reader<'_>) -> Option<Trailer> {
     }
     let holdings = holdings::decode(reader).ok()?;
     let stored = stored::decode(reader).ok()?;
-    let keys = super::keys::decode(reader).ok()?;
     Some(Trailer {
         stubs,
         holdings,
         stored,
-        keys,
     })
 }
 

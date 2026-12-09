@@ -28,7 +28,6 @@ use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::flow::policy::Installed;
 use wf_application::commands::flow::start::RunSteps;
 use wf_application::commands::flow::{FlowCommand, Term};
-use wf_application::commands::kv::KvCommand;
 use wf_application::commands::queue::{
     ClaimFlows, ClaimedFlow, CompleteFlow, ItemOutcome, NewFlow, Partition, ServiceError,
 };
@@ -153,11 +152,6 @@ pub(crate) enum Request {
         partition: Partition,
         done: Done<Term>,
     },
-    /// A key-value command on keys whose slot this shard owns (ADR-036).
-    Kv {
-        command: Box<KvCommand>,
-        done: Done<Term>,
-    },
     /// A follower applies the leader's committed changes (ADR-018).
     Replay {
         changes: Vec<Logged>,
@@ -278,6 +272,23 @@ fn arrivals(logged: &[Logged]) -> Vec<Arrival> {
     arrivals
 }
 
+/// Releases `credits` once the round that freed them is durable.
+fn release_once_durable(release: Releases, credits: Vec<Credit>) -> Finish {
+    Box::new(move |durable: Result<(), ServiceError>| {
+        if durable.is_ok() {
+            release(credits);
+        }
+    })
+}
+
+fn wake_once_durable(wake: Wakes, wakes: Vec<state::schedule::Wake>) -> Finish {
+    Box::new(move |durable: Result<(), ServiceError>| {
+        if durable.is_ok() {
+            wake(wakes);
+        }
+    })
+}
+
 /// The shard thread's loop; returns when every sender is gone.
 pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &Links) {
     let mut now = 0;
@@ -309,7 +320,6 @@ pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &L
         if !failed && serving {
             logged.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
             logged.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
-            logged.extend(state.sweep_keys(now, MAX_REMOVALS_PER_ROUND));
         }
         if round.is_empty() && logged.is_empty() && !state.has_credit_releases() {
             // Answers from the cold writer still turn Flows into stubs.
@@ -336,15 +346,12 @@ pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &L
         // Credits of Flows that left `running` are released once durable.
         let credits = state.take_credit_releases();
         if !credits.is_empty() && serving {
-            finishes.push(handle::release_once_durable(
-                Arc::clone(&links.release),
-                credits,
-            ));
+            finishes.push(release_once_durable(Arc::clone(&links.release), credits));
         }
         // Queued schedules whose targets finished wake once durable.
         let wakes = state.take_schedule_wakes();
         if !wakes.is_empty() && serving {
-            finishes.push(handle::wake_once_durable(Arc::clone(&links.wake), wakes));
+            finishes.push(wake_once_durable(Arc::clone(&links.wake), wakes));
         }
         let pending = if failed {
             None

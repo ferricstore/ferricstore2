@@ -7,7 +7,6 @@ use std::sync::Arc;
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
 use wf_application::commands::flow::info::{Read, Tally};
-use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{
     CompleteFlow, ItemOutcome, NewFlow, Partition, ServiceError,
 };
@@ -17,7 +16,7 @@ use wf_domain::workflow::Outcome;
 use super::super::completer::Finish;
 use super::command::Logged;
 use super::state::{self, Captured, ShardState};
-use super::{Done, Releases, RenewFirst, Request, Wakes};
+use super::{Done, RenewFirst, Request};
 
 /// Completes fast-path Flows; outcomes keep their positions.
 fn complete(
@@ -73,7 +72,7 @@ fn user(
     state: &mut ShardState,
     change: state::UserChange,
     logged: &mut Vec<Logged>,
-    done: Done<Term>,
+    done: Done<wf_application::commands::flow::Term>,
 ) -> Finish {
     let (result, change) = state.user_command(change);
     logged.extend(change);
@@ -196,27 +195,6 @@ fn role_change(state: &mut ShardState, now: u64, request: Request) {
     }
 }
 
-/// A Flow command. A governed Flow's credit lease is renewed before its
-/// own lease is extended (audit G54); the extension waits for it.
-fn flow(
-    state: &mut ShardState,
-    now: u64,
-    (command, partition, done): (Box<FlowCommand>, Partition, Done<Term>),
-    logged: &mut Vec<Logged>,
-    renew: &RenewFirst,
-) -> Finish {
-    if let Some(renewal) = state.unrenewed_extension(now, &command, &partition) {
-        let renew = Arc::clone(renew);
-        return Box::new(move |durable: Result<(), ServiceError>| match durable {
-            Ok(()) => renew(renewal, command, partition, done),
-            Err(error) => done(Err(error)),
-        });
-    }
-    let (result, change) = state.execute(now, *command, partition);
-    logged.extend(change);
-    Box::new(move |durable| done(durable.and(result)))
-}
-
 /// Applies one request; returns what to call after the round is durable, or
 /// `None` when it was answered already.
 pub(super) fn handle(
@@ -258,10 +236,20 @@ pub(super) fn handle(
             command,
             partition,
             done,
-        } => flow(state, now, (command, partition, done), logged, renew),
-        Request::Kv { command, done } => {
-            let (result, changes) = state.kv(now, &command);
-            logged.extend(changes);
+        } => {
+            // A governed Flow's credit lease is renewed before its own
+            // lease is extended (audit G54); the extension waits for it.
+            if let Some(renewal) = state.unrenewed_extension(now, &command, &partition) {
+                let renew = Arc::clone(renew);
+                return Some(Box::new(
+                    move |durable: Result<(), ServiceError>| match durable {
+                        Ok(()) => renew(renewal, command, partition, done),
+                        Err(error) => done(Err(error)),
+                    },
+                ));
+            }
+            let (result, change) = state.execute(now, *command, partition);
+            logged.extend(change);
             Box::new(move |durable| done(durable.and(result)))
         }
         Request::Cleanup {
@@ -316,26 +304,4 @@ pub(super) fn handle(
         }
     };
     Some(finish)
-}
-
-/// Releases `credits` once the round that freed them is durable.
-pub(super) fn release_once_durable(
-    release: Releases,
-    credits: Vec<wf_application::commands::flow::effect::Credit>,
-) -> Finish {
-    Box::new(move |durable: Result<(), ServiceError>| {
-        if durable.is_ok() {
-            release(credits);
-        }
-    })
-}
-
-/// Wakes the queued schedules once the round that finished their targets
-/// is durable.
-pub(super) fn wake_once_durable(wake: Wakes, wakes: Vec<state::schedule::Wake>) -> Finish {
-    Box::new(move |durable: Result<(), ServiceError>| {
-        if durable.is_ok() {
-            wake(wakes);
-        }
-    })
 }

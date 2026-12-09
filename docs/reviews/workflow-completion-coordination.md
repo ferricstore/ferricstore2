@@ -71120,63 +71120,16 @@ Design review (done here): no wire, storage or consensus change, so no
 stress pair; one new dev-dependency feature and one narrowed architecture
 exception.
 
-### Key-value strings and key expiry (ADR-036, 9 Dec)
+### Key-value port withdrawn (9 Dec)
 
-Asked: port the key-value commands ("k go"), the string family the SDK
-failover test needs first. ADR-036 records why this reverses ADR-001's
-workflow-only scope for strings and key expiry only.
-
-Ported tests. The string cases of Elixir's `strings_test`,
-`strings_extended_test`, `strings_incr_test`, `expiry_test`,
-`redis_compat_strings_test`, `redis_compat_expiry_test` and
-`commands_edge_cases_{strings,expiry}_test` are in
-`wf-application/src/commands/kv/tests/` (49 cases: commands, expiry,
-keys, native payloads, strings, text parsing), decided over an in-memory
-key map, with Elixir's reply and error texts. The tests came with the
-code rather than strictly before it; the old server refused every one of
-these commands, so each fails against it.
-
-New tests beyond the Elixir suites:
-
-- Shard (`state/keys/tests.rs`): a decision applies and logs its changes
-  (several as one `Group`); the log replays to the same keys on another
-  member; the sweep removes expired keys earliest first, and a later
-  expiry or `PERSIST` takes a key out of the index; a snapshot image and a
-  replicated export carry the live keys; an image without the keys
-  section restores none.
-- Node (`tests/queue_node/kv.rs`): `MGET`, `EXISTS` and `DEL` fan out and
-  answer in key order; `MSET` refuses keys of two slots; keys survive a
-  restart with 4 and then 7 shards, and a snapshot; a follower reads
-  every acknowledged write and refuses writes with `Reroute`.
-- Log records: `a_malformed_key_record_is_refused`, and the round trip of
-  every record now includes the three key records.
-- TCP (`tests/session/kv.rs`, `auth/keys.rs`): native opcodes 0x0101 to
-  0x0106, the SDKs' compact `MGET`/`MSET` bodies, `COMMAND_EXEC` text and
-  a typed `PIPELINE`; key patterns refuse a write to a read-only key, a
-  `SET ... NX` there (it reads too), and a compact `MGET` outside them.
-- ACL (`authorization/keys/tests.rs`): which commands read, write or both,
-  as Elixir's `KeyDiscovery` lists them, `SET` by its options.
-
-Two existing tests changed: `opcode_codes_match_the_native_protocol` and
-`unsupported_commands_and_flags_are_refused_explicitly` used 0x0101 as an
-opcode this server refuses; they now use 0x0107 (`LOCK`, a later phase).
-
-Design review (done here, ADR-036), new artifacts:
-
-- `wf-application/src/commands/kv` owns parsing (text and native) and
-  the pure decision; it knows nothing of shards, logs or sockets.
-- One new request (`Request::Kv`), three new log records (`KEY_SET` 13,
-  `KEY_REMOVE` 14, `KEY_EXPIRY` 15), a keys section last in snapshot
-  images and in the export trailer, and `composition/kv.rs` for routing
-  and fan-out. No new thread, setting or wire kind.
-- `authorization::keys::kv` and `KeyRules::check_access` let a command's
-  options decide its access; `check` keeps its behaviour.
-- To stay within 400 lines: `shard.rs`'s release and wake helpers moved
-  to `handle.rs`, `handle`'s Flow arm became `handle::flow`, and the
-  snapshot key restore went to `replay::restore_keys`; all unchanged.
-
-Storage and replica records changed, so a stress pair runs after the gate.
-
-Differences from Elixir: none in replies. Keys stay in memory on every
-member (values do not move to disk as finished Flows do); ADR-036 names
-that cost.
+v0.2.0 (b385af7) added the string and key expiry commands and an ADR-036
+that reversed ADR-001's workflow-only scope for them. The user had not
+asked for that: a one-line question at the end of a report ("start on the
+missing key-value commands?") called them missing when ADR-001 left them
+out by design, and a short "go" was taken as a decision to change the
+scope. This commit reverts d0ea7f7, 5e04600, 7abb022 and b385af7, so the
+tree is v0.1.8's again and ADR-001's scope stands. Key-value comes back
+only through a design the user decides on, which names what it is for in
+this workflow store. The withdrawn code stays on branch
+`claude/kv-strings` for reference. npm `latest` goes back to 0.1.8 and
+0.2.0 is deprecated; the GitHub release v0.2.0 is marked withdrawn.

@@ -9,7 +9,6 @@ use crate::commands::flow::governance::{self, approval};
 use crate::commands::flow::info::Scope;
 use crate::commands::flow::{FlowCommand, Term};
 use crate::commands::flow::{fork, schedule};
-use crate::commands::kv::{Condition, KvCommand, SetExpiry};
 use crate::commands::queue::{ClaimFlows, CompleteFlow, CreateFlows};
 use crate::routing::Partition;
 
@@ -114,36 +113,6 @@ pub fn access(command: &str) -> Access {
         Access::Write
     } else {
         Access::ReadWrite
-    }
-}
-
-/// What a key-value command does with its keys, as Elixir's
-/// `KeyDiscovery`: reads only read; SETEX, PSETEX, MSET, DEL and UNLINK
-/// only write, as does a SET that neither returns nor checks the old
-/// value or its expiry; the rest read and write.
-#[must_use]
-pub fn kv(command: &KvCommand) -> Access {
-    match command {
-        KvCommand::Get { .. }
-        | KvCommand::MGet { .. }
-        | KvCommand::Exists { .. }
-        | KvCommand::Strlen { .. }
-        | KvCommand::GetRange { .. }
-        | KvCommand::Ttl { .. }
-        | KvCommand::Type { .. } => Access::Read,
-        KvCommand::Set(set)
-            if set.condition == Condition::Always
-                && !set.get
-                && set.compare.is_none()
-                && !matches!(set.expiry, SetExpiry::Keep) =>
-        {
-            Access::Write
-        }
-        KvCommand::MSet {
-            only_new: false, ..
-        }
-        | KvCommand::Del { .. } => Access::Write,
-        _ => Access::ReadWrite,
     }
 }
 
