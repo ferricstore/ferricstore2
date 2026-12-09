@@ -41,3 +41,17 @@ fn an_auto_bucket_s_name_and_slot_are_built_once() {
         assert_eq!(Partition::Auto(bucket).name(), name.as_bytes(), "{bucket}");
     }
 }
+
+/// A key routes by its hash tag when it has a non-empty one, else by all of
+/// it, as Redis Cluster and the Elixir server route keys (ADR-036).
+#[test]
+fn a_key_routes_by_its_hash_tag() {
+    use super::slot_for_key;
+    assert_eq!(slot_for_key(b"user:{42}:name"), slot_for_tag(b"42"));
+    assert_eq!(slot_for_key(b"{42}"), slot_for_tag(b"42"));
+    assert_eq!(slot_for_key(b"a{b}{c}"), slot_for_tag(b"b"));
+    assert_eq!(slot_for_key(b"{}x"), slot_for_tag(b"{}x"));
+    assert_eq!(slot_for_key(b"{x"), slot_for_tag(b"{x"));
+    assert_eq!(slot_for_key(b"plain"), slot_for_tag(b"plain"));
+    assert_eq!(slot_for_key(b"{a}b"), slot_for_key(b"{a}c"));
+}

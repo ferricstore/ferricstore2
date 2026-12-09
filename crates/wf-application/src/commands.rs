@@ -11,6 +11,7 @@ use crate::error::PreparationError;
 pub mod claim;
 pub mod flow;
 pub mod independent;
+pub mod kv;
 pub mod queue;
 
 /// Explicit typed comparison value chosen by a versioned operation schema.

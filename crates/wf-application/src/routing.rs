@@ -122,6 +122,23 @@ pub fn slot_for_tag(tag: &[u8]) -> u16 {
     u16::from_le_bytes([low, high])
 }
 
+/// The slot of a key: its hash tag's when it has one (the bytes between its
+/// first `{` and the next `}`, when not empty), else the whole key's, as
+/// Redis Cluster and the Elixir server choose them (ADR-036).
+#[must_use]
+pub fn slot_for_key(key: &[u8]) -> u16 {
+    let tag = key
+        .iter()
+        .position(|byte| *byte == b'{')
+        .and_then(|open| {
+            let rest = key.get(open.checked_add(1)?..)?;
+            let close = rest.iter().position(|byte| *byte == b'}')?;
+            rest.get(..close).filter(|tag| !tag.is_empty())
+        })
+        .unwrap_or(key);
+    slot_for_tag(tag)
+}
+
 /// The shard owning `slot` when the slots are split over `shards` shards;
 /// `None` for an out-of-range slot or a shard count of 0 or above 1024.
 #[must_use]
