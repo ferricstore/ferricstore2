@@ -117,9 +117,13 @@ impl ShardState {
         }
     }
 
-    /// Drops empty inner maps left by transient queue drains.
+    /// Drops empty inner maps left by transient queue drains, and gives back
+    /// the numbers of partitions no Flow is in any more: every Flow, hot or
+    /// on disk, is in the catalog under its partition's number.
     pub(super) fn prune_empty_indexes(&mut self) {
         self.queues.retain(|_, due| !due.is_empty());
         self.catalog.retain(|_, members| !members.is_empty());
+        self.partitions
+            .keep_only(self.catalog.keys().map(|&(_, _, part)| part));
     }
 }

@@ -87,11 +87,17 @@ impl Names {
 }
 
 /// Interned shard partitions numbered by `u32` so catalog keys compare and
-/// hash integers instead of hashing partition bytes on every transition.
+/// hash integers instead of hashing partition bytes on every transition. A
+/// partition no Flow is in any more gives its number back at the next
+/// pruning ([`Self::keep_only`]), so the table holds the partitions in use,
+/// not every partition the shard ever saw.
 #[derive(Default)]
 pub(in super::super) struct Partitions {
     ids: Map<Partition, u32>,
-    partitions: Vec<Partition>,
+    /// Each number's partition; `None` once given back.
+    by_id: Vec<Option<Partition>>,
+    /// Numbers given back, for the next new partitions.
+    free: Vec<u32>,
 }
 
 impl Partitions {
@@ -100,10 +106,37 @@ impl Partitions {
         if let Some(&id) = self.ids.get(partition) {
             return id;
         }
-        let id = u32::try_from(self.partitions.len()).unwrap_or(u32::MAX);
-        self.partitions.push(partition.clone());
+        let reused = self.free.pop().and_then(|id| {
+            let slot = self.by_id.get_mut(usize::try_from(id).ok()?)?;
+            *slot = Some(partition.clone());
+            Some(id)
+        });
+        let id = reused.unwrap_or_else(|| {
+            let id = u32::try_from(self.by_id.len()).unwrap_or(u32::MAX);
+            self.by_id.push(Some(partition.clone()));
+            id
+        });
         self.ids.insert(partition.clone(), id);
         id
+    }
+
+    /// Gives back the number of every partition `used` does not name.
+    pub(in super::super) fn keep_only(&mut self, used: impl IntoIterator<Item = u32>) {
+        let mut kept = vec![false; self.by_id.len()];
+        for id in used {
+            if let Some(slot) = usize::try_from(id).ok().and_then(|at| kept.get_mut(at)) {
+                *slot = true;
+            }
+        }
+        for ((slot, kept), id) in self.by_id.iter_mut().zip(kept).zip(0_u32..) {
+            if kept {
+                continue;
+            }
+            if let Some(partition) = slot.take() {
+                self.ids.remove(&partition);
+                self.free.push(id);
+            }
+        }
     }
 
     /// The number of `partition` if already interned, without mutating.
@@ -113,7 +146,13 @@ impl Partitions {
 
     /// The partition numbered `id`.
     pub(in super::super) fn get(&self, id: u32) -> Option<&Partition> {
-        self.partitions.get(usize::try_from(id).ok()?)
+        self.by_id.get(usize::try_from(id).ok()?)?.as_ref()
+    }
+
+    /// How many partitions hold a number now.
+    #[cfg(test)]
+    pub(in super::super) fn len(&self) -> usize {
+        self.ids.len()
     }
 }
 

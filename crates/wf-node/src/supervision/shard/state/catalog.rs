@@ -19,6 +19,9 @@ use wf_application::commands::queue::Partition;
 
 use super::{Entry, Key, ShardState};
 
+#[cfg(test)]
+mod tests;
+
 /// One partition's Flows of a type and state, by update time and shard
 /// sequence. Members are added near the end, so chunks stay full (ADR-026).
 pub(super) type Members = OrderedMap<(u64, u64), Key>;
