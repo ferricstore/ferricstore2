@@ -13,14 +13,13 @@ use wf_ports::consensus::log::{
     Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource, SnapshotWrite,
 };
 
-use crate::supervision::shard::command::Logged;
+use crate::supervision::shard::command::{self, Logged};
 use crate::supervision::shard::role::Role;
-use crate::supervision::shard::sink;
 use crate::supervision::shard::state::Exported as Item;
-use crate::supervision::shard::{Part as Fed, Request};
+use crate::supervision::shard::{Part as Fed, ReplayItem, Request};
 
 use super::super::replay::route_into;
-use super::super::router::Router;
+use super::super::router::{Router, WakeMask};
 
 fn machine_error(problem: &str) -> ConsensusLogError {
     ConsensusLogError::new(problem.to_owned())
@@ -115,15 +114,14 @@ fn quiet(router: &Weak<Router>) {
     }
 }
 
-/// A committed round's changes, by shard.
-fn changes(router: &Router, proposals: &[Arc<[u8]>]) -> Option<Vec<Vec<Logged>>> {
-    let mut per_shard: Vec<Vec<Logged>> = (0..router.shards.len()).map(|_| Vec::new()).collect();
-    for proposal in proposals {
-        for record in sink::record_slices(proposal)? {
-            route_into(Logged::decode(record)?, router.shard_count, &mut per_shard)?;
-        }
-    }
-    Some(per_shard)
+/// Routes committed proposals to shards in parallel without serial decode.
+fn route_proposals(router: &Router, proposals: Vec<Arc<[u8]>>) -> Option<Vec<Vec<ReplayItem>>> {
+    command::peek::route_proposals(
+        router.shards.len(),
+        proposals,
+        &|partition| router.route(partition),
+        |record, tmp| route_into(Logged::decode(record)?, router.shard_count, tmp),
+    )
 }
 
 impl ReplicatedMachine for Replicas {
@@ -131,24 +129,23 @@ impl ReplicatedMachine for Replicas {
         let Some(router) = self.router.upgrade() else {
             return done(Err(machine_error("the node is stopping")));
         };
-        let Some(per_shard) = changes(&router, &proposals) else {
+        let Some(per_shard) = route_proposals(&router, proposals) else {
             return done(Err(machine_error("a committed round does not decode")));
         };
-        let parts = per_shard
-            .iter()
-            .filter(|changes| !changes.is_empty())
-            .count();
+        let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
         let Some(countdown) = Countdown::new(parts, done) else {
             return;
         };
-        for (index, changes) in per_shard.into_iter().enumerate() {
-            if changes.is_empty() {
+        let mut wakes = WakeMask::default();
+        for (index, items) in per_shard.into_iter().enumerate() {
+            if items.is_empty() {
                 continue;
             }
             let part = countdown.clone();
             let done = Box::new(move |outcome| part.part(outcome));
-            router.send(index, Request::Replay { changes, done });
+            router.send_deferred(index, Request::Replay { items, done }, &mut wakes);
         }
+        router.flush_wakes(&mut wakes);
     }
 
     fn promote(&self, done: Applied) {

@@ -4,16 +4,40 @@
 use wf_application::commands::queue::ServiceError;
 use wf_domain::workflow::Outcome;
 
-use super::super::Request;
+use super::super::command::Logged;
+use super::super::sink;
 use super::super::state::ShardState;
+use super::super::{ReplayItem, Request};
+
+fn apply_raw_record(state: &mut ShardState, record: &[u8]) -> bool {
+    let Some(logged) = Logged::decode(record) else {
+        return false;
+    };
+    state.apply(&logged) == Ok(Outcome::Changed)
+}
+
+fn apply_replay_item(state: &mut ShardState, item: &ReplayItem) -> bool {
+    match item {
+        ReplayItem::WholeProposal(proposal) => {
+            let Some(records) = sink::record_slices(proposal) else {
+                return false;
+            };
+            records
+                .into_iter()
+                .all(|record| apply_raw_record(state, record))
+        }
+        ReplayItem::RawSlice(proposal, start, end) => proposal
+            .get(*start..*end)
+            .is_some_and(|record| apply_raw_record(state, record)),
+        ReplayItem::Decoded(change) => state.apply(change) == Ok(Outcome::Changed),
+    }
+}
 
 /// Handles a replicated group's requests, answered at once without logging.
 pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
     match request {
-        Request::Replay { changes, done } => {
-            let applied = changes
-                .iter()
-                .all(|change| state.apply(change) == Ok(Outcome::Changed));
+        Request::Replay { items, done } => {
+            let applied = items.iter().all(|item| apply_replay_item(state, item));
             done(if applied {
                 Ok(())
             } else {

@@ -269,6 +269,19 @@ fn a_packed_round_holds_its_changes_records_in_order() -> Result<(), String> {
     if Some(packed) != expected_round(None) {
         return Err("the packed round differs from its changes' records".into());
     }
+    let expected_proposal = {
+        let expected = expected_round(None).ok_or("expected round")?;
+        let mut body = Vec::new();
+        for record in &expected {
+            let len = u32::try_from(record.len()).map_err(|_| "len overflow")?;
+            body.extend_from_slice(&len.to_be_bytes());
+            body.extend_from_slice(record);
+        }
+        body
+    };
+    if round.raw_bytes != expected_proposal {
+        return Err("inline framed round bytes differ from proposal encoding".into());
+    }
     Ok(())
 }
 
@@ -279,7 +292,7 @@ fn a_mixed_round_keeps_its_records_in_order_in_logs_and_proposals() -> Result<()
         keys: vec![(partition(), b"flow-0".to_vec())],
     };
     let round = round_of(Some(expire.clone()));
-    if !round.raw_lens.is_empty() || !round.has_create() {
+    if round.raw_count != 0 || !round.has_create() {
         return Err("a mixed round moves its packed records ahead of the change".into());
     }
     let expected = expected_round(Some(&expire)).ok_or("not encoded")?;

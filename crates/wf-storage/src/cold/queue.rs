@@ -5,8 +5,12 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::{ColdStore, ColdWriter, Location};
+
+/// How often `wf-cold` refreshes wall-clock hour when only one writer is open.
+const HOUR_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Images to write for one shard round, with the hour of removal each
 /// Flow's file is chosen by, and where the locations go once durable. An
@@ -199,6 +203,15 @@ fn append_batch(
             let mut locations = Vec::with_capacity(batch.items.len());
             let mut failure = None;
             let mut rest = batch.bytes.as_slice();
+            if let Some(&(first_hour, _)) = batch.items.first()
+                && let Some(writer) = writers.get_mut(&first_hour)
+            {
+                let needed = batch
+                    .bytes
+                    .len()
+                    .saturating_add(batch.items.len().saturating_mul(8));
+                writer.reserve(needed);
+            }
             for &(hour, len) in &batch.items {
                 let Ok(size) = usize::try_from(len) else {
                     failure = Some(io::Error::new(
@@ -241,12 +254,14 @@ fn append_batch(
 fn write_round(
     store: &Arc<ColdStore>,
     (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
-    batches: Vec<QueuedBatch>,
+    batches: &mut Vec<QueuedBatch>,
+    placed: &mut Vec<(Done, Vec<Location>, Option<io::Error>)>,
+    hour_cache: &mut (u64, Instant),
 ) {
-    let mut placed: Vec<(Done, Vec<Location>, Option<io::Error>)> =
-        Vec::with_capacity(batches.len());
+    placed.clear();
+    placed.reserve(batches.len());
     let mut holds = PendingHolds::default();
-    for batch in batches {
+    for batch in batches.drain(..) {
         placed.push(append_batch(
             store,
             (writers, max_file_bytes),
@@ -259,7 +274,7 @@ fn write_round(
         .values_mut()
         .try_for_each(ColdWriter::sync)
         .map_err(|error| error.kind());
-    for (done, locations, failure) in placed {
+    for (done, locations, failure) in placed.drain(..) {
         let error = match (&synced, failure) {
             (Ok(()), None) => {
                 done(Ok(locations));
@@ -272,8 +287,17 @@ fn write_round(
         release_all(store, &locations);
         done(Err(error));
     }
+    if writers.is_empty() {
+        return;
+    }
     // Flows removed in past hours no longer join their files.
-    let current = wall_hour();
+    let current = if writers.len() == 1 && hour_cache.1.elapsed() < HOUR_CHECK_INTERVAL {
+        hour_cache.0
+    } else {
+        let now_hour = wall_hour();
+        *hour_cache = (now_hour, Instant::now());
+        now_hour
+    };
     if writers
         .first_key_value()
         .is_some_and(|(&hour, _)| hour < current)
@@ -317,12 +341,27 @@ fn write_loop(
     max_file_bytes: u64,
 ) {
     let mut writers: BTreeMap<u64, ColdWriter> = BTreeMap::new();
+    let mut batches: Vec<QueuedBatch> = Vec::with_capacity(32);
+    let mut placed: Vec<(Done, Vec<Location>, Option<io::Error>)> = Vec::with_capacity(32);
+    let mut hour_cache = (wall_hour(), Instant::now());
     while let Ok(first) = receiver.recv() {
-        let mut batches = vec![first];
+        batches.push(first);
         while let Ok(more) = receiver.try_recv() {
             batches.push(more);
         }
-        write_round(store, (&mut writers, max_file_bytes), batches);
+        write_round(
+            store,
+            (&mut writers, max_file_bytes),
+            &mut batches,
+            &mut placed,
+            &mut hour_cache,
+        );
+        if batches.capacity() > 1_024 {
+            batches.shrink_to(256);
+        }
+        if placed.capacity() > 1_024 {
+            placed.shrink_to(256);
+        }
     }
     for writer in std::mem::take(&mut writers).into_values() {
         drop(writer.seal());

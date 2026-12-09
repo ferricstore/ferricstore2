@@ -211,6 +211,18 @@ impl GroupLog {
         self.enqueue_batch(RawBatch::Packed { bytes, lengths })
     }
 
+    /// Queues records already framed as `[u32_be len][record_bytes]...` in a
+    /// single contiguous buffer (matching the block payload layout so short
+    /// rounds copy into the block in one `memcpy`). Recovery replays them whole
+    /// or not at all, identically to [`Self::append_batch`].
+    ///
+    /// # Errors
+    /// Refuses an empty or malformed buffer, an oversized record or batch, a
+    /// closed log, and a fenced log.
+    pub fn append_framed_batch(&self, bytes: Vec<u8>) -> Result<u64, GroupLogError> {
+        self.enqueue_batch(RawBatch::Framed(bytes))
+    }
+
     /// Queues records whose fixed prefix and shared body are written directly
     /// into the block buffer without an intermediate copy (entry log).
     pub(super) fn append_prefixed_batch(

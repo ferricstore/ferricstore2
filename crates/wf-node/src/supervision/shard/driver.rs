@@ -202,7 +202,6 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
     let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
     let mut log = RoundLog::default();
     let mut last_raw_bytes: usize = 0;
-    let mut last_raw_lens: usize = 0;
     loop {
         reset_buf(&mut round);
         if inbox.recv_round(&mut round, MAX_REQUESTS_PER_ROUND) == RecvOutcome::Disconnected {
@@ -225,14 +224,11 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
             state.cool();
             continue;
         }
-        if last_raw_lens > 0 {
+        if last_raw_bytes > 0 {
             log.reserve_raw(
                 last_raw_bytes
                     .saturating_add(last_raw_bytes >> 2)
                     .clamp(4_096, 262_144),
-                last_raw_lens
-                    .saturating_add(last_raw_lens >> 2)
-                    .clamp(64, 4_096),
             );
         }
         let mut finishes: Vec<Finish> = Vec::with_capacity(round.len().saturating_add(2));
@@ -272,9 +268,8 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
             None
         } else {
             let taken_log = std::mem::take(&mut log);
-            if !taken_log.raw_lens.is_empty() {
+            if taken_log.raw_count > 0 {
                 last_raw_bytes = taken_log.raw_bytes.len();
-                last_raw_lens = taken_log.raw_lens.len();
             }
             links.sink.take_round(taken_log, sequence)
         };

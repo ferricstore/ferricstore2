@@ -19,7 +19,7 @@ impl Request {
             Self::FlowBatch { items, .. } => items.len(),
             Self::RunSteps { items, .. } => items.len(),
             Self::ValueRead { refs, .. } => refs.len(),
-            Self::Replay { changes, .. } => changes.len(),
+            Self::Replay { items, .. } => items.len(),
             _ => 1,
         };
         items.max(1)

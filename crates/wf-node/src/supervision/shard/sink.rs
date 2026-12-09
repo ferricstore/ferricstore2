@@ -66,65 +66,42 @@ fn append(log: &GroupLog, logged: Vec<Logged>, max_bytes: usize, previous: u64) 
     Some(sequence)
 }
 
-/// Appends a flat packed raw round via `GroupLog::append_packed_batch`,
-/// passing the single buffer directly when it fits one block and splitting
-/// cleanly across chunks otherwise.
-fn append_packed(
-    log: &GroupLog,
-    bytes: Vec<u8>,
-    lengths: Vec<u32>,
-    max_bytes: usize,
-    previous: u64,
-) -> Option<u64> {
-    if lengths.is_empty() {
+/// Appends an already length-framed raw round (`[u32_be len][record]...`) via
+/// `GroupLog::append_framed_batch`, passing the single buffer directly when it
+/// fits one block and splitting cleanly on record boundaries otherwise.
+fn append_framed(log: &GroupLog, bytes: Vec<u8>, max_bytes: usize, previous: u64) -> Option<u64> {
+    if bytes.is_empty() {
         return Some(previous);
     }
-    let framed = bytes.len().saturating_add(lengths.len().saturating_mul(4));
-    if framed <= max_bytes {
-        return log.append_packed_batch(bytes, lengths).ok();
+    if bytes.len() <= max_bytes {
+        return log.append_framed_batch(bytes).ok();
     }
     let mut sequence = previous;
-    let mut cursor = bytes.as_slice();
-    let mut chunk_bytes = Vec::new();
-    let mut chunk_lens = Vec::new();
-    let mut chunk_framed = 0_usize;
-    for len in lengths {
-        let len_usize = usize::try_from(len).ok()?;
-        let (record, rest) = cursor.split_at_checked(len_usize)?;
-        cursor = rest;
-        let size = len_usize.saturating_add(4);
-        if !chunk_lens.is_empty() && chunk_framed.saturating_add(size) > max_bytes {
-            sequence = log
-                .append_packed_batch(
-                    std::mem::take(&mut chunk_bytes),
-                    std::mem::take(&mut chunk_lens),
-                )
-                .ok()?;
-            chunk_framed = 0;
+    let mut rest = bytes.as_slice();
+    let mut chunk_start = 0_usize;
+    let mut pos = 0_usize;
+    while let Some((prefix, tail)) = rest.split_first_chunk::<4>() {
+        let len = usize::try_from(u32::from_be_bytes(*prefix)).ok()?;
+        let (_, after) = tail.split_at_checked(len)?;
+        let entry_size = len.checked_add(4)?;
+        if pos > chunk_start
+            && pos.saturating_sub(chunk_start).saturating_add(entry_size) > max_bytes
+        {
+            let slice = bytes.get(chunk_start..pos)?;
+            sequence = log.append_framed_batch(slice.to_vec()).ok()?;
+            chunk_start = pos;
         }
-        chunk_bytes.extend_from_slice(record);
-        chunk_lens.push(len);
-        chunk_framed = chunk_framed.saturating_add(size);
+        pos = pos.checked_add(entry_size)?;
+        rest = after;
     }
-    if !chunk_lens.is_empty() {
-        sequence = log.append_packed_batch(chunk_bytes, chunk_lens).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    if pos > chunk_start {
+        let slice = bytes.get(chunk_start..pos)?;
+        sequence = log.append_framed_batch(slice.to_vec()).ok()?;
     }
     Some(sequence)
-}
-
-/// Encodes a packed raw round into one proposal body (`[u32 len][record]...`).
-fn proposal_packed(bytes: &[u8], lengths: &[u32]) -> Option<Vec<u8>> {
-    let size = bytes.len().checked_add(lengths.len().checked_mul(4)?)?;
-    let mut body = Vec::with_capacity(size);
-    let mut cursor = bytes;
-    for &len in lengths {
-        let len_usize = usize::try_from(len).ok()?;
-        let (record, rest) = cursor.split_at_checked(len_usize)?;
-        cursor = rest;
-        body.extend_from_slice(&len.to_be_bytes());
-        body.extend_from_slice(record);
-    }
-    Some(body)
 }
 
 /// A round's records as one proposal: each a `u32` length and its bytes;
@@ -184,15 +161,20 @@ pub(crate) fn records(body: &[u8]) -> Option<Vec<Vec<u8>>> {
     record_slices(body).map(|slices| slices.into_iter().map(<[u8]>::to_vec).collect())
 }
 
-/// Encodes a round's changes into one proposal body (`[u32 len][record]...`).
-fn round_proposal(round: &RoundLog) -> Option<Vec<u8>> {
-    if !round.other.is_empty() {
-        return proposal(&round.other);
+fn take_group_round(proposer: &OnceLock<Proposer>, round: RoundLog) -> Option<Pending> {
+    let body = if round.other.is_empty() {
+        round.raw_bytes
+    } else {
+        proposal(&round.other)?
+    };
+    if body.is_empty() {
+        return Some(Pending::Prepared(None));
     }
-    if round.raw_lens.is_empty() {
-        return Some(Vec::new());
+    if let Some(proposer) = proposer.get() {
+        Some(Pending::Prepared(Some(proposer.prepare(&[&body]))))
+    } else {
+        Some(Pending::Proposed(body))
     }
-    proposal_packed(&round.raw_bytes, &round.raw_lens)
 }
 
 impl Sink {
@@ -206,29 +188,13 @@ impl Sink {
                 ..
             } => {
                 if round.other.is_empty() {
-                    append_packed(
-                        log,
-                        round.raw_bytes,
-                        round.raw_lens,
-                        *max_append_bytes,
-                        previous,
-                    )
-                    .map(Pending::Appended)
+                    append_framed(log, round.raw_bytes, *max_append_bytes, previous)
+                        .map(Pending::Appended)
                 } else {
                     append(log, round.other, *max_append_bytes, previous).map(Pending::Appended)
                 }
             }
-            Self::Group { proposer, .. } => {
-                let body = round_proposal(&round)?;
-                if body.is_empty() {
-                    return Some(Pending::Prepared(None));
-                }
-                if let Some(proposer) = proposer.get() {
-                    Some(Pending::Prepared(Some(proposer.prepare(&[&body]))))
-                } else {
-                    Some(Pending::Proposed(body))
-                }
-            }
+            Self::Group { proposer, .. } => take_group_round(proposer, round),
         }
     }
 

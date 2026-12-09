@@ -43,8 +43,18 @@ impl Notifier {
 }
 
 fn run(log: &GroupLog, waits: &Receiver<(u64, Durable)>) {
+    let mut durable_up_to: u64 = 0;
     while let Ok((sequence, done)) = waits.recv() {
-        done(log.wait_durable(sequence));
+        let outcome = if sequence <= durable_up_to {
+            Ok(())
+        } else {
+            let outcome = log.wait_durable(sequence);
+            if outcome.is_ok() {
+                durable_up_to = log.durable_through().max(sequence);
+            }
+            outcome
+        };
+        done(outcome);
     }
 }
 

@@ -27,6 +27,7 @@ const GOVERNANCE: u8 = 11;
 const RUN: u8 = 12;
 
 mod out;
+pub(crate) mod peek;
 mod raw;
 mod shared;
 mod stored;

@@ -79,6 +79,19 @@ impl PackedCompleteItems {
 /// Called once with the request's result after it is durable.
 pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
 
+/// One shard's slice of committed Raft proposals to replay on a follower:
+/// moves `Logged::decode` off the single Raft apply thread onto shards in
+/// parallel and eliminates cross-thread frees of decoded `Vec<u8>`s.
+pub(crate) enum ReplayItem {
+    /// A whole framed proposal (`[u32_be len][record]...`) whose records all
+    /// belong to this shard.
+    WholeProposal(Arc<[u8]>),
+    /// A single raw record byte range `[start..end]` inside a shared proposal.
+    RawSlice(Arc<[u8]>, usize, usize),
+    /// A multi-shard or special change already decoded and routed (`Expire`/`Group`/`Run`).
+    Decoded(Logged),
+}
+
 /// Work for one shard.
 pub(crate) enum Request {
     /// Create Flows of one type and state; items keep their request position.
@@ -202,9 +215,10 @@ pub(crate) enum Request {
         partition: Partition,
         done: Done<Term>,
     },
-    /// A follower applies the leader's committed changes (ADR-018).
+    /// A follower decodes and applies the leader's committed proposals in
+    /// parallel on shard threads (ADR-018).
     Replay {
-        changes: Vec<Logged>,
+        items: Vec<ReplayItem>,
         done: Done<()>,
     },
     /// The shard serves as the leader's, with shard 0's policies.

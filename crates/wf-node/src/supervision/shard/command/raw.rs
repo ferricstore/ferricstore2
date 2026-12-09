@@ -1,7 +1,8 @@
-//! Direct exact-size encoders and flat round log buffer for fast-path
-//! Create/Claim/Complete log records (ADR-032), avoiding intermediate
-//! [`super::Logged`] structs and per-Flow `Vec<u8>` allocations on live shard
-//! rounds.
+//! Direct exact-size encoders and inline length-framed flat round log buffer
+//! (`[u32_be len][record_bytes]...`) for fast-path Create/Claim/Complete log
+//! records (ADR-032), matching both `GroupLog` v3 block payloads and Raft
+//! proposal bodies without intermediate [`super::Logged`] structs, `raw_lens`
+//! vectors, or per-record copies.
 
 use wf_application::commands::queue::Partition;
 
@@ -9,14 +10,22 @@ use super::{
     CLAIM, COMPLETE, CREATE, Logged, RECLAIM, Reader, bin, head, optional_bin, optional_u64,
 };
 
+fn begin_record(out: &mut Vec<u8>, framed: bool, size: usize) -> Option<usize> {
+    let size_u32 = u32::try_from(size).ok()?;
+    let start = out.len();
+    out.reserve(if framed { size.checked_add(4)? } else { size });
+    if framed {
+        out.extend_from_slice(&size_u32.to_be_bytes());
+    }
+    Some(start)
+}
+
 fn write_create_raw(
-    out: &mut Vec<u8>,
-    now: u64,
-    partition: &Partition,
-    id: &[u8],
+    (out, framed): (&mut Vec<u8>, bool),
+    (now, partition, id): (u64, &Partition, &[u8]),
     (flow_type, state, run_at, priority): (&[u8], &[u8], Option<u64>, u8),
     payload: Option<&[u8]>,
-) -> Option<u32> {
+) -> Option<()> {
     let part = partition.name();
     let opt_run = if run_at.is_some() { 9_usize } else { 1 };
     let opt_payload = match payload {
@@ -30,9 +39,7 @@ fn write_create_raw(
         .checked_add(state.len())?
         .checked_add(opt_run)?
         .checked_add(opt_payload)?;
-    let size_u32 = u32::try_from(size).ok()?;
-    let start = out.len();
-    out.reserve(size);
+    let start = begin_record(out, framed, size)?;
     out.push(CREATE);
     if head(out, now, partition, id).is_none()
         || bin(out, flow_type).is_none()
@@ -47,18 +54,16 @@ fn write_create_raw(
         return None;
     }
     out.push(priority);
-    Some(size_u32)
+    Some(())
 }
 
 fn write_claim_raw(
-    out: &mut Vec<u8>,
-    now: u64,
-    partition: &Partition,
-    id: &[u8],
+    (out, framed): (&mut Vec<u8>, bool),
+    (now, partition, id): (u64, &Partition, &[u8]),
     (expected_state, worker, token): (&[u8], &[u8], &[u8]),
     lease_ms: u64,
     reclaim: bool,
-) -> Option<u32> {
+) -> Option<()> {
     let part = partition.name();
     let size = 37_usize
         .checked_add(part.len())?
@@ -66,9 +71,7 @@ fn write_claim_raw(
         .checked_add(expected_state.len())?
         .checked_add(worker.len())?
         .checked_add(token.len())?;
-    let size_u32 = u32::try_from(size).ok()?;
-    let start = out.len();
-    out.reserve(size);
+    let start = begin_record(out, framed, size)?;
     out.push(if reclaim { RECLAIM } else { CLAIM });
     if head(out, now, partition, id).is_none()
         || bin(out, expected_state).is_none()
@@ -79,18 +82,16 @@ fn write_claim_raw(
         return None;
     }
     out.extend_from_slice(&lease_ms.to_be_bytes());
-    Some(size_u32)
+    Some(())
 }
 
 fn write_complete_raw(
-    out: &mut Vec<u8>,
-    now: u64,
-    partition: &Partition,
-    id: &[u8],
+    (out, framed): (&mut Vec<u8>, bool),
+    (now, partition, id): (u64, &Partition, &[u8]),
     token: &[u8],
     fence: u64,
     result: Option<&[u8]>,
-) -> Option<u32> {
+) -> Option<()> {
     let part = partition.name();
     let opt_result = match result {
         None => 1_usize,
@@ -101,9 +102,7 @@ fn write_complete_raw(
         .checked_add(id.len())?
         .checked_add(token.len())?
         .checked_add(opt_result)?;
-    let size_u32 = u32::try_from(size).ok()?;
-    let start = out.len();
-    out.reserve(size);
+    let start = begin_record(out, framed, size)?;
     out.push(COMPLETE);
     if head(out, now, partition, id).is_none() || bin(out, token).is_none() {
         out.truncate(start);
@@ -114,7 +113,7 @@ fn write_complete_raw(
         out.truncate(start);
         return None;
     }
-    Some(size_u32)
+    Some(())
 }
 
 /// Encodes a fast-path `Create` log record directly into an exact-size buffer.
@@ -126,7 +125,7 @@ pub(crate) fn encode_create_raw(
     payload: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    write_create_raw(&mut out, now, partition, id, shape, payload)?;
+    write_create_raw((&mut out, false), (now, partition, id), shape, payload)?;
     Some(out)
 }
 
@@ -140,7 +139,13 @@ pub(crate) fn encode_claim_raw(
     reclaim: bool,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    write_claim_raw(&mut out, now, partition, id, fields, lease_ms, reclaim)?;
+    write_claim_raw(
+        (&mut out, false),
+        (now, partition, id),
+        fields,
+        lease_ms,
+        reclaim,
+    )?;
     Some(out)
 }
 
@@ -154,7 +159,13 @@ pub(crate) fn encode_complete_raw(
     result: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    write_complete_raw(&mut out, now, partition, id, token, fence, result)?;
+    write_complete_raw(
+        (&mut out, false),
+        (now, partition, id),
+        token,
+        fence,
+        result,
+    )?;
     Some(out)
 }
 
@@ -184,29 +195,28 @@ pub(crate) fn raw_create_arrival(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u8)>
 }
 
 /// Accumulated WAL records for one shard round: pure fast-path rounds pack
-/// every record into a single contiguous byte buffer (`raw_bytes` + `raw_lens`)
-/// for `GroupLog::append_packed_batch`, while mixed rounds flush to `other` to
-/// preserve exact in-round ordering.
+/// every record directly as `[u32_be len][record_bytes]...` in `raw_bytes`
+/// for `GroupLog::append_framed_batch` and zero-copy Raft proposals, while
+/// mixed rounds flush to `other` to preserve exact in-round ordering.
 #[derive(Default)]
 pub(crate) struct RoundLog {
     pub(crate) raw_bytes: Vec<u8>,
-    pub(crate) raw_lens: Vec<u32>,
+    pub(crate) raw_count: usize,
     pub(crate) raw_has_create: bool,
     pub(crate) other: Vec<Logged>,
 }
 
 impl RoundLog {
-    /// Pre-sizes the packed raw slab buffers when empty and no non-raw record
+    /// Pre-sizes the framed raw slab buffer when empty and no non-raw record
     /// has been logged yet in this round.
-    pub(crate) fn reserve_raw(&mut self, bytes: usize, lens: usize) {
+    pub(crate) fn reserve_raw(&mut self, bytes: usize) {
         if self.other.is_empty() && self.raw_bytes.capacity() == 0 {
             self.raw_bytes.reserve(bytes);
-            self.raw_lens.reserve(lens);
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.raw_lens.is_empty() && self.other.is_empty()
+        self.raw_count == 0 && self.other.is_empty()
     }
 
     /// Resets the buffer for the next round, keeping modest capacities warm.
@@ -215,10 +225,7 @@ impl RoundLog {
         if self.raw_bytes.capacity() > 65_536 {
             self.raw_bytes.shrink_to(8_192);
         }
-        self.raw_lens.clear();
-        if self.raw_lens.capacity() > 4_096 {
-            self.raw_lens.shrink_to(256);
-        }
+        self.raw_count = 0;
         self.raw_has_create = false;
         self.other.clear();
         if self.other.capacity() > 4_096 {
@@ -227,26 +234,26 @@ impl RoundLog {
     }
 
     fn flush_raw_to_other(&mut self) {
-        if self.raw_lens.is_empty() {
+        if self.raw_count == 0 {
             return;
         }
         let mut cursor = self.raw_bytes.as_slice();
-        for &len in &self.raw_lens {
-            let Ok(len) = usize::try_from(len) else {
+        while let Some((prefix, tail)) = cursor.split_first_chunk::<4>() {
+            let Ok(len) = usize::try_from(u32::from_be_bytes(*prefix)) else {
                 break;
             };
-            let Some((record, rest)) = cursor.split_at_checked(len) else {
+            let Some((record, rest)) = tail.split_at_checked(len) else {
                 break;
             };
             self.other.push(Logged::Raw(record.to_vec()));
             cursor = rest;
         }
         self.raw_bytes.clear();
-        self.raw_lens.clear();
+        self.raw_count = 0;
         self.raw_has_create = false;
     }
 
-    /// Appends a [`Logged`] change, packing raw records into the contiguous
+    /// Appends a [`Logged`] change, framing raw records into the contiguous
     /// slab while no non-raw change has appeared in this round.
     pub(crate) fn push(&mut self, change: Logged) {
         if self.other.is_empty()
@@ -256,8 +263,10 @@ impl RoundLog {
             if raw_is_create(bytes) {
                 self.raw_has_create = true;
             }
+            self.raw_bytes.reserve(bytes.len().saturating_add(4));
+            self.raw_bytes.extend_from_slice(&len.to_be_bytes());
             self.raw_bytes.extend_from_slice(bytes);
-            self.raw_lens.push(len);
+            self.raw_count = self.raw_count.saturating_add(1);
             return;
         }
         self.flush_raw_to_other();
@@ -270,7 +279,7 @@ impl RoundLog {
         }
     }
 
-    /// Encodes a fast-path `Create` directly into this round's flat slab.
+    /// Encodes a fast-path `Create` directly into this round's framed slab.
     pub(crate) fn push_create_raw(
         &mut self,
         now: u64,
@@ -280,10 +289,14 @@ impl RoundLog {
         payload: Option<&[u8]>,
     ) {
         if self.other.is_empty() {
-            if let Some(len) =
-                write_create_raw(&mut self.raw_bytes, now, partition, id, shape, payload)
-            {
-                self.raw_lens.push(len);
+            let wrote = write_create_raw(
+                (&mut self.raw_bytes, true),
+                (now, partition, id),
+                shape,
+                payload,
+            );
+            if wrote.is_some() {
+                self.raw_count = self.raw_count.saturating_add(1);
                 self.raw_has_create = true;
             }
             return;
@@ -293,7 +306,7 @@ impl RoundLog {
         }
     }
 
-    /// Encodes a fast-path `Claim`/`Reclaim` directly into this round's flat slab.
+    /// Encodes a fast-path `Claim`/`Reclaim` directly into this round's framed slab.
     pub(crate) fn push_claim_raw(
         &mut self,
         now: u64,
@@ -304,16 +317,15 @@ impl RoundLog {
         reclaim: bool,
     ) {
         if self.other.is_empty() {
-            if let Some(len) = write_claim_raw(
-                &mut self.raw_bytes,
-                now,
-                partition,
-                id,
+            let wrote = write_claim_raw(
+                (&mut self.raw_bytes, true),
+                (now, partition, id),
                 fields,
                 lease_ms,
                 reclaim,
-            ) {
-                self.raw_lens.push(len);
+            );
+            if wrote.is_some() {
+                self.raw_count = self.raw_count.saturating_add(1);
             }
             return;
         }
@@ -322,7 +334,7 @@ impl RoundLog {
         }
     }
 
-    /// Encodes a fast-path `Complete` directly into this round's flat slab.
+    /// Encodes a fast-path `Complete` directly into this round's framed slab.
     pub(crate) fn push_complete_raw(
         &mut self,
         now: u64,
@@ -333,16 +345,15 @@ impl RoundLog {
         result: Option<&[u8]>,
     ) {
         if self.other.is_empty() {
-            if let Some(len) = write_complete_raw(
-                &mut self.raw_bytes,
-                now,
-                partition,
-                id,
+            let wrote = write_complete_raw(
+                (&mut self.raw_bytes, true),
+                (now, partition, id),
                 token,
                 fence,
                 result,
-            ) {
-                self.raw_lens.push(len);
+            );
+            if wrote.is_some() {
+                self.raw_count = self.raw_count.saturating_add(1);
             }
             return;
         }
@@ -361,12 +372,13 @@ impl RoundLog {
             })
     }
 
-    /// Iterates borrowed slices of all packed raw records in this round.
+    /// Iterates borrowed slices of all framed raw records in this round.
     pub(crate) fn raw_slices(&self) -> impl Iterator<Item = &[u8]> {
         let mut cursor = self.raw_bytes.as_slice();
-        self.raw_lens.iter().filter_map(move |&len| {
-            let len = usize::try_from(len).ok()?;
-            let (slice, rest) = cursor.split_at_checked(len)?;
+        std::iter::from_fn(move || {
+            let (prefix, tail) = cursor.split_first_chunk::<4>()?;
+            let len = usize::try_from(u32::from_be_bytes(*prefix)).ok()?;
+            let (slice, rest) = tail.split_at_checked(len)?;
             cursor = rest;
             Some(slice)
         })

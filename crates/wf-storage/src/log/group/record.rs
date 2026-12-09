@@ -20,6 +20,9 @@ pub(super) enum RawBatch {
     /// One flat buffer of concatenated records plus each record's byte length
     /// (`GroupLog::append_packed_batch`).
     Packed { bytes: Vec<u8>, lengths: Vec<u32> },
+    /// One flat buffer of already length-framed records (`[u32_be len][rec]...`,
+    /// `GroupLog::append_framed_batch`), matching block payload layout directly.
+    Framed(Vec<u8>),
     /// Fixed-prefix + shared-body records (`EntryLog::append`).
     Prefixed(Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>),
 }
@@ -28,6 +31,7 @@ pub(super) enum RawBatch {
 pub(super) enum BatchKind {
     Owned(Vec<Vec<u8>>),
     Packed { bytes: Vec<u8>, lengths: Vec<u32> },
+    Framed(Vec<u8>),
     Prefixed(Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>),
 }
 
@@ -71,6 +75,11 @@ impl RawBatch {
                     count,
                     in_place,
                 )
+            }
+            Self::Framed(bytes) => {
+                let (count, in_place) = validate_framed(&bytes, max_record_bytes, max_block_bytes)?;
+                let payload = bytes.len();
+                (BatchKind::Framed(bytes), payload, count, in_place)
             }
             Self::Prefixed(records) => {
                 let (payload, in_place) =
@@ -157,6 +166,41 @@ fn validate_packed(
     Ok((payload, has_in_place))
 }
 
+fn validate_framed(
+    bytes: &[u8],
+    max_record_bytes: usize,
+    max_block_bytes: usize,
+) -> Result<(usize, bool), GroupLogError> {
+    if bytes.is_empty() {
+        return Err(GroupLogError::EmptyBatch);
+    }
+    if bytes
+        .len()
+        .checked_add(BLOCK_HEADER_BYTES)
+        .is_none_or(|block_bytes| block_bytes > max_block_bytes)
+    {
+        return Err(GroupLogError::TooLarge);
+    }
+    let mut cursor = bytes;
+    let mut count = 0_usize;
+    let mut has_in_place = false;
+    while let Some((prefix, rest)) = cursor.split_first_chunk::<RECORD_PREFIX_BYTES>() {
+        let len =
+            usize::try_from(u32::from_be_bytes(*prefix)).map_err(|_| GroupLogError::TooLarge)?;
+        if len > max_record_bytes {
+            return Err(GroupLogError::TooLarge);
+        }
+        let (_, after) = rest.split_at_checked(len).ok_or(GroupLogError::TooLarge)?;
+        has_in_place |= len >= IN_PLACE_BYTES;
+        count = count.checked_add(1).ok_or(GroupLogError::TooLarge)?;
+        cursor = after;
+    }
+    if !cursor.is_empty() || count == 0 {
+        return Err(GroupLogError::TooLarge);
+    }
+    Ok((count, has_in_place))
+}
+
 fn validate_prefixed(
     records: &[([u8; PREFIX_BYTES], Arc<[u8]>)],
     max_record_bytes: usize,
@@ -209,6 +253,7 @@ impl Batch {
             BatchKind::Packed { lengths, .. } => lengths.iter().fold(0_usize, |total, &len| {
                 add_copied(total, usize::try_from(len).unwrap_or(usize::MAX), 0)
             }),
+            BatchKind::Framed(bytes) => framed_copied_bytes(bytes),
             BatchKind::Prefixed(records) => {
                 records.iter().fold(0_usize, |total, (prefix, body)| {
                     add_copied(total, prefix.len().saturating_add(body.len()), prefix.len())
@@ -221,6 +266,19 @@ impl Batch {
     pub(super) fn single_fits(record_bytes: usize, max_block_bytes: usize) -> Option<bool> {
         block::batch_fits([record_bytes], max_block_bytes)
     }
+}
+
+fn framed_copied_bytes(mut cursor: &[u8]) -> usize {
+    let mut total = 0_usize;
+    while let Some((prefix, rest)) = cursor.split_first_chunk::<RECORD_PREFIX_BYTES>() {
+        let len = usize::try_from(u32::from_be_bytes(*prefix)).unwrap_or(usize::MAX);
+        let Some((_, after)) = rest.split_at_checked(len) else {
+            break;
+        };
+        total = add_copied(total, len, 0);
+        cursor = after;
+    }
+    total
 }
 
 const fn add_copied(total: usize, len: usize, in_place_prefix: usize) -> usize {

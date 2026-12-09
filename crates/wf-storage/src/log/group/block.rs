@@ -17,8 +17,10 @@
 use super::GroupLogError;
 use super::record::{Batch, BatchKind};
 
+mod decode;
 mod pieces;
 
+pub(super) use decode::{Scanned, read, scan};
 use pieces::{BlockPlan, Builder};
 pub(super) use pieces::{Encoded, IN_PLACE_BYTES, Scratch};
 
@@ -142,14 +144,6 @@ pub(super) fn block_size(header: &[u8]) -> Option<usize> {
 /// The bytes of a block header.
 pub(super) const BLOCK_HEADER_BYTES: usize = HEADER_BYTES;
 
-/// The records of the whole valid block `bytes`; `None` when it is not one.
-pub(super) fn read(bytes: &[u8], max_block_bytes: usize) -> Option<Vec<Vec<u8>>> {
-    match block(bytes, max_block_bytes) {
-        Ok((records, size, _)) if size == bytes.len() => Some(records),
-        _ => None,
-    }
-}
-
 fn push_slice<'rec>(
     slice: &'rec [u8],
     write: &mut Builder<'_, 'rec>,
@@ -203,6 +197,17 @@ fn push_batch<'rec>(
             for &len in lengths {
                 let size = usize::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
                 let (record, after) = rest.split_at_checked(size).ok_or(GroupLogError::TooLarge)?;
+                push_slice(record, write, hasher, unhashed)?;
+                rest = after;
+            }
+        }
+        BatchKind::Framed(bytes) if !batch.has_in_place => write.buffer.extend_from_slice(bytes),
+        BatchKind::Framed(bytes) => {
+            let mut rest = bytes.as_slice();
+            while let Some((prefix, tail)) = rest.split_first_chunk::<RECORD_PREFIX_BYTES>() {
+                let size = usize::try_from(u32::from_be_bytes(*prefix))
+                    .map_err(|_| GroupLogError::TooLarge)?;
+                let (record, after) = tail.split_at_checked(size).ok_or(GroupLogError::TooLarge)?;
                 push_slice(record, write, hasher, unhashed)?;
                 rest = after;
             }
@@ -272,118 +277,82 @@ fn push_block<'rec>(
     Ok(())
 }
 
-fn crc(fields: &[u8], payload: &[u8]) -> u32 {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(fields);
-    hasher.update(payload);
-    hasher.finalize()
-}
+#[cfg(test)]
+mod tests {
+    use std::io;
 
-/// Every complete block's records, where each one is (its block's offset
-/// and its index in the block), and the length of the valid prefix.
-pub(super) type Scanned = (Vec<Vec<u8>>, Vec<Placed>, usize);
+    use super::super::record::RawBatch;
+    use super::super::storage::SegmentWriter;
+    use super::{IN_PLACE_BYTES, Scratch, encode_into};
 
-/// Recovers every complete block from `bytes`, one segment; the bytes
-/// after the valid prefix are a torn tail: the rest of the last write,
-/// whose blocks reach the disk in any order, and space set aside after it.
-///
-/// # Errors
-/// The offset of a damaged block that precedes a block of a later write,
-/// or of a whole block in another format version.
-pub(super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<Scanned, usize> {
-    let mut records = Vec::new();
-    let mut placed = Vec::new();
-    let mut offset = 0_usize;
-    while let Some(rest) = bytes.get(offset..).filter(|rest| !rest.is_empty()) {
-        let (block_records, size) = match parse(rest, max_block_bytes) {
-            Parsed::Block(block_records, size, _) => (block_records, size),
-            Parsed::Foreign => return Err(offset),
-            Parsed::Invalid => {
-                if later_write(rest, offset, max_block_bytes) {
-                    return Err(offset);
-                }
-                return Ok((records, placed, offset));
-            }
-        };
-        for index in 0..block_records.len() {
-            placed.push((offset, u32::try_from(index).map_err(|_| offset)?));
+    #[derive(Default)]
+    struct Capture(Vec<u8>);
+
+    impl SegmentWriter for Capture {
+        fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
         }
-        records.extend(block_records);
-        offset = offset.checked_add(size).ok_or(offset)?;
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn seal(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
-    Ok((records, placed, offset))
-}
 
-fn later_write(rest: &[u8], at: usize, max_block_bytes: usize) -> bool {
-    let at = u64::try_from(at).unwrap_or(u64::MAX);
-    rest.windows(MAGIC.len())
-        .enumerate()
-        .skip(1)
-        .filter(|(_, window)| *window == MAGIC)
-        .any(|(start, _)| {
-            rest.get(start..).is_some_and(|block| {
-                matches!(
-                    parse(block, max_block_bytes),
-                    Parsed::Block(_, _, write_start) if write_start > at
-                )
-            })
-        })
-}
+    fn frame(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for rec in records {
+            let len = u32::try_from(rec.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(rec);
+        }
+        out
+    }
 
-enum Parsed {
-    Block(Vec<Vec<u8>>, usize, u64),
-    Foreign,
-    Invalid,
-}
-
-fn parse(bytes: &[u8], max_block_bytes: usize) -> Parsed {
-    match block(bytes, max_block_bytes) {
-        Ok((records, size, write_start)) => Parsed::Block(records, size, write_start),
-        Err(foreign) if foreign => Parsed::Foreign,
-        Err(_) => Parsed::Invalid,
+    #[test]
+    fn framed_batch_is_byte_identical_to_owned_batch_short_and_in_place() -> Result<(), String> {
+        let limits = (1024 * 1024, 4 * 1024 * 1024);
+        let cases = [
+            vec![b"alpha".to_vec(), b"".to_vec(), b"beta-gamma".to_vec()],
+            vec![
+                b"head".to_vec(),
+                vec![0xAB; IN_PLACE_BYTES + 17],
+                b"tail".to_vec(),
+            ],
+        ];
+        for (idx, records) in cases.into_iter().enumerate() {
+            let owned = [RawBatch::Owned(records.clone())
+                .validate(limits.0, limits.1)
+                .map_err(|e| format!("owned {idx}: {e}"))?];
+            let framed = [RawBatch::Framed(frame(&records))
+                .validate(limits.0, limits.1)
+                .map_err(|e| format!("framed {idx}: {e}"))?];
+            let mut s1 = Scratch::default();
+            let mut s2 = Scratch::default();
+            let e1 = encode_into(&owned, limits.1, 128, &mut s1).map_err(|e| e.to_string())?;
+            let e2 = encode_into(&framed, limits.1, 128, &mut s2).map_err(|e| e.to_string())?;
+            let (mut c1, mut c2) = (Capture::default(), Capture::default());
+            e1.write_to(&mut c1).map_err(|e| e.to_string())?;
+            e2.write_to(&mut c2).map_err(|e| e.to_string())?;
+            assert_eq!(c1.0, c2.0);
+        }
+        assert!(
+            RawBatch::Framed(Vec::new())
+                .validate(limits.0, limits.1)
+                .is_err()
+        );
+        assert!(
+            RawBatch::Framed(vec![0, 0, 0, 5, 1, 2])
+                .validate(limits.0, limits.1)
+                .is_err()
+        );
+        assert!(
+            RawBatch::Framed(vec![0, 0, 0, 1, 9, 9])
+                .validate(limits.0, limits.1)
+                .is_err()
+        );
+        Ok(())
     }
-}
-
-fn block(bytes: &[u8], max_block_bytes: usize) -> Result<(Vec<Vec<u8>>, usize, u64), bool> {
-    let (fields, rest) = bytes.split_at_checked(FIELDS_BYTES).ok_or(false)?;
-    let (magic, after) = fields.split_first_chunk::<4>().ok_or(false)?;
-    let (&[version, r0, r1, r2], after) = after.split_first_chunk::<4>().ok_or(false)?;
-    let (length, after) = after.split_first_chunk::<4>().ok_or(false)?;
-    let (count, after) = after.split_first_chunk::<4>().ok_or(false)?;
-    let (write_start, _) = after.split_first_chunk::<8>().ok_or(false)?;
-    if *magic != MAGIC || [r0, r1, r2] != [0, 0, 0] {
-        return Err(false);
-    }
-    let payload_length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| false)?;
-    if version != VERSION {
-        return Err(true);
-    }
-    let (stored, rest) = rest.split_at_checked(CHECKSUM_BYTES).ok_or(false)?;
-    let size = HEADER_BYTES.checked_add(payload_length).ok_or(false)?;
-    if size > max_block_bytes {
-        return Err(false);
-    }
-    let payload = rest.get(..payload_length).ok_or(false)?;
-    let mut expected = [0_u8; CHECKSUM_BYTES];
-    for (slot, byte) in expected.iter_mut().zip(crc(fields, payload).to_be_bytes()) {
-        *slot = byte;
-    }
-    if expected != *stored {
-        return Err(false);
-    }
-    let count = usize::try_from(u32::from_be_bytes(*count)).map_err(|_| false)?;
-    let records = records(payload, count).ok_or(false)?;
-    Ok((records, size, u64::from_be_bytes(*write_start)))
-}
-
-fn records(mut payload: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
-    let mut records = Vec::with_capacity(count.min(payload.len()));
-    for _ in 0..count {
-        let (prefix, rest) = payload.split_at_checked(RECORD_PREFIX_BYTES)?;
-        let length = usize::try_from(u32::from_be_bytes(prefix.try_into().ok()?)).ok()?;
-        let (record, rest) = rest.split_at_checked(length)?;
-        records.push(record.to_vec());
-        payload = rest;
-    }
-    payload.is_empty().then_some(records)
 }

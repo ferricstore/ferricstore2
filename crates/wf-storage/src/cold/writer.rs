@@ -33,6 +33,11 @@ impl ColdWriter {
             .saturating_add(u64::try_from(self.buffer.len()).unwrap_or(u64::MAX))
     }
 
+    /// Reserves space in the internal staging buffer for upcoming appends.
+    pub(super) fn reserve(&mut self, additional: usize) {
+        self.buffer.reserve(additional);
+    }
+
     /// Appends one image to the writer's buffer; readable after the next
     /// [`Self::flush`], durable after the next [`Self::sync`].
     ///
