@@ -105,7 +105,7 @@ jobs:
         run: cargo build --release --locked --bin ferricstore2 --target ${{ matrix.target }}
       - name: Start the binary once
         if: matrix.native
-        run: bash scripts/release-smoke.sh target/${{ matrix.target }}/release/ferricstore2
+        run: bash scripts/release-smoke.sh target/${{ matrix.target }}/release/ferricstore2 "${TAG#v}"
       - name: Package
         id: package
         run: |
