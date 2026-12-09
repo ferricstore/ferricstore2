@@ -5,7 +5,7 @@
 //! runs of type `<type>#fork:<group>:<arm>` in the group's partition
 //! `__flow_fork__:<group>`, so claims, stats and lists of the source type
 //! never see them; a claim naming `fork_group` and `fork_arm` takes one arm
-//! ([`claim_lane`]). The node reads the event on the source's shard
+//! (`claim_lane`). The node reads the event on the source's shard
 //! ([`Command::Fork`] answers a [`Seed`]), copies the source type's policy
 //! to the fork type when the two differ, then creates the missing runs on
 //! the group's shard ([`Command::Create`]). Every value is copied, so
