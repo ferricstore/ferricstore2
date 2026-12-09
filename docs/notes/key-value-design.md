@@ -3,8 +3,10 @@
 Status: decided 9 Dec. ferricstore2 stays workflow-only (option A):
 the workflow engine is what it offers that others don't. Redis
 compatibility (C, D) is not worth its cost now; it may come later, by its
-own decision. Partition state (B) stays a proposal until an app needs it.
-Nothing here is built. The Redis-string port shipped as v0.2.0 was
+own decision. Partition state (B) is dropped: parent and child runs and a
+run's own data already cover the cases it was meant for (section 11).
+Sections 6 to 9 stay as the record of what it would have been. Nothing
+here is built. The Redis-string port shipped as v0.2.0 was
 withdrawn on 9 Dec (see the review log, "Key-value port withdrawn").
 
 A performance review by Gemini 4 Neon (xhigh, 9 Dec) is folded into
@@ -458,9 +460,20 @@ Decided 9 Dec:
    `claude/kv-strings` is the starting point. Until then, the SDKs'
    key-value calls are refused by name, as now. An app that needs
    key-value runs Redis or Elixir FerricStore beside ferricstore2.
-2. **Partition state (B): not built.** It is the workflow-side answer
-   if an app needs state that changes with its runs, and this note is its
-   design. Building it needs its own go.
+2. **Partition state (B): dropped.** Its example, a realm's pages done
+   rising as each page's run completes, is a parent and its children:
+   - The chapter is a parent run, and each page is a child.
+   - A child's completion updates the parent's group in the same round,
+     all or nothing (`supervision/shard/state/children.rs`). The parent
+     moves on when the group resolves.
+   - Data of one run lives in its payload, result, named values and
+     attributes, which `FLOW.TRANSITION` changes. Data many runs read
+     lives in shared values.
+
+   What is left, a value that unrelated runs change often, has no user,
+   and a parent run usually models it better. A plain lock is left out
+   for the same reason: a one-credit `FLOW.LIMIT` lease already excludes,
+   and its lease frees a crashed holder.
 
 Open:
 
