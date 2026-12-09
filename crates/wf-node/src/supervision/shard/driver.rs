@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::effect::Credit;
@@ -12,7 +13,6 @@ use super::super::waiters::Arrival;
 use super::command::{self, Logged, RoundLog};
 use super::handle::handle;
 use super::image;
-use super::inbox::{RecvStatus, ShardReceiver};
 use super::sink::Pending;
 use super::state::{self, ShardState};
 use super::{Links, Releases, Request, Wakes};
@@ -194,20 +194,39 @@ fn reset_buf<T>(buf: &mut Vec<T>) {
     }
 }
 
+/// Waits up to `IDLE_TICK` for the first request, then drains up to
+/// `MAX_REQUESTS_PER_ROUND`; returns `false` once every sender has dropped.
+fn recv_round(requests: &Receiver<Request>, round: &mut Vec<Request>) -> bool {
+    match requests.recv_timeout(IDLE_TICK) {
+        Ok(first) => {
+            round.push(first);
+            while round.len() < MAX_REQUESTS_PER_ROUND {
+                match requests.try_recv() {
+                    Ok(more) => round.push(more),
+                    Err(_) => break,
+                }
+            }
+            true
+        }
+        Err(RecvTimeoutError::Timeout) => true,
+        Err(RecvTimeoutError::Disconnected) => false,
+    }
+}
+
 /// The shard thread's loop; returns when every sender is gone.
-pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links) {
+pub(crate) fn run(mut state: ShardState, requests: &Receiver<Request>, links: &Links) {
     let mut now = 0;
     let mut sequence = 0;
     let mut failed = false;
     let mut published = Published::from_state(&state);
     let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
     let mut log = RoundLog::default();
-    let mut finishes: Vec<Finish> = Vec::new();
+    let mut last_raw_bytes: usize = 0;
+    let mut last_raw_lens: usize = 0;
     loop {
         reset_buf(&mut round);
-        match requests.recv_batch(&mut round, MAX_REQUESTS_PER_ROUND, IDLE_TICK) {
-            RecvStatus::Batch | RecvStatus::Timeout => {}
-            RecvStatus::Disconnected => break,
+        if !recv_round(requests, &mut round) {
+            break;
         }
         let taken = round.iter().fold(0_usize, |total, request| {
             total.saturating_add(request.weight())
@@ -226,7 +245,17 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
             state.cool();
             continue;
         }
-        reset_buf(&mut finishes);
+        if last_raw_lens > 0 {
+            log.reserve_raw(
+                last_raw_bytes
+                    .saturating_add(last_raw_bytes >> 2)
+                    .clamp(4_096, 262_144),
+                last_raw_lens
+                    .saturating_add(last_raw_lens >> 2)
+                    .clamp(64, 4_096),
+            );
+        }
+        let mut finishes: Vec<Finish> = Vec::with_capacity(round.len().saturating_add(2));
         for request in round.drain(..) {
             if !serving && !request.internal() && !request.reads_only() {
                 request.fail(ServiceError::Reroute);
@@ -262,18 +291,22 @@ pub(crate) fn run(mut state: ShardState, requests: &ShardReceiver, links: &Links
         let pending = if failed {
             None
         } else {
-            links.sink.take_round(std::mem::take(&mut log), sequence)
+            let taken_log = std::mem::take(&mut log);
+            if !taken_log.raw_lens.is_empty() {
+                last_raw_bytes = taken_log.raw_bytes.len();
+                last_raw_lens = taken_log.raw_lens.len();
+            }
+            links.sink.take_round(taken_log, sequence)
         };
         match &pending {
             Some(Pending::Appended(covered)) => sequence = *covered,
             Some(Pending::Proposed(_) | Pending::Prepared(_)) => {}
             None => failed = true,
         }
-        let round_finishes = std::mem::take(&mut finishes);
         match pending {
-            Some(pending) if !failed => links.sink.release(links.index, pending, round_finishes),
+            Some(pending) if !failed => links.sink.release(links.index, pending, finishes),
             _ => {
-                for finish in round_finishes {
+                for finish in finishes {
                     finish.call(Err(ServiceError::Unavailable));
                 }
             }

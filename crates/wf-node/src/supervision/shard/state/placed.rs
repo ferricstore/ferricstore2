@@ -28,7 +28,7 @@ use wf_domain::workflow::{FlowValue, OnDisk, ValueSlot, WorkflowRecord, Workflow
 use wf_storage::cold::{ColdBatch, Location};
 
 use super::cold::Answer;
-use super::records::{Placed, PlacedMut};
+use super::records::Placed;
 use super::{Entry, Key, Map, ShardState, flow_key};
 
 #[cfg(test)]
@@ -214,7 +214,7 @@ impl ShardState {
         let mut images = Vec::new();
         let mut moving = Vec::new();
         while let Some(key) = self.cold.placing.next_due(now) {
-            let Some(Placed::Hot(entry)) = self.records.get(&*key) else {
+            let Some(entry) = self.records.hot_key(&key) else {
                 continue;
             };
             if !stays(&entry.record) {
@@ -273,13 +273,14 @@ impl ShardState {
                 length: location.length,
             };
             let files = Arc::clone(&self.cold.files);
-            let placed = match self.records.get_mut(&*moved.key) {
-                Some(PlacedMut::Hot(entry)) => put_on_disk(entry, (&moved, place), || {
-                    let stored = StoredValue::new((place.file, place.offset, place.length), files);
-                    (Arc::new(stored), defaults.clone())
-                }),
-                _ => false,
+            let make = || {
+                let stored = StoredValue::new((place.file, place.offset, place.length), files);
+                (Arc::new(stored), defaults.clone())
             };
+            let placed = self
+                .records
+                .hot_mut_key(&moved.key)
+                .is_some_and(|entry| put_on_disk(entry, (&moved, place), make));
             if !placed {
                 drop(self.cold.store.release(location.file, 1));
             }

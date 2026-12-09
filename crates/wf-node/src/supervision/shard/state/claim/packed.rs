@@ -132,10 +132,14 @@ impl ShardState {
         if candidates.is_empty() {
             return 0;
         }
-        if claimed.is_empty() {
-            claimed.items.reserve(candidates.len());
-            claimed.data.reserve(candidates.len().saturating_mul(64));
-        }
+        let per_item_fixed = request.worker.len().saturating_add(40);
+        let est_bytes = candidates.iter().fold(0_usize, |acc, (key, _, _, _)| {
+            acc.saturating_add(key.1.len())
+                .saturating_add(key.0.name().len())
+                .saturating_add(per_item_fixed)
+        });
+        claimed.items.reserve(candidates.len());
+        claimed.data.reserve(est_bytes);
         let worker = worker_text(&request.worker);
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;

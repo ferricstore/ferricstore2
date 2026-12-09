@@ -1,23 +1,24 @@
 //! Safe inline byte buffer for short workflow fields (`workflow_type`,
-//! `state`, `run_state`, `LeaseToken`): values up to 30 bytes live inline
+//! `state`, `run_state`, `LeaseToken`): values up to 22 bytes live inline
 //! without heap allocation or cross-thread frees; longer values spill to an
-//! exact-size `Box<[u8]>`.
+//! exact-size `Box<[u8]>`. Total size is 24 bytes (same as `Vec<u8>`, and
+//! `Option<SmallBytes>` stays 24 bytes via enum niche optimization).
 
 use std::fmt;
 use std::ops::Deref;
 
-/// Maximum inline payload length (1B discriminant + 1B len + 30B data = 32B).
-const INLINE_CAP: usize = 30;
+/// Maximum inline payload length (1B discriminant + 1B len + 22B data = 24B).
+const INLINE_CAP: usize = 22;
 
-/// Compact owned bytes, inline up to 30 bytes with zero `unsafe`.
+/// Compact owned bytes, inline up to 22 bytes with zero `unsafe`.
 #[derive(Clone)]
 pub(crate) enum SmallBytes {
     Inline { len: u8, buf: [u8; INLINE_CAP] },
-    Heap(Vec<u8>),
+    Heap(Box<[u8]>),
 }
 
 impl SmallBytes {
-    /// Copies `bytes` inline when `<= 30` bytes, else allocates exact-size.
+    /// Copies `bytes` inline when `<= 22` bytes, else allocates exact-size.
     #[inline]
     pub(crate) fn from_slice(bytes: &[u8]) -> Self {
         if let Some(len) = u8::try_from(bytes.len())
@@ -30,7 +31,7 @@ impl SmallBytes {
             }
             Self::Inline { len, buf }
         } else {
-            Self::Heap(bytes.to_vec())
+            Self::Heap(bytes.to_vec().into_boxed_slice())
         }
     }
 
@@ -41,19 +42,19 @@ impl SmallBytes {
         if bytes.len() <= INLINE_CAP {
             Self::from_slice(&bytes)
         } else {
-            Self::Heap(bytes)
+            Self::Heap(bytes.into_boxed_slice())
         }
     }
 
     /// Moves `bytes` directly without copying, preserving its buffer pointer
-    /// for owner-moving restoration APIs.
+    /// for owner-moving restoration APIs when `len == capacity`.
     #[inline]
-    pub(crate) const fn from_vec_move(bytes: Vec<u8>) -> Self {
-        Self::Heap(bytes)
+    pub(crate) fn from_vec_move(bytes: Vec<u8>) -> Self {
+        Self::Heap(bytes.into_boxed_slice())
     }
 
     /// Replaces the contents with `bytes` in place without heap allocation when
-    /// `bytes.len() <= 30`.
+    /// `bytes.len() <= 22`.
     #[inline]
     pub(crate) fn set_slice(&mut self, bytes: &[u8]) {
         *self = Self::from_slice(bytes);
@@ -140,4 +141,11 @@ impl fmt::Debug for SmallBytes {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_slice().fmt(formatter)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn small_bytes_and_option_stay_24_bytes() {
+    assert_eq!(std::mem::size_of::<SmallBytes>(), 24);
+    assert_eq!(std::mem::size_of::<Option<SmallBytes>>(), 24);
 }

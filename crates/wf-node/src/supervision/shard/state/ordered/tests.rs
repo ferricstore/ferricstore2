@@ -74,7 +74,7 @@ fn reads_as_a_sorted_map_through_any_changes() {
     }
     assert!(same(&ordered, &model));
     assert!(ordered.is_empty());
-    assert_eq!(ordered.chunks.len(), 0);
+    assert_eq!(ordered.chunk_count(), 0);
 }
 
 /// An index growing at its end, as the removal schedule does, fills its
@@ -85,7 +85,7 @@ fn entries_added_at_the_end_fill_whole_chunks() {
     for key in 0..10_000_u64 {
         ordered.insert(key, key);
     }
-    assert_eq!(ordered.chunks.len(), 10_000_usize.div_ceil(CHUNK));
+    assert_eq!(ordered.chunk_count(), 10_000_usize.div_ceil(CHUNK));
 }
 
 /// Entries of the same millisecond land a little before the end, as
@@ -99,9 +99,9 @@ fn entries_added_near_the_end_keep_chunks_mostly_full() {
     }
     // Three quarters full or more.
     assert!(
-        ordered.chunks.len() * CHUNK * 3 < ordered.len() * 4,
+        ordered.chunk_count() * CHUNK * 3 < ordered.len() * 4,
         "{} chunks for {} entries",
-        ordered.chunks.len(),
+        ordered.chunk_count(),
         ordered.len()
     );
 }
@@ -116,7 +116,7 @@ fn a_sweep_from_the_front_frees_its_chunks() {
     for key in 0..990_u64 {
         assert_eq!(ordered.remove(&key), Some(()));
     }
-    assert_eq!(ordered.chunks.len(), 1);
+    assert_eq!(ordered.chunk_count(), 1);
     assert!(ordered.range(..990).next().is_none());
     assert_eq!(ordered.first_key_value(), Some((&990, &())));
 }
@@ -135,7 +135,7 @@ fn packing_fills_the_chunks() {
     }
     ordered.pack();
     assert!(same(&ordered, &model));
-    assert_eq!(ordered.chunks.len(), model.len().div_ceil(CHUNK));
+    assert_eq!(ordered.chunk_count(), model.len().div_ceil(CHUNK));
     assert_eq!(ordered.insert(7, 7), model.insert(7, 7));
     assert!(same(&ordered, &model));
 }

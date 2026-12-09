@@ -130,6 +130,8 @@ pub(super) struct Cold {
     pub(super) moving: Map<Key, BTreeSet<RetainedKey>>,
     /// Flows that turned terminal this round.
     pub(super) demote: Vec<Key>,
+    /// Running estimate of encoded bytes per demoted Flow for slab pre-sizing.
+    pub(super) last_bytes_per_item: usize,
     /// Values to put on disk (ADR-029).
     pub(super) placing: super::placed::Placing,
     /// Stubs for snapshots to write once (ADR-021).
@@ -158,6 +160,7 @@ impl Cold {
             kept: Vec::new(),
             moving: Map::default(),
             demote: Vec::new(),
+            last_bytes_per_item: 512,
             placing: super::placed::Placing::new(delay),
             listed: listed::Listed::default(),
         }

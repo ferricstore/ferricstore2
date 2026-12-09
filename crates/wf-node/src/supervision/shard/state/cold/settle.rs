@@ -8,7 +8,6 @@ use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location, PackedColdBatch};
 
 use super::super::super::image::{self, Kept};
-use super::super::records::Placed;
 use super::super::{Entry, Key, ShardState};
 use super::{Answer, HOUR_MS, Stub, values};
 
@@ -150,7 +149,8 @@ impl ShardState {
             return;
         }
         let mut demoted = std::mem::take(&mut self.cold.demote);
-        let mut bytes = Vec::with_capacity(demoted.len().saturating_mul(384));
+        let per_item = self.cold.last_bytes_per_item.clamp(256, 8_192);
+        let mut bytes = Vec::with_capacity(demoted.len().saturating_mul(per_item));
         let mut items = Vec::with_capacity(demoted.len());
         let mut pending = Vec::with_capacity(demoted.len());
         for key in demoted.drain(..) {
@@ -164,6 +164,9 @@ impl ShardState {
         }
         if items.is_empty() {
             return;
+        }
+        if let Some(avg) = bytes.len().checked_div(items.len()) {
+            self.cold.last_bytes_per_item = avg.saturating_add(avg >> 2).clamp(256, 8_192);
         }
         let sender = self.cold.acks.0.clone();
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
@@ -219,9 +222,7 @@ impl ShardState {
     }
 
     fn encode_cold_into(&self, out: &mut Vec<u8>, key: &Key) -> Option<Encoded> {
-        let Some(Placed::Hot(entry)) = self.records.get(key) else {
-            return None;
-        };
+        let entry = self.records.hot_key(key)?;
         // Schedules stay in memory: the poll reads them every second.
         if entry.record.workflow_type() == SCHEDULE_TYPE.as_bytes() {
             return None;

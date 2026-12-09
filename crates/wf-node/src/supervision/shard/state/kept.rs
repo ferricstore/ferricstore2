@@ -21,7 +21,7 @@ use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use super::super::image::StoredEntry;
 use super::cold::Answer;
-use super::records::{Placed, PlacedMut};
+use super::records::PlacedMut;
 use super::{Key, ShardState};
 
 /// Kept versions smaller than this stay in memory: one on disk costs about
@@ -87,7 +87,7 @@ impl ShardState {
         let mut moving = Vec::new();
         let in_flight = &self.cold.moving;
         for key in noted {
-            let Some(Placed::Hot(entry)) = self.records.get(&*key) else {
+            let Some(entry) = self.records.hot_key(&key) else {
                 continue;
             };
             let Some(meta) = entry.meta.as_deref() else {
@@ -164,13 +164,11 @@ impl ShardState {
             let Some(location) = moved.location else {
                 continue;
             };
-            let version = match self.records.get_mut(&*moved.key) {
-                Some(PlacedMut::Hot(entry)) => entry
-                    .meta
-                    .as_deref_mut()
-                    .and_then(|meta| meta.retained.get_mut(&moved.kept)),
-                _ => None,
-            };
+            let version = self
+                .records
+                .hot_mut_key(&moved.key)
+                .and_then(|entry| entry.meta.as_deref_mut())
+                .and_then(|meta| meta.retained.get_mut(&moved.kept));
             let same = |version: &Retained| {
                 matches!(version, Retained::Bytes(bytes)
                     if *bytes == *moved.bytes

@@ -49,7 +49,7 @@ pub(crate) struct Stubs {
 }
 
 pub(super) fn stub_mut<'a>(records: &'a mut Table, key: &Key) -> Option<&'a mut Stub> {
-    match records.get_mut(&**key)? {
+    match records.get_mut(key)? {
         PlacedMut::Cold(stub) | PlacedMut::Warm(_, stub) => Some(stub),
         PlacedMut::Hot(_) => None,
     }

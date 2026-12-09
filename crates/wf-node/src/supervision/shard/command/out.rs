@@ -15,10 +15,12 @@ pub(in super::super) trait Out {
 }
 
 impl Out for Vec<u8> {
+    #[inline]
     fn put(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
     }
 
+    #[inline]
     fn byte(&mut self, byte: u8) {
         self.push(byte);
     }
@@ -33,12 +35,14 @@ impl Out for Count {
     }
 }
 
+#[inline]
 pub(in super::super) fn bin(out: &mut impl Out, bytes: &[u8]) -> Option<()> {
     out.put(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
     out.put(bytes);
     Some(())
 }
 
+#[inline]
 pub(in super::super) fn optional_bin(out: &mut impl Out, bytes: Option<&[u8]>) -> Option<()> {
     match bytes {
         None => out.byte(0),
@@ -50,6 +54,7 @@ pub(in super::super) fn optional_bin(out: &mut impl Out, bytes: Option<&[u8]>) -
     Some(())
 }
 
+#[inline]
 pub(in super::super) fn optional_u64(out: &mut impl Out, value: Option<u64>) {
     match value {
         None => out.byte(0),

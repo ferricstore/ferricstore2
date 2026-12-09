@@ -165,7 +165,7 @@ impl ShardState {
         let mut finished = Vec::new();
         let mut bytes: usize = 0;
         for key in keys.get(start..)? {
-            let stub = match self.records.get(&**key)? {
+            let stub = match self.records.get(key)? {
                 Placed::Warm(_, stub) | Placed::Cold(stub) => stub,
                 Placed::Hot(_) => return None,
             };

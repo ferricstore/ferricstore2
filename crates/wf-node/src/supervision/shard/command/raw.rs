@@ -196,6 +196,15 @@ pub(crate) struct RoundLog {
 }
 
 impl RoundLog {
+    /// Pre-sizes the packed raw slab buffers when empty and no non-raw record
+    /// has been logged yet in this round.
+    pub(crate) fn reserve_raw(&mut self, bytes: usize, lens: usize) {
+        if self.other.is_empty() && self.raw_bytes.capacity() == 0 {
+            self.raw_bytes.reserve(bytes);
+            self.raw_lens.reserve(lens);
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.raw_lens.is_empty() && self.other.is_empty()
     }

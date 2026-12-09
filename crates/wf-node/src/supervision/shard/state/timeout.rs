@@ -173,7 +173,7 @@ impl ShardState {
             .expiries
             .range(..=(now, u64::MAX))
             .take(remaining)
-            .filter_map(|(_, key)| self.records.get(&**key))
+            .filter_map(|(_, key)| self.records.get(key))
             .map(|slot| match slot {
                 Placed::Hot(entry) | Placed::Warm(entry, _) => {
                     (u64::from(entry.history.len()), u64::from(values(entry)))

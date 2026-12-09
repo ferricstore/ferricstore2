@@ -310,6 +310,7 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
     }
 }
 
+#[inline]
 fn head(out: &mut impl Out, now: u64, partition: &Partition, id: &[u8]) -> Option<()> {
     out.put(&now.to_be_bytes());
     bin(out, partition.name())?;

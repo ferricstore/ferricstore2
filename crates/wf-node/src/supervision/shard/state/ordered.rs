@@ -12,54 +12,24 @@ pub(super) use set::OrderedMap;
 #[cfg(test)]
 pub(super) use set::Set;
 
+use set::{Put, chunk_put, deque_bounds};
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Bound, RangeBounds};
 
 /// Entries a chunk holds at most.
-const CHUNK: usize = 64;
+pub(super) const CHUNK: usize = 64;
 /// Where a full chunk splits for an entry inside it.
 const HALF: usize = 32;
 /// A chunk falling to this many entries joins a neighbour that has room.
 const SMALL: usize = 15;
 
-/// Partition point on a sorted [`VecDeque`] over its two contiguous slices.
-pub(super) fn deque_partition_point<T>(
-    deque: &VecDeque<T>,
-    mut pred: impl FnMut(&T) -> bool,
-) -> usize {
-    let (first, second) = deque.as_slices();
-    if let Some(last) = first.last()
-        && pred(last)
-    {
-        first.len().saturating_add(second.partition_point(pred))
-    } else {
-        first.partition_point(pred)
-    }
-}
-
-/// Slice bounds inside a sorted [`VecDeque`] for `start..end`.
-pub(super) fn deque_bounds<K: Ord, V>(
-    entries: &VecDeque<(K, V)>,
-    start: &Bound<K>,
-    end: &Bound<K>,
-) -> std::ops::Range<usize> {
-    let low = match start {
-        Bound::Included(key) => deque_partition_point(entries, |(held, _)| held < key),
-        Bound::Excluded(key) => deque_partition_point(entries, |(held, _)| held <= key),
-        Bound::Unbounded => 0,
-    };
-    let high = match end {
-        Bound::Included(key) => deque_partition_point(entries, |(held, _)| held <= key),
-        Bound::Excluded(key) => deque_partition_point(entries, |(held, _)| held < key),
-        Bound::Unbounded => entries.len(),
-    };
-    low.min(high)..high
-}
-
 /// Entries by key, in chunks under the least key a chunk may hold: every
 /// entry of a chunk is at or after its key and before the next chunk's.
+/// The last chunk lives inline in `tail` so monotonic and near-end inserts
+/// run in O(1) without touching the B-tree (ADR-026).
 pub(super) struct Ordered<K, V> {
     chunks: BTreeMap<K, VecDeque<(K, V)>>,
+    tail: VecDeque<(K, V)>,
     len: usize,
 }
 
@@ -67,6 +37,7 @@ impl<K, V> Default for Ordered<K, V> {
     fn default() -> Self {
         Self {
             chunks: BTreeMap::new(),
+            tail: VecDeque::new(),
             len: 0,
         }
     }
@@ -82,6 +53,13 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         self.len == 0
     }
 
+    #[cfg(test)]
+    fn chunk_count(&self) -> usize {
+        self.chunks
+            .len()
+            .saturating_add(usize::from(!self.tail.is_empty()))
+    }
+
     /// The key of the chunk that holds `key`'s place, if any chunk does.
     fn chunk_of(&self, key: &K) -> Option<K> {
         self.chunks
@@ -92,38 +70,31 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
 
     #[cfg(test)]
     fn get(&self, key: &K) -> Option<&V> {
+        if self.tail.front().is_some_and(|(first, _)| first <= key) {
+            let at = self.tail.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
+            return self.tail.get(at).map(|(_, value)| value);
+        }
         let chunk = self.chunks.get(&self.chunk_of(key)?)?;
         let at = chunk.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
         chunk.get(at).map(|(_, value)| value)
     }
 
-    /// Appends `(key, value)` past the end of the last chunk in O(1), opening
-    /// a fresh tail chunk if the last one is full.
-    fn push_tail(&mut self, key: K, value: V) {
-        self.len = self.len.saturating_add(1);
-        if let Some((_, entries)) = self.chunks.iter_mut().next_back()
-            && entries.len() < CHUNK
-        {
-            entries.push_back((key, value));
-            return;
-        }
-        let mut fresh = VecDeque::with_capacity(CHUNK);
-        fresh.push_back((key, value));
-        self.close(fresh);
-    }
-
     /// Stores `value` under `key`, returning the value it replaced.
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
-        // Fast path for monotonic or near-end inserts (removal schedule,
-        // due queues, and completed catalog): inspect the last chunk directly.
-        if let Some((last_key, entries)) = self.chunks.iter().next_back() {
-            if entries.back().is_some_and(|(tail, _)| *tail < key) {
-                self.push_tail(key, value);
-                return None;
+        // Fast path for monotonic tail inserts (removal schedule, due queues,
+        // and completed catalog): append directly to inline `tail` with zero
+        // B-tree traversal.
+        if self.tail.back().is_none_or(|(last, _)| *last < key) {
+            self.len = self.len.saturating_add(1);
+            if self.tail.len() == CHUNK {
+                let full = std::mem::replace(&mut self.tail, VecDeque::with_capacity(CHUNK));
+                self.close(full);
             }
-            if *last_key <= key {
-                return self.insert_in_last(key, value);
-            }
+            self.tail.push_back((key, value));
+            return None;
+        }
+        if self.chunks.is_empty() || self.tail.front().is_some_and(|(first, _)| *first <= key) {
+            return self.insert_in_tail(key, value);
         }
         // One lookup, and no copy of a chunk's key unless it spills.
         let Some((chunk, entries)) = self.chunks.range_mut(..=&key).next_back() else {
@@ -136,69 +107,45 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
             self.chunks.insert(key.clone(), first);
             return self.insert(key, value);
         };
-        let at = match entries.binary_search_by(|(held, _)| held.cmp(&key)) {
-            Ok(at) => {
-                return entries
-                    .get_mut(at)
-                    .map(|(_, held)| std::mem::replace(held, value));
+        match chunk_put(entries, key, value) {
+            Put::Replaced(old) => Some(old),
+            Put::Inserted => {
+                self.len = self.len.saturating_add(1);
+                None
             }
-            Err(at) => at,
-        };
-        self.len = self.len.saturating_add(1);
-        if entries.len() < CHUNK {
-            entries.insert(at, (key, value));
-            return None;
+            Put::Spilled(spilled) => {
+                self.len = self.len.saturating_add(1);
+                let chunk = chunk.clone();
+                self.spill(&chunk, spilled);
+                None
+            }
         }
-        // A full chunk: its last entry, or this one past its end, spills.
-        let spilled = if at < entries.len()
-            && let Some(last) = entries.pop_back()
-        {
-            entries.insert(at, (key, value));
-            last
-        } else {
-            (key, value)
-        };
-        let chunk = chunk.clone();
-        self.spill(&chunk, spilled);
-        None
     }
 
-    /// Inserts `key` inside the last chunk when `key >= last_chunk_key` and
-    /// `key <= last_entry_key`; since there is no next chunk, any spill opens
-    /// a new tail chunk directly.
-    fn insert_in_last(&mut self, key: K, value: V) -> Option<V> {
-        let (_, entries) = self.chunks.iter_mut().next_back()?;
-        let at = match entries.binary_search_by(|(held, _)| held.cmp(&key)) {
-            Ok(at) => {
-                return entries
-                    .get_mut(at)
-                    .map(|(_, held)| std::mem::replace(held, value));
+    /// Inserts `key` inside `self.tail`; any spill flushes the full tail into
+    /// `chunks` and starts a new tail with the spilled entry.
+    fn insert_in_tail(&mut self, key: K, value: V) -> Option<V> {
+        match chunk_put(&mut self.tail, key, value) {
+            Put::Replaced(old) => Some(old),
+            Put::Inserted => {
+                self.len = self.len.saturating_add(1);
+                None
             }
-            Err(at) => at,
-        };
-        self.len = self.len.saturating_add(1);
-        if entries.len() < CHUNK {
-            entries.insert(at, (key, value));
-            return None;
+            Put::Spilled(spilled) => {
+                self.len = self.len.saturating_add(1);
+                let mut fresh = VecDeque::with_capacity(CHUNK);
+                fresh.push_back(spilled);
+                let full = std::mem::replace(&mut self.tail, fresh);
+                self.close(full);
+                None
+            }
         }
-        let spilled = if at < entries.len()
-            && let Some(last) = entries.pop_back()
-        {
-            entries.insert(at, (key, value));
-            last
-        } else {
-            (key, value)
-        };
-        let mut after = VecDeque::with_capacity(CHUNK);
-        after.push_back(spilled);
-        self.close(after);
-        None
     }
 
     /// Places `spilled`, past the end of the full chunk under `chunk`: at
-    /// the front of the next chunk when it has room, so every chunk but
-    /// the last stays full as an index grows near its end; else in a new
-    /// chunk, after the later half of this one when the next is full too.
+    /// the front of the next chunk (or `tail`) when it has room, so every
+    /// chunk but the last stays full as an index grows near its end; else in
+    /// a new chunk after the later half of this one.
     fn spill(&mut self, chunk: &K, spilled: (K, V)) {
         let next = self
             .chunks
@@ -212,12 +159,15 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
                 self.close(entries);
                 return;
             }
-            Some(_) => self
+            None if self.tail.len() < CHUNK => {
+                self.tail.push_front(spilled);
+                return;
+            }
+            Some(_) | None => self
                 .chunks
                 .get_mut(chunk)
                 .map(|entries| entries.split_off(HALF))
                 .unwrap_or_default(),
-            None => VecDeque::with_capacity(CHUNK),
         };
         after.push_back(spilled);
         self.close(after);
@@ -225,6 +175,9 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
 
     /// Takes the entry under `key` out.
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+        if self.chunks.is_empty() || self.tail.front().is_some_and(|(first, _)| first <= key) {
+            return self.remove_in_tail(key);
+        }
         // O(1) front-pop fast path for FIFO queues, queued/running catalogs,
         // and front-to-back retention sweeps.
         if let Some((first_key, entries)) = self.chunks.iter_mut().next()
@@ -251,6 +204,32 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         Some(value)
     }
 
+    fn remove_in_tail(&mut self, key: &K) -> Option<V> {
+        let value = if self.tail.front().is_some_and(|(head, _)| head == key) {
+            self.tail.pop_front()?.1
+        } else {
+            let at = self.tail.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
+            self.tail.remove(at)?.1
+        };
+        self.len = self.len.saturating_sub(1);
+        let left = self.tail.len();
+        if left == 0 {
+            if let Some((_, prev)) = self.chunks.pop_last() {
+                self.tail = prev;
+            }
+        } else if left == SMALL
+            && self
+                .chunks
+                .last_key_value()
+                .is_some_and(|(_, prev)| left.saturating_add(prev.len()) <= CHUNK)
+            && let Some((_, mut prev)) = self.chunks.pop_last()
+        {
+            prev.extend(std::mem::take(&mut self.tail));
+            self.tail = prev;
+        }
+        Some(value)
+    }
+
     fn rebalance_after_remove(&mut self, chunk: &K, left: usize) {
         if left == 0 {
             self.chunks.remove(chunk);
@@ -267,14 +246,21 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
             .range((Bound::Excluded(chunk), Bound::Unbounded))
             .next()
             .map(|(key, entries)| (key.clone(), entries.len()));
-        if let Some((next, len)) = next
-            && here.saturating_add(len) <= CHUNK
-        {
-            let moved = self.chunks.remove(&next).unwrap_or_default();
-            if let Some(entries) = self.chunks.get_mut(chunk) {
-                entries.extend(moved);
+        match next {
+            Some((next, len)) if here.saturating_add(len) <= CHUNK => {
+                let moved = self.chunks.remove(&next).unwrap_or_default();
+                if let Some(entries) = self.chunks.get_mut(chunk) {
+                    entries.extend(moved);
+                }
+                return;
             }
-            return;
+            None if here.saturating_add(self.tail.len()) <= CHUNK => {
+                let mut moved = self.chunks.remove(chunk).unwrap_or_default();
+                moved.extend(std::mem::take(&mut self.tail));
+                self.tail = moved;
+                return;
+            }
+            _ => {}
         }
         let before = self
             .chunks
@@ -294,7 +280,10 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
     /// Fills every chunk but the last, as after a restore that added
     /// entries out of order.
     pub(super) fn pack(&mut self) {
-        let entries = std::mem::take(&mut self.chunks).into_values().flatten();
+        let entries = std::mem::take(&mut self.chunks)
+            .into_values()
+            .flatten()
+            .chain(std::mem::take(&mut self.tail));
         *self = Self::from_sorted(entries);
     }
 
@@ -312,19 +301,19 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
             chunk.push_back(entry);
             ordered.len = ordered.len.saturating_add(1);
         }
-        ordered.close(chunk);
+        ordered.tail = chunk;
         ordered
     }
 
     /// The entries in order, taken.
     pub(super) fn into_entries(self) -> impl Iterator<Item = (K, V)> {
-        self.chunks.into_values().flatten()
+        self.chunks.into_values().flatten().chain(self.tail)
     }
 
     /// The keys in order, taken.
     #[cfg(test)]
     fn into_keys(self) -> impl Iterator<Item = K> {
-        self.chunks.into_values().flatten().map(|(key, _)| key)
+        self.into_entries().map(|(key, _)| key)
     }
 
     fn close(&mut self, chunk: VecDeque<(K, V)>) {
@@ -334,7 +323,10 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
     }
 
     pub(super) fn first_key_value(&self) -> Option<(&K, &V)> {
-        let (_, entries) = self.chunks.first_key_value()?;
+        let entries = self
+            .chunks
+            .first_key_value()
+            .map_or(&self.tail, |(_, entries)| entries);
         entries.front().map(|(key, value)| (key, value))
     }
 
@@ -343,6 +335,7 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         self.chunks
             .values()
             .flatten()
+            .chain(self.tail.iter())
             .map(|(key, value)| (key, value))
     }
 
@@ -366,6 +359,11 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
             ) => low > high,
             _ => false,
         };
+        let tail_bounds = if empty || self.tail.is_empty() {
+            0..0
+        } else {
+            deque_bounds(&self.tail, &start, &end)
+        };
         // The chunks that can hold an entry in range: from the one holding
         // its start to the last one starting before its end.
         let chunks = (!empty).then(|| self.chunks.range((from, end.clone())));
@@ -376,6 +374,7 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
                 let bounds = deque_bounds(entries, &start, &end);
                 entries.range(bounds)
             })
+            .chain(self.tail.range(tail_bounds))
             .map(|(key, value)| (key, value))
     }
 }

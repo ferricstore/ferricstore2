@@ -12,33 +12,19 @@ use super::super::super::image::event_kind_code;
 use super::History;
 
 /// Initial capacity reserved on a Flow's first history event: fits the
-/// standard 3-event Create -> Claim -> Complete lifecycle (~86 bytes) in a
-/// single allocation with zero reallocations before cooling to a stub.
-const INITIAL_HISTORY_CAP: usize = 112;
+/// standard 3-event Create -> Claim -> Complete lifecycle in a single
+/// 128-byte allocator bin with zero reallocations before cooling to a stub.
+const INITIAL_HISTORY_CAP: usize = 128;
 
 #[inline]
 fn write_varint(out: &mut Vec<u8>, mut value: u64) {
-    if value < 0x80 {
+    while value >= 0x80 {
         let [low, ..] = value.to_le_bytes();
-        out.push(low);
-        return;
-    }
-    let mut buf = [0_u8; 10];
-    let mut len = 0_usize;
-    for slot in &mut buf {
-        let [low, ..] = value.to_le_bytes();
+        out.push((low & 0x7F) | 0x80);
         value >>= 7;
-        if value == 0 {
-            *slot = low & 0x7F;
-            len = len.saturating_add(1);
-            break;
-        }
-        *slot = (low & 0x7F) | 0x80;
-        len = len.saturating_add(1);
     }
-    if let Some(slice) = buf.get(..len) {
-        out.extend_from_slice(slice);
-    }
+    let [low, ..] = value.to_le_bytes();
+    out.push(low);
 }
 
 #[inline]
@@ -89,7 +75,8 @@ fn encode_direct(
     write_varint(out, record.result().map_or(0, |_| rv));
     write_varint(out, record.error().map_or(0, |_| ev));
     // No retry audit and no extras on the direct path.
-    out.extend_from_slice(&[0, 0]);
+    out.push(0);
+    out.push(0);
 }
 
 impl History {
@@ -107,13 +94,17 @@ impl History {
         if meta.is_none_or(|m| !has_extras(m)) {
             let at = record.updated_at().get().max(self.last_at());
             let start = self.bytes.len();
+            let lease_extra = record
+                .lease()
+                .map_or(0, |lease| lease.worker.len().saturating_add(12));
+            let needed = 28_usize
+                .saturating_add(record.state().len())
+                .saturating_add(lease_extra);
             if start == 0 {
-                let extra = record
-                    .state()
-                    .len()
-                    .saturating_add(record.lease().map_or(0, |lease| lease.worker.len()));
                 self.bytes
-                    .reserve_exact(INITIAL_HISTORY_CAP.max(extra.saturating_add(64)));
+                    .reserve_exact(INITIAL_HISTORY_CAP.max(needed.saturating_add(64)));
+            } else if self.bytes.capacity().saturating_sub(start) < needed {
+                self.bytes.reserve(needed);
             }
             encode_direct(&mut self.bytes, record, priority, meta, at);
             self.last_start = u32::try_from(start).unwrap_or(u32::MAX);

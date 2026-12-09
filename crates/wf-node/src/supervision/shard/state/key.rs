@@ -80,7 +80,7 @@ pub(crate) trait KeyLookup {
 impl PartialEq for dyn KeyLookup + '_ {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.key_hash() == other.key_hash() && self.key_parts() == other.key_parts()
+        self.key_parts() == other.key_parts()
     }
 }
 

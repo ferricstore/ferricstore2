@@ -147,6 +147,11 @@ impl<H, S> Records<H, S> {
         self.hot.get_mut(&lookup as &dyn KeyLookup)
     }
 
+    /// Shared borrow of a hot slot by `&Key` with zero byte hashing or vtable.
+    pub(super) fn hot_key(&self, key: &Key) -> Option<&H> {
+        self.hot.get(key)
+    }
+
     /// Mutable borrow of a hot slot by `&Key` with zero byte hashing.
     pub(super) fn hot_mut_key(&mut self, key: &Key) -> Option<&mut H> {
         self.hot.get_mut(key)

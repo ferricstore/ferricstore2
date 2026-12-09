@@ -8,7 +8,77 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::ops::{Bound, RangeBounds};
 
-use super::{Ordered, deque_bounds};
+use super::{CHUNK, Ordered};
+
+/// Outcome of inserting into one bounded chunk.
+pub(super) enum Put<K, V> {
+    Replaced(V),
+    Inserted,
+    Spilled((K, V)),
+}
+
+/// Inserts `(key, value)` into a sorted chunk of at most [`CHUNK`] entries.
+pub(super) fn chunk_put<K: Ord, V>(entries: &mut VecDeque<(K, V)>, key: K, value: V) -> Put<K, V> {
+    let at = if entries.front().is_some_and(|(first, _)| key < *first) {
+        0
+    } else {
+        match entries.binary_search_by(|(held, _)| held.cmp(&key)) {
+            Ok(at) => {
+                if let Some((_, held)) = entries.get_mut(at) {
+                    return Put::Replaced(std::mem::replace(held, value));
+                }
+                at
+            }
+            Err(at) => at,
+        }
+    };
+    if entries.len() < CHUNK {
+        entries.insert(at, (key, value));
+        return Put::Inserted;
+    }
+    if at < entries.len()
+        && let Some(last) = entries.pop_back()
+    {
+        entries.insert(at, (key, value));
+        Put::Spilled(last)
+    } else {
+        Put::Spilled((key, value))
+    }
+}
+
+/// Partition point on a sorted [`VecDeque`] over its two contiguous slices.
+pub(super) fn deque_partition_point<T>(
+    deque: &VecDeque<T>,
+    mut pred: impl FnMut(&T) -> bool,
+) -> usize {
+    let (first, second) = deque.as_slices();
+    if let Some(last) = first.last()
+        && pred(last)
+    {
+        first.len().saturating_add(second.partition_point(pred))
+    } else {
+        first.partition_point(pred)
+    }
+}
+
+/// Slice bounds inside a sorted [`VecDeque`] for `start..end`.
+pub(super) fn deque_bounds<K: Ord, V>(
+    entries: &VecDeque<(K, V)>,
+    start: &Bound<K>,
+    end: &Bound<K>,
+) -> std::ops::Range<usize> {
+    let low = match start {
+        Bound::Included(key) => deque_partition_point(entries, |(held, _)| held < key),
+        Bound::Excluded(key) => deque_partition_point(entries, |(held, _)| held <= key),
+        Bound::Unbounded => 0,
+    };
+    let high = match end {
+        Bound::Included(key) => deque_partition_point(entries, |(held, _)| held <= key),
+        Bound::Excluded(key) => deque_partition_point(entries, |(held, _)| held < key),
+        Bound::Unbounded => entries.len(),
+    };
+    low.min(high)..high
+}
 
 /// Members past which `OrderedMap` moves from a single deque to chunks.
 const MAP_MANY: usize = 256;
