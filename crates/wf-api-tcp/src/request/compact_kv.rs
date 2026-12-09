@@ -17,8 +17,6 @@ use super::RequestError;
 const TAG: u8 = 0x94;
 /// Most keys or pairs in one body: Elixir's `native_max_value_items`.
 const MAX_ITEMS: usize = 100_000;
-/// Smallest key: its length prefix.
-const MIN_KEY_BYTES: usize = 4;
 
 enum Read {
     Invalid,
@@ -26,7 +24,8 @@ enum Read {
 }
 
 fn read(body: &[u8], pairs: bool) -> Result<Vec<Term>, Read> {
-    let (mode, per_item) = if pairs { (1, 2) } else { (2, 1) };
+    // Each item's smallest size: one or two length prefixes.
+    let (mode, min_item_bytes) = if pairs { (1, 8) } else { (2, 4) };
     let mut reader = Reader::new(body);
     if reader.u8() != Some(TAG) || reader.u8() != Some(mode) {
         return Err(Read::Invalid);
@@ -35,7 +34,7 @@ fn read(body: &[u8], pairs: bool) -> Result<Vec<Term>, Read> {
     if count > MAX_ITEMS {
         return Err(Read::TooMany);
     }
-    if !reader.fits(count, per_item * MIN_KEY_BYTES) {
+    if !reader.fits(count, min_item_bytes) {
         return Err(Read::Invalid);
     }
     let mut items = Vec::with_capacity(count);
