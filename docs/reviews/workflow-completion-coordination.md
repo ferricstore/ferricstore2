@@ -71146,3 +71146,39 @@ is folded into the note; it also found two things in today's code that
 hold for every command (a leader answers reads without confirming it
 still leads; frames are read from the bare socket), recorded in the
 note's section 10 and not yet acted on.
+
+### Performance swarm review, PR #6 (10 Dec)
+
+PR #6 (`perf/flow-swarm`, 15 commits, a Gemini 4 Neon swarm) cuts server
+CPU per Flow by about half (its alternating A/Bs). Review done here,
+before merge:
+
+- Bytes on disk and on the wire are unchanged. Group log blocks keep
+  format 3 and their batches' bytes; entry records keep their 25-byte
+  header; member append and response frames encode as before (one frame
+  under the limit, the same split above it); cold records are read as
+  before.
+- New equivalence tests pin the fast path to the old one: direct create,
+  claim and completion decide exactly as `reduce` (refusal, outcome and
+  record, over every record shape and input in
+  `wf-domain/src/workflow/tests/direct_parity.rs`), and the fast-path log
+  records, packed and mixed rounds, log records and proposals are
+  byte-for-byte the changes' encodings (`shard/command/tests.rs`).
+- Fixed: numbering partitions (2d910e1) kept every partition a shard ever
+  saw; before, the catalog dropped a partition's set when its last Flow
+  left. A partition no Flow is in now gives its number back at each
+  pruning (snapshot capture and export), and new partitions reuse it
+  (`state/catalog/tests.rs`, RED first).
+- Catalog sets now order Flows of one update time by shard sequence, not
+  id. Query pages sort rows of one time themselves, so replies keep their
+  order. Sequences were already unique per shard (removal schedule).
+- Kept as is: the group log's waiter counts and lock-free durable mark
+  (no lost wake-up found), the entry log forgetting purged batches'
+  positions, the applied position set once per applied batch, persistent
+  lane tasks (same per-lane order).
+- Stress (16 copies x 10 rounds) on c138454: look 0, liveness 591 (main
+  561-622). CI green on Ubuntu and macOS.
+- Also fixed: `auth::a_session_closes_once_its_user_s_credentials_change`
+  failed on macOS CI (9 Dec, EINVAL): macOS refuses a socket option on a
+  socket its peer reset, so the test helper `closed` now reads instead
+  (`a_connection_the_server_reset_reads_as_closed`, RED first).
