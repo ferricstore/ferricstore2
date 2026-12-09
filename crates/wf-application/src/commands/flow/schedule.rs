@@ -119,6 +119,20 @@ fn rejected(text: impl Into<String>) -> FlowError {
     FlowError::rejected(text.into())
 }
 
+/// Refuses a client's create of the schedule type or a schedule's Flow id.
+///
+/// # Errors
+/// Elixir's `reject_reserved_id/2` texts.
+pub fn reject_reserved(id: &[u8], flow_type: &[u8]) -> Result<(), FlowError> {
+    if flow_type == SCHEDULE_TYPE.as_bytes() {
+        return Err(rejected("ERR flow type is reserved for internal use"));
+    }
+    if id.starts_with(FLOW_ID_PREFIX.as_bytes()) {
+        return Err(rejected("ERR flow id is reserved for internal use"));
+    }
+    Ok(())
+}
+
 /// The schedule id: a binary (the native check), not empty.
 fn id(opts: &Opts<'_>) -> Result<Vec<u8>, FlowError> {
     match opts.get("id") {

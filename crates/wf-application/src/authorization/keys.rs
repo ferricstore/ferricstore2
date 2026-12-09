@@ -7,8 +7,8 @@
 
 use crate::commands::flow::governance::{self, approval};
 use crate::commands::flow::info::Scope;
-use crate::commands::flow::schedule;
 use crate::commands::flow::{FlowCommand, Term};
+use crate::commands::flow::{fork, schedule};
 use crate::commands::queue::{ClaimFlows, CompleteFlow, CreateFlows};
 use crate::routing::Partition;
 
@@ -50,6 +50,7 @@ const READS: &[&str] = &[
     "FLOW.SCHEDULE.GET",
     "FLOW.SCHEDULE.LIST",
     "FLOW.VALUE.MGET",
+    "FLOW.FORK.GET",
 ];
 
 /// The commands that only write their keys.
@@ -77,6 +78,8 @@ const WRITES: &[&str] = &[
     "FLOW.CANCEL",
     "FLOW.CANCEL_MANY",
     "FLOW.REWIND",
+    "FLOW.FORK",
+    "FLOW.FORK.CANCEL",
     "FLOW.RETENTION_CLEANUP",
     "FLOW.EFFECT.RESERVE",
     "FLOW.EFFECT.CONFIRM",
@@ -195,6 +198,18 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
         }],
         FlowCommand::Query(query) => vec![query.partition_key().map_or(GLOBAL, partition)],
         FlowCommand::Schedule(command) => scheduled(command),
+        // A fork touches its source and its group's partition; a group
+        // read or cancel, the group's partition.
+        FlowCommand::Fork(command) => match command.as_ref() {
+            fork::Command::Fork(fork) => vec![
+                partition_or(fork.partition_key.as_deref(), &fork.id),
+                &fork.group.partition,
+            ],
+            fork::Command::Create(create) => vec![&create.group.partition],
+            fork::Command::Get(group) | fork::Command::Cancel(fork::Cancel { group, .. }) => {
+                vec![&group.partition]
+            }
+        },
         FlowCommand::Governance(command) => governed(command),
         FlowCommand::ValueMget(_)
         | FlowCommand::RunSteps(_)

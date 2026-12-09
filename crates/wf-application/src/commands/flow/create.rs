@@ -33,7 +33,7 @@ const ALLOWED: &[&str] = &[
     "value_refs",
 ];
 
-const MAX_TYPE_BYTES: usize = 128;
+pub(super) const MAX_TYPE_BYTES: usize = 128;
 const MAX_STATE_BYTES: usize = 64;
 const MAX_CORRELATION_ID_BYTES: usize = 256;
 const MAX_REF_BYTES: usize = 256;
@@ -101,7 +101,7 @@ pub struct CreateFlow {
     pub payload_ref: Option<Vec<u8>>,
 }
 
-fn bounded(key: &str, value: Option<&[u8]>, max: usize) -> Result<(), FlowError> {
+pub(super) fn bounded(key: &str, value: Option<&[u8]>, max: usize) -> Result<(), FlowError> {
     match value {
         Some(value) if value.len() > max => {
             Err(FlowError::flow(key, &format!("is longer than {max} bytes")))
@@ -326,16 +326,7 @@ pub fn parse(args: &Term) -> Result<CreateFlow, FlowError> {
     let flow_type = opts.required_binary("type")?;
     bounded("type", Some(&flow_type), MAX_TYPE_BYTES)?;
     // The schedule namespace is internal (ADR-014 step 13).
-    if flow_type.as_slice() == super::schedule::SCHEDULE_TYPE.as_bytes() {
-        return Err(FlowError::rejected(
-            "ERR flow type is reserved for internal use".to_owned(),
-        ));
-    }
-    if id.starts_with(super::schedule::FLOW_ID_PREFIX.as_bytes()) {
-        return Err(FlowError::rejected(
-            "ERR flow id is reserved for internal use".to_owned(),
-        ));
-    }
+    super::schedule::reject_reserved(&id, &flow_type)?;
     let state = opts.optional_binary("state", b"queued")?;
     bounded("state", Some(&state), MAX_STATE_BYTES)?;
     if state == b"running" {
@@ -367,6 +358,8 @@ pub fn parse(args: &Term) -> Result<CreateFlow, FlowError> {
         partition_key.as_deref(),
         MAX_PARTITION_KEY_BYTES,
     )?;
+    // Only `FLOW.FORK` makes fork lanes (ADR-035).
+    super::fork::reject_reserved(&flow_type, partition_key.as_deref())?;
     let attributes = meta::attributes(opts.get("attributes"))?;
     let state_meta = meta::state_meta_update(opts.get("state_meta"))?;
     // Elixir stores any term; it is kept in the value codec's form and read

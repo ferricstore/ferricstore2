@@ -9,11 +9,12 @@ use super::term::Term;
 
 /// Elixir's native `@known_flow_options`, sorted: the option names any Flow
 /// command may carry (a command ignores the ones it does not read).
-const KNOWN_OPTIONS: [&str; 156] = [
+const KNOWN_OPTIONS: [&str; 161] = [
     "actual_amount",
     "after_ms",
     "amount",
     "approver",
+    "arm",
     "assignees",
     "at_ms",
     "attempt",
@@ -47,6 +48,7 @@ const KNOWN_OPTIONS: [&str; 156] = [
     "exhausted_to",
     "expect_state",
     "expected_generation",
+    "expected_version",
     "expires_at_ms",
     "external_id",
     "failure",
@@ -55,6 +57,8 @@ const KNOWN_OPTIONS: [&str; 156] = [
     "fencing_token",
     "fire_at_ms",
     "flow_id",
+    "fork_arm",
+    "fork_group",
     "from_event",
     "from_ms",
     "from_state",
@@ -63,6 +67,7 @@ const KNOWN_OPTIONS: [&str; 156] = [
     "governance_limit_scope",
     "governance_scope",
     "governance_shard_id",
+    "group",
     "group_id",
     "half_open_max_probes",
     "half_open_success_threshold",

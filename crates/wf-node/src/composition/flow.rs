@@ -27,7 +27,7 @@ use super::QueueNode;
 use super::admission::{Class, occupied};
 use super::gather::ItemGather;
 use super::router::Router;
-use super::{cleanup, policy, reads};
+use super::{cleanup, fork, policy, reads};
 
 impl FlowService for QueueNode {
     fn execute(&self, command: FlowCommand, reply: Reply<Term>) {
@@ -49,6 +49,7 @@ impl FlowService for QueueNode {
             FlowCommand::CreateMany(batch) => return batch_create(router, *batch, reply),
             FlowCommand::RunSteps(spec) => return run_steps(router, *spec, reply),
             FlowCommand::PolicySet(set) => return policy::set(router, set, reply),
+            FlowCommand::Fork(command) => return fork::run(router, *command, reply),
             FlowCommand::RetentionCleanup(request) => return cleanup::run(router, &request, reply),
             FlowCommand::Governance(mut command) => {
                 if let Err(error) = command.admit(router.shards.len()) {

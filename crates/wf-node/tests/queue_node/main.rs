@@ -31,6 +31,7 @@ mod flow_claim;
 mod flow_cleanup;
 mod flow_effect;
 mod flow_fifo;
+mod flow_fork;
 mod flow_governed_claim;
 mod flow_info;
 mod flow_limit;

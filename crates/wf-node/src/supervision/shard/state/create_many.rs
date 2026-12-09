@@ -38,7 +38,7 @@ impl ShardState {
 
     /// Creates one unit; `atomic` takes back what it created when an item
     /// fails.
-    fn create_unit(
+    pub(super) fn create_unit(
         &mut self,
         wall: u64,
         items: CreateItems,

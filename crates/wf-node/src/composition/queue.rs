@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use wf_application::commands::flow::fork;
 use wf_application::commands::queue::{
     ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, MemberRole, QueueService,
     Reply, Route, ServiceError,
@@ -29,6 +30,13 @@ impl QueueService for QueueNode {
             priority,
             flows,
         } = request;
+        // Only `FLOW.FORK` makes fork lanes (ADR-035).
+        let reserved = flows
+            .iter()
+            .try_for_each(|flow| fork::reject_reserved(&flow_type, flow.partition.as_deref()));
+        if let Err(error) = reserved {
+            return reply(Err(error));
+        }
         let total = flows.len();
         let per_shard = Self::per_shard(
             router,

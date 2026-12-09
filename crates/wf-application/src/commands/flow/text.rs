@@ -129,6 +129,13 @@ const FORMS: &[Form] = &[
     ),
     form("FLOW.CANCEL", &["id"], Grammar::General(specs::CANCEL)),
     form("FLOW.REWIND", &["id"], Grammar::General(specs::REWIND)),
+    form("FLOW.FORK", &["id"], Grammar::General(specs::FORK)),
+    form("FLOW.FORK.GET", &["group"], Grammar::General(specs::NONE)),
+    form(
+        "FLOW.FORK.CANCEL",
+        &["group"],
+        Grammar::General(specs::FORK_CANCEL),
+    ),
     form("FLOW.HISTORY", &["id"], Grammar::General(specs::HISTORY)),
     form(
         "FLOW.ATTRIBUTES",

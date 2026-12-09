@@ -71003,3 +71003,58 @@ back, each arm in its own worktree):
 
 Design review (done here): no new wire kind, setting, thread or public
 API; one match arm in `roles::asked`.
+
+### FLOW.FORK, FLOW.FORK.GET and FLOW.FORK.CANCEL (ADR-035, 9 Dec)
+
+Asked: add the fork capability Elixir gained on 5 Dec (core 0.12.25,
+ferricstore `origin/main` 0bb1fb4ad).
+
+Ported tests. `apps/ferricstore/test/ferricstore/flow_fork_test.exs` is
+newer than the pinned baseline (66586c59), so it is not in
+`tests/reference`. Its eight cases are mapped one to one in
+`crates/wf-node/tests/queue_node/flow_fork.rs`:
+
+| Elixir case | Rust test |
+|---|---|
+| copies the run as it stood at the event … leaves the source alone | `a_fork_copies_the_run_at_the_event_and_leaves_the_source_alone` |
+| live claims never see forks; a fork claim sees only its arm | `live_claims_never_see_forks_and_a_fork_claim_sees_only_its_arm` |
+| idempotent, grows by count, refuses another event | `a_fork_is_idempotent_grows_by_count_and_refuses_another_event` |
+| refuses claims, terminal and missing events, bad names, stale versions | `a_fork_refuses_claims_terminal_and_missing_events_bad_names_and_stale_versions` |
+| text commands fork, claim an arm, summarize and cancel | `the_text_commands_fork_claim_an_arm_summarize_and_cancel` |
+| users cannot create runs in a fork lane | `users_cannot_create_runs_in_a_fork_lane` |
+| TTL and a copy of the source policy | `forks_expire_with_their_ttl_and_run_under_a_copy_of_the_source_policy` (and the runs and the policy survive a reopen) |
+| cancel closes every open run | `cancel_closes_every_open_run_of_the_group` |
+
+Two tests were added beyond the Elixir suite:
+
+- `a_fork_worker_spawns_children_into_its_lane_but_never_names_it` covers
+  Elixir's `reject_fork_lane(…, :inherited)`.
+- `session::flow::fork_opcodes_reach_the_service` covers the three
+  opcodes.
+
+RED first: before any implementation, all 8 ported tests failed ("0
+passed; 8 failed"). The child test failed with only `children.rs`
+reverted, and the opcode test failed with only `frame.rs` reverted. All
+pass now: wf-node (531 + 203 + the rest), wf-api-tcp, wf-application,
+wf-architecture-tests and clippy.
+
+Design review (done here, ADR-035), new artifacts:
+
+- `wf-application/src/commands/flow/fork.rs`, with private
+  `fork/{plan,reply,seed}.rs`, owns parsing, lane names, the seed, the
+  plan and the replies. It depends only on sibling command modules.
+- `wf-node/src/composition/fork.rs` chains the read, the policy copy and
+  the create over `flow::single` and `policy::set`.
+- `wf-node/src/supervision/shard/state/fork.rs` handles the commands on a
+  shard. It reuses the rewind event readers, `version_bytes`,
+  `value_bytes` and `create_unit`, now visible within `state`.
+
+There is no new request, log record, wire kind, setting or thread. Each
+file is within 400 lines.
+
+Differences from Elixir:
+
+- Values given by reference are copied as bytes, because a reference must
+  stay in its Flow's slot (G11).
+- History records no payload reference, so the Flow's current one is used
+  when the event held no payload.

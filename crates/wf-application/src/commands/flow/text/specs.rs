@@ -62,7 +62,28 @@ pub(super) const CLAIM_DUE: Spec = &[
     ("RETURN", "return", Binary),
     ("RECLAIM_EXPIRED", "reclaim_expired", Boolean),
     ("RECLAIM_RATIO", "reclaim_ratio", NonNegative),
+    ("FORK_GROUP", "fork_group", Binary),
+    ("ARM", "fork_arm", Binary),
+    ("FORK_ARM", "fork_arm", Binary),
 ];
+
+pub(super) const FORK: Spec = &[
+    ("TO_EVENT", "to_event", Binary),
+    ("GROUP", "group", Binary),
+    ("ARM", "arm", Binary),
+    ("COUNT", "count", Positive),
+    ("EXPECTED_VERSION", "expected_version", NonNegative),
+    ("RUN_AT", "run_at_ms", NonNegative),
+    ("TTL", "ttl_ms", Positive),
+    ("TTL_MS", "ttl_ms", Positive),
+    ("NOW", "now_ms", NonNegative),
+    ("PARTITION", "partition_key", Partition),
+];
+
+pub(super) const FORK_CANCEL: Spec = &[("REASON", "reason", Binary)];
+
+/// No options.
+pub(super) const NONE: Spec = &[];
 
 pub(super) const TERMINAL: Spec = &[
     ("FENCING", "fencing_token", NonNegative),

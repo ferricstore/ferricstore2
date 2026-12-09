@@ -12,6 +12,7 @@ pub mod cleanup;
 pub mod create;
 pub mod create_many;
 pub mod effect;
+pub mod fork;
 pub mod get;
 pub mod governance;
 pub mod history;
@@ -91,6 +92,8 @@ pub enum FlowCommand {
     Effect(Box<effect::Command>),
     /// A governance record command (ADR-014 step 15).
     Governance(Box<governance::Command>),
+    /// A `FLOW.FORK` command (ADR-035).
+    Fork(Box<fork::Command>),
 }
 
 impl FlowCommand {
@@ -107,6 +110,7 @@ impl FlowCommand {
             | Self::PolicyGet(_)
             | Self::Info(_) => true,
             Self::Governance(command) => !command.listed().is_empty(),
+            Self::Fork(command) => command.reads_only(),
             _ => false,
         }
     }
@@ -134,6 +138,7 @@ impl FlowCommand {
                 Some((&start.create.id, start.create.partition_key.as_deref()))
             }
             Self::Effect(command) => Some(command.target()),
+            Self::Fork(command) => Some(command.target()),
             // A record lives where its name, as a partition, routes.
             Self::Governance(command) => command.record().map(|(_, name)| (name, Some(name))),
             Self::Many(_)
@@ -226,6 +231,11 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
         "FLOW.POLICY.GET" => policy::parse_get(args).map(FlowCommand::PolicyGet),
         "FLOW.RETENTION_CLEANUP" => cleanup::parse(args).map(FlowCommand::RetentionCleanup),
         "FLOW.REWIND" => rewind::parse(args).map(|rewind| FlowCommand::Rewind(Box::new(rewind))),
+        "FLOW.FORK" => fork::parse(args).map(|fork| fork::Command::Fork(Box::new(fork)).into()),
+        "FLOW.FORK.GET" => fork::parse_get(args).map(|group| fork::Command::Get(group).into()),
+        "FLOW.FORK.CANCEL" => {
+            fork::parse_cancel(args).map(|cancel| fork::Command::Cancel(cancel).into())
+        }
         name if governance::is_governance(name) => {
             governance::parse(name, args).map(|command| FlowCommand::Governance(Box::new(command)))
         }

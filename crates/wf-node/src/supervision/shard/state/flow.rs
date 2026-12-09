@@ -59,6 +59,7 @@ impl ShardState {
             FlowCommand::Query(query) => (self.query(&query, &partition, now), None),
             FlowCommand::Effect(command) => self.effect(now, &command, partition),
             FlowCommand::Governance(command) => self.governance(now, &command),
+            FlowCommand::Fork(command) => self.fork(now, *command, partition),
             // Batches and reads by reference are split over shards before
             // they reach one; policies have requests of their own.
             FlowCommand::Many(_)

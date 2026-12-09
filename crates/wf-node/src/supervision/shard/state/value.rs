@@ -30,7 +30,7 @@ mod versions;
 pub(super) use attached::{attach, requested_refs};
 pub(crate) use held::Held;
 pub(super) use held::check_slot;
-pub(super) use versions::with_values;
+pub(super) use versions::{version_bytes, with_values};
 
 use super::super::command::Logged;
 use super::flow::Executed;
@@ -302,7 +302,7 @@ impl ShardState {
         }
     }
 
-    fn value_bytes(&mut self, now: u64, reference: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn value_bytes(&mut self, now: u64, reference: &[u8]) -> Option<Vec<u8>> {
         // A value its owner's removal moved here because others hold it
         // (audit gap G10).
         let found = self.owned_bytes(now, reference);

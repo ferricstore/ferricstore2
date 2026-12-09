@@ -227,6 +227,8 @@ impl FlowService for Scripted {
             FlowCommand::Query(query) => reply(Ok(Term::Bin(query.text))),
             FlowCommand::QueryIndexes(_) => reply(Ok(Term::text("indexes"))),
             FlowCommand::Schedule(_) => reply(Ok(Term::text("schedule"))),
+            // Echoes the source id, or the group's name.
+            FlowCommand::Fork(command) => reply(Ok(Term::Bin(command.target().0.to_vec()))),
             FlowCommand::Effect(effect) if effect.target().0 == b"denied" => {
                 reply(Err(ServiceError::Governance(Box::new(Denial::new(
                     "GOVERNANCE_CONFLICT",

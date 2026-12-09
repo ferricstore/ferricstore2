@@ -40,6 +40,8 @@ const ALLOWED: &[&str] = &[
     "reclaim_ratio",
     "partition_key",
     "partition_keys",
+    "fork_group",
+    "fork_arm",
 ];
 
 const DEFAULT_LEASE_MS: u64 = 30_000;
@@ -258,7 +260,12 @@ pub fn parse(name: &str, args: &Term) -> Result<ParsedClaim, FlowError> {
         }
         value => value,
     };
-    let (partitions, any_partition) = partitions(&opts)?;
+    // A fork arm's claim takes the arm's type in its group's partition.
+    let (flow_type, lane) = super::fork::claim_lane(&opts, flow_type)?;
+    let (partitions, any_partition) = match lane {
+        Some(partition) => (Some(vec![partition]), false),
+        None => partitions(&opts)?,
+    };
     footprint(states.len(), partitions.as_ref().map_or(0, Vec::len))?;
     let request = ClaimFlows {
         flow_type,

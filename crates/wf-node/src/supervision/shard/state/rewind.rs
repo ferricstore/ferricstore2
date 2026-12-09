@@ -159,7 +159,7 @@ fn named_values(
     Ok(restored)
 }
 
-fn event_values(
+pub(super) fn event_values(
     event: &HistoryEvent,
     meta: &FlowMeta,
     store: &ColdStore,
@@ -204,7 +204,7 @@ fn event_values(
 
 /// The references an event shows attached (audit gap G9): its value refs
 /// without a version.
-fn event_refs(event: &HistoryEvent) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub(super) fn event_refs(event: &HistoryEvent) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let Some(Term::Map(refs)) = event.extras[0].as_deref().and_then(json::decode) else {
         return BTreeMap::new();
     };
@@ -218,7 +218,7 @@ fn event_refs(event: &HistoryEvent) -> BTreeMap<Vec<u8>, Vec<u8>> {
 }
 
 /// The attributes and state metadata an event recorded.
-fn fields(event: &HistoryEvent) -> Result<(Attributes, StateMeta), ServiceError> {
+pub(super) fn fields(event: &HistoryEvent) -> Result<(Attributes, StateMeta), ServiceError> {
     let attributes = match &event.extras[1] {
         None => Attributes::new(),
         Some(text) => meta::attributes(json::decode(text).as_ref()).map_err(|_| not_found())?,

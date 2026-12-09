@@ -140,16 +140,17 @@ fn child(item: &Term, opts: &Opts<'_>, parent_partition: &[u8]) -> Result<Create
             entries.push((key.as_bytes().to_vec(), value.clone()));
         }
     }
-    if !entries.iter().any(|(key, _)| key == b"partition_key") {
-        entries.push((
-            b"partition_key".to_vec(),
-            Term::Bin(parent_partition.to_vec()),
-        ));
-    }
+    let inherited = !entries.iter().any(|(key, _)| key == b"partition_key");
     if let Some(now) = opts.get("now_ms") {
         entries.push((b"now_ms".to_vec(), now.clone()));
     }
-    create::parse(&Term::Map(entries))
+    // Read without the parent's partition: a fork's worker may spawn
+    // children into its fork's lane (ADR-035).
+    let mut create = create::parse(&Term::Map(entries))?;
+    if inherited {
+        create.partition_key = Some(parent_partition.to_vec());
+    }
+    Ok(create)
 }
 
 /// The request hash: SHA-256 of the group policy, its wait state and the

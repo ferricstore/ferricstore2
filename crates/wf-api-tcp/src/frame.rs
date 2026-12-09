@@ -67,7 +67,7 @@ const CLUSTER_COMMANDS: [(&str, u16); 3] = [
 ];
 
 /// Flow commands whose typed-map body the application reads (ADR-014).
-const FLOW_COMMANDS: [(&str, u16); 62] = [
+const FLOW_COMMANDS: [(&str, u16); 65] = [
     ("FLOW.CREATE", 0x0201),
     ("FLOW.GET", 0x0202),
     ("FLOW.COMPLETE", 0x0204),
@@ -124,6 +124,9 @@ const FLOW_COMMANDS: [(&str, u16); 62] = [
     ("FLOW.BUDGET.LIST", 0x0255),
     ("FLOW.BUDGET.COMMIT", 0x0257),
     ("FLOW.BUDGET.RELEASE", 0x0258),
+    ("FLOW.FORK", 0x0259),
+    ("FLOW.FORK.GET", 0x025A),
+    ("FLOW.FORK.CANCEL", 0x025B),
     ("FLOW.APPROVAL.LIST", 0x0253),
     ("FLOW.GOVERNANCE.OVERVIEW", 0x0254),
     ("FLOW.STATS", 0x022D),

@@ -48,6 +48,7 @@ impl Class {
             | FlowCommand::StartAndClaim(_)
             | FlowCommand::RunSteps(_)
             | FlowCommand::SpawnChildren(_) => Self::New,
+            FlowCommand::Fork(command) if command.starts_flows() => Self::New,
             _ => Self::Other,
         }
     }

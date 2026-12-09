@@ -257,6 +257,28 @@ fn schedule_opcodes_reach_the_service() -> TestResult {
 }
 
 #[test]
+fn fork_opcodes_reach_the_service() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    let fork = map(&[
+        ("id", bin("page")),
+        ("to_event", bin("1-1")),
+        ("group", bin("bench")),
+        ("arm", bin("a")),
+    ]);
+    let group = map(&[("group", bin("bench"))]);
+    for (opcode, body, answer) in [
+        (0x0259_u16, &fork, "page"),
+        (0x025A, &group, "bench"),
+        (0x025B, &group, "bench"),
+    ] {
+        let reply = client.call(opcode, 1, 0, &encode(body)?)?;
+        assert_eq!(reply.body, ok(&bin(answer))?, "opcode {opcode:#06x}");
+    }
+    Ok(())
+}
+
+#[test]
 fn effect_opcodes_reach_the_service_and_refusals_are_maps() -> TestResult {
     let running = start()?;
     let mut client = Client::connect(&running)?;
