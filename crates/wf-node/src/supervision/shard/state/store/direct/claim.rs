@@ -1,5 +1,7 @@
 //! Direct O(1) in-place claim and reclaim inside the shard's hot slab.
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::history;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::value::{DomainError, InputField};
@@ -37,6 +39,7 @@ pub(in super::super::super) struct ClaimSlotArgs<'a> {
     pub(in super::super::super) now: u64,
     pub(in super::super::super) expected_state: &'a [u8],
     pub(in super::super::super) worker: &'a [u8],
+    pub(in super::super::super) worker_arc: Option<&'a Arc<[u8]>>,
     pub(in super::super::super) token: &'a [u8],
     pub(in super::super::super) lease_ms: u64,
     pub(in super::super::super) reclaim: bool,
@@ -54,6 +57,7 @@ fn claim_entry_in_place<R>(
     (slot_id, key, entry): (SlotId, &Key, &mut Entry),
     indexes: ClaimIndexes<'_>,
     claim: DirectClaim<'_>,
+    worker_arc: Option<&Arc<[u8]>>,
     on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
 ) -> Result<Option<R>, ServiceError> {
     let old_state_id = entry.state_id;
@@ -89,12 +93,13 @@ fn claim_entry_in_place<R>(
         .meta
         .as_deref()
         .map_or_else(history::default_cap, |meta| meta.history_max_events);
-    entry.history.push_record(
+    entry.history.push_record_with_worker_arc(
         &entry.record,
         entry.priority,
         entry.meta.as_deref(),
         &key.0,
         cap,
+        worker_arc,
     );
     if let Some(deadline) = entry.record.lease().map(|lease| lease.deadline.get()) {
         let new_queue = QueueKey {
@@ -178,6 +183,7 @@ impl ShardState {
                 lease_ms: args.lease_ms,
                 reclaim: args.reclaim,
             },
+            args.worker_arc,
             on_changed,
         )
     }
@@ -226,6 +232,7 @@ impl ShardState {
                 lease_ms: args.lease_ms,
                 reclaim: args.reclaim,
             },
+            None,
             on_changed,
         )
     }

@@ -215,6 +215,7 @@ impl ShardState {
             return 0;
         }
         let worker = worker_text(&request.worker);
+        let worker_arc: Arc<[u8]> = Arc::from(request.worker.as_slice());
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
         let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
@@ -238,6 +239,7 @@ impl ShardState {
                     now,
                     expected_state,
                     worker: &request.worker,
+                    worker_arc: Some(&worker_arc),
                     token: &lease_token,
                     lease_ms: request.lease_ms,
                     reclaim,

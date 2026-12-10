@@ -172,6 +172,7 @@ impl ShardState {
         claimed.items.reserve(candidates.len());
         claimed.data.reserve(est_bytes);
         let worker = worker_text(&request.worker);
+        let worker_arc: Arc<[u8]> = Arc::from(request.worker.as_slice());
         let mut last_fence: Option<u64> = None;
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
@@ -200,6 +201,7 @@ impl ShardState {
                     now,
                     expected_state,
                     worker: &request.worker,
+                    worker_arc: Some(&worker_arc),
                     token: token_buf,
                     lease_ms: request.lease_ms,
                     reclaim,
