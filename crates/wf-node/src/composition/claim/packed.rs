@@ -3,7 +3,7 @@
 //! so `wf-completer` and `wf-api-tcp` drop one buffer instead of `4 * N`
 //! per-Flow `Vec<u8>`s across threads.
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{
@@ -15,8 +15,17 @@ use crate::supervision::shard::state::Peeked;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::super::admission::Class;
-use super::super::router::{Router, split};
+use super::super::router::{Router, WakeMask, split};
+use super::round::{Gather, arrive, gather};
 use super::{Blocking, MAX_ROUNDS, phased, prefers_due, top_counts};
+
+fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut WakeMask>) {
+    if let Some(wakes) = wakes {
+        router.send_deferred(index, request, wakes);
+    } else {
+        router.send(index, request);
+    }
+}
 
 struct PackedRun {
     router: Weak<Router>,
@@ -39,6 +48,27 @@ pub(crate) fn start_packed(
     request: ClaimFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
+    start_packed_inner(router, request, None, false, reply);
+}
+
+/// Starts an ungoverned packed claim whose first-round shard wakeups are
+/// deferred into `wakes` (and whose admission was already checked by caller).
+pub(crate) fn start_packed_deferred(
+    router: &Arc<Router>,
+    request: ClaimFlows,
+    wakes: Option<&mut WakeMask>,
+    reply: Reply<PackedClaimedFlows>,
+) {
+    start_packed_inner(router, request, wakes, true, reply);
+}
+
+fn start_packed_inner(
+    router: &Arc<Router>,
+    request: ClaimFlows,
+    wakes: Option<&mut WakeMask>,
+    admitted: bool,
+    reply: Reply<PackedClaimedFlows>,
+) {
     if phased::applies(router, &request) {
         return super::start(
             router,
@@ -54,9 +84,11 @@ pub(crate) fn start_packed(
         .as_ref()
         .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
     let holders = router.holders(&request, partitions.as_deref());
-    let shards = holders.iter().map(|(index, _)| *index);
-    if let Err(error) = router.admit(shards, Class::Other) {
-        return reply(Err(error));
+    if !admitted {
+        let shards = holders.iter().map(|(index, _)| *index);
+        if let Err(error) = router.admit(shards, Class::Other) {
+            return reply(Err(error));
+        }
     }
     let blocking = match request.block_ms {
         None => Blocking::No,
@@ -79,10 +111,15 @@ pub(crate) fn start_packed(
         timed: false,
         wait_ms: None,
     });
-    attempt(router, run, Some(holders));
+    attempt(router, run, Some(holders), wakes);
 }
 
-fn attempt(router: &Router, mut run: Box<PackedRun>, initial: Option<Vec<(usize, u64)>>) {
+fn attempt(
+    router: &Router,
+    mut run: Box<PackedRun>,
+    initial: Option<Vec<(usize, u64)>>,
+    wakes: Option<&mut WakeMask>,
+) {
     if run.blocking != Blocking::No {
         run.epoch = router.waiters.epoch();
     }
@@ -96,52 +133,29 @@ fn attempt(router: &Router, mut run: Box<PackedRun>, initial: Option<Vec<(usize,
         return settle(router, run);
     }
     if run.request.priority.is_none() && prefers_due(&run.request) && router.mixed_priorities() {
-        return peek(router, run);
+        return peek(router, run, wakes);
     }
     let holders = router.due_first(&run.request, run.partitions.is_some(), holders);
     let turn = router
         .claim_turn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shares = split(run.request.limit, &holders, turn);
-    claim_round(router, run, shares);
+    claim_round(router, run, shares, wakes);
 }
 
-type Part<T> = (usize, usize, T);
-
-struct Round<T> {
-    remaining: usize,
-    parts: Vec<Part<T>>,
-    run: Option<Box<PackedRun>>,
-}
-
-type Gather<T> = Arc<Mutex<Round<T>>>;
-
-fn gather<T>(run: Box<PackedRun>, parts: usize) -> Gather<T> {
-    Arc::new(Mutex::new(Round {
-        remaining: parts,
-        parts: Vec::with_capacity(parts),
-        run: Some(run),
-    }))
-}
-
-fn arrive<T>(round: &Gather<T>, part: Part<T>) -> Option<(Box<PackedRun>, Vec<Part<T>>)> {
-    let mut round = round.lock().unwrap_or_else(PoisonError::into_inner);
-    round.parts.push(part);
-    round.remaining = round.remaining.saturating_sub(1);
-    if round.remaining > 0 {
-        return None;
-    }
-    let run = round.run.take()?;
-    Some((run, std::mem::take(&mut round.parts)))
-}
-
-fn claim_round(router: &Router, run: Box<PackedRun>, shares: Vec<(usize, usize)>) {
+fn claim_round(
+    router: &Router,
+    run: Box<PackedRun>,
+    shares: Vec<(usize, usize)>,
+    mut wakes: Option<&mut WakeMask>,
+) {
     if shares.len() == 1
         && let Some(&(index, limit)) = shares.first()
     {
         let request = Arc::clone(&run.request);
         let partitions = run.partitions.clone();
-        router.send(
+        send_to(
+            router,
             index,
             Request::ClaimPacked {
                 request,
@@ -149,15 +163,18 @@ fn claim_round(router: &Router, run: Box<PackedRun>, shares: Vec<(usize, usize)>
                 partitions,
                 done: Box::new(move |result| claimed_one(run, index, limit, result)),
             },
+            wakes,
         );
         return;
     }
     let request = Arc::clone(&run.request);
     let partitions = run.partitions.clone();
-    let round: Gather<Result<PackedClaimedFlows, ServiceError>> = gather(run, shares.len());
+    let round: Gather<PackedRun, Result<PackedClaimedFlows, ServiceError>> =
+        gather(run, shares.len());
     for (index, limit) in shares {
         let part = Arc::clone(&round);
-        router.send(
+        send_to(
+            router,
             index,
             Request::ClaimPacked {
                 request: Arc::clone(&request),
@@ -169,6 +186,7 @@ fn claim_round(router: &Router, run: Box<PackedRun>, shares: Vec<(usize, usize)>
                     }
                 }),
             },
+            wakes.as_deref_mut(),
         );
     }
 }
@@ -205,7 +223,7 @@ fn after_claim_round(mut run: Box<PackedRun>) {
         return finish(*run);
     }
     match run.router.upgrade() {
-        Some(router) => peek(&router, run),
+        Some(router) => peek(&router, run, None),
         None => fail(*run, ServiceError::Unavailable),
     }
 }
@@ -230,7 +248,7 @@ fn claimed(
     after_claim_round(run);
 }
 
-fn peek(router: &Router, run: Box<PackedRun>) {
+fn peek(router: &Router, run: Box<PackedRun>, mut wakes: Option<&mut WakeMask>) {
     let holders: Vec<usize> = router
         .holders(&run.request, run.partitions.as_deref())
         .into_iter()
@@ -251,10 +269,11 @@ fn peek(router: &Router, run: Box<PackedRun>) {
     let remaining = run.request.limit.saturating_sub(run.claimed.len());
     let request = Arc::clone(&run.request);
     let partitions = run.partitions.clone();
-    let round: Gather<Peeked> = gather(run, candidates.len());
+    let round: Gather<PackedRun, Peeked> = gather(run, candidates.len());
     for index in candidates {
         let part = Arc::clone(&round);
-        router.send(
+        send_to(
+            router,
             index,
             Request::Peek {
                 request: Arc::clone(&request),
@@ -266,6 +285,7 @@ fn peek(router: &Router, run: Box<PackedRun>) {
                     }
                 }),
             },
+            wakes.as_deref_mut(),
         );
     }
 }
@@ -319,7 +339,7 @@ fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
         })
         .filter(|(_, share)| *share > 0)
         .collect();
-    claim_round(&router, run, shares);
+    claim_round(&router, run, shares, None);
 }
 
 fn settle(router: &Router, run: Box<PackedRun>) {
@@ -351,7 +371,7 @@ fn settle(router: &Router, run: Box<PackedRun>) {
 fn resumed(run: Box<PackedRun>, wake: Wake) {
     match wake {
         Wake::Retry => match run.router.upgrade() {
-            Some(router) => attempt(&router, run, None),
+            Some(router) => attempt(&router, run, None, None),
             None => fail(*run, ServiceError::Unavailable),
         },
         Wake::Expired | Wake::Cancelled => finish(*run),

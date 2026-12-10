@@ -2,6 +2,7 @@
 //! typed value or a compact payload. Every shape here is byte-identical to
 //! the Elixir server for the replies captured in this crate's fixtures.
 
+mod complete_claim;
 mod encode;
 mod handshake;
 mod topology;
@@ -10,7 +11,7 @@ use std::fmt;
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{
-    ItemOutcome as QueueOutcome, PackedClaimedFlows, ServiceError,
+    CompleteAndClaimOutcome, ItemOutcome as QueueOutcome, PackedClaimedFlows, ServiceError,
 };
 
 use crate::codec::{TooLong, Value};
@@ -43,6 +44,7 @@ const BUSY_RETRY_AFTER_MS: i64 = 100;
 
 const COMPACT_CLAIM_JOBS: u8 = 0x80;
 const COMPACT_OK_LIST: u8 = 0x81;
+const COMPACT_COMPLETE_AND_CLAIM: u8 = 0x8A;
 const EMPTY_ATTRIBUTES: [u8; 5] = [6, 0, 0, 0, 0];
 
 /// A reply part longer than the protocol's `u32` length field.
@@ -288,4 +290,13 @@ pub(crate) fn typed_claim_packed_into(
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     encode::encode_typed_claim_packed(flows, shape, out)
+}
+
+/// Appends a compact `FLOW.COMPLETE_AND_CLAIM` reply (tag `0x8A`) into `out`.
+pub(crate) fn compact_complete_and_claim_into(
+    outcome: &CompleteAndClaimOutcome,
+    shape: ClaimShape,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    complete_claim::encode_compact_complete_and_claim(outcome, shape, out)
 }

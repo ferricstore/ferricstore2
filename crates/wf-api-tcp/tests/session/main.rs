@@ -26,6 +26,7 @@ mod capabilities;
 mod clock;
 mod cluster;
 mod compact_create;
+mod complete_claim;
 mod connection_guards;
 mod connection_limits;
 mod flow;

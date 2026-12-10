@@ -46,13 +46,13 @@ const ALICE: [&str; 5] = [
 ];
 
 /// The scripted service with a real view of the users.
-struct Guarded {
+pub(super) struct Guarded {
     users: Users,
 }
 
 impl Guarded {
     /// With alice.
-    fn new() -> TestResult<Arc<Self>> {
+    pub(super) fn new() -> TestResult<Arc<Self>> {
         let guarded = Arc::new(Self {
             users: Users::default(),
         });
@@ -61,7 +61,7 @@ impl Guarded {
     }
 
     /// alice as these rules make her, changed from what she was.
-    fn alice(&self, rules: &[&str]) -> TestResult {
+    pub(super) fn alice(&self, rules: &[&str]) -> TestResult {
         let rules = rules
             .iter()
             .map(|rule| parse_rule(rule.as_bytes()))
@@ -140,7 +140,7 @@ fn guarded() -> TestResult<Running> {
     Ok(serving(Guarded::new()?)?.0)
 }
 
-fn serving(guarded: Arc<Guarded>) -> TestResult<(Running, Arc<Guarded>)> {
+pub(super) fn serving(guarded: Arc<Guarded>) -> TestResult<(Running, Arc<Guarded>)> {
     let running = listening(
         false,
         InFlight::default(),
@@ -161,7 +161,7 @@ fn exec(command: &str, args: &[&str]) -> TestResult<Vec<u8>> {
     ]))
 }
 
-fn auth(client: &mut Client, user: &str, password: &str) -> TestResult<(u16, Typed)> {
+pub(super) fn auth(client: &mut Client, user: &str, password: &str) -> TestResult<(u16, Typed)> {
     let body = encode(&map(&[
         ("username", bin(user)),
         ("password", bin(password)),

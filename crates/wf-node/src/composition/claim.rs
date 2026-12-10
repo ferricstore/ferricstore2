@@ -25,8 +25,9 @@ use super::router::{Router, split};
 
 mod packed;
 mod phased;
+mod round;
 
-pub(crate) use packed::start_packed;
+pub(crate) use packed::{start_packed, start_packed_deferred};
 
 /// Most claim rounds in one attempt.
 const MAX_ROUNDS: u8 = 4;

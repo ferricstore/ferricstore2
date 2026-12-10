@@ -8,8 +8,9 @@ use super::{RequestError, Startup};
 
 /// Every compact reply codec the native protocol defines. A client may ask
 /// for any of them; the server answers with those it writes.
-const PROTOCOL_CODECS: [&[u8]; 8] = [
+const PROTOCOL_CODECS: [&[u8]; 9] = [
     b"flow_claim_jobs_v1",
+    b"flow_complete_and_claim_v1",
     b"flow_query_result_v1",
     b"flow_record_v1",
     b"kv_get_v1",

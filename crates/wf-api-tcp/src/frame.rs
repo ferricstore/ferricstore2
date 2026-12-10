@@ -49,6 +49,8 @@ pub enum Opcode {
     FlowCreateMany,
     /// `FLOW.COMPLETE_MANY` with a compact body.
     FlowCompleteMany,
+    /// `FLOW.COMPLETE_AND_CLAIM` with a compact body (ADR-036).
+    FlowCompleteAndClaim,
     /// `FLOW.RECLAIM` with a typed-map body.
     FlowReclaim,
     /// Several commands in one typed frame.

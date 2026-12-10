@@ -13,6 +13,7 @@ use super::{ClaimDue, ClaimShape, CompleteItem, CompleteMany, Partitions, Reques
 const CLAIM_DUE_TAG: u8 = 0x91;
 const COMPLETE_MANY_TAG: u8 = 0x92;
 const COMPLETE_MANY_OK_TAG: u8 = 0x93;
+const COMPLETE_AND_CLAIM_TAG: u8 = 0x9F;
 /// Smallest completion item: id, partition and lease lengths plus fencing.
 const MIN_COMPLETE_ITEM_BYTES: usize = 20;
 /// Smallest partition name: its length.
@@ -33,18 +34,10 @@ fn owned(bytes: Option<&[u8]>) -> Option<Vec<u8>> {
     bytes.map(<[u8]>::to_vec)
 }
 
-/// Parses a compact `FLOW.CLAIM_DUE` body.
-///
-/// # Errors
-/// Refuses a typed body, another payload tag, a truncated or over-long body,
-/// and unknown reply-shape, reclaim or partition-mode bytes.
-pub fn claim_due(flags: u8, body: &[u8]) -> Result<ClaimDue, RequestError> {
-    let invalid = || RequestError::new("ERR native compact FLOW.CLAIM_DUE payload is invalid");
-    let Some((CLAIM_DUE_TAG, mut reader)) = compact(flags, body) else {
-        return Err(RequestError::new(
-            "ERR FLOW.CLAIM_DUE requires the compact request payload",
-        ));
-    };
+fn parse_claim_due_body(
+    reader: &mut Reader<'_>,
+    invalid: &impl Fn() -> RequestError,
+) -> Result<ClaimDue, RequestError> {
     let flow_type = owned(reader.bin()).ok_or_else(invalid)?;
     let state = reader
         .optional_bin()
@@ -72,10 +65,7 @@ pub fn claim_due(flags: u8, body: &[u8]) -> Result<ClaimDue, RequestError> {
             ));
         }
     };
-    let partitions = partitions(&mut reader).ok_or_else(invalid)?;
-    if !reader.is_empty() {
-        return Err(invalid());
-    }
+    let partitions = partitions(reader).ok_or_else(invalid)?;
     Ok(ClaimDue {
         flow_type,
         state,
@@ -89,6 +79,25 @@ pub fn claim_due(flags: u8, body: &[u8]) -> Result<ClaimDue, RequestError> {
         shape,
         partitions,
     })
+}
+
+/// Parses a compact `FLOW.CLAIM_DUE` body.
+///
+/// # Errors
+/// Refuses a typed body, another payload tag, a truncated or over-long body,
+/// and unknown reply-shape, reclaim or partition-mode bytes.
+pub fn claim_due(flags: u8, body: &[u8]) -> Result<ClaimDue, RequestError> {
+    let invalid = || RequestError::new("ERR native compact FLOW.CLAIM_DUE payload is invalid");
+    let Some((CLAIM_DUE_TAG, mut reader)) = compact(flags, body) else {
+        return Err(RequestError::new(
+            "ERR FLOW.CLAIM_DUE requires the compact request payload",
+        ));
+    };
+    let parsed = parse_claim_due_body(&mut reader, &invalid)?;
+    if !reader.is_empty() {
+        return Err(invalid());
+    }
+    Ok(parsed)
 }
 
 fn partitions(reader: &mut Reader<'_>) -> Option<Partitions> {
@@ -171,22 +180,19 @@ pub(crate) struct DirectCompleteMany {
     pub(crate) completions: PackedCompleteFlows,
 }
 
-/// Decodes a compact `FLOW.COMPLETE_MANY` body directly into a single-slab
-/// [`PackedCompleteFlows`], eliminating per-item `Vec<u8>` allocations.
-pub(crate) fn complete_many_direct(
-    flags: u8,
+/// A compact `FLOW.COMPLETE_AND_CLAIM` decoded directly into packed
+/// completions plus a claim specification (ADR-036).
+pub(crate) struct DirectCompleteAndClaim {
+    pub(crate) complete: DirectCompleteMany,
+    pub(crate) claim: ClaimDue,
+}
+
+fn parse_complete_many_direct_body(
+    reader: &mut Reader<'_>,
+    ok_on_success: bool,
     body: &[u8],
+    invalid: &impl Fn() -> RequestError,
 ) -> Result<DirectCompleteMany, RequestError> {
-    let invalid = || RequestError::new("ERR native compact FLOW.COMPLETE_MANY payload is invalid");
-    let (ok_on_success, mut reader) = match compact(flags, body) {
-        Some((COMPLETE_MANY_TAG, reader)) => (false, reader),
-        Some((COMPLETE_MANY_OK_TAG, reader)) => (true, reader),
-        _ => {
-            return Err(RequestError::new(
-                "ERR FLOW.COMPLETE_MANY requires the compact request payload",
-            ));
-        }
-    };
     let partition = reader.optional_span().map_err(|_| invalid())?;
     let _now_ms = reader.i64().ok_or_else(invalid)?;
     let independent = match reader.u8().ok_or_else(invalid)? {
@@ -218,21 +224,71 @@ pub(crate) fn complete_many_direct(
             });
         }
     }
-    if !reader.is_empty() {
-        return Err(invalid());
-    }
     if negative_fence {
         return Err(RequestError::new(
             "ERR flow fencing_token must not be negative",
         ));
     }
+    let data = Arc::from(body.get(..reader.offset()).unwrap_or_default());
     Ok(DirectCompleteMany {
         independent,
         ok_on_success,
         completions: PackedCompleteFlows {
-            data: Arc::from(body),
+            data,
             partition,
             items,
         },
     })
+}
+
+/// Decodes a compact `FLOW.COMPLETE_MANY` body directly into a single-slab
+/// [`PackedCompleteFlows`], eliminating per-item `Vec<u8>` allocations.
+pub(crate) fn complete_many_direct(
+    flags: u8,
+    body: &[u8],
+) -> Result<DirectCompleteMany, RequestError> {
+    let invalid = || RequestError::new("ERR native compact FLOW.COMPLETE_MANY payload is invalid");
+    let (ok_on_success, mut reader) = match compact(flags, body) {
+        Some((COMPLETE_MANY_TAG, reader)) => (false, reader),
+        Some((COMPLETE_MANY_OK_TAG, reader)) => (true, reader),
+        _ => {
+            return Err(RequestError::new(
+                "ERR FLOW.COMPLETE_MANY requires the compact request payload",
+            ));
+        }
+    };
+    let parsed = parse_complete_many_direct_body(&mut reader, ok_on_success, body, &invalid)?;
+    if !reader.is_empty() {
+        return Err(invalid());
+    }
+    Ok(parsed)
+}
+
+/// Decodes a compact `FLOW.COMPLETE_AND_CLAIM` body (tag `0x9F`, ADR-036):
+/// `[0x9F][compact COMPLETE_MANY body][compact CLAIM_DUE body]`.
+pub(crate) fn complete_and_claim_direct(
+    flags: u8,
+    body: &[u8],
+) -> Result<DirectCompleteAndClaim, RequestError> {
+    let invalid =
+        || RequestError::new("ERR native compact FLOW.COMPLETE_AND_CLAIM payload is invalid");
+    let Some((COMPLETE_AND_CLAIM_TAG, mut reader)) = compact(flags, body) else {
+        return Err(RequestError::new(
+            "ERR FLOW.COMPLETE_AND_CLAIM requires the compact request payload",
+        ));
+    };
+    let ok_on_success = match reader.u8().ok_or_else(invalid)? {
+        COMPLETE_MANY_TAG => false,
+        COMPLETE_MANY_OK_TAG => true,
+        _ => return Err(invalid()),
+    };
+    let complete = parse_complete_many_direct_body(&mut reader, ok_on_success, body, &invalid)?;
+    if reader.u8().ok_or_else(invalid)? != CLAIM_DUE_TAG {
+        return Err(invalid());
+    }
+    let claim = parse_claim_due_body(&mut reader, &invalid)?;
+    if !reader.is_empty() {
+        return Err(invalid());
+    }
+    Ok(DirectCompleteAndClaim { complete, claim })
 }

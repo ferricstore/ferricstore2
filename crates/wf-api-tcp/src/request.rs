@@ -14,7 +14,9 @@ mod typed;
 
 use std::fmt;
 
-pub(crate) use compact::{DirectCompleteMany, complete_many_direct};
+pub(crate) use compact::{
+    DirectCompleteAndClaim, DirectCompleteMany, complete_and_claim_direct, complete_many_direct,
+};
 pub use compact::{claim_due, complete_many};
 pub use compact_create::compact_create_many;
 pub(crate) use compact_create::{DirectCreateMany, compact_create_many_direct};

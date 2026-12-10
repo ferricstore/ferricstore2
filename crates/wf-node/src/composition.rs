@@ -12,6 +12,7 @@ mod admission;
 mod claim;
 mod cleanup;
 mod cold;
+mod complete_claim;
 mod credit;
 mod error;
 mod flow;

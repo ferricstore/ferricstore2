@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use wf_application::commands::flow::fork;
 use wf_application::commands::queue::{
-    BatchOp, BatchOutcomes, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome,
-    MemberRole, PackedClaimedFlows, PackedCompleteFlows, PackedCreateFlows, PackedCreateItem,
-    Partition, QueueService, Reply, Route, ServiceError,
+    BatchOp, BatchOutcomes, ClaimFlows, ClaimedFlow, CompleteAndClaimOutcome, CompleteFlow,
+    CreateFlows, ItemOutcome, MemberRole, PackedClaimedFlows, PackedCompleteFlows,
+    PackedCreateFlows, PackedCreateItem, Partition, QueueService, Reply, Route, ServiceError,
 };
 
 use crate::supervision::completer::{OutcomeDone, OutcomeGather, OutcomeReply, ShardOutcomes};
-use crate::supervision::shard::{PackedCompleteItems, PackedCreateItems, Request};
+use crate::supervision::shard::{PackedCreateItems, Request};
 
 use super::QueueNode;
 use super::admission::{Class, occupied};
@@ -30,7 +30,12 @@ fn check_packed_partitions(data: &[u8], items: &[PackedCreateItem]) -> Result<bo
     Ok(any)
 }
 
-fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut WakeMask>) {
+pub(super) fn send_to(
+    router: &Router,
+    index: usize,
+    request: Request,
+    wakes: Option<&mut WakeMask>,
+) {
     if let Some(wakes) = wakes {
         router.send_deferred(index, request, wakes);
     } else {
@@ -40,7 +45,7 @@ fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut W
 
 /// Dispatches non-empty per-shard buckets for an `ItemOutcome` batch, bypassing
 /// `OutcomeGather` on single-shard batches.
-fn dispatch_outcomes<T>(
+pub(super) fn dispatch_outcomes<T>(
     router: &Router,
     total: usize,
     per_shard: Vec<Vec<(usize, T, Partition)>>,
@@ -169,70 +174,6 @@ impl QueueNode {
             },
         );
     }
-
-    fn complete_packed_inner(
-        &self,
-        completions: PackedCompleteFlows,
-        reply: OutcomeReply,
-        wakes: Option<&mut WakeMask>,
-    ) {
-        let Some(router) = self.router.as_ref() else {
-            return OutcomeDone::Direct(reply).fail(ServiceError::Unavailable);
-        };
-        if let Err(error) = router.serving() {
-            return OutcomeDone::Direct(reply).fail(error);
-        }
-        let total = completions.items.len();
-        if total == 0 {
-            return OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0)));
-        }
-        let PackedCompleteFlows {
-            data,
-            partition: batch_partition,
-            items,
-        } = completions;
-        if let Some(span) = batch_partition
-            && items.iter().all(|item| item.partition.is_none())
-        {
-            let partition = Partition::parse(span.slice(&data));
-            let shard = router.route(&partition);
-            if let Err(error) = router.admit(std::iter::once(shard), Class::Other) {
-                return OutcomeDone::Direct(reply).fail(error);
-            }
-            send_to(
-                router,
-                shard,
-                Request::CompletePacked {
-                    data,
-                    items: PackedCompleteItems::Shared(partition, items),
-                    done: OutcomeDone::Direct(reply),
-                },
-                wakes,
-            );
-            return;
-        }
-        let per_shard = Self::per_shard_by(router, total, items, |item| {
-            Partition::for_new_flow(
-                item.id.slice(&data),
-                item.partition
-                    .or(batch_partition)
-                    .map(|span| span.slice(&data)),
-            )
-        });
-        dispatch_outcomes(
-            router,
-            total,
-            per_shard,
-            Class::Other,
-            reply,
-            wakes,
-            |items, done| Request::CompletePacked {
-                data: Arc::clone(&data),
-                items: PackedCompleteItems::PerItem(items),
-                done,
-            },
-        );
-    }
 }
 
 impl QueueService for QueueNode {
@@ -354,6 +295,15 @@ impl QueueService for QueueNode {
         self.complete_packed_inner(completions, OutcomeReply::Batch(reply), None);
     }
 
+    fn complete_and_claim_packed(
+        &self,
+        completions: PackedCompleteFlows,
+        claim: ClaimFlows,
+        reply: Reply<CompleteAndClaimOutcome>,
+    ) {
+        self.complete_and_claim_inner(completions, claim, reply, None);
+    }
+
     fn dispatch_batch(&self, ops: &mut Vec<BatchOp>) {
         let mut wakes = WakeMask::default();
         for op in ops.drain(..) {
@@ -367,6 +317,13 @@ impl QueueService for QueueNode {
                         OutcomeReply::Batch(reply),
                         Some(&mut wakes),
                     );
+                }
+                BatchOp::CompleteAndClaimPacked {
+                    completions,
+                    claim,
+                    reply,
+                } => {
+                    self.complete_and_claim_inner(completions, *claim, reply, Some(&mut wakes));
                 }
             }
         }

@@ -4,11 +4,24 @@ mod claimed;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub use claimed::{PackedClaimedFlows, PackedClaimedItem};
 
-use super::{CompleteFlow, CreateFlows, ItemOutcome, NewFlow, Reply};
+use super::{
+    ClaimFlows, CompleteFlow, CreateFlows, ItemOutcome, NewFlow, Reply, ServiceError,
+};
+
+/// Outcome of one fused `FLOW.COMPLETE_AND_CLAIM` call (ADR-036): completion
+/// and claim outcomes are kept independent so neither side's durable work is
+/// lost when the other fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteAndClaimOutcome {
+    /// Outcome of completing the submitted batch.
+    pub completed: Result<BatchOutcomes, ServiceError>,
+    /// Outcome of claiming replacement Flows.
+    pub claimed: Result<PackedClaimedFlows, ServiceError>,
+}
 
 /// One fast-path write batch queued inside a pipelined dispatch burst.
 pub enum BatchOp {
@@ -26,6 +39,65 @@ pub enum BatchOp {
         /// Reply callback.
         reply: Reply<BatchOutcomes>,
     },
+    /// Packed `FLOW.COMPLETE_AND_CLAIM` (ADR-036).
+    CompleteAndClaimPacked {
+        /// Packed completion batch.
+        completions: PackedCompleteFlows,
+        /// Replacement claim specification.
+        claim: Box<ClaimFlows>,
+        /// Reply callback.
+        reply: Reply<CompleteAndClaimOutcome>,
+    },
+}
+
+struct JoinedCompleteClaim {
+    completed: Option<Result<BatchOutcomes, ServiceError>>,
+    claimed: Option<Result<PackedClaimedFlows, ServiceError>>,
+    reply: Option<Reply<CompleteAndClaimOutcome>>,
+}
+
+/// Splits one [`Reply<CompleteAndClaimOutcome>`] into independent completion
+/// and claim callbacks that deliver the combined outcome once both settle.
+pub fn split_complete_and_claim(
+    reply: Reply<CompleteAndClaimOutcome>,
+) -> (Reply<BatchOutcomes>, Reply<PackedClaimedFlows>) {
+    let state = Arc::new(Mutex::new(JoinedCompleteClaim {
+        completed: None,
+        claimed: None,
+        reply: Some(reply),
+    }));
+    let for_complete = Arc::clone(&state);
+    let complete_reply: Reply<BatchOutcomes> = Box::new(move |result| {
+        let ready = {
+            let mut guard = for_complete.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.completed = Some(result);
+            match (guard.completed.as_ref(), guard.claimed.as_ref()) {
+                (Some(_), Some(_)) => guard.reply.take().and_then(|reply| {
+                    Some((reply, guard.completed.take()?, guard.claimed.take()?))
+                }),
+                _ => None,
+            }
+        };
+        if let Some((reply, completed, claimed)) = ready {
+            reply(Ok(CompleteAndClaimOutcome { completed, claimed }));
+        }
+    });
+    let claim_reply: Reply<PackedClaimedFlows> = Box::new(move |result| {
+        let ready = {
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.claimed = Some(result);
+            match (guard.completed.as_ref(), guard.claimed.as_ref()) {
+                (Some(_), Some(_)) => guard.reply.take().and_then(|reply| {
+                    Some((reply, guard.completed.take()?, guard.claimed.take()?))
+                }),
+                _ => None,
+            }
+        };
+        if let Some((reply, completed, claimed)) = ready {
+            reply(Ok(CompleteAndClaimOutcome { completed, claimed }));
+        }
+    });
+    (complete_reply, claim_reply)
 }
 
 /// Outcome of a fast-path batch (`Create` or `Complete`), avoiding a per-item

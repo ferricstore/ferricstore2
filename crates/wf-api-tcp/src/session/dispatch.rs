@@ -13,7 +13,7 @@ use crate::response::{self, COMPACT_CODECS, Handshake, STATUS_ERROR};
 use super::ServerInfo;
 use super::connection::ReplyTo;
 use super::deadline::{self, Late};
-use super::{cluster, exec, generic, pipeline, translate};
+use super::{cluster, complete_claim, exec, generic, pipeline, translate};
 
 /// What every request of a connection shares.
 pub(super) struct Context {
@@ -88,6 +88,7 @@ fn refused(refusal: Refusal) -> ServiceError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Negotiated {
     pub(super) claim_jobs: bool,
+    pub(super) complete_and_claim: bool,
     pub(super) ok_list: bool,
 }
 
@@ -99,6 +100,7 @@ impl Negotiated {
         };
         Self {
             claim_jobs: wants("flow_claim_jobs_v1"),
+            complete_and_claim: wants("flow_complete_and_claim_v1"),
             ok_list: wants("ok_list_v1"),
         }
     }
@@ -109,6 +111,7 @@ impl Negotiated {
             .map(|(name, _)| *name)
             .filter(|name| match *name {
                 "flow_claim_jobs_v1" => self.claim_jobs,
+                "flow_complete_and_claim_v1" => self.complete_and_claim,
                 "ok_list_v1" => self.ok_list,
                 _ => false,
             })
@@ -148,7 +151,7 @@ fn handshake_reply(context: &Context, negotiated: Negotiated, reply: ReplyTo) {
         port: context.info.port,
         shard_count: context.info.shard_count,
         client_id: context.client_id,
-        compact: negotiated.claim_jobs || negotiated.ok_list,
+        compact: negotiated.claim_jobs || negotiated.complete_and_claim || negotiated.ok_list,
         selected: &selected,
         max_response_bytes: context.info.connections.max_response_bytes,
         auth_required: context.session.auth_pending(),
@@ -211,7 +214,8 @@ fn checked_name(opcode: Opcode) -> Option<&'static str> {
         | Opcode::Auth
         | Opcode::Quit
         | Opcode::CommandExec
-        | Opcode::Pipeline => return None,
+        | Opcode::Pipeline
+        | Opcode::FlowCompleteAndClaim => return None,
         Opcode::Shards => "SHARDS",
         Opcode::Ping => "PING",
         Opcode::FlowCreateMany => "FLOW.CREATE_MANY",
@@ -227,12 +231,14 @@ pub(super) fn is_batchable_write(header: &Header) -> bool {
     header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS) == 0
         && header.flags & FLAG_CUSTOM_PAYLOAD != 0
         && (header.opcode == Opcode::FlowCreateMany.code()
-            || header.opcode == Opcode::FlowCompleteMany.code())
+            || header.opcode == Opcode::FlowCompleteMany.code()
+            || header.opcode == Opcode::FlowCompleteAndClaim.code())
 }
 
-/// Decodes a compact `FLOW.CREATE_MANY` or `FLOW.COMPLETE_MANY` frame into a
-/// [`BatchOp`] for wakeup-coalesced dispatch, or handles refusals/non-fast
-/// batches directly (flushing `ops` first to preserve strict request order).
+/// Decodes a compact `FLOW.CREATE_MANY`, `FLOW.COMPLETE_MANY`, or
+/// `FLOW.COMPLETE_AND_CLAIM` frame into a [`BatchOp`] for wakeup-coalesced
+/// dispatch, or handles refusals/non-fast batches directly (flushing `ops`
+/// first to preserve strict request order).
 pub(super) fn push_batchable(
     context: &Context,
     negotiated: Negotiated,
@@ -241,6 +247,12 @@ pub(super) fn push_batchable(
     reply: ReplyTo,
     ops: &mut Vec<BatchOp>,
 ) {
+    if header.opcode == Opcode::FlowCompleteAndClaim.code() {
+        if let Some(op) = complete_claim::prepare_batch(context, header, body, reply) {
+            ops.push(op);
+        }
+        return;
+    }
     let command = if header.opcode == Opcode::FlowCreateMany.code() {
         "FLOW.CREATE_MANY"
     } else {
@@ -330,6 +342,9 @@ pub(super) fn handle(
         }
         Some(Opcode::FlowCompleteMany) => {
             translate::complete_many(context, *negotiated, header, body, reply);
+        }
+        Some(Opcode::FlowCompleteAndClaim) => {
+            complete_claim::handle(context, header, body, reply);
         }
         None => refuse(
             reply,

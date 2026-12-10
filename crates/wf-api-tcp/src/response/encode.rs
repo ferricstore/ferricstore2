@@ -187,7 +187,7 @@ pub(super) fn encode_service_error(
     }
 }
 
-fn compact_claim_len(job: ClaimedJob<'_>, shape: ClaimShape) -> usize {
+pub(super) fn compact_claim_len(job: ClaimedJob<'_>, shape: ClaimShape) -> usize {
     let mut len = 20_usize
         .saturating_add(job.id.len())
         .saturating_add(job.partition.len())
@@ -207,7 +207,7 @@ fn compact_claim_len(job: ClaimedJob<'_>, shape: ClaimShape) -> usize {
     len
 }
 
-fn write_compact_job(
+pub(super) fn write_compact_job(
     job: ClaimedJob<'_>,
     shape: ClaimShape,
     out: &mut Vec<u8>,
@@ -231,7 +231,10 @@ fn write_compact_job(
     Ok(())
 }
 
-fn packed_as_job<'a>(flows: &'a PackedClaimedFlows, item: &PackedClaimedItem) -> ClaimedJob<'a> {
+pub(super) fn packed_as_job<'a>(
+    flows: &'a PackedClaimedFlows,
+    item: &PackedClaimedItem,
+) -> ClaimedJob<'a> {
     ClaimedJob {
         id: flows.item_id(item),
         partition: flows.item_partition(item),

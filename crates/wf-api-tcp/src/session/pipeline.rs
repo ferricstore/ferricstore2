@@ -177,7 +177,8 @@ fn coordinated(command: &PipelineCommand) -> bool {
             | Opcode::FlowClaimDue
             | Opcode::FlowReclaim
             | Opcode::FlowCreateMany
-            | Opcode::FlowCompleteMany,
+            | Opcode::FlowCompleteMany
+            | Opcode::FlowCompleteAndClaim,
         ) => true,
         _ => false,
     }

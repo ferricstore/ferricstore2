@@ -14,8 +14,9 @@ use crate::codec::Value;
 use super::{ReplyTooLong, STATUS_OK};
 
 /// Compact reply codecs this server writes, by name, with their opcodes.
-pub const COMPACT_CODECS: [(&str, &[u16]); 2] = [
+pub const COMPACT_CODECS: [(&str, &[u16]); 3] = [
     ("flow_claim_jobs_v1", &[0x0203]),
+    ("flow_complete_and_claim_v1", &[0x025C]),
     ("ok_list_v1", &[0x020F, 0x0210]),
 ];
 

@@ -264,25 +264,15 @@ fn claim_reply(
     }
 }
 
-pub(super) fn claim_due(
+pub(super) fn build_claim_request(
     context: &Context,
-    negotiated: Negotiated,
-    header: &Header,
-    body: &[u8],
-    reply: ReplyTo,
-) {
-    let parsed = match request::claim_due(header.flags, body) {
-        Ok(parsed) => parsed,
-        Err(error) => return refuse(reply, error.message()),
-    };
+    parsed: request::ClaimDue,
+) -> Result<(ClaimFlows, ClaimShape), String> {
     let Some(ratio) = u8::try_from(parsed.reclaim_ratio)
         .ok()
         .filter(|ratio| *ratio <= 100)
     else {
-        return refuse(
-            reply,
-            "ERR flow reclaim_ratio must be an integer between 0 and 100",
-        );
+        return Err("ERR flow reclaim_ratio must be an integer between 0 and 100".to_owned());
     };
     let Ok(block_ms) = parsed
         .block_ms
@@ -294,7 +284,7 @@ pub(super) fn claim_due(
         })
         .transpose()
     else {
-        return refuse(reply, "ERR flow block_ms exceeds maximum 4294967295");
+        return Err("ERR flow block_ms exceeds maximum 4294967295".to_owned());
     };
     let limit = usize::try_from(parsed.limit)
         .ok()
@@ -304,9 +294,9 @@ pub(super) fn claim_due(
         .filter(|lease| *lease > 0);
     let priority = parsed.priority.map(priority).transpose();
     let (Some(limit), Some(lease_ms), Ok(priority)) = (limit, lease_ms, priority) else {
-        return refuse(
-            reply,
-            "ERR FLOW.CLAIM_DUE needs a limit of 1 to 10000, a positive lease_ms and a priority of 0 to 2",
+        return Err(
+            "ERR FLOW.CLAIM_DUE needs a limit of 1 to 10000, a positive lease_ms and a priority of 0 to 2"
+                .to_owned(),
         );
     };
     let (partitions, any_partition) = match parsed.partitions {
@@ -330,10 +320,28 @@ pub(super) fn claim_due(
         records: None,
         governance: ClaimGovernance::default(),
     };
+    Ok((request, parsed.shape))
+}
+
+pub(super) fn claim_due(
+    context: &Context,
+    negotiated: Negotiated,
+    header: &Header,
+    body: &[u8],
+    reply: ReplyTo,
+) {
+    let parsed = match request::claim_due(header.flags, body) {
+        Ok(parsed) => parsed,
+        Err(error) => return refuse(reply, error.message()),
+    };
+    let (request, shape) = match build_claim_request(context, parsed) {
+        Ok(built) => built,
+        Err(message) => return refuse(reply, &message),
+    };
     if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&request)) {
         return super::generic::failed(reply, &refusal);
     }
-    let (shape, compact) = (parsed.shape, negotiated.claim_jobs);
+    let compact = negotiated.claim_jobs;
     context.service.claim_due_packed(
         request,
         Box::new(move |result| claim_reply(reply, result, shape, compact)),

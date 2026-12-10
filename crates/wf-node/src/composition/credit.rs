@@ -31,6 +31,7 @@ mod admit;
 mod renew;
 pub(crate) mod running;
 
+pub(in crate::composition) use admit::governed_claim_packed_with;
 pub(crate) use renew::renew_first;
 
 const ANSWER: Duration = Duration::from_secs(30);

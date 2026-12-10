@@ -7,6 +7,7 @@
 //! shard state. Partition routing matches the Elixir server.
 
 mod packed;
+mod route;
 
 use std::fmt;
 use std::sync::Arc;
@@ -19,9 +20,11 @@ use super::flow::record::Include;
 
 pub use crate::routing::{Partition, SLOTS, shard_for_slot, slot_for_tag};
 pub use packed::{
-    BatchOp, BatchOutcomes, ByteSpan, PackedClaimedFlows, PackedClaimedItem, PackedCompleteFlows,
-    PackedCompleteItem, PackedCreateFlows, PackedCreateItem,
+    BatchOp, BatchOutcomes, ByteSpan, CompleteAndClaimOutcome, PackedClaimedFlows,
+    PackedClaimedItem, PackedCompleteFlows, PackedCompleteItem, PackedCreateFlows,
+    PackedCreateItem, split_complete_and_claim,
 };
+pub use route::{MemberRole, Route};
 
 /// One Flow to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +330,19 @@ pub trait QueueService: Send + Sync {
         );
     }
 
+    /// Completes a packed batch and claims replacement Flows in one coordinated
+    /// turn (ADR-036); defaults to running both independently and joining.
+    fn complete_and_claim_packed(
+        &self,
+        completions: PackedCompleteFlows,
+        claim: ClaimFlows,
+        reply: Reply<CompleteAndClaimOutcome>,
+    ) {
+        let (complete_reply, claim_reply) = split_complete_and_claim(reply);
+        self.complete_many_packed_fast(completions, complete_reply);
+        self.claim_due_packed(claim, claim_reply);
+    }
+
     /// Dispatches a burst of fast-path write batches in order, coalescing
     /// per-shard wakeups so each touched shard is woken at most once.
     fn dispatch_batch(&self, ops: &mut Vec<BatchOp>) {
@@ -337,6 +353,13 @@ pub trait QueueService: Send + Sync {
                 }
                 BatchOp::CompletePacked { completions, reply } => {
                     self.complete_many_packed_fast(completions, reply);
+                }
+                BatchOp::CompleteAndClaimPacked {
+                    completions,
+                    claim,
+                    reply,
+                } => {
+                    self.complete_and_claim_packed(completions, *claim, reply);
                 }
             }
         }
@@ -363,34 +386,4 @@ pub trait QueueService: Send + Sync {
             "ERR this node is not in a group".to_owned(),
         )));
     }
-}
-
-/// A member's role in its group (ADR-020).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemberRole {
-    /// Votes, may lead and counts toward every quorum.
-    Voter,
-    /// Takes and applies every committed entry and answers reads, but
-    /// never votes, never leads and counts toward no quorum.
-    Replica,
-}
-
-impl MemberRole {
-    /// The name `CLUSTER.ROLE` answers.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Voter => "voter",
-            Self::Replica => "replica",
-        }
-    }
-}
-
-/// A replicated group's leadership as one member knows it (ADR-018).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Route {
-    /// The leading member, if one is known.
-    pub leader: Option<u64>,
-    /// The Raft term: it changes whenever leadership does.
-    pub term: u64,
 }

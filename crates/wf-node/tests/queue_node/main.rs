@@ -21,6 +21,7 @@ mod backpressure;
 mod big_values;
 mod blocking;
 mod cold;
+mod complete_claim;
 mod crash;
 mod flow_approval;
 mod flow_budget;
