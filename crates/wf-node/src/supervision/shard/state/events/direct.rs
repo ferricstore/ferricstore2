@@ -3,6 +3,8 @@
 //! inline with zero heap allocation and spilling seamlessly to packed varint
 //! bytes when needed.
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
@@ -117,7 +119,22 @@ impl History {
         partition: &Partition,
         cap: u64,
     ) {
-        if try_push_inline(self, record, priority, meta, cap) {
+        self.push_record_with_worker_arc(record, priority, meta, partition, cap, None);
+    }
+
+    /// Like [`Self::push_record`], reusing a pre-shared `worker_arc` when
+    /// recording a lease claim so arbitrary-length worker names take zero
+    /// heap allocations.
+    pub(crate) fn push_record_with_worker_arc(
+        &mut self,
+        record: &WorkflowRecord,
+        priority: u8,
+        meta: Option<&FlowMeta>,
+        partition: &Partition,
+        cap: u64,
+        worker_arc: Option<&Arc<[u8]>>,
+    ) {
+        if try_push_inline(self, record, priority, meta, cap, worker_arc) {
             return;
         }
         if meta.is_none_or(|m| !has_extras(m)) {

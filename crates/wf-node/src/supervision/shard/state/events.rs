@@ -2,7 +2,7 @@
 //! LEB128 byte stream when spilled or loaded from disk (ADR-014 step 4).
 //!
 //! Short Create -> Claim -> Complete lifecycles live inline inside [`History`]
-//! (96 bytes, zero heap allocation, zero varint encoding while hot) and encode
+//! (88 bytes, zero heap allocation, zero varint encoding while hot) and encode
 //! directly into cold batches on demotion. Any longer or richer history spills
 //! seamlessly into [`EncodedHistory`].
 
@@ -12,11 +12,13 @@ mod packed;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 
 use super::super::image::{KINDS, event_kind_code};
 use direct::INITIAL_HISTORY_CAP;
-use inline::{FastEvent, INLINE_BUF, INLINE_EVENTS, encode_fast_event, materialize_inline};
+use inline::{FastEvent, INLINE_EVENTS, INLINE_STATE_BUF, encode_fast_event, materialize_inline};
 use packed::EncodedHistory;
 
 #[derive(Clone, Debug)]
@@ -24,10 +26,11 @@ enum Repr {
     Inline {
         base_at: u64,
         events: [FastEvent; INLINE_EVENTS],
+        worker: Option<Arc<[u8]>>,
         len: u8,
-        buf_len: u8,
+        state_buf_len: u8,
         priority: u8,
-        buf: [u8; INLINE_BUF],
+        state_buf: [u8; INLINE_STATE_BUF],
     },
     Encoded(EncodedHistory),
 }
@@ -42,10 +45,11 @@ impl Default for History {
         Self(Repr::Inline {
             base_at: 0,
             events: [FastEvent::EMPTY; INLINE_EVENTS],
+            worker: None,
             len: 0,
-            buf_len: 0,
+            state_buf_len: 0,
             priority: 0,
-            buf: [0_u8; INLINE_BUF],
+            state_buf: [0_u8; INLINE_STATE_BUF],
         })
     }
 }
@@ -57,18 +61,20 @@ impl PartialEq for History {
                 Repr::Inline {
                     base_at: left_base,
                     events: left_events,
+                    worker: left_worker,
                     len: left_len,
-                    buf_len: left_buf_len,
+                    state_buf_len: left_state_len,
                     priority: left_priority,
-                    buf: left_buf,
+                    state_buf: left_state_buf,
                 },
                 Repr::Inline {
                     base_at: right_base,
                     events: right_events,
+                    worker: right_worker,
                     len: right_len,
-                    buf_len: right_buf_len,
+                    state_buf_len: right_state_len,
                     priority: right_priority,
-                    buf: right_buf,
+                    state_buf: right_state_buf,
                 },
             ) => {
                 if left_len != right_len {
@@ -78,21 +84,23 @@ impl PartialEq for History {
                     return true;
                 }
                 let n = usize::from(*left_len);
-                let bn = usize::from(*left_buf_len);
+                let sn = usize::from(*left_state_len);
                 left_base == right_base
                     && left_priority == right_priority
-                    && left_buf_len == right_buf_len
+                    && left_worker == right_worker
+                    && left_state_len == right_state_len
                     && left_events.get(..n) == right_events.get(..n)
-                    && left_buf.get(..bn) == right_buf.get(..bn)
+                    && left_state_buf.get(..sn) == right_state_buf.get(..sn)
             }
             (Repr::Encoded(left), Repr::Encoded(right)) => left == right,
             (
                 Repr::Inline {
                     base_at,
                     events,
+                    worker,
                     len,
                     priority,
-                    buf,
+                    state_buf,
                     ..
                 },
                 Repr::Encoded(encoded),
@@ -102,9 +110,10 @@ impl PartialEq for History {
                 Repr::Inline {
                     base_at,
                     events,
+                    worker,
                     len,
                     priority,
-                    buf,
+                    state_buf,
                     ..
                 },
             ) => {
@@ -114,8 +123,15 @@ impl PartialEq for History {
                 if *len == 0 {
                     return encoded.bytes.is_empty() && encoded.last_start == 0;
                 }
-                materialize_inline(*base_at, events, *len, *priority, buf, encoded.bytes.len())
-                    == *encoded
+                materialize_inline(
+                    *base_at,
+                    events,
+                    *len,
+                    *priority,
+                    state_buf,
+                    worker.as_deref(),
+                    encoded.bytes.len(),
+                ) == *encoded
             }
         }
     }
@@ -158,13 +174,22 @@ impl History {
             Repr::Inline {
                 base_at,
                 events,
+                worker,
                 len,
                 priority,
-                buf,
+                state_buf,
                 ..
             } => {
                 let cap = if *len > 0 { INITIAL_HISTORY_CAP } else { 0 };
-                let mut encoded = materialize_inline(*base_at, events, *len, *priority, buf, cap);
+                let mut encoded = materialize_inline(
+                    *base_at,
+                    events,
+                    *len,
+                    *priority,
+                    state_buf,
+                    worker.as_deref(),
+                    cap,
+                );
                 let result = f(&mut encoded);
                 self.0 = Repr::Encoded(encoded);
                 result
@@ -191,14 +216,17 @@ impl History {
             Repr::Inline {
                 base_at,
                 events,
+                worker,
                 len,
                 priority,
-                buf,
+                state_buf,
                 ..
             } => events
                 .iter()
                 .take(usize::from(*len))
-                .map(|event| event.to_history_event(*base_at, *priority, buf))
+                .map(|event| {
+                    event.to_history_event(*base_at, *priority, state_buf, worker.as_deref())
+                })
                 .collect(),
             Repr::Encoded(encoded) => encoded.events(),
         }
@@ -210,9 +238,10 @@ impl History {
             Repr::Inline {
                 base_at,
                 events,
+                worker,
                 len,
                 priority,
-                buf,
+                state_buf,
                 ..
             } => {
                 let total = usize::from(*len);
@@ -221,7 +250,9 @@ impl History {
                     .iter()
                     .take(total)
                     .skip(skip)
-                    .map(|event| event.to_history_event(*base_at, *priority, buf))
+                    .map(|event| {
+                        event.to_history_event(*base_at, *priority, state_buf, worker.as_deref())
+                    })
                     .collect()
             }
             Repr::Encoded(encoded) => {
@@ -239,14 +270,17 @@ impl History {
             Repr::Inline {
                 base_at,
                 events,
+                worker,
                 len,
                 priority,
-                buf,
+                state_buf,
                 ..
             } => usize::from(*len)
                 .checked_sub(1)
                 .and_then(|idx| events.get(idx))
-                .map(|event| event.to_history_event(*base_at, *priority, buf)),
+                .map(|event| {
+                    event.to_history_event(*base_at, *priority, state_buf, worker.as_deref())
+                }),
             Repr::Encoded(encoded) => encoded.last(),
         }
     }
@@ -254,9 +288,15 @@ impl History {
     /// Upper-bound byte estimate for [`Self::encode_packed_into`].
     pub(crate) fn packed_estimate(&self) -> usize {
         match &self.0 {
-            Repr::Inline { len, buf_len, .. } => 8_usize
+            Repr::Inline {
+                len,
+                state_buf_len,
+                worker,
+                ..
+            } => 8_usize
                 .saturating_add(usize::from(*len).saturating_mul(48))
-                .saturating_add(usize::from(*buf_len)),
+                .saturating_add(usize::from(*state_buf_len))
+                .saturating_add(worker.as_ref().map_or(0, |w| w.len().saturating_add(12))),
             Repr::Encoded(encoded) => 8_usize.saturating_add(encoded.bytes.len()),
         }
     }
@@ -268,9 +308,10 @@ impl History {
             Repr::Inline {
                 base_at,
                 events,
+                worker,
                 len,
                 priority,
-                buf,
+                state_buf,
                 ..
             } => {
                 let count = u32::from(*len);
@@ -282,7 +323,14 @@ impl History {
                 for event in events.iter().take(usize::from(*len)) {
                     last_start =
                         u32::try_from(out.len().saturating_sub(stream_start)).unwrap_or(u32::MAX);
-                    encode_fast_event(out, *base_at, *priority, buf, event);
+                    encode_fast_event(
+                        out,
+                        *base_at,
+                        *priority,
+                        state_buf,
+                        worker.as_deref(),
+                        event,
+                    );
                 }
                 if let Some(slot) = out.get_mut(last_slot..stream_start) {
                     slot.copy_from_slice(&last_start.to_be_bytes());

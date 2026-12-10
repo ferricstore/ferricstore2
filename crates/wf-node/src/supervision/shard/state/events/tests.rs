@@ -204,8 +204,8 @@ fn run_lifecycle_case(
 }
 
 #[test]
-fn history_size_is_96_bytes() {
-    assert_eq!(std::mem::size_of::<History>(), 96);
+fn history_size_is_88_bytes() {
+    assert_eq!(std::mem::size_of::<History>(), 88);
 }
 
 #[test]
@@ -218,18 +218,18 @@ fn inline_lifecycle_matches_eager_reference_byte_for_byte() -> Result<(), String
         true,
         "builtin-uuid-36",
     )?;
-    run_lifecycle_case(b"pending_review", b"worker-01", true, "custom-state-inline")?;
+    run_lifecycle_case(b"pending", b"worker-01", true, "custom-state-inline")?;
     run_lifecycle_case(
         b"queued",
-        b"550e8400-e29b-41d4-a716-446655440000x",
-        false,
-        "worker-37-spill",
+        b"py-sdk-bench-0123456789abcdef0123456789abcdef:worker:12",
+        true,
+        "sdk-worker-55-inline",
     )?;
     run_lifecycle_case(
         b"very_long_custom_state_name",
         b"worker-0123456789",
         false,
-        "arena-combined-spill",
+        "long-custom-state-spill",
     )?;
 
     // StartAndClaim -> Fail (with error ref), and Create (no run_at) -> Cancel.
