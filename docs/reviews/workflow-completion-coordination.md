@@ -71190,3 +71190,40 @@ before merge:
   failed on macOS CI (9 Dec, EINVAL): macOS refuses a socket option on a
   socket its peer reset, so the test helper `closed` now reads instead
   (`a_connection_the_server_reset_reads_as_closed`, RED first).
+
+### Performance swarm review, round 2, PR #7 (10 Dec)
+
+Reviewed c9ee5760 (12 commits on 66cdd359) for durability, replay,
+snapshot and replica invariants. No defect found; one test added.
+
+- On disk: the group log's block format is unchanged. The decoder moved to
+  `block/decode.rs` as it was, and a framed batch writes the same payload
+  as an owned one (`framed_batch_is_byte_identical_to_owned_batch_short_and_in_place`).
+- Follower replay: the shards now decode their own records, but each
+  shard's records keep their committed order, and peeked owners route as
+  `route_into` does (the auto-bucket table is `shard_for_slot`). As before,
+  a record that does not decode fails the round.
+- Shard inbox: park and unpark cannot lose a wake, every deferred wake is
+  flushed by its sender (`dispatch_batch`, replica apply), and the idle
+  sweep still comes at most 250 ms apart, now from the waiter thread.
+- Hot slab: every path that frees a slot removes its queue entry first
+  (`take_entry`, the in-place claim and completion); a demoted Flow is
+  terminal and in no queue; lanes look Flows up by key; compaction
+  rewrites each moved Flow's queue entry.
+- Inline lease and token: longer workers and tokens still go to the heap,
+  so no new length limit. An in-memory Flow takes 512 bytes, against 368
+  plus a separate history allocation of about 128 on main.
+- Snapshot validators: they replace the full decode only in capture's own
+  check; installing still decodes. Over 200,000 random corruptions and
+  every single-byte change, they agree with decoding everywhere; the
+  single-byte sweep is now a test
+  (`every_single_byte_change_validates_as_it_decodes`).
+- The ordered map's tail split keeps keys sorted (the spilled entry is the
+  greatest), and the model tests against `BTreeMap` pass.
+- TCP budget: each admitted request's permits are given back once, when
+  its reply is written or dropped.
+- `lto = "fat"` makes release builds slower; CI's test builds are not
+  affected.
+- Stress (16 copies x 10 rounds) on c9ee5760: look 0, liveness 627 (main
+  516-636). PR CI green on Ubuntu and macOS. The A/B numbers are the
+  swarm's; not measured again here.

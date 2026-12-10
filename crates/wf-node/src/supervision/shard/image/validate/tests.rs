@@ -342,3 +342,47 @@ fn truncated_and_trailing_images_and_chunks_rejected_identically() -> Result<(),
     check_chunk_parity(&chunk, false, "chunk-trailing")?;
     Ok(())
 }
+
+/// Every single-byte change of a full image and a stub chunk is accepted by
+/// the validators exactly when the full decoders accept it, so snapshot
+/// capture's check stays as strict as decoding (perf review, 10 Dec).
+#[test]
+fn every_single_byte_change_validates_as_it_decodes() -> Result<(), String> {
+    let full = build_full_image()?;
+    for at in 0..full.len() {
+        for value in [0_u8, 1, 2, 3, 0x7F, 0x80, 0xFF] {
+            let mut bytes = full.clone();
+            if let Some(byte) = bytes.get_mut(at) {
+                *byte = value;
+            }
+            let decoded = image::decode(&bytes).is_some();
+            check_image_parity(&bytes, decoded, &format!("image {at}={value}"))?;
+        }
+    }
+    let p = Partition::Named(b"p1".to_vec());
+    let loc = Location {
+        file: 1,
+        offset: 0,
+        length: 32,
+    };
+    let mut chunk = Vec::new();
+    encode_stubs(
+        &mut chunk,
+        &[
+            ((&p, b"id1"), loc, (b"t", b"completed"), (1, 0, 5), (3, 1)),
+            ((&p, b"id2"), loc, (b"t", b"failed"), (2, 1, 6), (2, 2)),
+        ],
+    )
+    .ok_or("chunk")?;
+    for at in 0..chunk.len() {
+        for value in 0_u8..=255 {
+            let mut bytes = chunk.clone();
+            if let Some(byte) = bytes.get_mut(at) {
+                *byte = value;
+            }
+            let decoded = listed::decode_chunk(&bytes).is_some();
+            check_chunk_parity(&bytes, decoded, &format!("chunk {at}={value}"))?;
+        }
+    }
+    Ok(())
+}
