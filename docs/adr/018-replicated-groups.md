@@ -42,7 +42,8 @@ over machines. One Rust leader serves about 25 times an Elixir node's
 creates (ADR-011, one node, not replicated), so this waits until a
 measured leader is the limit. Members share the shard count (an entry is
 one shard's round), so it stays a setting rather than following each
-machine's cores.
+machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
+(up to 16), and a member to 16 unless `--shards` sets it.
 
 - **Consensus:** OpenRaft 0.10.1 (the released line; MIT or Apache-2.0) in
   `wf-consensus`, its types private there. Storage adapters: the log store

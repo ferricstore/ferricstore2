@@ -326,7 +326,7 @@ fn the_command_line_sets_settings_or_asks_for_the_version_or_usage() {
 
 #[test]
 fn default_shards_scales_with_cpus_within_bounds() {
-    use super::{default_shards, default_shards_for};
+    use super::default_shards_for;
     assert_eq!(default_shards_for(None), 4);
     assert_eq!(default_shards_for(Some(0)), 1);
     assert_eq!(default_shards_for(Some(1)), 1);
@@ -335,5 +335,20 @@ fn default_shards_scales_with_cpus_within_bounds() {
     assert_eq!(default_shards_for(Some(8)), 8);
     assert_eq!(default_shards_for(Some(16)), 16);
     assert_eq!(default_shards_for(Some(64)), 16);
-    assert!((1..=16).contains(&default_shards()));
+}
+
+/// A node on its own runs a shard a CPU, up to 16; a group's member runs
+/// 16 whatever its host's CPUs, as the members share the shard count (an
+/// entry is one shard's round, and a snapshot installs only on the count
+/// it was taken with, ADR-018); `--shards` sets either.
+#[test]
+fn a_node_alone_runs_a_shard_a_cpu_and_a_member_sixteen() -> Result<(), String> {
+    use super::shards;
+    let unset = BTreeMap::new();
+    assert_eq!(shards(&unset, false, Some(4))?, 4);
+    assert_eq!(shards(&unset, true, Some(4))?, 16);
+    let given = BTreeMap::from([("FERRICSTORE_SHARDS".to_owned(), "8".to_owned())]);
+    assert_eq!(shards(&given, false, Some(4))?, 8);
+    assert_eq!(shards(&given, true, Some(4))?, 8);
+    Ok(())
 }

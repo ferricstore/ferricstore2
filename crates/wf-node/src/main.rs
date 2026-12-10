@@ -81,7 +81,9 @@ struct Options {
     cluster: Option<Cluster>,
 }
 
-fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
+/// The node's options from `settings`, on a host with `cpus` CPUs (none
+/// when it cannot tell).
+fn options(settings: &BTreeMap<String, String>, cpus: Option<usize>) -> Result<Options, String> {
     let text = |name: &str| {
         settings
             .get(name)
@@ -106,10 +108,16 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
     )?;
     let stop_with_stdin = settings::stop_with_stdin(settings)?;
     let access = settings::access(settings)?;
+    let local = Local {
+        host: advertise_host.clone(),
+        port: advertise_port.unwrap_or(port),
+        peer_port,
+    };
+    let lookup = |name: &str| settings.get(name).cloned();
+    let cluster = configuration::cluster(&lookup, &local)?;
     let defaults = QueueNodeConfig::default();
     let config = QueueNodeConfig {
-        shards: settings::number(settings, "FERRICSTORE_SHARDS")?
-            .unwrap_or_else(settings::default_shards),
+        shards: settings::shards(settings, cluster.is_some(), cpus)?,
         retention_ms: settings::number(settings, "FERRICSTORE_RETENTION_MS")?
             .unwrap_or(defaults.retention_ms),
         admission: Admission {
@@ -121,13 +129,6 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
         acl_auto_save: access.acl_auto_save,
         ..defaults
     };
-    let local = Local {
-        host: advertise_host.clone(),
-        port: advertise_port.unwrap_or(port),
-        peer_port,
-    };
-    let lookup = |name: &str| settings.get(name).cloned();
-    let cluster = configuration::cluster(&lookup, &local)?;
     Ok(Options {
         data_dir: PathBuf::from(data_dir),
         bind_host,
@@ -344,7 +345,8 @@ fn start(arguments: &[String]) -> Result<(), String> {
     let settings = settings(flags)?;
     settings::report_ignored(&settings);
     wf_node::supervision::log::start(settings::log_level(&settings)?)?;
-    run(options(&settings)?)
+    let cpus = std::thread::available_parallelism().ok().map(usize::from);
+    run(options(&settings, cpus)?)
 }
 
 fn main() -> ExitCode {
@@ -382,7 +384,7 @@ mod tests {
     #[test]
     fn the_listener_takes_the_connection_limit_and_health_port_given() -> Result<(), String> {
         let base = [("FERRICSTORE_DATA_DIR", "/tmp/unused")];
-        let plain = options(&settings(&base))?;
+        let plain = options(&settings(&base), None)?;
         let info = server_info(&plain, (6388, None));
         assert_eq!((info.connections.max, info.health), (10_000, false));
         let mut given = base.to_vec();
@@ -390,7 +392,7 @@ mod tests {
             ("FERRICSTORE_MAX_CONNECTIONS", "7"),
             ("FERRICSTORE_HEALTH_PORT", "6389"),
         ]);
-        let info = server_info(&options(&settings(&given))?, (6388, None));
+        let info = server_info(&options(&settings(&given), None)?, (6388, None));
         assert_eq!((info.connections.max, info.health), (7, true));
         Ok(())
     }

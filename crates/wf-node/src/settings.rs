@@ -12,7 +12,7 @@
 //! | `--advertise-port` | `FERRICSTORE_NATIVE_ADVERTISE_PORT` | the port listened on |
 //! | `--peer-port` | `FERRICSTORE_PEER_PORT` | `7388` |
 //! | `--health-port` | `FERRICSTORE_HEALTH_PORT` | off |
-//! | `--shards` | `FERRICSTORE_SHARDS` | host CPUs, clamped to `1..=16` (`4` if unknown) |
+//! | `--shards` | `FERRICSTORE_SHARDS` | on its own, a shard a host CPU, `1..=16` (`4` if unknown); a group's member `16` (ADR-018) |
 //! | `--threads` | `FERRICSTORE_THREADS` | Tokio's |
 //! | `--retention-ms` | `FERRICSTORE_RETENTION_MS` | 7 days |
 //! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |
@@ -303,27 +303,41 @@ fn switch(settings: &BTreeMap<String, String>, name: &str, default: bool) -> Res
     }
 }
 
-/// Upper bound for automatic per-CPU shard count when `--shards` is unset.
+/// The most shards a node on its own runs by default, one a CPU.
 const MAX_DEFAULT_SHARDS: u16 = 16;
-/// Fallback shard count when the host CPU count cannot be queried.
+/// Its default shard count when it cannot tell its host's CPUs.
 const FALLBACK_DEFAULT_SHARDS: u16 = 4;
+/// A group's member's default shard count, whatever its host's CPUs.
+const MEMBER_SHARDS: u16 = 16;
 
-/// Automatic shard count for a detected CPU count: one shard per CPU, clamped
-/// to `1..=16`, falling back to `4` when unknown.
-#[must_use]
-pub fn default_shards_for(cpus: Option<usize>) -> u16 {
+/// The shard count `--shards` sets, else the default: on a node on its
+/// own, a shard a CPU of the `cpus` its host has; on a group's member
+/// (`member`), `16`, as the members share the shard count (an entry is one
+/// shard's round, and a snapshot installs only on the count it was taken
+/// with, ADR-018).
+///
+/// # Errors
+/// A `--shards` that is not a number.
+pub fn shards(
+    settings: &BTreeMap<String, String>,
+    member: bool,
+    cpus: Option<usize>,
+) -> Result<u16, String> {
+    Ok(match number(settings, "FERRICSTORE_SHARDS")? {
+        Some(shards) => shards,
+        None if member => MEMBER_SHARDS,
+        None => default_shards_for(cpus),
+    })
+}
+
+/// A node on its own's default shard count on a host with `cpus` CPUs: one
+/// a CPU, `1..=16`, or `4` when the count is unknown.
+fn default_shards_for(cpus: Option<usize>) -> u16 {
     cpus.map_or(FALLBACK_DEFAULT_SHARDS, |n| {
         u16::try_from(n)
             .unwrap_or(MAX_DEFAULT_SHARDS)
             .clamp(1, MAX_DEFAULT_SHARDS)
     })
-}
-
-/// Default shard count for this host: one shard per available CPU, capped at
-/// `16`, falling back to `4` when the host count cannot be queried.
-#[must_use]
-pub fn default_shards() -> u16 {
-    default_shards_for(std::thread::available_parallelism().ok().map(usize::from))
 }
 
 /// The setting `name`, a number, if given.
