@@ -21,6 +21,16 @@ use super::{Links, Releases, Request, Wakes};
 const MAX_REQUESTS_PER_ROUND: usize = 256;
 /// Most terminal records one round removes.
 const MAX_REMOVALS_PER_ROUND: usize = 4_096;
+/// Upper bound on upfront framed WAL pre-reservation for one round (1 MiB).
+const MAX_PREALLOC_RAW_BYTES: usize = 1_048_576;
+
+fn estimate_raw_bytes(round: &[Request], state: &ShardState) -> usize {
+    let mut available_ready = usize::try_from(state.ready()).unwrap_or(usize::MAX);
+    let available_leased = usize::try_from(state.leased()).unwrap_or(usize::MAX);
+    round.iter().fold(0_usize, |total, request| {
+        total.saturating_add(request.estimated_raw_bytes(&mut available_ready, available_leased))
+    })
+}
 
 /// Cache-line-aligned per-shard atomic counters published after each round
 /// and read by routing/claim/admission paths without false sharing.
@@ -201,7 +211,6 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
     let mut published = Published::from_state(&state);
     let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
     let mut log = RoundLog::default();
-    let mut last_raw_bytes: usize = 0;
     loop {
         reset_buf(&mut round);
         if inbox.recv_round(&mut round, MAX_REQUESTS_PER_ROUND) == RecvOutcome::Disconnected {
@@ -224,14 +233,13 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
             state.cool();
             continue;
         }
-        if last_raw_bytes > 0 {
-            log.reserve_raw(
-                last_raw_bytes
-                    .saturating_add(last_raw_bytes >> 2)
-                    .clamp(4_096, 262_144),
-            );
+        if !failed && serving {
+            let raw_estimate = estimate_raw_bytes(&round, &state);
+            if raw_estimate > 0 {
+                log.reserve_raw(raw_estimate.min(MAX_PREALLOC_RAW_BYTES));
+            }
         }
-        let mut finishes: Vec<Finish> = Vec::with_capacity(round.len().saturating_add(2));
+        let mut finishes: Vec<Finish> = Vec::with_capacity(round.len());
         for request in round.drain(..) {
             if !serving && !request.internal() && !request.reads_only() {
                 request.fail(ServiceError::Reroute);
@@ -267,11 +275,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         let pending = if failed {
             None
         } else {
-            let taken_log = std::mem::take(&mut log);
-            if taken_log.raw_count > 0 {
-                last_raw_bytes = taken_log.raw_bytes.len();
-            }
-            links.sink.take_round(taken_log, sequence)
+            links.sink.take_round(std::mem::take(&mut log), sequence)
         };
         match &pending {
             Some(Pending::Appended(covered)) => sequence = *covered,

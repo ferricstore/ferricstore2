@@ -1,23 +1,54 @@
 //! Direct exact-size encoders and inline length-framed flat round log buffer
 //! (`[u32_be len][record_bytes]...`) for fast-path Create/Claim/Complete log
-//! records (ADR-032), matching both `GroupLog` v3 block payloads and Raft
-//! proposal bodies without intermediate [`super::Logged`] structs, `raw_lens`
-//! vectors, or per-record copies.
+//! records (ADR-032).
 
 use wf_application::commands::queue::Partition;
 
-use super::{
-    CLAIM, COMPLETE, CREATE, Logged, RECLAIM, Reader, bin, head, optional_bin, optional_u64,
-};
+use super::{CLAIM, COMPLETE, CREATE, Logged, RECLAIM, Reader};
 
-fn begin_record(out: &mut Vec<u8>, framed: bool, size: usize) -> Option<usize> {
+#[inline]
+fn write_len_bytes(out: &mut Vec<u8>, len: u32, bytes: &[u8]) {
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+type CheckedOptBin<'a> = (usize, Option<(u32, &'a [u8])>);
+
+#[inline]
+fn checked_opt_bin(bytes: Option<&[u8]>) -> Option<CheckedOptBin<'_>> {
+    let Some(bytes) = bytes else {
+        return Some((1, None));
+    };
+    Some((
+        bytes.len().checked_add(5)?,
+        Some((u32::try_from(bytes.len()).ok()?, bytes)),
+    ))
+}
+
+#[inline]
+fn write_head(
+    out: &mut Vec<u8>,
+    (framed, size): (bool, usize),
+    (tag, now): (u8, u64),
+    (part, id): (&[u8], &[u8]),
+) -> Option<()> {
     let size_u32 = u32::try_from(size).ok()?;
-    let start = out.len();
+    let part_len = u32::try_from(part.len()).ok()?;
+    let id_len = u32::try_from(id.len()).ok()?;
     out.reserve(if framed { size.checked_add(4)? } else { size });
+    let [n0, n1, n2, n3, n4, n5, n6, n7] = now.to_be_bytes();
+    let [p0, p1, p2, p3] = part_len.to_be_bytes();
     if framed {
-        out.extend_from_slice(&size_u32.to_be_bytes());
+        let [s0, s1, s2, s3] = size_u32.to_be_bytes();
+        out.extend_from_slice(&[
+            s0, s1, s2, s3, tag, n0, n1, n2, n3, n4, n5, n6, n7, p0, p1, p2, p3,
+        ]);
+    } else {
+        out.extend_from_slice(&[tag, n0, n1, n2, n3, n4, n5, n6, n7, p0, p1, p2, p3]);
     }
-    Some(start)
+    out.extend_from_slice(part);
+    write_len_bytes(out, id_len, id);
+    Some(())
 }
 
 fn write_create_raw(
@@ -27,11 +58,10 @@ fn write_create_raw(
     payload: Option<&[u8]>,
 ) -> Option<()> {
     let part = partition.name();
+    let type_len = u32::try_from(flow_type.len()).ok()?;
+    let state_len = u32::try_from(state.len()).ok()?;
     let opt_run = if run_at.is_some() { 9_usize } else { 1 };
-    let opt_payload = match payload {
-        None => 1_usize,
-        Some(bytes) => bytes.len().checked_add(5)?,
-    };
+    let (opt_payload, checked_payload) = checked_opt_bin(payload)?;
     let size = 26_usize
         .checked_add(part.len())?
         .checked_add(id.len())?
@@ -39,21 +69,25 @@ fn write_create_raw(
         .checked_add(state.len())?
         .checked_add(opt_run)?
         .checked_add(opt_payload)?;
-    let start = begin_record(out, framed, size)?;
-    out.push(CREATE);
-    if head(out, now, partition, id).is_none()
-        || bin(out, flow_type).is_none()
-        || bin(out, state).is_none()
-    {
-        out.truncate(start);
-        return None;
+    write_head(out, (framed, size), (CREATE, now), (part, id))?;
+    write_len_bytes(out, type_len, flow_type);
+    write_len_bytes(out, state_len, state);
+    match run_at {
+        None => out.push(0),
+        Some(at) => {
+            let [a0, a1, a2, a3, a4, a5, a6, a7] = at.to_be_bytes();
+            out.extend_from_slice(&[1, a0, a1, a2, a3, a4, a5, a6, a7]);
+        }
     }
-    optional_u64(out, run_at);
-    if optional_bin(out, payload).is_none() {
-        out.truncate(start);
-        return None;
+    match checked_payload {
+        None => out.extend_from_slice(&[0, priority]),
+        Some((len, bytes)) => {
+            let [l0, l1, l2, l3] = len.to_be_bytes();
+            out.extend_from_slice(&[1, l0, l1, l2, l3]);
+            out.extend_from_slice(bytes);
+            out.push(priority);
+        }
     }
-    out.push(priority);
     Some(())
 }
 
@@ -65,22 +99,20 @@ fn write_claim_raw(
     reclaim: bool,
 ) -> Option<()> {
     let part = partition.name();
+    let state_len = u32::try_from(expected_state.len()).ok()?;
+    let worker_len = u32::try_from(worker.len()).ok()?;
+    let token_len = u32::try_from(token.len()).ok()?;
     let size = 37_usize
         .checked_add(part.len())?
         .checked_add(id.len())?
         .checked_add(expected_state.len())?
         .checked_add(worker.len())?
         .checked_add(token.len())?;
-    let start = begin_record(out, framed, size)?;
-    out.push(if reclaim { RECLAIM } else { CLAIM });
-    if head(out, now, partition, id).is_none()
-        || bin(out, expected_state).is_none()
-        || bin(out, worker).is_none()
-        || bin(out, token).is_none()
-    {
-        out.truncate(start);
-        return None;
-    }
+    let tag = if reclaim { RECLAIM } else { CLAIM };
+    write_head(out, (framed, size), (tag, now), (part, id))?;
+    write_len_bytes(out, state_len, expected_state);
+    write_len_bytes(out, worker_len, worker);
+    write_len_bytes(out, token_len, token);
     out.extend_from_slice(&lease_ms.to_be_bytes());
     Some(())
 }
@@ -93,30 +125,29 @@ fn write_complete_raw(
     result: Option<&[u8]>,
 ) -> Option<()> {
     let part = partition.name();
-    let opt_result = match result {
-        None => 1_usize,
-        Some(bytes) => bytes.len().checked_add(5)?,
-    };
+    let token_len = u32::try_from(token.len()).ok()?;
+    let (opt_result, checked_result) = checked_opt_bin(result)?;
     let size = 29_usize
         .checked_add(part.len())?
         .checked_add(id.len())?
         .checked_add(token.len())?
         .checked_add(opt_result)?;
-    let start = begin_record(out, framed, size)?;
-    out.push(COMPLETE);
-    if head(out, now, partition, id).is_none() || bin(out, token).is_none() {
-        out.truncate(start);
-        return None;
-    }
-    out.extend_from_slice(&fence.to_be_bytes());
-    if optional_bin(out, result).is_none() {
-        out.truncate(start);
-        return None;
+    write_head(out, (framed, size), (COMPLETE, now), (part, id))?;
+    write_len_bytes(out, token_len, token);
+    let [f0, f1, f2, f3, f4, f5, f6, f7] = fence.to_be_bytes();
+    match checked_result {
+        None => out.extend_from_slice(&[f0, f1, f2, f3, f4, f5, f6, f7, 0]),
+        Some((res_len, bytes)) => {
+            let [r0, r1, r2, r3] = res_len.to_be_bytes();
+            out.extend_from_slice(&[f0, f1, f2, f3, f4, f5, f6, f7, 1, r0, r1, r2, r3]);
+            out.extend_from_slice(bytes);
+        }
     }
     Some(())
 }
 
 /// Encodes a fast-path `Create` log record directly into an exact-size buffer.
+#[cfg(test)]
 pub(crate) fn encode_create_raw(
     now: u64,
     partition: &Partition,
@@ -150,6 +181,7 @@ pub(crate) fn encode_claim_raw(
 }
 
 /// Encodes a fast-path `Complete` log record into an exact-size buffer.
+#[cfg(test)]
 pub(crate) fn encode_complete_raw(
     now: u64,
     partition: &Partition,
@@ -195,9 +227,7 @@ pub(crate) fn raw_create_arrival(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u8)>
 }
 
 /// Accumulated WAL records for one shard round: pure fast-path rounds pack
-/// every record directly as `[u32_be len][record_bytes]...` in `raw_bytes`
-/// for `GroupLog::append_framed_batch` and zero-copy Raft proposals, while
-/// mixed rounds flush to `other` to preserve exact in-round ordering.
+/// `[u32_be len][record]...` in `raw_bytes`; mixed rounds flush to `other`.
 #[derive(Default)]
 pub(crate) struct RoundLog {
     pub(crate) raw_bytes: Vec<u8>,
@@ -207,8 +237,7 @@ pub(crate) struct RoundLog {
 }
 
 impl RoundLog {
-    /// Pre-sizes the framed raw slab buffer when empty and no non-raw record
-    /// has been logged yet in this round.
+    /// Pre-sizes the framed raw slab when empty and pure-raw.
     pub(crate) fn reserve_raw(&mut self, bytes: usize) {
         if self.other.is_empty() && self.raw_bytes.capacity() == 0 {
             self.raw_bytes.reserve(bytes);
@@ -225,8 +254,7 @@ impl RoundLog {
         if self.raw_bytes.capacity() > 65_536 {
             self.raw_bytes.shrink_to(8_192);
         }
-        self.raw_count = 0;
-        self.raw_has_create = false;
+        (self.raw_count, self.raw_has_create) = (0, false);
         self.other.clear();
         if self.other.capacity() > 4_096 {
             self.other.shrink_to(256);
@@ -249,12 +277,10 @@ impl RoundLog {
             cursor = rest;
         }
         self.raw_bytes.clear();
-        self.raw_count = 0;
-        self.raw_has_create = false;
+        (self.raw_count, self.raw_has_create) = (0, false);
     }
 
-    /// Appends a [`Logged`] change, framing raw records into the contiguous
-    /// slab while no non-raw change has appeared in this round.
+    /// Appends `change`, framing raw records while pure-raw.
     pub(crate) fn push(&mut self, change: Logged) {
         if self.other.is_empty()
             && let Logged::Raw(ref bytes) = change
@@ -279,6 +305,20 @@ impl RoundLog {
         }
     }
 
+    fn push_raw(&mut self, create: bool, write: impl FnOnce(&mut Vec<u8>, bool) -> Option<()>) {
+        if self.other.is_empty() {
+            if write(&mut self.raw_bytes, true).is_some() {
+                self.raw_count = self.raw_count.saturating_add(1);
+                self.raw_has_create |= create;
+            }
+            return;
+        }
+        let mut bytes = Vec::new();
+        if write(&mut bytes, false).is_some() {
+            self.other.push(Logged::Raw(bytes));
+        }
+    }
+
     /// Encodes a fast-path `Create` directly into this round's framed slab.
     pub(crate) fn push_create_raw(
         &mut self,
@@ -288,22 +328,9 @@ impl RoundLog {
         shape: (&[u8], &[u8], Option<u64>, u8),
         payload: Option<&[u8]>,
     ) {
-        if self.other.is_empty() {
-            let wrote = write_create_raw(
-                (&mut self.raw_bytes, true),
-                (now, partition, id),
-                shape,
-                payload,
-            );
-            if wrote.is_some() {
-                self.raw_count = self.raw_count.saturating_add(1);
-                self.raw_has_create = true;
-            }
-            return;
-        }
-        if let Some(bytes) = encode_create_raw(now, partition, id, shape, payload) {
-            self.other.push(Logged::Raw(bytes));
-        }
+        self.push_raw(true, |out, framed| {
+            write_create_raw((out, framed), (now, partition, id), shape, payload)
+        });
     }
 
     /// Encodes a fast-path `Claim`/`Reclaim` directly into this round's framed slab.
@@ -316,22 +343,15 @@ impl RoundLog {
         lease_ms: u64,
         reclaim: bool,
     ) {
-        if self.other.is_empty() {
-            let wrote = write_claim_raw(
-                (&mut self.raw_bytes, true),
+        self.push_raw(false, |out, framed| {
+            write_claim_raw(
+                (out, framed),
                 (now, partition, id),
                 fields,
                 lease_ms,
                 reclaim,
-            );
-            if wrote.is_some() {
-                self.raw_count = self.raw_count.saturating_add(1);
-            }
-            return;
-        }
-        if let Some(bytes) = encode_claim_raw(now, partition, id, fields, lease_ms, reclaim) {
-            self.other.push(Logged::Raw(bytes));
-        }
+            )
+        });
     }
 
     /// Encodes a fast-path `Complete` directly into this round's framed slab.
@@ -344,22 +364,9 @@ impl RoundLog {
         fence: u64,
         result: Option<&[u8]>,
     ) {
-        if self.other.is_empty() {
-            let wrote = write_complete_raw(
-                (&mut self.raw_bytes, true),
-                (now, partition, id),
-                token,
-                fence,
-                result,
-            );
-            if wrote.is_some() {
-                self.raw_count = self.raw_count.saturating_add(1);
-            }
-            return;
-        }
-        if let Some(bytes) = encode_complete_raw(now, partition, id, token, fence, result) {
-            self.other.push(Logged::Raw(bytes));
-        }
+        self.push_raw(false, |out, framed| {
+            write_complete_raw((out, framed), (now, partition, id), token, fence, result)
+        });
     }
 
     /// Whether any record in this round created or put a Flow.
