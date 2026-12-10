@@ -4,6 +4,7 @@
 # 2. Run scripts/pgo-train.py to collect .profraw profiles.
 # 3. Merge with rustc's matching llvm-profdata and build the final binary
 #    (-Cprofile-use) into the standard target/<target>/release/ferricstore2 path.
+# 4. Run the same work against the final binary: it is the one released.
 #
 # Usage: bash scripts/build-release-pgo.sh <target-triple> [profdata-out]
 set -euo pipefail
@@ -32,12 +33,12 @@ profraw_dir="$work/profraw"
 merged="$work/merged.profdata"
 gen_target="$work/target-pgo-gen"
 
-echo "== PGO step 1/3: building instrumented binary ($target) =="
+echo "== PGO step 1/4: building instrumented binary ($target) =="
 CARGO_TARGET_DIR="$gen_target" \
 RUSTFLAGS="-Cprofile-generate=$profraw_dir" \
   cargo build --release --locked --bin ferricstore2 --target "$target"
 
-echo "== PGO step 2/3: training instrumented binary =="
+echo "== PGO step 2/4: training instrumented binary =="
 python3 -B scripts/pgo-train.py \
   "$gen_target/$target/release/ferricstore2" \
   "$profraw_dir"
@@ -48,6 +49,9 @@ if [[ -n "$profdata_out" ]]; then
   cp "$merged" "$profdata_out"
 fi
 
-echo "== PGO step 3/3: building PGO-optimized binary ($target) =="
+echo "== PGO step 3/4: building PGO-optimized binary ($target) =="
 RUSTFLAGS="-Cprofile-use=$merged" \
   cargo build --release --locked --bin ferricstore2 --target "$target"
+
+echo "== PGO step 4/4: checking the PGO-optimized binary =="
+python3 -B scripts/pgo-train.py "target/$target/release/ferricstore2"

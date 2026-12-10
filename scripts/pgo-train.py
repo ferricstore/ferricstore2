@@ -6,7 +6,12 @@ no SDK checkout. Exercises standalone batched auto/named create->claim->complete
 (triggering cold demotion), generic single-flow commands, and a short 3-node
 replicated burst, then stops each node with SIGTERM so LLVM flushes .profraw.
 
-Usage: python3 scripts/pgo-train.py <instrumented-binary> <profraw-dir>
+Every flow it creates must be claimed and completed and every node must stop
+with status 0, so a wire change or a failing node stops the release build
+instead of training a thinner profile. Without a profraw directory it runs
+the same work as a check of the optimized binary.
+
+Usage: python3 scripts/pgo-train.py <binary> [<profraw-dir>]
 """
 
 from __future__ import annotations
@@ -236,6 +241,10 @@ def run_worker(
                     if st != 0:
                         raise RuntimeError(f"COMPLETE_MANY failed: status={st} body={rbody!r}")
                     done += len(jobs)
+                if done != batch_size:
+                    raise RuntimeError(
+                        f"claimed and completed {done} of {batch_size} flows in batch {b}"
+                    )
             # Exercise generic single-flow CREATE, GET, CLAIM, COMPLETE, and COMMAND_EXEC INFO
             s_type = f"pgo_single_{tid}".encode()
             for i in range(32):
@@ -283,8 +292,13 @@ def run_worker(
                 req += 1
                 if st != 0:
                     raise RuntimeError(f"FLOW.COMPLETE failed: status={st} body={rbody!r}")
-            cmd_body = enc_val_arr([enc_val_bin(b"FLOW.INFO"), enc_val_bin(ftype)])
-            send_frame(sock, OP_COMMAND_EXEC, cmd_body, req)
+            cmd_body = enc_val_map([
+                (b"command", enc_val_bin(b"FLOW.INFO")),
+                (b"args", enc_val_arr([enc_val_bin(ftype)])),
+            ])
+            st, rbody = send_frame(sock, OP_COMMAND_EXEC, cmd_body, req)
+            if st != 0:
+                raise RuntimeError(f"FLOW.INFO failed: status={st} body={rbody!r}")
     except Exception as exc:  # noqa: BLE001
         errors.append(exc)
 
@@ -317,6 +331,7 @@ def start_node(
 
 
 def stop_node(proc: subprocess.Popen[bytes]) -> None:
+    """Stops a node as its supervisor does; it must exit with status 0 (ADR-033)."""
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
         try:
@@ -324,6 +339,21 @@ def stop_node(proc: subprocess.Popen[bytes]) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+            raise RuntimeError("node did not stop within 15 s of SIGTERM")
+    if proc.returncode != 0:
+        raise RuntimeError(f"node exited with status {proc.returncode}")
+
+
+def stop_nodes(procs: list[subprocess.Popen[bytes]]) -> None:
+    """Stops every node, then raises the first failure."""
+    failures: list[RuntimeError] = []
+    for proc in procs:
+        try:
+            stop_node(proc)
+        except RuntimeError as exc:
+            failures.append(exc)
+    if failures:
+        raise failures[0]
 
 
 def free_ports(count: int) -> list[int]:
@@ -437,18 +467,18 @@ def train_replicated(binary: str, root: str, env: dict[str, str]) -> None:
             raise errors[0]
         time.sleep(0.4)
     finally:
-        for proc in procs:
-            stop_node(proc)
+        stop_nodes(procs)
 
 
 def main() -> None:
-    if len(sys.argv) != 3:
-        sys.exit("Usage: pgo-train.py <instrumented-binary> <profraw-dir>")
+    if len(sys.argv) not in (2, 3):
+        sys.exit("Usage: pgo-train.py <binary> [<profraw-dir>]")
     binary = os.path.abspath(sys.argv[1])
-    prof_dir = os.path.abspath(sys.argv[2])
-    os.makedirs(prof_dir, exist_ok=True)
+    prof_dir = os.path.abspath(sys.argv[2]) if len(sys.argv) == 3 else None
     env = os.environ.copy()
-    env["LLVM_PROFILE_FILE"] = os.path.join(prof_dir, "pgo-%p-%m.profraw")
+    if prof_dir is not None:
+        os.makedirs(prof_dir, exist_ok=True)
+        env["LLVM_PROFILE_FILE"] = os.path.join(prof_dir, "pgo-%p-%m.profraw")
     root = tempfile.mkdtemp(prefix="fs2-pgo-")
     try:
         t0 = time.time()
@@ -457,6 +487,9 @@ def main() -> None:
         elapsed = time.time() - t0
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    if prof_dir is None:
+        print(f"pgo-train check ok in {elapsed:.1f}s")
+        return
     files = [
         f
         for f in os.listdir(prof_dir)

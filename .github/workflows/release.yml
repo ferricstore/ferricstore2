@@ -3,6 +3,8 @@ name: Release binaries
 # A version tag builds the node binary for each platform, starts it once,
 # and attaches it with its checksum to a draft GitHub release, published
 # once every platform is up. `workflow_dispatch` rebuilds an existing tag.
+# Native platforms build with profile-guided optimization: an instrumented
+# build runs scripts/pgo-train.py, and its profile guides the released build.
 
 on:
   push:
@@ -108,7 +110,13 @@ jobs:
           fi
       - name: Build (PGO)
         if: matrix.native
-        run: bash scripts/build-release-pgo.sh ${{ matrix.target }}
+        run: |
+          # A tag from before PGO has no training script: build it as it was.
+          if [[ -f scripts/build-release-pgo.sh ]]; then
+            bash scripts/build-release-pgo.sh ${{ matrix.target }}
+          else
+            cargo build --release --locked --bin ferricstore2 --target ${{ matrix.target }}
+          fi
       - name: Build
         if: ${{ !matrix.native }}
         run: cargo build --release --locked --bin ferricstore2 --target ${{ matrix.target }}
