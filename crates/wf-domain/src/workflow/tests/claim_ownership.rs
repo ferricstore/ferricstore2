@@ -70,7 +70,7 @@ fn claim_ownership_record(
     };
     record.lease = if reclaim {
         Some(Lease {
-            worker: vec![255; 1_024],
+            worker: vec![255; 1_024].into(),
             token: LeaseToken::new(vec![0; 128])?,
             deadline: TimestampMillis::new(50),
         })
@@ -131,7 +131,7 @@ mod cases {
                 },
             )),
             lease: Some(Lease {
-                worker: vec![0, 255, 3],
+                worker: vec![0, 255, 3].into(),
                 token: LeaseToken::new(vec![255, 0, 4])?,
                 deadline: TimestampMillis::new(55),
             }),

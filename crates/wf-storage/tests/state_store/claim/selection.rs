@@ -476,7 +476,7 @@ fn priority_postimage(
             next_run_at: Some(TimestampMillis::new(31000)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: b"worker-priority".to_vec(),
+                worker: b"worker-priority".into(),
                 token: LeaseToken::new(b"worker-priority:1000:1".to_vec())?,
                 deadline: TimestampMillis::new(31000),
             }),
@@ -502,7 +502,7 @@ fn physical_before(
             fence: Fence::new(1),
             run_state: Some(b"waiting".to_vec()),
             lease: Some(Lease {
-                worker: b"old".to_vec(),
+                worker: b"old".into(),
                 token: LeaseToken::new(b"old".to_vec())?,
                 deadline: TimestampMillis::new(10),
             }),
@@ -530,7 +530,7 @@ fn physical_after(
             run_state: Some(b"waiting".to_vec()),
             next_run_at: Some(TimestampMillis::new(75)),
             lease: Some(Lease {
-                worker: vec![0, 255, b':'],
+                worker: vec![0, 255, b':'].into(),
                 token: LeaseToken::new(vec![0, 255, b':', b':', b'2', b'5', b':', b'2'])?,
                 deadline: TimestampMillis::new(75),
             }),
@@ -559,7 +559,7 @@ fn blocked_head(
         input.latest_version = 2;
         input.latest_fence = Fence::new(1);
         input.lease = Some(Lease {
-            worker: b"old".to_vec(),
+            worker: b"old".into(),
             token: LeaseToken::new(b"old".to_vec())?,
             deadline: TimestampMillis::new(5000),
         });
@@ -583,7 +583,7 @@ fn isolated_postimage(
             next_run_at: Some(TimestampMillis::new(30025)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: b"worker".to_vec(),
+                worker: b"worker".into(),
                 token: LeaseToken::new(b"worker:25:1".to_vec())?,
                 deadline: TimestampMillis::new(30025),
             }),

@@ -2,7 +2,7 @@
 
 use wf_types::version::{Fence, TimestampMillis};
 
-use crate::value::small_bytes::TokenBytes;
+use crate::value::small_bytes::{SmallBytes, TokenBytes};
 use crate::value::{DomainError, InputField};
 
 /// Opaque bytes supplied by named claims or derived by the apply-selected phase.
@@ -61,8 +61,8 @@ pub struct LeaseGuard {
 /// An immutable authoritative lease observation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lease {
-    /// Worker that owns this lease.
-    pub worker: Vec<u8>,
+    /// Worker that owns this lease, stored inline up to 22 bytes.
+    pub worker: SmallBytes,
     /// Opaque supplied or apply-derived token, never interpreted as authority alone.
     pub token: LeaseToken,
     /// Durable expiration deadline, used to enable explicit reclaim.

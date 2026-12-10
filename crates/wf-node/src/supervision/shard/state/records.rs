@@ -260,6 +260,11 @@ impl<H, S> Records<H, S> {
         }
     }
 
+    /// Pre-reserves room in `stubbed` for a batch of settled cold images.
+    pub(super) fn reserve_stubs(&mut self, additional: usize) {
+        self.stubbed.reserve(additional);
+    }
+
     /// Demotes a hot entry to a stub in one `hot` map lookup (avoiding
     /// `get` + `remove`): calls `make_stub` with the hot value; if `Some`,
     /// frees its slab slot for reuse and stores the stub in `stubbed`.

@@ -489,7 +489,7 @@ pub(super) fn history(owner: &StoredWorkflowRecord) -> HistoryEntry {
         state: row.state().to_vec(),
         next_run_at: row.next_run_at(),
         lease_deadline: row.lease_deadline(),
-        worker: row.lease().map(|lease| lease.worker.clone()),
+        worker: row.lease().map(|lease| lease.worker.to_vec()),
         retry: None,
     }
 }

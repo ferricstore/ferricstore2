@@ -34,7 +34,7 @@ impl ScannedWorkflowRecord<'_> {
             .lease
             .map(|(worker, token, deadline)| {
                 Ok::<_, StateValueError>(Lease {
-                    worker: copy(worker)?,
+                    worker: copy(worker)?.into(),
                     token: LeaseToken::new(copy(token)?)
                         .map_err(|_| StateValueError::InvalidValue)?,
                     deadline: TimestampMillis::new(deadline),

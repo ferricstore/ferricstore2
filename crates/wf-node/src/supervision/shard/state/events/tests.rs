@@ -33,7 +33,7 @@ fn make_record(spec: &RecSpec<'_>) -> Result<WorkflowRecord, String> {
     let lease = match spec.lease {
         None => None,
         Some((worker, deadline)) => Some(Lease {
-            worker: worker.to_vec(),
+            worker: worker.into(),
             token: LeaseToken::from_slice(b"tok-1").map_err(|err| format!("token: {err:?}"))?,
             deadline: TimestampMillis::new(deadline),
         }),

@@ -1,21 +1,26 @@
 //! Safe inline byte buffers for short workflow fields (`workflow_type`,
-//! `state`, `run_state` at 22B inline = 24B total; `LeaseToken` at 30B inline
-//! = 32B total): short values live inline without heap allocation or
-//! cross-thread frees; longer values spill to an exact-size `Box<[u8]>`.
-//! `Option<InlineBytes<N>>` keeps the same size via enum niche optimization.
+//! `state`, `run_state`, `Lease.worker` at 22B inline = 24B total;
+//! `LeaseToken` at 30B inline = 32B total): short values live inline without
+//! heap allocation or cross-thread frees; longer values spill to an exact-size
+//! `Box<[u8]>`. `Option<InlineBytes<N>>` keeps the same size via enum niche
+//! optimization.
 
 use std::fmt;
 use std::ops::Deref;
 
-/// Compact owned bytes, inline up to `CAP` bytes with zero `unsafe`.
 #[derive(Clone)]
-pub(crate) enum InlineBytes<const CAP: usize> {
+enum InlineRepr<const CAP: usize> {
     Inline { len: u8, buf: [u8; CAP] },
     Heap(Box<[u8]>),
 }
 
-/// 24-byte inline buffer (up to 22 bytes inline) for workflow type/state names.
-pub(crate) type SmallBytes = InlineBytes<22>;
+/// Compact owned bytes, inline up to `CAP` bytes with zero `unsafe`.
+#[derive(Clone)]
+pub struct InlineBytes<const CAP: usize>(InlineRepr<CAP>);
+
+/// 24-byte inline buffer (up to 22 bytes inline) for workflow type/state/worker
+/// names.
+pub type SmallBytes = InlineBytes<22>;
 
 /// 32-byte inline buffer (up to 30 bytes inline) for opaque lease tokens
 /// (`<worker>:<timestamp_ms>:<fence>`, typically 24–28 bytes).
@@ -23,8 +28,9 @@ pub(crate) type TokenBytes = InlineBytes<30>;
 
 impl<const CAP: usize> InlineBytes<CAP> {
     /// Copies `bytes` inline when `<= CAP` bytes, else allocates exact-size.
+    #[must_use]
     #[inline]
-    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+    pub fn from_slice(bytes: &[u8]) -> Self {
         if let Some(len) = u8::try_from(bytes.len())
             .ok()
             .filter(|_| bytes.len() <= CAP)
@@ -33,20 +39,21 @@ impl<const CAP: usize> InlineBytes<CAP> {
             if let Some(dst) = buf.get_mut(..bytes.len()) {
                 dst.copy_from_slice(bytes);
             }
-            Self::Inline { len, buf }
+            Self(InlineRepr::Inline { len, buf })
         } else {
-            Self::Heap(bytes.to_vec().into_boxed_slice())
+            Self(InlineRepr::Heap(bytes.to_vec().into_boxed_slice()))
         }
     }
 
     /// Moves `bytes` without copying when longer than inline capacity; copies
     /// inline when short so short strings avoid keeping heap allocations alive.
+    #[must_use]
     #[inline]
-    pub(crate) fn from_vec(bytes: Vec<u8>) -> Self {
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
         if bytes.len() <= CAP {
             Self::from_slice(&bytes)
         } else {
-            Self::Heap(bytes.into_boxed_slice())
+            Self(InlineRepr::Heap(bytes.into_boxed_slice()))
         }
     }
 
@@ -54,7 +61,7 @@ impl<const CAP: usize> InlineBytes<CAP> {
     /// for owner-moving restoration APIs when `len == capacity`.
     #[inline]
     pub(crate) fn from_vec_move(bytes: Vec<u8>) -> Self {
-        Self::Heap(bytes.into_boxed_slice())
+        Self(InlineRepr::Heap(bytes.into_boxed_slice()))
     }
 
     /// Replaces the contents with `bytes` in place without heap allocation when
@@ -65,12 +72,34 @@ impl<const CAP: usize> InlineBytes<CAP> {
     }
 
     /// Borrows the stored bytes.
+    #[must_use]
     #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Inline { len, buf } => buf.get(..usize::from(*len)).unwrap_or_default(),
-            Self::Heap(boxed) => boxed,
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            InlineRepr::Inline { len, buf } => buf.get(..usize::from(*len)).unwrap_or_default(),
+            InlineRepr::Heap(boxed) => boxed,
         }
+    }
+}
+
+impl<const CAP: usize> From<Vec<u8>> for InlineBytes<CAP> {
+    #[inline]
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::from_vec(bytes)
+    }
+}
+
+impl<const CAP: usize> From<&[u8]> for InlineBytes<CAP> {
+    #[inline]
+    fn from(bytes: &[u8]) -> Self {
+        Self::from_slice(bytes)
+    }
+}
+
+impl<const CAP: usize, const N: usize> From<&[u8; N]> for InlineBytes<CAP> {
+    #[inline]
+    fn from(bytes: &[u8; N]) -> Self {
+        Self::from_slice(bytes.as_slice())
     }
 }
 
@@ -156,22 +185,29 @@ fn inline_bytes_sizes_and_boundaries() {
     assert_eq!(std::mem::size_of::<Option<TokenBytes>>(), 32);
     assert_eq!(std::mem::size_of::<crate::lease::LeaseToken>(), 32);
     assert_eq!(std::mem::size_of::<Option<crate::lease::LeaseToken>>(), 32);
+    assert_eq!(std::mem::size_of::<crate::lease::Lease>(), 64);
+    assert_eq!(std::mem::size_of::<Option<crate::lease::Lease>>(), 64);
+    let worker = b"worker-15";
+    assert!(matches!(
+        SmallBytes::from_slice(worker).0,
+        InlineRepr::Inline { len: 9, .. }
+    ));
     let token = b"worker-15:1765320000000:1";
     assert_eq!(token.len(), 25);
     assert!(matches!(
-        TokenBytes::from_slice(token),
-        InlineBytes::Inline { len: 25, .. }
+        TokenBytes::from_slice(token).0,
+        InlineRepr::Inline { len: 25, .. }
     ));
     let exact = [b'x'; 30];
     assert!(matches!(
-        TokenBytes::from_slice(&exact),
-        InlineBytes::Inline { len: 30, .. }
+        TokenBytes::from_slice(&exact).0,
+        InlineRepr::Inline { len: 30, .. }
     ));
     assert_eq!(TokenBytes::from_slice(&exact).as_slice(), &exact);
     let spill = [b'y'; 31];
     assert!(matches!(
-        TokenBytes::from_slice(&spill),
-        InlineBytes::Heap(_)
+        TokenBytes::from_slice(&spill).0,
+        InlineRepr::Heap(_)
     ));
     assert_eq!(TokenBytes::from_slice(&spill).as_slice(), &spill);
 }

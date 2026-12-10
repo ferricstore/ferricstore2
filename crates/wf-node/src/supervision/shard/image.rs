@@ -169,8 +169,8 @@ fn decode_record(
     let lease = match reader.u8()? {
         0 => None,
         1 => Some(Lease {
-            worker: reader.bin()?.to_vec(),
-            token: LeaseToken::new(reader.bin()?.to_vec()).map_err(|_| Malformed)?,
+            worker: reader.bin()?.into(),
+            token: LeaseToken::from_slice(reader.bin()?).map_err(|_| Malformed)?,
             deadline: TimestampMillis::new(reader.u64()?),
         }),
         _ => return Err(Malformed),

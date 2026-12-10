@@ -42,7 +42,7 @@ fn second_running(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
             next_run_at: Some(TimestampMillis::new(32000)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: b"parallel-worker".to_vec(),
+                worker: b"parallel-worker".into(),
                 token: LeaseToken::new(b"parallel-worker:2000:1".to_vec())?,
                 deadline: TimestampMillis::new(32000),
             }),
@@ -69,7 +69,7 @@ fn first_running(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
             next_run_at: Some(TimestampMillis::new(35101)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: b"fifo-worker".to_vec(),
+                worker: b"fifo-worker".into(),
                 token: LeaseToken::new(b"fifo-worker:5101:1".to_vec())?,
                 deadline: TimestampMillis::new(35101),
             }),
@@ -475,7 +475,7 @@ fn canonical_running(s: &RequestScope) -> TestResult<StoredWorkflowRecord> {
             next_run_at: Some(TimestampMillis::new(30100)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: b"w".to_vec(),
+                worker: b"w".into(),
                 token: LeaseToken::new(b"w:100:1".to_vec())?,
                 deadline: TimestampMillis::new(30100),
             }),

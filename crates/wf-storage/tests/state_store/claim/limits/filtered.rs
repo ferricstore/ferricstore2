@@ -150,7 +150,7 @@ fn future_priority_frontier(dir: &Path) -> TestResult {
             next_run_at: Some(TimestampMillis::new(30025)),
             run_state: Some(b"q".to_vec()),
             lease: Some(Lease {
-                worker: b"worker".to_vec(),
+                worker: b"worker".into(),
                 token: LeaseToken::new(b"worker:25:1".to_vec())?,
                 deadline: TimestampMillis::new(30025),
             }),

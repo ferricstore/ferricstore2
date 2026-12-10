@@ -96,7 +96,7 @@ fn deep_claim(
             next_run_at: Some(TimestampMillis::new(32000)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: b"fifo-worker".to_vec(),
+                worker: b"fifo-worker".into(),
                 token: LeaseToken::new(b"fifo-worker:2000:1".to_vec())?,
                 deadline: TimestampMillis::new(32000),
             }),
@@ -222,7 +222,7 @@ fn any_claim(
             next_run_at: Some(TimestampMillis::new(32000)),
             run_state: Some(b"second".to_vec()),
             lease: Some(Lease {
-                worker: b"fifo-worker".to_vec(),
+                worker: b"fifo-worker".into(),
                 token: LeaseToken::new(b"fifo-worker:2000:1".to_vec())?,
                 deadline: TimestampMillis::new(32000),
             }),

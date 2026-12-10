@@ -237,6 +237,7 @@ impl ShardState {
     /// since keeps memory and its image is dropped.
     fn settle(&mut self, acks: Vec<Ack>) {
         self.reserve_listed(acks.len());
+        self.records.reserve_stubs(acks.len());
         let retention_ms = self.retention_ms;
         let listing = self.lists_stubs();
         for ack in acks {

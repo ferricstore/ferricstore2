@@ -279,7 +279,7 @@ impl ShardState {
         let mut token = worker.to_vec();
         token.extend_from_slice(format!(":{now}:{}", data.fence.get()).as_bytes());
         data.lease = Some(Lease {
-            worker: worker.to_vec(),
+            worker: worker.into(),
             token: LeaseToken::new(token.clone()).map_err(ServiceError::Domain)?,
             deadline: TimestampMillis::new(lease_at.saturating_add(lease_ms)),
         });

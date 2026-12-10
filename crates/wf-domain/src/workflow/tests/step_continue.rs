@@ -176,7 +176,7 @@ fn step_continue_preserves_binary_owner_and_payload_presence() -> TestResult {
         .as_mut()
         .ok_or("fixture lease absent")?
         .worker
-        .clone_from(&owner);
+        .set_slice(&owner);
     record.payload = Some(FlowValue::from(b"old".to_vec()));
     record.result = Some(FlowValue::from(b"result".to_vec()));
     record.error = Some(FlowValue::from(b"error".to_vec()));

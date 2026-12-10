@@ -60,7 +60,7 @@ fn valid_record(running: bool) -> Result<WorkflowRecord, String> {
         .map_err(|err| format!("limits: {err:?}"))?;
     let lease = running.then(|| -> Result<Lease, String> {
         Ok(Lease {
-            worker: b"worker-1".to_vec(),
+            worker: b"worker-1".into(),
             token: LeaseToken::from_slice(b"tok-1").map_err(|err| format!("tok: {err:?}"))?,
             deadline: TimestampMillis::new(20_000),
         })

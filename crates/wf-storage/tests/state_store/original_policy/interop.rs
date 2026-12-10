@@ -298,7 +298,7 @@ fn running(
     data.run_state = Some(b"queued".to_vec());
     data.payload = Some(FlowValue::from(id.to_vec()));
     data.lease = Some(Lease {
-        worker: worker.to_vec(),
+        worker: worker.into(),
         token: LeaseToken::new(format!("{}:{now}:1", std::str::from_utf8(worker)?).into_bytes())?,
         deadline: TimestampMillis::new(now + 30_000),
     });

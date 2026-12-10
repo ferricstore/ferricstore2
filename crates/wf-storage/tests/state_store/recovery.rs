@@ -80,7 +80,7 @@ pub(super) fn running() -> TestResult<StoredWorkflowRecord> {
             next_run_at: Some(TimestampMillis::new(50)),
             run_state: Some(b"q".to_vec()),
             lease: Some(Lease {
-                worker: b"w".to_vec(),
+                worker: b"w".into(),
                 token: LeaseToken::new(b"token".to_vec())?,
                 deadline: TimestampMillis::new(50),
             }),

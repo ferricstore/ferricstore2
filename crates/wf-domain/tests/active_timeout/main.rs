@@ -52,7 +52,7 @@ fn fixture(
     let lease = if state == b"running" {
         next.map(|deadline| {
             Ok::<_, TestError>(Lease {
-                worker: b"worker".to_vec(),
+                worker: b"worker".into(),
                 token: LeaseToken::new(b"token".to_vec())?,
                 deadline,
             })

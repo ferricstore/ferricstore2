@@ -75,7 +75,7 @@ fn with_case(
             next_run_at: Some(TimestampMillis::new(2_100)),
             run_state: Some(b"queued".to_vec()),
             lease: Some(Lease {
-                worker: vec![0xFE; 256],
+                worker: vec![0xFE; 256].into(),
                 token: LeaseToken::new(vec![0xFD; 256])?,
                 deadline: TimestampMillis::new(2_100),
             }),

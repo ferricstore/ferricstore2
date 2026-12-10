@@ -180,7 +180,7 @@ pub fn claim_in_place(
     record.updated_at = input.now;
     record.next_run_at = Some(deadline);
     record.lease = Some(Lease {
-        worker: input.worker.to_vec(),
+        worker: SmallBytes::from_slice(input.worker),
         token,
         deadline,
     });

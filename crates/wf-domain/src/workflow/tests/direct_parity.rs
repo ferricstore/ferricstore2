@@ -17,7 +17,7 @@ type Fixture = Result<WorkflowRecord, Box<dyn std::error::Error>>;
 fn records() -> Result<Vec<WorkflowRecord>, Box<dyn std::error::Error>> {
     let lease = |token: &[u8], deadline| -> Result<Lease, Box<dyn std::error::Error>> {
         Ok(Lease {
-            worker: b"w".to_vec(),
+            worker: b"w".into(),
             token: LeaseToken::new(token.to_vec())?,
             deadline: TimestampMillis::new(deadline),
         })

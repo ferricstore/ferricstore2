@@ -146,7 +146,7 @@ impl HistoryEvent {
             attempts: record.attempts(),
             lease: record
                 .lease()
-                .map(|lease| (lease.worker.clone(), lease.deadline.get())),
+                .map(|lease| (lease.worker.to_vec(), lease.deadline.get())),
             next_run_at: record
                 .next_run_at()
                 .map(wf_types::version::TimestampMillis::get),

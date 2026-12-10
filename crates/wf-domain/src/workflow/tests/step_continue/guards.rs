@@ -46,7 +46,7 @@ fn step_continue_rejects_guards_without_a_plan() -> TestResult {
                     .as_mut()
                     .ok_or("fixture lease absent")?
                     .worker
-                    .clear();
+                    .set_slice(b"");
                 DomainError::StaleLease
             }
             6 => {
@@ -171,7 +171,7 @@ fn step_continue_checks_numeric_boundaries() -> TestResult {
 fn step_continue_admits_generated_token_before_owned_plan() -> TestResult {
     let mut record = step_running()?;
     let lease = record.lease.as_mut().ok_or("fixture lease absent")?;
-    lease.worker = b"0123456789".to_vec();
+    lease.worker = b"0123456789".into();
     lease.token = LeaseToken::new(b"t".to_vec())?;
     let mut command = step_command(&record)?;
     command.now = TimestampMillis::new(2_100);

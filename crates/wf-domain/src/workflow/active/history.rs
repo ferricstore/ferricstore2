@@ -128,7 +128,7 @@ pub(super) fn snapshot_history(
         updated_at: step.updated_at,
         next_run_at: step.next_run_at,
         lease_deadline: step.lease.map_or(TimestampMillis::new(0), |l| l.deadline),
-        worker: step.lease.map(|l| l.worker.clone()),
+        worker: step.lease.map(|l| l.worker.to_vec()),
         payload: original.values().payload.clone(),
         result: original.values().result.clone(),
         error_ref,

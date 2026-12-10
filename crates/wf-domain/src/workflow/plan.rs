@@ -114,7 +114,7 @@ fn build_plan(
         state: record.state.to_vec(),
         next_run_at: record.next_run_at,
         lease_deadline: record.lease_deadline(),
-        worker: record.lease.as_ref().map(|lease| lease.worker.clone()),
+        worker: record.lease.as_ref().map(|lease| lease.worker.to_vec()),
         retry,
     };
     TransitionPlan {
