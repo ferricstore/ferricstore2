@@ -323,3 +323,17 @@ fn the_command_line_sets_settings_or_asks_for_the_version_or_usage() {
         matches!(line(&["--port", "-h"]), Ok(Asked::Print(usage)) if usage.contains("--peer-port"))
     );
 }
+
+#[test]
+fn default_shards_scales_with_cpus_within_bounds() {
+    use super::{default_shards, default_shards_for};
+    assert_eq!(default_shards_for(None), 4);
+    assert_eq!(default_shards_for(Some(0)), 1);
+    assert_eq!(default_shards_for(Some(1)), 1);
+    assert_eq!(default_shards_for(Some(2)), 2);
+    assert_eq!(default_shards_for(Some(4)), 4);
+    assert_eq!(default_shards_for(Some(8)), 8);
+    assert_eq!(default_shards_for(Some(16)), 16);
+    assert_eq!(default_shards_for(Some(64)), 16);
+    assert!((1..=16).contains(&default_shards()));
+}

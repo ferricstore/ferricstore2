@@ -108,7 +108,8 @@ fn options(settings: &BTreeMap<String, String>) -> Result<Options, String> {
     let access = settings::access(settings)?;
     let defaults = QueueNodeConfig::default();
     let config = QueueNodeConfig {
-        shards: settings::number(settings, "FERRICSTORE_SHARDS")?.unwrap_or(defaults.shards),
+        shards: settings::number(settings, "FERRICSTORE_SHARDS")?
+            .unwrap_or_else(settings::default_shards),
         retention_ms: settings::number(settings, "FERRICSTORE_RETENTION_MS")?
             .unwrap_or(defaults.retention_ms),
         admission: Admission {
