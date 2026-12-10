@@ -3,7 +3,9 @@
 //! committed (a majority holds it durably), after the earlier rounds of the
 //! same lane completed. A round without changes still waits for its lane's
 //! earlier rounds, as its answer may read their changes. A round whose
-//! entry is refused or lost reports why.
+//! entry is refused or lost reports why, and so does every later round on
+//! its lane, which may hold the lost changes (a read in a round without
+//! changes as much as a write).
 //!
 //! A leader proposes while a quorum acknowledged it within half its lease.
 //! `OpenRaft` refuses a leader's writes once no quorum acknowledged it
@@ -274,10 +276,24 @@ async fn offer(
     }
 }
 
-/// Runs one lane's completions in strict arrival order without per-round task spawns.
+/// Runs one lane's completions in strict arrival order without per-round
+/// task spawns. Once a round is lost, so is every later round on the lane,
+/// one without changes too: each was decided on the lane's state with the
+/// lost round's changes, so its answer may hold them.
 async fn lane_loop(mut pending: mpsc::UnboundedReceiver<(Committed, Taken)>) {
+    let mut lost: Option<String> = None;
     while let Some((done, entry)) = pending.recv().await {
-        done(entry.outcome().await);
+        if let Some(reason) = &lost {
+            done(Err(format!(
+                "an earlier round on its lane was lost: {reason}"
+            )));
+            continue;
+        }
+        let outcome = entry.outcome().await;
+        if let Err(reason) = &outcome {
+            lost = Some(reason.clone());
+        }
+        done(outcome);
     }
 }
 

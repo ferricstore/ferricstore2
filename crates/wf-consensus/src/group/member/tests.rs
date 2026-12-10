@@ -8,6 +8,7 @@ use wf_storage::log::{EntryLog, GroupLogLimits};
 use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use super::super::MAX_FRAME_BYTES;
+use super::super::proposer::Proposer;
 use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::{Member, MemberConfig, due, raft_config, watch};
 
@@ -132,18 +133,15 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
     Ok(())
 }
 
-/// A round proposed on a member that does not lead is lost, and says why:
-/// a node stopped by a lost round names it (ADR-018).
-#[test]
-fn a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason() -> TestResult {
-    let root = Root::new();
+/// Member 1 of a group whose member 2 never answers, so the group never
+/// forms and 1 never leads; its rounds are lost.
+fn never_leading(root: &Root) -> TestResult<(tokio::runtime::Runtime, Member, Proposer)> {
     let store = Arc::new(GroupSnapshots::open(&root.path().join("snapshots"))?);
     let log = Arc::new(EntryLog::open(
         &root.path().join("log"),
         GroupLogLimits::default(),
     )?);
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    // Member 2 never answers, so the group never forms and 1 never leads.
     let config = MemberConfig {
         id: 1,
         peers: BTreeMap::from([
@@ -159,21 +157,66 @@ fn a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason() -> Tes
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
     let runtime = runtime()?;
     let (member, proposer) = Member::start(runtime.handle(), config, stores, Arc::new(Machine))?;
+    Ok((runtime, member, proposer))
+}
+
+/// Proposes `body` (none for a round without changes) on `lane`; the
+/// receiver gets the round's outcome.
+fn proposed(
+    proposer: &Proposer,
+    lane: u16,
+    body: Option<&[u8]>,
+) -> std::sync::mpsc::Receiver<Result<(), String>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     proposer.propose(
-        0,
-        Some(b"a round".to_vec()),
+        lane,
+        body.map(<[u8]>::to_vec),
         Box::new(move |outcome| {
             let _sent = sender.send(outcome);
         }),
     );
-    let outcome = receiver.recv_timeout(std::time::Duration::from_secs(10))?;
+    receiver
+}
+
+/// A round proposed on a member that does not lead is lost, and says why:
+/// a node stopped by a lost round names it (ADR-018).
+#[test]
+fn a_round_a_member_that_does_not_lead_proposes_is_lost_with_its_reason() -> TestResult {
+    let root = Root::new();
+    let (_runtime, member, proposer) = never_leading(&root)?;
+    let outcome = proposed(&proposer, 0, Some(b"a round"))
+        .recv_timeout(std::time::Duration::from_secs(10))?;
     member.shutdown();
     let reason = outcome.err().ok_or("the round was not lost")?;
     // OpenRaft's refusal names the leader to ask instead (none known here)
     // and why: this member does not lead.
     assert!(reason.contains("forward request to"), "{reason}");
     assert!(reason.ends_with("(NotLeader)"), "{reason}");
+    Ok(())
+}
+
+/// A round lost on a lane loses the rounds after it on that lane, one
+/// without changes too: each was decided on its shard's state with the
+/// lost round's changes, so a read it answers may hold them (ADR-018).
+/// A round on another lane never saw them and stands.
+#[test]
+fn a_round_after_a_lost_round_on_its_lane_is_lost_too() -> TestResult {
+    let root = Root::new();
+    let (_runtime, member, proposer) = never_leading(&root)?;
+    let lost = proposed(&proposer, 0, Some(b"a round"));
+    let after = proposed(&proposer, 0, None);
+    let elsewhere = proposed(&proposer, 1, None);
+    let wait = std::time::Duration::from_secs(10);
+    let (lost, after, elsewhere) = (
+        lost.recv_timeout(wait)?,
+        after.recv_timeout(wait)?,
+        elsewhere.recv_timeout(wait)?,
+    );
+    member.shutdown();
+    assert!(lost.is_err(), "the first round stood: {lost:?}");
+    let reason = after.err().ok_or("the round after the lost one stood")?;
+    assert!(reason.contains("forward request to"), "{reason}");
+    assert_eq!(elsewhere, Ok(()));
     Ok(())
 }
 

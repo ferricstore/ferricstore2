@@ -56,7 +56,13 @@ machine's cores.
   The leader applied its own entries when it decided them, so applying a
   committed entry there only releases replies; followers decode and replay
   it. A leader that loses leadership drops its uncommitted in-memory state:
-  its shards reload from its snapshot and committed log.
+  its shards reload from its snapshot and committed log. A round without
+  changes (reads only) waits for its shard's earlier rounds, as its
+  answers may read their changes; since 10 Dec a round lost on a shard's
+  lane loses the later rounds there too, so a read never answers with
+  changes the group did not take. Before, a read in the round after a
+  lost write answered with that write
+  (`a_round_after_a_lost_round_on_its_lane_is_lost_too`).
 - **A leader proposes while a quorum hears it** (27 Nov). OpenRaft refuses
   a leader's writes once no quorum acknowledged it within its lease
   (`election_timeout_max`), and the leader's shards applied a round before
