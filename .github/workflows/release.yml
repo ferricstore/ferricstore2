@@ -100,8 +100,17 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
       - name: Install pinned Rust
-        run: rustup toolchain install 1.99.0 --profile minimal --target ${{ matrix.target }}
+        run: |
+          if [[ "${{ matrix.native }}" == "true" ]]; then
+            rustup toolchain install 1.99.0 --profile minimal --component llvm-tools --target ${{ matrix.target }}
+          else
+            rustup toolchain install 1.99.0 --profile minimal --target ${{ matrix.target }}
+          fi
+      - name: Build (PGO)
+        if: matrix.native
+        run: bash scripts/build-release-pgo.sh ${{ matrix.target }}
       - name: Build
+        if: ${{ !matrix.native }}
         run: cargo build --release --locked --bin ferricstore2 --target ${{ matrix.target }}
       - name: Start the binary once
         if: matrix.native
