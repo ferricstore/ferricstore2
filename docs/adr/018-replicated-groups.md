@@ -105,8 +105,12 @@ machine's cores.
   change does (ADR-020; since 3 Dec, before which it refused at once). A
   member that gets no read index in that time, or that falls 5 s behind
   it, answers `reroute` as before, never a stale read. The SDKs send a query without a routing key to any
-  member, as Elixir answers queries on any node. A leader answers its own
-  reads at once.
+  member, as Elixir answers queries on any node. A leader's own reads ask
+  too (since 10 Dec): it confirms with a quorum that it still leads before
+  it answers, the same batched round a follower's ask costs. Before, it
+  answered at once, so a leader cut off from the others answered reads
+  without the writes the new leader they elected took
+  (`a_leader_cut_off_from_the_others_answers_no_stale_read`).
 - **Slot map.** The group holds every slot; `SHARDS` lists each shard's
   range with the group's current leader, and the leader's term is the
   route epoch, so a new leader is a new table.

@@ -97,16 +97,16 @@ impl Router {
         }
     }
 
-    /// Calls `then` once the shards may answer a read: at once where they
-    /// decide requests; on a follower once it applied what the leader had
-    /// committed when the read arrived, else refused as not led here
-    /// (ADR-018).
+    /// Calls `then` once the shards may answer a read: at once on a node
+    /// outside a group; in a group, on any member, once it applied what the
+    /// leader had committed when the read arrived, with the leader first
+    /// confirming with a quorum that it still leads, else refused as not
+    /// led here (ADR-018). A leader cut off from the others may still think
+    /// it leads while they elect another and take writes, so its own reads
+    /// ask as a follower's do.
     pub(crate) fn when_readable(&self, then: Readable) {
         if self.poisoned.load(Ordering::Acquire) {
             return then(Err(ServiceError::Unavailable));
-        }
-        if self.role.serves() {
-            return then(Ok(()));
         }
         match self.reader.get() {
             Some(reader) => reader.when_current(Box::new(move |current| {
@@ -116,6 +116,7 @@ impl Router {
                     Err(ServiceError::Reroute)
                 });
             })),
+            None if self.role.serves() => then(Ok(())),
             None => then(Err(ServiceError::Reroute)),
         }
     }

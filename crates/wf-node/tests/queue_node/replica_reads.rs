@@ -11,6 +11,8 @@ use wf_application::commands::flow::{self, FlowCommand, FlowService, Term};
 use wf_application::commands::queue::ServiceError;
 use wf_node::composition::QueueNode;
 
+use wf_test_support::ports::loopback;
+
 use super::replica::{MEMBERS, open, peers, serving};
 use super::{TestResult, call, directory};
 
@@ -197,5 +199,39 @@ fn a_read_asks_again_when_its_leader_stops() -> TestResult {
         return Err("no leader".into());
     }
     assert_eq!(read, Ok(Term::text("ready")));
+    Ok(())
+}
+
+/// A leader cut off from the others answers no read it cannot confirm it
+/// still leads: the two followers stop and open again on other addresses,
+/// so the old leader and they no longer reach each other; they elect a
+/// leader of their own, which takes a write. A read on the old leader must
+/// then see that write or refuse as not led here, never answer without it.
+#[test]
+fn a_leader_cut_off_from_the_others_answers_no_stale_read() -> TestResult {
+    let path = directory("replica-reads-cut-off")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let led = serving(&nodes, "probe")?;
+    let old = nodes.remove(&led).ok_or("no leader")?;
+    create(&old, "kept")??;
+    nodes.clear();
+    let mut elsewhere = BTreeMap::new();
+    for id in MEMBERS {
+        elsewhere.insert(id, loopback()?);
+    }
+    for id in MEMBERS.into_iter().filter(|id| *id != led) {
+        nodes.insert(id, open(&path, id, &elsewhere)?);
+    }
+    let new = serving(&nodes, "probe-after")?;
+    create(nodes.get(&new).ok_or("no new leader")?, "fresh")??;
+    let read = state(&old, "fresh")?;
+    assert!(
+        read == Ok(Term::text("ready")) || read == Err(ServiceError::Reroute),
+        "the cut-off leader answered {read:?} after member {new} took the write"
+    );
     Ok(())
 }
