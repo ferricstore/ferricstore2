@@ -207,7 +207,9 @@ def run_worker(
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             handshake(sock)
             req = 10
-            ftype = f"pgo_named_{tid}".encode() if named else b"pgo_auto"
+            # Each worker has its own type, so its claims take only its own
+            # Flows and every batch it creates is claimed and completed whole.
+            ftype = f"pgo_named_{tid}".encode() if named else f"pgo_auto_{tid}".encode()
             part = f"tenant-{tid}".encode() if named else None
             worker = f"pgo-train-0123456789abcdef0123456789abcdef:worker:{tid:02d}".encode()
             payload = b'{"step":"process","amount":42,"kind":"pgo-train"}'
