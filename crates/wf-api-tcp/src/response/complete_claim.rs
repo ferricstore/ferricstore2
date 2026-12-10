@@ -20,7 +20,7 @@ const ITEM_ERROR: u8 = 0x01;
 const CLAIM_OK: u8 = 0x00;
 const CLAIM_ERROR: u8 = 0x01;
 
-fn error_status(error: &ServiceError) -> u16 {
+pub(super) fn error_status(error: &ServiceError) -> u16 {
     match error {
         ServiceError::Query(failure) => failure.status(),
         ServiceError::NoAuth(_) => STATUS_AUTH,

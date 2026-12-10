@@ -13,7 +13,7 @@ use crate::response::{self, COMPACT_CODECS, Handshake, STATUS_ERROR};
 use super::ServerInfo;
 use super::connection::ReplyTo;
 use super::deadline::{self, Late};
-use super::{cluster, complete_claim, exec, generic, pipeline, translate};
+use super::{cluster, complete_claim, exec, generic, pipeline, push, translate};
 
 /// What every request of a connection shares.
 pub(super) struct Context {
@@ -33,6 +33,8 @@ pub(super) struct Context {
     /// The server's stop, which its connections tell their clients of
     /// (ADR-033).
     pub(super) stop: super::stop::Stop,
+    /// Per-connection active credit-based push subscriptions (ADR-037).
+    pub(super) subscriptions: Option<Arc<push::Registry>>,
 }
 
 impl Context {
@@ -86,23 +88,45 @@ fn refused(refusal: Refusal) -> ServiceError {
 
 /// Compact reply codecs the client accepted in `STARTUP`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Negotiated {
-    pub(super) claim_jobs: bool,
-    pub(super) complete_and_claim: bool,
-    pub(super) ok_list: bool,
-}
+pub(super) struct Negotiated(u8);
 
 impl Negotiated {
+    const CLAIM_JOBS: u8 = 1 << 0;
+    const COMPLETE_AND_CLAIM: u8 = 1 << 1;
+    const PUSH_BATCH: u8 = 1 << 2;
+    const OK_LIST: u8 = 1 << 3;
+
+    pub(super) const fn claim_jobs(self) -> bool {
+        self.0 & Self::CLAIM_JOBS != 0
+    }
+
+    pub(super) const fn ok_list(self) -> bool {
+        self.0 & Self::OK_LIST != 0
+    }
+
+    const fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
     fn from_startup(startup: &Startup) -> Self {
         let wants = |name: &str| {
             startup.compact_flow_responses
                 && startup.codecs.iter().any(|codec| codec == name.as_bytes())
         };
-        Self {
-            claim_jobs: wants("flow_claim_jobs_v1"),
-            complete_and_claim: wants("flow_complete_and_claim_v1"),
-            ok_list: wants("ok_list_v1"),
+        let mut bits = 0_u8;
+        if wants("flow_claim_jobs_v1") {
+            bits |= Self::CLAIM_JOBS;
         }
+        if wants("flow_complete_and_claim_v1") {
+            bits |= Self::COMPLETE_AND_CLAIM;
+        }
+        if wants("flow_push_batch_v1") {
+            bits |= Self::PUSH_BATCH;
+        }
+        if wants("ok_list_v1") {
+            bits |= Self::OK_LIST;
+        }
+        Self(bits)
     }
 
     fn selected(self) -> Vec<&'static str> {
@@ -110,9 +134,10 @@ impl Negotiated {
             .iter()
             .map(|(name, _)| *name)
             .filter(|name| match *name {
-                "flow_claim_jobs_v1" => self.claim_jobs,
-                "flow_complete_and_claim_v1" => self.complete_and_claim,
-                "ok_list_v1" => self.ok_list,
+                "flow_claim_jobs_v1" => self.has(Self::CLAIM_JOBS),
+                "flow_complete_and_claim_v1" => self.has(Self::COMPLETE_AND_CLAIM),
+                "flow_push_batch_v1" => self.has(Self::PUSH_BATCH),
+                "ok_list_v1" => self.has(Self::OK_LIST),
                 _ => false,
             })
             .collect()
@@ -151,7 +176,7 @@ fn handshake_reply(context: &Context, negotiated: Negotiated, reply: ReplyTo) {
         port: context.info.port,
         shard_count: context.info.shard_count,
         client_id: context.client_id,
-        compact: negotiated.claim_jobs || negotiated.complete_and_claim || negotiated.ok_list,
+        compact: negotiated.0 != 0,
         selected: &selected,
         max_response_bytes: context.info.connections.max_response_bytes,
         auth_required: context.session.auth_pending(),
@@ -215,7 +240,10 @@ fn checked_name(opcode: Opcode) -> Option<&'static str> {
         | Opcode::Quit
         | Opcode::CommandExec
         | Opcode::Pipeline
-        | Opcode::FlowCompleteAndClaim => return None,
+        | Opcode::FlowCompleteAndClaim
+        | Opcode::FlowPushSubscribe
+        | Opcode::FlowPushCredit
+        | Opcode::FlowPushUnsubscribe => return None,
         Opcode::Shards => "SHARDS",
         Opcode::Ping => "PING",
         Opcode::FlowCreateMany => "FLOW.CREATE_MANY",
@@ -345,6 +373,15 @@ pub(super) fn handle(
         }
         Some(Opcode::FlowCompleteAndClaim) => {
             complete_claim::handle(context, header, body, reply);
+        }
+        Some(Opcode::FlowPushSubscribe) => {
+            push::subscribe(context, header, body, reply);
+        }
+        Some(Opcode::FlowPushCredit) => {
+            push::credit(context, header, body, reply);
+        }
+        Some(Opcode::FlowPushUnsubscribe) => {
+            push::unsubscribe(context, header, body, reply);
         }
         None => refuse(
             reply,

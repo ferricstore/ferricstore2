@@ -6,7 +6,7 @@
 //! `native_max_global_outbound_bytes` do.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{Semaphore, watch};
 
@@ -42,6 +42,7 @@ pub(super) struct ConnBudget {
     max_bytes: u32,
     node: Arc<Node>,
     queued: AtomicU64,
+    active_subscriptions: AtomicUsize,
     max_outbound: u64,
     max_response: u32,
     closing: watch::Sender<bool>,
@@ -58,6 +59,7 @@ impl ConnBudget {
             max_bytes,
             node,
             queued: AtomicU64::new(0),
+            active_subscriptions: AtomicUsize::new(0),
             max_outbound: guards.max_outbound_bytes,
             max_response: guards.max_response_bytes,
             closing: watch::Sender::new(false),
@@ -69,9 +71,53 @@ impl ConnBudget {
         self.max_response
     }
 
-    /// Whether no request is in flight.
+    /// Whether no request is in flight and no push subscription is active.
     pub(super) fn idle(&self) -> bool {
         self.requests.available_permits() == self.max_requests
+            && self.active_subscriptions.load(Ordering::Acquire) == 0
+    }
+
+    /// Marks one active push subscription on this connection.
+    pub(super) fn add_subscription(&self) {
+        self.active_subscriptions.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Clears one active push subscription on this connection.
+    pub(super) fn remove_subscription(&self) {
+        self.active_subscriptions.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether the connection is already marked closing.
+    pub(super) fn is_closing(&self) -> bool {
+        *self.closing.borrow()
+    }
+
+    /// Charges `outbound_bytes` for an unsolicited server-pushed frame
+    /// (ADR-017, ADR-037), closing the connection if limits are exceeded.
+    pub(super) fn charge_outbound(self: &Arc<Self>, outbound_bytes: u64) -> Option<Held> {
+        let mine = self
+            .queued
+            .fetch_add(outbound_bytes, Ordering::AcqRel)
+            .saturating_add(outbound_bytes);
+        let node = self
+            .node
+            .outbound
+            .fetch_add(outbound_bytes, Ordering::AcqRel)
+            .saturating_add(outbound_bytes);
+        let held = Held {
+            budget: Arc::clone(self),
+            requests: 0,
+            conn_bytes: 0,
+            node_bytes: 0,
+            outbound_bytes,
+        };
+        if mine > self.max_outbound || node > self.node.max_outbound {
+            let closer = Arc::clone(&held.budget);
+            drop(held);
+            closer.close();
+            return None;
+        }
+        Some(held)
     }
 
     /// Sets the connection closing: its reader and writer stop.

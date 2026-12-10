@@ -36,6 +36,7 @@ mod negotiation;
 mod no_reply;
 mod options;
 mod pipeline_rules;
+mod push;
 mod queue;
 mod stop;
 mod tls;
@@ -97,6 +98,22 @@ impl QueueService for Scripted {
     fn claim(&self, request: ClaimFlows, reply: Reply<Vec<ClaimedFlow>>) {
         if request.worker.starts_with(b"busy") {
             return reply(Err(ServiceError::Busy));
+        }
+        if request.worker.starts_with(b"reroute") {
+            return reply(Err(ServiceError::Reroute));
+        }
+        if request.worker == b"multi" {
+            let jobs = (0..request.limit)
+                .map(|index| ClaimedFlow {
+                    id: format!("f{index}").into_bytes(),
+                    partition: b"__flow_auto__:7".to_vec(),
+                    lease_token: format!("multi:{index}:1").into_bytes(),
+                    fence: 1,
+                    run_state: b"queued".to_vec(),
+                    record: None,
+                })
+                .collect();
+            return reply(Ok(jobs));
         }
         if request.worker == b"park" {
             if let Some(cancellation) = request.cancellation {

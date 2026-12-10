@@ -51,6 +51,12 @@ pub enum Opcode {
     FlowCompleteMany,
     /// `FLOW.COMPLETE_AND_CLAIM` with a compact body (ADR-036).
     FlowCompleteAndClaim,
+    /// `FLOW.PUSH.SUBSCRIBE` with a compact body (ADR-037).
+    FlowPushSubscribe,
+    /// `FLOW.PUSH.CREDIT` with a compact body (ADR-037).
+    FlowPushCredit,
+    /// `FLOW.PUSH.UNSUBSCRIBE` with a compact body (ADR-037).
+    FlowPushUnsubscribe,
     /// `FLOW.RECLAIM` with a typed-map body.
     FlowReclaim,
     /// Several commands in one typed frame.

@@ -178,7 +178,10 @@ fn coordinated(command: &PipelineCommand) -> bool {
             | Opcode::FlowReclaim
             | Opcode::FlowCreateMany
             | Opcode::FlowCompleteMany
-            | Opcode::FlowCompleteAndClaim,
+            | Opcode::FlowCompleteAndClaim
+            | Opcode::FlowPushSubscribe
+            | Opcode::FlowPushCredit
+            | Opcode::FlowPushUnsubscribe,
         ) => true,
         _ => false,
     }

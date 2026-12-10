@@ -85,6 +85,13 @@ fn push_ordered(
     frames: &mut Vec<Vec<u8>>,
     written: &mut Vec<Held>,
 ) {
+    if outgoing.unsolicited {
+        if !outgoing.frame.is_empty() {
+            frames.push(outgoing.frame);
+        }
+        written.push(outgoing.held);
+        return;
+    }
     let lane = lanes.get_mut(outgoing.lane);
     if outgoing.order == lane.next {
         if !outgoing.frame.is_empty() {

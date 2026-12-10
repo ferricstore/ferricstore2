@@ -5,6 +5,7 @@
 mod complete_claim;
 mod encode;
 mod handshake;
+mod push;
 mod topology;
 
 use std::fmt;
@@ -45,6 +46,7 @@ const BUSY_RETRY_AFTER_MS: i64 = 100;
 const COMPACT_CLAIM_JOBS: u8 = 0x80;
 const COMPACT_OK_LIST: u8 = 0x81;
 const COMPACT_COMPLETE_AND_CLAIM: u8 = 0x8A;
+const COMPACT_PUSH_BATCH: u8 = 0x8B;
 const EMPTY_ATTRIBUTES: [u8; 5] = [6, 0, 0, 0, 0];
 
 /// A reply part longer than the protocol's `u32` length field.
@@ -299,4 +301,23 @@ pub(crate) fn compact_complete_and_claim_into(
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     complete_claim::encode_compact_complete_and_claim(outcome, shape, out)
+}
+
+/// Appends a compact `FLOW.PUSH.BATCH` jobs payload (tag `0x8B`) into `out`.
+pub(crate) fn compact_push_batch_into(
+    subscription_id: u64,
+    flows: &PackedClaimedFlows,
+    shape: ClaimShape,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    push::encode_push_batch(subscription_id, flows, shape, out)
+}
+
+/// Appends a compact `FLOW.PUSH.BATCH` termination payload (tag `0x8B`) into `out`.
+pub(crate) fn compact_push_terminated_into(
+    subscription_id: u64,
+    error: &ServiceError,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    push::encode_push_terminated(subscription_id, error, out)
 }

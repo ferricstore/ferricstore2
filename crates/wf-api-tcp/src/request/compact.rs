@@ -10,7 +10,7 @@ use crate::frame::FLAG_CUSTOM_PAYLOAD;
 
 use super::{ClaimDue, ClaimShape, CompleteItem, CompleteMany, Partitions, RequestError};
 
-const CLAIM_DUE_TAG: u8 = 0x91;
+pub(super) const CLAIM_DUE_TAG: u8 = 0x91;
 const COMPLETE_MANY_TAG: u8 = 0x92;
 const COMPLETE_MANY_OK_TAG: u8 = 0x93;
 const COMPLETE_AND_CLAIM_TAG: u8 = 0x9F;
@@ -34,7 +34,7 @@ fn owned(bytes: Option<&[u8]>) -> Option<Vec<u8>> {
     bytes.map(<[u8]>::to_vec)
 }
 
-fn parse_claim_due_body(
+pub(super) fn parse_claim_due_body(
     reader: &mut Reader<'_>,
     invalid: &impl Fn() -> RequestError,
 ) -> Result<ClaimDue, RequestError> {

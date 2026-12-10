@@ -37,7 +37,7 @@ mod reply;
 mod writer;
 
 use reader::FrameReader;
-pub(super) use reply::{Outgoing, ReplyTo};
+pub(super) use reply::{Outgoing, ReplyTo, send_push_frame};
 use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
@@ -258,6 +258,8 @@ where
     let guards: Connections = context.info.connections;
     let (outgoing, replies) = unbounded_channel();
     let budget = ConnBudget::new(context.info.in_flight, guards, Arc::clone(&context.node));
+    let subscriptions = super::push::Registry::new(outgoing.clone(), Arc::clone(&budget));
+    context.subscriptions = Some(Arc::clone(&subscriptions));
     let writer = tokio::spawn(write_loop(
         writer,
         replies,
@@ -310,6 +312,9 @@ where
             break;
         }
     }
+    subscriptions.cancel_all();
+    context.subscriptions = None;
+    drop(subscriptions);
     context.closed.cancel();
     drop(outgoing);
     let _finished = writer.await;

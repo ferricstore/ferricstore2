@@ -9,6 +9,7 @@ mod compact;
 mod compact_create;
 mod compact_many;
 mod handshake;
+mod push;
 mod term;
 mod typed;
 
@@ -22,6 +23,9 @@ pub use compact_create::compact_create_many;
 pub(crate) use compact_create::{DirectCreateMany, compact_create_many_direct};
 pub use compact_many::{is_compact, many_options};
 pub use handshake::handshake;
+pub(crate) use push::{
+    PushCredit, PushSubscribe, PushUnsubscribe, push_credit, push_subscribe, push_unsubscribe,
+};
 pub use term::{Pipeline, PipelineCommand, options, pipeline};
 pub use typed::{complete, create, create_many};
 

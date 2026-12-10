@@ -142,7 +142,7 @@ pub(super) fn create_many(
         context,
         request,
         parsed.ok_on_success,
-        negotiated.ok_list,
+        negotiated.ok_list(),
         reply,
     );
 }
@@ -193,7 +193,7 @@ pub(super) fn prepare_create_many_batch(
                 super::generic::failed(reply, &refusal);
                 return None;
             }
-            let compact = negotiated.ok_list;
+            let compact = negotiated.ok_list();
             Some(BatchOp::CreatePacked {
                 request,
                 reply: Box::new(move |result| {
@@ -341,7 +341,7 @@ pub(super) fn claim_due(
     if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&request)) {
         return super::generic::failed(reply, &refusal);
     }
-    let compact = negotiated.claim_jobs;
+    let compact = negotiated.claim_jobs();
     context.service.claim_due_packed(
         request,
         Box::new(move |result| claim_reply(reply, result, shape, compact)),
@@ -375,7 +375,7 @@ pub(super) fn prepare_complete_many_batch(
         return None;
     }
     let single_ok = ok_on_success || !independent;
-    let compact = negotiated.ok_list;
+    let compact = negotiated.ok_list();
     Some(BatchOp::CompletePacked {
         completions,
         reply: Box::new(move |result| batch_reply_fast(reply, result, single_ok, compact)),

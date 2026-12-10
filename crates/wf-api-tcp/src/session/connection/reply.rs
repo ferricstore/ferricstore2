@@ -1,23 +1,76 @@
 //! Reply framing and outbound accounting for one connection's requests.
 
+use std::sync::Arc;
+
 use tokio::sync::mpsc::UnboundedSender;
 use wf_application::commands::queue::ServiceError;
 
-use crate::frame::{FLAG_NO_REPLY, HEADER_LEN, Header};
+use crate::frame::{FLAG_CUSTOM_PAYLOAD, FLAG_NO_REPLY, HEADER_LEN, Header};
 use crate::response::ReplyTooLong;
 
-use super::super::budget::{Held, Permits};
+use super::super::budget::{ConnBudget, Held, Permits};
 
 /// The bad request a reply over the response limit becomes, in Elixir's
 /// words.
 const RESPONSE_LIMIT: &str = "ERR native response byte limit exceeded";
 
-/// A reply frame, or an empty frame for a request that wants no reply.
+/// A reply frame, an unsolicited server-pushed frame, or an empty frame for a
+/// request that wants no reply.
 pub(in super::super) struct Outgoing {
     pub(super) lane: u32,
     pub(super) order: u64,
+    pub(super) unsolicited: bool,
     pub(super) frame: Vec<u8>,
     pub(super) held: Held,
+}
+
+/// Encodes and enqueues an unsolicited server-pushed frame on lane 0 with
+/// `request_id = 0` (ADR-037), respecting the connection's max response size
+/// and outbound budget (ADR-017). Returns `false` if the connection is closed
+/// or the outbound budget rejected the frame.
+pub(in super::super) fn send_push_frame(
+    outgoing: &UnboundedSender<Outgoing>,
+    budget: &Arc<ConnBudget>,
+    opcode: u16,
+    body_cap: usize,
+    encode: impl FnOnce(&mut Vec<u8>) -> Result<(), ReplyTooLong>,
+) -> bool {
+    let header = Header {
+        flags: FLAG_CUSTOM_PAYLOAD,
+        lane: 0,
+        opcode,
+        request_id: 0,
+        body_len: 0,
+    };
+    let mut frame = Vec::with_capacity(HEADER_LEN.saturating_add(body_cap));
+    frame.extend_from_slice(&[0_u8; HEADER_LEN]);
+    if encode(&mut frame).is_err() {
+        return false;
+    }
+    let body_len = frame.len().saturating_sub(HEADER_LEN);
+    let Ok(len) = u32::try_from(body_len) else {
+        return false;
+    };
+    if len > budget.max_response() {
+        return false;
+    }
+    let Some(slot) = frame.get_mut(..HEADER_LEN) else {
+        return false;
+    };
+    slot.copy_from_slice(&header.response_header(FLAG_CUSTOM_PAYLOAD, len));
+    let bytes = u64::try_from(frame.len()).unwrap_or(u64::MAX);
+    let Some(held) = budget.charge_outbound(bytes) else {
+        return false;
+    };
+    outgoing
+        .send(Outgoing {
+            lane: 0,
+            order: 0,
+            unsolicited: true,
+            frame,
+            held,
+        })
+        .is_ok()
 }
 
 /// Where one request's reply goes.
@@ -97,6 +150,7 @@ impl ReplyTo {
         let _closed = self.outgoing.send(Outgoing {
             lane: self.header.lane,
             order: self.order,
+            unsolicited: false,
             frame,
             held,
         });
