@@ -80,7 +80,12 @@ impl ShardState {
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
         let part_id = self.partitions.id(&key.0);
         let sequence = self.sequence();
-        let mut entry = Entry {
+        let updated = record.updated_at().get();
+        let is_term = is_terminal_id(state_id);
+        let removal = is_term.then(|| (updated.saturating_add(self.retention_ms), sequence));
+        let needs_lane = !is_term && !self.policies.is_empty();
+        let needs_place = record.payload().is_some_and(|v| v.len() > 64 * 1024);
+        let Some(slot_id) = self.records.try_insert_hot_with(key.clone(), || Entry {
             record,
             priority: args.priority,
             type_id,
@@ -89,37 +94,30 @@ impl ShardState {
             sequence,
             meta: None,
             history: History::default(),
-        };
-        entry.history.push_record(
-            &entry.record,
-            entry.priority,
-            None,
-            &key.0,
-            history::default_cap(),
-        );
-        let queue_slot = Self::queue_slot(&entry);
-        let updated = entry.record.updated_at().get();
-        let is_term = is_terminal_id(state_id);
-        let removal = is_term.then(|| (updated.saturating_add(self.retention_ms), sequence));
-        let needs_lane = !is_term && !self.policies.is_empty();
-        let needs_place = entry.record.payload().is_some_and(|v| v.len() > 64 * 1024);
-        let Ok(slot_id) = self.records.try_insert_hot(key.clone(), entry) else {
+        }) else {
             return Err(ServiceError::Domain(DomainError::AlreadyExists));
         };
-        if let Some(log) = log {
-            let payload = self
-                .records
-                .slot(slot_id)
-                .and_then(|stored| stored.record.payload())
-                .and_then(FlowValue::bytes);
-            log.push_create_raw(
-                args.now,
+        let queue_slot = if let Some(stored) = self.records.slot_mut(slot_id) {
+            stored.history.push_record(
+                &stored.record,
+                stored.priority,
+                None,
                 &key.0,
-                &key.1,
-                (args.flow_type, args.state, args.run_at, args.priority),
-                payload,
+                history::default_cap(),
             );
-        }
+            if let Some(log) = log {
+                log.push_create_raw(
+                    args.now,
+                    &key.0,
+                    &key.1,
+                    (args.flow_type, args.state, args.run_at, args.priority),
+                    stored.record.payload().and_then(FlowValue::bytes),
+                );
+            }
+            Self::queue_slot(stored)
+        } else {
+            None
+        };
         catalog_insert_in(
             &mut self.catalog,
             (type_id, state_id, part_id),

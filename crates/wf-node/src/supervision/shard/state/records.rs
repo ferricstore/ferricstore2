@@ -185,6 +185,12 @@ impl<H, S> Records<H, S> {
         self.slab.get(id).map(|(_, hot)| hot)
     }
 
+    /// Direct O(1) mutable borrow of a hot slab entry by [`SlotId`].
+    #[inline]
+    pub(super) fn slot_mut(&mut self, id: SlotId) -> Option<&mut H> {
+        self.slab.get_mut(id).map(|(_, hot)| hot)
+    }
+
     /// Direct O(1) borrow of a hot slab `(Key, Entry)` pair by [`SlotId`].
     #[inline]
     pub(super) fn slot_kv(&self, id: SlotId) -> Option<(&Key, &H)> {
@@ -247,15 +253,22 @@ impl<H, S> Records<H, S> {
         self.stubbed.contains_key(&lookup as &dyn KeyLookup)
     }
 
-    /// Inserts a hot slot only when `key` is absent, in a single map lookup.
-    pub(super) fn try_insert_hot(&mut self, key: Key, hot: H) -> Result<SlotId, H> {
+    /// Inserts a hot slot constructed in place only when `key` is absent, in a
+    /// single map lookup without copying `H` through intermediate stack frames.
+    #[inline]
+    pub(super) fn try_insert_hot_with(
+        &mut self,
+        key: Key,
+        make: impl FnOnce() -> H,
+    ) -> Option<SlotId> {
         use std::collections::hash_map::Entry as MapEntry;
         match self.hot.entry(key) {
-            MapEntry::Occupied(_) => Err(hot),
+            MapEntry::Occupied(_) => None,
             MapEntry::Vacant(vacant) => {
-                let slot = self.slab.insert((vacant.key().clone(), hot));
+                let stored = vacant.key().clone();
+                let slot = self.slab.insert_with(|| (stored, make()));
                 vacant.insert(slot);
-                Ok(slot)
+                Some(slot)
             }
         }
     }
@@ -280,7 +293,7 @@ impl<H, S> Records<H, S> {
                     return false;
                 };
                 let (stored, _) = occupied.remove_entry();
-                let _ = self.slab.remove(slot);
+                let _ = self.slab.discard(slot);
                 self.unload(&stored);
                 self.stubbed.insert(stored, stub);
                 true
@@ -293,7 +306,7 @@ impl<H, S> Records<H, S> {
     /// record loaded for this round.
     pub(super) fn put_stubbed(&mut self, key: Key, stub: S) {
         if let Some(slot) = self.hot.remove(&key) {
-            let _ = self.slab.remove(slot);
+            let _ = self.slab.discard(slot);
         }
         self.unload(&key);
         self.stubbed.insert(key, stub);

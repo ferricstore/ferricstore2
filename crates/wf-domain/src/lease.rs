@@ -2,7 +2,7 @@
 
 use wf_types::version::{Fence, TimestampMillis};
 
-use crate::value::small_bytes::{SmallBytes, TokenBytes};
+use crate::value::small_bytes::{TokenBytes, WorkerBytes};
 use crate::value::{DomainError, InputField};
 
 /// Opaque bytes supplied by named claims or derived by the apply-selected phase.
@@ -30,7 +30,7 @@ impl LeaseToken {
     }
 
     /// Checks a nonempty binary token borrowed from a slice, storing inline
-    /// when short and exact-size on the heap otherwise.
+    /// when short (`<= 78B`) and exact-size on the heap otherwise.
     ///
     /// # Errors
     /// Returns the exact source empty-token rejection for an empty input.
@@ -61,8 +61,8 @@ pub struct LeaseGuard {
 /// An immutable authoritative lease observation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Lease {
-    /// Worker that owns this lease, stored inline up to 22 bytes.
-    pub worker: SmallBytes,
+    /// Worker that owns this lease, stored inline up to 62 bytes.
+    pub worker: WorkerBytes,
     /// Opaque supplied or apply-derived token, never interpreted as authority alone.
     pub token: LeaseToken,
     /// Durable expiration deadline, used to enable explicit reclaim.

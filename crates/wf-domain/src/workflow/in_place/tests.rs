@@ -180,3 +180,40 @@ fn a_completion_in_place_keeps_the_record_s_own_buffers() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn claim_in_place_fits_long_sdk_worker_and_token_inline_and_matches_reduce() -> TestResult {
+    let worker_bytes = b"py-sdk-bench-0123456789abcdef0123456789abcdef:worker:15";
+    let token_bytes = b"py-sdk-bench-0123456789abcdef0123456789abcdef:worker:15:1765320000000:1";
+    let mut record = queued(None, None)?;
+    let expected = changed(reduce(
+        Some(&record),
+        &CommittedCommand {
+            id: RecordId::new(b"flow".to_vec())?,
+            now: TimestampMillis::new(20),
+            operation: Operation::Claim(Claim {
+                expected_state: b"queued".to_vec(),
+                worker: worker_bytes.to_vec(),
+                token: LeaseToken::from_slice(token_bytes)?,
+                lease_ms: 50,
+            }),
+        },
+    )?)?;
+    assert_eq!(
+        super::super::claim_in_place(
+            &mut record,
+            super::super::DirectClaim {
+                id: b"flow",
+                now: TimestampMillis::new(20),
+                expected_state: b"queued",
+                worker: worker_bytes,
+                token: token_bytes,
+                lease_ms: 50,
+                reclaim: false,
+            }
+        )?,
+        Outcome::Changed
+    );
+    assert_eq!(record, expected);
+    Ok(())
+}

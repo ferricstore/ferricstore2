@@ -57,24 +57,31 @@ impl<T> Slab<T> {
         self.slots.get_mut(id.index()?)?.as_mut()
     }
 
-    /// Inserts `value` into a recycled free slot when available, else appends.
+    /// Inserts `make()` into a recycled free slot when available, else
+    /// appends, constructing the value directly in its destination slot.
     #[inline]
-    pub(super) fn insert(&mut self, value: T) -> SlotId {
+    pub(super) fn insert_with(&mut self, make: impl FnOnce() -> T) -> SlotId {
         while let Some(raw) = self.free.pop() {
             if let Some(slot) = usize::try_from(raw)
                 .ok()
                 .and_then(|idx| self.slots.get_mut(idx))
                 && slot.is_none()
             {
-                *slot = Some(value);
+                *slot = Some(make());
                 self.len = self.len.saturating_add(1);
                 return SlotId(raw);
             }
         }
         let raw = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
-        self.slots.push(Some(value));
+        self.slots.push(Some(make()));
         self.len = self.len.saturating_add(1);
         SlotId(raw)
+    }
+
+    /// Inserts `value` into a recycled free slot when available, else appends.
+    #[inline]
+    pub(super) fn insert(&mut self, value: T) -> SlotId {
+        self.insert_with(|| value)
     }
 
     /// Replaces an existing occupied slot in place.
@@ -90,6 +97,22 @@ impl<T> Slab<T> {
         self.len = self.len.saturating_sub(1);
         self.free.push(id.0);
         Some(value)
+    }
+
+    /// Drops the value at `id` in place without moving it onto the stack,
+    /// pushing `id` to the LIFO free-list for immediate reuse.
+    #[inline]
+    pub(super) fn discard(&mut self, id: SlotId) -> bool {
+        let Some(slot) = id.index().and_then(|idx| self.slots.get_mut(idx)) else {
+            return false;
+        };
+        if slot.is_none() {
+            return false;
+        }
+        *slot = None;
+        self.len = self.len.saturating_sub(1);
+        self.free.push(id.0);
+        true
     }
 
     /// Iterates live values sequentially in slab order.

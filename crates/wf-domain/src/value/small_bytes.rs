@@ -1,9 +1,10 @@
-//! Safe inline byte buffers for short workflow fields (`workflow_type`,
-//! `state`, `run_state`, `Lease.worker` at 22B inline = 24B total;
-//! `LeaseToken` at 30B inline = 32B total): short values live inline without
-//! heap allocation or cross-thread frees; longer values spill to an exact-size
-//! `Box<[u8]>`. `Option<InlineBytes<N>>` keeps the same size via enum niche
-//! optimization.
+//! Safe inline byte buffers for workflow fields (`workflow_type`, `state`,
+//! `run_state` at 22B inline = 24B; `Lease.worker` at 62B inline = 64B;
+//! `LeaseToken` at 78B inline = 80B): typical worker ids (up to 62B, incl.
+//! UUID-prefixed SDK workers) and `<worker>:<ts>:<fence>` lease tokens (up to
+//! 78B) live inline with zero heap allocation on Claim and zero `mi_free` on
+//! Complete; longer values spill to an exact-size `Box<[u8]>`.
+//! `Option<InlineBytes<N>>` keeps the same size via enum niche optimization.
 
 use std::fmt;
 use std::ops::Deref;
@@ -18,13 +19,17 @@ enum InlineRepr<const CAP: usize> {
 #[derive(Clone)]
 pub struct InlineBytes<const CAP: usize>(InlineRepr<CAP>);
 
-/// 24-byte inline buffer (up to 22 bytes inline) for workflow type/state/worker
-/// names.
+/// 24-byte inline buffer (up to 22 bytes inline) for workflow type/state names.
 pub type SmallBytes = InlineBytes<22>;
 
-/// 32-byte inline buffer (up to 30 bytes inline) for opaque lease tokens
-/// (`<worker>:<timestamp_ms>:<fence>`, typically 24–28 bytes).
-pub(crate) type TokenBytes = InlineBytes<30>;
+/// 64-byte inline buffer (up to 62 bytes inline) for `Lease.worker`, fitting
+/// UUID-prefixed worker names (`~55B`) inline without heap allocation.
+pub type WorkerBytes = InlineBytes<62>;
+
+/// 80-byte inline buffer (up to 78 bytes inline) for `LeaseToken`, fitting
+/// `<worker>:<timestamp_ms>:<fence>` tokens (`~71B`) inline without heap
+/// allocation.
+pub(crate) type TokenBytes = InlineBytes<78>;
 
 impl<const CAP: usize> InlineBytes<CAP> {
     /// Copies `bytes` inline when `<= CAP` bytes, else allocates exact-size.
@@ -178,36 +183,35 @@ impl<const CAP: usize> fmt::Debug for InlineBytes<CAP> {
 
 #[cfg(test)]
 #[test]
-fn inline_bytes_sizes_and_boundaries() {
+fn inline_bytes_sizes_and_sdk_worker_token_boundaries() {
     assert_eq!(std::mem::size_of::<SmallBytes>(), 24);
     assert_eq!(std::mem::size_of::<Option<SmallBytes>>(), 24);
-    assert_eq!(std::mem::size_of::<TokenBytes>(), 32);
-    assert_eq!(std::mem::size_of::<Option<TokenBytes>>(), 32);
-    assert_eq!(std::mem::size_of::<crate::lease::LeaseToken>(), 32);
-    assert_eq!(std::mem::size_of::<Option<crate::lease::LeaseToken>>(), 32);
-    assert_eq!(std::mem::size_of::<crate::lease::Lease>(), 64);
-    assert_eq!(std::mem::size_of::<Option<crate::lease::Lease>>(), 64);
-    let worker = b"worker-15";
+    assert_eq!(std::mem::size_of::<WorkerBytes>(), 64);
+    assert_eq!(std::mem::size_of::<Option<WorkerBytes>>(), 64);
+    assert_eq!(std::mem::size_of::<crate::lease::LeaseToken>(), 80);
+    assert_eq!(std::mem::size_of::<Option<crate::lease::LeaseToken>>(), 80);
+    assert_eq!(std::mem::size_of::<crate::lease::Lease>(), 152);
+    assert_eq!(std::mem::size_of::<Option<crate::lease::Lease>>(), 152);
+    let worker = b"py-sdk-bench-0123456789abcdef0123456789abcdef:worker:15";
+    assert_eq!(worker.len(), 55);
     assert!(matches!(
-        SmallBytes::from_slice(worker).0,
-        InlineRepr::Inline { len: 9, .. }
+        WorkerBytes::from_slice(worker).0,
+        InlineRepr::Inline { len: 55, .. }
     ));
-    let token = b"worker-15:1765320000000:1";
-    assert_eq!(token.len(), 25);
+    let token = b"py-sdk-bench-0123456789abcdef0123456789abcdef:worker:15:1765320000000:1";
+    assert_eq!(token.len(), 71);
     assert!(matches!(
         TokenBytes::from_slice(token).0,
-        InlineRepr::Inline { len: 25, .. }
+        InlineRepr::Inline { len: 71, .. }
     ));
-    let exact = [b'x'; 30];
+    let spill_worker = [b'w'; 63];
     assert!(matches!(
-        TokenBytes::from_slice(&exact).0,
-        InlineRepr::Inline { len: 30, .. }
-    ));
-    assert_eq!(TokenBytes::from_slice(&exact).as_slice(), &exact);
-    let spill = [b'y'; 31];
-    assert!(matches!(
-        TokenBytes::from_slice(&spill).0,
+        WorkerBytes::from_slice(&spill_worker).0,
         InlineRepr::Heap(_)
     ));
-    assert_eq!(TokenBytes::from_slice(&spill).as_slice(), &spill);
+    let spill_token = [b't'; 79];
+    assert!(matches!(
+        TokenBytes::from_slice(&spill_token).0,
+        InlineRepr::Heap(_)
+    ));
 }

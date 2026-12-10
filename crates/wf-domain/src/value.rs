@@ -5,7 +5,7 @@ use std::fmt;
 mod original_flow;
 pub(crate) mod small_bytes;
 
-pub use small_bytes::{InlineBytes, SmallBytes};
+pub use small_bytes::{InlineBytes, SmallBytes, WorkerBytes};
 
 pub(crate) use original_flow::decode_fixed_bytes;
 pub(crate) use original_flow::decode_original_flow_value_bounded;

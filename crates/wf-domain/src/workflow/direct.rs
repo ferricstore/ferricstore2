@@ -8,7 +8,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::{Lease, LeaseToken};
-use crate::value::small_bytes::SmallBytes;
+use crate::value::small_bytes::{SmallBytes, WorkerBytes};
 use crate::value::{Counter, DomainError, InputField};
 
 use super::plan::mark_event;
@@ -180,7 +180,7 @@ pub fn claim_in_place(
     record.updated_at = input.now;
     record.next_run_at = Some(deadline);
     record.lease = Some(Lease {
-        worker: SmallBytes::from_slice(input.worker),
+        worker: WorkerBytes::from_slice(input.worker),
         token,
         deadline,
     });

@@ -172,6 +172,7 @@ impl ShardState {
         claimed.items.reserve(candidates.len());
         claimed.data.reserve(est_bytes);
         let worker = worker_text(&request.worker);
+        let mut last_fence: Option<u64> = None;
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
         let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
@@ -188,7 +189,11 @@ impl ShardState {
             else {
                 continue;
             };
-            write_claim_token(token_buf, &worker, now, candidate.fence.saturating_add(1));
+            let next_fence = candidate.fence.saturating_add(1);
+            if last_fence != Some(next_fence) {
+                write_claim_token(token_buf, &worker, now, next_fence);
+                last_fence = Some(next_fence);
+            }
             let claimed_one = self.apply_claim_slot_with(
                 ClaimSlotArgs {
                     slot: candidate.slot,

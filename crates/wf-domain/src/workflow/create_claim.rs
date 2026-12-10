@@ -5,7 +5,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use crate::claim::Claim;
 use crate::history::{EventKind, LatestEvent};
 use crate::lease::{Lease, LeaseToken};
-use crate::value::small_bytes::SmallBytes;
+use crate::value::small_bytes::{SmallBytes, WorkerBytes};
 use crate::value::{Counter, InputField};
 
 use super::plan::{changed_plan, noop_plan};
@@ -98,7 +98,7 @@ pub(super) fn start_and_claim_record(
         next_run_at: Some(deadline),
         run_state: Some(SmallBytes::from_slice(&start.state)),
         lease: Some(Lease {
-            worker: SmallBytes::from_slice(&start.worker),
+            worker: WorkerBytes::from_slice(&start.worker),
             token,
             deadline,
         }),
@@ -178,7 +178,7 @@ pub(super) fn claim_change(
     record.next_run_at = Some(decided.deadline);
     record.run_state = Some(run_state);
     record.lease = Some(Lease {
-        worker: SmallBytes::from_slice(&claim.worker),
+        worker: WorkerBytes::from_slice(&claim.worker),
         token: claim.token.clone(),
         deadline: decided.deadline,
     });
