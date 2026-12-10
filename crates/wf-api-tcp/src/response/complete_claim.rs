@@ -1,9 +1,7 @@
 //! Compact wire encoder for `FLOW.COMPLETE_AND_CLAIM` replies (tag `0x8A`,
 //! ADR-036).
 
-use wf_application::commands::queue::{
-    BatchOutcomes, CompleteAndClaimOutcome, ServiceError,
-};
+use wf_application::commands::queue::{BatchOutcomes, CompleteAndClaimOutcome, ServiceError};
 
 use crate::codec::{put_bin, put_len};
 use crate::request::ClaimShape;
@@ -42,12 +40,9 @@ pub(super) fn encode_compact_complete_and_claim(
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     let claim_estimate = match &outcome.claimed {
-        Ok(flows) => flows
-            .items
-            .iter()
-            .fold(5_usize, |acc, item| {
-                acc.saturating_add(compact_claim_len(packed_as_job(flows, item), shape))
-            }),
+        Ok(flows) => flows.items.iter().fold(5_usize, |acc, item| {
+            acc.saturating_add(compact_claim_len(packed_as_job(flows, item), shape))
+        }),
         Err(_) => 64,
     };
     let complete_estimate = match &outcome.completed {

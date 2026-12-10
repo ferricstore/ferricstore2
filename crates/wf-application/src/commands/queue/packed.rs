@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub use claimed::{PackedClaimedFlows, PackedClaimedItem};
 
-use super::{
-    ClaimFlows, CompleteFlow, CreateFlows, ItemOutcome, NewFlow, Reply, ServiceError,
-};
+use super::{ClaimFlows, CompleteFlow, CreateFlows, ItemOutcome, NewFlow, Reply, ServiceError};
 
 /// Outcome of one fused `FLOW.COMPLETE_AND_CLAIM` call (ADR-036): completion
 /// and claim outcomes are kept independent so neither side's durable work is

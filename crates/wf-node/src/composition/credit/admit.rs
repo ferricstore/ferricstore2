@@ -58,14 +58,14 @@ fn governed_claim_with(
     let shards = router.shards.len();
     if !request.governance.given {
         return match running::governed(&router.running, &request, shards) {
-            Some(governed) => governed_job_with(router, cache, schedule_jobs, request, governed, reply),
+            Some(governed) => {
+                governed_job_with(router, cache, schedule_jobs, request, governed, reply);
+            }
             None => claim::start(router, request, None, reply),
         };
     }
     let governed = match (&request.governance.scope, request.governance.shard) {
-        (Some(scope), Some(shard))
-            if usize::try_from(shard).is_ok_and(|shard| shard < shards) =>
-        {
+        (Some(scope), Some(shard)) if usize::try_from(shard).is_ok_and(|shard| shard < shards) => {
             Governed {
                 scope: scope.clone(),
                 shard_id: u64::try_from(shard).unwrap_or(0),

@@ -28,7 +28,10 @@ fn completion_shards(router: &Router, completions: &PackedCompleteFlows) -> Vec<
         return Vec::new();
     }
     if let Some(span) = completions.partition
-        && completions.items.iter().all(|item| item.partition.is_none())
+        && completions
+            .items
+            .iter()
+            .all(|item| item.partition.is_none())
     {
         return vec![router.route(&Partition::parse(span.slice(&completions.data)))];
     }
@@ -271,6 +274,13 @@ impl QueueNode {
                     }),
                 );
             });
-        self.complete_packed_inner(completions, OutcomeReply::Batch(complete_reply), None);
+        // The union of shards was admitted once above; admitting the
+        // completion again could refuse it after the claim was let in.
+        self.complete_packed_with_admit(
+            completions,
+            OutcomeReply::Batch(complete_reply),
+            None,
+            false,
+        );
     }
 }

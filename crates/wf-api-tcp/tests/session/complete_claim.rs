@@ -35,7 +35,12 @@ fn put_opt_bin(bytes: Option<&[u8]>, out: &mut Vec<u8>) -> TestResult {
     }
 }
 
-fn build_request(items: &[CompleteItem<'_>], worker: &[u8], limit: i64, shape: u8) -> TestResult<Vec<u8>> {
+fn build_request(
+    items: &[CompleteItem<'_>],
+    worker: &[u8],
+    limit: i64,
+    shape: u8,
+) -> TestResult<Vec<u8>> {
     let mut body = Vec::new();
     body.push(0x9F);
     // Compact FLOW.COMPLETE_MANY section (tag 0x93 = ok_on_success).
