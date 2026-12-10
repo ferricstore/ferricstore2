@@ -255,9 +255,11 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
             }
         }
         log.extend(state.settle_children(now));
+        // Credits go back before any reply of the round is sent, so a claim
+        // the client sends after a reply finds them released (ADR-036).
         let credits = state.take_credit_releases();
         if !credits.is_empty() && serving {
-            finishes.push(release_once_durable(Arc::clone(&links.release), credits));
+            finishes.insert(0, release_once_durable(Arc::clone(&links.release), credits));
         }
         let wakes = state.take_schedule_wakes();
         if !wakes.is_empty() && serving {

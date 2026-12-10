@@ -1,10 +1,12 @@
 //! Real `QueueNode::complete_and_claim_packed` tests (ADR-036): single-shard
 //! named partition, multi-shard auto partition, partial completion failure,
-//! empty completions, and durability across reopen.
+//! empty completions, durability across reopen, and a governed claim that
+//! takes the running credit its own completion freed.
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
     BatchOutcomes, ClaimFlows, ClaimGovernance, CompleteAndClaimOutcome, CreateFlows, NewFlow,
     PackedCompleteFlows, PackedCompleteItem, QueueService,
@@ -118,7 +120,14 @@ fn complete_and_claim_single_and_multi_shard_round_trip() -> TestResult {
 
         let comp_items: Vec<PackedItem<'_>> = first
             .iter()
-            .map(|f| (f.id.as_slice(), Some(f.partition.as_slice()), f.lease_token.as_slice(), f.fence))
+            .map(|f| {
+                (
+                    f.id.as_slice(),
+                    Some(f.partition.as_slice()),
+                    f.lease_token.as_slice(),
+                    f.fence,
+                )
+            })
             .collect();
         let outcome = run_complete_and_claim(
             &node,
@@ -221,6 +230,102 @@ fn complete_and_claim_same_shard_named_partition() -> TestResult {
         )?;
         assert_eq!(outcome.completed?, BatchOutcomes::AllOk(3));
         assert_eq!(outcome.claimed?.len(), 3);
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+fn term_map(entries: Vec<(&str, Term)>) -> Term {
+    Term::Map(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.as_bytes().to_vec(), value))
+            .collect(),
+    )
+}
+
+fn run_flow(node: &QueueNode, name: &str, entries: Vec<(&str, Term)>) -> TestResult<Term> {
+    let command = flow::parse(name, &term_map(entries))?;
+    Ok(call(|reply| node.execute(command, reply))??)
+}
+
+fn governed_claim(now: i64) -> TestResult<ClaimFlows> {
+    let entries = vec![
+        ("type", Term::text("tg")),
+        ("state", Term::text("queued")),
+        ("partition_key", Term::text("p")),
+        ("worker", Term::text("w1")),
+        ("limit", Term::Int(1)),
+        ("now_ms", Term::Int(now)),
+    ];
+    Ok(flow::claim::parse("FLOW.CLAIM_DUE", &term_map(entries))?.request)
+}
+
+/// Rounds of complete-and-claim: enough that a release racing the claim shows.
+const ROUNDS: i64 = 20;
+
+#[test]
+fn a_governed_claim_takes_the_running_credit_its_completion_freed() -> TestResult {
+    let dir = directory("complete-and-claim-governed")?;
+    {
+        let node = open(&dir, 4)?;
+        let running = term_map(vec![("running", term_map(vec![("limit", Term::Int(1))]))]);
+        let policy = term_map(vec![(
+            "queued",
+            term_map(vec![("governance", term_map(vec![("limits", running)]))]),
+        )]);
+        run_flow(
+            &node,
+            "FLOW.POLICY.SET",
+            vec![("type", Term::text("tg")), ("states", policy)],
+        )?;
+        for index in 0..=ROUNDS {
+            run_flow(
+                &node,
+                "FLOW.CREATE",
+                vec![
+                    ("id", Term::text(&format!("g{index}"))),
+                    ("type", Term::text("tg")),
+                    ("partition_key", Term::text("p")),
+                    ("run_at_ms", Term::Int(1_000)),
+                    ("now_ms", Term::Int(1_000)),
+                ],
+            )?;
+        }
+        let first = governed_claim(1_001)?;
+        let held = call(|reply| QueueService::claim(&node, first, reply))??;
+        assert_eq!(held.len(), 1);
+        // The running limit of one is spent: a plain claim is refused.
+        let refused = governed_claim(1_002)?;
+        assert!(call(|reply| QueueService::claim(&node, refused, reply))?.is_err());
+        // Completing the held Flow frees its credit for the claim in the same call,
+        // round after round.
+        let mut current = held
+            .first()
+            .map(|job| (job.id.clone(), job.lease_token.clone(), job.fence))
+            .ok_or("nothing held")?;
+        for round in 0..ROUNDS {
+            let (id, token, fence) = &current;
+            let outcome = run_complete_and_claim(
+                &node,
+                pack_completions(Some(b"p"), &[(id, None, token, *fence)])?,
+                governed_claim(1_003 + round)?,
+            )?;
+            assert_eq!(outcome.completed?, BatchOutcomes::AllOk(1));
+            let next = outcome.claimed?;
+            assert_eq!(next.len(), 1);
+            current = next
+                .items
+                .first()
+                .map(|item| {
+                    (
+                        next.item_id(item).to_vec(),
+                        next.item_lease_token(item).to_vec(),
+                        item.fence,
+                    )
+                })
+                .ok_or("nothing claimed")?;
+        }
     }
     std::fs::remove_dir_all(&dir)?;
     Ok(())

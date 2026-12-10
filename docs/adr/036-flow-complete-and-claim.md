@@ -73,7 +73,11 @@ half without changing any workflow, lease, or durability semantics.
     claims reuse `claim::packed` unchanged.
   - When governance running limits apply to the claim, completions run to
     durability first so released running credits are visible to the governed
-    claim.
+    claim. A shard sends a round's credit releases before any of the round's
+    replies (10 Dec), so the release reaches the limit's shard ahead of the
+    governed claim's spend; before, the two raced and the claim could be
+    refused with the credit its own completion had freed. The same order
+    serves a worker that completes, then claims in a separate request.
   - Completion and claim outcomes are joined independently so a per-item lease
     error on completions never discards freshly leased jobs (nor vice versa).
   - Pipelined `FLOW.COMPLETE_AND_CLAIM` frames also participate in
