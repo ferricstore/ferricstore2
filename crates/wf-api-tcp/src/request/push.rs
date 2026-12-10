@@ -33,7 +33,12 @@ pub(crate) struct PushUnsubscribe {
     pub(crate) subscription_id: u64,
 }
 
-fn compact_reader<'a>(flags: u8, body: &'a [u8], expected_tag: u8, cmd: &str) -> Result<Reader<'a>, RequestError> {
+fn compact_reader<'a>(
+    flags: u8,
+    body: &'a [u8],
+    expected_tag: u8,
+    cmd: &str,
+) -> Result<Reader<'a>, RequestError> {
     if flags & FLAG_CUSTOM_PAYLOAD == 0 {
         return Err(RequestError::new(format!(
             "ERR {cmd} requires the compact request payload"

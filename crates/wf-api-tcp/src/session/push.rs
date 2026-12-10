@@ -1,11 +1,8 @@
 //! Credit-based push delivery for Flow workers (`0x025D`–`0x0260`, ADR-037).
 //!
-//! Each active subscription on a connection holds an atomic credit balance and
-//! drives at most one in-flight `claim_due_packed` (`block_ms = Some(0)`).
-//! Before claiming, it reserves `min(credits, max_batch)` credits and refunds
-//! any unclaimed remainder on reply, so the server never leases more jobs than
-//! granted credits. Pushed batches emit only from the durable claim callback
-//! (ADR-011) directly into the connection writer (ADR-017).
+//! Each subscription holds an atomic credit balance, reserves `min(credits, max_batch)`
+//! before each `claim_due_packed` (`block_ms = Some(0)`), refunds any unclaimed remainder,
+//! and emits pushed batches from the durable callback (ADR-011, ADR-017).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -109,12 +106,11 @@ fn reserve_credits(credits: &AtomicUsize, max_batch: usize) -> usize {
 }
 
 fn add_credits(credits: &AtomicUsize, delta: usize) {
-    if delta == 0 {
-        return;
+    if delta > 0 {
+        let _updated = credits.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            Some(current.saturating_add(delta).min(MAX_PUSH_CREDITS))
+        });
     }
-    let _updated = credits.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        Some(current.saturating_add(delta).min(MAX_PUSH_CREDITS))
-    });
 }
 
 fn refused(refusal: Refusal) -> ServiceError {
@@ -194,8 +190,7 @@ fn pump(sub: &Arc<Subscription>) {
             request,
             Box::new(move |result| on_claimed(&sub_cb, take, result)),
         );
-        // Transition STARTING -> IN_FLIGHT if async. If the callback completed
-        // synchronously, it left DONE_SYNC (continue) or STOP_SYNC (stop).
+        // Transition STARTING -> IN_FLIGHT if async, else consume DONE_SYNC / STOP_SYNC.
         if sub
             .state
             .compare_exchange(
@@ -223,7 +218,12 @@ fn finish_turn(sub: &Arc<Subscription>, should_continue: bool) {
     };
     if sub
         .state
-        .compare_exchange(STATE_STARTING, sync_next, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(
+            STATE_STARTING,
+            sync_next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
         .is_ok()
     {
         return;
@@ -284,7 +284,7 @@ pub(super) fn subscribe(context: &Context, header: &Header, body: &[u8], reply: 
         return generic::failed(reply, &refusal);
     }
     let Some(registry) = context.subscriptions.as_ref() else {
-        return refuse(reply, "ERR push subscriptions are unavailable on this connection");
+        return refuse(reply, "ERR push subscriptions unavailable");
     };
     let PushSubscribe {
         subscription_id,
@@ -298,18 +298,18 @@ pub(super) fn subscribe(context: &Context, header: &Header, body: &[u8], reply: 
     if subscription_id == 0 {
         return refuse(reply, "ERR flow push subscription_id must be non-zero");
     }
-    let Ok(max_batch) = usize::try_from(max_batch) else {
+    let Some(max_batch) = usize::try_from(max_batch)
+        .ok()
+        .filter(|n| (1..=MAX_PUSH_BATCH).contains(n))
+    else {
         return refuse(reply, "ERR flow push max_batch must be between 1 and 10000");
     };
-    if !(1..=MAX_PUSH_BATCH).contains(&max_batch) {
-        return refuse(reply, "ERR flow push max_batch must be between 1 and 10000");
-    }
-    let Ok(initial_credits) = usize::try_from(initial_credits) else {
-        return refuse(reply, "ERR flow push initial_credits exceeds maximum 100000");
+    let Some(initial_credits) = usize::try_from(initial_credits)
+        .ok()
+        .filter(|n| *n <= MAX_PUSH_CREDITS)
+    else {
+        return refuse(reply, "ERR flow push initial_credits exceeds 100000");
     };
-    if initial_credits > MAX_PUSH_CREDITS {
-        return refuse(reply, "ERR flow push initial_credits exceeds maximum 100000");
-    }
     claim.limit = i64::try_from(max_batch).unwrap_or(1);
     claim.block_ms = None;
     let (base_claim, shape) = match translate::build_claim_request(context, claim) {
@@ -326,7 +326,7 @@ pub(super) fn subscribe(context: &Context, header: &Header, body: &[u8], reply: 
             return refuse(reply, "ERR flow push subscription_id is already active");
         }
         if map.len() >= MAX_SUBSCRIPTIONS_PER_CONN {
-            return refuse(reply, "ERR too many active push subscriptions on connection");
+            return refuse(reply, "ERR too many active push subscriptions");
         }
         registry.budget.add_subscription();
         let sub = Arc::new(Subscription {

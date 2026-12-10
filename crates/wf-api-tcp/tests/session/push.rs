@@ -124,7 +124,10 @@ enum DecodedPush {
 }
 
 fn decode_push_batch(frame: &Frame) -> TestResult<DecodedPush> {
-    assert_eq!((frame.lane, frame.opcode, frame.request_id), (0, PUSH_BATCH, 0));
+    assert_eq!(
+        (frame.lane, frame.opcode, frame.request_id),
+        (0, PUSH_BATCH, 0)
+    );
     assert_eq!(frame.flags & FLAG_CUSTOM_PAYLOAD, FLAG_CUSTOM_PAYLOAD);
     let mut cursor = Cursor(&frame.body);
     assert_eq!(cursor.u16()?, 0);
@@ -242,8 +245,8 @@ fn push_subscribe_credit_no_reply_and_unsubscribe() -> TestResult {
                     refill_counts.push(jobs.len());
                 }
                 other @ DecodedPush::Terminated(..) => {
-                return Err(format!("expected jobs, got {other:?}").into());
-            }
+                    return Err(format!("expected jobs, got {other:?}").into());
+                }
             }
         }
     }
