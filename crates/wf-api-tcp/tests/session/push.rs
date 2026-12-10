@@ -1,10 +1,11 @@
 //! Session tests for credit-based Flow push delivery (`0x025D`–`0x0260`, ADR-037).
 
 use wf_api_tcp::frame::{FLAG_CUSTOM_PAYLOAD, FLAG_NO_REPLY};
-use wf_api_tcp::response::{STATUS_ERROR, STATUS_NOPERM, STATUS_REROUTE};
+use wf_api_tcp::response::{STATUS_BAD_REQUEST, STATUS_ERROR, STATUS_NOPERM, STATUS_REROUTE};
+use wf_api_tcp::session::Connections;
 
 use super::typed::{Typed, at, bin, encode, map, reply, texts};
-use super::{Client, Frame, TestResult, start};
+use super::{Client, Frame, TestResult, serving_connections, start};
 
 const HELLO: u16 = 0x0001;
 const PING: u16 = 0x0003;
@@ -358,5 +359,47 @@ fn push_subscribe_requires_flow_claim_due_acl() -> TestResult {
     let frame = client.call(PUSH_SUBSCRIBE, 1, FLAG_CUSTOM_PAYLOAD, &body)?;
     let (status, _) = reply(&frame.body)?;
     assert_eq!(status, STATUS_NOPERM);
+    Ok(())
+}
+
+#[test]
+fn a_governed_subscription_waits_for_work_and_credit_instead_of_stopping() -> TestResult {
+    // The node does not park a governed claim: it answers with no Flows when
+    // none is due and refuses a claim for more Flows than its limit has
+    // credits free, as Elixir does. A subscription keeps asking, for fewer
+    // Flows each time it is refused, until a Flow comes.
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    negotiate(&mut client)?;
+    let sub_body = build_subscribe(9, 8, 8, b"governed", 1)?;
+    let ok = client.call(PUSH_SUBSCRIBE, 1, FLAG_CUSTOM_PAYLOAD, &sub_body)?;
+    assert_eq!(reply(&ok.body)?, (0, bin("OK")));
+    let pushed = decode_push_batch(&client.receive()?)?;
+    let DecodedPush::Jobs(9, jobs) = pushed else {
+        return Err(format!("expected one job, got {pushed:?}").into());
+    };
+    assert_eq!(jobs.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_batch_over_the_response_limit_ends_its_subscription() -> TestResult {
+    // A batch the connection may not send ends the subscription with the
+    // reason, as a pulled claim answers it, instead of going quiet.
+    let running = serving_connections(Connections {
+        max_response_bytes: 16_384,
+        ..Connections::default()
+    })?;
+    let mut client = Client::connect(&running)?;
+    negotiate(&mut client)?;
+    let sub_body = build_subscribe(11, 1_000, 1_000, b"multi", 1)?;
+    let ok = client.call(PUSH_SUBSCRIBE, 1, FLAG_CUSTOM_PAYLOAD, &sub_body)?;
+    assert_eq!(reply(&ok.body)?, (0, bin("OK")));
+    let pushed = decode_push_batch(&client.receive()?)?;
+    let DecodedPush::Terminated(11, status, message) = pushed else {
+        return Err(format!("expected the subscription to end, got {pushed:?}").into());
+    };
+    assert_eq!(status, STATUS_BAD_REQUEST);
+    assert_eq!(message, "ERR native response byte limit exceeded");
     Ok(())
 }

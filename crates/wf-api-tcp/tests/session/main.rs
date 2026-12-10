@@ -51,7 +51,13 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// busy, and creates of ids starting with `reroute` as not led here.
 /// A claim by worker `probe` echoes its options as the run state; a claim by
 /// worker `park` keeps its cancellation in [`PARKED`] and never replies.
+/// Worker `governed` answers as the node answers a claim under a running
+/// limit with one credit free, which it does not park: no Flows at first,
+/// then a refusal of any claim for more than one Flow, and one Flow else.
 struct Scripted;
+
+/// Claims worker `governed` has made.
+static GOVERNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Ids of creates starting `record` the scripted service was given.
 static RECORDED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
@@ -114,6 +120,25 @@ impl QueueService for Scripted {
                 })
                 .collect();
             return reply(Ok(jobs));
+        }
+        if request.worker == b"governed" {
+            let call = GOVERNED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return match (call, request.limit) {
+                (0, _) => reply(Ok(Vec::new())),
+                (_, 2..) => reply(Err(ServiceError::Governance(Box::new(Denial::new(
+                    "GOVERNANCE_LIMIT_EXCEEDED",
+                    b"Governance credits exhausted".to_vec(),
+                    Vec::new(),
+                ))))),
+                _ => reply(Ok(vec![ClaimedFlow {
+                    id: b"g1".to_vec(),
+                    partition: b"p".to_vec(),
+                    lease_token: b"governed:1:1".to_vec(),
+                    fence: 1,
+                    run_state: b"queued".to_vec(),
+                    record: None,
+                }])),
+            };
         }
         if request.worker == b"park" {
             if let Some(cancellation) = request.cancellation {

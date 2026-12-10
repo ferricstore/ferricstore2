@@ -58,6 +58,24 @@ round-trips.
     `min(credits, max_batch)` credits; any unused credits (`reserved - claimed`)
     are refunded on completion so the server never leases more jobs than
     granted credits.
+  - The node parks a subscription's claim until a Flow is due, except a
+    governed one (a running limit or governance options), which it answers
+    at once, as it answers every governed claim. So a claim answered with no
+    Flows, or refused by its limit (`GOVERNANCE_LIMIT_EXCEEDED`), does not
+    end the subscription: it asks again after 100 ms. A running limit
+    refuses a claim for more Flows than it has credits free, as Elixir's
+    does, so after such a refusal the subscription asks for half as many at
+    once, down to one, and doubles again (up to `max_batch`) with each
+    batch. Review fix, 10 Dec: before, the first empty answer stopped the
+    subscription for good and the first refusal ended it, so a governed type
+    never got a push.
+  - A batch the connection may not send (over the response byte limit) ends
+    its subscription with `STATUS_BAD_REQUEST` and the limit's message, as a
+    pulled claim's reply would; its Flows stay leased until their leases
+    expire. Before (review fix, 10 Dec) the subscription went quiet.
+  - A batch whose claim was already taking Flows when `UNSUBSCRIBE` or a
+    connection close cancelled it is not sent; its Flows wait out their
+    leases.
   - Every pushed batch is delivered only from the durable `claim_due_packed`
     callback (after WAL `sync_data`, ADR-011) directly into the connection's
     writer channel (coalesced into `write_vectored` with normal replies) and
