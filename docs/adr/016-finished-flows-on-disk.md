@@ -55,6 +55,14 @@ and a Flow becomes a stub only once its image is durable. Idle after 1.6M
 Flows: physical footprint 1.45 GB (was 2.1), RSS 1.9 GB (was 3.5), 822 MB
 of cold files; CPU per 1k Flows +22% (8.8 to 9.0 ms against 7.2 to 7.4).
 
+Since 11 Dec the cold writer coalesces its syncs: it appends each batch on
+arrival and syncs once at most 50 ms after a round's first batch, or sooner
+at 2 MiB or 512 batches, so its `sync_data` stops competing with the log's on
+every shard round. Answers still come only after the sync, so a Flow still
+becomes a stub only once its image is durable, and a snapshot still names
+only durable bytes. Waiting for the answers (node open, export) asks the
+writer to sync at once instead of waiting out the window.
+
 Memory, measured idle after 1.6M Flows with c2b1016: physical footprint
 1.57 GB with mimalloc, 745 MB with the system allocator; with
 `MIMALLOC_PURGE_DELAY=0`, 885 MB at 7 to 9% more CPU. Mimalloc keeps the

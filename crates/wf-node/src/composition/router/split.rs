@@ -39,10 +39,14 @@ pub(crate) fn split(limit: usize, weights: &[(usize, u64)], turn: usize) -> Vec<
 }
 
 /// Assigns `limit` greedily across weighted shards starting from `preferred`
-/// (when present and `turn % count != 0`, keeping `FLOW.COMPLETE_AND_CLAIM`
-/// single-shard while rotating periodically to prevent starvation) or from
-/// `turn % count` otherwise. Small limits (`limit <= count`) retain the
+/// or from `turn % count`. Small limits (`limit <= count`) retain the
 /// one-per-shard rotation in [`split`] to preserve skew fairness.
+///
+/// `preferred` keeps `FLOW.COMPLETE_AND_CLAIM` on its completion shard,
+/// except on every `count`-th turn, which hops to the next shard in a cycle
+/// (`turn / count`) so a preferring worker visits every shard; a hop to a
+/// fixed shard would gather every such worker there and leave the other
+/// shards' Flows waiting for as long as a backlog lasts.
 pub(crate) fn split_sticky(
     limit: usize,
     weights: &[(usize, u64)],
@@ -56,12 +60,17 @@ pub(crate) fn split_sticky(
     if limit <= count {
         return split(limit, weights, turn);
     }
+    let rotating = turn.checked_rem(count).unwrap_or(0);
     let start = match preferred {
-        Some(pref) if turn.checked_rem(count) != Some(0) => weights
+        Some(pref) if rotating != 0 => weights
             .iter()
             .position(|(index, _)| *index == pref)
-            .unwrap_or_else(|| turn.checked_rem(count).unwrap_or(0)),
-        _ => turn.checked_rem(count).unwrap_or(0),
+            .unwrap_or(rotating),
+        Some(_) => turn
+            .checked_div(count)
+            .and_then(|hops| hops.checked_rem(count))
+            .unwrap_or(0),
+        None => rotating,
     };
     let ordered = weights.iter().skip(start).chain(weights.iter().take(start));
     let mut remaining = limit;
@@ -146,7 +155,9 @@ mod tests {
         let weights = [(0, 100), (1, 100), (2, 100), (3, 100)];
         assert_eq!(split_sticky(32, &weights, 1, Some(2)), vec![(2, 32)]);
         assert_eq!(split_sticky(32, &weights, 3, Some(2)), vec![(2, 32)]);
-        assert_eq!(split_sticky(32, &weights, 4, Some(2)), vec![(0, 32)]);
+        assert_eq!(split_sticky(32, &weights, 4, Some(2)), vec![(1, 32)]);
+        assert_eq!(split_sticky(32, &weights, 8, Some(2)), vec![(2, 32)]);
+        assert_eq!(split_sticky(32, &weights, 16, Some(2)), vec![(0, 32)]);
     }
 
     #[test]
@@ -155,5 +166,33 @@ mod tests {
         assert_eq!(split_sticky(2, &weights, 0, None), vec![(0, 1), (1, 1)]);
         assert_eq!(split_sticky(1, &weights, 0, None), vec![(0, 1)]);
         assert_eq!(split_sticky(1, &weights, 1, None), vec![(1, 1)]);
+    }
+
+    /// A `FLOW.COMPLETE_AND_CLAIM` worker prefers the shard it just
+    /// completed on, which is the shard it claimed from. Under a backlog
+    /// every shard keeps more than a batch, so only the periodic hop moves
+    /// it; the hop must visit every shard, or Flows on the others wait for
+    /// as long as the backlog lasts.
+    #[test]
+    fn split_sticky_hops_a_preferring_worker_over_every_shard() {
+        let weights = [(0, 1_000), (1, 1_000), (2, 1_000), (3, 1_000)];
+        let mut preferred = None;
+        let mut claimed_from = [0_usize; 4];
+        for turn in 0..64 {
+            let shares = split_sticky(32, &weights, turn, preferred);
+            assert!(
+                matches!(shares.as_slice(), [(_, 32)]),
+                "one shard should fill the batch: {shares:?}"
+            );
+            let shard = shares.first().map(|(shard, _)| *shard);
+            if let Some(claims) = shard.and_then(|shard| claimed_from.get_mut(shard)) {
+                *claims = claims.saturating_add(1);
+            }
+            preferred = shard;
+        }
+        assert!(
+            claimed_from.iter().all(|claims| *claims > 0),
+            "claims per shard: {claimed_from:?}"
+        );
     }
 }

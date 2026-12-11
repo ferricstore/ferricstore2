@@ -43,6 +43,19 @@ forever on that.
    sync. The node then splits the remainder by those counts and claims again,
    for at most four rounds. The same count reports the earliest future due time
    of matching Flows, including lease deadlines when reclaiming.
+
+   Since 11 Dec a claim without a partition filter for more Flows than there
+   are shards fills its batch from one shard at a time (`split_sticky`),
+   starting from the shard its turn names and spilling to the next only past
+   that shard's count, so a batch waits for one shard round instead of the
+   slowest of all of them; follow-up rounds take the counted remainder the
+   same way. Claims for at most one Flow per shard and claims with a
+   partition filter keep the weighted split. `FLOW.COMPLETE_AND_CLAIM`
+   starts from the shard its completions were on, so both halves share one
+   shard round, except on every shard-count-th turn, which hops to the next
+   shard in a cycle so a worker visits every shard and no shard's Flows wait
+   behind a backlog on another. Which due Flows a batch takes changes; the
+   priority peek, reclaim order and partition FIFO do not.
 3. **Blocking claims park in a waiter thread.** `block_ms` of 0 waits until a
    Flow arrives, as in Elixir; above 4,294,967,295 is refused with Elixir's
    text. A blocking claim that finds nothing parks in
