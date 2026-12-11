@@ -232,6 +232,9 @@ impl ConnBudget {
         if overflow > 0 {
             self.node.inbound.semaphore.add_permits(overflow);
         }
+        if self.is_closing() {
+            self.flush_local_inbound();
+        }
     }
 
     fn release_node_outbound(&self, outbound_bytes: u64) {
@@ -256,6 +259,9 @@ impl ConnBudget {
                 .outbound
                 .used
                 .fetch_sub(overflow, Ordering::AcqRel);
+        }
+        if self.is_closing() {
+            self.flush_local_outbound();
         }
     }
 
