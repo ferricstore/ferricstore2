@@ -121,7 +121,8 @@ impl ReplyTo {
         let mut frame = Vec::new();
         if self.header.flags & FLAG_NO_REPLY == 0 {
             let max_response = self.permits.max_response();
-            frame.reserve(HEADER_LEN.saturating_add(body_cap));
+            let reserve_body = body_cap.min(usize::try_from(max_response).unwrap_or(usize::MAX));
+            frame.reserve(HEADER_LEN.saturating_add(reserve_body));
             frame.extend_from_slice(&[0_u8; HEADER_LEN]);
             let encoded = encode(&mut frame);
             let body_len = frame.len().saturating_sub(HEADER_LEN);

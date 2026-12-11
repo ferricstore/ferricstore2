@@ -11,19 +11,31 @@ use wf_application::commands::queue::{Reply, ServiceError};
 use crate::supervision::shard::Request;
 
 use super::gather::ItemGather;
-use super::router::Router;
+use super::router::{Router, WakeMask};
 
 /// Answers `read` from the shards it covers.
 pub(super) fn read(router: &Router, read: Read, reply: Reply<Term>) {
-    let shards: Vec<usize> = match &read.scope {
-        Scope::Partition(partition) => vec![router.route(partition)],
-        Scope::Auto => (0..router.shards.len()).collect(),
-    };
+    if let Scope::Partition(partition) = &read.scope {
+        let index = router.route(partition);
+        let read = Arc::new(read);
+        let answer = Arc::clone(&read);
+        router.send(
+            index,
+            Request::Read {
+                read,
+                done: Box::new(move |result: Result<Tally, ServiceError>| {
+                    reply(result.map(|tally| info::reply(&answer, tally)));
+                }),
+            },
+        );
+        return;
+    }
+    let count = router.shards.len();
     let read = Arc::new(read);
     let answer = Arc::clone(&read);
     let gather = Arc::new(ItemGather::new(
-        shards.len(),
-        shards.len(),
+        count,
+        count,
         Box::new(move |parts: Result<Vec<Tally>, ServiceError>| {
             reply(parts.and_then(|parts| {
                 parts
@@ -34,16 +46,19 @@ pub(super) fn read(router: &Router, read: Read, reply: Reply<Term>) {
             }));
         }),
     ));
-    for (position, index) in shards.into_iter().enumerate() {
+    let mut wakes = WakeMask::default();
+    for index in 0..count {
         let part = Arc::clone(&gather);
-        router.send(
+        router.send_deferred(
             index,
             Request::Read {
                 read: Arc::clone(&read),
                 done: Box::new(move |result: Result<Tally, ServiceError>| {
-                    part.part(result.map(|tally| vec![(position, tally)]));
+                    part.part(result.map(|tally| vec![(index, tally)]));
                 }),
             },
+            &mut wakes,
         );
     }
+    router.flush_wakes(&mut wakes);
 }

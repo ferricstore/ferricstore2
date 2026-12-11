@@ -209,15 +209,16 @@ impl ShardState {
             return Vec::new();
         };
         self.catalog
+            .part_buckets(target_part)
             .iter()
-            .filter(|((type_id, _, part_id), _)| {
-                *part_id == target_part
-                    && self
-                        .names
-                        .name(*type_id)
-                        .is_some_and(|flow_type| group.holds(flow_type))
+            .filter_map(|&(type_id, state_id)| {
+                self.names
+                    .name(type_id)
+                    .is_some_and(|flow_type| group.holds(flow_type))
+                    .then(|| self.catalog.get(&(type_id, state_id, target_part)))
+                    .flatten()
             })
-            .flat_map(|(_, members)| members.iter().map(|(_, key)| key.clone()))
+            .flat_map(|members| members.iter().map(|(_, key)| key.clone()))
             .take(fork::MAX_GROUP_RUNS)
             .collect()
     }

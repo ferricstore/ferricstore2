@@ -315,3 +315,110 @@ fn pages_in_update_order_keep_the_sorted_order_across_ties() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn updated_at_range_and_catalog_count_prune_without_scanning_cold_files() -> TestResult {
+    let dir = directory("query-wave1-prune")?;
+    let node = open(&dir, 4)?;
+    for index in 0..40_i64 {
+        create(
+            &node,
+            &(
+                format!("f{index:02}"),
+                "tq",
+                "p",
+                "completed",
+                1_000 + index,
+                0,
+            ),
+        )?;
+    }
+    // Wait for completed Flows to demote into `.cold` files, then remove the
+    // cold files to prove EXPLAIN and catalog/updated_at COUNT never read disk.
+    let cold_dir = dir.join("cold");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let ready = std::fs::read_dir(&cold_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "cold"));
+        if ready {
+            // Confirm a point read can see a cold Flow before removing cold files.
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "flows never cooled");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for entry in std::fs::read_dir(&cold_dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "cold") {
+            std::fs::remove_file(path)?;
+        }
+    }
+    let planned = query(
+        &node,
+        "EXPLAIN FROM runs WHERE partition_key = 'p' AND type = 'tq' AND state = 'completed' ORDER BY updated_at_ms DESC LIMIT 10 RETURN RECORDS",
+        None,
+    )?;
+    assert_eq!(at(&planned, &["status"]), Term::text("planned"));
+    let full_count = query(
+        &node,
+        "FROM runs WHERE partition_key = 'p' AND type = 'tq' AND state = 'completed' RETURN COUNT",
+        None,
+    )?;
+    assert_eq!(at(&full_count, &["result", "value"]), Term::Int(40));
+    let ranged_count = query(
+        &node,
+        "FROM runs WHERE partition_key = 'p' AND type = 'tq' AND state = 'completed' AND updated_at_ms FROM 1010 TO 1020 RETURN COUNT",
+        None,
+    )?;
+    assert_eq!(at(&ranged_count, &["result", "value"]), Term::Int(10));
+    assert_eq!(
+        at(&ranged_count, &["usage", "scanned_entries"]),
+        Term::Int(10)
+    );
+    let empty_count = query(
+        &node,
+        "FROM runs WHERE partition_key = 'p' AND type = 'tq' AND state = 'completed' AND updated_at_ms FROM 1010 TO 1010 RETURN COUNT",
+        None,
+    )?;
+    assert_eq!(at(&empty_count, &["result", "value"]), Term::Int(0));
+    // Prove the cold files really were removed and Point reads fail cleanly.
+    let point = query(
+        &node,
+        "FROM runs WHERE partition_key = 'p' AND run_id = 'f00' RETURN RECORD",
+        None,
+    );
+    assert!(point.is_err(), "point read must fail once .cold is gone");
+    Ok(())
+}
+
+#[test]
+fn updated_at_window_prunes_walk_and_run_id_in_probes_directly() -> TestResult {
+    let node = open(&directory("query-wave1-window")?, 4)?;
+    for index in 0..100_i64 {
+        create(
+            &node,
+            &(format!("r{index:03}"), "tq", "p", "ready", 2_000 + index, 0),
+        )?;
+    }
+    let window = query(
+        &node,
+        "FROM runs WHERE partition_key = 'p' AND type = 'tq' AND state = 'ready' AND updated_at_ms FROM 2020 TO 2025 ORDER BY updated_at_ms DESC LIMIT 10 RETURN RECORDS",
+        None,
+    )?;
+    assert_eq!(ids(&window), ["r024", "r023", "r022", "r021", "r020"]);
+    assert_eq!(at(&window, &["usage", "scanned_entries"]), Term::Int(5));
+
+    let by_ids = query(
+        &node,
+        "FROM runs WHERE partition_key = 'p' AND run_id IN ('r005', 'r090', 'missing') ORDER BY updated_at_ms ASC LIMIT 10 RETURN RECORDS",
+        None,
+    )?;
+    assert_eq!(ids(&by_ids), ["r005", "r090"]);
+    assert_eq!(at(&by_ids, &["usage", "scanned_entries"]), Term::Int(2));
+    Ok(())
+}

@@ -202,11 +202,48 @@ fn reset_buf<T>(buf: &mut Vec<T>) {
     }
 }
 
+fn release_round(
+    links: &Links,
+    log: RoundLog,
+    (sequence, proposed_seq, failed): (&mut u64, &mut u64, &mut bool),
+    finishes: Vec<Finish>,
+) {
+    let pending = if *failed {
+        None
+    } else {
+        links.sink.take_round(log, *sequence)
+    };
+    match &pending {
+        Some(Pending::Appended {
+            sequence: covered, ..
+        }) => *sequence = *covered,
+        Some(Pending::Prepared(Some(_))) => *proposed_seq = proposed_seq.saturating_add(1),
+        Some(Pending::Proposed(body)) if !body.is_empty() => {
+            *proposed_seq = proposed_seq.saturating_add(1);
+        }
+        Some(Pending::Proposed(_) | Pending::Prepared(None)) => {}
+        None => *failed = true,
+    }
+    match pending {
+        Some(pending) if !*failed => {
+            links
+                .sink
+                .release(links.index, *proposed_seq, pending, finishes);
+        }
+        _ => {
+            for finish in finishes {
+                finish.call(Err(ServiceError::Unavailable));
+            }
+        }
+    }
+}
+
 /// The shard thread's loop; returns when the router drops its sender.
 pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
     inbox.bind_current_thread();
     let mut now = 0;
     let mut sequence = 0;
+    let mut proposed_seq = 0_u64;
     let mut failed = false;
     let mut published = Published::from_state(&state);
     let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
@@ -230,9 +267,12 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
             log.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
         }
         if round.is_empty() && log.is_empty() && !state.has_credit_releases() {
-            state.cool();
+            if state.needs_cool() {
+                state.cool();
+            }
             continue;
         }
+        let mut all_reads_only = log.is_empty();
         if !failed && serving {
             let raw_estimate = estimate_raw_bytes(&round, &state);
             if raw_estimate > 0 {
@@ -241,6 +281,9 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         }
         let mut finishes: Vec<Finish> = Vec::with_capacity(round.len());
         for request in round.drain(..) {
+            if !request.reads_only() {
+                all_reads_only = false;
+            }
             if !serving && !request.internal() && !request.reads_only() {
                 request.fail(ServiceError::Reroute);
                 continue;
@@ -254,7 +297,9 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
                 finishes.push(finish);
             }
         }
-        log.extend(state.settle_children(now));
+        if !all_reads_only {
+            log.extend(state.settle_children(now));
+        }
         // Credits go back before any reply of the round is sent, so a claim
         // the client sends after a reply finds them released (ADR-036).
         let credits = state.take_credit_releases();
@@ -265,7 +310,9 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         if !wakes.is_empty() && serving {
             finishes.push(wake_once_durable(Arc::clone(&links.wake), wakes));
         }
-        published.sync(&links.summary, &state);
+        if !all_reads_only {
+            published.sync(&links.summary, &state);
+        }
         let freed = state.take_freed();
         if !freed.is_empty() || log.has_create() {
             links.waiters.arrived_on(usize::from(links.index), || {
@@ -274,26 +321,16 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
                 arrived
             });
         }
-        let pending = if failed {
-            None
-        } else {
-            links.sink.take_round(std::mem::take(&mut log), sequence)
-        };
-        match &pending {
-            Some(Pending::Appended(covered)) => sequence = *covered,
-            Some(Pending::Proposed(_) | Pending::Prepared(_)) => {}
-            None => failed = true,
-        }
-        match pending {
-            Some(pending) if !failed => links.sink.release(links.index, pending, finishes),
-            _ => {
-                for finish in finishes {
-                    finish.call(Err(ServiceError::Unavailable));
-                }
-            }
-        }
+        release_round(
+            links,
+            std::mem::take(&mut log),
+            (&mut sequence, &mut proposed_seq, &mut failed),
+            finishes,
+        );
         // Flows loaded for the round go back to disk; Flows that finished
         // move there (ADR-016), overlapping with log sync / Raft commit.
-        state.cool();
+        if state.needs_cool() {
+            state.cool();
+        }
     }
 }

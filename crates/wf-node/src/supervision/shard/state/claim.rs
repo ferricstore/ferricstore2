@@ -266,7 +266,8 @@ impl ShardState {
             };
             let record = request.records.as_ref().and_then(|include| {
                 let term = self.record_term(&key, include)?;
-                Some(self.with_payload_ref(term, now, &key, include))
+                let payload_ref = self.payload_ref_for(&key, include);
+                Some(self.with_payload_ref(term, now, payload_ref, include))
             });
             taken.claimed.push(ClaimedFlow {
                 id: key.1.clone(),

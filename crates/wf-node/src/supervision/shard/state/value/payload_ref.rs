@@ -5,7 +5,6 @@ use wf_application::commands::flow::record::{Include, payload_fields};
 use wf_application::commands::flow::term::Term;
 
 use super::super::ShardState;
-use super::super::key::Parts;
 
 const PAYLOAD_FIELDS: [&[u8]; 4] = [
     b"payload",
@@ -15,23 +14,29 @@ const PAYLOAD_FIELDS: [&[u8]; 4] = [
 ];
 
 impl ShardState {
+    pub(in crate::supervision::shard::state) fn payload_ref_for(
+        &self,
+        key: &super::super::Key,
+        include: &Include,
+    ) -> Option<Vec<u8>> {
+        if !include.payload {
+            return None;
+        }
+        self.hot(key)
+            .and_then(|entry| entry.meta.as_deref())
+            .and_then(|meta| meta.payload_ref.clone())
+    }
+
     /// `term` with the payload its Flow names by reference, when the read
     /// returns payloads.
     pub(in crate::supervision::shard::state) fn with_payload_ref(
         &mut self,
         term: Term,
         now: u64,
-        key: &Parts,
+        reference: Option<Vec<u8>>,
         include: &Include,
     ) -> Term {
-        if !include.payload {
-            return term;
-        }
-        let Some(reference) = self
-            .hot(key)
-            .and_then(|entry| entry.meta.as_deref())
-            .and_then(|meta| meta.payload_ref.clone())
-        else {
+        let Some(reference) = reference.filter(|_| include.payload) else {
             return term;
         };
         let Term::Map(mut fields) = term else {

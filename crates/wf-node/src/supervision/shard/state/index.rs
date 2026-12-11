@@ -7,12 +7,19 @@ use super::cold::names::{STATE_RUNNING, is_terminal_id};
 use super::records::SlotId;
 use super::{Entry, Key, Map, QueueKey, ShardState};
 
-/// Adjusts `ready`/`ready_by_priority`/`leased` counts for `queue`.
+/// Mutable queue counter references updated on queue insert/remove.
+pub(super) struct QueueCounters<'a> {
+    pub(super) ready: &'a mut u64,
+    pub(super) ready_by_priority: &'a mut [u64; 3],
+    pub(super) leased: &'a mut u64,
+    pub(super) leased_by_bucket: &'a mut Map<(u32, u32), u64>,
+}
+
+/// Adjusts `ready`/`ready_by_priority`/`leased`/`leased_by_bucket` counts.
 pub(super) fn count_queue(
-    ready: &mut u64,
-    ready_by_priority: &mut [u64; 3],
-    leased: &mut u64,
+    counters: &mut QueueCounters<'_>,
     queue: QueueKey,
+    part_id: u32,
     added: bool,
 ) {
     let step = |counter: &mut u64| {
@@ -23,11 +30,20 @@ pub(super) fn count_queue(
         };
     };
     if queue.state_id == STATE_RUNNING {
-        step(leased);
+        step(counters.leased);
+        let bucket = (queue.type_id, part_id);
+        if added {
+            step(counters.leased_by_bucket.entry(bucket).or_insert(0));
+        } else if let Some(entry) = counters.leased_by_bucket.get_mut(&bucket) {
+            step(entry);
+        }
         return;
     }
-    step(ready);
-    if let Some(counter) = ready_by_priority.get_mut(usize::from(queue.priority)) {
+    step(counters.ready);
+    if let Some(counter) = counters
+        .ready_by_priority
+        .get_mut(usize::from(queue.priority))
+    {
         step(counter);
     }
 }
@@ -35,12 +51,13 @@ pub(super) fn count_queue(
 /// Inserts `(slot, slot_id)` into `queues[queue]` and increments counters.
 pub(super) fn queue_insert_in(
     queues: &mut Map<QueueKey, Due>,
-    counters: &mut (&mut u64, &mut [u64; 3], &mut u64),
+    counters: &mut QueueCounters<'_>,
     queue: QueueKey,
+    part_id: u32,
     slot: (u64, u64),
     slot_id: SlotId,
 ) {
-    count_queue(counters.0, counters.1, counters.2, queue, true);
+    count_queue(counters, queue, part_id, true);
     queues.entry(queue).or_default().insert(slot, slot_id);
 }
 
@@ -49,8 +66,9 @@ pub(super) fn queue_insert_in(
 /// and are pruned on snapshot/export.
 pub(super) fn queue_remove_in(
     queues: &mut Map<QueueKey, Due>,
-    counters: &mut (&mut u64, &mut [u64; 3], &mut u64),
+    counters: &mut QueueCounters<'_>,
     queue: QueueKey,
+    part_id: u32,
     slot: (u64, u64),
     slot_id: SlotId,
 ) {
@@ -58,7 +76,7 @@ pub(super) fn queue_remove_in(
         .get_mut(&queue)
         .is_some_and(|due| due.remove(&slot).is_some_and(|indexed| indexed == slot_id));
     if removed {
-        count_queue(counters.0, counters.1, counters.2, queue, false);
+        count_queue(counters, queue, part_id, false);
     }
 }
 
@@ -96,17 +114,20 @@ impl ShardState {
     pub(super) fn index_and_put(&mut self, key: Key, entry: Entry) {
         self.catalog_insert(&key, &entry);
         self.lane_insert(&key, &entry);
+        let part_id = entry.part_id;
         let queue_slot = Self::queue_slot(&entry);
         let slot_id = self.records.put_hot(key, entry);
         if let Some((queue, slot)) = queue_slot {
             queue_insert_in(
                 &mut self.queues,
-                &mut (
-                    &mut self.ready,
-                    &mut self.ready_by_priority,
-                    &mut self.leased,
-                ),
+                &mut QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                },
                 queue,
+                part_id,
                 slot,
                 slot_id,
             );
@@ -119,12 +140,14 @@ impl ShardState {
         if let (Some(slot_id), Some((queue, slot))) = (slot_id, Self::queue_slot(entry)) {
             queue_remove_in(
                 &mut self.queues,
-                &mut (
-                    &mut self.ready,
-                    &mut self.ready_by_priority,
-                    &mut self.leased,
-                ),
+                &mut QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                },
                 queue,
+                entry.part_id,
                 slot,
                 slot_id,
             );
@@ -138,7 +161,8 @@ impl ShardState {
     /// partition's number.
     pub(super) fn prune_empty_indexes(&mut self) {
         self.queues.retain(|_, due| !due.is_empty());
-        self.catalog.retain(|_, members| !members.is_empty());
+        self.catalog.prune_empty();
+        self.leased_by_bucket.retain(|_, count| *count > 0);
         let queues = &mut self.queues;
         self.records.compact(|_, new_slot, entry| {
             if let Some((queue, qslot)) = Self::queue_slot(entry)

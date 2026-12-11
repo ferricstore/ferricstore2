@@ -308,3 +308,57 @@ fn a_cursor_resumes_its_own_query_after_the_last_row() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn query_bounds_intersect_catalog_and_updated_at_predicates() -> Result<(), String> {
+    let intersected = request(
+        "FROM runs WHERE partition_key = 'p' AND state IN ('queued', 'running') AND state = 'running' RETURN COUNT",
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    assert_eq!(
+        intersected.only(&super::field::Field::State),
+        Some(vec![b"running".as_slice()])
+    );
+    assert!(intersected.is_catalog_only());
+
+    let contradictory = request(
+        "FROM runs WHERE partition_key = 'p' AND state = 'queued' AND state = 'running' RETURN COUNT",
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    assert_eq!(
+        contradictory.only(&super::field::Field::State),
+        Some(Vec::new())
+    );
+
+    let window = request(
+        "FROM runs WHERE partition_key = 'p' AND updated_at_ms FROM 100 TO 200 RETURN COUNT",
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    assert!(!window.is_catalog_only());
+    assert!(window.is_catalog_and_updated_at_only());
+    assert_eq!(window.updated_at_range(), Some((100, 199)));
+    assert!(window.matches_updated_at(100));
+    assert!(window.matches_updated_at(199));
+    assert!(!window.matches_updated_at(200));
+
+    let empty = request(
+        "FROM runs WHERE partition_key = 'p' AND updated_at_ms BETWEEN 100 AND 150 AND updated_at_ms BETWEEN 200 AND 250 RETURN COUNT",
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    assert_eq!(empty.updated_at_range(), None);
+
+    let discrete = request(
+        "FROM runs WHERE partition_key = 'p' AND updated_at_ms IN (10, 30) RETURN COUNT",
+        Vec::new(),
+    )
+    .map_err(|error| error.to_string())?;
+    assert_eq!(discrete.updated_at_range(), Some((10, 30)));
+    assert!(discrete.matches_updated_at(10));
+    assert!(!discrete.matches_updated_at(20));
+    assert!(discrete.matches_updated_at(30));
+    Ok(())
+}

@@ -79,6 +79,10 @@ impl Placing {
         self.delay
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
     pub(super) fn note(&mut self, key: &Key) {
         if self.noted.insert(key.clone()) {
             self.waiting.push_back((Instant::now(), key.clone()));

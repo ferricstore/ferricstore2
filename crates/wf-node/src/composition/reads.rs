@@ -26,6 +26,9 @@ pub(super) fn read(router: &Router, command: FlowCommand, reply: Reply<Term>) {
                 });
             reply(query::indexes::reply(&request, router.shards.len(), now_ms));
         }
+        FlowCommand::Query(query) if query.mode == query::fql::Mode::Explain => {
+            reply(Ok(query::answer::planned(&query)));
+        }
         // A point read, history or query, on the shard its Flow or
         // partition routes to.
         command => flow::single(router, command, reply),

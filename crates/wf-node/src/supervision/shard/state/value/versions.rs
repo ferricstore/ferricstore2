@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use wf_application::commands::flow::record::{
-    FlowMeta, RETAINED_ERROR, RETAINED_PAYLOAD, RETAINED_RESULT, hydrated,
+    FlowMeta, RETAINED_ERROR, RETAINED_PAYLOAD, RETAINED_RESULT, Retained, hydrated, omitted,
 };
 
 use wf_application::commands::flow::term::Term;
@@ -11,6 +11,13 @@ use wf_domain::workflow::WorkflowRecord;
 use wf_storage::cold::ColdStore;
 
 use super::super::super::image;
+use super::super::Map;
+
+/// Per-`FLOW.HISTORY` cache of hydrated value fields keyed by `(kind, version)`
+/// so unchanged payload/result/error blobs referenced by multiple events read
+/// disk at most once.
+pub(in crate::supervision::shard::state) type ValueCache =
+    Map<(u8, u64), Option<[(&'static str, Term); 2]>>;
 
 /// The stored bytes of a payload, result or error version, current or kept
 /// (ADR-016 phase C), read from `store` when on disk (phase D).
@@ -33,6 +40,40 @@ pub(in crate::supervision::shard::state) fn version_bytes<'a>(
     }
 }
 
+fn hydrate_version(
+    (record, meta): (&WorkflowRecord, &FlowMeta),
+    store: &ColdStore,
+    (name, kind, version): (&str, u8, u64),
+    max_bytes: u64,
+) -> Option<[(&'static str, Term); 2]> {
+    let (current, stored) = match kind {
+        RETAINED_PAYLOAD => (record.payload(), meta.payload_version),
+        RETAINED_RESULT => (record.result(), meta.result_version),
+        _ => (record.error(), meta.error_version),
+    };
+    match current {
+        Some(value) if stored == version => {
+            if u64::try_from(value.len()).unwrap_or(u64::MAX) > max_bytes {
+                return Some(omitted(name, value.len()));
+            }
+            let bytes = image::value_bytes(store, value)?;
+            Some(hydrated(name, &bytes, max_bytes))
+        }
+        _ => {
+            let kept = meta.retained(kind, b"", version)?;
+            let len = match kept {
+                Retained::Bytes(bytes) => bytes.len(),
+                Retained::Stored(stored) => usize::try_from(stored.length).unwrap_or(usize::MAX),
+            };
+            if u64::try_from(len).unwrap_or(u64::MAX) > max_bytes {
+                return Some(omitted(name, len));
+            }
+            let bytes = image::kept_bytes(store, kept)?;
+            Some(hydrated(name, &bytes, max_bytes))
+        }
+    }
+}
+
 /// A history event with the payload, result and error it named, as
 /// `FLOW.HISTORY values: true` shows them.
 pub(in crate::supervision::shard::state) fn with_values(
@@ -40,6 +81,7 @@ pub(in crate::supervision::shard::state) fn with_values(
     (record, meta): (&WorkflowRecord, &FlowMeta),
     store: &ColdStore,
     (refs, max_bytes): ([Option<u64>; 3], u64),
+    cache: &mut ValueCache,
 ) -> Term {
     let Term::List(mut parts) = event else {
         return event;
@@ -54,15 +96,18 @@ pub(in crate::supervision::shard::state) fn with_values(
             // Replaced versions are kept while the Flow lives (audit gap
             // G37); each is shown as Elixir's history hydration shows it:
             // the value and its size, omitted above `max_bytes` (G36).
-            let Some(bytes) = version.and_then(|v| version_bytes((record, meta), store, kind, v))
-            else {
+            let Some(v) = version else {
                 continue;
             };
-            fields.extend(
-                hydrated(name, &bytes, max_bytes)
-                    .into_iter()
-                    .map(|(field, value)| (field.as_bytes().to_vec(), value)),
-            );
+            let entry = cache.entry((kind, v)).or_insert_with(|| {
+                hydrate_version((record, meta), store, (name, kind, v), max_bytes)
+            });
+            if let Some(pair) = entry {
+                fields.extend(
+                    pair.iter()
+                        .map(|(field, value)| (field.as_bytes().to_vec(), value.clone())),
+                );
+            }
         }
     }
     Term::List(parts)

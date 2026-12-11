@@ -327,10 +327,16 @@ impl<H, S> Records<H, S> {
         self.warm.clear();
     }
 
+    /// Whether any stubbed Flow is currently warmed in memory.
+    pub(super) fn has_warm(&self) -> bool {
+        !self.warm.is_empty()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.slab.len().saturating_add(self.stubbed.len())
     }
 
+    #[cfg(test)]
     pub(super) fn keys(&self) -> impl Iterator<Item = &Key> {
         self.hot.keys().chain(self.stubbed.keys())
     }

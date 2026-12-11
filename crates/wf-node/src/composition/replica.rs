@@ -153,10 +153,14 @@ impl QueueNode {
         let proposer = Arc::new(OnceLock::new());
         let lost = Arc::new(OnceLock::new());
         let role = Role::follower();
+        let committed_seqs: Arc<[std::sync::atomic::AtomicU64]> = (0..usize::from(config.shards))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
         let sink = Sink::Group {
             proposer: Arc::clone(&proposer),
             poisoned: Arc::new(AtomicBool::new(false)),
             lost: Arc::clone(&lost),
+            committed_seqs,
         };
         let started = Started::new(states, (&config, directory), sink, role.clone())?;
         let machine = Arc::new(machine::Replicas {

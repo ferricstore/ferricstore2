@@ -56,7 +56,8 @@ pub fn hydrated(kind: &str, value: &[u8], max_bytes: u64) -> [(&'static str, Ter
 }
 
 /// A value's size and its omitted flag.
-fn omitted(kind: &str, length: usize) -> [(&'static str, Term); 2] {
+#[must_use]
+pub fn omitted(kind: &str, length: usize) -> [(&'static str, Term); 2] {
     let (_, size_field, omitted_field) = fields(kind);
     let size = u64::try_from(length).unwrap_or(u64::MAX);
     [

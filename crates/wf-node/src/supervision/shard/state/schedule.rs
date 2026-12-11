@@ -140,9 +140,10 @@ impl ShardState {
         };
         let keys: Vec<Key> = self
             .catalog
+            .type_buckets(type_id)
             .iter()
-            .filter(|((t, _, _), _)| *t == type_id)
-            .flat_map(|(_, members)| members.iter().map(|(_, key)| key.clone()))
+            .filter_map(|&(state_id, part_id)| self.catalog.get(&(type_id, state_id, part_id)))
+            .flat_map(|members| members.iter().map(|(_, key)| key.clone()))
             .collect();
         keys.iter().filter_map(|key| self.stored(key)).collect()
     }

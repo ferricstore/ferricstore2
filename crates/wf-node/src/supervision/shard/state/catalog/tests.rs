@@ -182,6 +182,21 @@ fn compacting_a_burst_relocates_live_queue_slots_without_stale_ids() -> TestResu
     let mut log = RoundLog::default();
     let claimed = shard.claim_packed(100, &request, 10, None, &mut log);
     assert_eq!(claimed.len(), 10);
+    // Verify per-bucket leased counter matches `FLOW.INFO` while 10 Flows are
+    // leased in `partition` and drops back to 0 once they complete.
+    let info_read = wf_application::commands::flow::info::Read {
+        flow_type: b"jobs".to_vec(),
+        scope: wf_application::commands::flow::info::Scope::Partition(partition.clone()),
+        kind: wf_application::commands::flow::info::Kind::Info,
+    };
+    let during = shard.tally(&info_read, 100);
+    assert_eq!(
+        during,
+        wf_application::commands::flow::info::Tally::Info {
+            states: [0, 10, 0, 0, 0],
+            inflight: 10,
+        }
+    );
     let mut ids: Vec<Vec<u8>> = Vec::with_capacity(10);
     for item in &claimed.items {
         let id = item.id.slice(&claimed.data).to_vec();
@@ -204,5 +219,13 @@ fn compacting_a_burst_relocates_live_queue_slots_without_stale_ids() -> TestResu
     assert_eq!(ids, expected);
     assert_eq!(shard.ready(), 0);
     assert_eq!(shard.leased(), 0);
+    let after = shard.tally(&info_read, 101);
+    assert_eq!(
+        after,
+        wf_application::commands::flow::info::Tally::Info {
+            states: [0, 0, 10, 0, 0],
+            inflight: 0,
+        }
+    );
     Ok(())
 }

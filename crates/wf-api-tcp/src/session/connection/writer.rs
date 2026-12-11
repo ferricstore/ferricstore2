@@ -27,20 +27,30 @@ struct Lane {
     held: BTreeMap<u64, (Vec<u8>, Held)>,
 }
 
-/// Per-lane ordering state with a hash-free fast path for lane 0.
-#[derive(Default)]
+/// Inline lane slots covering lane 0 plus the 16 default shard lanes `1..=16`.
+const INLINE_LANES: usize = 17;
+
+/// Per-lane ordering state with a hash-free fast path for lanes `0..=16`.
 struct Lanes {
-    lane0: Lane,
+    inline: [Lane; INLINE_LANES],
     other: HashMap<u32, Lane>,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Self {
+            inline: std::array::from_fn(|_| Lane::default()),
+            other: HashMap::new(),
+        }
+    }
 }
 
 impl Lanes {
     fn get_mut(&mut self, lane: u32) -> &mut Lane {
-        if lane == 0 {
-            &mut self.lane0
-        } else {
-            self.other.entry(lane).or_default()
-        }
+        usize::try_from(lane)
+            .ok()
+            .and_then(|slot| self.inline.get_mut(slot))
+            .unwrap_or_else(|| self.other.entry(lane).or_default())
     }
 }
 

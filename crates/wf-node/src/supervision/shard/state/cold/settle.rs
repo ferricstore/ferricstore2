@@ -14,9 +14,7 @@ use super::{Answer, HOUR_MS, Stub, values};
 fn value_encoded_len(value: Option<&FlowValue>) -> usize {
     match value {
         None => 1,
-        Some(value) => value
-            .bytes()
-            .map_or(32, |bytes| bytes.len().saturating_add(5)),
+        Some(value) => value.len().saturating_add(5),
     }
 }
 
@@ -134,6 +132,16 @@ fn make_stub(
 }
 
 impl ShardState {
+    /// Whether this shard has any pending warm entries, cold acks, demotions,
+    /// kept-version spills, or big-value placements to settle at round end.
+    pub(crate) fn needs_cool(&self) -> bool {
+        self.records.has_warm()
+            || self.cold.in_flight > 0
+            || !self.cold.demote.is_empty()
+            || !self.cold.kept.is_empty()
+            || !self.cold.placing.is_empty()
+    }
+
     /// Ends a round: Flows loaded and left unchanged go back to their
     /// stubs, Flows whose images are durable become stubs, Flows that
     /// turned terminal go to the cold writer, and so do the kept versions

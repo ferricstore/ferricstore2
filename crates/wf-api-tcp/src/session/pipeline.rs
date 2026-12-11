@@ -97,7 +97,8 @@ fn settle(pending: &Mutex<Pending>, position: usize, outcome: Outcome) {
         .collect();
     drop(state);
     let reply_term = Term::List(items);
-    reply.send_with(0, |out| response::term_into(&reply_term, out));
+    let cap = reply_term.encoded_len().saturating_add(2);
+    reply.send_with_cap(0, cap, |out| response::term_into(&reply_term, out));
 }
 
 /// `PING`'s reply: its `message`, or `PONG`, as Elixir's

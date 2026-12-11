@@ -113,6 +113,8 @@ pub(crate) struct ShardState {
     /// Due-indexed Flows by claim priority 0 to 2 (audit gap G25).
     ready_by_priority: [u64; 3],
     leased: u64,
+    /// Leased running Flows by `(type_id, part_id)` for O(1) `FLOW.INFO`.
+    leased_by_bucket: Map<(u32, u32), u64>,
     /// Shared values by reference (ADR-014 step 5).
     shared: Map<Vec<u8>, value::Shared>,
     /// References Flows hold to values they do not own (audit gap G10).
@@ -181,6 +183,7 @@ impl ShardState {
             ready: 0,
             ready_by_priority: [0; 3],
             leased: 0,
+            leased_by_bucket: Map::default(),
             shared: Map::default(),
             held: value::Held::default(),
             governance: BTreeMap::new(),
@@ -197,7 +200,7 @@ impl ShardState {
             freed: Vec::new(),
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
-            catalog: Map::default(),
+            catalog: catalog::Catalog::default(),
             cursor_key: query::cursor_key(),
             cold: cold::Cold::new(cold),
             claim_scratch: Vec::new(),

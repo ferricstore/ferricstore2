@@ -18,7 +18,7 @@ use super::super::super::command::RoundLog;
 use super::super::catalog::catalog_insert_in;
 use super::super::cold::names::is_terminal_id;
 use super::super::events::History;
-use super::super::index::queue_insert_in;
+use super::super::index::{QueueCounters, queue_insert_in};
 use super::super::{Entry, Key, ShardState, flow_key, valid_id};
 
 /// Inputs for [`ShardState::apply_create_direct`].
@@ -127,12 +127,14 @@ impl ShardState {
         if let Some((queue, slot)) = queue_slot {
             queue_insert_in(
                 &mut self.queues,
-                &mut (
-                    &mut self.ready,
-                    &mut self.ready_by_priority,
-                    &mut self.leased,
-                ),
+                &mut QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                },
                 queue,
+                part_id,
                 slot,
                 slot_id,
             );

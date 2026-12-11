@@ -54,6 +54,13 @@ impl ShardState {
     /// Removes up to `max` terminal records whose retention ended by `now`;
     /// returns the change to log, if any.
     pub(crate) fn sweep(&mut self, now: u64, max: usize) -> Option<Logged> {
+        if self
+            .expiries
+            .first_key_value()
+            .is_none_or(|((until, _), _)| *until > now)
+        {
+            return None;
+        }
         let keys: Vec<Parts> = self
             .expiries
             .range(..=(now, u64::MAX))

@@ -22,7 +22,8 @@ use wf_types::version::TimestampMillis;
 
 use super::super::command::Logged;
 use super::super::image::{self, Kept};
-use super::{Entry, Key, Parts, ShardState, flow_key};
+use super::key::{KeyLookup, KeyRef};
+use super::{Entry, Key, ShardState, flow_key};
 
 /// A command's reply and the change to log, if any.
 pub(crate) type Executed = (Result<Term, ServiceError>, Option<Logged>);
@@ -40,16 +41,18 @@ impl ShardState {
         command: FlowCommand,
         partition: Partition,
     ) -> Executed {
-        // A finished Flow on disk is loaded for the round (ADR-016).
-        if let Some((id, _)) = command.target()
-            && let Err(error) = self.warm(&(partition.clone(), id.to_vec()))
+        // A finished Flow on disk is loaded for the round (ADR-016); queries
+        // handle cold reads directly without polluting `warm`.
+        if !matches!(command, FlowCommand::Query(_))
+            && let Some((id, _)) = command.target()
+            && let Err(error) = self.warm(&KeyRef::new(&partition, id))
         {
             return (Err(error), None);
         }
         match command {
             FlowCommand::Create(create) => self.create_flow(now, *create, partition),
-            FlowCommand::Get(get) => (Ok(self.get_flow(now, &get, partition)), None),
-            FlowCommand::History(query) => (Ok(self.history_term(&query, partition)), None),
+            FlowCommand::Get(get) => (Ok(self.get_flow(now, &get, &partition)), None),
+            FlowCommand::History(query) => (Ok(self.history_term(&query, &partition)), None),
             FlowCommand::Mutate(mutation) => self.mutate(now, &mutation, partition),
             FlowCommand::ValuePut(put) => self.value_put(now, &put, partition),
             FlowCommand::StartAndClaim(start) => self.start_and_claim(now, &start, partition),
@@ -77,7 +80,12 @@ impl ShardState {
 
     /// The reply view of a Flow; its indexed state metadata key is its
     /// type's policy's now (audit gap G31).
-    fn view<'a>(&'a self, key: &'a Key, entry: &'a Entry, defaults: &'a FlowMeta) -> View<'a> {
+    pub(super) fn view<'a>(
+        &'a self,
+        key: &'a Key,
+        entry: &'a Entry,
+        defaults: &'a FlowMeta,
+    ) -> View<'a> {
         View {
             record: &entry.record,
             partition: &key.0,
@@ -98,7 +106,7 @@ impl ShardState {
     }
 
     /// The reply map of the Flow under `key`, if stored.
-    pub(super) fn record_term(&self, key: &Parts, include: &Include) -> Option<Term> {
+    pub(super) fn record_term<Q: KeyLookup>(&self, key: &Q, include: &Include) -> Option<Term> {
         let defaults = self.defaults();
         // A query row may name a finished Flow on disk (ADR-016).
         let (key, entry) = self.seen_kv(key)?;
@@ -106,14 +114,15 @@ impl ShardState {
     }
 
     /// `FLOW.HISTORY`: the selected events, or none for a missing Flow.
-    fn history_term(&self, query: &HistoryQuery, partition: Partition) -> Term {
-        let key = (partition, query.id.clone());
+    fn history_term(&self, query: &HistoryQuery, partition: &Partition) -> Term {
+        let lookup = KeyRef::new(partition, &query.id);
         let defaults = self.defaults();
-        let Some((key, entry)) = self.hot_kv(&key) else {
+        let Some((key, entry)) = self.hot_kv(&lookup) else {
             return Term::List(Vec::new());
         };
         let meta = entry.meta.as_deref().unwrap_or(&defaults);
         let events = entry.history.events();
+        let mut cache = super::value::ValueCache::default();
         Term::List(
             query
                 .select(&events)
@@ -126,6 +135,7 @@ impl ShardState {
                             (&entry.record, meta),
                             self.cold_store(),
                             (event.refs, query.max_bytes),
+                            &mut cache,
                         )
                     } else {
                         term
@@ -135,16 +145,17 @@ impl ShardState {
         )
     }
 
-    fn get_flow(&mut self, now: u64, get: &GetFlow, partition: Partition) -> Term {
-        let key = (partition, get.id.clone());
+    fn get_flow(&mut self, now: u64, get: &GetFlow, partition: &Partition) -> Term {
+        let lookup = KeyRef::new(partition, &get.id);
         let defaults = self.defaults();
-        let Some((stored, entry)) = self.hot_kv(&key) else {
+        let Some((stored, entry)) = self.hot_kv(&lookup) else {
             return Term::Nil;
         };
         let term = self.view(stored, entry, &defaults).term(&get.include);
         let attached = super::value::requested_refs(entry, &get.include.values);
+        let payload_ref = self.payload_ref_for(stored, &get.include);
         let term = self.with_attached(term, now, attached);
-        self.with_payload_ref(term, now, &key, &get.include)
+        self.with_payload_ref(term, now, payload_ref, &get.include)
     }
 
     /// Logs the stored Flow under `key` as its after-image.

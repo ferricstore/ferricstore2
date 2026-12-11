@@ -175,6 +175,14 @@ impl Partitions {
         self.by_id.get(usize::try_from(id).ok()?)?.as_ref()
     }
 
+    /// Every currently interned named partition on this shard.
+    pub(in super::super) fn iter_named(&self) -> impl Iterator<Item = &Partition> {
+        self.by_id
+            .iter()
+            .flatten()
+            .filter(|partition| matches!(partition, Partition::Named(_)))
+    }
+
     /// How many partitions hold a number now.
     #[cfg(test)]
     pub(in super::super) fn len(&self) -> usize {

@@ -136,6 +136,14 @@ pub fn count(query: &Query, count: usize, usage: &Usage) -> Term {
     ])
 }
 
+/// A count with standard `Usage` accounting for `scanned` entries.
+#[must_use]
+pub fn count_with_usage(query: &Query, total: usize, scanned: usize) -> Term {
+    let checks = scanned.saturating_mul(query.predicates.len().min(12));
+    let usage = Usage::new(scanned.max(1), 1, checks);
+    count(query, total, &usage)
+}
+
 fn path(query: &Query) -> &'static str {
     match (query.shape, query.source) {
         (Shape::Point, _) => "point_read",

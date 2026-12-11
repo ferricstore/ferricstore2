@@ -16,7 +16,7 @@ pub use retained::{
     Placed, RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT, Retained,
     RetainedKey, RetainedMap, StoredValue, ValueFiles,
 };
-pub use view::{View, attached, hydrated, payload_fields};
+pub use view::{View, attached, hydrated, omitted, payload_fields};
 
 /// Elixir's default terminal retention: 7 days.
 pub const DEFAULT_RETENTION_TTL_MS: u64 = 604_800_000;

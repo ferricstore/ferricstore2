@@ -6,13 +6,11 @@
 //! A shared value lives under its reference until its optional deadline.
 //! Reads resolve a reference's hash tag to a partition of this shard.
 
-use std::borrow::Cow;
-
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::keys;
 use wf_application::commands::flow::record::{FlowMeta, NamedValue, RETAINED_NAMED};
 use wf_application::commands::flow::term::{Term, map};
-use wf_application::commands::flow::value::{self, ValuePut, ValueRef};
+use wf_application::commands::flow::value::ValuePut;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::history::EventKind;
 use wf_domain::workflow::WorkflowRecord;
@@ -20,17 +18,16 @@ use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_types::version::TimestampMillis;
 
-use super::super::image;
-
 mod attached;
 mod held;
 mod payload_ref;
+mod read;
 mod versions;
 
 pub(super) use attached::{attach, requested_refs};
 pub(crate) use held::Held;
 pub(super) use held::check_slot;
-pub(super) use versions::{version_bytes, with_values};
+pub(super) use versions::{ValueCache, version_bytes, with_values};
 
 use super::super::command::Logged;
 use super::flow::Executed;
@@ -269,118 +266,5 @@ impl ShardState {
             .collect();
         values.sort_unstable_by(|left, right| left.0.cmp(right.0));
         values
-    }
-
-    /// The partition of this shard whose hash tag is `tag`.
-    fn partition_for_tag(&mut self, tag: &[u8]) -> Option<Partition> {
-        if let Some(bucket) = tag.strip_prefix(b"fa:") {
-            return std::str::from_utf8(bucket)
-                .ok()?
-                .parse()
-                .ok()
-                .map(Partition::Auto);
-        }
-        let tag = std::str::from_utf8(tag).ok()?;
-        if !self.tags.contains_key(tag) && self.tags_at != self.next_sequence {
-            self.rebuild_tags();
-        }
-        self.tags.get(tag).cloned()
-    }
-
-    /// Indexes the hash tags of every named partition this shard holds.
-    fn rebuild_tags(&mut self) {
-        self.tags_at = self.next_sequence;
-        let named = self
-            .records
-            .keys()
-            .map(|key| &key.0)
-            .filter(|partition| matches!(partition, Partition::Named(_)));
-        for partition in named {
-            if !self.tags.values().any(|known| known == partition) {
-                self.tags.insert(partition.tag(), partition.clone());
-            }
-        }
-    }
-
-    pub(super) fn value_bytes(&mut self, now: u64, reference: &[u8]) -> Option<Vec<u8>> {
-        // A value its owner's removal moved here because others hold it
-        // (audit gap G10).
-        let found = self.owned_bytes(now, reference);
-        if found.is_some() {
-            return found;
-        }
-        match value::parse_ref(reference)?.target {
-            ValueRef::Shared => None,
-            _ => self.shared.get(reference).map(|moved| moved.bytes.clone()),
-        }
-    }
-
-    fn owned_bytes(&mut self, now: u64, reference: &[u8]) -> Option<Vec<u8>> {
-        let parsed = value::parse_ref(reference)?;
-        if let ValueRef::Shared = parsed.target {
-            let shared = self.shared.get(reference)?;
-            return shared
-                .expires_at
-                .is_none_or(|at| at > now)
-                .then(|| shared.bytes.clone());
-        }
-        let partition = self.partition_for_tag(&parsed.tag)?;
-        let defaults = self.defaults();
-        match parsed.target {
-            ValueRef::Flow { kind, id, version } => {
-                let entry = self.seen(&(partition, id))?;
-                let meta = entry.meta.as_deref().unwrap_or(&defaults);
-                let record = &entry.record;
-                let (bytes, stored) = match kind {
-                    b'p' => (record.payload(), meta.payload_version),
-                    b'r' => (record.result(), meta.result_version),
-                    _ => (record.error(), meta.error_version),
-                };
-                if stored == version {
-                    bytes
-                        .and_then(|value| image::value_bytes(self.cold_store(), value))
-                        .map(Cow::into_owned)
-                } else {
-                    // A replaced version (ADR-016 phase C), on disk or not.
-                    meta.retained(kind, b"", version)
-                        .and_then(|kept| image::kept_bytes(self.cold_store(), kept))
-                        .map(Cow::into_owned)
-                }
-            }
-            ValueRef::Named {
-                owner,
-                name,
-                version,
-            } => {
-                let entry = self.seen(&(partition, owner))?;
-                let meta = entry.meta.as_deref()?;
-                match meta.values.get(&name) {
-                    Some(value) if value.version == version => Some(value.bytes.clone()),
-                    _ => meta
-                        .retained(RETAINED_NAMED, &name, version)
-                        .and_then(|kept| image::kept_bytes(self.cold_store(), kept))
-                        .map(Cow::into_owned),
-                }
-            }
-            ValueRef::Shared => None,
-        }
-    }
-
-    /// `FLOW.VALUE.MGET` for the references this shard owns.
-    pub(crate) fn read_values(
-        &mut self,
-        now: u64,
-        refs: Vec<(usize, Vec<u8>)>,
-        max_bytes: u64,
-    ) -> Vec<(usize, Term)> {
-        refs.into_iter()
-            .map(|(position, reference)| {
-                let bytes = self.value_bytes(now, &reference);
-                (
-                    position,
-                    value::read_term(&reference, bytes.as_deref(), max_bytes),
-                )
-            })
-            .collect()
     }
 }

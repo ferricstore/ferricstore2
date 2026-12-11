@@ -26,7 +26,7 @@ use crate::supervision::shard::state::{BatchItems, Unit};
 use super::QueueNode;
 use super::admission::{Class, occupied};
 use super::gather::ItemGather;
-use super::router::Router;
+use super::router::{Router, WakeMask};
 use super::{cleanup, fork, policy, reads};
 
 impl FlowService for QueueNode {
@@ -35,6 +35,12 @@ impl FlowService for QueueNode {
             return reply(Err(ServiceError::Unavailable));
         };
         if command.reads_only() {
+            if router.reader.get().is_none() {
+                return match router.serving() {
+                    Ok(()) => reads::read(router, command, reply),
+                    Err(error) => reply(Err(error)),
+                };
+            }
             let reading = Arc::clone(router);
             return router.when_readable(Box::new(move |readable| match readable {
                 Ok(()) => reads::read(&reading, command, reply),
@@ -241,6 +247,10 @@ fn entropy() -> Vec<u8> {
     seed
 }
 
+fn values_in_order(items: Vec<(usize, Term)>) -> Term {
+    Term::List(items.into_iter().map(|(_, term)| term).collect())
+}
+
 /// Reads values by reference: each reference goes to the shard its hash tag
 /// routes to; one that is not a value reference reads as nil.
 pub(super) fn value_read(router: &Router, read: ValueMget, reply: Reply<Term>) {
@@ -261,27 +271,50 @@ pub(super) fn value_read(router: &Router, read: ValueMget, reply: Reply<Term>) {
         return reply(Err(error));
     }
     let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
+    if parts == 0 {
+        return reply(Ok(Term::List(vec![Term::Nil; total])));
+    }
+    if parts == 1 && misses.is_empty() {
+        let single = per_shard
+            .into_iter()
+            .enumerate()
+            .find(|(_, refs)| !refs.is_empty());
+        if let Some((index, refs)) = single {
+            router.send(
+                index,
+                Request::ValueRead {
+                    refs,
+                    max_bytes: read.max_bytes,
+                    done: Box::new(move |result| reply(result.map(values_in_order))),
+                },
+            );
+        }
+        return;
+    }
     let gather = Arc::new(ItemGather::new(
         total,
         parts.saturating_add(1),
         Box::new(move |values: Result<Vec<Term>, ServiceError>| reply(values.map(Term::List))),
     ));
     gather.part(Ok(misses));
+    let mut wakes = WakeMask::default();
     for (index, refs) in per_shard
         .into_iter()
         .enumerate()
         .filter(|(_, refs)| !refs.is_empty())
     {
         let part = Arc::clone(&gather);
-        router.send(
+        router.send_deferred(
             index,
             Request::ValueRead {
                 refs,
                 max_bytes: read.max_bytes,
                 done: Box::new(move |result| part.part(result)),
             },
+            &mut wakes,
         );
     }
+    router.flush_wakes(&mut wakes);
 }
 
 /// Runs step chains, each on the shard owning its Flow; the reply is `OK`

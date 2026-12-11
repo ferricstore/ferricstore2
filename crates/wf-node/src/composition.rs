@@ -256,14 +256,19 @@ impl QueueNode {
             snapshots.tidy(cut)?;
         }
         let (completion_sender, completion_receiver) = mpsc::channel();
+        let completed_seqs: Arc<[std::sync::atomic::AtomicU64]> = (0..usize::from(config.shards))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
         let completer_log = Arc::clone(&log);
+        let tracked_seqs = Arc::clone(&completed_seqs);
         let completer = supervision::spawn("wf-completer".into(), move || {
-            completer::run(&completer_log, &completion_receiver);
+            completer::run(&completer_log, &completion_receiver, &tracked_seqs);
         })
         .ok_or(NodeError::Thread)?;
         let sink = Sink::Local {
             log: Arc::clone(&log),
             completions: completion_sender,
+            completed_seqs,
             // Half a block, and no more than one record takes: a run of
             // after-images sharing a payload is one record (perf note P1).
             max_append_bytes: config

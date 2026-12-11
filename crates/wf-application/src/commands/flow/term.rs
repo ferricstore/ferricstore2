@@ -77,6 +77,25 @@ pub fn map(entries: Vec<(&str, Term)>) -> Term {
 const MAX_DEPTH: usize = 32;
 
 impl Term {
+    /// Exact byte length [`Self::encode`] appends.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::Nil | Self::Bool(_) => 1,
+            Self::Int(_) | Self::Float(_) => 9,
+            Self::Bin(bytes) => 5_usize.saturating_add(bytes.len()),
+            Self::List(items) => items.iter().fold(5_usize, |total, item| {
+                total.saturating_add(item.encoded_len())
+            }),
+            Self::Map(entries) => entries.iter().fold(5_usize, |total, (key, value)| {
+                total
+                    .saturating_add(4)
+                    .saturating_add(key.len())
+                    .saturating_add(value.encoded_len())
+            }),
+        }
+    }
+
     /// Appends the binary form: a tag byte (`0` nil, `1` true, `2` false,
     /// `3` integer, `4` binary, `5` list, `6` map, `7` float), then
     /// big-endian fields, with `u32` lengths and counts. `None` when a length
@@ -185,5 +204,38 @@ fn decode(bytes: &[u8], depth: usize) -> Option<(Term, &[u8])> {
             Some((Term::Float(f64::from_bits(bits)), rest))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Term, map};
+
+    #[test]
+    fn encoded_len_matches_encode_across_all_variants() {
+        let samples = vec![
+            Term::Nil,
+            Term::Bool(true),
+            Term::Bool(false),
+            Term::Int(-42),
+            Term::Float(3.5),
+            Term::Bin(Vec::new()),
+            Term::Bin(b"ferricstore".to_vec()),
+            Term::List(Vec::new()),
+            Term::Map(Vec::new()),
+            map(vec![
+                ("id", Term::text("run-1")),
+                ("flags", Term::List(vec![Term::Bool(true), Term::Nil])),
+                (
+                    "nested",
+                    map(vec![("score", Term::Float(1.25)), ("n", Term::Int(9))]),
+                ),
+            ]),
+        ];
+        for term in samples {
+            let mut out = Vec::new();
+            assert_eq!(term.encode(&mut out), Some(()));
+            assert_eq!(term.encoded_len(), out.len(), "{term:?}");
+        }
     }
 }

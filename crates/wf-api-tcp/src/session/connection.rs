@@ -69,25 +69,25 @@ pub(super) async fn unless_closing_pinned<F: Future>(
     .await
 }
 
-/// Per-lane sequence counter with a hash-free fast path for lane 0.
+/// Inline lane slots covering lane 0 plus the 16 default shard lanes `1..=16`.
+const INLINE_LANES: usize = 17;
+
+/// Per-lane sequence counter with a hash-free fast path for lanes `0..=16`.
 #[derive(Default)]
 struct Orders {
-    lane0: u64,
+    inline: [u64; INLINE_LANES],
     other: HashMap<u32, u64>,
 }
 
 impl Orders {
     fn next(&mut self, lane: u32) -> u64 {
-        if lane == 0 {
-            let order = self.lane0;
-            self.lane0 = self.lane0.saturating_add(1);
-            order
-        } else {
-            let next = self.other.entry(lane).or_insert(0);
-            let order = *next;
-            *next = next.saturating_add(1);
-            order
-        }
+        let next = usize::try_from(lane)
+            .ok()
+            .and_then(|slot| self.inline.get_mut(slot))
+            .unwrap_or_else(|| self.other.entry(lane).or_insert(0));
+        let order = *next;
+        *next = next.saturating_add(1);
+        order
     }
 }
 

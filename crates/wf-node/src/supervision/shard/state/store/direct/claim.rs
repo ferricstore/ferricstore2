@@ -11,7 +11,7 @@ use wf_types::version::TimestampMillis;
 
 use super::super::super::catalog::{Catalog, catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_RUNNING;
-use super::super::super::index::{queue_insert_in, queue_remove_in};
+use super::super::super::index::{QueueCounters, queue_insert_in, queue_remove_in};
 use super::super::super::records::SlotId;
 use super::super::super::{Entry, Key, Map, QueueKey, ShardState, claim::Due, flow_key, valid_id};
 use super::missing_error;
@@ -47,15 +47,13 @@ pub(in super::super::super) struct ClaimSlotArgs<'a> {
 
 struct ClaimIndexes<'a> {
     queues: &'a mut Map<QueueKey, Due>,
-    ready: &'a mut u64,
-    ready_by_priority: &'a mut [u64; 3],
-    leased: &'a mut u64,
+    counters: QueueCounters<'a>,
     catalog: &'a mut Catalog,
 }
 
 fn claim_entry_in_place<R>(
     (slot_id, key, entry): (SlotId, &Key, &mut Entry),
-    indexes: ClaimIndexes<'_>,
+    mut indexes: ClaimIndexes<'_>,
     claim: DirectClaim<'_>,
     worker_arc: Option<&Arc<[u8]>>,
     on_changed: impl FnOnce(&Key, u64, &[u8]) -> R,
@@ -68,7 +66,6 @@ fn claim_entry_in_place<R>(
     if outcome != Outcome::Changed {
         return Ok(None);
     }
-    let mut counters = (indexes.ready, indexes.ready_by_priority, indexes.leased);
     if let Some(due) = old_due {
         let old_queue = QueueKey {
             type_id: entry.type_id,
@@ -77,8 +74,9 @@ fn claim_entry_in_place<R>(
         };
         queue_remove_in(
             indexes.queues,
-            &mut counters,
+            &mut indexes.counters,
             old_queue,
+            entry.part_id,
             (due, entry.sequence),
             slot_id,
         );
@@ -109,8 +107,9 @@ fn claim_entry_in_place<R>(
         };
         queue_insert_in(
             indexes.queues,
-            &mut counters,
+            &mut indexes.counters,
             new_queue,
+            entry.part_id,
             (deadline, entry.sequence),
             slot_id,
         );
@@ -169,9 +168,12 @@ impl ShardState {
             (args.slot, key, entry),
             ClaimIndexes {
                 queues: &mut self.queues,
-                ready: &mut self.ready,
-                ready_by_priority: &mut self.ready_by_priority,
-                leased: &mut self.leased,
+                counters: QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                },
                 catalog: &mut self.catalog,
             },
             DirectClaim {
@@ -218,9 +220,12 @@ impl ShardState {
             found,
             ClaimIndexes {
                 queues: &mut self.queues,
-                ready: &mut self.ready,
-                ready_by_priority: &mut self.ready_by_priority,
-                leased: &mut self.leased,
+                counters: QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                },
                 catalog: &mut self.catalog,
             },
             DirectClaim {

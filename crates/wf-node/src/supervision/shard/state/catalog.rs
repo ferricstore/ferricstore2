@@ -13,7 +13,7 @@ use super::Map;
 use super::cold::names::STATE_RUNNING;
 use super::ordered::OrderedMap;
 
-use wf_application::commands::flow::info::{Counter, Kind, Read, Seen, Tally};
+use wf_application::commands::flow::info::{Counter, Kind, Read, Scope, Seen, Tally};
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::queue::Partition;
 
@@ -25,8 +25,80 @@ mod tests;
 /// One partition's Flows of a type and state, by update time and shard
 /// sequence. Members are added near the end, so chunks stay full (ADR-026).
 pub(super) type Members = OrderedMap<(u64, u64), Key>;
-/// Interned `(type_id, state_id, part_id)` to the Flows there.
-pub(super) type Catalog = Map<(u32, u32, u32), Members>;
+
+/// Interned `(type_id, state_id, part_id)` to the Flows there, with secondary
+/// bucket lists by `part_id` and `type_id` so `FLOW.QUERY`, `FLOW.INFO`, and
+/// `FLOW.STATS` never scan unrelated partitions or types.
+#[derive(Default)]
+pub(super) struct Catalog {
+    buckets: Map<(u32, u32, u32), Members>,
+    by_part: Map<u32, Vec<(u32, u32)>>,
+    by_type: Map<u32, Vec<(u32, u32)>>,
+}
+
+impl Catalog {
+    pub(super) fn get(&self, bucket: &(u32, u32, u32)) -> Option<&Members> {
+        self.buckets.get(bucket)
+    }
+
+    pub(super) fn part_buckets(&self, part_id: u32) -> &[(u32, u32)] {
+        self.by_part.get(&part_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn type_buckets(&self, type_id: u32) -> &[(u32, u32)] {
+        self.by_type.get(&type_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn insert(&mut self, bucket: (u32, u32, u32), slot: (u64, u64), key: Key) {
+        if let Some(members) = self.buckets.get_mut(&bucket) {
+            members.insert(slot, key);
+            return;
+        }
+        let mut members = Members::default();
+        members.insert(slot, key);
+        self.buckets.insert(bucket, members);
+        self.by_part
+            .entry(bucket.2)
+            .or_default()
+            .push((bucket.0, bucket.1));
+        self.by_type
+            .entry(bucket.0)
+            .or_default()
+            .push((bucket.1, bucket.2));
+    }
+
+    pub(super) fn remove(&mut self, bucket: &(u32, u32, u32), slot: &(u64, u64)) {
+        if let Some(members) = self.buckets.get_mut(bucket) {
+            members.remove(slot);
+        }
+    }
+
+    pub(super) fn prune_empty(&mut self) {
+        self.buckets.retain(|_, members| !members.is_empty());
+        self.by_part.clear();
+        self.by_type.clear();
+        for &(type_id, state_id, part_id) in self.buckets.keys() {
+            self.by_part
+                .entry(part_id)
+                .or_default()
+                .push((type_id, state_id));
+            self.by_type
+                .entry(type_id)
+                .or_default()
+                .push((state_id, part_id));
+        }
+    }
+
+    pub(super) fn pack(&mut self) {
+        for members in self.buckets.values_mut() {
+            members.pack();
+        }
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &(u32, u32, u32)> {
+        self.buckets.keys()
+    }
+}
 
 static NO_ATTRIBUTES: Attributes = Attributes::new();
 
@@ -37,10 +109,7 @@ pub(super) fn catalog_insert_in(
     key: &Key,
     (updated, sequence): (u64, u64),
 ) {
-    catalog
-        .entry(bucket)
-        .or_default()
-        .insert((updated, sequence), key.clone());
+    catalog.insert(bucket, (updated, sequence), key.clone());
 }
 
 /// Removes `(updated, sequence)` under `(type_id, state_id, part_id)`;
@@ -51,9 +120,7 @@ pub(super) fn catalog_remove_in(
     bucket: (u32, u32, u32),
     (updated, sequence): (u64, u64),
 ) {
-    if let Some(members) = catalog.get_mut(&bucket) {
-        members.remove(&(updated, sequence));
-    }
+    catalog.remove(&bucket, &(updated, sequence));
 }
 
 impl ShardState {
@@ -107,37 +174,88 @@ impl ShardState {
         }
     }
 
-    /// The Flows `read` visits: its type's non-empty states and partitions in
-    /// scope.
+    fn visited_partition<'a>(
+        &'a self,
+        partition: &Partition,
+        type_id: u32,
+        wanted: Option<Vec<&'a [u8]>>,
+    ) -> Vec<(u32, &'a [u8], u32, &'a Members)> {
+        let Some(part_id) = self.partitions.lookup(partition) else {
+            return Vec::new();
+        };
+        if let Some(states) = wanted {
+            return states
+                .into_iter()
+                .filter_map(|state| {
+                    let state_id = self.names.lookup(state)?;
+                    let members = self
+                        .catalog
+                        .get(&(type_id, state_id, part_id))
+                        .filter(|m| !m.is_empty())?;
+                    Some((state_id, state, part_id, members))
+                })
+                .collect();
+        }
+        self.catalog
+            .part_buckets(part_id)
+            .iter()
+            .filter_map(|&(t, state_id)| {
+                let members = (t == type_id)
+                    .then(|| self.catalog.get(&(type_id, state_id, part_id)))
+                    .flatten()
+                    .filter(|m| !m.is_empty())?;
+                let state = self.names.name(state_id)?.as_ref();
+                Some((state_id, state, part_id, members))
+            })
+            .collect()
+    }
+
+    /// Collects the non-empty `(state_id, state_name, part_id, members)` buckets
+    /// `read` covers, probing `catalog` directly for bounded partition reads and
+    /// scanning only `type_buckets(type_id)` for auto-scope reads.
     fn visited<'a>(
         &'a self,
         read: &'a Read,
-    ) -> impl Iterator<Item = (u32, &'a [u8], &'a Partition, &'a Members)> + 'a {
-        let type_id = self.names.lookup(&read.flow_type);
+        type_id: u32,
+    ) -> Vec<(u32, &'a [u8], u32, &'a Members)> {
         let wanted = read.states();
+        if let Scope::Partition(partition) = &read.scope {
+            return self.visited_partition(partition, type_id, wanted);
+        }
         self.catalog
+            .type_buckets(type_id)
             .iter()
-            .filter_map(move |(&(t, state_id, part_id), members)| {
-                if type_id != Some(t) || members.is_empty() {
-                    return None;
-                }
+            .filter_map(|&(state_id, part_id)| {
+                let members = self
+                    .catalog
+                    .get(&(type_id, state_id, part_id))
+                    .filter(|m| !m.is_empty())?;
                 let state = self.names.name(state_id)?.as_ref();
                 if !wanted.as_ref().is_none_or(|wanted| wanted.contains(&state)) {
                     return None;
                 }
                 let partition = self.partitions.get(part_id)?;
                 read.covers(partition)
-                    .then_some((state_id, state, partition, members))
+                    .then_some((state_id, state, part_id, members))
             })
+            .collect()
+    }
+
+    fn leased_for(&self, need_leased: bool, type_id: u32, state_id: u32, part_id: u32) -> u64 {
+        if !need_leased || state_id != STATE_RUNNING {
+            return 0;
+        }
+        self.leased_by_bucket
+            .get(&(type_id, part_id))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Fills the chunks of the removal schedule and the catalog's sets,
     /// which a restore added to out of order (ADR-026).
     pub(crate) fn pack_indexes(&mut self) {
         self.expiries.pack();
-        for members in self.catalog.values_mut() {
-            members.pack();
-        }
+        self.catalog.pack();
         for due in self.queues.values_mut() {
             due.pack();
         }
@@ -150,14 +268,18 @@ impl ShardState {
             .and_then(|installed| installed.policy.indexed_attributes.as_deref())
             .unwrap_or_default();
         let mut counter = Counter::new(read, names);
+        let Some(type_id) = self.names.lookup(&read.flow_type) else {
+            return counter.finish();
+        };
         let counts_only = match &read.kind {
             Kind::Info => true,
             Kind::Stats { filters, .. } => filters.is_empty(),
             Kind::Names { .. } | Kind::Values { .. } => false,
         };
-        for (state_id, state, _, members) in self.visited(read) {
+        let need_leased = matches!(read.kind, Kind::Info);
+        for (state_id, state, part_id, members) in self.visited(read, type_id) {
             if counts_only {
-                let leased = self.leased_among(state_id, members);
+                let leased = self.leased_for(need_leased, type_id, state_id, part_id);
                 let flows = u64::try_from(members.len()).unwrap_or(u64::MAX);
                 counter.add_count(state, flows, leased);
             } else {
@@ -183,20 +305,5 @@ impl ShardState {
                 indexed: meta.map_or(&[], |meta| meta.indexed_attributes.as_slice()),
             });
         }
-    }
-
-    /// Leased Flows among running members; only running Flows hold leases.
-    fn leased_among(&self, state_id: u32, members: &Members) -> u64 {
-        if state_id != STATE_RUNNING {
-            return 0;
-        }
-        let leased = members
-            .iter()
-            .filter(|(_, key)| {
-                self.hot(*key)
-                    .is_some_and(|entry| entry.record.lease().is_some())
-            })
-            .count();
-        u64::try_from(leased).unwrap_or(u64::MAX)
     }
 }

@@ -232,22 +232,29 @@ pub fn parse_mget(args: &Term) -> Result<ValueMget, FlowError> {
     Ok(ValueMget { refs, max_bytes })
 }
 
+/// The omitted-value reply map for a value above `max_bytes`.
+#[must_use]
+pub fn omitted_term(reference: &[u8], size: u64) -> Term {
+    Term::Map(vec![
+        (b"ref".to_vec(), Term::Bin(reference.to_vec())),
+        (b"value_size".to_vec(), Term::int(size)),
+        (b"value_omitted".to_vec(), Term::Bool(true)),
+    ])
+}
+
 /// One read value as Elixir replies: the bytes, nil when missing, or the
 /// reference with its size when above `max_bytes`.
 #[must_use]
 pub fn read_term(reference: &[u8], value: Option<&[u8]>, max_bytes: u64) -> Term {
     match value {
         None => Term::Nil,
-        Some(bytes) if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes => {
-            Term::Map(vec![
-                (b"ref".to_vec(), Term::Bin(reference.to_vec())),
-                (
-                    b"value_size".to_vec(),
-                    Term::int(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
-                ),
-                (b"value_omitted".to_vec(), Term::Bool(true)),
-            ])
+        Some(bytes) => {
+            let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if size > max_bytes {
+                omitted_term(reference, size)
+            } else {
+                super::value_codec::load(bytes)
+            }
         }
-        Some(bytes) => super::value_codec::load(bytes),
     }
 }

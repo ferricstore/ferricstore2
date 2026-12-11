@@ -49,7 +49,8 @@ pub(super) fn failed(reply: ReplyTo, error: &ServiceError) {
 }
 
 pub(super) fn send(reply: ReplyTo, term: &flow::Term) {
-    reply.send_with(0, |out| response::term_into(term, out));
+    let cap = term.encoded_len().saturating_add(2);
+    reply.send_with_cap(0, cap, |out| response::term_into(term, out));
 }
 
 /// Runs command `name` with a typed-map body, or a compact batch body when

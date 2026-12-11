@@ -230,15 +230,26 @@ fn crc32(bytes: &[u8]) -> u32 {
     crc32fast::hash(bytes)
 }
 
+const fn decode_base64url_byte(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte.wrapping_sub(b'A')),
+        b'a'..=b'z' => Some(byte.wrapping_sub(b'a').wrapping_add(26)),
+        b'0'..=b'9' => Some(byte.wrapping_sub(b'0').wrapping_add(52)),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
 /// Decodes base64 with the URL-safe alphabet and no padding; `None` for
 /// other characters or a dangling sextet.
 pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len().saturating_mul(3) / 4);
     let mut buffer = 0_u32;
     let mut bits = 0_u32;
-    for character in text {
-        let value = BASE64URL.iter().position(|known| known == character)?;
-        buffer = buffer.wrapping_shl(6) | u32::try_from(value).ok()?;
+    for &character in text {
+        let value = decode_base64url_byte(character)?;
+        buffer = buffer.wrapping_shl(6) | u32::from(value);
         bits = bits.saturating_add(6);
         if bits >= 8 {
             bits = bits.saturating_sub(8);

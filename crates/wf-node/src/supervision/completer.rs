@@ -2,6 +2,7 @@
 //! durable, then releases its replies. Shard threads never wait for a sync,
 //! so they keep applying while the log writer groups their appends.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -177,12 +178,17 @@ impl Finish {
 
 /// Replies of one shard round and the log sequence covering its changes.
 pub(crate) struct Completion {
+    pub(crate) shard: u16,
     pub(crate) sequence: u64,
     pub(crate) finishes: Vec<Finish>,
 }
 
 /// The completion thread's loop; returns when every shard has stopped.
-pub(crate) fn run(log: &GroupLog, completions: &Receiver<Completion>) {
+pub(crate) fn run(
+    log: &GroupLog,
+    completions: &Receiver<Completion>,
+    completed_seqs: &[AtomicU64],
+) {
     let mut durable_up_to: u64 = 0;
     while let Ok(completion) = completions.recv() {
         let durable = if completion.sequence <= durable_up_to {
@@ -198,6 +204,15 @@ pub(crate) fn run(log: &GroupLog, completions: &Receiver<Completion>) {
         };
         for finish in completion.finishes {
             finish.call(durable.clone());
+        }
+        // Published after every finish of this round (including credit
+        // releases and replies) has executed, so subsequent read-only rounds
+        // on the same shard can bypass the completer safely once caught up.
+        if durable.is_ok()
+            && let Some(slot) = completed_seqs.get(usize::from(completion.shard))
+            && completion.sequence > slot.load(Ordering::Relaxed)
+        {
+            slot.store(completion.sequence, Ordering::Release);
         }
     }
 }

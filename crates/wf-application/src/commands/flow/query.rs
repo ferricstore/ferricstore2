@@ -13,6 +13,7 @@
 
 pub mod answer;
 mod bind;
+mod bounds;
 pub mod cursor;
 mod error;
 #[cfg(test)]
@@ -97,28 +98,6 @@ impl Query {
     #[must_use]
     pub fn run_id(&self) -> Option<&[u8]> {
         keyword_eq(&self.predicates, &Field::RunId)
-    }
-
-    /// The values `field` must take, from an equality or an `IN`; `None`
-    /// when unconstrained.
-    #[must_use]
-    pub fn only(&self, field: &Field) -> Option<Vec<&[u8]>> {
-        self.predicates.iter().find_map(|predicate| {
-            let values = match predicate {
-                Predicate::Eq(found, value) if found == field => vec![value],
-                Predicate::In(found, values) if found == field => values.iter().collect(),
-                _ => return None,
-            };
-            Some(
-                values
-                    .into_iter()
-                    .filter_map(|value| match value {
-                        Value::Literal(Literal::Keyword(text)) => Some(text.as_slice()),
-                        _ => None,
-                    })
-                    .collect(),
-            )
-        })
     }
 }
 

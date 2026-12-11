@@ -11,7 +11,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use super::super::super::super::command::RoundLog;
 use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_COMPLETED;
-use super::super::super::index::queue_remove_in;
+use super::super::super::index::{QueueCounters, queue_remove_in};
 use super::super::super::{Key, QueueKey, ShardState, flow_key, valid_id};
 use super::missing_error;
 
@@ -86,12 +86,14 @@ impl ShardState {
             };
             queue_remove_in(
                 &mut self.queues,
-                &mut (
-                    &mut self.ready,
-                    &mut self.ready_by_priority,
-                    &mut self.leased,
-                ),
+                &mut QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                },
                 old_queue,
+                entry.part_id,
                 (due, entry.sequence),
                 slot_id,
             );

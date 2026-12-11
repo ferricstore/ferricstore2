@@ -86,6 +86,8 @@ pub struct Counter<'a> {
     read: &'a Read,
     /// The type's policy-indexed attribute names.
     names: &'a [String],
+    /// Precomputed candidate `(name, value)` filter pairs for attribute `STATS`.
+    candidates: Vec<(&'a str, &'a Term)>,
     any: bool,
     tally: Tally,
 }
@@ -95,6 +97,7 @@ impl<'a> Counter<'a> {
     /// current policy indexes.
     #[must_use]
     pub fn new(read: &'a Read, names: &'a [String]) -> Self {
+        let mut filter_candidates = Vec::new();
         let (tally, state) = match &read.kind {
             Kind::Info => (
                 Tally::Info {
@@ -104,16 +107,20 @@ impl<'a> Counter<'a> {
                 None,
             ),
             Kind::Stats { state, filters } if filters.is_empty() => (Tally::Count(0), Some(state)),
-            Kind::Stats { state, filters } => (
-                Tally::Candidates(vec![(0, 0); candidates(filters).len()]),
-                Some(state),
-            ),
+            Kind::Stats { state, filters } => {
+                filter_candidates = candidates(filters);
+                (
+                    Tally::Candidates(vec![(0, 0); filter_candidates.len()]),
+                    Some(state),
+                )
+            }
             Kind::Names { state, .. } => (Tally::Names(BTreeMap::new()), Some(state)),
             Kind::Values { state, .. } => (Tally::Values(BTreeMap::new()), Some(state)),
         };
         Self {
             read,
             names,
+            candidates: filter_candidates,
             any: state == Some(&StateFilter::Any),
             tally,
         }
@@ -176,18 +183,15 @@ impl<'a> Counter<'a> {
 
     fn add_candidates(&mut self, flow: &Seen<'_>, filters: &Attributes) {
         let matched = matches(flow.attributes, filters);
-        let holds: Vec<bool> = candidates(filters)
-            .into_iter()
-            .map(|(name, value)| {
-                self.visible(flow, name)
+        let any = self.any;
+        if let Tally::Candidates(counts) = &mut self.tally {
+            for ((found, hits), &(name, value)) in counts.iter_mut().zip(&self.candidates) {
+                let visible = !any || flow.indexed.iter().any(|indexed| indexed == name);
+                let holds = visible
                     && flow
                         .attributes
                         .get(name)
-                        .is_some_and(|held_value| held(held_value).contains(value))
-            })
-            .collect();
-        if let Tally::Candidates(counts) = &mut self.tally {
-            for ((found, hits), holds) in counts.iter_mut().zip(holds) {
+                        .is_some_and(|held_value| held(held_value).contains(value));
                 *found = found.saturating_add(u64::from(holds));
                 *hits = hits.saturating_add(u64::from(holds && matched));
             }
