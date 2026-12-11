@@ -123,7 +123,7 @@ fn attempt(
     wakes: Option<&mut WakeMask>,
 ) {
     if run.blocking != Blocking::No {
-        run.epoch = router.waiters.epoch();
+        run.epoch = router.waiters.epoch_for(&run.request.flow_type);
     }
     run.rounds = 0;
     run.timed = false;
@@ -352,16 +352,13 @@ fn settle(router: &Router, run: Box<PackedRun>) {
     let due = run
         .wait_ms
         .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
-    let parked = Parked {
-        flow_type: run.request.flow_type.clone(),
-        states: run.request.states.clone(),
-        priority: run.request.priority,
-        epoch: run.epoch,
-        deadline,
-        due,
-        cancellation: run.request.cancellation.clone(),
-        resume: Box::new(move |wake| resumed(run, wake)),
-    };
+    let parked = Parked::for_claim(
+        &Arc::clone(&run.request),
+        run.partitions.clone(),
+        run.epoch,
+        (deadline, due),
+        Box::new(move |wake| resumed(run, wake)),
+    );
     router.waiters.park(parked);
 }
 

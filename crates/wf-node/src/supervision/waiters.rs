@@ -2,21 +2,33 @@
 //! until a create of a matching Flow, their earliest due time, their deadline,
 //! cancellation or shutdown.
 //!
-//! Shards bump a node-wide epoch after a round that created Flows, and only
-//! then check whether anything is parked. A claim reads the epoch before its
-//! attempt; parking counts the claim first, then compares the epoch and
-//! retries at once if it moved. So a create that lands between an empty
-//! attempt and parking always wakes the claim.
+//! Each `flow_type` hashes into one of 128 cache-line-padded epoch buckets
+//! ([`epochs`]). Shards bump the touched bucket's epoch (`SeqCst`) after a
+//! round that created or freed Flows, and only then check whether that bucket
+//! has any parked claims. A claim reads its bucket's epoch before its attempt;
+//! parking increments the bucket's parked count first, then compares the epoch
+//! and retries at once if it moved. A create that lands between an empty
+//! attempt and parking always wakes the claim, while unrelated busy queues
+//! never invalidate an idle queue's epoch or wake the waiter thread.
 
-use std::collections::{BTreeSet, HashMap};
+mod board;
+mod epochs;
+mod extract;
+mod model;
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::Cancellation;
-
 use super::shard::ShardInbox;
+use board::Board;
+use epochs::EpochTable;
+
+pub(crate) use epochs::BucketMask;
+pub(crate) use extract::{arrival_buckets, arrivals_for};
+pub(crate) use model::{Arrival, ArrivalPartition, Message, Parked, Wake};
 
 /// Most claims parked at once; one more is refused.
 const MAX_PARKED: usize = 65_536;
@@ -24,75 +36,8 @@ const MAX_PARKED: usize = 65_536;
 const CANCEL_CHECK: Duration = Duration::from_millis(100);
 /// How often parked idle shards are woken to sweep removals and cold acks.
 const SHARD_IDLE_TICK: Duration = Duration::from_millis(250);
-
-/// What a parked claim does next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Wake {
-    /// Try again: a matching Flow may be claimable.
-    Retry,
-    /// The deadline passed.
-    Expired,
-    /// The requester is gone.
-    Cancelled,
-    /// The node is stopping.
-    Stopped,
-    /// Too many claims are parked.
-    Full,
-}
-
-/// A blocking claim that found nothing.
-pub(crate) struct Parked {
-    pub(crate) flow_type: Vec<u8>,
-    /// Allowed states; any state when empty.
-    pub(crate) states: Vec<Vec<u8>>,
-    /// Required priority; any priority when absent.
-    pub(crate) priority: Option<u8>,
-    /// The epoch read before the attempt that found nothing.
-    pub(crate) epoch: u64,
-    /// When to give up; never when absent.
-    pub(crate) deadline: Option<Instant>,
-    /// The earliest time a matching Flow falls due, if known.
-    pub(crate) due: Option<Instant>,
-    pub(crate) cancellation: Option<Cancellation>,
-    pub(crate) resume: Box<dyn FnOnce(Wake) + Send>,
-}
-
-impl Parked {
-    fn timer(&self) -> Option<Instant> {
-        match (self.deadline, self.due) {
-            (Some(deadline), Some(due)) => Some(deadline.min(due)),
-            (deadline, due) => deadline.or(due),
-        }
-    }
-
-    fn matches(&self, arrival: &Arrival) -> bool {
-        self.flow_type == arrival.flow_type
-            && (self.states.is_empty() || self.states.contains(&arrival.state))
-            && self
-                .priority
-                .is_none_or(|priority| priority == arrival.priority)
-    }
-}
-
-/// Created Flows of one queue in one shard round.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Arrival {
-    pub(crate) flow_type: Vec<u8>,
-    pub(crate) state: Vec<u8>,
-    pub(crate) priority: u8,
-}
-
-/// Work for the waiter thread.
-pub(crate) enum Message {
-    Park(Parked),
-    Arrived(Vec<Arrival>),
-    Stop,
-}
-
-/// One shard's cache-line-aligned arrival epoch, so shard threads never
-/// contend on a shared write cache line.
-#[repr(align(64))]
-struct ShardEpoch(AtomicU64);
+/// Most queued channel messages drained per loop tick before re-reading clocks.
+const MAX_DRAIN_PER_TICK: usize = 256;
 
 fn wake_idle_shards(shards: &[Arc<ShardInbox>]) {
     for shard in shards {
@@ -100,36 +45,30 @@ fn wake_idle_shards(shards: &[Arc<ShardInbox>]) {
     }
 }
 
-/// Sums every shard's arrival epoch with `SeqCst` ordering for Dekker pairing
-/// with `parked`.
-fn sum_epochs(epochs: &[ShardEpoch]) -> u64 {
-    epochs.iter().fold(0_u64, |total, shard| {
-        total.wrapping_add(shard.0.load(Ordering::SeqCst))
-    })
-}
-
 /// The node's handle on the waiter thread, shared by shards and claims.
 #[derive(Clone)]
 pub(crate) struct Waiters {
     sender: Sender<Message>,
-    parked: Arc<AtomicUsize>,
-    epochs: Arc<[ShardEpoch]>,
+    epochs: EpochTable,
 }
 
 impl Waiters {
-    pub(crate) fn new(sender: Sender<Message>, shards: usize) -> Self {
-        let count = shards.max(1);
-        let epochs: Vec<ShardEpoch> = (0..count).map(|_| ShardEpoch(AtomicU64::new(0))).collect();
+    pub(crate) fn new(sender: Sender<Message>, _shards: usize) -> Self {
         Self {
             sender,
-            parked: Arc::new(AtomicUsize::new(0)),
-            epochs: Arc::from(epochs),
+            epochs: EpochTable::new(),
         }
     }
 
-    /// The epoch a blocking claim reads before its attempt.
-    pub(crate) fn epoch(&self) -> u64 {
-        sum_epochs(&self.epochs)
+    /// Bucket index in `0..EPOCH_BUCKETS` for `flow_type`.
+    pub(crate) fn bucket_for(flow_type: &[u8]) -> usize {
+        EpochTable::bucket_index(flow_type)
+    }
+
+    /// The arrival epoch a blocking claim reads for `flow_type` before its
+    /// attempt.
+    pub(crate) fn epoch_for(&self, flow_type: &[u8]) -> u64 {
+        self.epochs.epoch_for(flow_type)
     }
 
     /// Parks a claim; a stopped thread resumes it as stopped.
@@ -141,15 +80,24 @@ impl Waiters {
         }
     }
 
-    /// Called by shard `shard` after a round that created Flows; `arrivals`
-    /// runs only when a claim is parked.
-    pub(crate) fn arrived_on(&self, shard: usize, arrivals: impl FnOnce() -> Vec<Arrival>) {
-        if let Some(slot) = self.epochs.get(shard).or_else(|| self.epochs.first()) {
-            slot.0.fetch_add(1, Ordering::SeqCst);
+    /// Called by a shard after a round that created or freed Flows in
+    /// `touched` buckets; `arrivals` runs only when at least one touched
+    /// bucket has a parked claim.
+    pub(crate) fn arrived_buckets(
+        &self,
+        touched: BucketMask,
+        arrivals: impl FnOnce(BucketMask) -> Vec<Arrival>,
+    ) {
+        if touched.is_empty() {
+            return;
         }
-        if self.parked.load(Ordering::SeqCst) > 0 {
-            // Only a stopped node has no waiter thread.
-            let _stopped = self.sender.send(Message::Arrived(arrivals()));
+        let parked = self.epochs.bump_and_parked(touched);
+        if !parked.is_empty() {
+            let items = arrivals(parked);
+            if !items.is_empty() {
+                // Only a stopped node has no waiter thread.
+                let _stopped = self.sender.send(Message::Arrived(items));
+            }
         }
     }
 
@@ -159,48 +107,42 @@ impl Waiters {
         let _stopped = self.sender.send(Message::Stop);
     }
 
-    /// Runs the thread until [`Self::stop`], also waking parked idle shards
-    /// every [`SHARD_IDLE_TICK`] so shards can use timer-free `thread::park()`.
+    /// Runs the thread until [`Self::stop`], waking parked idle shards every
+    /// [`SHARD_IDLE_TICK`] so shards can use timer-free `thread::park()`.
     pub(crate) fn run(&self, messages: &Receiver<Message>, shards: &[Arc<ShardInbox>]) {
         let mut checked = Instant::now();
-        let mut last_shard_tick = Instant::now();
-        let mut board = Board {
-            next: 0,
-            parked: HashMap::new(),
-            by_type: HashMap::new(),
-            timers: BTreeSet::new(),
-            count: Arc::clone(&self.parked),
-            epochs: Arc::clone(&self.epochs),
-        };
+        let mut last_shard_tick = checked;
+        let mut board = Board::new(self.epochs.clone());
         loop {
             let now = Instant::now();
             board.fire(now);
-            let until_tick = SHARD_IDLE_TICK.saturating_sub(last_shard_tick.elapsed());
-            let timeout = board
-                .timers
-                .first()
-                .map_or(CANCEL_CHECK, |(at, _)| at.saturating_duration_since(now))
-                .min(CANCEL_CHECK)
-                .min(until_tick);
-            match messages.recv_timeout(timeout) {
-                Ok(Message::Park(parked)) => board.park(parked),
-                Ok(Message::Arrived(arrivals)) => board.arrived(&arrivals),
-                Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {}
+            if now.saturating_duration_since(checked) >= CANCEL_CHECK {
+                board.cancelled(now);
+                checked = now;
             }
-            if checked.elapsed() >= CANCEL_CHECK {
-                board.cancelled();
-                checked = Instant::now();
-            }
-            if last_shard_tick.elapsed() >= SHARD_IDLE_TICK {
+            if now.saturating_duration_since(last_shard_tick) >= SHARD_IDLE_TICK {
                 wake_idle_shards(shards);
-                last_shard_tick = Instant::now();
+                last_shard_tick = now;
+            }
+            let until_cancel = CANCEL_CHECK.saturating_sub(now.saturating_duration_since(checked));
+            let until_tick =
+                SHARD_IDLE_TICK.saturating_sub(now.saturating_duration_since(last_shard_tick));
+            let timeout = board
+                .next_timer()
+                .map_or(until_cancel, |at| at.saturating_duration_since(now))
+                .min(until_cancel)
+                .min(until_tick);
+            let first = match messages.recv_timeout(timeout) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let batch_now = Instant::now();
+            if !handle_batch(&mut board, messages, first, batch_now) {
+                break;
             }
         }
-        let ids: Vec<u64> = board.parked.keys().copied().collect();
-        for id in ids {
-            board.resume(id, Wake::Stopped);
-        }
+        board.stop_all();
         while let Ok(message) = messages.try_recv() {
             if let Message::Park(parked) = message {
                 (parked.resume)(Wake::Stopped);
@@ -209,105 +151,41 @@ impl Waiters {
     }
 }
 
-struct Board {
-    next: u64,
-    parked: HashMap<u64, Parked>,
-    by_type: HashMap<Vec<u8>, Vec<u64>>,
-    timers: BTreeSet<(Instant, u64)>,
-    count: Arc<AtomicUsize>,
-    epochs: Arc<[ShardEpoch]>,
+/// Processes `first` and up to `MAX_DRAIN_PER_TICK - 1` immediately queued
+/// messages; returns `false` on shutdown.
+fn handle_batch(
+    board: &mut Board,
+    messages: &Receiver<Message>,
+    first: Message,
+    now: Instant,
+) -> bool {
+    if !dispatch_message(board, first, now) {
+        return false;
+    }
+    for _ in 1..MAX_DRAIN_PER_TICK {
+        match messages.try_recv() {
+            Ok(message) => {
+                if !dispatch_message(board, message, now) {
+                    return false;
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+    true
 }
 
-impl Board {
-    fn park(&mut self, parked: Parked) {
-        self.count.fetch_add(1, Ordering::SeqCst);
-        let moved = sum_epochs(&self.epochs) != parked.epoch;
-        let wake = if moved {
-            Some(Wake::Retry)
-        } else if self.parked.len() >= MAX_PARKED {
-            Some(Wake::Full)
-        } else {
-            None
-        };
-        if let Some(wake) = wake {
-            self.count.fetch_sub(1, Ordering::SeqCst);
-            (parked.resume)(wake);
-            return;
+fn dispatch_message(board: &mut Board, message: Message, now: Instant) -> bool {
+    match message {
+        Message::Park(parked) => {
+            board.park(parked, now);
+            true
         }
-        let id = self.next;
-        self.next = self.next.wrapping_add(1);
-        if let Some(at) = parked.timer() {
-            self.timers.insert((at, id));
+        Message::Arrived(arrivals) => {
+            board.arrived(&arrivals, now);
+            true
         }
-        self.by_type
-            .entry(parked.flow_type.clone())
-            .or_default()
-            .push(id);
-        self.parked.insert(id, parked);
-    }
-
-    fn resume(&mut self, id: u64, wake: Wake) {
-        let Some(parked) = self.parked.remove(&id) else {
-            return;
-        };
-        self.count.fetch_sub(1, Ordering::SeqCst);
-        if let Some(at) = parked.timer() {
-            self.timers.remove(&(at, id));
-        }
-        if let Some(ids) = self.by_type.get_mut(&parked.flow_type) {
-            ids.retain(|other| *other != id);
-            if ids.is_empty() {
-                self.by_type.remove(&parked.flow_type);
-            }
-        }
-        (parked.resume)(wake);
-    }
-
-    fn arrived(&mut self, arrivals: &[Arrival]) {
-        let mut woken: Vec<u64> = Vec::new();
-        for arrival in arrivals {
-            let Some(ids) = self.by_type.get(&arrival.flow_type) else {
-                continue;
-            };
-            woken.extend(ids.iter().copied().filter(|id| {
-                self.parked
-                    .get(id)
-                    .is_some_and(|parked| parked.matches(arrival))
-            }));
-        }
-        for id in woken {
-            self.resume(id, Wake::Retry);
-        }
-    }
-
-    fn fire(&mut self, now: Instant) {
-        while let Some(&(at, id)) = self.timers.first() {
-            if at > now {
-                break;
-            }
-            self.timers.remove(&(at, id));
-            let expired = self
-                .parked
-                .get(&id)
-                .is_some_and(|parked| parked.deadline.is_some_and(|deadline| deadline <= now));
-            self.resume(id, if expired { Wake::Expired } else { Wake::Retry });
-        }
-    }
-
-    fn cancelled(&mut self) {
-        let gone: Vec<u64> = self
-            .parked
-            .iter()
-            .filter(|(_, parked)| {
-                parked
-                    .cancellation
-                    .as_ref()
-                    .is_some_and(Cancellation::is_cancelled)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in gone {
-            self.resume(id, Wake::Cancelled);
-        }
+        Message::Stop => false,
     }
 }

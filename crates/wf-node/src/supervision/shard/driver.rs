@@ -8,10 +8,9 @@ use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
 
 use super::super::completer::Finish;
-use super::super::waiters::Arrival;
-use super::command::{self, Logged, RoundLog};
+use super::super::waiters::{arrival_buckets, arrivals_for};
+use super::command::RoundLog;
 use super::handle::handle;
-use super::image;
 use super::inbox::{RecvOutcome, ShardInbox};
 use super::sink::Pending;
 use super::state::{self, ShardState};
@@ -32,9 +31,18 @@ fn estimate_raw_bytes(round: &[Request], state: &ShardState) -> usize {
     })
 }
 
+/// Zero-sized 64-byte alignment barrier separating shard-published summary
+/// fields from producer-mutated `backlog` across cache lines.
+#[repr(align(64))]
+struct CachePad;
+
 /// Cache-line-aligned per-shard atomic counters published after each round
 /// and read by routing/claim/admission paths without false sharing.
-#[repr(align(64))]
+///
+/// `#[repr(C, align(64))]` preserves field order so shard-written summary
+/// fields live on cache line 0 while Tokio-worker-mutated `backlog` lives on
+/// its own cache line.
+#[repr(C, align(64))]
 pub(crate) struct ShardSummary {
     /// Due-indexed Flows, published after each round.
     pub(crate) ready: AtomicU64,
@@ -42,10 +50,11 @@ pub(crate) struct ShardSummary {
     pub(crate) leased: AtomicU64,
     /// The earliest lease deadline, `u64::MAX` with none.
     pub(crate) expiry: AtomicU64,
-    /// Items sent and not yet taken by the shard (ADR-017).
-    pub(crate) backlog: AtomicUsize,
     /// Bitmask of priorities 0..=2 with nonzero due-indexed Flows (audit G25).
     pub(crate) priority_mask: AtomicU8,
+    _pad_backlog: CachePad,
+    /// Items sent and not yet taken by the shard (ADR-017).
+    pub(crate) backlog: AtomicUsize,
 }
 
 impl ShardSummary {
@@ -54,8 +63,9 @@ impl ShardSummary {
             ready: AtomicU64::new(ready),
             leased: AtomicU64::new(leased),
             expiry: AtomicU64::new(expiry),
-            backlog: AtomicUsize::new(0),
             priority_mask: AtomicU8::new(priority_mask_of(by_priority)),
+            _pad_backlog: CachePad,
+            backlog: AtomicUsize::new(0),
         }
     }
 }
@@ -76,63 +86,6 @@ fn committed_now(previous: u64) -> u64 {
         .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(previous);
     wall.max(previous)
-}
-
-fn push_unique_arrival(arrivals: &mut Vec<Arrival>, arrival: Arrival) {
-    if !arrivals.contains(&arrival) {
-        arrivals.push(arrival);
-    }
-}
-
-/// The queues that gained Flows in a round, for parked claims.
-fn arrivals(log: &RoundLog) -> Vec<Arrival> {
-    let mut arrivals: Vec<Arrival> = Vec::new();
-    for raw in log.raw_slices() {
-        if let Some((flow_type, state, priority)) = command::raw_create_arrival(raw) {
-            push_unique_arrival(
-                &mut arrivals,
-                Arrival {
-                    flow_type,
-                    state,
-                    priority,
-                },
-            );
-        }
-    }
-    for change in &log.other {
-        let arrival = match change {
-            Logged::Create {
-                flow_type,
-                state,
-                priority,
-                ..
-            } => Arrival {
-                flow_type: flow_type.clone(),
-                state: state.clone(),
-                priority: *priority,
-            },
-            Logged::Raw(bytes) => match command::raw_create_arrival(bytes) {
-                Some((flow_type, state, priority)) => Arrival {
-                    flow_type,
-                    state,
-                    priority,
-                },
-                None => continue,
-            },
-            // Only its type, state and priority matter (ADR-029).
-            Logged::Put { image: bytes, .. } => match image::peek_arrival(bytes) {
-                Some((flow_type, state, priority)) => Arrival {
-                    flow_type,
-                    state,
-                    priority,
-                },
-                None => continue,
-            },
-            _ => continue,
-        };
-        push_unique_arrival(&mut arrivals, arrival);
-    }
-    arrivals
 }
 
 /// Releases `credits` once the round that freed them is durable.
@@ -323,11 +276,10 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         }
         let freed = state.take_freed();
         if !freed.is_empty() || log.has_create() {
-            links.waiters.arrived_on(usize::from(links.index), || {
-                let mut arrived = arrivals(&log);
-                arrived.extend(freed);
-                arrived
-            });
+            let touched = arrival_buckets(&log, &freed);
+            links
+                .waiters
+                .arrived_buckets(touched, |parked| arrivals_for(&log, freed, parked));
         }
         release_round(
             links,

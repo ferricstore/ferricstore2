@@ -22,7 +22,7 @@ use wf_application::commands::flow::policy::Mode;
 use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 use wf_domain::workflow::WorkflowRecord;
 
-use super::super::super::waiters::Arrival;
+use super::super::super::waiters::{Arrival, ArrivalPartition};
 use super::records::SlotId;
 use super::{Entry, Key, QueueKey, RUNNING, ShardState};
 
@@ -167,14 +167,16 @@ impl ShardState {
         if members.is_empty() {
             partitions.remove(&key.0);
         } else if head {
-            let arrival = Arrival {
-                flow_type: lane.0.clone(),
-                state: lane.1.clone(),
-                priority: 0,
-            };
-            if !self.freed.contains(&arrival) {
-                self.freed.push(arrival);
-            }
+            Arrival::merge(
+                &mut self.freed,
+                Arrival {
+                    flow_type: lane.0.clone(),
+                    state: lane.1.clone(),
+                    priority: 0,
+                    partition: ArrivalPartition::from_partition(&key.0),
+                    count: 1,
+                },
+            );
         }
         if partitions.is_empty() {
             self.lanes.remove(&lane);
