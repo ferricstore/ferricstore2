@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 use wf_application::commands::flow::history::{self, HistoryEvent};
 use wf_application::commands::flow::query::answer;
 use wf_application::commands::flow::query::eval::{
-    AttrSource, OrderPrefix, RowRef, StateMetaSource, StubRow, finish_events_page, finish_page,
-    open_event_cursor, project_row, satisfies_row,
+    AttrSource, OrderPrefix, RowRef, SmallSortKey, StateMetaSource, StubRow, finish_events_page,
+    finish_page, open_event_cursor, project_row, satisfies_row,
 };
 use wf_application::commands::flow::query::field::Field;
 use wf_application::commands::flow::query::fql::{Direction, Shape, Source};
@@ -31,6 +31,7 @@ use wf_application::commands::queue::{Partition, ServiceError};
 use wf_types::version::TimestampMillis;
 
 use super::super::image::project::scan_query_row;
+use super::attr_index::QueryPlan;
 use super::catalog::Members;
 use super::cold::Stub;
 use super::key::KeyRef;
@@ -114,13 +115,7 @@ fn slice_events(
     Ok((picked, has_more))
 }
 
-fn eval_point_row(
-    query: &Query,
-    row: &RowRef<'_>,
-) -> Vec<(
-    wf_application::commands::flow::query::eval::SmallSortKey,
-    Term,
-)> {
+fn eval_point_row(query: &Query, row: &RowRef<'_>) -> Vec<(SmallSortKey, Term)> {
     if !satisfies_row(query, row) {
         return Vec::new();
     }
@@ -209,13 +204,7 @@ impl ShardState {
         query: &Query,
         stored: &Key,
         stub: &Stub,
-    ) -> Result<
-        Vec<(
-            wf_application::commands::flow::query::eval::SmallSortKey,
-            Term,
-        )>,
-        ServiceError,
-    > {
+    ) -> Result<Vec<(SmallSortKey, Term)>, ServiceError> {
         let loc = stub.location();
         if let Some(entry) = self.cold.cache.borrow().get(&loc) {
             return Ok(eval_point_row(query, &entry_row_ref(stored, &entry)));
@@ -247,7 +236,7 @@ impl ShardState {
     }
 
     fn count_catalog(&self, query: &Query, partition: &Partition) -> usize {
-        self.query_sets(query, partition)
+        self.catalog_sets_for(query, partition)
             .into_iter()
             .fold(0_usize, |total, members| {
                 total.saturating_add(members.len())
@@ -260,7 +249,7 @@ impl ShardState {
         };
         let mut matched = 0_usize;
         let mut scanned = 0_usize;
-        for members in self.query_sets(query, partition) {
+        for members in self.catalog_sets_for(query, partition) {
             for ((updated, _), _) in members.range((lo, 0)..=(hi, u64::MAX)) {
                 scanned = scanned.saturating_add(1);
                 matched = matched.saturating_add(usize::from(query.matches_updated_at(*updated)));
@@ -285,24 +274,22 @@ impl ShardState {
             .collect();
         let mut sets = Vec::new();
         for &type_id in &type_ids {
-            let matching = state_ids.iter().filter_map(|&state_id| {
+            sets.extend(state_ids.iter().filter_map(|&state_id| {
                 self.catalog
                     .get(&(type_id, state_id, target_part))
                     .filter(|members| !members.is_empty())
-            });
-            sets.extend(matching);
+            }));
         }
         sets
     }
 
-    /// The catalog sets of `partition` in the types and states the query fixes.
-    pub(super) fn query_sets(&self, query: &Query, partition: &Partition) -> Vec<&Members> {
-        let Some(target_part) = self.partitions.lookup(partition) else {
-            return Vec::new();
-        };
-        if let Some(indexed) = self.attr_query_sets(query, target_part) {
-            return indexed;
-        }
+    fn catalog_sets_for(&self, query: &Query, partition: &Partition) -> Vec<&Members> {
+        self.partitions
+            .lookup(partition)
+            .map_or_else(Vec::new, |part| self.catalog_query_sets(query, part))
+    }
+
+    fn catalog_query_sets(&self, query: &Query, target_part: u32) -> Vec<&Members> {
         let types = query.only(&Field::Type);
         let states = query.only(&Field::State);
         if let (Some(wanted_types), Some(wanted_states)) = (&types, &states)
@@ -317,16 +304,28 @@ impl ShardState {
             .part_buckets(target_part)
             .iter()
             .filter_map(|&(type_id, state_id)| {
-                let members = self.catalog.get(&(type_id, state_id, target_part))?;
-                if members.is_empty() {
-                    return None;
-                }
+                let members = self
+                    .catalog
+                    .get(&(type_id, state_id, target_part))
+                    .filter(|m| !m.is_empty())?;
                 let flow_type = self.names.name(type_id)?.as_ref();
                 let state = self.names.name(state_id)?.as_ref();
                 (allowed(types.as_ref(), flow_type) && allowed(states.as_ref(), state))
                     .then_some(members)
             })
             .collect()
+    }
+
+    /// Candidate scan plan for `query` over `partition`, preferring complete
+    /// [`super::attr_index::AttrIndex`] postings over catalog buckets.
+    pub(super) fn query_plan(&self, query: &Query, partition: &Partition) -> QueryPlan<'_> {
+        let Some(target_part) = self.partitions.lookup(partition) else {
+            return QueryPlan::empty(u32::MAX);
+        };
+        if let Some(plan) = self.attr_query_plan(query, target_part) {
+            return plan;
+        }
+        QueryPlan::catalog(self.catalog_query_sets(query, target_part), target_part)
     }
 
     /// Answers `FROM events` by opening the cursor and slicing only the

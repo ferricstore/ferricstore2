@@ -110,11 +110,8 @@ fn skip_meta_prefix(reader: &mut Reader<'_>) -> Result<(), Malformed> {
 }
 
 fn skip_named_values(reader: &mut Reader<'_>) -> Result<(), Malformed> {
-    let count = read_u32(reader)?;
-    for _ in 0..count {
-        let _ = reader.bin()?;
-        let _ = reader.take(8)?;
-        let _ = reader.bin()?;
+    for _ in 0..read_u32(reader)? {
+        let _ = (reader.bin()?, reader.take(8)?, reader.bin()?);
     }
     Ok(())
 }
@@ -140,20 +137,31 @@ fn skip_indexed_to_retained(reader: &mut Reader<'_>) -> Result<(), Malformed> {
 }
 
 fn skip_record_to_values(reader: &mut Reader<'_>) -> Result<(), Malformed> {
-    let _ = (
-        reader.bin()?,
-        reader.bin()?,
-        reader.u8()?,
-        reader.bin()?,
-        reader.bin()?,
-    );
-    let _ = reader.take(40)?;
-    let _ = (
-        reader.optional_u64()?,
-        opt_bin(reader)?,
-        read_lease_deadline(reader)?,
-    );
+    let _ = (reader.bin()?, reader.bin()?, reader.u8()?);
+    let _ = (reader.bin()?, reader.bin()?, reader.take(40)?);
+    let _ = (reader.optional_u64()?, opt_bin(reader)?);
+    let _ = read_lease_deadline(reader)?;
     Ok(())
+}
+
+fn read_meta_sources<'a>(
+    reader: &mut Reader<'a>,
+    need_state_meta: bool,
+    exact_attrs: bool,
+) -> Result<(AttrSource<'a>, StateMetaSource<'a>), Malformed> {
+    if need_state_meta {
+        let attrs = read_wire_term(reader)?;
+        return Ok((
+            AttrSource::Wire(attrs),
+            StateMetaSource::Wire(read_wire_term(reader)?),
+        ));
+    }
+    let attrs = if exact_attrs {
+        read_wire_term(reader)?
+    } else {
+        reader.0
+    };
+    Ok((AttrSource::Wire(attrs), StateMetaSource::None))
 }
 
 /// Scans all 18 FQL1 run fields directly out of a cold Flow image with zero
@@ -161,56 +169,29 @@ fn skip_record_to_values(reader: &mut Reader<'_>) -> Result<(), Malformed> {
 pub(in crate::supervision::shard) fn scan_query_row(
     cold_image: &[u8],
 ) -> Result<RowRef<'_>, Malformed> {
+    scan_query_row_selective(cold_image, true, true)
+}
+
+/// Selective variant of [`scan_query_row`]: skips `state_meta` wire scanning
+/// when `!need_state_meta`, and skips `attributes` framing (`exact_attrs =
+/// false`, `Shape::Count` only) so `wire::map_get` scans attributes once.
+pub(in crate::supervision::shard) fn scan_query_row_selective(
+    cold_image: &[u8],
+    need_state_meta: bool,
+    exact_attrs: bool,
+) -> Result<RowRef<'_>, Malformed> {
     let mut reader = Reader(record_slice(cold_image)?);
-    let partition_key = reader.bin()?;
-    let id = reader.bin()?;
-    let priority = reader.u8()?;
-    let flow_type = reader.bin()?;
-    let state = reader.bin()?;
-    let version = reader.u64()?;
-    let _fence = reader.u64()?;
-    let attempts = reader.u64()?;
-    let created_at_ms = reader.u64()?;
-    let updated_at_ms = reader.u64()?;
-    let next_run_at_ms = reader.optional_u64()?;
-    let run_state = opt_bin(&mut reader)?;
+    let (partition_key, id, priority) = (reader.bin()?, reader.bin()?, reader.u8()?);
+    let (flow_type, state) = (reader.bin()?, reader.bin()?);
+    let (version, _fence, attempts) = (reader.u64()?, reader.u64()?, reader.u64()?);
+    let (created_at_ms, updated_at_ms) = (reader.u64()?, reader.u64()?);
+    let (next_run_at_ms, run_state) = (reader.optional_u64()?, opt_bin(&mut reader)?);
     let lease_deadline_ms = read_lease_deadline(&mut reader)?;
     for _ in 0..3 {
         let _ = values::validate(&mut reader)?;
     }
     skip_witness(&mut reader)?;
-    let (parent_flow_id, root_flow_id, correlation_id, max_active_ms, attributes, state_meta) =
-        match reader.u8()? {
-            0 => (
-                None,
-                None,
-                None,
-                None,
-                AttrSource::None,
-                StateMetaSource::None,
-            ),
-            1 => {
-                let parent_flow_id = opt_bin(&mut reader)?;
-                let _ = opt_bin(&mut reader)?;
-                let root_flow_id = opt_bin(&mut reader)?;
-                let correlation_id = opt_bin(&mut reader)?;
-                let _retention = reader.take(8)?;
-                let max_active_ms = read_max_active(&mut reader)?;
-                let _history_caps = reader.take(16)?;
-                let attrs = read_wire_term(&mut reader)?;
-                let sm = read_wire_term(&mut reader)?;
-                (
-                    parent_flow_id,
-                    root_flow_id,
-                    correlation_id,
-                    max_active_ms,
-                    AttrSource::Wire(attrs),
-                    StateMetaSource::Wire(sm),
-                )
-            }
-            _ => return Err(Malformed),
-        };
-    Ok(RowRef {
+    let mut row = RowRef {
         id,
         partition_key,
         flow_type,
@@ -223,13 +204,29 @@ pub(in crate::supervision::shard) fn scan_query_row(
         lease_deadline_ms,
         attempts,
         run_state,
-        max_active_ms,
-        parent_flow_id,
-        root_flow_id,
-        correlation_id,
-        attributes,
-        state_meta,
-    })
+        max_active_ms: None,
+        parent_flow_id: None,
+        root_flow_id: None,
+        correlation_id: None,
+        attributes: AttrSource::None,
+        state_meta: StateMetaSource::None,
+    };
+    match reader.u8()? {
+        0 => Ok(row),
+        1 => {
+            row.parent_flow_id = opt_bin(&mut reader)?;
+            let _ = opt_bin(&mut reader)?;
+            row.root_flow_id = opt_bin(&mut reader)?;
+            row.correlation_id = opt_bin(&mut reader)?;
+            let _ = reader.take(8)?;
+            row.max_active_ms = read_max_active(&mut reader)?;
+            let _ = reader.take(16)?;
+            (row.attributes, row.state_meta) =
+                read_meta_sources(&mut reader, need_state_meta, exact_attrs)?;
+            Ok(row)
+        }
+        _ => Err(Malformed),
+    }
 }
 
 fn decode_attributes_wire(bytes: &[u8]) -> Result<Attributes, Malformed> {

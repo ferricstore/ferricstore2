@@ -337,3 +337,59 @@ fn compact_value_mget_refuses_a_negative_limit_as_the_typed_request_does() -> Te
     assert_ne!(reply(&typed.body)?.0, 0);
     Ok(())
 }
+
+#[test]
+fn listed_codecs_activate_even_when_compact_flow_responses_is_false() -> TestResult {
+    let running = serving_service(Arc::new(CompactService))?;
+    let mut client = Client::connect(&running)?;
+    let offer = encode(&map(&[
+        ("compact_flow_responses", Typed::Bool(false)),
+        (
+            "compact_response_codecs",
+            Typed::List(vec![
+                bin("flow_claim_jobs_v1"),
+                bin("flow_query_result_v1"),
+                bin("flow_record_v1"),
+                bin("ok_list_v1"),
+            ]),
+        ),
+    ]))?;
+    let (status, _) = reply(&client.call(STARTUP, 0, 0, &offer)?.body)?;
+    assert_eq!(status, 0);
+
+    let q_req = encode(&map(&[
+        ("version", bin("FQL1")),
+        (
+            "query",
+            bin("FROM runs WHERE partition_key = 'p' RETURN COUNT"),
+        ),
+    ]))?;
+    let q_frame = client.call(FLOW_QUERY, 1, 0, &q_req)?;
+    assert_eq!(q_frame.flags & FLAG_CUSTOM_PAYLOAD, FLAG_CUSTOM_PAYLOAD);
+    assert_eq!(q_frame.body.get(..4), Some(&[0x00, 0x00, 0xA0, 0x01][..]));
+
+    let g_req = encode(&map(&[("id", bin("f-hit"))]))?;
+    let g_frame = client.call(FLOW_GET, 1, 0, &g_req)?;
+    assert_eq!(g_frame.flags & FLAG_CUSTOM_PAYLOAD, FLAG_CUSTOM_PAYLOAD);
+    assert_eq!(g_frame.body.get(..3), Some(&[0x00, 0x00, 0x84][..]));
+
+    let cm_req = encode(&map(&[
+        ("type", bin("orders")),
+        ("state", bin("queued")),
+        ("independent", Typed::Bool(true)),
+        (
+            "items",
+            Typed::List(vec![
+                Typed::List(vec![bin("a"), bin("p"), Typed::Nil]),
+                Typed::List(vec![bin("b"), bin("p"), Typed::Nil]),
+            ]),
+        ),
+    ]))?;
+    let cm_frame = client.call(0x020F, 1, 0, &cm_req)?;
+    assert_eq!(cm_frame.flags & FLAG_CUSTOM_PAYLOAD, FLAG_CUSTOM_PAYLOAD);
+    assert_eq!(
+        cm_frame.body,
+        vec![0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x02]
+    );
+    Ok(())
+}

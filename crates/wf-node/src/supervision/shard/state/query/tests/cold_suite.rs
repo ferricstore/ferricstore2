@@ -229,3 +229,101 @@ fn cold_cache_serves_get_history_paginates_events_and_propagates_unavailable() -
     ));
     Ok(())
 }
+
+#[test]
+fn ranked_topk_prunes_cold_reads_and_keeps_older_high_priority_cold_flows() -> TestResult {
+    let mut shard = shard()?;
+    let part = Partition::parse(b"p0");
+    // Earliest Flow is cold with max priority 2; newer cold Flows have priority 0..1.
+    create_rich_flow(
+        &mut shard,
+        &part,
+        ("old-vip", 2, 1_000),
+        &[("tier", Term::text("gold"))],
+        Some(1_010),
+    )?;
+    for idx in 0_u64..12 {
+        let id = format!("cold-{idx:02}");
+        let prio = u8::try_from(idx % 2).unwrap_or(0);
+        let tier = if idx % 2 == 0 { "gold" } else { "silver" };
+        create_rich_flow(
+            &mut shard,
+            &part,
+            (&id, prio, 2_000 + idx * 10),
+            &[("tier", Term::text(tier))],
+            Some(2_005 + idx * 10),
+        )?;
+    }
+    shard.cool();
+    shard.settle_cold(SETTLE);
+    // Five newer hot Flows with priority 2 and tier = gold.
+    for idx in 0_u64..5 {
+        let id = format!("hot-{idx:02}");
+        create_rich_flow(
+            &mut shard,
+            &part,
+            (&id, 2, 5_000 + idx * 10),
+            &[("tier", Term::text("gold"))],
+            None,
+        )?;
+    }
+
+    // With LIMIT 3, the 5 hot priority=2 gold Flows fill top-k (wanted=4) in
+    // RAM; even pointing cold.reader at an empty ColdStore succeeds because
+    // zero cold disk reads are issued.
+    let real_reader = shard
+        .cold
+        .reader
+        .replace(open_cold_store("wf-query-wave6-empty-topk")?.reader_handle());
+    let q_top3 = parse_query(
+        "FROM runs WHERE partition_key = 'p0' AND attribute.tier = 'gold' ORDER BY priority DESC, updated_at_ms DESC LIMIT 3 RETURN RECORDS (run_id, priority)",
+        &[],
+    )?;
+    let top3 = shard.query(&q_top3, &part, 50_000)?;
+    assert_eq!(record_ids(&top3), vec!["hot-04", "hot-03", "hot-02"]);
+    assert_eq!(
+        top3.get(b"page").and_then(|p| p.get(b"has_more")),
+        Some(&Term::Bool(true))
+    );
+
+    // Restore the real cold reader and page through every matching Flow:
+    // `old-vip` (priority=2, oldest timestamp) must rank immediately after all
+    // five hot priority=2 Flows, ahead of newer priority=1 cold Flows.
+    let _ = shard.cold.reader.replace(real_reader);
+    let mut collected = Vec::new();
+    let mut cursor: Option<Term> = None;
+    for _ in 0..8 {
+        let q = match cursor.take() {
+            Some(token) => parse_query(
+                "FROM runs WHERE partition_key = 'p0' AND attribute.tier = 'gold' ORDER BY priority DESC, updated_at_ms DESC LIMIT 3 CURSOR @c RETURN RECORDS (run_id, priority)",
+                &[(b"c".to_vec(), token)],
+            )?,
+            None => q_top3.clone(),
+        };
+        let page = shard.query(&q, &part, 50_000)?;
+        collected.extend(record_ids(&page));
+        cursor = page
+            .get(b"page")
+            .and_then(|p| p.get(b"cursor"))
+            .filter(|t| matches!(t, Term::Bin(_)))
+            .cloned();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        collected.get(..6),
+        Some(
+            &[
+                "hot-04".to_owned(),
+                "hot-03".to_owned(),
+                "hot-02".to_owned(),
+                "hot-01".to_owned(),
+                "hot-00".to_owned(),
+                "old-vip".to_owned(),
+            ][..]
+        )
+    );
+    assert_eq!(collected.len(), 12);
+    Ok(())
+}

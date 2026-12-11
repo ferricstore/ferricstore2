@@ -158,6 +158,9 @@ fn wheres() -> Vec<&'static str> {
         " AND attribute.region IN ('eu')",
         " AND attribute.region IN ('eu', 'us')",
         " AND attribute.region IN ('eu', 'us') AND attribute.score = 0",
+        " AND attribute.region = 'eu' AND attribute.note = 'unindexed'",
+        " AND attribute.region IN ('eu', 'us') AND attribute.note = 'unindexed'",
+        " AND attribute.region IN ('nowhere', 'missing')",
         " AND attribute.missing = 'x'",
         " AND attribute.region = 'eu' AND type IN ('jobs', 'orders', 'other')",
     ]
@@ -261,6 +264,10 @@ fn compare(indexed: &ShardState, reference: &ShardState, now: u64) -> TestResult
                 (
                     " ORDER BY priority DESC LIMIT 3",
                     "RECORDS (run_id, state, attributes)",
+                ),
+                (
+                    " ORDER BY priority DESC, updated_at_ms DESC LIMIT 3",
+                    "RECORDS (run_id, priority)",
                 ),
                 (" ORDER BY updated_at_ms ASC LIMIT 5", "RECORDS (run_id)"),
             ] {

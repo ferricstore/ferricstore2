@@ -6,7 +6,10 @@ use crate::response::COMPACT_CODECS;
 
 /// Compact reply codecs the client accepted in `STARTUP` / `HELLO`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Negotiated(u8);
+pub(super) struct Negotiated {
+    bits: u8,
+    compact_flow_responses: bool,
+}
 
 impl Negotiated {
     const CLAIM_JOBS: u8 = 1 << 0;
@@ -16,35 +19,32 @@ impl Negotiated {
     const FLOW_QUERY_RESULT: u8 = 1 << 4;
     const FLOW_RECORD: u8 = 1 << 5;
 
-    pub(super) const fn any(self) -> bool {
-        self.0 != 0
+    pub(super) const fn compact_flow_responses(self) -> bool {
+        self.compact_flow_responses
     }
 
     pub(super) const fn claim_jobs(self) -> bool {
-        self.0 & Self::CLAIM_JOBS != 0
+        self.bits & Self::CLAIM_JOBS != 0
     }
 
     pub(super) const fn ok_list(self) -> bool {
-        self.0 & Self::OK_LIST != 0
+        self.bits & Self::OK_LIST != 0
     }
 
     pub(super) const fn flow_query_result(self) -> bool {
-        self.0 & Self::FLOW_QUERY_RESULT != 0
+        self.bits & Self::FLOW_QUERY_RESULT != 0
     }
 
     pub(super) const fn flow_record(self) -> bool {
-        self.0 & Self::FLOW_RECORD != 0
+        self.bits & Self::FLOW_RECORD != 0
     }
 
     const fn has(self, bit: u8) -> bool {
-        self.0 & bit != 0
+        self.bits & bit != 0
     }
 
     pub(super) fn from_startup(startup: &Startup) -> Self {
-        let wants = |name: &str| {
-            startup.compact_flow_responses
-                && startup.codecs.iter().any(|codec| codec == name.as_bytes())
-        };
+        let wants = |name: &str| startup.codecs.iter().any(|codec| codec == name.as_bytes());
         let mut bits = 0_u8;
         if wants("flow_claim_jobs_v1") {
             bits |= Self::CLAIM_JOBS;
@@ -64,7 +64,10 @@ impl Negotiated {
         if wants("ok_list_v1") {
             bits |= Self::OK_LIST;
         }
-        Self(bits)
+        Self {
+            bits,
+            compact_flow_responses: startup.compact_flow_responses,
+        }
     }
 
     pub(super) fn selected(self) -> Vec<&'static str> {

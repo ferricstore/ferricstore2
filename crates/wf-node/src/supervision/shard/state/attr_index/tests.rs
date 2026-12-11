@@ -3,6 +3,7 @@
 //! list-valued, pre-policy, and snapshot-restored Flows.
 
 mod differential;
+mod plan;
 mod restart;
 
 use std::cell::RefCell;

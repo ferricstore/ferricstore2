@@ -6,7 +6,7 @@ use super::super::super::term::{Term, map};
 use super::super::{Query, parse, run};
 use super::{
     AttrSource, BoundedTopK, NativeWalk, OrderPrefix, RowRef, StateMetaSource, StubRow,
-    finish_page, project_row, satisfies_row, satisfies_stub,
+    finish_page, needs_state_meta, project_row, satisfies_row, satisfies_stub,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -284,5 +284,104 @@ fn bounded_topk_and_native_walk_paginate_identically_with_cursors() -> TestResul
         }
     }
     assert_eq!(walk.finish(), run_reference(&wq, &data, key, now)?);
+    Ok(())
+}
+
+#[test]
+fn bounded_topk_may_accept_and_exceeds_worst_prefix_match_offer_semantics() -> TestResult {
+    let key = [11_u8; 32];
+    let now = 30_000;
+    let query = parse_fql(
+        "FROM runs WHERE partition_key = 'p0' ORDER BY priority DESC, updated_at_ms DESC LIMIT 1 RETURN RECORDS (run_id)",
+        &[],
+    )?;
+    let make_stub = |id: &'static [u8], priority: u8, updated_at_ms: u64| StubRow {
+        id,
+        partition_key: b"p0",
+        flow_type: b"orders",
+        state: b"completed",
+        priority,
+        updated_at_ms,
+    };
+
+    let mut topk =
+        BoundedTopK::<&'static [u8]>::new(&query, &key, now).map_err(|f| format!("{f:?}"))?;
+    assert!(!topk.is_full());
+    let hi = make_stub(b"hi", 9, 5_000);
+    let mid = make_stub(b"mid", 5, 4_000);
+    let lo = make_stub(b"lo", 1, 9_000);
+    let hi_p = OrderPrefix::of_stub(&hi, &query.order_by);
+    let mid_p = OrderPrefix::of_stub(&mid, &query.order_by);
+    let lo_p = OrderPrefix::of_stub(&lo, &query.order_by);
+
+    assert!(topk.may_accept(&lo_p, lo.id));
+    topk.offer(hi_p, hi.id, || hi.id);
+    assert!(!topk.is_full());
+    topk.offer(mid_p, mid.id, || mid.id);
+    assert!(topk.is_full());
+
+    // Worse prefix is rejected without SHA-256 and signals early exit.
+    assert!(!topk.may_accept(&lo_p, lo.id));
+    assert!(topk.exceeds_worst_prefix(&lo_p));
+
+    // Better prefix is accepted and does not exceed worst.
+    let better = make_stub(b"better", 7, 1_000);
+    let better_p = OrderPrefix::of_stub(&better, &query.order_by);
+    assert!(topk.may_accept(&better_p, better.id));
+    assert!(!topk.exceeds_worst_prefix(&better_p));
+
+    // Exact prefix tie with worst does NOT trigger exceeds_worst_prefix, and
+    // may_accept resolves strictly by sha256(id).
+    let tie = make_stub(b"mid-tie-candidate", 5, 4_000);
+    let tie_p = OrderPrefix::of_stub(&tie, &query.order_by);
+    assert!(!topk.exceeds_worst_prefix(&tie_p));
+    let expected_accept = tie_p.with_id(tie.id) < mid_p.with_id(mid.id);
+    assert_eq!(topk.may_accept(&tie_p, tie.id), expected_accept);
+
+    // Cursor exclusion rejects <= cursor and accepts > cursor.
+    let page1 = finish_page(
+        &query,
+        vec![
+            (hi_p.with_id(hi.id), Term::Bin(hi.id.to_vec())),
+            (mid_p.with_id(mid.id), Term::Bin(mid.id.to_vec())),
+        ],
+        (&key, now),
+        2,
+    );
+    let cursor = page1
+        .get(b"page")
+        .and_then(|p| p.get(b"cursor"))
+        .cloned()
+        .ok_or("missing cursor")?;
+    let q2 = parse_fql(
+        "FROM runs WHERE partition_key = 'p0' ORDER BY priority DESC, updated_at_ms DESC LIMIT 1 CURSOR @c RETURN RECORDS (run_id)",
+        &[(b"c".to_vec(), cursor)],
+    )?;
+    let topk2 = BoundedTopK::<&'static [u8]>::new(&q2, &key, now).map_err(|f| format!("{f:?}"))?;
+    assert!(!topk2.may_accept(&hi_p, hi.id));
+    assert!(topk2.may_accept(&mid_p, mid.id));
+    assert!(topk2.may_accept(&lo_p, lo.id));
+
+    // needs_state_meta accuracy across COUNT, projected RECORDS, and full RECORDS.
+    assert!(!needs_state_meta(&parse_fql(
+        "FROM runs WHERE partition_key = 'p0' AND attribute.tier = 'gold' RETURN COUNT",
+        &[],
+    )?));
+    assert!(needs_state_meta(&parse_fql(
+        "FROM runs WHERE partition_key = 'p0' AND state_meta.completed.step = 'ship' RETURN COUNT",
+        &[],
+    )?));
+    assert!(!needs_state_meta(&parse_fql(
+        "FROM runs WHERE partition_key = 'p0' ORDER BY updated_at_ms DESC LIMIT 5 RETURN RECORDS (run_id, attributes)",
+        &[],
+    )?));
+    assert!(needs_state_meta(&parse_fql(
+        "FROM runs WHERE partition_key = 'p0' ORDER BY updated_at_ms DESC LIMIT 5 RETURN RECORDS (run_id, state_meta)",
+        &[],
+    )?));
+    assert!(needs_state_meta(&parse_fql(
+        "FROM runs WHERE partition_key = 'p0' ORDER BY updated_at_ms DESC LIMIT 5 RETURN RECORDS",
+        &[],
+    )?));
     Ok(())
 }

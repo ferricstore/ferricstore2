@@ -20,8 +20,8 @@ use super::super::create::MaxActive;
 use super::super::meta::{Attributes, StateMeta};
 use super::super::term::Term;
 use super::Query;
-use super::field::Field;
-use super::fql::{Literal, Predicate, Value};
+use super::field::{Field, Selector};
+use super::fql::{Literal, Predicate, Shape, Value};
 
 /// Where a row's `attributes` live: absent, an in-memory map, or borrowed
 /// wire `Term::Map` bytes inside a cold image.
@@ -131,6 +131,29 @@ pub fn is_stub_only_predicates(query: &Query) -> bool {
 #[must_use]
 pub fn is_stub_only_order(query: &Query) -> bool {
     query.order_by.iter().all(|(field, _)| is_stub_field(field))
+}
+
+/// Whether evaluating predicates or projecting `query` can inspect `state_meta`.
+#[must_use]
+pub fn needs_state_meta(query: &Query) -> bool {
+    if query
+        .predicates
+        .iter()
+        .any(|p| matches!(p.field(), Field::StateMeta(..)))
+    {
+        return true;
+    }
+    if query.shape == Shape::Count {
+        return false;
+    }
+    query.projection.as_deref().is_none_or(|selectors| {
+        selectors.iter().any(|s| {
+            matches!(
+                s,
+                Selector::StateMeta | Selector::Field(Field::StateMeta(..))
+            )
+        })
+    })
 }
 
 #[derive(Clone, Copy)]

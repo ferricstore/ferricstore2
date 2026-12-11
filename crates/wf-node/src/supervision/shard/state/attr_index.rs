@@ -1,23 +1,20 @@
 //! Opt-in inverted index over policy-indexed Flow attributes (`AttrIndex`).
 //!
-//! Only Flows carrying `meta.indexed_attributes` (stamped from the Flow type's
-//! `policy.indexed_attributes` at write time) populate postings. Queue Flows
-//! (`meta: None`) and types without `indexed_attributes` pay a single branch
-//! and zero allocations.
-//!
-//! Each posting list is an [`OrderedMap`] keyed by `(updated_at, sequence)`,
-//! matching [`Catalog`]'s [`Members`] layout so `FLOW.QUERY` native walks,
-//! range pruning, multi-attribute `COUNT` intersections, and `FLOW.STATS` work
-//! directly over postings for both hot and cold (on-disk) Flows without reading
-//! cold files. After [`ShardState::go_live`], restored cold stubs of
-//! policy-indexed types are rebuilt incrementally in bounded batches per shard
-//! turn while non-indexed types pay zero disk I/O.
+//! Only Flows carrying `meta.indexed_attributes` populate postings; Queue Flows
+//! (`meta: None`) pay a single branch and zero allocations. Postings use the
+//! same `(updated_at, sequence)` [`Members`] layout as [`Catalog`] so queries,
+//! multi-attribute `AND`/`IN` plans, `COUNT` intersections, and `FLOW.STATS`
+//! run over postings without reading cold files. Restored cold stubs of indexed
+//! types rebuild incrementally after [`ShardState::go_live`].
 
 mod count;
+mod plan;
 mod query;
 mod rebuild;
 #[cfg(test)]
 mod tests;
+
+pub(super) use plan::QueryPlan;
 
 use std::collections::HashSet;
 use std::sync::Arc;

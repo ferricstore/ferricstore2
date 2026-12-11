@@ -119,7 +119,7 @@ fn handshake_reply(context: &Context, negotiated: Negotiated, reply: ReplyTo) {
         port: context.info.port,
         shard_count: context.info.shard_count,
         client_id: context.client_id,
-        compact: negotiated.any(),
+        compact: negotiated.compact_flow_responses(),
         selected: &selected,
         max_response_bytes: context.info.connections.max_response_bytes,
         auth_required: context.session.auth_pending(),

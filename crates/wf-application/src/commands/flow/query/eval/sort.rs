@@ -207,6 +207,66 @@ impl<T> BoundedTopK<T> {
         })
     }
 
+    /// Whether the heap already holds `limit + 1` candidates.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.heap.len() >= self.wanted
+    }
+
+    /// Whether `prefix` is strictly worse than the current `limit + 1`-th heap
+    /// entry's prefix (so no candidate with `>= prefix` can ever enter).
+    #[must_use]
+    pub fn exceeds_worst_prefix(&self, prefix: &OrderPrefix) -> bool {
+        if self.heap.len() < self.wanted {
+            return false;
+        }
+        let Some(worst) = self.heap.peek() else {
+            return false;
+        };
+        let prefix_bytes = prefix.as_slice();
+        let worst_prefix = worst.key.prefix_slice();
+        prefix_bytes.len() == worst_prefix.len() && prefix_bytes > worst_prefix
+    }
+
+    /// Whether a candidate with precomputed `prefix` and `id` could beat the
+    /// cursor and enter the top-k heap, avoiding `Sha256(id)` unless a prefix
+    /// ties with the cursor or the heap boundary.
+    #[must_use]
+    pub fn may_accept(&self, prefix: &OrderPrefix, id: &[u8]) -> bool {
+        let prefix_bytes = prefix.as_slice();
+        let mut need_full = false;
+        if let Some(after) = &self.after {
+            let after_prefix = after.get(..prefix_bytes.len()).unwrap_or(after.as_slice());
+            if prefix_bytes < after_prefix {
+                return false;
+            }
+            need_full |= prefix_bytes == after_prefix
+                || after.len() != prefix_bytes.len().saturating_add(33);
+        }
+        let worst = (self.heap.len() >= self.wanted)
+            .then(|| self.heap.peek())
+            .flatten();
+        if let Some(worst) = worst {
+            let worst_prefix = worst.key.prefix_slice();
+            if worst_prefix.len() == prefix_bytes.len() && prefix_bytes > worst_prefix {
+                return false;
+            }
+            need_full |= worst_prefix.len() != prefix_bytes.len() || prefix_bytes == worst_prefix;
+        }
+        if !need_full {
+            return true;
+        }
+        let full = prefix.with_id(id);
+        if self
+            .after
+            .as_ref()
+            .is_some_and(|after| full.as_slice() <= after.as_slice())
+        {
+            return false;
+        }
+        worst.is_none_or(|w| full < w.key)
+    }
+
     /// Offers a candidate with precomputed `prefix` and `id`, invoking `build`
     /// ONLY if the candidate beats the cursor AND enters the top-k heap.
     pub fn offer(&mut self, prefix: OrderPrefix, id: &[u8], build: impl FnOnce() -> T) {

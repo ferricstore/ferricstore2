@@ -51,6 +51,10 @@ impl ColdCache {
         }
     }
 
+    pub(in crate::supervision::shard::state) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(in crate::supervision::shard::state) fn get(&self, loc: &Location) -> Option<Arc<Entry>> {
         self.entries.get(loc).map(|(entry, _)| Arc::clone(entry))
     }

@@ -72,11 +72,11 @@ pub(super) fn map_get<'a>(wire_map: &'a [u8], target_key: &[u8]) -> Option<&'a [
     let (count, mut tail) = read_u32(rest)?;
     for _ in 0..count {
         let (key, after_key) = read_bin(tail)?;
-        let (val_slice, next) = split_wire_term(after_key)?;
         if key == target_key {
+            let (val_slice, _) = split_wire_term(after_key)?;
             return Some(val_slice);
         }
-        tail = next;
+        tail = skip_wire_term(after_key, MAX_DEPTH)?;
     }
     None
 }

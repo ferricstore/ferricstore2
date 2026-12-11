@@ -99,7 +99,7 @@ fn compact_replies_take_elixir_s_spellings_of_true() -> TestResult {
         ]);
         assert_eq!(
             chosen(&mut client, STARTUP, &offer)?,
-            (Vec::new(), Typed::Bool(false)),
+            (vec!["ok_list_v1".to_owned()], Typed::Bool(false)),
             "{no:?}"
         );
     }

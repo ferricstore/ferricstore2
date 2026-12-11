@@ -1,12 +1,14 @@
 //! Native update-order `FLOW.QUERY` walk with monomorphized single-set
-//! traversal, stub pre-filtering, and adaptive coalesced cold batching.
+//! traversal, stub and secondary-attribute pre-filtering, in-place timestamp
+//! deduplication for multi-value `IN (...)` drivers, and adaptive cold batches.
 
 use std::iter::Peekable;
 use std::ops::Range;
 use std::sync::Arc;
 
 use wf_application::commands::flow::query::eval::{
-    NativeWalk, OrderPrefix, SmallSortKey, project_row, satisfies_row, satisfies_stub,
+    NativeWalk, OrderPrefix, SmallSortKey, needs_state_meta, project_row, satisfies_row,
+    satisfies_stub,
 };
 use wf_application::commands::flow::query::fql::Direction;
 use wf_application::commands::flow::query::{Failure, Query};
@@ -14,7 +16,8 @@ use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::Partition;
 use wf_storage::cold::Location;
 
-use super::super::super::image::project::scan_query_row;
+use super::super::super::image::project::scan_query_row_selective;
+use super::super::attr_index::QueryPlan;
 use super::super::catalog::Members;
 use super::super::records::Placed;
 use super::super::{Entry, Key, ShardState};
@@ -23,6 +26,14 @@ use super::entry_row_ref;
 const MAX_COLD_WALK_BATCH: usize = 512;
 
 type Ordered<'a> = Peekable<Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a>>;
+
+#[derive(Clone, Copy)]
+struct WalkCtx<'a> {
+    query: &'a Query,
+    plan: &'a QueryPlan<'a>,
+    has_cache: bool,
+    need_state_meta: bool,
+}
 
 fn effective_bounds(start: Option<u64>, (lo, hi): (u64, u64), direction: Direction) -> (u64, u64) {
     match (direction, start) {
@@ -39,19 +50,17 @@ fn ordered<'a>(
     direction: Direction,
 ) -> Ordered<'a> {
     let (eff_lo, eff_hi) = effective_bounds(start, bounds, direction);
-    let walked: Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a> = if eff_lo > eff_hi {
-        Box::new(std::iter::empty())
-    } else if eff_lo == 0 && eff_hi == u64::MAX {
-        match direction {
-            Direction::Asc => Box::new(members.iter()),
-            Direction::Desc => Box::new(members.iter().rev()),
-        }
-    } else {
-        let range = (eff_lo, 0_u64)..=(eff_hi, u64::MAX);
-        match direction {
-            Direction::Asc => Box::new(members.range(range)),
-            Direction::Desc => Box::new(members.range(range).rev()),
-        }
+    let range = (eff_lo, 0_u64)..=(eff_hi, u64::MAX);
+    let walked: Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a> = match (
+        eff_lo > eff_hi,
+        eff_lo == 0 && eff_hi == u64::MAX,
+        direction,
+    ) {
+        (true, _, _) => Box::new(std::iter::empty()),
+        (false, true, Direction::Asc) => Box::new(members.iter()),
+        (false, true, Direction::Desc) => Box::new(members.iter().rev()),
+        (false, false, Direction::Asc) => Box::new(members.range(range)),
+        (false, false, Direction::Desc) => Box::new(members.range(range).rev()),
     };
     walked.peekable()
 }
@@ -66,12 +75,30 @@ fn next_time(heads: &mut [Ordered<'_>], direction: Direction) -> Option<u64> {
     }
 }
 
-fn take_time<'a>(heads: &mut [Ordered<'a>], time: u64, out: &mut Vec<&'a Key>) {
+fn take_time<'a>(
+    heads: &mut [Ordered<'a>],
+    time: u64,
+    needs_dedup: bool,
+    pairs: &mut Vec<(u64, &'a Key)>,
+    out: &mut Vec<&'a Key>,
+) {
     out.clear();
+    pairs.clear();
     for head in heads {
-        while let Some((_, key)) = head.next_if(|((updated, _), _)| *updated == time) {
-            out.push(key);
+        while let Some((&(_, seq), key)) = head.next_if(|((updated, _), _)| *updated == time) {
+            if needs_dedup {
+                pairs.push((seq, key));
+            } else {
+                out.push(key);
+            }
         }
+    }
+    if needs_dedup {
+        if pairs.len() > 1 {
+            pairs.sort_unstable_by_key(|&(seq, _)| seq);
+            pairs.dedup_by_key(|&mut (seq, _)| seq);
+        }
+        out.extend(pairs.iter().map(|&(_, key)| key));
     }
 }
 
@@ -97,12 +124,11 @@ struct WalkChunk<'a> {
 
 impl WalkChunk<'_> {
     fn new(limit: usize) -> Self {
-        let initial = limit.saturating_add(1).clamp(32, 128);
         Self {
             groups: Vec::new(),
             items: Vec::new(),
             cold_locs: Vec::new(),
-            batch_target: initial,
+            batch_target: limit.saturating_add(1).clamp(32, 128),
         }
     }
 
@@ -118,8 +144,13 @@ impl WalkChunk<'_> {
     }
 }
 
-fn eval_cold_walk_image(query: &Query, walk: &NativeWalk<'_>, bytes: &[u8]) -> ColdOutcome {
-    let Ok(row) = scan_query_row(bytes) else {
+fn eval_cold_walk_image(
+    query: &Query,
+    need_state_meta: bool,
+    walk: &NativeWalk<'_>,
+    bytes: &[u8],
+) -> ColdOutcome {
+    let Ok(row) = scan_query_row_selective(bytes, need_state_meta, true) else {
         return ColdOutcome::Unreadable;
     };
     if !satisfies_row(query, &row) {
@@ -133,7 +164,7 @@ fn eval_cold_walk_image(query: &Query, walk: &NativeWalk<'_>, bytes: &[u8]) -> C
 }
 
 impl ShardState {
-    /// Answers `query` in update order, merging catalog sets by update time.
+    /// Answers `query` in update order, merging catalog/index sets by update time.
     pub(super) fn walk_native(
         &self,
         query: &Query,
@@ -145,34 +176,48 @@ impl ShardState {
         let Some(bounds) = query.updated_at_range() else {
             return Ok(walk.finish());
         };
-        let sets = self.query_sets(query, partition);
-        if let [single] = sets.as_slice() {
-            self.walk_single_set(&mut walk, query, single, bounds, direction);
+        let plan = self.query_plan(query, partition);
+        let ctx = WalkCtx {
+            query,
+            plan: &plan,
+            has_cache: !self.cold.cache.borrow().is_empty(),
+            need_state_meta: needs_state_meta(query),
+        };
+        if let [single] = plan.sets.as_slice() {
+            self.walk_single_set(&mut walk, ctx, single, bounds, direction);
             return Ok(walk.finish());
         }
-        let mut heads: Vec<Ordered<'_>> = sets
-            .into_iter()
-            .map(|members| ordered(members, walk.start(), bounds, direction))
+        let mut heads: Vec<Ordered<'_>> = plan
+            .sets
+            .iter()
+            .map(|&members| ordered(members, walk.start(), bounds, direction))
             .collect();
+        let mut pairs: Vec<(u64, &Key)> = Vec::new();
         let mut keys_buf: Vec<&Key> = Vec::new();
         let mut chunk = WalkChunk::new(query.limit.unwrap_or(1));
         while let Some(time) = next_time(&mut heads, direction) {
-            take_time(&mut heads, time, &mut keys_buf);
-            if !self.process_time_group(&mut walk, query, &keys_buf, &mut chunk) {
+            take_time(
+                &mut heads,
+                time,
+                plan.needs_dedup,
+                &mut pairs,
+                &mut keys_buf,
+            );
+            if !self.process_time_group(&mut walk, ctx, &keys_buf, &mut chunk) {
                 return Ok(walk.finish());
             }
         }
         if !chunk.is_empty() {
-            let _ = self.flush_walk_chunk(&mut walk, query, &mut chunk);
+            let _ = self.flush_walk_chunk(&mut walk, ctx, &mut chunk);
         }
         Ok(walk.finish())
     }
 
-    fn walk_single_set(
-        &self,
+    fn walk_single_set<'a>(
+        &'a self,
         walk: &mut NativeWalk<'_>,
-        query: &Query,
-        members: &Members,
+        ctx: WalkCtx<'a>,
+        members: &'a Members,
         bounds: (u64, u64),
         direction: Direction,
     ) {
@@ -180,32 +225,28 @@ impl ShardState {
         if eff_lo > eff_hi {
             return;
         }
-        if eff_lo == 0 && eff_hi == u64::MAX {
-            match direction {
-                Direction::Asc => self.walk_iter(walk, query, members.iter()),
-                Direction::Desc => self.walk_iter(walk, query, members.iter().rev()),
-            }
-        } else {
-            let range = (eff_lo, 0_u64)..=(eff_hi, u64::MAX);
-            match direction {
-                Direction::Asc => self.walk_iter(walk, query, members.range(range)),
-                Direction::Desc => self.walk_iter(walk, query, members.range(range).rev()),
-            }
+        let full = eff_lo == 0 && eff_hi == u64::MAX;
+        let range = (eff_lo, 0_u64)..=(eff_hi, u64::MAX);
+        match (full, direction) {
+            (true, Direction::Asc) => self.walk_iter(walk, ctx, members.iter()),
+            (true, Direction::Desc) => self.walk_iter(walk, ctx, members.iter().rev()),
+            (false, Direction::Asc) => self.walk_iter(walk, ctx, members.range(range)),
+            (false, Direction::Desc) => self.walk_iter(walk, ctx, members.range(range).rev()),
         }
     }
 
     fn walk_iter<'a>(
         &'a self,
         walk: &mut NativeWalk<'_>,
-        query: &Query,
+        ctx: WalkCtx<'a>,
         iter: impl Iterator<Item = (&'a (u64, u64), &'a Key)>,
     ) {
         let mut keys_buf: Vec<&'a Key> = Vec::new();
-        let mut chunk = WalkChunk::new(query.limit.unwrap_or(1));
+        let mut chunk = WalkChunk::new(ctx.query.limit.unwrap_or(1));
         let mut current_time: Option<u64> = None;
         for (&(updated, _), key) in iter {
             let changed = current_time.is_some_and(|time| time != updated);
-            if changed && !self.process_time_group(walk, query, &keys_buf, &mut chunk) {
+            if changed && !self.process_time_group(walk, ctx, &keys_buf, &mut chunk) {
                 return;
             }
             if changed {
@@ -214,11 +255,11 @@ impl ShardState {
             current_time = Some(updated);
             keys_buf.push(key);
         }
-        if !keys_buf.is_empty() && !self.process_time_group(walk, query, &keys_buf, &mut chunk) {
+        if !keys_buf.is_empty() && !self.process_time_group(walk, ctx, &keys_buf, &mut chunk) {
             return;
         }
         if !chunk.is_empty() {
-            let _ = self.flush_walk_chunk(walk, query, &mut chunk);
+            let _ = self.flush_walk_chunk(walk, ctx, &mut chunk);
         }
     }
 
@@ -231,18 +272,21 @@ impl ShardState {
         walk.finish_time()
     }
 
-    fn buffer_walk_key<'a>(&'a self, query: &Query, key: &'a Key, chunk: &mut WalkChunk<'a>) {
+    fn buffer_walk_key<'a>(&'a self, ctx: WalkCtx<'a>, key: &'a Key, chunk: &mut WalkChunk<'a>) {
         match self.records.get(key) {
             Some(Placed::Hot(_) | Placed::Warm(..)) => chunk.items.push(WalkSlot::Hot(key)),
             Some(Placed::Cold(stub)) => {
-                if let Some(srow) = self.stub_row(key, stub)
-                    && !satisfies_stub(query, &srow)
-                {
+                let stub_rejected = self
+                    .stub_row(key, stub)
+                    .is_some_and(|srow| !satisfies_stub(ctx.query, &srow));
+                if stub_rejected || !self.matches_extra_attrs(stub, ctx.plan) {
                     chunk.items.push(WalkSlot::StubRejected);
                     return;
                 }
                 let loc = stub.location();
-                if let Some(cached) = self.cold.cache.borrow().get(&loc) {
+                if ctx.has_cache
+                    && let Some(cached) = self.cold.cache.borrow().get(&loc)
+                {
                     chunk.items.push(WalkSlot::ColdCached(key, cached));
                 } else {
                     let idx = chunk.cold_locs.len();
@@ -254,13 +298,10 @@ impl ShardState {
         }
     }
 
-    /// Offers one timestamp group: zero-overhead direct path when no cold
-    /// stubs are pending, or appends into `chunk` and flushes once `batch_target`
-    /// cold images accumulate. Returns `false` once the page is full.
     fn process_time_group<'a>(
         &'a self,
         walk: &mut NativeWalk<'_>,
-        query: &Query,
+        ctx: WalkCtx<'a>,
         keys: &[&'a Key],
         chunk: &mut WalkChunk<'a>,
     ) -> bool {
@@ -269,11 +310,11 @@ impl ShardState {
         }
         let start = chunk.items.len();
         for &key in keys {
-            self.buffer_walk_key(query, key, chunk);
+            self.buffer_walk_key(ctx, key, chunk);
         }
         chunk.groups.push(start..chunk.items.len());
         if chunk.cold_locs.len() >= chunk.batch_target {
-            return self.flush_walk_chunk(walk, query, chunk);
+            return self.flush_walk_chunk(walk, ctx, chunk);
         }
         true
     }
@@ -315,7 +356,7 @@ impl ShardState {
     fn read_walk_outcomes(
         &self,
         walk: &NativeWalk<'_>,
-        query: &Query,
+        ctx: WalkCtx<'_>,
         locs: &[Location],
     ) -> Vec<ColdOutcome> {
         let mut outcomes: Vec<ColdOutcome> =
@@ -326,7 +367,7 @@ impl ShardState {
         let mut reader = self.cold.reader.borrow_mut();
         reader.read_batch_best_effort(locs, |idx, bytes| {
             if let Some(slot) = outcomes.get_mut(idx) {
-                *slot = eval_cold_walk_image(query, walk, bytes);
+                *slot = eval_cold_walk_image(ctx.query, ctx.need_state_meta, walk, bytes);
             }
         });
         outcomes
@@ -335,10 +376,10 @@ impl ShardState {
     fn flush_walk_chunk(
         &self,
         walk: &mut NativeWalk<'_>,
-        query: &Query,
+        ctx: WalkCtx<'_>,
         chunk: &mut WalkChunk<'_>,
     ) -> bool {
-        let mut outcomes = self.read_walk_outcomes(walk, query, &chunk.cold_locs);
+        let mut outcomes = self.read_walk_outcomes(walk, ctx, &chunk.cold_locs);
         let mut keep_going = true;
         for group in &chunk.groups {
             let Some(slots) = chunk.items.get(group.clone()) else {
