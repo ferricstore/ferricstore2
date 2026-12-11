@@ -9,9 +9,9 @@
 //! matching [`Catalog`]'s [`Members`] layout so `FLOW.QUERY` native walks,
 //! range pruning, multi-attribute `COUNT` intersections, and `FLOW.STATS` work
 //! directly over postings for both hot and cold (on-disk) Flows without reading
-//! cold files. On restart, [`ShardState::pack_indexes`] rebuilds postings for
-//! restored cold stubs of policy-indexed types from cold files while skipping
-//! non-indexed types with zero startup I/O.
+//! cold files. After [`ShardState::go_live`], restored cold stubs of
+//! policy-indexed types are rebuilt incrementally in bounded batches per shard
+//! turn while non-indexed types pay zero disk I/O.
 
 mod count;
 mod query;
@@ -28,6 +28,7 @@ use wf_application::commands::flow::term::Term;
 use super::catalog::Members;
 use super::{Entry, Key, Map};
 use query::encode_term_scalar;
+use rebuild::RebuildQueue;
 
 pub(super) type Set<T> = HashSet<T, foldhash::fast::RandomState>;
 type PostingBucket = (u32, u32, u32, u32); // (type_id, state_id, part_id, attr_id)
@@ -66,12 +67,12 @@ pub(super) struct AttrIndex {
     /// [`MAX_UNINDEXED_TRACKED`], bounding memory even under random keys.
     unindexed_overflow: Set<u32>,
     /// Per-type restored-cold fallback set; entries are cleared once
-    /// [`ShardState::rebuild_restored_attr_index`] rebuilds all live stubs of
-    /// that type cleanly from cold files.
+    /// [`ShardState::step_attr_rebuild`] rebuilds all live stubs of that type
+    /// cleanly from cold files.
     restored_cold_types: Set<u32>,
-    /// Restored cold stubs `(type_id, sequence, key)` awaiting rebuild in
-    /// [`ShardState::pack_indexes`].
-    pending_restore: Vec<(u32, u64, Key)>,
+    /// Restored cold stubs awaiting incremental rebuild after
+    /// [`ShardState::go_live`].
+    rebuild: RebuildQueue,
     /// Hard disable flag (used by differential reference tests).
     disabled: bool,
 }
@@ -118,12 +119,16 @@ impl AttrIndex {
     pub(super) fn record_restored_stub(&mut self, type_id: u32, sequence: u64, key: Key) {
         self.restored_cold_types.insert(type_id);
         if !self.disabled {
-            self.pending_restore.push((type_id, sequence, key));
+            self.rebuild.push(type_id, sequence, key);
         }
     }
 
-    pub(super) fn take_pending_restore(&mut self) -> Vec<(u32, u64, Key)> {
-        std::mem::take(&mut self.pending_restore)
+    pub(super) const fn has_pending_rebuild(&self) -> bool {
+        !self.rebuild.is_empty()
+    }
+
+    const fn rebuild_mut(&mut self) -> &mut RebuildQueue {
+        &mut self.rebuild
     }
 
     pub(super) fn clear_restored_cold_type(&mut self, type_id: u32) {

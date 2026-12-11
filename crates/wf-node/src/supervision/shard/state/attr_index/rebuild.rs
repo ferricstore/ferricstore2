@@ -1,12 +1,19 @@
-//! Rebuilding [`super::AttrIndex`] postings for restored cold stubs on node
-//! restart and replicated snapshot installation.
+//! Incremental rebuilding of [`super::AttrIndex`] postings for restored cold
+//! stubs after [`ShardState::go_live`].
 //!
-//! Only Flow types whose installed policy currently has non-empty
-//! `indexed_attributes` are read from cold files (coalesced via
-//! [`wf_storage::cold::ColdReader::read_batch_best_effort`]); queue and
-//! non-indexed types pay zero startup disk I/O and remain safely marked in
-//! `restored_cold_types`. If any cold image of a type fails to read or decode,
-//! that type stays in `restored_cold_types` so reads fall back cleanly.
+//! Startup (`restore_stub` + `pack_indexes`) and follower snapshot installation
+//! (`export.rs`) do zero cold reads. Once a shard is live, the shard driver
+//! advances [`ShardState::step_attr_rebuild`] by at most [`REBUILD_BATCH`]
+//! stubs per round or idle turn, using coalesced
+//! [`wf_storage::cold::ColdReader::read_batch_best_effort`] +
+//! [`scan_attributes`].
+//!
+//! Flow types whose installed policy has no `indexed_attributes` are skipped
+//! with zero disk I/O and remain safely marked in `restored_cold_types`. A type
+//! stays in `restored_cold_types` (so reads use the catalog walk) until every
+//! pending stub of that type has rebuilt cleanly; if any stub fails to read or
+//! decode, the type stays in `restored_cold_types` and its remaining pending
+//! stubs are dropped without further I/O.
 
 use wf_application::commands::flow::meta::Attributes;
 use wf_storage::cold::Location;
@@ -15,7 +22,66 @@ use super::super::super::image::project::scan_attributes;
 use super::super::records::Placed;
 use super::super::{Key, Map, ShardState};
 
-const REBUILD_BATCH: usize = 512;
+/// Maximum restored stubs inspected and read from cold files in one shard turn.
+pub(super) const REBUILD_BATCH: usize = 512;
+
+/// Per-shard incremental cold-stub rebuild queue owned by [`super::AttrIndex`].
+#[derive(Default)]
+pub(super) struct RebuildQueue {
+    /// Raw `(type_id, sequence, key)` tuples recorded by `restore_stub` before
+    /// policies are installed and the shard goes live.
+    pending: Vec<(u32, u64, Key)>,
+    /// Per-type queues for policy-indexed types, partitioned on the first live
+    /// rebuild step and drained from the back in [`REBUILD_BATCH`] slices.
+    by_type: Vec<(u32, Vec<(u64, Key)>)>,
+}
+
+struct PendingBatch {
+    type_id: u32,
+    items: Vec<(u64, Key)>,
+    finished_type: bool,
+}
+
+impl RebuildQueue {
+    pub(super) fn push(&mut self, type_id: u32, sequence: u64, key: Key) {
+        self.pending.push((type_id, sequence, key));
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.by_type.is_empty()
+    }
+
+    fn take_pending(&mut self) -> Vec<(u32, u64, Key)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn push_type(&mut self, type_id: u32, items: Vec<(u64, Key)>) {
+        self.by_type.push((type_id, items));
+    }
+
+    fn take_batch(&mut self, max_stubs: usize) -> Option<PendingBatch> {
+        let (type_id, items) = self.by_type.last_mut()?;
+        let tid = *type_id;
+        let limit = max_stubs.max(1);
+        let start = items.len().saturating_sub(limit);
+        let batch: Vec<(u64, Key)> = items.drain(start..).collect();
+        let finished_type = items.is_empty();
+        if finished_type {
+            self.by_type.pop();
+        }
+        Some(PendingBatch {
+            type_id: tid,
+            items: batch,
+            finished_type,
+        })
+    }
+
+    fn abort_type(&mut self, type_id: u32) {
+        if self.by_type.last().is_some_and(|(tid, _)| *tid == type_id) {
+            self.by_type.pop();
+        }
+    }
+}
 
 struct ColdTarget {
     key: Key,
@@ -62,6 +128,9 @@ impl ShardState {
     }
 
     fn rebuild_cold_batch(&mut self, type_id: u32, batch: &[ColdTarget]) -> bool {
+        if batch.is_empty() {
+            return true;
+        }
         let locs: Vec<Location> = batch.iter().map(|t| t.location).collect();
         let mut decoded: Vec<Option<(Attributes, Vec<String>)>> =
             (0..batch.len()).map(|_| None).collect();
@@ -90,29 +159,65 @@ impl ShardState {
         ok
     }
 
-    /// Rebuilds [`AttrIndex`] postings from cold files for restored cold stubs
-    /// of types whose installed policy indexes attributes.
-    pub(in super::super) fn rebuild_restored_attr_index(&mut self) {
-        let pending = self.attr_index.take_pending_restore();
-        if pending.is_empty() || self.attr_index.is_disabled() {
+    fn prepare_attr_rebuild(&mut self) {
+        let pending = self.attr_index.rebuild_mut().take_pending();
+        if pending.is_empty() {
             return;
         }
-        let mut by_type: Map<u32, Vec<(u64, Key)>> = Map::default();
+        let mut grouped: Map<u32, Vec<(u64, Key)>> = Map::default();
         for (type_id, seq, key) in pending {
             if self.has_indexed_policy_id(type_id) {
-                by_type.entry(type_id).or_default().push((seq, key));
+                grouped.entry(type_id).or_default().push((seq, key));
             }
         }
-        for (type_id, items) in by_type {
-            let (targets, failed) = self.collect_live_cold_targets(items);
-            let rebuilt = !failed
-                && targets
-                    .chunks(REBUILD_BATCH)
-                    .all(|chunk| self.rebuild_cold_batch(type_id, chunk));
-            if rebuilt {
-                self.attr_index.clear_restored_cold_type(type_id);
-            }
+        let mut ordered: Vec<(u32, Vec<(u64, Key)>)> = grouped.into_iter().collect();
+        // Sort descending so `pop`/`last_mut` processes lowest `type_id` first.
+        ordered.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        for (type_id, items) in ordered {
+            self.attr_index.rebuild_mut().push_type(type_id, items);
         }
-        self.cold.reader.borrow_mut().clear_scratch();
+    }
+
+    /// Whether this live shard still has pending restored cold stubs awaiting
+    /// incremental [`super::AttrIndex`] rebuild.
+    #[inline]
+    pub(crate) const fn needs_attr_rebuild(&self) -> bool {
+        self.live && !self.attr_index.is_disabled() && self.attr_index.has_pending_rebuild()
+    }
+
+    /// Rebuilds at most [`REBUILD_BATCH`] restored cold stubs; returns `true`
+    /// while more rebuild work remains.
+    pub(crate) fn step_attr_rebuild(&mut self) -> bool {
+        self.step_attr_rebuild_batch(REBUILD_BATCH)
+    }
+
+    /// Rebuilds at most `max_stubs` restored cold stubs for the next pending
+    /// policy-indexed type; returns `true` while more work remains.
+    pub(super) fn step_attr_rebuild_batch(&mut self, max_stubs: usize) -> bool {
+        if !self.needs_attr_rebuild() {
+            return false;
+        }
+        self.prepare_attr_rebuild();
+        let Some(PendingBatch {
+            type_id,
+            items,
+            finished_type,
+        }) = self.attr_index.rebuild_mut().take_batch(max_stubs)
+        else {
+            self.cold.reader.borrow_mut().clear_scratch();
+            return false;
+        };
+        let (targets, failed) = self.collect_live_cold_targets(items);
+        let ok = !failed && self.rebuild_cold_batch(type_id, &targets);
+        if !ok {
+            self.attr_index.rebuild_mut().abort_type(type_id);
+        } else if finished_type {
+            self.attr_index.clear_restored_cold_type(type_id);
+        }
+        if !self.attr_index.has_pending_rebuild() {
+            self.cold.reader.borrow_mut().clear_scratch();
+            return false;
+        }
+        true
     }
 }

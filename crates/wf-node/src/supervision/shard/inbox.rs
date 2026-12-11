@@ -135,9 +135,11 @@ impl ShardInbox {
         self.unpark();
     }
 
-    /// Takes up to `max` queued requests, or marks the thread parked.
-    fn try_take(&self, round: &mut Vec<Request>, max: usize) -> Option<RecvOutcome> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    fn take_ready(
+        guard: &mut InboxState,
+        round: &mut Vec<Request>,
+        max: usize,
+    ) -> Option<RecvOutcome> {
         if !guard.queue.is_empty() {
             guard.idle_tick = false;
             take_queue(&mut guard.queue, round, max);
@@ -150,9 +152,28 @@ impl ShardInbox {
             guard.idle_tick = false;
             return Some(RecvOutcome::IdleTick);
         }
+        None
+    }
+
+    /// Takes up to `max` queued requests, or marks the thread parked.
+    fn try_take(&self, round: &mut Vec<Request>, max: usize) -> Option<RecvOutcome> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(outcome) = Self::take_ready(&mut guard, round, max) {
+            return Some(outcome);
+        }
         guard.parked = true;
         self.parked.store(true, Ordering::Relaxed);
         None
+    }
+
+    /// Takes up to `max` queued requests without parking when idle.
+    pub(crate) fn try_recv_round(
+        &self,
+        round: &mut Vec<Request>,
+        max: usize,
+    ) -> Option<RecvOutcome> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::take_ready(&mut guard, round, max)
     }
 
     /// Receives up to `max` queued requests into `round` (swapping in O(1) when
@@ -269,6 +290,27 @@ mod tests {
                 2,
                 RecvOutcome::Disconnected
             ))
+        );
+    }
+
+    #[test]
+    fn try_recv_round_never_parks_and_observes_requests_and_close() {
+        let inbox = ShardInbox::new();
+        let sender = ShardSender::new(Arc::clone(&inbox));
+        let mut round = Vec::new();
+        assert_eq!(inbox.try_recv_round(&mut round, 16), None);
+        assert!(!inbox.parked.load(Ordering::Relaxed));
+        assert!(sender.push(dummy_request(), false).is_ok());
+        assert_eq!(
+            inbox.try_recv_round(&mut round, 16),
+            Some(RecvOutcome::Requests)
+        );
+        assert_eq!(round.len(), 1);
+        round.clear();
+        drop(sender);
+        assert_eq!(
+            inbox.try_recv_round(&mut round, 16),
+            Some(RecvOutcome::Disconnected)
         );
     }
 }

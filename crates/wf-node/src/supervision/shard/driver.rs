@@ -250,7 +250,12 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
     let mut log = RoundLog::default();
     loop {
         reset_buf(&mut round);
-        if inbox.recv_round(&mut round, MAX_REQUESTS_PER_ROUND) == RecvOutcome::Disconnected {
+        let outcome = if state.needs_attr_rebuild() {
+            inbox.try_recv_round(&mut round, MAX_REQUESTS_PER_ROUND)
+        } else {
+            Some(inbox.recv_round(&mut round, MAX_REQUESTS_PER_ROUND))
+        };
+        if outcome == Some(RecvOutcome::Disconnected) {
             break;
         }
         let taken = round.iter().fold(0_usize, |total, request| {
@@ -269,6 +274,9 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         if round.is_empty() && log.is_empty() && !state.has_credit_releases() {
             if state.needs_cool() {
                 state.cool();
+            }
+            if state.needs_attr_rebuild() {
+                state.step_attr_rebuild();
             }
             continue;
         }
@@ -331,6 +339,11 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         // move there (ADR-016), overlapping with log sync / Raft commit.
         if state.needs_cool() {
             state.cool();
+        }
+        // Incremental AttrIndex rebuild for restored cold stubs, bounded to
+        // one batch per round so live traffic is never stalled.
+        if state.needs_attr_rebuild() {
+            state.step_attr_rebuild();
         }
     }
 }
