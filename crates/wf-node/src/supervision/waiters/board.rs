@@ -84,9 +84,7 @@ impl Board {
         };
         if let Some(wake) = wake {
             self.epochs.park_leave(bucket);
-            if wake == Wake::Expired {
-                self.propagate_due_from(&parked, now);
-            }
+            self.propagate_due_from(&parked, now);
             (parked.resume)(wake);
             return;
         }
@@ -198,15 +196,16 @@ impl Board {
         let Some(entry) = self.unlink(id) else {
             return;
         };
-        if matches!(wake, Wake::Expired | Wake::Cancelled) {
-            self.propagate_due_from(&entry.parked, now);
-        }
+        self.propagate_due_from(&entry.parked, now);
         (entry.parked.resume)(wake);
     }
 
-    /// Passes an unexpired `due` timer from a departing (`Expired`/`Cancelled`)
-    /// waiter to the first compatible waiter remaining in the same `flow_type`
-    /// queue so future-scheduled Flows and expiring leases never lose wakeups.
+    /// Passes an unexpired `due` timer from any departing waiter to the first
+    /// compatible waiter remaining in the same `flow_type` queue so
+    /// future-scheduled Flows and expiring leases never lose wakeups. A
+    /// counted wake wakes only some waiters, so a retried waiter may be the
+    /// only one holding a due time; it may take another Flow and never park
+    /// again.
     fn propagate_due_from(&mut self, departing: &Parked, now: Instant) {
         let Some(at) = departing.due.filter(|&due| due > now) else {
             return;
@@ -294,9 +293,7 @@ impl Board {
         let Some(removed) = self.unlink(id) else {
             return;
         };
-        if matches!(wake, Wake::Cancelled | Wake::Expired) {
-            self.propagate_due_from(&removed.parked, now);
-        }
+        self.propagate_due_from(&removed.parked, now);
         if action == WaiterAction::WakeGuaranteed {
             *remaining = remaining.saturating_sub(1);
         }

@@ -1,6 +1,6 @@
 //! Unit tests for bucketed arrival epochs, O(1) FIFO waiter queues, counted
-//! wakeups, partition-filter budget isolation, due propagation, extraction,
-//! and [`ShardSummary`] cache-line separation.
+//! wakeups, partition-filter budget isolation, extraction, and
+//! [`ShardSummary`] cache-line separation; due propagation is in [`due`].
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -17,6 +17,8 @@ use super::model::{PartitionScope, Wake};
 use super::{
     Arrival, ArrivalPartition, BucketMask, Parked, Waiters, arrival_buckets, arrivals_for,
 };
+
+mod due;
 
 type Log = Arc<Mutex<Vec<(usize, Wake)>>>;
 
@@ -286,28 +288,6 @@ fn ten_thousand_waiters_cancel_and_wake_in_linear_time() -> Result<(), String> {
     assert_eq!(woken.len(), 5_000);
     assert!(woken.iter().all(|&(_, wake)| wake == Wake::Retry));
     assert!(started.elapsed() < Duration::from_secs(2));
-    Ok(())
-}
-
-#[test]
-fn departing_waiter_propagates_future_due_timer() -> Result<(), String> {
-    let epochs = EpochTable::new();
-    let mut board = Board::new(epochs.clone());
-    let log: Log = Arc::new(Mutex::new(Vec::new()));
-    let t0 = Instant::now();
-    let epoch = epochs.epoch_for(b"delayed");
-    let mut first = parked_entry(1, b"delayed", PartitionScope::Auto, epoch, &log);
-    first.deadline = Some(t0 + Duration::from_secs(1));
-    first.due = Some(t0 + Duration::from_secs(5));
-    board.park(first, t0);
-    let mut second = parked_entry(2, b"delayed", PartitionScope::Auto, epoch, &log);
-    second.deadline = Some(t0 + Duration::from_secs(10));
-    board.park(second, t0);
-
-    board.fire(t0 + Duration::from_secs(2));
-    assert_eq!(take_log(&log)?, vec![(1, Wake::Expired)]);
-    board.fire(t0 + Duration::from_secs(5));
-    assert_eq!(take_log(&log)?, vec![(2, Wake::Retry)]);
     Ok(())
 }
 
