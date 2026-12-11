@@ -3,13 +3,13 @@
 //! empty completions, durability across reopen, and a governed claim that
 //! takes the running credit its own completion freed.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
     BatchOutcomes, ClaimFlows, ClaimGovernance, CompleteAndClaimOutcome, CreateFlows, NewFlow,
-    PackedCompleteFlows, PackedCompleteItem, QueueService,
+    PackedCompleteFlows, PackedCompleteItem, QueueService, ServiceError,
 };
 use wf_node::composition::QueueNode;
 
@@ -325,6 +325,101 @@ fn a_governed_claim_takes_the_running_credit_its_completion_freed() -> TestResul
                     )
                 })
                 .ok_or("nothing claimed")?;
+        }
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+fn run_wall_clock_rounds(
+    node: &QueueNode,
+    barrier: &Barrier,
+    thread_idx: usize,
+    rounds: usize,
+) -> Result<(), String> {
+    let worker = format!("wc-worker-{thread_idx}");
+    barrier.wait();
+    for round in 0..rounds {
+        if (thread_idx + round).is_multiple_of(3) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut req = claim_spec(worker.as_bytes(), 2, None);
+        req.flow_type = b"wall-clock-q".to_vec();
+        let (tx, rx) = mpsc::channel();
+        QueueService::claim(
+            node,
+            req,
+            Box::new(move |res| {
+                let _sent = tx.send(res);
+            }),
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|err| format!("claim timeout: {err}"))?
+        {
+            Ok(_) | Err(ServiceError::Governance(_)) => {}
+            Err(other) => {
+                return Err(format!(
+                    "unexpected error on t={thread_idx} r={round}: {other}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_wall_clock_governed_claims_never_regress_spend_timestamp() -> TestResult {
+    let dir = directory("governed-wall-clock")?;
+    {
+        let node = Arc::new(open(&dir, 4)?);
+        let running = term_map(vec![(
+            "running",
+            term_map(vec![
+                ("limit", Term::Int(20)),
+                ("enforcement", Term::text("approximate_global")),
+            ]),
+        )]);
+        let states = term_map(vec![(
+            "queued",
+            term_map(vec![("governance", term_map(vec![("limits", running)]))]),
+        )]);
+        run_flow(
+            &node,
+            "FLOW.POLICY.SET",
+            vec![("type", Term::text("wall-clock-q")), ("states", states)],
+        )?;
+        let flows: Vec<NewFlow> = (0..100)
+            .map(|i| NewFlow {
+                id: format!("wc-{i}").into_bytes(),
+                partition: None,
+                payload: Some(b"{}".to_vec()),
+            })
+            .collect();
+        let _created = call(|reply| {
+            node.create(
+                CreateFlows {
+                    flow_type: b"wall-clock-q".to_vec(),
+                    state: b"queued".to_vec(),
+                    run_at_ms: None,
+                    priority: 0,
+                    flows,
+                },
+                reply,
+            );
+        })??;
+        let threads = 16_usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let node = Arc::clone(&node);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                run_wall_clock_rounds(&node, &barrier, t, 10)
+            }));
+        }
+        for h in handles {
+            h.join().map_err(|_| "worker thread panicked")??;
         }
     }
     std::fs::remove_dir_all(&dir)?;

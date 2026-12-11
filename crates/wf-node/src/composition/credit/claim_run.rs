@@ -57,7 +57,6 @@ pub(super) fn start(
                 router,
                 request,
                 (governed.scope, governed.shard_id),
-                now,
                 ids,
                 reply,
             );
@@ -84,11 +83,15 @@ pub(super) fn start(
     }
 }
 
-fn spend_command(governed: &Governed, amount: u64, (now, ttl): (u64, u64)) -> limit::Command {
+fn spend_command(
+    governed: &Governed,
+    amount: u64,
+    (now_ms, ttl): (Option<u64>, u64),
+) -> limit::Command {
     let fields = Fields {
         amount,
         ttl_ms: Some(ttl),
-        now_ms: Some(now),
+        now_ms,
         ..Fields::default()
     };
     limit::Command::internal(
@@ -101,7 +104,11 @@ fn spend_command(governed: &Governed, amount: u64, (now, ttl): (u64, u64)) -> li
 }
 
 fn spend_chunk(router: &Arc<Router>, cache: Cache, run: Box<GovernedRun>, chunk: u64) {
-    let command = spend_command(&run.governed, chunk, (run.now, run.request.lease_ms));
+    let command = spend_command(
+        &run.governed,
+        chunk,
+        (run.request.now_ms, run.request.lease_ms),
+    );
     let scope = run.governed.scope.clone();
     send_limit(
         router,
@@ -164,7 +171,11 @@ fn after_chunk_spend(
 }
 
 fn spend_strict(router: &Arc<Router>, run: Box<GovernedRun>) {
-    let command = spend_command(&run.governed, run.amount, (run.now, run.request.lease_ms));
+    let command = spend_command(
+        &run.governed,
+        run.amount,
+        (run.request.now_ms, run.request.lease_ms),
+    );
     let scope = run.governed.scope.clone();
     send_limit(
         router,
@@ -196,7 +207,7 @@ fn auto_lease(router: &Arc<Router>, run: Box<GovernedRun>) {
     let fields = Fields {
         amount: run.amount.max(auto.lease_size).clamp(1, MAX_CHUNK),
         ttl_ms: Some(run.request.lease_ms),
-        now_ms: Some(run.now),
+        now_ms: run.request.now_ms,
         configuration: configuration(&run.governed),
         ..Fields::default()
     };
@@ -230,7 +241,11 @@ fn after_auto_lease(run: Box<GovernedRun>, result: Result<Term, ServiceError>) {
 }
 
 fn spend_after_lease(router: &Arc<Router>, run: Box<GovernedRun>) {
-    let command = spend_command(&run.governed, run.amount, (run.now, run.request.lease_ms));
+    let command = spend_command(
+        &run.governed,
+        run.amount,
+        (run.request.now_ms, run.request.lease_ms),
+    );
     let scope = run.governed.scope.clone();
     send_limit(
         router,
@@ -275,7 +290,6 @@ fn claim_from_run(router: &Arc<Router>, run: GovernedRun, ids: Vec<Vec<u8>>) {
     let GovernedRun {
         request,
         governed,
-        now,
         reply,
         ..
     } = run;
@@ -283,7 +297,6 @@ fn claim_from_run(router: &Arc<Router>, run: GovernedRun, ids: Vec<Vec<u8>>) {
         router,
         request,
         (governed.scope, governed.shard_id),
-        now,
         ids,
         reply,
     );
@@ -293,10 +306,10 @@ fn claim_with_credits(
     router: &Arc<Router>,
     mut request: ClaimFlows,
     (scope, shard_id): (Vec<u8>, u64),
-    now: u64,
     ids: Vec<Vec<u8>>,
     reply: Reply<Vec<ClaimedFlow>>,
 ) {
+    let release_now = request.now_ms;
     request.limit = request.limit.min(ids.len());
     request.block_ms = None;
     let pool = Arc::new(CreditPool::new(scope.clone(), shard_id, ids));
@@ -311,7 +324,7 @@ fn claim_with_credits(
             if !left.is_empty()
                 && let Some(router) = weak_router.upgrade()
             {
-                release(&router, (&scope, shard_id), &left, Some(now));
+                release(&router, (&scope, shard_id), &left, release_now);
             }
             reply(claimed);
         }),
