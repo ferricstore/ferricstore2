@@ -16,7 +16,7 @@ use super::{
     set_indexed_policy,
 };
 
-const RETENTION_MS: u64 = 2_000;
+pub(super) const RETENTION_MS: u64 = 2_000;
 const TYPES: [&str; 2] = ["orders", "jobs"];
 const PARTS: [&str; 2] = ["p0", "p1"];
 const PAGES: usize = 12;
@@ -54,7 +54,7 @@ fn attributes(n: u64) -> Vec<(&'static str, Term)> {
 
 /// Flows `from..to`: types and partitions alternate; a third finish, a
 /// third stay claimed and the rest stay queued.
-fn write_flows(shard: &mut ShardState, (from, to): (u64, u64)) -> TestResult {
+pub(super) fn write_flows(shard: &mut ShardState, (from, to): (u64, u64)) -> TestResult {
     for n in from..to {
         let flow_type = TYPES[usize::try_from(n % 2).unwrap_or(0)];
         let part = Partition::parse(PARTS[usize::try_from(n / 2 % 2).unwrap_or(0)].as_bytes());
@@ -71,7 +71,7 @@ fn write_flows(shard: &mut ShardState, (from, to): (u64, u64)) -> TestResult {
 }
 
 /// The first stage: `orders` writes `tier` before its policy indexes it.
-fn start(reference: bool) -> TestResult<ShardState> {
+pub(super) fn start(reference: bool) -> TestResult<ShardState> {
     let mut shard = live_shard(RETENTION_MS)?;
     if reference {
         shard.attr_index.mark_restored_cold();
@@ -154,7 +154,10 @@ fn wheres() -> Vec<&'static str> {
         " AND attribute.score = 30 AND type = 'orders'",
         " AND attribute.score = 10 AND attribute.region = 'us'",
         " AND attribute.region = 'eu' AND attribute.tier = 'silver'",
+        " AND attribute.region = 'eu' AND attribute.region = 'us'",
         " AND attribute.region IN ('eu')",
+        " AND attribute.region IN ('eu', 'us')",
+        " AND attribute.region IN ('eu', 'us') AND attribute.score = 0",
         " AND attribute.missing = 'x'",
         " AND attribute.region = 'eu' AND type IN ('jobs', 'orders', 'other')",
     ]
@@ -273,7 +276,7 @@ fn compare(indexed: &ShardState, reference: &ShardState, now: u64) -> TestResult
     Ok(served)
 }
 
-fn compare_at(
+pub(super) fn compare_at(
     indexed: &ShardState,
     reference: &ShardState,
     times: &[u64],
@@ -286,7 +289,7 @@ fn compare_at(
     Ok(served)
 }
 
-fn cold_flows(shard: &ShardState) -> usize {
+pub(super) fn cold_flows(shard: &ShardState) -> usize {
     shard
         .records
         .keys()

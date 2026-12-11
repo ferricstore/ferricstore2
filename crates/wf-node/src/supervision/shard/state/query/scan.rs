@@ -19,7 +19,7 @@ use super::super::records::Placed;
 use super::super::{Key, ShardState};
 use super::entry_row_ref;
 
-const COLD_SCAN_BATCH: usize = 512;
+const COLD_SCAN_BATCH: usize = 1024;
 
 fn offer_matching_row(query: &Query, row: &RowRef<'_>, topk: &mut BoundedTopK<Term>) {
     if !satisfies_row(query, row) {

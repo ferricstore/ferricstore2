@@ -72,13 +72,12 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
             .map(|(chunk, _)| chunk.clone())
     }
 
-    #[cfg(test)]
-    fn get(&self, key: &K) -> Option<&V> {
+    pub(super) fn get(&self, key: &K) -> Option<&V> {
         if self.tail.front().is_some_and(|(first, _)| first <= key) {
             let at = self.tail.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
             return self.tail.get(at).map(|(_, value)| value);
         }
-        let chunk = self.chunks.get(&self.chunk_of(key)?)?;
+        let (_, chunk) = self.chunks.range(..=key).next_back()?;
         let at = chunk.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
         chunk.get(at).map(|(_, value)| value)
     }

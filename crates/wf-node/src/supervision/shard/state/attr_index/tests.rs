@@ -3,6 +3,7 @@
 //! list-valued, pre-policy, and snapshot-restored Flows.
 
 mod differential;
+mod restart;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -40,10 +41,17 @@ fn open_cold_store(prefix: &str) -> TestResult<Arc<ColdStore>> {
     ColdStore::open(&dir).map_err(|error| format!("{error:?}").into())
 }
 
+fn shard_with_store(retention_ms: u64, store: Arc<ColdStore>) -> TestResult<ShardState> {
+    let queue = Arc::new(ColdQueue::spawn(&store).map_err(|error| format!("{error:?}"))?);
+    Ok(ShardState::new(
+        retention_ms,
+        (store, queue, (64 * 1024, Duration::ZERO)),
+    ))
+}
+
 fn live_shard(retention_ms: u64) -> TestResult<ShardState> {
     let store = open_cold_store("wf-attr-index")?;
-    let queue = Arc::new(ColdQueue::spawn(&store).map_err(|error| format!("{error:?}"))?);
-    let mut shard = ShardState::new(retention_ms, (store, queue, (64 * 1024, Duration::ZERO)));
+    let mut shard = shard_with_store(retention_ms, store)?;
     shard.go_live();
     Ok(shard)
 }

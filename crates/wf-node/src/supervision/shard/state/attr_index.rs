@@ -7,30 +7,32 @@
 //!
 //! Each posting list is an [`OrderedMap`] keyed by `(updated_at, sequence)`,
 //! matching [`Catalog`]'s [`Members`] layout so `FLOW.QUERY` native walks,
-//! range pruning, and O(states) `COUNT` / `FLOW.STATS` work directly over
-//! postings for both hot and cold (on-disk) Flows without reading cold files.
+//! range pruning, multi-attribute `COUNT` intersections, and `FLOW.STATS` work
+//! directly over postings for both hot and cold (on-disk) Flows without reading
+//! cold files. On restart, [`ShardState::pack_indexes`] rebuilds postings for
+//! restored cold stubs of policy-indexed types from cold files while skipping
+//! non-indexed types with zero startup I/O.
 
+mod count;
 mod query;
+mod rebuild;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use wf_application::commands::flow::query::fql::Literal;
+use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::flow::term::Term;
 
 use super::catalog::Members;
 use super::{Entry, Key, Map};
+use query::encode_term_scalar;
 
-type Set<T> = HashSet<T, foldhash::fast::RandomState>;
+pub(super) type Set<T> = HashSet<T, foldhash::fast::RandomState>;
 type PostingBucket = (u32, u32, u32, u32); // (type_id, state_id, part_id, attr_id)
 type ValueBuckets = Map<Arc<[u8]>, Vec<(u32, u32)>>;
 
-const TAG_BIN: u8 = 1;
-const TAG_INT: u8 = 2;
-const TAG_BOOL: u8 = 3;
-const TAG_FLOAT: u8 = 4;
 const MAX_UNINDEXED_TRACKED: usize = 1024;
 
 struct EntryPosting {
@@ -63,53 +65,15 @@ pub(super) struct AttrIndex {
     /// Types whose distinct unindexed attribute names exceeded
     /// [`MAX_UNINDEXED_TRACKED`], bounding memory even under random keys.
     unindexed_overflow: Set<u32>,
-    /// Set if any cold stub was restored from a snapshot without its image;
-    /// falls back cleanly to standard catalog + cold scans.
-    restored_cold: bool,
-}
-
-fn encode_bin(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len().saturating_add(1));
-    out.push(TAG_BIN);
-    out.extend_from_slice(bytes);
-    out
-}
-
-fn encode_int(n: i64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9);
-    out.push(TAG_INT);
-    out.extend_from_slice(&n.to_be_bytes());
-    out
-}
-
-fn encode_float(val: f64) -> Option<Vec<u8>> {
-    if val.is_nan() {
-        return None;
-    }
-    let normalized = if val == 0.0 { 0.0_f64 } else { val };
-    let mut out = Vec::with_capacity(9);
-    out.push(TAG_FLOAT);
-    out.extend_from_slice(&normalized.to_bits().to_be_bytes());
-    Some(out)
-}
-
-pub(super) fn encode_term_scalar(term: &Term) -> Option<Vec<u8>> {
-    match term {
-        Term::Bin(bytes) => Some(encode_bin(bytes)),
-        Term::Int(n) => Some(encode_int(*n)),
-        Term::Bool(flag) => Some(vec![TAG_BOOL, u8::from(*flag)]),
-        Term::Float(val) => encode_float(*val),
-        Term::Nil | Term::List(_) | Term::Map(_) => None,
-    }
-}
-
-pub(super) fn encode_literal_scalar(lit: &Literal) -> Option<Vec<u8>> {
-    match lit {
-        Literal::Keyword(bytes) => Some(encode_bin(bytes)),
-        Literal::Integer(n) => Some(encode_int(*n)),
-        Literal::Boolean(flag) => Some(vec![TAG_BOOL, u8::from(*flag)]),
-        Literal::Float(val) => encode_float(*val),
-    }
+    /// Per-type restored-cold fallback set; entries are cleared once
+    /// [`ShardState::rebuild_restored_attr_index`] rebuilds all live stubs of
+    /// that type cleanly from cold files.
+    restored_cold_types: Set<u32>,
+    /// Restored cold stubs `(type_id, sequence, key)` awaiting rebuild in
+    /// [`ShardState::pack_indexes`].
+    pending_restore: Vec<(u32, u64, Key)>,
+    /// Hard disable flag (used by differential reference tests).
+    disabled: bool,
 }
 
 fn held_items(term: &Term) -> &[Term] {
@@ -133,12 +97,37 @@ fn add_value_buckets<'a>(
 }
 
 impl AttrIndex {
-    pub(super) const fn restored_cold(&self) -> bool {
-        self.restored_cold
+    pub(super) const fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
+    #[cfg(test)]
+    pub(super) fn restored_cold(&self) -> bool {
+        self.disabled || !self.restored_cold_types.is_empty()
+    }
+
+    #[cfg(test)]
     pub(super) fn mark_restored_cold(&mut self) {
-        self.restored_cold = true;
+        self.disabled = true;
+    }
+
+    pub(super) fn is_type_restored_cold(&self, type_id: u32) -> bool {
+        self.disabled || self.restored_cold_types.contains(&type_id)
+    }
+
+    pub(super) fn record_restored_stub(&mut self, type_id: u32, sequence: u64, key: Key) {
+        self.restored_cold_types.insert(type_id);
+        if !self.disabled {
+            self.pending_restore.push((type_id, sequence, key));
+        }
+    }
+
+    pub(super) fn take_pending_restore(&mut self) -> Vec<(u32, u64, Key)> {
+        std::mem::take(&mut self.pending_restore)
+    }
+
+    pub(super) fn clear_restored_cold_type(&mut self, type_id: u32) {
+        self.restored_cold_types.remove(&type_id);
     }
 
     pub(super) fn attr_id(&self, name: &str) -> Option<u32> {
@@ -146,9 +135,9 @@ impl AttrIndex {
     }
 
     /// Whether every Flow of `type_id` holding `name` is guaranteed to be
-    /// indexed here (no restored cold stubs and no unindexed write of `name`).
+    /// indexed here (no un-rebuilt cold stubs and no unindexed write of `name`).
     pub(super) fn is_complete(&self, type_id: u32, name: &str) -> bool {
-        if self.restored_cold || self.unindexed_overflow.contains(&type_id) {
+        if self.is_type_restored_cold(type_id) || self.unindexed_overflow.contains(&type_id) {
             return false;
         }
         !self
@@ -227,7 +216,13 @@ impl AttrIndex {
         if meta.attributes.is_empty() {
             return;
         }
-        self.insert_with_meta(key, entry, meta);
+        self.insert_attributes(
+            key,
+            (entry.type_id, entry.state_id, entry.part_id),
+            (entry.record.updated_at().get(), entry.sequence),
+            &meta.attributes,
+            meta.indexed_attributes.as_slice(),
+        );
     }
 
     fn index_attribute(
@@ -259,36 +254,41 @@ impl AttrIndex {
         }
     }
 
-    fn insert_with_meta(
+    /// Indexes `attributes` stamped with `indexed` for a live entry or a
+    /// restored cold stub.
+    pub(super) fn insert_attributes(
         &mut self,
         key: &Key,
-        entry: &Entry,
-        meta: &wf_application::commands::flow::record::FlowMeta,
+        (type_id, state_id, part_id): (u32, u32, u32),
+        slot: (u64, u64),
+        attributes: &Attributes,
+        indexed: &[String],
     ) {
-        let indexed = meta.indexed_attributes.as_slice();
-        for name in meta.attributes.keys() {
+        if attributes.is_empty() {
+            return;
+        }
+        for name in attributes.keys() {
             if !indexed.iter().any(|allowed| allowed == name) {
-                self.record_unindexed(entry.type_id, name);
+                self.record_unindexed(type_id, name);
             }
         }
         if indexed.is_empty() {
             return;
         }
-        let slot = (entry.record.updated_at().get(), entry.sequence);
         let mut recorded: Vec<EntryPosting> = Vec::new();
         for name in indexed {
-            let Some(raw) = meta.attributes.get(name) else {
+            let Some(raw) = attributes.get(name) else {
                 continue;
             };
             let Some(attr_id) = self.intern_attr(name) else {
-                self.record_unindexed(entry.type_id, name);
+                self.record_unindexed(type_id, name);
                 continue;
             };
-            let bucket = (entry.type_id, entry.state_id, entry.part_id, attr_id);
+            let bucket = (type_id, state_id, part_id, attr_id);
             self.index_attribute(bucket, slot, key, raw, &mut recorded);
         }
         if !recorded.is_empty() {
-            self.by_seq.insert(entry.sequence, recorded);
+            self.by_seq.insert(slot.1, recorded);
         }
     }
 

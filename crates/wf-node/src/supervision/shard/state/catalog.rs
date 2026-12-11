@@ -275,6 +275,7 @@ impl ShardState {
     /// Fills the chunks of the removal schedule and the catalog's sets,
     /// which a restore added to out of order (ADR-026).
     pub(crate) fn pack_indexes(&mut self) {
+        self.rebuild_restored_attr_index();
         self.expiries.pack();
         self.catalog.pack();
         self.attr_index.pack();

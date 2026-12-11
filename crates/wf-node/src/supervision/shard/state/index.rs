@@ -183,6 +183,7 @@ impl ShardState {
             self.token_scratch.clear();
             self.token_scratch.shrink_to_fit();
         }
+        self.cold.reader.borrow_mut().clear_scratch();
         self.partitions
             .keep_only(self.catalog.keys().map(|&(_, _, part)| part));
     }

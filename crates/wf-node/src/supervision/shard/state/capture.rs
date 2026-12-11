@@ -119,7 +119,8 @@ impl ShardState {
             &key,
             (image.updated_at, sequence),
         );
-        self.attr_index.mark_restored_cold();
+        self.attr_index
+            .record_restored_stub(stub.flow_type, sequence, key.clone());
         self.expiries.insert((image.removal, sequence), key.clone());
         self.cold_store().hold(image.location.file, 1);
         // Restored from a stub file (ADR-021); a replicated member's

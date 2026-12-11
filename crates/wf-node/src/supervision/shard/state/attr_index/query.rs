@@ -1,20 +1,74 @@
-//! `FLOW.STATS` and `FLOW.QUERY` fast paths backed by [`super::AttrIndex`].
+//! `FLOW.STATS`, scalar encoding, and `FLOW.QUERY` candidate narrowing backed
+//! by [`super::AttrIndex`].
 
 use wf_application::commands::flow::info::{Kind, Read, Scope, StateFilter, Tally};
 use wf_application::commands::flow::query::Query;
-use wf_application::commands::flow::query::answer;
 use wf_application::commands::flow::query::field::Field;
-use wf_application::commands::flow::query::fql::{Literal, Predicate, Shape, Value};
+use wf_application::commands::flow::query::fql::{Literal, Predicate, Value};
 use wf_application::commands::flow::term::Term;
-use wf_application::commands::queue::Partition;
 
 use super::super::ShardState;
 use super::super::catalog::Members;
 use super::super::cold::names::is_terminal_id;
 use super::super::records::Placed;
-use super::{encode_literal_scalar, encode_term_scalar};
 
-fn is_catalog_predicate(predicate: &Predicate) -> bool {
+const TAG_BIN: u8 = 1;
+const TAG_INT: u8 = 2;
+const TAG_BOOL: u8 = 3;
+const TAG_FLOAT: u8 = 4;
+
+/// A bound equality or `IN` predicate on `Field::Attribute(name)` encoded into
+/// deduplicated canonical posting value bytes.
+pub(super) struct AttrFilter<'a> {
+    pub(super) name: &'a str,
+    pub(super) values: Vec<Vec<u8>>,
+}
+
+fn encode_bin(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len().saturating_add(1));
+    out.push(TAG_BIN);
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn encode_int(n: i64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(TAG_INT);
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+fn encode_float(val: f64) -> Option<Vec<u8>> {
+    if val.is_nan() {
+        return None;
+    }
+    let normalized = if val == 0.0 { 0.0_f64 } else { val };
+    let mut out = Vec::with_capacity(9);
+    out.push(TAG_FLOAT);
+    out.extend_from_slice(&normalized.to_bits().to_be_bytes());
+    Some(out)
+}
+
+pub(super) fn encode_term_scalar(term: &Term) -> Option<Vec<u8>> {
+    match term {
+        Term::Bin(bytes) => Some(encode_bin(bytes)),
+        Term::Int(n) => Some(encode_int(*n)),
+        Term::Bool(flag) => Some(vec![TAG_BOOL, u8::from(*flag)]),
+        Term::Float(val) => encode_float(*val),
+        Term::Nil | Term::List(_) | Term::Map(_) => None,
+    }
+}
+
+pub(super) fn encode_literal_scalar(lit: &Literal) -> Option<Vec<u8>> {
+    match lit {
+        Literal::Keyword(bytes) => Some(encode_bin(bytes)),
+        Literal::Integer(n) => Some(encode_int(*n)),
+        Literal::Boolean(flag) => Some(vec![TAG_BOOL, u8::from(*flag)]),
+        Literal::Float(val) => encode_float(*val),
+    }
+}
+
+pub(super) fn is_catalog_predicate(predicate: &Predicate) -> bool {
     match predicate {
         Predicate::Eq(
             Field::PartitionKey | Field::Type | Field::State,
@@ -24,6 +78,38 @@ fn is_catalog_predicate(predicate: &Predicate) -> bool {
             .iter()
             .all(|value| matches!(value, Value::Literal(Literal::Keyword(_)))),
         _ => false,
+    }
+}
+
+/// Extracts an `Eq` or `In` attribute filter with deduplicated canonical scalar
+/// values. Returns `None` for non-attribute predicates or non-literal values.
+pub(super) fn extract_attr_filter(predicate: &Predicate) -> Option<AttrFilter<'_>> {
+    match predicate {
+        Predicate::Eq(Field::Attribute(name), Value::Literal(lit)) => {
+            let values = encode_literal_scalar(lit).into_iter().collect();
+            Some(AttrFilter {
+                name: name.as_str(),
+                values,
+            })
+        }
+        Predicate::In(Field::Attribute(name), raw_values) => {
+            let mut values: Vec<Vec<u8>> = Vec::with_capacity(raw_values.len());
+            for raw in raw_values {
+                let Value::Literal(lit) = raw else {
+                    return None;
+                };
+                if let Some(encoded) = encode_literal_scalar(lit)
+                    && !values.contains(&encoded)
+                {
+                    values.push(encoded);
+                }
+            }
+            Some(AttrFilter {
+                name: name.as_str(),
+                values,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -104,7 +190,7 @@ impl ShardState {
         total
     }
 
-    /// Fast O(states) `FLOW.STATS` for a single scalar attribute filter when
+    /// Fast `O(states)` `FLOW.STATS` for a single scalar attribute filter when
     /// [`AttrIndex`] is authoritative for the requested state filter.
     pub(in super::super) fn tally_indexed_stats(
         &self,
@@ -125,7 +211,7 @@ impl ShardState {
         let val_wire = encode_term_scalar(expected)?;
         let wanted_state_id = match state {
             StateFilter::Any => {
-                if self.attr_index.restored_cold() {
+                if self.attr_index.is_type_restored_cold(type_id) {
                     return None;
                 }
                 None
@@ -164,7 +250,7 @@ impl ShardState {
         Some(Tally::Candidates(vec![(total, total)]))
     }
 
-    fn candidate_type_ids(&self, query: &Query, target_part: u32) -> Vec<u32> {
+    pub(super) fn candidate_type_ids(&self, query: &Query, target_part: u32) -> Vec<u32> {
         if let Some(wanted_types) = query.only(&Field::Type) {
             return wanted_types
                 .into_iter()
@@ -180,7 +266,7 @@ impl ShardState {
         type_ids
     }
 
-    fn push_type_sets<'a>(
+    pub(super) fn push_type_sets<'a>(
         &'a self,
         (type_id, target_part, attr_id): (u32, u32, u32),
         state_ids: Option<&[u32]>,
@@ -209,14 +295,14 @@ impl ShardState {
         }
     }
 
-    fn indexed_sets_for(
+    pub(super) fn indexed_sets_for(
         &self,
         query: &Query,
         target_part: u32,
         attr_name: &str,
         val_wire: &[u8],
     ) -> Option<Vec<&Members>> {
-        if self.attr_index.restored_cold() {
+        if self.attr_index.is_disabled() {
             return None;
         }
         let type_ids = self.candidate_type_ids(query, target_part);
@@ -250,25 +336,37 @@ impl ShardState {
         Some(sets)
     }
 
+    fn is_empty_attr_complete(&self, query: &Query, target_part: u32, name: &str) -> bool {
+        self.candidate_type_ids(query, target_part)
+            .iter()
+            .all(|&tid| self.attr_index.is_complete(tid, name))
+    }
+
     /// Narrows `query_sets` to the smallest complete policy-indexed attribute
-    /// posting list(s) matching an `Eq(Field::Attribute, Literal)` predicate.
+    /// posting list(s) matching an `Eq` or single-value `In` attribute filter.
     pub(in super::super) fn attr_query_sets(
         &self,
         query: &Query,
         target_part: u32,
     ) -> Option<Vec<&Members>> {
-        if self.attr_index.restored_cold() {
+        if self.attr_index.is_disabled() {
             return None;
         }
         let mut best: Option<(usize, Vec<&Members>)> = None;
         for predicate in &query.predicates {
-            let Predicate::Eq(Field::Attribute(name), Value::Literal(lit)) = predicate else {
+            let Some(filter) = extract_attr_filter(predicate) else {
                 continue;
             };
-            let Some(val_wire) = encode_literal_scalar(lit) else {
+            if filter.values.is_empty()
+                && self.is_empty_attr_complete(query, target_part, filter.name)
+            {
+                return Some(Vec::new());
+            }
+            let [val_wire] = filter.values.as_slice() else {
                 continue;
             };
-            let Some(sets) = self.indexed_sets_for(query, target_part, name, &val_wire) else {
+            let Some(sets) = self.indexed_sets_for(query, target_part, filter.name, val_wire)
+            else {
                 continue;
             };
             let total: usize = sets
@@ -282,65 +380,5 @@ impl ShardState {
             }
         }
         best.map(|(_, sets)| sets)
-    }
-
-    /// O(states) `FLOW.QUERY COUNT` when every predicate is catalog +
-    /// optional `updated_at_ms` + one complete indexed `Eq` attribute.
-    pub(in super::super) fn fast_count_indexed(
-        &self,
-        query: &Query,
-        partition: &Partition,
-    ) -> Option<Term> {
-        if query.shape != Shape::Count || query.cursor.is_some() {
-            return None;
-        }
-        if query
-            .only(&Field::PartitionKey)
-            .is_none_or(|keys| keys.len() != 1)
-        {
-            return None;
-        }
-        let mut attr_eq: Option<(&str, &Literal)> = None;
-        let mut has_updated = false;
-        for predicate in &query.predicates {
-            if is_catalog_predicate(predicate) {
-                continue;
-            }
-            if predicate.field() == &Field::UpdatedAtMs {
-                has_updated = true;
-                continue;
-            }
-            if let Predicate::Eq(Field::Attribute(name), Value::Literal(lit)) = predicate
-                && attr_eq.is_none()
-            {
-                attr_eq = Some((name.as_str(), lit));
-                continue;
-            }
-            return None;
-        }
-        let (attr_name, lit) = attr_eq?;
-        let val_wire = encode_literal_scalar(lit)?;
-        let Some(target_part) = self.partitions.lookup(partition) else {
-            return Some(answer::count_with_usage(query, 0, 0));
-        };
-        let sets = self.indexed_sets_for(query, target_part, attr_name, &val_wire)?;
-        if !has_updated {
-            let total = sets
-                .into_iter()
-                .fold(0_usize, |acc, members| acc.saturating_add(members.len()));
-            return Some(answer::count_with_usage(query, total, total));
-        }
-        let Some((lo, hi)) = query.updated_at_range() else {
-            return Some(answer::count_with_usage(query, 0, 0));
-        };
-        let mut matched = 0_usize;
-        let mut scanned = 0_usize;
-        for members in sets {
-            for ((updated, _), _) in members.range((lo, 0)..=(hi, u64::MAX)) {
-                scanned = scanned.saturating_add(1);
-                matched = matched.saturating_add(usize::from(query.matches_updated_at(*updated)));
-            }
-        }
-        Some(answer::count_with_usage(query, matched, scanned))
     }
 }

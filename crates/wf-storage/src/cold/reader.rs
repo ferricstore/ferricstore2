@@ -15,8 +15,12 @@ mod tests;
 
 /// Largest single-record `pread` issued directly without a split header read.
 const SINGLE_READ_MAX: usize = 4 * 1024 * 1024;
-/// Maximum scratch buffer retained between calls on a [`ColdReader`].
-const SCRATCH_RETAIN_MAX: usize = 256 * 1024;
+/// Maximum scratch buffer retained between calls on a [`ColdReader`] (matches
+/// [`BATCH_RUN_BYTES`] so consecutive coalesced batch scans reuse one buffer
+/// without repeated `mmap`/`munmap` and zero-fill).
+const SCRATCH_RETAIN_MAX: usize = 1024 * 1024;
+/// Maximum sorted-index scratch entries retained between batch calls.
+const SORTED_RETAIN_MAX: usize = 4096;
 /// Maximum coalesced span for one batch `pread` (1 MiB).
 const BATCH_RUN_BYTES: u64 = 1024 * 1024;
 /// Maximum inter-record gap bridged into one coalesced `pread` (32 KiB).
@@ -46,20 +50,27 @@ fn record_end(location: &Location) -> Result<u64, ColdError> {
         .ok_or(ColdError::Corrupt)
 }
 
+fn ensure_scratch_mut(scratch: &mut Vec<u8>, len: usize) -> Result<&mut [u8], ColdError> {
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    scratch.get_mut(..len).ok_or(ColdError::Corrupt)
+}
+
 fn read_single_into(
     reader: &File,
     location: Location,
     scratch: &mut Vec<u8>,
-) -> Result<(), ColdError> {
+) -> Result<usize, ColdError> {
     let length = usize::try_from(location.length).map_err(|_| ColdError::Corrupt)?;
     if length <= SINGLE_READ_MAX {
         let total = usize::try_from(HEADER_BYTES)
             .ok()
             .and_then(|header| header.checked_add(length))
             .ok_or(ColdError::Corrupt)?;
-        scratch.resize(total, 0);
-        match reader.read_exact_at(scratch, location.offset) {
-            Ok(()) => return Ok(()),
+        let buf = ensure_scratch_mut(scratch, total)?;
+        match reader.read_exact_at(buf, location.offset) {
+            Ok(()) => return Ok(total),
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
             Err(error) => return Err(ColdError::Io(error)),
         }
@@ -74,24 +85,25 @@ fn read_single_into(
         .ok()
         .and_then(|h| h.checked_add(length))
         .ok_or(ColdError::Corrupt)?;
-    scratch.resize(total, 0);
-    if let Some(prefix) = scratch.get_mut(..8) {
+    let buf = ensure_scratch_mut(scratch, total)?;
+    if let Some(prefix) = buf.get_mut(..8) {
         prefix.copy_from_slice(&header);
     }
     let start = location
         .offset
         .checked_add(HEADER_BYTES)
         .ok_or(ColdError::Corrupt)?;
-    let body = scratch.get_mut(8..total).ok_or(ColdError::Corrupt)?;
+    let body = buf.get_mut(8..total).ok_or(ColdError::Corrupt)?;
     reader.read_exact_at(body, start)?;
-    Ok(())
+    Ok(total)
 }
 
 /// Reads one record into a fresh `Vec<u8>`, used by [`ColdStore::read`].
 pub(super) fn read_owned(reader: &File, location: Location) -> Result<Vec<u8>, ColdError> {
     let mut buf = Vec::new();
-    read_single_into(reader, location, &mut buf)?;
-    let _ = verify_slice(&buf, location.length)?;
+    let total = read_single_into(reader, location, &mut buf)?;
+    let _ = verify_slice(buf.get(..total).ok_or(ColdError::Corrupt)?, location.length)?;
+    buf.truncate(total);
     buf.drain(..8);
     Ok(buf)
 }
@@ -126,6 +138,7 @@ pub struct ColdReader {
     files: HashMap<u64, Arc<File>>,
     epoch: u64,
     scratch: Vec<u8>,
+    sorted: Vec<(usize, Location)>,
 }
 
 impl ColdReader {
@@ -138,7 +151,14 @@ impl ColdReader {
             files: HashMap::new(),
             epoch,
             scratch: Vec::new(),
+            sorted: Vec::new(),
         }
+    }
+
+    /// Releases retained scratch buffers (called during idle/snapshot pruning).
+    pub fn clear_scratch(&mut self) {
+        self.scratch = Vec::new();
+        self.sorted = Vec::new();
     }
 
     fn file(&mut self, file: u64) -> io::Result<Arc<File>> {
@@ -164,6 +184,21 @@ impl ColdReader {
         }
     }
 
+    fn take_sorted(&mut self, locations: &[Location]) -> Vec<(usize, Location)> {
+        let mut sorted = std::mem::take(&mut self.sorted);
+        sorted.clear();
+        sorted.extend(locations.iter().copied().enumerate());
+        sorted.sort_unstable_by_key(|(_, loc)| (loc.file, loc.offset, loc.length));
+        sorted
+    }
+
+    fn restore_sorted(&mut self, mut sorted: Vec<(usize, Location)>) {
+        sorted.clear();
+        if sorted.capacity() <= SORTED_RETAIN_MAX {
+            self.sorted = sorted;
+        }
+    }
+
     /// Reads the image at `location` into the reused scratch buffer, verifies
     /// its length and CRC32, and passes the borrowed slice to `visit`.
     ///
@@ -175,8 +210,9 @@ impl ColdReader {
         visit: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, ColdError> {
         let file = self.file(location.file)?;
-        read_single_into(&file, location, &mut self.scratch)?;
-        let image = verify_slice(&self.scratch, location.length)?;
+        let total = read_single_into(&file, location, &mut self.scratch)?;
+        let raw = self.scratch.get(..total).ok_or(ColdError::Corrupt)?;
+        let image = verify_slice(raw, location.length)?;
         let out = visit(image);
         self.trim_scratch();
         Ok(out)
@@ -200,9 +236,18 @@ impl ColdReader {
         if let [single] = locations {
             return self.read_with(*single, |image| each(0, image));
         }
-        let mut sorted: Vec<(usize, Location)> = locations.iter().copied().enumerate().collect();
-        sorted.sort_unstable_by_key(|(_, loc)| (loc.file, loc.offset, loc.length));
-        let mut rest = sorted.as_slice();
+        let sorted = self.take_sorted(locations);
+        let result = self.read_sorted_batch(&sorted, &mut each);
+        self.restore_sorted(sorted);
+        self.trim_scratch();
+        result
+    }
+
+    fn read_sorted_batch(
+        &mut self,
+        mut rest: &[(usize, Location)],
+        each: &mut impl FnMut(usize, &[u8]),
+    ) -> Result<(), ColdError> {
         while let Some((_, first)) = rest.first() {
             let (count, end) = next_batch_run(rest)?;
             let span = end
@@ -210,13 +255,12 @@ impl ColdReader {
                 .and_then(|len| usize::try_from(len).ok())
                 .ok_or(ColdError::Corrupt)?;
             let file = self.file(first.file)?;
-            self.scratch.resize(span, 0);
-            file.read_exact_at(&mut self.scratch, first.offset)?;
+            let buf = ensure_scratch_mut(&mut self.scratch, span)?;
+            file.read_exact_at(buf, first.offset)?;
             let (run, after) = rest.split_at_checked(count).ok_or(ColdError::Corrupt)?;
-            dispatch_run(&self.scratch, first.offset, run, &mut each)?;
+            dispatch_run(buf, first.offset, run, each)?;
             rest = after;
         }
-        self.trim_scratch();
         Ok(())
     }
 
@@ -235,8 +279,7 @@ impl ColdReader {
             drop(self.read_with(*single, |image| each(0, image)));
             return;
         }
-        let mut sorted: Vec<(usize, Location)> = locations.iter().copied().enumerate().collect();
-        sorted.sort_unstable_by_key(|(_, loc)| (loc.file, loc.offset, loc.length));
+        let sorted = self.take_sorted(locations);
         let mut rest = sorted.as_slice();
         while let Some((_, first)) = rest.first() {
             let Ok((count, end)) = next_batch_run(rest) else {
@@ -255,13 +298,16 @@ impl ColdReader {
             let Ok(file) = self.file(first.file) else {
                 continue;
             };
-            self.scratch.resize(span, 0);
-            if file.read_exact_at(&mut self.scratch, first.offset).is_err() {
+            let Ok(buf) = ensure_scratch_mut(&mut self.scratch, span) else {
+                continue;
+            };
+            if file.read_exact_at(buf, first.offset).is_err() {
                 self.fallback_read_run(run, &mut each);
                 continue;
             }
-            dispatch_run_best_effort(&self.scratch, first.offset, run, &mut each);
+            dispatch_run_best_effort(buf, first.offset, run, &mut each);
         }
+        self.restore_sorted(sorted);
         self.trim_scratch();
     }
 
