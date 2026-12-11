@@ -317,3 +317,23 @@ fn compact_value_mget_request_decodes_directly_over_tcp() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn compact_value_mget_refuses_a_negative_limit_as_the_typed_request_does() -> TestResult {
+    let running = serving_service(Arc::new(CompactService))?;
+    let mut client = Client::connect(&running)?;
+    let mut body = vec![0x9D];
+    body.extend_from_slice(&(-1_i64).to_be_bytes());
+    body.extend_from_slice(&1_u32.to_be_bytes());
+    body.extend_from_slice(&2_u32.to_be_bytes());
+    body.extend_from_slice(b"r1");
+    let compact = client.call(VALUE_MGET, 1, FLAG_CUSTOM_PAYLOAD, &body)?;
+    let typed_body = encode(&map(&[
+        ("refs", Typed::List(vec![bin("r1")])),
+        ("max_bytes", Typed::Int(-1)),
+    ]))?;
+    let typed = client.call(VALUE_MGET, 2, 0, &typed_body)?;
+    assert_eq!(compact.body, typed.body);
+    assert_ne!(reply(&typed.body)?.0, 0);
+    Ok(())
+}

@@ -61,7 +61,15 @@ fn record_field_bit(key: &[u8]) -> Option<usize> {
     })
 }
 
+/// Whether `term` is a map of exactly `len` entries: a key the codec has no
+/// slot for would otherwise be dropped, so such a reply stays typed (as the
+/// Elixir `ResultCodec` refuses it).
+fn map_of(term: &Term, len: usize) -> Option<()> {
+    matches!(term, Term::Map(entries) if entries.len() == len).then_some(())
+}
+
 fn quality_codes(quality: &Term) -> Option<[u8; 4]> {
+    map_of(quality, 4)?;
     let exactness = match quality.get(b"exactness")? {
         Term::Bin(b) if b == b"authoritative" => 0,
         Term::Bin(b) if b == b"projected_exact" => 1,
@@ -98,6 +106,7 @@ fn non_neg_u64(term: &Term) -> Option<u64> {
 }
 
 fn usage_values(usage: &Term) -> Option<[u64; 11]> {
+    map_of(usage, USAGE_KEYS.len())?;
     let mut values = [0_u64; 11];
     for (slot, key) in values.iter_mut().zip(USAGE_KEYS) {
         *slot = non_neg_u64(usage.get(key)?)?;
@@ -123,6 +132,7 @@ fn usage_values(usage: &Term) -> Option<[u64; 11]> {
 }
 
 fn encode_page(page: &Term, out: &mut Vec<u8>) -> Option<()> {
+    map_of(page, 2)?;
     let has_more = match page.get(b"has_more")? {
         Term::Bool(flag) => *flag,
         _ => return None,
@@ -200,6 +210,7 @@ fn encode_count_shape(term: &Term, usage: &[u64; 11], out: &mut Vec<u8>) -> Opti
         return None;
     }
     let result = term.get(b"result")?;
+    map_of(result, 2)?;
     if result.get(b"kind") != Some(&Term::Bin(b"count".to_vec())) {
         return None;
     }
@@ -225,9 +236,11 @@ pub(crate) fn encode_compact_query_result(
     ) else {
         return Ok(false);
     };
-    let kind: u8 = if term.get(b"records").is_some() {
+    // A page has version, records, page, quality and usage; a count has
+    // version, result, quality and usage.
+    let kind: u8 = if term.get(b"records").is_some() && map_of(term, 5).is_some() {
         0
-    } else if term.get(b"result").is_some() {
+    } else if term.get(b"result").is_some() && map_of(term, 4).is_some() {
         1
     } else {
         return Ok(false);

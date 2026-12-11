@@ -2,6 +2,8 @@
 //! [`AttrIndex`] across hot, in-place-claimed, cold-demoted, expired,
 //! list-valued, pre-policy, and snapshot-restored Flows.
 
+mod differential;
+
 use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -8,6 +8,8 @@ mod handshake;
 mod push;
 mod query_compact;
 mod record_compact;
+#[cfg(test)]
+mod tests;
 mod topology;
 
 use std::fmt;

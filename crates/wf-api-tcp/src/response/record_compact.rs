@@ -63,7 +63,8 @@ fn field_id(key: &[u8]) -> u8 {
 
 /// Attempts to encode `term` as a `flow_record_v1` (`0x84`) reply body
 /// (including the 2-byte `STATUS_OK` prefix). Returns `Ok(false)` (leaving
-/// `out` untouched) when `term` is not a `Term::Map` (e.g. `Term::Nil`).
+/// `out` untouched) when `term` is not a Flow record map with its `id`,
+/// `type` and `state` (e.g. `Term::Nil`), as the Elixir encoder does.
 pub(crate) fn encode_compact_flow_record(
     term: &Term,
     out: &mut Vec<u8>,
@@ -71,6 +72,10 @@ pub(crate) fn encode_compact_flow_record(
     let Term::Map(entries) = term else {
         return Ok(false);
     };
+    let has = |name: &[u8]| entries.iter().any(|(key, _)| key.as_slice() == name);
+    if !(has(b"id") && has(b"type") && has(b"state")) {
+        return Ok(false);
+    }
     let count = u32::try_from(entries.len()).map_err(|_| ReplyTooLong)?;
     let saved_len = out.len();
     out.extend_from_slice(&STATUS_OK.to_be_bytes());
