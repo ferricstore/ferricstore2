@@ -76,6 +76,31 @@ pub(crate) fn install(running: &Running, installed: &Installed) {
     running.has_rules.store(!held.is_empty(), Ordering::Release);
 }
 
+/// Joins matching state rules in a single pass with zero heap allocation:
+/// returns `(min_limit, min_lease_size, any_strict)`.
+fn join_rules(
+    rules: &[(Vec<u8>, RunningLimit)],
+    states: &[Vec<u8>],
+    amount: u64,
+) -> Option<(u64, u64, bool)> {
+    let mut joined: Option<(u64, u64, bool)> = None;
+    for (state, rule) in rules {
+        if !states.is_empty() && !states.contains(state) {
+            continue;
+        }
+        let rule_lease = rule.lease_size.unwrap_or(amount);
+        joined = Some(match joined {
+            Some((limit, lease_size, strict)) => (
+                limit.min(rule.limit),
+                lease_size.min(rule_lease),
+                strict || rule.strict,
+            ),
+            None => (rule.limit, rule_lease, rule.strict),
+        });
+    }
+    joined
+}
+
 /// How the type's policy governs `request`: the claimed states' rules
 /// joined (the lowest limit and lease size, strict if any rule is), or
 /// `None` when no claimed state has one.
@@ -83,24 +108,21 @@ pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -
     if !running.has_rules.load(Ordering::Acquire) {
         return None;
     }
-    let held = running
-        .policies
-        .read()
-        .unwrap_or_else(PoisonError::into_inner);
-    let policy = held.get(&request.flow_type)?;
     let amount = u64::try_from(request.limit).unwrap_or(u64::MAX);
-    let rules: Vec<&RunningLimit> = policy
-        .rules
-        .iter()
-        .filter(|(state, _)| request.states.is_empty() || request.states.contains(state))
-        .map(|(_, rule)| rule)
-        .collect();
-    let limit = rules.iter().map(|rule| rule.limit).min()?;
-    let lease_size = rules
-        .iter()
-        .map(|rule| rule.lease_size.unwrap_or(amount))
-        .min()
-        .unwrap_or(amount);
+    let (limit, lease_size, strict, config_version) = {
+        let held = running
+            .policies
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let policy = held.get(&request.flow_type)?;
+        let (limit, lease_size, strict) = join_rules(&policy.rules, &request.states, amount)?;
+        (
+            limit,
+            lease_size,
+            strict,
+            (policy.generation > 0).then_some(policy.generation),
+        )
+    };
     let scope = running_scope(&request.flow_type);
     // Elixir hashes the worker with `phash2`; this node with its routing
     // slot, so the lease shard id may differ.
@@ -108,11 +130,11 @@ pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -
     Some(Governed {
         scope,
         shard_id: u64::try_from(slot.checked_rem(shards.max(1)).unwrap_or(0)).unwrap_or(0),
-        strict: rules.iter().any(|rule| rule.strict),
+        strict,
         auto: Some(AutoLease {
             lease_size,
             limit,
-            config_version: (policy.generation > 0).then_some(policy.generation),
+            config_version,
         }),
     })
 }

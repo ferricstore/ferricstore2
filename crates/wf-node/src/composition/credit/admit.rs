@@ -1,6 +1,6 @@
 //! Starting a governed claim: the explicit options checked as
 //! `optional_governance_limit/8` checks them, or the type's running-limit
-//! rules, then the claim queued for the schedule thread.
+//! rules, then dispatched asynchronously via shard callbacks.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use wf_application::commands::queue::{
 use super::super::QueueNode;
 use super::super::claim;
 use super::super::router::Router;
-use super::{Governed, run, running};
+use super::{Governed, claim_run, running};
 use crate::supervision::scheduler::Job;
 
 fn wall_ms() -> u64 {
@@ -22,45 +22,50 @@ fn wall_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Runs a governed or record-returning claim using `router`, `cache`, and
-/// `schedule_jobs` without needing a reference to `QueueNode`.
+fn pack_reply(reply: Reply<PackedClaimedFlows>) -> Reply<Vec<ClaimedFlow>> {
+    Box::new(move |result| {
+        reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
+    })
+}
+
+/// Runs a governed or record-returning claim using `router` and `cache`
+/// without needing a reference to `QueueNode`.
 pub(in crate::composition) fn governed_claim_packed_with(
     router: &Arc<Router>,
     cache: &super::Cache,
-    schedule_jobs: Option<&std::sync::mpsc::Sender<Job>>,
+    _schedule_jobs: Option<&std::sync::mpsc::Sender<Job>>,
     request: ClaimFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
-    if request.records.is_none()
-        && !request.governance.given
-        && running::governed(&router.running, &request, router.shards.len()).is_none()
-    {
-        return claim::start_packed(router, request, reply);
+    if !request.governance.given {
+        return match running::governed(&router.running, &request, router.shards.len()) {
+            Some(governed) => {
+                claim_run::start(
+                    router,
+                    request,
+                    governed,
+                    cache,
+                    wall_ms(),
+                    pack_reply(reply),
+                );
+            }
+            None if request.records.is_none() => claim::start_packed(router, request, reply),
+            None => claim::start(router, request, None, pack_reply(reply)),
+        };
     }
-    governed_claim_with(
-        router,
-        cache,
-        schedule_jobs,
-        request,
-        Box::new(move |result| {
-            reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
-        }),
-    );
+    governed_claim_with(router, cache, request, pack_reply(reply));
 }
 
 fn governed_claim_with(
     router: &Arc<Router>,
     cache: &super::Cache,
-    schedule_jobs: Option<&std::sync::mpsc::Sender<Job>>,
     request: ClaimFlows,
     reply: Reply<Vec<ClaimedFlow>>,
 ) {
     let shards = router.shards.len();
     if !request.governance.given {
         return match running::governed(&router.running, &request, shards) {
-            Some(governed) => {
-                governed_job_with(router, cache, schedule_jobs, request, governed, reply);
-            }
+            Some(governed) => claim_run::start(router, request, governed, cache, wall_ms(), reply),
             None => claim::start(router, request, None, reply),
         };
     }
@@ -85,33 +90,7 @@ fn governed_claim_with(
             )));
         }
     };
-    governed_job_with(router, cache, schedule_jobs, request, governed, reply);
-}
-
-fn governed_job_with(
-    router: &Arc<Router>,
-    cache: &super::Cache,
-    schedule_jobs: Option<&std::sync::mpsc::Sender<Job>>,
-    request: ClaimFlows,
-    governed: Governed,
-    reply: Reply<Vec<ClaimedFlow>>,
-) {
-    let cache = Arc::clone(cache);
-    let router = Arc::downgrade(router);
-    let job: Job = Box::new(move || {
-        let result = router
-            .upgrade()
-            .map_or(Err(ServiceError::Unavailable), |router| {
-                run(&router, request, &governed, &cache, wall_ms())
-            });
-        reply(result);
-    });
-    let Some(jobs) = schedule_jobs else {
-        return job();
-    };
-    if let Err(returned) = jobs.send(job) {
-        (returned.0)();
-    }
+    claim_run::start(router, request, governed, cache, wall_ms(), reply);
 }
 
 impl QueueNode {
@@ -133,20 +112,14 @@ impl QueueNode {
         );
     }
 
-    /// Runs a claim naming a limit on the schedule thread, after checking
-    /// its options as `optional_governance_limit/8` does.
+    /// Runs a claim naming a limit asynchronously, after checking its options
+    /// as `optional_governance_limit/8` does.
     pub(in crate::composition) fn governed_claim(
         &self,
         router: &Arc<Router>,
         request: ClaimFlows,
         reply: Reply<Vec<ClaimedFlow>>,
     ) {
-        governed_claim_with(
-            router,
-            &self.credit_cache,
-            self.schedule_jobs.as_ref(),
-            request,
-            reply,
-        );
+        governed_claim_with(router, &self.credit_cache, request, reply);
     }
 }
