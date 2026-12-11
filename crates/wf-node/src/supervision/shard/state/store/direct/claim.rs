@@ -9,6 +9,7 @@ use wf_domain::workflow::{self, DirectClaim, Outcome};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
 
+use super::super::super::attr_index::AttrIndex;
 use super::super::super::catalog::{Catalog, catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_RUNNING;
 use super::super::super::index::{QueueCounters, queue_insert_in, queue_remove_in};
@@ -49,6 +50,7 @@ struct ClaimIndexes<'a> {
     queues: &'a mut Map<QueueKey, Due>,
     counters: QueueCounters<'a>,
     catalog: &'a mut Catalog,
+    attr_index: &'a mut AttrIndex,
 }
 
 fn claim_entry_in_place<R>(
@@ -114,12 +116,16 @@ fn claim_entry_in_place<R>(
             slot_id,
         );
     }
+    let new_updated = entry.record.updated_at().get();
     catalog_insert_in(
         indexes.catalog,
         (entry.type_id, STATE_RUNNING, entry.part_id),
         key,
-        (entry.record.updated_at().get(), entry.sequence),
+        (new_updated, entry.sequence),
     );
+    indexes
+        .attr_index
+        .move_entry(entry.sequence, old_updated, STATE_RUNNING, new_updated, key);
     Ok(Some(on_changed(
         key,
         entry.record.fence().get(),
@@ -175,6 +181,7 @@ impl ShardState {
                     leased_by_bucket: &mut self.leased_by_bucket,
                 },
                 catalog: &mut self.catalog,
+                attr_index: &mut self.attr_index,
             },
             DirectClaim {
                 id: &key.1,
@@ -227,6 +234,7 @@ impl ShardState {
                     leased_by_bucket: &mut self.leased_by_bucket,
                 },
                 catalog: &mut self.catalog,
+                attr_index: &mut self.attr_index,
             },
             DirectClaim {
                 id: args.id,

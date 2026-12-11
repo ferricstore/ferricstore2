@@ -6,6 +6,8 @@ mod complete_claim;
 mod encode;
 mod handshake;
 mod push;
+mod query_compact;
+mod record_compact;
 mod topology;
 
 use std::fmt;
@@ -320,4 +322,22 @@ pub(crate) fn compact_push_terminated_into(
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     push::encode_push_terminated(subscription_id, error, out)
+}
+
+/// Attempts to encode a `FLOW.QUERY` reply using `flow_query_result_v1`
+/// (`0xA0`); returns `Ok(false)` when typed `Term` encoding should be used.
+pub(crate) fn compact_query_result_into(
+    term: &Term,
+    out: &mut Vec<u8>,
+) -> Result<bool, ReplyTooLong> {
+    query_compact::encode_compact_query_result(term, out)
+}
+
+/// Attempts to encode a `FLOW.GET` reply using `flow_record_v1` (`0x84`);
+/// returns `Ok(false)` when `term` is `Term::Nil` or non-map.
+pub(crate) fn compact_flow_record_into(
+    term: &Term,
+    out: &mut Vec<u8>,
+) -> Result<bool, ReplyTooLong> {
+    record_compact::encode_compact_flow_record(term, out)
 }

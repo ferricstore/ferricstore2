@@ -7,12 +7,13 @@ use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
 
 use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
-use crate::request::{self, RequestError, Startup};
-use crate::response::{self, COMPACT_CODECS, Handshake, STATUS_ERROR};
+use crate::request::{self, RequestError};
+use crate::response::{self, Handshake, STATUS_ERROR};
 
 use super::ServerInfo;
 use super::connection::ReplyTo;
 use super::deadline::{self, Late};
+pub(super) use super::negotiated::Negotiated;
 use super::{cluster, complete_claim, exec, generic, pipeline, push, translate};
 
 /// What every request of a connection shares.
@@ -86,64 +87,6 @@ fn refused(refusal: Refusal) -> ServiceError {
     }
 }
 
-/// Compact reply codecs the client accepted in `STARTUP`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Negotiated(u8);
-
-impl Negotiated {
-    const CLAIM_JOBS: u8 = 1 << 0;
-    const COMPLETE_AND_CLAIM: u8 = 1 << 1;
-    const PUSH_BATCH: u8 = 1 << 2;
-    const OK_LIST: u8 = 1 << 3;
-
-    pub(super) const fn claim_jobs(self) -> bool {
-        self.0 & Self::CLAIM_JOBS != 0
-    }
-
-    pub(super) const fn ok_list(self) -> bool {
-        self.0 & Self::OK_LIST != 0
-    }
-
-    const fn has(self, bit: u8) -> bool {
-        self.0 & bit != 0
-    }
-
-    fn from_startup(startup: &Startup) -> Self {
-        let wants = |name: &str| {
-            startup.compact_flow_responses
-                && startup.codecs.iter().any(|codec| codec == name.as_bytes())
-        };
-        let mut bits = 0_u8;
-        if wants("flow_claim_jobs_v1") {
-            bits |= Self::CLAIM_JOBS;
-        }
-        if wants("flow_complete_and_claim_v1") {
-            bits |= Self::COMPLETE_AND_CLAIM;
-        }
-        if wants("flow_push_batch_v1") {
-            bits |= Self::PUSH_BATCH;
-        }
-        if wants("ok_list_v1") {
-            bits |= Self::OK_LIST;
-        }
-        Self(bits)
-    }
-
-    fn selected(self) -> Vec<&'static str> {
-        COMPACT_CODECS
-            .iter()
-            .map(|(name, _)| *name)
-            .filter(|name| match *name {
-                "flow_claim_jobs_v1" => self.has(Self::CLAIM_JOBS),
-                "flow_complete_and_claim_v1" => self.has(Self::COMPLETE_AND_CLAIM),
-                "flow_push_batch_v1" => self.has(Self::PUSH_BATCH),
-                "ok_list_v1" => self.has(Self::OK_LIST),
-                _ => false,
-            })
-            .collect()
-    }
-}
-
 /// Whether the connection continues after a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Next {
@@ -176,7 +119,7 @@ fn handshake_reply(context: &Context, negotiated: Negotiated, reply: ReplyTo) {
         port: context.info.port,
         shard_count: context.info.shard_count,
         client_id: context.client_id,
-        compact: negotiated.0 != 0,
+        compact: negotiated.any(),
         selected: &selected,
         max_response_bytes: context.info.connections.max_response_bytes,
         auth_required: context.session.auth_pending(),
@@ -354,7 +297,9 @@ pub(super) fn handle(
         Some(Opcode::FlowCreateMany) => {
             translate::create_many(context, *negotiated, header, body, reply);
         }
-        Some(Opcode::Flow(name)) => generic::flow(context, name, header.flags, body, reply),
+        Some(Opcode::Flow(name)) => {
+            generic::flow(context, *negotiated, name, header.flags, body, reply);
+        }
         Some(Opcode::FlowClaimDue) if header.flags & FLAG_CUSTOM_PAYLOAD == 0 => {
             generic::claim(context, "FLOW.CLAIM_DUE", body, reply);
         }
@@ -366,7 +311,14 @@ pub(super) fn handle(
         Some(Opcode::CommandExec) => exec::exec(context, body, reply),
         Some(Opcode::Cluster(name)) => cluster::frame(context, name, body, reply),
         Some(Opcode::FlowCompleteMany) if header.flags & FLAG_CUSTOM_PAYLOAD == 0 => {
-            generic::flow(context, "FLOW.COMPLETE_MANY", header.flags, body, reply);
+            generic::flow(
+                context,
+                *negotiated,
+                "FLOW.COMPLETE_MANY",
+                header.flags,
+                body,
+                reply,
+            );
         }
         Some(Opcode::FlowCompleteMany) => {
             translate::complete_many(context, *negotiated, header, body, reply);

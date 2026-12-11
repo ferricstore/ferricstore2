@@ -137,6 +137,7 @@ fn startup_selects_only_the_compact_codecs_this_server_writes() -> TestResult {
     let codecs = [
         "flow_claim_jobs_v1",
         "flow_query_result_v1",
+        "flow_record_v1",
         "ok_list_v1",
         "pipeline_v1",
     ];
@@ -146,7 +147,12 @@ fn startup_selects_only_the_compact_codecs_this_server_writes() -> TestResult {
     assert_eq!(at(codecs, &["compact_flow_responses"])?, &Typed::Bool(true));
     assert_eq!(
         texts(at(codecs, &["selected_compact"])?)?,
-        ["flow_claim_jobs_v1", "ok_list_v1"]
+        [
+            "flow_claim_jobs_v1",
+            "flow_query_result_v1",
+            "flow_record_v1",
+            "ok_list_v1",
+        ]
     );
     let (status, pong) = reply(&client.call(PING, 0, 0, &encode(&map(&[]))?)?.body)?;
     assert_eq!((status, pong), (0, bin("PONG")));

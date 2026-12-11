@@ -2,8 +2,9 @@
 //! `native/codec_test.exs` (rest-of-suite audit).
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::record::DEFAULT_PAYLOAD_MAX_BYTES;
 
-use super::many_options;
+use super::{compact_value_mget, many_options};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -228,4 +229,38 @@ fn unknown_tags_and_leftover_bytes_are_refused() {
         ),
         invalid("FLOW.VALUE.MGET")
     );
+}
+
+#[test]
+fn direct_compact_value_mget_decodes_and_validates_bounds() -> TestResult {
+    let make = |limit: i64| {
+        body(&[
+            &[0x9D],
+            &limit.to_be_bytes(),
+            &2_u32.to_be_bytes(),
+            &bin("ref-a"),
+            &bin("ref-b"),
+        ])
+    };
+    let explicit = compact_value_mget(&make(128))?;
+    assert_eq!(explicit.refs, vec![b"ref-a".to_vec(), b"ref-b".to_vec()]);
+    assert_eq!(explicit.max_bytes, 128);
+
+    let defaulted = compact_value_mget(&make(i64::MIN))?;
+    assert_eq!(defaulted.refs, vec![b"ref-a".to_vec(), b"ref-b".to_vec()]);
+    assert_eq!(defaulted.max_bytes, DEFAULT_PAYLOAD_MAX_BYTES);
+
+    let zero = compact_value_mget(&make(0))?;
+    assert_eq!(zero.max_bytes, 0);
+
+    let neg = compact_value_mget(&make(-5)).map_err(|err| err.message().to_owned());
+    assert_eq!(
+        neg,
+        Err("ERR flow max_bytes must be a non-negative integer".to_owned())
+    );
+    let mut trailing = make(64);
+    trailing.push(0);
+    assert!(compact_value_mget(&trailing).is_err());
+    assert!(compact_value_mget(&[0x9E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    Ok(())
 }

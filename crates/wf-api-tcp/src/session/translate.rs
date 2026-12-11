@@ -19,6 +19,7 @@ use crate::response;
 
 use super::connection::ReplyTo;
 use super::dispatch::{Context, Negotiated, refuse};
+use super::generic;
 
 /// Most Flows one claim may return, as the handshake declares.
 const MAX_CLAIM: usize = 10_000;
@@ -50,25 +51,27 @@ fn send_all_ok(reply: ReplyTo, count: usize, single_ok: bool, compact: bool) {
     }
 }
 
+fn send_outcomes(reply: ReplyTo, outcomes: &[ItemOutcome]) {
+    reply.send_with_cap(
+        0,
+        outcomes.len().saturating_mul(16).saturating_add(7),
+        |out| response::queue_outcomes_into(outcomes, out),
+    );
+}
+
 fn batch_reply(
     reply: ReplyTo,
     result: Result<Vec<ItemOutcome>, ServiceError>,
     single_ok: bool,
     compact: bool,
 ) {
-    let outcomes = match result {
-        Ok(outcomes) => outcomes,
-        Err(error) => return super::generic::failed(reply, &error),
-    };
-    if outcomes.iter().all(Result::is_ok) {
-        send_all_ok(reply, outcomes.len(), single_ok, compact);
-        return;
+    match result {
+        Ok(outcomes) if outcomes.iter().all(Result::is_ok) => {
+            send_all_ok(reply, outcomes.len(), single_ok, compact);
+        }
+        Ok(outcomes) => send_outcomes(reply, &outcomes),
+        Err(error) => generic::failed(reply, &error),
     }
-    reply.send_with_cap(
-        0,
-        outcomes.len().saturating_mul(16).saturating_add(7),
-        |out| response::queue_outcomes_into(&outcomes, out),
-    );
 }
 
 fn batch_reply_fast(
@@ -79,14 +82,8 @@ fn batch_reply_fast(
 ) {
     match result {
         Ok(BatchOutcomes::AllOk(count)) => send_all_ok(reply, count, single_ok, compact),
-        Ok(BatchOutcomes::Items(outcomes)) => {
-            reply.send_with_cap(
-                0,
-                outcomes.len().saturating_mul(16).saturating_add(7),
-                |out| response::queue_outcomes_into(&outcomes, out),
-            );
-        }
-        Err(error) => super::generic::failed(reply, &error),
+        Ok(BatchOutcomes::Items(outcomes)) => send_outcomes(reply, &outcomes),
+        Err(error) => generic::failed(reply, &error),
     }
 }
 
@@ -105,7 +102,14 @@ pub(super) fn create_many(
     let parsed = match request::create_many(body) {
         Ok(parsed) if parsed.independent => parsed,
         _ => {
-            return super::generic::flow(context, "FLOW.CREATE_MANY", header.flags, body, reply);
+            return generic::flow(
+                context,
+                negotiated,
+                "FLOW.CREATE_MANY",
+                header.flags,
+                body,
+                reply,
+            );
         }
     };
     let shape = priority(parsed.priority).and_then(|priority| {
@@ -164,7 +168,7 @@ fn submit_create_many(
     reply: ReplyTo,
 ) {
     if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::created(&request)) {
-        return super::generic::failed(reply, &refusal);
+        return generic::failed(reply, &refusal);
     }
     context.service.create(
         request,
@@ -190,7 +194,7 @@ pub(super) fn prepare_create_many_batch(
             if let Err(refusal) =
                 context.check_keys("FLOW.CREATE_MANY", || keys::created_packed(&request))
             {
-                super::generic::failed(reply, &refusal);
+                generic::failed(reply, &refusal);
                 return None;
             }
             let compact = negotiated.ok_list();
@@ -205,13 +209,13 @@ pub(super) fn prepare_create_many_batch(
             let batch = match flow::create_many::from_compact(batch) {
                 Ok(batch) => batch,
                 Err(error) => {
-                    super::generic::failed(reply, &error);
+                    generic::failed(reply, &error);
                     return None;
                 }
             };
             let command = FlowCommand::CreateMany(Box::new(batch));
             if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::flow(&command)) {
-                super::generic::failed(reply, &refusal);
+                generic::failed(reply, &refusal);
                 return None;
             }
             if !ops.is_empty() {
@@ -220,8 +224,8 @@ pub(super) fn prepare_create_many_batch(
             context.service.execute(
                 command,
                 Box::new(move |result| match result {
-                    Ok(term) => super::generic::send(reply, &term),
-                    Err(error) => super::generic::failed(reply, &error),
+                    Ok(term) => generic::send(reply, &term),
+                    Err(error) => generic::failed(reply, &error),
                 }),
             );
             None
@@ -241,40 +245,33 @@ fn claim_reply(
 ) {
     let flows = match result {
         Ok(flows) => flows,
-        Err(error) => return super::generic::failed(reply, &error),
+        Err(error) => return generic::failed(reply, &error),
     };
+    let item_bytes = if compact { 28 } else { 38 };
     let cap = flows
         .data
         .len()
-        .saturating_add(
-            flows
-                .items
-                .len()
-                .saturating_mul(if compact { 28 } else { 38 }),
-        )
+        .saturating_add(flows.items.len().saturating_mul(item_bytes))
         .saturating_add(16);
-    if compact {
-        reply.send_with_cap(FLAG_CUSTOM_PAYLOAD, cap, |out| {
+    let flags = if compact { FLAG_CUSTOM_PAYLOAD } else { 0 };
+    reply.send_with_cap(flags, cap, |out| {
+        if compact {
             response::compact_claim_packed_into(&flows, shape, out)
-        });
-    } else {
-        reply.send_with_cap(0, cap, |out| {
+        } else {
             response::typed_claim_packed_into(&flows, shape, out)
-        });
-    }
+        }
+    });
 }
 
 pub(super) fn build_claim_request(
     context: &Context,
     parsed: request::ClaimDue,
 ) -> Result<(ClaimFlows, ClaimShape), String> {
-    let Some(ratio) = u8::try_from(parsed.reclaim_ratio)
+    let ratio = u8::try_from(parsed.reclaim_ratio)
         .ok()
         .filter(|ratio| *ratio <= 100)
-    else {
-        return Err("ERR flow reclaim_ratio must be an integer between 0 and 100".to_owned());
-    };
-    let Ok(block_ms) = parsed
+        .ok_or_else(|| "ERR flow reclaim_ratio must be an integer between 0 and 100".to_owned())?;
+    let block_ms = parsed
         .block_ms
         .map(|ms| {
             u64::try_from(ms)
@@ -283,9 +280,7 @@ pub(super) fn build_claim_request(
                 .ok_or(())
         })
         .transpose()
-    else {
-        return Err("ERR flow block_ms exceeds maximum 4294967295".to_owned());
-    };
+        .map_err(|()| "ERR flow block_ms exceeds maximum 4294967295".to_owned())?;
     let limit = usize::try_from(parsed.limit)
         .ok()
         .filter(|limit| (1..=MAX_CLAIM).contains(limit));
@@ -339,7 +334,7 @@ pub(super) fn claim_due(
         Err(message) => return refuse(reply, &message),
     };
     if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&request)) {
-        return super::generic::failed(reply, &refusal);
+        return generic::failed(reply, &refusal);
     }
     let compact = negotiated.claim_jobs();
     context.service.claim_due_packed(
@@ -371,7 +366,7 @@ pub(super) fn prepare_complete_many_batch(
     if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || {
         keys::completed_packed(&completions)
     }) {
-        super::generic::failed(reply, &refusal);
+        generic::failed(reply, &refusal);
         return None;
     }
     let single_ok = ok_on_success || !independent;

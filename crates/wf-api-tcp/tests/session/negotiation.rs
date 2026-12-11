@@ -46,17 +46,28 @@ fn hello_negotiates_compact_replies_as_startup_does() -> TestResult {
         ("compact_flow_responses", Typed::Bool(true)),
         (
             "compact_response_codecs",
-            codecs(&["flow_claim_jobs_v1", "flow_query_result_v1", "ok_list_v1"]),
+            codecs(&[
+                "flow_claim_jobs_v1",
+                "flow_query_result_v1",
+                "flow_record_v1",
+                "ok_list_v1",
+                "kv_get_v1",
+            ]),
         ),
     ]);
-    let both = vec!["flow_claim_jobs_v1".to_owned(), "ok_list_v1".to_owned()];
+    let selected = vec![
+        "flow_claim_jobs_v1".to_owned(),
+        "flow_query_result_v1".to_owned(),
+        "flow_record_v1".to_owned(),
+        "ok_list_v1".to_owned(),
+    ];
     assert_eq!(
         chosen(&mut client, HELLO, &offer)?,
-        (both.clone(), Typed::Bool(true))
+        (selected.clone(), Typed::Bool(true))
     );
     assert_eq!(
         chosen(&mut client, OPTIONS, &map(&[]))?,
-        (both, Typed::Bool(true))
+        (selected, Typed::Bool(true))
     );
     // A HELLO that asks for nothing turns compact replies off again.
     assert_eq!(

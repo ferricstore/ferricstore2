@@ -113,6 +113,7 @@ impl ShardState {
 
     pub(super) fn index_and_put(&mut self, key: Key, entry: Entry) {
         self.catalog_insert(&key, &entry);
+        self.attr_index.insert(&key, &entry);
         self.lane_insert(&key, &entry);
         let part_id = entry.part_id;
         let queue_slot = Self::queue_slot(&entry);
@@ -136,6 +137,8 @@ impl ShardState {
 
     pub(super) fn unindex(&mut self, key: &Key, slot_id: Option<SlotId>, entry: &Entry) {
         self.catalog_remove(entry);
+        self.attr_index
+            .remove(entry.sequence, entry.record.updated_at().get());
         self.lane_remove(key, entry);
         if let (Some(slot_id), Some((queue, slot))) = (slot_id, Self::queue_slot(entry)) {
             queue_remove_in(
@@ -162,6 +165,7 @@ impl ShardState {
     pub(super) fn prune_empty_indexes(&mut self) {
         self.queues.retain(|_, due| !due.is_empty());
         self.catalog.prune_empty();
+        self.attr_index.prune_empty();
         self.leased_by_bucket.retain(|_, count| *count > 0);
         let queues = &mut self.queues;
         self.records.compact(|_, new_slot, entry| {

@@ -1,16 +1,18 @@
 //! Flow commands beyond the queue fast path (ADR-014): the typed-map body
 //! becomes the command's options, the application reads them, and the reply
-//! is the term the node answers with.
+//! is the term the node answers with (or its negotiated compact codec for
+//! `FLOW.QUERY` `0xA0` and `FLOW.GET` `0x84`).
 
 use wf_application::authorization::keys;
-use wf_application::commands::flow::{self, claim};
+use wf_application::commands::flow::{self, FlowCommand, claim};
 use wf_application::commands::queue::ServiceError;
 
+use crate::frame::FLAG_CUSTOM_PAYLOAD;
 use crate::request;
 use crate::response;
 
 use super::connection::ReplyTo;
-use super::dispatch::{Context, refuse};
+use super::dispatch::{Context, Negotiated, refuse};
 
 /// Runs a typed-map `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`: claims of every
 /// shape go through the multi-shard claim, and the reply is built from the
@@ -53,22 +55,84 @@ pub(super) fn send(reply: ReplyTo, term: &flow::Term) {
     reply.send_with_cap(0, cap, |out| response::term_into(term, out));
 }
 
-/// Runs command `name` with a typed-map body, or a compact batch body when
-/// `flags` say so.
-pub(super) fn flow(context: &Context, name: &str, flags: u8, body: &[u8], reply: ReplyTo) {
+fn send_compact_query(reply: ReplyTo, term: &flow::Term) {
+    let cap = term.encoded_len().saturating_add(2);
+    reply.send_with_dynamic_flags(cap, |out| {
+        if response::compact_query_result_into(term, out)? {
+            Ok(FLAG_CUSTOM_PAYLOAD)
+        } else {
+            response::term_into(term, out)?;
+            Ok(0)
+        }
+    });
+}
+
+fn send_compact_record(reply: ReplyTo, term: &flow::Term) {
+    let cap = term.encoded_len().saturating_add(2);
+    reply.send_with_dynamic_flags(cap, |out| {
+        if response::compact_flow_record_into(term, out)? {
+            Ok(FLAG_CUSTOM_PAYLOAD)
+        } else {
+            response::term_into(term, out)?;
+            Ok(0)
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum ReplyCodec {
+    Typed,
+    QueryCompact,
+    RecordCompact,
+}
+
+fn reply_codec(name: &str, negotiated: Negotiated) -> ReplyCodec {
+    match name {
+        "FLOW.QUERY" if negotiated.flow_query_result() => ReplyCodec::QueryCompact,
+        "FLOW.GET" if negotiated.flow_record() => ReplyCodec::RecordCompact,
+        _ => ReplyCodec::Typed,
+    }
+}
+
+/// Runs command `name` with a typed-map body, or a compact body when `flags`
+/// say so.
+pub(super) fn flow(
+    context: &Context,
+    negotiated: Negotiated,
+    name: &str,
+    flags: u8,
+    body: &[u8],
+    reply: ReplyTo,
+) {
+    if name == "FLOW.VALUE.MGET" && request::is_compact(flags) {
+        let mget = match request::compact_value_mget(body) {
+            Ok(mget) => mget,
+            Err(error) => return refuse(reply, error.message()),
+        };
+        let command = FlowCommand::ValueMget(mget);
+        if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+            return failed(reply, &refusal);
+        }
+        return execute_with_codec(context, command, ReplyCodec::Typed, reply);
+    }
     let decoded = if request::is_compact(flags) {
         request::many_options(name, body)
     } else {
         request::options(name, body)
     };
     match decoded {
-        Ok(args) => run(context, name, args, reply),
+        Ok(args) => run_with_codec(context, name, args, reply_codec(name, negotiated), reply),
         Err(error) => refuse(reply, error.message()),
     }
 }
 
-/// Runs command `name` with its options.
-pub(super) fn run(context: &Context, name: &str, args: flow::Term, reply: ReplyTo) {
+fn run_with_codec(
+    context: &Context,
+    name: &str,
+    args: flow::Term,
+    codec: ReplyCodec,
+    reply: ReplyTo,
+) {
     let args = match context.admit(args) {
         Ok(args) => args,
         Err(late) => return late.refuse(reply),
@@ -80,10 +144,18 @@ pub(super) fn run(context: &Context, name: &str, args: flow::Term, reply: ReplyT
     if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
         return failed(reply, &refusal);
     }
+    execute_with_codec(context, command, codec, reply);
+}
+
+fn execute_with_codec(context: &Context, command: FlowCommand, codec: ReplyCodec, reply: ReplyTo) {
     context.service.execute(
         command,
         Box::new(move |result| match result {
-            Ok(term) => send(reply, &term),
+            Ok(term) => match codec {
+                ReplyCodec::Typed => send(reply, &term),
+                ReplyCodec::QueryCompact => send_compact_query(reply, &term),
+                ReplyCodec::RecordCompact => send_compact_record(reply, &term),
+            },
             Err(error) => failed(reply, &error),
         }),
     );

@@ -332,6 +332,7 @@ impl ShardState {
             &key.0,
             (stub.updated_at, stub.sequence),
         );
+        self.attr_index.remove(stub.sequence, stub.updated_at);
         self.expiries.remove(&(stub.removal, stub.sequence));
     }
 

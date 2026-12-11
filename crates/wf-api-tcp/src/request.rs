@@ -21,6 +21,7 @@ pub(crate) use compact::{
 pub use compact::{claim_due, complete_many};
 pub use compact_create::compact_create_many;
 pub(crate) use compact_create::{DirectCreateMany, compact_create_many_direct};
+pub(crate) use compact_many::compact_value_mget;
 pub use compact_many::{is_compact, many_options};
 pub use handshake::handshake;
 pub(crate) use push::{

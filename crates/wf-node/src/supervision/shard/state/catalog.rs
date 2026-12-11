@@ -277,6 +277,7 @@ impl ShardState {
     pub(crate) fn pack_indexes(&mut self) {
         self.expiries.pack();
         self.catalog.pack();
+        self.attr_index.pack();
         for due in self.queues.values_mut() {
             due.pack();
         }
@@ -292,6 +293,9 @@ impl ShardState {
         let Some(type_id) = self.names.lookup(&read.flow_type) else {
             return counter.finish();
         };
+        if let Some(tally) = self.tally_indexed_stats(read, type_id, now) {
+            return tally;
+        }
         let counts_only = match &read.kind {
             Kind::Info => true,
             Kind::Stats { filters, .. } => filters.is_empty(),

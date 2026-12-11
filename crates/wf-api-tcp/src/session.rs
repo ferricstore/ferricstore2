@@ -16,6 +16,7 @@ mod deadline;
 mod dispatch;
 mod exec;
 mod generic;
+mod negotiated;
 mod pipeline;
 mod push;
 mod stop;

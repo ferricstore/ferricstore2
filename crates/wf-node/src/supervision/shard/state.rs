@@ -9,6 +9,7 @@
 //! `running` by lease deadline, for reclaim (ADR-013). Terminal records are
 //! kept until their retention ends, then removed by a logged sweep.
 
+mod attr_index;
 mod batch;
 mod capture;
 mod catalog;
@@ -150,6 +151,8 @@ pub(crate) struct ShardState {
     timeouts_due: u64,
     /// Every Flow by type, state and partition (ADR-014 step 11).
     catalog: catalog::Catalog,
+    /// Opt-in inverted index for `policy.indexed_attributes`.
+    attr_index: attr_index::AttrIndex,
     /// The key of the query cursors this shard issues (step 12).
     cursor_key: [u8; 32],
     /// Finished Flows' cold files (ADR-016).
@@ -201,6 +204,7 @@ impl ShardState {
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
             catalog: catalog::Catalog::default(),
+            attr_index: attr_index::AttrIndex::default(),
             cursor_key: query::cursor_key(),
             cold: cold::Cold::new(cold),
             claim_scratch: Vec::new(),

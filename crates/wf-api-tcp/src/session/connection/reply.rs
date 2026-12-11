@@ -118,6 +118,20 @@ impl ReplyTo {
         body_cap: usize,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<(), ReplyTooLong>,
     ) {
+        self.send_with_dynamic_flags(body_cap, |out| {
+            encode(out)?;
+            Ok(flags)
+        });
+    }
+
+    /// Encodes a reply body directly into a single pre-sized framed `Vec<u8>`,
+    /// letting the encoder choose the reply frame flags (e.g., compact custom
+    /// payload vs typed fallback).
+    pub(in super::super) fn send_with_dynamic_flags(
+        self,
+        body_cap: usize,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<u8, ReplyTooLong>,
+    ) {
         let mut frame = Vec::new();
         if self.header.flags & FLAG_NO_REPLY == 0 {
             let max_response = self.permits.max_response();
@@ -127,9 +141,12 @@ impl ReplyTo {
             let encoded = encode(&mut frame);
             let body_len = frame.len().saturating_sub(HEADER_LEN);
             let over = u32::try_from(body_len).map_or(true, |len| len > max_response);
-            if encoded.is_err() {
-                frame = error_frame(&self.header, "ERR reply exceeds the frame limit");
-            } else if over {
+            let Ok(flags) = encoded else {
+                let err = error_frame(&self.header, "ERR reply exceeds the frame limit");
+                self.finish(err);
+                return;
+            };
+            if over {
                 frame = bad_request_frame(&self.header, RESPONSE_LIMIT);
             } else if let Ok(len) = u32::try_from(body_len)
                 && let Some(slot) = frame.get_mut(..HEADER_LEN)

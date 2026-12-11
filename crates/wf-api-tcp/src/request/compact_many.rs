@@ -15,6 +15,8 @@
 mod tests;
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::record::DEFAULT_PAYLOAD_MAX_BYTES;
+use wf_application::commands::flow::value::ValueMget;
 
 use crate::codec::Reader;
 use crate::frame::FLAG_CUSTOM_PAYLOAD;
@@ -132,6 +134,39 @@ fn mget(body: &[u8]) -> Option<Term> {
         options.push(entry("max_bytes", Term::Int(max_bytes)));
     }
     reader.is_empty().then_some(Term::Map(options))
+}
+
+/// Decodes a compact `FLOW.VALUE.MGET` body (`0x9D`) directly into
+/// [`ValueMget`] without constructing an intermediate `Term::Map` or cloning
+/// references twice.
+///
+/// # Errors
+/// Refuses a malformed `0x9D` body or negative `max_bytes`.
+pub(crate) fn compact_value_mget(body: &[u8]) -> Result<ValueMget, RequestError> {
+    let invalid = || RequestError::new("ERR native compact FLOW.VALUE.MGET payload is invalid");
+    let mut reader = Reader::new(body);
+    if reader.u8().ok_or_else(invalid)? != 0x9D {
+        return Err(invalid());
+    }
+    let raw_limit = reader.i64().ok_or_else(invalid)?;
+    let count = reader.count(4).ok_or_else(invalid)?;
+    let mut refs = Vec::with_capacity(count);
+    for _ in 0..count {
+        refs.push(reader.bin().ok_or_else(invalid)?.to_vec());
+    }
+    if !reader.is_empty() {
+        return Err(invalid());
+    }
+    let max_bytes = if raw_limit == i64::MIN {
+        DEFAULT_PAYLOAD_MAX_BYTES
+    } else if raw_limit >= 0 {
+        u64::try_from(raw_limit).unwrap_or(0)
+    } else {
+        return Err(RequestError::new(
+            "ERR flow max_bytes must be a non-negative integer",
+        ));
+    };
+    Ok(ValueMget { refs, max_bytes })
 }
 
 /// Reads a compact body of command `name`: a batch mutation or a value read.

@@ -243,7 +243,7 @@ impl ShardState {
             let (matched, scanned) = self.count_updated_at(query, partition);
             return Some(answer::count_with_usage(query, matched, scanned));
         }
-        None
+        self.fast_count_indexed(query, partition)
     }
 
     fn count_catalog(&self, query: &Query, partition: &Partition) -> usize {
@@ -300,6 +300,9 @@ impl ShardState {
         let Some(target_part) = self.partitions.lookup(partition) else {
             return Vec::new();
         };
+        if let Some(indexed) = self.attr_query_sets(query, target_part) {
+            return indexed;
+        }
         let types = query.only(&Field::Type);
         let states = query.only(&Field::State);
         if let (Some(wanted_types), Some(wanted_states)) = (&types, &states)
