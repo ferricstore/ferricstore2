@@ -1,16 +1,27 @@
 //! The cold writer thread (ADR-016): shards hand it each round's images;
-//! it writes everything queued, syncs each file once, then answers each
-//! batch with the images' locations, so no shard thread waits on a file.
+//! it appends incoming batches into open cold writers, coalesces `sync_data`
+//! across a short window or byte threshold, then answers each batch with the
+//! images' locations, so no shard thread waits on a file.
+
+mod round;
 
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use round::{PendingHolds, append_batch, sync_round, wall_hour};
+
 use super::{ColdStore, ColdWriter, Location};
 
-/// How often `wf-cold` refreshes wall-clock hour when only one writer is open.
-const HOUR_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum time `wf-cold` waits to coalesce additional finished Flows into
+/// one `sync_data` round before flushing (ADR-016).
+const COALESCE_WAIT: Duration = Duration::from_millis(50);
+/// Byte threshold at which `wf-cold` syncs immediately without waiting for
+/// [`COALESCE_WAIT`], bounding in-flight cold images across the node.
+const COALESCE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum queued shard batches coalesced into one cold sync round.
+const COALESCE_BATCHES: usize = 512;
 
 /// Images to write for one shard round, with the hour of removal each
 /// Flow's file is chosen by, and where the locations go once durable. An
@@ -38,14 +49,29 @@ pub struct PackedColdBatch {
 }
 
 /// Completion callback for a queued cold batch.
-type Done = Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>;
+pub(super) type Done = Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>;
 
-enum QueuedBatch {
+pub(super) enum QueuedBatch {
     Shared(ColdBatch),
     Packed(PackedColdBatch),
 }
 
+enum Message {
+    Batch(QueuedBatch),
+    Flush,
+}
+
 impl QueuedBatch {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Shared(batch) => batch
+                .images
+                .iter()
+                .fold(0_usize, |acc, (_, image)| acc.saturating_add(image.len())),
+            Self::Packed(batch) => batch.bytes.len(),
+        }
+    }
+
     fn fail(self, error: io::Error) {
         match self {
             Self::Shared(batch) => (batch.done)(Err(error)),
@@ -59,7 +85,7 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The cold writer thread's queue.
 pub struct ColdQueue {
-    sender: Option<std::sync::mpsc::Sender<QueuedBatch>>,
+    sender: Option<std::sync::mpsc::Sender<Message>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -77,7 +103,7 @@ impl ColdQueue {
     /// # Errors
     /// The thread did not start.
     pub fn spawn_sized(store: &Arc<ColdStore>, max_file_bytes: u64) -> io::Result<Self> {
-        let (sender, receiver) = std::sync::mpsc::channel::<QueuedBatch>();
+        let (sender, receiver) = std::sync::mpsc::channel::<Message>();
         let store = Arc::clone(store);
         let thread = std::thread::Builder::new()
             .name("wf-cold".into())
@@ -99,9 +125,23 @@ impl ColdQueue {
         self.enqueue(QueuedBatch::Packed(batch));
     }
 
+    /// Prompts the writer thread to write and sync everything queued so far
+    /// without waiting for its coalescing window.
+    pub fn flush(&self) {
+        if let Some(sender) = &self.sender {
+            drop(sender.send(Message::Flush));
+        }
+    }
+
     fn enqueue(&self, batch: QueuedBatch) {
         let refused = match &self.sender {
-            Some(sender) => sender.send(batch).err().map(|returned| returned.0),
+            Some(sender) => match sender.send(Message::Batch(batch)) {
+                Ok(()) => None,
+                Err(returned) => match returned.0 {
+                    Message::Batch(batch) => Some(batch),
+                    Message::Flush => None,
+                },
+            },
             None => Some(batch),
         };
         if let Some(batch) = refused {
@@ -120,245 +160,109 @@ impl Drop for ColdQueue {
     }
 }
 
-fn wall_hour() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX) / 3_600_000
-        })
+struct RoundState<'a> {
+    store: &'a Arc<ColdStore>,
+    writers: &'a mut BTreeMap<u64, ColdWriter>,
+    max_file_bytes: u64,
+    coalesce_bytes: usize,
+    holds: &'a mut PendingHolds,
+    placed: &'a mut Vec<(Done, Vec<Location>, Option<io::Error>)>,
 }
 
-/// Batches `ColdStore::hold` counts per file within one write round so the
-/// store mutex is taken once per file instead of once per image.
-#[derive(Default)]
-struct PendingHolds {
-    counts: Vec<(u64, u64)>,
-}
-
-impl PendingHolds {
-    fn add(&mut self, file: u64) {
-        if let Some((_, count)) = self.counts.iter_mut().find(|(id, _)| *id == file) {
-            *count = count.saturating_add(1);
-        } else {
-            self.counts.push((file, 1));
-        }
-    }
-
-    fn flush_file(&mut self, store: &ColdStore, file: u64) {
-        if let Some(index) = self.counts.iter().position(|(id, _)| *id == file) {
-            let (_, count) = self.counts.swap_remove(index);
-            store.hold(file, count);
-        }
-    }
-
-    fn flush_all(&mut self, store: &ColdStore) {
-        for (file, count) in self.counts.drain(..) {
-            store.hold(file, count);
-        }
-    }
-}
-
-/// Releases every location in `locations`, batching counts per file.
-fn release_all(store: &ColdStore, locations: &[Location]) {
-    let mut counts: Vec<(u64, u64)> = Vec::new();
-    for location in locations {
-        if let Some((_, count)) = counts.iter_mut().find(|(id, _)| *id == location.file) {
-            *count = count.saturating_add(1);
-        } else {
-            counts.push((location.file, 1));
-        }
-    }
-    for (file, count) in counts {
-        drop(store.release(file, count));
-    }
-}
-
-/// Appends one queued batch's images into `writers`, returning its completion
-/// callback, locations appended so far, and any error encountered.
-fn append_batch(
-    store: &Arc<ColdStore>,
-    (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
-    holds: &mut PendingHolds,
-    batch: QueuedBatch,
-) -> (Done, Vec<Location>, Option<io::Error>) {
-    match batch {
-        QueuedBatch::Shared(batch) => {
-            let mut locations = Vec::with_capacity(batch.images.len());
-            let mut failure = None;
-            for (hour, image) in &batch.images {
-                match append_to(store, (writers, max_file_bytes), holds, *hour, image) {
-                    Ok(location) => {
-                        holds.add(location.file);
-                        locations.push(location);
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            (batch.done, locations, failure)
-        }
-        QueuedBatch::Packed(batch) => {
-            let mut locations = Vec::with_capacity(batch.items.len());
-            let mut failure = None;
-            let mut rest = batch.bytes.as_slice();
-            if let Some(&(first_hour, _)) = batch.items.first()
-                && let Some(writer) = writers.get_mut(&first_hour)
-            {
-                let needed = batch
-                    .bytes
-                    .len()
-                    .saturating_add(batch.items.len().saturating_mul(8));
-                writer.reserve(needed);
-            }
-            for &(hour, len) in &batch.items {
-                let Ok(size) = usize::try_from(len) else {
-                    failure = Some(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "packed cold image length overflows",
-                    ));
-                    break;
-                };
-                let Some((image, after)) = rest.split_at_checked(size) else {
-                    failure = Some(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "packed cold batch truncated",
-                    ));
-                    break;
-                };
-                rest = after;
-                match append_to(store, (writers, max_file_bytes), holds, hour, image) {
-                    Ok(location) => {
-                        holds.add(location.file);
-                        locations.push(location);
-                    }
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                }
-            }
-            if failure.is_none() && !rest.is_empty() {
-                failure = Some(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "packed cold batch has trailing bytes",
-                ));
-            }
-            (batch.done, locations, failure)
-        }
-    }
-}
-
-/// One round of the writer: every queued batch, one sync per file.
-fn write_round(
-    store: &Arc<ColdStore>,
-    (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
-    batches: &mut Vec<QueuedBatch>,
-    placed: &mut Vec<(Done, Vec<Location>, Option<io::Error>)>,
-    hour_cache: &mut (u64, Instant),
-) {
-    placed.clear();
-    placed.reserve(batches.len());
-    let mut holds = PendingHolds::default();
-    for batch in batches.drain(..) {
-        placed.push(append_batch(
-            store,
-            (writers, max_file_bytes),
-            &mut holds,
+impl RoundState<'_> {
+    fn stage(&mut self, batch: QueuedBatch, bytes: &mut usize) {
+        *bytes = bytes.saturating_add(batch.byte_len());
+        self.placed.push(append_batch(
+            self.store,
+            (self.writers, self.max_file_bytes),
+            self.holds,
             batch,
         ));
     }
-    holds.flush_all(store);
-    let synced = writers
-        .values_mut()
-        .try_for_each(ColdWriter::sync)
-        .map_err(|error| error.kind());
-    for (done, locations, failure) in placed.drain(..) {
-        let error = match (&synced, failure) {
-            (Ok(()), None) => {
-                done(Ok(locations));
-                continue;
-            }
-            (Ok(()), Some(error)) => error,
-            (Err(kind), _) => io::Error::new(*kind, "cold sync failed"),
-        };
-        // Not handed out: nothing points at what was appended.
-        release_all(store, &locations);
-        done(Err(error));
-    }
-    if writers.is_empty() {
-        return;
-    }
-    // Flows removed in past hours no longer join their files.
-    let current = if writers.len() == 1 && hour_cache.1.elapsed() < HOUR_CHECK_INTERVAL {
-        hour_cache.0
-    } else {
-        let now_hour = wall_hour();
-        *hour_cache = (now_hour, Instant::now());
-        now_hour
-    };
-    if writers
-        .first_key_value()
-        .is_some_and(|(&hour, _)| hour < current)
-    {
-        let past: Vec<u64> = writers.range(..current).map(|(hour, _)| *hour).collect();
-        for hour in past {
-            if let Some(writer) = writers.remove(&hour) {
-                drop(writer.seal());
+
+    fn drain_ready(
+        &mut self,
+        receiver: &std::sync::mpsc::Receiver<Message>,
+        bytes: &mut usize,
+    ) -> bool {
+        while *bytes < self.coalesce_bytes && self.placed.len() < COALESCE_BATCHES {
+            match receiver.try_recv() {
+                Ok(Message::Batch(batch)) => self.stage(batch, bytes),
+                Ok(Message::Flush) => return true,
+                Err(_) => return false,
             }
         }
+        false
     }
-}
 
-fn append_to(
-    store: &Arc<ColdStore>,
-    (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
-    holds: &mut PendingHolds,
-    hour: u64,
-    image: &[u8],
-) -> io::Result<Location> {
-    if writers
-        .get(&hour)
-        .is_some_and(|writer| writer.length() >= max_file_bytes)
-        && let Some(full) = writers.remove(&hour)
-    {
-        // Count held images in this file before sealing it so it is never
-        // mistaken for unused.
-        holds.flush_file(store, full.file());
-        full.seal()?;
+    fn collect_and_stage(&mut self, receiver: &std::sync::mpsc::Receiver<Message>) -> bool {
+        let first = loop {
+            match receiver.recv() {
+                Ok(Message::Batch(batch)) => break batch,
+                Ok(Message::Flush) => {}
+                Err(_) => return false,
+            }
+        };
+        let mut bytes = 0_usize;
+        self.stage(first, &mut bytes);
+        let deadline = Instant::now().checked_add(COALESCE_WAIT);
+        while bytes < self.coalesce_bytes && self.placed.len() < COALESCE_BATCHES {
+            if self.drain_ready(receiver, &mut bytes)
+                || bytes >= self.coalesce_bytes
+                || self.placed.len() >= COALESCE_BATCHES
+            {
+                break;
+            }
+            let Some(remaining) =
+                deadline.map(|until| until.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            match receiver.recv_timeout(remaining) {
+                Ok(Message::Batch(batch)) => self.stage(batch, &mut bytes),
+                Ok(Message::Flush)
+                | Err(
+                    std::sync::mpsc::RecvTimeoutError::Timeout
+                    | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                ) => break,
+            }
+        }
+        true
     }
-    let writer = match writers.entry(hour) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(store.writer()?),
-    };
-    writer.append(image)
 }
 
 fn write_loop(
     store: &Arc<ColdStore>,
-    receiver: &std::sync::mpsc::Receiver<QueuedBatch>,
+    receiver: &std::sync::mpsc::Receiver<Message>,
     max_file_bytes: u64,
 ) {
     let mut writers: BTreeMap<u64, ColdWriter> = BTreeMap::new();
-    let mut batches: Vec<QueuedBatch> = Vec::with_capacity(32);
     let mut placed: Vec<(Done, Vec<Location>, Option<io::Error>)> = Vec::with_capacity(32);
+    let mut holds = PendingHolds::default();
     let mut hour_cache = (wall_hour(), Instant::now());
-    while let Ok(first) = receiver.recv() {
-        batches.push(first);
-        while let Ok(more) = receiver.try_recv() {
-            batches.push(more);
-        }
-        write_round(
+    let coalesce_bytes = COALESCE_BYTES.min(usize::try_from(max_file_bytes).unwrap_or(usize::MAX));
+    loop {
+        let mut round = RoundState {
             store,
-            (&mut writers, max_file_bytes),
-            &mut batches,
+            writers: &mut writers,
+            max_file_bytes,
+            coalesce_bytes,
+            holds: &mut holds,
+            placed: &mut placed,
+        };
+        if !round.collect_and_stage(receiver) {
+            break;
+        }
+        sync_round(
+            store,
+            &mut writers,
+            &mut holds,
             &mut placed,
             &mut hour_cache,
         );
-        if batches.capacity() > 1_024 {
-            batches.shrink_to(256);
-        }
         if placed.capacity() > 1_024 {
             placed.shrink_to(256);
         }

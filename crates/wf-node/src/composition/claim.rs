@@ -21,7 +21,7 @@ use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::admission::Class;
-use super::router::{Router, split};
+use super::router::{Router, first_round_shares, peek_shares};
 
 mod packed;
 mod phased;
@@ -125,7 +125,13 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
     let turn = router
         .claim_turn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let shares = split(run.request.limit, &holders, turn);
+    let shares = first_round_shares(
+        run.request.limit,
+        &holders,
+        turn,
+        run.partitions.is_some(),
+        None,
+    );
     claim_round(router, run, shares);
 }
 
@@ -295,18 +301,7 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
     let turn = router
         .claim_turn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let shares = split(remaining, &counts, turn)
-        .into_iter()
-        .map(|(index, share)| {
-            let available = counts
-                .iter()
-                .find(|(counted, _)| *counted == index)
-                .and_then(|(_, count)| usize::try_from(*count).ok())
-                .unwrap_or(0);
-            (index, share.min(available))
-        })
-        .filter(|(_, share)| *share > 0)
-        .collect();
+    let shares = peek_shares(remaining, &counts, turn);
     claim_round(&router, run, shares);
 }
 

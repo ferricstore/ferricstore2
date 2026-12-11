@@ -333,3 +333,32 @@ fn packed_cold_batches_write_hold_roll_and_refuse_malformed() -> TestResult {
     drop(queue);
     Ok(())
 }
+
+#[test]
+fn cold_queue_coalesces_batches_and_flushes_immediately_on_request() -> TestResult {
+    let path = directory("coalesce-flush")?;
+    let store = ColdStore::open(&path)?;
+    let queue = ColdQueue::spawn(&store)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    for index in 0..4_u8 {
+        let tx = tx.clone();
+        queue.send_packed(PackedColdBatch {
+            bytes: vec![index; 64],
+            items: vec![(100, 64)],
+            done: Box::new(move |res| drop(tx.send((index, res)))),
+        });
+    }
+    queue.flush();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let (index, res) = rx.recv_timeout(std::time::Duration::from_secs(2))?;
+        let locs = res?;
+        assert_eq!(locs.len(), 1);
+        assert_eq!(store.read(locs[0])?, vec![index; 64]);
+        seen.push(index);
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, vec![0, 1, 2, 3]);
+    drop(queue);
+    Ok(())
+}

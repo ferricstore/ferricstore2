@@ -199,6 +199,9 @@ impl ShardState {
     /// applies the answers; replay ends with this so its restart sees the
     /// same split as before.
     pub(crate) fn settle_cold(&mut self, limit: Duration) {
+        if self.cold.in_flight > 0 {
+            self.cold.queue.flush();
+        }
         let deadline = std::time::Instant::now().checked_add(limit);
         while self.cold.in_flight > 0 {
             let left = deadline.map_or(Duration::ZERO, |deadline| {

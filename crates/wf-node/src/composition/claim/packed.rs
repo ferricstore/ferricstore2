@@ -15,7 +15,7 @@ use crate::supervision::shard::state::Peeked;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::super::admission::Class;
-use super::super::router::{Router, WakeMask, split};
+use super::super::router::{Router, WakeMask, first_round_shares, peek_shares};
 use super::round::{Gather, arrive, gather};
 use super::{Blocking, MAX_ROUNDS, phased, prefers_due, top_counts};
 
@@ -48,23 +48,24 @@ pub(crate) fn start_packed(
     request: ClaimFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
-    start_packed_inner(router, request, None, false, reply);
+    start_packed_inner(router, request, None, None, false, reply);
 }
 
-/// Starts an ungoverned packed claim whose first-round shard wakeups are
-/// deferred into `wakes` (and whose admission was already checked by caller).
+/// Starts an ungoverned packed claim with deferred wakeups and optional sticky shard.
 pub(crate) fn start_packed_deferred(
     router: &Arc<Router>,
     request: ClaimFlows,
+    preferred_shard: Option<usize>,
     wakes: Option<&mut WakeMask>,
     reply: Reply<PackedClaimedFlows>,
 ) {
-    start_packed_inner(router, request, wakes, true, reply);
+    start_packed_inner(router, request, preferred_shard, wakes, true, reply);
 }
 
 fn start_packed_inner(
     router: &Arc<Router>,
     request: ClaimFlows,
+    preferred: Option<usize>,
     wakes: Option<&mut WakeMask>,
     admitted: bool,
     reply: Reply<PackedClaimedFlows>,
@@ -111,13 +112,14 @@ fn start_packed_inner(
         timed: false,
         wait_ms: None,
     });
-    attempt(router, run, Some(holders), wakes);
+    attempt(router, run, Some(holders), preferred, wakes);
 }
 
 fn attempt(
     router: &Router,
     mut run: Box<PackedRun>,
     initial: Option<Vec<(usize, u64)>>,
+    preferred: Option<usize>,
     wakes: Option<&mut WakeMask>,
 ) {
     if run.blocking != Blocking::No {
@@ -139,7 +141,13 @@ fn attempt(
     let turn = router
         .claim_turn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let shares = split(run.request.limit, &holders, turn);
+    let shares = first_round_shares(
+        run.request.limit,
+        &holders,
+        turn,
+        run.partitions.is_some(),
+        preferred,
+    );
     claim_round(router, run, shares, wakes);
 }
 
@@ -327,18 +335,7 @@ fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
     let turn = router
         .claim_turn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let shares = split(remaining, &counts, turn)
-        .into_iter()
-        .map(|(index, share)| {
-            let available = counts
-                .iter()
-                .find(|(counted, _)| *counted == index)
-                .and_then(|(_, count)| usize::try_from(*count).ok())
-                .unwrap_or(0);
-            (index, share.min(available))
-        })
-        .filter(|(_, share)| *share > 0)
-        .collect();
+    let shares = peek_shares(remaining, &counts, turn);
     claim_round(&router, run, shares, None);
 }
 
@@ -371,7 +368,7 @@ fn settle(router: &Router, run: Box<PackedRun>) {
 fn resumed(run: Box<PackedRun>, wake: Wake) {
     match wake {
         Wake::Retry => match run.router.upgrade() {
-            Some(router) => attempt(&router, run, None, None),
+            Some(router) => attempt(&router, run, None, None, None),
             None => fail(*run, ServiceError::Unavailable),
         },
         Wake::Expired | Wake::Cancelled => finish(*run),

@@ -217,6 +217,9 @@ impl QueueNode {
             return reply(Err(error));
         }
         let mut touched = completion_shards(router, &completions);
+        let preferred = (touched.len() == 1)
+            .then(|| touched.first().copied())
+            .flatten();
         touched.extend(claim_shards(router, &claim));
         touched.sort_unstable();
         touched.dedup();
@@ -236,7 +239,7 @@ impl QueueNode {
                 Some(wakes),
                 false,
             );
-            claim::start_packed_deferred(router, claim, Some(wakes), claim_reply);
+            claim::start_packed_deferred(router, claim, preferred, Some(wakes), claim_reply);
         } else {
             let mut wakes = WakeMask::default();
             self.complete_packed_with_admit(
@@ -245,7 +248,7 @@ impl QueueNode {
                 Some(&mut wakes),
                 false,
             );
-            claim::start_packed_deferred(router, claim, Some(&mut wakes), claim_reply);
+            claim::start_packed_deferred(router, claim, preferred, Some(&mut wakes), claim_reply);
             router.flush_wakes(&mut wakes);
         }
     }

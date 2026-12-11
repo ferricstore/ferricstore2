@@ -10,6 +10,9 @@ use crate::supervision::shard::role::Role;
 use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
+mod split;
+pub(crate) use split::{first_round_shares, peek_shares};
+
 /// The node's connection to one shard thread.
 pub(crate) struct ShardLink {
     pub(crate) requests: ShardSender,
@@ -286,42 +289,4 @@ impl Router {
         }
         out
     }
-}
-
-/// Splits `limit` over weighted shards: one each first (when the limit
-/// reaches that far, from the shard `turn` names on, so small claims take
-/// turns), then the rest by weight, proportional floors and then one at a
-/// time from `turn` on. Shards with a zero share are left out.
-pub(crate) fn split(limit: usize, weights: &[(usize, u64)], turn: usize) -> Vec<(usize, usize)> {
-    let count = weights.len();
-    if count == 0 || limit == 0 {
-        return Vec::new();
-    }
-    let start = turn.checked_rem(count).unwrap_or(0);
-    let ordered = weights.iter().skip(start).chain(weights.iter().take(start));
-    if limit <= count {
-        return ordered.take(limit).map(|(index, _)| (*index, 1)).collect();
-    }
-    let rest = u128::try_from(limit.saturating_sub(count)).unwrap_or(0);
-    let total: u128 = weights.iter().map(|(_, weight)| u128::from(*weight)).sum();
-    let mut shares: Vec<(usize, usize)> = Vec::with_capacity(count);
-    let mut assigned = 0_u128;
-    for &(index, weight) in ordered {
-        let extra = rest
-            .checked_mul(u128::from(weight))
-            .and_then(|scaled| scaled.checked_div(total))
-            .unwrap_or(0);
-        assigned = assigned.saturating_add(extra);
-        let share = usize::try_from(extra.saturating_add(1)).unwrap_or(usize::MAX);
-        shares.push((index, share));
-    }
-    let mut left = usize::try_from(rest.saturating_sub(assigned)).unwrap_or(0);
-    for (_, share) in &mut shares {
-        if left == 0 {
-            break;
-        }
-        *share = share.saturating_add(1);
-        left = left.saturating_sub(1);
-    }
-    shares
 }
