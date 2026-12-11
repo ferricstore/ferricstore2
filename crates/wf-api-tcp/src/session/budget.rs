@@ -12,26 +12,13 @@ use tokio::sync::{Semaphore, watch};
 
 use super::{Connections, InFlight};
 
-/// What every connection shares: the request bytes they hold, as permits,
-/// and the reply bytes they have waiting.
-pub(super) struct Node {
-    pub(super) inbound: Semaphore,
-    pub(super) max_inbound: u32,
-    outbound: AtomicU64,
-    max_outbound: u64,
-}
+mod node;
+mod permits;
+#[cfg(test)]
+mod tests;
 
-impl Node {
-    pub(super) fn new(limits: &Connections) -> Arc<Self> {
-        let max_inbound = limits.node_inbound_bytes.max(1);
-        Arc::new(Self {
-            inbound: Semaphore::new(usize::try_from(max_inbound).unwrap_or(usize::MAX)),
-            max_inbound,
-            outbound: AtomicU64::new(0),
-            max_outbound: limits.node_outbound_bytes,
-        })
-    }
-}
+pub(super) use node::Node;
+pub(super) use permits::{Held, Permits};
 
 /// Unified per-connection inbound limits, outbound byte accounting, closing
 /// flag, and max response size behind a single `Arc`.
@@ -41,6 +28,10 @@ pub(super) struct ConnBudget {
     bytes: Semaphore,
     max_bytes: u32,
     node: Arc<Node>,
+    inbound_chunk: usize,
+    outbound_chunk: u64,
+    local_inbound: AtomicUsize,
+    local_outbound: AtomicU64,
     queued: AtomicU64,
     active_subscriptions: AtomicUsize,
     max_outbound: u64,
@@ -48,16 +39,32 @@ pub(super) struct ConnBudget {
     closing: watch::Sender<bool>,
 }
 
+impl Drop for ConnBudget {
+    fn drop(&mut self) {
+        self.flush_local_inbound();
+        self.flush_local_outbound();
+    }
+}
+
 impl ConnBudget {
     pub(super) fn new(in_flight: InFlight, guards: Connections, node: Arc<Node>) -> Arc<Self> {
         let max_requests = usize::try_from(in_flight.requests.max(1)).unwrap_or(1);
         let max_bytes = in_flight.bytes.max(1);
+        let inbound_chunk = node
+            .inbound
+            .chunk
+            .min(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+        let outbound_chunk = node.outbound.chunk.min(guards.max_outbound_bytes);
         Arc::new(Self {
             requests: Semaphore::new(max_requests),
             max_requests,
             bytes: Semaphore::new(usize::try_from(max_bytes).unwrap_or(usize::MAX)),
             max_bytes,
             node,
+            inbound_chunk,
+            outbound_chunk,
+            local_inbound: AtomicUsize::new(0),
+            local_outbound: AtomicU64::new(0),
             queued: AtomicU64::new(0),
             active_subscriptions: AtomicUsize::new(0),
             max_outbound: guards.max_outbound_bytes,
@@ -92,6 +99,166 @@ impl ConnBudget {
         *self.closing.borrow()
     }
 
+    /// Returns cached node reserves when the connection parks idle.
+    pub(super) fn release_idle_reserves(&self) {
+        self.flush_local_inbound();
+        if self.idle() {
+            self.flush_local_outbound();
+        }
+    }
+
+    fn flush_local_inbound(&self) {
+        let inbound = self.local_inbound.swap(0, Ordering::AcqRel);
+        if inbound > 0 {
+            self.node.inbound.semaphore.add_permits(inbound);
+        }
+    }
+
+    fn flush_local_outbound(&self) {
+        let outbound = self.local_outbound.swap(0, Ordering::AcqRel);
+        if outbound > 0 {
+            self.node
+                .outbound
+                .used
+                .fetch_sub(outbound, Ordering::AcqRel);
+        }
+    }
+
+    fn try_take_chunk_inbound(&self, need: usize, chunk: usize) -> bool {
+        if self
+            .local_inbound
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                avail.checked_sub(need)
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        let Ok(ask) = u32::try_from(chunk) else {
+            return false;
+        };
+        let Ok(permit) = self.node.inbound.semaphore.try_acquire_many(ask) else {
+            return false;
+        };
+        permit.forget();
+        let excess = chunk.saturating_sub(need);
+        if excess > 0 {
+            self.local_inbound.fetch_add(excess, Ordering::AcqRel);
+        }
+        true
+    }
+
+    fn try_take_node_inbound(&self, node_bytes: u32) -> bool {
+        let need = usize::try_from(node_bytes).unwrap_or(usize::MAX);
+        let chunk = self.inbound_chunk;
+        if chunk > 0 && need <= chunk {
+            if self.try_take_chunk_inbound(need, chunk) {
+                return true;
+            }
+            self.flush_local_inbound();
+        }
+        if let Ok(permit) = self.node.inbound.semaphore.try_acquire_many(node_bytes) {
+            permit.forget();
+            return true;
+        }
+        false
+    }
+
+    fn try_charge_chunk_outbound(&self, bytes: u64, chunk: u64) -> bool {
+        if self
+            .local_outbound
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                avail.checked_sub(bytes)
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        let used = self
+            .node
+            .outbound
+            .used
+            .fetch_add(chunk, Ordering::AcqRel)
+            .saturating_add(chunk);
+        if used <= self.node.outbound.max {
+            let excess = chunk.saturating_sub(bytes);
+            if excess > 0 {
+                self.local_outbound.fetch_add(excess, Ordering::AcqRel);
+            }
+            return true;
+        }
+        self.node.outbound.used.fetch_sub(chunk, Ordering::AcqRel);
+        false
+    }
+
+    fn charge_node_outbound(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let chunk = self.outbound_chunk;
+        if chunk > 0 && bytes <= chunk && self.try_charge_chunk_outbound(bytes, chunk) {
+            return true;
+        }
+        if chunk > 0 {
+            self.flush_local_outbound();
+        }
+        let used = self
+            .node
+            .outbound
+            .used
+            .fetch_add(bytes, Ordering::AcqRel)
+            .saturating_add(bytes);
+        if used > self.node.outbound.max {
+            self.node.outbound.used.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn release_node_inbound(&self, node_bytes: usize) {
+        let cap = self.inbound_chunk;
+        if cap == 0 || self.is_closing() {
+            self.node.inbound.semaphore.add_permits(node_bytes);
+            return;
+        }
+        let mut overflow = 0_usize;
+        let _updated =
+            self.local_inbound
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                    let total = avail.saturating_add(node_bytes);
+                    overflow = total.saturating_sub(cap);
+                    Some(total.min(cap))
+                });
+        if overflow > 0 {
+            self.node.inbound.semaphore.add_permits(overflow);
+        }
+    }
+
+    fn release_node_outbound(&self, outbound_bytes: u64) {
+        let cap = self.outbound_chunk;
+        if cap == 0 || self.is_closing() {
+            self.node
+                .outbound
+                .used
+                .fetch_sub(outbound_bytes, Ordering::AcqRel);
+            return;
+        }
+        let mut overflow = 0_u64;
+        let _updated =
+            self.local_outbound
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |avail| {
+                    let total = avail.saturating_add(outbound_bytes);
+                    overflow = total.saturating_sub(cap);
+                    Some(total.min(cap))
+                });
+        if overflow > 0 {
+            self.node
+                .outbound
+                .used
+                .fetch_sub(overflow, Ordering::AcqRel);
+        }
+    }
+
     /// Charges `outbound_bytes` for an unsolicited server-pushed frame
     /// (ADR-017, ADR-037), closing the connection if limits are exceeded.
     pub(super) fn charge_outbound(self: &Arc<Self>, outbound_bytes: u64) -> Option<Held> {
@@ -99,30 +266,26 @@ impl ConnBudget {
             .queued
             .fetch_add(outbound_bytes, Ordering::AcqRel)
             .saturating_add(outbound_bytes);
-        let node = self
-            .node
-            .outbound
-            .fetch_add(outbound_bytes, Ordering::AcqRel)
-            .saturating_add(outbound_bytes);
-        let held = Held {
+        if mine > self.max_outbound || !self.charge_node_outbound(outbound_bytes) {
+            self.queued.fetch_sub(outbound_bytes, Ordering::AcqRel);
+            self.close();
+            return None;
+        }
+        Some(Held {
             budget: Arc::clone(self),
             requests: 0,
             conn_bytes: 0,
             node_bytes: 0,
             outbound_bytes,
-        };
-        if mine > self.max_outbound || node > self.node.max_outbound {
-            let closer = Arc::clone(&held.budget);
-            drop(held);
-            closer.close();
-            return None;
-        }
-        Some(held)
+        })
     }
 
-    /// Sets the connection closing: its reader and writer stop.
+    /// Sets the connection closing: its reader and writer stop, and any cached
+    /// node reserves are immediately returned.
     pub(super) fn close(&self) {
         self.closing.send_replace(true);
+        self.flush_local_inbound();
+        self.flush_local_outbound();
     }
 
     /// Wakes once the connection is set closing.
@@ -134,13 +297,14 @@ impl ConnBudget {
     pub(super) fn try_admit(self: &Arc<Self>, length: usize) -> Option<Permits> {
         let length = u32::try_from(length).unwrap_or(u32::MAX);
         let conn_bytes = length.clamp(1, self.max_bytes);
-        let node_bytes = length.clamp(1, self.node.max_inbound);
+        let node_bytes = length.clamp(1, self.node.inbound.max);
         let request = self.requests.try_acquire().ok()?;
         let bytes = self.bytes.try_acquire_many(conn_bytes).ok()?;
-        let node = self.node.inbound.try_acquire_many(node_bytes).ok()?;
+        if !self.try_take_node_inbound(node_bytes) {
+            return None;
+        }
         request.forget();
         bytes.forget();
-        node.forget();
         Some(Permits {
             budget: Some(Arc::clone(self)),
             conn_bytes,
@@ -153,13 +317,22 @@ impl ConnBudget {
     pub(super) async fn admit(self: &Arc<Self>, length: usize) -> Option<Permits> {
         let length = u32::try_from(length).unwrap_or(u32::MAX);
         let conn_bytes = length.clamp(1, self.max_bytes);
-        let node_bytes = length.clamp(1, self.node.max_inbound);
+        let node_bytes = length.clamp(1, self.node.inbound.max);
         let request = self.requests.acquire().await.ok()?;
         let bytes = self.bytes.acquire_many(conn_bytes).await.ok()?;
-        let node = self.node.inbound.acquire_many(node_bytes).await.ok()?;
+        if !self.try_take_node_inbound(node_bytes) {
+            self.flush_local_inbound();
+            let node = self
+                .node
+                .inbound
+                .semaphore
+                .acquire_many(node_bytes)
+                .await
+                .ok()?;
+            node.forget();
+        }
         request.forget();
         bytes.forget();
-        node.forget();
         Some(Permits {
             budget: Some(Arc::clone(self)),
             conn_bytes,
@@ -178,112 +351,16 @@ impl ConnBudget {
     ) {
         if outbound_bytes > 0 {
             self.queued.fetch_sub(outbound_bytes, Ordering::AcqRel);
-            self.node
-                .outbound
-                .fetch_sub(outbound_bytes, Ordering::AcqRel);
+            self.release_node_outbound(outbound_bytes);
         }
         if node_bytes > 0 {
-            self.node.inbound.add_permits(node_bytes);
+            self.release_node_inbound(node_bytes);
         }
         if conn_bytes > 0 {
             self.bytes.add_permits(conn_bytes);
         }
         if requests > 0 {
             self.requests.add_permits(requests);
-        }
-    }
-}
-
-/// A request's share of its connection's and the node's in-flight limits,
-/// converted into [`Held`] once its reply is queued (or released on drop).
-pub(super) struct Permits {
-    budget: Option<Arc<ConnBudget>>,
-    conn_bytes: u32,
-    node_bytes: u32,
-}
-
-impl Permits {
-    pub(super) fn max_response(&self) -> u32 {
-        self.budget.as_ref().map_or(0, |b| b.max_response())
-    }
-
-    /// Charges `outbound_bytes` and moves the shared [`Arc<ConnBudget>`] into
-    /// [`Held`] without cloning; returns `None` (setting the connection
-    /// closing) if outbound limits are exceeded.
-    pub(super) fn charge(mut self, outbound_bytes: u64) -> Option<Held> {
-        let budget = self.budget.take()?;
-        let mine = budget
-            .queued
-            .fetch_add(outbound_bytes, Ordering::AcqRel)
-            .saturating_add(outbound_bytes);
-        let node = budget
-            .node
-            .outbound
-            .fetch_add(outbound_bytes, Ordering::AcqRel)
-            .saturating_add(outbound_bytes);
-        let max = budget.max_outbound;
-        let max_node = budget.node.max_outbound;
-        let held = Held {
-            budget,
-            requests: 1,
-            conn_bytes: self.conn_bytes,
-            node_bytes: self.node_bytes,
-            outbound_bytes,
-        };
-        if mine > max || node > max_node {
-            let closer = Arc::clone(&held.budget);
-            drop(held);
-            closer.close();
-            return None;
-        }
-        Some(held)
-    }
-}
-
-impl Drop for Permits {
-    fn drop(&mut self) {
-        if let Some(budget) = self.budget.take() {
-            budget.release_batch(
-                1,
-                usize::try_from(self.conn_bytes).unwrap_or(usize::MAX),
-                usize::try_from(self.node_bytes).unwrap_or(usize::MAX),
-                0,
-            );
-        }
-    }
-}
-
-/// Both inbound permits and outbound byte charge for one queued reply,
-/// releasable in batch by the writer task or individually on drop.
-pub(super) struct Held {
-    budget: Arc<ConnBudget>,
-    requests: u32,
-    conn_bytes: u32,
-    node_bytes: u32,
-    outbound_bytes: u64,
-}
-
-impl Held {
-    /// Transfers every permit and outbound byte count out for one batched
-    /// [`ConnBudget::release_batch`] call; dropping this value then does
-    /// nothing.
-    pub(super) fn take_all(&mut self) -> (usize, usize, usize, u64) {
-        let requests = usize::try_from(std::mem::take(&mut self.requests)).unwrap_or(usize::MAX);
-        let conn_bytes =
-            usize::try_from(std::mem::take(&mut self.conn_bytes)).unwrap_or(usize::MAX);
-        let node_bytes =
-            usize::try_from(std::mem::take(&mut self.node_bytes)).unwrap_or(usize::MAX);
-        let outbound_bytes = std::mem::take(&mut self.outbound_bytes);
-        (requests, conn_bytes, node_bytes, outbound_bytes)
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let (requests, conn_bytes, node_bytes, outbound_bytes) = self.take_all();
-        if requests > 0 || conn_bytes > 0 || node_bytes > 0 || outbound_bytes > 0 {
-            self.budget
-                .release_batch(requests, conn_bytes, node_bytes, outbound_bytes);
         }
     }
 }

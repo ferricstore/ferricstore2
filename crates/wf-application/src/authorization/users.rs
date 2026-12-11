@@ -87,6 +87,13 @@ impl Users {
         self.catalog.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Monotonic count of mutations made to the user catalog; advances on
+    /// every [`Self::put`] and [`Self::replace`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
     /// Runs `hook` after every later change, once its lock is let go (a
     /// node saving the users' file, Elixir's auto-save); a second is
     /// ignored.
@@ -282,5 +289,22 @@ impl Users {
         self.read()
             .kept(session.user())
             .map_or_else(KeyRules::none, |(user, _)| user.key_rules())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_advances_monotonically_on_mutations() {
+        let users = Users::default();
+        assert_eq!(users.generation(), 0);
+        users.put(b"alice", Some(User::default_user()));
+        assert_eq!(users.generation(), 1);
+        users.put(b"alice", None);
+        assert_eq!(users.generation(), 2);
+        users.replace(vec![(b"bob".to_vec(), User::default_user())]);
+        assert_eq!(users.generation(), 3);
     }
 }

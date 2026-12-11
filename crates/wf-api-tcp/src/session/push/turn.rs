@@ -15,10 +15,16 @@ use crate::response;
 use super::super::connection::send_push_frame;
 use super::{MAX_PUSH_CREDITS, PUSH_BATCH_OPCODE, Subscription};
 
+#[cfg(test)]
+mod tests;
+
 const BUSY_BACKOFF: Duration = Duration::from_millis(50);
 /// How long a subscription waits to ask again when the node answered with
 /// no Flows or a spent limit: it does not park a governed claim.
 const IDLE_BACKOFF: Duration = Duration::from_millis(100);
+/// Deterministic jitter span added to retry backoff so retrying subscriptions
+/// do not synchronize into lock-step thundering herds.
+const RETRY_JITTER_MS: u64 = 50;
 /// The reason a batch the connection may not send ends its subscription.
 const RESPONSE_LIMIT: &str = "ERR native response byte limit exceeded";
 
@@ -171,13 +177,26 @@ fn finish_turn(sub: &Arc<Subscription>, should_continue: bool) {
     }
 }
 
-/// Ends this turn and starts the next one after `delay`.
+/// Adds deterministic jitter in `[0, RETRY_JITTER_MS)` ms from the
+/// subscription's id and allocation address so concurrent connections using
+/// identical subscription ids do not wake in lockstep.
+fn jittered_delay(sub_id: u64, salt: usize, delay: Duration) -> Duration {
+    let mixed = sub_id
+        .wrapping_add(u64::try_from(salt).unwrap_or(0))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        >> 32;
+    let jitter = mixed.checked_rem(RETRY_JITTER_MS).unwrap_or(0);
+    delay.saturating_add(Duration::from_millis(jitter))
+}
+
+/// Ends this turn and starts the next one after jittered `delay`.
 fn later(sub: &Arc<Subscription>, delay: Duration) {
     finish_turn(sub, false);
     if !sub.cancelled.is_cancelled() && !sub.budget.is_closing() {
         let retry = Arc::clone(sub);
+        let wait = jittered_delay(sub.id, Arc::as_ptr(sub).addr(), delay);
         sub.runtime.spawn(async move {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(wait).await;
             pump(&retry);
         });
     }
@@ -221,7 +240,7 @@ fn on_claimed(
                 sent
             }
         }
-        Err(ServiceError::Busy) => {
+        Err(ServiceError::Busy | ServiceError::TooManyWaiting) => {
             add_credits(&sub.credits, reserved);
             return later(sub, BUSY_BACKOFF);
         }

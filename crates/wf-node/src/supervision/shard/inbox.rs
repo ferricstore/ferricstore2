@@ -1,8 +1,9 @@
 //! Per-shard request inbox using `std::thread::park` / `Thread::unpark`
 //! (Mach `dispatch_semaphore` on macOS, futex on Linux) with zero `Condvar`,
-//! zero busy-spin, O(1) round swap, timer-free parking, and deferred wakeup
-//! coalescing across pipelined frames.
+//! zero busy-spin, O(max) `VecDeque` head-drain, timer-free parking, and
+//! deferred wakeup coalescing across pipelined frames.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::Thread;
@@ -21,7 +22,7 @@ pub(crate) enum RecvOutcome {
 }
 
 struct InboxState {
-    queue: Vec<Request>,
+    queue: VecDeque<Request>,
     closed: bool,
     parked: bool,
     idle_tick: bool,
@@ -38,14 +39,11 @@ pub(crate) struct ShardInbox {
     thread: OnceLock<Thread>,
 }
 
-fn take_queue(queue: &mut Vec<Request>, round: &mut Vec<Request>, max: usize) {
-    if queue.len() <= max {
-        std::mem::swap(queue, round);
-        if queue.capacity() > 4_096 {
-            queue.shrink_to(256);
-        }
-    } else {
-        round.extend(queue.drain(..max));
+fn take_queue(queue: &mut VecDeque<Request>, round: &mut Vec<Request>, max: usize) {
+    let take = queue.len().min(max);
+    round.extend(queue.drain(..take));
+    if queue.is_empty() && queue.capacity() > 4_096 {
+        queue.shrink_to(256);
     }
 }
 
@@ -54,7 +52,7 @@ impl ShardInbox {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(InboxState {
-                queue: Vec::with_capacity(64),
+                queue: VecDeque::with_capacity(64),
                 closed: false,
                 parked: false,
                 idle_tick: false,
@@ -78,7 +76,7 @@ impl ShardInbox {
             if guard.closed {
                 return Err(request);
             }
-            guard.queue.push(request);
+            guard.queue.push_back(request);
             if guard.parked {
                 guard.parked = false;
                 self.parked.store(false, Ordering::Relaxed);
@@ -176,9 +174,9 @@ impl ShardInbox {
         Self::take_ready(&mut guard, round, max)
     }
 
-    /// Receives up to `max` queued requests into `round` (swapping in O(1) when
-    /// `len <= max`), or parks timer-free until requests, an idle tick, or
-    /// shutdown arrive.
+    /// Receives up to `max` queued requests into `round` via O(max) head-drain
+    /// (without shifting remaining burst items), or parks timer-free until
+    /// requests, an idle tick, or shutdown arrive.
     pub(crate) fn recv_round(&self, round: &mut Vec<Request>, max: usize) -> RecvOutcome {
         loop {
             if let Some(outcome) = self.try_take(round, max) {
@@ -222,6 +220,12 @@ mod tests {
     fn dummy_request() -> Request {
         Request::Quiet {
             done: Box::new(|_| {}),
+        }
+    }
+
+    fn finish_quiet(req: Request) {
+        if let Request::Quiet { done } = req {
+            done(Ok(()));
         }
     }
 
@@ -311,6 +315,51 @@ mod tests {
         assert_eq!(
             inbox.try_recv_round(&mut round, 16),
             Some(RecvOutcome::Disconnected)
+        );
+    }
+
+    #[test]
+    fn burst_drain_preserves_strict_fifo_order_and_shrinks_capacity() {
+        let inbox = ShardInbox::new();
+        let sender = ShardSender::new(Arc::clone(&inbox));
+        inbox.bind_current_thread();
+
+        let observed = Arc::new(Mutex::new(Vec::with_capacity(5_000)));
+        for seq in 0_usize..5_000 {
+            let log = Arc::clone(&observed);
+            let req = Request::Quiet {
+                done: Box::new(move |_| {
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push(seq);
+                }),
+            };
+            assert!(sender.push(req, false).is_ok());
+        }
+
+        let mut round = Vec::with_capacity(256);
+        let mut drained = 0_usize;
+        while drained < 5_000 {
+            assert_eq!(inbox.recv_round(&mut round, 256), RecvOutcome::Requests);
+            assert!(!round.is_empty() && round.len() <= 256);
+            drained = drained.saturating_add(round.len());
+            round.drain(..).for_each(finish_quiet);
+        }
+        assert_eq!(drained, 5_000);
+        let got = observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let expected: Vec<usize> = (0_usize..5_000).collect();
+        assert_eq!(got, expected);
+
+        let capacity = inbox
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .queue
+            .capacity();
+        assert!(
+            capacity <= 512,
+            "expected VecDeque capacity to shrink after draining burst, got {capacity}"
         );
     }
 }

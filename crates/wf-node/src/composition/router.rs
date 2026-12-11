@@ -39,7 +39,15 @@ impl WakeMask {
 
 /// Every shard, and the waiter thread. Dropping the last reference closes the
 /// shards' request inboxes.
+#[repr(C)]
 pub(crate) struct Router {
+    /// Turns claims take to start sharing their limit at another shard
+    /// (audit gap G25). Placed first ahead of the 64-byte-aligned `access`
+    /// field so concurrent claimers never false-share `claim_turn` with
+    /// read-mostly routing state or `Arc` reference counts.
+    pub(crate) claim_turn: AtomicUsize,
+    /// The users and the password thread (ADR-030).
+    pub(crate) access: super::access::Access,
     pub(crate) shards: Vec<ShardLink>,
     pub(crate) shard_count: u16,
     /// Precomputed auto-bucket (`0..=255`) -> shard index table for O(1) routing.
@@ -54,14 +62,9 @@ pub(crate) struct Router {
     /// Set once a replicated round was lost: the node serves nothing more
     /// until it reopens (ADR-018).
     pub(crate) poisoned: Arc<AtomicBool>,
-    /// Turns claims take to start sharing their limit at another shard
-    /// (audit gap G25).
-    pub(crate) claim_turn: AtomicUsize,
     /// A group member's reader, set once the member started; none for a
     /// node on its own (ADR-018).
     pub(crate) reader: OnceLock<Reader>,
-    /// The users and the password thread (ADR-030).
-    pub(crate) access: super::access::Access,
 }
 
 /// Called once with whether the shards may answer a read.
@@ -288,5 +291,35 @@ impl Router {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of};
+
+    use super::Router;
+
+    #[test]
+    fn claim_turn_is_isolated_on_its_own_cache_line() {
+        assert!(align_of::<Router>() >= 64);
+        assert_eq!(offset_of!(Router, claim_turn), 0);
+        for offset in [
+            offset_of!(Router, access),
+            offset_of!(Router, shards),
+            offset_of!(Router, shard_count),
+            offset_of!(Router, auto_shard),
+            offset_of!(Router, waiters),
+            offset_of!(Router, running),
+            offset_of!(Router, admission),
+            offset_of!(Router, role),
+            offset_of!(Router, poisoned),
+            offset_of!(Router, reader),
+        ] {
+            assert!(
+                offset >= 64,
+                "field offset {offset} shares cache line with claim_turn"
+            );
+        }
     }
 }

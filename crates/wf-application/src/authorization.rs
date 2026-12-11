@@ -43,6 +43,13 @@ pub trait AccessService: Send + Sync {
         true
     }
 
+    /// Monotonic generation of the node's user catalog when available;
+    /// advances whenever user credentials or membership change so transports
+    /// can wake idle connections on change instead of polling per connection.
+    fn auth_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// The user `name` as the node keeps it now.
     fn user(&self, name: &[u8]) -> Option<User> {
         (name == b"default").then(User::default_user)

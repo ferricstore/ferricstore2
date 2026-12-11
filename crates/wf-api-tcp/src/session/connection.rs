@@ -109,6 +109,7 @@ async fn read_admitted<R: AsyncRead + Unpin>(
     budget: &Arc<ConnBudget>,
     guards: Connections,
     closed: &mut Pin<Box<impl Future<Output = ()>>>,
+    auth_watch: Option<&mut watch::Receiver<u64>>,
 ) -> Option<(Header, reader::BodyRef, Permits)> {
     if let Some(peeked) = frames.peek_complete_buffered() {
         let (header, length) = peeked.ok()?;
@@ -129,6 +130,7 @@ async fn read_admitted<R: AsyncRead + Unpin>(
             budget,
             &mut || context.service.current(&mut context.session),
             closed,
+            auth_watch,
         )
         .await?;
     let length = usize::try_from(header.body_len).ok()?;
@@ -241,8 +243,12 @@ async fn dispatch_frame<R: AsyncRead + Unpin>(
 /// Runs one connection, read from `reader` and written to `writer` (a TCP
 /// socket's halves, or a TLS stream's), until the client closes it, sends
 /// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
-pub(super) async fn run<R, W>(reader: R, mut writer: W, mut context: Context)
-where
+pub(super) async fn run<R, W>(
+    reader: R,
+    mut writer: W,
+    mut context: Context,
+    mut auth_watch: Option<watch::Receiver<u64>>,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -276,8 +282,15 @@ where
         if *closing_check.borrow() {
             break;
         }
-        let Some((header, body_ref, permits)) =
-            read_admitted(&mut context, &mut frames, &budget, guards, &mut closed).await
+        let Some((header, body_ref, permits)) = read_admitted(
+            &mut context,
+            &mut frames,
+            &budget,
+            guards,
+            &mut closed,
+            auth_watch.as_mut(),
+        )
+        .await
         else {
             break;
         };

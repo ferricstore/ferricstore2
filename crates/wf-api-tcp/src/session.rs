@@ -23,14 +23,18 @@ mod stop;
 mod tls;
 mod translate;
 
+#[cfg(test)]
+mod auth_watch_tests;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{frame, response};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::Cancellation;
 
@@ -163,6 +167,41 @@ impl Default for InFlight {
     }
 }
 
+/// How often the single server-wide auth watcher polls
+/// [`wf_application::authorization::AccessService::auth_generation`].
+const AUTH_POLL: Duration = Duration::from_millis(200);
+
+/// Spawns one shared watcher task for the entire server when the service
+/// exposes a monotonic auth generation counter; exits cleanly once all
+/// receivers (`Shared` and open connections) are dropped.
+fn spawn_auth_watcher(service: &Arc<dyn NodeService>) -> Option<watch::Receiver<u64>> {
+    let initial = service.auth_generation()?;
+    let (tx, rx) = watch::channel(initial);
+    let weak = Arc::downgrade(service);
+    tokio::spawn(async move {
+        let mut last = initial;
+        let mut closed = Box::pin(tx.closed());
+        loop {
+            if stop::until(tokio::time::sleep(AUTH_POLL), closed.as_mut())
+                .await
+                .is_none()
+            {
+                return;
+            }
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            if let Some(current) = service.auth_generation()
+                && current != last
+            {
+                last = current;
+                tx.send_replace(current);
+            }
+        }
+    });
+    Some(rx)
+}
+
 /// What every listener shares: the connection slots, the node's byte
 /// limits and the client numbers.
 struct Shared {
@@ -173,10 +212,12 @@ struct Shared {
     clients: AtomicU64,
     limiter: Arc<auth::Limiter>,
     stop: stop::Stop,
+    auth_watch: Option<watch::Receiver<u64>>,
 }
 
 impl Shared {
     fn new(service: Arc<dyn NodeService>, info: Arc<ServerInfo>, stop: stop::Stop) -> Arc<Self> {
+        let auth_watch = spawn_auth_watcher(&service);
         Arc::new(Self {
             slots: Arc::new(Semaphore::new(
                 usize::try_from(info.connections.max.max(1)).unwrap_or(1),
@@ -187,6 +228,7 @@ impl Shared {
             service,
             info,
             stop,
+            auth_watch,
         })
     }
 
@@ -251,15 +293,18 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         if stream.set_nodelay(true).is_err() {
             continue;
         }
+        // Subscribe before capturing the connection's session so any auth
+        // generation bump after `session()` is guaranteed to wake this watcher.
+        let auth_watch = shared.auth_watch.clone();
         let context = shared.context(peer.ip());
         let tls = tls.clone();
         tokio::spawn(async move {
             match tls {
-                Some(tls) => secured(stream, &tls, context).await,
+                Some(tls) => secured(stream, &tls, context, auth_watch).await,
                 None if context.info.clients.require_tls => refuse_plaintext(stream).await,
                 None => {
                     let (reader, writer) = stream.into_split();
-                    connection::run(reader, writer, context).await;
+                    connection::run(reader, writer, context, auth_watch).await;
                 }
             }
             drop(slot);
@@ -269,13 +314,18 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
 
 /// Runs a connection after its TLS handshake, which must end within the
 /// frame deadline.
-async fn secured(stream: TcpStream, tls: &Tls, context: dispatch::Context) {
+async fn secured(
+    stream: TcpStream,
+    tls: &Tls,
+    context: dispatch::Context,
+    auth_watch: Option<watch::Receiver<u64>>,
+) {
     let deadline = context.info.connections.frame_timeout;
     let peer = context.peer;
     match tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
         Ok(Ok(stream)) => {
             let (reader, writer) = tokio::io::split(stream);
-            connection::run(reader, writer, context).await;
+            connection::run(reader, writer, context, auth_watch).await;
         }
         Ok(Err(error)) => tracing::debug!("TLS handshake with {peer} failed: {error}"),
         Err(_) => tracing::debug!("TLS handshake with {peer} timed out"),

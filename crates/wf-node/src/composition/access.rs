@@ -26,7 +26,9 @@ use super::router::Router;
 const OWNER: usize = 0;
 
 /// The node's users, its password thread and the directory of its users'
-/// file.
+/// file. 64-byte aligned so `Router` (`#[repr(C)]`) isolates its leading
+/// `claim_turn` atomic on its own cache line ahead of `access`.
+#[repr(align(64))]
 pub(crate) struct Access {
     pub(crate) users: Arc<Users>,
     pub(crate) acl_active: Arc<AtomicBool>,
@@ -114,6 +116,12 @@ impl AccessService for QueueNode {
         self.router
             .as_ref()
             .is_none_or(|router| router.access.users.current(session))
+    }
+
+    fn auth_generation(&self) -> Option<u64> {
+        self.router
+            .as_ref()
+            .map(|router| router.access.users.generation())
     }
 
     fn check(&self, session: &Session, command: &str) -> Result<(), Refusal> {

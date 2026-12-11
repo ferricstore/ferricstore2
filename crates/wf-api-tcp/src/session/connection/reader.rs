@@ -4,20 +4,31 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::frame::{HEADER_LEN, Header};
 
 use super::super::budget::ConnBudget;
-use super::{BODY_CHUNK, SESSION_CHECK, unless_closing_pinned};
+use super::{BODY_CHUNK, unless_closing_pinned};
 
-/// User-space read buffer size; holds multiple typical FSNP frames per read.
-const READ_BUF_BYTES: usize = 64 * 1024;
-/// Scratch buffer capacity above which it is shrunk after a large frame.
+mod idle;
+#[cfg(test)]
+mod tests;
+
+use idle::{read_first, try_read_now};
+
+/// Initial user-space read buffer size; keeps idle connections compact (4 KiB).
+const INITIAL_READ_BUF_BYTES: usize = 4 * 1024;
+/// Maximum user-space read buffer size; holds multiple typical FSNP frames per
+/// read once a connection shows pipelined or medium-frame traffic (64 KiB).
+const MAX_READ_BUF_BYTES: usize = 64 * 1024;
+/// Minimum tail fill (when `pos > 0`) that triggers read-buffer growth.
+const MIN_TAIL_FILL_GROW: usize = INITIAL_READ_BUF_BYTES / 2;
+/// Scratch buffer capacity above which it is shrunk immediately after a large frame.
 const MAX_KEPT_SCRATCH_BYTES: usize = 256 * 1024;
 
 /// A reusable buffered reader over one connection's [`AsyncRead`] half.
@@ -40,7 +51,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub(super) fn new(reader: R) -> Self {
         Self {
             reader,
-            buf: vec![0_u8; READ_BUF_BYTES],
+            buf: vec![0_u8; INITIAL_READ_BUF_BYTES],
             pos: 0,
             end: 0,
             scratch: Vec::new(),
@@ -116,12 +127,19 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         budget: &ConnBudget,
         holds: &mut impl FnMut() -> bool,
         closed: &mut Pin<Box<impl Future<Output = ()>>>,
+        auth_watch: Option<&mut watch::Receiver<u64>>,
     ) -> Option<Header> {
         if self.available() == 0 {
             self.pos = 0;
             self.end = 0;
             let got = unless_closing_pinned(
-                read_first(&mut self.reader, &mut self.buf, (idle, budget), holds),
+                read_first(
+                    &mut self.reader,
+                    (&mut self.buf, &mut self.scratch),
+                    (idle, budget),
+                    holds,
+                    auth_watch,
+                ),
                 closed.as_mut(),
             )
             .await?;
@@ -129,6 +147,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 return None;
             }
             self.end = got;
+            self.maybe_grow_after_fill(got);
         }
         if self.available() < HEADER_LEN && !self.fill_at_least(HEADER_LEN, frame_timeout).await {
             return None;
@@ -156,7 +175,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 end: self.pos,
             });
         }
-        if length <= self.buf.len() {
+        if length <= MAX_READ_BUF_BYTES {
+            if length > self.buf.len() {
+                self.grow_buf_to(length);
+            }
             if self.available() < length && !self.fill_at_least(length, frame_timeout).await {
                 return None;
             }
@@ -165,6 +187,26 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             return Some(BodyRef::Buffered { start, end });
         }
         self.read_large_body(length, frame_timeout).await
+    }
+
+    fn grow_buf_to(&mut self, min_len: usize) {
+        let target = min_len
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_READ_BUF_BYTES)
+            .clamp(INITIAL_READ_BUF_BYTES, MAX_READ_BUF_BYTES);
+        if target > self.buf.len() {
+            self.buf.resize(target, 0);
+        }
+    }
+
+    fn maybe_grow_after_fill(&mut self, got: usize) {
+        if self.end == self.buf.len()
+            && (self.pos == 0 || got >= MIN_TAIL_FILL_GROW)
+            && self.buf.len() < MAX_READ_BUF_BYTES
+        {
+            let next = self.buf.len().saturating_mul(2).min(MAX_READ_BUF_BYTES);
+            self.buf.resize(next, 0);
+        }
     }
 
     fn compact(&mut self) {
@@ -192,6 +234,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 Some(0) => return false,
                 Some(got) => {
                     self.end = self.end.saturating_add(got);
+                    self.maybe_grow_after_fill(got);
                     continue;
                 }
                 None => {}
@@ -208,7 +251,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             };
             match timeout(left, self.reader.read(tail)).await {
                 Ok(Ok(0) | Err(_)) | Err(_) => return false,
-                Ok(Ok(n)) => self.end = self.end.saturating_add(n),
+                Ok(Ok(n)) => {
+                    self.end = self.end.saturating_add(n);
+                    self.maybe_grow_after_fill(n);
+                }
             }
         }
         true
@@ -238,52 +284,5 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             }
         }
         Some(BodyRef::Scratch { len: length })
-    }
-}
-
-/// Polls `reader` once without arming a Tokio timer; returns `Some(n)` if data
-/// or EOF/error was immediately ready, `None` if it returned `Poll::Pending`.
-async fn try_read_now<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> Option<usize> {
-    std::future::poll_fn(|cx| {
-        let mut read_buf = ReadBuf::new(buf);
-        match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => Poll::Ready(Some(read_buf.filled().len())),
-            Poll::Ready(Err(_)) => Poll::Ready(Some(0)),
-            Poll::Pending => Poll::Ready(None),
-        }
-    })
-    .await
-}
-
-/// Reads at least one byte (and up to `buf.len()`) into an empty `buf`,
-/// returning 0 once the client closed, was idle past `idle` with nothing in
-/// flight, or `holds` says its session no longer holds.
-async fn read_first<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut [u8],
-    (idle, budget): (Duration, &ConnBudget),
-    holds: &mut impl FnMut() -> bool,
-) -> usize {
-    if let Some(got) = try_read_now(reader, buf).await {
-        return got;
-    }
-    let mut waited = Duration::ZERO;
-    loop {
-        let tick = SESSION_CHECK
-            .min(idle.saturating_sub(waited))
-            .max(Duration::from_millis(1));
-        if let Ok(read) = timeout(tick, reader.read(buf)).await {
-            return read.unwrap_or(0);
-        }
-        if !holds() {
-            return 0;
-        }
-        waited = waited.saturating_add(tick);
-        if waited >= idle {
-            if budget.idle() {
-                return 0;
-            }
-            waited = Duration::ZERO;
-        }
     }
 }

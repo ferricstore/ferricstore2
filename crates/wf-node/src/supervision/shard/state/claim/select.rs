@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use wf_application::commands::queue::{ClaimFlows, Partition};
 
-use super::super::cold::names::{STATE_RUNNING, builtin_state_bytes};
+use super::super::cold::names::builtin_state_bytes;
 use super::super::records::{SlotId, Table};
-use super::super::{Key, QueueKey, ShardState};
+use super::super::{Key, ShardState};
 use super::{Candidate, Due, Mode};
+
+mod matching;
 
 /// Entries scanned for a partition match before the earliest due time of
 /// the whole queue is reported instead.
@@ -154,39 +156,6 @@ pub(super) fn take_due<'a>(
 }
 
 impl ShardState {
-    fn state_matches(&self, request: &ClaimFlows, mode: Mode, state_id: u32) -> bool {
-        let running = state_id == STATE_RUNNING;
-        match mode {
-            Mode::Expired => running,
-            Mode::Due => {
-                !running
-                    && (request.states.is_empty()
-                        || self
-                            .names
-                            .name(state_id)
-                            .is_some_and(|name| allows_state(request, name)))
-            }
-        }
-    }
-
-    /// Queues of `mode` whose type, state and priority match the request.
-    pub(super) fn matching<'a>(
-        &'a self,
-        request: &'a ClaimFlows,
-        mode: Mode,
-    ) -> impl Iterator<Item = (QueueKey, &'a Due)> {
-        let type_id = self.names.lookup(&request.flow_type);
-        self.queues.iter().filter_map(move |(&queue, due)| {
-            let matched = type_id == Some(queue.type_id)
-                && !due.is_empty()
-                && self.state_matches(request, mode, queue.state_id)
-                && request
-                    .priority
-                    .is_none_or(|priority| priority == queue.priority);
-            matched.then_some((queue, due))
-        })
-    }
-
     /// Resolves `state_id` to its name bytes without per-Flow `Arc` cloning:
     /// built-in states use static slices; custom states reuse `cached`.
     pub(super) fn resolve_state_bytes<'a>(
