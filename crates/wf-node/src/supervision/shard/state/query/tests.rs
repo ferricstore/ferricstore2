@@ -5,6 +5,8 @@
 //! `FROM events` cursor pagination.
 
 mod cold_suite;
+mod differential;
+mod hot_cold;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
