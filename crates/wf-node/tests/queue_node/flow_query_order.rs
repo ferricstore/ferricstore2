@@ -333,30 +333,23 @@ fn updated_at_range_and_catalog_count_prune_without_scanning_cold_files() -> Tes
             ),
         )?;
     }
-    // Wait for completed Flows to demote into `.cold` files, then remove the
-    // cold files to prove EXPLAIN and catalog/updated_at COUNT never read disk.
+    // Remove the `.cold` files the completed Flows demote into, to prove
+    // EXPLAIN and catalog/updated_at COUNT never read disk. A file appears
+    // before the shard applies the writer's answer (at the end of a later
+    // round), so the Flows are surely on disk only once a point read fails;
+    // until then, remove any file written since (a fixed wait raced a slow
+    // fsync on a loaded Linux runner).
     let cold_dir = dir.join("cold");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let point = "FROM runs WHERE partition_key = 'p' AND run_id = 'f00' RETURN RECORD";
+    let mut removed = 0;
     loop {
-        let ready = std::fs::read_dir(&cold_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|e| e.path().extension().is_some_and(|ext| ext == "cold"));
-        if ready {
-            // Confirm a point read can see a cold Flow before removing cold files.
-            std::thread::sleep(std::time::Duration::from_millis(80));
+        removed += remove_cold_files(&cold_dir)?;
+        if removed > 0 && query(&node, point, None).is_err() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "flows never cooled");
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    for entry in std::fs::read_dir(&cold_dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "cold") {
-            std::fs::remove_file(path)?;
-        }
     }
     let planned = query(
         &node,
@@ -394,6 +387,23 @@ fn updated_at_range_and_catalog_count_prune_without_scanning_cold_files() -> Tes
     );
     assert!(point.is_err(), "point read must fail once .cold is gone");
     Ok(())
+}
+
+/// Removes the `.cold` files in `dir` (none yet when it does not exist);
+/// returns how many.
+fn remove_cold_files(dir: &std::path::Path) -> TestResult<usize> {
+    let mut removed = 0;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(0);
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "cold") {
+            std::fs::remove_file(path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[test]
