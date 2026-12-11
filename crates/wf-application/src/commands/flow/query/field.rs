@@ -251,14 +251,26 @@ impl Field {
 
     /// The key of a built-in field in a run record; `run_id` is `id`.
     #[must_use]
-    pub fn record_key(&self) -> Option<&'static str> {
+    pub const fn record_key(&self) -> Option<&'static str> {
         match self {
+            Self::PartitionKey => Some("partition_key"),
             Self::RunId => Some("id"),
+            Self::EventId => Some("event_id"),
+            Self::Type => Some("type"),
+            Self::State => Some("state"),
+            Self::Version => Some("version"),
+            Self::Priority => Some("priority"),
+            Self::CreatedAtMs => Some("created_at_ms"),
+            Self::UpdatedAtMs => Some("updated_at_ms"),
+            Self::NextRunAtMs => Some("next_run_at_ms"),
+            Self::LeaseDeadlineMs => Some("lease_deadline_ms"),
+            Self::Attempts => Some("attempts"),
+            Self::RunState => Some("run_state"),
+            Self::MaxActiveMs => Some("max_active_ms"),
+            Self::ParentFlowId => Some("parent_flow_id"),
+            Self::RootFlowId => Some("root_flow_id"),
+            Self::CorrelationId => Some("correlation_id"),
             Self::Attribute(_) | Self::StateMeta(..) => None,
-            builtin => BUILTINS
-                .iter()
-                .find(|(_, field)| field == builtin)
-                .map(|(name, _)| *name),
         }
     }
 

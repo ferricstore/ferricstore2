@@ -13,6 +13,19 @@ const PAYLOAD_FIELDS: [&[u8]; 4] = [
     b"payload_missing",
 ];
 
+pub(in crate::supervision::shard::state) fn payload_ref_of(
+    entry: &super::super::Entry,
+    include: &Include,
+) -> Option<Vec<u8>> {
+    if !include.payload {
+        return None;
+    }
+    entry
+        .meta
+        .as_deref()
+        .and_then(|meta| meta.payload_ref.clone())
+}
+
 impl ShardState {
     pub(in crate::supervision::shard::state) fn payload_ref_for(
         &self,
@@ -23,8 +36,7 @@ impl ShardState {
             return None;
         }
         self.hot(key)
-            .and_then(|entry| entry.meta.as_deref())
-            .and_then(|meta| meta.payload_ref.clone())
+            .and_then(|entry| payload_ref_of(entry, include))
     }
 
     /// `term` with the payload its Flow names by reference, when the read

@@ -18,6 +18,7 @@ pub mod cursor;
 mod error;
 #[cfg(test)]
 mod error_tests;
+pub mod eval;
 pub mod field;
 pub mod fql;
 pub mod indexes;

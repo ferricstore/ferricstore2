@@ -12,11 +12,14 @@
 use super::Map;
 use super::cold::names::STATE_RUNNING;
 use super::ordered::OrderedMap;
+use super::records::Placed;
 
 use wf_application::commands::flow::info::{Counter, Kind, Read, Scope, Seen, Tally};
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::queue::Partition;
+use wf_storage::cold::Location;
 
+use super::super::image::project::scan_attributes;
 use super::{Entry, Key, ShardState};
 
 #[cfg(test)]
@@ -121,6 +124,24 @@ pub(super) fn catalog_remove_in(
     (updated, sequence): (u64, u64),
 ) {
     catalog.remove(&bucket, &(updated, sequence));
+}
+
+/// Appends a cold location and flushes once `COLD_BATCH` entries accumulate.
+fn push_cold_visit(
+    state_ref: &ShardState,
+    counter: &mut Counter<'_>,
+    state: &[u8],
+    (locs, expired_flags): (&mut Vec<Location>, &mut Vec<bool>),
+    (loc, expired): (Location, bool),
+) {
+    const COLD_BATCH: usize = 512;
+    locs.push(loc);
+    expired_flags.push(expired);
+    if locs.len() >= COLD_BATCH {
+        state_ref.flush_visit_cold(counter, state, locs, expired_flags);
+        locs.clear();
+        expired_flags.clear();
+    }
 }
 
 impl ShardState {
@@ -289,21 +310,59 @@ impl ShardState {
         counter.finish()
     }
 
-    /// Counts each Flow of one partition's members.
+    /// Counts each Flow of one partition's members, batch-reading cold stubs
+    /// with coalesced `pread`s and selective attribute decoding.
     fn visit(&self, counter: &mut Counter<'_>, (state, members): (&[u8], &Members), now: u64) {
-        // Finished Flows on disk are read, not kept (ADR-016).
-        let entries = members.iter().filter_map(|(_, key)| self.seen(key));
-        for entry in entries {
-            let meta = entry.meta.as_deref();
+        let mut locs: Vec<Location> = Vec::new();
+        let mut expired_flags: Vec<bool> = Vec::new();
+        for (_, key) in members.iter() {
+            match self.records.get(key) {
+                Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+                    let meta = entry.meta.as_deref();
+                    counter.add(&Seen {
+                        state,
+                        leased: entry.record.lease().is_some(),
+                        expired: self
+                            .removal_slot(entry)
+                            .is_some_and(|(until, _)| until <= now),
+                        attributes: meta.map_or(&NO_ATTRIBUTES, |meta| &meta.attributes),
+                        indexed: meta.map_or(&[], |meta| meta.indexed_attributes.as_slice()),
+                    });
+                }
+                Some(Placed::Cold(stub)) => push_cold_visit(
+                    self,
+                    counter,
+                    state,
+                    (&mut locs, &mut expired_flags),
+                    (stub.location(), stub.removal <= now),
+                ),
+                None => {}
+            }
+        }
+        if !locs.is_empty() {
+            self.flush_visit_cold(counter, state, &locs, &expired_flags);
+        }
+    }
+
+    fn flush_visit_cold(
+        &self,
+        counter: &mut Counter<'_>,
+        state: &[u8],
+        locs: &[Location],
+        expired_flags: &[bool],
+    ) {
+        let mut reader = self.cold.reader.borrow_mut();
+        reader.read_batch_best_effort(locs, |idx, bytes| {
+            let Ok((attributes, indexed)) = scan_attributes(bytes) else {
+                return;
+            };
             counter.add(&Seen {
                 state,
-                leased: entry.record.lease().is_some(),
-                expired: self
-                    .removal_slot(&entry)
-                    .is_some_and(|(until, _)| until <= now),
-                attributes: meta.map_or(&NO_ATTRIBUTES, |meta| &meta.attributes),
-                indexed: meta.map_or(&[], |meta| meta.indexed_attributes.as_slice()),
+                leased: false,
+                expired: expired_flags.get(idx).copied().unwrap_or(false),
+                attributes: &attributes,
+                indexed: indexed.as_slice(),
             });
-        }
+        });
     }
 }

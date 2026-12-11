@@ -11,6 +11,7 @@
 //! removal schedule) stay as they were: they are computed from fields the
 //! stub keeps.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use wf_application::commands::flow::record::{RetainedKey, ValueFiles};
 use wf_application::commands::queue::ServiceError;
-use wf_storage::cold::{ColdQueue, ColdStore, Location};
+use wf_storage::cold::{ColdQueue, ColdReader, ColdStore, Location};
 
 use super::super::image;
 use super::events::History;
@@ -31,6 +32,7 @@ use super::{Entry, Key, Map, ShardState};
 /// Flows removed in the same hour share files.
 const HOUR_MS: u64 = 3_600_000;
 
+pub(super) mod cache;
 mod listed;
 pub(super) mod names;
 mod parts;
@@ -83,10 +85,11 @@ impl Stub {
     }
 }
 
-/// A Flow read for a scan: borrowed when in memory, decoded when cold.
+/// A Flow read for a scan or point read: borrowed when hot, shared when cached
+/// from disk, or owned when decoded on demand.
 pub(super) enum Seen<'a> {
     Here(&'a Entry),
-    Loaded(Box<Entry>),
+    Cached(Arc<Entry>),
 }
 
 impl Deref for Seen<'_> {
@@ -95,7 +98,7 @@ impl Deref for Seen<'_> {
     fn deref(&self) -> &Entry {
         match self {
             Self::Here(entry) => entry,
-            Self::Loaded(entry) => entry,
+            Self::Cached(entry) => entry,
         }
     }
 }
@@ -116,6 +119,8 @@ pub(crate) type Handles = (Arc<ColdStore>, Arc<ColdQueue>, (u64, Duration));
 /// or restore.
 pub(super) struct Cold {
     pub(super) store: Arc<ColdStore>,
+    pub(super) reader: RefCell<ColdReader>,
+    pub(super) cache: RefCell<cache::ColdCache>,
     pub(super) queue: Arc<ColdQueue>,
     pub(super) acks: (Sender<Answer>, Receiver<Answer>),
     /// Batches sent and not answered yet.
@@ -152,6 +157,8 @@ impl Cold {
     pub(super) fn new((store, queue, (budget, delay)): Handles) -> Self {
         Self {
             files: Arc::new(Files(Arc::clone(&store))),
+            reader: RefCell::new(store.reader_handle()),
+            cache: RefCell::new(cache::ColdCache::default()),
             store,
             queue,
             acks: channel(),
@@ -181,26 +188,6 @@ pub(super) fn image_parts(bytes: &[u8]) -> Option<(image::Restored, History)> {
         u32::from_be_bytes(*last),
     )?;
     Some((image::decode_one(record)?, history))
-}
-
-/// The Flow a cold image holds, with the creation `sequence` and interned
-/// `(type_id, state_id, part_id)` its stub kept.
-fn decode(
-    bytes: &[u8],
-    sequence: u64,
-    (type_id, state_id, part_id): (u32, u32, u32),
-) -> Option<Box<Entry>> {
-    let (restored, history) = image_parts(bytes)?;
-    Some(Box::new(Entry {
-        record: restored.record,
-        priority: restored.priority,
-        type_id,
-        state_id,
-        part_id,
-        sequence,
-        meta: restored.meta.map(Box::new),
-        history,
-    }))
 }
 
 /// The stored values of a Flow: payload, result, error and named values.
@@ -248,7 +235,10 @@ impl ShardState {
     pub(super) fn seen<Q: KeyLookup>(&self, key: &Q) -> Option<Seen<'_>> {
         match self.records.get(key)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Some(Seen::Here(entry)),
-            Placed::Cold(stub) => self.load(key.key_parts().0, stub).ok().map(Seen::Loaded),
+            Placed::Cold(stub) => self
+                .load_arc(key.key_parts().0, stub)
+                .ok()
+                .map(Seen::Cached),
         }
     }
 
@@ -257,7 +247,7 @@ impl ShardState {
         let (stored, slot) = self.records.get_key_value(key)?;
         let seen = match slot {
             Placed::Hot(entry) | Placed::Warm(entry, _) => Seen::Here(entry),
-            Placed::Cold(stub) => Seen::Loaded(self.load(&stored.0, stub).ok()?),
+            Placed::Cold(stub) => Seen::Cached(self.load_arc(&stored.0, stub).ok()?),
         };
         Some((stored, seen))
     }
@@ -271,14 +261,17 @@ impl ShardState {
             tracing::warn!("a Flow on disk could not be read: {why}");
             ServiceError::Unavailable
         };
-        let bytes = self
-            .cold
-            .store
-            .read(stub.location())
-            .map_err(|error| unreadable(&error))?;
         let part_id = self.partitions.lookup(partition).unwrap_or(u32::MAX);
-        decode(&bytes, stub.sequence, (stub.flow_type, stub.state, part_id))
-            .ok_or_else(|| unreadable(&"its image did not decode"))
+        let decoded = self
+            .cold
+            .reader
+            .borrow_mut()
+            .read_with(stub.location(), |bytes| {
+                cache::decode_entry(bytes, stub.sequence, (stub.flow_type, stub.state, part_id))
+            })
+            .map_err(|error| unreadable(&error))?
+            .ok_or_else(|| unreadable(&"its image did not decode"))?;
+        Ok(Box::new(decoded))
     }
 
     /// Loads the cold Flow under `key`, if any, for this round.

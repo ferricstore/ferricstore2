@@ -53,7 +53,7 @@ fn fixed(query: &Query, field: &Field) -> bool {
 /// puts it: every order field is an integer, so each component is a tag
 /// (`0x30` and eight bytes, or one byte for nil and absent), flipped when
 /// descending.
-fn update_time(after: &[u8], order_by: &[(Field, Direction)]) -> Option<u64> {
+pub(super) fn update_time(after: &[u8], order_by: &[(Field, Direction)]) -> Option<u64> {
     let mut rest = after;
     for (field, direction) in order_by {
         let flip = |byte: u8| {

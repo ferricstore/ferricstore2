@@ -1,0 +1,160 @@
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::super::{ColdError, ColdStore, Location};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn temp_store() -> TestResult<(std::path::PathBuf, std::sync::Arc<ColdStore>)> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "wf-cold-reader-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    let store = ColdStore::open(&dir)?;
+    Ok((dir, store))
+}
+
+#[test]
+fn read_with_handles_small_and_large_records_and_detects_corruption() -> TestResult {
+    let (dir, store) = temp_store()?;
+    let mut writer = store.writer()?;
+    let small = b"hello-cold-reader".to_vec();
+    let large = vec![0xAB_u8; 100 * 1024];
+    let loc_small = writer.append(&small)?;
+    let loc_large = writer.append(&large)?;
+    writer.sync()?;
+    drop(writer);
+
+    let mut reader = store.reader_handle();
+    let got_small = reader.read_with(loc_small, <[u8]>::to_vec)?;
+    let got_large = reader.read_with(loc_large, <[u8]>::to_vec)?;
+    assert_eq!(got_small, small);
+    assert_eq!(got_large, large);
+
+    // Corrupt a payload byte inside the small record and verify CRC failure.
+    let path = dir.join(format!("{:020}.cold", loc_small.file));
+    let mut file = OpenOptions::new().write(true).open(&path)?;
+    file.seek(SeekFrom::Start(loc_small.offset.saturating_add(10)))?;
+    file.write_all(&[0xFF])?;
+    file.sync_all()?;
+    assert!(matches!(
+        reader.read_with(loc_small, <[u8]>::to_vec),
+        Err(ColdError::Corrupt)
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn read_batch_coalesces_unsorted_gaps_deduplicates_and_best_effort_skips_corrupt() -> TestResult {
+    let (dir, store) = temp_store()?;
+    let mut locs = Vec::new();
+    let mut payloads = Vec::new();
+
+    // File 0: interspersed records with a small gap (< 32 KiB) and a large gap (> 32 KiB).
+    let mut w0 = store.writer()?;
+    for idx in 0_u8..6 {
+        let data = vec![idx.wrapping_add(1); 1024];
+        locs.push(w0.append(&data)?);
+        payloads.push(data);
+        if idx == 1 {
+            // 8 KiB skipped record -> bridged in one coalesced pread.
+            let _ = w0.append(&vec![0xCC; 8 * 1024])?;
+        }
+        if idx == 3 {
+            // 48 KiB skipped record -> splits into a second coalesced pread.
+            let _ = w0.append(&vec![0xDD; 48 * 1024])?;
+        }
+    }
+    w0.sync()?;
+    drop(w0);
+
+    // File 1: additional records on a second file.
+    let mut w1 = store.writer()?;
+    for idx in 6_u8..9 {
+        let data = vec![idx.wrapping_add(1); 512];
+        locs.push(w1.append(&data)?);
+        payloads.push(data);
+    }
+    w1.sync()?;
+    drop(w1);
+
+    // Request in reverse order with duplicate locations mixed in.
+    let request: Vec<Location> = vec![
+        locs[8], locs[2], locs[0], locs[5], locs[2], locs[7], locs[3], locs[1], locs[0], locs[4],
+        locs[6],
+    ];
+    let expected: Vec<&[u8]> = vec![
+        &payloads[8],
+        &payloads[2],
+        &payloads[0],
+        &payloads[5],
+        &payloads[2],
+        &payloads[7],
+        &payloads[3],
+        &payloads[1],
+        &payloads[0],
+        &payloads[4],
+        &payloads[6],
+    ];
+
+    let mut reader = store.reader_handle();
+    let mut got: Vec<Option<Vec<u8>>> = vec![None; request.len()];
+    reader.read_batch(&request, |idx, bytes| {
+        if let Some(slot) = got.get_mut(idx) {
+            *slot = Some(bytes.to_vec());
+        }
+    })?;
+    for (idx, exp) in expected.iter().enumerate() {
+        assert_eq!(got.get(idx).and_then(Option::as_deref), Some(*exp));
+    }
+
+    // Corrupt record 2 on disk and verify best_effort skips it while returning all others.
+    let path0 = dir.join(format!("{:020}.cold", locs[2].file));
+    let mut f0 = OpenOptions::new().write(true).open(&path0)?;
+    f0.seek(SeekFrom::Start(locs[2].offset.saturating_add(12)))?;
+    f0.write_all(&[0xEE])?;
+    f0.sync_all()?;
+
+    let mut best: Vec<Option<Vec<u8>>> = vec![None; request.len()];
+    reader.read_batch_best_effort(&request, |idx, bytes| {
+        if let Some(slot) = best.get_mut(idx) {
+            *slot = Some(bytes.to_vec());
+        }
+    });
+    assert!(best[1].is_none());
+    assert!(best[4].is_none());
+    assert_eq!(best[0].as_deref(), Some(payloads[8].as_slice()));
+    assert_eq!(best[2].as_deref(), Some(payloads[0].as_slice()));
+    assert_eq!(best[3].as_deref(), Some(payloads[5].as_slice()));
+
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
+#[test]
+fn reader_drops_cached_fd_after_file_deletion() -> TestResult {
+    let (dir, store) = temp_store()?;
+    let mut writer = store.writer()?;
+    let loc = writer.append(b"ephemeral")?;
+    store.hold(loc.file, 1);
+    writer.seal()?;
+
+    let mut reader = store.reader_handle();
+    assert_eq!(reader.read_with(loc, <[u8]>::to_vec)?, b"ephemeral");
+
+    // Releasing the only stub deletes the sealed file and bumps delete_epoch.
+    store.release(loc.file, 1)?;
+    assert!(reader.read_with(loc, <[u8]>::to_vec).is_err());
+
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}

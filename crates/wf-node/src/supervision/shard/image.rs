@@ -15,6 +15,7 @@ mod holdings;
 pub(crate) mod listed;
 mod meta;
 mod one;
+pub(crate) mod project;
 mod stored;
 mod validate;
 mod values;

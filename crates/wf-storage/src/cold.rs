@@ -20,20 +20,23 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 mod queue;
+mod reader;
 mod runs;
 mod writer;
 
 pub use queue::{ColdBatch, ColdQueue, MAX_FILE_BYTES, PackedColdBatch};
+pub use reader::ColdReader;
 pub use writer::ColdWriter;
 
 const SUFFIX: &str = ".cold";
 const HEADER_BYTES: u64 = 8;
+/// Cap on simultaneously cached read-only file descriptors in [`ColdStore`].
+const MAX_OPEN_READERS: usize = 256;
 
 /// Where one image is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,7 +101,8 @@ struct Files {
 pub struct ColdStore {
     directory: PathBuf,
     next: AtomicU64,
-    readers: Mutex<HashMap<u64, Arc<File>>>,
+    readers: RwLock<HashMap<u64, Arc<File>>>,
+    delete_epoch: AtomicU64,
     files: Mutex<Files>,
 }
 
@@ -123,7 +127,8 @@ impl ColdStore {
         let store = Self {
             directory: directory.to_path_buf(),
             next: AtomicU64::new(0),
-            readers: Mutex::new(HashMap::new()),
+            readers: RwLock::new(HashMap::new()),
+            delete_epoch: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
         };
         let files = store.files()?;
@@ -232,12 +237,21 @@ impl ColdStore {
         })
     }
 
-    fn reader(&self, file: u64) -> io::Result<Arc<File>> {
-        if let Some(reader) = lock(&self.readers).get(&file) {
+    pub(super) fn reader(&self, file: u64) -> io::Result<Arc<File>> {
+        if let Some(reader) = self
+            .readers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&file)
+        {
             return Ok(Arc::clone(reader));
         }
         let reader = Arc::new(File::open(self.path(file))?);
-        lock(&self.readers).insert(file, Arc::clone(&reader));
+        let mut guard = self.readers.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_OPEN_READERS {
+            guard.clear();
+        }
+        guard.insert(file, Arc::clone(&reader));
         Ok(reader)
     }
 
@@ -247,53 +261,8 @@ impl ColdStore {
     /// The file is missing or unreadable, or the record there does not
     /// match its length and checksum.
     pub fn read(&self, location: Location) -> Result<Vec<u8>, ColdError> {
-        const SINGLE_READ_MAX: usize = 64 * 1024;
         let reader = self.reader(location.file)?;
-        let length = usize::try_from(location.length).map_err(|_| ColdError::Corrupt)?;
-        if length <= SINGLE_READ_MAX {
-            let total = usize::try_from(HEADER_BYTES)
-                .ok()
-                .and_then(|header| header.checked_add(length))
-                .ok_or(ColdError::Corrupt)?;
-            let mut buffer = vec![0_u8; total];
-            match reader.read_exact_at(&mut buffer, location.offset) {
-                Ok(()) => return Self::unpack_read(buffer, location.length),
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
-                Err(error) => return Err(ColdError::Io(error)),
-            }
-        }
-        Self::read_split(&reader, location, length)
-    }
-
-    fn unpack_read(mut buffer: Vec<u8>, expected_length: u32) -> Result<Vec<u8>, ColdError> {
-        let (header, rest) = buffer.split_first_chunk::<8>().ok_or(ColdError::Corrupt)?;
-        let [l0, l1, l2, l3, c0, c1, c2, c3] = *header;
-        if u32::from_be_bytes([l0, l1, l2, l3]) != expected_length
-            || crc32fast::hash(rest) != u32::from_be_bytes([c0, c1, c2, c3])
-        {
-            return Err(ColdError::Corrupt);
-        }
-        buffer.drain(..8);
-        Ok(buffer)
-    }
-
-    fn read_split(reader: &File, location: Location, length: usize) -> Result<Vec<u8>, ColdError> {
-        let mut header = [0_u8; 8];
-        reader.read_exact_at(&mut header, location.offset)?;
-        let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
-        if u32::from_be_bytes([l0, l1, l2, l3]) != location.length {
-            return Err(ColdError::Corrupt);
-        }
-        let mut image = vec![0_u8; length];
-        let start = location
-            .offset
-            .checked_add(HEADER_BYTES)
-            .ok_or(ColdError::Corrupt)?;
-        reader.read_exact_at(&mut image, start)?;
-        if crc32fast::hash(&image) != u32::from_be_bytes([c0, c1, c2, c3]) {
-            return Err(ColdError::Corrupt);
-        }
-        Ok(image)
+        reader::read_owned(&reader, location)
     }
 
     /// Counts `count` more stubs in `file`.
@@ -342,7 +311,11 @@ impl ColdStore {
     }
 
     fn delete(&self, file: u64) -> io::Result<()> {
-        lock(&self.readers).remove(&file);
+        self.readers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&file);
+        self.delete_epoch.fetch_add(1, Ordering::Release);
         lock(&self.files).usage.remove(&file);
         match fs::remove_file(self.path(file)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),

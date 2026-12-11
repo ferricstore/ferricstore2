@@ -15,6 +15,7 @@ use wf_application::commands::queue::{Partition, ServiceError};
 
 use super::super::command::Logged;
 use super::flow::Executed;
+use super::records::Placed;
 use super::{Key, ShardState, flow_key};
 
 const TERMINAL: [&[u8]; 3] = [b"completed", b"failed", b"cancelled"];
@@ -273,8 +274,10 @@ impl ShardState {
     /// What a group cancel finds under `key`: an open run's `FLOW.CANCEL`
     /// options carry its fence and lease, as a client's would.
     fn found(&self, key: &Key, cancel: &Cancel) -> Found {
-        let Some(entry) = self.seen(key) else {
-            return Found::Gone;
+        let entry = match self.records.get(key) {
+            None => return Found::Gone,
+            Some(Placed::Cold(_)) => return Found::Terminal,
+            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => entry,
         };
         let record = &entry.record;
         if TERMINAL.contains(&record.state()) {
