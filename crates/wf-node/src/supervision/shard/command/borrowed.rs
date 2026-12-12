@@ -6,7 +6,7 @@
 use wf_application::commands::queue::Partition;
 
 use super::{
-    CANCEL, CLAIM, COMPLETE, CREATE, EXTEND_LEASE, FAIL, Malformed, RECLAIM, RETRY, Reader,
+    CANCEL, CLAIM, COMPLETE, CREATE, EXTEND_LEASE, FAIL, Malformed, RECLAIM, RETRY, Reader, SIGNAL,
     STEP_CONTINUE, TRANSITION,
 };
 
@@ -95,6 +95,14 @@ pub(crate) enum BorrowedRecord<'a> {
         lease_ms: u64,
         worker: Option<&'a [u8]>,
     },
+    Signal {
+        now: u64,
+        partition: Partition,
+        id: &'a [u8],
+        signal: &'a [u8],
+        transition_to: Option<&'a [u8]>,
+        run_at: Option<u64>,
+    },
 }
 
 /// Decodes a hot-path WAL record into borrowed slices.
@@ -122,6 +130,7 @@ pub(in crate::supervision::shard) fn decode_borrowed(
             | RETRY
             | CANCEL
             | STEP_CONTINUE
+            | SIGNAL
     ) {
         return Ok(None);
     }
@@ -225,6 +234,14 @@ fn decode_borrowed_delta<'a>(
             fence: reader.u64()?,
             lease_ms: reader.u64()?,
             worker: reader.optional_bin_slice()?,
+        },
+        SIGNAL => BorrowedRecord::Signal {
+            now,
+            partition,
+            id,
+            signal: reader.bin()?,
+            transition_to: reader.optional_bin_slice()?,
+            run_at: reader.optional_u64()?,
         },
         _ => return Err(Malformed),
     })

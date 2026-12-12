@@ -602,3 +602,25 @@ Each step is one commit with its tests.
   `BatchOp::MutatePacked`, while preserving typed replies (never `0x81` compact
   ok-list for non-`COMPLETE_MANY` batches); atomic batches and edge-case inputs
   fall back unchanged to the generic path.
+- Orchestration & `PIPELINE` fast paths (Stage 5 Wave 10B):
+  - `PIPELINE` (`0x000E`) decodes lazily into borrowed sub-command body slices
+    without building intermediate `Term` trees, dispatches hot typed-map
+    opcodes through zero-`Term` decoders (`FLOW.CREATE`, `FLOW.EXTEND_LEASE`,
+    `FLOW.STEP_CONTINUE`, `FLOW.SIGNAL`, `FLOW.START_AND_CLAIM`,
+    `FLOW.RUN_STEPS_MANY`, `FLOW.SPAWN_CHILDREN`), coalesces consecutive Flow
+    commands through `FlowService::execute_batch` using a shared `WakeMask`
+    (also applied with single-shard zero-gather fast paths to `batch_create`,
+    `batch_mutation`, and `run_steps`), and encodes `[status, value]` pairs or
+    5-field maps directly into the output buffer without wrapper `Term` nodes.
+  - Plain non-terminal `FLOW.CREATE` routes through `apply_create_direct`
+    (compact `CREATE` tag `1`, no `Box<FlowMeta>`).
+  - Plain non-terminal `FLOW.SIGNAL` (no values, idempotency key, policy, or
+    governance) mutates in place via `workflow::signal_in_place` and logs
+    compact delta WAL tag `SIGNAL = 22` (tags `13..=15` remain reserved),
+    skipping queue churn on passive signals and replaying identically through
+    both `apply_delta` and `apply_raw_record`.
+  - `FLOW.START_AND_CLAIM`, `FLOW.RUN_STEPS_MANY`, and `FLOW.SPAWN_CHILDREN`
+    use direct/in-place domain helpers (`start_and_claim_direct`,
+    `step_continue_in_place`, `complete_in_place`, `parent_spawn_in_place`,
+    `create_direct`) and direct slab insertion, eliminating repeated record
+    and payload cloning.

@@ -209,6 +209,32 @@ fn reclaim_fail_and_cancel_records(part: &Partition) -> Vec<Logged> {
             token: None,
             reason: Some(b"no-longer-needed".to_vec()),
         }),
+        Logged::Create {
+            now: 350,
+            partition: part.clone(),
+            id: b"f-signal".to_vec(),
+            flow_type: b"jobs".to_vec(),
+            state: b"waiting".to_vec(),
+            run_at: None,
+            payload: Some(b"payload-4k".to_vec()),
+            priority: 0,
+        },
+        Logged::Delta(DeltaLogged::Signal {
+            now: 360,
+            partition: part.clone(),
+            id: b"f-signal".to_vec(),
+            signal: b"ping".to_vec(),
+            transition_to: None,
+            run_at: None,
+        }),
+        Logged::Delta(DeltaLogged::Signal {
+            now: 370,
+            partition: part.clone(),
+            id: b"f-signal".to_vec(),
+            signal: b"advance".to_vec(),
+            transition_to: Some(b"ready".to_vec()),
+            run_at: Some(380),
+        }),
         Logged::Shared {
             partition: part.clone(),
             reference: b"ref-1".to_vec(),
@@ -231,7 +257,13 @@ fn apply_raw_record_matches_decoded_apply_for_all_hot_tags_and_stored_fallback()
             return Err(format!("outcome mismatch: {raw_out:?} vs {ref_out:?}").into());
         }
     }
-    for id in [b"f-complete".as_slice(), b"f-step", b"f-trans", b"f-cancel"] {
+    for id in [
+        b"f-complete".as_slice(),
+        b"f-step",
+        b"f-trans",
+        b"f-cancel",
+        b"f-signal",
+    ] {
         let key = flow_key(part.clone(), id.to_vec());
         let (Some(Found::Hot(left)), Some(Found::Hot(right))) =
             (reference.records.find(&key), borrowed.records.find(&key))

@@ -5,6 +5,7 @@ use wf_domain::workflow::Outcome;
 
 use super::super::super::super::command::DeltaLogged;
 use super::super::super::ShardState;
+use super::super::super::signal::SignalDirectArgs;
 use super::lifecycle::{DirectAttempt, ExtendLeaseArgs, StepContinueArgs};
 use super::terminal::{CancelArgs, FailArgs};
 use super::transition::{RetryArgs, TransitionArgs};
@@ -104,7 +105,9 @@ impl ShardState {
                 },
                 None,
             ),
-            DeltaLogged::Fail { .. } | DeltaLogged::Cancel { .. } => Ok(DirectAttempt::Fallback),
+            DeltaLogged::Fail { .. } | DeltaLogged::Cancel { .. } | DeltaLogged::Signal { .. } => {
+                Ok(DirectAttempt::Fallback)
+            }
         }
     }
 
@@ -114,6 +117,26 @@ impl ShardState {
         delta: &DeltaLogged,
     ) -> Result<Outcome, ServiceError> {
         let applied = match delta {
+            DeltaLogged::Signal {
+                now,
+                partition,
+                id,
+                signal,
+                transition_to,
+                run_at,
+            } => self.apply_signal_direct(
+                SignalDirectArgs {
+                    now: *now,
+                    partition,
+                    id,
+                    signal,
+                    if_state: &[],
+                    transition_to: transition_to.as_deref(),
+                    run_at: *run_at,
+                    replay: true,
+                },
+                None,
+            )?,
             DeltaLogged::Fail {
                 now,
                 partition,

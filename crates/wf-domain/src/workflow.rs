@@ -15,6 +15,7 @@ mod direct;
 mod direct_lifecycle;
 #[cfg(test)]
 mod direct_lifecycle_tests;
+mod direct_orch;
 mod flow_value;
 mod in_place;
 mod lifecycle;
@@ -41,6 +42,9 @@ pub use direct_lifecycle::{
     DirectCancel, DirectExtendLease, DirectFail, DirectRetry, DirectRetryOutcome,
     DirectStepContinue, DirectTransition, cancel_in_place, extend_lease_in_place, fail_in_place,
     retry_in_place, step_continue_in_place, transition_in_place,
+};
+pub use direct_orch::{
+    DirectStartAndClaim, parent_spawn_in_place, signal_in_place, start_and_claim_direct,
 };
 pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};

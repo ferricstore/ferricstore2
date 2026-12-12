@@ -229,3 +229,129 @@ fn delta_wal_keeps_log_tiny_and_replays_identically_across_shard_reopen() -> Tes
     assert_eq!(mget, Term::List(vec![txt("first-err"), txt("final-err")]));
     Ok(())
 }
+
+#[test]
+fn signal_delta_wal_keeps_log_tiny_and_replays_identically() -> TestResult {
+    let path = directory("signal-delta-wal")?;
+    let big_payload = vec![b'S'; 32 * 1024];
+    let before;
+    {
+        let node = open(&path, 4)?;
+        seed_three_flows(&node, &big_payload)?;
+        let wal_after_create = log_bytes(&path)?;
+        for i in 0..20 {
+            let reply = exec(
+                &node,
+                "FLOW.SIGNAL",
+                &[
+                    ("id", txt("a")),
+                    ("partition_key", txt("p1")),
+                    ("signal", txt(&format!("ping-{i}"))),
+                ],
+            )?;
+            assert_eq!(reply, txt("OK"));
+        }
+        let reply = exec(
+            &node,
+            "FLOW.SIGNAL",
+            &[
+                ("id", txt("a")),
+                ("partition_key", txt("p1")),
+                ("signal", txt("advance")),
+                ("if_state", Term::List(vec![txt("s1")])),
+                ("transition_to", txt("s2")),
+                ("run_at_ms", Term::Int(1)),
+            ],
+        )?;
+        assert_eq!(reply, txt("OK"));
+        let delta_bytes = log_bytes(&path)?.saturating_sub(wal_after_create);
+        assert!(
+            delta_bytes < 32 * 1024,
+            "expected compact signal delta WAL (< 32 KiB), got {delta_bytes} bytes"
+        );
+        before = [
+            exec(
+                &node,
+                "FLOW.GET",
+                &[("id", txt("a")), ("partition_key", txt("p1"))],
+            )?,
+            exec(
+                &node,
+                "FLOW.HISTORY",
+                &[("id", txt("a")), ("partition_key", txt("p1"))],
+            )?,
+        ];
+    }
+    let node = open(&path, 2)?;
+    let after = [
+        exec(
+            &node,
+            "FLOW.GET",
+            &[("id", txt("a")), ("partition_key", txt("p1"))],
+        )?,
+        exec(
+            &node,
+            "FLOW.HISTORY",
+            &[("id", txt("a")), ("partition_key", txt("p1"))],
+        )?,
+    ];
+    assert_eq!(after, before);
+    let (_tok, fence) = claim_one(&node, "s2", "p1")?;
+    assert_eq!(fence, 1);
+    Ok(())
+}
+
+#[test]
+fn signal_on_attributed_flow_updates_query_index() -> TestResult {
+    let path = directory("signal-attr-index")?;
+    let node = open(&path, 2)?;
+    exec(
+        &node,
+        "FLOW.POLICY.SET",
+        &[
+            ("type", txt("wf")),
+            ("indexed_attributes", Term::List(vec![txt("env")])),
+        ],
+    )?;
+    exec(
+        &node,
+        "FLOW.CREATE",
+        &[
+            ("id", txt("attr-1")),
+            ("type", txt("wf")),
+            ("state", txt("s1")),
+            ("partition_key", txt("p1")),
+            ("attributes", opts(&[("env", txt("prod"))])),
+        ],
+    )?;
+    exec(
+        &node,
+        "FLOW.SIGNAL",
+        &[
+            ("id", txt("attr-1")),
+            ("partition_key", txt("p1")),
+            ("signal", txt("wake")),
+            ("if_state", Term::List(vec![txt("s1")])),
+            ("transition_to", txt("s2")),
+        ],
+    )?;
+    let page = exec(
+        &node,
+        "FLOW.QUERY",
+        &[
+            ("version", txt("FQL1")),
+            (
+                "query",
+                txt(
+                    "FROM runs WHERE partition_key = 'p1' AND type = 'wf' AND state = 's2' AND attribute.env = 'prod' ORDER BY updated_at_ms ASC LIMIT 10 RETURN RECORDS",
+                ),
+            ),
+        ],
+    )?;
+    let Term::List(records) = field(&page, "records") else {
+        return Err("expected records list".into());
+    };
+    assert_eq!(records.len(), 1);
+    assert_eq!(field(&records[0], "id"), txt("attr-1"));
+    Ok(())
+}

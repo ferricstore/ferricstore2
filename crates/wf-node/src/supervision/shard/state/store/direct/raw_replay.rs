@@ -6,6 +6,7 @@ use wf_domain::workflow::Outcome;
 use super::super::super::super::command::Logged;
 use super::super::super::super::command::borrowed::{BorrowedRecord, decode_borrowed};
 use super::super::super::ShardState;
+use super::super::super::signal::SignalDirectArgs;
 use super::CreateArgs;
 use super::claim::ClaimArgs;
 use super::complete::CompleteArgs;
@@ -171,6 +172,26 @@ impl ShardState {
                     fence,
                     lease_ms,
                     worker,
+                    replay: true,
+                },
+                None,
+            )),
+            BorrowedRecord::Signal {
+                now,
+                partition,
+                id,
+                signal,
+                transition_to,
+                run_at,
+            } => finish_direct(self.apply_signal_direct(
+                SignalDirectArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    signal,
+                    if_state: &[],
+                    transition_to,
+                    run_at,
                     replay: true,
                 },
                 None,

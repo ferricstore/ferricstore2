@@ -145,3 +145,14 @@ forever on that.
   8.8 against 8.0 ms per 1,000 Flows (shortfall rounds when clients race).
   This morning's 75,763 flows/s ran on a quieter machine and is not
   comparable.
+- Stage 5 Wave 10B (zero-allocation direct arrival staging & O(n) coalescing):
+  direct transitions, retries, and transitioning signals no longer call
+  linear-scan `Arrival::merge_borrowed` on every live change. Instead,
+  `ShardState` stages a 16-byte `Copy` `FreedEntry` (interned `type_id`,
+  `state_id`, `part_id`, `priority`, and precomputed `Names::epoch_bucket`)
+  and flips its bit in a round `BucketMask`. Dekker's `SeqCst` epoch bump
+  still runs for every touched bucket, while `Arrival` materialization runs
+  only when at least one touched bucket has a parked claim, coalescing
+  entries (and `ArrivalCoalescer` in `waiters`) in O(n) via foldhash above
+  8 distinct keys so rounds with hundreds of distinct named partitions avoid
+  O(n²) scans.

@@ -14,6 +14,9 @@ mod push;
 mod term;
 mod typed;
 mod typed_fast;
+mod typed_fast_orch;
+mod typed_fast_spawn;
+mod typed_fast_steps;
 mod typed_flow;
 
 use std::fmt;

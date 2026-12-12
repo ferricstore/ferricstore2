@@ -13,7 +13,7 @@ pub(in super::super) use claim::{ClaimArgs, ClaimSlotArgs};
 pub(in super::super) use complete::CompleteArgs;
 pub(in super::super) use lifecycle::{DirectAttempt, ExtendLeaseArgs, StepContinueArgs};
 pub(in super::super) use terminal::{CancelArgs, FailArgs};
-pub(in super::super) use transition::{RetryArgs, TransitionArgs};
+pub(in super::super) use transition::{NonTerminalMove, RetryArgs, TransitionArgs};
 
 use wf_application::commands::flow::history;
 use wf_application::commands::queue::{Partition, ServiceError};

@@ -6,8 +6,8 @@
 use wf_application::commands::queue::Partition;
 
 use super::{
-    CANCEL, EXTEND_LEASE, FAIL, Malformed, Out, RETRY, Reader, STEP_CONTINUE, TRANSITION, bin,
-    head, optional_bin, optional_u64,
+    CANCEL, EXTEND_LEASE, FAIL, Malformed, Out, RETRY, Reader, SIGNAL, STEP_CONTINUE, TRANSITION,
+    bin, head, optional_bin, optional_u64,
 };
 
 /// One compact delta lifecycle change logged without the Flow's payload.
@@ -67,6 +67,14 @@ pub(crate) enum DeltaLogged {
         lease_ms: u64,
         worker: Option<Vec<u8>>,
     },
+    Signal {
+        now: u64,
+        partition: Partition,
+        id: Vec<u8>,
+        signal: Vec<u8>,
+        transition_to: Option<Vec<u8>>,
+        run_at: Option<u64>,
+    },
 }
 
 impl DeltaLogged {
@@ -77,7 +85,8 @@ impl DeltaLogged {
             | Self::Fail { partition, .. }
             | Self::Retry { partition, .. }
             | Self::Cancel { partition, .. }
-            | Self::StepContinue { partition, .. } => partition,
+            | Self::StepContinue { partition, .. }
+            | Self::Signal { partition, .. } => partition,
         }
     }
 
@@ -159,6 +168,13 @@ impl DeltaLogged {
                 optional_bin(out, token.as_deref())?;
                 optional_bin(out, reason.as_deref())?;
             }
+            Self::StepContinue { .. } | Self::Signal { .. } => self.write_step_or_signal(out)?,
+        }
+        Some(())
+    }
+
+    fn write_step_or_signal(&self, out: &mut impl Out) -> Option<()> {
+        match self {
             Self::StepContinue {
                 now,
                 partition,
@@ -179,6 +195,21 @@ impl DeltaLogged {
                 out.put(&lease_ms.to_be_bytes());
                 optional_bin(out, worker.as_deref())?;
             }
+            Self::Signal {
+                now,
+                partition,
+                id,
+                signal,
+                transition_to,
+                run_at,
+            } => {
+                out.byte(SIGNAL);
+                head(out, *now, partition, id)?;
+                bin(out, signal)?;
+                optional_bin(out, transition_to.as_deref())?;
+                optional_u64(out, *run_at);
+            }
+            _ => {}
         }
         Some(())
     }
@@ -245,6 +276,14 @@ pub(super) fn decode_delta(
             fence: reader.u64()?,
             lease_ms: reader.u64()?,
             worker: reader.optional_bin()?,
+        },
+        SIGNAL => DeltaLogged::Signal {
+            now,
+            partition,
+            id,
+            signal: reader.bin()?.to_vec(),
+            transition_to: reader.optional_bin()?,
+            run_at: reader.optional_u64()?,
         },
         _ => return Ok(None),
     };

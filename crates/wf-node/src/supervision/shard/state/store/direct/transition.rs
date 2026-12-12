@@ -51,23 +51,27 @@ pub(in super::super::super) struct RetryArgs<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct NonTerminalMove {
-    slot_id: SlotId,
-    type_id: u32,
-    part_id: u32,
-    priority: u8,
-    old_state_id: u32,
-    new_state_id: u32,
-    old_due: Option<u64>,
-    new_due: u64,
-    old_updated: u64,
-    new_updated: u64,
-    old_sequence: u64,
-    new_sequence: u64,
+pub(in super::super::super) struct NonTerminalMove {
+    pub(in super::super::super) slot_id: SlotId,
+    pub(in super::super::super) type_id: u32,
+    pub(in super::super::super) part_id: u32,
+    pub(in super::super::super) priority: u8,
+    pub(in super::super::super) old_state_id: u32,
+    pub(in super::super::super) new_state_id: u32,
+    pub(in super::super::super) old_due: Option<u64>,
+    pub(in super::super::super) new_due: Option<u64>,
+    pub(in super::super::super) old_updated: u64,
+    pub(in super::super::super) new_updated: u64,
+    pub(in super::super::super) old_sequence: u64,
+    pub(in super::super::super) new_sequence: u64,
 }
 
 impl ShardState {
-    fn move_nonterminal_indexes(&mut self, key: &Key, mv: NonTerminalMove) {
+    pub(in super::super::super) fn move_nonterminal_indexes(
+        &mut self,
+        key: &Key,
+        mv: NonTerminalMove,
+    ) {
         if let Some(due) = mv.old_due {
             queue_remove_in(
                 &mut self.queues,
@@ -89,25 +93,27 @@ impl ShardState {
                 mv.slot_id,
             );
         }
-        queue_insert_in(
-            &mut self.queues,
-            &mut QueueCounters {
-                ready: &mut self.ready,
-                ready_by_priority: &mut self.ready_by_priority,
-                leased: &mut self.leased,
-                leased_by_bucket: &mut self.leased_by_bucket,
-                type_buckets: &mut self.type_buckets,
-                names: &self.names,
-            },
-            QueueKey {
-                type_id: mv.type_id,
-                state_id: mv.new_state_id,
-                priority: mv.priority,
-            },
-            mv.part_id,
-            (mv.new_due, mv.new_sequence),
-            mv.slot_id,
-        );
+        if let Some(due) = mv.new_due {
+            queue_insert_in(
+                &mut self.queues,
+                &mut QueueCounters {
+                    ready: &mut self.ready,
+                    ready_by_priority: &mut self.ready_by_priority,
+                    leased: &mut self.leased,
+                    leased_by_bucket: &mut self.leased_by_bucket,
+                    type_buckets: &mut self.type_buckets,
+                    names: &self.names,
+                },
+                QueueKey {
+                    type_id: mv.type_id,
+                    state_id: mv.new_state_id,
+                    priority: mv.priority,
+                },
+                mv.part_id,
+                (due, mv.new_sequence),
+                mv.slot_id,
+            );
+        }
         catalog_remove_in(
             &mut self.catalog,
             (mv.type_id, mv.old_state_id, mv.part_id),
@@ -212,7 +218,7 @@ impl ShardState {
             old_state_id,
             new_state_id,
             old_due,
-            new_due,
+            new_due: Some(new_due),
             old_updated,
             new_updated,
             old_sequence,
@@ -312,7 +318,7 @@ impl ShardState {
             old_state_id,
             new_state_id,
             old_due,
-            new_due: run_at.get(),
+            new_due: Some(run_at.get()),
             old_updated,
             new_updated,
             old_sequence: sequence,

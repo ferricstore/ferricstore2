@@ -70,7 +70,7 @@ fn sample_deltas() -> Vec<DeltaLogged> {
         },
         DeltaLogged::StepContinue {
             now: 1007,
-            partition: auto,
+            partition: auto.clone(),
             id: b"f-step".to_vec(),
             from: b"s1".to_vec(),
             to: b"s2".to_vec(),
@@ -78,6 +78,22 @@ fn sample_deltas() -> Vec<DeltaLogged> {
             fence: 6,
             lease_ms: 45_000,
             worker: Some(b"w1".to_vec()),
+        },
+        DeltaLogged::Signal {
+            now: 1008,
+            partition: auto,
+            id: b"f-sig".to_vec(),
+            signal: b"ping".to_vec(),
+            transition_to: None,
+            run_at: None,
+        },
+        DeltaLogged::Signal {
+            now: 1009,
+            partition: named,
+            id: b"f-sig2".to_vec(),
+            signal: b"advance".to_vec(),
+            transition_to: Some(b"ready".to_vec()),
+            run_at: Some(2000),
         },
     ]
 }
@@ -236,6 +252,21 @@ fn push_delta_raw(round: &mut RoundLog, delta: &DeltaLogged) {
             id,
             (from, to, token),
             (*fence, *lease_ms, worker.as_deref()),
+        ),
+        DeltaLogged::Signal {
+            now,
+            partition,
+            id,
+            signal,
+            transition_to,
+            run_at,
+        } => round.push_signal_raw(
+            *now,
+            partition,
+            id,
+            signal,
+            transition_to.as_deref(),
+            *run_at,
         ),
     }
 }

@@ -156,7 +156,8 @@ fn child(item: &Term, opts: &Opts<'_>, parent_partition: &[u8]) -> Result<Create
 /// The request hash: SHA-256 of the group policy, its wait state and the
 /// create fields Elixir compares (`@flow_child_group_child_fields` and the
 /// payload), children in id and partition order, as lowercase hex.
-fn request_hash(
+#[must_use]
+pub fn request_hash(
     (group_id, wait_state): (&[u8], Option<&[u8]>),
     group: &ChildGroup,
     children: &[CreateFlow],

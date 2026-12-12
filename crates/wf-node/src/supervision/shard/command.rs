@@ -34,6 +34,7 @@ const FAIL: u8 = 18;
 const RETRY: u8 = 19;
 const CANCEL: u8 = 20;
 const STEP_CONTINUE: u8 = 21;
+const SIGNAL: u8 = 22;
 
 pub(crate) mod borrowed;
 mod delta;

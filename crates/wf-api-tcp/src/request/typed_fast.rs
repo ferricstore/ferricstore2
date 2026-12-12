@@ -14,6 +14,9 @@ use wf_application::commands::flow::{FlowCommand, MAX_EXACT, MAX_FLOW_ID_BYTES, 
 
 use crate::codec::Reader;
 
+use super::typed_fast_orch::{fast_signal, fast_start_and_claim};
+use super::typed_fast_spawn::fast_spawn_children;
+use super::typed_fast_steps::fast_run_steps_many;
 use super::typed_flow::{fast_extend_lease, fast_step_continue};
 
 const MAX_FAST_ENTRIES: usize = 16;
@@ -213,6 +216,10 @@ pub(crate) fn fast_flow_command(
         "FLOW.CREATE" => fast_create(body, client_clock),
         "FLOW.EXTEND_LEASE" => fast_extend_lease(body, client_clock),
         "FLOW.STEP_CONTINUE" => fast_step_continue(body, client_clock),
+        "FLOW.SIGNAL" => fast_signal(body, client_clock),
+        "FLOW.START_AND_CLAIM" => fast_start_and_claim(body, client_clock),
+        "FLOW.RUN_STEPS_MANY" => fast_run_steps_many(body, client_clock),
+        "FLOW.SPAWN_CHILDREN" => fast_spawn_children(body, client_clock),
         _ => None,
     }
 }

@@ -46,6 +46,7 @@ impl ShardState {
         match command {
             FlowCommand::Mutate(mutation) => self.mutate_into(now, &mutation, partition, log),
             FlowCommand::Create(create) => self.create_flow_into(now, *create, partition, log),
+            FlowCommand::Signal(signal) => self.signal_into(now, &signal, partition, log),
             other => {
                 let (result, change) = self.execute(now, other, partition);
                 log.extend(change);
@@ -74,9 +75,9 @@ impl ShardState {
             FlowCommand::History(query) => (self.history_term(&query, &partition), None),
             FlowCommand::Mutate(mutation) => self.mutate(now, &mutation, partition),
             FlowCommand::ValuePut(put) => self.value_put(now, &put, partition),
-            FlowCommand::StartAndClaim(start) => self.start_and_claim(now, &start, partition),
+            FlowCommand::StartAndClaim(start) => self.start_and_claim(now, *start, partition),
             FlowCommand::Signal(signal) => self.signal(now, &signal, partition),
-            FlowCommand::SpawnChildren(spawn) => self.spawn_children(now, &spawn, partition),
+            FlowCommand::SpawnChildren(spawn) => self.spawn_children(now, *spawn, partition),
             FlowCommand::Rewind(rewind) => self.rewind(now, &rewind, partition),
             FlowCommand::Query(query) => (self.query(&query, &partition, now), None),
             FlowCommand::Effect(command) => self.effect(now, &command, partition),

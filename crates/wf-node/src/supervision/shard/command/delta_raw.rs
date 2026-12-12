@@ -4,7 +4,7 @@
 use wf_application::commands::queue::Partition;
 
 use super::raw::{checked_opt_bin, write_head, write_len_bytes};
-use super::{CANCEL, EXTEND_LEASE, FAIL, RETRY, RoundLog, STEP_CONTINUE, TRANSITION};
+use super::{CANCEL, EXTEND_LEASE, FAIL, RETRY, RoundLog, SIGNAL, STEP_CONTINUE, TRANSITION};
 
 #[inline]
 fn write_opt_bin_checked(out: &mut Vec<u8>, checked: Option<(u32, &[u8])>) {
@@ -165,6 +165,36 @@ fn write_step_continue_raw(
     Some(())
 }
 
+fn write_signal_raw(
+    (out, framed): (&mut Vec<u8>, bool),
+    (now, partition, id): (u64, &Partition, &[u8]),
+    signal: &[u8],
+    transition_to: Option<&[u8]>,
+    run_at: Option<u64>,
+) -> Option<()> {
+    let part = partition.name();
+    let sig_len = u32::try_from(signal.len()).ok()?;
+    let (opt_to, checked_to) = checked_opt_bin(transition_to)?;
+    let opt_run = if run_at.is_some() { 9_usize } else { 1 };
+    let size = 21_usize
+        .checked_add(part.len())?
+        .checked_add(id.len())?
+        .checked_add(signal.len())?
+        .checked_add(opt_to)?
+        .checked_add(opt_run)?;
+    write_head(out, (framed, size), (SIGNAL, now), (part, id))?;
+    write_len_bytes(out, sig_len, signal);
+    write_opt_bin_checked(out, checked_to);
+    match run_at {
+        None => out.push(0),
+        Some(at) => {
+            let [a0, a1, a2, a3, a4, a5, a6, a7] = at.to_be_bytes();
+            out.extend_from_slice(&[1, a0, a1, a2, a3, a4, a5, a6, a7]);
+        }
+    }
+    Some(())
+}
+
 impl RoundLog {
     pub(crate) fn push_extend_lease_raw(
         &mut self,
@@ -244,6 +274,26 @@ impl RoundLog {
     ) {
         self.push_raw(false, |out, framed| {
             write_step_continue_raw((out, framed), (now, partition, id), names, fields)
+        });
+    }
+
+    pub(crate) fn push_signal_raw(
+        &mut self,
+        now: u64,
+        partition: &Partition,
+        id: &[u8],
+        signal: &[u8],
+        transition_to: Option<&[u8]>,
+        run_at: Option<u64>,
+    ) {
+        self.push_raw(false, |out, framed| {
+            write_signal_raw(
+                (out, framed),
+                (now, partition, id),
+                signal,
+                transition_to,
+                run_at,
+            )
         });
     }
 }
