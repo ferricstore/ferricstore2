@@ -68,16 +68,28 @@ fn send_compact_query(reply: ReplyTo, term: &flow::Term) {
     });
 }
 
-fn send_compact_record(reply: ReplyTo, term: &flow::Term) {
-    let cap = term.encoded_len().saturating_add(2);
-    reply.send_with_dynamic_flags(cap, |out| {
-        if response::compact_flow_record_into(term, out)? {
-            Ok(FLAG_CUSTOM_PAYLOAD)
-        } else {
-            response::term_into(term, out)?;
-            Ok(0)
-        }
-    });
+fn send_encoded_get(reply: ReplyTo, encoded: Option<&[u8]>, compact: bool) {
+    let Some(bytes) = encoded else {
+        return reply.send(0, &[0, 0, 0]);
+    };
+    let cap = bytes.len().saturating_add(2);
+    if compact {
+        reply.send_with_dynamic_flags(cap, |out| {
+            if response::compact_flow_record_from_typed_into(bytes, out)? {
+                Ok(FLAG_CUSTOM_PAYLOAD)
+            } else {
+                out.extend_from_slice(&response::STATUS_OK.to_be_bytes());
+                out.extend_from_slice(bytes);
+                Ok(0)
+            }
+        });
+    } else {
+        reply.send_with_cap(0, cap, |out| {
+            out.extend_from_slice(&response::STATUS_OK.to_be_bytes());
+            out.extend_from_slice(bytes);
+            Ok(())
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -165,13 +177,22 @@ fn run_with_codec(
 }
 
 fn execute_with_codec(context: &Context, command: FlowCommand, codec: ReplyCodec, reply: ReplyTo) {
+    if let FlowCommand::Get(get) = command {
+        let compact = matches!(codec, ReplyCodec::RecordCompact);
+        return context.service.get_encoded(
+            get,
+            Box::new(move |result| match result {
+                Ok(encoded) => send_encoded_get(reply, encoded.as_deref(), compact),
+                Err(error) => failed(reply, &error),
+            }),
+        );
+    }
     context.service.execute(
         command,
         Box::new(move |result| match result {
             Ok(term) => match codec {
-                ReplyCodec::Typed => send(reply, &term),
+                ReplyCodec::Typed | ReplyCodec::RecordCompact => send(reply, &term),
                 ReplyCodec::QueryCompact => send_compact_query(reply, &term),
-                ReplyCodec::RecordCompact => send_compact_record(reply, &term),
             },
             Err(error) => failed(reply, &error),
         }),

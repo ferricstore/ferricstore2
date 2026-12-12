@@ -144,6 +144,9 @@ pub(super) struct Cold {
     listed: listed::Listed,
     /// Shard inbox woken immediately when `wf-cold` posts durable answers.
     pub(super) wake: Option<Arc<ShardInbox>>,
+    /// Incremented on every policy change so pre-encoded cold `FLOW.GET` cache
+    /// entries refresh `indexed_state_meta` automatically (audit gap G31).
+    pub(super) policy_epoch: u64,
 }
 
 impl Cold {
@@ -174,6 +177,7 @@ impl Cold {
             placing: super::placed::Placing::new(delay),
             listed: listed::Listed::default(),
             wake: None,
+            policy_epoch: 0,
         }
     }
 }

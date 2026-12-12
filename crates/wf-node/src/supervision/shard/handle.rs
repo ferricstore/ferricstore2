@@ -300,6 +300,15 @@ pub(super) fn handle(
         } => cleanup(state, (now, now_ms), limit, log, done),
         Request::Schedule { op, done } => schedule(state, (op, now), log, done),
         Request::Read { read, done } => tally(state, now, &read, done),
+        Request::GetEncoded {
+            id,
+            include,
+            partition,
+            done,
+        } => {
+            let result = state.get_flow_encoded(now, &id, &include, &partition);
+            Finish::EncodedGet(done, result)
+        }
         Request::GovernanceList { command, done } => governance_list(state, now, &command, done),
         Request::User { change, done } => user(state, change, log, done),
         Request::Complete { items, done } => {

@@ -147,3 +147,38 @@ are already durable in the group log and `ColdQueue::flush()` still flushes
 immediately for checkpoints, snapshots, and clean close, `ColdQueue` now
 coalesces up to 120 ms, 8 MiB, or 8,192 shard batches per cold sync round (up
 from 50 ms / 2 MiB / 512 batches).
+
+## Amendment: cold-tier throughput, bounded reader FDs, and zero-`Term` `FLOW.GET` (12 Dec, Wave 10C)
+
+Sustained cold-demotion, cold-read, and retention-cleanup profiling identified
+five cold-tier bottlenecks addressed together in Wave 10C:
+
+1. **Bounded open cold reader FDs (`MAX_OPEN_READERS = 64`):** `ColdStore`
+   previously kept every opened cold `File` in an unbounded map forever, and
+   each shard `ColdReader` cached up to 128 `Arc<File>` handles (`16 × 128`),
+   risking `EMFILE` under long retention. `ColdStore` now caps open readers at
+   64 with LRU-style eviction and bumps `delete_epoch` on eviction so shard
+   caches (capped at 32) promptly drop stale `Arc<File>` clones.
+2. **Pre-framed cold batches & immediate shard cold-ack wakeups:** shards now
+   pre-size `image::encode_one` and compute `[u32 len][u32 crc32]` framing in
+   parallel (`ColdQueue::send_framed`) before handing a single contiguous buffer
+   to `wf-cold`, which streams large batches straight to the file without extra
+   copies (with a 16 MiB coalescing threshold). When `wf-cold` completes a sync
+   round, its completion callbacks wake the waiting shards immediately via
+   `ShardInbox::wake_cold()` instead of waiting up to 250 ms for the shard sweep
+   tick, cutting demotion peak RSS and tail latency.
+3. **Batched cold releases & single-pass retention cleanup:** `ColdStore::release_batch`
+   acquires the `files` lock once per batch instead of once per expired Flow;
+   `FLOW.RETENTION_CLEANUP` scans the expiry heap in one pass and removes each
+   entry in a single lookup (`remove_entry_with_slot`).
+4. **CLOCK `ColdCache` with pre-encoded `FLOW.GET` wire cache:** `ColdCache`
+   uses `foldhash` and CLOCK (second-chance) eviction instead of pure FIFO, and
+   caches pre-encoded FSNP typed-map bytes per immutable `Location` tagged by
+   `(policy_epoch, include_payload)`. Any `FLOW.POLICY.SET` / `install_policy`
+   increments `policy_epoch` on the shard so `indexed_state_meta` updates are
+   immediately visible.
+5. **Zero-`Term` `FLOW.GET` end-to-end:** typed `FLOW.GET` requests decode via
+   `fast_get`, encode directly via `View::encode_term_into` (or hit
+   `ColdCache::get_encoded` in O(1) with zero allocations), and transcode
+   straight into `flow_record_v1` (`0x84`) when negotiated without constructing
+   any intermediate `Term::Map`.

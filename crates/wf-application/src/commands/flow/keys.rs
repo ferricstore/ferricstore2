@@ -28,20 +28,31 @@ fn push_u64(out: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-/// The reference of a Flow's payload, result or error: `kind` is `p`, `r`
-/// or `e`.
-#[must_use]
-pub fn value_ref(partition: &Partition, kind: char, id: &[u8], version: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(id.len().saturating_add(56));
+/// Appends [`value_ref`] directly into `out` without allocating.
+pub fn write_value_ref(
+    out: &mut Vec<u8>,
+    partition: &Partition,
+    kind: char,
+    id: &[u8],
+    version: u64,
+) {
     out.extend_from_slice(b"f:{");
-    partition.write_tag(&mut out);
+    partition.write_tag(out);
     out.extend_from_slice(b"}:v:");
     let mut kind_buf = [0_u8; 4];
     out.extend_from_slice(kind.encode_utf8(&mut kind_buf).as_bytes());
     out.push(b':');
     out.extend_from_slice(id);
     out.push(b':');
-    push_u64(&mut out, version);
+    push_u64(out, version);
+}
+
+/// The reference of a Flow's payload, result or error: `kind` is `p`, `r`
+/// or `e`.
+#[must_use]
+pub fn value_ref(partition: &Partition, kind: char, id: &[u8], version: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len().saturating_add(56));
+    write_value_ref(&mut out, partition, kind, id, version);
     out
 }
 

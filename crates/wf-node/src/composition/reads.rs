@@ -2,12 +2,17 @@
 //! the leader's, or a follower's once it applied what the leader had
 //! committed when the read arrived (ADR-018).
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::query;
 use wf_application::commands::flow::{FlowCommand, Term};
-use wf_application::commands::queue::Reply;
+use wf_application::commands::queue::{Partition, Reply};
 
+use crate::supervision::shard::Request;
+
+use super::admission::Class;
 use super::router::Router;
 use super::{flow, governance, info, policy};
 
@@ -33,4 +38,23 @@ pub(super) fn read(router: &Router, command: FlowCommand, reply: Reply<Term>) {
         // partition routes to.
         command => flow::single(router, command, reply),
     }
+}
+
+/// Answers `FLOW.GET` directly as FSNP typed-map wire bytes without
+/// constructing an intermediate `Term::Map` (Wave 10C).
+pub(super) fn get_encoded(router: &Router, get: GetFlow, reply: Reply<Option<Arc<[u8]>>>) {
+    let partition = Partition::for_new_flow(&get.id, get.partition_key.as_deref());
+    let index = router.route(&partition);
+    if let Err(error) = router.admit([index], Class::Other) {
+        return reply(Err(error));
+    }
+    router.send(
+        index,
+        Request::GetEncoded {
+            id: get.id,
+            include: get.include,
+            partition,
+            done: reply,
+        },
+    );
 }

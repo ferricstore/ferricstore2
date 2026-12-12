@@ -339,9 +339,19 @@ pub(crate) fn compact_query_result_into(
 
 /// Attempts to encode a `FLOW.GET` reply using `flow_record_v1` (`0x84`);
 /// returns `Ok(false)` when `term` is `Term::Nil` or non-map.
+#[cfg(test)]
 pub(crate) fn compact_flow_record_into(
     term: &Term,
     out: &mut Vec<u8>,
 ) -> Result<bool, ReplyTooLong> {
     record_compact::encode_compact_flow_record(term, out)
+}
+
+/// Transcodes a pre-encoded typed-map `FLOW.GET` reply directly into
+/// `flow_record_v1` (`0x84`) without constructing an intermediate `Term`.
+pub(crate) fn compact_flow_record_from_typed_into(
+    typed: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<bool, ReplyTooLong> {
+    record_compact::encode_compact_flow_record_from_typed(typed, out)
 }

@@ -3,7 +3,9 @@
 
 use wf_application::commands::flow::Term;
 
-use super::{compact_flow_record_into, compact_query_result_into};
+use super::{
+    compact_flow_record_from_typed_into, compact_flow_record_into, compact_query_result_into,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -176,4 +178,36 @@ fn a_flow_record_needs_its_id_type_and_state_to_go_compact() {
         );
         assert_eq!(out.len(), 0, "without {missing}");
     }
+}
+
+#[test]
+fn compact_flow_record_from_typed_matches_term_encoder() {
+    let full = entries(vec![
+        ("id", Term::text("run-1")),
+        ("type", Term::text("orders")),
+        ("state", Term::text("completed")),
+        ("version", Term::Int(4)),
+        ("attributes", entries(vec![("env", Term::text("prod"))])),
+        ("indexed_state_meta", Term::text("phase")),
+        ("custom_ext", Term::List(vec![Term::Bool(true), Term::Nil])),
+    ]);
+    let mut typed = Vec::new();
+    assert_eq!(full.encode(&mut typed), Some(()));
+    let mut from_term = Vec::new();
+    assert_eq!(compact_flow_record_into(&full, &mut from_term), Ok(true));
+    let mut from_typed = Vec::new();
+    assert_eq!(
+        compact_flow_record_from_typed_into(&typed, &mut from_typed),
+        Ok(true)
+    );
+    assert_eq!(from_typed, from_term);
+
+    let mut nil_bytes = Vec::new();
+    assert_eq!(Term::Nil.encode(&mut nil_bytes), Some(()));
+    let mut out = Vec::new();
+    assert_eq!(
+        compact_flow_record_from_typed_into(&nil_bytes, &mut out),
+        Ok(false)
+    );
+    assert_eq!(out.len(), 0);
 }

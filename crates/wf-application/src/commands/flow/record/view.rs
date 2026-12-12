@@ -1,5 +1,7 @@
 //! A stored Flow as Elixir's `RecordProjection.public/1` shows it.
 
+mod encode;
+
 use wf_domain::workflow::{FlowValue, WorkflowRecord, WorkflowStatus};
 use wf_types::version::TimestampMillis;
 

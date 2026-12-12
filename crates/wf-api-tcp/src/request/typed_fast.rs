@@ -14,6 +14,7 @@ use wf_application::commands::flow::{FlowCommand, MAX_EXACT, MAX_FLOW_ID_BYTES, 
 
 use crate::codec::Reader;
 
+use super::typed_fast_get::fast_get;
 use super::typed_fast_orch::{fast_signal, fast_start_and_claim};
 use super::typed_fast_spawn::fast_spawn_children;
 use super::typed_fast_steps::fast_run_steps_many;
@@ -214,6 +215,7 @@ pub(crate) fn fast_flow_command(
 ) -> Option<FlowCommand> {
     match name {
         "FLOW.CREATE" => fast_create(body, client_clock),
+        "FLOW.GET" => fast_get(body),
         "FLOW.EXTEND_LEASE" => fast_extend_lease(body, client_clock),
         "FLOW.STEP_CONTINUE" => fast_step_continue(body, client_clock),
         "FLOW.SIGNAL" => fast_signal(body, client_clock),

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::keys;
 use wf_application::commands::flow::schedule::Command as ScheduleCommand;
 use wf_application::commands::flow::value;
@@ -49,6 +50,23 @@ impl FlowService for QueueNode {
             self.dispatch_one(router, command, reply, &mut wakes);
         }
         router.flush_wakes(&mut wakes);
+    }
+
+    fn get_encoded(&self, get: GetFlow, reply: Reply<Option<Arc<[u8]>>>) {
+        let Some(router) = self.router.as_ref() else {
+            return reply(Err(ServiceError::Unavailable));
+        };
+        if router.reader.get().is_none() {
+            return match router.serving() {
+                Ok(()) => reads::get_encoded(router, get, reply),
+                Err(error) => reply(Err(error)),
+            };
+        }
+        let reading = Arc::clone(router);
+        router.when_readable(Box::new(move |readable| match readable {
+            Ok(()) => reads::get_encoded(&reading, get, reply),
+            Err(error) => reply(Err(error)),
+        }));
     }
 }
 

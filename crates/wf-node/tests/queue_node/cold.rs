@@ -8,6 +8,8 @@ use std::path::Path;
 
 mod stub_files;
 
+use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::ServiceError;
 use wf_node::composition::{QueueNode, QueueNodeConfig};
@@ -241,5 +243,69 @@ fn a_cold_file_the_last_snapshot_names_outlives_its_last_stub() -> TestResult {
         "a newer snapshot no longer names it: {:?}",
         cold_files(&path)?
     );
+    Ok(())
+}
+
+#[test]
+fn get_encoded_serves_cold_flows_and_refreshes_on_policy_change() -> TestResult {
+    let path = directory("cold-get-encoded")?;
+    let node = open(&path, 4)?;
+    let id = finish(&node, "enc", 1)?
+        .into_iter()
+        .next()
+        .ok_or("no flow")?;
+    // Allow the cold writer to demote the finished Flow, then read twice so the
+    // second read hits ColdCache::encoded directly.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let get_wire = |payload: bool| -> TestResult<Option<std::sync::Arc<[u8]>>> {
+        let req = GetFlow {
+            id: id.as_bytes().to_vec(),
+            partition_key: None,
+            include: Include {
+                payload,
+                ..Include::default()
+            },
+        };
+        Ok(call(|reply| node.get_encoded(req, reply))??)
+    };
+    for payload in [false, true] {
+        let expected_term = run(
+            &node,
+            "FLOW.GET",
+            &[("id", Term::text(&id)), ("payload", Term::Bool(payload))],
+        )??;
+        let mut expected = Vec::new();
+        assert_eq!(expected_term.encode(&mut expected), Some(()));
+        let first = get_wire(payload)?.ok_or("expected encoded record")?;
+        let second = get_wire(payload)?.ok_or("expected cached encoded record")?;
+        assert_eq!(&*first, expected.as_slice());
+        assert_eq!(&*second, expected.as_slice());
+    }
+    let missing = GetFlow {
+        id: b"does-not-exist".to_vec(),
+        partition_key: None,
+        include: Include::default(),
+    };
+    assert!(call(|reply| node.get_encoded(missing, reply))??.is_none());
+
+    // Installing a policy with `indexed_state_meta` bumps `policy_epoch` on all
+    // shards so the cached encoded wire bytes refresh cleanly.
+    run(
+        &node,
+        "FLOW.POLICY.SET",
+        &[
+            ("type", Term::text("jobs")),
+            ("indexed_state_meta", Term::text("phase")),
+        ],
+    )??;
+    let refreshed_term = run(&node, "FLOW.GET", &[("id", Term::text(&id))])??;
+    assert_eq!(
+        field(&refreshed_term, "indexed_state_meta"),
+        Term::text("phase")
+    );
+    let mut refreshed_expected = Vec::new();
+    assert_eq!(refreshed_term.encode(&mut refreshed_expected), Some(()));
+    let refreshed = get_wire(false)?.ok_or("expected refreshed record")?;
+    assert_eq!(&*refreshed, refreshed_expected.as_slice());
     Ok(())
 }

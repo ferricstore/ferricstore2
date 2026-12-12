@@ -26,6 +26,7 @@ use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
 use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::flow::policy::Installed;
+use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::start::RunSteps;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{
@@ -241,6 +242,13 @@ pub(crate) enum Request {
     GovernanceList {
         command: Arc<GovernanceCommand>,
         done: Done<Listed>,
+    },
+    /// Zero-`Term` `FLOW.GET` returning pre-encoded FSNP typed-map bytes (Wave 10C).
+    GetEncoded {
+        id: Vec<u8>,
+        include: Include,
+        partition: Partition,
+        done: Done<Option<Arc<[u8]>>>,
     },
     /// Any other Flow command, for the Flow in `partition` (ADR-014).
     Flow {

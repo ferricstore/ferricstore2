@@ -286,6 +286,26 @@ pub trait FlowService: Send + Sync {
             self.execute(command, reply);
         }
     }
+
+    /// Executes `FLOW.GET` directly into FSNP typed-map wire bytes (without
+    /// constructing an intermediate [`Term::Map`]). Returns `Ok(None)` when the
+    /// Flow is absent (`Term::Nil`).
+    fn get_encoded(&self, get: get::GetFlow, reply: Reply<Option<std::sync::Arc<[u8]>>>) {
+        self.execute(
+            FlowCommand::Get(get),
+            Box::new(move |result| match result {
+                Ok(Term::Nil) => reply(Ok(None)),
+                Ok(term) => {
+                    let mut out = Vec::with_capacity(term.encoded_len());
+                    match term.encode(&mut out) {
+                        Some(()) => reply(Ok(Some(std::sync::Arc::from(out)))),
+                        None => reply(Err(ServiceError::Unavailable)),
+                    }
+                }
+                Err(error) => reply(Err(error)),
+            }),
+        );
+    }
 }
 
 /// Everything a transport needs from the node: the queue fast path and the

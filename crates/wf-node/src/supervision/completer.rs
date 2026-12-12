@@ -157,6 +157,10 @@ pub(crate) enum Finish {
     Claim(Done<Vec<ClaimedFlow>>, Vec<ClaimedFlow>),
     ClaimPacked(Done<PackedClaimedFlows>, PackedClaimedFlows),
     Flow(Done<Term>, Result<Term, ServiceError>),
+    EncodedGet(
+        Done<Option<Arc<[u8]>>>,
+        Result<Option<Arc<[u8]>>, ServiceError>,
+    ),
     Boxed(Box<dyn FnOnce(Result<(), ServiceError>) + Send>),
 }
 
@@ -171,6 +175,7 @@ impl Finish {
             Self::Claim(done, claimed) => done(durable.map(|()| claimed)),
             Self::ClaimPacked(done, claimed) => done(durable.map(|()| claimed)),
             Self::Flow(done, result) => done(durable.and(result)),
+            Self::EncodedGet(done, result) => done(durable.and(result)),
             Self::Boxed(done) => done(durable),
         }
     }

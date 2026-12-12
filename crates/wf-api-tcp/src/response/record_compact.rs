@@ -5,7 +5,10 @@
 //! bytes. Non-map replies (such as `Term::Nil` for a missing Flow) return
 //! `Ok(false)` so the caller sends the standard typed reply with `flags = 0`.
 
+#[cfg(test)]
 use wf_application::commands::flow::Term;
+
+use crate::codec::{MAX_DEPTH, MAX_ITEMS, Reader, skip_term};
 
 use super::{ReplyTooLong, STATUS_OK};
 
@@ -65,6 +68,7 @@ fn field_id(key: &[u8]) -> u8 {
 /// (including the 2-byte `STATUS_OK` prefix). Returns `Ok(false)` (leaving
 /// `out` untouched) when `term` is not a Flow record map with its `id`,
 /// `type` and `state` (e.g. `Term::Nil`), as the Elixir encoder does.
+#[cfg(test)]
 pub(crate) fn encode_compact_flow_record(
     term: &Term,
     out: &mut Vec<u8>,
@@ -96,6 +100,57 @@ pub(crate) fn encode_compact_flow_record(
             out.truncate(saved_len);
             return Err(ReplyTooLong);
         }
+    }
+    Ok(true)
+}
+
+/// Transcodes a pre-encoded FSNP typed-map `FLOW.GET` payload straight into a
+/// `flow_record_v1` (`0x84`) reply body (including `STATUS_OK`) without
+/// allocating an intermediate [`Term`] tree (Wave 10C).
+pub(crate) fn encode_compact_flow_record_from_typed(
+    typed: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<bool, ReplyTooLong> {
+    let mut reader = Reader::new(typed);
+    if reader.u8() != Some(6) {
+        return Ok(false);
+    }
+    let Some(count) = reader.u32() else {
+        return Ok(false);
+    };
+    let saved_len = out.len();
+    out.extend_from_slice(&STATUS_OK.to_be_bytes());
+    out.push(COMPACT_FLOW_RECORD);
+    out.extend_from_slice(&count.to_be_bytes());
+    let (mut has_id, mut has_type, mut has_state) = (false, false, false);
+    let mut budget = MAX_ITEMS;
+    for _ in 0..count {
+        let Some(key) = reader.bin() else {
+            out.truncate(saved_len);
+            return Ok(false);
+        };
+        let Ok(value_slice) = skip_term(&mut reader, MAX_DEPTH, &mut budget) else {
+            out.truncate(saved_len);
+            return Ok(false);
+        };
+        let id = field_id(key);
+        has_id |= id == 1;
+        has_type |= id == 2;
+        has_state |= id == 3;
+        out.push(id);
+        if id == 0 {
+            let Ok(len) = u32::try_from(key.len()) else {
+                out.truncate(saved_len);
+                return Err(ReplyTooLong);
+            };
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(key);
+        }
+        out.extend_from_slice(value_slice);
+    }
+    if !(reader.is_empty() && has_id && has_type && has_state) {
+        out.truncate(saved_len);
+        return Ok(false);
     }
     Ok(true)
 }

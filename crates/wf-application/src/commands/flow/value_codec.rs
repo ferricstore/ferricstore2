@@ -60,6 +60,22 @@ pub fn load(stored: &[u8]) -> Term {
     }
 }
 
+/// Appends the FSNP typed-value wire encoding of [`load`] directly into `out`
+/// without allocating an intermediate [`Term::Bin`].
+pub fn encode_loaded(stored: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    if let Some(encoded) = stored.strip_prefix(&TERM)
+        && Term::decode(encoded).is_some_and(|(_, rest)| rest.is_empty())
+    {
+        out.extend_from_slice(encoded);
+        return Some(());
+    }
+    let bytes = stored.strip_prefix(&ESCAPED).unwrap_or(stored);
+    out.push(4);
+    out.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{escape, load, store};

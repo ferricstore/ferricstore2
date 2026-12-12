@@ -228,7 +228,10 @@ impl Request {
         match self {
             Self::Flow { command, .. } => command.reads_only(),
             Self::Policy { command, .. } => matches!(command, PolicyCommand::Get(_)),
-            Self::Read { .. } | Self::GovernanceList { .. } | Self::ValueRead { .. } => true,
+            Self::Read { .. }
+            | Self::GovernanceList { .. }
+            | Self::ValueRead { .. }
+            | Self::GetEncoded { .. } => true,
             _ => false,
         }
     }
@@ -245,6 +248,7 @@ impl Request {
             Self::ClaimPacked { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
+            Self::GetEncoded { done, .. } => done(Err(error)),
             Self::FlowBatch { done, .. }
             | Self::CreateBatch { done, .. }
             | Self::RunSteps { done, .. } => done(Err(error)),

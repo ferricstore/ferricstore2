@@ -56,6 +56,7 @@ impl ShardState {
         if newer {
             let flow_type = installed.flow_type.clone();
             self.policies.insert(flow_type.clone(), installed);
+            self.cold.policy_epoch = self.cold.policy_epoch.wrapping_add(1);
             self.rebuild_lanes(&flow_type);
         }
     }
