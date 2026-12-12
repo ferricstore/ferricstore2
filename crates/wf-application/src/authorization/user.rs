@@ -77,6 +77,18 @@ impl User {
         self.enabled && self.expires_at_ms.is_none_or(|at| now_ms < at)
     }
 
+    pub(super) const fn expires_at_ms(&self) -> Option<u64> {
+        self.expires_at_ms
+    }
+
+    pub(super) fn is_all_unrestricted(&self) -> bool {
+        matches!(self.commands, Commands::All) && self.denied.is_empty()
+    }
+
+    pub(super) const fn keys_ref(&self) -> &KeyRules {
+        &self.keys
+    }
+
     /// The stored password hash, if any.
     #[must_use]
     pub fn password(&self) -> Option<&str> {

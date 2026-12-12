@@ -59,7 +59,6 @@ pub(crate) use users::UserChange;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use cold::names::{Names, Partitions, STATE_RUNNING};
 use events::History;
@@ -127,7 +126,7 @@ pub(crate) struct ShardState {
     /// Governance records by kind and name, stored (ADR-014 step 15).
     governance: BTreeMap<(Kind, Vec<u8>), Vec<u8>>,
     /// The node-wide view of the users and active flag, on shard 0 (ADR-030).
-    users: Option<(Arc<wf_application::authorization::Users>, Arc<AtomicBool>)>,
+    users: Option<Arc<wf_application::authorization::Users>>,
     /// Credits of Flows that left `running`, to release (ADR-014 step 15).
     credit_releases: Vec<wf_application::commands::flow::effect::Credit>,
     /// Schedules whose targets finished this round, to wake (audit G47).

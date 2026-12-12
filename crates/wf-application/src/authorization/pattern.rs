@@ -8,9 +8,16 @@
 
 use std::sync::Arc;
 
+use super::KeyVisit;
 use super::base64url;
 use super::keys::{self, Access};
 use super::users::Refusal;
+
+mod glob;
+#[cfg(test)]
+mod tests;
+
+use glob::Matcher;
 
 /// The most key patterns one user may hold, as Elixir's.
 pub const MAX_PATTERNS: usize = 4_096;
@@ -62,169 +69,34 @@ impl Grant {
     }
 }
 
-/// One byte of a glob.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Piece {
-    /// `*`.
-    Run,
-    /// `?`.
-    One,
-    /// A byte as written.
-    Byte(u8),
-    /// `[...]`: inclusive ranges, negated with `^`.
-    Class {
-        negated: bool,
-        ranges: Vec<(u8, u8)>,
-    },
-}
-
-impl Piece {
-    fn takes(&self, byte: u8) -> bool {
-        match self {
-            Self::Run | Self::One => true,
-            Self::Byte(own) => *own == byte,
-            Self::Class { negated, ranges } => {
-                ranges
-                    .iter()
-                    .any(|(low, high)| (*low..=*high).contains(&byte))
-                    != *negated
-            }
-        }
-    }
-}
-
-/// A class's contents as a regular expression reads them; `None` for one
-/// Elixir's regular expression would not compile.
-fn class(contents: &[u8]) -> Option<Piece> {
-    let (negated, mut rest) = match contents.split_first() {
-        Some((b'^', [])) => return None,
-        Some((b'^', rest)) => (true, rest),
-        _ => (false, contents),
-    };
-    let mut ranges = Vec::new();
-    while let Some((&first, after)) = rest.split_first() {
-        let (low, after) = escaped(first, after)?;
-        match after.split_first() {
-            Some((b'-', tail)) if !tail.is_empty() => {
-                let (&next, tail) = tail.split_first()?;
-                let (high, tail) = escaped(next, tail)?;
-                if high < low {
-                    return None;
-                }
-                ranges.push((low, high));
-                rest = tail;
-            }
-            _ => {
-                ranges.push((low, low));
-                rest = after;
-            }
-        }
-    }
-    Some(Piece::Class { negated, ranges })
-}
-
-/// A class byte, `\` taking the next as written.
-fn escaped(byte: u8, rest: &[u8]) -> Option<(u8, &[u8])> {
-    if byte == b'\\' {
-        rest.split_first().map(|(next, tail)| (*next, tail))
-    } else {
-        Some((byte, rest))
-    }
-}
-
-/// A glob's pieces as Elixir's `compile_glob` makes them; `None` when it
-/// would not compile, and the glob is matched as written.
-fn compile(glob: &[u8]) -> Option<Vec<Piece>> {
-    let mut pieces = Vec::with_capacity(glob.len());
-    let mut rest = glob;
-    while let Some((&byte, after)) = rest.split_first() {
-        rest = after;
-        match byte {
-            b'*' if pieces.last() == Some(&Piece::Run) => {}
-            b'*' => pieces.push(Piece::Run),
-            b'?' => pieces.push(Piece::One),
-            b'[' => match after.iter().position(|byte| *byte == b']') {
-                // An unclosed class is the rest of the glob as written.
-                None => {
-                    pieces.push(Piece::Byte(b'['));
-                    pieces.extend(after.iter().copied().map(Piece::Byte));
-                    rest = &[];
-                }
-                Some(0) => {
-                    pieces.extend([Piece::Byte(b'['), Piece::Byte(b']')]);
-                    rest = after.get(1..)?;
-                }
-                Some(end) => {
-                    pieces.push(class(after.get(..end)?)?);
-                    rest = after.get(end.saturating_add(1)..)?;
-                }
-            },
-            other => pieces.push(Piece::Byte(other)),
-        }
-    }
-    Some(pieces)
-}
-
-/// Whether `pieces` take all of `key`: the glob walk that returns to the
-/// last `*` on a mismatch.
-fn takes_all(pieces: &[Piece], key: &[u8]) -> bool {
-    let (mut piece, mut at) = (0_usize, 0_usize);
-    // The piece after the last `*`, and where that `*`'s run ends.
-    let mut back: Option<(usize, usize)> = None;
-    while let Some(&byte) = key.get(at) {
-        match pieces.get(piece) {
-            Some(Piece::Run) => {
-                piece = piece.saturating_add(1);
-                back = Some((piece, at));
-                continue;
-            }
-            Some(own) if own.takes(byte) => {
-                piece = piece.saturating_add(1);
-                at = at.saturating_add(1);
-                continue;
-            }
-            _ => {}
-        }
-        let Some((after, end)) = back else {
-            return false;
-        };
-        let end = end.saturating_add(1);
-        back = Some((after, end));
-        piece = after;
-        at = end;
-    }
-    pieces
-        .get(piece..)
-        .is_some_and(|left| left.iter().all(|piece| *piece == Piece::Run))
-}
-
 /// One key pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyPattern {
     glob: String,
     grant: Grant,
-    pieces: Option<Vec<Piece>>,
+    matcher: Matcher,
 }
 
 impl KeyPattern {
     /// `glob` granting `grant`.
     #[must_use]
     pub fn new(glob: String, grant: Grant) -> Self {
-        let pieces = compile(glob.as_bytes());
+        let matcher = Matcher::compile(glob.as_bytes());
         Self {
             glob,
             grant,
-            pieces,
+            matcher,
         }
+    }
+
+    pub(super) const fn is_any(&self) -> bool {
+        self.matcher.is_any()
     }
 
     /// Whether the pattern takes `key`.
     #[must_use]
     pub fn matches(&self, key: &[u8]) -> bool {
-        self.pieces.as_ref().map_or_else(
-            || key == self.glob.as_bytes(),
-            |pieces| takes_all(pieces, key),
-        )
+        self.matcher.matches(key)
     }
 
     /// The rule that gives it, as Elixir's formatter writes it: a glob
@@ -291,6 +163,21 @@ impl KeyRules {
         }
     }
 
+    /// Whether any pattern grants unrestricted read or write access (`*`).
+    pub(super) fn wildcard_flags(&self) -> (bool, bool) {
+        let Self::Patterns(patterns) = self else {
+            return (true, true);
+        };
+        let (mut read_all, mut write_all) = (false, false);
+        for pattern in patterns.iter() {
+            if pattern.is_any() {
+                read_all |= pattern.grant.reads();
+                write_all |= pattern.grant.writes();
+            }
+        }
+        (read_all, write_all)
+    }
+
     /// Whether `command` may touch every one of `keys`, as Elixir's
     /// `check_all_keys`: a read needs a pattern granting reads, a write one
     /// granting writes.
@@ -298,27 +185,73 @@ impl KeyRules {
     /// # Errors
     /// `NOPERM` naming the keys.
     pub fn check(&self, command: &str, keys: &[&[u8]]) -> Result<(), Refusal> {
+        if matches!(self, Self::Patterns(_))
+            && command == "FLOW.SCHEDULE.CREATE"
+            && keys.contains(&keys::GLOBAL)
+        {
+            return Err(Refusal::NoPerm(SCHEDULE_REFUSED.to_owned()));
+        }
+        let flags = self.wildcard_flags();
+        self.check_visit_with_flags(command, flags, &mut |emit| {
+            for key in keys {
+                emit(key)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Zero-allocation streaming check over visited keys.
+    ///
+    /// # Errors
+    /// `NOPERM` naming the keys.
+    pub fn check_visit(&self, command: &str, visit: KeyVisit<'_>) -> Result<(), Refusal> {
+        self.check_visit_with_flags(command, self.wildcard_flags(), visit)
+    }
+
+    pub(super) fn check_visit_with_flags(
+        &self,
+        command: &str,
+        (read_all, write_all): (bool, bool),
+        visit: KeyVisit<'_>,
+    ) -> Result<(), Refusal> {
         let Self::Patterns(patterns) = self else {
             return Ok(());
         };
-        if command == "FLOW.SCHEDULE.CREATE" && keys.contains(&keys::GLOBAL) {
-            return Err(Refusal::NoPerm(SCHEDULE_REFUSED.to_owned()));
-        }
+        let is_schedule_create = command == "FLOW.SCHEDULE.CREATE";
         let access = keys::access(command);
-        let taken = |key: &[u8], wanted: fn(Grant) -> bool| {
-            patterns
-                .iter()
-                .any(|pattern| wanted(pattern.grant) && pattern.matches(key))
-        };
-        let allowed = keys.iter().all(|key| {
-            (access == Access::Write || taken(key, Grant::reads))
-                && (access == Access::Read || taken(key, Grant::writes))
-        });
-        if allowed {
-            Ok(())
-        } else {
-            Err(Refusal::NoPerm(KEYS_REFUSED.to_owned()))
+        let need_read = access != Access::Write && !read_all;
+        let need_write = access != Access::Read && !write_all;
+        if !is_schedule_create && !need_read && !need_write {
+            return Ok(());
         }
+        let mut last = [0_u8; 64];
+        let mut last_len: Option<usize> = None;
+        visit(&mut |key| {
+            if is_schedule_create && key == keys::GLOBAL {
+                return Err(Refusal::NoPerm(SCHEDULE_REFUSED.to_owned()));
+            }
+            if !need_read && !need_write {
+                return Ok(());
+            }
+            if let Some(len) = last_len
+                && last.get(..len) == Some(key)
+            {
+                return Ok(());
+            }
+            let read_ok = !need_read || patterns.iter().any(|p| p.grant.reads() && p.matches(key));
+            let write_ok =
+                !need_write || patterns.iter().any(|p| p.grant.writes() && p.matches(key));
+            if !read_ok || !write_ok {
+                return Err(Refusal::NoPerm(KEYS_REFUSED.to_owned()));
+            }
+            if let Some(dst) = last.get_mut(..key.len()) {
+                dst.copy_from_slice(key);
+                last_len = Some(key.len());
+            } else {
+                last_len = None;
+            }
+            Ok(())
+        })
     }
 
     /// `ACL GETUSER`'s keys, as Elixir's `format_keys`.
@@ -334,6 +267,3 @@ impl KeyRules {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

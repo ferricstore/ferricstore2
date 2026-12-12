@@ -38,7 +38,9 @@ pub(super) fn prepare_mutate_many_batch(
 ) -> Option<BatchOp> {
     match request::compact_many_direct(name, body, context.info.client_clock) {
         Ok(Some(direct)) => {
-            if let Err(refusal) = context.check_keys(name, || keys::mutated_packed(&direct.batch)) {
+            if let Err(refusal) = context
+                .check_keys_visit(name, |emit| keys::visit_mutated_packed(&direct.batch, emit))
+            {
                 generic::failed(reply, &refusal);
                 return None;
             }
@@ -77,7 +79,9 @@ pub(super) fn try_direct_compact(
 ) -> Option<ReplyTo> {
     match request::compact_many_direct(name, body, context.info.client_clock) {
         Ok(Some(direct)) => {
-            if let Err(refusal) = context.check_keys(name, || keys::mutated_packed(&direct.batch)) {
+            if let Err(refusal) = context
+                .check_keys_visit(name, |emit| keys::visit_mutated_packed(&direct.batch, emit))
+            {
                 generic::failed(reply, &refusal);
                 return None;
             }

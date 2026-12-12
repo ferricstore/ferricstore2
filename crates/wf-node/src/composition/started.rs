@@ -43,9 +43,8 @@ impl Started {
         .ok_or(NodeError::Thread)?;
         // Shard 0 keeps the users; the view starts from what it restored.
         let users = Arc::new(wf_application::authorization::Users::default());
-        let acl_active = Arc::new(AtomicBool::new(false));
         if let Some(first) = states.first_mut() {
-            first.keep_users(Arc::clone(&users), Arc::clone(&acl_active));
+            first.keep_users(Arc::clone(&users));
         }
         let passwords = supervision::auth::start().ok_or(NodeError::Thread)?;
         let release_router = Arc::new(OnceLock::new());
@@ -79,12 +78,7 @@ impl Started {
             poisoned,
             claim_turn: std::sync::atomic::AtomicUsize::new(0),
             reader: OnceLock::new(),
-            access: super::access::Access::new(
-                users,
-                acl_active,
-                passwords,
-                directory.to_path_buf(),
-            ),
+            access: super::access::Access::new(users, passwords, directory.to_path_buf()),
         });
         if config.acl_auto_save {
             router.access.save_on_change();

@@ -85,13 +85,13 @@ fn prepare_flow(
     if let Some(slice) = body
         && let Some(parsed) = request::fast_flow_command(name, slice, context.info.client_clock)
     {
-        context.check_keys(name, || keys::flow(&parsed))?;
+        context.check_keys_visit(name, |emit| keys::visit_flow(&parsed, emit))?;
         return Ok(parsed);
     }
     let raw = decode_body_term(body)?;
     let args = context.admit(raw).map_err(super::deadline::Late::error)?;
     let parsed = flow::parse(name, &args)?;
-    context.check_keys(name, || keys::flow(&parsed))?;
+    context.check_keys_visit(name, |emit| keys::visit_flow(&parsed, emit))?;
     Ok(parsed)
 }
 
@@ -119,7 +119,9 @@ fn run_claim(
     };
     match claim::parse(name, &args) {
         Ok(parsed) => {
-            if let Err(refusal) = context.check_keys(name, || keys::claimed(&parsed.request)) {
+            if let Err(refusal) =
+                context.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
+            {
                 return done(Err(refusal));
             }
             let shape = parsed.shape;

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
-use wf_application::authorization::{KeyRules, Refusal, Session};
+use wf_application::authorization::{KeyEmit, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
 
@@ -58,20 +58,20 @@ impl Context {
         self.service.check(&self.session, command).map_err(refused)
     }
 
-    /// Whether the connection's user may touch the keys `command` names
-    /// (ADR-030 step 3), read only for a user with key patterns.
+    /// Whether the connection's user may touch the keys `command` visits
+    /// (ADR-030 step 3), without allocating a temporary `Vec` or cloning
+    /// `KeyRules`.
     ///
     /// # Errors
     /// `NOPERM` for a key outside the user's patterns.
-    pub(super) fn check_keys<'k>(
+    pub(super) fn check_keys_visit(
         &self,
         command: &str,
-        keys: impl FnOnce() -> Vec<&'k [u8]>,
+        mut visit: impl FnMut(KeyEmit<'_>) -> Result<(), Refusal>,
     ) -> Result<(), ServiceError> {
-        match self.service.key_rules(&self.session) {
-            KeyRules::All => Ok(()),
-            rules @ KeyRules::Patterns(_) => rules.check(command, &keys()).map_err(refused),
-        }
+        self.service
+            .check_keys_visit(&self.session, command, &mut visit)
+            .map_err(refused)
     }
 
     fn clock(&self, mut args: Term) -> Term {

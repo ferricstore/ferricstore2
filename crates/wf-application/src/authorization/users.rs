@@ -1,25 +1,39 @@
-//! The node's users as every connection reads them (ADR-030): shard 0
-//! keeps the catalog and puts each change here once it is stored, on a
-//! leader and on followers alike. Each user's credentials (password, on or
-//! off, expiry) carry a revision, so a session made against them ends once
-//! they change, while a permission change applies to its next command. A
-//! count of changes, read without the lock, tells a connection nothing
-//! changed, and lets a node that never stored a user skip the lock.
+//! The node's users as every connection reads them (ADR-030): shard 0 keeps
+//! the catalog and puts each change here once stored. A lock-free change
+//! counter lets open-default and cached authenticated sessions skip
+//! `catalog.read()` completely.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
+use super::KeyVisit;
+use super::compiled::CompiledUser;
 use super::pattern::KeyRules;
 use super::session::{Credential, Session};
 use super::user::User;
 
-/// A user and the revision of its credentials.
+static NEXT_USERS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A user's precompiled fast view and credential revision.
 #[derive(Debug)]
 struct Kept {
-    user: User,
+    compiled: Arc<CompiledUser>,
     revision: u64,
+}
+
+impl Kept {
+    fn new(users_id: u64, revision: u64, user: User) -> Self {
+        Self {
+            compiled: Arc::new(CompiledUser::new(users_id, revision, user)),
+            revision,
+        }
+    }
+
+    fn user(&self) -> &User {
+        self.compiled.user()
+    }
 }
 
 /// The users and the last revision given.
@@ -33,17 +47,29 @@ struct Catalog {
 static DEFAULT: User = User::default_user();
 
 impl Catalog {
-    /// User `name` and its revision; `default` is the default user until
-    /// changed.
     fn kept(&self, name: &[u8]) -> Option<(&User, u64)> {
         match self.users.get(name) {
-            Some(kept) => Some((&kept.user, kept.revision)),
+            Some(kept) => Some((kept.user(), kept.revision)),
             None => (name == b"default").then_some((&DEFAULT, 0)),
         }
     }
 
-    /// The revision `user` takes as `name`: the one it has while its
-    /// credentials stay, a new one otherwise.
+    fn kept_compiled<'a>(
+        &'a self,
+        name: &[u8],
+        default: &'a OnceLock<Arc<CompiledUser>>,
+        users_id: u64,
+    ) -> Option<(&'a User, &'a Arc<CompiledUser>, u64)> {
+        match self.users.get(name) {
+            Some(kept) => Some((kept.user(), &kept.compiled, kept.revision)),
+            None => (name == b"default").then(|| {
+                let compiled = default
+                    .get_or_init(|| Arc::new(CompiledUser::new(users_id, 0, User::default_user())));
+                (&DEFAULT, compiled, 0)
+            }),
+        }
+    }
+
     fn revision(&mut self, name: &[u8], user: &User) -> u64 {
         let kept = self
             .kept(name)
@@ -55,12 +81,10 @@ impl Catalog {
         })
     }
 
-    /// Whether connections opening now must authenticate: some enabled
-    /// user has a password, as Elixir's `has_configured_users?`.
     fn auth_required(&self) -> bool {
         self.users
             .values()
-            .any(|kept| kept.user.enabled() && kept.user.password().is_some())
+            .any(|kept| kept.user().enabled() && kept.user().password().is_some())
     }
 }
 
@@ -73,25 +97,35 @@ impl fmt::Debug for Hook {
     }
 }
 
+/// Hot read-mostly atomics isolated on their own 64-byte cache line away from
+/// `catalog: RwLock<Catalog>`.
+#[repr(align(64))]
+#[derive(Debug)]
+struct HotMeta {
+    id: u64,
+    changes: AtomicU64,
+    open_default: AtomicBool,
+}
+
 /// The node-wide view of the users.
 #[derive(Debug)]
 pub struct Users {
+    hot: HotMeta,
     catalog: RwLock<Catalog>,
-    /// Changes made, counted under the write lock; 0 while none was.
-    changes: AtomicU64,
-    /// True while no custom users (including overrides of `default`) exist in
-    /// `catalog`, allowing implicit `default` sessions to skip `catalog.read()`
-    /// even after startup or snapshot `replace([])`.
-    open_default: AtomicBool,
+    default_compiled: OnceLock<Arc<CompiledUser>>,
     hook: OnceLock<Hook>,
 }
 
 impl Default for Users {
     fn default() -> Self {
         Self {
+            hot: HotMeta {
+                id: NEXT_USERS_ID.fetch_add(1, Ordering::Relaxed),
+                changes: AtomicU64::new(0),
+                open_default: AtomicBool::new(true),
+            },
             catalog: RwLock::default(),
-            changes: AtomicU64::new(0),
-            open_default: AtomicBool::new(true),
+            default_compiled: OnceLock::new(),
             hook: OnceLock::new(),
         }
     }
@@ -102,18 +136,21 @@ impl Users {
         self.catalog.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Monotonic count of mutations made to the user catalog; advances on
-    /// every [`Self::put`] and [`Self::replace`].
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.changes.load(Ordering::Acquire)
+    fn fresh_cached<'a>(&self, session: &'a Session) -> Option<&'a CompiledUser> {
+        let compiled = session.cached.as_deref()?;
+        (compiled.users_id == self.hot.id
+            && self.hot.changes.load(Ordering::Acquire) == session.seen)
+            .then_some(compiled)
     }
 
-    /// Runs `hook` after every later change, once its lock is let go (a
-    /// node saving the users' file, Elixir's auto-save); a second is
-    /// ignored.
+    /// Monotonic count of mutations made to the user catalog.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.hot.changes.load(Ordering::Acquire)
+    }
+
+    /// Runs `hook` after every later change; a second is ignored.
     pub fn on_change(&self, hook: Box<dyn Fn() + Send + Sync>) {
-        // A view keeps its first hook.
         let _kept = self.hook.set(Hook(hook));
     }
 
@@ -123,21 +160,26 @@ impl Users {
         }
     }
 
+    fn finish_mutation(&self, empty: bool) {
+        self.hot.open_default.store(empty, Ordering::Release);
+        self.hot.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Keeps `user` under `name`, or removes `name` for `None`.
     pub fn put(&self, name: &[u8], user: Option<User>) {
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
         match user {
             Some(user) => {
                 let revision = catalog.revision(name, &user);
-                catalog.users.insert(name.to_vec(), Kept { user, revision });
+                catalog
+                    .users
+                    .insert(name.to_vec(), Kept::new(self.hot.id, revision, user));
             }
             None => {
                 catalog.users.remove(name);
             }
         }
-        self.open_default
-            .store(catalog.users.is_empty(), Ordering::Release);
-        self.changes.fetch_add(1, Ordering::AcqRel);
+        self.finish_mutation(catalog.users.is_empty());
         drop(catalog);
         self.changed();
     }
@@ -149,12 +191,10 @@ impl Users {
         let mut fresh = BTreeMap::new();
         for (name, user) in users {
             let revision = catalog.revision(&name, &user);
-            fresh.insert(name, Kept { user, revision });
+            fresh.insert(name, Kept::new(self.hot.id, revision, user));
         }
         catalog.users = fresh;
-        self.open_default
-            .store(catalog.users.is_empty(), Ordering::Release);
-        self.changes.fetch_add(1, Ordering::AcqRel);
+        self.finish_mutation(catalog.users.is_empty());
         drop(catalog);
         self.changed();
     }
@@ -172,7 +212,7 @@ impl Users {
         let mut all: Vec<(Vec<u8>, User)> = catalog
             .users
             .iter()
-            .map(|(name, kept)| (name.clone(), kept.user.clone()))
+            .map(|(name, kept)| (name.clone(), kept.user().clone()))
             .collect();
         if !catalog.users.contains_key(b"default".as_slice()) {
             all.push((b"default".to_vec(), User::default_user()));
@@ -198,11 +238,16 @@ impl Users {
     #[must_use]
     pub fn open(&self) -> Session {
         let catalog = self.read();
+        let kept = catalog.kept_compiled(b"default", &self.default_compiled, self.hot.id);
+        let (revision, cached) = kept.map_or((0, None), |(_, compiled, revision)| {
+            (revision, Some(Arc::clone(compiled)))
+        });
         Session {
             user: None,
-            revision: catalog.kept(b"default").map_or(0, |(_, revision)| revision),
-            seen: self.changes.load(Ordering::Acquire),
+            revision,
+            seen: self.hot.changes.load(Ordering::Acquire),
             auth_required: catalog.auth_required(),
+            cached,
         }
     }
 
@@ -211,15 +256,18 @@ impl Users {
     #[must_use]
     pub fn credential(&self, name: &[u8], now_ms: u64) -> Credential {
         let catalog = self.read();
-        let Some((user, revision)) = catalog.kept(name).filter(|(user, _)| user.active(now_ms))
+        let Some((user, compiled, revision)) = catalog
+            .kept_compiled(name, &self.default_compiled, self.hot.id)
+            .filter(|(user, _, _)| user.active(now_ms))
         else {
             return Credential::Refused;
         };
         let session = Session {
             user: Some(name.to_vec()),
             revision,
-            seen: self.changes.load(Ordering::Acquire),
+            seen: self.hot.changes.load(Ordering::Acquire),
             auth_required: false,
+            cached: Some(Arc::clone(compiled)),
         };
         match user.password() {
             None => Credential::Open(session),
@@ -231,17 +279,20 @@ impl Users {
     /// false once its user's credentials changed or the user was removed.
     /// Without a change since, it answers without the lock.
     pub fn current(&self, session: &mut Session) -> bool {
-        if self.changes.load(Ordering::Acquire) == session.seen {
+        if self.hot.changes.load(Ordering::Acquire) == session.seen {
             return true;
         }
         let catalog = self.read();
-        let current = catalog
-            .kept(session.user())
-            .is_some_and(|(_, revision)| revision == session.revision);
-        if current {
-            session.seen = self.changes.load(Ordering::Acquire);
-        }
-        current
+        let kept = catalog
+            .kept_compiled(session.user(), &self.default_compiled, self.hot.id)
+            .filter(|(_, _, revision)| *revision == session.revision);
+        let Some((_, compiled, _)) = kept else {
+            session.cached = None;
+            return false;
+        };
+        session.cached = Some(Arc::clone(compiled));
+        session.seen = self.hot.changes.load(Ordering::Acquire);
+        true
     }
 }
 
@@ -255,120 +306,90 @@ pub enum Refusal {
 }
 
 impl Users {
-    /// Whether `session` may run `command` at `now_ms`, read under the
-    /// view's lock without copying a user. A node that never stored a user
-    /// answers without the lock: `default` runs everything.
+    fn is_open_default_session(&self, session: &Session) -> bool {
+        self.hot.open_default.load(Ordering::Acquire) && session.is_open_default()
+    }
+
+    /// Whether `session` may run `command` at `now_ms`.
     ///
     /// # Errors
-    /// [`Refusal::NoAuth`] before authentication when the connection had
-    /// to authenticate, or once the session's credentials changed;
-    /// [`Refusal::NoPerm`] for a user unknown, off, expired, or without the
-    /// command; its keys are checked once the command is read
-    /// ([`Users::key_rules`]).
+    /// [`Refusal::NoAuth`] or [`Refusal::NoPerm`].
     pub fn check(&self, session: &Session, command: &str, now_ms: u64) -> Result<(), Refusal> {
+        self.check_with_clock(session, command, || now_ms)
+    }
+
+    /// Whether `session` may run `command`, invoking `now_ms` lazily only when
+    /// the matched user actually carries an expiry timestamp.
+    ///
+    /// # Errors
+    /// [`Refusal::NoAuth`] or [`Refusal::NoPerm`].
+    pub fn check_with_clock(
+        &self,
+        session: &Session,
+        command: &str,
+        now_ms: impl FnOnce() -> u64,
+    ) -> Result<(), Refusal> {
         if session.auth_pending() {
             return Err(Refusal::NoAuth);
         }
-        if self.open_default.load(Ordering::Acquire) && session.is_open_default() {
+        if self.is_open_default_session(session) {
             return Ok(());
+        }
+        if let Some(compiled) = self.fresh_cached(session) {
+            return compiled.check(session, command, now_ms);
         }
         let catalog = self.read();
         let name = session.user();
-        let found = catalog.kept(name);
-        if found.is_some_and(|(_, revision)| revision != session.revision) {
-            return Err(Refusal::NoAuth);
-        }
-        let Some((found, _)) = found else {
+        let Some((_, compiled, _)) =
+            catalog.kept_compiled(name, &self.default_compiled, self.hot.id)
+        else {
             let shown = String::from_utf8_lossy(name);
             return Err(Refusal::NoPerm(format!(
                 "NOPERM user '{shown}' does not exist"
             )));
         };
-        if !found.active(now_ms) {
-            let shown = String::from_utf8_lossy(name);
-            return Err(Refusal::NoPerm(format!(
-                "NOPERM user '{shown}' is disabled or expired"
-            )));
-        }
-        if !found.allows(command) {
-            return Err(Refusal::NoPerm(format!(
-                "NOPERM this user has no permissions to run the '{}' command",
-                command.to_ascii_lowercase()
-            )));
-        }
-        Ok(())
+        compiled.check(session, command, now_ms)
     }
 
     /// The keys `session`'s user may touch (ADR-030 step 3): every key on a
     /// node that never stored a user, none for a user no longer kept.
     pub fn key_rules(&self, session: &Session) -> KeyRules {
-        if self.open_default.load(Ordering::Acquire) && session.is_open_default() {
+        if self.is_open_default_session(session) {
             return KeyRules::All;
+        }
+        if let Some(compiled) = self.fresh_cached(session) {
+            return compiled.key_rules();
         }
         self.read()
             .kept(session.user())
             .map_or_else(KeyRules::none, |(user, _)| user.key_rules())
     }
+
+    /// Zero-allocation streaming key check against `session`'s rules.
+    ///
+    /// # Errors
+    /// `NOPERM` for a key outside the user's patterns.
+    pub fn check_keys_visit(
+        &self,
+        session: &Session,
+        command: &str,
+        visit: KeyVisit<'_>,
+    ) -> Result<(), Refusal> {
+        if self.is_open_default_session(session) {
+            return Ok(());
+        }
+        if let Some(compiled) = self.fresh_cached(session) {
+            return compiled.check_keys_visit(command, visit);
+        }
+        let catalog = self.read();
+        let Some((_, compiled, _)) =
+            catalog.kept_compiled(session.user(), &self.default_compiled, self.hot.id)
+        else {
+            return KeyRules::none().check_visit(command, visit);
+        };
+        compiled.check_keys_visit(command, visit)
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn generation_advances_monotonically_on_mutations() {
-        let users = Users::default();
-        assert_eq!(users.generation(), 0);
-        users.put(b"alice", Some(User::default_user()));
-        assert_eq!(users.generation(), 1);
-        users.put(b"alice", None);
-        assert_eq!(users.generation(), 2);
-        users.replace(vec![(b"bob".to_vec(), User::default_user())]);
-        assert_eq!(users.generation(), 3);
-    }
-
-    #[test]
-    fn open_default_fast_path_tracks_empty_catalog_and_refuses_stale_sessions() -> Result<(), String>
-    {
-        let users = Users::default();
-        assert!(users.open_default.load(Ordering::Acquire));
-
-        // Startup `replace([])` advances generation while preserving open_default.
-        users.replace(Vec::<(Vec<u8>, User)>::new());
-        assert_eq!(users.generation(), 1);
-        assert!(users.open_default.load(Ordering::Acquire));
-        let default_session = users.open();
-        assert_eq!(users.check(&default_session, "FLOW.GET", 0), Ok(()));
-        assert_eq!(users.key_rules(&default_session), KeyRules::All);
-
-        // Adding a user disables open_default; removing or clearing restores it
-        // while still rejecting a session authenticated as a removed user.
-        users.put(b"alice", Some(User::default_user()));
-        assert!(!users.open_default.load(Ordering::Acquire));
-        let Credential::Open(alice_session) = users.credential(b"alice", 0) else {
-            return Err("expected open credential for alice".to_owned());
-        };
-        assert_eq!(users.check(&alice_session, "FLOW.GET", 0), Ok(()));
-
-        users.replace(Vec::<(Vec<u8>, User)>::new());
-        assert!(users.open_default.load(Ordering::Acquire));
-        assert!(matches!(
-            users.check(&alice_session, "FLOW.GET", 0),
-            Err(Refusal::NoPerm(_))
-        ));
-        assert_eq!(users.key_rules(&alice_session), KeyRules::none());
-
-        // A stale revision on `default` is still refused with NoAuth.
-        let stale_default = Session {
-            user: None,
-            revision: 1,
-            seen: 0,
-            auth_required: false,
-        };
-        assert_eq!(
-            users.check(&stale_default, "FLOW.GET", 0),
-            Err(Refusal::NoAuth)
-        );
-        Ok(())
-    }
-}
+mod tests;

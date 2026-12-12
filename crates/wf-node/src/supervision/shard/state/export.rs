@@ -302,8 +302,8 @@ impl ShardState {
             return None;
         }
         fresh.pack_indexes();
-        if let Some((users, active)) = self.users.take() {
-            fresh.keep_users(users, active);
+        if let Some(users) = self.users.take() {
+            fresh.keep_users(users);
         }
         *self = fresh;
         Some(())

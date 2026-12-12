@@ -5,12 +5,12 @@
 //! thread.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::{
-    self, AccessService, Credential, KeyRules, Refusal, Rule, Session, User, Users, parse_rule,
+    self, AccessService, Credential, KeyRules, KeyVisit, Refusal, Rule, Session, User, Users,
+    parse_rule,
 };
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{Reply, ServiceError};
@@ -31,21 +31,14 @@ const OWNER: usize = 0;
 #[repr(align(64))]
 pub(crate) struct Access {
     pub(crate) users: Arc<Users>,
-    pub(crate) acl_active: Arc<AtomicBool>,
     jobs: Mutex<mpsc::Sender<Job>>,
     directory: PathBuf,
 }
 
 impl Access {
-    pub(crate) fn new(
-        users: Arc<Users>,
-        acl_active: Arc<AtomicBool>,
-        jobs: mpsc::Sender<Job>,
-        directory: PathBuf,
-    ) -> Self {
+    pub(crate) fn new(users: Arc<Users>, jobs: mpsc::Sender<Job>, directory: PathBuf) -> Self {
         Self {
             users,
-            acl_active,
             jobs: Mutex::new(jobs),
             directory,
         }
@@ -126,12 +119,10 @@ impl AccessService for QueueNode {
 
     fn check(&self, session: &Session, command: &str) -> Result<(), Refusal> {
         self.router.as_ref().map_or(Ok(()), |router| {
-            let now = if router.access.acl_active.load(Ordering::Acquire) {
-                wall_ms()
-            } else {
-                0
-            };
-            router.access.users.check(session, command, now)
+            router
+                .access
+                .users
+                .check_with_clock(session, command, wall_ms)
         })
     }
 
@@ -142,6 +133,20 @@ impl AccessService for QueueNode {
     fn key_rules(&self, session: &Session) -> KeyRules {
         self.router.as_ref().map_or(KeyRules::All, |router| {
             router.access.users.key_rules(session)
+        })
+    }
+
+    fn check_keys_visit(
+        &self,
+        session: &Session,
+        command: &str,
+        visit: KeyVisit<'_>,
+    ) -> Result<(), Refusal> {
+        self.router.as_ref().map_or(Ok(()), |router| {
+            router
+                .access
+                .users
+                .check_keys_visit(session, command, visit)
         })
     }
 

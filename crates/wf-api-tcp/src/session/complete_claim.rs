@@ -66,13 +66,15 @@ pub(super) fn prepare_batch(
             return None;
         }
     };
-    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || {
-        keys::completed_packed(&complete.completions)
+    if let Err(refusal) = context.check_keys_visit("FLOW.COMPLETE_MANY", |emit| {
+        keys::visit_completed_packed(&complete.completions, emit)
     }) {
         generic::failed(reply, &refusal);
         return None;
     }
-    if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&claim_request)) {
+    if let Err(refusal) = context.check_keys_visit("FLOW.CLAIM_DUE", |emit| {
+        keys::visit_claimed(&claim_request, emit)
+    }) {
         generic::failed(reply, &refusal);
         return None;
     }

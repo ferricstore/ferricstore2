@@ -15,6 +15,13 @@ use crate::commands::queue::{
 };
 use crate::routing::Partition;
 
+mod visit;
+
+pub use visit::{
+    visit_claimed, visit_completed, visit_completed_packed, visit_created, visit_created_packed,
+    visit_flow, visit_mutated_packed,
+};
+
 /// The key a command over every partition touches.
 pub const GLOBAL: &[u8] = b"*";
 
@@ -30,96 +37,84 @@ pub enum Access {
     ReadWrite,
 }
 
-/// The commands that only read their keys.
-const READS: &[&str] = &[
-    "FLOW.GET",
-    "FLOW.POLICY.GET",
-    "FLOW.QUERY",
-    "FLOW.INFO",
-    "FLOW.STATS",
-    "FLOW.ATTRIBUTES",
-    "FLOW.ATTRIBUTE_VALUES",
-    "FLOW.EFFECT.GET",
-    "FLOW.GOVERNANCE.LEDGER",
-    "FLOW.GOVERNANCE.OVERVIEW",
-    "FLOW.APPROVAL.GET",
-    "FLOW.APPROVAL.LIST",
-    "FLOW.CIRCUIT.GET",
-    "FLOW.BUDGET.GET",
-    "FLOW.BUDGET.LIST",
-    "FLOW.LIMIT.GET",
-    "FLOW.LIMIT.LIST",
-    "FLOW.HISTORY",
-    "FLOW.SCHEDULE.GET",
-    "FLOW.SCHEDULE.LIST",
-    "FLOW.VALUE.MGET",
-    "FLOW.FORK.GET",
-];
-
-/// The commands that only write their keys.
-const WRITES: &[&str] = &[
-    "FLOW.CREATE",
-    "FLOW.CREATE_MANY",
-    "FLOW.VALUE.PUT",
-    "FLOW.SIGNAL",
-    "FLOW.SPAWN_CHILDREN",
-    "FLOW.POLICY.SET",
-    "FLOW.CLAIM_DUE",
-    "FLOW.PUSH.SUBSCRIBE",
-    "FLOW.PUSH.CREDIT",
-    "FLOW.PUSH.UNSUBSCRIBE",
-    "FLOW.RECLAIM",
-    "FLOW.EXTEND_LEASE",
-    "FLOW.COMPLETE",
-    "FLOW.COMPLETE_AND_CLAIM",
-    "FLOW.COMPLETE_MANY",
-    "FLOW.TRANSITION",
-    "FLOW.STEP_CONTINUE",
-    "FLOW.START_AND_CLAIM",
-    "FLOW.RUN_STEPS_MANY",
-    "FLOW.TRANSITION_MANY",
-    "FLOW.RETRY",
-    "FLOW.RETRY_MANY",
-    "FLOW.FAIL",
-    "FLOW.FAIL_MANY",
-    "FLOW.CANCEL",
-    "FLOW.CANCEL_MANY",
-    "FLOW.REWIND",
-    "FLOW.FORK",
-    "FLOW.FORK.CANCEL",
-    "FLOW.RETENTION_CLEANUP",
-    "FLOW.EFFECT.RESERVE",
-    "FLOW.EFFECT.CONFIRM",
-    "FLOW.EFFECT.FAIL",
-    "FLOW.EFFECT.COMPENSATE",
-    "FLOW.APPROVAL.REQUEST",
-    "FLOW.APPROVAL.APPROVE",
-    "FLOW.APPROVAL.REJECT",
-    "FLOW.CIRCUIT.OPEN",
-    "FLOW.CIRCUIT.CLOSE",
-    "FLOW.BUDGET.RESERVE",
-    "FLOW.BUDGET.COMMIT",
-    "FLOW.BUDGET.RELEASE",
-    "FLOW.LIMIT.LEASE",
-    "FLOW.LIMIT.SPEND",
-    "FLOW.LIMIT.RELEASE",
-    "FLOW.SCHEDULE.CREATE",
-    "FLOW.SCHEDULE.DELETE",
-    "FLOW.SCHEDULE.FIRE",
-    "FLOW.SCHEDULE.PAUSE",
-    "FLOW.SCHEDULE.RESUME",
-    "FLOW.SCHEDULE.FIRE_DUE",
-];
-
 /// What `command` (upper case) does with its keys.
 #[must_use]
 pub fn access(command: &str) -> Access {
-    if READS.contains(&command) {
-        Access::Read
-    } else if WRITES.contains(&command) {
-        Access::Write
-    } else {
-        Access::ReadWrite
+    match command {
+        "FLOW.GET"
+        | "FLOW.POLICY.GET"
+        | "FLOW.QUERY"
+        | "FLOW.INFO"
+        | "FLOW.STATS"
+        | "FLOW.ATTRIBUTES"
+        | "FLOW.ATTRIBUTE_VALUES"
+        | "FLOW.EFFECT.GET"
+        | "FLOW.GOVERNANCE.LEDGER"
+        | "FLOW.GOVERNANCE.OVERVIEW"
+        | "FLOW.APPROVAL.GET"
+        | "FLOW.APPROVAL.LIST"
+        | "FLOW.CIRCUIT.GET"
+        | "FLOW.BUDGET.GET"
+        | "FLOW.BUDGET.LIST"
+        | "FLOW.LIMIT.GET"
+        | "FLOW.LIMIT.LIST"
+        | "FLOW.HISTORY"
+        | "FLOW.SCHEDULE.GET"
+        | "FLOW.SCHEDULE.LIST"
+        | "FLOW.VALUE.MGET"
+        | "FLOW.FORK.GET" => Access::Read,
+        "FLOW.CREATE"
+        | "FLOW.CREATE_MANY"
+        | "FLOW.VALUE.PUT"
+        | "FLOW.SIGNAL"
+        | "FLOW.SPAWN_CHILDREN"
+        | "FLOW.POLICY.SET"
+        | "FLOW.CLAIM_DUE"
+        | "FLOW.PUSH.SUBSCRIBE"
+        | "FLOW.PUSH.CREDIT"
+        | "FLOW.PUSH.UNSUBSCRIBE"
+        | "FLOW.RECLAIM"
+        | "FLOW.EXTEND_LEASE"
+        | "FLOW.COMPLETE"
+        | "FLOW.COMPLETE_AND_CLAIM"
+        | "FLOW.COMPLETE_MANY"
+        | "FLOW.TRANSITION"
+        | "FLOW.STEP_CONTINUE"
+        | "FLOW.START_AND_CLAIM"
+        | "FLOW.RUN_STEPS_MANY"
+        | "FLOW.TRANSITION_MANY"
+        | "FLOW.RETRY"
+        | "FLOW.RETRY_MANY"
+        | "FLOW.FAIL"
+        | "FLOW.FAIL_MANY"
+        | "FLOW.CANCEL"
+        | "FLOW.CANCEL_MANY"
+        | "FLOW.REWIND"
+        | "FLOW.FORK"
+        | "FLOW.FORK.CANCEL"
+        | "FLOW.RETENTION_CLEANUP"
+        | "FLOW.EFFECT.RESERVE"
+        | "FLOW.EFFECT.CONFIRM"
+        | "FLOW.EFFECT.FAIL"
+        | "FLOW.EFFECT.COMPENSATE"
+        | "FLOW.APPROVAL.REQUEST"
+        | "FLOW.APPROVAL.APPROVE"
+        | "FLOW.APPROVAL.REJECT"
+        | "FLOW.CIRCUIT.OPEN"
+        | "FLOW.CIRCUIT.CLOSE"
+        | "FLOW.BUDGET.RESERVE"
+        | "FLOW.BUDGET.COMMIT"
+        | "FLOW.BUDGET.RELEASE"
+        | "FLOW.LIMIT.LEASE"
+        | "FLOW.LIMIT.SPEND"
+        | "FLOW.LIMIT.RELEASE"
+        | "FLOW.SCHEDULE.CREATE"
+        | "FLOW.SCHEDULE.DELETE"
+        | "FLOW.SCHEDULE.FIRE"
+        | "FLOW.SCHEDULE.PAUSE"
+        | "FLOW.SCHEDULE.RESUME"
+        | "FLOW.SCHEDULE.FIRE_DUE" => Access::Write,
+        _ => Access::ReadWrite,
     }
 }
 

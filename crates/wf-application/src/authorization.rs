@@ -8,6 +8,7 @@
 
 pub mod base64url;
 mod categories;
+mod compiled;
 pub mod file;
 pub mod keys;
 mod pattern;
@@ -24,6 +25,11 @@ pub use rules::{Rule, parse_rule};
 pub use session::{Credential, Session};
 pub use user::User;
 pub use users::{Refusal, Users};
+
+/// Callback invoked for each key visited during a zero-allocation ACL check.
+pub type KeyEmit<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), Refusal>;
+/// Streaming visitor yielding every key touched by a command.
+pub type KeyVisit<'a> = &'a mut dyn FnMut(KeyEmit<'_>) -> Result<(), Refusal>;
 
 use crate::commands::flow::Term;
 use crate::commands::queue::{Reply, ServiceError};
@@ -68,6 +74,19 @@ pub trait AccessService: Send + Sync {
     /// once it read the command.
     fn key_rules(&self, _session: &Session) -> KeyRules {
         KeyRules::All
+    }
+
+    /// Zero-allocation streaming key check against `session`'s rules.
+    ///
+    /// # Errors
+    /// `NOPERM` for a key outside the user's patterns.
+    fn check_keys_visit(
+        &self,
+        session: &Session,
+        command: &str,
+        visit: KeyVisit<'_>,
+    ) -> Result<(), Refusal> {
+        self.key_rules(session).check_visit(command, visit)
     }
 
     /// Signs in as `name` with `password`: the session when it is an

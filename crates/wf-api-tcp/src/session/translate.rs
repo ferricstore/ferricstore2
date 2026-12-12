@@ -167,7 +167,9 @@ fn submit_create_many(
     compact_ok: bool,
     reply: ReplyTo,
 ) {
-    if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::created(&request)) {
+    if let Err(refusal) = context.check_keys_visit("FLOW.CREATE_MANY", |emit| {
+        keys::visit_created(&request, emit)
+    }) {
         return generic::failed(reply, &refusal);
     }
     context.service.create(
@@ -191,9 +193,9 @@ pub(super) fn prepare_create_many_batch(
             request,
             ok_on_success,
         }) => {
-            if let Err(refusal) =
-                context.check_keys("FLOW.CREATE_MANY", || keys::created_packed(&request))
-            {
+            if let Err(refusal) = context.check_keys_visit("FLOW.CREATE_MANY", |emit| {
+                keys::visit_created_packed(&request, emit)
+            }) {
                 generic::failed(reply, &refusal);
                 return None;
             }
@@ -214,7 +216,9 @@ pub(super) fn prepare_create_many_batch(
                 }
             };
             let command = FlowCommand::CreateMany(Box::new(batch));
-            if let Err(refusal) = context.check_keys("FLOW.CREATE_MANY", || keys::flow(&command)) {
+            if let Err(refusal) = context
+                .check_keys_visit("FLOW.CREATE_MANY", |emit| keys::visit_flow(&command, emit))
+            {
                 generic::failed(reply, &refusal);
                 return None;
             }
@@ -333,7 +337,9 @@ pub(super) fn claim_due(
         Ok(built) => built,
         Err(message) => return refuse(reply, &message),
     };
-    if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&request)) {
+    if let Err(refusal) =
+        context.check_keys_visit("FLOW.CLAIM_DUE", |emit| keys::visit_claimed(&request, emit))
+    {
         return generic::failed(reply, &refusal);
     }
     let compact = negotiated.claim_jobs();
@@ -363,8 +369,8 @@ pub(super) fn prepare_complete_many_batch(
             return None;
         }
     };
-    if let Err(refusal) = context.check_keys("FLOW.COMPLETE_MANY", || {
-        keys::completed_packed(&completions)
+    if let Err(refusal) = context.check_keys_visit("FLOW.COMPLETE_MANY", |emit| {
+        keys::visit_completed_packed(&completions, emit)
     }) {
         generic::failed(reply, &refusal);
         return None;

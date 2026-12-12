@@ -138,7 +138,9 @@ pub(super) fn subscribe(
         Ok(built) => built,
         Err(message) => return refuse(reply, &message),
     };
-    if let Err(refusal) = context.check_keys("FLOW.CLAIM_DUE", || keys::claimed(&base_claim)) {
+    if let Err(refusal) = context.check_keys_visit("FLOW.CLAIM_DUE", |emit| {
+        keys::visit_claimed(&base_claim, emit)
+    }) {
         return generic::failed(reply, &refusal);
     }
     let runtime = tokio::runtime::Handle::current();

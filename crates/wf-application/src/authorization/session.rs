@@ -1,17 +1,35 @@
 //! What a connection holds of its user (ADR-030).
 
+use std::sync::Arc;
+
+use super::compiled::CompiledUser;
+
 /// A connection's user: `default` until it authenticates, the revision of
 /// the credentials it authenticated against, the changes to the users it
 /// has seen, and whether it had to authenticate when it opened (Elixir's
 /// `require_auth`, decided then: a connection opened before any password
 /// goes on as `default`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Session {
     pub(super) user: Option<Vec<u8>>,
     pub(super) revision: u64,
     pub(super) seen: u64,
     pub(super) auth_required: bool,
+    /// Precompiled snapshot of this session's user captured at `seen`; allows
+    /// lock-free command and key checks while `Users::generation() == seen`.
+    pub(super) cached: Option<Arc<CompiledUser>>,
 }
+
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        self.user == other.user
+            && self.revision == other.revision
+            && self.seen == other.seen
+            && self.auth_required == other.auth_required
+    }
+}
+
+impl Eq for Session {}
 
 impl Session {
     /// The user the connection runs as.

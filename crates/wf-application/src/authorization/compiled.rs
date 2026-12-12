@@ -1,0 +1,308 @@
+//! Precompiled per-user authorization state cached on [`super::Session`]
+//! (ADR-030): answers command and key-rule checks without locking `Users`,
+//! traversing `BTreeMap`/`BTreeSet`, or reading the wall clock on non-expiring
+//! sessions.
+
+use super::KeyVisit;
+use super::pattern::KeyRules;
+use super::session::Session;
+use super::user::User;
+use super::users::Refusal;
+
+/// Hot FSNP, Flow, ACL, Cluster, and Connection commands mapped to bits `0..116`
+/// of a `u128` mask so command checks execute in O(1) without `BTreeSet` lookup.
+const HOT_COMMANDS: &[&str] = &[
+    "ACL",
+    "ACL.CAT",
+    "ACL.DELUSER",
+    "ACL.GETUSER",
+    "ACL.LIST",
+    "ACL.LOAD",
+    "ACL.LOG",
+    "ACL.SAVE",
+    "ACL.SETUSER",
+    "ACL.WHOAMI",
+    "AUTH",
+    "CLIENT.CACHING",
+    "CLIENT.GETNAME",
+    "CLIENT.GETREDIR",
+    "CLIENT.ID",
+    "CLIENT.INFO",
+    "CLIENT.KILL",
+    "CLIENT.LIST",
+    "CLIENT.NO-EVICT",
+    "CLIENT.NO-TOUCH",
+    "CLIENT.PAUSE",
+    "CLIENT.SETNAME",
+    "CLIENT.TRACKING",
+    "CLIENT.TRACKINGINFO",
+    "CLIENT.UNPAUSE",
+    "CLUSTER.DEMOTE",
+    "CLUSTER.FAILOVER",
+    "CLUSTER.HEALTH",
+    "CLUSTER.JOIN",
+    "CLUSTER.KEYSLOT",
+    "CLUSTER.LEAVE",
+    "CLUSTER.PROMOTE",
+    "CLUSTER.ROLE",
+    "CLUSTER.SLOTS",
+    "CLUSTER.STATS",
+    "CLUSTER.STATUS",
+    "COMMAND",
+    "FLOW.APPROVAL.APPROVE",
+    "FLOW.APPROVAL.GET",
+    "FLOW.APPROVAL.LIST",
+    "FLOW.APPROVAL.REJECT",
+    "FLOW.APPROVAL.REQUEST",
+    "FLOW.ATTRIBUTES",
+    "FLOW.ATTRIBUTE_VALUES",
+    "FLOW.BUDGET.COMMIT",
+    "FLOW.BUDGET.GET",
+    "FLOW.BUDGET.LIST",
+    "FLOW.BUDGET.RELEASE",
+    "FLOW.BUDGET.RESERVE",
+    "FLOW.CANCEL",
+    "FLOW.CANCEL_MANY",
+    "FLOW.CIRCUIT.CLOSE",
+    "FLOW.CIRCUIT.GET",
+    "FLOW.CIRCUIT.OPEN",
+    "FLOW.CLAIM_DUE",
+    "FLOW.COMPLETE",
+    "FLOW.COMPLETE_AND_CLAIM",
+    "FLOW.COMPLETE_MANY",
+    "FLOW.CREATE",
+    "FLOW.CREATE_MANY",
+    "FLOW.EFFECT.COMPENSATE",
+    "FLOW.EFFECT.CONFIRM",
+    "FLOW.EFFECT.FAIL",
+    "FLOW.EFFECT.GET",
+    "FLOW.EFFECT.RESERVE",
+    "FLOW.EXTEND_LEASE",
+    "FLOW.FAIL",
+    "FLOW.FAIL_MANY",
+    "FLOW.FORK",
+    "FLOW.FORK.CANCEL",
+    "FLOW.FORK.GET",
+    "FLOW.GET",
+    "FLOW.GOVERNANCE.LEDGER",
+    "FLOW.GOVERNANCE.OVERVIEW",
+    "FLOW.HISTORY",
+    "FLOW.INFO",
+    "FLOW.LIMIT.GET",
+    "FLOW.LIMIT.LEASE",
+    "FLOW.LIMIT.LIST",
+    "FLOW.LIMIT.RELEASE",
+    "FLOW.LIMIT.SPEND",
+    "FLOW.POLICY.GET",
+    "FLOW.POLICY.SET",
+    "FLOW.PUSH.CREDIT",
+    "FLOW.PUSH.SUBSCRIBE",
+    "FLOW.PUSH.UNSUBSCRIBE",
+    "FLOW.QUERY",
+    "FLOW.QUERY.EXPLAIN",
+    "FLOW.RECLAIM",
+    "FLOW.RETENTION_CLEANUP",
+    "FLOW.RETRY",
+    "FLOW.RETRY_MANY",
+    "FLOW.REWIND",
+    "FLOW.RUN_STEPS_MANY",
+    "FLOW.SCHEDULE.CREATE",
+    "FLOW.SCHEDULE.DELETE",
+    "FLOW.SCHEDULE.FIRE",
+    "FLOW.SCHEDULE.FIRE_DUE",
+    "FLOW.SCHEDULE.GET",
+    "FLOW.SCHEDULE.LIST",
+    "FLOW.SCHEDULE.PAUSE",
+    "FLOW.SCHEDULE.RESUME",
+    "FLOW.SIGNAL",
+    "FLOW.SPAWN_CHILDREN",
+    "FLOW.START_AND_CLAIM",
+    "FLOW.STATS",
+    "FLOW.STEP_CONTINUE",
+    "FLOW.TRANSITION",
+    "FLOW.TRANSITION_MANY",
+    "FLOW.VALUE.MGET",
+    "FLOW.VALUE.PUT",
+    "HELLO",
+    "INFO",
+    "PING",
+    "QUIT",
+    "SHARDS",
+];
+
+fn hot_command_bit(command: &str) -> Option<u32> {
+    HOT_COMMANDS
+        .binary_search(&command)
+        .ok()
+        .and_then(|idx| u32::try_from(idx).ok())
+}
+
+const FLAG_ENABLED: u8 = 1 << 0;
+const FLAG_ALL_COMMANDS: u8 = 1 << 1;
+const FLAG_READ_ALL_KEYS: u8 = 1 << 2;
+const FLAG_WRITE_ALL_KEYS: u8 = 1 << 3;
+
+fn build_hot_mask(user: &User) -> u128 {
+    let mut mask = 0_u128;
+    for (idx, &cmd) in HOT_COMMANDS.iter().enumerate() {
+        let Ok(bit) = u32::try_from(idx) else {
+            continue;
+        };
+        if bit < 128 && user.allows(cmd) {
+            mask |= 1_u128 << bit;
+        }
+    }
+    mask
+}
+
+/// Precompiled immutable authorization view of one catalog user entry.
+#[derive(Debug)]
+pub(super) struct CompiledUser {
+    pub(super) users_id: u64,
+    pub(super) revision: u64,
+    expires_at_ms: Option<u64>,
+    hot_allowed: u128,
+    flags: u8,
+    user: User,
+}
+
+impl CompiledUser {
+    pub(super) fn new(users_id: u64, revision: u64, user: User) -> Self {
+        let all_unrestricted = user.is_all_unrestricted();
+        let hot_allowed = if all_unrestricted {
+            0
+        } else {
+            build_hot_mask(&user)
+        };
+        let (read_all_keys, write_all_keys) = user.keys_ref().wildcard_flags();
+        let mut flags = 0_u8;
+        if user.enabled() {
+            flags |= FLAG_ENABLED;
+        }
+        if all_unrestricted {
+            flags |= FLAG_ALL_COMMANDS;
+        }
+        if read_all_keys {
+            flags |= FLAG_READ_ALL_KEYS;
+        }
+        if write_all_keys {
+            flags |= FLAG_WRITE_ALL_KEYS;
+        }
+        Self {
+            users_id,
+            revision,
+            expires_at_ms: user.expires_at_ms(),
+            hot_allowed,
+            flags,
+            user,
+        }
+    }
+
+    pub(super) fn check(
+        &self,
+        session: &Session,
+        command: &str,
+        now_ms: impl FnOnce() -> u64,
+    ) -> Result<(), Refusal> {
+        if self.revision != session.revision {
+            return Err(Refusal::NoAuth);
+        }
+        if !self.active_with_clock(now_ms) {
+            let shown = String::from_utf8_lossy(session.user());
+            return Err(Refusal::NoPerm(format!(
+                "NOPERM user '{shown}' is disabled or expired"
+            )));
+        }
+        if !self.allows(command) {
+            return Err(Refusal::NoPerm(format!(
+                "NOPERM this user has no permissions to run the '{}' command",
+                command.to_ascii_lowercase()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn active_with_clock(&self, now_ms: impl FnOnce() -> u64) -> bool {
+        (self.flags & FLAG_ENABLED) != 0 && self.expires_at_ms.is_none_or(|at| now_ms() < at)
+    }
+
+    pub(super) fn allows(&self, command: &str) -> bool {
+        if (self.flags & FLAG_ALL_COMMANDS) != 0 {
+            return true;
+        }
+        if let Some(bit) = hot_command_bit(command) {
+            return (self.hot_allowed & (1_u128 << bit)) != 0;
+        }
+        self.user.allows(command)
+    }
+
+    pub(super) const fn user(&self) -> &User {
+        &self.user
+    }
+
+    pub(super) fn key_rules(&self) -> KeyRules {
+        self.user.key_rules()
+    }
+
+    pub(super) fn check_keys_visit(
+        &self,
+        command: &str,
+        visit: KeyVisit<'_>,
+    ) -> Result<(), Refusal> {
+        let read_all = (self.flags & FLAG_READ_ALL_KEYS) != 0;
+        let write_all = (self.flags & FLAG_WRITE_ALL_KEYS) != 0;
+        self.user
+            .keys_ref()
+            .check_visit_with_flags(command, (read_all, write_all), visit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::categories::CATEGORIES;
+    use super::super::rules::parse_rule;
+    use super::*;
+
+    fn verify_case(rules_text: &[&str]) -> Result<(), String> {
+        let mut user = User::new();
+        let rules = rules_text
+            .iter()
+            .map(|r| parse_rule(r.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        user.apply(&rules)?;
+        let compiled = CompiledUser::new(1, 1, user.clone());
+        let all_cmds = CATEGORIES
+            .iter()
+            .flat_map(|(_, cmds)| cmds.split(' '))
+            .chain(["UNKNOWN.CMD", "FLOW.GET", "ACL.WHOAMI"]);
+        for cmd in all_cmds {
+            if compiled.allows(cmd) != user.allows(cmd) {
+                return Err(format!("mismatch for {cmd} under {rules_text:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hot_commands_table_is_strictly_sorted_and_fits_in_u128() {
+        assert!(HOT_COMMANDS.len() <= 128);
+        for pair in HOT_COMMANDS.windows(2) {
+            assert!(pair[0] < pair[1], "unsorted: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn compiled_user_matches_user_allows_across_all_categories() -> Result<(), String> {
+        let cases: &[&[&str]] = &[
+            &["on", "+@all"],
+            &["on", "+@all", "-flow.policy.set", "-ping"],
+            &["on", "-@all", "+@flow", "-flow.create", "+ping"],
+            &["on", "-@all", "+flow.get", "+get", "+set"],
+            &["on", "-@all"],
+        ];
+        for rules_text in cases {
+            verify_case(rules_text)?;
+        }
+        Ok(())
+    }
+}

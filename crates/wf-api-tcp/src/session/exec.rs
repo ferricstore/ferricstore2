@@ -120,7 +120,7 @@ pub(super) fn run(context: &Context, payload: &Term, done: Done) {
     match text::parse_with_clock(name, args, context.info.client_clock) {
         Ok(Parsed::Command(command)) => {
             let named = String::from_utf8_lossy(&upper);
-            match context.check_keys(&named, || keys::flow(&command)) {
+            match context.check_keys_visit(&named, |emit| keys::visit_flow(&command, emit)) {
                 Ok(()) => context.service.execute(command, done),
                 Err(refusal) => done(Err(refusal)),
             }
@@ -130,7 +130,9 @@ pub(super) fn run(context: &Context, payload: &Term, done: Done) {
                 Ok(parsed) => parsed,
                 Err(error) => return done(Err(error)),
             };
-            if let Err(refusal) = context.check_keys(typed, || keys::claimed(&parsed.request)) {
+            if let Err(refusal) =
+                context.check_keys_visit(typed, |emit| keys::visit_claimed(&parsed.request, emit))
+            {
                 return done(Err(refusal));
             }
             if parsed.request.block_ms.is_some() {

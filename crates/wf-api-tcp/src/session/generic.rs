@@ -29,7 +29,9 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
         Ok(parsed) => parsed,
         Err(error) => return refuse(reply, &error.to_string()),
     };
-    if let Err(refusal) = context.check_keys(name, || keys::claimed(&parsed.request)) {
+    if let Err(refusal) =
+        context.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
+    {
         return failed(reply, &refusal);
     }
     if parsed.request.block_ms.is_some() {
@@ -124,7 +126,9 @@ pub(super) fn flow(
             Err(error) => return refuse(reply, error.message()),
         };
         let command = FlowCommand::ValueMget(mget);
-        if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+        if let Err(refusal) =
+            context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit))
+        {
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, ReplyCodec::Typed, reply);
@@ -140,7 +144,9 @@ pub(super) fn flow(
     if !request::is_compact(flags)
         && let Some(command) = request::fast_flow_command(name, body, context.info.client_clock)
     {
-        if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+        if let Err(refusal) =
+            context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit))
+        {
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
@@ -171,7 +177,7 @@ fn run_with_codec(
         Ok(command) => command,
         Err(error) => return failed(reply, &error),
     };
-    if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+    if let Err(refusal) = context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit)) {
         return failed(reply, &refusal);
     }
     execute_with_codec(context, command, codec, reply);
@@ -201,7 +207,7 @@ pub(super) fn try_prepare_fast_get(
         return Err(reply);
     };
     if context
-        .check_keys("FLOW.GET", || keys::flow(&command))
+        .check_keys_visit("FLOW.GET", |emit| keys::visit_flow(&command, emit))
         .is_err()
     {
         return Err(reply);

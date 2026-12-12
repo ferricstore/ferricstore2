@@ -4,7 +4,6 @@
 //! node-wide view connections read, on a leader and on followers alike.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use wf_application::authorization::{Rule, User, Users};
 use wf_application::commands::flow::Term;
@@ -29,29 +28,23 @@ type Decided = (Result<Term, ServiceError>, Option<Logged>);
 
 impl ShardState {
     /// Keeps `users` current: the users stored now, then every change.
-    pub(crate) fn keep_users(&mut self, users: Arc<Users>, active: Arc<AtomicBool>) {
-        let mut any = false;
+    pub(crate) fn keep_users(&mut self, users: Arc<Users>) {
         users.replace(
             self.governance
                 .iter()
                 .filter(|((kind, _), _)| *kind == Kind::User)
                 .filter_map(|((_, name), value)| {
                     let user = User::decode(value).ok()?;
-                    any = true;
                     Some((name.clone(), user))
                 }),
         );
-        if any {
-            active.store(true, Ordering::Release);
-        }
-        self.users = Some((users, active));
+        self.users = Some(users);
     }
 
     /// Puts a stored or removed user in the view, if this shard keeps one.
     pub(super) fn show_user(&self, name: &[u8], value: Option<&[u8]>) {
-        if let Some((users, active)) = &self.users {
+        if let Some(users) = &self.users {
             users.put(name, value.and_then(|value| User::decode(value).ok()));
-            active.store(true, Ordering::Release);
         }
     }
 
