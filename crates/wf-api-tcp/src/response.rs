@@ -5,6 +5,7 @@
 mod complete_claim;
 mod encode;
 mod handshake;
+mod pipeline;
 mod push;
 mod query_compact;
 mod record_compact;
@@ -23,6 +24,7 @@ use crate::codec::{TooLong, Value};
 use crate::request::ClaimShape;
 
 pub use handshake::{COMPACT_CODECS, Handshake, handshake};
+pub(crate) use pipeline::{PipelineMeta, pipeline_encoded_cap, pipeline_outcomes_into};
 pub use topology::{Topology, shards};
 
 /// Success status.

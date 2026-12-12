@@ -279,6 +279,13 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
 pub trait FlowService: Send + Sync {
     /// Decides `command` and replies once its outcome is durable.
     fn execute(&self, command: FlowCommand, reply: Reply<Term>);
+
+    /// Dispatches a burst of Flow commands, coalescing shard wakeups across them.
+    fn execute_batch(&self, commands: Vec<(FlowCommand, Reply<Term>)>) {
+        for (command, reply) in commands {
+            self.execute(command, reply);
+        }
+    }
 }
 
 /// Everything a transport needs from the node: the queue fast path and the

@@ -3,16 +3,24 @@
 //! Elixir's typed pipeline reply does: `{lane_id, opcode, request_id,
 //! status, value}`, with `ok` and the reply, or the refusal's status and
 //! its map or message (audit gap G65).
+//!
+//! Wave 10B parses the outer frame lazily without `Term` allocation, routes
+//! hot opcodes through zero-`Term` fast decoders, coalesces consecutive Flow
+//! commands into one `FlowService::execute_batch` wakeup burst, and encodes
+//! the reply directly into the frame buffer without wrapper `Term` nodes.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::keys;
-use wf_application::commands::flow::{self, Term, claim};
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::flow::{self, FlowCommand, Term, claim};
+use wf_application::commands::queue::{Reply, ServiceError};
 
+use crate::codec::decode_term_exact;
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Opcode};
-use crate::request::{self, Pipeline, PipelineCommand};
-use crate::response;
+use crate::request::{
+    self, BorrowedPipeline, BorrowedPipelineCommand, exec_body_is_flow, pong_borrowed,
+};
+use crate::response::{self, PipelineMeta};
 
 use super::connection::ReplyTo;
 use super::dispatch::{Context, refuse, refuse_request};
@@ -20,53 +28,13 @@ use super::generic;
 
 type Outcome = Result<Term, ServiceError>;
 
-struct CommandMeta {
-    lane_id: i64,
-    opcode: u16,
-    request_id: i64,
-}
-
 struct Pending {
     outcomes: Vec<Option<Outcome>>,
     remaining: usize,
     reply: Option<ReplyTo>,
-    meta: Vec<CommandMeta>,
+    meta: Vec<PipelineMeta>,
     /// Answer `[status, value]` pairs instead of maps (audit gap G59).
     pairs: bool,
-}
-
-/// A refused command's item status and value, as Elixir's
-/// `pipeline_result` lists them: the refusal's status, and its map or text.
-fn refused(error: ServiceError) -> (&'static str, Term) {
-    let text = |error: &ServiceError| Term::Bin(error.to_string().into_bytes());
-    match error {
-        // Every query failure is a bad request (`Failure::status`).
-        ServiceError::Query(failure) => ("bad_request", failure.payload()),
-        ServiceError::Governance(denial) => ("error", denial.payload()),
-        ServiceError::BadRequest(message) => ("bad_request", Term::Bin(message.into_bytes())),
-        ServiceError::Busy => ("busy", text(&error)),
-        ServiceError::NoAuth(message) => ("auth", Term::Bin(message.into_bytes())),
-        ServiceError::NoPerm(message) => ("noperm", Term::Bin(message.into_bytes())),
-        ServiceError::Reroute => ("reroute", text(&error)),
-        other => ("error", text(&other)),
-    }
-}
-
-fn item(command: &CommandMeta, outcome: Outcome, pairs: bool) -> Term {
-    let (status, value) = match outcome {
-        Ok(value) => ("ok", value),
-        Err(error) => refused(error),
-    };
-    if pairs {
-        return Term::List(vec![Term::text(status), value]);
-    }
-    flow::term::map(vec![
-        ("lane_id", Term::Int(command.lane_id)),
-        ("opcode", Term::Int(i64::from(command.opcode))),
-        ("request_id", Term::Int(command.request_id)),
-        ("status", Term::text(status)),
-        ("value", value),
-    ])
 }
 
 fn settle(pending: &Mutex<Pending>, position: usize, outcome: Outcome) {
@@ -82,23 +50,13 @@ fn settle(pending: &Mutex<Pending>, position: usize, outcome: Outcome) {
         return;
     };
     let outcomes = std::mem::take(&mut state.outcomes);
+    let meta = std::mem::take(&mut state.meta);
     let pairs = state.pairs;
-    let items: Vec<Term> = state
-        .meta
-        .iter()
-        .zip(outcomes)
-        .map(|(command, outcome)| {
-            item(
-                command,
-                outcome.unwrap_or(Err(ServiceError::Unavailable)),
-                pairs,
-            )
-        })
-        .collect();
     drop(state);
-    let reply_term = Term::List(items);
-    let cap = reply_term.encoded_len().saturating_add(2);
-    reply.send_with_cap(0, cap, |out| response::term_into(&reply_term, out));
+    let cap = response::pipeline_encoded_cap(&outcomes, pairs);
+    reply.send_with_cap(0, cap, |out| {
+        response::pipeline_outcomes_into(&meta, &outcomes, pairs, out)
+    });
 }
 
 /// `PING`'s reply: its `message`, or `PONG`, as Elixir's
@@ -109,70 +67,74 @@ pub(super) fn pong(body: &Term) -> Term {
         .unwrap_or_else(|| Term::text("PONG"))
 }
 
-fn run(context: &Context, command: PipelineCommand, done: Box<dyn FnOnce(Outcome) + Send>) {
-    // A batch's typed-map body runs as its Flow command, as it does alone
-    // (audit gap G58).
-    let opcode = match Opcode::from_code(command.opcode) {
-        Some(Opcode::FlowCompleteMany) => Some(Opcode::Flow("FLOW.COMPLETE_MANY")),
-        Some(Opcode::FlowCreateMany) => Some(Opcode::Flow("FLOW.CREATE_MANY")),
-        other => other,
+fn decode_body_term(body: Option<&[u8]>) -> Result<Term, ServiceError> {
+    match body {
+        None => Ok(Term::Map(Vec::new())),
+        Some(slice) => decode_term_exact(slice).map_err(|_| {
+            ServiceError::rejected("ERR native PIPELINE payload is invalid".to_owned())
+        }),
+    }
+}
+
+fn prepare_flow(
+    context: &Context,
+    name: &str,
+    body: Option<&[u8]>,
+) -> Result<FlowCommand, ServiceError> {
+    if let Some(slice) = body
+        && let Some(parsed) = request::fast_flow_command(name, slice, context.info.client_clock)
+    {
+        context.check_keys(name, || keys::flow(&parsed))?;
+        return Ok(parsed);
+    }
+    let raw = decode_body_term(body)?;
+    let args = context.admit(raw).map_err(super::deadline::Late::error)?;
+    let parsed = flow::parse(name, &args)?;
+    context.check_keys(name, || keys::flow(&parsed))?;
+    Ok(parsed)
+}
+
+fn run_claim(
+    context: &Context,
+    opcode: Opcode,
+    body: Option<&[u8]>,
+    done: Box<dyn FnOnce(Outcome) + Send>,
+) {
+    let name = if opcode == Opcode::FlowReclaim {
+        "FLOW.RECLAIM"
+    } else {
+        "FLOW.CLAIM_DUE"
     };
-    match opcode {
-        Some(Opcode::Ping) => done(Ok(pong(&command.body))),
-        Some(Opcode::Flow(name)) => match context.admit(command.body) {
-            Ok(args) => match flow::parse(name, &args) {
-                Ok(parsed) => match context.check_keys(name, || keys::flow(&parsed)) {
-                    Ok(()) => context.service.execute(parsed, done),
-                    Err(refusal) => done(Err(refusal)),
-                },
-                Err(error) => done(Err(error)),
-            },
-            Err(late) => done(Err(late.error())),
-        },
-        Some(opcode @ (Opcode::FlowClaimDue | Opcode::FlowReclaim)) => {
-            let name = if opcode == Opcode::FlowReclaim {
-                "FLOW.RECLAIM"
-            } else {
-                "FLOW.CLAIM_DUE"
-            };
-            let args = match context.admit(command.body) {
-                Ok(args) => args,
-                Err(late) => return done(Err(late.error())),
-            };
-            match claim::parse(name, &args) {
-                Ok(parsed) => {
-                    if let Err(refusal) =
-                        context.check_keys(name, || keys::claimed(&parsed.request))
-                    {
-                        return done(Err(refusal));
-                    }
-                    let shape = parsed.shape;
-                    context.service.claim(
-                        parsed.request,
-                        Box::new(move |result| {
-                            done(result.map(|claimed| claim::reply(shape, claimed)));
-                        }),
-                    );
-                }
-                Err(error) => done(Err(error)),
+    let raw = match decode_body_term(body) {
+        Ok(raw) => raw,
+        Err(error) => return done(Err(error)),
+    };
+    let args = match context.admit(raw) {
+        Ok(args) => args,
+        Err(late) => return done(Err(late.error())),
+    };
+    match claim::parse(name, &args) {
+        Ok(parsed) => {
+            if let Err(refusal) = context.check_keys(name, || keys::claimed(&parsed.request)) {
+                return done(Err(refusal));
             }
+            let shape = parsed.shape;
+            context.service.claim(
+                parsed.request,
+                Box::new(move |result| {
+                    done(result.map(|claimed| claim::reply(shape, claimed)));
+                }),
+            );
         }
-        Some(Opcode::CommandExec) => super::exec::run(context, &command.body, done),
-        _ => done(Err(ServiceError::rejected(format!(
-            "ERR FSNP opcode {:#06x} is not supported in a pipeline by this server",
-            command.opcode
-        )))),
+        Err(error) => done(Err(error)),
     }
 }
 
 /// Whether a command is a Flow command, which Elixir coordinates across
 /// shards, so a `same_shard` pipeline refuses it (audit gap G64).
-fn coordinated(command: &PipelineCommand) -> bool {
+fn coordinated(command: &BorrowedPipelineCommand<'_>) -> bool {
     match Opcode::from_code(command.opcode) {
-        Some(Opcode::CommandExec) => matches!(
-            command.body.get(b"command"),
-            Some(Term::Bin(name)) if name.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"FLOW."))
-        ),
+        Some(Opcode::CommandExec) => exec_body_is_flow(command.body),
         Some(
             Opcode::Flow(_)
             | Opcode::FlowClaimDue
@@ -188,6 +150,12 @@ fn coordinated(command: &PipelineCommand) -> bool {
     }
 }
 
+fn flush_flow_batch(context: &Context, batch: &mut Vec<(FlowCommand, Reply<Term>)>) {
+    if !batch.is_empty() {
+        context.service.execute_batch(std::mem::take(batch));
+    }
+}
+
 /// Runs a typed `PIPELINE` frame.
 pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo) {
     if flags & FLAG_CUSTOM_PAYLOAD != 0 {
@@ -196,11 +164,11 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
             "ERR compact PIPELINE requests are not supported by this server",
         );
     }
-    let Pipeline {
+    let BorrowedPipeline {
         commands,
         same_shard,
         pairs,
-    } = match request::pipeline(body) {
+    } = match request::pipeline_borrowed(body) {
         Ok(pipeline) => pipeline,
         Err(error) => return refuse_request(reply, &error),
     };
@@ -213,13 +181,14 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
         );
     }
     if commands.is_empty() {
-        let empty = Term::List(Vec::new());
-        reply.send_with(0, |out| response::term_into(&empty, out));
+        reply.send_with_cap(0, 7, |out| {
+            response::pipeline_outcomes_into(&[], &[], pairs, out)
+        });
         return;
     }
     let meta = commands
         .iter()
-        .map(|command| CommandMeta {
+        .map(|command| PipelineMeta {
             lane_id: command.lane_id,
             opcode: command.opcode,
             request_id: command.request_id,
@@ -232,12 +201,58 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
         meta,
         pairs,
     }));
+    let mut flow_batch: Vec<(FlowCommand, Reply<Term>)> = Vec::with_capacity(commands.len());
     for (position, command) in commands.into_iter().enumerate() {
-        let part = Arc::clone(&pending);
-        run(
-            context,
-            command,
-            Box::new(move |outcome| settle(&part, position, outcome)),
-        );
+        let opcode = match Opcode::from_code(command.opcode) {
+            Some(Opcode::FlowCompleteMany) => Some(Opcode::Flow("FLOW.COMPLETE_MANY")),
+            Some(Opcode::FlowCreateMany) => Some(Opcode::Flow("FLOW.CREATE_MANY")),
+            other => other,
+        };
+        match opcode {
+            Some(Opcode::Ping) => settle(&pending, position, Ok(pong_borrowed(command.body))),
+            Some(Opcode::Flow(name)) => match prepare_flow(context, name, command.body) {
+                Ok(parsed) => {
+                    let part = Arc::clone(&pending);
+                    flow_batch.push((
+                        parsed,
+                        Box::new(move |outcome| settle(&part, position, outcome)),
+                    ));
+                }
+                Err(error) => settle(&pending, position, Err(error)),
+            },
+            Some(op @ (Opcode::FlowClaimDue | Opcode::FlowReclaim)) => {
+                flush_flow_batch(context, &mut flow_batch);
+                let part = Arc::clone(&pending);
+                run_claim(
+                    context,
+                    op,
+                    command.body,
+                    Box::new(move |outcome| settle(&part, position, outcome)),
+                );
+            }
+            Some(Opcode::CommandExec) => {
+                flush_flow_batch(context, &mut flow_batch);
+                let part = Arc::clone(&pending);
+                match decode_body_term(command.body) {
+                    Ok(raw) => {
+                        super::exec::run(
+                            context,
+                            &raw,
+                            Box::new(move |outcome| settle(&part, position, outcome)),
+                        );
+                    }
+                    Err(error) => settle(&pending, position, Err(error)),
+                }
+            }
+            _ => settle(
+                &pending,
+                position,
+                Err(ServiceError::rejected(format!(
+                    "ERR FSNP opcode {:#06x} is not supported in a pipeline by this server",
+                    command.opcode
+                ))),
+            ),
+        }
     }
+    flush_flow_batch(context, &mut flow_batch);
 }

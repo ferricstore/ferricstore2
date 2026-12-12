@@ -33,13 +33,17 @@ const ALLOWED: &[&str] = &[
     "value_refs",
 ];
 
-pub(super) const MAX_TYPE_BYTES: usize = 128;
-pub(super) const MAX_STATE_BYTES: usize = 64;
-const MAX_CORRELATION_ID_BYTES: usize = 256;
+/// Longest Flow type name.
+pub const MAX_TYPE_BYTES: usize = 128;
+/// Longest state name.
+pub const MAX_STATE_BYTES: usize = 64;
+/// Longest correlation id.
+pub const MAX_CORRELATION_ID_BYTES: usize = 256;
 const MAX_REF_BYTES: usize = 256;
 /// Parent, root and correlation ids, as Elixir's references (audit gap G32).
 const MAX_LINEAGE_BYTES: usize = 4_096;
-pub(super) const MAX_PARTITION_KEY_BYTES: usize = 256;
+/// Longest partition key.
+pub const MAX_PARTITION_KEY_BYTES: usize = 256;
 const MAX_HISTORY_HOT_MAX_EVENTS: u64 = 10_000;
 const MAX_HISTORY_MAX_EVENTS: u64 = 1_000_000;
 /// Longest accepted `max_active_ms`: 365 days.

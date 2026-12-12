@@ -124,18 +124,13 @@ pub(super) fn flow(
     } else {
         reply
     };
-    if !request::is_compact(flags) {
-        let fast = match name {
-            "FLOW.EXTEND_LEASE" => request::fast_extend_lease(body, context.info.client_clock),
-            "FLOW.STEP_CONTINUE" => request::fast_step_continue(body, context.info.client_clock),
-            _ => None,
-        };
-        if let Some(command) = fast {
-            if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
-                return failed(reply, &refusal);
-            }
-            return execute_with_codec(context, command, ReplyCodec::Typed, reply);
+    if !request::is_compact(flags)
+        && let Some(command) = request::fast_flow_command(name, body, context.info.client_clock)
+    {
+        if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+            return failed(reply, &refusal);
         }
+        return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
     }
     let decoded = if request::is_compact(flags) {
         request::many_options(name, body)

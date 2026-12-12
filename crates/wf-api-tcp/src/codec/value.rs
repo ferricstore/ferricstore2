@@ -10,14 +10,14 @@ use super::Reader;
 
 /// Deepest accepted nesting of arrays and maps: Elixir's
 /// `native_max_value_depth`.
-const MAX_DEPTH: usize = 64;
+pub(crate) const MAX_DEPTH: usize = 64;
 /// Most array items plus map entries accepted in one value: Elixir's
 /// `native_max_value_items`.
-const MAX_ITEMS: usize = 100_000;
+pub(crate) const MAX_ITEMS: usize = 100_000;
 /// Smallest encoded value: a tag byte.
-const MIN_VALUE_BYTES: usize = 1;
+pub(crate) const MIN_VALUE_BYTES: usize = 1;
 /// Smallest encoded map entry: a key length and a value tag.
-const MIN_ENTRY_BYTES: usize = 5;
+pub(crate) const MIN_ENTRY_BYTES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
@@ -262,7 +262,7 @@ fn decode_term(
 
 /// Reads a collection count, charging it to the item budget and checking it
 /// against the remaining input. Returns the count and the nested depth limit.
-fn collection(
+pub(crate) fn collection(
     reader: &mut Reader<'_>,
     depth: usize,
     budget: &mut usize,
@@ -276,4 +276,73 @@ fn collection(
         return Err(DecodeError::Truncated);
     }
     Ok((count, inner))
+}
+
+/// Validates and skips one FSNP typed value without allocating, returning the
+/// exact borrowed byte slice it occupied.
+pub(crate) fn skip_term<'a>(
+    reader: &mut Reader<'a>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<&'a [u8], TermDecodeError> {
+    let start = reader.remaining();
+    skip_term_body(reader, depth, budget)?;
+    let len = start.len().saturating_sub(reader.remaining().len());
+    start
+        .get(..len)
+        .ok_or(TermDecodeError::Wire(DecodeError::Truncated))
+}
+
+fn skip_term_body(
+    reader: &mut Reader<'_>,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<(), TermDecodeError> {
+    let tag = reader
+        .u8()
+        .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+    match tag {
+        0..=2 => Ok(()),
+        3 | 7 => {
+            let _ = reader
+                .u64()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+            Ok(())
+        }
+        4 => {
+            let _ = reader
+                .bin()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+            Ok(())
+        }
+        5 => {
+            let (count, inner) = collection(reader, depth, budget, MIN_VALUE_BYTES)
+                .map_err(TermDecodeError::Wire)?;
+            for _ in 0..count {
+                skip_term_body(reader, inner, budget)?;
+            }
+            Ok(())
+        }
+        6 => {
+            let (count, inner) = collection(reader, depth, budget, MIN_ENTRY_BYTES)
+                .map_err(TermDecodeError::Wire)?;
+            for _ in 0..count {
+                let _ = reader
+                    .bin()
+                    .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+                skip_term_body(reader, inner, budget)?;
+            }
+            Ok(())
+        }
+        8 => {
+            let value = reader
+                .u64()
+                .ok_or(TermDecodeError::Wire(DecodeError::Truncated))?;
+            if i64::try_from(value).is_err() {
+                return Err(TermDecodeError::UnsignedOutOfRange(value));
+            }
+            Ok(())
+        }
+        other => Err(TermDecodeError::Wire(DecodeError::UnknownTag(other))),
+    }
 }
