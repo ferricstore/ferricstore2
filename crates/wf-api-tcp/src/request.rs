@@ -12,6 +12,7 @@ mod handshake;
 mod push;
 mod term;
 mod typed;
+mod typed_flow;
 
 use std::fmt;
 
@@ -21,7 +22,7 @@ pub(crate) use compact::{
 pub use compact::{claim_due, complete_many};
 pub use compact_create::compact_create_many;
 pub(crate) use compact_create::{DirectCreateMany, compact_create_many_direct};
-pub(crate) use compact_many::compact_value_mget;
+pub(crate) use compact_many::{compact_many_direct, compact_value_mget};
 pub use compact_many::{is_compact, many_options};
 pub use handshake::handshake;
 pub(crate) use push::{
@@ -29,6 +30,7 @@ pub(crate) use push::{
 };
 pub use term::{Pipeline, PipelineCommand, options, pipeline};
 pub use typed::{complete, create, create_many};
+pub(crate) use typed_flow::{fast_extend_lease, fast_step_continue};
 
 /// A refused request body. The message is the reply text.
 #[derive(Clone, Debug, PartialEq, Eq)]

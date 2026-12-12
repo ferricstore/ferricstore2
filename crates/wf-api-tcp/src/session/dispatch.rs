@@ -16,7 +16,7 @@ use super::budget::ConnBudget;
 use super::connection::{Outgoing, ReplyTo};
 use super::deadline::{self, Late};
 pub(super) use super::negotiated::Negotiated;
-use super::{cluster, complete_claim, exec, generic, pipeline, push, translate};
+use super::{cluster, complete_claim, exec, generic, mutate_many, pipeline, push, translate};
 
 /// What every request of a connection shares.
 pub(super) struct Context {
@@ -205,11 +205,11 @@ pub(super) fn is_batchable_write(header: &Header) -> bool {
         && header.flags & FLAG_CUSTOM_PAYLOAD != 0
         && (header.opcode == Opcode::FlowCreateMany.code()
             || header.opcode == Opcode::FlowCompleteMany.code()
-            || header.opcode == Opcode::FlowCompleteAndClaim.code())
+            || header.opcode == Opcode::FlowCompleteAndClaim.code()
+            || mutate_many::compact_opcode_name(header.opcode).is_some())
 }
 
-/// Decodes a compact `FLOW.CREATE_MANY`, `FLOW.COMPLETE_MANY`, or
-/// `FLOW.COMPLETE_AND_CLAIM` frame into a [`BatchOp`] for wakeup-coalesced
+/// Decodes a compact batch write frame into a [`BatchOp`] for wakeup-coalesced
 /// dispatch, or handles refusals/non-fast batches directly (flushing `ops`
 /// first to preserve strict request order).
 pub(super) fn push_batchable(
@@ -222,6 +222,24 @@ pub(super) fn push_batchable(
 ) {
     if header.opcode == Opcode::FlowCompleteAndClaim.code() {
         if let Some(op) = complete_claim::prepare_batch(context, header, body, reply) {
+            ops.push(op);
+        }
+        return;
+    }
+    if let Some(name) = mutate_many::compact_opcode_name(header.opcode) {
+        if let Err(refusal) = context.check(name) {
+            generic::failed(reply, &refusal);
+            return;
+        }
+        if let Some(op) = mutate_many::prepare_mutate_many_batch(
+            context,
+            negotiated,
+            name,
+            header.flags,
+            body,
+            reply,
+            ops,
+        ) {
             ops.push(op);
         }
         return;

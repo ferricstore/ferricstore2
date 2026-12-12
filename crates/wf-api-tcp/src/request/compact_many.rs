@@ -11,8 +11,11 @@
 //! cancel) and its fence; a transition item has its fence, then an optional
 //! lease token.
 
+mod direct;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use direct::compact_many_direct;
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::record::DEFAULT_PAYLOAD_MAX_BYTES;
@@ -24,16 +27,16 @@ use crate::frame::FLAG_CUSTOM_PAYLOAD;
 use super::RequestError;
 
 /// Smallest item: id, partition and fence.
-const MIN_ITEM_BYTES: usize = 16;
+pub(super) const MIN_ITEM_BYTES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Lease {
+pub(super) enum Lease {
     Required,
     Optional,
     None,
 }
 
-fn layout(name: &str, tag: u8) -> Option<(bool, bool, Lease, bool)> {
+pub(super) fn layout(name: &str, tag: u8) -> Option<(bool, bool, Lease, bool)> {
     // (ok on success, has run_at, lease, has states)
     Some(match (name, tag) {
         ("FLOW.COMPLETE_MANY" | "FLOW.FAIL_MANY", 0x92) => (false, false, Lease::Required, false),

@@ -13,6 +13,7 @@ use crate::response;
 
 use super::connection::ReplyTo;
 use super::dispatch::{Context, Negotiated, refuse};
+use super::mutate_many;
 
 /// Runs a typed-map `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`: claims of every
 /// shape go through the multi-shard claim, and the reply is built from the
@@ -114,6 +115,27 @@ pub(super) fn flow(
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, ReplyCodec::Typed, reply);
+    }
+    let reply = if request::is_compact(flags) {
+        let Some(reply) = mutate_many::try_direct_compact(context, name, body, reply) else {
+            return;
+        };
+        reply
+    } else {
+        reply
+    };
+    if !request::is_compact(flags) {
+        let fast = match name {
+            "FLOW.EXTEND_LEASE" => request::fast_extend_lease(body, context.info.client_clock),
+            "FLOW.STEP_CONTINUE" => request::fast_step_continue(body, context.info.client_clock),
+            _ => None,
+        };
+        if let Some(command) = fast {
+            if let Err(refusal) = context.check_keys(name, || keys::flow(&command)) {
+                return failed(reply, &refusal);
+            }
+            return execute_with_codec(context, command, ReplyCodec::Typed, reply);
+        }
     }
     let decoded = if request::is_compact(flags) {
         request::many_options(name, body)

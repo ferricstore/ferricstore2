@@ -4,7 +4,7 @@
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::record::DEFAULT_PAYLOAD_MAX_BYTES;
 
-use super::{compact_value_mget, many_options};
+use super::{compact_many_direct, compact_value_mget, many_options};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -262,5 +262,90 @@ fn direct_compact_value_mget_decodes_and_validates_bounds() -> TestResult {
     trailing.push(0);
     assert!(compact_value_mget(&trailing).is_err());
     assert!(compact_value_mget(&[0x9E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn direct_compact_many_decodes_independent_and_falls_back_on_atomic() -> TestResult {
+    use wf_application::commands::queue::PackedMutationKind;
+
+    let tr = body(&[
+        &[0x9C],
+        &bin("running"),
+        &bin("stage2"),
+        &bin("p1"),
+        &100_i64.to_be_bytes(),
+        &250_i64.to_be_bytes(),
+        &[2],
+        &1_u32.to_be_bytes(),
+        &bin("f1"),
+        &NONE,
+        &7_i64.to_be_bytes(),
+        &bin("tok-1"),
+    ]);
+    let decoded = compact_many_direct("FLOW.TRANSITION_MANY", &tr, false)?
+        .ok_or("expected fast path for independent transition")?;
+    assert!(decoded.ok_on_success);
+    assert_eq!(decoded.batch.kind, PackedMutationKind::Transition);
+    assert_eq!(decoded.batch.run_at_ms, Some(250));
+    assert_eq!(decoded.batch.now_ms, None);
+    assert_eq!(decoded.batch.items.len(), 1);
+    assert_eq!(decoded.batch.item_id(&decoded.batch.items[0]), b"f1");
+    assert_eq!(
+        decoded.batch.item_partition(&decoded.batch.items[0]),
+        Some(b"p1".as_slice())
+    );
+    assert_eq!(
+        decoded.batch.item_lease_token(&decoded.batch.items[0]),
+        Some(b"tok-1".as_slice())
+    );
+    assert_eq!(decoded.batch.items[0].fence, 7);
+
+    // Atomic (independent byte = 1) must fall back (Ok(None)) for rollback path.
+    let atomic_retry = leased(0x98, Some(456), 1);
+    assert!(compact_many_direct("FLOW.RETRY_MANY", &atomic_retry, false)?.is_none());
+
+    // Independent fail / retry / cancel decode directly.
+    let retry = compact_many_direct("FLOW.RETRY_MANY", &leased(0x98, Some(456), 2), false)?
+        .ok_or("expected fast retry")?;
+    assert_eq!(retry.batch.kind, PackedMutationKind::Retry);
+    let fail = compact_many_direct("FLOW.FAIL_MANY", &leased(0x93, None, 2), false)?
+        .ok_or("expected fast fail")?;
+    assert_eq!(fail.batch.kind, PackedMutationKind::Fail);
+    let cancel_body = body(&[
+        &[0x9A],
+        &NONE,
+        &123_i64.to_be_bytes(),
+        &[2],
+        &1_u32.to_be_bytes(),
+        &bin("f1"),
+        &bin("p1"),
+        &3_i64.to_be_bytes(),
+    ]);
+    let cancel = compact_many_direct("FLOW.CANCEL_MANY", &cancel_body, false)?
+        .ok_or("expected fast cancel")?;
+    assert_eq!(cancel.batch.kind, PackedMutationKind::Cancel);
+    assert_eq!(cancel.batch.item_lease_token(&cancel.batch.items[0]), None);
+
+    // Over-long to_state (> 64 bytes) falls back for upfront batch rejection.
+    let long_state = "s".repeat(65);
+    let long_tr = body(&[
+        &[0x9C],
+        &bin("running"),
+        &bin(&long_state),
+        &bin("p1"),
+        &100_i64.to_be_bytes(),
+        &250_i64.to_be_bytes(),
+        &[2],
+        &1_u32.to_be_bytes(),
+        &bin("f1"),
+        &NONE,
+        &7_i64.to_be_bytes(),
+        &bin("tok-1"),
+    ]);
+    assert!(compact_many_direct("FLOW.TRANSITION_MANY", &long_tr, false)?.is_none());
+
+    // Malformed tag or trailing bytes still return Err.
+    assert!(compact_many_direct("FLOW.FAIL_MANY", &[0x99], false).is_err());
     Ok(())
 }

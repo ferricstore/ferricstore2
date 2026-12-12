@@ -74,7 +74,7 @@ fn batch_reply(
     }
 }
 
-fn batch_reply_fast(
+pub(super) fn batch_reply_fast(
     reply: ReplyTo,
     result: Result<BatchOutcomes, ServiceError>,
     single_ok: bool,
