@@ -23,6 +23,7 @@ use wf_application::commands::queue::ServiceError;
 use wf_storage::cold::{ColdQueue, ColdReader, ColdStore, Location};
 
 use super::super::image;
+use super::super::inbox::ShardInbox;
 use super::events::History;
 use super::kept::{Files, Moved};
 use super::key::KeyLookup;
@@ -36,7 +37,7 @@ pub(super) mod cache;
 mod listed;
 pub(super) mod names;
 mod parts;
-mod settle;
+pub(super) mod settle;
 
 pub(super) use parts::Exporting;
 use settle::Ack;
@@ -141,6 +142,8 @@ pub(super) struct Cold {
     pub(super) placing: super::placed::Placing,
     /// Stubs for snapshots to write once (ADR-021).
     listed: listed::Listed,
+    /// Shard inbox woken immediately when `wf-cold` posts durable answers.
+    pub(super) wake: Option<Arc<ShardInbox>>,
 }
 
 impl Cold {
@@ -170,6 +173,7 @@ impl Cold {
             last_bytes_per_item: 512,
             placing: super::placed::Placing::new(delay),
             listed: listed::Listed::default(),
+            wake: None,
         }
     }
 }
@@ -326,7 +330,7 @@ impl ShardState {
         drop(self.cold.store.release(stub.file, 1));
     }
 
-    fn unindex_stub(&mut self, key: &Key, stub: &Stub) {
+    pub(super) fn unindex_stub(&mut self, key: &Key, stub: &Stub) {
         self.catalog_remove_id(
             (stub.flow_type, stub.state),
             &key.0,
@@ -336,12 +340,10 @@ impl ShardState {
         self.expiries.remove(&(stub.removal, stub.sequence));
     }
 
-    /// Removes a cold Flow at the end of its retention.
-    pub(super) fn remove_cold<Q: KeyLookup>(&mut self, key: &Q) {
-        if let Some((stored, Slot::Cold(stub))) = self.records.remove_entry(key) {
-            self.unindex_stub(&stored, &stub);
-            self.forget(&stub);
-        }
+    /// Binds the shard inbox so `wf-cold` wakes this shard immediately once
+    /// cold images/spills/placements are durable.
+    pub(crate) fn bind_cold_wake(&mut self, inbox: Arc<ShardInbox>) {
+        self.cold.wake = Some(inbox);
     }
 
     /// A stub with its type and state names numbered; none once every

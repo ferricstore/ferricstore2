@@ -296,8 +296,9 @@ fn notify_waiters(links: &Links, state: &mut ShardState, log: &RoundLog) {
 }
 
 /// The shard thread's loop; returns when the router drops its sender.
-pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
+pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links) {
     inbox.bind_current_thread();
+    state.bind_cold_wake(Arc::clone(inbox));
     let mut now = 0;
     let mut sequence = 0;
     let mut proposed_seq = 0_u64;

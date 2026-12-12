@@ -45,6 +45,29 @@ pub(crate) const fn event_kind_code(kind: EventKind) -> u8 {
     }
 }
 
+fn value_estimate(value: Option<&wf_domain::workflow::FlowValue>) -> usize {
+    match value {
+        None => 1,
+        Some(wf_domain::workflow::FlowValue::Bytes(bytes)) => bytes.len().saturating_add(5),
+        Some(wf_domain::workflow::FlowValue::OnDisk(_)) => 25,
+    }
+}
+
+fn estimate_one_len(partition: &Partition, id: &[u8], (record, meta, events): Parts<'_>) -> usize {
+    let base = 128_usize
+        .saturating_add(partition.name().len())
+        .saturating_add(id.len())
+        .saturating_add(record.workflow_type().len())
+        .saturating_add(record.state().len())
+        .saturating_add(record.run_state().map_or(0, <[u8]>::len))
+        .saturating_add(value_estimate(record.payload()))
+        .saturating_add(value_estimate(record.result()))
+        .saturating_add(value_estimate(record.error()));
+    let meta_est = if meta.is_some() { 192_usize } else { 0 };
+    let events_est = events.map_or(0, |list| list.len().saturating_mul(160));
+    base.saturating_add(meta_est).saturating_add(events_est)
+}
+
 /// Encodes one record alone: a logged after-image carries the kept value
 /// versions no earlier one logged ([`Kept::Unlogged`]), a cold file all
 /// ([`Kept::All`]).
@@ -55,7 +78,7 @@ pub(crate) fn encode_one(
     record: Parts<'_>,
     kept: Kept<'_>,
 ) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(estimate_one_len(partition, id, record));
     encode_record(&mut out, partition, id, priority, record, kept)?;
     Some(out)
 }

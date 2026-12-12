@@ -369,15 +369,6 @@ impl ShardState {
         Some(previous)
     }
 
-    /// [`Self::take_entry`] by a lookup pair.
-    pub(super) fn take_entry_parts(&mut self, key: &super::Parts) -> Option<Box<Entry>> {
-        let stored = self
-            .records
-            .get_key_value(key)
-            .map(|(stored, _)| stored.clone())?;
-        self.take_entry(&stored)
-    }
-
     fn insert(&mut self, key: Key, mut entry: Box<Entry>) {
         self.note_values(&key, &mut entry);
         self.schedule_removal(&key, &entry);

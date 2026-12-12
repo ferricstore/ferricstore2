@@ -7,6 +7,8 @@
 
 use wf_domain::workflow::{Outcome, WorkflowStatus};
 
+use super::cold::Slot;
+use super::cold::settle::add_release;
 use super::records::Placed;
 use super::{Entry, Key, Logged, Parts, ShardState};
 
@@ -85,17 +87,58 @@ impl ShardState {
         if !removable {
             return Outcome::NotEligible;
         }
+        self.expire_verified(keys);
+        Outcome::Changed
+    }
+
+    /// Removes `keys` (already verified cold or terminal), batching cold file
+    /// stub releases into one [`ColdStore::release_batch`] call.
+    pub(super) fn expire_verified(&mut self, keys: &[Parts]) {
+        let mut releases: Vec<(u64, u64)> = Vec::new();
+        let mut removed_hot = false;
         for key in keys {
             // Values other Flows hold outlive their owner (audit gap G10);
             // the time only matters to shared values, which are not held.
             self.keep_held(0, key);
-            if matches!(self.records.get(key), Some(Placed::Cold(_))) {
-                self.remove_cold(key);
-            } else if let Some(entry) = self.take_entry_parts(key) {
-                drop(entry);
+            if self.remove_expired_one(key, &mut releases) {
+                removed_hot = true;
             }
             self.release(key);
         }
-        Outcome::Changed
+        if !releases.is_empty() {
+            drop(self.cold.store.release_batch(&releases));
+        }
+        if removed_hot {
+            self.records.shrink();
+        }
+    }
+
+    fn remove_expired_one(&mut self, key: &Parts, releases: &mut Vec<(u64, u64)>) -> bool {
+        let Some((stored, slot_id, slot)) = self.records.remove_entry_with_slot(key) else {
+            return false;
+        };
+        match slot {
+            Slot::Cold(stub) => {
+                self.unindex_stub(&stored, &stub);
+                self.unlisted(&stub);
+                add_release(releases, stub.file);
+                false
+            }
+            Slot::Warm(entry, stub) => {
+                self.unindex(&stored, None, &entry);
+                self.unschedule_removal(&entry);
+                self.unschedule_deadline(&entry);
+                self.expiries.remove(&(stub.removal, stub.sequence));
+                self.unlisted(&stub);
+                add_release(releases, stub.file);
+                false
+            }
+            Slot::Hot(entry) => {
+                self.unindex(&stored, slot_id, &entry);
+                self.unschedule_removal(&entry);
+                self.unschedule_deadline(&entry);
+                true
+            }
+        }
     }
 }

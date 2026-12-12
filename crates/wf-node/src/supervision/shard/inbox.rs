@@ -121,6 +121,30 @@ impl ShardInbox {
         }
     }
 
+    /// Marks an idle wakeup for a newly arrived cold-writer answer and unparks
+    /// the shard if parked; sets `idle_tick` even when mid-round so an ack
+    /// sent right before parking is settled immediately instead of waiting for
+    /// the next 250 ms idle tick.
+    pub(crate) fn wake_cold(&self) {
+        let should_wake = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return;
+            }
+            guard.idle_tick = true;
+            if guard.parked {
+                guard.parked = false;
+                self.parked.store(false, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            self.unpark();
+        }
+    }
+
     /// Closes the inbox permanently and wakes the shard thread to drain any
     /// remaining requests and exit.
     pub(crate) fn close(&self) {

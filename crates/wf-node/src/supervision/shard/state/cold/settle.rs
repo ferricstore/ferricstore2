@@ -188,6 +188,7 @@ impl ShardState {
             self.cold.last_bytes_per_item = avg.saturating_add(avg >> 2).clamp(256, 8_192);
         }
         let sender = self.cold.acks.0.clone();
+        let wake = self.cold.wake.clone();
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
         self.cold.queue.send_framed(PackedColdBatch {
             bytes,
@@ -208,7 +209,11 @@ impl ShardState {
                     Err(_) => Vec::new(),
                 };
                 // A stopped shard no longer needs its answer.
-                drop(sender.send(Answer::Cold(acks)));
+                if sender.send(Answer::Cold(acks)).is_ok()
+                    && let Some(inbox) = wake
+                {
+                    inbox.wake_cold();
+                }
             }),
         });
     }
@@ -261,6 +266,7 @@ impl ShardState {
         self.records.reserve_stubs(acks.len());
         let retention_ms = self.retention_ms;
         let listing = self.lists_stubs();
+        let mut releases: Vec<(u64, u64)> = Vec::new();
         for ack in acks {
             let Ack {
                 key,
@@ -275,8 +281,22 @@ impl ShardState {
             match (demoted, listed_key) {
                 (true, Some(key)) => self.listed(key),
                 (true, None) => {}
-                (false, _) => drop(self.cold.store.release(location.file, 1)),
+                (false, _) => add_release(&mut releases, location.file),
             }
         }
+        if !releases.is_empty() {
+            drop(self.cold.store.release_batch(&releases));
+        }
+        if self.cold.in_flight == 0 {
+            self.records.shrink();
+        }
+    }
+}
+
+pub(in super::super) fn add_release(releases: &mut Vec<(u64, u64)>, file: u64) {
+    if let Some((_, count)) = releases.iter_mut().find(|(id, _)| *id == file) {
+        *count = count.saturating_add(1);
+    } else {
+        releases.push((file, 1));
     }
 }

@@ -135,6 +135,7 @@ impl ShardState {
                 .insert(kept.clone());
         }
         let sender = self.cold.acks.0.clone();
+        let wake = self.cold.wake.clone();
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
         self.cold.queue.send(ColdBatch {
             images,
@@ -151,7 +152,11 @@ impl ShardState {
                     })
                     .collect();
                 // A stopped shard no longer needs its answer.
-                drop(sender.send(Answer::Kept(moved)));
+                if sender.send(Answer::Kept(moved)).is_ok()
+                    && let Some(inbox) = wake
+                {
+                    inbox.wake_cold();
+                }
             }),
         });
     }

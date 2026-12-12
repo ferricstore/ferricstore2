@@ -56,15 +56,6 @@ impl Table {
             .map(|(stored, found)| (stored, Placed::from(found)))
     }
 
-    pub(in super::super) fn remove_entry<Q: KeyLookup>(&mut self, key: &Q) -> Option<(Key, Slot)> {
-        self.take_with(
-            key,
-            |_, entry| Slot::Hot(Box::new(entry)),
-            Slot::Warm,
-            Slot::Cold,
-        )
-    }
-
     /// Removes `key`, returning its prior [`SlotId`] when it was hot.
     pub(in super::super) fn remove_entry_with_slot<Q: KeyLookup>(
         &mut self,

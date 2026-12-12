@@ -167,36 +167,61 @@ impl ShardState {
         let mut logged = self.time_out(wall, now, max);
         let timeouts = logged.len();
         let remaining = max.saturating_sub(timeouts);
-        // Counted from memory: a finished Flow on disk keeps its counts in
-        // its stub (ADR-016).
-        let counts: Vec<(u64, u64)> = self
-            .expiries
-            .range(..=(now, u64::MAX))
-            .take(remaining)
-            .filter_map(|(_, key)| self.records.get(key))
-            .map(|slot| match slot {
-                Placed::Hot(entry) | Placed::Warm(entry, _) => {
-                    (u64::from(entry.history.len()), u64::from(values(entry)))
-                }
-                Placed::Cold(stub) => (u64::from(stub.history), u64::from(stub.values)),
-            })
-            .collect();
-        let flows = counts.len();
-        let history: u64 = counts.iter().map(|(history, _)| history).sum();
-        let values: u64 = counts.iter().map(|(_, values)| values).sum();
-        logged.extend(self.sweep(now, remaining));
+        let (keys, history, values_count) = self.collect_expired(now, remaining);
+        let flows = keys.len();
+        if !keys.is_empty() {
+            self.expire_verified(&keys);
+            logged.push(Logged::Expire { now, keys });
+        }
         let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         // Whether this shard still has work due, so the reply's
         // continuation is exact (audit gap G8).
-        let more = self.expiries.range(..=(now, u64::MAX)).next().is_some()
-            || self.deadlines.range(..=(now, u64::MAX)).next().is_some();
+        let more = self
+            .expiries
+            .first_key_value()
+            .is_some_and(|((until, _), _)| *until <= now)
+            || self.any_overdue(now);
         let cleaned = Cleaned {
             flows: count(flows),
             history,
-            values,
+            values: values_count,
             active_timeouts: count(timeouts),
             more,
         };
         (cleaned, logged)
+    }
+
+    /// Single-pass scan over due removals returning keys and aggregate
+    /// `(history, values)` counts from memory/stubs (ADR-016).
+    fn collect_expired(&self, now: u64, remaining: usize) -> (Vec<super::Parts>, u64, u64) {
+        let mut keys = Vec::new();
+        let mut history = 0_u64;
+        let mut values_count = 0_u64;
+        if remaining == 0
+            || self
+                .expiries
+                .first_key_value()
+                .is_none_or(|((until, _), _)| *until > now)
+        {
+            return (keys, history, values_count);
+        }
+        for (_, key) in self.expiries.range(..=(now, u64::MAX)).take(remaining) {
+            match self.records.get(key) {
+                Some(Placed::Hot(entry) | Placed::Warm(entry, _))
+                    if terminal(entry.record.state()) =>
+                {
+                    history = history.saturating_add(u64::from(entry.history.len()));
+                    values_count = values_count.saturating_add(u64::from(values(entry)));
+                    keys.push((**key).clone());
+                }
+                Some(Placed::Cold(stub)) => {
+                    history = history.saturating_add(u64::from(stub.history));
+                    values_count = values_count.saturating_add(u64::from(stub.values));
+                    keys.push((**key).clone());
+                }
+                _ => {}
+            }
+        }
+        (keys, history, values_count)
     }
 }

@@ -113,7 +113,7 @@ impl ShardState {
     }
 
     /// Notes a stub that leaves, so snapshots no longer restore it.
-    pub(super) fn unlisted(&mut self, stub: &Stub) {
+    pub(in super::super) fn unlisted(&mut self, stub: &Stub) {
         if stub.listed {
             self.cold.listed.gone.push((stub.removal, stub.location()));
         }
