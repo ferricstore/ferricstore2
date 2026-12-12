@@ -34,12 +34,19 @@ fn stub_bytes(path: &Path) -> TestResult<u64> {
     bytes_in(&path.join("stubs"), ".stubs")
 }
 
+/// Longer than the cold writer's coalescing window (120 ms, ADR-016) and
+/// its sync, with room for a loaded machine.
+const COLD_WAIT: Duration = Duration::from_millis(400);
+
 /// Waits for the cold writer, then reads every Flow, so each shard runs a
-/// round that turns the durable ones into stubs.
+/// round that turns the durable ones into stubs; twice, for a batch the
+/// first reads sent on.
 fn settle(node: &QueueNode, ids: &[String]) -> TestResult {
-    std::thread::sleep(Duration::from_millis(200));
-    for id in ids {
-        get(node, id)?;
+    for _ in 0..2 {
+        std::thread::sleep(COLD_WAIT);
+        for id in ids {
+            get(node, id)?;
+        }
     }
     Ok(())
 }
