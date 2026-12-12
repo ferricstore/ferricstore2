@@ -26,6 +26,13 @@ impl Session {
     pub const fn auth_pending(&self) -> bool {
         self.auth_required && self.user.is_none()
     }
+
+    /// Whether this session is the unmodified implicit `default` session at
+    /// revision 0 with no pending auth requirement.
+    #[must_use]
+    pub(super) const fn is_open_default(&self) -> bool {
+        self.user.is_none() && self.revision == 0 && !self.auth_required
+    }
 }
 
 /// What signing in as a user takes.

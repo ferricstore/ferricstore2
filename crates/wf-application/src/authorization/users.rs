@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 use super::pattern::KeyRules;
@@ -74,12 +74,27 @@ impl fmt::Debug for Hook {
 }
 
 /// The node-wide view of the users.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Users {
     catalog: RwLock<Catalog>,
     /// Changes made, counted under the write lock; 0 while none was.
     changes: AtomicU64,
+    /// True while no custom users (including overrides of `default`) exist in
+    /// `catalog`, allowing implicit `default` sessions to skip `catalog.read()`
+    /// even after startup or snapshot `replace([])`.
+    open_default: AtomicBool,
     hook: OnceLock<Hook>,
+}
+
+impl Default for Users {
+    fn default() -> Self {
+        Self {
+            catalog: RwLock::default(),
+            changes: AtomicU64::new(0),
+            open_default: AtomicBool::new(true),
+            hook: OnceLock::new(),
+        }
+    }
 }
 
 impl Users {
@@ -120,6 +135,8 @@ impl Users {
                 catalog.users.remove(name);
             }
         }
+        self.open_default
+            .store(catalog.users.is_empty(), Ordering::Release);
         self.changes.fetch_add(1, Ordering::AcqRel);
         drop(catalog);
         self.changed();
@@ -135,6 +152,8 @@ impl Users {
             fresh.insert(name, Kept { user, revision });
         }
         catalog.users = fresh;
+        self.open_default
+            .store(catalog.users.is_empty(), Ordering::Release);
         self.changes.fetch_add(1, Ordering::AcqRel);
         drop(catalog);
         self.changed();
@@ -250,7 +269,7 @@ impl Users {
         if session.auth_pending() {
             return Err(Refusal::NoAuth);
         }
-        if self.changes.load(Ordering::Acquire) == 0 {
+        if self.open_default.load(Ordering::Acquire) && session.is_open_default() {
             return Ok(());
         }
         let catalog = self.read();
@@ -259,14 +278,14 @@ impl Users {
         if found.is_some_and(|(_, revision)| revision != session.revision) {
             return Err(Refusal::NoAuth);
         }
-        let found = found.map(|(user, _)| user);
-        let shown = String::from_utf8_lossy(name);
-        let Some(found) = found else {
+        let Some((found, _)) = found else {
+            let shown = String::from_utf8_lossy(name);
             return Err(Refusal::NoPerm(format!(
                 "NOPERM user '{shown}' does not exist"
             )));
         };
         if !found.active(now_ms) {
+            let shown = String::from_utf8_lossy(name);
             return Err(Refusal::NoPerm(format!(
                 "NOPERM user '{shown}' is disabled or expired"
             )));
@@ -283,7 +302,7 @@ impl Users {
     /// The keys `session`'s user may touch (ADR-030 step 3): every key on a
     /// node that never stored a user, none for a user no longer kept.
     pub fn key_rules(&self, session: &Session) -> KeyRules {
-        if self.changes.load(Ordering::Acquire) == 0 {
+        if self.open_default.load(Ordering::Acquire) && session.is_open_default() {
             return KeyRules::All;
         }
         self.read()
@@ -306,5 +325,50 @@ mod tests {
         assert_eq!(users.generation(), 2);
         users.replace(vec![(b"bob".to_vec(), User::default_user())]);
         assert_eq!(users.generation(), 3);
+    }
+
+    #[test]
+    fn open_default_fast_path_tracks_empty_catalog_and_refuses_stale_sessions() -> Result<(), String>
+    {
+        let users = Users::default();
+        assert!(users.open_default.load(Ordering::Acquire));
+
+        // Startup `replace([])` advances generation while preserving open_default.
+        users.replace(Vec::<(Vec<u8>, User)>::new());
+        assert_eq!(users.generation(), 1);
+        assert!(users.open_default.load(Ordering::Acquire));
+        let default_session = users.open();
+        assert_eq!(users.check(&default_session, "FLOW.GET", 0), Ok(()));
+        assert_eq!(users.key_rules(&default_session), KeyRules::All);
+
+        // Adding a user disables open_default; removing or clearing restores it
+        // while still rejecting a session authenticated as a removed user.
+        users.put(b"alice", Some(User::default_user()));
+        assert!(!users.open_default.load(Ordering::Acquire));
+        let Credential::Open(alice_session) = users.credential(b"alice", 0) else {
+            return Err("expected open credential for alice".to_owned());
+        };
+        assert_eq!(users.check(&alice_session, "FLOW.GET", 0), Ok(()));
+
+        users.replace(Vec::<(Vec<u8>, User)>::new());
+        assert!(users.open_default.load(Ordering::Acquire));
+        assert!(matches!(
+            users.check(&alice_session, "FLOW.GET", 0),
+            Err(Refusal::NoPerm(_))
+        ));
+        assert_eq!(users.key_rules(&alice_session), KeyRules::none());
+
+        // A stale revision on `default` is still refused with NoAuth.
+        let stale_default = Session {
+            user: None,
+            revision: 1,
+            seen: 0,
+            auth_required: false,
+        };
+        assert_eq!(
+            users.check(&stale_default, "FLOW.GET", 0),
+            Err(Refusal::NoAuth)
+        );
+        Ok(())
     }
 }
