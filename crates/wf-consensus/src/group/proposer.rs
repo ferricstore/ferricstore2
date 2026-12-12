@@ -16,32 +16,29 @@
 //!
 //! The rounds waiting go to the group as one batch, which the group writes
 //! whole, in the term the leader offered it in, or refuses whole; the
-//! proposer waits for the group's answer before the next batch. A core
-//! that stalled past the lease takes a batch before the acknowledgments
-//! queued behind it and refuses it for the lease; such a batch was not
-//! written and nothing after it was, so it is offered again once a quorum
-//! heard the leader, up to [`HOLD`].
+//! proposer waits for the group's answer before the next batch so leader WAL
+//! writes pipeline cleanly with in-flight follower replication.
 
+mod responder;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use openraft::errors::{ClientWriteError, ForwardReason};
-use openraft::impls::ProgressResponder;
-use openraft::raft::ClientWriteResult;
-use openraft::type_config::alias::{
-    CommittedLeaderIdOf, LogIdOf, OneshotReceiverOf, WatchReceiverOf,
-};
+use openraft::errors::ClientWriteError;
+use openraft::type_config::alias::{CommittedLeaderIdOf, WatchReceiverOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::vote::RaftLeaderId;
 use openraft::{Instant, Raft, RaftMetrics};
 use tokio::sync::mpsc;
-use tokio::sync::oneshot::error::TryRecvError;
 
 use super::machine::{Bridge, wrap};
 use super::{Config, Proposal};
+
+pub use responder::GroupResponder;
+use responder::{BatchCommit, LaneTracker, SlotOutcome};
 
 /// How recently a quorum must have acknowledged this leader for it to
 /// propose: half its lease (`election_timeout_max`, set in `member`), so a
@@ -105,7 +102,6 @@ pub type Committed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
 struct Round {
     lane: u16,
-    has_proposal: bool,
     proposal: Option<Proposal>,
     done: Committed,
 }
@@ -140,7 +136,6 @@ impl Proposer {
     pub fn propose_prepared(&self, lane: u16, proposal: Option<Proposal>, done: Committed) {
         if let Err(returned) = self.rounds.send(Round {
             lane,
-            has_proposal: proposal.is_some(),
             proposal,
             done,
         }) {
@@ -158,34 +153,6 @@ pub(super) fn start(
     (Proposer { epoch, rounds }, run(raft, queue))
 }
 
-/// A round's entry once the group answered its batch: the commit point and
-/// the write's result to wait for, or the outcome when already known.
-enum Taken {
-    Waiting(
-        OneshotReceiverOf<Config, LogIdOf<Config>>,
-        OneshotReceiverOf<Config, ClientWriteResult<Config>>,
-    ),
-    Known(Result<(), String>),
-}
-
-impl Taken {
-    async fn outcome(self) -> Result<(), String> {
-        match self {
-            Self::Known(outcome) => outcome,
-            Self::Waiting(committed, applied) => match committed.await {
-                Ok(_) => Ok(()),
-                // Not committed: the write's own result says why.
-                Err(_) => Err(match applied.await {
-                    Ok(Err(error)) => {
-                        format!("the round's entry was not committed: {}", why(&error))
-                    }
-                    _ => "the round's entry was not committed".to_owned(),
-                }),
-            },
-        }
-    }
-}
-
 /// The leader this member is, in the term it leads, if it leads.
 fn leading(
     metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>,
@@ -195,113 +162,62 @@ fn leading(
         .then(|| metrics.vote.leader_id.to_committed())
 }
 
-/// Every one of `count` rounds lost for `reason`.
-fn lost(count: usize, reason: &str) -> Vec<Taken> {
-    (0..count)
-        .map(|_| Taken::Known(Err(reason.to_owned())))
-        .collect()
+enum OfferOutcome {
+    Submitted(Arc<BatchCommit>),
+    Lost(String),
 }
 
 /// Offers `proposals` to the group as one batch, in the term this member leads
 /// when it first offers them, and waits for the group's answer; a batch
 /// refused for the lease alone is offered again once a quorum heard the
-/// leader, until `until`. One [`Taken`] a proposal, in order.
+/// leader, until `until`.
 async fn offer(
     raft: &Raft<Config, Bridge>,
     metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>,
     proposals: &[Proposal],
+    lanes: &Arc<LaneTracker>,
     until: Option<tokio::time::Instant>,
-) -> Vec<Taken> {
+) -> OfferOutcome {
     let leader = leading(metrics);
     loop {
         quorum_heard(metrics, until).await;
-        let mut writes = Vec::with_capacity(proposals.len());
-        let mut taken = Vec::with_capacity(proposals.len());
-        for proposal in proposals {
-            let (responder, committed, applied) = ProgressResponder::new();
-            writes.push((proposal.clone(), Some(responder)));
-            taken.push(Taken::Waiting(committed, applied));
-        }
+        let batch = BatchCommit::new(proposals.len(), Arc::clone(lanes));
+        let writes = proposals.iter().enumerate().map(|(index, proposal)| {
+            (
+                proposal.clone(),
+                Some(GroupResponder::new(Arc::clone(&batch), index)),
+            )
+        });
         let request = raft.write_many(writes);
         let request = match leader {
             Some(leader) => request.with_leader(leader),
             None => request,
         };
         if let Err(error) = request.await {
-            return lost(
-                proposals.len(),
-                &format!("the group refused the round: {error}"),
-            );
+            return OfferOutcome::Lost(format!("the group refused the round: {error}"));
         }
         // The group answers in order: once it answered this, it answered
         // the batch, and a refusal reached its writes.
         if let Err(error) = raft.with_raft_state(|_| ()).await {
-            return lost(
-                proposals.len(),
-                &format!("the group refused the round: {error}"),
-            );
+            return OfferOutcome::Lost(format!("the group refused the round: {error}"));
         }
-        let Some(Taken::Waiting(committed, applied)) = taken.first_mut() else {
-            return taken;
-        };
-        let first = match committed.try_recv() {
-            Err(TryRecvError::Empty) => return taken,
-            Ok(_) => Ok(()),
-            // Answered without a commit: the batch was refused whole, or its
-            // first entry dropped since.
-            Err(TryRecvError::Closed) => match applied.try_recv() {
-                Ok(Err(ClientWriteError::ForwardToLeader(forward)))
-                    if forward.reason == ForwardReason::LeaseExpired
-                        && until.is_none_or(|until| tokio::time::Instant::now() < until) =>
-                {
-                    tokio::time::sleep(AGAIN).await;
-                    continue;
-                }
-                Ok(Err(error @ ClientWriteError::ForwardToLeader(_))) => {
-                    let reason = format!("the round's entry was not committed: {}", why(&error));
-                    return lost(proposals.len(), &reason);
-                }
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) => Err(format!(
-                    "the round's entry was not committed: {}",
-                    why(&error)
-                )),
-                Err(_) => Err("the round's entry was not committed".to_owned()),
-            },
-        };
-        if let Some(entry) = taken.first_mut() {
-            *entry = Taken::Known(first);
+        match batch.first_outcome() {
+            Some(SlotOutcome::LeaseExpired)
+                if until.is_none_or(|until| tokio::time::Instant::now() < until) =>
+            {
+                tokio::time::sleep(AGAIN).await;
+            }
+            Some(SlotOutcome::Forward(reason)) => return OfferOutcome::Lost(reason),
+            _ => return OfferOutcome::Submitted(batch),
         }
-        return taken;
-    }
-}
-
-/// Runs one lane's completions in strict arrival order without per-round
-/// task spawns. Once a round is lost, so is every later round on the lane,
-/// one without changes too: each was decided on the lane's state with the
-/// lost round's changes, so its answer may hold them.
-async fn lane_loop(mut pending: mpsc::UnboundedReceiver<(Committed, Taken)>) {
-    let mut lost: Option<String> = None;
-    while let Some((done, entry)) = pending.recv().await {
-        if let Some(reason) = &lost {
-            done(Err(format!(
-                "an earlier round on its lane was lost: {reason}"
-            )));
-            continue;
-        }
-        let outcome = entry.outcome().await;
-        if let Err(reason) = &outcome {
-            lost = Some(reason.clone());
-        }
-        done(outcome);
     }
 }
 
 async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Round>) {
     let mut metrics = raft.metrics();
-    let mut lanes: HashMap<u16, mpsc::UnboundedSender<(Committed, Taken)>> = HashMap::new();
-    let mut rounds = Vec::new();
-    let mut proposals = Vec::new();
+    let lanes = Arc::new(LaneTracker::default());
+    let mut rounds = Vec::with_capacity(64);
+    let mut proposals = Vec::with_capacity(64);
     while let Some(round) = queue.recv().await {
         rounds.push(round);
         while rounds.len() < BATCH
@@ -310,34 +226,25 @@ async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Roun
             rounds.push(round);
         }
         proposals.clear();
-        for round in &mut rounds {
-            if let Some(proposal) = round.proposal.take() {
-                proposals.push(proposal);
-            }
-        }
-        let mut taken = if proposals.is_empty() {
-            Vec::new()
-        } else {
-            let until = tokio::time::Instant::now().checked_add(HOLD);
-            offer(&raft, &mut metrics, &proposals, until).await
-        }
-        .into_iter();
+        let mut slots: Vec<(u16, Committed, Option<usize>)> = Vec::with_capacity(rounds.len());
         for round in rounds.drain(..) {
-            let entry = if round.has_proposal {
-                taken
-                    .next()
-                    .unwrap_or_else(|| Taken::Known(Err("the round was not offered".to_owned())))
+            let slot = if let Some(proposal) = round.proposal {
+                let index = proposals.len();
+                proposals.push(proposal);
+                Some(index)
             } else {
-                Taken::Known(Ok(()))
+                None
             };
-            let lane = lanes.entry(round.lane).or_insert_with(|| {
-                let (sender, receiver) = mpsc::unbounded_channel();
-                drop(tokio::spawn(lane_loop(receiver)));
-                sender
-            });
-            if let Err(returned) = lane.send((round.done, entry)) {
-                (returned.0.0)(Err("the group's proposer stopped".to_owned()));
-            }
+            slots.push((round.lane, round.done, slot));
+        }
+        if proposals.is_empty() {
+            lanes.attach_batch(slots, None, None);
+            continue;
+        }
+        let until = tokio::time::Instant::now().checked_add(HOLD);
+        match offer(&raft, &mut metrics, &proposals, &lanes, until).await {
+            OfferOutcome::Submitted(batch) => lanes.attach_batch(slots, Some(&batch), None),
+            OfferOutcome::Lost(reason) => lanes.attach_batch(slots, None, Some(&reason)),
         }
     }
 }

@@ -52,7 +52,7 @@ impl openraft::RaftTypeConfig for Config {
     type Payload = impls::EntryPayload<Self::D, Self::Membership>;
     type Entry = impls::Entry<<Self::LeaderId as RaftLeaderId>::Committed, Self::Payload>;
     type Responder<T>
-        = impls::ProgressResponder<Self, T>
+        = proposer::GroupResponder<T>
     where
         T: OptionalSend + 'static;
     type Batch<T>
