@@ -171,7 +171,7 @@ impl ColdReader {
             return Ok(Arc::clone(handle));
         }
         let handle = self.store.reader(file)?;
-        if self.files.len() >= 128 {
+        if self.files.len() >= 32 {
             self.files.clear();
         }
         self.files.insert(file, Arc::clone(&handle));

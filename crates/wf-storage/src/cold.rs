@@ -18,7 +18,7 @@
 //! and names no earlier file) deletes it at once.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 mod queue;
 mod reader;
+mod readers;
 mod runs;
 mod writer;
 
@@ -35,8 +36,6 @@ pub use writer::ColdWriter;
 
 const SUFFIX: &str = ".cold";
 const HEADER_BYTES: u64 = 8;
-/// Cap on simultaneously cached read-only file descriptors in [`ColdStore`].
-const MAX_OPEN_READERS: usize = 256;
 
 /// Where one image is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,7 +100,7 @@ struct Files {
 pub struct ColdStore {
     directory: PathBuf,
     next: AtomicU64,
-    readers: RwLock<HashMap<u64, Arc<File>>>,
+    readers: RwLock<readers::ReaderCache>,
     delete_epoch: AtomicU64,
     files: Mutex<Files>,
 }
@@ -127,7 +126,7 @@ impl ColdStore {
         let store = Self {
             directory: directory.to_path_buf(),
             next: AtomicU64::new(0),
-            readers: RwLock::new(HashMap::new()),
+            readers: RwLock::new(readers::ReaderCache::default()),
             delete_epoch: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
         };
@@ -177,10 +176,7 @@ impl ColdStore {
             })
             .map(|(file, _)| *file)
             .collect();
-        for file in unused {
-            self.delete(file)?;
-        }
-        Ok(())
+        self.delete_many(&unused)
     }
 
     /// The files stubs point into now: after a snapshot is loaded, the
@@ -237,24 +233,6 @@ impl ColdStore {
         })
     }
 
-    pub(super) fn reader(&self, file: u64) -> io::Result<Arc<File>> {
-        if let Some(reader) = self
-            .readers
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&file)
-        {
-            return Ok(Arc::clone(reader));
-        }
-        let reader = Arc::new(File::open(self.path(file))?);
-        let mut guard = self.readers.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.len() >= MAX_OPEN_READERS {
-            guard.clear();
-        }
-        guard.insert(file, Arc::clone(&reader));
-        Ok(reader)
-    }
-
     /// Reads the image at `location`.
     ///
     /// # Errors
@@ -287,6 +265,63 @@ impl ColdStore {
         self.unused(state, file, unused)
     }
 
+    /// Batched [`Self::release`] for many `(file, count)` pairs under a single
+    /// usage-table lock, avoiding per-stub mutex contention during bulk
+    /// expiration or rollback.
+    ///
+    /// # Errors
+    /// Returns the first deletion error encountered, if any.
+    pub fn release_batch(&self, counts: &[(u64, u64)]) -> io::Result<()> {
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let doomed = self.collect_released(counts);
+        self.delete_many(&doomed)
+    }
+
+    fn collect_released(&self, counts: &[(u64, u64)]) -> Vec<u64> {
+        let mut doomed = Vec::new();
+        let mut state = lock(&self.files);
+        let snapshots = state.snapshots;
+        for &(file, count) in counts {
+            let entry = state.usage.entry(file).or_default();
+            entry.stubs = entry.stubs.saturating_sub(count);
+            if !(entry.sealed && entry.stubs == 0) {
+                continue;
+            }
+            if let Some(begun) = snapshots {
+                entry.unused_since.get_or_insert(begun);
+            } else if !doomed.contains(&file) {
+                doomed.push(file);
+            }
+        }
+        doomed
+    }
+
+    fn delete_many(&self, files: &[u64]) -> io::Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.readers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove_many(files);
+        self.delete_epoch.fetch_add(1, Ordering::Release);
+        {
+            let mut state = lock(&self.files);
+            for &file in files {
+                state.usage.remove(&file);
+            }
+        }
+        for &file in files {
+            match fs::remove_file(self.path(file)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn seal(&self, file: u64) -> io::Result<()> {
         let mut state = lock(&self.files);
         let entry = state.usage.entry(file).or_default();
@@ -311,16 +346,7 @@ impl ColdStore {
     }
 
     fn delete(&self, file: u64) -> io::Result<()> {
-        self.readers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&file);
-        self.delete_epoch.fetch_add(1, Ordering::Release);
-        lock(&self.files).usage.remove(&file);
-        match fs::remove_file(self.path(file)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
+        self.delete_many(&[file])
     }
 
     /// After a restart, handles every sealed file not in `referenced`: one
@@ -336,10 +362,8 @@ impl ColdStore {
         referenced: &HashSet<u64>,
         named: &HashSet<u64>,
     ) -> io::Result<()> {
-        for file in self.unreferenced(referenced, named) {
-            self.delete(file)?;
-        }
-        Ok(())
+        let doomed = self.unreferenced(referenced, named);
+        self.delete_many(&doomed)
     }
 
     /// Marks the unreferenced files `named` names to wait for a snapshot,

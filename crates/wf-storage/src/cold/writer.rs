@@ -58,6 +58,26 @@ impl ColdWriter {
         Ok(location)
     }
 
+    /// Appends a contiguous slice of pre-framed `[u32 len][u32 crc32][image]`
+    /// records. Large slices write directly to the file without copying into
+    /// `self.buffer`.
+    pub(super) fn append_preframed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() >= 128 * 1024 || (self.buffer.is_empty() && bytes.len() >= 64 * 1024) {
+            self.flush()?;
+            let added = u64::try_from(bytes.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cold batch too large"))?;
+            self.handle.write_all(bytes)?;
+            self.length = self.length.saturating_add(added);
+            self.dirty = true;
+            return Ok(());
+        }
+        self.buffer.extend_from_slice(bytes);
+        Ok(())
+    }
+
     /// Writes the buffered images to the file with one call.
     ///
     /// # Errors
@@ -69,6 +89,9 @@ impl ColdWriter {
         self.handle.write_all(&self.buffer)?;
         self.length = self.length();
         self.buffer.clear();
+        if self.buffer.capacity() > 16 * 1024 * 1024 {
+            self.buffer.shrink_to(1024 * 1024);
+        }
         self.dirty = true;
         Ok(())
     }

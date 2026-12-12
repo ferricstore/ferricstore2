@@ -362,3 +362,80 @@ fn cold_queue_coalesces_batches_and_flushes_immediately_on_request() -> TestResu
     drop(queue);
     Ok(())
 }
+
+#[test]
+fn framed_cold_batch_writes_contiguous_runs_rolls_files_and_validates() -> TestResult {
+    let path = directory("framed-cold")?;
+    let store = ColdStore::open(&path)?;
+    let queue = ColdQueue::spawn_sized(&store, 40)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let imgs = [vec![b'A'; 20], vec![b'B'; 25], vec![b'C'; 20]];
+    let mut bytes = Vec::new();
+    let mut items = Vec::new();
+    for img in &imgs {
+        let len = u32::try_from(img.len())?;
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(&checksum(img).to_be_bytes());
+        bytes.extend_from_slice(img);
+        items.push((100_u64, len));
+    }
+    queue.send_framed(PackedColdBatch {
+        bytes,
+        items,
+        done: Box::new(move |res| drop(tx.send(res))),
+    });
+    let locs = rx.recv()??;
+    assert_eq!(locs.len(), 3);
+    // First two fit before length >= 40 triggers roll; third lands in next file.
+    assert_eq!(locs[0].file, locs[1].file);
+    assert_ne!(locs[1].file, locs[2].file);
+    for (loc, img) in locs.iter().zip(&imgs) {
+        assert_eq!(store.read(*loc)?, *img);
+    }
+    // Mismatched header length is refused cleanly.
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let mut bad = Vec::new();
+    bad.extend_from_slice(&99_u32.to_be_bytes());
+    bad.extend_from_slice(&0_u32.to_be_bytes());
+    bad.extend_from_slice(&[1, 2, 3, 4]);
+    queue.send_framed(PackedColdBatch {
+        bytes: bad,
+        items: vec![(100, 4)],
+        done: Box::new(move |res| drop(tx2.send(res))),
+    });
+    assert!(rx2.recv()?.is_err());
+    drop(queue);
+    Ok(())
+}
+
+#[test]
+fn reader_cache_stays_bounded_below_64_across_many_files_and_readers() -> TestResult {
+    let path = directory("bounded-readers")?;
+    let store = ColdStore::open(&path)?;
+    let mut locs = Vec::new();
+    for i in 0..100_u8 {
+        let mut writer = store.writer()?;
+        let loc = writer.append(&[i; 32])?;
+        store.hold(loc.file, 1);
+        writer.seal()?;
+        locs.push((i, loc));
+    }
+    let mut readers: Vec<_> = (0..8).map(|_| store.reader_handle()).collect();
+    for (i, loc) in &locs {
+        for reader in &mut readers {
+            let got = reader.read_with(*loc, <[u8]>::to_vec)?;
+            assert_eq!(got, vec![*i; 32]);
+            assert!(
+                store.open_reader_count() <= 64,
+                "open reader count exceeded 64: {}",
+                store.open_reader_count()
+            );
+        }
+    }
+    // Batched release deletes all 100 sealed files in one call.
+    let counts: Vec<(u64, u64)> = locs.iter().map(|(_, loc)| (loc.file, 1)).collect();
+    store.release_batch(&counts)?;
+    assert_eq!(store.files()?, Vec::<u64>::new());
+    assert_eq!(store.open_reader_count(), 0);
+    Ok(())
+}

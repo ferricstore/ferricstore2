@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
 use wf_domain::workflow::FlowValue;
-use wf_storage::cold::{ColdStore, Location, PackedColdBatch};
+use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 
 use super::super::super::image::{self, Kept};
 use super::super::{Entry, Key, ShardState};
@@ -18,18 +18,20 @@ fn value_encoded_len(value: Option<&FlowValue>) -> usize {
     }
 }
 
-/// Appends one cold image directly into `out`: the record's after-image
-/// without history (`u32` length + bytes), then the packed history (`count`,
-/// `last`, bytes). Returns the appended byte length, truncating `out` on
-/// failure.
-fn encode_image_into(
+/// Appends one pre-framed cold record directly into `out`: 8-byte cold header
+/// (`[u32_be image_len][u32_be crc32]`) followed by the record's after-image
+/// without history (`u32` length + bytes) and packed history (`count`, `last`,
+/// bytes). Computing CRC32 here parallelizes checksum work across shard
+/// threads so `wf-cold` writes contiguous runs with zero per-record checksums.
+/// Returns the unframed `image_len`, truncating `out` on failure.
+fn encode_framed_image_into(
     out: &mut Vec<u8>,
     key: &Key,
     entry: &Entry,
     store: &ColdStore,
 ) -> Option<u32> {
     let record = &entry.record;
-    let estimated = 128_usize
+    let estimated = 136_usize
         .saturating_add(key.0.name().len())
         .saturating_add(key.1.len())
         .saturating_add(record.workflow_type().len())
@@ -40,9 +42,12 @@ fn encode_image_into(
         .saturating_add(value_encoded_len(record.error()))
         .saturating_add(entry.history.packed_estimate())
         .saturating_add(if entry.meta.is_some() { 128 } else { 0 });
-    let start = out.len();
+    let frame_start = out.len();
     out.reserve(estimated);
-    out.extend_from_slice(&[0_u8; 4]);
+    // Reserve 8-byte cold header + 4-byte after-image length prefix.
+    out.extend_from_slice(&[0_u8; 12]);
+    let image_start = frame_start.checked_add(8)?;
+    let record_start = image_start.checked_add(4)?;
     let encoded = image::encode_record(
         out,
         &key.0,
@@ -52,24 +57,29 @@ fn encode_image_into(
         Kept::All(store),
     );
     if encoded.is_none() {
-        out.truncate(start);
+        out.truncate(frame_start);
         return None;
     }
-    let header_end = start.checked_add(4)?;
-    let record_len = out.len().checked_sub(header_end)?;
+    let record_len = out.len().checked_sub(record_start)?;
     let Ok(record_u32) = u32::try_from(record_len) else {
-        out.truncate(start);
+        out.truncate(frame_start);
         return None;
     };
-    if let Some(slot) = out.get_mut(start..header_end) {
+    if let Some(slot) = out.get_mut(image_start..record_start) {
         slot.copy_from_slice(&record_u32.to_be_bytes());
     }
     entry.history.encode_packed_into(out);
-    let total = out.len().checked_sub(start)?;
-    let Ok(len) = u32::try_from(total) else {
-        out.truncate(start);
+    let image_len = out.len().checked_sub(image_start)?;
+    let Ok(len) = u32::try_from(image_len) else {
+        out.truncate(frame_start);
         return None;
     };
+    let crc = out.get(image_start..).map(checksum)?;
+    let [l0, l1, l2, l3] = len.to_be_bytes();
+    let [c0, c1, c2, c3] = crc.to_be_bytes();
+    if let Some(header) = out.get_mut(frame_start..image_start) {
+        header.copy_from_slice(&[l0, l1, l2, l3, c0, c1, c2, c3]);
+    }
     Some(len)
 }
 
@@ -179,7 +189,7 @@ impl ShardState {
         }
         let sender = self.cold.acks.0.clone();
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
-        self.cold.queue.send_packed(PackedColdBatch {
+        self.cold.queue.send_framed(PackedColdBatch {
             bytes,
             items,
             done: Box::new(move |result| {
@@ -240,7 +250,7 @@ impl ShardState {
             return None;
         }
         let (removal, _) = self.removal_slot(entry)?;
-        let len = encode_image_into(out, key, entry, &self.cold.store)?;
+        let len = encode_framed_image_into(out, key, entry, &self.cold.store)?;
         Some(((removal / HOUR_MS, len), entry.record.version(), removal))
     }
 

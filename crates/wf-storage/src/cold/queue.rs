@@ -19,7 +19,7 @@ use super::{ColdStore, ColdWriter, Location};
 const COALESCE_WAIT: Duration = Duration::from_millis(120);
 /// Byte threshold at which `wf-cold` syncs immediately without waiting for
 /// [`COALESCE_WAIT`], bounding in-flight cold images across the node.
-const COALESCE_BYTES: usize = 8 * 1024 * 1024;
+const COALESCE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum queued shard batches coalesced into one cold sync round.
 const COALESCE_BATCHES: usize = 8_192;
 
@@ -54,6 +54,10 @@ pub(super) type Done = Box<dyn FnOnce(io::Result<Vec<Location>>) + Send>;
 pub(super) enum QueuedBatch {
     Shared(ColdBatch),
     Packed(PackedColdBatch),
+    /// Same layout as [`PackedColdBatch`], except each record in `bytes` is
+    /// pre-framed with its 8-byte `[u32_be image_len][u32_be crc32]` header on
+    /// the calling shard thread so `wf-cold` skips per-image CRC32 and copies.
+    Framed(PackedColdBatch),
 }
 
 enum Message {
@@ -68,14 +72,14 @@ impl QueuedBatch {
                 .images
                 .iter()
                 .fold(0_usize, |acc, (_, image)| acc.saturating_add(image.len())),
-            Self::Packed(batch) => batch.bytes.len(),
+            Self::Packed(batch) | Self::Framed(batch) => batch.bytes.len(),
         }
     }
 
     fn fail(self, error: io::Error) {
         match self {
             Self::Shared(batch) => (batch.done)(Err(error)),
-            Self::Packed(batch) => (batch.done)(Err(error)),
+            Self::Packed(batch) | Self::Framed(batch) => (batch.done)(Err(error)),
         }
     }
 }
@@ -123,6 +127,13 @@ impl ColdQueue {
     /// thread is gone.
     pub fn send_packed(&self, batch: PackedColdBatch) {
         self.enqueue(QueuedBatch::Packed(batch));
+    }
+
+    /// Queues one flat batch whose records in `bytes` are already framed with
+    /// their 8-byte `[u32_be len][u32_be crc32]` headers computed on the
+    /// calling shard thread; `items` lists `(removal_hour, image_len)`.
+    pub fn send_framed(&self, batch: PackedColdBatch) {
+        self.enqueue(QueuedBatch::Framed(batch));
     }
 
     /// Prompts the writer thread to write and sync everything queued so far

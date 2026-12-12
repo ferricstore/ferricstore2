@@ -28,10 +28,17 @@ pub(super) struct PendingHolds {
 
 impl PendingHolds {
     fn add(&mut self, file: u64) {
-        if let Some((_, count)) = self.counts.iter_mut().find(|(id, _)| *id == file) {
-            *count = count.saturating_add(1);
+        self.add_many(file, 1);
+    }
+
+    fn add_many(&mut self, file: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if let Some((_, held)) = self.counts.iter_mut().find(|(id, _)| *id == file) {
+            *held = held.saturating_add(count);
         } else {
-            self.counts.push((file, 1));
+            self.counts.push((file, count));
         }
     }
 
@@ -59,9 +66,7 @@ fn release_all(store: &ColdStore, locations: &[Location]) {
             counts.push((location.file, 1));
         }
     }
-    for (file, count) in counts {
-        drop(store.release(file, count));
-    }
+    drop(store.release_batch(&counts));
 }
 
 /// Appends one queued batch's images into `writers`, returning its completion
@@ -138,7 +143,119 @@ pub(super) fn append_batch(
             }
             (batch.done, locations, failure)
         }
+        QueuedBatch::Framed(batch) => append_framed(store, (writers, max_file_bytes), holds, batch),
     }
+}
+
+fn writer_for_hour<'a>(
+    store: &Arc<ColdStore>,
+    (writers, max_file_bytes): (&'a mut BTreeMap<u64, ColdWriter>, u64),
+    holds: &mut PendingHolds,
+    hour: u64,
+) -> io::Result<&'a mut ColdWriter> {
+    if writers
+        .get(&hour)
+        .is_some_and(|writer| writer.length() >= max_file_bytes)
+        && let Some(full) = writers.remove(&hour)
+    {
+        holds.flush_file(store, full.file());
+        full.seal()?;
+    }
+    match writers.entry(hour) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::btree_map::Entry::Vacant(entry) => Ok(entry.insert(store.writer()?)),
+    }
+}
+
+fn append_framed(
+    store: &Arc<ColdStore>,
+    (writers, max_file_bytes): (&mut BTreeMap<u64, ColdWriter>, u64),
+    holds: &mut PendingHolds,
+    batch: super::PackedColdBatch,
+) -> (Done, Vec<Location>, Option<io::Error>) {
+    let mut locations = Vec::with_capacity(batch.items.len());
+    let mut failure = None;
+    let mut rest = batch.bytes.as_slice();
+    let mut index = 0_usize;
+    while let Some(&(hour, _)) = batch.items.get(index) {
+        let writer = match writer_for_hour(store, (writers, max_file_bytes), holds, hour) {
+            Ok(writer) => writer,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        };
+        let file = writer.file();
+        let mut offset = writer.length();
+        let mut run_bytes = 0_usize;
+        let mut run_count = 0_u64;
+        let run_start = rest;
+        while let Some(&(item_hour, len)) = batch.items.get(index) {
+            if item_hour != hour || (run_count > 0 && offset >= max_file_bytes) {
+                break;
+            }
+            let Some(framed_size) = usize::try_from(len)
+                .ok()
+                .and_then(|size| size.checked_add(8))
+            else {
+                failure = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "framed cold image length overflows",
+                ));
+                break;
+            };
+            let Some((record, after)) = rest.split_at_checked(framed_size) else {
+                failure = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "framed cold batch truncated",
+                ));
+                break;
+            };
+            let header_len = record
+                .split_first_chunk::<4>()
+                .map(|(head, _)| u32::from_be_bytes(*head));
+            if header_len != Some(len) {
+                failure = Some(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "framed cold header length mismatch",
+                ));
+                break;
+            }
+            locations.push(Location {
+                file,
+                offset,
+                length: len,
+            });
+            offset = offset.saturating_add(u64::from(len).saturating_add(8));
+            run_bytes = run_bytes.saturating_add(framed_size);
+            run_count = run_count.saturating_add(1);
+            rest = after;
+            index = index.saturating_add(1);
+        }
+        if run_bytes > 0
+            && let Some(slice) = run_start.get(..run_bytes)
+        {
+            if let Err(error) = writer.append_preframed(slice) {
+                let keep = locations
+                    .len()
+                    .saturating_sub(usize::try_from(run_count).unwrap_or(usize::MAX));
+                locations.truncate(keep);
+                failure = Some(error);
+                break;
+            }
+            holds.add_many(file, run_count);
+        }
+        if failure.is_some() {
+            break;
+        }
+    }
+    if failure.is_none() && !rest.is_empty() {
+        failure = Some(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "framed cold batch has trailing bytes",
+        ));
+    }
+    (batch.done, locations, failure)
 }
 
 /// Syncs every open writer once, notifies every appended batch, and seals
