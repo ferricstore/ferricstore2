@@ -160,6 +160,14 @@ impl TlsOut {
         Poll::Pending
     }
 
+    /// With nothing left to write, what `written` still holds is the
+    /// permits of requests that want no reply, which no flush would release.
+    fn release_quiet(&mut self, budget: &ConnBudget) {
+        if !self.written.is_empty() {
+            release_written(budget, &mut self.written);
+        }
+    }
+
     fn finish_flushed(&mut self, budget: &ConnBudget) {
         self.needs_flush = false;
         self.in_coalesce = false;
@@ -218,6 +226,7 @@ impl TlsOut {
     ) -> Poll<OutResult> {
         loop {
             if let Some(done) = self.ensure_pending(stream, drain_eof, cx) {
+                self.release_quiet(budget);
                 return done;
             }
             match self.poll_write_pending(stream, cx) {

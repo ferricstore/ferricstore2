@@ -25,6 +25,9 @@ use super::super::super::stop::Stop;
 use super::super::super::{ClientRules, Connections, InFlight, ServerInfo, Tls};
 use super::run_tls;
 
+mod admit;
+mod no_reply;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 struct EchoService;
