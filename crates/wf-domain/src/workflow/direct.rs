@@ -71,7 +71,7 @@ pub struct DirectComplete<'a> {
 }
 
 /// Shared preflight check on reserved ids and exact-millisecond timestamps.
-fn preflight_id_now(id: &[u8], now: TimestampMillis) -> Result<(), DomainError> {
+pub(super) fn preflight_id_now(id: &[u8], now: TimestampMillis) -> Result<(), DomainError> {
     if id.starts_with(b"__ferricstore_schedule__:") {
         return Err(DomainError::ReservedId);
     }

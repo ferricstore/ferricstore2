@@ -14,7 +14,11 @@ use super::validation::{
 };
 use super::{CommittedCommand, DomainError, FlowValue, Outcome, TransitionPlan, WorkflowRecord};
 
-fn duplicate_retry(record: &WorkflowRecord, fence: Fence, run_at: Option<TimestampMillis>) -> bool {
+pub(super) fn duplicate_retry(
+    record: &WorkflowRecord,
+    fence: Fence,
+    run_at: Option<TimestampMillis>,
+) -> bool {
     if record.lease.is_some() || record.fence != fence {
         return false;
     }

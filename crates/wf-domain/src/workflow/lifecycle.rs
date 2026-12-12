@@ -117,7 +117,7 @@ pub(super) fn step_continue_record(
     ))
 }
 
-fn step_token(
+pub(super) fn step_token(
     worker: &[u8],
     now: TimestampMillis,
     fence: Fence,

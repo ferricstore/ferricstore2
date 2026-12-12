@@ -12,6 +12,9 @@ use crate::value::small_bytes::SmallBytes;
 mod command;
 mod create_claim;
 mod direct;
+mod direct_lifecycle;
+#[cfg(test)]
+mod direct_lifecycle_tests;
 mod flow_value;
 mod in_place;
 mod lifecycle;
@@ -33,6 +36,11 @@ pub use command::{
 };
 pub use direct::{
     DirectClaim, DirectComplete, DirectCreate, claim_in_place, complete_in_place, create_direct,
+};
+pub use direct_lifecycle::{
+    DirectCancel, DirectExtendLease, DirectFail, DirectRetry, DirectRetryOutcome,
+    DirectStepContinue, DirectTransition, cancel_in_place, extend_lease_in_place, fail_in_place,
+    retry_in_place, step_continue_in_place, transition_in_place,
 };
 pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
