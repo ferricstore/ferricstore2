@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotWrite};
 
-use super::parts::Parts;
+use super::parts::{Parts, StagedPart};
 use super::{INLINE, PART, closed, failed};
 
 /// Inline bytes gathered into one item.
@@ -37,6 +37,9 @@ pub(super) struct Sink {
     pub(super) pending: Vec<u8>,
     /// Parts this snapshot names, held until it is dropped.
     pub(super) named: Vec<u64>,
+    /// New parts written to `.part.tmp` and awaiting batch sync + rename at
+    /// [`Self::complete`].
+    pub(super) staged_parts: Vec<StagedPart>,
     /// Whether a part was written, so their directory needs a sync.
     pub(super) wrote_part: bool,
 }
@@ -113,6 +116,10 @@ impl Sink {
         file.write_all(&digest.finalize())?;
         file.write_all_at(&self.stored.to_be_bytes(), 16)?;
         file.write_all_at(&self.inlined.to_be_bytes(), 24)?;
+        let staged = std::mem::take(&mut self.staged_parts);
+        if !staged.is_empty() {
+            self.parts.commit_staged(staged, &self.closed)?;
+        }
         file.sync_all()?;
         drop(file);
         if self.wrote_part {
@@ -152,16 +159,19 @@ impl SnapshotWrite for Sink {
     fn part(&mut self, bytes: &[u8]) -> io::Result<Option<u64>> {
         self.flush_pending()?;
         let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        // Held once written, so no collection takes it before it is named.
+        // Held once staged, so no collection takes it before it is named.
         if self.is_closed() {
             return Err(closed());
         }
-        let id = self.parts.write(bytes, &self.closed)?;
+        let staged = self.parts.stage(bytes)?;
+        let id = staged.id;
         self.wrote_part = true;
         if let Err(error) = self.name(id, length) {
+            self.parts.discard_staged(vec![staged], &self.closed);
             self.parts.release(&[id]);
             return Err(error);
         }
+        self.staged_parts.push(staged);
         Ok(Some(id))
     }
 
@@ -190,6 +200,10 @@ impl SnapshotSink for Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
+        let staged = std::mem::take(&mut self.staged_parts);
+        if !staged.is_empty() {
+            self.parts.discard_staged(staged, &self.closed);
+        }
         self.parts.release(&self.named);
         // Not finished: nothing of it may stay visible, unless the store
         // closed, when its files are left to the store opened next.

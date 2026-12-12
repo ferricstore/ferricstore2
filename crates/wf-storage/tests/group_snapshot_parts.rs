@@ -223,3 +223,37 @@ fn an_id_a_stopped_store_left_writing_is_not_given_out_again() -> TestResult {
     assert!(part > 1, "part {part} reuses an id a stopped store had");
     Ok(())
 }
+
+/// Multiple parts written in one snapshot stage without syncing individually,
+/// commit at `finish`, and an unfinished sink removes its staged `.part.tmp`
+/// files on drop.
+#[test]
+fn multiple_staged_parts_commit_whole_and_aborted_sink_cleans_temps() -> TestResult {
+    let path = directory("staged-multi")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    let mut expected = Vec::new();
+    let mut ids = Vec::new();
+    for idx in 0_u8..12 {
+        let body = vec![idx.wrapping_add(1); 16 * 1024];
+        let id = sink.part(&body)?.ok_or("the store keeps parts")?;
+        ids.push(id);
+        expected.extend_from_slice(&body);
+    }
+    assert_eq!(sink.finish()?, u64::try_from(expected.len())?);
+    store.adopt(1)?;
+    assert_eq!(read(&store, 1)?, expected);
+    assert_eq!(parts(&path)?, ids.len());
+
+    // An aborted sink cleans up its staged `.part.tmp` files on drop.
+    let mut aborted = store.create(2)?;
+    aborted.part(b"uncommitted-1")?;
+    aborted.part(b"uncommitted-2")?;
+    drop(aborted);
+    assert_eq!(
+        parts(&path)?,
+        ids.len(),
+        "aborted sink must leave no staged temp parts behind"
+    );
+    Ok(())
+}

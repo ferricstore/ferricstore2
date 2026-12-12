@@ -210,6 +210,7 @@ impl GroupSnapshots {
             inlined: 0,
             pending: Vec::new(),
             named: Vec::new(),
+            staged_parts: Vec::new(),
             wrote_part: false,
         })
     }

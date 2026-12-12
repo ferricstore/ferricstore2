@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,10 +27,18 @@ const TEMP: &str = ".part.tmp";
 pub(super) const HEADER_BYTES: u64 = 20;
 const BUFFER_BYTES: usize = 1024 * 1024;
 
+/// A staged snapshot part written to its temp file and awaiting sync + rename
+/// when its owning snapshot finishes.
+pub(super) struct StagedPart {
+    pub(super) id: u64,
+    file: File,
+}
+
 /// The parts directory, the next id and the parts in use.
 #[derive(Debug)]
 pub(super) struct Parts {
     directory: PathBuf,
+    dir_ready: AtomicBool,
     next: AtomicU64,
     /// Parts sinks and readers hold, with how many hold each.
     held: Mutex<HashMap<u64, usize>>,
@@ -81,6 +89,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn sync_files(staged: Vec<StagedPart>) -> io::Result<()> {
+    for part in staged {
+        part.file.sync_data()?;
+    }
+    Ok(())
+}
+
 /// Removes `path`; one already gone is fine.
 fn remove_gone_or(path: &std::path::Path) -> io::Result<()> {
     match fs::remove_file(path) {
@@ -89,12 +104,27 @@ fn remove_gone_or(path: &std::path::Path) -> io::Result<()> {
     }
 }
 
+fn write_vectored_all(file: &mut File, header: &[u8; 20], bytes: &[u8]) -> io::Result<()> {
+    let mut slices = [IoSlice::new(header), IoSlice::new(bytes)];
+    let mut rest = slices.as_mut_slice();
+    while !rest.is_empty() {
+        match file.write_vectored(rest) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(wrote) => IoSlice::advance_slices(&mut rest, wrote),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 impl Parts {
     /// The parts in `directory`, which need not exist yet; removes temp
     /// parts a stopped process left.
     pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
         let parts = Self {
             directory,
+            dir_ready: AtomicBool::new(false),
             next: AtomicU64::new(0),
             held: Mutex::new(HashMap::new()),
         };
@@ -140,41 +170,83 @@ impl Parts {
         Ok(found)
     }
 
-    /// Writes `bytes` as a new part, held by the caller until released;
-    /// returns its id. Refused once `closed` is set: a store opened after
-    /// this one closed may already have given out the same id.
-    pub(super) fn write(&self, bytes: &[u8], closed: &AtomicBool) -> io::Result<u64> {
-        create_durably(&self.directory)?;
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.hold(&[id]);
-        let written = self.write_as(id, bytes, closed);
-        if written.is_err() {
-            self.release(&[id]);
+    fn ensure_dir(&self) -> io::Result<()> {
+        if !self.dir_ready.load(Ordering::Acquire) {
+            create_durably(&self.directory)?;
+            self.dir_ready.store(true, Ordering::Release);
         }
-        written.map(|()| id)
+        Ok(())
     }
 
-    fn write_as(&self, id: u64, bytes: &[u8], closed: &AtomicBool) -> io::Result<()> {
+    /// Writes `bytes` to a new temp part file without syncing yet, holding its
+    /// id until released; call [`Self::commit_staged`] before finishing the
+    /// snapshot so all parts sync together without stalling shard exports.
+    pub(super) fn stage(&self, bytes: &[u8]) -> io::Result<StagedPart> {
+        self.ensure_dir()?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.hold(&[id]);
+        match self.stage_as(id, bytes) {
+            Ok(file) => Ok(StagedPart { id, file }),
+            Err(error) => {
+                let _removed = remove_gone_or(&self.path(id, TEMP));
+                self.release(&[id]);
+                Err(error)
+            }
+        }
+    }
+
+    fn stage_as(&self, id: u64, bytes: &[u8]) -> io::Result<File> {
         let temp = self.path(id, TEMP);
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&temp)?;
-        file.write_all(MAGIC)?;
-        file.write_all(
-            &u64::try_from(bytes.len())
-                .map_err(io::Error::other)?
-                .to_be_bytes(),
-        )?;
-        file.write_all(&crc32fast::hash(bytes).to_be_bytes())?;
-        file.write_all(bytes)?;
-        file.sync_data()?;
-        drop(file);
+        let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let len_bytes = len.to_be_bytes();
+        let crc_bytes = crc32fast::hash(bytes).to_be_bytes();
+        let mut header = [0_u8; 20];
+        let (h_magic, rest) = header.split_at_mut(8);
+        let (h_len, h_crc) = rest.split_at_mut(8);
+        h_magic.copy_from_slice(MAGIC);
+        h_len.copy_from_slice(&len_bytes);
+        h_crc.copy_from_slice(&crc_bytes);
+        write_vectored_all(&mut file, &header, bytes)?;
+        Ok(file)
+    }
+
+    /// Syncs every staged part file and renames each `.part.tmp` into place
+    /// once `closed` is still false.
+    pub(super) fn commit_staged(
+        &self,
+        staged: Vec<StagedPart>,
+        closed: &AtomicBool,
+    ) -> io::Result<()> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = staged.iter().map(|part| part.id).collect();
+        sync_files(staged)?;
         if closed.load(Ordering::Acquire) {
             return Err(io::Error::other("the group's snapshot store is closed"));
         }
-        fs::rename(&temp, self.path(id, SUFFIX))
+        for id in ids {
+            fs::rename(self.path(id, TEMP), self.path(id, SUFFIX))?;
+        }
+        Ok(())
+    }
+
+    /// Drops and removes staged temp files from an aborted snapshot unless the
+    /// store is already closed.
+    pub(super) fn discard_staged(&self, staged: Vec<StagedPart>, closed: &AtomicBool) {
+        let keep_files = closed.load(Ordering::Acquire);
+        for part in staged {
+            let id = part.id;
+            drop(part.file);
+            if !keep_files {
+                let _removed = remove_gone_or(&self.path(id, TEMP));
+            }
+        }
     }
 
     /// Makes the names of new parts durable.
