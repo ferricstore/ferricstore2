@@ -111,3 +111,21 @@ Alternating runs against 6e01361 (three pairs): follower CPU 7.6 to 7.8
 against 7.1 ms per 1k Flows, lower in every pair; the leader level at
 11.4 to 11.5. The review entry "A follower's snapshot copies finished
 Flows as their cold files hold them" has the profile and the stress run.
+
+## Amendment: deferred part syncs and vectored writes (12 Dec, Wave 10A)
+
+Profiling `rep3_snapshot_under_load` and `rep3_saturated_cc` showed `Parts::write_as`
+performing 4 separate `write_all` syscalls and a synchronous `sync_data()` per
+part while shard exports were blocked waiting for each part's id (`export.rs`
+`id.recv()`), freezing shards 1..15 across 16–48 serial syncs on the follower
+building the snapshot.
+
+`Parts::stage` now writes the 20-byte header and body to `.part.tmp` in one
+vectored write and returns the held id immediately without syncing, unblocking
+all 16 shard exports at once so follower replay resumes immediately. At
+`Sink::complete()`, `Parts::commit_staged` syncs all newly staged part files on
+the background snapshot writer thread, checks `closed`, renames every `.part.tmp`
+to `.part`, and syncs the `parts/` directory before syncing and renaming the
+snapshot file. Dropping an unfinished `Sink` removes its staged `.part.tmp`
+files and releases all holds. On-disk part format (`WFGPRT02`) and crash-safety
+guarantees are unchanged.

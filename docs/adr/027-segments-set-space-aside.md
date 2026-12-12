@@ -91,3 +91,12 @@ their space aside".
   later blocks.
 - Tools that read segment files must stop at the first invalid block of
   the last segment, as recovery does.
+
+## Amendment: 4 MiB pre-allocation cap and 256 KiB zero chunks (12 Dec, Wave 10A)
+
+Under sustained 3-node WAL load (~125 MB / 10 s per member), `FileWriter::set_aside`
+hit the 1 MiB `AHEAD` ceiling ~125 times per 10 s, spending ~8–10% of `wf-group-log`
+wall time in `pwrite` growth stalls (16 × 64 KiB `pwrite` calls per extension).
+`AHEAD` is now `(64 KiB, 4 MiB)` with a 256 KiB `ZEROS` buffer: small logs still
+set aside only 64 KiB (clamped by `self.end`), while busy logs extend 4× less
+often with 4× fewer `pwrite` syscalls per extension.

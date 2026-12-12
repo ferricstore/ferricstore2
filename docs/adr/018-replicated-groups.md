@@ -294,7 +294,38 @@ A request now carries up to 4,096 entries (`member::PAYLOAD_ENTRIES`),
 and the log store ends a read for one at 16 MiB of entry bytes
 (`log_store::REQUEST_BYTES`, the last entry crossing it, at least one),
 through `OpenRaft`'s `limited_get_log_entries`, so a request of large
-rounds stays bounded where 300 of them were not. An entry is still one
-round: a prototype that put each batch's rounds in one entry gained no
-more, and would have changed what the snapshot cadence's entry count
-means.
+rounds stays bounded where 300 of them were not. An entry is still one round: a prototype that put each batch's rounds in one
+entry gained no more, and would have changed what the snapshot cadence's entry
+count means.
+
+## Amendment: zero-copy follower replay, chunked hot export, and heartbeat suppression (12 Dec, Wave 10A)
+
+- **Zero-copy follower proposals and borrowed hot-path replay.** `ReplicatedMachine::apply`
+  now receives `CommittedProposal` slices referencing `Proposal::entry()` at
+  offset 9 (`1 + EPOCH_BYTES`) with zero copying, mixed proposals stream
+  directly into `ReplayItem::RawSlice` without intermediate owner vectors,
+  whole single-shard proposals iterate via zero-alloc `sink::for_each_record`,
+  and `ShardState::apply_raw_record` decodes the ten hot-path WAL tags
+  (`CREATE`, `CLAIM`, `RECLAIM`, `COMPLETE`, `EXTEND_LEASE`, `TRANSITION`,
+  `FAIL`, `RETRY`, `CANCEL`, `STEP_CONTINUE`) into borrowed slices (`BorrowedRecord`),
+  avoiding 4–7 owned `Vec<u8>` allocations per record while falling back to
+  `Logged::decode` on cold/stored tags.
+- **Heartbeat suppression under sustained writes.** `OpenRaft` is configured
+  with `heartbeat_min_interval: Some(100)` (`100 + 100 < election_timeout_min 500`),
+  skipping redundant heartbeat RPCs while replication replies already prove
+  liveness. (`broadcast_submitted_on_append` and eager multi-frame `stream_append`
+  pipelining were benchmarked and intentionally rejected: both broke group-commit
+  coalescing on followers and regressed 3-node throughput by 12–23%.)
+- **Chunked hot-Flow snapshot export.** `ShardState::export_to` packs hot Flows
+  as `[u32_be len][record]` frames into ~256 KiB `Exported::Framed` chunks
+  instead of sending one `Exported::Block(Vec)` per Flow, producing bit-for-bit
+  identical snapshot bytes while allowing all 16 shards to export in parallel
+  without blocking on `BLOCKS_AHEAD = 16` after 16 Flows.
+
+Interleaved A/B benchmark on a 3-node cluster (16 shards, macOS APFS, paired
+runs vs `c22ad674`, together with the ADR-016/022/027 Wave 10A disk updates):
+`rep3_saturated_cc` +14.6% (32.8k → 37.6k jobs/s, p50 36.4 → 26.5 ms, follower
+CPU/job −33%), `rep3_push_pipeline` +12.8% (22.1k → 24.9k jobs/s),
+`rep3_transition_many` +10.4% (23.9k → 26.4k trans/s, p99 38.6 → 29.3 ms),
+`rep3_snapshot_under_load` +22.3% (8.2k → 10.0k jobs/s, p50 25.5 → 21.0 ms);
+single-node `saturated_1000_cc` +49.8% (183.9k → 275.4k jobs/s, p50 16.8 → 10.8 ms).

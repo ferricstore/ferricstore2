@@ -16,12 +16,12 @@ use super::{ColdStore, ColdWriter, Location};
 
 /// Maximum time `wf-cold` waits to coalesce additional finished Flows into
 /// one `sync_data` round before flushing (ADR-016).
-const COALESCE_WAIT: Duration = Duration::from_millis(50);
+const COALESCE_WAIT: Duration = Duration::from_millis(120);
 /// Byte threshold at which `wf-cold` syncs immediately without waiting for
 /// [`COALESCE_WAIT`], bounding in-flight cold images across the node.
-const COALESCE_BYTES: usize = 2 * 1024 * 1024;
+const COALESCE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum queued shard batches coalesced into one cold sync round.
-const COALESCE_BATCHES: usize = 512;
+const COALESCE_BATCHES: usize = 8_192;
 
 /// Images to write for one shard round, with the hour of removal each
 /// Flow's file is chosen by, and where the locations go once durable. An

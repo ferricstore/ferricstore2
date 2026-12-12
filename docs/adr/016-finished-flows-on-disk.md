@@ -135,3 +135,15 @@ change and replay writes the image again.
 
 Not decided here: moving stubs themselves to disk (sorted per-file indexes
 and filters) for retention beyond what stubs in memory allow.
+
+## Amendment: wider cold-sync coalescing window (12 Dec, Wave 10A)
+
+Profiling a three-node replicated cluster under 256 concurrent workers
+(`rep3_saturated_cc`) showed `wf-cold` spending 28–43% of wall time in `write`
+and `F_FULLFSYNC` on all three nodes because `COALESCE_BATCHES = 512` fired a
+cold sync roughly every 25 ms (~40 syncs/s per node) across 16 active shards,
+directly competing with `wf-group-log` durability syncs. Because finished Flows
+are already durable in the group log and `ColdQueue::flush()` still flushes
+immediately for checkpoints, snapshots, and clean close, `ColdQueue` now
+coalesces up to 120 ms, 8 MiB, or 8,192 shard batches per cold sync round (up
+from 50 ms / 2 MiB / 512 batches).

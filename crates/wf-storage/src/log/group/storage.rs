@@ -168,12 +168,12 @@ fn segment_number(name: &str) -> Option<u64> {
 
 /// Zeros a segment writes ahead of its appends: as many bytes as it holds,
 /// within these bounds, so a small log stays small and a busy one changes
-/// its file's length once a mebibyte. On Linux a sync that changes the
+/// its file's length once every 4 MiB. On Linux a sync that changes the
 /// length also commits the journal, 2 to 3 times a small append's write
 /// and sync (ADR-027).
-const AHEAD: (u64, u64) = (64 * 1024, 1024 * 1024);
+const AHEAD: (u64, u64) = (64 * 1024, 4 * 1024 * 1024);
 
-static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
+static ZEROS: [u8; 256 * 1024] = [0; 256 * 1024];
 
 fn too_long() -> io::Error {
     io::Error::other("segment length overflows")
