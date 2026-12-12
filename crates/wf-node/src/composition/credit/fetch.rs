@@ -115,7 +115,7 @@ fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<Term, Servi
             if let Some(run) = guard.run()
                 && run.governed.auto.is_some()
                 && run.chunk_leases < MAX_CHUNK_LEASES
-                && claim_run::has_free_capacity(&error)
+                && (claim_run::has_free_capacity(&error) || claim_run::is_owner_missing(&error))
             {
                 return lease_for_chunk(&router, guard);
             }

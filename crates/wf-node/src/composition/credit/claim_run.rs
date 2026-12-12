@@ -263,6 +263,12 @@ pub(super) fn has_free_capacity(error: &ServiceError) -> bool {
         .any(|(key, value)| *key == "free" && matches!(value, Field::Int(free) if *free > 0))
 }
 
+/// Whether a spend found no limit owner yet: a policy running limit's first
+/// lease creates it (`decide.rs`), so the spend should lease, not fall back.
+pub(super) fn is_owner_missing(error: &ServiceError) -> bool {
+    matches!(error, ServiceError::Rejected(text) if text == "ERR flow limit not found")
+}
+
 fn after_retry_spend(mut run: Box<GovernedRun>, result: Result<Term, ServiceError>) {
     let Some(router) = run.router.upgrade() else {
         return (run.reply)(Err(ServiceError::Unavailable));

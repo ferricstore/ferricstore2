@@ -23,8 +23,13 @@ use super::waiters::ParkOutcome;
 use super::{Cache, Governed, claim_run, running, wall_ms};
 
 /// Backup retry delay for credit-exhausted claims (covers lease-TTL expiry,
-/// cross-shard reclaim, and external `FLOW.LIMIT.RELEASE` commands).
+/// cross-shard reclaim, and external `FLOW.LIMIT.RELEASE` commands). Unit
+/// tests use 2 s so only a durable release can wake a parked claim in time,
+/// even on a loaded machine.
+#[cfg(not(test))]
 const CREDIT_BACKUP_DELAY: Duration = Duration::from_millis(120);
+#[cfg(test)]
+const CREDIT_BACKUP_DELAY: Duration = Duration::from_secs(2);
 
 /// Two bucket-disjoint sentinel `flow_type` keys for companion backup timers in
 /// [`Router::waiters`] so creates on the governed queue itself never collide

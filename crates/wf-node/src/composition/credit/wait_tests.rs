@@ -11,8 +11,8 @@ mod suite {
 
     use wf_application::commands::flow::{self, FlowService, Term};
     use wf_application::commands::queue::{
-        Cancellation, ClaimFlows, ClaimGovernance, ClaimedFlow, CreateFlows, NewFlow, QueueService,
-        ServiceError,
+        Cancellation, ClaimFlows, ClaimGovernance, ClaimedFlow, CreateFlows, NewFlow, Partition,
+        QueueService, ServiceError,
     };
 
     use super::super::super::{QueueNode, QueueNodeConfig};
@@ -282,7 +282,7 @@ mod suite {
         assert!(rx.try_recv().is_err());
 
         // Complete Flow 1 -> durable Op::Release wakes the parked claim
-        // directly through CreditWaiters (not the 120 ms backup timer).
+        // directly through CreditWaiters (not the backup timer, 2 s in unit tests).
         let before_complete = Instant::now();
         complete_flow(&node, held)?;
         let complete_dur = before_complete.elapsed();
@@ -296,8 +296,8 @@ mod suite {
             parked_at.elapsed()
         );
         assert!(
-            wake_after_complete < Duration::from_millis(80),
-            "expected immediate wakeup after release (complete={complete_dur:?}, wake_after={wake_after_complete:?})"
+            wake_after_complete < Duration::from_secs(1),
+            "expected wakeup well before the backup timer (complete={complete_dur:?}, wake_after={wake_after_complete:?})"
         );
         assert_eq!(credit_waiter_count(&node), 0);
 
@@ -321,24 +321,14 @@ mod suite {
         Ok(())
     }
 
-    #[test]
-    fn concurrent_cold_start_distributes_policy_leases_across_shards() -> TestResult {
-        let dir = TempDir::new("fair-cold-start")?;
-        let node = open_node(&dir, 8)?;
-        set_running_policy(&node, "fair-q", 48, false)?;
-        let ids: Vec<String> = (0..120).map(|i| format!("fair-{i}")).collect();
-        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        create_flows(&node, "fair-q", &id_refs)?;
-
-        // Burst 96 concurrent workers across all 8 shards simultaneously:
-        // single-flight fair-share auto-leasing must spread leases across
-        // shards instead of letting one shard's thundering herd drain all 48.
+    /// Claims 4 per worker at once and counts the Flows taken; only the limit may refuse.
+    fn claim_burst(node: &QueueNode, workers: &[String]) -> TestResult<usize> {
         let (tx, rx) = mpsc::channel();
-        for index in 0..96_usize {
+        for worker in workers {
             let reply_tx = tx.clone();
             QueueService::claim(
-                &node,
-                blocking_claim("fair-q", &format!("fw-{index}"), 4, None, None),
+                node,
+                blocking_claim("fair-q", worker, 4, None, None),
                 Box::new(move |result| {
                     let _sent = reply_tx.send(result);
                 }),
@@ -346,29 +336,59 @@ mod suite {
         }
         drop(tx);
         let mut claimed = 0_usize;
-        for _ in 0..96_usize {
-            if let Ok(flows) = rx.recv_timeout(Duration::from_secs(5))? {
-                claimed = claimed.saturating_add(flows.len());
+        for _ in workers {
+            match rx.recv_timeout(Duration::from_secs(5))? {
+                Ok(flows) => claimed = claimed.saturating_add(flows.len()),
+                Err(error) if super::super::park::is_credit_exhausted(&error) => {}
+                Err(error) => return Err(format!("unexpected claim error {error:?}").into()),
             }
         }
-        assert!(
-            claimed >= 32,
-            "expected broad parallel claims, got {claimed}"
-        );
+        Ok(claimed)
+    }
 
+    #[test]
+    fn cold_start_leases_each_shard_its_fair_share_and_never_over_leases() -> TestResult {
+        let dir = TempDir::new("fair-cold-start")?;
+        let node = open_node(&dir, 8)?;
+        set_running_policy(&node, "fair-q", 48, false)?;
+        let ids: Vec<String> = (0..120).map(|i| format!("fair-{i}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        create_flows(&node, "fair-q", &id_refs)?;
+
+        // One worker per lease shard (routing slot mod 8): each first lease is the fair
+        // share (48 / 8 = 6), so all 8 shards get one in any order. How a herd spreads
+        // depends on timing: it may lease again while credits are free (macOS CI, 12 Dec).
+        let mut leaders: Vec<Option<String>> = vec![None; 8];
+        let mut herd = Vec::new();
+        for name in (0..256).map(|i| format!("fw-{i}")) {
+            let shard = usize::from(Partition::parse(name.as_bytes()).slot()) % 8;
+            if let Some(slot) = leaders.get_mut(shard)
+                && slot.is_none()
+            {
+                *slot = Some(name);
+            } else if herd.len() < 88 {
+                herd.push(name);
+            }
+        }
+        let leaders: Vec<String> = leaders.into_iter().flatten().collect();
+        assert_eq!(leaders.len(), 8);
+        assert_eq!(claim_burst(&node, &leaders)?, 32);
         let list = run_flow(&node, "FLOW.LIMIT.LIST", vec![])?;
         let Term::List(owners) = list else {
             return Err("expected list from FLOW.LIMIT.LIST".into());
         };
         let owner = owners.first().ok_or("missing running limit owner")?;
+        assert_eq!(owner.get(b"free"), Some(&Term::Int(0)));
         let Some(Term::Map(leases)) = owner.get(b"leases") else {
             return Err("missing leases map".into());
         };
-        assert!(
-            leases.len() >= 6,
-            "expected leases across >= 6 of 8 shards, got {}",
-            leases.len()
-        );
+        assert_eq!(leases.len(), 8, "expected one lease per shard");
+        for (_, lease) in leases {
+            let counts = (lease.get(b"in_use"), lease.get(b"available"));
+            assert_eq!(counts, (Some(&Term::Int(6)), Some(&Term::Int(0))));
+        }
+        // A herd of 88 finds the owner drained and 2 cached credits per shard too few.
+        assert_eq!(claim_burst(&node, &herd)?, 0);
         Ok(())
     }
 }
