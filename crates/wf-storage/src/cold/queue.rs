@@ -4,15 +4,18 @@
 //! images' locations, so no shard thread waits on a file.
 
 mod round;
+#[cfg(test)]
+mod tests;
+mod writers;
 
-use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use round::{PendingHolds, append_batch, sync_round, wall_hour};
+use writers::Writers;
 
-use super::{ColdStore, ColdWriter, Location};
+use super::{ColdStore, Location};
 
 /// Maximum time `wf-cold` waits to coalesce additional finished Flows into
 /// one `sync_data` round before flushing (ADR-016).
@@ -173,8 +176,7 @@ impl Drop for ColdQueue {
 
 struct RoundState<'a> {
     store: &'a Arc<ColdStore>,
-    writers: &'a mut BTreeMap<u64, ColdWriter>,
-    max_file_bytes: u64,
+    writers: &'a mut Writers,
     coalesce_bytes: usize,
     holds: &'a mut PendingHolds,
     placed: &'a mut Vec<(Done, Vec<Location>, Option<io::Error>)>,
@@ -183,12 +185,8 @@ struct RoundState<'a> {
 impl RoundState<'_> {
     fn stage(&mut self, batch: QueuedBatch, bytes: &mut usize) {
         *bytes = bytes.saturating_add(batch.byte_len());
-        self.placed.push(append_batch(
-            self.store,
-            (self.writers, self.max_file_bytes),
-            self.holds,
-            batch,
-        ));
+        self.placed
+            .push(append_batch(self.store, self.writers, self.holds, batch));
     }
 
     fn drain_ready(
@@ -250,7 +248,7 @@ fn write_loop(
     receiver: &std::sync::mpsc::Receiver<Message>,
     max_file_bytes: u64,
 ) {
-    let mut writers: BTreeMap<u64, ColdWriter> = BTreeMap::new();
+    let mut writers = Writers::new(max_file_bytes);
     let mut placed: Vec<(Done, Vec<Location>, Option<io::Error>)> = Vec::with_capacity(32);
     let mut holds = PendingHolds::default();
     let mut hour_cache = (wall_hour(), Instant::now());
@@ -259,7 +257,6 @@ fn write_loop(
         let mut round = RoundState {
             store,
             writers: &mut writers,
-            max_file_bytes,
             coalesce_bytes,
             holds: &mut holds,
             placed: &mut placed,
@@ -278,7 +275,5 @@ fn write_loop(
             placed.shrink_to(256);
         }
     }
-    for writer in std::mem::take(&mut writers).into_values() {
-        drop(writer.seal());
-    }
+    writers.seal_all();
 }

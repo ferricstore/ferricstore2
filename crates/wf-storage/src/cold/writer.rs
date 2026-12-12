@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use super::{ColdStore, Location};
 
+#[cfg(test)]
+pub(super) mod fault;
+
 /// Appends images to one cold file.
 pub struct ColdWriter {
     pub(super) store: Arc<ColdStore>,
@@ -17,6 +20,10 @@ pub struct ColdWriter {
     pub(super) dirty: bool,
     /// Whether the directory entry of the file is durable.
     pub(super) named: bool,
+    /// Whether a write or sync failed. A failed write may have stored part
+    /// of its bytes, so `length` no longer names the end of the file, and a
+    /// failed sync may have lost written pages: the file takes no more.
+    pub(super) broken: bool,
 }
 
 impl ColdWriter {
@@ -33,6 +40,12 @@ impl ColdWriter {
             .saturating_add(u64::try_from(self.buffer.len()).unwrap_or(u64::MAX))
     }
 
+    /// Whether a write or sync failed; the writer then only seals.
+    #[must_use]
+    pub(super) const fn is_broken(&self) -> bool {
+        self.broken
+    }
+
     /// Reserves space in the internal staging buffer for upcoming appends.
     pub(super) fn reserve(&mut self, additional: usize) {
         self.buffer.reserve(additional);
@@ -42,8 +55,10 @@ impl ColdWriter {
     /// [`Self::flush`], durable after the next [`Self::sync`].
     ///
     /// # Errors
-    /// The image is larger than a record can hold.
+    /// The image is larger than a record can hold, or an earlier write or
+    /// sync failed.
     pub fn append(&mut self, image: &[u8]) -> io::Result<Location> {
+        self.usable()?;
         let length = u32::try_from(image.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cold image too large"))?;
         let location = Location {
@@ -62,6 +77,7 @@ impl ColdWriter {
     /// records. Large slices write directly to the file without copying into
     /// `self.buffer`.
     pub(super) fn append_preframed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.usable()?;
         if bytes.is_empty() {
             return Ok(());
         }
@@ -69,7 +85,7 @@ impl ColdWriter {
             self.flush()?;
             let added = u64::try_from(bytes.len())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cold batch too large"))?;
-            self.handle.write_all(bytes)?;
+            self.write_out(bytes)?;
             self.length = self.length.saturating_add(added);
             self.dirty = true;
             return Ok(());
@@ -81,12 +97,16 @@ impl ColdWriter {
     /// Writes the buffered images to the file with one call.
     ///
     /// # Errors
-    /// The write failed; the buffered images are kept for the next try.
+    /// The write failed, now or before; the writer takes no more images.
     pub fn flush(&mut self) -> io::Result<()> {
+        self.usable()?;
         if self.buffer.is_empty() {
             return Ok(());
         }
-        self.handle.write_all(&self.buffer)?;
+        let buffer = std::mem::take(&mut self.buffer);
+        let written = self.write_out(&buffer);
+        self.buffer = buffer;
+        written?;
         self.length = self.length();
         self.buffer.clear();
         if self.buffer.capacity() > 16 * 1024 * 1024 {
@@ -99,27 +119,67 @@ impl ColdWriter {
     /// Makes every appended image durable.
     ///
     /// # Errors
-    /// The sync failed; the images may or may not survive a crash.
+    /// A write or sync failed, now or before; the images may or may not
+    /// survive a crash, and the writer takes no more.
     pub fn sync(&mut self) -> io::Result<()> {
         self.flush()?;
         if self.dirty {
-            self.handle.sync_data()?;
+            let synced = self.sync_file();
+            self.broken |= synced.is_err();
+            synced?;
             self.dirty = false;
         }
         if !self.named {
-            File::open(&self.store.directory)?.sync_all()?;
+            let named =
+                File::open(&self.store.directory).and_then(|directory| directory.sync_all());
+            self.broken |= named.is_err();
+            named?;
             self.named = true;
         }
         Ok(())
     }
 
     /// Syncs and closes the file for appends; it is deleted once no stub
-    /// points into it.
+    /// points into it. A broken writer is closed without writing what it
+    /// still holds: no answered image is among it.
     ///
     /// # Errors
-    /// The sync or a deletion failed.
+    /// The sync or a deletion failed; the file is closed either way.
     pub fn seal(mut self) -> io::Result<()> {
-        self.sync()?;
-        self.store.seal(self.file)
+        let synced = if self.broken { Ok(()) } else { self.sync() };
+        let sealed = self.store.seal(self.file);
+        synced.and(sealed)
+    }
+
+    fn usable(&self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("the cold file failed an earlier write"));
+        }
+        Ok(())
+    }
+
+    /// Writes `bytes` at the end of the file; a failure breaks the writer.
+    fn write_out(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let written = self.write_file(bytes);
+        self.broken |= written.is_err();
+        written
+    }
+
+    fn write_file(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(kept) = fault::take_write(&self.store.directory) {
+            self.handle.write_all(bytes.get(..kept).unwrap_or(bytes))?;
+            return Err(io::Error::other("injected partial cold write"));
+        }
+        self.handle.write_all(bytes)
+    }
+
+    /// Makes the file's written bytes durable.
+    fn sync_file(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if fault::take_sync(&self.store.directory) {
+            return Err(io::Error::other("injected cold sync failure"));
+        }
+        self.handle.sync_data()
     }
 }

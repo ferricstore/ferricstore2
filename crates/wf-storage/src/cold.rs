@@ -230,6 +230,7 @@ impl ColdStore {
             buffer: Vec::new(),
             dirty: false,
             named: false,
+            broken: false,
         })
     }
 
