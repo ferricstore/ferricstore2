@@ -13,7 +13,7 @@ use crate::supervision::shard::state::ShardState;
 use crate::supervision::shard::{self, Links, ShardInbox, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
-use super::router::{Router, ShardLink, auto_shard_table};
+use super::router::{Router, ShardLink, auto_shard_table, new_turn_stripes};
 use super::{NodeError, QueueNodeConfig, credit};
 
 /// The threads and router both node modes start: the waiter thread, one
@@ -76,6 +76,7 @@ impl Started {
         let router = Arc::new(Router {
             shards: links,
             shard_count: config.shards,
+            turn_stripes: new_turn_stripes(),
             auto_shard: auto_shard_table(config.shards),
             waiters: waiters.clone(),
             running,

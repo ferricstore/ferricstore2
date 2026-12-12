@@ -1,6 +1,9 @@
 //! The queue fast path's service: creates and completions split by shard
 //! and joined back in request order, and claims (ADR-011, ADR-013).
 
+mod route;
+pub(super) use route::{RoutedItems, route_items_by};
+
 use std::sync::Arc;
 
 use wf_application::commands::flow::fork;
@@ -49,27 +52,18 @@ pub(super) fn send_to(
 pub(super) fn dispatch_outcomes<T>(
     router: &Router,
     total: usize,
-    per_shard: Vec<Vec<(usize, T, Partition)>>,
+    grouped: RoutedItems<T>,
     class: Class,
     reply: OutcomeReply,
     mut wakes: Option<&mut WakeMask>,
     mut build: impl FnMut(Vec<(usize, T, Partition)>, OutcomeDone) -> Request,
 ) {
-    let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
-    if parts == 0 {
-        OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0)));
-        return;
-    }
-    if let Err(error) = router.admit(occupied(&per_shard), class) {
-        OutcomeDone::Direct(reply).fail(error);
-        return;
-    }
-    if parts == 1 {
-        if let Some((index, items)) = per_shard
-            .into_iter()
-            .enumerate()
-            .find(|(_, items)| !items.is_empty())
-        {
+    match grouped {
+        RoutedItems::Empty => OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0))),
+        RoutedItems::Single(index, items) => {
+            if let Err(error) = router.admit(std::iter::once(index), class) {
+                return OutcomeDone::Direct(reply).fail(error);
+            }
             send_to(
                 router,
                 index,
@@ -77,20 +71,28 @@ pub(super) fn dispatch_outcomes<T>(
                 wakes,
             );
         }
-        return;
-    }
-    let gather = Arc::new(OutcomeGather::new(total, parts, reply));
-    for (index, items) in per_shard
-        .into_iter()
-        .enumerate()
-        .filter(|(_, items)| !items.is_empty())
-    {
-        send_to(
-            router,
-            index,
-            build(items, OutcomeDone::Gathered(Arc::clone(&gather))),
-            wakes.as_deref_mut(),
-        );
+        RoutedItems::Multi(per_shard) => {
+            let parts = per_shard.iter().filter(|items| !items.is_empty()).count();
+            if parts == 0 {
+                return OutcomeDone::Direct(reply).deliver(Ok(ShardOutcomes::AllOk(0)));
+            }
+            if let Err(error) = router.admit(occupied(&per_shard), class) {
+                return OutcomeDone::Direct(reply).fail(error);
+            }
+            let gather = Arc::new(OutcomeGather::new(total, parts, reply));
+            for (index, items) in per_shard
+                .into_iter()
+                .enumerate()
+                .filter(|(_, items)| !items.is_empty())
+            {
+                send_to(
+                    router,
+                    index,
+                    build(items, OutcomeDone::Gathered(Arc::clone(&gather))),
+                    wakes.as_deref_mut(),
+                );
+            }
+        }
     }
 }
 

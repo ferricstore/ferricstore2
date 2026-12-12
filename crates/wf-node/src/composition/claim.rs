@@ -27,13 +27,20 @@ mod packed;
 mod phased;
 mod round;
 
-pub(crate) use packed::{start_packed, start_packed_deferred, start_packed_with_credits};
+pub(crate) use packed::{
+    ClaimPlan, continue_packed_short, start_packed, start_packed_routed, start_packed_with_credits,
+};
+pub(crate) use round::blocking_from_ms;
+
+pub(crate) fn phased_applies(router: &Router, request: &ClaimFlows) -> bool {
+    phased::applies(router, request)
+}
 
 /// Most claim rounds in one attempt.
 const MAX_ROUNDS: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Blocking {
+pub(crate) enum Blocking {
     No,
     Until(Instant),
     Forever,
@@ -50,7 +57,7 @@ struct ClaimRun {
     epoch: u64,
     rounds: u8,
     /// Shards known to have nothing more for this attempt.
-    exhausted: Vec<bool>,
+    exhausted: round::Exhausted,
     /// Whether shards reported their next due times in this attempt.
     timed: bool,
     wait_ms: Option<u64>,
@@ -78,13 +85,7 @@ pub(crate) fn start(
     if let Err(error) = router.admit(shards, Class::Other) {
         return reply(Err(error));
     }
-    let blocking = match request.block_ms {
-        None => Blocking::No,
-        Some(0) => Blocking::Forever,
-        Some(ms) => Instant::now()
-            .checked_add(Duration::from_millis(ms))
-            .map_or(Blocking::Forever, Blocking::Until),
-    };
+    let blocking = blocking_from_ms(request.block_ms);
     let run = Box::new(ClaimRun {
         router: Arc::downgrade(router),
         request: Arc::new(request),
@@ -95,7 +96,7 @@ pub(crate) fn start(
         failure: None,
         epoch: 0,
         rounds: 0,
-        exhausted: Vec::new(),
+        exhausted: round::Exhausted::default(),
         timed: false,
         wait_ms: None,
         credits,
@@ -110,7 +111,7 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
     run.rounds = 0;
     run.timed = false;
     run.wait_ms = None;
-    run.exhausted = vec![false; router.shards.len()];
+    run.exhausted.reset(router.shards.len());
     let holders =
         initial.unwrap_or_else(|| router.holders(&run.request, run.partitions.as_deref()));
     if holders.is_empty() {
@@ -125,9 +126,7 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
         return peek(router, run);
     }
     let holders = router.due_first(&run.request, run.partitions.is_some(), holders);
-    let turn = router
-        .claim_turn
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let turn = router.next_claim_turn();
     let shares = first_round_shares(
         run.request.limit,
         &holders,
@@ -210,8 +209,8 @@ fn claimed(
                 true
             }
         };
-        if short && let Some(exhausted) = run.exhausted.get_mut(index) {
-            *exhausted = true;
+        if short {
+            run.exhausted.mark(index);
         }
     }
     run.rounds = run.rounds.saturating_add(1);
@@ -235,7 +234,7 @@ fn peek(router: &Router, run: Box<ClaimRun>) {
     let mut candidates: Vec<usize> = holders
         .iter()
         .copied()
-        .filter(|index| run.exhausted.get(*index) == Some(&false))
+        .filter(|index| !run.exhausted.is_exhausted(*index))
         .collect();
     if candidates.is_empty() && run.blocking != Blocking::No && run.claimed.is_empty() && !run.timed
     {
@@ -273,10 +272,8 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
         .filter_map(|(_, _, peeked)| peeked.wait_ms)
         .min();
     for (index, _, peeked) in parts {
-        if peeked.available == 0
-            && let Some(exhausted) = run.exhausted.get_mut(*index)
-        {
-            *exhausted = true;
+        if peeked.available == 0 {
+            run.exhausted.mark(*index);
         }
     }
     let top = prefers_due(&run.request)
@@ -301,16 +298,14 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
         return settle(&router, run);
     }
     let remaining = run.request.limit.saturating_sub(run.claimed.len());
-    let turn = router
-        .claim_turn
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let turn = router.next_claim_turn();
     let shares = peek_shares(remaining, &counts, turn);
     claim_round(&router, run, shares);
 }
 
 /// Whether a claim takes due Flows, highest priority first, before
 /// expired leases: any claim but one of expired leases only.
-fn prefers_due(request: &ClaimFlows) -> bool {
+pub(crate) fn prefers_due(request: &ClaimFlows) -> bool {
     !request.running_only()
 }
 

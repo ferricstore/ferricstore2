@@ -16,7 +16,7 @@ use super::super::completer::{Finish, ShardOutcomes};
 use super::command::{Logged, RoundLog};
 use super::state::{self, Captured, ShardState};
 use super::{Done, LimitOp, RenewFirst, Request};
-use packed::{complete_packed, create_packed, mutate_packed};
+use packed::{complete_and_claim_packed, complete_packed, create_packed, mutate_packed};
 use role::role_change;
 
 /// Collects sparse errors from `items`, avoiding any allocation on all-OK.
@@ -354,6 +354,7 @@ pub(super) fn handle(
         Request::CompletePacked { data, items, done } => {
             Finish::Outcomes(done, complete_packed(state, now, &data, items, log))
         }
+        Request::CompleteAndClaimPacked(req) => complete_and_claim_packed(state, now, *req, log),
         Request::MutatePacked(req) => {
             let (done, outcomes) = mutate_packed(state, now, *req, log);
             Finish::Outcomes(done, outcomes)

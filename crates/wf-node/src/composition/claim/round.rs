@@ -1,6 +1,58 @@
-//! Shared multi-shard gather state for claim rounds.
+//! Shared multi-shard gather state and zero-alloc exhausted-shard bitset for
+//! claim rounds.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::Blocking;
+
+/// Blocking deadline helper shared between unpacked, packed, and fused claims.
+pub(crate) fn blocking_from_ms(block_ms: Option<u64>) -> Blocking {
+    match block_ms {
+        None => Blocking::No,
+        Some(0) => Blocking::Forever,
+        Some(ms) => Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .map_or(Blocking::Forever, Blocking::Until),
+    }
+}
+
+/// Shards known to have nothing more for this claim attempt: zero heap
+/// allocations for nodes with `<= 64` shards, with `Vec<bool>` overflow above.
+#[derive(Default)]
+pub(super) struct Exhausted {
+    low: u64,
+    high: Vec<bool>,
+}
+
+impl Exhausted {
+    pub(super) fn reset(&mut self, shards: usize) {
+        self.low = 0;
+        self.high.clear();
+        if shards > 64 {
+            self.high.resize(shards.saturating_sub(64), false);
+        }
+    }
+
+    pub(super) fn mark(&mut self, index: usize) {
+        if let Some(bit) = 1_u64.checked_shl(u32::try_from(index).unwrap_or(u32::MAX)) {
+            self.low |= bit;
+        } else if let Some(slot) = self.high.get_mut(index.saturating_sub(64)) {
+            *slot = true;
+        }
+    }
+
+    pub(super) fn is_exhausted(&self, index: usize) -> bool {
+        if let Some(bit) = 1_u64.checked_shl(u32::try_from(index).unwrap_or(u32::MAX)) {
+            (self.low & bit) != 0
+        } else {
+            self.high
+                .get(index.saturating_sub(64))
+                .copied()
+                .unwrap_or(true)
+        }
+    }
+}
 
 /// A shard index, the share it was asked for, and its answer.
 pub(super) type Part<T> = (usize, usize, T);

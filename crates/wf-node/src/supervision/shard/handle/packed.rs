@@ -1,11 +1,12 @@
 //! Packed batch handlers for shard requests (`CreatePacked`, `CompletePacked`,
 //! `MutatePacked`), keeping all-OK hot paths allocation-free.
 
-use super::super::super::completer::ShardOutcomes;
+use super::super::super::completer::{Finish, ShardOutcomes};
 use super::super::command::RoundLog;
 use super::super::state::{PackedMutationSpec, ShardState};
 use super::super::{
-    MutatePackedRequest, PackedCompleteItems, PackedCreateItems, PackedMutationItems,
+    CompleteAndClaimPackedRequest, MutatePackedRequest, PackedCompleteItems, PackedCreateItems,
+    PackedMutationItems,
 };
 use super::collect_outcomes;
 
@@ -105,4 +106,23 @@ pub(super) fn mutate_packed(
         ),
     };
     (req.done, outcomes)
+}
+
+/// Executes a fused ungoverned same-shard `FLOW.COMPLETE_AND_CLAIM`: completes
+/// `req.items` first, then claims up to `req.claim_limit` Flows in the same round.
+pub(super) fn complete_and_claim_packed(
+    state: &mut ShardState,
+    now: u64,
+    req: CompleteAndClaimPackedRequest,
+    log: &mut RoundLog,
+) -> Finish {
+    let outcomes = complete_packed(state, now, &req.data, req.items, log);
+    let claimed = state.claim_packed(
+        now,
+        &req.claim,
+        (req.claim_limit, None),
+        req.claim_partitions.as_deref(),
+        log,
+    );
+    Finish::CompleteAndClaimPacked(req.done, outcomes, claimed)
 }

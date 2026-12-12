@@ -37,6 +37,21 @@ impl WakeMask {
     }
 }
 
+/// Cache-line-isolated per-thread claim-turn counter stripe.
+#[repr(align(64))]
+pub(crate) struct TurnStripe(AtomicUsize);
+
+const TURN_STRIPES: usize = 16;
+
+/// Allocates 16 cache-line-isolated claim-turn stripes seeded `0..16` so
+/// concurrent Tokio workers start on distinct shards without bouncing one
+/// shared atomic cache line.
+pub(crate) fn new_turn_stripes() -> Box<[TurnStripe; TURN_STRIPES]> {
+    Box::new(std::array::from_fn(|index| {
+        TurnStripe(AtomicUsize::new(index))
+    }))
+}
+
 /// Every shard, and the waiter thread. Dropping the last reference closes the
 /// shards' request inboxes.
 #[repr(C)]
@@ -50,6 +65,9 @@ pub(crate) struct Router {
     pub(crate) access: super::access::Access,
     pub(crate) shards: Vec<ShardLink>,
     pub(crate) shard_count: u16,
+    /// Striped cache-line-padded claim-turn counters indexed by caller stack
+    /// region so concurrent worker threads avoid bouncing one atomic line.
+    pub(crate) turn_stripes: Box<[TurnStripe; TURN_STRIPES]>,
     /// Precomputed auto-bucket (`0..=255`) -> shard index table for O(1) routing.
     pub(crate) auto_shard: [u16; 256],
     pub(crate) waiters: Waiters,
@@ -88,6 +106,21 @@ fn refuse(request: Request) {
 }
 
 impl Router {
+    /// Returns the next round-robin claim turn from this thread's cache-line
+    /// stripe (indexed by its 256 KiB stack region) so concurrent Tokio
+    /// workers avoid cross-core atomic contention while any single thread
+    /// rotates deterministically.
+    pub(crate) fn next_claim_turn(&self) -> usize {
+        let stack_anchor = 0_u8;
+        let region = std::ptr::from_ref(&stack_anchor).addr() >> 18;
+        let mixed = region.wrapping_mul(0x9E37_79B9) >> 24;
+        let stripe = mixed & (TURN_STRIPES - 1);
+        self.turn_stripes.get(stripe).map_or_else(
+            || self.claim_turn.fetch_add(1, Ordering::Relaxed),
+            |slot| slot.0.fetch_add(1, Ordering::Relaxed),
+        )
+    }
+
     /// Refuses client requests a member does not lead, and every request
     /// once a lost round stopped the node (ADR-018).
     ///

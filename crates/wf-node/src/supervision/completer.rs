@@ -13,7 +13,7 @@ use wf_application::commands::queue::{
 };
 use wf_storage::log::GroupLog;
 
-use super::shard::Done;
+use super::shard::{CompleteAndClaimDone, Done};
 
 /// One shard's per-item outcomes for a fast-path `Create` or `Complete` batch:
 /// zero allocations when every item succeeded (the 99.99% hot path).
@@ -38,7 +38,7 @@ fn materialize_outcomes(total: usize, errors: Vec<(usize, ServiceError)>) -> Bat
 }
 
 impl ShardOutcomes {
-    fn into_batch_outcomes(self) -> BatchOutcomes {
+    pub(crate) fn into_batch_outcomes(self) -> BatchOutcomes {
         match self {
             Self::AllOk(count) => BatchOutcomes::AllOk(count),
             Self::WithErrors { count, errors } => materialize_outcomes(count, errors),
@@ -157,6 +157,7 @@ pub(crate) enum Finish {
     Outcomes(OutcomeDone, ShardOutcomes),
     Claim(Done<Vec<ClaimedFlow>>, Vec<ClaimedFlow>),
     ClaimPacked(Done<PackedClaimedFlows>, PackedClaimedFlows),
+    CompleteAndClaimPacked(CompleteAndClaimDone, ShardOutcomes, PackedClaimedFlows),
     Flow(Done<Term>, Result<Term, ServiceError>),
     EncodedGet(
         Done<Option<Arc<[u8]>>>,
@@ -176,6 +177,9 @@ impl Finish {
             Self::Outcomes(done, outcomes) => done.deliver(durable.map(|()| outcomes)),
             Self::Claim(done, claimed) => done(durable.map(|()| claimed)),
             Self::ClaimPacked(done, claimed) => done(durable.map(|()| claimed)),
+            Self::CompleteAndClaimPacked(done, outcomes, claimed) => {
+                done(durable.map(|()| (outcomes, claimed)));
+            }
             Self::Flow(done, result) => done(durable.and(result)),
             Self::EncodedGet(done, result) => done(durable.and(result)),
             Self::EncodedQuery(done, result) => done(durable.and(result)),

@@ -425,3 +425,112 @@ fn concurrent_wall_clock_governed_claims_never_regress_spend_timestamp() -> Test
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+fn create_queued(node: &QueueNode, flows: Vec<NewFlow>) -> TestResult<usize> {
+    let created = call(|reply| {
+        node.create(
+            CreateFlows {
+                flow_type: b"jobs".to_vec(),
+                state: b"queued".to_vec(),
+                run_at_ms: None,
+                priority: 0,
+                flows,
+            },
+            reply,
+        );
+    })??;
+    Ok(created.len())
+}
+
+#[test]
+fn fused_complete_and_claim_spills_short_claim_and_parks_when_blocking() -> TestResult {
+    use wf_application::commands::queue::{Partition, shard_for_slot};
+
+    let dir = directory("complete-and-claim-fused-short")?;
+    {
+        let node = Arc::new(open(&dir, 4)?);
+        let p_a = b"p-a".to_vec();
+        let shard_a = shard_for_slot(Partition::parse(&p_a).slot(), 4);
+        let p_b = (0..64)
+            .map(|i| format!("p-other-{i}").into_bytes())
+            .find(|name| shard_for_slot(Partition::parse(name).slot(), 4) != shard_a)
+            .ok_or("no distinct shard partition")?;
+
+        let mut flows: Vec<NewFlow> = (0..3)
+            .map(|i| NewFlow {
+                id: format!("a-{i}").into_bytes(),
+                partition: Some(p_a.clone()),
+                payload: None,
+            })
+            .collect();
+        flows.extend((0..4).map(|i| NewFlow {
+            id: format!("b-{i}").into_bytes(),
+            partition: Some(p_b.clone()),
+            payload: None,
+        }));
+        assert_eq!(create_queued(&node, flows)?, 7);
+
+        let first = call(|reply| node.claim(claim_spec(b"w1", 1, Some(&p_a)), reply))??;
+        assert_eq!(first.len(), 1);
+        let item = first.first().ok_or("missing first")?;
+        let mut spill_req = claim_spec(b"w1", 5, None);
+        spill_req.any_partition = true;
+        let outcome = run_complete_and_claim(
+            &node,
+            pack_completions(
+                Some(&p_a),
+                &[(
+                    item.id.as_slice(),
+                    None,
+                    item.lease_token.as_slice(),
+                    item.fence,
+                )],
+            )?,
+            spill_req,
+        )?;
+        assert_eq!(outcome.completed?, BatchOutcomes::AllOk(1));
+        assert_eq!(outcome.claimed?.len(), 5);
+
+        let mut last_req = claim_spec(b"w1", 2, None);
+        last_req.any_partition = true;
+        let last = call(|reply| node.claim(last_req, reply))??;
+        assert_eq!(last.len(), 1);
+        let last_item = last.first().ok_or("missing last")?;
+        let last_part = last_item.partition.clone();
+        let comp = pack_completions(
+            Some(&last_part),
+            &[(
+                last_item.id.as_slice(),
+                None,
+                last_item.lease_token.as_slice(),
+                last_item.fence,
+            )],
+        )?;
+        let mut blocking_claim = claim_spec(b"w1", 1, Some(&last_part));
+        blocking_claim.block_ms = Some(3_000);
+        let (tx, rx) = mpsc::channel();
+        node.complete_and_claim_packed(
+            comp,
+            blocking_claim,
+            Box::new(move |res| {
+                let _sent = tx.send(res);
+            }),
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        let _woken_create = create_queued(
+            &node,
+            vec![NewFlow {
+                id: b"b-late".to_vec(),
+                partition: Some(last_part),
+                payload: None,
+            }],
+        )?;
+        let woken = rx.recv_timeout(Duration::from_secs(3))??;
+        assert_eq!(woken.completed?, BatchOutcomes::AllOk(1));
+        let claimed_late = woken.claimed?;
+        assert_eq!(claimed_late.len(), 1);
+        assert_eq!(claimed_late.item_id(&claimed_late.items[0]), b"b-late");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

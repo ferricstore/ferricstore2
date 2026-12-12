@@ -38,7 +38,7 @@ use wf_application::commands::queue::{
 };
 use wf_ports::consensus::log::CommittedProposal;
 
-use super::completer::OutcomeDone;
+use super::completer::{OutcomeDone, ShardOutcomes};
 use super::waiters::Waiters;
 use command::Logged;
 use role::Role;
@@ -94,6 +94,21 @@ impl PackedMutationItems {
             Self::Shared(_, items) => items.len(),
         }
     }
+}
+
+/// Completion callback for a fused same-shard `FLOW.COMPLETE_AND_CLAIM`.
+pub(crate) type CompleteAndClaimDone =
+    Box<dyn FnOnce(Result<(ShardOutcomes, PackedClaimedFlows), ServiceError>) + Send>;
+
+/// Boxed payload for [`Request::CompleteAndClaimPacked`], keeping
+/// `size_of::<Request>()` small on the shard inbox.
+pub(crate) struct CompleteAndClaimPackedRequest {
+    pub(crate) data: Arc<[u8]>,
+    pub(crate) items: PackedCompleteItems,
+    pub(crate) claim: Arc<ClaimFlows>,
+    pub(crate) claim_limit: usize,
+    pub(crate) claim_partitions: Option<Arc<[Partition]>>,
+    pub(crate) done: CompleteAndClaimDone,
 }
 
 /// Boxed payload of [`Request::MutatePacked`], keeping `size_of::<Request>()`
@@ -208,6 +223,9 @@ pub(crate) enum Request {
         items: PackedCompleteItems,
         done: OutcomeDone,
     },
+    /// Fused ungoverned same-shard `FLOW.COMPLETE_AND_CLAIM`: completes `items`
+    /// and immediately claims up to `claim_limit` Flows in one shard turn.
+    CompleteAndClaimPacked(Box<CompleteAndClaimPackedRequest>),
     /// Independent compact mutations (`Transition`, `Retry`, `Fail`, `Cancel`)
     /// from a shared packed slab; zero per-item `Term`/`Mutation` allocs.
     MutatePacked(Box<MutatePackedRequest>),
