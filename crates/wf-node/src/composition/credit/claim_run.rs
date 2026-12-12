@@ -1,29 +1,32 @@
 //! Async callback-driven state machine for one governed claim (ADR-014 step 15,
-//! ADR-036):
+//! ADR-036, ADR-037):
 //!
 //! 1. **Spend phase:** approximate limits try the node-local cache synchronously
 //!    (zero shard round-trips on hit), then coalesce concurrent misses through a
-//!    single-flight async chunk spend, falling back to strict spend; strict
-//!    limits send an async spend and, when a policy's running limit auto-leases
-//!    on demand, lease then retry spend.
-//! 2. **Empty-check phase:** on spend refusal, fan out async `Request::Peek`
-//!    across holder shards via [`super::empty::check`].
-//! 3. **Claim phase:** run [`claim::start`] with the spent [`CreditPool`] and
-//!    release any credits no Flow took before forwarding the reply.
+//!    single-flight async chunk spend guarded by [`FetchGuard`], falling back to
+//!    strict spend; strict limits send an async spend and, when a policy's
+//!    running limit auto-leases on demand, lease then retry spend.
+//! 2. **Empty-check & wait phase:** on spend refusal, delegates to
+//!    [`super::park::on_spend_refusal`] which fans out short-circuiting
+//!    `Request::Peek` and parks blocking claims on empty queues or single-slot
+//!    credit exhaustion.
+//! 3. **Claim phase:** delegates to [`super::claim_with_credits`].
 
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::effect::denial::Field;
 use wf_application::commands::flow::governance::limit::{self, Configuration, Fields, Op};
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Reply, ServiceError};
 
-use crate::supervision::shard::state::credit::CreditPool;
-
-use super::super::claim;
 use super::super::router::Router;
-use super::cache::{self, Acquire, FailAction, Fulfilled};
-use super::{Cache, Governed, MAX_CHUNK, configuration, empty, parse_spend, release, send_limit};
+use super::cache::{self, Acquire, FailAction, FetchGuard, Fulfilled};
+use super::park::{self, Blocking, EmptyPark, ParkedGoverned};
+use super::{
+    Cache, Governed, MAX_CHUNK, claim_with_credits, configuration, parse_spend, send_limit,
+    spend_command,
+};
 
 /// Bounded retries when another concurrent worker takes a freshly auto-leased
 /// credit while the limit owner still reports free capacity.
@@ -31,12 +34,50 @@ const MAX_AUTO_LEASE_RETRIES: u8 = 32;
 
 pub(super) struct GovernedRun {
     router: Weak<Router>,
+    cache: Cache,
     request: ClaimFlows,
     pub(super) governed: Governed,
     pub(super) now: u64,
     pub(super) amount: u64,
+    blocking: Blocking,
+    arrival_epoch: u64,
+    credit_epoch: (u64, u64),
     lease_retries: u8,
     reply: Reply<Vec<ClaimedFlow>>,
+}
+
+impl GovernedRun {
+    pub(super) fn upgrade_router(&self) -> Option<Arc<Router>> {
+        self.router.upgrade()
+    }
+
+    pub(super) fn fail(self, error: ServiceError) {
+        (self.reply)(Err(error));
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_unit_test(
+        cache: Cache,
+        request: ClaimFlows,
+        governed: Governed,
+        now: u64,
+        reply: Reply<Vec<ClaimedFlow>>,
+    ) -> Box<Self> {
+        let amount = u64::try_from(request.limit).unwrap_or(1).max(1);
+        Box::new(Self {
+            router: Weak::new(),
+            cache,
+            request,
+            governed,
+            now,
+            amount,
+            blocking: Blocking::No,
+            arrival_epoch: 0,
+            credit_epoch: (0, 0),
+            lease_retries: 0,
+            reply,
+        })
+    }
 }
 
 /// Starts one governed claim asynchronously; `reply` is called once.
@@ -48,27 +89,61 @@ pub(super) fn start(
     wall: u64,
     reply: Reply<Vec<ClaimedFlow>>,
 ) {
+    let blocking = Blocking::from_block_ms(request.block_ms);
+    start_with(router, request, governed, cache, blocking, wall, reply);
+}
+
+/// Starts or retries a governed claim while preserving its original `blocking`
+/// deadline.
+pub(super) fn start_with(
+    router: &Arc<Router>,
+    request: ClaimFlows,
+    governed: Governed,
+    cache: &Cache,
+    blocking: Blocking,
+    wall: u64,
+    reply: Reply<Vec<ClaimedFlow>>,
+) {
+    if blocking.is_expired(Instant::now()) || park::is_cancelled(&request) {
+        return reply(Ok(Vec::new()));
+    }
     let now = request.now_ms.unwrap_or(wall);
     let amount = u64::try_from(request.limit).unwrap_or(u64::MAX).max(1);
+    let arrival_epoch = if blocking == Blocking::No {
+        0
+    } else {
+        router.waiters.epoch_for(&request.flow_type)
+    };
     if !governed.strict {
         let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
         if let Some(ids) = cache::take_hit(cache, &governed.scope, governed.shard_id, wanted, now) {
-            return claim_with_credits(
-                router,
-                request,
-                (governed.scope, governed.shard_id),
-                ids,
-                reply,
-            );
+            let park_ctx = (blocking != Blocking::No).then(|| EmptyPark {
+                cache: Arc::clone(cache),
+                blocking,
+                arrival_epoch,
+            });
+            return claim_with_credits(router, request, governed, ids, park_ctx, reply);
         }
     }
+    let credit_epoch = if blocking == Blocking::Forever && request.limit == 1 {
+        router
+            .running
+            .credit_waiters
+            .epoch(&governed.scope, governed.shard_id)
+    } else {
+        (0, 0)
+    };
     let strict = governed.strict;
     let run = Box::new(GovernedRun {
         router: Arc::downgrade(router),
+        cache: Arc::clone(cache),
         request,
         governed,
         now,
         amount,
+        blocking,
+        arrival_epoch,
+        credit_epoch,
         lease_retries: 0,
         reply,
     });
@@ -77,33 +152,16 @@ pub(super) fn start(
     }
     match cache::acquire(cache, run) {
         Acquire::Hit(run, ids) => claim_from_run(router, *run, ids),
-        Acquire::Fetch(run, chunk) => spend_chunk(router, Arc::clone(cache), run, chunk),
+        Acquire::Fetch(guard, chunk) => spend_chunk(router, guard, chunk),
         Acquire::Direct(run) => spend_strict(router, run),
         Acquire::Queued => {}
     }
 }
 
-fn spend_command(
-    governed: &Governed,
-    amount: u64,
-    (now_ms, ttl): (Option<u64>, u64),
-) -> limit::Command {
-    let fields = Fields {
-        amount,
-        ttl_ms: Some(ttl),
-        now_ms,
-        ..Fields::default()
+fn spend_chunk(router: &Arc<Router>, guard: FetchGuard, chunk: u64) {
+    let Some(run) = guard.run() else {
+        return;
     };
-    limit::Command::internal(
-        Op::Spend,
-        governed.scope.clone(),
-        governed.shard_id,
-        fields,
-        configuration(governed),
-    )
-}
-
-fn spend_chunk(router: &Arc<Router>, cache: Cache, run: Box<GovernedRun>, chunk: u64) {
     let command = spend_command(
         &run.governed,
         chunk,
@@ -114,22 +172,17 @@ fn spend_chunk(router: &Arc<Router>, cache: Cache, run: Box<GovernedRun>, chunk:
         router,
         &scope,
         command,
-        Box::new(move |result| after_chunk_spend(cache, run, chunk, result)),
+        Box::new(move |result| after_chunk_spend(guard, chunk, result)),
     );
 }
 
-fn after_chunk_spend(
-    cache: Cache,
-    run: Box<GovernedRun>,
-    attempt: u64,
-    result: Result<Term, ServiceError>,
-) {
-    let Some(router) = run.router.upgrade() else {
-        let waiters = cache::abort_fetch(&cache, &run.governed.scope, run.governed.shard_id);
-        (run.reply)(Err(ServiceError::Unavailable));
-        for waiter in waiters {
-            (waiter.reply)(Err(ServiceError::Unavailable));
-        }
+fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<Term, ServiceError>) {
+    let Some(router) = guard.run().and_then(GovernedRun::upgrade_router) else {
+        // Dropping `guard` while still armed clears `in_flight` and resolves
+        // the leader and every queued waiter with `ServiceError::Unavailable`.
+        return;
+    };
+    let Some((cache, run)) = guard.disarm() else {
         return;
     };
     match parse_spend(result) {
@@ -142,8 +195,8 @@ fn after_chunk_spend(
             for (ready_run, ready_ids) in ready {
                 claim_from_run(&router, ready_run, ready_ids);
             }
-            if let Some((next_leader, batch)) = next {
-                spend_chunk(&router, cache, next_leader, batch);
+            if let Some((next_guard, batch)) = next {
+                spend_chunk(&router, next_guard, batch);
             }
             for fallback_run in fallback {
                 spend_strict(&router, Box::new(fallback_run));
@@ -151,16 +204,12 @@ fn after_chunk_spend(
         }
         Err(error) => {
             let allow_bisect = matches!(error, ServiceError::Governance(_));
-            match cache::fail_fetch(
-                &cache,
-                &run.governed.scope,
-                run.governed.shard_id,
-                (attempt, run.amount),
-                allow_bisect,
-            ) {
-                FailAction::Retry(smaller) => spend_chunk(&router, cache, run, smaller),
-                FailAction::Fallback(waiters) => {
-                    spend_strict(&router, run);
+            match cache::fail_fetch(&cache, run, attempt, allow_bisect) {
+                FailAction::Retry(retry_guard, smaller) => {
+                    spend_chunk(&router, retry_guard, smaller);
+                }
+                FailAction::Fallback(leader, waiters) => {
+                    spend_strict(&router, leader);
                     for waiter in waiters {
                         spend_strict(&router, Box::new(waiter));
                     }
@@ -191,18 +240,14 @@ fn after_strict_spend(run: Box<GovernedRun>, result: Result<Term, ServiceError>)
     };
     match parse_spend(result) {
         Ok((ids, _)) => claim_from_run(&router, *run, ids),
-        Err(error) if run.governed.auto.is_none() => {
-            let GovernedRun { request, reply, .. } = *run;
-            empty::check(&router, request, error, reply);
-        }
+        Err(error) if run.governed.auto.is_none() => handle_spend_refusal(&router, run, error),
         Err(_) => auto_lease(&router, run),
     }
 }
 
 fn auto_lease(router: &Arc<Router>, run: Box<GovernedRun>) {
     let Some(auto) = &run.governed.auto else {
-        let GovernedRun { request, reply, .. } = *run;
-        return empty::check(router, request, ServiceError::Unavailable, reply);
+        return handle_spend_refusal(router, run, ServiceError::Unavailable);
     };
     let fields = Fields {
         amount: run.amount.max(auto.lease_size).clamp(1, MAX_CHUNK),
@@ -233,10 +278,7 @@ fn after_auto_lease(run: Box<GovernedRun>, result: Result<Term, ServiceError>) {
     };
     match result {
         Ok(_) => spend_after_lease(&router, run),
-        Err(error) => {
-            let GovernedRun { request, reply, .. } = *run;
-            empty::check(&router, request, error, reply);
-        }
+        Err(error) => handle_spend_refusal(&router, run, error),
     }
 }
 
@@ -279,54 +321,56 @@ fn after_retry_spend(mut run: Box<GovernedRun>, result: Result<Term, ServiceErro
             run.lease_retries = run.lease_retries.saturating_add(1);
             auto_lease(&router, run);
         }
-        Err(error) => {
-            let GovernedRun { request, reply, .. } = *run;
-            empty::check(&router, request, error, reply);
-        }
+        Err(error) => handle_spend_refusal(&router, run, error),
     }
+}
+
+fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: ServiceError) {
+    let GovernedRun {
+        router: weak_router,
+        cache,
+        request,
+        governed,
+        blocking,
+        arrival_epoch,
+        credit_epoch,
+        reply,
+        ..
+    } = *run;
+    let scope = governed.scope.clone();
+    let shard_id = governed.shard_id;
+    let explicit = request.governance.given.then_some(governed);
+    let task = ParkedGoverned {
+        router: weak_router,
+        cache,
+        request,
+        governed: explicit,
+        blocking,
+        reply,
+    };
+    park::on_spend_refusal(
+        router,
+        task,
+        (scope, shard_id),
+        (arrival_epoch, credit_epoch),
+        error,
+    );
 }
 
 fn claim_from_run(router: &Arc<Router>, run: GovernedRun, ids: Vec<Vec<u8>>) {
     let GovernedRun {
+        cache,
         request,
         governed,
+        blocking,
+        arrival_epoch,
         reply,
         ..
     } = run;
-    claim_with_credits(
-        router,
-        request,
-        (governed.scope, governed.shard_id),
-        ids,
-        reply,
-    );
-}
-
-fn claim_with_credits(
-    router: &Arc<Router>,
-    mut request: ClaimFlows,
-    (scope, shard_id): (Vec<u8>, u64),
-    ids: Vec<Vec<u8>>,
-    reply: Reply<Vec<ClaimedFlow>>,
-) {
-    let release_now = request.now_ms;
-    request.limit = request.limit.min(ids.len());
-    request.block_ms = None;
-    let pool = Arc::new(CreditPool::new(scope.clone(), shard_id, ids));
-    let release_pool = Arc::clone(&pool);
-    let weak_router = Arc::downgrade(router);
-    claim::start(
-        router,
-        request,
-        Some(pool),
-        Box::new(move |claimed| {
-            let left = release_pool.left();
-            if !left.is_empty()
-                && let Some(router) = weak_router.upgrade()
-            {
-                release(&router, (&scope, shard_id), &left, release_now);
-            }
-            reply(claimed);
-        }),
-    );
+    let park_ctx = (blocking != Blocking::No).then_some(EmptyPark {
+        cache,
+        blocking,
+        arrival_epoch,
+    });
+    claim_with_credits(router, request, governed, ids, park_ctx, reply);
 }

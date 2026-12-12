@@ -1,0 +1,284 @@
+//! Event-driven registry of single-slot governed claims waiting for durable
+//! credit releases (`Op::Release`), embedded inside [`super::running::Running`].
+//!
+//! Each parked claim shares a single-fire [`CreditGate`] between this table
+//! (woken immediately when `Op::Release` completes durably) and a companion
+//! backup timer in `Router::waiters` (handling cancellation, shutdown, and
+//! 120 ms lease-TTL/cross-shard fallback) with zero additional OS threads.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use wf_application::commands::queue::Cancellation;
+
+use crate::supervision::waiters::Wake;
+
+use super::park::ParkedGoverned;
+
+/// Number of release-epoch buckets (power of two).
+const RELEASE_EPOCH_BUCKETS: usize = 64;
+const RELEASE_EPOCH_MASK: u64 = 63;
+
+/// Dual-trigger single-fire gate shared between [`CreditWaiters`] and the
+/// companion backup timer parked in `Router::waiters`.
+pub(super) struct CreditGate {
+    task: Mutex<Option<ParkedGoverned>>,
+}
+
+impl CreditGate {
+    fn new(task: ParkedGoverned) -> Arc<Self> {
+        Arc::new(Self {
+            task: Mutex::new(Some(task)),
+        })
+    }
+
+    pub(super) fn is_live(&self) -> bool {
+        self.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(super) fn take(&self) -> Option<ParkedGoverned> {
+        self.task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+struct CreditWaiter {
+    gate: Arc<CreditGate>,
+    cancellation: Option<Cancellation>,
+}
+
+impl CreditWaiter {
+    fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+    }
+}
+
+#[derive(Default)]
+struct WaiterTable {
+    next_id: u64,
+    by_scope: HashMap<Vec<u8>, HashMap<u64, BTreeMap<u64, CreditWaiter>>>,
+}
+
+pub(super) enum ParkOutcome {
+    RetryNow(Box<ParkedGoverned>),
+    Parked { id: u64, gate: Arc<CreditGate> },
+}
+
+/// Per-scope, per-shard FIFO registry of credit-exhausted governed claims.
+pub(crate) struct CreditWaiters {
+    shard_epochs: [AtomicU64; RELEASE_EPOCH_BUCKETS],
+    scope_free_epochs: [AtomicU64; RELEASE_EPOCH_BUCKETS],
+    table: Mutex<WaiterTable>,
+    #[cfg(test)]
+    woken_by_release: AtomicU64,
+}
+
+impl Default for CreditWaiters {
+    fn default() -> Self {
+        Self {
+            shard_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            scope_free_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            table: Mutex::new(WaiterTable::default()),
+            #[cfg(test)]
+            woken_by_release: AtomicU64::new(0),
+        }
+    }
+}
+
+fn fnv_mix(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash.wrapping_shr(30);
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash.wrapping_shr(27);
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ hash.wrapping_shr(31)
+}
+
+fn scope_bucket(scope: &[u8]) -> usize {
+    let hash = fnv_mix(0xcbf2_9ce4_8422_2325_u64, scope);
+    usize::try_from(hash & RELEASE_EPOCH_MASK).unwrap_or(0)
+}
+
+fn shard_bucket(scope: &[u8], shard_id: u64) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in scope {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let hash = fnv_mix(hash, &shard_id.to_le_bytes());
+    usize::try_from(hash & RELEASE_EPOCH_MASK).unwrap_or(0)
+}
+
+fn drain_queue(
+    queue: &mut BTreeMap<u64, CreditWaiter>,
+    budget: &mut usize,
+    out: &mut Vec<(ParkedGoverned, Wake)>,
+) {
+    while *budget > 0 {
+        let Some((_, waiter)) = queue.pop_first() else {
+            break;
+        };
+        if waiter.is_cancelled() {
+            if let Some(task) = waiter.gate.take() {
+                out.push((task, Wake::Cancelled));
+            }
+            continue;
+        }
+        if let Some(task) = waiter.gate.take() {
+            *budget = budget.saturating_sub(1);
+            out.push((task, Wake::Retry));
+        }
+    }
+}
+
+fn wake_scope_waiters(
+    table: &mut WaiterTable,
+    scope: &[u8],
+    shard_id: u64,
+    released_count: usize,
+    free: usize,
+    out: &mut Vec<(ParkedGoverned, Wake)>,
+) {
+    let Some(shards) = table.by_scope.get_mut(scope) else {
+        return;
+    };
+    let mut budget = released_count;
+    if let Some(queue) = shards.get_mut(&shard_id) {
+        drain_queue(queue, &mut budget, out);
+        if queue.is_empty() {
+            shards.remove(&shard_id);
+        }
+    }
+    let mut free_budget = free;
+    if free_budget > 0 {
+        shards.retain(|_, queue| {
+            drain_queue(queue, &mut free_budget, out);
+            !queue.is_empty()
+        });
+    }
+    if shards.is_empty() {
+        table.by_scope.remove(scope);
+    }
+}
+
+impl CreditWaiters {
+    /// Captures the current release epoch pair for `(scope, shard_id)` before
+    /// sending a spend so any release landing before [`Self::park`] is never
+    /// missed.
+    pub(super) fn epoch(&self, scope: &[u8], shard_id: u64) -> (u64, u64) {
+        let shard = self
+            .shard_epochs
+            .get(shard_bucket(scope, shard_id))
+            .map_or(0, |slot| slot.load(Ordering::Acquire));
+        let free = self
+            .scope_free_epochs
+            .get(scope_bucket(scope))
+            .map_or(0, |slot| slot.load(Ordering::Acquire));
+        (shard, free)
+    }
+
+    pub(super) fn park(
+        &self,
+        scope: &[u8],
+        shard_id: u64,
+        seen_epoch: (u64, u64),
+        cancellation: Option<Cancellation>,
+        task: ParkedGoverned,
+    ) -> ParkOutcome {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.epoch(scope, shard_id) != seen_epoch {
+            return ParkOutcome::RetryNow(Box::new(task));
+        }
+        let id = table.next_id;
+        table.next_id = table.next_id.saturating_add(1);
+        let gate = CreditGate::new(task);
+        let waiter = CreditWaiter {
+            gate: Arc::clone(&gate),
+            cancellation,
+        };
+        table
+            .by_scope
+            .entry(scope.to_vec())
+            .or_default()
+            .entry(shard_id)
+            .or_default()
+            .insert(id, waiter);
+        ParkOutcome::Parked { id, gate }
+    }
+
+    pub(super) fn remove(&self, scope: &[u8], shard_id: u64, id: u64) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(shards) = table.by_scope.get_mut(scope) else {
+            return;
+        };
+        if let Some(queue) = shards.get_mut(&shard_id) {
+            queue.remove(&id);
+            if queue.is_empty() {
+                shards.remove(&shard_id);
+            }
+        }
+        if shards.is_empty() {
+            table.by_scope.remove(scope);
+        }
+    }
+
+    /// Wakes up to `released_count` live waiters parked on `(scope, shard_id)`
+    /// in FIFO order, plus up to `free` waiters on sibling shards when global
+    /// free credits are available on `scope`.
+    pub(super) fn released(&self, scope: &[u8], shard_id: u64, released_count: usize, free: usize) {
+        let mut woken = Vec::new();
+        {
+            let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = self.shard_epochs.get(shard_bucket(scope, shard_id)) {
+                slot.fetch_add(1, Ordering::Release);
+            }
+            if free > 0
+                && let Some(slot) = self.scope_free_epochs.get(scope_bucket(scope))
+            {
+                slot.fetch_add(1, Ordering::Release);
+            }
+            wake_scope_waiters(
+                &mut table,
+                scope,
+                shard_id,
+                released_count,
+                free,
+                &mut woken,
+            );
+        }
+        for (task, wake) in woken {
+            #[cfg(test)]
+            if wake == Wake::Retry {
+                self.woken_by_release.fetch_add(1, Ordering::Relaxed);
+            }
+            task.resume(wake);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        table
+            .by_scope
+            .values()
+            .flat_map(HashMap::values)
+            .map(BTreeMap::len)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn woken_by_release(&self) -> u64 {
+        self.woken_by_release.load(Ordering::Relaxed)
+    }
+}

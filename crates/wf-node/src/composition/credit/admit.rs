@@ -11,16 +11,7 @@ use wf_application::commands::queue::{
 use super::super::QueueNode;
 use super::super::claim;
 use super::super::router::Router;
-use super::{Governed, claim_run, running};
-use crate::supervision::scheduler::Job;
-
-fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(0)
-}
+use super::{Governed, claim_run, running, wall_ms};
 
 fn pack_reply(reply: Reply<PackedClaimedFlows>) -> Reply<Vec<ClaimedFlow>> {
     Box::new(move |result| {
@@ -33,7 +24,6 @@ fn pack_reply(reply: Reply<PackedClaimedFlows>) -> Reply<Vec<ClaimedFlow>> {
 pub(in crate::composition) fn governed_claim_packed_with(
     router: &Arc<Router>,
     cache: &super::Cache,
-    _schedule_jobs: Option<&std::sync::mpsc::Sender<Job>>,
     request: ClaimFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
@@ -103,13 +93,7 @@ impl QueueNode {
         request: ClaimFlows,
         reply: Reply<PackedClaimedFlows>,
     ) {
-        governed_claim_packed_with(
-            router,
-            &self.credit_cache,
-            self.schedule_jobs.as_ref(),
-            request,
-            reply,
-        );
+        governed_claim_packed_with(router, &self.credit_cache, request, reply);
     }
 
     /// Runs a claim naming a limit asynchronously, after checking its options

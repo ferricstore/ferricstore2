@@ -18,20 +18,28 @@ use std::sync::{Arc, OnceLock, Weak};
 use wf_application::commands::flow::governance::Command as GovernanceCommand;
 use wf_application::commands::flow::governance::limit::{self, Configuration, Fields, Op};
 use wf_application::commands::flow::{FlowCommand, Term};
-use wf_application::commands::queue::{Partition, ServiceError};
+use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition, Reply, ServiceError};
 
+use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::shard::{Done, Releases, Request};
 
+use super::claim;
 use super::router::Router;
 
 mod admit;
 mod cache;
+#[cfg(test)]
+mod cache_tests;
 mod claim_run;
 mod empty;
+mod park;
 mod renew;
 pub(crate) mod running;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wait_tests;
+mod waiters;
 
 pub(in crate::composition) use admit::governed_claim_packed_with;
 pub(crate) use cache::Cache;
@@ -51,11 +59,21 @@ pub(crate) struct Governed {
     pub(crate) auto: Option<AutoLease>,
 }
 
-/// A policy running limit's lease: its size, limit and configuration.
+/// A policy running limit's lease: its size, limit, cluster shard count, and
+/// configuration.
 pub(crate) struct AutoLease {
     pub(crate) lease_size: u64,
     pub(crate) limit: u64,
+    pub(crate) shards: u64,
     pub(crate) config_version: Option<u64>,
+}
+
+pub(super) fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 pub(super) fn send_limit(router: &Router, scope: &[u8], command: limit::Command, done: Done<Term>) {
@@ -83,6 +101,80 @@ pub(super) fn configuration(governed: &Governed) -> Configuration {
         })
 }
 
+pub(super) fn spend_command(
+    governed: &Governed,
+    amount: u64,
+    (now_ms, ttl): (Option<u64>, u64),
+) -> limit::Command {
+    let fields = Fields {
+        amount,
+        ttl_ms: Some(ttl),
+        now_ms,
+        ..Fields::default()
+    };
+    limit::Command::internal(
+        Op::Spend,
+        governed.scope.clone(),
+        governed.shard_id,
+        fields,
+        configuration(governed),
+    )
+}
+
+/// Runs [`claim::start`] with `ids`, releases any credits no Flow took, and
+/// parks blocking empty claims via [`park::park_after_empty_claim`].
+fn claim_with_credits(
+    router: &Arc<Router>,
+    mut request: ClaimFlows,
+    governed: Governed,
+    ids: Vec<Vec<u8>>,
+    park_ctx: Option<park::EmptyPark>,
+    reply: Reply<Vec<ClaimedFlow>>,
+) {
+    let scope = governed.scope.clone();
+    let shard_id = governed.shard_id;
+    let release_now = request.now_ms;
+    let parked_orig = park_ctx.map(|ctx| {
+        let explicit = request.governance.given.then_some(governed);
+        (ctx, request.clone(), explicit)
+    });
+    request.limit = request.limit.min(ids.len());
+    request.block_ms = None;
+    let pool = Arc::new(CreditPool::new(scope.clone(), shard_id, ids));
+    let release_pool = Arc::clone(&pool);
+    let weak_router = Arc::downgrade(router);
+    claim::start(
+        router,
+        request,
+        Some(pool),
+        Box::new(move |claimed| {
+            let left = release_pool.left();
+            if !left.is_empty()
+                && let Some(router) = weak_router.upgrade()
+            {
+                release(&router, (&scope, shard_id), &left, release_now);
+            }
+            if let Some((ctx, orig_request, explicit)) = parked_orig
+                && matches!(&claimed, Ok(flows) if flows.is_empty())
+            {
+                let Some(router) = weak_router.upgrade() else {
+                    return reply(Err(ServiceError::Unavailable));
+                };
+                let task = park::ParkedGoverned {
+                    router: weak_router,
+                    cache: ctx.cache,
+                    request: orig_request,
+                    governed: explicit,
+                    blocking: ctx.blocking,
+                    reply,
+                };
+                return park::park_after_empty_claim(&router, task, ctx.arrival_epoch);
+            }
+            reply(claimed);
+        }),
+    );
+}
+
 /// Decodes a `FLOW.LIMIT.SPEND` reply into reservation ids and lease expiry.
 pub(super) fn parse_spend(
     reply: Result<Term, ServiceError>,
@@ -108,16 +200,25 @@ pub(super) fn parse_spend(
     Ok((ids, expires))
 }
 
-/// Releases credits on the limit's lease, without waiting.
+fn owner_free(reply: &Term) -> usize {
+    match reply.get(b"free") {
+        Some(Term::Int(free)) => usize::try_from(*free).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Releases credits on the limit's lease and wakes matching credit waiters
+/// once each release batch completes durably.
 pub(super) fn release(
-    router: &Router,
+    router: &Arc<Router>,
     (scope, shard_id): (&[u8], u64),
     ids: &[Vec<u8>],
     now: Option<u64>,
 ) {
     for batch in ids.chunks(usize::try_from(MAX_CHUNK).unwrap_or(1)) {
+        let count = batch.len();
         let fields = Fields {
-            amount: u64::try_from(batch.len()).unwrap_or(0),
+            amount: u64::try_from(count).unwrap_or(0),
             now_ms: now,
             ids: batch.to_vec(),
             ..Fields::default()
@@ -129,7 +230,24 @@ pub(super) fn release(
             fields,
             Configuration::default(),
         );
-        send_limit(router, scope, command, Box::new(|_| {}));
+        let weak_router = Arc::downgrade(router);
+        let notify_scope = scope.to_vec();
+        send_limit(
+            router,
+            scope,
+            command,
+            Box::new(move |result| {
+                if let Ok(owner_view) = result
+                    && let Some(router) = weak_router.upgrade()
+                {
+                    let free = owner_free(&owner_view);
+                    router
+                        .running
+                        .credit_waiters
+                        .released(&notify_scope, shard_id, count, free);
+                }
+            }),
+        );
     }
 }
 

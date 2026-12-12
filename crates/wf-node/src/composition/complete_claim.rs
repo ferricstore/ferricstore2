@@ -264,13 +264,11 @@ impl QueueNode {
     ) {
         let router = Arc::clone(router);
         let cache = Arc::clone(&self.credit_cache);
-        let jobs = self.schedule_jobs.clone();
         let complete_reply: Reply<wf_application::commands::queue::BatchOutcomes> =
             Box::new(move |completed| {
                 super::credit::governed_claim_packed_with(
                     &router,
                     &cache,
-                    jobs.as_ref(),
                     claim,
                     Box::new(move |claimed| {
                         reply(Ok(CompleteAndClaimOutcome { completed, claimed }));

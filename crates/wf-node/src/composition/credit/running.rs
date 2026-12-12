@@ -24,11 +24,13 @@ pub(crate) struct RunningPolicy {
 }
 
 /// Every type's running-limit rules, guarded by an atomic fast-path flag so
-/// ungoverned claims never touch the global `RwLock`.
+/// ungoverned claims never touch the global `RwLock`, plus the event-driven
+/// credit-release waiter table for exhausted governed claims.
 #[derive(Default)]
 pub(crate) struct Running {
     has_rules: AtomicBool,
     policies: RwLock<HashMap<Vec<u8>, RunningPolicy>>,
+    pub(crate) credit_waiters: super::waiters::CreditWaiters,
 }
 
 /// A policy's running-limit rules, if any state has one.
@@ -127,13 +129,15 @@ pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -
     // Elixir hashes the worker with `phash2`; this node with its routing
     // slot, so the lease shard id may differ.
     let slot = usize::from(Partition::parse(&request.worker).slot());
+    let shard_count = shards.max(1);
     Some(Governed {
         scope,
-        shard_id: u64::try_from(slot.checked_rem(shards.max(1)).unwrap_or(0)).unwrap_or(0),
+        shard_id: u64::try_from(slot.checked_rem(shard_count).unwrap_or(0)).unwrap_or(0),
         strict,
         auto: Some(AutoLease {
             lease_size,
             limit,
+            shards: u64::try_from(shard_count).unwrap_or(1),
             config_version,
         }),
     })

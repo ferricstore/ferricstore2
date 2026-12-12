@@ -5,8 +5,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::MAX_CHUNK;
+use wf_application::commands::queue::ServiceError;
+
 use super::claim_run::GovernedRun;
+use super::{Governed, MAX_CHUNK};
 
 /// Per-scope, per-shard cache entries and single-flight refill waiters.
 #[derive(Default)]
@@ -25,10 +27,53 @@ struct Slot {
     waiters: VecDeque<GovernedRun>,
 }
 
+/// Drop guard for an active single-flight chunk refill (`in_flight == true`).
+///
+/// Disarm at the start of the spend callback via [`Self::disarm`]. If dropped
+/// while still armed (for example when a shard drops the callback without
+/// invoking it), clears `in_flight` and answers the leader plus every queued
+/// waiter with [`ServiceError::Unavailable`] so `(scope, shard_id)` can never
+/// wedge forever.
+pub(super) struct FetchGuard {
+    cache: Cache,
+    run: Option<Box<GovernedRun>>,
+}
+
+impl FetchGuard {
+    pub(super) fn new(cache: Cache, run: Box<GovernedRun>) -> Self {
+        Self {
+            cache,
+            run: Some(run),
+        }
+    }
+
+    pub(super) fn run(&self) -> Option<&GovernedRun> {
+        self.run.as_deref()
+    }
+
+    pub(super) fn disarm(mut self) -> Option<(Cache, Box<GovernedRun>)> {
+        let run = self.run.take()?;
+        Some((Arc::clone(&self.cache), run))
+    }
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        let waiters = abort_fetch(&self.cache, &run.governed.scope, run.governed.shard_id);
+        run.fail(ServiceError::Unavailable);
+        for waiter in waiters {
+            waiter.fail(ServiceError::Unavailable);
+        }
+    }
+}
+
 /// Outcome of trying to obtain cached credits or claim the single-flight slot.
 pub(super) enum Acquire {
     Hit(Box<GovernedRun>, Vec<Vec<u8>>),
-    Fetch(Box<GovernedRun>, u64),
+    Fetch(FetchGuard, u64),
     Direct(Box<GovernedRun>),
     Queued,
 }
@@ -36,28 +81,43 @@ pub(super) enum Acquire {
 /// Work released when an in-flight chunk spend succeeds.
 pub(super) struct Fulfilled {
     pub(super) ready: Vec<(GovernedRun, Vec<Vec<u8>>)>,
-    pub(super) next: Option<(Box<GovernedRun>, u64)>,
+    pub(super) next: Option<(FetchGuard, u64)>,
     pub(super) fallback: Vec<GovernedRun>,
 }
 
 /// Next step when an in-flight chunk spend fails.
 pub(super) enum FailAction {
-    Retry(u64),
-    Fallback(Vec<GovernedRun>),
+    Retry(FetchGuard, u64),
+    Fallback(Box<GovernedRun>, Vec<GovernedRun>),
 }
 
-fn chunk_for_single(amount: u64) -> u64 {
-    amount.saturating_mul(4).min(MAX_CHUNK).max(amount)
+/// Caps cache refill chunks for policy running limits to each shard's fair
+/// share (`limit / shards`, at least `amount`) so one busy shard cannot hoard
+/// a small global limit while sibling shards starve.
+fn chunk_cap(governed: &Governed, amount: u64) -> u64 {
+    match &governed.auto {
+        Some(auto) => {
+            let fair_share = auto.limit.checked_div(auto.shards.max(1)).unwrap_or(1);
+            fair_share.min(MAX_CHUNK).max(amount)
+        }
+        None => MAX_CHUNK.max(amount),
+    }
+}
+
+fn chunk_for_single(governed: &Governed, amount: u64) -> u64 {
+    let cap = chunk_cap(governed, amount);
+    amount.saturating_mul(4).min(cap).max(amount)
 }
 
 fn batch_for_waiters(leader: &GovernedRun, rest: &VecDeque<GovernedRun>) -> u64 {
     if rest.is_empty() {
-        return chunk_for_single(leader.amount);
+        return chunk_for_single(&leader.governed, leader.amount);
     }
+    let cap = chunk_cap(&leader.governed, leader.amount);
     let total = rest.iter().fold(leader.amount, |sum, waiter| {
         sum.saturating_add(waiter.amount)
     });
-    total.min(MAX_CHUNK).max(leader.amount)
+    total.min(cap).max(leader.amount)
 }
 
 /// Fast-path lookup avoiding `GovernedRun` allocation on a cache hit.
@@ -105,7 +165,7 @@ pub(super) fn acquire(cache: &Cache, run: Box<GovernedRun>) -> Acquire {
             return Acquire::Queued;
         }
     }
-    let chunk = chunk_for_single(run.amount);
+    let chunk = chunk_for_single(&run.governed, run.amount);
     if chunk <= run.amount {
         return Acquire::Direct(run);
     }
@@ -116,7 +176,7 @@ pub(super) fn acquire(cache: &Cache, run: Box<GovernedRun>) -> Acquire {
         .entry(run.governed.shard_id)
         .or_default();
     slot.in_flight = true;
-    Acquire::Fetch(run, chunk)
+    Acquire::Fetch(FetchGuard::new(Arc::clone(cache), run), chunk)
 }
 
 fn stash_into(slot: &mut Slot, expires: u64, now: u64, ids: Vec<Vec<u8>>) {
@@ -187,7 +247,10 @@ pub(super) fn complete_fetch(
         slot.in_flight = true;
         return Fulfilled {
             ready,
-            next: Some((Box::new(next_leader), batch)),
+            next: Some((
+                FetchGuard::new(Arc::clone(cache), Box::new(next_leader)),
+                batch,
+            )),
             fallback: Vec::new(),
         };
     }
@@ -205,27 +268,29 @@ pub(super) fn complete_fetch(
 /// the refusal indicates partial capacity, otherwise releases waiters to strict spend.
 pub(super) fn fail_fetch(
     cache: &Cache,
-    scope: &[u8],
-    shard_id: u64,
-    (attempt, min_amount): (u64, u64),
+    run: Box<GovernedRun>,
+    attempt: u64,
     allow_bisect: bool,
 ) -> FailAction {
     let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(slot) = state
         .scopes
-        .get_mut(scope)
-        .and_then(|shards| shards.get_mut(&shard_id))
+        .get_mut(&run.governed.scope)
+        .and_then(|shards| shards.get_mut(&run.governed.shard_id))
     else {
-        return FailAction::Fallback(Vec::new());
+        return FailAction::Fallback(run, Vec::new());
     };
     if allow_bisect && !slot.waiters.is_empty() {
         let half = attempt.checked_div(2).unwrap_or(0);
-        if half > min_amount {
-            return FailAction::Retry(half);
+        if half > run.amount {
+            drop(state);
+            return FailAction::Retry(FetchGuard::new(Arc::clone(cache), run), half);
         }
     }
     slot.in_flight = false;
-    FailAction::Fallback(slot.waiters.drain(..).collect())
+    let waiters = slot.waiters.drain(..).collect();
+    drop(state);
+    FailAction::Fallback(run, waiters)
 }
 
 /// Clears `in_flight` and drains queued waiters when the router has stopped.
