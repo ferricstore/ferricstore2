@@ -33,16 +33,14 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
     frames: &mut FrameReader<R>,
     budget: &ConnBudget,
     idle: Duration,
-    auth_watch: Option<&mut watch::Receiver<u64>>,
 ) -> TestResult<(u64, Vec<u8>, bool)> {
     let mut closed = Box::pin(std::future::pending::<()>());
     let header = frames
         .read_header(
             (idle, Duration::from_secs(5)),
-            budget,
-            &mut || true,
+            (budget, false),
+            (&mut || true, &mut || {}),
             &mut closed,
-            auth_watch,
         )
         .await
         .ok_or("unexpected EOF reading header")?;
@@ -65,7 +63,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
     runtime.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
         let budget = make_budget();
-        let mut frames = FrameReader::new(server);
+        let mut frames = FrameReader::new(server, None);
         assert_eq!(IDLE_READ_BUF_BYTES, 512);
         assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
         assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
@@ -74,7 +72,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         let small = vec![b'c'; 32];
         client.write_all(&encode_request_frame(1, &small)?).await?;
         let (got_id, got_body, is_scratch) =
-            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         assert_eq!(got_id, 1);
         assert_eq!(got_body, small);
         assert!(!is_scratch);
@@ -87,7 +85,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
             .write_all(&encode_request_frame(2, &step_body)?)
             .await?;
         let (got_id, got_body, is_scratch) =
-            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         assert_eq!(got_id, 2);
         assert_eq!(got_body, step_body);
         assert!(!is_scratch);
@@ -104,7 +102,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         let mut max_seen = frames.buf.len();
         for id in 3_u64..=202 {
             let (got_id, got_body, is_scratch) =
-                read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+                read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
             assert_eq!(got_id, id);
             assert_eq!(got_body, payload);
             assert!(!is_scratch);
@@ -113,7 +111,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         assert_eq!(max_seen, MAX_READ_BUF_BYTES);
         assert_eq!(frames.buf.len(), MAX_READ_BUF_BYTES);
 
-        // Parking idle releases the grown buffer back to 512 B before awaiting.
+        // Parking idle past IDLE_SHRINK_DELAY releases the grown buffer back to 512 B.
         let trailing = encode_request_frame(203, b"small")?;
         let writer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -121,7 +119,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
             Ok::<_, std::io::Error>(client)
         });
         let (got_id, got_body, _) =
-            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         let _client = writer.await??;
         assert_eq!(got_id, 203);
         assert_eq!(got_body, b"small");
@@ -139,13 +137,13 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
     runtime.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
         let budget = make_budget();
-        let mut frames = FrameReader::new(server);
+        let mut frames = FrameReader::new(server, None);
 
         // Medium frame (20 KiB: > 512 B and <= 64 KiB) grows buf to 32 KiB without scratch.
         let medium = vec![0xAB_u8; 20 * 1024];
         client.write_all(&encode_request_frame(1, &medium)?).await?;
         let (id, body, is_scratch) =
-            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         assert_eq!(id, 1);
         assert_eq!(body, medium);
         assert!(!is_scratch);
@@ -162,14 +160,13 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
             Ok::<_, std::io::Error>(client)
         });
         let (id, body, is_scratch) =
-            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         assert_eq!(id, 2);
         assert_eq!(body, large);
         assert!(is_scratch);
         assert!(frames.scratch.capacity() >= 100 * 1024);
 
-        let (id, body, _) =
-            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+        let (id, body, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         let _client = writer.await??;
         assert_eq!(id, 3);
         assert_eq!(body, b"ok");
@@ -188,8 +185,8 @@ fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult 
     runtime.block_on(async {
         let (_client, server) = duplex(4096);
         let budget = make_budget();
-        let mut frames = FrameReader::new(server);
-        let (tx, mut rx) = watch::channel(0_u64);
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = FrameReader::new(server, Some(rx));
         let holds = Arc::new(AtomicBool::new(true));
         let revoke = Arc::clone(&holds);
         tokio::spawn(async move {
@@ -202,10 +199,9 @@ fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult 
         let header = frames
             .read_header(
                 (Duration::from_secs(60), Duration::from_secs(5)),
-                &budget,
-                &mut || holds.load(Ordering::Acquire),
+                (&budget, false),
+                (&mut || holds.load(Ordering::Acquire), &mut || {}),
                 &mut closed,
-                Some(&mut rx),
             )
             .await;
         let elapsed = started.elapsed();
@@ -227,8 +223,8 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
         // Unrelated auth change while valid does not close; idle timeout still fires.
         let (_client, server) = duplex(4096);
         let budget = make_budget();
-        let mut frames = FrameReader::new(server);
-        let (tx, mut rx) = watch::channel(0_u64);
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = FrameReader::new(server, Some(rx));
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             tx.send_replace(1);
@@ -238,10 +234,9 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
         let header = frames
             .read_header(
                 (Duration::from_millis(90), Duration::from_secs(5)),
-                &budget,
-                &mut || true,
+                (&budget, false),
+                (&mut || true, &mut || {}),
                 &mut closed,
-                Some(&mut rx),
             )
             .await;
         assert!(header.is_none());
@@ -251,8 +246,8 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
         let (_client2, server2) = duplex(4096);
         let active_budget = make_budget();
         active_budget.add_subscription();
-        let mut frames2 = FrameReader::new(server2);
-        let (tx2, mut rx2) = watch::channel(0_u64);
+        let (tx2, rx2) = watch::channel(0_u64);
+        let mut frames2 = FrameReader::new(server2, Some(rx2));
         let holds = Arc::new(AtomicBool::new(true));
         let revoke = Arc::clone(&holds);
         tokio::spawn(async move {
@@ -265,15 +260,64 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
         let header = frames2
             .read_header(
                 (Duration::from_millis(40), Duration::from_secs(5)),
-                &active_budget,
-                &mut || holds.load(Ordering::Acquire),
+                (&active_budget, false),
+                (&mut || holds.load(Ordering::Acquire), &mut || {}),
                 &mut closed2,
-                Some(&mut rx2),
             )
             .await;
         assert!(header.is_none());
         assert!(started.elapsed() >= Duration::from_millis(100));
         active_budget.remove_subscription();
+        Ok(())
+    })
+}
+
+#[test]
+fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let (mut client, server) = duplex(64 * 1024);
+        let budget = make_budget();
+        let (_tx, rx) = watch::channel(0_u64);
+        let mut frames = FrameReader::new(server, Some(rx));
+
+        // First frame grows buffer to 4 KiB and populates local budget reserves.
+        let body = vec![b'a'; 600];
+        let f1 = encode_request_frame(1, &body)?;
+        let f2 = encode_request_frame(2, &body)?;
+        let f3 = encode_request_frame(3, b"tail")?;
+        let writer = tokio::spawn(async move {
+            client.write_all(&f1).await?;
+            // Yield briefly (< 5ms IDLE_SHRINK_DELAY) so reader parks once active.
+            tokio::task::yield_now().await;
+            client.write_all(&f2).await?;
+            // Stay quiet past IDLE_SHRINK_DELAY so reserves and buffer shrink.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            client.write_all(&f3).await?;
+            Ok::<_, std::io::Error>(client)
+        });
+
+        let (id1, _, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
+        assert_eq!(id1, 1);
+        let permits = budget.try_admit(600).ok_or("admit failed")?;
+        drop(permits);
+        assert!(budget.has_local_reserves());
+        assert_eq!(frames.buf.len(), ACTIVE_READ_BUF_BYTES);
+
+        // Active depth-1 arrival keeps buffer and local reserves warm!
+        let (id2, _, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
+        assert_eq!(id2, 2);
+        assert!(budget.has_local_reserves());
+        assert_eq!(frames.buf.len(), ACTIVE_READ_BUF_BYTES);
+
+        // Quiet period past IDLE_SHRINK_DELAY flushes reserves and shrinks buffer.
+        let (id3, _, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
+        let _client = writer.await??;
+        assert_eq!(id3, 3);
+        assert!(!budget.has_local_reserves());
+        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
         Ok(())
     })
 }

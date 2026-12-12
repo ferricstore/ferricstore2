@@ -12,7 +12,7 @@ use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::keys;
 use wf_application::commands::flow::schedule::Command as ScheduleCommand;
 use wf_application::commands::flow::value;
-use wf_application::commands::flow::{FlowCommand, FlowService, Term};
+use wf_application::commands::flow::{EncodedGetReply, FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{Partition, Reply, ServiceError};
 
 use crate::supervision::scheduler::Job;
@@ -52,7 +52,7 @@ impl FlowService for QueueNode {
         router.flush_wakes(&mut wakes);
     }
 
-    fn get_encoded(&self, get: GetFlow, reply: Reply<Option<Arc<[u8]>>>) {
+    fn get_encoded(&self, get: GetFlow, reply: EncodedGetReply) {
         let Some(router) = self.router.as_ref() else {
             return reply(Err(ServiceError::Unavailable));
         };
@@ -67,6 +67,32 @@ impl FlowService for QueueNode {
             Ok(()) => reads::get_encoded(&reading, get, reply),
             Err(error) => reply(Err(error)),
         }));
+    }
+
+    fn get_encoded_batch(&self, gets: Vec<(GetFlow, EncodedGetReply)>) {
+        if gets.is_empty() {
+            return;
+        }
+        let Some(router) = self.router.as_ref() else {
+            return fail_gets(gets, &ServiceError::Unavailable);
+        };
+        if router.reader.get().is_none() {
+            return match router.serving() {
+                Ok(()) => reads::get_encoded_batch(router, gets),
+                Err(error) => fail_gets(gets, &error),
+            };
+        }
+        let reading = Arc::clone(router);
+        router.when_readable(Box::new(move |readable| match readable {
+            Ok(()) => reads::get_encoded_batch(&reading, gets),
+            Err(error) => fail_gets(gets, &error),
+        }));
+    }
+}
+
+fn fail_gets(gets: Vec<(GetFlow, EncodedGetReply)>, error: &ServiceError) {
+    for (_, reply) in gets {
+        reply(Err(error.clone()));
     }
 }
 

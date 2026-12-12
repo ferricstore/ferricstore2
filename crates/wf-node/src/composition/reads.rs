@@ -2,18 +2,17 @@
 //! the leader's, or a follower's once it applied what the leader had
 //! committed when the read arrived (ADR-018).
 
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::query;
-use wf_application::commands::flow::{FlowCommand, Term};
+use wf_application::commands::flow::{EncodedGetReply, FlowCommand, Term};
 use wf_application::commands::queue::{Partition, Reply};
 
 use crate::supervision::shard::Request;
 
 use super::admission::Class;
-use super::router::Router;
+use super::router::{Router, WakeMask};
 use super::{flow, governance, info, policy};
 
 /// Answers a read-only command from this member's shards.
@@ -42,13 +41,34 @@ pub(super) fn read(router: &Router, command: FlowCommand, reply: Reply<Term>) {
 
 /// Answers `FLOW.GET` directly as FSNP typed-map wire bytes without
 /// constructing an intermediate `Term::Map` (Wave 10C).
-pub(super) fn get_encoded(router: &Router, get: GetFlow, reply: Reply<Option<Arc<[u8]>>>) {
+pub(super) fn get_encoded(router: &Router, get: GetFlow, reply: EncodedGetReply) {
+    let mut wakes = WakeMask::default();
+    enqueue_get_encoded(router, get, reply, &mut wakes);
+    router.flush_wakes(&mut wakes);
+}
+
+/// Answers a pipelined burst of `FLOW.GET`s directly as FSNP typed-map wire
+/// bytes, waking each touched shard once across the burst (Wave 10D).
+pub(super) fn get_encoded_batch(router: &Router, gets: Vec<(GetFlow, EncodedGetReply)>) {
+    let mut wakes = WakeMask::default();
+    for (get, reply) in gets {
+        enqueue_get_encoded(router, get, reply, &mut wakes);
+    }
+    router.flush_wakes(&mut wakes);
+}
+
+fn enqueue_get_encoded(
+    router: &Router,
+    get: GetFlow,
+    reply: EncodedGetReply,
+    wakes: &mut WakeMask,
+) {
     let partition = Partition::for_new_flow(&get.id, get.partition_key.as_deref());
     let index = router.route(&partition);
     if let Err(error) = router.admit([index], Class::Other) {
         return reply(Err(error));
     }
-    router.send(
+    router.send_deferred(
         index,
         Request::GetEncoded {
             id: get.id,
@@ -56,5 +76,6 @@ pub(super) fn get_encoded(router: &Router, get: GetFlow, reply: Reply<Option<Arc
             partition,
             done: reply,
         },
+        wakes,
     );
 }

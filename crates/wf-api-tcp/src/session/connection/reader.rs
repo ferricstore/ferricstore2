@@ -14,7 +14,7 @@ use tokio::time::timeout;
 use crate::frame::{HEADER_LEN, Header};
 
 use super::super::budget::ConnBudget;
-use super::{BODY_CHUNK, unless_closing_pinned};
+use super::BODY_CHUNK;
 
 mod idle;
 #[cfg(test)]
@@ -44,6 +44,7 @@ pub(super) struct FrameReader<R> {
     pos: usize,
     end: usize,
     scratch: Vec<u8>,
+    idle: Box<idle::IdleState>,
 }
 
 /// Where a read frame's body bytes live until the next read.
@@ -60,13 +61,14 @@ enum FillNow {
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
-    pub(super) fn new(reader: R) -> Self {
+    pub(super) fn new(reader: R, auth_watch: Option<watch::Receiver<u64>>) -> Self {
         Self {
             reader,
             buf: vec![0_u8; IDLE_READ_BUF_BYTES],
             pos: 0,
             end: 0,
             scratch: Vec::new(),
+            idle: Box::new(idle::IdleState::new(auth_watch)),
         }
     }
 
@@ -134,26 +136,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if got > 0 {
             self.end = self.end.saturating_add(got);
             self.maybe_grow_after_fill(got);
+            self.idle.note_activity();
         }
-    }
-
-    /// Attempts one non-blocking read into an empty buffer without boxing or
-    /// arming timers, returning `None` when the socket would block.
-    pub(super) fn try_read_first_now(&mut self) -> impl Future<Output = Option<usize>> + '_ {
-        self.pos = 0;
-        self.end = 0;
-        std::future::poll_fn(|cx| {
-            let mut read_buf = ReadBuf::new(&mut self.buf);
-            match Pin::new(&mut self.reader).poll_read(cx, &mut read_buf) {
-                Poll::Ready(Ok(())) => {
-                    let got = read_buf.filled().len();
-                    self.record_read(got);
-                    Poll::Ready(Some(got))
-                }
-                Poll::Ready(Err(_)) => Poll::Ready(Some(0)),
-                Poll::Pending => Poll::Ready(None),
-            }
-        })
     }
 
     /// Reads the next 24-byte FSNP header, waiting up to `idle` while empty
@@ -162,30 +146,24 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub(super) async fn read_header(
         &mut self,
         (idle, frame_timeout): (Duration, Duration),
-        budget: &ConnBudget,
-        holds: &mut impl FnMut() -> bool,
+        (budget, extra_idle_cap): (&ConnBudget, bool),
+        (holds, on_idle): (&mut impl FnMut() -> bool, &mut impl FnMut()),
         closed: &mut Pin<Box<impl Future<Output = ()>>>,
-        auth_watch: Option<&mut watch::Receiver<u64>>,
     ) -> Option<Header> {
         if self.available() == 0 {
-            let mut got = self.try_read_first_now().await;
-            if got.is_none() {
-                idle::prepare_idle(&mut self.buf, &mut self.scratch, budget);
-                let read = unless_closing_pinned(
-                    idle::read_first_idle(
-                        &mut self.reader,
-                        &mut self.buf,
-                        (idle, budget),
-                        holds,
-                        auth_watch,
-                    ),
-                    closed.as_mut(),
-                )
-                .await?;
-                self.record_read(read);
-                got = Some(read);
-            }
-            if got == Some(0) {
+            self.pos = 0;
+            self.end = 0;
+            let read = idle::wait_first_byte(
+                &mut self.reader,
+                (&mut self.buf, &mut self.scratch),
+                &mut self.idle,
+                (idle, budget, extra_idle_cap),
+                (holds, on_idle),
+                closed,
+            )
+            .await?;
+            self.record_read(read);
+            if read == 0 {
                 return None;
             }
         }

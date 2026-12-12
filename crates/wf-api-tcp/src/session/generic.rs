@@ -4,10 +4,11 @@
 //! `FLOW.QUERY` `0xA0` and `FLOW.GET` `0x84`).
 
 use wf_application::authorization::keys;
-use wf_application::commands::flow::{self, FlowCommand, claim};
+use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::{self, EncodedGetReply, FlowCommand, claim};
 use wf_application::commands::queue::ServiceError;
 
-use crate::frame::FLAG_CUSTOM_PAYLOAD;
+use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
 use crate::request;
 use crate::response;
 
@@ -174,6 +175,46 @@ fn run_with_codec(
         return failed(reply, &refusal);
     }
     execute_with_codec(context, command, codec, reply);
+}
+
+/// Whether `header` is a plain typed-map `FLOW.GET` eligible for pipelined
+/// wakeup coalescing.
+pub(super) fn is_coalesceable_get(header: &Header) -> bool {
+    header.opcode == Opcode::Flow("FLOW.GET").code()
+        && header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS | FLAG_CUSTOM_PAYLOAD) == 0
+}
+
+/// Prepares one fast-path `FLOW.GET` for wakeup-coalesced batch dispatch;
+/// returns `Err(reply)` without side effects if ACL checks or fast decoding
+/// fall back to the single-frame path.
+pub(super) fn try_prepare_fast_get(
+    context: &Context,
+    negotiated: Negotiated,
+    body: &[u8],
+    reply: ReplyTo,
+) -> Result<(GetFlow, EncodedGetReply), ReplyTo> {
+    if context.check("FLOW.GET").is_err() {
+        return Err(reply);
+    }
+    let Some(command) = request::fast_flow_command("FLOW.GET", body, context.info.client_clock)
+    else {
+        return Err(reply);
+    };
+    if context
+        .check_keys("FLOW.GET", || keys::flow(&command))
+        .is_err()
+    {
+        return Err(reply);
+    }
+    let FlowCommand::Get(get) = command else {
+        return Err(reply);
+    };
+    let compact = negotiated.flow_record();
+    let done: EncodedGetReply = Box::new(move |result| match result {
+        Ok(encoded) => send_encoded_get(reply, encoded.as_deref(), compact),
+        Err(error) => failed(reply, &error),
+    });
+    Ok((get, done))
 }
 
 fn execute_with_codec(context: &Context, command: FlowCommand, codec: ReplyCodec, reply: ReplyTo) {

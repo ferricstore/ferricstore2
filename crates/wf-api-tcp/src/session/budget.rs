@@ -99,6 +99,13 @@ impl ConnBudget {
         *self.closing.borrow()
     }
 
+    /// Whether this connection currently holds cached node-level inbound or
+    /// outbound byte reserves.
+    pub(super) fn has_local_reserves(&self) -> bool {
+        self.local_inbound.load(Ordering::Relaxed) > 0
+            || self.local_outbound.load(Ordering::Relaxed) > 0
+    }
+
     /// Returns cached node reserves when the connection parks idle.
     pub(super) fn release_idle_reserves(&self) {
         self.flush_local_inbound();

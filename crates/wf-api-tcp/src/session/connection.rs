@@ -30,13 +30,16 @@ use crate::frame::{Header, Opcode};
 
 use super::budget::{ConnBudget, Permits};
 use super::dispatch::{self, Context, Negotiated, Next};
+use super::generic;
 
+mod coalesce;
 mod reader;
 mod reply;
 #[cfg(test)]
 mod tests;
 mod writer;
 
+use coalesce::{dispatch_coalesced_burst, dispatch_coalesced_gets};
 use reader::FrameReader;
 pub(super) use reply::{Outgoing, ReplyTo, send_push_frame};
 use writer::write_loop;
@@ -45,6 +48,8 @@ use writer::write_loop;
 const BODY_CHUNK: usize = 64 * 1024;
 /// Most consecutive buffered write-batch frames coalesced into one shard wake.
 const MAX_COALESCED_FRAMES: usize = 16;
+/// Most consecutive buffered `FLOW.GET` frames coalesced into one shard wake.
+const MAX_COALESCED_GETS: usize = 32;
 /// How often a connection waiting for its next frame checks that its
 /// session still holds (ADR-030): a session whose user's credentials
 /// changed, or whose user was removed, closes within this, idle or with a
@@ -125,7 +130,6 @@ async fn read_admitted<R: AsyncRead + Unpin>(
     frames: &mut FrameReader<R>,
     budget: &Arc<ConnBudget>,
     closed: &mut Pin<Box<impl Future<Output = ()>>>,
-    auth_watch: Option<&mut watch::Receiver<u64>>,
     batch_ops: &mut Vec<BatchOp>,
 ) -> Option<(Header, reader::BodyRef, Permits)> {
     if let Some(peeked) = frames.peek_complete_buffered() {
@@ -141,24 +145,24 @@ async fn read_admitted<R: AsyncRead + Unpin>(
         let body_ref = frames.take_complete_buffered(length);
         return Some((header, body_ref, permits));
     }
-    if frames.available() == 0 && batch_ops.capacity() > 0 {
-        match frames.try_read_first_now().await {
-            Some(0) => return None,
-            None if batch_ops.is_empty() => batch_ops.shrink_to(0),
-            Some(_) | None => {}
-        }
-    }
     let timeouts = (
         context.info.connections.idle_timeout,
         context.info.connections.frame_timeout,
     );
+    let extra_idle_cap = batch_ops.capacity() > 0;
     let header = frames
         .read_header(
             timeouts,
-            budget,
-            &mut || context.service.current(&mut context.session),
+            (budget, extra_idle_cap),
+            (
+                &mut || context.service.current(&mut context.session),
+                &mut || {
+                    if batch_ops.is_empty() && batch_ops.capacity() > 0 {
+                        batch_ops.shrink_to(0);
+                    }
+                },
+            ),
             closed,
-            auth_watch,
         )
         .await?;
     let length = usize::try_from(header.body_len).ok()?;
@@ -173,64 +177,6 @@ async fn read_admitted<R: AsyncRead + Unpin>(
     let frame_timeout = context.info.connections.frame_timeout;
     let body_ref = frames.read_body(length, frame_timeout).await?;
     Some((header, body_ref, permits))
-}
-
-/// Coalesces consecutive buffered compact write batches (`CreateMany` /
-/// `CompleteMany`) into one `dispatch_batch` call so each touched shard is
-/// unparked once across the whole buffered burst.
-fn dispatch_coalesced_burst<R: AsyncRead + Unpin>(
-    context: &mut Context,
-    negotiated: Negotiated,
-    frames: &mut FrameReader<R>,
-    (budget, outgoing, orders): (&Arc<ConnBudget>, &UnboundedSender<Outgoing>, &mut Orders),
-    first: (Header, reader::BodyRef, ReplyTo),
-    ops: &mut Vec<BatchOp>,
-) {
-    if ops.capacity() == 0 {
-        ops.reserve(MAX_COALESCED_FRAMES);
-    }
-    let (header, body_ref, reply) = first;
-    dispatch::push_batchable(
-        context,
-        negotiated,
-        &header,
-        frames.body_slice(&body_ref),
-        reply,
-        ops,
-    );
-    frames.release_body(body_ref);
-    let mut taken = 1_usize;
-    while taken < MAX_COALESCED_FRAMES && !budget.is_closing() {
-        let Some(Ok((next_header, length))) = frames.peek_complete_buffered() else {
-            break;
-        };
-        if !dispatch::is_batchable_write(&next_header) || !session_allows(context, length) {
-            break;
-        }
-        let Some(permits) = budget.try_admit(length) else {
-            break;
-        };
-        let next_body = frames.take_complete_buffered(length);
-        let next_reply = ReplyTo {
-            outgoing: outgoing.clone(),
-            header: next_header,
-            order: orders.next(next_header.lane),
-            permits,
-        };
-        dispatch::push_batchable(
-            context,
-            negotiated,
-            &next_header,
-            frames.body_slice(&next_body),
-            next_reply,
-            ops,
-        );
-        frames.release_body(next_body);
-        taken = taken.saturating_add(1);
-    }
-    if !ops.is_empty() {
-        context.service.dispatch_batch(ops);
-    }
 }
 
 enum FrameAction {
@@ -282,7 +228,7 @@ pub(super) async fn run<R, W>(
     reader: R,
     mut writer: W,
     mut context: Context,
-    mut auth_watch: Option<watch::Receiver<u64>>,
+    auth_watch: Option<watch::Receiver<u64>>,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -309,7 +255,7 @@ pub(super) async fn run<R, W>(
         context.stop.clone(),
     ));
     let mut closed = Box::pin(wait_closed(budget.closing()));
-    let mut frames = FrameReader::new(reader);
+    let mut frames = FrameReader::new(reader, auth_watch);
     let mut orders = Orders::default();
     let mut negotiated = Negotiated::default();
     let mut batch_ops: Vec<BatchOp> = Vec::new();
@@ -322,7 +268,6 @@ pub(super) async fn run<R, W>(
             &mut frames,
             &budget,
             &mut closed,
-            auth_watch.as_mut(),
             &mut batch_ops,
         )
         .await
@@ -343,6 +288,16 @@ pub(super) async fn run<R, W>(
                 (&budget, &outgoing, &mut orders),
                 (header, body_ref, reply),
                 &mut batch_ops,
+            );
+            continue;
+        }
+        if generic::is_coalesceable_get(&header) && frames.peek_complete_buffered().is_some() {
+            dispatch_coalesced_gets(
+                &mut context,
+                &mut negotiated,
+                &mut frames,
+                (&budget, &outgoing, &mut orders),
+                (header, body_ref, reply),
             );
             continue;
         }

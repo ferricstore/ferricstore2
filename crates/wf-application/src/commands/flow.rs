@@ -275,6 +275,9 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
     }
 }
 
+/// Reply callback for zero-`Term` encoded `FLOW.GET` wire bytes.
+pub type EncodedGetReply = Reply<Option<std::sync::Arc<[u8]>>>;
+
 /// Runs Flow commands; implemented by the node.
 pub trait FlowService: Send + Sync {
     /// Decides `command` and replies once its outcome is durable.
@@ -290,7 +293,7 @@ pub trait FlowService: Send + Sync {
     /// Executes `FLOW.GET` directly into FSNP typed-map wire bytes (without
     /// constructing an intermediate [`Term::Map`]). Returns `Ok(None)` when the
     /// Flow is absent (`Term::Nil`).
-    fn get_encoded(&self, get: get::GetFlow, reply: Reply<Option<std::sync::Arc<[u8]>>>) {
+    fn get_encoded(&self, get: get::GetFlow, reply: EncodedGetReply) {
         self.execute(
             FlowCommand::Get(get),
             Box::new(move |result| match result {
@@ -305,6 +308,14 @@ pub trait FlowService: Send + Sync {
                 Err(error) => reply(Err(error)),
             }),
         );
+    }
+
+    /// Executes a burst of `FLOW.GET`s directly into FSNP typed-map wire bytes,
+    /// coalescing shard wakeups across the burst.
+    fn get_encoded_batch(&self, gets: Vec<(get::GetFlow, EncodedGetReply)>) {
+        for (get, reply) in gets {
+            self.get_encoded(get, reply);
+        }
     }
 }
 
