@@ -123,7 +123,7 @@ pub struct QueueNode {
     credit_cache: credit::Cache,
     waiters: Waiters,
     shards: Vec<JoinHandle<()>>,
-    completer: Option<JoinHandle<()>>,
+    completers: Vec<JoinHandle<()>>,
     waiter: Option<JoinHandle<()>>,
     /// `None` for a replicated node (ADR-018 phase 3 adds its snapshots).
     snapshots: Option<Arc<Snapshots>>,
@@ -256,19 +256,11 @@ impl QueueNode {
         if let Some(cut) = &cut {
             snapshots.tidy(cut)?;
         }
-        let (completion_sender, completion_receiver) = mpsc::channel();
-        let completed_seqs: Arc<[std::sync::atomic::AtomicU64]> = (0..usize::from(config.shards))
-            .map(|_| std::sync::atomic::AtomicU64::new(0))
-            .collect();
-        let completer_log = Arc::clone(&log);
-        let tracked_seqs = Arc::clone(&completed_seqs);
-        let completer = supervision::spawn("wf-completer".into(), move || {
-            completer::run(&completer_log, &completion_receiver, &tracked_seqs);
-        })
-        .ok_or(NodeError::Thread)?;
+        let (completions, completed_seqs, completers) =
+            completer::start_local(config.shards, &log).ok_or(NodeError::Thread)?;
         let sink = Sink::Local {
             log: Arc::clone(&log),
-            completions: completion_sender,
+            completions,
             completed_seqs,
             // Half a block, and no more than one record takes: a run of
             // after-images sharing a payload is one record (perf note P1).
@@ -288,7 +280,7 @@ impl QueueNode {
             router: Some(started.router),
             waiters: started.waiters,
             shards: started.shards,
-            completer: Some(completer),
+            completers,
             waiter: Some(started.waiter),
             snapshots: Some(snapshots),
             snapshot_stop: Some(snapshot_stop),
@@ -358,7 +350,7 @@ impl Drop for QueueNode {
             // A runtime thread only returns; a join error has nothing to report.
             let _joined = thread.join();
         }
-        if let Some(completer) = self.completer.take() {
+        for completer in self.completers.drain(..) {
             let _joined = completer.join();
         }
         self.waiters.stop();

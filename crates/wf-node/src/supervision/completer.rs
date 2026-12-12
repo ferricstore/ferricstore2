@@ -2,9 +2,10 @@
 //! durable, then releases its replies. Shard threads never wait for a sync,
 //! so they keep applying while the log writer groups their appends.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::query::eval::EncodedQuery;
@@ -188,6 +189,44 @@ impl Finish {
     }
 }
 
+/// Maximum dedicated completion threads; shards map deterministically by
+/// `shard % worker_count`, preserving per-shard FIFO while scaling reply
+/// encoding and callback execution across cores.
+const MAX_COMPLETERS: usize = 4;
+
+/// Cache-line-padded per-shard durable/committed sequence counter so sibling
+/// completer threads never false-share adjacent shards' watermarks.
+#[repr(align(64))]
+pub(crate) struct ShardSeq(AtomicU64);
+
+impl ShardSeq {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    #[inline]
+    pub(crate) fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn store(&self, value: u64) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn advance(&self, value: u64) {
+        if value > self.0.load(Ordering::Relaxed) {
+            self.0.store(value, Ordering::Release);
+        }
+    }
+}
+
+/// Number of dedicated completion threads for `shards`.
+pub(crate) fn worker_count(shards: u16) -> usize {
+    usize::from(shards).clamp(1, MAX_COMPLETERS)
+}
+
 /// Replies of one shard round and the log sequence covering its changes.
 pub(crate) struct Completion {
     pub(crate) shard: u16,
@@ -195,12 +234,75 @@ pub(crate) struct Completion {
     pub(crate) finishes: Vec<Finish>,
 }
 
-/// The completion thread's loop; returns when every shard has stopped.
-pub(crate) fn run(
-    log: &GroupLog,
-    completions: &Receiver<Completion>,
-    completed_seqs: &[AtomicU64],
-) {
+/// Replies of one replicated shard round delivered from the consensus commit
+/// callback onto a dedicated completion thread.
+pub(crate) struct GroupCompletion {
+    pub(crate) shard: u16,
+    pub(crate) proposed_seq: u64,
+    pub(crate) advance: bool,
+    pub(crate) finishes: Vec<Finish>,
+    pub(crate) outcome: Result<(), String>,
+}
+
+/// Returned handles for a pool of dedicated completion threads.
+pub(crate) type StartedCompleters<T> = (Arc<[Sender<T>]>, Arc<[ShardSeq]>, Vec<JoinHandle<()>>);
+
+/// Starts `worker_count(shards)` local-log completion threads.
+pub(crate) fn start_local(
+    shards: u16,
+    log: &Arc<GroupLog>,
+) -> Option<StartedCompleters<Completion>> {
+    let workers = worker_count(shards);
+    let completed_seqs: Arc<[ShardSeq]> =
+        (0..usize::from(shards)).map(|_| ShardSeq::new(0)).collect();
+    let mut senders = Vec::with_capacity(workers);
+    let mut handles = Vec::with_capacity(workers);
+    for worker in 0..workers {
+        let (sender, receiver) = mpsc::channel();
+        let completer_log = Arc::clone(log);
+        let tracked_seqs = Arc::clone(&completed_seqs);
+        let name = if workers == 1 {
+            "wf-completer".to_owned()
+        } else {
+            format!("wf-completer-{worker}")
+        };
+        let handle = super::spawn(name, move || {
+            run(&completer_log, &receiver, &tracked_seqs);
+        })?;
+        senders.push(sender);
+        handles.push(handle);
+    }
+    Some((Arc::from(senders), completed_seqs, handles))
+}
+
+/// Starts `worker_count(shards)` replicated completion threads so reply
+/// encoding, gathers, push pumps, and credit releases never run on `wf-group`.
+pub(crate) fn start_group(
+    shards: u16,
+    poisoned: &Arc<AtomicBool>,
+    lost: &Arc<OnceLock<String>>,
+) -> Option<StartedCompleters<GroupCompletion>> {
+    let workers = worker_count(shards);
+    let committed_seqs: Arc<[ShardSeq]> =
+        (0..usize::from(shards)).map(|_| ShardSeq::new(0)).collect();
+    let mut senders = Vec::with_capacity(workers);
+    let mut handles = Vec::with_capacity(workers);
+    for worker in 0..workers {
+        let (sender, receiver) = mpsc::channel();
+        let poisoned = Arc::clone(poisoned);
+        let lost = Arc::clone(lost);
+        let tracked_seqs = Arc::clone(&committed_seqs);
+        let handle = super::spawn(format!("wf-completer-{worker}"), move || {
+            run_group(&receiver, &poisoned, &lost, &tracked_seqs);
+        })?;
+        senders.push(sender);
+        handles.push(handle);
+    }
+    Some((Arc::from(senders), committed_seqs, handles))
+}
+
+/// The local completion thread's loop; returns when every shard has stopped.
+pub(crate) fn run(log: &GroupLog, completions: &Receiver<Completion>, completed_seqs: &[ShardSeq]) {
     let mut durable_up_to: u64 = 0;
     while let Ok(completion) = completions.recv() {
         let durable = if completion.sequence <= durable_up_to {
@@ -222,9 +324,41 @@ pub(crate) fn run(
         // on the same shard can bypass the completer safely once caught up.
         if durable.is_ok()
             && let Some(slot) = completed_seqs.get(usize::from(completion.shard))
-            && completion.sequence > slot.load(Ordering::Relaxed)
         {
-            slot.store(completion.sequence, Ordering::Release);
+            slot.advance(completion.sequence);
+        }
+    }
+}
+
+/// The replicated completion thread's loop: runs committed round replies off
+/// the consensus runtime and poisons the node on the first lost round
+/// (fail-stop, ADR-018).
+pub(crate) fn run_group(
+    completions: &Receiver<GroupCompletion>,
+    poisoned: &AtomicBool,
+    lost: &OnceLock<String>,
+    committed_seqs: &[ShardSeq],
+) {
+    while let Ok(completion) = completions.recv() {
+        let outcome = match completion.outcome {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                if lost.set(reason).is_ok() {
+                    let reason = lost.get().map_or("", String::as_str);
+                    tracing::error!("a replicated round was lost ({reason}); the node stops");
+                }
+                poisoned.store(true, Ordering::Release);
+                Err(ServiceError::Unavailable)
+            }
+        };
+        for finish in completion.finishes {
+            finish.call(outcome.clone());
+        }
+        if completion.advance
+            && outcome.is_ok()
+            && let Some(slot) = committed_seqs.get(usize::from(completion.shard))
+        {
+            slot.store(completion.proposed_seq);
         }
     }
 }

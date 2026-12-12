@@ -3,7 +3,7 @@
 //! replicated group's proposer, which releases them after the commit. A
 //! round without changes waits for the shard's earlier rounds either way.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
@@ -11,7 +11,7 @@ use wf_application::commands::queue::ServiceError;
 use wf_consensus::group::{Proposal, Proposer};
 use wf_storage::log::GroupLog;
 
-use super::super::completer::{Completion, Finish};
+use super::super::completer::{Completion, Finish, GroupCompletion, ShardSeq};
 use super::command::{self, Logged, RoundLog};
 
 /// A shard's sink.
@@ -20,9 +20,9 @@ pub(crate) enum Sink {
     /// The node's own log.
     Local {
         log: Arc<GroupLog>,
-        completions: Sender<Completion>,
+        completions: Arc<[Sender<Completion>]>,
         /// Per-shard highest log sequence whose completion finishes have run.
-        completed_seqs: Arc<[AtomicU64]>,
+        completed_seqs: Arc<[ShardSeq]>,
         /// The most bytes one append, and so one record, takes.
         max_append_bytes: usize,
     },
@@ -32,10 +32,9 @@ pub(crate) enum Sink {
         /// Set once the group's member started.
         proposer: Arc<OnceLock<Proposer>>,
         poisoned: Arc<AtomicBool>,
-        /// Why the first lost round was lost.
-        lost: Arc<OnceLock<String>>,
+        completions: Arc<[Sender<GroupCompletion>]>,
         /// Per-shard highest proposed round sequence whose commit finishes ran.
-        committed_seqs: Arc<[AtomicU64]>,
+        committed_seqs: Arc<[ShardSeq]>,
     },
 }
 
@@ -243,7 +242,7 @@ impl Sink {
                 Self::Group {
                     proposer,
                     poisoned,
-                    lost,
+                    completions,
                     committed_seqs,
                 },
                 pending @ (Pending::Prepared(_) | Pending::Proposed(_)),
@@ -254,7 +253,7 @@ impl Sink {
                     Pending::Appended { .. } => return,
                 };
                 release_group(
-                    (proposer, poisoned, lost, committed_seqs),
+                    (proposer, poisoned, completions, committed_seqs),
                     (shard, proposed_seq),
                     payload,
                     finishes,
@@ -271,9 +270,14 @@ fn finish_all(finishes: Vec<Finish>, outcome: &Result<(), ServiceError>) {
     }
 }
 
+fn completer_for<T>(completions: &[Sender<T>], shard: u16) -> Option<&Sender<T>> {
+    let idx = usize::from(shard).checked_rem(completions.len())?;
+    completions.get(idx)
+}
+
 fn release_local(
-    completions: &Sender<Completion>,
-    completed_seqs: &[AtomicU64],
+    completions: &[Sender<Completion>],
+    completed_seqs: &[ShardSeq],
     shard: u16,
     (sequence, wrote): (u64, bool),
     finishes: Vec<Finish>,
@@ -284,12 +288,15 @@ fn release_local(
     if !wrote
         && completed_seqs
             .get(usize::from(shard))
-            .is_some_and(|done| sequence <= done.load(Ordering::Acquire))
+            .is_some_and(|done| sequence <= done.load())
     {
         finish_all(finishes, &Ok(()));
         return;
     }
-    if let Err(returned) = completions.send(Completion {
+    let Some(sender) = completer_for(completions, shard) else {
+        return finish_all(finishes, &Err(ServiceError::Unavailable));
+    };
+    if let Err(returned) = sender.send(Completion {
         shard,
         sequence,
         finishes,
@@ -298,52 +305,23 @@ fn release_local(
     }
 }
 
-/// Replies after the commit; a round the group did not take stops the
-/// node (fail-stop, ADR-018), which keeps why.
-fn committed(
-    (poisoned, lost, committed_seqs): (&AtomicBool, &OnceLock<String>, &[AtomicU64]),
-    (shard, proposed_seq, advance): (u16, u64, bool),
-    finishes: Vec<Finish>,
-    committed: Result<(), String>,
-) {
-    let outcome = match committed {
-        Ok(()) => Ok(()),
-        Err(reason) => {
-            // Only the first lost round's reason is kept, and logged.
-            if lost.set(reason).is_ok() {
-                let reason = lost.get().map_or("", String::as_str);
-                tracing::error!("a replicated round was lost ({reason}); the node stops");
-            }
-            poisoned.store(true, Ordering::Release);
-            Err(ServiceError::Unavailable)
-        }
-    };
-    finish_all(finishes, &outcome);
-    if advance
-        && outcome.is_ok()
-        && let Some(slot) = committed_seqs.get(usize::from(shard))
-    {
-        slot.store(proposed_seq, Ordering::Release);
-    }
-}
-
 type GroupState<'a> = (
     &'a OnceLock<Proposer>,
-    &'a Arc<AtomicBool>,
-    &'a Arc<OnceLock<String>>,
-    &'a Arc<[AtomicU64]>,
+    &'a AtomicBool,
+    &'a [Sender<GroupCompletion>],
+    &'a [ShardSeq],
 );
 
 fn group_read_caught_up(
     poisoned: &AtomicBool,
-    committed_seqs: &[AtomicU64],
+    committed_seqs: &[ShardSeq],
     shard: u16,
     proposed_seq: u64,
 ) -> bool {
     !poisoned.load(Ordering::Acquire)
         && committed_seqs
             .get(usize::from(shard))
-            .is_some_and(|done| done.load(Ordering::Acquire) == proposed_seq)
+            .is_some_and(|done| done.load() == proposed_seq)
 }
 
 enum GroupPayload {
@@ -361,7 +339,7 @@ impl GroupPayload {
 }
 
 fn release_group(
-    (proposer, poisoned, lost, committed_seqs): GroupState<'_>,
+    (proposer, poisoned, completions, committed_seqs): GroupState<'_>,
     (shard, proposed_seq): (u16, u64),
     payload: GroupPayload,
     finishes: Vec<Finish>,
@@ -377,19 +355,21 @@ fn release_group(
         finish_all(finishes, &Ok(()));
         return;
     }
+    let Some(sender) = completer_for(completions, shard).cloned() else {
+        return finish_all(finishes, &Err(ServiceError::Unavailable));
+    };
     let advance = !empty;
-    let (poisoned, lost, committed_seqs) = (
-        Arc::clone(poisoned),
-        Arc::clone(lost),
-        Arc::clone(committed_seqs),
-    );
-    let done = Box::new(move |done| {
-        committed(
-            (&poisoned, &lost, &committed_seqs),
-            (shard, proposed_seq, advance),
+    let done = Box::new(move |outcome| {
+        let completion = GroupCompletion {
+            shard,
+            proposed_seq,
+            advance,
             finishes,
-            done,
-        );
+            outcome,
+        };
+        if let Err(returned) = sender.send(completion) {
+            finish_all(returned.0.finishes, &Err(ServiceError::Unavailable));
+        }
     });
     match payload {
         GroupPayload::Prepared(proposal) => proposer.propose_prepared(shard, proposal, done),
