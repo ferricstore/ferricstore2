@@ -85,6 +85,10 @@ pub(super) struct ParkedGoverned {
 
 impl ParkedGoverned {
     pub(super) fn resume(self, wake: Wake) {
+        self.resume_with(wake, false);
+    }
+
+    pub(super) fn resume_with(self, wake: Wake, credit_retried: bool) {
         let Self {
             router,
             cache,
@@ -114,7 +118,7 @@ impl ParkedGoverned {
                         request,
                         governed,
                         &cache,
-                        blocking,
+                        (blocking, credit_retried),
                         wall_ms(),
                         reply,
                     );
@@ -205,7 +209,7 @@ pub(super) fn park_exhausted(
     task: ParkedGoverned,
     scope: Vec<u8>,
     shard_id: u64,
-    credit_epoch: (u64, u64),
+    credit_epoch: Option<(u64, u64)>,
 ) {
     if let Err(error) = router.serving() {
         return (task.reply)(Err(error));
@@ -222,7 +226,7 @@ pub(super) fn park_exhausted(
             .credit_waiters
             .park(&scope, shard_id, credit_epoch, cancellation, task)
         {
-            ParkOutcome::RetryNow(task) => return (*task).resume(Wake::Retry),
+            ParkOutcome::RetryNow(task) => return (*task).resume_with(Wake::Retry, true),
             ParkOutcome::Parked { id, gate } => (id, gate),
         };
     if !gate.is_live() {
@@ -289,7 +293,7 @@ pub(super) fn on_spend_refusal(
     router: &Arc<Router>,
     task: ParkedGoverned,
     (scope, shard_id): (Vec<u8>, u64),
-    (arrival_epoch, credit_epoch): (u64, (u64, u64)),
+    (arrival_epoch, credit_epoch): (u64, Option<(u64, u64)>),
     error: ServiceError,
 ) {
     let blocking = task.blocking;
@@ -306,6 +310,23 @@ pub(super) fn on_spend_refusal(
             }),
         );
     }
+    // Indefinite single-slot claims hit credit exhaustion only while work is
+    // actively running: use the O(1) per-type shard summary to skip a full
+    // multi-shard Peek storm when holder shards are non-empty.
+    if blocking == Blocking::Forever && task.request.limit == 1 && is_credit_exhausted(&error) {
+        let partitions: Option<Vec<Partition>> = task
+            .request
+            .partitions
+            .as_ref()
+            .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
+        if router
+            .holders(&task.request, partitions.as_deref())
+            .is_empty()
+        {
+            return park_empty(router, task, arrival_epoch, None);
+        }
+        return park_exhausted(router, task, scope, shard_id, credit_epoch);
+    }
     let weak_router = task.router.clone();
     let request_ref = task.request.clone();
     empty::check(
@@ -319,13 +340,6 @@ pub(super) fn on_spend_refusal(
             match outcome {
                 EmptyOutcome::Empty { wait_ms } => {
                     park_empty(&router, task, arrival_epoch, wait_ms);
-                }
-                EmptyOutcome::NonEmpty(error)
-                    if blocking == Blocking::Forever
-                        && task.request.limit == 1
-                        && is_credit_exhausted(&error) =>
-                {
-                    park_exhausted(&router, task, scope, shard_id, credit_epoch);
                 }
                 EmptyOutcome::NonEmpty(error) => (task.reply)(Err(error)),
             }

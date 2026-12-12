@@ -30,10 +30,15 @@ struct PeekGather {
 }
 
 impl PeekGather {
-    fn new(remaining: usize, error: ServiceError, done: OnChecked) -> Arc<Mutex<Self>> {
+    fn new(
+        remaining: usize,
+        initial_wait_ms: Option<u64>,
+        error: ServiceError,
+        done: OnChecked,
+    ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             remaining,
-            wait_ms: None,
+            wait_ms: initial_wait_ms,
             error: Some(error),
             done: Some(done),
         }))
@@ -67,28 +72,35 @@ impl PeekGather {
     }
 }
 
-/// Checks asynchronously whether any holder shard could claim a Flow now;
-/// short-circuits with [`EmptyOutcome::NonEmpty`] on the first shard with
-/// `available > 0`, otherwise answers [`EmptyOutcome::Empty`] with the minimum
-/// `wait_ms` once every holder shard has replied.
-pub(super) fn check(router: &Router, request: &ClaimFlows, error: ServiceError, done: OnChecked) {
+/// Checks asynchronously whether any holder shard could claim a Flow now:
+/// probes the heaviest holder shard first so non-empty queues short-circuit in
+/// one shard message, then fans out across the remaining holder shards and
+/// short-circuits on the first shard with `available > 0`.
+pub(super) fn check(
+    router: &Arc<Router>,
+    request: &ClaimFlows,
+    error: ServiceError,
+    done: OnChecked,
+) {
     let partitions: Option<Arc<[Partition]>> = request
         .partitions
         .as_ref()
         .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
-    let holders: Vec<usize> = router
-        .holders(request, partitions.as_deref())
-        .into_iter()
-        .map(|(index, _)| index)
-        .collect();
+    let mut holders = router.holders(request, partitions.as_deref());
     if holders.is_empty() {
         return done(EmptyOutcome::Empty { wait_ms: None });
     }
+    let best = holders
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (_, weight))| *weight)
+        .map_or(0, |(position, _)| position);
+    let (primary, _) = holders.swap_remove(best);
     let limit = request.limit;
     let shared_request = Arc::new(request.clone());
-    if let [index] = holders.as_slice() {
+    if holders.is_empty() {
         router.send(
-            *index,
+            primary,
             Request::Peek {
                 request: shared_request,
                 limit,
@@ -106,13 +118,49 @@ pub(super) fn check(router: &Router, request: &ClaimFlows, error: ServiceError, 
         );
         return;
     }
-    let gather = PeekGather::new(holders.len(), error, done);
-    for index in holders {
+    let rest: Vec<usize> = holders.into_iter().map(|(index, _)| index).collect();
+    let weak_router = Arc::downgrade(router);
+    let rest_request = Arc::clone(&shared_request);
+    let rest_partitions = partitions.clone();
+    router.send(
+        primary,
+        Request::Peek {
+            request: shared_request,
+            limit,
+            partitions,
+            done: Box::new(move |peeked| {
+                if peeked.available > 0 {
+                    return done(EmptyOutcome::NonEmpty(error));
+                }
+                let Some(router) = weak_router.upgrade() else {
+                    return done(EmptyOutcome::Empty {
+                        wait_ms: peeked.wait_ms,
+                    });
+                };
+                fanout_rest(
+                    &router,
+                    &rest,
+                    (&rest_request, limit, &rest_partitions),
+                    (peeked.wait_ms, error, done),
+                );
+            }),
+        },
+    );
+}
+
+fn fanout_rest(
+    router: &Router,
+    rest: &[usize],
+    (request, limit, partitions): (&Arc<ClaimFlows>, usize, &Option<Arc<[Partition]>>),
+    (initial_wait, error, done): (Option<u64>, ServiceError, OnChecked),
+) {
+    let gather = PeekGather::new(rest.len(), initial_wait, error, done);
+    for &index in rest {
         let gather = Arc::clone(&gather);
         router.send(
             index,
             Request::Peek {
-                request: Arc::clone(&shared_request),
+                request: Arc::clone(request),
                 limit,
                 partitions: partitions.clone(),
                 done: Box::new(move |peeked| arrive(&gather, peeked.available, peeked.wait_ms)),
@@ -148,6 +196,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let gather = PeekGather::new(
             16,
+            None,
             ServiceError::Busy,
             Box::new(move |outcome| {
                 seen.fetch_add(1, Ordering::SeqCst);
@@ -175,6 +224,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let gather = PeekGather::new(
             3,
+            Some(500),
             ServiceError::Busy,
             Box::new(move |outcome| {
                 let wait = match outcome {

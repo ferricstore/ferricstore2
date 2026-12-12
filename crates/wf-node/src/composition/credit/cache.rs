@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use wf_application::commands::queue::ServiceError;
 
 use super::claim_run::GovernedRun;
-use super::{Governed, MAX_CHUNK};
+use super::{Governed, MAX_CHUNK, SpendReply};
 
 /// Per-scope, per-shard cache entries and single-flight refill waiters.
 #[derive(Default)]
@@ -47,8 +47,16 @@ impl FetchGuard {
         }
     }
 
+    pub(super) fn cache(&self) -> &Cache {
+        &self.cache
+    }
+
     pub(super) fn run(&self) -> Option<&GovernedRun> {
         self.run.as_deref()
+    }
+
+    pub(super) fn run_mut(&mut self) -> Option<&mut GovernedRun> {
+        self.run.as_deref_mut()
     }
 
     pub(super) fn disarm(mut self) -> Option<(Cache, Box<GovernedRun>)> {
@@ -78,10 +86,17 @@ pub(super) enum Acquire {
     Queued,
 }
 
+/// Follow-up single-flight action when queued waiters remain after a fetch.
+pub(super) enum FulfilledNext {
+    None,
+    Spend(FetchGuard, u64),
+    Lease(FetchGuard),
+}
+
 /// Work released when an in-flight chunk spend succeeds.
 pub(super) struct Fulfilled {
     pub(super) ready: Vec<(GovernedRun, Vec<Vec<u8>>)>,
-    pub(super) next: Option<(FetchGuard, u64)>,
+    pub(super) next: FulfilledNext,
     pub(super) fallback: Vec<GovernedRun>,
 }
 
@@ -91,33 +106,86 @@ pub(super) enum FailAction {
     Fallback(Box<GovernedRun>, Vec<GovernedRun>),
 }
 
-/// Caps cache refill chunks for policy running limits to each shard's fair
-/// share (`limit / shards`, at least `amount`) so one busy shard cannot hoard
-/// a small global limit while sibling shards starve.
-fn chunk_cap(governed: &Governed, amount: u64) -> u64 {
-    match &governed.auto {
-        Some(auto) => {
-            let fair_share = auto.limit.checked_div(auto.shards.max(1)).unwrap_or(1);
-            fair_share.min(MAX_CHUNK).max(amount)
-        }
-        None => MAX_CHUNK.max(amount),
-    }
+/// Per-shard fair share for policy running limits (`(limit / shards).max(1)`),
+/// bounding speculative prefetch and single-flight `Op::Lease` sizing so no
+/// single shard drains a global limit during cold start.
+fn fair_share(governed: &Governed) -> Option<u64> {
+    let auto = governed.auto.as_ref()?;
+    Some(
+        auto.limit
+            .checked_div(auto.shards.max(1))
+            .unwrap_or(1)
+            .max(1),
+    )
 }
 
 fn chunk_for_single(governed: &Governed, amount: u64) -> u64 {
-    let cap = chunk_cap(governed, amount);
+    let cap = fair_share(governed).map_or(MAX_CHUNK, |share| share.min(MAX_CHUNK));
     amount.saturating_mul(4).min(cap).max(amount)
 }
 
-fn batch_for_waiters(leader: &GovernedRun, rest: &VecDeque<GovernedRun>) -> u64 {
+fn waiters_demand(leader_amount: u64, rest: &VecDeque<GovernedRun>) -> u64 {
+    rest.iter().fold(leader_amount, |sum, waiter| {
+        sum.saturating_add(waiter.amount)
+    })
+}
+
+fn desired_for_waiters(leader: &GovernedRun, rest: &VecDeque<GovernedRun>) -> u64 {
     if rest.is_empty() {
         return chunk_for_single(&leader.governed, leader.amount);
     }
-    let cap = chunk_cap(&leader.governed, leader.amount);
-    let total = rest.iter().fold(leader.amount, |sum, waiter| {
-        sum.saturating_add(waiter.amount)
-    });
-    total.min(cap).max(leader.amount)
+    waiters_demand(leader.amount, rest)
+        .min(MAX_CHUNK)
+        .max(leader.amount)
+}
+
+/// Computes a fair-share `Op::Lease` size for the active single-flight fetch,
+/// bounded by `limit / shards` unless the policy configures a larger explicit
+/// `lease_size` or the leader itself asks for more.
+pub(super) fn lease_amount_for_fetch(cache: &Cache, leader: &GovernedRun) -> u64 {
+    let total = {
+        let state = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .scopes
+            .get(&leader.governed.scope)
+            .and_then(|shards| shards.get(&leader.governed.shard_id))
+            .map_or(leader.amount, |slot| {
+                desired_for_waiters(leader, &slot.waiters)
+            })
+    };
+    let share = fair_share(&leader.governed).unwrap_or(MAX_CHUNK);
+    let min_lease = leader
+        .governed
+        .auto
+        .as_ref()
+        .map_or(leader.amount, |auto| leader.amount.max(auto.lease_size));
+    total.min(share).max(min_lease).clamp(1, MAX_CHUNK)
+}
+
+/// Computes the exact `Op::Spend` batch right after a single-flight `Op::Lease`
+/// succeeds, capped by the lease's reported `available` credits so it never
+/// overshoots into unnecessary bisection.
+pub(super) fn spend_batch_after_lease(
+    cache: &Cache,
+    leader: &GovernedRun,
+    lease_available: u64,
+) -> u64 {
+    let desired = {
+        let state = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .scopes
+            .get(&leader.governed.scope)
+            .and_then(|shards| shards.get(&leader.governed.shard_id))
+            .map_or_else(
+                || chunk_for_single(&leader.governed, leader.amount),
+                |slot| desired_for_waiters(leader, &slot.waiters),
+            )
+    };
+    if lease_available >= leader.amount {
+        desired.min(lease_available).max(leader.amount)
+    } else {
+        leader.amount
+    }
 }
 
 /// Fast-path lookup avoiding `GovernedRun` allocation on a cache hit.
@@ -166,7 +234,9 @@ pub(super) fn acquire(cache: &Cache, run: Box<GovernedRun>) -> Acquire {
         }
     }
     let chunk = chunk_for_single(&run.governed, run.amount);
-    if chunk <= run.amount {
+    // Keep policy auto-leased limits inside single-flight even when `chunk ==
+    // amount` so cold-start `Op::Lease` requests coalesce per shard.
+    if chunk <= run.amount && run.governed.auto.is_none() {
         return Acquire::Direct(run);
     }
     let slot = state
@@ -193,13 +263,19 @@ fn stash_into(slot: &mut Slot, expires: u64, now: u64, ids: Vec<Vec<u8>>) {
 }
 
 /// Distributes a completed chunk spend to `leader` and queued waiters, stashes
-/// any leftover credits, and starts the next coalesced refill if waiters remain.
+/// any leftover credits, and starts the next coalesced refill or lease only
+/// when the limit owner still reports usable capacity.
 pub(super) fn complete_fetch(
     cache: &Cache,
     leader: Box<GovernedRun>,
-    mut ids: Vec<Vec<u8>>,
-    expires: u64,
+    reply: SpendReply,
 ) -> Fulfilled {
+    let SpendReply {
+        mut ids,
+        expires,
+        lease_available,
+        owner_free,
+    } = reply;
     let wanted = usize::try_from(leader.amount).unwrap_or(usize::MAX);
     let now = leader.now;
     let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -216,7 +292,7 @@ pub(super) fn complete_fetch(
         fallback.extend(slot.waiters.drain(..));
         return Fulfilled {
             ready: Vec::new(),
-            next: None,
+            next: FulfilledNext::None,
             fallback,
         };
     }
@@ -237,20 +313,30 @@ pub(super) fn complete_fetch(
         slot.in_flight = false;
         return Fulfilled {
             ready,
-            next: None,
+            next: FulfilledNext::None,
             fallback: Vec::new(),
         };
     };
-    let batch = batch_for_waiters(&next_leader, &remaining);
-    if batch > next_leader.amount {
+    if lease_available >= next_leader.amount {
+        let desired = desired_for_waiters(&next_leader, &remaining);
+        let batch = desired.min(lease_available).max(next_leader.amount);
         slot.waiters = remaining;
         slot.in_flight = true;
         return Fulfilled {
             ready,
-            next: Some((
+            next: FulfilledNext::Spend(
                 FetchGuard::new(Arc::clone(cache), Box::new(next_leader)),
                 batch,
-            )),
+            ),
+            fallback: Vec::new(),
+        };
+    }
+    if owner_free > 0 && next_leader.governed.auto.is_some() {
+        slot.waiters = remaining;
+        slot.in_flight = true;
+        return Fulfilled {
+            ready,
+            next: FulfilledNext::Lease(FetchGuard::new(Arc::clone(cache), Box::new(next_leader))),
             fallback: Vec::new(),
         };
     }
@@ -259,7 +345,7 @@ pub(super) fn complete_fetch(
     fallback.extend(remaining);
     Fulfilled {
         ready,
-        next: None,
+        next: FulfilledNext::None,
         fallback,
     }
 }

@@ -320,4 +320,55 @@ mod suite {
         assert_eq!(credit_waiter_count(&node), 0);
         Ok(())
     }
+
+    #[test]
+    fn concurrent_cold_start_distributes_policy_leases_across_shards() -> TestResult {
+        let dir = TempDir::new("fair-cold-start")?;
+        let node = open_node(&dir, 8)?;
+        set_running_policy(&node, "fair-q", 48, false)?;
+        let ids: Vec<String> = (0..120).map(|i| format!("fair-{i}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        create_flows(&node, "fair-q", &id_refs)?;
+
+        // Burst 96 concurrent workers across all 8 shards simultaneously:
+        // single-flight fair-share auto-leasing must spread leases across
+        // shards instead of letting one shard's thundering herd drain all 48.
+        let (tx, rx) = mpsc::channel();
+        for index in 0..96_usize {
+            let reply_tx = tx.clone();
+            QueueService::claim(
+                &node,
+                blocking_claim("fair-q", &format!("fw-{index}"), 4, None, None),
+                Box::new(move |result| {
+                    let _sent = reply_tx.send(result);
+                }),
+            );
+        }
+        drop(tx);
+        let mut claimed = 0_usize;
+        for _ in 0..96_usize {
+            if let Ok(flows) = rx.recv_timeout(Duration::from_secs(5))? {
+                claimed = claimed.saturating_add(flows.len());
+            }
+        }
+        assert!(
+            claimed >= 32,
+            "expected broad parallel claims, got {claimed}"
+        );
+
+        let list = run_flow(&node, "FLOW.LIMIT.LIST", vec![])?;
+        let Term::List(owners) = list else {
+            return Err("expected list from FLOW.LIMIT.LIST".into());
+        };
+        let owner = owners.first().ok_or("missing running limit owner")?;
+        let Some(Term::Map(leases)) = owner.get(b"leases") else {
+            return Err("missing leases map".into());
+        };
+        assert!(
+            leases.len() >= 6,
+            "expected leases across >= 6 of 8 shards, got {}",
+            leases.len()
+        );
+        Ok(())
+    }
 }

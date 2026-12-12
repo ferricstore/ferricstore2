@@ -32,6 +32,7 @@ mod cache;
 mod cache_tests;
 mod claim_run;
 mod empty;
+mod fetch;
 mod park;
 mod renew;
 pub(crate) mod running;
@@ -99,6 +100,27 @@ pub(super) fn configuration(governed: &Governed) -> Configuration {
             config_version: auto.config_version,
             policy_version: None,
         })
+}
+
+pub(super) fn lease_command(
+    governed: &Governed,
+    amount: u64,
+    (now_ms, ttl): (Option<u64>, u64),
+) -> limit::Command {
+    let fields = Fields {
+        amount: amount.clamp(1, MAX_CHUNK),
+        ttl_ms: Some(ttl),
+        now_ms,
+        configuration: configuration(governed),
+        ..Fields::default()
+    };
+    limit::Command::internal(
+        Op::Lease,
+        governed.scope.clone(),
+        governed.shard_id,
+        fields,
+        Configuration::default(),
+    )
 }
 
 pub(super) fn spend_command(
@@ -175,10 +197,34 @@ fn claim_with_credits(
     );
 }
 
-/// Decodes a `FLOW.LIMIT.SPEND` reply into reservation ids and lease expiry.
-pub(super) fn parse_spend(
-    reply: Result<Term, ServiceError>,
-) -> Result<(Vec<Vec<u8>>, u64), ServiceError> {
+/// Decoded `FLOW.LIMIT.SPEND` reply: reservation ids, lease expiry, remaining
+/// shard lease credits, and global owner free credits.
+pub(super) struct SpendReply {
+    pub(super) ids: Vec<Vec<u8>>,
+    pub(super) expires: u64,
+    pub(super) lease_available: u64,
+    pub(super) owner_free: u64,
+}
+
+fn term_u64(term: Option<&Term>) -> u64 {
+    match term {
+        Some(Term::Int(value)) => u64::try_from(*value).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Reads `lease.available` from a `FLOW.LIMIT.LEASE` or `FLOW.LIMIT.SPEND` reply.
+pub(super) fn parse_lease_available(reply: &Term) -> u64 {
+    term_u64(
+        reply
+            .get(b"lease")
+            .and_then(|lease| lease.get(b"available")),
+    )
+}
+
+/// Decodes a `FLOW.LIMIT.SPEND` reply into reservation ids, lease expiry, and
+/// remaining capacity hints.
+pub(super) fn parse_spend(reply: Result<Term, ServiceError>) -> Result<SpendReply, ServiceError> {
     let reply = reply?;
     let ids = match reply.get(b"reservation_ids") {
         Some(Term::List(ids)) => ids
@@ -190,14 +236,16 @@ pub(super) fn parse_spend(
             .collect(),
         _ => Vec::new(),
     };
-    let expires = match reply
-        .get(b"lease")
-        .and_then(|lease| lease.get(b"expires_at_ms"))
-    {
-        Some(Term::Int(at)) => u64::try_from(*at).unwrap_or(0),
-        _ => 0,
-    };
-    Ok((ids, expires))
+    let lease = reply.get(b"lease");
+    let expires = term_u64(lease.and_then(|entry| entry.get(b"expires_at_ms")));
+    let lease_available = term_u64(lease.and_then(|entry| entry.get(b"available")));
+    let owner_free = term_u64(reply.get(b"owner").and_then(|owner| owner.get(b"free")));
+    Ok(SpendReply {
+        ids,
+        expires,
+        lease_available,
+        owner_free,
+    })
 }
 
 fn owner_free(reply: &Term) -> usize {

@@ -7,7 +7,7 @@
 //! 120 ms lease-TTL/cross-shard fallback) with zero additional OS threads.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::queue::Cancellation;
@@ -76,6 +76,7 @@ pub(super) enum ParkOutcome {
 pub(crate) struct CreditWaiters {
     shard_epochs: [AtomicU64; RELEASE_EPOCH_BUCKETS],
     scope_free_epochs: [AtomicU64; RELEASE_EPOCH_BUCKETS],
+    shard_parked: [AtomicUsize; RELEASE_EPOCH_BUCKETS],
     table: Mutex<WaiterTable>,
     #[cfg(test)]
     woken_by_release: AtomicU64,
@@ -86,6 +87,7 @@ impl Default for CreditWaiters {
         Self {
             shard_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
             scope_free_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+            shard_parked: std::array::from_fn(|_| AtomicUsize::new(0)),
             table: Mutex::new(WaiterTable::default()),
             #[cfg(test)]
             woken_by_release: AtomicU64::new(0),
@@ -122,6 +124,7 @@ fn shard_bucket(scope: &[u8], shard_id: u64) -> usize {
 
 fn drain_queue(
     queue: &mut BTreeMap<u64, CreditWaiter>,
+    parked_counter: Option<&AtomicUsize>,
     budget: &mut usize,
     out: &mut Vec<(ParkedGoverned, Wake)>,
 ) {
@@ -129,6 +132,9 @@ fn drain_queue(
         let Some((_, waiter)) = queue.pop_first() else {
             break;
         };
+        if let Some(counter) = parked_counter {
+            counter.fetch_sub(1, Ordering::Relaxed);
+        }
         if waiter.is_cancelled() {
             if let Some(task) = waiter.gate.take() {
                 out.push((task, Wake::Cancelled));
@@ -144,6 +150,7 @@ fn drain_queue(
 
 fn wake_scope_waiters(
     table: &mut WaiterTable,
+    shard_parked: &[AtomicUsize; RELEASE_EPOCH_BUCKETS],
     scope: &[u8],
     shard_id: u64,
     released_count: usize,
@@ -155,15 +162,17 @@ fn wake_scope_waiters(
     };
     let mut budget = released_count;
     if let Some(queue) = shards.get_mut(&shard_id) {
-        drain_queue(queue, &mut budget, out);
+        let counter = shard_parked.get(shard_bucket(scope, shard_id));
+        drain_queue(queue, counter, &mut budget, out);
         if queue.is_empty() {
             shards.remove(&shard_id);
         }
     }
     let mut free_budget = free;
     if free_budget > 0 {
-        shards.retain(|_, queue| {
-            drain_queue(queue, &mut free_budget, out);
+        shards.retain(|&sibling_shard, queue| {
+            let counter = shard_parked.get(shard_bucket(scope, sibling_shard));
+            drain_queue(queue, counter, &mut free_budget, out);
             !queue.is_empty()
         });
     }
@@ -188,16 +197,26 @@ impl CreditWaiters {
         (shard, free)
     }
 
+    /// Lock-free check for whether `(scope, shard_id)` currently has parked
+    /// credit waiters (used to skip multi-credit chunk prefetch under contention).
+    pub(super) fn has_waiters(&self, scope: &[u8], shard_id: u64) -> bool {
+        self.shard_parked
+            .get(shard_bucket(scope, shard_id))
+            .is_some_and(|slot| slot.load(Ordering::Relaxed) > 0)
+    }
+
     pub(super) fn park(
         &self,
         scope: &[u8],
         shard_id: u64,
-        seen_epoch: (u64, u64),
+        seen_epoch: Option<(u64, u64)>,
         cancellation: Option<Cancellation>,
         task: ParkedGoverned,
     ) -> ParkOutcome {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.epoch(scope, shard_id) != seen_epoch {
+        if let Some(seen) = seen_epoch
+            && self.epoch(scope, shard_id) != seen
+        {
             return ParkOutcome::RetryNow(Box::new(task));
         }
         let id = table.next_id;
@@ -214,6 +233,9 @@ impl CreditWaiters {
             .entry(shard_id)
             .or_default()
             .insert(id, waiter);
+        if let Some(counter) = self.shard_parked.get(shard_bucket(scope, shard_id)) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         ParkOutcome::Parked { id, gate }
     }
 
@@ -223,7 +245,11 @@ impl CreditWaiters {
             return;
         };
         if let Some(queue) = shards.get_mut(&shard_id) {
-            queue.remove(&id);
+            if queue.remove(&id).is_some()
+                && let Some(counter) = self.shard_parked.get(shard_bucket(scope, shard_id))
+            {
+                counter.fetch_sub(1, Ordering::Relaxed);
+            }
             if queue.is_empty() {
                 shards.remove(&shard_id);
             }
@@ -250,6 +276,7 @@ impl CreditWaiters {
             }
             wake_scope_waiters(
                 &mut table,
+                &self.shard_parked,
                 scope,
                 shard_id,
                 released_count,
