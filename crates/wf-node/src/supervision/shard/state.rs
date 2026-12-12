@@ -51,6 +51,7 @@ pub(crate) use claim::Peeked;
 pub(crate) use create_many::CreateItems;
 pub(crate) use export::Exported;
 pub(crate) use key::{Key, Map, Parts, flow_key};
+pub(crate) use mutate::PackedMutationSpec;
 pub(crate) use policy::{PolicyCommand, PolicyReply};
 pub(crate) use schedule::{ScheduleOp, ScheduleReply};
 pub(crate) use users::UserChange;
@@ -319,7 +320,10 @@ impl ShardState {
                 Some(decoded) => self.apply(&decoded),
                 None => Err(ServiceError::Unavailable),
             },
-            Logged::Create { .. } | Logged::Claim { .. } | Logged::Complete { .. } => return None,
+            Logged::Create { .. }
+            | Logged::Claim { .. }
+            | Logged::Complete { .. }
+            | Logged::Delta(_) => return None,
         })
     }
 
@@ -389,6 +393,7 @@ impl ShardState {
                 },
                 None,
             ),
+            Logged::Delta(delta) => self.apply_delta(delta),
             _ => Ok(Outcome::NotEligible),
         }
     }

@@ -3,7 +3,10 @@
 
 mod direct;
 
-pub(super) use direct::{ClaimArgs, ClaimSlotArgs, CompleteArgs, CreateArgs};
+pub(super) use direct::{
+    CancelArgs, ClaimArgs, ClaimSlotArgs, CompleteArgs, CreateArgs, DirectAttempt, ExtendLeaseArgs,
+    FailArgs, RetryArgs, StepContinueArgs, TransitionArgs,
+};
 
 use wf_application::commands::flow::history::{self, HistoryEvent};
 use wf_application::commands::flow::record::FlowMeta;

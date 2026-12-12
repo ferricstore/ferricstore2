@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::queue::Cancellation;
 
-use crate::supervision::waiters::Wake;
+use crate::supervision::waiters::{Waiters, Wake};
 
 use super::park::ParkedGoverned;
 
@@ -20,31 +20,67 @@ use super::park::ParkedGoverned;
 const RELEASE_EPOCH_BUCKETS: usize = 64;
 const RELEASE_EPOCH_MASK: u64 = 63;
 
+struct GateState {
+    task: Option<ParkedGoverned>,
+    backup_tag: u64,
+}
+
 /// Dual-trigger single-fire gate shared between [`CreditWaiters`] and the
 /// companion backup timer parked in `Router::waiters`.
 pub(super) struct CreditGate {
-    task: Mutex<Option<ParkedGoverned>>,
+    state: Mutex<GateState>,
 }
 
 impl CreditGate {
     fn new(task: ParkedGoverned) -> Arc<Self> {
         Arc::new(Self {
-            task: Mutex::new(Some(task)),
+            state: Mutex::new(GateState {
+                task: Some(task),
+                backup_tag: 0,
+            }),
         })
     }
 
     pub(super) fn is_live(&self) -> bool {
-        self.task
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .task
             .is_some()
     }
 
+    /// Takes the task when the companion backup timer fires (the timer entry
+    /// is already unlinked from `Router::waiters`).
     pub(super) fn take(&self) -> Option<ParkedGoverned> {
-        self.task
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.backup_tag = 0;
+        guard.task.take()
+    }
+
+    /// Takes the task and its companion `Router::waiters` backup tag (if
+    /// registered) when a durable credit release wakes it.
+    fn take_with_tag(&self) -> Option<(ParkedGoverned, u64)> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let task = guard.task.take()?;
+        let tag = std::mem::take(&mut guard.backup_tag);
+        Some((task, tag))
+    }
+
+    /// Records the companion `Router::waiters` backup tag while live, or
+    /// immediately evicts `tag` if a credit release already took the task.
+    pub(super) fn attach_backup(&self, tag: u64, waiters: &Waiters) {
+        let already_taken = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.task.is_some() {
+                guard.backup_tag = tag;
+                false
+            } else {
+                true
+            }
+        };
+        if already_taken {
+            waiters.remove(tag);
+        }
     }
 }
 
@@ -126,7 +162,7 @@ fn drain_queue(
     queue: &mut BTreeMap<u64, CreditWaiter>,
     parked_counter: Option<&AtomicUsize>,
     budget: &mut usize,
-    out: &mut Vec<(ParkedGoverned, Wake)>,
+    out: &mut Vec<(ParkedGoverned, Wake, u64)>,
 ) {
     while *budget > 0 {
         let Some((_, waiter)) = queue.pop_first() else {
@@ -136,14 +172,14 @@ fn drain_queue(
             counter.fetch_sub(1, Ordering::Relaxed);
         }
         if waiter.is_cancelled() {
-            if let Some(task) = waiter.gate.take() {
-                out.push((task, Wake::Cancelled));
+            if let Some((task, tag)) = waiter.gate.take_with_tag() {
+                out.push((task, Wake::Cancelled, tag));
             }
             continue;
         }
-        if let Some(task) = waiter.gate.take() {
+        if let Some((task, tag)) = waiter.gate.take_with_tag() {
             *budget = budget.saturating_sub(1);
-            out.push((task, Wake::Retry));
+            out.push((task, Wake::Retry, tag));
         }
     }
 }
@@ -155,7 +191,7 @@ fn wake_scope_waiters(
     shard_id: u64,
     released_count: usize,
     free: usize,
-    out: &mut Vec<(ParkedGoverned, Wake)>,
+    out: &mut Vec<(ParkedGoverned, Wake, u64)>,
 ) {
     let Some(shards) = table.by_scope.get_mut(scope) else {
         return;
@@ -261,8 +297,16 @@ impl CreditWaiters {
 
     /// Wakes up to `released_count` live waiters parked on `(scope, shard_id)`
     /// in FIFO order, plus up to `free` waiters on sibling shards when global
-    /// free credits are available on `scope`.
-    pub(super) fn released(&self, scope: &[u8], shard_id: u64, released_count: usize, free: usize) {
+    /// free credits are available on `scope`, evicting each woken waiter's
+    /// companion backup entry from `router_waiters` immediately.
+    pub(super) fn released(
+        &self,
+        router_waiters: Option<&Waiters>,
+        scope: &[u8],
+        shard_id: u64,
+        released_count: usize,
+        free: usize,
+    ) {
         let mut woken = Vec::new();
         {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
@@ -284,7 +328,10 @@ impl CreditWaiters {
                 &mut woken,
             );
         }
-        for (task, wake) in woken {
+        for (task, wake, backup_tag) in woken {
+            if let Some(waiters) = router_waiters {
+                waiters.remove(backup_tag);
+            }
             #[cfg(test)]
             if wake == Wake::Retry {
                 self.woken_by_release.fetch_add(1, Ordering::Relaxed);

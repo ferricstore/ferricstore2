@@ -7,15 +7,15 @@ use wf_application::commands::queue::Partition;
 use super::{CLAIM, COMPLETE, CREATE, Logged, RECLAIM, Reader};
 
 #[inline]
-fn write_len_bytes(out: &mut Vec<u8>, len: u32, bytes: &[u8]) {
+pub(super) fn write_len_bytes(out: &mut Vec<u8>, len: u32, bytes: &[u8]) {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-type CheckedOptBin<'a> = (usize, Option<(u32, &'a [u8])>);
+pub(super) type CheckedOptBin<'a> = (usize, Option<(u32, &'a [u8])>);
 
 #[inline]
-fn checked_opt_bin(bytes: Option<&[u8]>) -> Option<CheckedOptBin<'_>> {
+pub(super) fn checked_opt_bin(bytes: Option<&[u8]>) -> Option<CheckedOptBin<'_>> {
     let Some(bytes) = bytes else {
         return Some((1, None));
     };
@@ -26,7 +26,7 @@ fn checked_opt_bin(bytes: Option<&[u8]>) -> Option<CheckedOptBin<'_>> {
 }
 
 #[inline]
-fn write_head(
+pub(super) fn write_head(
     out: &mut Vec<u8>,
     (framed, size): (bool, usize),
     (tag, now): (u8, u64),
@@ -305,7 +305,11 @@ impl RoundLog {
         }
     }
 
-    fn push_raw(&mut self, create: bool, write: impl FnOnce(&mut Vec<u8>, bool) -> Option<()>) {
+    pub(super) fn push_raw(
+        &mut self,
+        create: bool,
+        write: impl FnOnce(&mut Vec<u8>, bool) -> Option<()>,
+    ) {
         if self.other.is_empty() {
             if write(&mut self.raw_bytes, true).is_some() {
                 self.raw_count = self.raw_count.saturating_add(1);

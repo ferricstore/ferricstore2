@@ -61,12 +61,17 @@ round-trips.
   - The node parks a subscription's claim until a Flow is due. For a governed
     claim (a running limit or governance options), an empty blocking claim
     releases any unused credits and parks on `Router::waiters` until a Flow
-    arrives, and an indefinite single-slot credit-exhausted claim
-    (`block_ms == Some(0)`, `limit == 1`) parks on `CreditWaiters` for
-    immediate FIFO wakeup when a durable `Op::Release` frees credits (paired
-    with a 120 ms companion backup timer in `Router::waiters` for lease-TTL
-    expiry, cancellation, and external releases). Multi-slot claims
-    (`limit > 1`) still return `GOVERNANCE_LIMIT_EXCEEDED` immediately so a
+    arrives; on `Wake::Retry` from empty-queue parking it peeks first (O(1)
+    holder shards, then read-only `empty::check`) and spends credits only when
+    claimable work actually exists in its scope, avoiding durable spend+release
+    WAL churn on sibling-partition traffic. An indefinite single-slot
+    credit-exhausted claim (`block_ms == Some(0)`, `limit == 1`) parks on
+    `CreditWaiters` for immediate FIFO wakeup when a durable `Op::Release` frees
+    credits (paired with a 120 ms companion backup timer in `Router::waiters`
+    for lease-TTL expiry, cancellation, and external releases; when a release
+    wakes the claim, its companion backup entry is evicted immediately via a
+    removable waiter tag rather than waiting 120 ms for timer expiry). Multi-slot
+    claims (`limit > 1`) still return `GOVERNANCE_LIMIT_EXCEEDED` immediately so a
     push subscription halves `asked` down to `1` before parking, and doubles
     again (up to `max_batch`) with each batch; any remaining empty answer or
     single-slot refusal still retries after a jittered 100 ms backoff rather

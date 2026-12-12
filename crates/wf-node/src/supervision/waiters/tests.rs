@@ -40,6 +40,7 @@ fn parked_entry(
         epoch,
         deadline: None,
         due: None,
+        tag: 0,
         cancellation: None,
         resume: Box::new(move |wake| {
             if let Ok(mut guard) = log.lock() {
@@ -230,6 +231,7 @@ fn cross_queue_epoch_isolation_avoids_spurious_retries_and_allocations() -> Resu
         epoch: idle_epoch,
         deadline: None,
         due: None,
+        tag: 0,
         cancellation: None,
         resume: Box::new(move |wake| {
             let _sent = wake_tx.send(wake);

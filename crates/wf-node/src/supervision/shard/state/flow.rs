@@ -19,7 +19,7 @@ use wf_domain::workflow::{self, CommittedCommand, Create, FlowValue, Operation};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
 
-use super::super::command::Logged;
+use super::super::command::{Logged, RoundLog};
 use super::super::image::{self, Kept};
 use super::key::KeyRef;
 use super::{Entry, Key, ShardState, flow_key};
@@ -39,6 +39,24 @@ const fn is_cold_direct_read(command: &FlowCommand) -> bool {
 }
 
 impl ShardState {
+    /// Decides one Flow command directly into `log`, allowing eligible
+    /// mutations to emit compact delta WAL records without allocating an
+    /// intermediate `Logged` buffer.
+    pub(crate) fn execute_into(
+        &mut self,
+        now: u64,
+        command: FlowCommand,
+        partition: Partition,
+        log: &mut RoundLog,
+    ) -> Result<Term, ServiceError> {
+        if let FlowCommand::Mutate(mutation) = command {
+            return self.mutate_into(now, &mutation, partition, log);
+        }
+        let (result, change) = self.execute(now, command, partition);
+        log.extend(change);
+        result
+    }
+
     /// Decides one Flow command at committed time `now`; a command that
     /// carries the client's clock uses that instead, as Elixir does.
     pub(crate) fn execute(

@@ -2,6 +2,7 @@
 //! on the shard state, adds it to the round's log, and returns what to call
 //! once the round is durable.
 
+mod packed;
 mod role;
 
 use std::sync::Arc;
@@ -14,7 +15,8 @@ use wf_application::commands::queue::{CompleteFlow, NewFlow, Partition, ServiceE
 use super::super::completer::{Finish, ShardOutcomes};
 use super::command::{Logged, RoundLog};
 use super::state::{self, Captured, ShardState};
-use super::{Done, PackedCompleteItems, PackedCreateItems, RenewFirst, Request};
+use super::{Done, RenewFirst, Request};
+use packed::{complete_packed, create_packed, mutate_packed};
 use role::role_change;
 
 /// Collects sparse errors from `items`, avoiding any allocation on all-OK.
@@ -56,36 +58,6 @@ fn complete(
     })
 }
 
-/// Completes fast-path Flows directly from a shared packed byte slab.
-fn complete_packed(
-    state: &mut ShardState,
-    now: u64,
-    data: &[u8],
-    items: PackedCompleteItems,
-    log: &mut RoundLog,
-) -> ShardOutcomes {
-    match items {
-        PackedCompleteItems::PerItem(items) => {
-            collect_outcomes(items.len(), items, |(position, item, partition)| {
-                (
-                    position,
-                    state.complete_packed_into(now, data, &item, &partition, log),
-                )
-            })
-        }
-        PackedCompleteItems::Shared(partition, items) => collect_outcomes(
-            items.len(),
-            items.into_iter().enumerate(),
-            |(position, item)| {
-                (
-                    position,
-                    state.complete_packed_into(now, data, &item, &partition, log),
-                )
-            },
-        ),
-    }
-}
-
 /// `FLOW.RETENTION_CLEANUP` on this shard; replies once durable.
 fn cleanup(
     state: &mut ShardState,
@@ -114,37 +86,6 @@ fn create(
             state.create_into(now, shape, flow, partition, log),
         )
     })
-}
-
-/// Creates fast-path Flows directly from a shared packed byte slab.
-fn create_packed(
-    state: &mut ShardState,
-    now: u64,
-    data: &[u8],
-    shape: (&[u8], &[u8], Option<u64>, u8),
-    items: PackedCreateItems,
-    log: &mut RoundLog,
-) -> ShardOutcomes {
-    match items {
-        PackedCreateItems::PerItem(items) => {
-            collect_outcomes(items.len(), items, |(position, item, partition)| {
-                (
-                    position,
-                    state.create_packed_into(now, data, shape, &item, partition, log),
-                )
-            })
-        }
-        PackedCreateItems::Shared(partition, items) => collect_outcomes(
-            items.len(),
-            items.into_iter().enumerate(),
-            |(position, item)| {
-                (
-                    position,
-                    state.create_packed_into(now, data, shape, &item, partition.clone(), log),
-                )
-            },
-        ),
-    }
 }
 
 /// A change to one user on shard 0 (ADR-030), answered once durable.
@@ -255,8 +196,7 @@ fn handle_extended(
                     },
                 ));
             }
-            let (result, change) = state.execute(now, *command, partition);
-            log.extend(change);
+            let result = state.execute_into(now, *command, partition, log);
             Finish::Flow(done, result)
         }
         Request::Policy { command, done } => {
@@ -283,8 +223,7 @@ fn handle_extended(
             Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
         Request::FlowBatch { items, unit, done } => {
-            let (replies, changes) = state.mutate_batch(now, items, unit);
-            log.extend(changes);
+            let replies = state.mutate_batch_into(now, items, unit, log);
             Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
         other => {
@@ -369,6 +308,10 @@ pub(super) fn handle(
         }
         Request::CompletePacked { data, items, done } => {
             let outcomes = complete_packed(state, now, &data, items, log);
+            Finish::Outcomes(done, outcomes)
+        }
+        Request::MutatePacked(req) => {
+            let (done, outcomes) = mutate_packed(state, now, *req, log);
             Finish::Outcomes(done, outcomes)
         }
         request @ (Request::Flow { .. }

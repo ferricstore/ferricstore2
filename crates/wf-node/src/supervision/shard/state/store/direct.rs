@@ -3,9 +3,16 @@
 
 mod claim;
 mod complete;
+mod lifecycle;
+mod replay;
+mod terminal;
+mod transition;
 
 pub(in super::super) use claim::{ClaimArgs, ClaimSlotArgs};
 pub(in super::super) use complete::CompleteArgs;
+pub(in super::super) use lifecycle::{DirectAttempt, ExtendLeaseArgs, StepContinueArgs};
+pub(in super::super) use terminal::{CancelArgs, FailArgs};
+pub(in super::super) use transition::{RetryArgs, TransitionArgs};
 
 use wf_application::commands::flow::history;
 use wf_application::commands::queue::{Partition, ServiceError};

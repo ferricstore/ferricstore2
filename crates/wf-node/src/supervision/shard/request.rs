@@ -5,7 +5,7 @@
 use wf_application::commands::queue::{ByteSpan, ClaimFlows, ServiceError};
 
 use super::state::{Peeked, PolicyCommand};
-use super::{PackedCompleteItems, PackedCreateItems, Request};
+use super::{PackedCompleteItems, PackedCreateItems, PackedMutationItems, Request};
 
 fn span_len(span: ByteSpan) -> usize {
     usize::try_from(span.len).unwrap_or(0)
@@ -75,6 +75,36 @@ fn packed_complete_raw_bytes(items: &PackedCompleteItems) -> usize {
     }
 }
 
+fn packed_mutate_raw_bytes(
+    from_state: Option<ByteSpan>,
+    to_state: Option<ByteSpan>,
+    items: &PackedMutationItems,
+) -> usize {
+    let extra = 48_usize
+        .saturating_add(from_state.map_or(0, span_len))
+        .saturating_add(to_state.map_or(0, span_len));
+    match items {
+        PackedMutationItems::Shared(part, list) => {
+            let fixed = extra.saturating_add(part.name().len());
+            list.iter().fold(0_usize, |total, item| {
+                total
+                    .saturating_add(fixed)
+                    .saturating_add(span_len(item.id))
+                    .saturating_add(item.lease_token.map_or(0, span_len))
+            })
+        }
+        PackedMutationItems::PerItem(list) => {
+            list.iter().fold(0_usize, |total, (_, item, part)| {
+                total
+                    .saturating_add(extra)
+                    .saturating_add(part.name().len())
+                    .saturating_add(span_len(item.id))
+                    .saturating_add(item.lease_token.map_or(0, span_len))
+            })
+        }
+    }
+}
+
 fn claim_raw_bytes(
     request: &ClaimFlows,
     limit: usize,
@@ -108,6 +138,7 @@ impl Request {
             Self::CreateBatch { items, .. } => items.len(),
             Self::Complete { items, .. } => items.len(),
             Self::CompletePacked { items, .. } => items.len(),
+            Self::MutatePacked(req) => req.items.len(),
             Self::FlowBatch { items, .. } => items.len(),
             Self::RunSteps { items, .. } => items.len(),
             Self::ValueRead { refs, .. } => refs.len(),
@@ -137,6 +168,9 @@ impl Request {
                 packed_create_raw_bytes(*flow_type, *state, *run_at_ms, items)
             }
             Self::CompletePacked { items, .. } => packed_complete_raw_bytes(items),
+            Self::MutatePacked(req) => {
+                packed_mutate_raw_bytes(req.from_state, req.to_state, &req.items)
+            }
             Self::Create {
                 flow_type,
                 state,
@@ -206,6 +240,7 @@ impl Request {
             | Self::CreatePacked { done, .. }
             | Self::Complete { done, .. }
             | Self::CompletePacked { done, .. } => done.fail(error),
+            Self::MutatePacked(req) => req.done.fail(error),
             Self::Claim { done, .. } => done(Err(error)),
             Self::ClaimPacked { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),

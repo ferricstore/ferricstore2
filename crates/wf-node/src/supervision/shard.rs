@@ -30,7 +30,8 @@ use wf_application::commands::flow::start::RunSteps;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{
     ByteSpan, ClaimFlows, ClaimedFlow, CompleteFlow, NewFlow, PackedClaimedFlows,
-    PackedCompleteItem, PackedCreateItem, Partition, ServiceError,
+    PackedCompleteItem, PackedCreateItem, PackedMutationItem, PackedMutationKind, Partition,
+    ServiceError,
 };
 
 use super::completer::OutcomeDone;
@@ -74,6 +75,34 @@ impl PackedCompleteItems {
             Self::Shared(_, items) => items.len(),
         }
     }
+}
+
+/// Items carried by a [`Request::MutatePacked`] request.
+pub(crate) enum PackedMutationItems {
+    PerItem(Vec<(usize, PackedMutationItem, Partition)>),
+    Shared(Partition, Vec<PackedMutationItem>),
+}
+
+impl PackedMutationItems {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::PerItem(items) => items.len(),
+            Self::Shared(_, items) => items.len(),
+        }
+    }
+}
+
+/// Boxed payload of [`Request::MutatePacked`], keeping `size_of::<Request>()`
+/// small on the shard inbox.
+pub(crate) struct MutatePackedRequest {
+    pub(crate) kind: PackedMutationKind,
+    pub(crate) data: Arc<[u8]>,
+    pub(crate) from_state: Option<ByteSpan>,
+    pub(crate) to_state: Option<ByteSpan>,
+    pub(crate) run_at_ms: Option<u64>,
+    pub(crate) now_ms: Option<u64>,
+    pub(crate) items: PackedMutationItems,
+    pub(crate) done: OutcomeDone,
 }
 
 /// Called once with the request's result after it is durable.
@@ -155,6 +184,9 @@ pub(crate) enum Request {
         items: PackedCompleteItems,
         done: OutcomeDone,
     },
+    /// Independent compact mutations (`Transition`, `Retry`, `Fail`, `Cancel`)
+    /// from a shared packed slab; zero per-item `Term`/`Mutation` allocs.
+    MutatePacked(Box<MutatePackedRequest>),
     /// A batch's creates on this shard, decided in `unit`s (audit gaps G2
     /// and G27).
     CreateBatch {

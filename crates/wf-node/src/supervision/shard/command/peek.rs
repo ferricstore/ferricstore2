@@ -8,7 +8,10 @@ use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::Partition;
 
 use super::super::ReplayItem;
-use super::{CLAIM, COMPLETE, CREATE, GOVERNANCE, POLICY, PUT, RECLAIM, Reader, SHARED};
+use super::{
+    CANCEL, CLAIM, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, POLICY, PUT, RECLAIM, RETRY,
+    Reader, SHARED, STEP_CONTINUE, TRANSITION,
+};
 
 /// Result of peeking a raw log record's owning shard without decoding fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +46,8 @@ pub(crate) fn peek_owner(
         return PeekOwner::Decode;
     };
     match tag {
-        CREATE | CLAIM | COMPLETE | RECLAIM => {
+        CREATE | CLAIM | COMPLETE | RECLAIM | EXTEND_LEASE | TRANSITION | FAIL | RETRY | CANCEL
+        | STEP_CONTINUE => {
             if reader.u64().is_err() {
                 return PeekOwner::Decode;
             }

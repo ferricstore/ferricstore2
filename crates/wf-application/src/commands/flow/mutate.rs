@@ -151,6 +151,22 @@ pub struct Mutation {
     pub change: Change,
 }
 
+impl Mutation {
+    /// Whether this mutation carries attribute, metadata, value, or
+    /// `payload_ref` updates beyond the core lifecycle transition.
+    #[must_use]
+    pub fn has_meta_updates(&self) -> bool {
+        !self.attributes_merge.is_empty()
+            || !self.attributes_delete.is_empty()
+            || !self.state_meta.is_empty()
+            || !self.values.is_empty()
+            || !self.value_refs.is_empty()
+            || !self.drop_values.is_empty()
+            || !self.override_values.is_empty()
+            || self.payload_ref.is_some()
+    }
+}
+
 fn id(opts: &Opts<'_>) -> Result<Vec<u8>, FlowError> {
     match opts.get("id") {
         Some(Term::Bin(id)) if !id.is_empty() => Ok(id.clone()),

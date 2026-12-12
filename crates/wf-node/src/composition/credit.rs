@@ -33,6 +33,8 @@ mod cache_tests;
 mod claim_run;
 mod empty;
 mod fetch;
+#[cfg(test)]
+mod followup_tests;
 mod park;
 mod renew;
 pub(crate) mod running;
@@ -289,10 +291,13 @@ pub(super) fn release(
                     && let Some(router) = weak_router.upgrade()
                 {
                     let free = owner_free(&owner_view);
-                    router
-                        .running
-                        .credit_waiters
-                        .released(&notify_scope, shard_id, count, free);
+                    router.running.credit_waiters.released(
+                        Some(&router.waiters),
+                        &notify_scope,
+                        shard_id,
+                        count,
+                        free,
+                    );
                 }
             }),
         );

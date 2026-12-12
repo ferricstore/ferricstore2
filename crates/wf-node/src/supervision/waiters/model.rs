@@ -98,6 +98,8 @@ pub(crate) struct Parked {
     pub(crate) deadline: Option<Instant>,
     /// The earliest time a matching Flow falls due, if known.
     pub(crate) due: Option<Instant>,
+    /// Non-zero tag for O(1) eviction via [`Message::Remove`]; `0` if untagged.
+    pub(crate) tag: u64,
     pub(crate) cancellation: Option<Cancellation>,
     pub(crate) resume: Box<dyn FnOnce(Wake) + Send>,
 }
@@ -126,6 +128,7 @@ impl Parked {
             epoch,
             deadline,
             due,
+            tag: 0,
             cancellation: request.cancellation.clone(),
             resume,
         }
@@ -259,11 +262,45 @@ impl Arrival {
             });
         }
     }
+
+    /// Merges one borrowed arrival into `out`, allocating only on the first
+    /// occurrence of each `(flow_type, state, priority, partition)` key.
+    pub(crate) fn merge_borrowed(
+        out: &mut Vec<Self>,
+        flow_type: &[u8],
+        state: &[u8],
+        priority: u8,
+        partition: &Partition,
+    ) {
+        let matches_part = |existing: &ArrivalPartition| match (existing, partition) {
+            (ArrivalPartition::Auto, Partition::Auto(_)) => true,
+            (ArrivalPartition::Named(a), Partition::Named(b)) => a == b,
+            _ => false,
+        };
+        if let Some(existing) = out.iter_mut().find(|item| {
+            item.flow_type.as_slice() == flow_type
+                && item.state.as_slice() == state
+                && item.priority == priority
+                && matches_part(&item.partition)
+        }) {
+            existing.count = existing.count.saturating_add(1);
+        } else {
+            out.push(Self {
+                flow_type: flow_type.to_vec(),
+                state: state.to_vec(),
+                priority,
+                partition: ArrivalPartition::from_partition(partition),
+                count: 1,
+            });
+        }
+    }
 }
 
 /// Work for the waiter thread.
 pub(crate) enum Message {
     Park(Parked),
     Arrived(Vec<Arrival>),
+    /// Evicts a removable parked waiter by its non-zero tag without resuming it.
+    Remove(u64),
     Stop,
 }

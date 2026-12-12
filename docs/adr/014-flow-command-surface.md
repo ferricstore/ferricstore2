@@ -584,3 +584,18 @@ Each step is one commit with its tests.
   routing slot: it only spreads workers over a limit's leases, both
   hashes are stable and spread evenly, neither is secret, and a client
   can name the shard directly.
+- Compact delta WAL records & workflow mutation fast paths (Stage 5 Wave 9):
+  `FLOW.EXTEND_LEASE`, `FLOW.TRANSITION`, `FLOW.FAIL`, `FLOW.RETRY`,
+  `FLOW.CANCEL`, and `FLOW.STEP_CONTINUE` (plus their independent compact
+  `_MANY` batches `0x92`/`0x93`, `0x97`/`0x98`, `0x99`/`0x9A`, `0x9B`/`0x9C`)
+  now execute directly in place inside the hot slab when the Flow has plain
+  metadata, no installed retry policy, and no payload/meta updates, logging
+  compact delta WAL records (`Logged::Delta`, tags `13..=18`: `EXTEND_LEASE`,
+  `TRANSITION`, `FAIL`, `RETRY`, `CANCEL`, `STEP_CONTINUE`) instead of full
+  `Logged::Put` after-images. Replay applies the same in-place domain reducers
+  (warming cold stubs if needed and preserving retained prior error values and
+  default retry history). Independent compact `_MANY` frames decode directly
+  into a single-slab `PackedMutationBatch` and coalesce across TCP frames in
+  `BatchOp::MutatePacked`, while preserving typed replies (never `0x81` compact
+  ok-list for non-`COMPLETE_MANY` batches); atomic batches and edge-case inputs
+  fall back unchanged to the generic path.

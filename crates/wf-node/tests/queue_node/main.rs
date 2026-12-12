@@ -23,6 +23,7 @@ mod blocking;
 mod cold;
 mod complete_claim;
 mod crash;
+mod delta_wal;
 mod flow_approval;
 mod flow_budget;
 mod flow_children;

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub use claimed::{PackedClaimedFlows, PackedClaimedItem};
 
+use super::packed_mutate::PackedMutationBatch;
 use super::{ClaimFlows, CompleteFlow, CreateFlows, ItemOutcome, NewFlow, Reply, ServiceError};
 
 /// Outcome of one fused `FLOW.COMPLETE_AND_CLAIM` call (ADR-036): completion
@@ -45,6 +46,13 @@ pub enum BatchOp {
         claim: Box<ClaimFlows>,
         /// Reply callback.
         reply: Reply<CompleteAndClaimOutcome>,
+    },
+    /// Packed independent `FLOW.{TRANSITION,RETRY,FAIL,CANCEL}_MANY`.
+    MutatePacked {
+        /// Packed mutation batch.
+        batch: PackedMutationBatch,
+        /// Reply callback.
+        reply: Reply<BatchOutcomes>,
     },
 }
 

@@ -20,6 +20,7 @@ mod fork;
 mod gather;
 mod governance;
 mod info;
+mod mutate_packed;
 mod policy;
 mod queue;
 mod reads;

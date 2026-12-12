@@ -1,0 +1,239 @@
+//! Codec, exact-size buffer, `RoundLog` raw-encoder parity, and zero-alloc
+//! `peek_owner` routing tests for compact delta WAL records (`13..=18`).
+
+use wf_application::commands::queue::{Partition, shard_for_slot};
+
+use super::peek::{PeekOwner, ProposalRoute, peek_owner, single_shard_proposal};
+use super::{DeltaLogged, Logged, RoundLog};
+use crate::supervision::shard::sink;
+
+fn route_16(partition: &Partition) -> usize {
+    shard_for_slot(partition.slot(), 16).map_or(0, usize::from)
+}
+
+fn sample_deltas() -> Vec<DeltaLogged> {
+    let auto = Partition::Auto(7);
+    let named = Partition::parse(b"tenant-delta");
+    vec![
+        DeltaLogged::ExtendLease {
+            now: 1001,
+            partition: auto.clone(),
+            id: b"f-ext".to_vec(),
+            token: b"w1:1000:1".to_vec(),
+            fence: 1,
+            lease_ms: 30_000,
+        },
+        DeltaLogged::Transition {
+            now: 1002,
+            partition: named.clone(),
+            id: b"f-tr1".to_vec(),
+            from: b"running".to_vec(),
+            to: b"stage2".to_vec(),
+            fence: 2,
+            token: Some(b"w1:1000:2".to_vec()),
+            run_at: Some(2000),
+        },
+        DeltaLogged::Transition {
+            now: 1003,
+            partition: auto.clone(),
+            id: b"f-tr2".to_vec(),
+            from: b"stage2".to_vec(),
+            to: b"stage3".to_vec(),
+            fence: 2,
+            token: None,
+            run_at: None,
+        },
+        DeltaLogged::Fail {
+            now: 1004,
+            partition: named.clone(),
+            id: b"f-fail".to_vec(),
+            token: b"w1:1000:3".to_vec(),
+            fence: 3,
+            error: Some(b"boom".to_vec()),
+        },
+        DeltaLogged::Retry {
+            now: 1005,
+            partition: auto.clone(),
+            id: b"f-retry".to_vec(),
+            token: b"w1:1000:4".to_vec(),
+            fence: 4,
+            run_at: 5000,
+            error: None,
+        },
+        DeltaLogged::Cancel {
+            now: 1006,
+            partition: named.clone(),
+            id: b"f-cancel".to_vec(),
+            fence: 5,
+            token: None,
+            reason: Some(b"stop".to_vec()),
+        },
+        DeltaLogged::StepContinue {
+            now: 1007,
+            partition: auto,
+            id: b"f-step".to_vec(),
+            from: b"s1".to_vec(),
+            to: b"s2".to_vec(),
+            token: b"w1:1000:6".to_vec(),
+            fence: 6,
+            lease_ms: 45_000,
+            worker: Some(b"w1".to_vec()),
+        },
+    ]
+}
+
+#[test]
+fn delta_records_round_trip_exact_size_and_peek_owner() -> Result<(), String> {
+    for (idx, delta) in sample_deltas().into_iter().enumerate() {
+        let expected_shard = route_16(delta.partition());
+        let logged = Logged::Delta(delta);
+        let encoded = logged.encode().ok_or("encode failed")?;
+        if encoded.capacity() != encoded.len() {
+            return Err(format!(
+                "case {idx}: len {} != cap {}",
+                encoded.len(),
+                encoded.capacity()
+            ));
+        }
+        if Logged::decode(&encoded).as_ref() != Some(&logged) {
+            return Err(format!("case {idx}: decode mismatch"));
+        }
+        if peek_owner(&encoded, &route_16) != PeekOwner::Shard(expected_shard) {
+            return Err(format!("case {idx}: peek_owner mismatch"));
+        }
+        // Truncating any byte must fail decode.
+        if let Some(short) = encoded.get(..encoded.len().saturating_sub(1))
+            && Logged::decode(short).is_some()
+        {
+            return Err(format!("case {idx}: truncated delta decoded"));
+        }
+    }
+    Ok(())
+}
+
+fn push_delta_raw(round: &mut RoundLog, delta: &DeltaLogged) {
+    match delta {
+        DeltaLogged::ExtendLease {
+            now,
+            partition,
+            id,
+            token,
+            fence,
+            lease_ms,
+        } => round.push_extend_lease_raw(*now, partition, id, token, *fence, *lease_ms),
+        DeltaLogged::Transition {
+            now,
+            partition,
+            id,
+            from,
+            to,
+            fence,
+            token,
+            run_at,
+        } => round.push_transition_raw(
+            *now,
+            partition,
+            id,
+            (from, to, *fence),
+            (token.as_deref(), *run_at),
+        ),
+        DeltaLogged::Fail {
+            now,
+            partition,
+            id,
+            token,
+            fence,
+            error,
+        } => round.push_fail_raw(*now, partition, id, token, *fence, error.as_deref()),
+        DeltaLogged::Retry {
+            now,
+            partition,
+            id,
+            token,
+            fence,
+            run_at,
+            error,
+        } => round.push_retry_raw(
+            *now,
+            partition,
+            id,
+            (token, *fence, *run_at),
+            error.as_deref(),
+        ),
+        DeltaLogged::Cancel {
+            now,
+            partition,
+            id,
+            fence,
+            token,
+            reason,
+        } => round.push_cancel_raw(
+            *now,
+            partition,
+            id,
+            *fence,
+            token.as_deref(),
+            reason.as_deref(),
+        ),
+        DeltaLogged::StepContinue {
+            now,
+            partition,
+            id,
+            from,
+            to,
+            token,
+            fence,
+            lease_ms,
+            worker,
+        } => round.push_step_continue_raw(
+            *now,
+            partition,
+            id,
+            (from, to, token),
+            (*fence, *lease_ms, worker.as_deref()),
+        ),
+    }
+}
+
+#[test]
+fn round_log_raw_delta_encoders_match_logged_encode_byte_for_byte() -> Result<(), String> {
+    let mut round = RoundLog::default();
+    let deltas = sample_deltas();
+    for delta in &deltas {
+        push_delta_raw(&mut round, delta);
+    }
+    let raw_items: Vec<&[u8]> = round.raw_slices().collect();
+    if raw_items.len() != deltas.len() {
+        return Err(format!("raw count {} != {}", raw_items.len(), deltas.len()));
+    }
+    for (idx, (raw, delta)) in raw_items.iter().zip(&deltas).enumerate() {
+        let via_logged = Logged::Delta(delta.clone()).encode().ok_or("encode")?;
+        if *raw != via_logged.as_slice() {
+            return Err(format!("case {idx}: raw bytes differ from Logged::encode"));
+        }
+    }
+    let same_part = Partition::Auto(7);
+    let single_records = vec![
+        Logged::Delta(DeltaLogged::ExtendLease {
+            now: 1,
+            partition: same_part.clone(),
+            id: b"a".to_vec(),
+            token: b"t".to_vec(),
+            fence: 1,
+            lease_ms: 1000,
+        }),
+        Logged::Delta(DeltaLogged::Cancel {
+            now: 2,
+            partition: same_part.clone(),
+            id: b"a".to_vec(),
+            fence: 1,
+            token: Some(b"t".to_vec()),
+            reason: None,
+        }),
+    ];
+    let proposal = sink::proposal(&single_records).ok_or("proposal")?;
+    if single_shard_proposal(&proposal, &route_16) != ProposalRoute::Single(route_16(&same_part)) {
+        return Err("single-shard delta proposal should route directly".into());
+    }
+    Ok(())
+}

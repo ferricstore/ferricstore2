@@ -7,7 +7,8 @@ use wf_application::commands::flow::fork;
 use wf_application::commands::queue::{
     BatchOp, BatchOutcomes, ClaimFlows, ClaimedFlow, CompleteAndClaimOutcome, CompleteFlow,
     CreateFlows, ItemOutcome, MemberRole, PackedClaimedFlows, PackedCompleteFlows,
-    PackedCreateFlows, PackedCreateItem, Partition, QueueService, Reply, Route, ServiceError,
+    PackedCreateFlows, PackedCreateItem, PackedMutationBatch, Partition, QueueService, Reply,
+    Route, ServiceError,
 };
 
 use crate::supervision::completer::{OutcomeDone, OutcomeGather, OutcomeReply, ShardOutcomes};
@@ -304,6 +305,10 @@ impl QueueService for QueueNode {
         self.complete_and_claim_inner(completions, claim, reply, None);
     }
 
+    fn mutate_many_packed_fast(&self, batch: PackedMutationBatch, reply: Reply<BatchOutcomes>) {
+        self.mutate_packed_inner(batch, OutcomeReply::Batch(reply), None);
+    }
+
     fn dispatch_batch(&self, ops: &mut Vec<BatchOp>) {
         let mut wakes = WakeMask::default();
         for op in ops.drain(..) {
@@ -324,6 +329,9 @@ impl QueueService for QueueNode {
                     reply,
                 } => {
                     self.complete_and_claim_inner(completions, *claim, reply, Some(&mut wakes));
+                }
+                BatchOp::MutatePacked { batch, reply } => {
+                    self.mutate_packed_inner(batch, OutcomeReply::Batch(reply), Some(&mut wakes));
                 }
             }
         }

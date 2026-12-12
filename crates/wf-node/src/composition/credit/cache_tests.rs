@@ -281,7 +281,7 @@ mod suite {
         // (Cancelled), waiter 2 gets the 1 wakeup (Unavailable because Weak::new),
         // and waiter 3 stays parked!
         cancelled_token.cancel();
-        waiters.released(scope, 0, 1, 0);
+        waiters.released(None, scope, 0, 1, 0);
         assert_eq!(r1.try_recv(), Ok(Ok(Vec::new())));
         assert_eq!(r2.try_recv(), Ok(Err(ServiceError::Unavailable)));
         assert!(r3.try_recv().is_err());

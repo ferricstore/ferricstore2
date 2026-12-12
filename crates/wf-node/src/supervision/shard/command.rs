@@ -25,7 +25,17 @@ const POLICY: u8 = 10;
 const GOVERNANCE: u8 = 11;
 /// After-images sharing one payload, logged with it once (perf note P1).
 const RUN: u8 = 12;
+const EXTEND_LEASE: u8 = 13;
+const TRANSITION: u8 = 14;
+const FAIL: u8 = 15;
+const RETRY: u8 = 16;
+const CANCEL: u8 = 17;
+const STEP_CONTINUE: u8 = 18;
 
+mod delta;
+mod delta_raw;
+#[cfg(test)]
+mod delta_tests;
 mod out;
 pub(crate) mod peek;
 mod raw;
@@ -34,6 +44,7 @@ mod stored;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use delta::DeltaLogged;
 pub(crate) use raw::{RoundLog, encode_claim_raw, raw_create_arrival};
 pub(crate) use shared::{records, take_records};
 
@@ -114,6 +125,8 @@ pub(crate) enum Logged {
     /// Already-encoded log record bytes from fast-path Create/Claim/Complete,
     /// avoiding per-item `Logged` field clones and drop churn.
     Raw(Vec<u8>),
+    /// Compact delta lifecycle change logged without the Flow's payload.
+    Delta(DeltaLogged),
 }
 
 impl Logged {
@@ -127,6 +140,7 @@ impl Logged {
             | Self::Shared { partition, .. }
             | Self::Governance { partition, .. } => Some(partition),
             Self::Group(changes) => changes.first().and_then(Self::partition),
+            Self::Delta(delta) => Some(delta.partition()),
             Self::Expire { .. } | Self::Marker { .. } | Self::Policy { .. } | Self::Raw(_) => None,
         }
     }
@@ -227,6 +241,7 @@ impl Logged {
                 }
             }
             Self::Raw(bytes) => out.put(bytes),
+            Self::Delta(delta) => delta.write(out)?,
         }
         Some(())
     }
@@ -302,7 +317,10 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
             fence: reader.u64()?,
             result: reader.optional_bin()?,
         },
-        _ => return Err(Malformed),
+        _ => match delta::decode_delta(tag, now, partition, id, &mut reader)? {
+            Some(delta) => Logged::Delta(delta),
+            None => return Err(Malformed),
+        },
     };
     if reader.0.is_empty() {
         Ok(logged)
@@ -312,7 +330,7 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
 }
 
 #[inline]
-fn head(out: &mut impl Out, now: u64, partition: &Partition, id: &[u8]) -> Option<()> {
+pub(super) fn head(out: &mut impl Out, now: u64, partition: &Partition, id: &[u8]) -> Option<()> {
     out.put(&now.to_be_bytes());
     bin(out, partition.name())?;
     bin(out, id)

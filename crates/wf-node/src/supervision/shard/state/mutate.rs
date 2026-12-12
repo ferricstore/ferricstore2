@@ -19,10 +19,16 @@ use wf_domain::workflow::{
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
+use super::super::command::RoundLog;
 use super::flow::Executed;
+use super::store::DirectAttempt;
 use super::{Key, ShardState, flow_key};
 
+mod direct;
 mod meta;
+mod packed;
+
+pub(crate) use packed::PackedMutationSpec;
 
 use meta::updated_meta;
 
@@ -123,6 +129,26 @@ fn operation(mutation: &Mutation) -> Result<Operation, ServiceError> {
 }
 
 impl ShardState {
+    /// Decides one mutation directly into `log`, taking the zero-clone delta
+    /// WAL path whenever eligible and falling back to [`Self::mutate`]
+    /// otherwise.
+    pub(crate) fn mutate_into(
+        &mut self,
+        wall: u64,
+        mutation: &Mutation,
+        partition: Partition,
+        log: &mut RoundLog,
+    ) -> Result<Term, ServiceError> {
+        if let DirectAttempt::Applied(reply) =
+            self.try_mutate_direct(wall, mutation, &partition, log)?
+        {
+            return Ok(reply);
+        }
+        let (reply, logged) = self.mutate(wall, mutation, partition);
+        log.extend(logged);
+        reply
+    }
+
     /// Decides one mutation; `wall` is the shard's committed time.
     pub(crate) fn mutate(
         &mut self,
@@ -227,16 +253,7 @@ impl ShardState {
                 .unwrap_or(Term::Nil)
         };
         match &mutation.change {
-            Change::StepContinue { compact: true, .. } => {
-                let record = record();
-                let get = |name: &str| record.get(name.as_bytes()).cloned().unwrap_or(Term::Nil);
-                Term::List(vec![
-                    get("id"),
-                    get("partition_key"),
-                    get("lease_token"),
-                    get("fencing_token"),
-                ])
-            }
+            Change::StepContinue { compact: true, .. } => self.compact_step_reply(&key.0, &key.1),
             Change::StepContinue { .. }
             | Change::ExtendLease {
                 ok_on_success: false,

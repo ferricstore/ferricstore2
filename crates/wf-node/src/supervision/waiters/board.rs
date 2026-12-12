@@ -2,6 +2,10 @@
 //! FIFO queues, counted wakeups, timer expiry, and cancellation sweeps.
 
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use foldhash::{HashMap, HashMapExt};
@@ -43,8 +47,11 @@ pub(super) struct Board {
     cancellable: usize,
     custom_clock: usize,
     by_type: HashMap<Vec<u8>, Queue>,
+    by_tag: HashMap<u64, usize>,
     timers: BTreeSet<(Instant, usize)>,
     epochs: EpochTable,
+    #[cfg(test)]
+    live_gauge: Arc<AtomicUsize>,
 }
 
 impl Board {
@@ -56,9 +63,18 @@ impl Board {
             cancellable: 0,
             custom_clock: 0,
             by_type: HashMap::new(),
+            by_tag: HashMap::new(),
             timers: BTreeSet::new(),
             epochs,
+            #[cfg(test)]
+            live_gauge: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_live_gauge(mut self, live_gauge: Arc<AtomicUsize>) -> Self {
+        self.live_gauge = live_gauge;
+        self
     }
 
     pub(super) fn next_timer(&self) -> Option<Instant> {
@@ -103,6 +119,9 @@ impl Board {
             self.custom_clock = self.custom_clock.saturating_add(1);
         }
         let prev = self.link_tail(&parked.flow_type, id);
+        if parked.tag != 0 {
+            self.by_tag.insert(parked.tag, id);
+        }
         let entry = Entry {
             parked,
             prev,
@@ -113,6 +132,8 @@ impl Board {
             *slot = Some(entry);
         }
         self.live = self.live.saturating_add(1);
+        #[cfg(test)]
+        self.live_gauge.store(self.live, Ordering::Relaxed);
     }
 
     fn alloc_slot(&mut self) -> usize {
@@ -142,7 +163,12 @@ impl Board {
     fn unlink(&mut self, id: usize) -> Option<Entry> {
         let entry = self.slots.get_mut(id)?.take()?;
         self.live = self.live.saturating_sub(1);
+        #[cfg(test)]
+        self.live_gauge.store(self.live, Ordering::Relaxed);
         self.epochs.park_leave(entry.bucket);
+        if entry.parked.tag != 0 {
+            self.by_tag.remove(&entry.parked.tag);
+        }
         if entry.parked.cancellation.is_some() {
             self.cancellable = self.cancellable.saturating_sub(1);
         }
@@ -198,6 +224,17 @@ impl Board {
         };
         self.propagate_due_from(&entry.parked, now);
         (entry.parked.resume)(wake);
+    }
+
+    /// Evicts a removable waiter by its non-zero tag in O(1) without calling
+    /// its resume callback, preserving due-timer propagation.
+    pub(super) fn remove_by_tag(&mut self, tag: u64, now: Instant) {
+        let Some(id) = self.by_tag.remove(&tag) else {
+            return;
+        };
+        if let Some(removed) = self.unlink(id) {
+            self.propagate_due_from(&removed.parked, now);
+        }
     }
 
     /// Passes an unexpired `due` timer from any departing waiter to the first
@@ -341,9 +378,12 @@ impl Board {
 
     pub(super) fn stop_all(&mut self) {
         self.by_type.clear();
+        self.by_tag.clear();
         self.timers.clear();
         self.free.clear();
         self.live = 0;
+        #[cfg(test)]
+        self.live_gauge.store(0, Ordering::Relaxed);
         self.cancellable = 0;
         self.custom_clock = 0;
         for entry in self.slots.drain(..).flatten() {

@@ -1,11 +1,4 @@
-//! Governed claim parking and wakeup coordination (ADR-014 step 15, ADR-037):
-//!
-//! - **Empty governed queue:** parks blocking claims (`block_ms.is_some()`) on
-//!   [`Router::waiters`] while holding zero credits.
-//! - **Exhausted single-slot indefinite claim (`block_ms == Some(0)`,
-//!   `limit == 1`):** parks on [`super::waiters::CreditWaiters`] for instant
-//!   wakeup on durable `Op::Release`, paired with a 120 ms companion backup
-//!   timer in [`Router::waiters`] via one shared single-fire gate.
+//! Governed claim parking and wakeup coordination (ADR-014 step 15, ADR-037).
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -34,8 +27,8 @@ const CREDIT_BACKUP_DELAY: Duration = Duration::from_secs(2);
 /// Two bucket-disjoint sentinel `flow_type` keys for companion backup timers in
 /// [`Router::waiters`] so creates on the governed queue itself never collide
 /// with its credit-wait backup timer's epoch bucket.
-const CREDIT_WAIT_KEY_A: &[u8] = b"\0wf:credit-wait:0";
-const CREDIT_WAIT_KEY_B: &[u8] = b"\0wf:credit-wait:1";
+pub(super) const CREDIT_WAIT_KEY_A: &[u8] = b"\0wf:credit-wait:0";
+pub(super) const CREDIT_WAIT_KEY_B: &[u8] = b"\0wf:credit-wait:1";
 
 /// Blocking mode of a governed claim, preserving the original deadline across
 /// wakeup retries.
@@ -91,6 +84,52 @@ pub(super) struct ParkedGoverned {
 impl ParkedGoverned {
     pub(super) fn resume(self, wake: Wake) {
         self.resume_with(wake, false);
+    }
+
+    /// Peeks first on empty-park `Wake::Retry` (O(1) holders, then read-only
+    /// `empty::check`) and spends credits only if claimable work exists.
+    pub(super) fn resume_after_empty_park(self, wake: Wake) {
+        if wake != Wake::Retry {
+            return self.resume_with(wake, false);
+        }
+        let Some(router) = self.router.upgrade() else {
+            return (self.reply)(Err(ServiceError::Unavailable));
+        };
+        if let Err(error) = router.serving() {
+            return (self.reply)(Err(error));
+        }
+        if self.blocking.is_expired(Instant::now()) || is_cancelled(&self.request) {
+            return (self.reply)(Ok(Vec::new()));
+        }
+        if self.governed.is_none()
+            && running::governed(&router.running, &self.request, router.shards.len()).is_none()
+        {
+            let mut request = self.request;
+            request.block_ms = remaining_block_ms(self.blocking);
+            return claim::start(&router, request, None, self.reply);
+        }
+        let next_epoch = router.waiters.epoch_for(&self.request.flow_type);
+        if !has_holder_shards(&router, &self.request) {
+            return park_empty(&router, self, next_epoch, None);
+        }
+        let weak_router = Arc::downgrade(&router);
+        let request_ref = self.request.clone();
+        empty::check(
+            &router,
+            &request_ref,
+            ServiceError::Unavailable,
+            Box::new(move |outcome| {
+                let Some(router) = weak_router.upgrade() else {
+                    return (self.reply)(Err(ServiceError::Unavailable));
+                };
+                match outcome {
+                    EmptyOutcome::Empty { wait_ms } => {
+                        park_empty(&router, self, next_epoch, wait_ms);
+                    }
+                    EmptyOutcome::NonEmpty(_) => self.resume_with(Wake::Retry, false),
+                }
+            }),
+        );
     }
 
     pub(super) fn resume_with(self, wake: Wake, credit_retried: bool) {
@@ -151,6 +190,18 @@ fn remaining_block_ms(blocking: Blocking) -> Option<u64> {
     }
 }
 
+fn parse_partitions(request: &ClaimFlows) -> Option<Vec<Partition>> {
+    request
+        .partitions
+        .as_ref()
+        .map(|names| names.iter().map(|name| Partition::parse(name)).collect())
+}
+
+fn has_holder_shards(router: &Router, request: &ClaimFlows) -> bool {
+    let partitions = parse_partitions(request);
+    !router.holders(request, partitions.as_deref()).is_empty()
+}
+
 pub(super) fn is_cancelled(request: &ClaimFlows) -> bool {
     request
         .cancellation
@@ -165,7 +216,7 @@ pub(super) fn is_credit_exhausted(error: &ServiceError) -> bool {
     )
 }
 
-fn credit_wait_key(flow_type: &[u8]) -> &'static [u8] {
+pub(super) fn credit_wait_key(flow_type: &[u8]) -> &'static [u8] {
     if Waiters::bucket_for(flow_type) == Waiters::bucket_for(CREDIT_WAIT_KEY_A) {
         CREDIT_WAIT_KEY_B
     } else {
@@ -190,18 +241,14 @@ pub(super) fn park_empty(
     }
     let deadline = task.blocking.deadline();
     let due = wait_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
-    let partitions: Option<Arc<[Partition]>> = task
-        .request
-        .partitions
-        .as_ref()
-        .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
+    let partitions = parse_partitions(&task.request).map(Arc::<[Partition]>::from);
     let request_ref = task.request.clone();
     let parked = Parked::for_claim(
         &request_ref,
         partitions,
         arrival_epoch,
         (deadline, due),
-        Box::new(move |wake| task.resume(wake)),
+        Box::new(move |wake| task.resume_after_empty_park(wake)),
     );
     router.waiters.park(parked);
 }
@@ -241,13 +288,14 @@ pub(super) fn park_exhausted(
     let epoch = router.waiters.epoch_for(key);
     let due = Instant::now().checked_add(CREDIT_BACKUP_DELAY);
     let weak_router = Arc::downgrade(router);
+    let backup_gate = Arc::clone(&gate);
     let mut parked = Parked::for_claim(
         &base_request,
         Some(Arc::from([])),
         epoch,
         (None, due),
         Box::new(move |wake| {
-            let Some(task) = gate.take() else {
+            let Some(task) = backup_gate.take() else {
                 return;
             };
             if let Some(router) = weak_router.upgrade() {
@@ -261,7 +309,8 @@ pub(super) fn park_exhausted(
     parked.priority = None;
     parked.custom_clock = false;
     parked.running_only = false;
-    router.waiters.park(parked);
+    let tag = router.waiters.park_removable(parked);
+    gate.attach_backup(tag, &router.waiters);
 }
 
 /// Checks whether a blocking governed claim that claimed zero Flows has any
@@ -315,19 +364,8 @@ pub(super) fn on_spend_refusal(
             }),
         );
     }
-    // Indefinite single-slot claims hit credit exhaustion only while work is
-    // actively running: use the O(1) per-type shard summary to skip a full
-    // multi-shard Peek storm when holder shards are non-empty.
     if blocking == Blocking::Forever && task.request.limit == 1 && is_credit_exhausted(&error) {
-        let partitions: Option<Vec<Partition>> = task
-            .request
-            .partitions
-            .as_ref()
-            .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
-        if router
-            .holders(&task.request, partitions.as_deref())
-            .is_empty()
-        {
+        if !has_holder_shards(router, &task.request) {
             return park_empty(router, task, arrival_epoch, None);
         }
         return park_exhausted(router, task, scope, shard_id, credit_epoch);
@@ -350,30 +388,4 @@ pub(super) fn on_spend_refusal(
             }
         }),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::supervision::waiters::Waiters;
-
-    use super::{CREDIT_WAIT_KEY_A, CREDIT_WAIT_KEY_B, credit_wait_key};
-
-    #[test]
-    fn sentinel_keys_never_collide_with_any_flow_type_bucket() {
-        assert_ne!(
-            Waiters::bucket_for(CREDIT_WAIT_KEY_A),
-            Waiters::bucket_for(CREDIT_WAIT_KEY_B)
-        );
-        for name in [
-            b"jobs".as_slice(),
-            b"orders",
-            CREDIT_WAIT_KEY_A,
-            CREDIT_WAIT_KEY_B,
-        ] {
-            assert_ne!(
-                Waiters::bucket_for(name),
-                Waiters::bucket_for(credit_wait_key(name))
-            );
-        }
-    }
 }

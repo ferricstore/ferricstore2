@@ -11,6 +11,7 @@ use crate::commands::flow::{FlowCommand, Term};
 use crate::commands::flow::{fork, schedule};
 use crate::commands::queue::{
     ClaimFlows, CompleteFlow, CreateFlows, PackedCompleteFlows, PackedCreateFlows,
+    PackedMutationBatch,
 };
 use crate::routing::Partition;
 
@@ -327,6 +328,16 @@ pub fn completed_packed(completions: &PackedCompleteFlows) -> Vec<&[u8]> {
         .items
         .iter()
         .map(|item| partition_or(completions.item_partition(item), completions.item_id(item)))
+        .collect()
+}
+
+/// The keys of a packed lifecycle mutation batch: each Flow's partition or id.
+#[must_use]
+pub fn mutated_packed(batch: &PackedMutationBatch) -> Vec<&[u8]> {
+    batch
+        .items
+        .iter()
+        .map(|item| partition_or(batch.item_partition(item), batch.item_id(item)))
         .collect()
 }
 

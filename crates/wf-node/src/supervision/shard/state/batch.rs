@@ -12,6 +12,8 @@ use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::workflow::WorkflowRecord;
 
+use super::super::command::RoundLog;
+use super::store::DirectAttempt;
 use super::{Key, Logged, Map, ShardState, flow_key};
 
 /// A batch's items on this shard: request position, mutation, partition.
@@ -83,66 +85,86 @@ impl ShardState {
         self.credit_releases.truncate(credits);
     }
 
-    /// Decides a batch's items on this shard in its units.
-    pub(crate) fn mutate_batch(
+    /// Decides a batch's items on this shard directly into `log` in its units.
+    pub(crate) fn mutate_batch_into(
         &mut self,
         wall: u64,
         items: BatchItems,
         unit: Unit,
-    ) -> (BatchReplies, Vec<Logged>) {
-        let mut replies = Vec::with_capacity(items.len());
-        let mut logged = Vec::new();
-        let atomic = unit != Unit::Item;
-        for group in units(items, unit, |(_, _, partition)| partition) {
-            let (decided, changes) = self.mutate_unit(wall, group, atomic);
-            replies.extend(decided);
-            logged.extend(changes);
+        log: &mut RoundLog,
+    ) -> BatchReplies {
+        if unit == Unit::Item {
+            let mut replies = Vec::with_capacity(items.len());
+            for (position, mutation, partition) in items {
+                let reply = self.mutate_into(wall, &mutation, partition, log);
+                replies.push((position, reply));
+            }
+            return replies;
         }
-        (replies, logged)
+        let mut replies = Vec::with_capacity(items.len());
+        for group in units(items, unit, |(_, _, partition)| partition) {
+            let mut unit_log = RoundLog::default();
+            let decided = self.mutate_unit_into(wall, group, &mut unit_log);
+            for raw in unit_log.raw_slices() {
+                log.push(Logged::Raw(raw.to_vec()));
+            }
+            log.extend(unit_log.other);
+            replies.extend(decided);
+        }
+        replies
     }
 
-    /// Decides one unit; `atomic` puts it back when an item fails.
-    fn mutate_unit(
+    fn apply_unit_item(
+        &mut self,
+        wall: u64,
+        mutation: &Mutation,
+        partition: Partition,
+        unit_log: &mut RoundLog,
+    ) -> Result<Term, ServiceError> {
+        if let DirectAttempt::Applied(reply) =
+            self.try_mutate_direct(wall, mutation, &partition, unit_log)?
+        {
+            return Ok(reply);
+        }
+        let (reply, change) = self.try_mutate(wall, mutation, partition)?;
+        unit_log.extend(change);
+        Ok(reply)
+    }
+
+    /// Decides one atomic unit into `unit_log`; rolls back every change and
+    /// clears `unit_log` if any item fails.
+    fn mutate_unit_into(
         &mut self,
         wall: u64,
         items: BatchItems,
-        atomic: bool,
-    ) -> (BatchReplies, Vec<Logged>) {
-        let positions: Vec<usize> = if atomic {
-            items.iter().map(|(position, _, _)| *position).collect()
-        } else {
-            Vec::new()
-        };
+        unit_log: &mut RoundLog,
+    ) -> BatchReplies {
+        let positions: Vec<usize> = items.iter().map(|(position, _, _)| *position).collect();
         let marks = self.marks();
         let mut replies = Vec::with_capacity(items.len());
-        let mut logged = Vec::new();
         let mut saved: Vec<(Key, Option<Saved>)> = Vec::new();
         for (position, mutation, partition) in items {
             let key: Key = flow_key(partition.clone(), mutation.id.clone());
-            // A finished Flow on disk is loaded first, so the save holds it
-            // (ADR-016); one that cannot be read fails like a refusal.
             let loaded = self.warm(&key);
-            if atomic && loaded.is_ok() {
+            if loaded.is_ok() {
                 saved.push((key.clone(), self.save(&key)));
             }
-            match loaded.and_then(|()| self.try_mutate(wall, &mutation, partition)) {
-                Ok((reply, change)) => {
-                    logged.extend(change);
-                    replies.push((position, Ok(reply)));
-                }
-                Err(error) if atomic => {
+            let outcome =
+                loaded.and_then(|()| self.apply_unit_item(wall, &mutation, partition, unit_log));
+            match outcome {
+                Ok(reply) => replies.push((position, Ok(reply))),
+                Err(error) => {
                     self.drop_since(marks);
                     self.roll_back(saved);
-                    let failed = positions
+                    unit_log.reset();
+                    return positions
                         .into_iter()
                         .map(|position| (position, Err(error.clone())))
                         .collect();
-                    return (failed, Vec::new());
                 }
-                Err(error) => replies.push((position, Err(error))),
             }
         }
-        (replies, logged)
+        replies
     }
 
     /// Puts back the Flows an atomic unit changed, latest first.
