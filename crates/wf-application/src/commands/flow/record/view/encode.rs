@@ -345,4 +345,6 @@ impl View<'_> {
 }
 
 #[cfg(test)]
+mod diff_tests;
+#[cfg(test)]
 mod tests;
