@@ -257,3 +257,37 @@ fn multiple_staged_parts_commit_whole_and_aborted_sink_cleans_temps() -> TestRes
     );
     Ok(())
 }
+
+fn staged(path: &Path) -> TestResult<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(path.join("parts"))? {
+        if entry?.file_name().to_string_lossy().ends_with(".part.tmp") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// A follower installing a big snapshot receives every part it names. Each
+/// staged part keeps its file open until committed, so a snapshot of many
+/// parts must commit them as it goes, or it runs out of file descriptors
+/// (256 by default on macOS, 1024 on Linux) and never finishes.
+#[test]
+fn a_snapshot_of_many_parts_keeps_few_staged_at_once() -> TestResult {
+    let path = directory("staged-bound")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    let mut expected = Vec::new();
+    for index in 0_u32..200 {
+        let body = index.to_be_bytes().repeat(256);
+        sink.part(&body)?.ok_or("the store keeps parts")?;
+        expected.extend_from_slice(&body);
+        let open = staged(&path)?;
+        assert!(open <= 64, "{open} parts staged at once after part {index}");
+    }
+    assert_eq!(sink.finish()?, u64::try_from(expected.len())?);
+    store.adopt(1)?;
+    assert_eq!(read(&store, 1)?, expected);
+    assert_eq!((parts(&path)?, staged(&path)?), (200, 0));
+    Ok(())
+}

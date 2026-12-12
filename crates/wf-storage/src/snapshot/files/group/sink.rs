@@ -18,6 +18,11 @@ use super::{INLINE, PART, closed, failed};
 /// Inline bytes gathered into one item.
 const INLINE_ITEM_BYTES: usize = 1024 * 1024;
 
+/// Most parts staged at once: each keeps its file open until committed, and
+/// a follower installing a big snapshot gets every part it names, so more
+/// would run out of file descriptors (256 by default on macOS).
+const MAX_STAGED_PARTS: usize = 64;
+
 /// A snapshot being written.
 pub(super) struct Sink {
     pub(super) id: u64,
@@ -37,8 +42,8 @@ pub(super) struct Sink {
     pub(super) pending: Vec<u8>,
     /// Parts this snapshot names, held until it is dropped.
     pub(super) named: Vec<u64>,
-    /// New parts written to `.part.tmp` and awaiting batch sync + rename at
-    /// [`Self::complete`].
+    /// New parts written to `.part.tmp` and awaiting batch sync + rename,
+    /// at [`Self::complete`] or once [`MAX_STAGED_PARTS`] wait.
     pub(super) staged_parts: Vec<StagedPart>,
     /// Whether a part was written, so their directory needs a sync.
     pub(super) wrote_part: bool,
@@ -172,6 +177,10 @@ impl SnapshotWrite for Sink {
             return Err(error);
         }
         self.staged_parts.push(staged);
+        if self.staged_parts.len() >= MAX_STAGED_PARTS {
+            let staged = std::mem::take(&mut self.staged_parts);
+            self.parts.commit_staged(staged, &self.closed)?;
+        }
         Ok(Some(id))
     }
 
