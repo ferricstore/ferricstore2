@@ -39,8 +39,23 @@ const WRONGPASS: &str = "WRONGPASS invalid username-password pair or user is dis
 
 /// A username and a password.
 type Credentials = (Vec<u8>, Vec<u8>);
-/// Attempts by client address and user: how many, since when.
-type Attempts = HashMap<(IpAddr, Vec<u8>), (u32, Instant)>;
+/// Attempts grouped by client address and username so lookups and clears
+/// borrow `&[u8]` without allocating `Vec<u8>`.
+#[derive(Debug, Default)]
+struct Attempts {
+    by_peer: HashMap<IpAddr, HashMap<Vec<u8>, (u32, Instant)>>,
+    entries: usize,
+}
+
+impl Attempts {
+    fn prune(&mut self, now: Instant) {
+        self.by_peer.retain(|_, by_user| {
+            by_user.retain(|_, (_, since)| now.saturating_duration_since(*since) < WINDOW);
+            !by_user.is_empty()
+        });
+        self.entries = self.by_peer.values().map(HashMap::len).sum();
+    }
+}
 
 /// Authentication attempts by client address and user.
 #[derive(Debug, Default)]
@@ -54,27 +69,41 @@ impl Limiter {
     fn permit(&self, peer: IpAddr, user: &[u8]) -> Result<(), u64> {
         let now = Instant::now();
         let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        if attempts.len() >= MAX_ENTRIES {
-            attempts.retain(|_, (_, since)| now.saturating_duration_since(*since) < WINDOW);
+        if attempts.entries >= MAX_ENTRIES {
+            attempts.prune(now);
         }
-        let (count, since) = attempts.entry((peer, user.to_vec())).or_insert((0, now));
-        if now.saturating_duration_since(*since) >= WINDOW {
-            (*count, *since) = (0, now);
+        let by_user = attempts.by_peer.entry(peer).or_default();
+        if let Some((count, since)) = by_user.get_mut(user) {
+            if now.saturating_duration_since(*since) >= WINDOW {
+                (*count, *since) = (0, now);
+            }
+            if *count >= MAX_ATTEMPTS {
+                let left = WINDOW.saturating_sub(now.saturating_duration_since(*since));
+                return Err(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+            }
+            *count = count.saturating_add(1);
+            return Ok(());
         }
-        if *count >= MAX_ATTEMPTS {
-            let left = WINDOW.saturating_sub(now.saturating_duration_since(*since));
-            return Err(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
-        }
-        *count = count.saturating_add(1);
+        by_user.insert(user.to_vec(), (1, now));
+        attempts.entries = attempts.entries.saturating_add(1);
         Ok(())
     }
 
     /// Clears the attempts of a client address and user that succeeded.
     fn success(&self, peer: IpAddr, user: &[u8]) {
-        self.attempts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(peer, user.to_vec()));
+        let mut guard = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        let attempts = &mut *guard;
+        let empty = if let Some(by_user) = attempts.by_peer.get_mut(&peer) {
+            if by_user.remove(user).is_some() {
+                attempts.entries = attempts.entries.saturating_sub(1);
+            }
+            by_user.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            attempts.by_peer.remove(&peer);
+        }
     }
 }
 
@@ -163,10 +192,10 @@ pub(super) async fn authenticate(
         Ok(credentials) => credentials,
         Err(error) => return generic::failed(reply, &error),
     };
-    let shown = String::from_utf8_lossy(&user).into_owned();
     if let Err(wait) = context.limiter.permit(context.peer, &user) {
         tracing::debug!(
-            "sign-in as {shown:?} from {} refused: too many attempts",
+            "sign-in as {:?} from {} refused: too many attempts",
+            String::from_utf8_lossy(&user),
             context.peer
         );
         let text = format!("ERR too many authentication attempts; retry after {wait} ms");
@@ -188,7 +217,11 @@ pub(super) async fn authenticate(
             generic::send(reply, &Term::text("OK"));
         }
         Ok(Ok(None)) => {
-            tracing::debug!("sign-in as {shown:?} from {} failed", context.peer);
+            tracing::debug!(
+                "sign-in as {:?} from {} failed",
+                String::from_utf8_lossy(&user),
+                context.peer
+            );
             generic::failed(reply, &ServiceError::NoAuth(WRONGPASS.to_owned()));
         }
         Ok(Err(error)) => generic::failed(reply, &error),

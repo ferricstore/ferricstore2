@@ -1,11 +1,10 @@
 //! The node's users for its transports (ADR-030): the view shard 0 keeps
-//! current, passwords checked and hashed on the password thread, and the
+//! current, passwords checked and hashed on the parallel PBKDF2 pool, and the
 //! `ACL` subcommands, whose changes shard 0 decides and logs; `ACL SAVE`,
-//! `ACL LOAD` and auto-save write and read `acl.conf` on the password
-//! thread.
+//! `ACL LOAD` and auto-save write and read `acl.conf` on the serialized auth
+//! I/O thread.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::{
@@ -15,7 +14,7 @@ use wf_application::authorization::{
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{Reply, ServiceError};
 
-use crate::supervision::auth::{Job, STAND_IN};
+use crate::supervision::auth::{AuthPool, CryptoJob, IoJob, STAND_IN};
 use crate::supervision::shard::Request;
 use crate::supervision::shard::state::UserChange;
 
@@ -25,21 +24,21 @@ use super::router::Router;
 /// Shard 0, which keeps the users.
 const OWNER: usize = 0;
 
-/// The node's users, its password thread and the directory of its users'
+/// The node's users, its auth worker pool, and the directory of its users'
 /// file. 64-byte aligned so `Router` (`#[repr(C)]`) isolates its leading
 /// `claim_turn` atomic on its own cache line ahead of `access`.
 #[repr(align(64))]
 pub(crate) struct Access {
     pub(crate) users: Arc<Users>,
-    jobs: Mutex<mpsc::Sender<Job>>,
+    pool: AuthPool,
     directory: PathBuf,
 }
 
 impl Access {
-    pub(crate) fn new(users: Arc<Users>, jobs: mpsc::Sender<Job>, directory: PathBuf) -> Self {
+    pub(crate) fn new(users: Arc<Users>, pool: AuthPool, directory: PathBuf) -> Self {
         Self {
             users,
-            jobs: Mutex::new(jobs),
+            pool,
             directory,
         }
     }
@@ -48,41 +47,32 @@ impl Access {
     /// `FERRICSTORE_ACL_AUTO_SAVE`). The view holds the hook, so the hook
     /// holds the view weakly.
     pub(crate) fn save_on_change(&self) {
-        let jobs = Mutex::new(
-            self.jobs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        );
+        let io = Mutex::new(self.pool.clone_io());
         let directory = self.directory.clone();
         let users = Arc::downgrade(&self.users);
         self.users.on_change(Box::new(move || {
             let Some(users) = users.upgrade() else {
                 return;
             };
-            let job = Job::AutoSave {
+            let job = IoJob::AutoSave {
                 directory: directory.clone(),
                 users,
             };
             // The thread is gone only once the node stops.
-            let _sent = jobs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .send(job);
+            let _sent = io.lock().unwrap_or_else(PoisonError::into_inner).send(job);
         }));
     }
 
-    /// Hands `job` to the password thread; one it can no longer take
-    /// fails at once.
-    fn send(&self, job: Job) {
-        let sent = self
-            .jobs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .send(job);
-        if let Err(returned) = sent {
-            returned.0.fail();
-        }
+    /// Hands a CPU-bound password job to the parallel PBKDF2 pool; one it can
+    /// no longer take fails at once.
+    fn send_crypto(&self, job: CryptoJob) {
+        self.pool.send_crypto(job);
+    }
+
+    /// Hands a serialized `acl.conf` file job to the auth I/O thread; one it
+    /// can no longer take fails at once.
+    fn send_io(&self, job: IoJob) {
+        self.pool.send_io(job);
     }
 }
 
@@ -161,12 +151,12 @@ impl AccessService for QueueNode {
             Credential::Open(session) => (STAND_IN.to_owned(), Some(session), true),
             Credential::Hash(hash, session) => (hash, Some(session), false),
         };
-        let job = Job::Check {
+        let job = CryptoJob::Check {
             hash,
             password,
             done: Box::new(move |matched| reply(Ok(session.filter(|_| open || matched)))),
         };
-        router.access.send(job);
+        router.access.send_crypto(job);
     }
 
     fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
@@ -290,7 +280,7 @@ fn hash_passwords(
         return done(None);
     };
     let next = Arc::clone(router);
-    let job = Job::Hash {
+    let job = CryptoJob::Hash {
         password,
         done: Box::new(move |hash| {
             let Some(hash) = hash else {
@@ -302,7 +292,7 @@ fn hash_passwords(
             hash_passwords(&next, rules, done);
         }),
     };
-    router.access.send(job);
+    router.access.send_crypto(job);
 }
 
 /// `ACL DELUSER`: each name in turn on shard 0; replies how many went.
@@ -335,7 +325,7 @@ fn save(router: &Arc<Router>, reply: Reply<Term>) {
         &access.users.all(),
         &authorization::file::timestamp(wall_ms()),
     );
-    access.send(Job::Save {
+    access.send_io(IoJob::Save {
         directory: access.directory.clone(),
         contents: contents.into_bytes(),
         done: Box::new(move |saved| reply(saved.map(|()| Term::text("OK")).map_err(rejected))),
@@ -346,7 +336,7 @@ fn save(router: &Arc<Router>, reply: Reply<Term>) {
 /// then shard 0 replaces the users with its own as one logged change.
 fn load(router: &Arc<Router>, reply: Reply<Term>) {
     let next = Arc::clone(router);
-    router.access.send(Job::Load {
+    router.access.send_io(IoJob::Load {
         directory: router.access.directory.clone(),
         done: Box::new(move |read| {
             let users = read
