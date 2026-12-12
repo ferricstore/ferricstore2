@@ -347,3 +347,79 @@ fn in_protected_mode_a_client_on_this_host_is_served() -> TestResult {
     assert_eq!(reply(&client.call(PING, 0, 0, &[])?.body)?.0, 0);
     Ok(())
 }
+
+#[test]
+fn pipeline_enforces_noauth_and_per_command_acl_rules() -> TestResult {
+    use super::pipeline_rules::{command, items, pipeline};
+
+    const PIPELINE: u16 = 0x000E;
+    let running = guarded()?;
+    let mut client = Client::connect(&running)?;
+
+    // Before AUTH, every item inside PIPELINE must be refused with NOAUTH ("auth").
+    let pre_auth = pipeline(
+        None,
+        vec![
+            command(i64::from(PING), 1, map(&[])),
+            command(0x0202, 2, map(&[("id", bin("f1"))])),
+            command(
+                0x0203,
+                3,
+                map(&[
+                    ("type", bin("jobs")),
+                    ("state", bin("queued")),
+                    ("worker", bin("w1")),
+                ]),
+            ),
+        ],
+    )?;
+    let pre_items = items(&client.call(PIPELINE, 0, 0, &pre_auth)?.body)?;
+    assert_eq!(pre_items.len(), 3);
+    for (status, value) in &pre_items {
+        assert_eq!(*status, bin("auth"), "{value:?}");
+    }
+
+    // After AUTH as alice (+@flow -flow.policy.set ~*), allowed FLOW.GET and
+    // FLOW.CLAIM_DUE run while denied PING and FLOW.POLICY.SET return NOPERM ("noperm").
+    assert_eq!(auth(&mut client, "alice", "secret")?, (0, bin("OK")));
+    let post_auth = pipeline(
+        None,
+        vec![
+            command(i64::from(PING), 10, map(&[])),
+            command(0x0202, 11, map(&[("id", bin("f1"))])),
+            command(0x021E, 12, map(&[("type", bin("jobs"))])),
+            command(
+                0x0203,
+                13,
+                map(&[
+                    ("type", bin("jobs")),
+                    ("state", bin("queued")),
+                    ("worker", bin("w1")),
+                ]),
+            ),
+        ],
+    )?;
+    let post_items = items(&client.call(PIPELINE, 0, 0, &post_auth)?.body)?;
+    assert_eq!(post_items.len(), 4);
+    assert_eq!(
+        post_items.first().map(|(s, _)| s),
+        Some(&bin("noperm")),
+        "PING is outside +@flow: {post_items:?}"
+    );
+    assert_eq!(
+        post_items.get(1).map(|(s, _)| s),
+        Some(&bin("ok")),
+        "FLOW.GET is allowed: {post_items:?}"
+    );
+    assert_eq!(
+        post_items.get(2).map(|(s, _)| s),
+        Some(&bin("noperm")),
+        "FLOW.POLICY.SET is denied: {post_items:?}"
+    );
+    assert_eq!(
+        post_items.get(3).map(|(s, _)| s),
+        Some(&bin("ok")),
+        "FLOW.CLAIM_DUE is allowed: {post_items:?}"
+    );
+    Ok(())
+}

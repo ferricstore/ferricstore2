@@ -81,6 +81,7 @@ fn prepare_flow(
     name: &str,
     body: Option<&[u8]>,
 ) -> Result<FlowCommand, ServiceError> {
+    context.check(name)?;
     if let Some(slice) = body
         && let Some(parsed) = request::fast_flow_command(name, slice, context.info.client_clock)
     {
@@ -105,6 +106,9 @@ fn run_claim(
     } else {
         "FLOW.CLAIM_DUE"
     };
+    if let Err(refusal) = context.check(name) {
+        return done(Err(refusal));
+    }
     let raw = match decode_body_term(body) {
         Ok(raw) => raw,
         Err(error) => return done(Err(error)),
@@ -156,6 +160,70 @@ fn flush_flow_batch(context: &Context, batch: &mut Vec<(FlowCommand, Reply<Term>
     }
 }
 
+fn dispatch_item(
+    context: &Context,
+    pending: &Arc<Mutex<Pending>>,
+    flow_batch: &mut Vec<(FlowCommand, Reply<Term>)>,
+    position: usize,
+    command: BorrowedPipelineCommand<'_>,
+) {
+    let opcode = match Opcode::from_code(command.opcode) {
+        Some(Opcode::FlowCompleteMany) => Some(Opcode::Flow("FLOW.COMPLETE_MANY")),
+        Some(Opcode::FlowCreateMany) => Some(Opcode::Flow("FLOW.CREATE_MANY")),
+        other => other,
+    };
+    match opcode {
+        Some(Opcode::Ping) => match context.check("PING") {
+            Ok(()) => settle(pending, position, Ok(pong_borrowed(command.body))),
+            Err(refusal) => settle(pending, position, Err(refusal)),
+        },
+        Some(Opcode::Flow(name)) => match prepare_flow(context, name, command.body) {
+            Ok(parsed) => {
+                let part = Arc::clone(pending);
+                flow_batch.push((
+                    parsed,
+                    Box::new(move |outcome| settle(&part, position, outcome)),
+                ));
+            }
+            Err(error) => settle(pending, position, Err(error)),
+        },
+        Some(op @ (Opcode::FlowClaimDue | Opcode::FlowReclaim)) => {
+            flush_flow_batch(context, flow_batch);
+            let part = Arc::clone(pending);
+            run_claim(
+                context,
+                op,
+                command.body,
+                Box::new(move |outcome| settle(&part, position, outcome)),
+            );
+        }
+        Some(Opcode::CommandExec) => {
+            flush_flow_batch(context, flow_batch);
+            let part = Arc::clone(pending);
+            match decode_body_term(command.body) {
+                Ok(raw) => {
+                    super::exec::run(
+                        context,
+                        &raw,
+                        Box::new(move |outcome| settle(&part, position, outcome)),
+                    );
+                }
+                Err(error) => settle(pending, position, Err(error)),
+            }
+        }
+        _ => {
+            let error = match context.check("PIPELINE") {
+                Err(refusal @ ServiceError::NoAuth(_)) => refusal,
+                _ => ServiceError::rejected(format!(
+                    "ERR FSNP opcode {:#06x} is not supported in a pipeline by this server",
+                    command.opcode
+                )),
+            };
+            settle(pending, position, Err(error));
+        }
+    }
+}
+
 /// Runs a typed `PIPELINE` frame.
 pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo) {
     if flags & FLAG_CUSTOM_PAYLOAD != 0 {
@@ -203,56 +271,7 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
     }));
     let mut flow_batch: Vec<(FlowCommand, Reply<Term>)> = Vec::with_capacity(commands.len());
     for (position, command) in commands.into_iter().enumerate() {
-        let opcode = match Opcode::from_code(command.opcode) {
-            Some(Opcode::FlowCompleteMany) => Some(Opcode::Flow("FLOW.COMPLETE_MANY")),
-            Some(Opcode::FlowCreateMany) => Some(Opcode::Flow("FLOW.CREATE_MANY")),
-            other => other,
-        };
-        match opcode {
-            Some(Opcode::Ping) => settle(&pending, position, Ok(pong_borrowed(command.body))),
-            Some(Opcode::Flow(name)) => match prepare_flow(context, name, command.body) {
-                Ok(parsed) => {
-                    let part = Arc::clone(&pending);
-                    flow_batch.push((
-                        parsed,
-                        Box::new(move |outcome| settle(&part, position, outcome)),
-                    ));
-                }
-                Err(error) => settle(&pending, position, Err(error)),
-            },
-            Some(op @ (Opcode::FlowClaimDue | Opcode::FlowReclaim)) => {
-                flush_flow_batch(context, &mut flow_batch);
-                let part = Arc::clone(&pending);
-                run_claim(
-                    context,
-                    op,
-                    command.body,
-                    Box::new(move |outcome| settle(&part, position, outcome)),
-                );
-            }
-            Some(Opcode::CommandExec) => {
-                flush_flow_batch(context, &mut flow_batch);
-                let part = Arc::clone(&pending);
-                match decode_body_term(command.body) {
-                    Ok(raw) => {
-                        super::exec::run(
-                            context,
-                            &raw,
-                            Box::new(move |outcome| settle(&part, position, outcome)),
-                        );
-                    }
-                    Err(error) => settle(&pending, position, Err(error)),
-                }
-            }
-            _ => settle(
-                &pending,
-                position,
-                Err(ServiceError::rejected(format!(
-                    "ERR FSNP opcode {:#06x} is not supported in a pipeline by this server",
-                    command.opcode
-                ))),
-            ),
-        }
+        dispatch_item(context, &pending, &mut flow_batch, position, command);
     }
     flush_flow_batch(context, &mut flow_batch);
 }
