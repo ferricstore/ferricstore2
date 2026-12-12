@@ -196,6 +196,39 @@ impl Router {
         }
     }
 
+    /// Enqueues a same-shard batch under one `ShardInbox` lock and one atomic
+    /// backlog update, deferring `Thread::unpark` into `wakes`.
+    pub(crate) fn send_many_deferred(
+        &self,
+        index: usize,
+        requests: &mut Vec<Request>,
+        total_weight: usize,
+        wakes: &mut WakeMask,
+    ) {
+        if requests.is_empty() {
+            return;
+        }
+        let Some(shard) = self.shards.get(index) else {
+            requests.drain(..).for_each(refuse);
+            return;
+        };
+        shard
+            .summary
+            .backlog
+            .fetch_add(total_weight, Ordering::Relaxed);
+        match shard.requests.push_many(requests, true) {
+            Ok(true) => wakes.mark(index),
+            Ok(false) => {}
+            Err(()) => {
+                shard
+                    .summary
+                    .backlog
+                    .fetch_sub(total_weight, Ordering::Relaxed);
+                requests.drain(..).for_each(refuse);
+            }
+        }
+    }
+
     /// Unparks every shard recorded in `wakes` once and clears `wakes`.
     pub(crate) fn flush_wakes(&self, wakes: &mut WakeMask) {
         let mut mask = wakes.low;

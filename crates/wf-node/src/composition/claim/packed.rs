@@ -90,7 +90,7 @@ fn claim_round(
     router: &Router,
     run: Box<PackedRun>,
     shares: Vec<(usize, usize)>,
-    mut wakes: Option<&mut WakeMask>,
+    wakes: Option<&mut WakeMask>,
 ) {
     if shares.len() == 1
         && let Some(&(index, limit)) = shares.first()
@@ -121,6 +121,9 @@ fn claim_round(
     let credits = run.credits.clone();
     let round: Gather<PackedRun, Result<PackedClaimedFlows, ServiceError>> =
         gather(run, shares.len());
+    let mut local_wakes = wakes.is_none().then(WakeMask::default);
+    let target_wakes = wakes.or(local_wakes.as_mut());
+    let mut target_wakes = target_wakes;
     for (index, limit) in shares {
         let part = Arc::clone(&round);
         send_to(
@@ -137,8 +140,11 @@ fn claim_round(
                     }
                 }),
             },
-            wakes.as_deref_mut(),
+            target_wakes.as_deref_mut(),
         );
+    }
+    if let Some(mut owned) = local_wakes {
+        router.flush_wakes(&mut owned);
     }
 }
 
@@ -189,7 +195,7 @@ fn claimed(
     after_claim_round(run);
 }
 
-fn peek(router: &Router, run: Box<PackedRun>, mut wakes: Option<&mut WakeMask>) {
+fn peek(router: &Router, run: Box<PackedRun>, wakes: Option<&mut WakeMask>) {
     let holders: Vec<usize> = router
         .holders(&run.request, run.partitions.as_deref())
         .into_iter()
@@ -213,6 +219,8 @@ fn peek(router: &Router, run: Box<PackedRun>, mut wakes: Option<&mut WakeMask>) 
         run.partitions.clone(),
     );
     let round: Gather<PackedRun, Peeked> = gather(run, candidates.len());
+    let mut local_wakes = wakes.is_none().then(WakeMask::default);
+    let mut target_wakes = wakes.or(local_wakes.as_mut());
     for index in candidates {
         let part = Arc::clone(&round);
         let done = Box::new(move |peeked| {
@@ -226,7 +234,10 @@ fn peek(router: &Router, run: Box<PackedRun>, mut wakes: Option<&mut WakeMask>) 
             partitions: partitions.clone(),
             done,
         };
-        send_to(router, index, req, wakes.as_deref_mut());
+        send_to(router, index, req, target_wakes.as_deref_mut());
+    }
+    if let Some(mut owned) = local_wakes {
+        router.flush_wakes(&mut owned);
     }
 }
 

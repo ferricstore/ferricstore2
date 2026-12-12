@@ -11,7 +11,47 @@ use wf_application::commands::queue::{
 use super::super::QueueNode;
 use super::super::claim;
 use super::super::router::Router;
-use super::{ClaimReply, Governed, claim_run, running, wall_ms};
+use super::{Governed, claim_run, running, wall_ms};
+
+/// Reply sink for a governed claim: keeps packed claims packed end-to-end
+/// without unpacking into `Vec<ClaimedFlow>`.
+pub(super) enum ClaimReply {
+    Unpacked(Reply<Vec<ClaimedFlow>>),
+    Packed(Reply<PackedClaimedFlows>),
+}
+
+impl ClaimReply {
+    pub(super) fn empty(self) {
+        match self {
+            Self::Unpacked(reply) => reply(Ok(Vec::new())),
+            Self::Packed(reply) => reply(Ok(PackedClaimedFlows::new())),
+        }
+    }
+
+    pub(super) fn fail(self, error: ServiceError) {
+        match self {
+            Self::Unpacked(reply) => reply(Err(error)),
+            Self::Packed(reply) => reply(Err(error)),
+        }
+    }
+
+    pub(super) fn claim_ungoverned(self, router: &Arc<Router>, request: ClaimFlows) {
+        match self {
+            Self::Unpacked(reply) => claim::start(router, request, None, reply),
+            Self::Packed(reply) if request.records.is_none() => {
+                claim::start_packed(router, request, reply);
+            }
+            Self::Packed(reply) => claim::start(
+                router,
+                request,
+                None,
+                Box::new(move |result| {
+                    reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
+                }),
+            ),
+        }
+    }
+}
 
 fn start_explicit(
     router: &Arc<Router>,

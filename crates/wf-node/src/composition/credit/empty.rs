@@ -8,7 +8,7 @@ use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 
 use crate::supervision::shard::Request;
 
-use super::super::router::Router;
+use super::super::router::{Router, WakeMask};
 
 /// Result of checking whether any holder shard has claimable Flows right now.
 pub(super) enum EmptyOutcome {
@@ -155,9 +155,10 @@ fn fanout_rest(
     (initial_wait, error, done): (Option<u64>, ServiceError, OnChecked),
 ) {
     let gather = PeekGather::new(rest.len(), initial_wait, error, done);
+    let mut wakes = WakeMask::default();
     for &index in rest {
         let gather = Arc::clone(&gather);
-        router.send(
+        router.send_deferred(
             index,
             Request::Peek {
                 request: Arc::clone(request),
@@ -165,8 +166,10 @@ fn fanout_rest(
                 partitions: partitions.clone(),
                 done: Box::new(move |peeked| arrive(&gather, peeked.available, peeked.wait_ms)),
             },
+            &mut wakes,
         );
     }
+    router.flush_wakes(&mut wakes);
 }
 
 fn arrive(gather: &Mutex<PeekGather>, available: usize, wait_ms: Option<u64>) {

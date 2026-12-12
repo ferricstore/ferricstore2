@@ -2,6 +2,7 @@
 //! estimates so shard rounds pre-reserve `RoundLog::raw_bytes` once without
 //! reallocations or idle over-allocation.
 
+use wf_application::commands::flow::FlowCommand;
 use wf_application::commands::queue::{ByteSpan, ClaimFlows};
 
 use super::super::{PackedCompleteItems, PackedCreateItems, PackedMutationItems, Request};
@@ -127,6 +128,40 @@ fn claim_raw_bytes(
     take.saturating_mul(per_item)
 }
 
+fn flow_command_raw_bytes(
+    command: &FlowCommand,
+    partition_len: usize,
+    available_ready: &mut usize,
+) -> usize {
+    match command {
+        FlowCommand::Create(create) => {
+            *available_ready = available_ready.saturating_add(1);
+            let opt_run = if create.run_at_ms.is_some() {
+                9_usize
+            } else {
+                1
+            };
+            30_usize
+                .saturating_add(partition_len)
+                .saturating_add(create.id.len())
+                .saturating_add(create.flow_type.len())
+                .saturating_add(create.state.len())
+                .saturating_add(opt_run)
+                .saturating_add(opt_vec_bytes(create.payload.as_ref()))
+        }
+        FlowCommand::Mutate(mutation) => 72_usize
+            .saturating_add(partition_len)
+            .saturating_add(mutation.id.len())
+            .saturating_add(mutation.lease_token.as_ref().map_or(0, Vec::len)),
+        FlowCommand::Signal(signal) => 40_usize
+            .saturating_add(partition_len)
+            .saturating_add(signal.id.len())
+            .saturating_add(signal.signal.len())
+            .saturating_add(opt_vec_bytes(signal.transition_to.as_ref())),
+        _ => 0,
+    }
+}
+
 impl Request {
     /// Exact (for Create/Complete) or bounded (for Claim) framed WAL byte size
     /// so the shard pre-reserves `RoundLog::raw_bytes` once per round with
@@ -190,6 +225,9 @@ impl Request {
             Self::ClaimPacked { request, limit, .. } | Self::Claim { request, limit, .. } => {
                 claim_raw_bytes(request, *limit, available_ready, available_leased)
             }
+            Self::Flow {
+                command, partition, ..
+            } => flow_command_raw_bytes(command, partition.name().len(), available_ready),
             _ => 0,
         }
     }

@@ -127,13 +127,13 @@ impl QueueNode {
         if command.reads_only() {
             if router.reader.get().is_none() {
                 return match router.serving() {
-                    Ok(()) => reads::read(router, command, reply),
+                    Ok(()) => reads::read(router, command, reply, Some(wakes)),
                     Err(error) => reply(Err(error)),
                 };
             }
             let reading = Arc::clone(router);
             return router.when_readable(Box::new(move |readable| match readable {
-                Ok(()) => reads::read(&reading, command, reply),
+                Ok(()) => reads::read(&reading, command, reply, None),
                 Err(error) => reply(Err(error)),
             }));
         }
@@ -226,7 +226,7 @@ pub(super) fn single(router: &Router, command: FlowCommand, reply: Reply<Term>) 
 }
 
 /// A command for one Flow, enqueued with its shard wake deferred into `wakes`.
-fn single_deferred(
+pub(super) fn single_deferred(
     router: &Router,
     command: FlowCommand,
     reply: Reply<Term>,

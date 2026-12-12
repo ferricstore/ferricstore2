@@ -24,7 +24,9 @@ use crate::codec::{TooLong, Value};
 use crate::request::ClaimShape;
 
 pub use handshake::{COMPACT_CODECS, Handshake, handshake};
-pub(crate) use pipeline::{PipelineMeta, pipeline_encoded_cap, pipeline_outcomes_into};
+pub(crate) use pipeline::{
+    PipelineMeta, PipelineValue, pipeline_encoded_cap, pipeline_outcomes_into,
+};
 pub use topology::{Topology, shards};
 
 /// Success status.

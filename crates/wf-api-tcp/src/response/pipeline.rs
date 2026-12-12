@@ -3,12 +3,48 @@
 //! request_id, status, value}` map straight into the output frame buffer without
 //! allocating wrapper `Term::Map` / `Term::List` nodes.
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 
 use crate::codec::{put_bin, put_len};
 
 use super::{ReplyTooLong, STATUS_OK};
+
+/// Pre-encoded or `Term` value for one `PIPELINE` command reply, allowing
+/// `FLOW.GET` items to embed their encoded FSNP typed-map bytes directly
+/// without constructing intermediate `Term::Map` trees.
+#[derive(Clone, Debug)]
+pub(crate) enum PipelineValue {
+    Term(Term),
+    Encoded(Arc<[u8]>),
+    Nil,
+}
+
+impl PipelineValue {
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::Term(term) => term.encoded_len(),
+            Self::Encoded(bytes) => bytes.len(),
+            Self::Nil => 1,
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), ReplyTooLong> {
+        match self {
+            Self::Term(term) => term.encode(out).ok_or(ReplyTooLong),
+            Self::Encoded(bytes) => {
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::Nil => {
+                out.push(0);
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Wire metadata echoed per item in map-mode `PIPELINE` replies.
 #[derive(Clone, Copy, Debug)]
@@ -62,17 +98,17 @@ fn refused_status_and_term(error: &ServiceError) -> (&'static [u8], Term) {
 }
 
 fn encode_pair(
-    outcome: &Result<Term, ServiceError>,
+    outcome: &Result<PipelineValue, ServiceError>,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     match outcome {
-        Ok(Term::Bin(bytes)) if bytes.as_slice() == b"OK" => {
+        Ok(PipelineValue::Term(Term::Bin(bytes))) if bytes.as_slice() == b"OK" => {
             out.extend_from_slice(&PAIR_OK_OK);
             Ok(())
         }
         Ok(value) => {
             out.extend_from_slice(&PAIR_OK_PREFIX);
-            value.encode(out).ok_or(ReplyTooLong)
+            value.encode(out)
         }
         Err(error) => {
             let (status, value) = refused_status_and_term(error);
@@ -87,7 +123,7 @@ fn encode_pair(
 
 fn encode_map_item(
     meta: PipelineMeta,
-    outcome: &Result<Term, ServiceError>,
+    outcome: &Result<PipelineValue, ServiceError>,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     out.push(6);
@@ -99,7 +135,7 @@ fn encode_map_item(
         Ok(value) => {
             put_map_bin(b"status", b"ok", out)?;
             put_bin(b"value", out)?;
-            value.encode(out).ok_or(ReplyTooLong)
+            value.encode(out)
         }
         Err(error) => {
             let (status, value) = refused_status_and_term(error);
@@ -112,14 +148,14 @@ fn encode_map_item(
 
 /// Estimates encoded reply size for a `PIPELINE` response.
 pub(crate) fn pipeline_encoded_cap(
-    outcomes: &[Option<Result<Term, ServiceError>>],
+    outcomes: &[Option<Result<PipelineValue, ServiceError>>],
     pairs: bool,
 ) -> usize {
     let shell: usize = if pairs { 20 } else { 112 };
     let mut cap = 7_usize;
     for outcome in outcomes {
         let val_len = match outcome {
-            Some(Ok(term)) => term.encoded_len(),
+            Some(Ok(value)) => value.encoded_len(),
             Some(Err(_)) | None => 64,
         };
         cap = cap.saturating_add(shell.saturating_add(val_len));
@@ -128,34 +164,41 @@ pub(crate) fn pipeline_encoded_cap(
 }
 
 /// Encodes a `PIPELINE` response body directly into `out` without allocating
-/// wrapper `Term::Map` / `Term::List` shells.
+/// wrapper `Term::Map` / `Term::List` shells. When `pairs` is `true`, `meta`
+/// may be empty.
 pub(crate) fn pipeline_outcomes_into(
     meta: &[PipelineMeta],
-    outcomes: &[Option<Result<Term, ServiceError>>],
+    outcomes: &[Option<Result<PipelineValue, ServiceError>>],
     pairs: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     out.extend_from_slice(&STATUS_OK.to_be_bytes());
     out.push(5);
+    let unavailable = Err(ServiceError::Unavailable);
+    if pairs {
+        put_len(outcomes.len(), out)?;
+        for slot in outcomes {
+            let outcome = slot.as_ref().unwrap_or(&unavailable);
+            encode_pair(outcome, out)?;
+        }
+        return Ok(());
+    }
     put_len(meta.len(), out)?;
     for (&command, slot) in meta.iter().zip(outcomes) {
-        let unavailable = Err(ServiceError::Unavailable);
         let outcome = slot.as_ref().unwrap_or(&unavailable);
-        if pairs {
-            encode_pair(outcome, out)?;
-        } else {
-            encode_map_item(command, outcome, out)?;
-        }
+        encode_map_item(command, outcome, out)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use wf_application::commands::flow::{self, Term};
     use wf_application::commands::queue::ServiceError;
 
-    use super::{PipelineMeta, pipeline_outcomes_into};
+    use super::{PipelineMeta, PipelineValue, pipeline_outcomes_into};
     use crate::response;
 
     fn reference_item(
@@ -193,7 +236,10 @@ mod tests {
 
     #[test]
     fn direct_pipeline_encoding_is_byte_identical_to_term_encoding() -> Result<(), String> {
-        let meta = vec![
+        let sample_map = flow::term::map(vec![("id", Term::text("f1")), ("fence", Term::Int(2))]);
+        let mut encoded_map = Vec::new();
+        sample_map.encode(&mut encoded_map).ok_or("encode sample")?;
+        let meta = [
             PipelineMeta {
                 lane_id: 0,
                 opcode: 0x0201,
@@ -219,22 +265,44 @@ mod tests {
                 opcode: 0x0201,
                 request_id: 5,
             },
+            PipelineMeta {
+                lane_id: 6,
+                opcode: 0x0202,
+                request_id: 6,
+            },
+            PipelineMeta {
+                lane_id: 7,
+                opcode: 0x0202,
+                request_id: 7,
+            },
         ];
-        let outcomes = vec![
+        let term_outcomes = vec![
             Some(Ok(Term::text("OK"))),
             Some(Ok(Term::text("PONG"))),
             Some(Err(ServiceError::BadRequest("bad".to_owned()))),
             Some(Err(ServiceError::Busy)),
             Some(Err(ServiceError::NoPerm("denied".to_owned()))),
+            Some(Ok(sample_map)),
+            Some(Ok(Term::Nil)),
+        ];
+        let outcomes = vec![
+            Some(Ok(PipelineValue::Term(Term::text("OK")))),
+            Some(Ok(PipelineValue::Term(Term::text("PONG")))),
+            Some(Err(ServiceError::BadRequest("bad".to_owned()))),
+            Some(Err(ServiceError::Busy)),
+            Some(Err(ServiceError::NoPerm("denied".to_owned()))),
+            Some(Ok(PipelineValue::Encoded(Arc::from(encoded_map)))),
+            Some(Ok(PipelineValue::Nil)),
         ];
 
         for pairs in [false, true] {
             let mut direct = Vec::new();
-            pipeline_outcomes_into(&meta, &outcomes, pairs, &mut direct)
+            let meta_slice = if pairs { &[][..] } else { &meta[..] };
+            pipeline_outcomes_into(meta_slice, &outcomes, pairs, &mut direct)
                 .map_err(|e| e.to_string())?;
             let items: Vec<Term> = meta
                 .iter()
-                .zip(outcomes.clone())
+                .zip(term_outcomes.clone())
                 .map(|(&m, o)| {
                     reference_item(m, o.unwrap_or(Err(ServiceError::Unavailable)), pairs)
                 })

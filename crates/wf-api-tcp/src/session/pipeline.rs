@@ -12,7 +12,8 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::keys;
-use wf_application::commands::flow::{self, FlowCommand, Term, claim};
+use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::{self, EncodedGetReply, FlowCommand, Term, claim};
 use wf_application::commands::queue::{Reply, ServiceError};
 
 use crate::codec::decode_term_exact;
@@ -20,13 +21,48 @@ use crate::frame::{FLAG_CUSTOM_PAYLOAD, Opcode};
 use crate::request::{
     self, BorrowedPipeline, BorrowedPipelineCommand, exec_body_is_flow, pong_borrowed,
 };
-use crate::response::{self, PipelineMeta};
+use crate::response::{self, PipelineMeta, PipelineValue};
 
 use super::connection::ReplyTo;
 use super::dispatch::{Context, refuse, refuse_request};
 use super::generic;
 
-type Outcome = Result<Term, ServiceError>;
+type Outcome = Result<PipelineValue, ServiceError>;
+
+struct PipelineBatches {
+    flows: Vec<(FlowCommand, Reply<Term>)>,
+    gets: Vec<(GetFlow, EncodedGetReply)>,
+}
+
+impl PipelineBatches {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            flows: Vec::with_capacity(cap),
+            gets: Vec::new(),
+        }
+    }
+
+    fn flush_flows(&mut self, context: &Context) {
+        if !self.flows.is_empty() {
+            context
+                .service
+                .execute_batch(std::mem::take(&mut self.flows));
+        }
+    }
+
+    fn flush_gets(&mut self, context: &Context) {
+        if !self.gets.is_empty() {
+            context
+                .service
+                .get_encoded_batch(std::mem::take(&mut self.gets));
+        }
+    }
+
+    fn flush_all(&mut self, context: &Context) {
+        self.flush_flows(context);
+        self.flush_gets(context);
+    }
+}
 
 struct Pending {
     outcomes: Vec<Option<Outcome>>,
@@ -128,7 +164,7 @@ fn run_claim(
             context.service.claim(
                 parsed.request,
                 Box::new(move |result| {
-                    done(result.map(|claimed| claim::reply(shape, claimed)));
+                    done(result.map(|claimed| PipelineValue::Term(claim::reply(shape, claimed))));
                 }),
             );
         }
@@ -156,16 +192,10 @@ fn coordinated(command: &BorrowedPipelineCommand<'_>) -> bool {
     }
 }
 
-fn flush_flow_batch(context: &Context, batch: &mut Vec<(FlowCommand, Reply<Term>)>) {
-    if !batch.is_empty() {
-        context.service.execute_batch(std::mem::take(batch));
-    }
-}
-
 fn dispatch_item(
     context: &Context,
     pending: &Arc<Mutex<Pending>>,
-    flow_batch: &mut Vec<(FlowCommand, Reply<Term>)>,
+    batches: &mut PipelineBatches,
     position: usize,
     command: BorrowedPipelineCommand<'_>,
 ) {
@@ -176,21 +206,44 @@ fn dispatch_item(
     };
     match opcode {
         Some(Opcode::Ping) => match context.check("PING") {
-            Ok(()) => settle(pending, position, Ok(pong_borrowed(command.body))),
+            Ok(()) => settle(
+                pending,
+                position,
+                Ok(PipelineValue::Term(pong_borrowed(command.body))),
+            ),
             Err(refusal) => settle(pending, position, Err(refusal)),
         },
         Some(Opcode::Flow(name)) => match prepare_flow(context, name, command.body) {
-            Ok(parsed) => {
+            Ok(FlowCommand::Get(get)) => {
+                // Flush pending writes/other Flow commands before queueing a
+                // get batch so `[FLOW.CREATE, FLOW.GET]` stays strictly FIFO.
+                batches.flush_flows(context);
                 let part = Arc::clone(pending);
-                flow_batch.push((
+                batches.gets.push((
+                    get,
+                    Box::new(move |result| {
+                        let outcome = result.map(|encoded| match encoded {
+                            Some(bytes) => PipelineValue::Encoded(bytes),
+                            None => PipelineValue::Nil,
+                        });
+                        settle(&part, position, outcome);
+                    }),
+                ));
+            }
+            Ok(parsed) => {
+                batches.flush_gets(context);
+                let part = Arc::clone(pending);
+                batches.flows.push((
                     parsed,
-                    Box::new(move |outcome| settle(&part, position, outcome)),
+                    Box::new(move |outcome| {
+                        settle(&part, position, outcome.map(PipelineValue::Term));
+                    }),
                 ));
             }
             Err(error) => settle(pending, position, Err(error)),
         },
         Some(op @ (Opcode::FlowClaimDue | Opcode::FlowReclaim)) => {
-            flush_flow_batch(context, flow_batch);
+            batches.flush_all(context);
             let part = Arc::clone(pending);
             run_claim(
                 context,
@@ -200,14 +253,16 @@ fn dispatch_item(
             );
         }
         Some(Opcode::CommandExec) => {
-            flush_flow_batch(context, flow_batch);
+            batches.flush_all(context);
             let part = Arc::clone(pending);
             match decode_body_term(command.body) {
                 Ok(raw) => {
                     super::exec::run(
                         context,
                         &raw,
-                        Box::new(move |outcome| settle(&part, position, outcome)),
+                        Box::new(move |outcome| {
+                            settle(&part, position, outcome.map(PipelineValue::Term));
+                        }),
                     );
                 }
                 Err(error) => settle(pending, position, Err(error)),
@@ -256,14 +311,18 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
         });
         return;
     }
-    let meta = commands
-        .iter()
-        .map(|command| PipelineMeta {
-            lane_id: command.lane_id,
-            opcode: command.opcode,
-            request_id: command.request_id,
-        })
-        .collect();
+    let meta = if pairs {
+        Vec::new()
+    } else {
+        commands
+            .iter()
+            .map(|command| PipelineMeta {
+                lane_id: command.lane_id,
+                opcode: command.opcode,
+                request_id: command.request_id,
+            })
+            .collect()
+    };
     let pending = Arc::new(Mutex::new(Pending {
         outcomes: (0..commands.len()).map(|_| None).collect(),
         remaining: commands.len(),
@@ -271,9 +330,9 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
         meta,
         pairs,
     }));
-    let mut flow_batch: Vec<(FlowCommand, Reply<Term>)> = Vec::with_capacity(commands.len());
+    let mut batches = PipelineBatches::with_capacity(commands.len());
     for (position, command) in commands.into_iter().enumerate() {
-        dispatch_item(context, &pending, &mut flow_batch, position, command);
+        dispatch_item(context, &pending, &mut batches, position, command);
     }
-    flush_flow_batch(context, &mut flow_batch);
+    batches.flush_all(context);
 }

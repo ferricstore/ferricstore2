@@ -15,8 +15,14 @@ use super::admission::Class;
 use super::router::{Router, WakeMask};
 use super::{flow, governance, info, policy};
 
-/// Answers a read-only command from this member's shards.
-pub(super) fn read(router: &Router, command: FlowCommand, reply: Reply<Term>) {
+/// Answers a read-only command from this member's shards, deferring shard
+/// wakeups into `wakes` when participating in a pipelined batch.
+pub(super) fn read(
+    router: &Router,
+    command: FlowCommand,
+    reply: Reply<Term>,
+    wakes: Option<&mut WakeMask>,
+) {
     match command {
         FlowCommand::ValueMget(read) => flow::value_read(router, read, reply),
         FlowCommand::PolicyGet(get) => policy::get(router, get, reply),
@@ -35,7 +41,10 @@ pub(super) fn read(router: &Router, command: FlowCommand, reply: Reply<Term>) {
         }
         // A point read, history or query, on the shard its Flow or
         // partition routes to.
-        command => flow::single(router, command, reply),
+        command => match wakes {
+            Some(wakes) => flow::single_deferred(router, command, reply, wakes),
+            None => flow::single(router, command, reply),
+        },
     }
 }
 
@@ -48,11 +57,43 @@ pub(super) fn get_encoded(router: &Router, get: GetFlow, reply: EncodedGetReply)
 }
 
 /// Answers a pipelined burst of `FLOW.GET`s directly as FSNP typed-map wire
-/// bytes, waking each touched shard once across the burst (Wave 10D).
+/// bytes, coalescing consecutive same-shard reads under one `ShardInbox` lock
+/// and waking each touched shard once across the burst.
 pub(super) fn get_encoded_batch(router: &Router, gets: Vec<(GetFlow, EncodedGetReply)>) {
     let mut wakes = WakeMask::default();
+    if gets.len() <= 1 {
+        for (get, reply) in gets {
+            enqueue_get_encoded(router, get, reply, &mut wakes);
+        }
+        router.flush_wakes(&mut wakes);
+        return;
+    }
+    let mut current_shard: Option<usize> = None;
+    let mut pending: Vec<Request> = Vec::with_capacity(gets.len().min(32));
     for (get, reply) in gets {
-        enqueue_get_encoded(router, get, reply, &mut wakes);
+        let partition = Partition::for_new_flow(&get.id, get.partition_key.as_deref());
+        let index = router.route(&partition);
+        if let Err(error) = router.admit([index], Class::Other) {
+            reply(Err(error));
+            continue;
+        }
+        if current_shard.is_some_and(|cur| cur != index)
+            && let Some(cur) = current_shard.take()
+        {
+            let weight = pending.len();
+            router.send_many_deferred(cur, &mut pending, weight, &mut wakes);
+        }
+        current_shard = Some(index);
+        pending.push(Request::GetEncoded {
+            id: get.id,
+            include: get.include,
+            partition,
+            done: reply,
+        });
+    }
+    if let Some(cur) = current_shard {
+        let weight = pending.len();
+        router.send_many_deferred(cur, &mut pending, weight, &mut wakes);
     }
     router.flush_wakes(&mut wakes);
 }

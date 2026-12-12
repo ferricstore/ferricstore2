@@ -20,7 +20,7 @@ use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::shard::{Done, LimitOp, Releases, Request};
 
 use super::claim;
-use super::router::Router;
+use super::router::{Router, WakeMask};
 
 mod admit;
 mod cache;
@@ -40,6 +40,7 @@ mod tests;
 mod wait_tests;
 mod waiters;
 
+use admit::ClaimReply;
 pub(in crate::composition) use admit::governed_claim_packed_with;
 pub(crate) use cache::Cache;
 pub(crate) use renew::renew_first;
@@ -48,46 +49,6 @@ pub(super) const MAX_CHUNK: u64 = 1_000;
 
 /// Typed `FLOW.LIMIT.SPEND` reply produced directly on the limit-owner shard.
 pub(super) type SpendReply = limit::SpendFast;
-
-/// Reply sink for a governed claim: keeps packed claims packed end-to-end
-/// without unpacking into `Vec<ClaimedFlow>`.
-pub(super) enum ClaimReply {
-    Unpacked(Reply<Vec<ClaimedFlow>>),
-    Packed(Reply<PackedClaimedFlows>),
-}
-
-impl ClaimReply {
-    pub(super) fn empty(self) {
-        match self {
-            Self::Unpacked(reply) => reply(Ok(Vec::new())),
-            Self::Packed(reply) => reply(Ok(PackedClaimedFlows::new())),
-        }
-    }
-
-    pub(super) fn fail(self, error: ServiceError) {
-        match self {
-            Self::Unpacked(reply) => reply(Err(error)),
-            Self::Packed(reply) => reply(Err(error)),
-        }
-    }
-
-    pub(super) fn claim_ungoverned(self, router: &Arc<Router>, request: ClaimFlows) {
-        match self {
-            Self::Unpacked(reply) => claim::start(router, request, None, reply),
-            Self::Packed(reply) if request.records.is_none() => {
-                claim::start_packed(router, request, reply);
-            }
-            Self::Packed(reply) => claim::start(
-                router,
-                request,
-                None,
-                Box::new(move |result| {
-                    reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
-                }),
-            ),
-        }
-    }
-}
 
 /// How a claim is governed.
 pub(crate) struct Governed {
@@ -307,6 +268,7 @@ pub(super) fn release_batches(
     router: &Arc<Router>,
     scope: &[u8],
     batches: Vec<(u64, Vec<Vec<u8>>)>,
+    wakes: &mut WakeMask,
 ) {
     if batches.is_empty() {
         return;
@@ -318,29 +280,27 @@ pub(super) fn release_batches(
     let partition = Partition::parse(scope);
     let weak_router = Arc::downgrade(router);
     let notify_scope = scope.to_vec();
-    router.send(
-        router.route(&partition),
-        Request::Limit(LimitOp::ReleaseBatch {
-            scope: scope.to_vec(),
-            batches,
-            done: Box::new(move |result| {
-                if let Ok(free) = result
-                    && let Some(router) = weak_router.upgrade()
-                {
-                    let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
-                    for (shard_id, count) in notify_counts {
-                        router.running.credit_waiters.released(
-                            Some(&router.waiters),
-                            &notify_scope,
-                            shard_id,
-                            count,
-                            free_usize,
-                        );
-                    }
+    let request = Request::Limit(LimitOp::ReleaseBatch {
+        scope: scope.to_vec(),
+        batches,
+        done: Box::new(move |result| {
+            if let Ok(free) = result
+                && let Some(router) = weak_router.upgrade()
+            {
+                let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
+                for (shard_id, count) in notify_counts {
+                    router.running.credit_waiters.released(
+                        Some(&router.waiters),
+                        &notify_scope,
+                        shard_id,
+                        count,
+                        free_usize,
+                    );
                 }
-            }),
+            }
         }),
-    );
+    });
+    router.send_deferred(router.route(&partition), request, wakes);
 }
 
 /// Releases credits on one shard lease of `scope` and wakes matching credit
@@ -352,9 +312,11 @@ pub(super) fn release(
     _now: Option<u64>,
 ) {
     let chunk_size = usize::try_from(MAX_CHUNK).unwrap_or(1);
+    let mut wakes = WakeMask::default();
     for batch in ids.chunks(chunk_size) {
-        release_batches(router, scope, vec![(shard_id, batch.to_vec())]);
+        release_batches(router, scope, vec![(shard_id, batch.to_vec())], &mut wakes);
     }
+    router.flush_wakes(&mut wakes);
 }
 
 fn push_chunked_batches(
@@ -389,12 +351,14 @@ pub(crate) fn releaser(router: Arc<OnceLock<Weak<Router>>>) -> Releases {
                 .push(credit.reservation_id);
         }
         let chunk_size = usize::try_from(MAX_CHUNK).unwrap_or(1);
+        let mut wakes = WakeMask::default();
         for (scope, shards) in by_scope {
             let mut batches = Vec::with_capacity(shards.len());
             for (shard_id, ids) in shards {
                 push_chunked_batches(&mut batches, shard_id, ids, chunk_size);
             }
-            release_batches(&router, &scope, batches);
+            release_batches(&router, &scope, batches, &mut wakes);
         }
+        router.flush_wakes(&mut wakes);
     })
 }

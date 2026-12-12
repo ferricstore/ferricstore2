@@ -21,7 +21,7 @@ use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::admission::Class;
-use super::router::{Router, first_round_shares, peek_shares};
+use super::router::{Router, WakeMask, first_round_shares, peek_shares};
 
 mod packed;
 mod phased;
@@ -174,9 +174,10 @@ fn claim_round(router: &Router, run: Box<ClaimRun>, shares: Vec<(usize, usize)>)
     let partitions = run.partitions.clone();
     let credits = run.credits.clone();
     let round: Gather<Result<Vec<ClaimedFlow>, ServiceError>> = gather(run, shares.len());
+    let mut wakes = WakeMask::default();
     for (index, limit) in shares {
         let part = Arc::clone(&round);
-        router.send(
+        router.send_deferred(
             index,
             Request::Claim {
                 request: Arc::clone(&request),
@@ -189,8 +190,10 @@ fn claim_round(router: &Router, run: Box<ClaimRun>, shares: Vec<(usize, usize)>)
                     }
                 }),
             },
+            &mut wakes,
         );
     }
+    router.flush_wakes(&mut wakes);
 }
 
 fn claimed(
@@ -247,9 +250,10 @@ fn peek(router: &Router, run: Box<ClaimRun>) {
     let request = Arc::clone(&run.request);
     let partitions = run.partitions.clone();
     let round: Gather<Peeked> = gather(run, candidates.len());
+    let mut wakes = WakeMask::default();
     for index in candidates {
         let part = Arc::clone(&round);
-        router.send(
+        router.send_deferred(
             index,
             Request::Peek {
                 request: Arc::clone(&request),
@@ -261,8 +265,10 @@ fn peek(router: &Router, run: Box<ClaimRun>) {
                     }
                 }),
             },
+            &mut wakes,
         );
     }
+    router.flush_wakes(&mut wakes);
 }
 
 fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
