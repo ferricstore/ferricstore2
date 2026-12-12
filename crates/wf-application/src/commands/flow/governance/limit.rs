@@ -17,6 +17,8 @@ use super::super::term::{Term, map};
 mod decide;
 mod request;
 mod stored;
+#[cfg(test)]
+mod tests;
 
 pub use decide::{
     SpendFast, decide_in_memory, decide_lease_fast, decide_spend_fast, release_many_in_memory,
@@ -351,10 +353,12 @@ impl Owner {
     }
 
     /// Releases the given ids in use on the shard's lease, then retires
-    /// its generation once nothing is in use. Returns `Ok(changed)`.
-    fn release(&mut self, shard: u64, ids: &[Vec<u8>]) -> Result<bool, FlowError> {
+    /// its generation once nothing is in use. Reports whether the owner
+    /// changed even when the retirement is refused, so that the release is
+    /// still stored, as a refusal that changed the owner is.
+    fn release(&mut self, shard: u64, ids: &[Vec<u8>]) -> (Result<(), FlowError>, bool) {
         let Some(lease) = self.leases.get_mut(&shard) else {
-            return Ok(false);
+            return (Ok(()), false);
         };
         let freed = ids.iter().filter(|id| lease.active.remove(*id)).count();
         let released = u64::try_from(freed).unwrap_or(u64::MAX).min(lease.in_use);
@@ -362,7 +366,9 @@ impl Owner {
         lease.available = lease.available.saturating_add(released);
         let mut changed = freed > 0 || released > 0;
         changed |= self.rebalance();
-        changed |= self.retire(shard)?;
-        Ok(changed)
+        match self.retire(shard) {
+            Ok(retired) => (Ok(()), changed || retired),
+            Err(error) => (Err(error), changed),
+        }
     }
 }

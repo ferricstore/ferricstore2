@@ -83,12 +83,13 @@ fn spend_core(
         Err(error) => return Err(error.clone()),
     };
     let shard = command.shard_id;
-    let mut changed = configure(owner, configuration)?;
     // The generation the spend's ids name is read before the spend reclaims or
     // retires anything.
     let epoch = owner.leases.get(&shard).map_or(0, |lease| lease.epoch);
-    // Reject epoch exhaustion before mutating `reclaim`, matching `decide.rs`
-    // returning `(Err(error), None)` when `retire` fails.
+    // A retirement the generations cannot number refuses the spend and
+    // discards its changes, so it is found before anything changes: the
+    // cached owner stays equal to its stored form. The lease reclaim would
+    // keep is one still running at `now`.
     let will_exhaust_retire = owner.leases.get(&shard).is_some_and(|lease| {
         lease.expires_at_ms > now
             && lease.in_use == 0
@@ -96,8 +97,12 @@ fn spend_core(
             && owner.epoch >= super::super::super::MAX_EXACT
     });
     if will_exhaust_retire {
+        // A refused configuration is still reported first; it is checked
+        // on a copy, on this path only.
+        configure(&mut owner.clone(), configuration)?;
         return Err(rejected("ERR flow limit lease generation is exhausted"));
     }
+    let mut changed = configure(owner, configuration)?;
     changed |= owner.reclaim(now);
     changed |= owner.retire(shard)?;
     match owner.spend(shard, fields.amount, (now, fields.ttl_ms, epoch)) {
@@ -153,10 +158,10 @@ pub fn decide_in_memory(
             }
             Ok((Err(error), changed)) => (Err(error), created | changed),
         },
-        Op::Release => match owner.release(shard, &fields.ids) {
-            Ok(changed) => (Ok(owner.view()), created | changed),
-            Err(error) => (Err(error), false),
-        },
+        Op::Release => {
+            let (released, changed) = owner.release(shard, &fields.ids);
+            (released.map(|()| owner.view()), created | changed)
+        }
         Op::Renew => {
             let (reply, changed) = renew(owner, shard, (now, fields.ttl_ms.unwrap_or(0)));
             (reply, created | changed)
@@ -214,6 +219,9 @@ pub fn decide_lease_fast(
 
 /// Batches releases across multiple `shard_id`s of one limit owner in a single
 /// round, returning `(Ok(owner.free), changed)` without building `Term::Map`.
+/// Each shard's release stands alone, as when each was its own command: one
+/// refused does not keep the others from releasing, and the first refusal is
+/// the reply.
 pub fn release_many_in_memory(
     slot: &mut Option<Owner>,
     batches: &[(u64, Vec<Vec<u8>>)],
@@ -222,13 +230,15 @@ pub fn release_many_in_memory(
         return (Err(rejected("ERR flow limit not found")), false);
     };
     let mut changed = false;
+    let mut refused = None;
     for (shard_id, ids) in batches {
-        match owner.release(*shard_id, ids) {
-            Ok(did_change) => changed |= did_change,
-            Err(error) => return (Err(error), changed),
+        let (released, did_change) = owner.release(*shard_id, ids);
+        changed |= did_change;
+        if let Err(error) = released {
+            refused.get_or_insert(error);
         }
     }
-    (Ok(owner.free), changed)
+    (refused.map_or(Ok(owner.free), Err), changed)
 }
 
 impl Command {
