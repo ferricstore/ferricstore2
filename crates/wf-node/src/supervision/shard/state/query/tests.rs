@@ -6,6 +6,7 @@
 
 mod cold_suite;
 mod differential;
+mod fast_paths;
 mod hot_cold;
 
 use std::sync::Arc;

@@ -119,12 +119,21 @@ pub(super) struct WalkChunk<'a> {
 }
 
 impl WalkChunk<'_> {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize, all_in_ram: bool) -> Self {
+        let wanted = limit.saturating_add(1);
+        // When every predicate is already verified in RAM (stub + indexed
+        // attrs), every surviving cold Flow is guaranteed to match, so reading
+        // `limit + 1` avoids throwing away extra disk reads on small pages.
+        let batch_target = if all_in_ram {
+            wanted.min(MAX_COLD_WALK_BATCH)
+        } else {
+            wanted.clamp(32, 128)
+        };
         Self {
             groups: Vec::new(),
             items: Vec::new(),
             cold_locs: Vec::new(),
-            batch_target: limit.saturating_add(1).clamp(32, 128),
+            batch_target,
         }
     }
 

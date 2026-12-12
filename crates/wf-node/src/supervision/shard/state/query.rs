@@ -325,7 +325,11 @@ impl ShardState {
         if let Some(plan) = self.attr_query_plan(query, target_part) {
             return plan;
         }
-        QueryPlan::catalog(self.catalog_query_sets(query, target_part), target_part)
+        QueryPlan::catalog(
+            self.catalog_query_sets(query, target_part),
+            target_part,
+            wf_application::commands::flow::query::eval::is_stub_only_predicates(query),
+        )
     }
 
     /// Answers `FROM events` by opening the cursor and slicing only the

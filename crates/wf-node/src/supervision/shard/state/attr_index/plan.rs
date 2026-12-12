@@ -7,6 +7,7 @@
 //! checked on cold stubs before touching `ColdCache` or cold disk storage.
 
 use wf_application::commands::flow::query::Query;
+use wf_application::commands::flow::query::eval::is_stub_field;
 use wf_application::commands::flow::query::field::Field;
 
 use super::super::ShardState;
@@ -29,6 +30,9 @@ pub(in super::super) struct QueryPlan<'a> {
     pub(in super::super) needs_dedup: bool,
     pub(in super::super) target_part: u32,
     pub(in super::super) extra_filters: Vec<ExtraAttrFilter>,
+    /// True when every predicate in `query` is proved purely in RAM by
+    /// `satisfies_stub`, the driver posting list, and `extra_filters`.
+    pub(in super::super) all_predicates_in_ram: bool,
 }
 
 impl<'a> QueryPlan<'a> {
@@ -38,15 +42,21 @@ impl<'a> QueryPlan<'a> {
             needs_dedup: false,
             target_part,
             extra_filters: Vec::new(),
+            all_predicates_in_ram: true,
         }
     }
 
-    pub(in super::super) fn catalog(sets: Vec<&'a Members>, target_part: u32) -> Self {
+    pub(in super::super) fn catalog(
+        sets: Vec<&'a Members>,
+        target_part: u32,
+        all_predicates_in_ram: bool,
+    ) -> Self {
         Self {
             sets,
             needs_dedup: false,
             target_part,
             extra_filters: Vec::new(),
+            all_predicates_in_ram,
         }
     }
 }
@@ -121,11 +131,18 @@ impl ShardState {
         if self.attr_index.is_disabled() {
             return None;
         }
-        let raw_filters: Vec<AttrFilter<'_>> = query
-            .predicates
-            .iter()
-            .filter_map(extract_attr_filter)
-            .collect();
+        let mut raw_filters: Vec<AttrFilter<'_>> = Vec::new();
+        let mut all_predicates_in_ram = true;
+        for predicate in &query.predicates {
+            if is_stub_field(predicate.field()) {
+                continue;
+            }
+            if let Some(filter) = extract_attr_filter(predicate) {
+                raw_filters.push(filter);
+            } else {
+                all_predicates_in_ram = false;
+            }
+        }
         if raw_filters.is_empty() {
             return None;
         }
@@ -143,7 +160,7 @@ impl ShardState {
         for filter in raw_filters {
             match self.resolve_plan_candidate(&type_ids, state_ids.as_deref(), target_part, filter)
             {
-                Resolved::Incomplete => {}
+                Resolved::Incomplete => all_predicates_in_ram = false,
                 Resolved::Impossible => return Some(QueryPlan::empty(target_part)),
                 Resolved::Ready(cand) => candidates.push(cand),
             }
@@ -170,6 +187,7 @@ impl ShardState {
             needs_dedup: driver.needs_dedup,
             target_part,
             extra_filters,
+            all_predicates_in_ram,
         })
     }
 

@@ -2,9 +2,10 @@
 //! stub-only / stub-ranked top-k selection, multi-attribute pre-filtering,
 //! and chunked coalesced cold batch scans.
 
+mod helpers;
+
 use wf_application::commands::flow::query::eval::{
-    BoundedTopK, OrderPrefix, RowRef, finish_page, is_stub_only_order, is_stub_only_predicates,
-    needs_state_meta, project_row, satisfies_row, satisfies_stub,
+    BoundedTopK, finish_page, is_stub_only_order, needs_state_meta, satisfies_row, satisfies_stub,
 };
 use wf_application::commands::flow::query::field::Field;
 use wf_application::commands::flow::query::fql::Shape;
@@ -14,12 +15,16 @@ use wf_application::commands::queue::Partition;
 use wf_storage::cold::Location;
 
 use super::super::super::image::project::scan_query_row_selective;
-use super::super::attr_index::{QueryPlan, Set};
-use super::super::catalog::Members;
+use super::super::attr_index::QueryPlan;
 use super::super::key::KeyRef;
 use super::super::records::Placed;
 use super::super::{Key, ShardState};
 use super::entry_row_ref;
+
+pub(super) use helpers::{
+    TopKItem, materialize_topk, offer_hot_row, offer_projected_row, prefer_reverse_scan,
+    visit_plan_keys,
+};
 
 pub(super) const COLD_SCAN_BATCH: usize = 1024;
 
@@ -29,51 +34,6 @@ struct ScanCtx<'a> {
     plan: Option<&'a QueryPlan<'a>>,
     has_cache: bool,
     need_state_meta: bool,
-}
-
-pub(super) fn offer_matching_row(query: &Query, row: &RowRef<'_>, topk: &mut BoundedTopK<Term>) {
-    if !satisfies_row(query, row) {
-        return;
-    }
-    let prefix = OrderPrefix::of_row(row, &query.order_by);
-    topk.offer(prefix, row.id, || {
-        project_row(row, query.projection.as_deref())
-    });
-}
-
-fn visit_member_entries<'a>(
-    members: &'a Members,
-    (lo, hi): (u64, u64),
-    mut visit: impl FnMut((u64, u64), &'a Key),
-) {
-    if lo == 0 && hi == u64::MAX {
-        for (&slot, key) in members.iter() {
-            visit(slot, key);
-        }
-    } else {
-        for (&slot, key) in members.range((lo, 0)..=(hi, u64::MAX)) {
-            visit(slot, key);
-        }
-    }
-}
-
-pub(super) fn visit_plan_keys<'a>(
-    sets: &[&'a Members],
-    bounds: (u64, u64),
-    needs_dedup: bool,
-    mut visit: impl FnMut(&'a Key),
-) {
-    let mut seen: Option<Set<u64>> = needs_dedup.then(Set::default);
-    for &members in sets {
-        visit_member_entries(members, bounds, |slot, key| {
-            if let Some(dedup) = seen.as_mut()
-                && !dedup.insert(slot.1)
-            {
-                return;
-            }
-            visit(key);
-        });
-    }
 }
 
 impl ShardState {
@@ -113,9 +73,9 @@ impl ShardState {
         if query.shape == Shape::Count {
             return Ok(self.scan_count(query, &plan, bounds));
         }
-        if is_stub_only_predicates(query)
+        if plan.all_predicates_in_ram
             && is_stub_only_order(query)
-            && let Some(page) = self.scan_stub_topk(query, &plan.sets, bounds, now)?
+            && let Some(page) = self.scan_stub_topk(query, &plan, bounds, now)?
         {
             return Ok(page);
         }
@@ -151,7 +111,7 @@ impl ShardState {
         now: u64,
     ) -> Result<Term, Failure> {
         let ctx = self.scan_ctx(query, None);
-        let mut topk = BoundedTopK::<Term>::new(query, &self.cursor_key, now)?;
+        let mut topk = BoundedTopK::<TopKItem<'_>>::new(query, &self.cursor_key, now)?;
         let (mut scanned, mut cold_locs) = (0_usize, Vec::new());
         for &id in run_ids {
             if let Some((stored, slot)) = self.records.get_key_value(&KeyRef::new(partition, id)) {
@@ -167,7 +127,7 @@ impl ShardState {
         );
         Ok(finish_page(
             query,
-            topk.into_sorted_vec(),
+            materialize_topk(query, topk.into_sorted_vec()),
             (&self.cursor_key, now),
             scanned,
         ))
@@ -222,19 +182,19 @@ impl ShardState {
         }
     }
 
-    fn visit_topk_slot(
-        &self,
+    fn visit_topk_slot<'a>(
+        &'a self,
         ctx: ScanCtx<'_>,
-        key: &Key,
-        slot: &Placed<'_>,
-        topk: &mut BoundedTopK<Term>,
+        key: &'a Key,
+        slot: &Placed<'a>,
+        topk: &mut BoundedTopK<TopKItem<'a>>,
         scanned: &mut usize,
         cold_locs: &mut Vec<Location>,
     ) {
-        match slot {
+        match *slot {
             Placed::Hot(entry) | Placed::Warm(entry, _) => {
                 *scanned = scanned.saturating_add(1);
-                offer_matching_row(ctx.query, &entry_row_ref(key, entry), topk);
+                offer_hot_row(ctx.query, key, entry, topk);
             }
             Placed::Cold(stub) => {
                 if let Some(srow) = self.stub_row(key, stub)
@@ -255,7 +215,7 @@ impl ShardState {
                     && let Some(cached) = self.cold.cache.borrow().get(&loc)
                 {
                     *scanned = scanned.saturating_add(1);
-                    offer_matching_row(ctx.query, &entry_row_ref(key, &cached), topk);
+                    offer_projected_row(ctx.query, &entry_row_ref(key, &cached), topk);
                     return;
                 }
                 cold_locs.push(loc);
@@ -269,10 +229,10 @@ impl ShardState {
 
     fn scan_count(&self, query: &Query, plan: &QueryPlan<'_>, bounds: (u64, u64)) -> Term {
         let ctx = self.scan_ctx(query, Some(plan));
-        let stub_only = is_stub_only_predicates(query);
+        let stub_only = plan.all_predicates_in_ram;
         let (mut matched, mut scanned, mut cold_locs) = (0_usize, 0_usize, Vec::new());
-        visit_plan_keys(&plan.sets, bounds, plan.needs_dedup, |key| {
-            if let Some(slot) = self.records.get(key) {
+        visit_plan_keys(&plan.sets, bounds, plan.needs_dedup, false, |key| {
+            if let Some(slot) = self.records.get_key(key) {
                 self.visit_count_slot(
                     ctx,
                     key,
@@ -296,6 +256,8 @@ impl ShardState {
         if locs.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.cold.note_disk_reads(locs.len());
         let mut reader = self.cold.reader.borrow_mut();
         reader.read_batch_best_effort(locs, |_, bytes| {
             let Ok(row) = scan_query_row_selective(bytes, ctx.need_state_meta, false) else {
@@ -314,10 +276,11 @@ impl ShardState {
         now: u64,
     ) -> Result<Term, Failure> {
         let ctx = self.scan_ctx(query, Some(plan));
-        let mut topk = BoundedTopK::<Term>::new(query, &self.cursor_key, now)?;
+        let mut topk = BoundedTopK::<TopKItem<'_>>::new(query, &self.cursor_key, now)?;
         let (mut scanned, mut cold_locs) = (0_usize, Vec::new());
-        visit_plan_keys(&plan.sets, bounds, plan.needs_dedup, |key| {
-            if let Some(slot) = self.records.get(key) {
+        let reverse = prefer_reverse_scan(query);
+        visit_plan_keys(&plan.sets, bounds, plan.needs_dedup, reverse, |key| {
+            if let Some(slot) = self.records.get_key(key) {
                 self.visit_topk_slot(ctx, key, &slot, &mut topk, &mut scanned, &mut cold_locs);
             }
         });
@@ -330,7 +293,7 @@ impl ShardState {
         );
         Ok(finish_page(
             query,
-            topk.into_sorted_vec(),
+            materialize_topk(query, topk.into_sorted_vec()),
             (&self.cursor_key, now),
             scanned,
         ))
@@ -341,19 +304,21 @@ impl ShardState {
         query: &Query,
         need_state_meta: bool,
         locs: &[Location],
-        topk: &mut BoundedTopK<Term>,
+        topk: &mut BoundedTopK<TopKItem<'_>>,
         scanned: &mut usize,
     ) {
         if locs.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.cold.note_disk_reads(locs.len());
         let mut reader = self.cold.reader.borrow_mut();
         reader.read_batch_best_effort(locs, |_, bytes| {
             let Ok(row) = scan_query_row_selective(bytes, need_state_meta, true) else {
                 return;
             };
             *scanned = scanned.saturating_add(1);
-            offer_matching_row(query, &row, topk);
+            offer_projected_row(query, &row, topk);
         });
     }
 }

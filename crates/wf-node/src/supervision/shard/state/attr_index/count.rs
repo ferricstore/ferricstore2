@@ -115,25 +115,33 @@ impl ShardState {
         total
     }
 
-    fn pick_driver(
+    /// Orders filters by ascending `(weight, is_in)` so the smallest posting
+    /// set drives the intersection and remaining filters fail fast.
+    fn order_filters(
         &self,
         type_ids: &[u32],
         state_ids: Option<&[u32]>,
         target_part: u32,
-        filters: &[ResolvedFilter],
-    ) -> usize {
-        let mut best_idx = 0_usize;
-        let mut best_key = (usize::MAX, usize::MAX);
-        for (idx, filter) in filters.iter().enumerate() {
-            let weight = self.filter_weight(type_ids, state_ids, target_part, filter);
-            // Prefer single-value filters (zero dedup set) when weights are close.
-            let key = (usize::from(filter.values.len() > 1), weight);
-            if key < best_key {
-                best_key = key;
-                best_idx = idx;
+        resolved: &mut [ResolvedFilter],
+    ) {
+        let mut keyed: Vec<(usize, usize, usize)> = resolved
+            .iter()
+            .enumerate()
+            .map(|(idx, filter)| {
+                let weight = self.filter_weight(type_ids, state_ids, target_part, filter);
+                (weight, usize::from(filter.values.len() > 1), idx)
+            })
+            .collect();
+        keyed.sort_unstable_by_key(|&(weight, is_in, _)| (weight, is_in));
+        // Permute `resolved` into ascending cardinality order using `attr_id`/swap.
+        let order: Vec<usize> = keyed.into_iter().map(|(_, _, idx)| idx).collect();
+        let mut pos: Vec<usize> = (0..resolved.len()).collect();
+        for (dst, &orig) in order.iter().enumerate() {
+            if let Some(src) = pos.iter().position(|&p| p == orig) {
+                resolved.swap(dst, src);
+                pos.swap(dst, src);
             }
         }
-        best_idx
     }
 
     fn driver_states_for_type(
@@ -316,13 +324,9 @@ impl ShardState {
                 .filter_map(|state| self.names.lookup(state))
                 .collect()
         });
-        let driver_idx = self.pick_driver(&type_ids, state_ids.as_deref(), target_part, &resolved);
-        let driver = resolved.get(driver_idx)?;
-        let others: Vec<&ResolvedFilter> = resolved
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| (i != driver_idx).then_some(f))
-            .collect();
+        self.order_filters(&type_ids, state_ids.as_deref(), target_part, &mut resolved);
+        let (driver, rest) = resolved.split_first()?;
+        let others: Vec<&ResolvedFilter> = rest.iter().collect();
         let (mut matched, mut scanned) = (0_usize, 0_usize);
         for &type_id in &type_ids {
             for state_id in

@@ -15,13 +15,22 @@ use super::super::super::image::project::scan_query_row_selective;
 use super::super::attr_index::QueryPlan;
 use super::super::catalog::Members;
 use super::super::records::Placed;
-use super::super::{Key, ShardState};
+use super::super::{Entry, Key, ShardState};
 use super::entry_row_ref;
-use super::scan::{COLD_SCAN_BATCH, offer_matching_row, visit_plan_keys};
+use super::scan::{
+    COLD_SCAN_BATCH, TopKItem, materialize_topk, offer_hot_row, offer_projected_row,
+    prefer_reverse_scan, visit_plan_keys,
+};
 
 enum StubWinner<'a> {
-    Hot(&'a Key),
-    Cold(Location),
+    Hot(&'a Key, &'a Entry),
+    Cold(&'a Key, Location),
+}
+
+struct StubWinnersOut {
+    projected: Vec<Option<(SmallSortKey, Term)>>,
+    cold_locs: Vec<Location>,
+    cold_slots: Vec<(usize, SmallSortKey)>,
 }
 
 struct ColdCandidate<'a> {
@@ -31,7 +40,7 @@ struct ColdCandidate<'a> {
 }
 
 struct RankedState<'a> {
-    topk: BoundedTopK<Term>,
+    topk: BoundedTopK<TopKItem<'a>>,
     scanned: usize,
     cold_candidates: Vec<ColdCandidate<'a>>,
     unranked_locs: Vec<Location>,
@@ -41,44 +50,34 @@ impl ShardState {
     fn visit_stub_topk_key<'a>(
         &'a self,
         query: &Query,
+        plan: &QueryPlan<'_>,
         key: &'a Key,
         topk: &mut BoundedTopK<StubWinner<'a>>,
-        scanned: &mut usize,
+        (scanned, saw_unranked): (&mut usize, &mut bool),
     ) {
-        match self.records.get(key) {
+        match self.records.get_key(key) {
             Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
                 *scanned = scanned.saturating_add(1);
                 let row = entry_row_ref(key, entry);
                 if satisfies_row(query, &row) {
                     let prefix = OrderPrefix::of_row(&row, &query.order_by);
-                    topk.offer(prefix, row.id, || StubWinner::Hot(key));
+                    topk.offer(prefix, row.id, || StubWinner::Hot(key, entry));
                 }
             }
             Some(Placed::Cold(stub)) => {
                 *scanned = scanned.saturating_add(1);
-                if let Some(srow) = self.stub_row(key, stub)
-                    && satisfies_stub(query, &srow)
-                {
+                let Some(srow) = self.stub_row(key, stub) else {
+                    *saw_unranked = true;
+                    return;
+                };
+                if satisfies_stub(query, &srow) && self.matches_extra_attrs(stub, plan) {
                     let prefix = OrderPrefix::of_stub(&srow, &query.order_by);
                     let loc = stub.location();
-                    topk.offer(prefix, srow.id, || StubWinner::Cold(loc));
+                    topk.offer(prefix, srow.id, || StubWinner::Cold(key, loc));
                 }
             }
             None => {}
         }
-    }
-
-    fn project_hot_winner(
-        &self,
-        query: &Query,
-        key: &Key,
-        sort_key: SmallSortKey,
-    ) -> Option<(SmallSortKey, Term)> {
-        let entry = self.hot(key)?;
-        Some((
-            sort_key,
-            project_row(&entry_row_ref(key, entry), query.projection.as_deref()),
-        ))
     }
 
     fn read_cold_winners(
@@ -90,6 +89,8 @@ impl ShardState {
         projected: &mut [Option<(SmallSortKey, Term)>],
     ) -> usize {
         let mut decoded = 0_usize;
+        #[cfg(test)]
+        self.cold.note_disk_reads(cold_locs.len());
         let mut reader = self.cold.reader.borrow_mut();
         reader.read_batch_best_effort(cold_locs, |idx, bytes| {
             let Ok(row) = scan_query_row_selective(bytes, need_state_meta, true) else {
@@ -106,45 +107,87 @@ impl ShardState {
         decoded
     }
 
+    fn resolve_stub_winner(
+        &self,
+        has_cache: bool,
+        projection: Option<&[wf_application::commands::flow::query::field::Selector]>,
+        (sort_key, winner): (SmallSortKey, StubWinner<'_>),
+        out: &mut StubWinnersOut,
+    ) {
+        match winner {
+            StubWinner::Hot(key, entry) => {
+                out.projected.push(Some((
+                    sort_key,
+                    project_row(&entry_row_ref(key, entry), projection),
+                )));
+            }
+            StubWinner::Cold(key, loc) => {
+                if has_cache && let Some(cached) = self.cold.cache.borrow().get(&loc) {
+                    out.projected.push(Some((
+                        sort_key,
+                        project_row(&entry_row_ref(key, &cached), projection),
+                    )));
+                    return;
+                }
+                let slot = out.projected.len();
+                out.projected.push(None);
+                out.cold_locs.push(loc);
+                out.cold_slots.push((slot, sort_key));
+            }
+        }
+    }
+
     /// Selects the top `limit + 1` winners 100% in RAM over hot entries and
-    /// cold stubs, then batch-reads ONLY the `<= limit + 1` winning cold Flows.
-    /// Returns `None` only if a winning cold file was corrupt/unreadable.
+    /// cold stubs (including indexed attributes), serves cached cold winners
+    /// from `ColdCache`, and batch-reads ONLY uncached winning cold Flows.
+    /// Returns `None` only if a stub lacked interned names or a cold file was
+    /// corrupt/unreadable.
     pub(super) fn scan_stub_topk(
         &self,
         query: &Query,
-        sets: &[&Members],
+        plan: &QueryPlan<'_>,
         bounds: (u64, u64),
         now: u64,
     ) -> Result<Option<Term>, Failure> {
         let mut topk = BoundedTopK::<StubWinner<'_>>::new(query, &self.cursor_key, now)?;
-        let mut scanned = 0_usize;
-        visit_plan_keys(sets, bounds, false, |key| {
-            self.visit_stub_topk_key(query, key, &mut topk, &mut scanned);
+        let (mut scanned, mut saw_unranked) = (0_usize, false);
+        let reverse = prefer_reverse_scan(query);
+        visit_plan_keys(&plan.sets, bounds, plan.needs_dedup, reverse, |key| {
+            self.visit_stub_topk_key(
+                query,
+                plan,
+                key,
+                &mut topk,
+                (&mut scanned, &mut saw_unranked),
+            );
         });
+        if saw_unranked {
+            return Ok(None);
+        }
         let selected = topk.into_sorted_vec();
-        let mut projected: Vec<Option<(SmallSortKey, Term)>> = Vec::with_capacity(selected.len());
-        let (mut cold_locs, mut cold_slots) = (Vec::new(), Vec::new());
-        for (sort_key, winner) in selected {
-            match winner {
-                StubWinner::Hot(key) => {
-                    projected.push(self.project_hot_winner(query, key, sort_key));
-                }
-                StubWinner::Cold(loc) => {
-                    let slot = projected.len();
-                    projected.push(None);
-                    cold_locs.push(loc);
-                    cold_slots.push((slot, sort_key));
-                }
-            }
+        let has_cache = !self.cold.cache.borrow().is_empty();
+        let projection = query.projection.as_deref();
+        let mut out = StubWinnersOut {
+            projected: Vec::with_capacity(selected.len()),
+            cold_locs: Vec::new(),
+            cold_slots: Vec::new(),
+        };
+        for item in selected {
+            self.resolve_stub_winner(has_cache, projection, item, &mut out);
         }
         let need_sm = needs_state_meta(query);
-        if !cold_locs.is_empty()
-            && self.read_cold_winners(query, need_sm, &cold_locs, &cold_slots, &mut projected)
-                != cold_locs.len()
+        if !out.cold_locs.is_empty()
+            && self.read_cold_winners(
+                query,
+                need_sm,
+                &out.cold_locs,
+                &out.cold_slots,
+                &mut out.projected,
+            ) != out.cold_locs.len()
         {
             return Ok(None);
         }
-        let winners: Vec<(SmallSortKey, Term)> = projected.into_iter().flatten().collect();
+        let winners: Vec<(SmallSortKey, Term)> = out.projected.into_iter().flatten().collect();
         Ok(Some(finish_page(
             query,
             winners,
@@ -161,10 +204,10 @@ impl ShardState {
         key: &'a Key,
         state: &mut RankedState<'a>,
     ) {
-        match self.records.get(key) {
+        match self.records.get_key(key) {
             Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
                 state.scanned = state.scanned.saturating_add(1);
-                offer_matching_row(query, &entry_row_ref(key, entry), &mut state.topk);
+                offer_hot_row(query, key, entry, &mut state.topk);
             }
             Some(Placed::Cold(stub)) => {
                 let Some(srow) = self.stub_row(key, stub) else {
@@ -183,7 +226,7 @@ impl ShardState {
                 let loc = stub.location();
                 if has_cache && let Some(cached) = self.cold.cache.borrow().get(&loc) {
                     state.scanned = state.scanned.saturating_add(1);
-                    offer_matching_row(query, &entry_row_ref(key, &cached), &mut state.topk);
+                    offer_projected_row(query, &entry_row_ref(key, &cached), &mut state.topk);
                     return;
                 }
                 state
@@ -247,25 +290,25 @@ impl ShardState {
         now: u64,
     ) -> Result<Term, Failure> {
         let mut state = RankedState {
-            topk: BoundedTopK::<Term>::new(query, &self.cursor_key, now)?,
+            topk: BoundedTopK::<TopKItem<'_>>::new(query, &self.cursor_key, now)?,
             scanned: 0,
             cold_candidates: Vec::new(),
             unranked_locs: Vec::new(),
         };
         let has_cache = !self.cold.cache.borrow().is_empty();
         let need_sm = needs_state_meta(query);
+        let reverse = prefer_reverse_scan(query);
         // Visit non-cold sets first so hot rows fill `topk` before cold stubs
         // are inspected, pruning beaten cold stubs without allocating candidates.
         let mut ordered_sets: Vec<&Members> = plan.sets.clone();
         ordered_sets.sort_by_key(|members| {
             usize::from(
-                members
-                    .iter()
-                    .next()
-                    .is_some_and(|(_, key)| matches!(self.records.get(key), Some(Placed::Cold(_)))),
+                members.iter().next().is_some_and(|(_, key)| {
+                    matches!(self.records.get_key(key), Some(Placed::Cold(_)))
+                }),
             )
         });
-        visit_plan_keys(&ordered_sets, bounds, plan.needs_dedup, |key| {
+        visit_plan_keys(&ordered_sets, bounds, plan.needs_dedup, reverse, |key| {
             self.visit_ranked_key(query, plan, has_cache, key, &mut state);
         });
         if !state.unranked_locs.is_empty() {
@@ -280,7 +323,7 @@ impl ShardState {
         self.drain_ranked_cold_candidates(query, need_sm, &mut state);
         Ok(finish_page(
             query,
-            state.topk.into_sorted_vec(),
+            materialize_topk(query, state.topk.into_sorted_vec()),
             (&self.cursor_key, now),
             state.scanned,
         ))

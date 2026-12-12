@@ -62,7 +62,7 @@ impl ShardState {
             .collect();
         let mut pairs: Vec<(u64, &Key)> = Vec::new();
         let mut keys_buf: Vec<&Key> = Vec::new();
-        let mut chunk = WalkChunk::new(query.limit.unwrap_or(1));
+        let mut chunk = WalkChunk::new(query.limit.unwrap_or(1), plan.all_predicates_in_ram);
         while let Some(time) = next_time(&mut heads, direction) {
             take_time(
                 &mut heads,
@@ -110,7 +110,8 @@ impl ShardState {
         iter: impl Iterator<Item = (&'a (u64, u64), &'a Key)>,
     ) {
         let mut keys_buf: Vec<&'a Key> = Vec::new();
-        let mut chunk = WalkChunk::new(ctx.query.limit.unwrap_or(1));
+        let mut chunk =
+            WalkChunk::new(ctx.query.limit.unwrap_or(1), ctx.plan.all_predicates_in_ram);
         let mut current_time: Option<u64> = None;
         for (&(updated, _), key) in iter {
             let changed = current_time.is_some_and(|time| time != updated);
