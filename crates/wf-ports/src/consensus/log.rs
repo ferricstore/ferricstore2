@@ -114,12 +114,47 @@ pub trait ConsensusLog: Send + Sync {
 /// Called once a machine applied what it was given, or failed to.
 pub type Applied = Box<dyn FnOnce(Result<(), ConsensusLogError>) + Send>;
 
+/// Shared bytes of one committed proposal (ADR-018): slices an existing
+/// shared log entry without copying its bytes on followers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedProposal {
+    bytes: Arc<[u8]>,
+    offset: usize,
+}
+
+impl CommittedProposal {
+    /// Slices `bytes` starting at `offset` (clamped to `bytes.len()`).
+    #[must_use]
+    pub fn sliced(bytes: Arc<[u8]>, offset: usize) -> Self {
+        let offset = offset.min(bytes.len());
+        Self { bytes, offset }
+    }
+
+    /// Wraps `bytes` from offset 0.
+    #[must_use]
+    pub const fn new(bytes: Arc<[u8]>) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    /// Borrows the proposal bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.get(self.offset..).unwrap_or_default()
+    }
+
+    /// Borrows the underlying shared allocation and starting offset.
+    #[must_use]
+    pub const fn parts(&self) -> (&Arc<[u8]>, usize) {
+        (&self.bytes, self.offset)
+    }
+}
+
 /// The replicated state a group's committed entries change (ADR-018): the
 /// consensus adapter hands it other members' proposals in commit order, and
 /// tells it when this member starts and stops leading.
 pub trait ReplicatedMachine: Send + Sync {
     /// Applies committed proposals in order; `done` once applied.
-    fn apply(&self, proposals: Vec<Arc<[u8]>>, done: Applied);
+    fn apply(&self, proposals: Vec<CommittedProposal>, done: Applied);
 
     /// This member leads from now on, with every earlier entry applied;
     /// `done` once it serves.

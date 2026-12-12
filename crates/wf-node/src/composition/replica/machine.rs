@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use wf_application::commands::queue::ServiceError;
 
 use wf_ports::consensus::log::{
-    Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource, SnapshotWrite,
+    Applied, Capture, Captured, CommittedProposal, ConsensusLogError, ReplicatedMachine,
+    SnapshotSource, SnapshotWrite,
 };
 
 use crate::supervision::shard::command::{self, Logged};
@@ -115,7 +116,10 @@ fn quiet(router: &Weak<Router>) {
 }
 
 /// Routes committed proposals to shards in parallel without serial decode.
-fn route_proposals(router: &Router, proposals: Vec<Arc<[u8]>>) -> Option<Vec<Vec<ReplayItem>>> {
+fn route_proposals(
+    router: &Router,
+    proposals: Vec<CommittedProposal>,
+) -> Option<Vec<Vec<ReplayItem>>> {
     command::peek::route_proposals(
         router.shards.len(),
         proposals,
@@ -125,7 +129,7 @@ fn route_proposals(router: &Router, proposals: Vec<Arc<[u8]>>) -> Option<Vec<Vec
 }
 
 impl ReplicatedMachine for Replicas {
-    fn apply(&self, proposals: Vec<Arc<[u8]>>, done: Applied) {
+    fn apply(&self, proposals: Vec<CommittedProposal>, done: Applied) {
         let Some(router) = self.router.upgrade() else {
             return done(Err(machine_error("the node is stopping")));
         };

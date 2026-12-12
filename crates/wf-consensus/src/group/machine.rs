@@ -31,7 +31,7 @@ use openraft::type_config::alias::{
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{EntryPayload, OptionalSend, RaftMetrics, Snapshot, SnapshotMeta, StoredMembership};
 use tokio::sync::oneshot;
-use wf_ports::consensus::log::{Applied, ReplicatedMachine, SnapshotStore};
+use wf_ports::consensus::log::{Applied, CommittedProposal, ReplicatedMachine, SnapshotStore};
 
 use super::snapshot::{self, Capture, Current, Source, Stored, aside};
 use super::{Config, Proposal};
@@ -41,6 +41,9 @@ pub(super) type Taken = SnapshotOf<Config, Stored>;
 
 /// Bytes before a proposal's body: the proposing process's epoch.
 const EPOCH_BYTES: usize = 8;
+/// Leading byte offset of the proposal body inside `Proposal::entry()`
+/// (`[kind: 1 byte][epoch: 8 bytes][body...]`).
+const ENTRY_BODY_OFFSET: usize = 1 + EPOCH_BYTES;
 
 /// A proposal's bytes: `epoch`, then `body`.
 pub(super) fn wrap(epoch: u64, body: &[u8]) -> Proposal {
@@ -224,7 +227,7 @@ impl Bridge {
     /// Promotes the machine for `term`, every earlier entry applied. A
     /// promotion that ends after another member took over is undone: the
     /// watcher may have demoted the machine before it ended.
-    async fn promote(&self, term: u64, pending: &mut Vec<Arc<[u8]>>) -> io::Result<()> {
+    async fn promote(&self, term: u64, pending: &mut Vec<CommittedProposal>) -> io::Result<()> {
         self.flush(pending).await?;
         machine_call(|done| self.machine.promote(done)).await?;
         if !self.leads_in(term) {
@@ -233,7 +236,7 @@ impl Bridge {
         Ok(())
     }
 
-    async fn flush(&self, pending: &mut Vec<Arc<[u8]>>) -> io::Result<()> {
+    async fn flush(&self, pending: &mut Vec<CommittedProposal>) -> io::Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
@@ -258,18 +261,21 @@ impl Bridge {
     async fn take_entry(
         &self,
         entry: EntryOf<Config>,
-        pending: &mut Vec<Arc<[u8]>>,
+        pending: &mut Vec<CommittedProposal>,
         last_log_id: &mut Option<LogIdOf<Config>>,
     ) -> io::Result<()> {
         match entry.payload {
             EntryPayload::Normal(proposal) => {
-                let (epoch, body) =
+                let (epoch, _body) =
                     split(proposal.bytes()).ok_or_else(|| failed(&"malformed proposal"))?;
                 // Only this process's own rounds were applied as decided:
                 // members started at once can share an epoch.
                 let own = entry.log_id.leader_id.node_id == self.id && epoch == self.epoch;
                 if !own {
-                    pending.push(body.into());
+                    pending.push(CommittedProposal::sliced(
+                        Arc::clone(proposal.entry()),
+                        ENTRY_BODY_OFFSET,
+                    ));
                 }
                 *last_log_id = Some(entry.log_id);
             }
@@ -294,7 +300,7 @@ impl Bridge {
     async fn drain_entries<Strm>(
         &self,
         entries: &mut Strm,
-        pending: &mut Vec<Arc<[u8]>>,
+        pending: &mut Vec<CommittedProposal>,
         last_log_id: &mut Option<LogIdOf<Config>>,
     ) -> io::Result<()>
     where
@@ -310,7 +316,11 @@ impl Bridge {
     }
 
     #[cfg(test)]
-    async fn take(&self, entry: EntryOf<Config>, pending: &mut Vec<Arc<[u8]>>) -> io::Result<()> {
+    async fn take(
+        &self,
+        entry: EntryOf<Config>,
+        pending: &mut Vec<CommittedProposal>,
+    ) -> io::Result<()> {
         let mut last_log_id = None;
         self.take_entry(entry, pending, &mut last_log_id).await?;
         self.commit_last_log_id(&mut last_log_id);
@@ -330,7 +340,7 @@ impl RaftStateMachine<Config> for Bridge {
     where
         Strm: Stream<Item = Result<EntryResponder<Config>, io::Error>> + Unpin + OptionalSend,
     {
-        let mut pending: Vec<Arc<[u8]>> = Vec::new();
+        let mut pending: Vec<CommittedProposal> = Vec::new();
         let mut last_log_id = None;
         let outcome = self
             .drain_entries(&mut entries, &mut pending, &mut last_log_id)

@@ -7,8 +7,8 @@ use std::sync::{Arc, PoisonError};
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{Snapshot, SnapshotMeta, StoredMembership};
 use wf_ports::consensus::log::{
-    Applied, Capture, Captured, ConsensusLogError, EntryId, ReplicatedMachine, SnapshotSource,
-    SnapshotStore, SnapshotWrite,
+    Applied, Capture, Captured, CommittedProposal, ConsensusLogError, EntryId, ReplicatedMachine,
+    SnapshotSource, SnapshotStore, SnapshotWrite,
 };
 use wf_storage::snapshot::files::group::GroupSnapshots;
 
@@ -34,7 +34,7 @@ impl Capture for Written {
 }
 
 impl ReplicatedMachine for Machine {
-    fn apply(&self, _proposals: Vec<Arc<[u8]>>, done: Applied) {
+    fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
         done(Ok(()));
     }
 
@@ -208,7 +208,7 @@ struct Slow {
 }
 
 impl ReplicatedMachine for Slow {
-    fn apply(&self, _proposals: Vec<Arc<[u8]>>, done: Applied) {
+    fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
         done(Ok(()));
     }
 
@@ -292,21 +292,25 @@ fn a_promotion_that_ends_after_leadership_moved_is_undone() -> TestResult {
 fn another_member_s_round_with_the_same_epoch_is_applied() -> TestResult {
     let machine = Arc::new(Machine::default());
     let bridge = Bridge::new(Arc::clone(&machine) as _, (2, 7), store()?);
+    let proposal = super::wrap(7, b"round");
+    let expected_ptr = Arc::clone(proposal.entry());
     let proposed_by = |node: u64| openraft::Entry {
         log_id: codec::log_id(EntryId {
             term: 2,
             node,
             index: 4,
         }),
-        payload: openraft::EntryPayload::Normal(super::wrap(7, b"round")),
+        payload: openraft::EntryPayload::Normal(proposal.clone()),
     };
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let mut pending = Vec::new();
     runtime.block_on(bridge.take(proposed_by(3), &mut pending))?;
-    assert_eq!(pending, vec![Arc::<[u8]>::from(b"round".as_slice())]);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].as_slice(), b"round");
+    assert!(Arc::ptr_eq(pending[0].parts().0, &expected_ptr));
     // Its own round was applied when its shards decided it.
     let mut own = Vec::new();
     runtime.block_on(bridge.take(proposed_by(2), &mut own))?;
-    assert_eq!(own, Vec::<Arc<[u8]>>::new());
+    assert_eq!(own.len(), 0);
     Ok(())
 }

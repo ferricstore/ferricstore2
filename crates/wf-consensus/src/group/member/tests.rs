@@ -76,7 +76,11 @@ struct Counted {
 }
 
 impl wf_ports::consensus::log::ReplicatedMachine for Counted {
-    fn apply(&self, _proposals: Vec<Arc<[u8]>>, done: wf_ports::consensus::log::Applied) {
+    fn apply(
+        &self,
+        _proposals: Vec<wf_ports::consensus::log::CommittedProposal>,
+        done: wf_ports::consensus::log::Applied,
+    ) {
         done(Ok(()));
     }
 

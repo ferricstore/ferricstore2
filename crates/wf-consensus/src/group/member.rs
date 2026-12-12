@@ -88,6 +88,9 @@ const PAYLOAD_ENTRIES: u64 = 4_096;
 fn raft_config(keep_logs: u64) -> Result<openraft::Config, MemberError> {
     openraft::Config {
         heartbeat_interval: 100,
+        // Replication replies prove liveness and renew the leader lease; skip
+        // redundant heartbeat RPCs under sustained writes (100 + 100 < 500).
+        heartbeat_min_interval: Some(100),
         election_timeout_min: 500,
         election_timeout_max: 1_000,
         // Followers take snapshots themselves (`snapshots`).

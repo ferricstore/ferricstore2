@@ -4,6 +4,7 @@
 mod claim;
 mod complete;
 mod lifecycle;
+mod raw_replay;
 mod replay;
 mod terminal;
 mod transition;

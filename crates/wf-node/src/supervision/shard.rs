@@ -33,6 +33,7 @@ use wf_application::commands::queue::{
     PackedCompleteItem, PackedCreateItem, PackedMutationItem, PackedMutationKind, Partition,
     ServiceError,
 };
+use wf_ports::consensus::log::CommittedProposal;
 
 use super::completer::OutcomeDone;
 use super::waiters::Waiters;
@@ -113,8 +114,8 @@ pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
 /// parallel and eliminates cross-thread frees of decoded `Vec<u8>`s.
 pub(crate) enum ReplayItem {
     /// A whole framed proposal (`[u32_be len][record]...`) whose records all
-    /// belong to this shard.
-    WholeProposal(Arc<[u8]>),
+    /// belong to this shard, sharing the entry's allocation without copying.
+    WholeProposal(CommittedProposal),
     /// A single raw record byte range `[start..end]` inside a shared proposal.
     RawSlice(Arc<[u8]>, usize, usize),
     /// A multi-shard or special change already decoded and routed (`Expire`/`Group`/`Run`).

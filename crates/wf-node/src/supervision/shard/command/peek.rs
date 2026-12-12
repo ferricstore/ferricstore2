@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::Partition;
+use wf_ports::consensus::log::CommittedProposal;
 
 use super::super::ReplayItem;
 use super::{
@@ -119,29 +120,6 @@ pub(crate) fn single_shard_proposal(
     }
 }
 
-/// Iterates `(start, end, owner)` byte ranges of every record in a framed
-/// proposal (`[u32_be len][record]...`); returns `None` on malformed framing.
-pub(crate) fn proposal_record_owners(
-    proposal: &[u8],
-    route_partition: &impl Fn(&Partition) -> usize,
-) -> Option<Vec<(usize, usize, PeekOwner)>> {
-    let mut out = Vec::new();
-    let mut pos = 0_usize;
-    while let Some(tail) = proposal.get(pos..) {
-        if tail.is_empty() {
-            return Some(out);
-        }
-        let (prefix, after_len) = tail.split_first_chunk::<4>()?;
-        let len = usize::try_from(u32::from_be_bytes(*prefix)).ok()?;
-        let start = pos.checked_add(4)?;
-        let end = start.checked_add(len)?;
-        let record = after_len.get(..len)?;
-        out.push((start, end, peek_owner(record, route_partition)));
-        pos = end;
-    }
-    Some(out)
-}
-
 fn decode_record(
     shards: usize,
     record: &[u8],
@@ -162,18 +140,20 @@ fn decode_record(
 }
 
 /// Routes framed committed proposals into per-shard [`ReplayItem`] buckets,
-/// fast-pathing whole single-shard proposals and calling `decode_fallback`
-/// only for multi-shard or special records (`Expire`/`Group`/`Run`).
+/// fast-pathing whole single-shard proposals and streaming mixed proposals
+/// without intermediate owner vectors; calls `decode_fallback` only for
+/// special records (`Expire`/`Group`/`Run`).
 pub(crate) fn route_proposals(
     shards: usize,
-    proposals: Vec<Arc<[u8]>>,
+    proposals: Vec<CommittedProposal>,
     route_partition: &impl Fn(&Partition) -> usize,
     mut decode_fallback: impl FnMut(&[u8], &mut [Vec<super::Logged>]) -> Option<()>,
 ) -> Option<Vec<Vec<ReplayItem>>> {
     let mut per_shard: Vec<Vec<ReplayItem>> = (0..shards).map(|_| Vec::new()).collect();
     let mut decoded_tmp: Vec<Vec<super::Logged>> = Vec::new();
     for proposal in proposals {
-        match single_shard_proposal(&proposal, route_partition) {
+        let body = proposal.as_slice();
+        match single_shard_proposal(body, route_partition) {
             ProposalRoute::Empty => continue,
             ProposalRoute::Malformed => return None,
             ProposalRoute::Single(shard) => {
@@ -184,17 +164,28 @@ pub(crate) fn route_proposals(
             }
             ProposalRoute::Mixed => {}
         }
-        for (start, end, owner) in proposal_record_owners(&proposal, route_partition)? {
-            match owner {
+        let (buf, base_offset) = proposal.parts();
+        let mut pos = 0_usize;
+        while let Some(tail) = body.get(pos..) {
+            if tail.is_empty() {
+                break;
+            }
+            let (prefix, after_len) = tail.split_first_chunk::<4>()?;
+            let len = usize::try_from(u32::from_be_bytes(*prefix)).ok()?;
+            let start = pos.checked_add(4)?;
+            let end = start.checked_add(len)?;
+            let record = after_len.get(..len)?;
+            match peek_owner(record, route_partition) {
                 PeekOwner::Shard(shard) => {
+                    let abs_start = base_offset.checked_add(start)?;
+                    let abs_end = base_offset.checked_add(end)?;
                     per_shard.get_mut(shard)?.push(ReplayItem::RawSlice(
-                        Arc::clone(&proposal),
-                        start,
-                        end,
+                        Arc::clone(buf),
+                        abs_start,
+                        abs_end,
                     ));
                 }
                 PeekOwner::Decode => {
-                    let record = proposal.get(start..end)?;
                     decode_record(
                         shards,
                         record,
@@ -204,171 +195,11 @@ pub(crate) fn route_proposals(
                     )?;
                 }
             }
+            pos = end;
         }
     }
     Some(per_shard)
 }
 
 #[cfg(test)]
-mod tests {
-    use wf_application::commands::flow::governance::Kind;
-    use wf_application::commands::queue::{Partition, shard_for_slot};
-
-    use super::{PeekOwner, ProposalRoute, peek_owner, single_shard_proposal};
-    use crate::supervision::shard::command::Logged;
-    use crate::supervision::shard::sink;
-
-    fn route_16(partition: &Partition) -> usize {
-        shard_for_slot(partition.slot(), 16).map_or(0, usize::from)
-    }
-
-    fn expected_owner(change: &Logged) -> PeekOwner {
-        let users = Kind::User.tag();
-        match change {
-            Logged::Policy { .. } => PeekOwner::Shard(0),
-            Logged::Governance { kind, .. } if *kind == users => PeekOwner::Shard(0),
-            Logged::Expire { .. } | Logged::Group(_) | Logged::Marker { .. } | Logged::Raw(_) => {
-                PeekOwner::Decode
-            }
-            other => other
-                .partition()
-                .map_or(PeekOwner::Decode, |part| PeekOwner::Shard(route_16(part))),
-        }
-    }
-
-    #[test]
-    fn peek_owner_matches_full_decode_routing_across_every_variant() -> Result<(), String> {
-        let auto = Partition::Auto(42);
-        let named = Partition::parse(b"tenant-a");
-        let cases = vec![
-            Logged::Create {
-                now: 1,
-                partition: auto.clone(),
-                id: b"f1".to_vec(),
-                flow_type: b"jobs".to_vec(),
-                state: b"queued".to_vec(),
-                run_at: None,
-                payload: Some(b"p".to_vec()),
-                priority: 0,
-            },
-            Logged::Claim {
-                now: 2,
-                partition: named.clone(),
-                id: b"f1".to_vec(),
-                expected_state: b"queued".to_vec(),
-                worker: b"w1".to_vec(),
-                token: b"t1".to_vec(),
-                lease_ms: 1000,
-                reclaim: false,
-            },
-            Logged::Complete {
-                now: 3,
-                partition: auto.clone(),
-                id: b"f1".to_vec(),
-                token: b"t1".to_vec(),
-                fence: 1,
-                result: None,
-            },
-            Logged::Put {
-                partition: named.clone(),
-                image: b"img".to_vec(),
-            },
-            Logged::Shared {
-                partition: auto.clone(),
-                reference: b"r".to_vec(),
-                bytes: b"v".to_vec(),
-                expires_at: None,
-            },
-            Logged::Policy {
-                flow_type: b"jobs".to_vec(),
-                generation: 1,
-                policy: b"pol".to_vec(),
-            },
-            Logged::Governance {
-                partition: named.clone(),
-                kind: Kind::User.tag(),
-                name: b"alice".to_vec(),
-                value: None,
-            },
-            Logged::Governance {
-                partition: named.clone(),
-                kind: Kind::User.tag().wrapping_add(1),
-                name: b"rl".to_vec(),
-                value: Some(b"v".to_vec()),
-            },
-            Logged::Expire {
-                now: 4,
-                keys: vec![(auto, b"f1".to_vec())],
-            },
-            Logged::Group(vec![Logged::Policy {
-                flow_type: b"jobs".to_vec(),
-                generation: 2,
-                policy: b"p".to_vec(),
-            }]),
-        ];
-        for (idx, change) in cases.into_iter().enumerate() {
-            let encoded = change.encode().ok_or("encode failed")?;
-            let peeked = peek_owner(&encoded, &route_16);
-            let expected = expected_owner(&change);
-            if peeked != expected {
-                return Err(format!("case {idx}: peeked {peeked:?} != {expected:?}"));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn single_shard_proposal_detects_homogeneous_and_mixed_proposals() -> Result<(), String> {
-        let p0 = Partition::Auto(0);
-        let p1 = (1_u8..=255)
-            .map(Partition::Auto)
-            .find(|p| route_16(p) != route_16(&p0))
-            .ok_or("distinct shard bucket")?;
-        let same_records = vec![
-            Logged::Create {
-                now: 1,
-                partition: p0.clone(),
-                id: b"a".to_vec(),
-                flow_type: b"t".to_vec(),
-                state: b"s".to_vec(),
-                run_at: None,
-                payload: None,
-                priority: 0,
-            },
-            Logged::Complete {
-                now: 2,
-                partition: p0.clone(),
-                id: b"a".to_vec(),
-                token: b"tok".to_vec(),
-                fence: 1,
-                result: None,
-            },
-        ];
-        let same_body = sink::proposal(&same_records).ok_or("encode same")?;
-        if single_shard_proposal(&same_body, &route_16) != ProposalRoute::Single(route_16(&p0)) {
-            return Err("homogeneous proposal should resolve to single shard".into());
-        }
-        let mixed_records = vec![
-            same_records.first().cloned().ok_or("missing")?,
-            Logged::Complete {
-                now: 2,
-                partition: p1,
-                id: b"b".to_vec(),
-                token: b"tok".to_vec(),
-                fence: 1,
-                result: None,
-            },
-        ];
-        let mixed_body = sink::proposal(&mixed_records).ok_or("encode mixed")?;
-        if single_shard_proposal(&mixed_body, &route_16) != ProposalRoute::Mixed {
-            return Err("mixed proposal should return Mixed".into());
-        }
-        let truncated = same_body
-            .get(..same_body.len().saturating_sub(1))
-            .ok_or("slice")?;
-        if single_shard_proposal(truncated, &route_16) != ProposalRoute::Malformed {
-            return Err("truncated proposal must return Malformed".into());
-        }
-        Ok(())
-    }
-}
+mod tests;

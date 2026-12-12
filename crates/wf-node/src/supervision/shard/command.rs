@@ -35,6 +35,7 @@ const RETRY: u8 = 19;
 const CANCEL: u8 = 20;
 const STEP_CONTINUE: u8 = 21;
 
+pub(crate) mod borrowed;
 mod delta;
 mod delta_raw;
 #[cfg(test)]
@@ -367,9 +368,14 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn optional_bin(&mut self) -> Result<Option<Vec<u8>>, Malformed> {
+        self.optional_bin_slice()
+            .map(|slice| slice.map(<[u8]>::to_vec))
+    }
+
+    pub(super) fn optional_bin_slice(&mut self) -> Result<Option<&'a [u8]>, Malformed> {
         match self.u8()? {
             0 => Ok(None),
-            1 => Ok(Some(self.bin()?.to_vec())),
+            1 => Ok(Some(self.bin()?)),
             _ => Err(Malformed),
         }
     }

@@ -148,22 +148,32 @@ fn proposal_direct(logged: &[Logged]) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// A proposal's records as borrowed slices (zero allocations per record).
-pub(crate) fn record_slices(mut body: &[u8]) -> Option<Vec<&[u8]>> {
-    let mut records = Vec::new();
+/// Visits every length-prefixed record in a proposal without allocating.
+pub(crate) fn for_each_record(mut body: &[u8], mut visit: impl FnMut(&[u8]) -> bool) -> bool {
     while let Some((length, rest)) = body.split_first_chunk::<4>() {
-        let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-        let record = rest.get(..length)?;
-        records.push(record);
-        body = rest.get(length..)?;
+        let Some((record, next)) = usize::try_from(u32::from_be_bytes(*length))
+            .ok()
+            .and_then(|len| rest.split_at_checked(len))
+        else {
+            return false;
+        };
+        if !visit(record) {
+            return false;
+        }
+        body = next;
     }
-    body.is_empty().then_some(records)
+    body.is_empty()
 }
 
 /// A proposal's records.
 #[cfg(test)]
 pub(crate) fn records(body: &[u8]) -> Option<Vec<Vec<u8>>> {
-    record_slices(body).map(|slices| slices.into_iter().map(<[u8]>::to_vec).collect())
+    let mut out = Vec::new();
+    for_each_record(body, |record| {
+        out.push(record.to_vec());
+        true
+    })
+    .then_some(out)
 }
 
 fn take_group_round(proposer: &OnceLock<Proposer>, round: RoundLog) -> Option<Pending> {
@@ -236,27 +246,20 @@ impl Sink {
                     lost,
                     committed_seqs,
                 },
-                Pending::Prepared(proposal),
-            ) => release_group(
-                (proposer, poisoned, lost, committed_seqs),
-                (shard, proposed_seq),
-                GroupPayload::Prepared(proposal),
-                finishes,
-            ),
-            (
-                Self::Group {
-                    proposer,
-                    poisoned,
-                    lost,
-                    committed_seqs,
-                },
-                Pending::Proposed(body),
-            ) => release_group(
-                (proposer, poisoned, lost, committed_seqs),
-                (shard, proposed_seq),
-                GroupPayload::Raw(body),
-                finishes,
-            ),
+                pending @ (Pending::Prepared(_) | Pending::Proposed(_)),
+            ) => {
+                let payload = match pending {
+                    Pending::Prepared(proposal) => GroupPayload::Prepared(proposal),
+                    Pending::Proposed(body) => GroupPayload::Raw(body),
+                    Pending::Appended { .. } => return,
+                };
+                release_group(
+                    (proposer, poisoned, lost, committed_seqs),
+                    (shard, proposed_seq),
+                    payload,
+                    finishes,
+                );
+            }
             (_, _) => finish_all(finishes, &Err(ServiceError::Unavailable)),
         }
     }

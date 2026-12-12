@@ -1,0 +1,252 @@
+//! Zero-allocation raw WAL record replay dispatcher for replicated followers.
+
+use wf_application::commands::queue::ServiceError;
+use wf_domain::workflow::Outcome;
+
+use super::super::super::super::command::Logged;
+use super::super::super::super::command::borrowed::{BorrowedRecord, decode_borrowed};
+use super::super::super::ShardState;
+use super::CreateArgs;
+use super::claim::ClaimArgs;
+use super::complete::CompleteArgs;
+use super::lifecycle::{DirectAttempt, ExtendLeaseArgs, StepContinueArgs};
+use super::terminal::{CancelArgs, FailArgs};
+use super::transition::{RetryArgs, TransitionArgs};
+
+#[cfg(test)]
+mod tests;
+
+fn finish_direct(
+    applied: Result<DirectAttempt<Outcome>, ServiceError>,
+) -> Result<Outcome, ServiceError> {
+    match applied? {
+        DirectAttempt::Applied(outcome) => Ok(outcome),
+        DirectAttempt::Fallback => Err(ServiceError::Unavailable),
+    }
+}
+
+impl ShardState {
+    /// Decodes and applies one raw WAL record directly from its framed bytes,
+    /// avoiding owned `Logged` allocations on hot-path lifecycle tags.
+    pub(crate) fn apply_raw_record(&mut self, record: &[u8]) -> Result<Outcome, ServiceError> {
+        let Ok(decoded) = decode_borrowed(record) else {
+            return Err(ServiceError::Unavailable);
+        };
+        let Some(borrowed) = decoded else {
+            let Some(logged) = Logged::decode(record) else {
+                return Err(ServiceError::Unavailable);
+            };
+            return self.apply(&logged);
+        };
+        match borrowed {
+            BorrowedRecord::Create {
+                now,
+                partition,
+                id,
+                flow_type,
+                state,
+                run_at,
+                payload,
+                priority,
+            } => self.apply_create_direct(
+                CreateArgs {
+                    now,
+                    partition,
+                    id: id.to_vec(),
+                    flow_type,
+                    state,
+                    run_at,
+                    payload: payload.map(<[u8]>::to_vec),
+                    priority,
+                },
+                None,
+            ),
+            BorrowedRecord::Claim {
+                now,
+                partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms,
+                reclaim,
+            } => self.apply_claim_direct(ClaimArgs {
+                slot: None,
+                now,
+                partition: &partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms,
+                reclaim,
+            }),
+            BorrowedRecord::Complete {
+                now,
+                partition,
+                id,
+                token,
+                fence,
+                result,
+            } => self.apply_complete_direct(
+                CompleteArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    token,
+                    fence,
+                    result: result.map(<[u8]>::to_vec),
+                },
+                None,
+            ),
+            other => self.apply_borrowed_delta(other),
+        }
+    }
+
+    fn apply_borrowed_delta(
+        &mut self,
+        borrowed: BorrowedRecord<'_>,
+    ) -> Result<Outcome, ServiceError> {
+        match borrowed {
+            BorrowedRecord::ExtendLease {
+                now,
+                partition,
+                id,
+                token,
+                fence,
+                lease_ms,
+            } => finish_direct(self.apply_extend_lease_direct(
+                ExtendLeaseArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    token,
+                    fence,
+                    lease_ms,
+                    replay: true,
+                },
+                None,
+            )),
+            BorrowedRecord::Transition {
+                now,
+                partition,
+                id,
+                from,
+                to,
+                fence,
+                token,
+                run_at,
+            } => finish_direct(self.apply_transition_direct(
+                TransitionArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    from,
+                    to,
+                    fence,
+                    token,
+                    run_at,
+                    replay: true,
+                },
+                None,
+            )),
+            BorrowedRecord::StepContinue {
+                now,
+                partition,
+                id,
+                from,
+                to,
+                token,
+                fence,
+                lease_ms,
+                worker,
+            } => finish_direct(self.apply_step_continue_direct(
+                StepContinueArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    from,
+                    to,
+                    token,
+                    fence,
+                    lease_ms,
+                    worker,
+                    replay: true,
+                },
+                None,
+            )),
+            other => self.apply_borrowed_terminal_or_retry(other),
+        }
+    }
+
+    fn apply_borrowed_terminal_or_retry(
+        &mut self,
+        borrowed: BorrowedRecord<'_>,
+    ) -> Result<Outcome, ServiceError> {
+        match borrowed {
+            BorrowedRecord::Retry {
+                now,
+                partition,
+                id,
+                token,
+                fence,
+                run_at,
+                error,
+            } => finish_direct(self.apply_retry_direct(
+                RetryArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    token,
+                    fence,
+                    explicit_run_at: None,
+                    committed_run_at: Some(run_at),
+                    error: error.map(<[u8]>::to_vec),
+                    replay: true,
+                },
+                None,
+            )),
+            BorrowedRecord::Fail {
+                now,
+                partition,
+                id,
+                token,
+                fence,
+                error,
+            } => finish_direct(self.apply_fail_direct(
+                FailArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    token,
+                    fence,
+                    error: error.map(<[u8]>::to_vec),
+                    replay: true,
+                },
+                None,
+            )),
+            BorrowedRecord::Cancel {
+                now,
+                partition,
+                id,
+                fence,
+                token,
+                reason,
+            } => finish_direct(self.apply_cancel_direct(
+                CancelArgs {
+                    now,
+                    partition: &partition,
+                    id,
+                    fence,
+                    token,
+                    expected_state: None,
+                    expected_version: None,
+                    reason: reason.map(<[u8]>::to_vec),
+                    replay: true,
+                },
+                None,
+            )),
+            _ => Err(ServiceError::Unavailable),
+        }
+    }
+}

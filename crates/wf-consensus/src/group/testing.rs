@@ -2,11 +2,11 @@
 //! test's stores, and a machine whose snapshots hold `captured`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use wf_ports::consensus::log::{
-    Applied, Capture, Captured, ConsensusLogError, ReplicatedMachine, SnapshotSource, SnapshotWrite,
+    Applied, Capture, Captured, CommittedProposal, ConsensusLogError, ReplicatedMachine,
+    SnapshotSource, SnapshotWrite,
 };
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -56,7 +56,7 @@ impl Capture for Written {
 }
 
 impl ReplicatedMachine for Machine {
-    fn apply(&self, _proposals: Vec<Arc<[u8]>>, done: Applied) {
+    fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
         done(Ok(()));
     }
 
