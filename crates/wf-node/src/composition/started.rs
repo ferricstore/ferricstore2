@@ -61,7 +61,7 @@ impl Started {
                 index: 0,
                 sink,
                 role: role.clone(),
-                summary: Arc::new(ShardSummary::new(0, 0, u64::MAX, [0; 3])),
+                summary: Arc::new(ShardSummary::new(0, 0, u64::MAX, [0; 3], ([0; 3], 0))),
                 waiters: waiters.clone(),
                 release: credit::releaser(Arc::clone(&release_router)),
                 wake: super::schedule::waker(Arc::clone(&release_router)),
@@ -115,6 +115,7 @@ fn start_shards(
             state.leased(),
             state.earliest_lease(),
             state.ready_by_priority(),
+            state.type_bucket_masks(),
         ));
         let shard_links = Links {
             index: u16::try_from(index).map_err(|_| NodeError::InvalidShards)?,

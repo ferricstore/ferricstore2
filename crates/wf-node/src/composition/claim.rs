@@ -118,7 +118,10 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
     }
     // With priorities to choose between, the shards say what they hold
     // first, so the claim takes its type's highest priority (audit G30).
-    if run.request.priority.is_none() && prefers_due(&run.request) && router.mixed_priorities() {
+    if run.request.priority.is_none()
+        && prefers_due(&run.request)
+        && router.mixed_priorities_for(&run.request.flow_type)
+    {
         return peek(router, run);
     }
     let holders = router.due_first(&run.request, run.partitions.is_some(), holders);

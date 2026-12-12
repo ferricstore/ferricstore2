@@ -230,37 +230,40 @@ impl Router {
         if partitions || request.running_only() || request.reclaim.is_none() {
             return holders;
         }
+        let bit = ShardSummary::type_bit(&request.flow_type);
         let ready: Vec<(usize, u64)> = holders
             .iter()
             .filter_map(|(index, _)| {
-                let count = self
-                    .shards
-                    .get(*index)?
-                    .summary
-                    .ready
-                    .load(Ordering::Relaxed);
-                (count > 0).then_some((*index, count))
+                let summary = &self.shards.get(*index)?.summary;
+                if !summary.has_ready_bucket(bit, request.priority) {
+                    return None;
+                }
+                let count = summary.ready.load(Ordering::Relaxed).max(1);
+                Some((*index, count))
             })
             .collect();
         if ready.is_empty() { holders } else { ready }
     }
 
-    /// Whether a lease on some shard has expired by `now`, as of the
-    /// shards' last rounds.
-    pub(crate) fn any_expired(&self, now: u64) -> bool {
-        self.shards
-            .iter()
-            .any(|shard| shard.summary.expiry.load(Ordering::Relaxed) <= now)
+    /// Whether a lease on some shard holding `flow_type`'s bucket has expired
+    /// by `now`, as of the shards' last rounds.
+    pub(crate) fn any_expired_for(&self, flow_type: &[u8], now: u64) -> bool {
+        let bit = ShardSummary::type_bit(flow_type);
+        self.shards.iter().any(|shard| {
+            shard.summary.expiry.load(Ordering::Relaxed) <= now
+                && shard.summary.has_leased_bucket(bit)
+        })
     }
 
-    /// Whether due-indexed Flows of more than one priority are held, as of
-    /// the shards' last rounds (of any type). A claim without a priority
-    /// filter then peeks first, so it takes the highest priority its own
-    /// Flows have (audit gaps G25, G30).
-    pub(crate) fn mixed_priorities(&self) -> bool {
+    /// Whether due-indexed Flows of more than one priority are held in
+    /// `flow_type`'s 64-bucket slice, as of the shards' last rounds. A claim
+    /// without a priority filter then peeks first, so it takes the highest
+    /// priority its own Flows have (audit gaps G25, G30).
+    pub(crate) fn mixed_priorities_for(&self, flow_type: &[u8]) -> bool {
+        let bit = ShardSummary::type_bit(flow_type);
         let mut mask = 0_u8;
         for shard in &self.shards {
-            mask |= shard.summary.priority_mask.load(Ordering::Relaxed);
+            mask |= shard.summary.ready_priority_mask_for(bit);
             if mask.count_ones() > 1 {
                 return true;
             }
@@ -269,19 +272,26 @@ impl Router {
     }
 
     /// Per shard, the indexed Flows the claim may take: due-indexed Flows,
-    /// plus leased ones when it reclaims. Shards with none are left out.
+    /// plus leased ones when it reclaims, pruned by `request.flow_type`'s
+    /// 64-bucket presence masks. Shards with none are left out.
     fn weights(&self, request: &ClaimFlows) -> Vec<(usize, u64)> {
         let running = request.running_only();
         let reclaim = request.reclaim.is_some();
+        let bit = ShardSummary::type_bit(&request.flow_type);
         let mut out = Vec::with_capacity(self.shards.len());
         for (index, shard) in self.shards.iter().enumerate() {
-            let ready = if running {
-                0
+            let has_ready = !running && shard.summary.has_ready_bucket(bit, request.priority);
+            let has_leased = (running || reclaim) && shard.summary.has_leased_bucket(bit);
+            if !has_ready && !has_leased {
+                continue;
+            }
+            let ready = if has_ready {
+                shard.summary.ready.load(Ordering::Relaxed).max(1)
             } else {
-                shard.summary.ready.load(Ordering::Relaxed)
+                0
             };
-            let leased = if running || reclaim {
-                shard.summary.leased.load(Ordering::Relaxed)
+            let leased = if has_leased {
+                shard.summary.leased.load(Ordering::Relaxed).max(1)
             } else {
                 0
             };
@@ -295,31 +305,4 @@ impl Router {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::mem::{align_of, offset_of};
-
-    use super::Router;
-
-    #[test]
-    fn claim_turn_is_isolated_on_its_own_cache_line() {
-        assert!(align_of::<Router>() >= 64);
-        assert_eq!(offset_of!(Router, claim_turn), 0);
-        for offset in [
-            offset_of!(Router, access),
-            offset_of!(Router, shards),
-            offset_of!(Router, shard_count),
-            offset_of!(Router, auto_shard),
-            offset_of!(Router, waiters),
-            offset_of!(Router, running),
-            offset_of!(Router, admission),
-            offset_of!(Router, role),
-            offset_of!(Router, poisoned),
-            offset_of!(Router, reader),
-        ] {
-            assert!(
-                offset >= 64,
-                "field offset {offset} shares cache line with claim_turn"
-            );
-        }
-    }
-}
+mod tests;

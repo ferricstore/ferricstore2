@@ -21,7 +21,7 @@ pub(super) fn applies(router: &Router, request: &ClaimFlows) -> bool {
         && request.limit > 1
         && !request.running_only()
         && request.block_ms.is_none()
-        && router.any_expired(request.now_ms.unwrap_or_else(wall_ms))
+        && router.any_expired_for(&request.flow_type, request.now_ms.unwrap_or_else(wall_ms))
 }
 
 fn wall_ms() -> u64 {

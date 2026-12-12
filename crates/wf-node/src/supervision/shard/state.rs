@@ -116,6 +116,8 @@ pub(crate) struct ShardState {
     leased: u64,
     /// Leased running Flows by `(type_id, part_id)` for O(1) `FLOW.INFO`.
     leased_by_bucket: Map<(u32, u32), u64>,
+    /// Per-`flow_type` 64-bucket due/leased counters and cached bitmasks.
+    type_buckets: index::TypeBucketCounts,
     /// Shared values by reference (ADR-014 step 5).
     shared: Map<Vec<u8>, value::Shared>,
     /// References Flows hold to values they do not own (audit gap G10).
@@ -187,6 +189,7 @@ impl ShardState {
             ready_by_priority: [0; 3],
             leased: 0,
             leased_by_bucket: Map::default(),
+            type_buckets: index::TypeBucketCounts::default(),
             shared: Map::default(),
             held: value::Held::default(),
             governance: BTreeMap::new(),

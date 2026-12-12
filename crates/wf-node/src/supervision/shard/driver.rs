@@ -8,7 +8,7 @@ use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
 
 use super::super::completer::Finish;
-use super::super::waiters::{arrival_buckets, arrivals_for};
+use super::super::waiters::{Waiters, arrival_buckets, arrivals_for};
 use super::command::RoundLog;
 use super::handle::handle;
 use super::inbox::{RecvOutcome, ShardInbox};
@@ -50,6 +50,14 @@ pub(crate) struct ShardSummary {
     pub(crate) leased: AtomicU64,
     /// The earliest lease deadline, `u64::MAX` with none.
     pub(crate) expiry: AtomicU64,
+    /// 64-bucket `flow_type` presence mask for due-indexed priority 0 Flows.
+    pub(crate) ready_p0: AtomicU64,
+    /// 64-bucket `flow_type` presence mask for due-indexed priority 1 Flows.
+    pub(crate) ready_p1: AtomicU64,
+    /// 64-bucket `flow_type` presence mask for due-indexed priority >= 2 Flows.
+    pub(crate) ready_p2: AtomicU64,
+    /// 64-bucket `flow_type` presence mask for leased running Flows.
+    pub(crate) leased_buckets: AtomicU64,
     /// Bitmask of priorities 0..=2 with nonzero due-indexed Flows (audit G25).
     pub(crate) priority_mask: AtomicU8,
     _pad_backlog: CachePad,
@@ -58,15 +66,73 @@ pub(crate) struct ShardSummary {
 }
 
 impl ShardSummary {
-    pub(crate) fn new(ready: u64, leased: u64, expiry: u64, by_priority: [u64; 3]) -> Self {
+    pub(crate) fn new(
+        ready: u64,
+        leased: u64,
+        expiry: u64,
+        by_priority: [u64; 3],
+        (ready_buckets, leased_buckets): ([u64; 3], u64),
+    ) -> Self {
+        let [p0, p1, p2] = ready_buckets;
         Self {
             ready: AtomicU64::new(ready),
             leased: AtomicU64::new(leased),
             expiry: AtomicU64::new(expiry),
+            ready_p0: AtomicU64::new(p0),
+            ready_p1: AtomicU64::new(p1),
+            ready_p2: AtomicU64::new(p2),
+            leased_buckets: AtomicU64::new(leased_buckets),
             priority_mask: AtomicU8::new(priority_mask_of(by_priority)),
             _pad_backlog: CachePad,
             backlog: AtomicUsize::new(0),
         }
+    }
+
+    /// Bucket index in `0..64` for `flow_type` in the per-type presence masks.
+    #[inline]
+    pub(crate) fn type_bucket(flow_type: &[u8]) -> usize {
+        Waiters::bucket_for(flow_type) & 63
+    }
+
+    /// Single-bit mask in `0..64` for `flow_type` in the per-type presence masks.
+    #[inline]
+    pub(crate) fn type_bit(flow_type: &[u8]) -> u64 {
+        let shift = u32::try_from(Self::type_bucket(flow_type)).unwrap_or(0);
+        1_u64.wrapping_shl(shift)
+    }
+
+    /// Whether this shard's last round held a due-indexed Flow in `bit`'s
+    /// bucket (scoped to `priority` when set).
+    #[inline]
+    pub(crate) fn has_ready_bucket(&self, bit: u64, priority: Option<u8>) -> bool {
+        let mask = match priority {
+            Some(0) => self.ready_p0.load(Ordering::Relaxed),
+            Some(1) => self.ready_p1.load(Ordering::Relaxed),
+            Some(_) => self.ready_p2.load(Ordering::Relaxed),
+            None => {
+                self.ready_p0.load(Ordering::Relaxed)
+                    | self.ready_p1.load(Ordering::Relaxed)
+                    | self.ready_p2.load(Ordering::Relaxed)
+            }
+        };
+        (mask & bit) != 0
+    }
+
+    /// Whether this shard's last round held a leased running Flow in `bit`'s
+    /// bucket.
+    #[inline]
+    pub(crate) fn has_leased_bucket(&self, bit: u64) -> bool {
+        (self.leased_buckets.load(Ordering::Relaxed) & bit) != 0
+    }
+
+    /// 3-bit priority mask (`bit p` for priority `p`) of due-indexed Flows in
+    /// `bit`'s bucket as of this shard's last round.
+    #[inline]
+    pub(crate) fn ready_priority_mask_for(&self, bit: u64) -> u8 {
+        let b0 = u8::from((self.ready_p0.load(Ordering::Relaxed) & bit) != 0);
+        let b1 = u8::from((self.ready_p1.load(Ordering::Relaxed) & bit) != 0).wrapping_shl(1);
+        let b2 = u8::from((self.ready_p2.load(Ordering::Relaxed) & bit) != 0).wrapping_shl(2);
+        b0 | b1 | b2
     }
 }
 
@@ -110,15 +176,20 @@ struct Published {
     ready: u64,
     leased: u64,
     expiry: u64,
+    ready_buckets: [u64; 3],
+    leased_buckets: u64,
     mask: u8,
 }
 
 impl Published {
     fn from_state(state: &ShardState) -> Self {
+        let (ready_buckets, leased_buckets) = state.type_bucket_masks();
         Self {
             ready: state.ready(),
             leased: state.leased(),
             expiry: state.earliest_lease(),
+            ready_buckets,
+            leased_buckets,
             mask: priority_mask_of(state.ready_by_priority()),
         }
     }
@@ -138,6 +209,26 @@ impl Published {
         if expiry != self.expiry {
             self.expiry = expiry;
             summary.expiry.store(expiry, Ordering::Relaxed);
+        }
+        let ([p0, p1, p2], leased_buckets) = state.type_bucket_masks();
+        let [cur0, cur1, cur2] = &mut self.ready_buckets;
+        if p0 != *cur0 {
+            *cur0 = p0;
+            summary.ready_p0.store(p0, Ordering::Relaxed);
+        }
+        if p1 != *cur1 {
+            *cur1 = p1;
+            summary.ready_p1.store(p1, Ordering::Relaxed);
+        }
+        if p2 != *cur2 {
+            *cur2 = p2;
+            summary.ready_p2.store(p2, Ordering::Relaxed);
+        }
+        if leased_buckets != self.leased_buckets {
+            self.leased_buckets = leased_buckets;
+            summary
+                .leased_buckets
+                .store(leased_buckets, Ordering::Relaxed);
         }
         let mask = priority_mask_of(state.ready_by_priority());
         if mask != self.mask {

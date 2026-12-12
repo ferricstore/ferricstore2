@@ -134,7 +134,10 @@ fn attempt(
     if holders.is_empty() {
         return settle(router, run);
     }
-    if run.request.priority.is_none() && prefers_due(&run.request) && router.mixed_priorities() {
+    if run.request.priority.is_none()
+        && prefers_due(&run.request)
+        && router.mixed_priorities_for(&run.request.flow_type)
+    {
         return peek(router, run, wakes);
     }
     let holders = router.due_first(&run.request, run.partitions.is_some(), holders);
