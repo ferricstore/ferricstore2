@@ -40,6 +40,27 @@ impl Table {
         self.find(key).map(Placed::from)
     }
 
+    /// Direct `&Key` lookup avoiding `&dyn KeyLookup` vtable dispatch on hot
+    /// index walks.
+    pub(in super::super) fn get_key(&self, key: &Key) -> Option<Placed<'_>> {
+        if let Some(&slot) = self.hot.get(key) {
+            return self.slab.get(slot).map(|(_, hot)| Placed::Hot(hot));
+        }
+        if self.stubbed.is_empty() {
+            return None;
+        }
+        let stub = self.stubbed.get(key)?;
+        let warm = if self.warm.is_empty() {
+            None
+        } else {
+            self.warm.get(key).map(Box::as_ref)
+        };
+        Some(match warm {
+            Some(warm) => Placed::Warm(warm, stub),
+            None => Placed::Cold(stub),
+        })
+    }
+
     pub(in super::super) fn get_mut<Q: KeyLookup>(&mut self, key: &Q) -> Option<PlacedMut<'_>> {
         Some(match self.find_mut(key)? {
             Found::Hot(entry) => PlacedMut::Hot(entry),

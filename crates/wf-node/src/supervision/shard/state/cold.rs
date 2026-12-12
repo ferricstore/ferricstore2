@@ -147,9 +147,16 @@ pub(super) struct Cold {
     /// Incremented on every policy change so pre-encoded cold `FLOW.GET` cache
     /// entries refresh `indexed_state_meta` automatically (audit gap G31).
     pub(super) policy_epoch: u64,
+    #[cfg(test)]
+    pub(super) disk_reads: std::cell::Cell<usize>,
 }
 
 impl Cold {
+    #[cfg(test)]
+    pub(super) fn note_disk_reads(&self, count: usize) {
+        self.disk_reads
+            .set(self.disk_reads.get().saturating_add(count));
+    }
     /// The store, writer queue and budget, for a fresh shard on the same
     /// files.
     pub(super) fn handles(&self) -> Handles {
@@ -178,6 +185,8 @@ impl Cold {
             listed: listed::Listed::default(),
             wake: None,
             policy_epoch: 0,
+            #[cfg(test)]
+            disk_reads: std::cell::Cell::new(0),
         }
     }
 }

@@ -59,6 +59,11 @@ impl<'a> NativeWalk<'a> {
         self.scanned = self.scanned.saturating_add(1);
     }
 
+    /// Counts `count` candidate rows rejected before full decode.
+    pub fn count_rejected_many(&mut self, count: usize) {
+        self.scanned = self.scanned.saturating_add(count);
+    }
+
     /// Checks whether a matching row with `(prefix, id)` falls strictly after
     /// the cursor, returning its full [`SmallSortKey`] if so.
     #[must_use]

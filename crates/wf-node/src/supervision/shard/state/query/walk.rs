@@ -1,31 +1,27 @@
 //! Native update-order `FLOW.QUERY` walk with monomorphized single-set
-//! traversal, stub and secondary-attribute pre-filtering, in-place timestamp
-//! deduplication for multi-value `IN (...)` drivers, and adaptive cold batches.
+//! traversal, inline hot/cached/stub-rejected evaluation preserving O(limit)
+//! early exit, in-place timestamp deduplication for multi-value `IN (...)`
+//! drivers, and bounded adaptive cold batches.
 
-use std::iter::Peekable;
-use std::ops::Range;
-use std::sync::Arc;
+mod chunk;
 
-use wf_application::commands::flow::query::eval::{
-    NativeWalk, OrderPrefix, SmallSortKey, needs_state_meta, project_row, satisfies_row,
-    satisfies_stub,
-};
+use wf_application::commands::flow::query::eval::{NativeWalk, needs_state_meta, satisfies_stub};
 use wf_application::commands::flow::query::fql::Direction;
 use wf_application::commands::flow::query::{Failure, Query};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::Partition;
 use wf_storage::cold::Location;
 
-use super::super::super::image::project::scan_query_row_selective;
 use super::super::attr_index::QueryPlan;
 use super::super::catalog::Members;
+use super::super::cold::Stub;
 use super::super::records::Placed;
-use super::super::{Entry, Key, ShardState};
+use super::super::{Key, ShardState};
 use super::entry_row_ref;
-
-const MAX_COLD_WALK_BATCH: usize = 512;
-
-type Ordered<'a> = Peekable<Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a>>;
+use chunk::{
+    ColdOutcome, Ordered, WalkChunk, WalkGroup, WalkSlot, effective_bounds, eval_cold_walk_image,
+    next_time, ordered, take_time,
+};
 
 #[derive(Clone, Copy)]
 struct WalkCtx<'a> {
@@ -33,134 +29,6 @@ struct WalkCtx<'a> {
     plan: &'a QueryPlan<'a>,
     has_cache: bool,
     need_state_meta: bool,
-}
-
-fn effective_bounds(start: Option<u64>, (lo, hi): (u64, u64), direction: Direction) -> (u64, u64) {
-    match (direction, start) {
-        (Direction::Asc, Some(time)) => (lo.max(time), hi),
-        (Direction::Desc, Some(time)) => (lo, hi.min(time)),
-        (_, None) => (lo, hi),
-    }
-}
-
-fn ordered<'a>(
-    members: &'a Members,
-    start: Option<u64>,
-    bounds: (u64, u64),
-    direction: Direction,
-) -> Ordered<'a> {
-    let (eff_lo, eff_hi) = effective_bounds(start, bounds, direction);
-    let range = (eff_lo, 0_u64)..=(eff_hi, u64::MAX);
-    let walked: Box<dyn Iterator<Item = (&'a (u64, u64), &'a Key)> + 'a> = match (
-        eff_lo > eff_hi,
-        eff_lo == 0 && eff_hi == u64::MAX,
-        direction,
-    ) {
-        (true, _, _) => Box::new(std::iter::empty()),
-        (false, true, Direction::Asc) => Box::new(members.iter()),
-        (false, true, Direction::Desc) => Box::new(members.iter().rev()),
-        (false, false, Direction::Asc) => Box::new(members.range(range)),
-        (false, false, Direction::Desc) => Box::new(members.range(range).rev()),
-    };
-    walked.peekable()
-}
-
-fn next_time(heads: &mut [Ordered<'_>], direction: Direction) -> Option<u64> {
-    let times = heads
-        .iter_mut()
-        .filter_map(|head| head.peek().map(|((time, _), _)| *time));
-    match direction {
-        Direction::Asc => times.min(),
-        Direction::Desc => times.max(),
-    }
-}
-
-fn take_time<'a>(
-    heads: &mut [Ordered<'a>],
-    time: u64,
-    needs_dedup: bool,
-    pairs: &mut Vec<(u64, &'a Key)>,
-    out: &mut Vec<&'a Key>,
-) {
-    out.clear();
-    pairs.clear();
-    for head in heads {
-        while let Some((&(_, seq), key)) = head.next_if(|((updated, _), _)| *updated == time) {
-            if needs_dedup {
-                pairs.push((seq, key));
-            } else {
-                out.push(key);
-            }
-        }
-    }
-    if needs_dedup {
-        if pairs.len() > 1 {
-            pairs.sort_unstable_by_key(|&(seq, _)| seq);
-            pairs.dedup_by_key(|&mut (seq, _)| seq);
-        }
-        out.extend(pairs.iter().map(|&(_, key)| key));
-    }
-}
-
-enum WalkSlot<'a> {
-    Hot(&'a Key),
-    StubRejected,
-    ColdCached(&'a Key, Arc<Entry>),
-    ColdPending(usize),
-}
-
-enum ColdOutcome {
-    Unreadable,
-    Rejected,
-    Matched(SmallSortKey, Term),
-}
-
-struct WalkChunk<'a> {
-    groups: Vec<Range<usize>>,
-    items: Vec<WalkSlot<'a>>,
-    cold_locs: Vec<Location>,
-    batch_target: usize,
-}
-
-impl WalkChunk<'_> {
-    fn new(limit: usize) -> Self {
-        Self {
-            groups: Vec::new(),
-            items: Vec::new(),
-            cold_locs: Vec::new(),
-            batch_target: limit.saturating_add(1).clamp(32, 128),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-    }
-
-    fn clear(&mut self) {
-        self.groups.clear();
-        self.items.clear();
-        self.cold_locs.clear();
-        self.batch_target = self.batch_target.saturating_mul(2).min(MAX_COLD_WALK_BATCH);
-    }
-}
-
-fn eval_cold_walk_image(
-    query: &Query,
-    need_state_meta: bool,
-    walk: &NativeWalk<'_>,
-    bytes: &[u8],
-) -> ColdOutcome {
-    let Ok(row) = scan_query_row_selective(bytes, need_state_meta, true) else {
-        return ColdOutcome::Unreadable;
-    };
-    if !satisfies_row(query, &row) {
-        return ColdOutcome::Rejected;
-    }
-    let prefix = OrderPrefix::of_row(&row, &query.order_by);
-    match walk.allows_after(&prefix, row.id) {
-        Some(full) => ColdOutcome::Matched(full, project_row(&row, query.projection.as_deref())),
-        None => ColdOutcome::Rejected,
-    }
 }
 
 impl ShardState {
@@ -263,24 +131,47 @@ impl ShardState {
         }
     }
 
-    fn offer_hot_group(&self, walk: &mut NativeWalk<'_>, keys: &[&Key]) -> bool {
-        for &key in keys {
-            if let Some(entry) = self.hot(key) {
-                walk.offer_row(&entry_row_ref(key, entry));
-            }
-        }
-        walk.finish_time()
+    fn stub_rejected(&self, ctx: WalkCtx<'_>, key: &Key, stub: &Stub) -> bool {
+        self.stub_row(key, stub)
+            .is_some_and(|srow| !satisfies_stub(ctx.query, &srow))
+            || !self.matches_extra_attrs(stub, ctx.plan)
     }
 
-    fn buffer_walk_key<'a>(&'a self, ctx: WalkCtx<'a>, key: &'a Key, chunk: &mut WalkChunk<'a>) {
-        match self.records.get(key) {
-            Some(Placed::Hot(_) | Placed::Warm(..)) => chunk.items.push(WalkSlot::Hot(key)),
+    fn try_inline_cold(
+        &self,
+        walk: &mut NativeWalk<'_>,
+        ctx: WalkCtx<'_>,
+        key: &Key,
+        stub: &Stub,
+    ) -> Option<Location> {
+        if self.stub_rejected(ctx, key, stub) {
+            walk.count_rejected();
+            return None;
+        }
+        let loc = stub.location();
+        if ctx.has_cache
+            && let Some(cached) = self.cold.cache.borrow().get(&loc)
+        {
+            walk.offer_row(&entry_row_ref(key, &cached));
+            return None;
+        }
+        Some(loc)
+    }
+
+    fn buffer_walk_key<'a>(
+        &'a self,
+        ctx: WalkCtx<'a>,
+        key: &'a Key,
+        chunk: &mut WalkChunk<'a>,
+        rejected: &mut u32,
+    ) {
+        match self.records.get_key(key) {
+            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+                chunk.items.push(WalkSlot::Hot(key, entry));
+            }
             Some(Placed::Cold(stub)) => {
-                let stub_rejected = self
-                    .stub_row(key, stub)
-                    .is_some_and(|srow| !satisfies_stub(ctx.query, &srow));
-                if stub_rejected || !self.matches_extra_attrs(stub, ctx.plan) {
-                    chunk.items.push(WalkSlot::StubRejected);
+                if self.stub_rejected(ctx, key, stub) {
+                    *rejected = rejected.saturating_add(1);
                     return;
                 }
                 let loc = stub.location();
@@ -298,6 +189,63 @@ impl ShardState {
         }
     }
 
+    fn spill_inline_cold<'a>(
+        &'a self,
+        walk: &mut NativeWalk<'_>,
+        ctx: WalkCtx<'a>,
+        loc: Location,
+        rest: &[&'a Key],
+        chunk: &mut WalkChunk<'a>,
+    ) -> bool {
+        let start = chunk.items.len();
+        let loc_idx = chunk.cold_locs.len();
+        chunk.cold_locs.push(loc);
+        chunk.items.push(WalkSlot::ColdPending(loc_idx));
+        let mut rejected = 0_u32;
+        for &key in rest {
+            self.buffer_walk_key(ctx, key, chunk, &mut rejected);
+        }
+        chunk.groups.push(WalkGroup {
+            range: start..chunk.items.len(),
+            rejected,
+        });
+        if chunk.should_flush() {
+            return self.flush_walk_chunk(walk, ctx, chunk);
+        }
+        true
+    }
+
+    fn try_inline_key(
+        &self,
+        walk: &mut NativeWalk<'_>,
+        ctx: WalkCtx<'_>,
+        key: &Key,
+    ) -> Option<Location> {
+        match self.records.get_key(key)? {
+            Placed::Hot(entry) | Placed::Warm(entry, _) => {
+                walk.offer_row(&entry_row_ref(key, entry));
+                None
+            }
+            Placed::Cold(stub) => self.try_inline_cold(walk, ctx, key, stub),
+        }
+    }
+
+    fn process_inline_group<'a>(
+        &'a self,
+        walk: &mut NativeWalk<'_>,
+        ctx: WalkCtx<'a>,
+        keys: &[&'a Key],
+        chunk: &mut WalkChunk<'a>,
+    ) -> bool {
+        for (idx, &key) in keys.iter().enumerate() {
+            if let Some(loc) = self.try_inline_key(walk, ctx, key) {
+                let rest = keys.get(idx.saturating_add(1)..).unwrap_or_default();
+                return self.spill_inline_cold(walk, ctx, loc, rest, chunk);
+            }
+        }
+        walk.finish_time()
+    }
+
     fn process_time_group<'a>(
         &'a self,
         walk: &mut NativeWalk<'_>,
@@ -305,38 +253,31 @@ impl ShardState {
         keys: &[&'a Key],
         chunk: &mut WalkChunk<'a>,
     ) -> bool {
-        if chunk.is_empty() && self.all_in_memory(keys) {
-            return self.offer_hot_group(walk, keys);
+        if chunk.is_empty() {
+            return self.process_inline_group(walk, ctx, keys, chunk);
         }
         let start = chunk.items.len();
+        let mut rejected = 0_u32;
         for &key in keys {
-            self.buffer_walk_key(ctx, key, chunk);
+            self.buffer_walk_key(ctx, key, chunk, &mut rejected);
         }
-        chunk.groups.push(start..chunk.items.len());
-        if chunk.cold_locs.len() >= chunk.batch_target {
+        chunk.groups.push(WalkGroup {
+            range: start..chunk.items.len(),
+            rejected,
+        });
+        if chunk.should_flush() {
             return self.flush_walk_chunk(walk, ctx, chunk);
         }
         true
     }
 
-    fn all_in_memory(&self, keys: &[&Key]) -> bool {
-        keys.iter()
-            .all(|&key| !matches!(self.records.get(key), Some(Placed::Cold(_))))
-    }
-
     fn replay_walk_slot(
-        &self,
         walk: &mut NativeWalk<'_>,
         slot: &WalkSlot<'_>,
         outcomes: &mut [ColdOutcome],
     ) {
         match slot {
-            WalkSlot::Hot(key) => {
-                if let Some(entry) = self.hot(*key) {
-                    walk.offer_row(&entry_row_ref(key, entry));
-                }
-            }
-            WalkSlot::StubRejected => walk.count_rejected(),
+            WalkSlot::Hot(key, entry) => walk.offer_row(&entry_row_ref(key, entry)),
             WalkSlot::ColdCached(key, cached) => walk.offer_row(&entry_row_ref(key, cached)),
             WalkSlot::ColdPending(idx) => {
                 let outcome = outcomes
@@ -353,6 +294,21 @@ impl ShardState {
         }
     }
 
+    fn replay_walk_group(
+        walk: &mut NativeWalk<'_>,
+        group: &WalkGroup,
+        items: &[WalkSlot<'_>],
+        outcomes: &mut [ColdOutcome],
+    ) -> bool {
+        if group.rejected > 0 {
+            walk.count_rejected_many(usize::try_from(group.rejected).unwrap_or(usize::MAX));
+        }
+        for slot in items.get(group.range.clone()).unwrap_or_default() {
+            Self::replay_walk_slot(walk, slot, outcomes);
+        }
+        walk.finish_time()
+    }
+
     fn read_walk_outcomes(
         &self,
         walk: &NativeWalk<'_>,
@@ -364,6 +320,8 @@ impl ShardState {
         if locs.is_empty() {
             return outcomes;
         }
+        #[cfg(test)]
+        self.cold.note_disk_reads(locs.len());
         let mut reader = self.cold.reader.borrow_mut();
         reader.read_batch_best_effort(locs, |idx, bytes| {
             if let Some(slot) = outcomes.get_mut(idx) {
@@ -382,13 +340,7 @@ impl ShardState {
         let mut outcomes = self.read_walk_outcomes(walk, ctx, &chunk.cold_locs);
         let mut keep_going = true;
         for group in &chunk.groups {
-            let Some(slots) = chunk.items.get(group.clone()) else {
-                continue;
-            };
-            for slot in slots {
-                self.replay_walk_slot(walk, slot, &mut outcomes);
-            }
-            if !walk.finish_time() {
+            if !Self::replay_walk_group(walk, group, &chunk.items, &mut outcomes) {
                 keep_going = false;
                 break;
             }
