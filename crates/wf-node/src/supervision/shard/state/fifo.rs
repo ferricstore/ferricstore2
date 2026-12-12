@@ -167,16 +167,13 @@ impl ShardState {
         if members.is_empty() {
             partitions.remove(&key.0);
         } else if head {
-            Arrival::merge(
-                &mut self.freed,
-                Arrival {
-                    flow_type: lane.0.clone(),
-                    state: lane.1.clone(),
-                    priority: 0,
-                    partition: ArrivalPartition::from_partition(&key.0),
-                    count: 1,
-                },
-            );
+            self.freed.push_arrival(Arrival {
+                flow_type: lane.0.clone(),
+                state: lane.1.clone(),
+                priority: 0,
+                partition: ArrivalPartition::from_partition(&key.0),
+                count: 1,
+            });
         }
         if partitions.is_empty() {
             self.lanes.remove(&lane);
@@ -246,7 +243,7 @@ impl ShardState {
 
     /// Queues of lanes freed since the last call, for parked claims.
     pub(crate) fn take_freed(&mut self) -> Vec<Arrival> {
-        std::mem::take(&mut self.freed)
+        self.freed.take_arrivals()
     }
 
     /// The heads of `queue`'s lanes a claim may take now, with their due

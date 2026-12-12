@@ -8,7 +8,7 @@ use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
 
 use super::super::completer::Finish;
-use super::super::waiters::{Waiters, arrival_buckets, arrivals_for};
+use super::super::waiters::{ArrivalCoalescer, Waiters, arrival_buckets, arrivals_into};
 use super::command::RoundLog;
 use super::handle::handle;
 use super::inbox::{RecvOutcome, ShardInbox};
@@ -36,12 +36,8 @@ fn estimate_raw_bytes(round: &[Request], state: &ShardState) -> usize {
 #[repr(align(64))]
 struct CachePad;
 
-/// Cache-line-aligned per-shard atomic counters published after each round
-/// and read by routing/claim/admission paths without false sharing.
-///
-/// `#[repr(C, align(64))]` preserves field order so shard-written summary
-/// fields live on cache line 0 while Tokio-worker-mutated `backlog` lives on
-/// its own cache line.
+/// Cache-line-aligned per-shard atomic counters: shard-written summary fields
+/// sit on cache line 0; Tokio-mutated `backlog` sits behind `CachePad`.
 #[repr(C, align(64))]
 pub(crate) struct ShardSummary {
     /// Due-indexed Flows, published after each round.
@@ -282,6 +278,23 @@ fn release_round(
     }
 }
 
+fn notify_waiters(links: &Links, state: &mut ShardState, log: &RoundLog) {
+    let freed = state.take_freed();
+    let freed_buckets = state.take_freed_buckets();
+    if freed.is_empty() && freed_buckets.is_empty() && !log.has_create() {
+        return;
+    }
+    let mut touched = arrival_buckets(log, &freed);
+    touched.merge(freed_buckets);
+    links.waiters.arrived_buckets(touched, |parked| {
+        let mut out = ArrivalCoalescer::default();
+        arrivals_into(log, freed, parked, &mut out);
+        state.drain_freed_entries(parked, &mut out);
+        out.into_vec()
+    });
+    state.clear_freed_entries();
+}
+
 /// The shard thread's loop; returns when the router drops its sender.
 pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
     inbox.bind_current_thread();
@@ -352,8 +365,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         if !all_reads_only {
             log.extend(state.settle_children(now));
         }
-        // Credits go back before any reply of the round is sent, so a claim
-        // the client sends after a reply finds them released (ADR-036).
+        // Release credits before round replies so follow-up claims see them (ADR-036).
         let credits = state.take_credit_releases();
         if !credits.is_empty() && serving {
             finishes.insert(0, release_once_durable(Arc::clone(&links.release), credits));
@@ -365,26 +377,19 @@ pub(crate) fn run(mut state: ShardState, inbox: &ShardInbox, links: &Links) {
         if !all_reads_only {
             published.sync(&links.summary, &state);
         }
-        let freed = state.take_freed();
-        if !freed.is_empty() || log.has_create() {
-            let touched = arrival_buckets(&log, &freed);
-            links
-                .waiters
-                .arrived_buckets(touched, |parked| arrivals_for(&log, freed, parked));
-        }
+        notify_waiters(links, &mut state, &log);
+        let round_log = std::mem::take(&mut log);
         release_round(
             links,
-            std::mem::take(&mut log),
+            round_log,
             (&mut sequence, &mut proposed_seq, &mut failed),
             finishes,
         );
-        // Flows loaded for the round go back to disk; Flows that finished
-        // move there (ADR-016), overlapping with log sync / Raft commit.
+        // Cool finished/warmed Flows in overlap with log sync / Raft commit (ADR-016).
         if state.needs_cool() {
             state.cool();
         }
-        // Incremental AttrIndex rebuild for restored cold stubs, bounded to
-        // one batch per round so live traffic is never stalled.
+        // Step bounded AttrIndex rebuild for restored cold stubs.
         if state.needs_attr_rebuild() {
             state.step_attr_rebuild();
         }

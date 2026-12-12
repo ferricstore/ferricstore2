@@ -15,7 +15,8 @@ use super::board::Board;
 use super::epochs::EpochTable;
 use super::model::{PartitionScope, Wake};
 use super::{
-    Arrival, ArrivalPartition, BucketMask, Parked, Waiters, arrival_buckets, arrivals_for,
+    Arrival, ArrivalCoalescer, ArrivalPartition, BucketMask, Parked, Waiters, arrival_buckets,
+    arrivals_for,
 };
 
 mod due;
@@ -343,4 +344,23 @@ fn round_log_extracts_bucket_mask_and_counted_arrivals() {
             },
         ]
     );
+}
+
+#[test]
+fn coalescer_promotes_to_indexed_for_many_named_partitions() {
+    let mut coalescer = ArrivalCoalescer::default();
+    for round in 0..3_usize {
+        for i in 0..512_usize {
+            coalescer.push(Arrival {
+                flow_type: b"jobs".to_vec(),
+                state: b"step2".to_vec(),
+                priority: 0,
+                partition: ArrivalPartition::Named(format!("p-{i}").into_bytes()),
+                count: round + 1,
+            });
+        }
+    }
+    let out = coalescer.into_vec();
+    assert_eq!(out.len(), 512);
+    assert!(out.iter().all(|item| item.count == 6));
 }

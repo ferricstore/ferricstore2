@@ -60,6 +60,12 @@ impl BucketMask {
         lo == 0 && hi == 0
     }
 
+    /// Unions `other` into this mask.
+    pub(crate) const fn merge(&mut self, other: Self) {
+        self.0[0] |= other.0[0];
+        self.0[1] |= other.0[1];
+    }
+
     /// Iterates every set bucket index in ascending order.
     pub(super) fn iter(self) -> impl Iterator<Item = usize> {
         let mut words = self.0;

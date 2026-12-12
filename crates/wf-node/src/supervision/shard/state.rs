@@ -25,6 +25,7 @@ mod fast;
 mod fifo;
 mod flow;
 mod fork;
+mod freed;
 mod governance;
 mod index;
 mod kept;
@@ -145,11 +146,10 @@ pub(crate) struct ShardState {
     closing: Vec<Key>,
     /// Flow type policies by type (ADR-014 step 9).
     policies: Map<Vec<u8>, Arc<Installed>>,
-    /// FIFO lanes, and the queues of lanes freed this round (step 9b).
+    /// FIFO lanes and round-staged arrivals (step 9b, Wave 10B).
     lanes: fifo::Lanes,
-    freed: Vec<super::super::waiters::Arrival>,
-    /// Deadlines of live Flows with an active-time limit, and when the
-    /// periodic timeout sweep runs next (0 until the first round).
+    freed: freed::FreedLog,
+    /// Deadlines of live Flows with an active-time limit and next sweep time.
     deadlines: BTreeMap<(u64, u64), Key>,
     timeouts_due: u64,
     /// Every Flow by type, state and partition (ADR-014 step 11).
@@ -204,7 +204,7 @@ impl ShardState {
             closing: Vec::new(),
             policies: Map::default(),
             lanes: Map::default(),
-            freed: Vec::new(),
+            freed: freed::FreedLog::default(),
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
             catalog: catalog::Catalog::default(),

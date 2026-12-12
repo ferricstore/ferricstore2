@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use wf_application::commands::queue::Partition;
 
+use super::super::super::super::waiters::Waiters;
 use super::super::Map;
 
 /// Built-in state ids pre-interned at fixed numbers so hot transitions avoid
@@ -20,14 +21,16 @@ const BUILTINS: [&[u8]; 5] = [b"running", b"completed", b"failed", b"cancelled",
 
 pub(in super::super) struct Names {
     ids: Map<Arc<[u8]>, u32>,
-    names: Vec<Arc<[u8]>>,
+    by_id: Vec<Arc<[u8]>>,
+    epoch_buckets: Vec<u8>,
 }
 
 impl Default for Names {
     fn default() -> Self {
         let mut names = Self {
             ids: Map::default(),
-            names: Vec::with_capacity(BUILTINS.len()),
+            by_id: Vec::with_capacity(BUILTINS.len()),
+            epoch_buckets: Vec::with_capacity(BUILTINS.len()),
         };
         for builtin in BUILTINS {
             let _id = names.intern(builtin);
@@ -70,9 +73,11 @@ pub(in super::super) const fn is_terminal_id(state_id: u32) -> bool {
 
 impl Names {
     fn intern(&mut self, bytes: &[u8]) -> Option<u32> {
-        let id = u32::try_from(self.names.len()).ok()?;
+        let id = u32::try_from(self.by_id.len()).ok()?;
         let name: Arc<[u8]> = Arc::from(bytes);
-        self.names.push(Arc::clone(&name));
+        self.by_id.push(Arc::clone(&name));
+        self.epoch_buckets
+            .push(u8::try_from(Waiters::bucket_for(bytes)).unwrap_or(0));
         self.ids.insert(name, id);
         Some(id)
     }
@@ -96,7 +101,16 @@ impl Names {
 
     /// The name numbered `id`.
     pub(in super::super) fn name(&self, id: u32) -> Option<&Arc<[u8]>> {
-        self.names.get(usize::try_from(id).ok()?)
+        self.by_id.get(usize::try_from(id).ok()?)
+    }
+
+    /// Cached waiter epoch bucket (`0..128`) for the interned name `id`.
+    #[inline]
+    pub(in super::super) fn epoch_bucket(&self, id: u32) -> u8 {
+        usize::try_from(id)
+            .ok()
+            .and_then(|idx| self.epoch_buckets.get(idx).copied())
+            .unwrap_or(0)
     }
 }
 

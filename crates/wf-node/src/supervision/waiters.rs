@@ -30,8 +30,10 @@ use board::Board;
 use epochs::EpochTable;
 
 pub(crate) use epochs::BucketMask;
-pub(crate) use extract::{arrival_buckets, arrivals_for};
-pub(crate) use model::{Arrival, ArrivalPartition, Message, Parked, Wake};
+#[cfg(test)]
+pub(crate) use extract::arrivals_for;
+pub(crate) use extract::{arrival_buckets, arrivals_into};
+pub(crate) use model::{Arrival, ArrivalCoalescer, ArrivalPartition, Message, Parked, Wake};
 
 /// Most claims parked at once; one more is refused.
 const MAX_PARKED: usize = 65_536;

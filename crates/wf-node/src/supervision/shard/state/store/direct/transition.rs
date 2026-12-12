@@ -14,7 +14,6 @@ use wf_domain::workflow::{
 };
 use wf_types::version::{Fence, TimestampMillis};
 
-use super::super::super::super::super::waiters::Arrival;
 use super::super::super::super::command::RoundLog;
 use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
 use super::super::super::fifo;
@@ -203,16 +202,8 @@ impl ShardState {
             &key.0,
             history::default_cap(),
         );
-        if self.live {
-            Arrival::merge_borrowed(
-                &mut self.freed,
-                entry.record.workflow_type(),
-                args.to,
-                entry.priority,
-                &key.0,
-            );
-        }
         let (type_id, part_id, priority) = (entry.type_id, entry.part_id, entry.priority);
+        self.note_arrival(type_id, new_state_id, part_id, priority);
         let mv = NonTerminalMove {
             slot_id,
             type_id,
@@ -308,29 +299,24 @@ impl ShardState {
             has_new_error && record_error_meta(entry, replaced_error, self.retention_ms);
         let new_state_id = self.names.id(&run_state).unwrap_or(u32::MAX);
         entry.state_id = new_state_id;
+        let (type_id, part_id, priority) = (entry.type_id, entry.part_id, entry.priority);
+        let new_updated = entry.record.updated_at().get();
+        let sequence = entry.sequence;
         push_retry_history(entry, self.retention_ms, &key.0, &run_state, run_at);
-        if self.live {
-            Arrival::merge_borrowed(
-                &mut self.freed,
-                entry.record.workflow_type(),
-                &run_state,
-                entry.priority,
-                &key.0,
-            );
-        }
+        self.note_arrival(type_id, new_state_id, part_id, priority);
         let mv = NonTerminalMove {
             slot_id,
-            type_id: entry.type_id,
-            part_id: entry.part_id,
-            priority: entry.priority,
+            type_id,
+            part_id,
+            priority,
             old_state_id,
             new_state_id,
             old_due,
             new_due: run_at.get(),
             old_updated,
-            new_updated: entry.record.updated_at().get(),
-            old_sequence: entry.sequence,
-            new_sequence: entry.sequence,
+            new_updated,
+            old_sequence: sequence,
+            new_sequence: sequence,
         };
         self.move_nonterminal_indexes(&key, mv);
         if retained_old {

@@ -3,7 +3,7 @@
 
 use super::super::shard::command::{self, Logged, RoundLog};
 use super::super::shard::image;
-use super::{Arrival, ArrivalPartition, BucketMask, Waiters};
+use super::{Arrival, ArrivalCoalescer, ArrivalPartition, BucketMask, Waiters};
 
 /// WAL record tag for a fast-path `Create` (mirrors `command::CREATE`).
 const RAW_CREATE_TAG: u8 = 1;
@@ -69,7 +69,7 @@ pub(crate) fn arrival_buckets(log: &RoundLog, freed: &[Arrival]) -> BucketMask {
     mask
 }
 
-fn push_raw_arrival(arrivals: &mut Vec<Arrival>, bytes: &[u8], parked: BucketMask) {
+fn push_raw_arrival(arrivals: &mut ArrivalCoalescer, bytes: &[u8], parked: BucketMask) {
     let Some((part, flow_type)) = raw_create_header(bytes) else {
         return;
     };
@@ -79,20 +79,17 @@ fn push_raw_arrival(arrivals: &mut Vec<Arrival>, bytes: &[u8], parked: BucketMas
     let Some((flow_type, state, priority)) = command::raw_create_arrival(bytes) else {
         return;
     };
-    Arrival::merge(
-        arrivals,
-        Arrival {
-            flow_type,
-            state,
-            priority,
-            partition: ArrivalPartition::from_bytes(part),
-            count: 1,
-        },
-    );
+    arrivals.push(Arrival {
+        flow_type,
+        state,
+        priority,
+        partition: ArrivalPartition::from_bytes(part),
+        count: 1,
+    });
 }
 
 fn push_put_arrival(
-    arrivals: &mut Vec<Arrival>,
+    arrivals: &mut ArrivalCoalescer,
     partition: &wf_application::commands::queue::Partition,
     bytes: &[u8],
     parked: BucketMask,
@@ -106,32 +103,29 @@ fn push_put_arrival(
     let Some((flow_type, state, priority)) = image::peek_arrival(bytes) else {
         return;
     };
-    Arrival::merge(
-        arrivals,
-        Arrival {
-            flow_type,
-            state,
-            priority,
-            partition: ArrivalPartition::from_partition(partition),
-            count: 1,
-        },
-    );
+    arrivals.push(Arrival {
+        flow_type,
+        state,
+        priority,
+        partition: ArrivalPartition::from_partition(partition),
+        count: 1,
+    });
 }
 
-/// Counted queues that gained Flows in `parked` buckets during a round.
-pub(crate) fn arrivals_for(
+/// Coalesces counted queues that gained Flows in `parked` buckets into `out`.
+pub(crate) fn arrivals_into(
     log: &RoundLog,
     freed: Vec<Arrival>,
     parked: BucketMask,
-) -> Vec<Arrival> {
-    let mut arrivals: Vec<Arrival> = Vec::new();
+    out: &mut ArrivalCoalescer,
+) {
     for arrival in freed {
         if parked.contains(Waiters::bucket_for(&arrival.flow_type)) {
-            Arrival::merge(&mut arrivals, arrival);
+            out.push(arrival);
         }
     }
     for raw in log.raw_slices() {
-        push_raw_arrival(&mut arrivals, raw, parked);
+        push_raw_arrival(out, raw, parked);
     }
     for change in &log.other {
         match change {
@@ -142,25 +136,33 @@ pub(crate) fn arrivals_for(
                 priority,
                 ..
             } if parked.contains(Waiters::bucket_for(flow_type)) => {
-                Arrival::merge(
-                    &mut arrivals,
-                    Arrival {
-                        flow_type: flow_type.clone(),
-                        state: state.clone(),
-                        priority: *priority,
-                        partition: ArrivalPartition::from_partition(partition),
-                        count: 1,
-                    },
-                );
+                out.push(Arrival {
+                    flow_type: flow_type.clone(),
+                    state: state.clone(),
+                    priority: *priority,
+                    partition: ArrivalPartition::from_partition(partition),
+                    count: 1,
+                });
             }
-            Logged::Raw(bytes) => push_raw_arrival(&mut arrivals, bytes, parked),
+            Logged::Raw(bytes) => push_raw_arrival(out, bytes, parked),
             // Only its type, state, priority and partition matter (ADR-029).
             Logged::Put {
                 partition,
                 image: bytes,
-            } => push_put_arrival(&mut arrivals, partition, bytes, parked),
+            } => push_put_arrival(out, partition, bytes, parked),
             _ => {}
         }
     }
-    arrivals
+}
+
+/// Counted queues that gained Flows in `parked` buckets during a round.
+#[cfg(test)]
+pub(crate) fn arrivals_for(
+    log: &RoundLog,
+    freed: Vec<Arrival>,
+    parked: BucketMask,
+) -> Vec<Arrival> {
+    let mut out = ArrivalCoalescer::default();
+    arrivals_into(log, freed, parked, &mut out);
+    out.into_vec()
 }
