@@ -59,6 +59,9 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
 fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
+        // A paused clock: on a stalled runner the next frame and the idle
+        // shrink fall due together, and the reader rightly reads first.
+        .start_paused(true)
         .build()?;
     runtime.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
@@ -133,6 +136,9 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
 fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
+        // A paused clock: on a stalled runner the next frame and the idle
+        // shrink fall due together, and the reader rightly reads first.
+        .start_paused(true)
         .build()?;
     runtime.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
