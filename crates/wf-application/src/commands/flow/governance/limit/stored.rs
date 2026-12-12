@@ -14,16 +14,59 @@ fn int(term: &Term, key: &str) -> Option<u64> {
     }
 }
 
-fn lease_term(lease: &Lease) -> Term {
-    let Term::Map(mut entries) = lease.view() else {
-        return Term::Nil;
-    };
-    entries.push((
-        b"active".to_vec(),
-        Term::List(lease.active.iter().cloned().map(Term::Bin).collect()),
-    ));
-    entries.push((b"recorded".to_vec(), Term::int(lease.recorded)));
-    Term::Map(entries)
+fn put_key(out: &mut Vec<u8>, key: &[u8]) -> Option<()> {
+    let len = u32::try_from(key.len()).ok()?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(key);
+    Some(())
+}
+
+fn put_int_field(out: &mut Vec<u8>, key: &[u8], value: u64) -> Option<()> {
+    put_key(out, key)?;
+    out.push(3);
+    let signed = i64::try_from(value).unwrap_or(i64::MAX);
+    out.extend_from_slice(&signed.to_be_bytes());
+    Some(())
+}
+
+fn put_bin_field(out: &mut Vec<u8>, key: &[u8], value: &[u8]) -> Option<()> {
+    put_key(out, key)?;
+    out.push(4);
+    let len = u32::try_from(value.len()).ok()?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(value);
+    Some(())
+}
+
+fn encode_lease(lease: &Lease, out: &mut Vec<u8>) -> Option<()> {
+    out.push(6);
+    out.extend_from_slice(&10_u32.to_be_bytes());
+    put_int_field(out, b"shard_id", lease.shard_id)?;
+    put_int_field(out, b"epoch", lease.epoch)?;
+    put_int_field(out, b"expires_at_ms", lease.expires_at_ms)?;
+    put_int_field(out, b"available", lease.available)?;
+    put_int_field(out, b"in_use", lease.in_use)?;
+    put_int_field(out, b"pending_reclaim", lease.pending_reclaim)?;
+    put_key(out, b"drain_rate")?;
+    out.push(7);
+    out.extend_from_slice(&0.0_f64.to_bits().to_be_bytes());
+    if let Some(ts) = lease.last_spend_at_ms {
+        put_int_field(out, b"last_spend_at_ms", ts)?;
+    } else {
+        put_key(out, b"last_spend_at_ms")?;
+        out.push(0);
+    }
+    put_key(out, b"active")?;
+    out.push(5);
+    let active_len = u32::try_from(lease.active.len()).ok()?;
+    out.extend_from_slice(&active_len.to_be_bytes());
+    for id in &lease.active {
+        out.push(4);
+        let id_len = u32::try_from(id.len()).ok()?;
+        out.extend_from_slice(&id_len.to_be_bytes());
+        out.extend_from_slice(id);
+    }
+    put_int_field(out, b"recorded", lease.recorded)
 }
 
 fn lease(term: &Term) -> Option<Lease> {
@@ -56,28 +99,40 @@ fn lease(term: &Term) -> Option<Lease> {
 }
 
 impl Owner {
-    /// The stored form.
+    /// The stored form, streamed directly into one `Vec<u8>` without
+    /// intermediate `Term` trees or per-reservation `Vec<u8>` clones.
     #[must_use]
     pub fn encode(&self) -> Option<Vec<u8>> {
-        let term = map(vec![
-            ("scope", Term::Bin(self.scope.clone())),
-            ("limit", Term::int(self.limit)),
-            ("free", Term::int(self.free)),
-            ("config_version", Term::int(self.config_version)),
-            ("epoch", Term::int(self.epoch)),
-            (
-                "policy_version",
-                self.policy_version
-                    .map_or(Term::Nil, |digest| Term::Bin(digest.to_vec())),
-            ),
-            (
-                "leases",
-                Term::List(self.leases.values().map(lease_term).collect()),
-            ),
-            ("batches", Term::int(self.batches)),
-        ]);
-        let mut out = Vec::new();
-        term.encode(&mut out)?;
+        let active_bytes = self.leases.values().fold(0_usize, |sum, lease| {
+            sum.saturating_add(220)
+                .saturating_add(lease.active.len().saturating_mul(44))
+        });
+        let mut out = Vec::with_capacity(
+            192_usize
+                .saturating_add(self.scope.len())
+                .saturating_add(active_bytes),
+        );
+        out.push(6);
+        out.extend_from_slice(&8_u32.to_be_bytes());
+        put_bin_field(&mut out, b"scope", &self.scope)?;
+        put_int_field(&mut out, b"limit", self.limit)?;
+        put_int_field(&mut out, b"free", self.free)?;
+        put_int_field(&mut out, b"config_version", self.config_version)?;
+        put_int_field(&mut out, b"epoch", self.epoch)?;
+        if let Some(digest) = &self.policy_version {
+            put_bin_field(&mut out, b"policy_version", digest)?;
+        } else {
+            put_key(&mut out, b"policy_version")?;
+            out.push(0);
+        }
+        put_key(&mut out, b"leases")?;
+        out.push(5);
+        let lease_len = u32::try_from(self.leases.len()).ok()?;
+        out.extend_from_slice(&lease_len.to_be_bytes());
+        for lease in self.leases.values() {
+            encode_lease(lease, &mut out)?;
+        }
+        put_int_field(&mut out, b"batches", self.batches)?;
         Some(out)
     }
 
@@ -114,4 +169,85 @@ impl Owner {
             batches: int(&term, "batches")?,
         })
     }
+
+    /// The owner as Elixir replies with it.
+    #[must_use]
+    pub fn view(&self) -> Term {
+        let hash = self
+            .policy_version
+            .map(|digest| Term::Bin(crate::routing::base64url_nopad(&digest).into_bytes()));
+        map(vec![
+            ("scope", Term::Bin(self.scope.clone())),
+            ("limit", Term::int(self.limit)),
+            ("free", Term::int(self.free)),
+            ("config_version", Term::int(self.config_version)),
+            ("epoch", Term::int(self.epoch)),
+            (
+                "leases",
+                Term::Map(
+                    self.leases
+                        .iter()
+                        .map(|(shard, lease)| (shard.to_string().into_bytes(), lease.view()))
+                        .collect(),
+                ),
+            ),
+            ("policy_version_hash", hash.unwrap_or(Term::Nil)),
+        ])
+    }
+}
+
+impl Lease {
+    /// The lease as Elixir replies with it.
+    #[must_use]
+    pub fn view(&self) -> Term {
+        map(vec![
+            ("shard_id", Term::int(self.shard_id)),
+            ("epoch", Term::int(self.epoch)),
+            ("expires_at_ms", Term::int(self.expires_at_ms)),
+            ("available", Term::int(self.available)),
+            ("in_use", Term::int(self.in_use)),
+            ("pending_reclaim", Term::int(self.pending_reclaim)),
+            ("drain_rate", Term::Float(0.0)),
+            (
+                "last_spend_at_ms",
+                Term::optional_int(self.last_spend_at_ms),
+            ),
+        ])
+    }
+}
+
+/// `policy_version_fingerprint/1`: SHA-256 of the version's Erlang
+/// external term (a binary, or an integer), as Elixir hashes it.
+#[must_use]
+pub fn fingerprint(version: &Term) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut term = vec![131_u8];
+    match version {
+        Term::Bin(bytes) => {
+            term.push(109);
+            term.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
+            term.extend_from_slice(bytes);
+        }
+        Term::Int(number) if (0..=255).contains(number) => {
+            term.push(97);
+            term.push(u8::try_from(*number).ok()?);
+        }
+        Term::Int(number) if i32::try_from(*number).is_ok() => {
+            term.push(98);
+            term.extend_from_slice(&i32::try_from(*number).ok()?.to_be_bytes());
+        }
+        Term::Int(number) => {
+            let magnitude = number.unsigned_abs().to_le_bytes();
+            let length = magnitude
+                .iter()
+                .rposition(|byte| *byte != 0)?
+                .saturating_add(1);
+            term.push(110);
+            term.push(u8::try_from(length).ok()?);
+            term.push(u8::from(*number < 0));
+            term.extend_from_slice(magnitude.get(..length)?);
+        }
+        _ => return None,
+    }
+    Some(Sha256::digest(&term).into())
 }

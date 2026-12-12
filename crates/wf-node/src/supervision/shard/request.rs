@@ -5,7 +5,7 @@
 use wf_application::commands::queue::{ByteSpan, ClaimFlows, ServiceError};
 
 use super::state::{Peeked, PolicyCommand};
-use super::{PackedCompleteItems, PackedCreateItems, PackedMutationItems, Request};
+use super::{LimitOp, PackedCompleteItems, PackedCreateItems, PackedMutationItems, Request};
 
 fn span_len(span: ByteSpan) -> usize {
     usize::try_from(span.len).unwrap_or(0)
@@ -249,6 +249,11 @@ impl Request {
             Self::ClaimPacked { done, .. } => done(Err(error)),
             Self::Capture { done, .. } => done(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
+            Self::Limit(op) => match op {
+                LimitOp::Spend { done, .. } => done(Err(error)),
+                LimitOp::Lease { done, .. } => done(Err(error)),
+                LimitOp::ReleaseBatch { done, .. } => done(Err(error)),
+            },
             Self::GetEncoded { done, .. } => done(Err(error)),
             Self::QueryEncoded { done, .. } => done(Err(error)),
             Self::FlowBatch { done, .. }
@@ -379,6 +384,7 @@ mod tests {
             request: req,
             limit: 500,
             partitions: None,
+            credits: None,
             done: Box::new(|_| {}),
         };
         let mut empty_ready = 0;

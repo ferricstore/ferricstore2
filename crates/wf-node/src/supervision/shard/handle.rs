@@ -15,7 +15,7 @@ use wf_application::commands::queue::{CompleteFlow, NewFlow, Partition, ServiceE
 use super::super::completer::{Finish, ShardOutcomes};
 use super::command::{Logged, RoundLog};
 use super::state::{self, Captured, ShardState};
-use super::{Done, RenewFirst, Request};
+use super::{Done, LimitOp, RenewFirst, Request};
 use packed::{complete_packed, create_packed, mutate_packed};
 use role::role_change;
 
@@ -244,6 +244,27 @@ fn handle_extended(
             let result = state.query_encoded(&query, &partition, now, compact);
             Finish::EncodedQuery(done, result)
         }
+        Request::Limit(op) => match op {
+            LimitOp::Spend { command, done } => {
+                let (result, change) = state.limit_spend_fast(now, &command);
+                log.extend(change);
+                Finish::boxed(move |durable| done(durable.and(result)))
+            }
+            LimitOp::Lease { command, done } => {
+                let (result, change) = state.limit_lease_fast(now, &command);
+                log.extend(change);
+                Finish::boxed(move |durable| done(durable.and(result)))
+            }
+            LimitOp::ReleaseBatch {
+                scope,
+                batches,
+                done,
+            } => {
+                let (result, change) = state.limit_release_batch(&scope, &batches);
+                log.extend(change);
+                Finish::boxed(move |durable| done(durable.and(result)))
+            }
+        },
         other => {
             other.fail(ServiceError::Unavailable);
             return None;
@@ -297,9 +318,16 @@ pub(super) fn handle(
             request,
             limit,
             partitions,
+            credits,
             done,
         } => {
-            let claimed = state.claim_packed(now, &request, limit, partitions.as_deref(), log);
+            let claimed = state.claim_packed(
+                now,
+                &request,
+                (limit, credits.as_deref()),
+                partitions.as_deref(),
+                log,
+            );
             Finish::ClaimPacked(done, claimed)
         }
         Request::Peek {
@@ -321,12 +349,10 @@ pub(super) fn handle(
         Request::GovernanceList { command, done } => governance_list(state, now, &command, done),
         Request::User { change, done } => user(state, change, log, done),
         Request::Complete { items, done } => {
-            let outcomes = complete(state, now, items, log);
-            Finish::Outcomes(done, outcomes)
+            Finish::Outcomes(done, complete(state, now, items, log))
         }
         Request::CompletePacked { data, items, done } => {
-            let outcomes = complete_packed(state, now, &data, items, log);
-            Finish::Outcomes(done, outcomes)
+            Finish::Outcomes(done, complete_packed(state, now, &data, items, log))
         }
         Request::MutatePacked(req) => {
             let (done, outcomes) = mutate_packed(state, now, *req, log);
@@ -339,7 +365,8 @@ pub(super) fn handle(
         | Request::CreateBatch { .. }
         | Request::FlowBatch { .. }
         | Request::GetEncoded { .. }
-        | Request::QueryEncoded { .. }) => {
+        | Request::QueryEncoded { .. }
+        | Request::Limit(_)) => {
             return handle_extended(state, now, request, (log, renew));
         }
         request @ (Request::Replay { .. }

@@ -15,6 +15,7 @@ use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowRecord;
 
+use super::records::SlotId;
 use super::{Key, ShardState};
 
 const RUNNING: &[u8] = b"running";
@@ -124,6 +125,50 @@ impl ShardState {
     /// The releases to deliver once this round is durable.
     pub(crate) fn take_credit_releases(&mut self) -> Vec<Credit> {
         std::mem::take(&mut self.credit_releases)
+    }
+
+    /// Stamps a claimed Flow with its credit in place inside the hot slab with
+    /// zero `WorkflowRecord` clone and zero remove/re-insert churn.
+    pub(super) fn stamp_credit_slot(&mut self, slot: SlotId, credit: Credit) -> bool {
+        let defaults = self.defaults();
+        let Some(entry) = self.records.slot_mut(slot) else {
+            return false;
+        };
+        let meta = entry.meta.get_or_insert_with(|| Box::new(defaults));
+        let governance = meta.governance.get_or_insert_with(Box::default);
+        governance.credit = Some(credit);
+        true
+    }
+
+    /// Stamps a claimed Flow with its credit in place by `(partition, id)`
+    /// during `CLAIM_CREDITED` / `RECLAIM_CREDITED` replay.
+    pub(super) fn stamp_credit_in_place(
+        &mut self,
+        partition: &Partition,
+        id: &[u8],
+        credit: Credit,
+    ) -> bool {
+        let defaults = self.defaults();
+        let Some((_, _, entry)) = self.records.hot_slot_kv_mut_ref(partition, id) else {
+            return false;
+        };
+        let meta = entry.meta.get_or_insert_with(|| Box::new(defaults));
+        let governance = meta.governance.get_or_insert_with(Box::default);
+        governance.credit = Some(credit);
+        true
+    }
+
+    /// Whether `flow_type`'s installed policy configures `indexed_attributes`
+    /// (requiring the full `stamp_credit` + `Logged::Put` path to refresh
+    /// `meta.indexed_attributes`).
+    pub(super) fn has_indexed_attr_policy(&self, flow_type: &[u8]) -> bool {
+        self.policy(flow_type).is_some_and(|installed| {
+            installed
+                .policy
+                .indexed_attributes
+                .as_ref()
+                .is_some_and(|names| !names.is_empty())
+        })
     }
 
     /// Stamps a claimed Flow with its credit; the claim is then logged as

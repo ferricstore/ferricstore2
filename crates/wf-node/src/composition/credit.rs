@@ -4,24 +4,20 @@
 //! A governed claim first spends one credit per Flow it may take from the
 //! limit's lease (on the shard the limit's scope routes to), then claims
 //! with those credits, each claimed Flow stamped with one, and releases the
-//! credits no Flow took. When no credit can be spent the claim answers
-//! with no Flows if none could be claimed, and with the refusal otherwise.
-//! An approximate limit spends through a node-local cache: a miss spends a
-//! chunk (four times the claim, at most 1000) and keeps what the claim did
-//! not use for the next claims, falling back to spending the claim's own
-//! amount. Every step runs asynchronously via shard callbacks so concurrent
-//! governed claims proceed in parallel without blocking the schedule thread.
+//! credits no Flow took. Internal spend, lease, and multi-shard release
+//! operations bypass `Term::Map` view construction and hit the shard's cached
+//! in-memory `limit::Owner` directly.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
-use wf_application::commands::flow::governance::Command as GovernanceCommand;
 use wf_application::commands::flow::governance::limit::{self, Configuration, Fields, Op};
-use wf_application::commands::flow::{FlowCommand, Term};
-use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition, Reply, ServiceError};
+use wf_application::commands::queue::{
+    ClaimFlows, ClaimedFlow, PackedClaimedFlows, Partition, Reply, ServiceError,
+};
 
 use crate::supervision::shard::state::credit::CreditPool;
-use crate::supervision::shard::{Done, Releases, Request};
+use crate::supervision::shard::{Done, LimitOp, Releases, Request};
 
 use super::claim;
 use super::router::Router;
@@ -49,6 +45,49 @@ pub(crate) use cache::Cache;
 pub(crate) use renew::renew_first;
 
 pub(super) const MAX_CHUNK: u64 = 1_000;
+
+/// Typed `FLOW.LIMIT.SPEND` reply produced directly on the limit-owner shard.
+pub(super) type SpendReply = limit::SpendFast;
+
+/// Reply sink for a governed claim: keeps packed claims packed end-to-end
+/// without unpacking into `Vec<ClaimedFlow>`.
+pub(super) enum ClaimReply {
+    Unpacked(Reply<Vec<ClaimedFlow>>),
+    Packed(Reply<PackedClaimedFlows>),
+}
+
+impl ClaimReply {
+    pub(super) fn empty(self) {
+        match self {
+            Self::Unpacked(reply) => reply(Ok(Vec::new())),
+            Self::Packed(reply) => reply(Ok(PackedClaimedFlows::new())),
+        }
+    }
+
+    pub(super) fn fail(self, error: ServiceError) {
+        match self {
+            Self::Unpacked(reply) => reply(Err(error)),
+            Self::Packed(reply) => reply(Err(error)),
+        }
+    }
+
+    pub(super) fn claim_ungoverned(self, router: &Arc<Router>, request: ClaimFlows) {
+        match self {
+            Self::Unpacked(reply) => claim::start(router, request, None, reply),
+            Self::Packed(reply) if request.records.is_none() => {
+                claim::start_packed(router, request, reply);
+            }
+            Self::Packed(reply) => claim::start(
+                router,
+                request,
+                None,
+                Box::new(move |result| {
+                    reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
+                }),
+            ),
+        }
+    }
+}
 
 /// How a claim is governed.
 pub(crate) struct Governed {
@@ -79,17 +118,35 @@ pub(super) fn wall_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn send_limit(router: &Router, scope: &[u8], command: limit::Command, done: Done<Term>) {
+pub(super) fn send_spend(
+    router: &Router,
+    scope: &[u8],
+    command: limit::Command,
+    done: Done<SpendReply>,
+) {
     let partition = Partition::parse(scope);
     router.send(
         router.route(&partition),
-        Request::Flow {
-            command: Box::new(FlowCommand::Governance(Box::new(GovernanceCommand::Limit(
-                command,
-            )))),
-            partition,
+        Request::Limit(LimitOp::Spend {
+            command: Box::new(command),
             done,
-        },
+        }),
+    );
+}
+
+pub(super) fn send_lease(
+    router: &Router,
+    scope: &[u8],
+    command: limit::Command,
+    done: Done<(u64, u64)>,
+) {
+    let partition = Partition::parse(scope);
+    router.send(
+        router.route(&partition),
+        Request::Limit(LimitOp::Lease {
+            command: Box::new(command),
+            done,
+        }),
     );
 }
 
@@ -145,19 +202,54 @@ pub(super) fn spend_command(
     )
 }
 
-/// Runs [`claim::start`] with `ids`, releases any credits no Flow took, and
-/// parks blocking empty claims via [`park::park_after_empty_claim`].
+fn finish_governed_claim<T>(
+    claimed: Result<T, ServiceError>,
+    is_empty: bool,
+    (release_pool, weak_router, scope, shard_id): (Arc<CreditPool>, Weak<Router>, Vec<u8>, u64),
+    parked_orig: Option<(park::EmptyPark, ClaimFlows, Option<Governed>)>,
+    repack: impl FnOnce(Reply<T>) -> ClaimReply,
+    reply_box: Reply<T>,
+) {
+    let left = release_pool.left();
+    if !left.is_empty()
+        && let Some(router) = weak_router.upgrade()
+    {
+        release(&router, (&scope, shard_id), &left, None);
+    }
+    if let Some((ctx, orig_request, explicit)) = parked_orig
+        && is_empty
+    {
+        let reply = repack(reply_box);
+        let Some(router) = weak_router.upgrade() else {
+            return reply.fail(ServiceError::Unavailable);
+        };
+        let task = park::ParkedGoverned {
+            router: weak_router,
+            cache: ctx.cache,
+            request: orig_request,
+            governed: explicit,
+            blocking: ctx.blocking,
+            reply,
+        };
+        return park::park_after_empty_claim(&router, task, ctx.arrival_epoch);
+    }
+    reply_box(claimed);
+}
+
+/// Runs a governed claim with `ids` (staying packed when `reply` is
+/// [`ClaimReply::Packed`] and `request.records.is_none()`), releases any
+/// credits no Flow took, and parks blocking empty claims via
+/// [`park::park_after_empty_claim`].
 fn claim_with_credits(
     router: &Arc<Router>,
     mut request: ClaimFlows,
     governed: Governed,
     ids: Vec<Vec<u8>>,
     park_ctx: Option<park::EmptyPark>,
-    reply: Reply<Vec<ClaimedFlow>>,
+    reply: ClaimReply,
 ) {
     let scope = governed.scope.clone();
     let shard_id = governed.shard_id;
-    let release_now = request.now_ms;
     let parked_orig = park_ctx.map(|ctx| {
         let explicit = request.governance.given.then_some(governed);
         (ctx, request.clone(), explicit)
@@ -165,160 +257,144 @@ fn claim_with_credits(
     request.limit = request.limit.min(ids.len());
     request.block_ms = None;
     let pool = Arc::new(CreditPool::new(scope.clone(), shard_id, ids));
-    let release_pool = Arc::clone(&pool);
-    let weak_router = Arc::downgrade(router);
+    let ctx = (Arc::clone(&pool), Arc::downgrade(router), scope, shard_id);
+    let unpacked_reply: Reply<Vec<ClaimedFlow>> = match reply {
+        ClaimReply::Packed(reply) if request.records.is_none() => {
+            return claim::start_packed_with_credits(
+                router,
+                request,
+                Some(pool),
+                Box::new(move |claimed| {
+                    let is_empty = matches!(&claimed, Ok(flows) if flows.is_empty());
+                    finish_governed_claim(
+                        claimed,
+                        is_empty,
+                        ctx,
+                        parked_orig,
+                        ClaimReply::Packed,
+                        reply,
+                    );
+                }),
+            );
+        }
+        ClaimReply::Packed(reply) => Box::new(move |result| {
+            reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
+        }),
+        ClaimReply::Unpacked(reply) => reply,
+    };
     claim::start(
         router,
         request,
         Some(pool),
         Box::new(move |claimed| {
-            let left = release_pool.left();
-            if !left.is_empty()
-                && let Some(router) = weak_router.upgrade()
-            {
-                release(&router, (&scope, shard_id), &left, release_now);
-            }
-            if let Some((ctx, orig_request, explicit)) = parked_orig
-                && matches!(&claimed, Ok(flows) if flows.is_empty())
-            {
-                let Some(router) = weak_router.upgrade() else {
-                    return reply(Err(ServiceError::Unavailable));
-                };
-                let task = park::ParkedGoverned {
-                    router: weak_router,
-                    cache: ctx.cache,
-                    request: orig_request,
-                    governed: explicit,
-                    blocking: ctx.blocking,
-                    reply,
-                };
-                return park::park_after_empty_claim(&router, task, ctx.arrival_epoch);
-            }
-            reply(claimed);
+            let is_empty = matches!(&claimed, Ok(flows) if flows.is_empty());
+            finish_governed_claim(
+                claimed,
+                is_empty,
+                ctx,
+                parked_orig,
+                ClaimReply::Unpacked,
+                unpacked_reply,
+            );
         }),
     );
 }
 
-/// Decoded `FLOW.LIMIT.SPEND` reply: reservation ids, lease expiry, remaining
-/// shard lease credits, and global owner free credits.
-pub(super) struct SpendReply {
-    pub(super) ids: Vec<Vec<u8>>,
-    pub(super) expires: u64,
-    pub(super) lease_available: u64,
-    pub(super) owner_free: u64,
-}
-
-fn term_u64(term: Option<&Term>) -> u64 {
-    match term {
-        Some(Term::Int(value)) => u64::try_from(*value).unwrap_or(0),
-        _ => 0,
+/// Releases credits across one or more `shard_id`s of `scope` in a single
+/// shard request (and single WAL record), waking matching credit waiters once
+/// durable.
+pub(super) fn release_batches(
+    router: &Arc<Router>,
+    scope: &[u8],
+    batches: Vec<(u64, Vec<Vec<u8>>)>,
+) {
+    if batches.is_empty() {
+        return;
     }
+    let notify_counts: Vec<(u64, usize)> = batches
+        .iter()
+        .map(|(shard_id, ids)| (*shard_id, ids.len()))
+        .collect();
+    let partition = Partition::parse(scope);
+    let weak_router = Arc::downgrade(router);
+    let notify_scope = scope.to_vec();
+    router.send(
+        router.route(&partition),
+        Request::Limit(LimitOp::ReleaseBatch {
+            scope: scope.to_vec(),
+            batches,
+            done: Box::new(move |result| {
+                if let Ok(free) = result
+                    && let Some(router) = weak_router.upgrade()
+                {
+                    let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
+                    for (shard_id, count) in notify_counts {
+                        router.running.credit_waiters.released(
+                            Some(&router.waiters),
+                            &notify_scope,
+                            shard_id,
+                            count,
+                            free_usize,
+                        );
+                    }
+                }
+            }),
+        }),
+    );
 }
 
-/// Reads `lease.available` from a `FLOW.LIMIT.LEASE` or `FLOW.LIMIT.SPEND` reply.
-pub(super) fn parse_lease_available(reply: &Term) -> u64 {
-    term_u64(
-        reply
-            .get(b"lease")
-            .and_then(|lease| lease.get(b"available")),
-    )
-}
-
-/// Decodes a `FLOW.LIMIT.SPEND` reply into reservation ids, lease expiry, and
-/// remaining capacity hints.
-pub(super) fn parse_spend(reply: Result<Term, ServiceError>) -> Result<SpendReply, ServiceError> {
-    let reply = reply?;
-    let ids = match reply.get(b"reservation_ids") {
-        Some(Term::List(ids)) => ids
-            .iter()
-            .filter_map(|id| match id {
-                Term::Bin(id) => Some(id.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let lease = reply.get(b"lease");
-    let expires = term_u64(lease.and_then(|entry| entry.get(b"expires_at_ms")));
-    let lease_available = term_u64(lease.and_then(|entry| entry.get(b"available")));
-    let owner_free = term_u64(reply.get(b"owner").and_then(|owner| owner.get(b"free")));
-    Ok(SpendReply {
-        ids,
-        expires,
-        lease_available,
-        owner_free,
-    })
-}
-
-fn owner_free(reply: &Term) -> usize {
-    match reply.get(b"free") {
-        Some(Term::Int(free)) => usize::try_from(*free).unwrap_or(0),
-        _ => 0,
-    }
-}
-
-/// Releases credits on the limit's lease and wakes matching credit waiters
-/// once each release batch completes durably.
+/// Releases credits on one shard lease of `scope` and wakes matching credit
+/// waiters once durable.
 pub(super) fn release(
     router: &Arc<Router>,
     (scope, shard_id): (&[u8], u64),
     ids: &[Vec<u8>],
-    now: Option<u64>,
+    _now: Option<u64>,
 ) {
-    for batch in ids.chunks(usize::try_from(MAX_CHUNK).unwrap_or(1)) {
-        let count = batch.len();
-        let fields = Fields {
-            amount: u64::try_from(count).unwrap_or(0),
-            now_ms: now,
-            ids: batch.to_vec(),
-            ..Fields::default()
-        };
-        let command = limit::Command::internal(
-            Op::Release,
-            scope.to_vec(),
-            shard_id,
-            fields,
-            Configuration::default(),
-        );
-        let weak_router = Arc::downgrade(router);
-        let notify_scope = scope.to_vec();
-        send_limit(
-            router,
-            scope,
-            command,
-            Box::new(move |result| {
-                if let Ok(owner_view) = result
-                    && let Some(router) = weak_router.upgrade()
-                {
-                    let free = owner_free(&owner_view);
-                    router.running.credit_waiters.released(
-                        Some(&router.waiters),
-                        &notify_scope,
-                        shard_id,
-                        count,
-                        free,
-                    );
-                }
-            }),
-        );
+    let chunk_size = usize::try_from(MAX_CHUNK).unwrap_or(1);
+    for batch in ids.chunks(chunk_size) {
+        release_batches(router, scope, vec![(shard_id, batch.to_vec())]);
     }
 }
 
-/// The shards' credit releaser, routing through the router once it exists.
+fn push_chunked_batches(
+    batches: &mut Vec<(u64, Vec<Vec<u8>>)>,
+    shard_id: u64,
+    ids: Vec<Vec<u8>>,
+    chunk_size: usize,
+) {
+    if ids.len() <= chunk_size {
+        batches.push((shard_id, ids));
+        return;
+    }
+    for chunk in ids.chunks(chunk_size) {
+        batches.push((shard_id, chunk.to_vec()));
+    }
+}
+
+/// The shards' credit releaser, grouping all credits of a scope across shard
+/// leases into one batched release per scope.
 pub(crate) fn releaser(router: Arc<OnceLock<Weak<Router>>>) -> Releases {
     Arc::new(move |credits| {
         let Some(router) = router.get().and_then(Weak::upgrade) else {
             return;
         };
-        let mut grouped: HashMap<(Vec<u8>, u64), Vec<Vec<u8>>> = HashMap::new();
+        let mut by_scope: HashMap<Vec<u8>, HashMap<u64, Vec<Vec<u8>>>> = HashMap::new();
         for credit in credits {
-            grouped
-                .entry((credit.scope, credit.shard_id))
+            by_scope
+                .entry(credit.scope)
+                .or_default()
+                .entry(credit.shard_id)
                 .or_default()
                 .push(credit.reservation_id);
         }
-        for ((scope, shard_id), ids) in grouped {
-            release(&router, (&scope, shard_id), &ids, None);
+        let chunk_size = usize::try_from(MAX_CHUNK).unwrap_or(1);
+        for (scope, shards) in by_scope {
+            let mut batches = Vec::with_capacity(shards.len());
+            for (shard_id, ids) in shards {
+                push_chunked_batches(&mut batches, shard_id, ids, chunk_size);
+            }
+            release_batches(&router, &scope, batches);
         }
     })
 }

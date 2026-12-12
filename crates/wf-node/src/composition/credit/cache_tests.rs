@@ -13,7 +13,7 @@ mod suite {
     use super::super::claim_run::GovernedRun;
     use super::super::park::{Blocking, ParkedGoverned};
     use super::super::waiters::{CreditWaiters, ParkOutcome};
-    use super::super::{AutoLease, Cache, Governed, SpendReply};
+    use super::super::{AutoLease, Cache, ClaimReply, Governed, SpendReply};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     type ClaimBatch = Result<Vec<ClaimedFlow>, ServiceError>;
@@ -48,9 +48,9 @@ mod suite {
             unit_request(limit, None),
             governed,
             1_000,
-            Box::new(move |result| {
+            ClaimReply::Unpacked(Box::new(move |result| {
                 let _sent = tx.send(result);
-            }),
+            })),
         );
         (run, rx)
     }
@@ -66,9 +66,9 @@ mod suite {
             request: unit_request(1, cancellation),
             governed: None,
             blocking: Blocking::Forever,
-            reply: Box::new(move |result| {
+            reply: ClaimReply::Unpacked(Box::new(move |result| {
                 let _sent = tx.send(result);
-            }),
+            })),
         };
         (task, rx)
     }

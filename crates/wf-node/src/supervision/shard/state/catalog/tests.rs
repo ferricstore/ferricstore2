@@ -180,7 +180,7 @@ fn compacting_a_burst_relocates_live_queue_slots_without_stale_ids() -> TestResu
         governance: wf_application::commands::queue::ClaimGovernance::default(),
     };
     let mut log = RoundLog::default();
-    let claimed = shard.claim_packed(100, &request, 10, None, &mut log);
+    let claimed = shard.claim_packed(100, &request, (10, None), None, &mut log);
     assert_eq!(claimed.len(), 10);
     // Verify per-bucket leased counter matches `FLOW.INFO` while 10 Flows are
     // leased in `partition` and drops back to 0 once they complete.

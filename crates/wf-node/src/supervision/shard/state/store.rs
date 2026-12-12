@@ -4,8 +4,8 @@
 mod direct;
 
 pub(super) use direct::{
-    CancelArgs, ClaimArgs, ClaimSlotArgs, CompleteArgs, CreateArgs, DirectAttempt, ExtendLeaseArgs,
-    FailArgs, NonTerminalMove, RetryArgs, StepContinueArgs, TransitionArgs,
+    CancelArgs, ClaimSlotArgs, CompleteArgs, CreateArgs, DirectAttempt, ExtendLeaseArgs, FailArgs,
+    NonTerminalMove, RetryArgs, StepContinueArgs, TransitionArgs,
 };
 
 use wf_application::commands::flow::history::{self, HistoryEvent};

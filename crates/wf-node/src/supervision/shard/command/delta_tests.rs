@@ -14,6 +14,12 @@ fn route_16(partition: &Partition) -> usize {
 fn sample_deltas() -> Vec<DeltaLogged> {
     let auto = Partition::Auto(7);
     let named = Partition::parse(b"tenant-delta");
+    let mut deltas = sample_lifecycle_deltas(&auto, &named);
+    deltas.extend(sample_signal_and_credit_deltas(auto, named));
+    deltas
+}
+
+fn sample_lifecycle_deltas(auto: &Partition, named: &Partition) -> Vec<DeltaLogged> {
     vec![
         DeltaLogged::ExtendLease {
             now: 1001,
@@ -79,9 +85,14 @@ fn sample_deltas() -> Vec<DeltaLogged> {
             lease_ms: 45_000,
             worker: Some(b"w1".to_vec()),
         },
+    ]
+}
+
+fn sample_signal_and_credit_deltas(auto: Partition, named: Partition) -> Vec<DeltaLogged> {
+    vec![
         DeltaLogged::Signal {
             now: 1008,
-            partition: auto,
+            partition: auto.clone(),
             id: b"f-sig".to_vec(),
             signal: b"ping".to_vec(),
             transition_to: None,
@@ -89,11 +100,37 @@ fn sample_deltas() -> Vec<DeltaLogged> {
         },
         DeltaLogged::Signal {
             now: 1009,
-            partition: named,
+            partition: named.clone(),
             id: b"f-sig2".to_vec(),
             signal: b"advance".to_vec(),
             transition_to: Some(b"ready".to_vec()),
             run_at: Some(2000),
+        },
+        DeltaLogged::ClaimCredited {
+            now: 1010,
+            partition: auto,
+            id: b"f-cc1".to_vec(),
+            expected_state: b"queued".to_vec(),
+            worker: b"w1".to_vec(),
+            token: b"w1:1010:1".to_vec(),
+            lease_ms: 30_000,
+            reclaim: false,
+            scope: b"flow-running:jobs".to_vec(),
+            shard_id: 3,
+            reservation_id: b"res-1".to_vec(),
+        },
+        DeltaLogged::ClaimCredited {
+            now: 1011,
+            partition: named,
+            id: b"f-cc2".to_vec(),
+            expected_state: b"running".to_vec(),
+            worker: b"w2".to_vec(),
+            token: b"w2:1011:2".to_vec(),
+            lease_ms: 45_000,
+            reclaim: true,
+            scope: b"flow-running:jobs".to_vec(),
+            shard_id: 7,
+            reservation_id: b"res-2".to_vec(),
         },
     ]
 }
@@ -253,6 +290,14 @@ fn push_delta_raw(round: &mut RoundLog, delta: &DeltaLogged) {
             (from, to, token),
             (*fence, *lease_ms, worker.as_deref()),
         ),
+        DeltaLogged::Signal { .. } | DeltaLogged::ClaimCredited { .. } => {
+            push_signal_or_credit_raw(round, delta);
+        }
+    }
+}
+
+fn push_signal_or_credit_raw(round: &mut RoundLog, delta: &DeltaLogged) {
+    match delta {
         DeltaLogged::Signal {
             now,
             partition,
@@ -268,6 +313,27 @@ fn push_delta_raw(round: &mut RoundLog, delta: &DeltaLogged) {
             transition_to.as_deref(),
             *run_at,
         ),
+        DeltaLogged::ClaimCredited {
+            now,
+            partition,
+            id,
+            expected_state,
+            worker,
+            token,
+            lease_ms,
+            reclaim,
+            scope,
+            shard_id,
+            reservation_id,
+        } => round.push_claim_credited_raw(
+            *now,
+            partition,
+            id,
+            (expected_state, worker, token),
+            (*lease_ms, *reclaim),
+            (scope, *shard_id, reservation_id),
+        ),
+        _ => {}
     }
 }
 

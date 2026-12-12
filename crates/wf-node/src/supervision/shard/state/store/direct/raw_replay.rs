@@ -1,5 +1,6 @@
 //! Zero-allocation raw WAL record replay dispatcher for replicated followers.
 
+use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
 use wf_domain::workflow::Outcome;
 
@@ -100,8 +101,54 @@ impl ShardState {
                 },
                 None,
             ),
+            other @ BorrowedRecord::ClaimCredited { .. } => self.apply_claim_credited_raw(other),
             other => self.apply_borrowed_delta(other),
         }
+    }
+
+    fn apply_claim_credited_raw(
+        &mut self,
+        borrowed: BorrowedRecord<'_>,
+    ) -> Result<Outcome, ServiceError> {
+        let BorrowedRecord::ClaimCredited {
+            now,
+            partition,
+            id,
+            expected_state,
+            worker,
+            token,
+            lease_ms,
+            reclaim,
+            scope,
+            shard_id,
+            reservation_id,
+        } = borrowed
+        else {
+            return Err(ServiceError::Unavailable);
+        };
+        let outcome = self.apply_claim_direct(ClaimArgs {
+            slot: None,
+            now,
+            partition: &partition,
+            id,
+            expected_state,
+            worker,
+            token,
+            lease_ms,
+            reclaim,
+        })?;
+        if outcome == Outcome::Changed {
+            let _ = self.stamp_credit_in_place(
+                &partition,
+                id,
+                Credit {
+                    scope: scope.to_vec(),
+                    shard_id,
+                    reservation_id: reservation_id.to_vec(),
+                },
+            );
+        }
+        Ok(outcome)
     }
 
     fn apply_borrowed_delta(

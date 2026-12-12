@@ -11,16 +11,42 @@ use wf_application::commands::queue::{
 use super::super::QueueNode;
 use super::super::claim;
 use super::super::router::Router;
-use super::{Governed, claim_run, running, wall_ms};
+use super::{ClaimReply, Governed, claim_run, running, wall_ms};
 
-fn pack_reply(reply: Reply<PackedClaimedFlows>) -> Reply<Vec<ClaimedFlow>> {
-    Box::new(move |result| {
-        reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
-    })
+fn start_explicit(
+    router: &Arc<Router>,
+    cache: &super::Cache,
+    request: ClaimFlows,
+    reply: ClaimReply,
+) {
+    let shards = router.shards.len();
+    let governed = match (&request.governance.scope, request.governance.shard) {
+        (Some(scope), Some(shard)) if usize::try_from(shard).is_ok_and(|shard| shard < shards) => {
+            Governed {
+                scope: scope.clone(),
+                shard_id: u64::try_from(shard).unwrap_or(0),
+                strict: false,
+                auto: None,
+            }
+        }
+        (Some(_), Some(_)) => {
+            return reply.fail(ServiceError::rejected(
+                "ERR flow governance_shard_id is outside the instance shard range".to_owned(),
+            ));
+        }
+        _ => {
+            return reply.fail(ServiceError::rejected(
+                "ERR flow governance_limit_scope and governance_shard_id must be provided together"
+                    .to_owned(),
+            ));
+        }
+    };
+    claim_run::start(router, request, governed, cache, wall_ms(), reply);
 }
 
 /// Runs a governed or record-returning claim using `router` and `cache`
-/// without needing a reference to `QueueNode`.
+/// without needing a reference to `QueueNode`, staying packed end-to-end when
+/// `request.records` is absent.
 pub(in crate::composition) fn governed_claim_packed_with(
     router: &Arc<Router>,
     cache: &super::Cache,
@@ -36,14 +62,14 @@ pub(in crate::composition) fn governed_claim_packed_with(
                     governed,
                     cache,
                     wall_ms(),
-                    pack_reply(reply),
+                    ClaimReply::Packed(reply),
                 );
             }
             None if request.records.is_none() => claim::start_packed(router, request, reply),
-            None => claim::start(router, request, None, pack_reply(reply)),
+            None => ClaimReply::Packed(reply).claim_ungoverned(router, request),
         };
     }
-    governed_claim_with(router, cache, request, pack_reply(reply));
+    start_explicit(router, cache, request, ClaimReply::Packed(reply));
 }
 
 fn governed_claim_with(
@@ -52,41 +78,26 @@ fn governed_claim_with(
     request: ClaimFlows,
     reply: Reply<Vec<ClaimedFlow>>,
 ) {
-    let shards = router.shards.len();
     if !request.governance.given {
-        return match running::governed(&router.running, &request, shards) {
-            Some(governed) => claim_run::start(router, request, governed, cache, wall_ms(), reply),
+        return match running::governed(&router.running, &request, router.shards.len()) {
+            Some(governed) => claim_run::start(
+                router,
+                request,
+                governed,
+                cache,
+                wall_ms(),
+                ClaimReply::Unpacked(reply),
+            ),
             None => claim::start(router, request, None, reply),
         };
     }
-    let governed = match (&request.governance.scope, request.governance.shard) {
-        (Some(scope), Some(shard)) if usize::try_from(shard).is_ok_and(|shard| shard < shards) => {
-            Governed {
-                scope: scope.clone(),
-                shard_id: u64::try_from(shard).unwrap_or(0),
-                strict: false,
-                auto: None,
-            }
-        }
-        (Some(_), Some(_)) => {
-            return reply(Err(ServiceError::rejected(
-                "ERR flow governance_shard_id is outside the instance shard range".to_owned(),
-            )));
-        }
-        _ => {
-            return reply(Err(ServiceError::rejected(
-                "ERR flow governance_limit_scope and governance_shard_id must be provided together"
-                    .to_owned(),
-            )));
-        }
-    };
-    claim_run::start(router, request, governed, cache, wall_ms(), reply);
+    start_explicit(router, cache, request, ClaimReply::Unpacked(reply));
 }
 
 impl QueueNode {
     /// Runs an ungoverned packed claim directly through [`claim::start_packed`]
-    /// when `records` is absent, falling back to [`Self::governed_claim`] when
-    /// governance or record terms are needed.
+    /// when `records` is absent, or runs a governed packed claim end-to-end
+    /// through [`claim_run::start`].
     pub(in crate::composition) fn governed_claim_packed(
         &self,
         router: &Arc<Router>,

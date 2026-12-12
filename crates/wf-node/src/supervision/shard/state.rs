@@ -62,12 +62,15 @@ use std::sync::Arc;
 
 use cold::names::{Names, Partitions};
 use events::History;
-use wf_application::commands::flow::{governance::Kind, policy::Installed, record::FlowMeta};
+use wf_application::commands::flow::{
+    governance::{Kind, limit},
+    policy::Installed,
+    record::FlowMeta,
+};
 use wf_application::commands::queue::{MAX_FLOW_ID_BYTES, Partition, ServiceError};
-use wf_domain::workflow::{Outcome, WorkflowRecord};
+use wf_domain::workflow::WorkflowRecord;
 
 use super::command::Logged;
-use super::image;
 
 /// The physical state of leased records.
 const RUNNING: &[u8] = b"running";
@@ -125,6 +128,9 @@ pub(crate) struct ShardState {
     held: value::Held,
     /// Governance records by kind and name, stored (ADR-014 step 15).
     governance: BTreeMap<(Kind, Vec<u8>), Vec<u8>>,
+    /// Parsed in-memory cache of [`Kind::Limit`] owners by scope, eliminating
+    /// per-op decode/clone churn; invalidated on restore/removal.
+    limit_owners: Map<Vec<u8>, limit::Owner>,
     /// The node-wide view of the users and active flag, on shard 0 (ADR-030).
     users: Option<Arc<wf_application::authorization::Users>>,
     /// Credits of Flows that left `running`, to release (ADR-014 step 15).
@@ -195,6 +201,7 @@ impl ShardState {
             shared: Map::default(),
             held: value::Held::default(),
             governance: BTreeMap::new(),
+            limit_owners: Map::default(),
             users: None,
             credit_releases: Vec::new(),
             schedule_wakes: Vec::new(),
@@ -251,144 +258,5 @@ impl ShardState {
     /// Leased running records, reclaimable once their lease expires.
     pub(crate) const fn leased(&self) -> u64 {
         self.leased
-    }
-
-    /// Applies a change that stores state as logged instead of deciding it:
-    /// a sweep, a marker, a shared value or an after-image. `None` for a
-    /// change the reducer decides.
-    fn apply_stored(&mut self, logged: &Logged) -> Option<Result<Outcome, ServiceError>> {
-        Some(match logged {
-            Logged::Expire { keys, .. } => Ok(self.expire(keys)),
-            Logged::Shared {
-                partition,
-                reference,
-                bytes,
-                expires_at,
-            } => {
-                self.store_shared(
-                    partition.clone(),
-                    reference.clone(),
-                    bytes.clone(),
-                    *expires_at,
-                );
-                Ok(Outcome::Changed)
-            }
-            Logged::Put { image: bytes, .. } => match image::decode_one_with(
-                bytes,
-                Some(&|key, slot| self.current_value(key, slot)),
-            ) {
-                Some(restored) => {
-                    // An after-image carries the events its change appended
-                    // and the value versions it kept.
-                    self.put_logged(
-                        flow_key(restored.partition, restored.id),
-                        (
-                            restored.record,
-                            restored.priority,
-                            restored.meta.map(Box::new),
-                        ),
-                        &restored.history.unwrap_or_default(),
-                    );
-                    Ok(Outcome::Changed)
-                }
-                None => Err(ServiceError::Unavailable),
-            },
-            Logged::Policy {
-                flow_type,
-                generation,
-                policy,
-            } => self
-                .restore_policy(flow_type, *generation, policy)
-                .map(|()| Outcome::Changed),
-            Logged::Governance {
-                kind, name, value, ..
-            } => self.restore_governance(*kind, name, value.clone()),
-            // A marker changes no record; replay handles it before apply.
-            Logged::Marker { .. } => Ok(Outcome::NotEligible),
-            Logged::Group(changes) => changes
-                .iter()
-                .map(|change| self.apply(change))
-                .find(Result::is_err)
-                .unwrap_or(Ok(Outcome::Changed)),
-            Logged::Raw(bytes) => match Logged::decode(bytes) {
-                Some(decoded) => self.apply(&decoded),
-                None => Err(ServiceError::Unavailable),
-            },
-            Logged::Create { .. }
-            | Logged::Claim { .. }
-            | Logged::Complete { .. }
-            | Logged::Delta(_) => return None,
-        })
-    }
-
-    /// Applies one change through the reducer and stores its write.
-    pub(crate) fn apply(&mut self, logged: &Logged) -> Result<Outcome, ServiceError> {
-        if let Some(applied) = self.apply_stored(logged) {
-            return applied;
-        }
-        match logged {
-            Logged::Create {
-                now,
-                partition,
-                id,
-                flow_type,
-                state,
-                run_at,
-                payload,
-                priority,
-            } => self.apply_create_direct(
-                store::CreateArgs {
-                    now: *now,
-                    partition: partition.clone(),
-                    id: id.clone(),
-                    flow_type,
-                    state,
-                    run_at: *run_at,
-                    payload: payload.clone(),
-                    priority: *priority,
-                },
-                None,
-            ),
-            Logged::Claim {
-                now,
-                partition,
-                id,
-                expected_state,
-                worker,
-                token,
-                lease_ms,
-                reclaim,
-            } => self.apply_claim_direct(store::ClaimArgs {
-                slot: None,
-                now: *now,
-                partition,
-                id,
-                expected_state,
-                worker,
-                token,
-                lease_ms: *lease_ms,
-                reclaim: *reclaim,
-            }),
-            Logged::Complete {
-                now,
-                partition,
-                id,
-                token,
-                fence,
-                result,
-            } => self.apply_complete_direct(
-                store::CompleteArgs {
-                    now: *now,
-                    partition,
-                    id,
-                    token,
-                    fence: *fence,
-                    result: result.clone(),
-                },
-                None,
-            ),
-            Logged::Delta(delta) => self.apply_delta(delta),
-            _ => Ok(Outcome::NotEligible),
-        }
     }
 }

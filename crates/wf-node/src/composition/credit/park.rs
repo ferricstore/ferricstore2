@@ -3,17 +3,14 @@
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, Partition, Reply, ServiceError,
-};
+use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition, ServiceError};
 
 use crate::supervision::waiters::{Parked, Waiters, Wake};
 
-use super::super::claim;
 use super::super::router::Router;
 use super::empty::{self, EmptyOutcome};
 use super::waiters::ParkOutcome;
-use super::{Cache, Governed, claim_run, running, wall_ms};
+use super::{Cache, ClaimReply, Governed, claim_run, running, wall_ms};
 
 /// Backup retry delay for credit-exhausted claims (covers lease-TTL expiry,
 /// cross-shard reclaim, and external `FLOW.LIMIT.RELEASE` commands). Unit
@@ -78,7 +75,7 @@ pub(super) struct ParkedGoverned {
     pub(super) request: ClaimFlows,
     pub(super) governed: Option<Governed>,
     pub(super) blocking: Blocking,
-    pub(super) reply: Reply<Vec<ClaimedFlow>>,
+    pub(super) reply: ClaimReply,
 }
 
 impl ParkedGoverned {
@@ -93,20 +90,20 @@ impl ParkedGoverned {
             return self.resume_with(wake, false);
         }
         let Some(router) = self.router.upgrade() else {
-            return (self.reply)(Err(ServiceError::Unavailable));
+            return self.reply.fail(ServiceError::Unavailable);
         };
         if let Err(error) = router.serving() {
-            return (self.reply)(Err(error));
+            return self.reply.fail(error);
         }
         if self.blocking.is_expired(Instant::now()) || is_cancelled(&self.request) {
-            return (self.reply)(Ok(Vec::new()));
+            return self.reply.empty();
         }
         if self.governed.is_none()
             && running::governed(&router.running, &self.request, router.shards.len()).is_none()
         {
             let mut request = self.request;
             request.block_ms = remaining_block_ms(self.blocking);
-            return claim::start(&router, request, None, self.reply);
+            return self.reply.claim_ungoverned(&router, request);
         }
         let next_epoch = router.waiters.epoch_for(&self.request.flow_type);
         if !has_holder_shards(&router, &self.request) {
@@ -120,7 +117,7 @@ impl ParkedGoverned {
             ServiceError::Unavailable,
             Box::new(move |outcome| {
                 let Some(router) = weak_router.upgrade() else {
-                    return (self.reply)(Err(ServiceError::Unavailable));
+                    return self.reply.fail(ServiceError::Unavailable);
                 };
                 match outcome {
                     EmptyOutcome::Empty { wait_ms } => {
@@ -144,13 +141,13 @@ impl ParkedGoverned {
         match wake {
             Wake::Retry => {
                 let Some(router) = router.upgrade() else {
-                    return reply(Err(ServiceError::Unavailable));
+                    return reply.fail(ServiceError::Unavailable);
                 };
                 if let Err(error) = router.serving() {
-                    return reply(Err(error));
+                    return reply.fail(error);
                 }
                 if blocking.is_expired(Instant::now()) || is_cancelled(&request) {
-                    return reply(Ok(Vec::new()));
+                    return reply.empty();
                 }
                 let resolved = match governed {
                     Some(explicit) => Some(explicit),
@@ -168,12 +165,12 @@ impl ParkedGoverned {
                     );
                 } else {
                     request.block_ms = remaining_block_ms(blocking);
-                    claim::start(&router, request, None, reply);
+                    reply.claim_ungoverned(&router, request);
                 }
             }
-            Wake::Expired | Wake::Cancelled => reply(Ok(Vec::new())),
-            Wake::Stopped => reply(Err(ServiceError::Unavailable)),
-            Wake::Full => reply(Err(ServiceError::TooManyWaiting)),
+            Wake::Expired | Wake::Cancelled => reply.empty(),
+            Wake::Stopped => reply.fail(ServiceError::Unavailable),
+            Wake::Full => reply.fail(ServiceError::TooManyWaiting),
         }
     }
 }
@@ -233,11 +230,11 @@ pub(super) fn park_empty(
     wait_ms: Option<u64>,
 ) {
     if let Err(error) = router.serving() {
-        return (task.reply)(Err(error));
+        return task.reply.fail(error);
     }
     let now = Instant::now();
     if task.blocking.is_expired(now) || is_cancelled(&task.request) {
-        return (task.reply)(Ok(Vec::new()));
+        return task.reply.empty();
     }
     let deadline = task.blocking.deadline();
     let due = wait_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
@@ -264,10 +261,10 @@ pub(super) fn park_exhausted(
     credit_epoch: Option<(u64, u64)>,
 ) {
     if let Err(error) = router.serving() {
-        return (task.reply)(Err(error));
+        return task.reply.fail(error);
     }
     if is_cancelled(&task.request) {
-        return (task.reply)(Ok(Vec::new()));
+        return task.reply.empty();
     }
     let flow_type = task.request.flow_type.clone();
     let cancellation = task.request.cancellation.clone();
@@ -328,7 +325,7 @@ pub(super) fn park_after_empty_claim(
         ServiceError::Unavailable,
         Box::new(move |outcome| {
             let Some(router) = weak_router.upgrade() else {
-                return (task.reply)(Err(ServiceError::Unavailable));
+                return task.reply.fail(ServiceError::Unavailable);
             };
             let wait_ms = match outcome {
                 EmptyOutcome::Empty { wait_ms } => wait_ms,
@@ -359,8 +356,8 @@ pub(super) fn on_spend_refusal(
             &request,
             error,
             Box::new(move |outcome| match outcome {
-                EmptyOutcome::Empty { .. } => reply(Ok(Vec::new())),
-                EmptyOutcome::NonEmpty(error) => reply(Err(error)),
+                EmptyOutcome::Empty { .. } => reply.empty(),
+                EmptyOutcome::NonEmpty(error) => reply.fail(error),
             }),
         );
     }
@@ -378,13 +375,13 @@ pub(super) fn on_spend_refusal(
         error,
         Box::new(move |outcome| {
             let Some(router) = weak_router.upgrade() else {
-                return (task.reply)(Err(ServiceError::Unavailable));
+                return task.reply.fail(ServiceError::Unavailable);
             };
             match outcome {
                 EmptyOutcome::Empty { wait_ms } => {
                     park_empty(&router, task, arrival_epoch, wait_ms);
                 }
-                EmptyOutcome::NonEmpty(error) => (task.reply)(Err(error)),
+                EmptyOutcome::NonEmpty(error) => task.reply.fail(error),
             }
         }),
     );

@@ -212,3 +212,169 @@ fn a_budget_holds_at_most_4096_active_reservations() -> Result<(), &'static str>
     );
     Ok(())
 }
+
+fn limit_test_cmd(
+    op: super::limit::Op,
+    scope: &[u8],
+    shard_id: u64,
+    fields: super::limit::Fields,
+    late: super::limit::Configuration,
+) -> super::limit::Command {
+    super::limit::Command::internal(op, scope.to_vec(), shard_id, fields, late)
+}
+
+fn check_owner_bytes(
+    ref_change: Option<Change>,
+    fast_owner: Option<&super::limit::Owner>,
+    changed: bool,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    if ref_change.is_some() != changed {
+        return Err("changed flag mismatch".into());
+    }
+    let Some(Change::Put(bytes)) = ref_change else {
+        return Ok(None);
+    };
+    let fast_bytes = fast_owner
+        .and_then(super::limit::Owner::encode)
+        .ok_or("encode failed")?;
+    if bytes != fast_bytes || super::limit::Owner::decode(&bytes).as_ref() != fast_owner {
+        return Err("encoded bytes or decoded owner mismatch".into());
+    }
+    Ok(Some(bytes))
+}
+
+fn verify_batched_release(
+    scope: &[u8],
+    mut ref_bytes: Option<Vec<u8>>,
+    fast_owner: &mut Option<super::limit::Owner>,
+    spent: [Vec<Vec<u8>>; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::limit::{Configuration, Fields, Op, Owner, release_many_in_memory};
+    let [spent_s0, spent_s1] = spent;
+    for (shard_id, ids) in [(0_u64, &spent_s0), (1, &spent_s1)] {
+        let fields = Fields {
+            ids: ids.clone(),
+            now_ms: Some(1_050),
+            ..Fields::default()
+        };
+        let rel = limit_test_cmd(
+            Op::Release,
+            scope,
+            shard_id,
+            fields,
+            Configuration::default(),
+        );
+        let (ref_reply, ref_change) = rel.decide(ref_bytes.as_deref(), 1_050);
+        ref_reply?;
+        if let Some(Change::Put(bytes)) = ref_change {
+            ref_bytes = Some(bytes);
+        }
+    }
+    let (free_after, changed) = release_many_in_memory(fast_owner, &[(0, spent_s0), (1, spent_s1)]);
+    if free_after? != 3 || !changed {
+        return Err("unexpected free_after or changed".into());
+    }
+    let fast_bytes = fast_owner
+        .as_ref()
+        .and_then(Owner::encode)
+        .ok_or("encode failed")?;
+    if Some(fast_bytes.as_slice()) != ref_bytes.as_deref() {
+        return Err("batched release bytes mismatch".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn limit_fast_paths_and_streaming_encode_match_reference_decide()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::limit::{
+        self, Configuration, Fields, Op, Owner, decide_lease_fast, decide_spend_fast,
+    };
+
+    let scope = b"flow-running:fast-check";
+    let cfg = Configuration {
+        limit: Some(12),
+        config_version: Some(3),
+        policy_version: limit::fingerprint(&Term::text("pv-fast")),
+    };
+    let mut ref_bytes: Option<Vec<u8>> = None;
+    let mut fast_owner: Option<Owner> = None;
+
+    for (shard_id, amount, now) in [(0_u64, 5_u64, 1_000_u64), (1, 4, 1_010)] {
+        let fields = Fields {
+            amount,
+            ttl_ms: Some(30_000),
+            now_ms: Some(now),
+            configuration: cfg.clone(),
+            ..Fields::default()
+        };
+        let cmd = limit_test_cmd(Op::Lease, scope, shard_id, fields, Configuration::default());
+        let (ref_reply, ref_change) = cmd.decide(ref_bytes.as_deref(), now);
+        let (fast_reply, changed) = decide_lease_fast(&mut fast_owner, &cmd, now);
+        let ref_term = ref_reply?;
+        let (avail, free) = fast_reply?;
+        assert_eq!(
+            ref_term.get(b"lease").and_then(|l| l.get(b"available")),
+            Some(&Term::Int(i64::try_from(avail)?))
+        );
+        assert_eq!(
+            ref_term.get(b"owner").and_then(|o| o.get(b"free")),
+            Some(&Term::Int(i64::try_from(free)?))
+        );
+        if let Some(bytes) = check_owner_bytes(ref_change, fast_owner.as_ref(), changed)? {
+            ref_bytes = Some(bytes);
+        }
+    }
+
+    let mut spent = [Vec::new(), Vec::new()];
+    for (idx, (shard_id, amount, now)) in [(0_u64, 3_u64, 1_020_u64), (1, 2, 1_030)]
+        .into_iter()
+        .enumerate()
+    {
+        let fields = Fields {
+            amount,
+            ttl_ms: Some(30_000),
+            now_ms: Some(now),
+            ..Fields::default()
+        };
+        let cmd = limit_test_cmd(Op::Spend, scope, shard_id, fields, cfg.clone());
+        let (ref_reply, ref_change) = cmd.decide(ref_bytes.as_deref(), now);
+        let (fast_reply, changed) = decide_spend_fast(&mut fast_owner, &cmd, now);
+        let ref_term = ref_reply?;
+        let fast = fast_reply?;
+        assert_eq!(fast.ids.len(), usize::try_from(amount)?);
+        assert_eq!(
+            ref_term.get(b"lease").and_then(|l| l.get(b"available")),
+            Some(&Term::Int(i64::try_from(fast.lease_available)?))
+        );
+        assert_eq!(
+            ref_term.get(b"owner").and_then(|o| o.get(b"free")),
+            Some(&Term::Int(i64::try_from(fast.owner_free)?))
+        );
+        if let Some(bytes) = check_owner_bytes(ref_change, fast_owner.as_ref(), changed)? {
+            ref_bytes = Some(bytes);
+        }
+        if let Some(slot) = spent.get_mut(idx) {
+            *slot = fast.ids;
+        }
+    }
+
+    let denied = limit_test_cmd(
+        Op::Spend,
+        scope,
+        1,
+        Fields {
+            amount: 5,
+            ttl_ms: Some(30_000),
+            now_ms: Some(1_040),
+            ..Fields::default()
+        },
+        cfg,
+    );
+    let (ref_denied, ref_ch) = denied.decide(ref_bytes.as_deref(), 1_040);
+    let (fast_denied, changed) = decide_spend_fast(&mut fast_owner, &denied, 1_040);
+    assert_eq!(ref_denied.err(), fast_denied.err());
+    assert_eq!(ref_ch.is_some(), changed);
+
+    verify_batched_release(scope, ref_bytes, &mut fast_owner, spent)
+}

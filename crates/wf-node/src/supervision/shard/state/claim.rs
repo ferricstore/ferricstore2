@@ -218,6 +218,7 @@ impl ShardState {
         let worker_arc: Arc<[u8]> = Arc::from(request.worker.as_slice());
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
+        let fast_credit = credits.is_some() && !self.has_indexed_attr_policy(&request.flow_type);
         let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
         let mut timed_out = 0_usize;
         for candidate in &candidates {
@@ -248,22 +249,13 @@ impl ShardState {
             ) else {
                 continue;
             };
-            let stamped = credits
-                .and_then(CreditPool::take)
-                .is_some_and(|credit| self.stamp_credit(&key, credit));
-            let change = if stamped {
-                self.after_image_events(&key, 1).ok()
-            } else {
-                command::encode_claim_raw(
-                    now,
-                    &key.0,
-                    &key.1,
-                    (expected_state, &request.worker, &lease_token),
-                    request.lease_ms,
-                    reclaim,
-                )
-                .map(Logged::Raw)
-            };
+            let change = self.stamp_and_encode_claim(
+                candidate.slot,
+                &key,
+                (now, expected_state, &request.worker, &lease_token),
+                (request.lease_ms, reclaim),
+                (credits.and_then(CreditPool::take), fast_credit),
+            );
             let record = request.records.as_ref().and_then(|include| {
                 let term = self.record_term(&key, include)?;
                 let payload_ref = self.payload_ref_for(&key, include);
@@ -282,5 +274,55 @@ impl ShardState {
         candidates.clear();
         self.claim_scratch = candidates;
         timed_out
+    }
+
+    fn stamp_and_encode_claim(
+        &mut self,
+        slot: super::records::SlotId,
+        key: &super::Key,
+        (now, expected_state, worker, token): (u64, &[u8], &[u8], &[u8]),
+        (lease_ms, reclaim): (u64, bool),
+        (credit, fast_credit): (Option<wf_application::commands::flow::effect::Credit>, bool),
+    ) -> Option<Logged> {
+        let Some(credit) = credit else {
+            return command::encode_claim_raw(
+                now,
+                &key.0,
+                &key.1,
+                (expected_state, worker, token),
+                lease_ms,
+                reclaim,
+            )
+            .map(Logged::Raw);
+        };
+        if fast_credit {
+            let (scope, shard_id, res_id) = (
+                credit.scope.clone(),
+                credit.shard_id,
+                credit.reservation_id.clone(),
+            );
+            if self.stamp_credit_slot(slot, credit) {
+                return command::encode_claim_credited_raw(
+                    now,
+                    &key.0,
+                    &key.1,
+                    (expected_state, worker, token),
+                    (lease_ms, reclaim),
+                    (&scope, shard_id, &res_id),
+                )
+                .map(Logged::Raw);
+            }
+        } else if self.stamp_credit(key, credit) {
+            return self.after_image_events(key, 1).ok();
+        }
+        command::encode_claim_raw(
+            now,
+            &key.0,
+            &key.1,
+            (expected_state, worker, token),
+            lease_ms,
+            reclaim,
+        )
+        .map(Logged::Raw)
     }
 }

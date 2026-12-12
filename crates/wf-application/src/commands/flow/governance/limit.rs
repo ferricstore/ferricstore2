@@ -18,7 +18,11 @@ mod decide;
 mod request;
 mod stored;
 
+pub use decide::{
+    SpendFast, decide_in_memory, decide_lease_fast, decide_spend_fast, release_many_in_memory,
+};
 pub use request::{Command, Configuration, Fields, List, Op, parse, parse_list};
+pub use stored::fingerprint;
 
 /// Most reservation ids one lease generation records.
 const MAX_RECORDED: u64 = 256 * 256;
@@ -85,24 +89,6 @@ impl Lease {
             recorded: 0,
         }
     }
-
-    /// The lease as Elixir replies with it.
-    #[must_use]
-    pub fn view(&self) -> Term {
-        map(vec![
-            ("shard_id", Term::int(self.shard_id)),
-            ("epoch", Term::int(self.epoch)),
-            ("expires_at_ms", Term::int(self.expires_at_ms)),
-            ("available", Term::int(self.available)),
-            ("in_use", Term::int(self.in_use)),
-            ("pending_reclaim", Term::int(self.pending_reclaim)),
-            ("drain_rate", Term::Float(0.0)),
-            (
-                "last_spend_at_ms",
-                Term::optional_int(self.last_spend_at_ms),
-            ),
-        ])
-    }
 }
 
 impl Owner {
@@ -126,31 +112,6 @@ impl Owner {
         }
     }
 
-    /// The owner as Elixir replies with it.
-    #[must_use]
-    pub fn view(&self) -> Term {
-        let hash = self
-            .policy_version
-            .map(|digest| Term::Bin(crate::routing::base64url_nopad(&digest).into_bytes()));
-        map(vec![
-            ("scope", Term::Bin(self.scope.clone())),
-            ("limit", Term::int(self.limit)),
-            ("free", Term::int(self.free)),
-            ("config_version", Term::int(self.config_version)),
-            ("epoch", Term::int(self.epoch)),
-            (
-                "leases",
-                Term::Map(
-                    self.leases
-                        .iter()
-                        .map(|(shard, lease)| (shard.to_string().into_bytes(), lease.view()))
-                        .collect(),
-                ),
-            ),
-            ("policy_version_hash", hash.unwrap_or(Term::Nil)),
-        ])
-    }
-
     fn exhausted(&self, requested: u64) -> FlowError {
         let mut message = b"Governance credits exhausted for ".to_vec();
         message.extend_from_slice(&self.scope);
@@ -169,8 +130,9 @@ impl Owner {
     }
 
     /// `rebalance_capacity/1`: drains available credits, lowest shard first,
-    /// when more are leased than the limit allows.
-    fn rebalance(&mut self) {
+    /// when more are leased than the limit allows. Returns `true` if any field
+    /// changed.
+    fn rebalance(&mut self) -> bool {
         let allocated = |leases: &BTreeMap<u64, Lease>| {
             leases.values().fold(0_u64, |sum, lease| {
                 sum.saturating_add(lease.available)
@@ -178,62 +140,79 @@ impl Owner {
             })
         };
         let mut excess = allocated(&self.leases).saturating_sub(self.limit);
+        let mut changed = false;
         for lease in self.leases.values_mut() {
             let drained = lease.available.min(excess);
-            lease.available = lease.available.saturating_sub(drained);
-            lease.pending_reclaim = lease.pending_reclaim.min(lease.available);
+            let next_available = lease.available.saturating_sub(drained);
+            let next_reclaim = lease.pending_reclaim.min(next_available);
+            if next_available != lease.available || next_reclaim != lease.pending_reclaim {
+                lease.available = next_available;
+                lease.pending_reclaim = next_reclaim;
+                changed = true;
+            }
             excess = excess.saturating_sub(drained);
         }
-        self.free = self.limit.saturating_sub(allocated(&self.leases));
+        let next_free = self.limit.saturating_sub(allocated(&self.leases));
+        if next_free != self.free {
+            self.free = next_free;
+            changed = true;
+        }
+        changed
     }
 
-    /// `reclaim_expired/2`.
-    pub(crate) fn reclaim(&mut self, now: u64) {
+    /// `reclaim_expired/2`. Returns `true` if any lease or capacity changed.
+    pub(crate) fn reclaim(&mut self, now: u64) -> bool {
+        let before = self.leases.len();
         self.leases.retain(|_, lease| lease.expires_at_ms > now);
-        self.rebalance();
+        let removed = self.leases.len() != before;
+        let rebalanced = self.rebalance();
+        removed || rebalanced
     }
 
-    /// `CreditLease.reconfigure/4`.
+    /// `CreditLease.reconfigure/4`. Returns `Ok(true)` if the owner changed.
     fn reconfigure(
         &mut self,
         limit: u64,
         version: u64,
         policy: Option<[u8; 32]>,
-    ) -> Result<(), FlowError> {
+    ) -> Result<bool, FlowError> {
         if version < self.config_version {
-            return Ok(());
+            return Ok(false);
         }
         let conflict = policy.is_some() && self.policy_version != policy;
         if version == self.config_version {
             return if limit != self.limit || conflict {
                 Err(rejected("ERR flow limit config_version conflict"))
             } else {
-                Ok(())
+                Ok(false)
             };
         }
         self.limit = limit;
         self.config_version = version;
         self.policy_version = policy;
-        self.rebalance();
-        Ok(())
+        let _ = self.rebalance();
+        Ok(true)
     }
 
     /// `CreditLease.grant/4`, after reclaiming expired leases. A refusal
-    /// marks credits on the other leases for reclaim.
-    fn grant(
+    /// marks credits on the other leases for reclaim. Returns `(result, changed)`.
+    fn grant_core(
         &mut self,
         shard: u64,
         requested: u64,
         (now, ttl): (u64, u64),
-    ) -> Result<Lease, FlowError> {
-        self.reclaim(now);
+    ) -> (Result<(u64, u64), FlowError>, bool) {
+        let mut changed = self.reclaim(now);
         let grant = requested.min(self.free);
         if grant == 0 {
-            self.mark_reclaim(shard, requested);
-            return Err(self.exhausted(requested));
+            changed |= self.mark_reclaim(shard, requested);
+            return (Err(self.exhausted(requested)), changed);
         }
         if !self.leases.contains_key(&shard) && self.epoch >= MAX_EXACT {
-            return Err(rejected("ERR flow limit lease generation exhausted"));
+            return (
+                Err(rejected("ERR flow limit lease generation exhausted")),
+                changed,
+            );
         }
         let next = self.epoch.saturating_add(1);
         let lease = self
@@ -243,14 +222,30 @@ impl Owner {
         lease.available = lease.available.saturating_add(grant);
         lease.expires_at_ms = lease.expires_at_ms.max(now.saturating_add(ttl));
         lease.pending_reclaim = lease.pending_reclaim.saturating_sub(grant);
-        let lease = lease.clone();
+        let lease_available = lease.available;
+        let lease_epoch = lease.epoch;
         self.free = self.free.saturating_sub(grant);
-        self.epoch = self.epoch.max(lease.epoch);
-        Ok(lease)
+        self.epoch = self.epoch.max(lease_epoch);
+        (Ok((lease_available, self.free)), true)
     }
 
-    fn mark_reclaim(&mut self, asking: u64, requested: u64) {
+    fn grant_view(
+        &mut self,
+        shard: u64,
+        requested: u64,
+        (now, ttl): (u64, u64),
+    ) -> (Result<Term, FlowError>, bool) {
+        let (res, changed) = self.grant_core(shard, requested, (now, ttl));
+        let reply = res.map(|_| {
+            let lease_view = self.leases.get(&shard).map_or(Term::Nil, Lease::view);
+            map(vec![("owner", self.view()), ("lease", lease_view)])
+        });
+        (reply, changed)
+    }
+
+    fn mark_reclaim(&mut self, asking: u64, requested: u64) -> bool {
         let mut remaining = requested;
+        let mut changed = false;
         for (shard, lease) in &mut self.leases {
             if remaining == 0 {
                 break;
@@ -262,19 +257,23 @@ impl Owner {
                 .available
                 .saturating_sub(lease.pending_reclaim)
                 .min(remaining);
-            lease.pending_reclaim = lease.pending_reclaim.saturating_add(reclaim);
-            remaining = remaining.saturating_sub(reclaim);
+            if reclaim > 0 {
+                lease.pending_reclaim = lease.pending_reclaim.saturating_add(reclaim);
+                remaining = remaining.saturating_sub(reclaim);
+                changed = true;
+            }
         }
+        changed
     }
 
     /// `flow_limit_retire_released_epoch/3`: a lease with recorded
     /// reservations, none in use, starts a new generation.
-    fn retire(&mut self, shard: u64) -> Result<(), FlowError> {
+    fn retire(&mut self, shard: u64) -> Result<bool, FlowError> {
         let Some(lease) = self.leases.get(&shard) else {
-            return Ok(());
+            return Ok(false);
         };
         if lease.in_use != 0 || lease.recorded == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if self.epoch >= MAX_EXACT {
             return Err(rejected("ERR flow limit lease generation is exhausted"));
@@ -286,7 +285,7 @@ impl Owner {
             lease.recorded = 0;
             lease.active.clear();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Reservation ids for a spend of `amount` on a lease of `epoch`, in
@@ -305,14 +304,14 @@ impl Owner {
     }
 
     /// `CreditLease.spend/4` under ids generated for the lease generation
-    /// read before the spend.
+    /// read before the spend. Validates availability and bounds before hashing
+    /// reservation ids, avoiding wasted SHA-256 and allocations on refusals.
     fn spend(
         &mut self,
         shard: u64,
         amount: u64,
         (now, ttl, epoch): (u64, Option<u64>, u64),
-    ) -> Result<(Lease, Vec<Vec<u8>>), FlowError> {
-        let ids = self.reservation_ids(shard, epoch, amount);
+    ) -> Result<SpendFast, FlowError> {
         let Some(held) = self.leases.get(&shard) else {
             return Err(self.exhausted(amount));
         };
@@ -330,6 +329,7 @@ impl Owner {
         if held.recorded.saturating_add(amount) > MAX_RECORDED {
             return Err(rejected("ERR flow limit reservation history is full"));
         }
+        let ids = self.reservation_ids(shard, epoch, amount);
         let lease = self.leases.get_mut(&shard).ok_or(FlowError::Unavailable)?;
         lease.available = lease.available.saturating_sub(amount);
         lease.in_use = lease.in_use.saturating_add(amount);
@@ -339,58 +339,30 @@ impl Owner {
         }
         lease.recorded = lease.recorded.saturating_add(amount);
         lease.active.extend(ids.iter().cloned());
-        let lease = lease.clone();
+        let expires = lease.expires_at_ms;
+        let lease_available = lease.available;
         self.batches = self.batches.saturating_add(1);
-        Ok((lease, ids))
+        Ok(SpendFast {
+            ids,
+            expires,
+            lease_available,
+            owner_free: self.free,
+        })
     }
 
     /// Releases the given ids in use on the shard's lease, then retires
-    /// its generation once nothing is in use.
-    fn release(&mut self, shard: u64, ids: &[Vec<u8>]) -> Result<(), FlowError> {
-        if let Some(lease) = self.leases.get_mut(&shard) {
-            let freed = ids.iter().filter(|id| lease.active.remove(*id)).count();
-            let released = u64::try_from(freed).unwrap_or(u64::MAX).min(lease.in_use);
-            lease.in_use = lease.in_use.saturating_sub(released);
-            lease.available = lease.available.saturating_add(released);
-            self.rebalance();
-            self.retire(shard)?;
-        }
-        Ok(())
+    /// its generation once nothing is in use. Returns `Ok(changed)`.
+    fn release(&mut self, shard: u64, ids: &[Vec<u8>]) -> Result<bool, FlowError> {
+        let Some(lease) = self.leases.get_mut(&shard) else {
+            return Ok(false);
+        };
+        let freed = ids.iter().filter(|id| lease.active.remove(*id)).count();
+        let released = u64::try_from(freed).unwrap_or(u64::MAX).min(lease.in_use);
+        lease.in_use = lease.in_use.saturating_sub(released);
+        lease.available = lease.available.saturating_add(released);
+        let mut changed = freed > 0 || released > 0;
+        changed |= self.rebalance();
+        changed |= self.retire(shard)?;
+        Ok(changed)
     }
-}
-
-/// `policy_version_fingerprint/1`: SHA-256 of the version's Erlang
-/// external term (a binary, or an integer), as Elixir hashes it.
-#[must_use]
-pub fn fingerprint(version: &Term) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    let mut term = vec![131_u8];
-    match version {
-        Term::Bin(bytes) => {
-            term.push(109);
-            term.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
-            term.extend_from_slice(bytes);
-        }
-        Term::Int(number) if (0..=255).contains(number) => {
-            term.push(97);
-            term.push(u8::try_from(*number).ok()?);
-        }
-        Term::Int(number) if i32::try_from(*number).is_ok() => {
-            term.push(98);
-            term.extend_from_slice(&i32::try_from(*number).ok()?.to_be_bytes());
-        }
-        Term::Int(number) => {
-            let magnitude = number.unsigned_abs().to_le_bytes();
-            let length = magnitude
-                .iter()
-                .rposition(|byte| *byte != 0)?
-                .saturating_add(1);
-            term.push(110);
-            term.push(u8::try_from(length).ok()?);
-            term.push(u8::from(*number < 0));
-            term.extend_from_slice(magnitude.get(..length)?);
-        }
-        _ => return None,
-    }
-    Some(Sha256::digest(&term).into())
 }

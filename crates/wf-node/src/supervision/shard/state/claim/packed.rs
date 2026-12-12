@@ -6,6 +6,7 @@ use std::sync::Arc;
 use wf_application::commands::queue::{ClaimFlows, PackedClaimedFlows, Partition};
 
 use super::super::super::command::RoundLog;
+use super::super::credit::CreditPool;
 use super::super::store::ClaimSlotArgs;
 use super::super::{Key, ShardState};
 use super::Mode;
@@ -17,32 +18,43 @@ fn push_packed_claim(
     key: &Key,
     (now, expected_state, worker, token, lease_ms, reclaim): (u64, &[u8], &[u8], &[u8], u64, bool),
     (new_fence, run_state): (u64, &[u8]),
+    credit: Option<(&[u8], u64, &[u8])>,
 ) {
     if claimed
         .push(&key.1, key.0.name(), token, new_fence, run_state)
         .is_some()
     {
-        log.push_claim_raw(
-            now,
-            &key.0,
-            &key.1,
-            (expected_state, worker, token),
-            lease_ms,
-            reclaim,
-        );
+        if let Some(credit) = credit {
+            log.push_claim_credited_raw(
+                now,
+                &key.0,
+                &key.1,
+                (expected_state, worker, token),
+                (lease_ms, reclaim),
+                credit,
+            );
+        } else {
+            log.push_claim_raw(
+                now,
+                &key.0,
+                &key.1,
+                (expected_state, worker, token),
+                lease_ms,
+                reclaim,
+            );
+        }
     }
 }
 
 impl ShardState {
-    /// Claims up to `limit` ungoverned Flows (without attached record terms)
-    /// directly into a [`PackedClaimedFlows`] slab, appending WAL records into
-    /// `log` with zero per-Flow `Vec<u8>` allocations, zero `Key` clones, and
-    /// zero `records.hot` hash probes.
+    /// Claims up to `limit` Flows (governed or ungoverned, without attached
+    /// record terms) directly into a [`PackedClaimedFlows`] slab, appending
+    /// compact WAL records into `log` with zero per-Flow `Vec<u8>` allocations.
     pub(crate) fn claim_packed(
         &mut self,
         now: u64,
         request: &ClaimFlows,
-        limit: usize,
+        (limit, credits): (usize, Option<&CreditPool>),
         partitions: Option<&[Partition]>,
         log: &mut RoundLog,
     ) -> PackedClaimedFlows {
@@ -62,7 +74,7 @@ impl ShardState {
             if has_work && room > 0 {
                 state.take_packed(
                     (wall, now),
-                    request,
+                    (request, credits),
                     mode,
                     room,
                     partitions,
@@ -120,7 +132,7 @@ impl ShardState {
     fn take_packed(
         &mut self,
         (wall, now): (u64, u64),
-        request: &ClaimFlows,
+        (request, credits): (&ClaimFlows, Option<&CreditPool>),
         mode: Mode,
         limit: usize,
         partitions: Option<&[Partition]>,
@@ -131,7 +143,7 @@ impl ShardState {
             let before = claimed.len();
             let timed_out = self.take_once_packed(
                 (wall, now),
-                request,
+                (request, credits),
                 mode,
                 wanted,
                 partitions,
@@ -148,7 +160,7 @@ impl ShardState {
     fn take_once_packed(
         &mut self,
         (wall, now): (u64, u64),
-        request: &ClaimFlows,
+        (request, credits): (&ClaimFlows, Option<&CreditPool>),
         mode: Mode,
         limit: usize,
         partitions: Option<&[Partition]>,
@@ -176,6 +188,7 @@ impl ShardState {
         let mut last_fence: Option<u64> = None;
         let any_overdue = self.any_overdue(now);
         let reclaim = mode == Mode::Expired;
+        let fast_credit = credits.is_some() && !self.has_indexed_attr_policy(&request.flow_type);
         let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
         let mut timed_out = 0_usize;
         for candidate in &candidates {
@@ -195,38 +208,108 @@ impl ShardState {
                 write_claim_token(token_buf, &worker, now, next_fence);
                 last_fence = Some(next_fence);
             }
-            let claimed_one = self.apply_claim_slot_with(
-                ClaimSlotArgs {
-                    slot: candidate.slot,
-                    now,
-                    expected_state,
-                    worker: &request.worker,
-                    worker_arc: Some(&worker_arc),
-                    token: token_buf,
-                    lease_ms: request.lease_ms,
-                    reclaim,
-                },
-                |key, new_fence, run_state| {
-                    push_packed_claim(
-                        claimed,
-                        log,
-                        key,
-                        (
-                            now,
-                            expected_state,
-                            &request.worker,
-                            token_buf,
-                            request.lease_ms,
-                            reclaim,
-                        ),
-                        (new_fence, run_state),
-                    );
-                },
+            let args = ClaimSlotArgs {
+                slot: candidate.slot,
+                now,
+                expected_state,
+                worker: &request.worker,
+                worker_arc: Some(&worker_arc),
+                token: token_buf,
+                lease_ms: request.lease_ms,
+                reclaim,
+            };
+            if credits.is_none() {
+                self.claim_one_uncredited_packed(args, claimed, log);
+                continue;
+            }
+            let Ok(Some(key)) = self.apply_claim_slot_with(args, |key, new_fence, run_state| {
+                let _ = claimed.push(&key.1, key.0.name(), token_buf, new_fence, run_state);
+                key.clone()
+            }) else {
+                continue;
+            };
+            self.stamp_and_log_packed_claim(
+                candidate.slot,
+                &key,
+                (now, expected_state, &request.worker, token_buf),
+                (request.lease_ms, reclaim),
+                (credits.and_then(CreditPool::take), fast_credit),
+                log,
             );
-            drop(claimed_one);
         }
         candidates.clear();
         self.claim_scratch = candidates;
         timed_out
+    }
+
+    fn claim_one_uncredited_packed(
+        &mut self,
+        args: ClaimSlotArgs<'_>,
+        claimed: &mut PackedClaimedFlows,
+        log: &mut RoundLog,
+    ) {
+        let log_fields = (
+            args.now,
+            args.expected_state,
+            args.worker,
+            args.token,
+            args.lease_ms,
+            args.reclaim,
+        );
+        let outcome = self.apply_claim_slot_with(args, |key, new_fence, run_state| {
+            push_packed_claim(claimed, log, key, log_fields, (new_fence, run_state), None);
+        });
+        drop(outcome);
+    }
+
+    fn stamp_and_log_packed_claim(
+        &mut self,
+        slot: super::super::records::SlotId,
+        key: &super::super::Key,
+        (now, expected_state, worker, token): (u64, &[u8], &[u8], &[u8]),
+        (lease_ms, reclaim): (u64, bool),
+        (credit, fast_credit): (Option<wf_application::commands::flow::effect::Credit>, bool),
+        log: &mut RoundLog,
+    ) {
+        let Some(credit) = credit else {
+            log.push_claim_raw(
+                now,
+                &key.0,
+                &key.1,
+                (expected_state, worker, token),
+                lease_ms,
+                reclaim,
+            );
+            return;
+        };
+        if fast_credit {
+            let (scope, shard_id, res_id) = (
+                credit.scope.clone(),
+                credit.shard_id,
+                credit.reservation_id.clone(),
+            );
+            if self.stamp_credit_slot(slot, credit) {
+                log.push_claim_credited_raw(
+                    now,
+                    &key.0,
+                    &key.1,
+                    (expected_state, worker, token),
+                    (lease_ms, reclaim),
+                    (&scope, shard_id, &res_id),
+                );
+                return;
+            }
+        } else if self.stamp_credit(key, credit) {
+            log.extend(self.after_image_events(key, 1).ok());
+            return;
+        }
+        log.push_claim_raw(
+            now,
+            &key.0,
+            &key.1,
+            (expected_state, worker, token),
+            lease_ms,
+            reclaim,
+        );
     }
 }

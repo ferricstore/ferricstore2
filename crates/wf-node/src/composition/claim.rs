@@ -27,7 +27,7 @@ mod packed;
 mod phased;
 mod round;
 
-pub(crate) use packed::{start_packed, start_packed_deferred};
+pub(crate) use packed::{start_packed, start_packed_deferred, start_packed_with_credits};
 
 /// Most claim rounds in one attempt.
 const MAX_ROUNDS: u8 = 4;

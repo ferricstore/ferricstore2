@@ -15,17 +15,16 @@
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use wf_application::commands::flow::Term;
 use wf_application::commands::flow::effect::denial::Field;
-use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Reply, ServiceError};
+use wf_application::commands::queue::{ClaimFlows, ServiceError};
 
 use super::super::router::Router;
 use super::cache::{self, Acquire};
 use super::fetch;
 use super::park::{self, Blocking, EmptyPark, ParkedGoverned};
 use super::{
-    Cache, Governed, MAX_CHUNK, claim_with_credits, lease_command, parse_spend, send_limit,
-    spend_command,
+    Cache, ClaimReply, Governed, MAX_CHUNK, SpendReply, claim_with_credits, lease_command,
+    send_lease, send_spend, spend_command,
 };
 
 /// Bounded retries when another concurrent worker takes a freshly auto-leased
@@ -45,7 +44,7 @@ pub(super) struct GovernedRun {
     credit_retried: bool,
     lease_retries: u8,
     pub(super) chunk_leases: u8,
-    reply: Reply<Vec<ClaimedFlow>>,
+    reply: ClaimReply,
 }
 
 impl GovernedRun {
@@ -54,7 +53,7 @@ impl GovernedRun {
     }
 
     pub(super) fn fail(self, error: ServiceError) {
-        (self.reply)(Err(error));
+        self.reply.fail(error);
     }
 
     #[cfg(test)]
@@ -63,7 +62,7 @@ impl GovernedRun {
         request: ClaimFlows,
         governed: Governed,
         now: u64,
-        reply: Reply<Vec<ClaimedFlow>>,
+        reply: ClaimReply,
     ) -> Box<Self> {
         let amount = u64::try_from(request.limit).unwrap_or(1).max(1);
         Box::new(Self {
@@ -91,7 +90,7 @@ pub(super) fn start(
     governed: Governed,
     cache: &Cache,
     wall: u64,
-    reply: Reply<Vec<ClaimedFlow>>,
+    reply: ClaimReply,
 ) {
     let blocking = Blocking::from_block_ms(request.block_ms);
     start_with(
@@ -114,10 +113,10 @@ pub(super) fn start_with(
     cache: &Cache,
     (blocking, credit_retried): (Blocking, bool),
     wall: u64,
-    reply: Reply<Vec<ClaimedFlow>>,
+    reply: ClaimReply,
 ) {
     if blocking.is_expired(Instant::now()) || park::is_cancelled(&request) {
-        return reply(Ok(Vec::new()));
+        return reply.empty();
     }
     let now = request.now_ms.unwrap_or(wall);
     let amount = u64::try_from(request.limit).unwrap_or(u64::MAX).max(1);
@@ -187,7 +186,7 @@ pub(super) fn spend_strict(router: &Arc<Router>, mut run: Box<GovernedRun>) {
         (run.request.now_ms, run.request.lease_ms),
     );
     let scope = run.governed.scope.clone();
-    send_limit(
+    send_spend(
         router,
         &scope,
         command,
@@ -195,11 +194,11 @@ pub(super) fn spend_strict(router: &Arc<Router>, mut run: Box<GovernedRun>) {
     );
 }
 
-fn after_strict_spend(run: Box<GovernedRun>, result: Result<Term, ServiceError>) {
+fn after_strict_spend(run: Box<GovernedRun>, result: Result<SpendReply, ServiceError>) {
     let Some(router) = run.router.upgrade() else {
-        return (run.reply)(Err(ServiceError::Unavailable));
+        return run.reply.fail(ServiceError::Unavailable);
     };
-    match parse_spend(result) {
+    match result {
         Ok(spent) => claim_from_run(&router, *run, spent.ids),
         Err(error) if run.governed.auto.is_none() => handle_spend_refusal(&router, run, error),
         Err(error) if park::is_credit_exhausted(&error) && !has_free_capacity(&error) => {
@@ -219,7 +218,7 @@ fn auto_lease(router: &Arc<Router>, run: Box<GovernedRun>) {
         (run.request.now_ms, run.request.lease_ms),
     );
     let scope = run.governed.scope.clone();
-    send_limit(
+    send_lease(
         router,
         &scope,
         command,
@@ -227,9 +226,9 @@ fn auto_lease(router: &Arc<Router>, run: Box<GovernedRun>) {
     );
 }
 
-fn after_auto_lease(run: Box<GovernedRun>, result: Result<Term, ServiceError>) {
+fn after_auto_lease(run: Box<GovernedRun>, result: Result<(u64, u64), ServiceError>) {
     let Some(router) = run.router.upgrade() else {
-        return (run.reply)(Err(ServiceError::Unavailable));
+        return run.reply.fail(ServiceError::Unavailable);
     };
     match result {
         Ok(_) => spend_after_lease(&router, run),
@@ -245,7 +244,7 @@ fn spend_after_lease(router: &Arc<Router>, mut run: Box<GovernedRun>) {
         (run.request.now_ms, run.request.lease_ms),
     );
     let scope = run.governed.scope.clone();
-    send_limit(
+    send_spend(
         router,
         &scope,
         command,
@@ -269,11 +268,11 @@ pub(super) fn is_owner_missing(error: &ServiceError) -> bool {
     matches!(error, ServiceError::Rejected(text) if text == "ERR flow limit not found")
 }
 
-fn after_retry_spend(mut run: Box<GovernedRun>, result: Result<Term, ServiceError>) {
+fn after_retry_spend(mut run: Box<GovernedRun>, result: Result<SpendReply, ServiceError>) {
     let Some(router) = run.router.upgrade() else {
-        return (run.reply)(Err(ServiceError::Unavailable));
+        return run.reply.fail(ServiceError::Unavailable);
     };
-    match parse_spend(result) {
+    match result {
         Ok(spent) => claim_from_run(&router, *run, spent.ids),
         Err(error)
             if run.amount <= MAX_CHUNK

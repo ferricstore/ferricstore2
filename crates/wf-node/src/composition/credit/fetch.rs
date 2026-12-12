@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 
 use super::super::router::Router;
 use super::cache::{self, FailAction, FetchGuard, Fulfilled, FulfilledNext};
 use super::claim_run::{self, GovernedRun};
-use super::{lease_command, parse_lease_available, parse_spend, send_limit, spend_command};
+use super::{SpendReply, lease_command, send_lease, send_spend, spend_command};
 
 /// Bounded single-flight `Op::Lease` attempts per fetch turn.
 const MAX_CHUNK_LEASES: u8 = 4;
@@ -25,7 +24,7 @@ pub(super) fn spend_chunk(router: &Arc<Router>, guard: FetchGuard, chunk: u64) {
         (run.request.now_ms, run.request.lease_ms),
     );
     let scope = run.governed.scope.clone();
-    send_limit(
+    send_spend(
         router,
         &scope,
         command,
@@ -50,24 +49,23 @@ pub(super) fn lease_for_chunk(router: &Arc<Router>, mut guard: FetchGuard) {
         (run.request.now_ms, run.request.lease_ms),
     );
     let scope = run.governed.scope.clone();
-    send_limit(
+    send_lease(
         router,
         &scope,
         command,
-        Box::new(move |result| after_chunk_lease(guard, result)),
+        Box::new(move |result| after_chunk_lease(guard, &result)),
     );
 }
 
-fn after_chunk_lease(guard: FetchGuard, result: Result<Term, ServiceError>) {
+fn after_chunk_lease(guard: FetchGuard, result: &Result<(u64, u64), ServiceError>) {
     let Some(router) = guard.run().and_then(GovernedRun::upgrade_router) else {
         return;
     };
-    if let Ok(reply) = result {
+    if let Ok((available, _free)) = result {
         let Some(run) = guard.run() else {
             return;
         };
-        let available = parse_lease_available(&reply);
-        let batch = cache::spend_batch_after_lease(guard.cache(), run, available);
+        let batch = cache::spend_batch_after_lease(guard.cache(), run, *available);
         spend_chunk(&router, guard, batch);
     } else {
         let Some((cache, run)) = guard.disarm() else {
@@ -83,13 +81,13 @@ fn after_chunk_lease(guard: FetchGuard, result: Result<Term, ServiceError>) {
     }
 }
 
-fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<Term, ServiceError>) {
+fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<SpendReply, ServiceError>) {
     let Some(router) = guard.run().and_then(GovernedRun::upgrade_router) else {
         // Dropping `guard` while still armed clears `in_flight` and resolves
         // the leader and every queued waiter with `ServiceError::Unavailable`.
         return;
     };
-    match parse_spend(result) {
+    match result {
         Ok(spent) => {
             let Some((cache, run)) = guard.disarm() else {
                 return;

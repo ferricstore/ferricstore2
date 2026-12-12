@@ -35,6 +35,8 @@ const RETRY: u8 = 19;
 const CANCEL: u8 = 20;
 const STEP_CONTINUE: u8 = 21;
 const SIGNAL: u8 = 22;
+const CLAIM_CREDITED: u8 = 23;
+const RECLAIM_CREDITED: u8 = 24;
 
 pub(crate) mod borrowed;
 mod delta;
@@ -50,6 +52,7 @@ mod stored;
 mod tests;
 
 pub(crate) use delta::DeltaLogged;
+pub(crate) use delta_raw::encode_claim_credited_raw;
 pub(crate) use raw::{RoundLog, encode_claim_raw, raw_create_arrival};
 pub(crate) use shared::{records, take_records};
 

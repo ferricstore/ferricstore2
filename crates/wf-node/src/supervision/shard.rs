@@ -23,7 +23,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::effect::Credit;
-use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
+use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed, limit};
 use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::flow::policy::Installed;
 use wf_application::commands::flow::query::Query;
@@ -125,6 +125,24 @@ pub(crate) enum ReplayItem {
     Decoded(Logged),
 }
 
+/// Internal fast-path running-limit request bypassing `Term::Map` view
+/// allocation and supporting multi-shard batched releases.
+pub(crate) enum LimitOp {
+    Spend {
+        command: Box<limit::Command>,
+        done: Done<limit::SpendFast>,
+    },
+    Lease {
+        command: Box<limit::Command>,
+        done: Done<(u64, u64)>,
+    },
+    ReleaseBatch {
+        scope: Vec<u8>,
+        batches: Vec<(u64, Vec<Vec<u8>>)>,
+        done: Done<u64>,
+    },
+}
+
 /// Work for one shard.
 pub(crate) enum Request {
     /// Create Flows of one type and state; items keep their request position.
@@ -155,11 +173,13 @@ pub(crate) enum Request {
         credits: Option<Arc<CreditPool>>,
         done: Done<Vec<ClaimedFlow>>,
     },
-    /// Claim up to `limit` due Flows directly into a packed reply slab.
+    /// Claim up to `limit` due Flows directly into a packed reply slab,
+    /// optionally drawing running-limit credits from `credits`.
     ClaimPacked {
         request: Arc<ClaimFlows>,
         limit: usize,
         partitions: Option<Arc<[Partition]>>,
+        credits: Option<Arc<CreditPool>>,
         done: Done<PackedClaimedFlows>,
     },
     /// Count what a claim could take now; answered at once, not after a sync.
@@ -259,6 +279,8 @@ pub(crate) enum Request {
         compact: bool,
         done: Done<EncodedQuery>,
     },
+    /// Internal fast-path limit spend, lease, or batched multi-shard release.
+    Limit(LimitOp),
     /// Any other Flow command, for the Flow in `partition` (ADR-014).
     Flow {
         command: Box<FlowCommand>,

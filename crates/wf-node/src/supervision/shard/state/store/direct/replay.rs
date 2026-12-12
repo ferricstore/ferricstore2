@@ -1,11 +1,16 @@
 //! Replay and follower apply dispatcher for compact delta WAL records.
 
+use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
 use wf_domain::workflow::Outcome;
 
-use super::super::super::super::command::DeltaLogged;
-use super::super::super::ShardState;
+use super::super::super::super::command::{DeltaLogged, Logged};
+use super::super::super::super::image;
 use super::super::super::signal::SignalDirectArgs;
+use super::super::super::{ShardState, flow_key};
+use super::CreateArgs;
+use super::claim::ClaimArgs;
+use super::complete::CompleteArgs;
 use super::lifecycle::{DirectAttempt, ExtendLeaseArgs, StepContinueArgs};
 use super::terminal::{CancelArgs, FailArgs};
 use super::transition::{RetryArgs, TransitionArgs};
@@ -105,9 +110,10 @@ impl ShardState {
                 },
                 None,
             ),
-            DeltaLogged::Fail { .. } | DeltaLogged::Cancel { .. } | DeltaLogged::Signal { .. } => {
-                Ok(DirectAttempt::Fallback)
-            }
+            DeltaLogged::Fail { .. }
+            | DeltaLogged::Cancel { .. }
+            | DeltaLogged::Signal { .. }
+            | DeltaLogged::ClaimCredited { .. } => Ok(DirectAttempt::Fallback),
         }
     }
 
@@ -177,11 +183,190 @@ impl ShardState {
                 },
                 None,
             )?,
+            DeltaLogged::ClaimCredited { .. } => return self.replay_claim_credited(delta),
             other => self.replay_nonterminal(other)?,
         };
         match applied {
             DirectAttempt::Applied(outcome) => Ok(outcome),
             DirectAttempt::Fallback => Err(ServiceError::Unavailable),
+        }
+    }
+
+    fn replay_claim_credited(&mut self, delta: &DeltaLogged) -> Result<Outcome, ServiceError> {
+        let DeltaLogged::ClaimCredited {
+            now,
+            partition,
+            id,
+            expected_state,
+            worker,
+            token,
+            lease_ms,
+            reclaim,
+            scope,
+            shard_id,
+            reservation_id,
+        } = delta
+        else {
+            return Err(ServiceError::Unavailable);
+        };
+        let outcome = self.apply_claim_direct(super::claim::ClaimArgs {
+            slot: None,
+            now: *now,
+            partition,
+            id,
+            expected_state,
+            worker,
+            token,
+            lease_ms: *lease_ms,
+            reclaim: *reclaim,
+        })?;
+        if outcome == Outcome::Changed {
+            let _ = self.stamp_credit_in_place(
+                partition,
+                id,
+                Credit {
+                    scope: scope.clone(),
+                    shard_id: *shard_id,
+                    reservation_id: reservation_id.clone(),
+                },
+            );
+        }
+        Ok(outcome)
+    }
+
+    /// Applies a change that stores state as logged instead of deciding it:
+    /// a sweep, a marker, a shared value or an after-image. `None` for a
+    /// change the reducer decides.
+    fn apply_stored(&mut self, logged: &Logged) -> Option<Result<Outcome, ServiceError>> {
+        Some(match logged {
+            Logged::Expire { keys, .. } => Ok(self.expire(keys)),
+            Logged::Shared {
+                partition,
+                reference,
+                bytes,
+                expires_at,
+            } => {
+                self.store_shared(
+                    partition.clone(),
+                    reference.clone(),
+                    bytes.clone(),
+                    *expires_at,
+                );
+                Ok(Outcome::Changed)
+            }
+            Logged::Put { image: bytes, .. } => match image::decode_one_with(
+                bytes,
+                Some(&|key, slot| self.current_value(key, slot)),
+            ) {
+                Some(restored) => {
+                    self.put_logged(
+                        flow_key(restored.partition, restored.id),
+                        (
+                            restored.record,
+                            restored.priority,
+                            restored.meta.map(Box::new),
+                        ),
+                        &restored.history.unwrap_or_default(),
+                    );
+                    Ok(Outcome::Changed)
+                }
+                None => Err(ServiceError::Unavailable),
+            },
+            Logged::Policy {
+                flow_type,
+                generation,
+                policy,
+            } => self
+                .restore_policy(flow_type, *generation, policy)
+                .map(|()| Outcome::Changed),
+            Logged::Governance {
+                kind, name, value, ..
+            } => self.restore_governance(*kind, name, value.clone()),
+            Logged::Marker { .. } => Ok(Outcome::NotEligible),
+            Logged::Group(changes) => changes
+                .iter()
+                .map(|change| self.apply(change))
+                .find(Result::is_err)
+                .unwrap_or(Ok(Outcome::Changed)),
+            Logged::Raw(bytes) => match Logged::decode(bytes) {
+                Some(decoded) => self.apply(&decoded),
+                None => Err(ServiceError::Unavailable),
+            },
+            Logged::Create { .. }
+            | Logged::Claim { .. }
+            | Logged::Complete { .. }
+            | Logged::Delta(_) => return None,
+        })
+    }
+
+    /// Applies one change through the reducer and stores its write.
+    pub(crate) fn apply(&mut self, logged: &Logged) -> Result<Outcome, ServiceError> {
+        if let Some(applied) = self.apply_stored(logged) {
+            return applied;
+        }
+        match logged {
+            Logged::Create {
+                now,
+                partition,
+                id,
+                flow_type,
+                state,
+                run_at,
+                payload,
+                priority,
+            } => self.apply_create_direct(
+                CreateArgs {
+                    now: *now,
+                    partition: partition.clone(),
+                    id: id.clone(),
+                    flow_type,
+                    state,
+                    run_at: *run_at,
+                    payload: payload.clone(),
+                    priority: *priority,
+                },
+                None,
+            ),
+            Logged::Claim {
+                now,
+                partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms,
+                reclaim,
+            } => self.apply_claim_direct(ClaimArgs {
+                slot: None,
+                now: *now,
+                partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms: *lease_ms,
+                reclaim: *reclaim,
+            }),
+            Logged::Complete {
+                now,
+                partition,
+                id,
+                token,
+                fence,
+                result,
+            } => self.apply_complete_direct(
+                CompleteArgs {
+                    now: *now,
+                    partition,
+                    id,
+                    token,
+                    fence: *fence,
+                    result: result.clone(),
+                },
+                None,
+            ),
+            Logged::Delta(delta) => self.apply_delta(delta),
+            _ => Ok(Outcome::NotEligible),
         }
     }
 }

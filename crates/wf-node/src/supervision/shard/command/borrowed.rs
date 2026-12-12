@@ -6,8 +6,8 @@
 use wf_application::commands::queue::Partition;
 
 use super::{
-    CANCEL, CLAIM, COMPLETE, CREATE, EXTEND_LEASE, FAIL, Malformed, RECLAIM, RETRY, Reader, SIGNAL,
-    STEP_CONTINUE, TRANSITION,
+    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, Malformed, RECLAIM,
+    RECLAIM_CREDITED, RETRY, Reader, SIGNAL, STEP_CONTINUE, TRANSITION,
 };
 
 /// A decoded hot-path WAL record borrowing its byte slices directly from the
@@ -103,6 +103,19 @@ pub(crate) enum BorrowedRecord<'a> {
         transition_to: Option<&'a [u8]>,
         run_at: Option<u64>,
     },
+    ClaimCredited {
+        now: u64,
+        partition: Partition,
+        id: &'a [u8],
+        expected_state: &'a [u8],
+        worker: &'a [u8],
+        token: &'a [u8],
+        lease_ms: u64,
+        reclaim: bool,
+        scope: &'a [u8],
+        shard_id: u64,
+        reservation_id: &'a [u8],
+    },
 }
 
 /// Decodes a hot-path WAL record into borrowed slices.
@@ -131,6 +144,8 @@ pub(in crate::supervision::shard) fn decode_borrowed(
             | CANCEL
             | STEP_CONTINUE
             | SIGNAL
+            | CLAIM_CREDITED
+            | RECLAIM_CREDITED
     ) {
         return Ok(None);
     }
@@ -242,6 +257,19 @@ fn decode_borrowed_delta<'a>(
             signal: reader.bin()?,
             transition_to: reader.optional_bin_slice()?,
             run_at: reader.optional_u64()?,
+        },
+        CLAIM_CREDITED | RECLAIM_CREDITED => BorrowedRecord::ClaimCredited {
+            now,
+            partition,
+            id,
+            expected_state: reader.bin()?,
+            worker: reader.bin()?,
+            token: reader.bin()?,
+            lease_ms: reader.u64()?,
+            reclaim: tag == RECLAIM_CREDITED,
+            scope: reader.bin()?,
+            shard_id: reader.u64()?,
+            reservation_id: reader.bin()?,
         },
         _ => return Err(Malformed),
     })

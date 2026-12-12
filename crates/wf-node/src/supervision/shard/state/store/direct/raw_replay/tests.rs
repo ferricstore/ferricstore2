@@ -37,6 +37,7 @@ fn shard() -> TestResult<ShardState> {
 fn lifecycle_records(part: &Partition) -> Vec<Logged> {
     let mut records = complete_and_transition_records(part);
     records.extend(reclaim_fail_and_cancel_records(part));
+    records.extend(credited_claim_records(part));
     records
 }
 
@@ -244,6 +245,55 @@ fn reclaim_fail_and_cancel_records(part: &Partition) -> Vec<Logged> {
     ]
 }
 
+fn credited_claim_records(part: &Partition) -> Vec<Logged> {
+    vec![
+        Logged::Create {
+            now: 390,
+            partition: part.clone(),
+            id: b"f-credited".to_vec(),
+            flow_type: b"jobs".to_vec(),
+            state: b"queued".to_vec(),
+            run_at: None,
+            payload: Some(b"gov".to_vec()),
+            priority: 0,
+        },
+        Logged::Delta(DeltaLogged::ClaimCredited {
+            now: 400,
+            partition: part.clone(),
+            id: b"f-credited".to_vec(),
+            expected_state: b"queued".to_vec(),
+            worker: b"w-gov".to_vec(),
+            token: b"tok-gov-1".to_vec(),
+            lease_ms: 5_000,
+            reclaim: false,
+            scope: b"flow-running:jobs".to_vec(),
+            shard_id: 2,
+            reservation_id: b"res-gov-1".to_vec(),
+        }),
+        Logged::Delta(DeltaLogged::ClaimCredited {
+            now: 6_000,
+            partition: part.clone(),
+            id: b"f-credited".to_vec(),
+            expected_state: b"running".to_vec(),
+            worker: b"w-gov2".to_vec(),
+            token: b"tok-gov-2".to_vec(),
+            lease_ms: 5_000,
+            reclaim: true,
+            scope: b"flow-running:jobs".to_vec(),
+            shard_id: 3,
+            reservation_id: b"res-gov-2".to_vec(),
+        }),
+        Logged::Complete {
+            now: 6_100,
+            partition: part.clone(),
+            id: b"f-credited".to_vec(),
+            token: b"tok-gov-2".to_vec(),
+            fence: 2,
+            result: Some(b"ok".to_vec()),
+        },
+    ]
+}
+
 #[test]
 fn apply_raw_record_matches_decoded_apply_for_all_hot_tags_and_stored_fallback() -> TestResult {
     let part = Partition::Auto(7);
@@ -263,6 +313,7 @@ fn apply_raw_record_matches_decoded_apply_for_all_hot_tags_and_stored_fallback()
         b"f-trans",
         b"f-cancel",
         b"f-signal",
+        b"f-credited",
     ] {
         let key = flow_key(part.clone(), id.to_vec());
         let (Some(Found::Hot(left)), Some(Found::Hot(right))) =
@@ -270,9 +321,13 @@ fn apply_raw_record_matches_decoded_apply_for_all_hot_tags_and_stored_fallback()
         else {
             return Err(format!("expected hot entry for {id:?}").into());
         };
-        if left.record != right.record || left.priority != right.priority {
+        if left.record != right.record || left.priority != right.priority || left.meta != right.meta
+        {
             return Err(format!("state mismatch for {id:?}").into());
         }
+    }
+    if reference.take_credit_releases() != borrowed.take_credit_releases() {
+        return Err("credit releases mismatch after credited replay".into());
     }
     if reference.ready != borrowed.ready || reference.leased != borrowed.leased {
         return Err("queue counters mismatch".into());

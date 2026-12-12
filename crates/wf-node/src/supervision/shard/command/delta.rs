@@ -6,8 +6,8 @@
 use wf_application::commands::queue::Partition;
 
 use super::{
-    CANCEL, EXTEND_LEASE, FAIL, Malformed, Out, RETRY, Reader, SIGNAL, STEP_CONTINUE, TRANSITION,
-    bin, head, optional_bin, optional_u64,
+    CANCEL, CLAIM_CREDITED, EXTEND_LEASE, FAIL, Malformed, Out, RECLAIM_CREDITED, RETRY, Reader,
+    SIGNAL, STEP_CONTINUE, TRANSITION, bin, head, optional_bin, optional_u64,
 };
 
 /// One compact delta lifecycle change logged without the Flow's payload.
@@ -75,6 +75,19 @@ pub(crate) enum DeltaLogged {
         transition_to: Option<Vec<u8>>,
         run_at: Option<u64>,
     },
+    ClaimCredited {
+        now: u64,
+        partition: Partition,
+        id: Vec<u8>,
+        expected_state: Vec<u8>,
+        worker: Vec<u8>,
+        token: Vec<u8>,
+        lease_ms: u64,
+        reclaim: bool,
+        scope: Vec<u8>,
+        shard_id: u64,
+        reservation_id: Vec<u8>,
+    },
 }
 
 impl DeltaLogged {
@@ -86,7 +99,8 @@ impl DeltaLogged {
             | Self::Retry { partition, .. }
             | Self::Cancel { partition, .. }
             | Self::StepContinue { partition, .. }
-            | Self::Signal { partition, .. } => partition,
+            | Self::Signal { partition, .. }
+            | Self::ClaimCredited { partition, .. } => partition,
         }
     }
 
@@ -168,7 +182,9 @@ impl DeltaLogged {
                 optional_bin(out, token.as_deref())?;
                 optional_bin(out, reason.as_deref())?;
             }
-            Self::StepContinue { .. } | Self::Signal { .. } => self.write_step_or_signal(out)?,
+            Self::StepContinue { .. } | Self::Signal { .. } | Self::ClaimCredited { .. } => {
+                self.write_step_or_signal(out)?;
+            }
         }
         Some(())
     }
@@ -208,6 +224,33 @@ impl DeltaLogged {
                 bin(out, signal)?;
                 optional_bin(out, transition_to.as_deref())?;
                 optional_u64(out, *run_at);
+            }
+            Self::ClaimCredited {
+                now,
+                partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms,
+                reclaim,
+                scope,
+                shard_id,
+                reservation_id,
+            } => {
+                out.byte(if *reclaim {
+                    RECLAIM_CREDITED
+                } else {
+                    CLAIM_CREDITED
+                });
+                head(out, *now, partition, id)?;
+                bin(out, expected_state)?;
+                bin(out, worker)?;
+                bin(out, token)?;
+                out.put(&lease_ms.to_be_bytes());
+                bin(out, scope)?;
+                out.put(&shard_id.to_be_bytes());
+                bin(out, reservation_id)?;
             }
             _ => {}
         }
@@ -284,6 +327,19 @@ pub(super) fn decode_delta(
             signal: reader.bin()?.to_vec(),
             transition_to: reader.optional_bin()?,
             run_at: reader.optional_u64()?,
+        },
+        CLAIM_CREDITED | RECLAIM_CREDITED => DeltaLogged::ClaimCredited {
+            now,
+            partition,
+            id,
+            expected_state: reader.bin()?.to_vec(),
+            worker: reader.bin()?.to_vec(),
+            token: reader.bin()?.to_vec(),
+            lease_ms: reader.u64()?,
+            reclaim: tag == RECLAIM_CREDITED,
+            scope: reader.bin()?.to_vec(),
+            shard_id: reader.u64()?,
+            reservation_id: reader.bin()?.to_vec(),
         },
         _ => return Ok(None),
     };

@@ -131,3 +131,41 @@ impl Default for FlowMeta {
         }
     }
 }
+
+impl FlowMeta {
+    /// Whether this metadata carries nothing beyond an optional running-limit
+    /// credit on top of default lifecycle settings, allowing in-place fast
+    /// completion without full reducer `take_entry` / `insert`.
+    #[must_use]
+    pub fn is_credit_only_default(&self, default_retention: u64) -> bool {
+        self.parent_flow_id.is_none()
+            && self.parent_partition_key.is_none()
+            && self.root_flow_id.is_none()
+            && self.correlation_id.is_none()
+            && self.retention_ttl_ms == default_retention
+            && self.max_active_ms.is_none()
+            && self.history_hot_max_events == 0
+            && self.history_max_events == DEFAULT_HISTORY_MAX_EVENTS
+            && self.attributes.is_empty()
+            && self.state_meta.is_empty()
+            && self.values.is_empty()
+            && self.payload_version == 1
+            && self.result_version == 1
+            && self.error_version == 1
+            && self.ttl_ms.is_none()
+            && self.terminal_until.is_none()
+            && self.signal_keys.is_empty()
+            && self.child_groups.is_empty()
+            && self.rewound_to.is_none()
+            && self.indexed_attributes.is_empty()
+            && self.indexed_state_meta.is_none()
+            && self.retained.is_empty()
+            && self.retained_unlogged.is_empty()
+            && self.value_refs.is_empty()
+            && self.payload_ref.is_none()
+            && self.placed.is_empty()
+            && self.governance.as_deref().is_none_or(|governance| {
+                governance.effects.is_empty() && governance.ledger.is_empty()
+            })
+    }
+}

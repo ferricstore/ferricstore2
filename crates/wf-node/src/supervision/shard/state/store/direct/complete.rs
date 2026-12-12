@@ -10,7 +10,7 @@ use wf_types::version::{Fence, TimestampMillis};
 
 use super::super::super::super::command::RoundLog;
 use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
-use super::super::super::cold::names::STATE_COMPLETED;
+use super::super::super::cold::names::{STATE_COMPLETED, STATE_RUNNING};
 use super::super::super::index::{QueueCounters, queue_remove_in};
 use super::super::super::{Key, QueueKey, ShardState, flow_key, valid_id};
 use super::missing_error;
@@ -47,7 +47,15 @@ impl ShardState {
         else {
             return self.complete_cold_or_missing(args, log);
         };
-        if entry.meta.is_some() {
+        if entry
+            .meta
+            .as_deref()
+            .is_some_and(|meta| !meta.is_credit_only_default(self.retention_ms))
+            || args
+                .result
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() > 64 * 1024)
+        {
             return self.apply_complete_via_decide(args, log);
         }
         let old_state_id = entry.state_id;
@@ -78,6 +86,21 @@ impl ShardState {
                 entry.record.result().and_then(FlowValue::bytes),
             );
         }
+        self.finish_complete_direct(slot_id, key, old_state_id, old_updated, old_due);
+        Ok(Outcome::Changed)
+    }
+
+    fn finish_complete_direct(
+        &mut self,
+        slot_id: super::super::super::records::SlotId,
+        key: Key,
+        old_state_id: u32,
+        old_updated: u64,
+        old_due: Option<u64>,
+    ) {
+        let Some(entry) = self.records.slot_mut(slot_id) else {
+            return;
+        };
         if let Some(due) = old_due {
             let old_queue = QueueKey {
                 type_id: entry.type_id,
@@ -109,23 +132,35 @@ impl ShardState {
         entry.history.push_record(
             &entry.record,
             entry.priority,
-            None,
+            entry.meta.as_deref(),
             &key.0,
             history::default_cap(),
         );
         let updated = entry.record.updated_at().get();
+        let (sequence, type_id, part_id) = (entry.sequence, entry.type_id, entry.part_id);
+        let credit = (old_state_id == STATE_RUNNING)
+            .then(|| {
+                entry
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| meta.governance.as_deref())
+                    .and_then(|governance| governance.credit.clone())
+            })
+            .flatten();
+        if let Some(credit) = credit {
+            self.credit_releases.push(credit);
+        }
         catalog_insert_in(
             &mut self.catalog,
-            (entry.type_id, STATE_COMPLETED, entry.part_id),
+            (type_id, STATE_COMPLETED, part_id),
             &key,
-            (updated, entry.sequence),
+            (updated, sequence),
         );
         self.expiries.insert(
-            (updated.saturating_add(self.retention_ms), entry.sequence),
+            (updated.saturating_add(self.retention_ms), sequence),
             key.clone(),
         );
         self.cold.demote.push(key);
-        Ok(Outcome::Changed)
     }
 
     fn complete_cold_or_missing(

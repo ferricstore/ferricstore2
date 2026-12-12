@@ -12,6 +12,7 @@ use wf_application::commands::queue::{
 
 use crate::supervision::shard::Request;
 use crate::supervision::shard::state::Peeked;
+use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::super::admission::Class;
@@ -31,6 +32,7 @@ struct PackedRun {
     router: Weak<Router>,
     request: Arc<ClaimFlows>,
     partitions: Option<Arc<[Partition]>>,
+    credits: Option<Arc<CreditPool>>,
     blocking: Blocking,
     reply: Reply<PackedClaimedFlows>,
     claimed: PackedClaimedFlows,
@@ -42,39 +44,52 @@ struct PackedRun {
     wait_ms: Option<u64>,
 }
 
-/// Starts an ungoverned packed claim without attached record terms.
+/// Starts a packed claim without attached record terms.
 pub(crate) fn start_packed(
     router: &Arc<Router>,
     request: ClaimFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
-    start_packed_inner(router, request, None, None, false, reply);
+    start_packed_inner(router, request, (None, None, None, false), reply);
+}
+
+/// Starts a packed claim with an optional [`CreditPool`].
+pub(crate) fn start_packed_with_credits(
+    router: &Arc<Router>,
+    request: ClaimFlows,
+    credits: Option<Arc<CreditPool>>,
+    reply: Reply<PackedClaimedFlows>,
+) {
+    start_packed_inner(router, request, (credits, None, None, false), reply);
 }
 
 /// Starts an ungoverned packed claim with deferred wakeups and optional sticky shard.
 pub(crate) fn start_packed_deferred(
     router: &Arc<Router>,
     request: ClaimFlows,
-    preferred_shard: Option<usize>,
+    preferred: Option<usize>,
     wakes: Option<&mut WakeMask>,
     reply: Reply<PackedClaimedFlows>,
 ) {
-    start_packed_inner(router, request, preferred_shard, wakes, true, reply);
+    start_packed_inner(router, request, (None, preferred, wakes, true), reply);
 }
 
 fn start_packed_inner(
     router: &Arc<Router>,
     request: ClaimFlows,
-    preferred: Option<usize>,
-    wakes: Option<&mut WakeMask>,
-    admitted: bool,
+    (credits, preferred, wakes, admitted): (
+        Option<Arc<CreditPool>>,
+        Option<usize>,
+        Option<&mut WakeMask>,
+        bool,
+    ),
     reply: Reply<PackedClaimedFlows>,
 ) {
     if phased::applies(router, &request) {
         return super::start(
             router,
             request,
-            None,
+            credits,
             Box::new(move |result| {
                 reply(result.map(|flows| PackedClaimedFlows::from_unpacked(&flows)));
             }),
@@ -102,6 +117,7 @@ fn start_packed_inner(
         router: Arc::downgrade(router),
         request: Arc::new(request),
         partitions,
+        credits,
         blocking,
         reply,
         claimed: PackedClaimedFlows::new(),
@@ -165,6 +181,7 @@ fn claim_round(
     {
         let request = Arc::clone(&run.request);
         let partitions = run.partitions.clone();
+        let credits = run.credits.clone();
         send_to(
             router,
             index,
@@ -172,7 +189,12 @@ fn claim_round(
                 request,
                 limit,
                 partitions,
-                done: Box::new(move |result| claimed_one(run, index, limit, result)),
+                credits,
+                done: Box::new(move |result| {
+                    let mut run = run;
+                    merge_part(&mut run, index, limit, result);
+                    after_claim_round(run);
+                }),
             },
             wakes,
         );
@@ -180,6 +202,7 @@ fn claim_round(
     }
     let request = Arc::clone(&run.request);
     let partitions = run.partitions.clone();
+    let credits = run.credits.clone();
     let round: Gather<PackedRun, Result<PackedClaimedFlows, ServiceError>> =
         gather(run, shares.len());
     for (index, limit) in shares {
@@ -191,6 +214,7 @@ fn claim_round(
                 request: Arc::clone(&request),
                 limit,
                 partitions: partitions.clone(),
+                credits: credits.clone(),
                 done: Box::new(move |result| {
                     if let Some((run, parts)) = arrive(&part, (index, limit, result)) {
                         claimed(run, parts);
@@ -239,16 +263,6 @@ fn after_claim_round(mut run: Box<PackedRun>) {
     }
 }
 
-fn claimed_one(
-    mut run: Box<PackedRun>,
-    index: usize,
-    share: usize,
-    result: Result<PackedClaimedFlows, ServiceError>,
-) {
-    merge_part(&mut run, index, share, result);
-    after_claim_round(run);
-}
-
 fn claimed(
     mut run: Box<PackedRun>,
     parts: Vec<(usize, usize, Result<PackedClaimedFlows, ServiceError>)>,
@@ -268,7 +282,7 @@ fn peek(router: &Router, run: Box<PackedRun>, mut wakes: Option<&mut WakeMask>) 
     let mut candidates: Vec<usize> = holders
         .iter()
         .copied()
-        .filter(|index| run.exhausted.get(*index) == Some(&false))
+        .filter(|i| run.exhausted.get(*i) == Some(&false))
         .collect();
     if candidates.is_empty() && run.blocking != Blocking::No && run.claimed.is_empty() && !run.timed
     {
@@ -277,36 +291,32 @@ fn peek(router: &Router, run: Box<PackedRun>, mut wakes: Option<&mut WakeMask>) 
     if candidates.is_empty() {
         return settle(router, run);
     }
-    let remaining = run.request.limit.saturating_sub(run.claimed.len());
-    let request = Arc::clone(&run.request);
-    let partitions = run.partitions.clone();
+    let (remaining, request, partitions) = (
+        run.request.limit.saturating_sub(run.claimed.len()),
+        Arc::clone(&run.request),
+        run.partitions.clone(),
+    );
     let round: Gather<PackedRun, Peeked> = gather(run, candidates.len());
     for index in candidates {
         let part = Arc::clone(&round);
-        send_to(
-            router,
-            index,
-            Request::Peek {
-                request: Arc::clone(&request),
-                limit: remaining,
-                partitions: partitions.clone(),
-                done: Box::new(move |peeked| {
-                    if let Some((run, parts)) = arrive(&part, (index, 0, peeked)) {
-                        peeked_round(run, &parts);
-                    }
-                }),
-            },
-            wakes.as_deref_mut(),
-        );
+        let done = Box::new(move |peeked| {
+            if let Some((run, parts)) = arrive(&part, (index, 0, peeked)) {
+                peeked_round(run, &parts);
+            }
+        });
+        let req = Request::Peek {
+            request: Arc::clone(&request),
+            limit: remaining,
+            partitions: partitions.clone(),
+            done,
+        };
+        send_to(router, index, req, wakes.as_deref_mut());
     }
 }
 
 fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
     run.timed = true;
-    run.wait_ms = parts
-        .iter()
-        .filter_map(|(_, _, peeked)| peeked.wait_ms)
-        .min();
+    run.wait_ms = parts.iter().filter_map(|(_, _, p)| p.wait_ms).min();
     for (index, _, peeked) in parts {
         if peeked.available == 0
             && let Some(exhausted) = run.exhausted.get_mut(*index)
@@ -320,8 +330,8 @@ fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
     let counts: Vec<(usize, u64)> = top.unwrap_or_else(|| {
         parts
             .iter()
-            .filter(|(_, _, peeked)| peeked.available > 0)
-            .filter_map(|(index, _, peeked)| Some((*index, u64::try_from(peeked.available).ok()?)))
+            .filter(|(_, _, p)| p.available > 0)
+            .filter_map(|(i, _, p)| Some((*i, u64::try_from(p.available).ok()?)))
             .collect()
     });
     let Some(router) = run.router.upgrade() else {
@@ -338,8 +348,7 @@ fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
     let turn = router
         .claim_turn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let shares = peek_shares(remaining, &counts, turn);
-    claim_round(&router, run, shares, None);
+    claim_round(&router, run, peek_shares(remaining, &counts, turn), None);
 }
 
 fn settle(router: &Router, run: Box<PackedRun>) {
@@ -383,14 +392,8 @@ fn fail(mut run: PackedRun, error: ServiceError) {
 }
 
 fn finish(run: PackedRun) {
-    let PackedRun {
-        reply,
-        claimed,
-        failure,
-        ..
-    } = run;
-    match failure {
-        Some(error) if claimed.is_empty() => reply(Err(error)),
-        _ => reply(Ok(claimed)),
+    match run.failure {
+        Some(error) if run.claimed.is_empty() => (run.reply)(Err(error)),
+        _ => (run.reply)(Ok(run.claimed)),
     }
 }

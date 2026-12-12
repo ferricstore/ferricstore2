@@ -4,7 +4,10 @@
 use wf_application::commands::queue::Partition;
 
 use super::raw::{checked_opt_bin, write_head, write_len_bytes};
-use super::{CANCEL, EXTEND_LEASE, FAIL, RETRY, RoundLog, SIGNAL, STEP_CONTINUE, TRANSITION};
+use super::{
+    CANCEL, CLAIM_CREDITED, EXTEND_LEASE, FAIL, RECLAIM_CREDITED, RETRY, RoundLog, SIGNAL,
+    STEP_CONTINUE, TRANSITION,
+};
 
 #[inline]
 fn write_opt_bin_checked(out: &mut Vec<u8>, checked: Option<(u32, &[u8])>) {
@@ -296,4 +299,81 @@ impl RoundLog {
             )
         });
     }
+
+    pub(crate) fn push_claim_credited_raw(
+        &mut self,
+        now: u64,
+        partition: &Partition,
+        id: &[u8],
+        fields: (&[u8], &[u8], &[u8]),
+        (lease_ms, reclaim): (u64, bool),
+        credit: (&[u8], u64, &[u8]),
+    ) {
+        self.push_raw(false, |out, framed| {
+            write_claim_credited_raw(
+                (out, framed),
+                (now, partition, id),
+                fields,
+                (lease_ms, reclaim),
+                credit,
+            )
+        });
+    }
+}
+
+fn write_claim_credited_raw(
+    (out, framed): (&mut Vec<u8>, bool),
+    (now, partition, id): (u64, &Partition, &[u8]),
+    (expected_state, worker, token): (&[u8], &[u8], &[u8]),
+    (lease_ms, reclaim): (u64, bool),
+    (scope, shard_id, reservation_id): (&[u8], u64, &[u8]),
+) -> Option<()> {
+    let part = partition.name();
+    let state_len = u32::try_from(expected_state.len()).ok()?;
+    let worker_len = u32::try_from(worker.len()).ok()?;
+    let token_len = u32::try_from(token.len()).ok()?;
+    let scope_len = u32::try_from(scope.len()).ok()?;
+    let res_len = u32::try_from(reservation_id.len()).ok()?;
+    let size = 53_usize
+        .checked_add(part.len())?
+        .checked_add(id.len())?
+        .checked_add(expected_state.len())?
+        .checked_add(worker.len())?
+        .checked_add(token.len())?
+        .checked_add(scope.len())?
+        .checked_add(reservation_id.len())?;
+    let tag = if reclaim {
+        RECLAIM_CREDITED
+    } else {
+        CLAIM_CREDITED
+    };
+    write_head(out, (framed, size), (tag, now), (part, id))?;
+    write_len_bytes(out, state_len, expected_state);
+    write_len_bytes(out, worker_len, worker);
+    write_len_bytes(out, token_len, token);
+    out.extend_from_slice(&lease_ms.to_be_bytes());
+    write_len_bytes(out, scope_len, scope);
+    out.extend_from_slice(&shard_id.to_be_bytes());
+    write_len_bytes(out, res_len, reservation_id);
+    Some(())
+}
+
+/// Encodes a fast-path credited `Claim`/`Reclaim` log record into an exact-size buffer.
+pub(crate) fn encode_claim_credited_raw(
+    now: u64,
+    partition: &Partition,
+    id: &[u8],
+    fields: (&[u8], &[u8], &[u8]),
+    (lease_ms, reclaim): (u64, bool),
+    credit: (&[u8], u64, &[u8]),
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    write_claim_credited_raw(
+        (&mut out, false),
+        (now, partition, id),
+        fields,
+        (lease_ms, reclaim),
+        credit,
+    )?;
+    Some(out)
 }

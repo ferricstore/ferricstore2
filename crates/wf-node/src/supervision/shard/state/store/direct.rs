@@ -9,7 +9,7 @@ mod replay;
 mod terminal;
 mod transition;
 
-pub(in super::super) use claim::{ClaimArgs, ClaimSlotArgs};
+pub(in super::super) use claim::ClaimSlotArgs;
 pub(in super::super) use complete::CompleteArgs;
 pub(in super::super) use lifecycle::{DirectAttempt, ExtendLeaseArgs, StepContinueArgs};
 pub(in super::super) use terminal::{CancelArgs, FailArgs};
