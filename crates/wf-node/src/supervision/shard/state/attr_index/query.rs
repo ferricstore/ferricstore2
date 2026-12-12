@@ -1,7 +1,6 @@
-//! `FLOW.STATS`, scalar encoding, and `FLOW.QUERY` candidate narrowing backed
-//! by [`super::AttrIndex`].
+//! Scalar encoding/decoding and `FLOW.QUERY` candidate narrowing backed by
+//! [`super::AttrIndex`].
 
-use wf_application::commands::flow::info::{Kind, Read, Scope, StateFilter, Tally};
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::field::Field;
 use wf_application::commands::flow::query::fql::{Literal, Predicate, Value};
@@ -9,13 +8,25 @@ use wf_application::commands::flow::term::Term;
 
 use super::super::ShardState;
 use super::super::catalog::Members;
-use super::super::cold::names::is_terminal_id;
-use super::super::records::Placed;
 
 const TAG_BIN: u8 = 1;
 const TAG_INT: u8 = 2;
 const TAG_BOOL: u8 = 3;
 const TAG_FLOAT: u8 = 4;
+const TAG_NIL: u8 = 5;
+
+/// Stack-allocated encoded attribute scalar (1 tag byte + up to 256-byte
+/// attribute value), avoiding per-write heap allocation on `AttrIndex` inserts.
+pub(super) struct ScalarBuf {
+    bytes: [u8; 257],
+    len: usize,
+}
+
+impl ScalarBuf {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        self.bytes.get(..self.len).unwrap_or_default()
+    }
+}
 
 /// A bound equality or `IN` predicate on `Field::Attribute(name)` encoded into
 /// deduplicated canonical posting value bytes.
@@ -49,13 +60,86 @@ fn encode_float(val: f64) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Encodes any scalar attribute [`Term`] (including `Term::Nil`) into a heap
+/// `Vec<u8>`.
 pub(super) fn encode_term_scalar(term: &Term) -> Option<Vec<u8>> {
     match term {
         Term::Bin(bytes) => Some(encode_bin(bytes)),
         Term::Int(n) => Some(encode_int(*n)),
         Term::Bool(flag) => Some(vec![TAG_BOOL, u8::from(*flag)]),
         Term::Float(val) => encode_float(*val),
-        Term::Nil | Term::List(_) | Term::Map(_) => None,
+        Term::Nil => Some(vec![TAG_NIL]),
+        Term::List(_) | Term::Map(_) => None,
+    }
+}
+
+/// Zero-allocation stack encoder for any scalar attribute [`Term`] whose binary
+/// length fits in 256 bytes (`MAX_VALUE_BYTES`).
+pub(super) fn encode_term_scalar_stack(term: &Term) -> Option<ScalarBuf> {
+    let mut buf = ScalarBuf {
+        bytes: [0_u8; 257],
+        len: 0,
+    };
+    match term {
+        Term::Bin(bytes) => {
+            let end = bytes.len().checked_add(1)?;
+            if end > buf.bytes.len() {
+                return None;
+            }
+            buf.bytes[0] = TAG_BIN;
+            buf.bytes.get_mut(1..end)?.copy_from_slice(bytes);
+            buf.len = end;
+        }
+        Term::Int(n) => {
+            buf.bytes[0] = TAG_INT;
+            buf.bytes.get_mut(1..9)?.copy_from_slice(&n.to_be_bytes());
+            buf.len = 9;
+        }
+        Term::Bool(flag) => {
+            buf.bytes[0] = TAG_BOOL;
+            buf.bytes[1] = u8::from(*flag);
+            buf.len = 2;
+        }
+        Term::Float(val) => {
+            if val.is_nan() {
+                return None;
+            }
+            let normalized = if *val == 0.0 { 0.0_f64 } else { *val };
+            buf.bytes[0] = TAG_FLOAT;
+            buf.bytes
+                .get_mut(1..9)?
+                .copy_from_slice(&normalized.to_bits().to_be_bytes());
+            buf.len = 9;
+        }
+        Term::Nil => {
+            buf.bytes[0] = TAG_NIL;
+            buf.len = 1;
+        }
+        Term::List(_) | Term::Map(_) => return None,
+    }
+    Some(buf)
+}
+
+/// Decodes canonical posting value bytes back into their [`Term`] scalar.
+pub(super) fn decode_scalar_term(bytes: &[u8]) -> Option<Term> {
+    let (&tag, rest) = bytes.split_first()?;
+    match tag {
+        TAG_BIN => Some(Term::Bin(rest.to_vec())),
+        TAG_INT => {
+            let raw: [u8; 8] = rest.try_into().ok()?;
+            Some(Term::Int(i64::from_be_bytes(raw)))
+        }
+        TAG_BOOL => match rest {
+            [0] => Some(Term::Bool(false)),
+            [1] => Some(Term::Bool(true)),
+            _ => None,
+        },
+        TAG_FLOAT => {
+            let raw: [u8; 8] = rest.try_into().ok()?;
+            Some(Term::Float(f64::from_bits(u64::from_be_bytes(raw))))
+        }
+        TAG_NIL if rest.is_empty() => Some(Term::Nil),
+        _ => None,
     }
 }
 
@@ -114,142 +198,6 @@ pub(super) fn extract_attr_filter(predicate: &Predicate) -> Option<AttrFilter<'_
 }
 
 impl ShardState {
-    fn count_non_expired(&self, state_id: u32, members: &Members, now: u64) -> u64 {
-        if !is_terminal_id(state_id) {
-            return u64::try_from(members.len()).unwrap_or(u64::MAX);
-        }
-        let any_expired = self
-            .expiries
-            .first_key_value()
-            .is_some_and(|((until, _), _)| *until <= now);
-        if !any_expired {
-            return u64::try_from(members.len()).unwrap_or(u64::MAX);
-        }
-        let mut count = 0_u64;
-        for (_, key) in members.iter() {
-            let expired = match self.records.get(key) {
-                Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => self
-                    .removal_slot(entry)
-                    .is_some_and(|(until, _)| until <= now),
-                Some(Placed::Cold(stub)) => stub.removal <= now,
-                None => true,
-            };
-            if !expired {
-                count = count.saturating_add(1);
-            }
-        }
-        count
-    }
-
-    fn sum_partition_any_state(
-        &self,
-        (type_id, part_id, attr_id): (u32, u32, u32),
-        val_wire: &[u8],
-        now: u64,
-    ) -> u64 {
-        let mut total = 0_u64;
-        for &(state_id, pid) in self.attr_index.value_buckets(type_id, attr_id, val_wire) {
-            if pid != part_id {
-                continue;
-            }
-            if let Some(members) = self
-                .attr_index
-                .get((type_id, state_id, part_id, attr_id), val_wire)
-            {
-                total = total.saturating_add(self.count_non_expired(state_id, members, now));
-            }
-        }
-        total
-    }
-
-    fn sum_auto_stats(
-        &self,
-        read: &Read,
-        (type_id, attr_id, wanted): (u32, u32, Option<u32>),
-        val_wire: &[u8],
-        now: u64,
-    ) -> u64 {
-        let mut total = 0_u64;
-        for &(state_id, part_id) in self.attr_index.value_buckets(type_id, attr_id, val_wire) {
-            if wanted.is_some_and(|w| w != state_id) {
-                continue;
-            }
-            let Some(partition) = self.partitions.get(part_id) else {
-                continue;
-            };
-            if !read.covers(partition) {
-                continue;
-            }
-            if let Some(members) = self
-                .attr_index
-                .get((type_id, state_id, part_id, attr_id), val_wire)
-            {
-                total = total.saturating_add(self.count_non_expired(state_id, members, now));
-            }
-        }
-        total
-    }
-
-    /// Fast `O(states)` `FLOW.STATS` for a single scalar attribute filter when
-    /// [`AttrIndex`] is authoritative for the requested state filter.
-    pub(in super::super) fn tally_indexed_stats(
-        &self,
-        read: &Read,
-        type_id: u32,
-        now: u64,
-    ) -> Option<Tally> {
-        let Kind::Stats { state, filters } = &read.kind else {
-            return None;
-        };
-        if filters.len() != 1 {
-            return None;
-        }
-        let (name, expected) = filters.iter().next()?;
-        if matches!(expected, Term::List(_)) {
-            return None;
-        }
-        let val_wire = encode_term_scalar(expected)?;
-        let wanted_state_id = match state {
-            StateFilter::Any => {
-                if self.attr_index.is_type_restored_cold(type_id) {
-                    return None;
-                }
-                None
-            }
-            StateFilter::Only(state_bytes) => {
-                if !self.attr_index.is_complete(type_id, name) {
-                    return None;
-                }
-                match self.names.lookup(state_bytes) {
-                    Some(id) => Some(id),
-                    None => return Some(Tally::Candidates(vec![(0, 0)])),
-                }
-            }
-        };
-        let Some(attr_id) = self.attr_index.attr_id(name) else {
-            return Some(Tally::Candidates(vec![(0, 0)]));
-        };
-        let total = match (&read.scope, wanted_state_id) {
-            (Scope::Partition(partition), Some(state_id)) => self
-                .partitions
-                .lookup(partition)
-                .and_then(|part_id| {
-                    self.attr_index
-                        .get((type_id, state_id, part_id, attr_id), &val_wire)
-                })
-                .map_or(0, |members| self.count_non_expired(state_id, members, now)),
-            (Scope::Partition(partition), None) => {
-                self.partitions.lookup(partition).map_or(0, |p| {
-                    self.sum_partition_any_state((type_id, p, attr_id), &val_wire, now)
-                })
-            }
-            (Scope::Auto, wanted) => {
-                self.sum_auto_stats(read, (type_id, attr_id, wanted), &val_wire, now)
-            }
-        };
-        Some(Tally::Candidates(vec![(total, total)]))
-    }
-
     pub(super) fn candidate_type_ids(&self, query: &Query, target_part: u32) -> Vec<u32> {
         if let Some(wanted_types) = query.only(&Field::Type) {
             return wanted_types

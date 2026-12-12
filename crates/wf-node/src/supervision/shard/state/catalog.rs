@@ -293,7 +293,7 @@ impl ShardState {
         let Some(type_id) = self.names.lookup(&read.flow_type) else {
             return counter.finish();
         };
-        if let Some(tally) = self.tally_indexed_stats(read, type_id, now) {
+        if let Some(tally) = self.tally_indexed(read, type_id, names, now) {
             return tally;
         }
         let counts_only = match &read.kind {
@@ -355,6 +355,8 @@ impl ShardState {
         locs: &[Location],
         expired_flags: &[bool],
     ) {
+        #[cfg(test)]
+        self.cold.note_disk_reads(locs.len());
         let mut reader = self.cold.reader.borrow_mut();
         reader.read_batch_best_effort(locs, |idx, bytes| {
             let Ok((attributes, indexed)) = scan_attributes(bytes) else {

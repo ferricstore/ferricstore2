@@ -23,6 +23,7 @@ mod tally;
 #[cfg(test)]
 mod tests;
 
+pub use inspect::inspect;
 pub use tally::{Counter, Seen, Tally, reply};
 
 use super::FlowError;

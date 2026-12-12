@@ -199,19 +199,24 @@ impl<'a> Counter<'a> {
     }
 
     fn add_names(&mut self, flow: &Seen<'_>) {
-        let names: Vec<(String, u64)> = self
-            .names
-            .iter()
-            .filter(|name| self.visible(flow, name))
-            .filter_map(|name| {
-                let value = flow.attributes.get(name)?;
-                Some((name.clone(), u64::try_from(held(value).len()).ok()?))
-            })
-            .collect();
-        if let Tally::Names(counts) = &mut self.tally {
-            for (name, values) in names {
-                let count = counts.entry(name).or_insert(0);
+        let any = self.any;
+        let Tally::Names(counts) = &mut self.tally else {
+            return;
+        };
+        for name in self.names {
+            if any && !flow.indexed.iter().any(|indexed| indexed == name) {
+                continue;
+            }
+            let Some(value) = flow.attributes.get(name) else {
+                continue;
+            };
+            let Some(values) = u64::try_from(held(value).len()).ok() else {
+                continue;
+            };
+            if let Some(count) = counts.get_mut(name) {
                 *count = count.saturating_add(values);
+            } else {
+                counts.insert(name.clone(), values);
             }
         }
     }

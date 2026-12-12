@@ -49,7 +49,8 @@ fn bytes(raw: &[u8]) -> Vec<u8> {
 }
 
 /// `inspect/1` of an attribute value.
-pub(super) fn inspect(value: &Term) -> Vec<u8> {
+#[must_use]
+pub fn inspect(value: &Term) -> Vec<u8> {
     match value {
         Term::Bin(raw) => match std::str::from_utf8(raw) {
             Ok(text) if text.chars().all(printable) => quoted(text),

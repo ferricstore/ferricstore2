@@ -107,6 +107,29 @@ fn filters() -> Vec<(&'static str, Term)> {
     ]
 }
 
+fn multi_filters() -> Vec<Vec<(&'static str, Term)>> {
+    vec![
+        vec![("region", Term::text("eu")), ("score", Term::Int(0))],
+        vec![("region", Term::text("eu")), ("flag", Term::Bool(true))],
+        vec![("region", Term::text("eu")), ("tier", Term::text("gold"))],
+        vec![(
+            "region",
+            Term::List(vec![Term::text("eu"), Term::text("us")]),
+        )],
+        vec![
+            (
+                "region",
+                Term::List(vec![Term::text("eu"), Term::text("us")]),
+            ),
+            ("flag", Term::Bool(true)),
+        ],
+        vec![
+            ("region", Term::text("eu")),
+            ("note", Term::text("unindexed")),
+        ],
+    ]
+}
+
 fn reads() -> Vec<Read> {
     let scopes = [
         Scope::Partition(Partition::parse(b"p0")),
@@ -136,6 +159,33 @@ fn reads() -> Vec<Read> {
                 filters: BTreeMap::from([(name.to_owned(), value)]),
             },
         }));
+        reads.extend(multi_filters().into_iter().map(|pairs| Read {
+            flow_type: flow_type.as_bytes().to_vec(),
+            scope: scope.clone(),
+            kind: Kind::Stats {
+                state: state.clone(),
+                filters: pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            },
+        }));
+        reads.push(Read {
+            flow_type: flow_type.as_bytes().to_vec(),
+            scope: scope.clone(),
+            kind: Kind::Names {
+                state: state.clone(),
+                count: 50,
+            },
+        });
+        for attr in ["region", "tier", "score", "flag", "note", "missing"] {
+            reads.push(Read {
+                flow_type: flow_type.as_bytes().to_vec(),
+                scope: scope.clone(),
+                kind: Kind::Values {
+                    state: state.clone(),
+                    attribute: attr.to_owned(),
+                    count: 50,
+                },
+            });
+        }
     }
     reads
 }
@@ -244,9 +294,15 @@ fn compare(indexed: &ShardState, reference: &ShardState, now: u64) -> TestResult
             return Err(format!("{read:?} at {now}: index {got:?} != reference {want:?}").into());
         }
         let type_id = indexed.names.lookup(&read.flow_type);
-        served.0 += usize::from(
-            type_id.is_some_and(|id| indexed.tally_indexed_stats(&read, id, now).is_some()),
-        );
+        let policy_names = indexed
+            .policy(&read.flow_type)
+            .and_then(|p| p.policy.indexed_attributes.as_deref())
+            .unwrap_or_default();
+        served.0 += usize::from(type_id.is_some_and(|id| {
+            indexed
+                .tally_indexed(&read, id, policy_names, now)
+                .is_some()
+        }));
     }
     for part in PARTS {
         for filter in wheres() {
@@ -331,7 +387,7 @@ fn indexed_stats_and_queries_answer_as_the_catalog_walk() -> TestResult {
     for part in [cooled, later, swept] {
         served = (served.0 + part.0, served.1 + part.1);
     }
-    assert!(served.0 > 300, "the index answered only {} STATS", served.0);
+    assert!(served.0 > 700, "the index answered only {} reads", served.0);
     assert!(served.1 > 20, "the index answered only {} COUNTs", served.1);
     Ok(())
 }

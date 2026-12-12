@@ -8,7 +8,9 @@
 //! types rebuild incrementally after [`ShardState::go_live`].
 
 mod count;
+mod info;
 mod plan;
+mod postings;
 mod query;
 mod rebuild;
 #[cfg(test)]
@@ -24,7 +26,7 @@ use wf_application::commands::flow::term::Term;
 
 use super::catalog::Members;
 use super::{Entry, Key, Map};
-use query::encode_term_scalar;
+use query::{encode_term_scalar, encode_term_scalar_stack};
 use rebuild::RebuildQueue;
 
 pub(super) type Set<T> = HashSet<T, foldhash::fast::RandomState>;
@@ -70,6 +72,9 @@ pub(super) struct AttrIndex {
     /// Restored cold stubs awaiting incremental rebuild after
     /// [`ShardState::go_live`].
     rebuild: RebuildQueue,
+    /// `(type_id, attr_id)` pairs that saw a `-0.0_f64` value; falls back on
+    /// `FLOW.ATTRIBUTE_VALUES` so `inspect("-0.0")` stays distinct from `"0.0"`.
+    neg_zero_attrs: Set<(u32, u32)>,
     /// Hard disable flag (used by differential reference tests).
     disabled: bool,
 }
@@ -78,19 +83,6 @@ fn held_items(term: &Term) -> &[Term] {
     match term {
         Term::List(items) => items.as_slice(),
         other => std::slice::from_ref(other),
-    }
-}
-
-fn add_value_buckets<'a>(
-    by_val: &mut ValueBuckets,
-    pair: (u32, u32),
-    values: impl Iterator<Item = &'a Arc<[u8]>>,
-) {
-    for value in values {
-        let buckets = by_val.entry(Arc::clone(value)).or_default();
-        if !buckets.contains(&pair) {
-            buckets.push(pair);
-        }
     }
 }
 
@@ -152,6 +144,18 @@ impl AttrIndex {
         self.postings.get(&bucket)?.get(value)
     }
 
+    pub(super) fn bucket_values(&self, bucket: PostingBucket) -> Option<&Map<Arc<[u8]>, Members>> {
+        self.postings.get(&bucket)
+    }
+
+    pub(super) fn attr_value_buckets(&self, type_id: u32, attr_id: u32) -> Option<&ValueBuckets> {
+        self.by_value.get(&(type_id, attr_id))
+    }
+
+    pub(super) fn has_neg_zero(&self, type_id: u32, attr_id: u32) -> bool {
+        self.neg_zero_attrs.contains(&(type_id, attr_id))
+    }
+
     pub(super) fn value_buckets(&self, type_id: u32, attr_id: u32, value: &[u8]) -> &[(u32, u32)] {
         self.by_value
             .get(&(type_id, attr_id))
@@ -185,29 +189,6 @@ impl AttrIndex {
         set.insert(name.into());
     }
 
-    fn add_posting(&mut self, bucket: PostingBucket, value: Arc<[u8]>, slot: (u64, u64), key: Key) {
-        let (type_id, state_id, part_id, attr_id) = bucket;
-        let members = self
-            .postings
-            .entry(bucket)
-            .or_default()
-            .entry(Arc::clone(&value))
-            .or_default();
-        let was_empty = members.is_empty();
-        members.insert(slot, key);
-        if was_empty {
-            let buckets = self
-                .by_value
-                .entry((type_id, attr_id))
-                .or_default()
-                .entry(value)
-                .or_default();
-            if !buckets.contains(&(state_id, part_id)) {
-                buckets.push((state_id, part_id));
-            }
-        }
-    }
-
     /// Indexes policy-indexed attributes of `entry` and records any unindexed
     /// attribute names written on `entry.type_id`. Zero cost for `meta: None`.
     #[inline]
@@ -227,6 +208,31 @@ impl AttrIndex {
         );
     }
 
+    fn index_scalar_slice(
+        &mut self,
+        bucket: PostingBucket,
+        slot: (u64, u64),
+        key: &Key,
+        val_slice: &[u8],
+        recorded: &mut Vec<EntryPosting>,
+        start: usize,
+    ) {
+        if recorded
+            .get(start..)
+            .is_some_and(|prior| prior.iter().any(|p| p.value.as_ref() == val_slice))
+        {
+            return;
+        }
+        let arc = self.add_posting_slice(bucket, val_slice, slot, key.clone());
+        recorded.push(EntryPosting {
+            type_id: bucket.0,
+            state_id: bucket.1,
+            part_id: bucket.2,
+            attr_id: bucket.3,
+            value: arc,
+        });
+    }
+
     fn index_attribute(
         &mut self,
         bucket: PostingBucket,
@@ -235,24 +241,19 @@ impl AttrIndex {
         raw: &Term,
         recorded: &mut Vec<EntryPosting>,
     ) {
-        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let start = recorded.len();
         for item in held_items(raw) {
-            let Some(encoded) = encode_term_scalar(item) else {
-                continue;
-            };
-            if seen.iter().any(|prior| prior == &encoded) {
-                continue;
+            if let Term::Float(val) = item
+                && *val == 0.0
+                && val.is_sign_negative()
+            {
+                self.neg_zero_attrs.insert((bucket.0, bucket.3));
             }
-            let arc: Arc<[u8]> = Arc::from(encoded.as_slice());
-            seen.push(encoded);
-            self.add_posting(bucket, Arc::clone(&arc), slot, key.clone());
-            recorded.push(EntryPosting {
-                type_id: bucket.0,
-                state_id: bucket.1,
-                part_id: bucket.2,
-                attr_id: bucket.3,
-                value: arc,
-            });
+            if let Some(stack) = encode_term_scalar_stack(item) {
+                self.index_scalar_slice(bucket, slot, key, stack.as_slice(), recorded, start);
+            } else if let Some(heap) = encode_term_scalar(item) {
+                self.index_scalar_slice(bucket, slot, key, &heap, recorded, start);
+            }
         }
     }
 
@@ -311,13 +312,7 @@ impl AttrIndex {
                 posting.part_id,
                 posting.attr_id,
             );
-            if let Some(members) = self
-                .postings
-                .get_mut(&bucket)
-                .and_then(|values| values.get_mut(posting.value.as_ref()))
-            {
-                members.remove(&slot);
-            }
+            self.remove_posting(bucket, posting.value.as_ref(), &slot);
         }
     }
 
@@ -347,13 +342,7 @@ impl AttrIndex {
                 posting.part_id,
                 posting.attr_id,
             );
-            if let Some(members) = self
-                .postings
-                .get_mut(&old_bucket)
-                .and_then(|values| values.get_mut(posting.value.as_ref()))
-            {
-                members.remove(&old_slot);
-            }
+            self.remove_posting(old_bucket, posting.value.as_ref(), &old_slot);
             posting.state_id = new_state_id;
             let new_bucket = (
                 posting.type_id,
@@ -361,7 +350,7 @@ impl AttrIndex {
                 posting.part_id,
                 posting.attr_id,
             );
-            self.add_posting(
+            self.add_posting_arc(
                 new_bucket,
                 Arc::clone(&posting.value),
                 new_slot,
@@ -369,28 +358,5 @@ impl AttrIndex {
             );
         }
         self.by_seq.insert(sequence, entries);
-    }
-
-    pub(super) fn prune_empty(&mut self) {
-        if self.postings.is_empty() {
-            return;
-        }
-        for values in self.postings.values_mut() {
-            values.retain(|_, members| !members.is_empty());
-        }
-        self.postings.retain(|_, values| !values.is_empty());
-        self.by_value.clear();
-        for (&(type_id, state_id, part_id, attr_id), values) in &self.postings {
-            let by_val = self.by_value.entry((type_id, attr_id)).or_default();
-            add_value_buckets(by_val, (state_id, part_id), values.keys());
-        }
-    }
-
-    pub(super) fn pack(&mut self) {
-        for values in self.postings.values_mut() {
-            for members in values.values_mut() {
-                members.pack();
-            }
-        }
     }
 }
