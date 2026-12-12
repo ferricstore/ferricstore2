@@ -26,22 +26,27 @@ fn strings(keys: &[&[u8]]) -> Vec<String> {
 /// What a visitor emits, in order.
 fn visited(
     visit: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), Refusal>) -> Result<(), Refusal>,
-) -> Vec<String> {
+) -> TestResult<Vec<String>> {
     let mut seen = Vec::new();
-    let emitted = visit(&mut |key| {
+    visit(&mut |key| {
         seen.push(String::from_utf8_lossy(key).into_owned());
         Ok(())
-    });
-    assert_eq!(emitted, Ok(()), "a collecting visitor refuses nothing");
-    seen
+    })
+    .map_err(|refusal| format!("a collecting visitor refused: {refusal:?}"))?;
+    Ok(seen)
 }
 
 /// The same keys, in any order: the ACL checks each key alike, so only the
 /// first refusal's text can depend on the order.
-fn same_keys(mut visited: Vec<String>, mut listed: Vec<String>) {
+fn same_keys(visited: TestResult<Vec<String>>, mut listed: Vec<String>) -> TestResult {
+    let mut visited = visited?;
     visited.sort();
     listed.sort();
-    assert_eq!(visited, listed, "the visitor touches what the list names");
+    if visited == listed {
+        Ok(())
+    } else {
+        Err(format!("the visitor touched {visited:?}, the list names {listed:?}").into())
+    }
 }
 
 /// The keys `name` with these options touches, as listed and as the ACL
@@ -49,7 +54,7 @@ fn same_keys(mut visited: Vec<String>, mut listed: Vec<String>) {
 fn keys(name: &str, entries: Vec<(&str, Term)>) -> TestResult<Vec<String>> {
     let command = flow::parse(name, &map(entries))?;
     let listed = strings(&flow_keys(&command));
-    same_keys(visited(|emit| visit_flow(&command, emit)), listed.clone());
+    same_keys(visited(|emit| visit_flow(&command, emit)), listed.clone())?;
     Ok(listed)
 }
 
@@ -132,7 +137,7 @@ fn a_batch_touches_where_each_flow_lands() -> TestResult {
     same_keys(
         visited(|emit| visit_created(&request, emit)),
         strings(&created(&request)),
-    );
+    )?;
     let completion = CompleteFlow {
         id: b"a".to_vec(),
         partition: Some(b"p:2".to_vec()),
@@ -145,7 +150,7 @@ fn a_batch_touches_where_each_flow_lands() -> TestResult {
     same_keys(
         visited(|emit| visit_completed(&completions, emit)),
         strings(&completed(&completions)),
-    );
+    )?;
     Ok(())
 }
 
@@ -165,7 +170,7 @@ fn a_claim_query_or_count_touches_the_partitions_it_names_or_every_one() -> Test
         same_keys(
             visited(|emit| visit_claimed(&parsed.request, emit)),
             strings(&claimed(&parsed.request)),
-        );
+        )?;
         Ok(claimed(&parsed.request)
             .into_iter()
             .map(<[u8]>::to_vec)
