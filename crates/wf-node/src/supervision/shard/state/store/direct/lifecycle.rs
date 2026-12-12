@@ -11,6 +11,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use super::super::super::super::command::RoundLog;
 use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_RUNNING;
+use super::super::super::index::queue_move_running_in;
 use super::super::super::records::SlotId;
 use super::super::super::{Entry, Key, QueueKey, ShardState, flow_key, valid_id};
 use super::missing_error;
@@ -120,15 +121,17 @@ impl ShardState {
     ) {
         let queue = QueueKey {
             type_id,
-            state_id: STATE_RUNNING,
+            state_id: super::super::super::cold::names::STATE_RUNNING,
             priority,
         };
-        if let Some(due_map) = self.queues.get_mut(&queue) {
-            if let Some(due) = old_due {
-                let _ = due_map.remove(&(due, old_seq));
-            }
-            due_map.insert((new_deadline, new_seq), slot_id);
-        }
+        queue_move_running_in(
+            &mut self.queues,
+            &mut self.type_buckets,
+            queue,
+            old_due.map(|due| (due, old_seq)),
+            (new_deadline, new_seq),
+            slot_id,
+        );
         catalog_remove_in(
             &mut self.catalog,
             (type_id, STATE_RUNNING, part_id),

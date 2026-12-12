@@ -240,7 +240,7 @@ impl ShardState {
         };
         let second = matched.next();
         // Common fast path: one non-FIFO queue is already sorted by (due, seq).
-        if second.is_none() && (mode != Mode::Due || self.policies.is_empty()) {
+        if second.is_none() && (mode != Mode::Due || !self.has_fifo_policy) {
             self.candidates_single_queue(
                 first_due,
                 first_queue.priority,

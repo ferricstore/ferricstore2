@@ -46,7 +46,7 @@ use sink::Sink;
 use state::Peeked;
 use state::credit::CreditPool;
 
-pub(crate) use driver::{ShardSummary, run};
+pub(crate) use driver::{ShardSummary, TYPE_BUCKETS, TypeMask, run};
 pub(crate) use inbox::{ShardInbox, ShardSender};
 
 /// Items carried by a [`Request::CreatePacked`] request: either per-item

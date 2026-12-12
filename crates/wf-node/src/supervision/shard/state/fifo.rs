@@ -63,7 +63,7 @@ pub(super) fn logical_state(record: &WorkflowRecord) -> &[u8] {
 impl ShardState {
     /// Whether `state` of `flow_type` is a FIFO state.
     pub(super) fn fifo(&self, flow_type: &[u8], state: &[u8]) -> bool {
-        !self.policies.is_empty()
+        self.has_fifo_policy
             && self
                 .policy(flow_type)
                 .is_some_and(|installed| installed.policy.mode(state) == Mode::Fifo)
@@ -71,7 +71,7 @@ impl ShardState {
 
     /// Whether lanes are kept for `flow_type`.
     pub(super) fn laned(&self, flow_type: &[u8]) -> bool {
-        !self.policies.is_empty()
+        self.has_fifo_policy
             && self.policy(flow_type).is_some_and(|installed| {
                 installed
                     .policy
@@ -255,7 +255,7 @@ impl ShardState {
         request: &ClaimFlows,
         partitions: Option<&[Partition]>,
     ) -> Option<Vec<((u64, u64), SlotId)>> {
-        if self.policies.is_empty() {
+        if !self.has_fifo_policy {
             return None;
         }
         let flow_type = self.names.name(queue.type_id)?;

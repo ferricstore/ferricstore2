@@ -114,34 +114,88 @@ impl Names {
     }
 }
 
+/// Sentinel in [`Partitions::auto_ids`] for an uninterned auto bucket.
+const UNSET_PART: u32 = u32::MAX;
+
 /// Interned shard partitions numbered by `u32` so catalog keys compare and
 /// hash integers instead of hashing partition bytes on every transition. A
 /// partition no Flow is in any more gives its number back at the next
 /// pruning ([`Self::keep_only`]), so the table holds the partitions in use,
 /// not every partition the shard ever saw.
-#[derive(Default)]
 pub(in super::super) struct Partitions {
     ids: Map<Partition, u32>,
     /// Each number's partition; `None` once given back.
     by_id: Vec<Option<Partition>>,
     /// Numbers given back, for the next new partitions.
     free: Vec<u32>,
-    /// One-entry MRU cache so single-partition shards skip hashing `Partition`
-    /// on every Create; cleared on [`Self::keep_only`].
-    last: Option<(Partition, u32)>,
+    /// Direct O(1) lookup table for `Partition::Auto(0..=255)`.
+    auto_ids: [u32; 256],
+    /// Reusable MRU name buffer for `Partition::Named`, avoiding per-miss heap
+    /// clones under interleaved multi-tenant traffic.
+    last_named_buf: Vec<u8>,
+    last_named_id: Option<u32>,
+}
+
+impl Default for Partitions {
+    fn default() -> Self {
+        Self {
+            ids: Map::default(),
+            by_id: Vec::new(),
+            free: Vec::new(),
+            auto_ids: [UNSET_PART; 256],
+            last_named_buf: Vec::new(),
+            last_named_id: None,
+        }
+    }
+}
+
+fn forget_auto(auto_ids: &mut [u32; 256], partition: &Partition) {
+    if let Partition::Auto(bucket) = partition
+        && let Some(cached) = auto_ids.get_mut(usize::from(*bucket))
+    {
+        *cached = UNSET_PART;
+    }
 }
 
 impl Partitions {
+    fn cache_named(&mut self, name: &[u8], id: u32) {
+        self.last_named_buf.clear();
+        self.last_named_buf.extend_from_slice(name);
+        self.last_named_id = Some(id);
+    }
+
+    fn remember(&mut self, partition: &Partition, id: u32) {
+        match partition {
+            Partition::Auto(bucket) => {
+                if let Some(slot) = self.auto_ids.get_mut(usize::from(*bucket)) {
+                    *slot = id;
+                }
+            }
+            Partition::Named(name) => self.cache_named(name, id),
+        }
+    }
+
     /// The number of `partition`, interning it when new.
     #[inline]
     pub(in super::super) fn id(&mut self, partition: &Partition) -> u32 {
-        if let Some((cached, id)) = &self.last
-            && cached == partition
-        {
-            return *id;
+        match partition {
+            Partition::Auto(bucket) => {
+                if let Some(&cached) = self.auto_ids.get(usize::from(*bucket))
+                    && cached != UNSET_PART
+                {
+                    return cached;
+                }
+            }
+            Partition::Named(name) => {
+                if let Some(id) = self.last_named_id
+                    && self.last_named_buf.as_slice() == name.as_slice()
+                {
+                    return id;
+                }
+            }
         }
         if let Some(&id) = self.ids.get(partition) {
-            self.last = Some((partition.clone(), id));
+            self.remember(partition, id);
             return id;
         }
         let reused = self.free.pop().and_then(|id| {
@@ -155,13 +209,13 @@ impl Partitions {
             id
         });
         self.ids.insert(partition.clone(), id);
-        self.last = Some((partition.clone(), id));
+        self.remember(partition, id);
         id
     }
 
     /// Gives back the number of every partition `used` does not name.
     pub(in super::super) fn keep_only(&mut self, used: impl IntoIterator<Item = u32>) {
-        self.last = None;
+        self.last_named_id = None;
         let mut kept = vec![false; self.by_id.len()];
         for id in used {
             if let Some(slot) = usize::try_from(id).ok().and_then(|at| kept.get_mut(at)) {
@@ -173,6 +227,7 @@ impl Partitions {
                 continue;
             }
             if let Some(partition) = slot.take() {
+                forget_auto(&mut self.auto_ids, &partition);
                 self.ids.remove(&partition);
                 self.free.push(id);
             }

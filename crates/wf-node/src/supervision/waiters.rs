@@ -29,7 +29,7 @@ use super::shard::ShardInbox;
 use board::Board;
 use epochs::EpochTable;
 
-pub(crate) use epochs::BucketMask;
+pub(crate) use epochs::{BucketMask, hash_flow_type};
 #[cfg(test)]
 pub(crate) use extract::arrivals_for;
 pub(crate) use extract::{arrival_buckets, arrivals_into};

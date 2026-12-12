@@ -229,22 +229,20 @@ fn claim_turn_is_isolated_on_its_own_cache_line() {
 }
 
 #[test]
-fn shard_summary_fits_all_type_masks_on_cache_line_zero() {
-    assert_eq!(size_of::<ShardSummary>(), 128);
+fn shard_summary_fits_each_type_word_in_one_line_and_isolates_backlog() {
+    assert_eq!(size_of::<ShardSummary>(), 256);
     assert_eq!(align_of::<ShardSummary>(), 64);
     for offset in [
         offset_of!(ShardSummary, ready),
         offset_of!(ShardSummary, leased),
         offset_of!(ShardSummary, expiry),
-        offset_of!(ShardSummary, ready_p0),
-        offset_of!(ShardSummary, ready_p1),
-        offset_of!(ShardSummary, ready_p2),
-        offset_of!(ShardSummary, leased_buckets),
         offset_of!(ShardSummary, priority_mask),
     ] {
-        assert!(offset < 64, "summary field at {offset} left cache line 0");
+        assert!(offset < 32, "scalar summary field at {offset} left line 0");
     }
-    assert_eq!(offset_of!(ShardSummary, backlog), 64);
+    let words_offset = offset_of!(ShardSummary, words);
+    assert_eq!(words_offset, 32);
+    assert_eq!(offset_of!(ShardSummary, backlog), 192);
 }
 
 #[test]

@@ -120,17 +120,27 @@ fn complete_flow(
     Ok(())
 }
 
-/// Finds two distinct `flow_type` names that hash to the same 64-bucket.
+/// Finds two distinct `flow_type` names that hash to the same 256-bucket.
 fn colliding_pair() -> TestResult<(Vec<u8>, Vec<u8>)> {
     let mut seen: HashMap<usize, Vec<u8>> = HashMap::new();
-    for index in 0_u32..256 {
+    for index in 0_u32..1_024 {
         let candidate = format!("collide-type-{index}").into_bytes();
         let bucket = ShardSummary::type_bucket(&candidate);
         if let Some(first) = seen.insert(bucket, candidate.clone()) {
             return Ok((first, candidate));
         }
     }
-    Err("pigeonhole collision not found in 256 candidates".into())
+    Err("pigeonhole collision not found in 1024 candidates".into())
+}
+
+fn mask_of(bits: &[(usize, u64)]) -> [u64; 4] {
+    let mut out = [0_u64; 4];
+    for &(word, bit) in bits {
+        if let Some(slot) = out.get_mut(word) {
+            *slot |= bit;
+        }
+    }
+    out
 }
 
 #[test]
@@ -139,43 +149,48 @@ fn direct_lifecycle_and_high_priority_clamp_keep_masks_exact() -> TestResult {
     let part = Partition::Auto(0);
     let bit_a = ShardSummary::type_bit(b"jobs_a");
     let bit_b = ShardSummary::type_bit(b"jobs_b");
-    assert_eq!(shard.type_bucket_masks(), ([0, 0, 0], 0));
+    let zero = [0_u64; 4];
+    let ma = mask_of(&[bit_a]);
+    let mb = mask_of(&[bit_b]);
+    let mab = mask_of(&[bit_a, bit_b]);
+    assert_eq!(shard.type_bucket_masks(), ([zero, zero, zero], zero));
+    assert_eq!(shard.earliest_lease(), u64::MAX);
 
     create_flow(&mut shard, &part, b"a0", b"jobs_a", 0, 10)?;
     create_flow(&mut shard, &part, b"a1", b"jobs_a", 1, 11)?;
     create_flow(&mut shard, &part, b"a5", b"jobs_a", 5, 12)?;
     create_flow(&mut shard, &part, b"b2", b"jobs_b", 2, 13)?;
     let (ready, leased) = shard.type_bucket_masks();
-    assert_eq!(ready, [bit_a, bit_a, bit_a | bit_b]);
-    assert_eq!(leased, 0);
+    assert_eq!(ready, [ma, ma, mab]);
+    assert_eq!(leased, zero);
 
     // Claiming moves a0 from ready_p0 to leased_buckets; reclaim preserves leased_buckets.
     claim_flow(&mut shard, &part, b"a0", b"tok-1", 20, false)?;
-    assert_eq!(
-        shard.type_bucket_masks(),
-        ([0, bit_a, bit_a | bit_b], bit_a)
-    );
+    assert_eq!(shard.type_bucket_masks(), ([zero, ma, mab], ma));
+    assert_eq!(shard.earliest_lease(), 120);
     claim_flow(&mut shard, &part, b"a0", b"tok-2", 200, true)?;
-    assert_eq!(
-        shard.type_bucket_masks(),
-        ([0, bit_a, bit_a | bit_b], bit_a)
-    );
+    assert_eq!(shard.type_bucket_masks(), ([zero, ma, mab], ma));
+    assert_eq!(shard.earliest_lease(), 300);
 
     // Completing clears leased_buckets; claiming and completing a5 clears bit_a from ready_p2
     // while leaving bit_b intact.
     complete_flow(&mut shard, &part, b"a0", b"tok-2", 2, 210)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, bit_a, bit_a | bit_b], 0));
+    assert_eq!(shard.type_bucket_masks(), ([zero, ma, mab], zero));
+    assert_eq!(shard.earliest_lease(), u64::MAX);
     claim_flow(&mut shard, &part, b"a5", b"tok-3", 220, false)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, bit_a, bit_b], bit_a));
+    assert_eq!(shard.type_bucket_masks(), ([zero, ma, mb], ma));
+    assert_eq!(shard.earliest_lease(), 320);
     complete_flow(&mut shard, &part, b"a5", b"tok-3", 1, 230)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, bit_a, bit_b], 0));
+    assert_eq!(shard.type_bucket_masks(), ([zero, ma, mb], zero));
 
     // Drain remaining Flows and confirm every mask returns to 0.
     claim_flow(&mut shard, &part, b"a1", b"tok-4", 240, false)?;
     complete_flow(&mut shard, &part, b"a1", b"tok-4", 1, 250)?;
     claim_flow(&mut shard, &part, b"b2", b"tok-5", 260, false)?;
     complete_flow(&mut shard, &part, b"b2", b"tok-5", 1, 270)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, 0, 0], 0));
+    assert_eq!(shard.type_bucket_masks(), ([zero, zero, zero], zero));
+    assert_eq!(shard.earliest_lease(), u64::MAX);
+    shard.check_type_bucket_invariants()?;
     Ok(())
 }
 
@@ -184,26 +199,29 @@ fn bucket_collision_refcounts_independently() -> TestResult {
     let (first, second) = colliding_pair()?;
     let bit = ShardSummary::type_bit(&first);
     assert_eq!(bit, ShardSummary::type_bit(&second));
+    let zero = [0_u64; 4];
+    let m = mask_of(&[bit]);
 
     let mut shard = fresh_shard()?;
     let part = Partition::Auto(1);
     create_flow(&mut shard, &part, b"f1", &first, 1, 10)?;
     create_flow(&mut shard, &part, b"f2", &second, 1, 11)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, bit, 0], 0));
+    assert_eq!(shard.type_bucket_masks(), ([zero, m, zero], zero));
 
     // Claiming f1 leaves f2 in the shared ready_p1 bucket and sets leased_buckets.
     claim_flow(&mut shard, &part, b"f1", b"t1", 20, false)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, bit, 0], bit));
+    assert_eq!(shard.type_bucket_masks(), ([zero, m, zero], m));
 
     // Completing f1 clears leased_buckets while keeping ready_p1 set for f2.
     complete_flow(&mut shard, &part, b"f1", b"t1", 1, 30)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, bit, 0], 0));
+    assert_eq!(shard.type_bucket_masks(), ([zero, m, zero], zero));
 
     // Claiming f2 finally clears ready_p1; completing f2 clears leased_buckets.
     claim_flow(&mut shard, &part, b"f2", b"t2", 40, false)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, 0, 0], bit));
+    assert_eq!(shard.type_bucket_masks(), ([zero, zero, zero], m));
     complete_flow(&mut shard, &part, b"f2", b"t2", 1, 50)?;
-    assert_eq!(shard.type_bucket_masks(), ([0, 0, 0], 0));
+    assert_eq!(shard.type_bucket_masks(), ([zero, zero, zero], zero));
+    shard.check_type_bucket_invariants()?;
     Ok(())
 }
 
@@ -274,5 +292,47 @@ fn snapshot_and_portable_install_preserve_exact_type_bucket_masks() -> TestResul
         .ok_or("install_from returned None")?;
     installed.check_type_bucket_invariants()?;
     assert_eq!(installed.type_bucket_masks(), expected);
+    Ok(())
+}
+
+#[test]
+fn incremental_earliest_lease_tracks_extend_lease_and_multi_tenant_heads() -> TestResult {
+    use super::super::store::{DirectAttempt, ExtendLeaseArgs};
+
+    let mut shard = fresh_shard()?;
+    let p0 = Partition::Named(b"tenant-0".to_vec());
+    let p1 = Partition::Named(b"tenant-1".to_vec());
+    create_flow(&mut shard, &p0, b"j1", b"t_a", 0, 10)?;
+    create_flow(&mut shard, &p1, b"j2", b"t_b", 1, 11)?;
+    claim_flow(&mut shard, &p0, b"j1", b"tok-1", 20, false)?; // deadline 120
+    claim_flow(&mut shard, &p1, b"j2", b"tok-2", 50, false)?; // deadline 150
+    assert_eq!(shard.earliest_lease(), 120);
+
+    // Extending j1 past j2's deadline must advance earliest_lease to 150.
+    let attempt = shard
+        .apply_extend_lease_direct(
+            ExtendLeaseArgs {
+                now: 100,
+                partition: &p0,
+                id: b"j1",
+                token: b"tok-1",
+                fence: 1,
+                lease_ms: 200,
+                replay: false,
+            },
+            None,
+        )
+        .map_err(|error| format!("extend: {error:?}"))?;
+    assert!(matches!(attempt, DirectAttempt::Applied(Outcome::Changed)));
+    assert_eq!(shard.earliest_lease(), 150);
+    shard.check_type_bucket_invariants()?;
+
+    // Completing j2 advances earliest_lease to j1's extended deadline (300).
+    complete_flow(&mut shard, &p1, b"j2", b"tok-2", 1, 110)?;
+    assert_eq!(shard.earliest_lease(), 300);
+
+    // Completing j1 clears earliest_lease back to u64::MAX.
+    complete_flow(&mut shard, &p0, b"j1", b"tok-1", 1, 120)?;
+    assert_eq!(shard.earliest_lease(), u64::MAX);
     Ok(())
 }

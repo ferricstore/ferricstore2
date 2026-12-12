@@ -91,7 +91,7 @@ impl ShardState {
         let updated = record.updated_at().get();
         let is_term = is_terminal_id(state_id);
         let removal = is_term.then(|| (updated.saturating_add(self.retention_ms), sequence));
-        let needs_lane = !is_term && !self.policies.is_empty();
+        let needs_lane = !is_term && self.has_fifo_policy;
         let needs_place = record.payload().is_some_and(|v| v.len() > 64 * 1024);
         let Some(slot_id) = self.records.try_insert_hot_with(key.clone(), || Entry {
             record,

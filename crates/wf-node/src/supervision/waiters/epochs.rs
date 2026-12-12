@@ -93,6 +93,22 @@ pub(super) struct EpochTable {
     buckets: Arc<[EpochBucket]>,
 }
 
+/// Deterministic 64-bit FNV-1a + `SplitMix64` hash for a `flow_type` name,
+/// shared by waiter epoch buckets and 256-bit `ShardSummary` presence masks.
+#[inline]
+pub(crate) fn hash_flow_type(flow_type: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in flow_type {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash.wrapping_shr(30);
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash.wrapping_shr(27);
+    hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ hash.wrapping_shr(31)
+}
+
 impl EpochTable {
     pub(super) fn new() -> Self {
         let buckets: Vec<EpochBucket> = (0..EPOCH_BUCKETS).map(|_| EpochBucket::new()).collect();
@@ -104,17 +120,7 @@ impl EpochTable {
     /// Deterministic bucket index in `0..EPOCH_BUCKETS` for `flow_type`
     /// (64-bit FNV-1a with a `SplitMix64` finalizer).
     pub(super) fn bucket_index(flow_type: &[u8]) -> usize {
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for &byte in flow_type {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= hash.wrapping_shr(30);
-        hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        hash ^= hash.wrapping_shr(27);
-        hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
-        hash ^= hash.wrapping_shr(31);
-        usize::try_from(hash & BUCKET_MASK).unwrap_or(0)
+        usize::try_from(hash_flow_type(flow_type) & BUCKET_MASK).unwrap_or(0)
     }
 
     /// Loads `flow_type`'s arrival epoch (`SeqCst`) before a claim attempt.

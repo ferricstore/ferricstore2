@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::policy::{self, Installed, Lifecycle, PolicyGet, PolicySet};
+use wf_application::commands::flow::policy::{
+    self, Installed, Lifecycle, Mode, PolicyGet, PolicySet,
+};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::ServiceError;
 
@@ -56,6 +58,13 @@ impl ShardState {
         if newer {
             let flow_type = installed.flow_type.clone();
             self.policies.insert(flow_type.clone(), installed);
+            self.has_fifo_policy = self.policies.values().any(|entry| {
+                entry
+                    .policy
+                    .states
+                    .values()
+                    .any(|state| state.mode == Some(Mode::Fifo))
+            });
             self.cold.policy_epoch = self.cold.policy_epoch.wrapping_add(1);
             self.rebuild_lanes(&flow_type);
         }

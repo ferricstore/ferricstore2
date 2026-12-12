@@ -60,7 +60,7 @@ pub(crate) use users::UserChange;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cold::names::{Names, Partitions, STATE_RUNNING};
+use cold::names::{Names, Partitions};
 use events::History;
 use wf_application::commands::flow::{governance::Kind, policy::Installed, record::FlowMeta};
 use wf_application::commands::queue::{MAX_FLOW_ID_BYTES, Partition, ServiceError};
@@ -145,6 +145,8 @@ pub(crate) struct ShardState {
     closing: Vec<Key>,
     /// Flow type policies by type (ADR-014 step 9).
     policies: Map<Vec<u8>, Arc<Installed>>,
+    /// Whether any installed policy configures a FIFO state (`Mode::Fifo`).
+    has_fifo_policy: bool,
     /// FIFO lanes and round-staged arrivals (step 9b, Wave 10B).
     lanes: fifo::Lanes,
     freed: freed::FreedLog,
@@ -202,6 +204,7 @@ impl ShardState {
             child_events: Vec::new(),
             closing: Vec::new(),
             policies: Map::default(),
+            has_fifo_policy: false,
             lanes: Map::default(),
             freed: freed::FreedLog::default(),
             deadlines: BTreeMap::new(),
@@ -242,15 +245,7 @@ impl ShardState {
 
     /// The earliest lease deadline of a running Flow, `u64::MAX` with none.
     pub(crate) fn earliest_lease(&self) -> u64 {
-        if self.leased == 0 {
-            return u64::MAX;
-        }
-        self.queues
-            .iter()
-            .filter(|(queue, _)| queue.state_id == STATE_RUNNING)
-            .filter_map(|(_, due)| due.first_key_value().map(|((deadline, _), _)| *deadline))
-            .min()
-            .unwrap_or(u64::MAX)
+        self.type_buckets.earliest_lease()
     }
 
     /// Leased running records, reclaimable once their lease expires.
