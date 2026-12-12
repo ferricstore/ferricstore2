@@ -266,6 +266,57 @@ fn a_blocking_claim_wakes_for_a_create_in_the_default_state() -> TestResult {
 }
 
 #[test]
+fn a_blocking_claim_wakes_for_a_spawned_child() -> TestResult {
+    // A spawn logs its parent and children as one group; the children are
+    // due at once, so a claim waiting for their type takes one before its
+    // block runs out.
+    let node = std::sync::Arc::new(open(&directory("audit-multi-block-spawn")?, 4)?);
+    create(
+        &node,
+        "parent",
+        "block-parent",
+        &[("partition_key", text("tenant"))],
+    )?;
+    let parents = claim_with(&node, "block-parent", &[("partition_key", text("tenant"))])?;
+    let [parent] = parents.as_slice() else {
+        return Err("one parent claim".into());
+    };
+    let waiting = blocking(&node, "block-child", vec![("block_ms", int(2_000))]);
+    thread::sleep(Duration::from_millis(100));
+    ok(
+        &node,
+        "FLOW.SPAWN_CHILDREN",
+        &[
+            ("id", text("parent")),
+            ("partition_key", text("tenant")),
+            ("lease_token", field(parent, "lease_token")),
+            ("fencing_token", field(parent, "fencing_token")),
+            ("group_id", text("g")),
+            ("wait", text("all")),
+            ("wait_state", text("waiting")),
+            ("success", text("done")),
+            ("failure", text("broken")),
+            (
+                "children",
+                Term::List(vec![map(&[
+                    ("id", text("spawned")),
+                    ("type", text("block-child")),
+                ])]),
+            ),
+        ],
+    )?;
+    let records = waiting.join().map_err(|_| "waiter panicked")??;
+    let [record] = records.as_slice() else {
+        return Err(format!("one claim expected, got {records:?}").into());
+    };
+    assert_eq!(
+        (field(record, "id"), field(record, "state")),
+        (text("spawned"), text("running"))
+    );
+    Ok(())
+}
+
+#[test]
 fn one_waking_claim_takes_up_to_its_limit_and_the_others_keep_waiting() -> TestResult {
     // Elixir: "flow_claim_due BLOCK uses claim limit as waiter credit
     // capacity".

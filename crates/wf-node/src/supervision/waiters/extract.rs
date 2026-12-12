@@ -52,21 +52,33 @@ pub(crate) fn arrival_buckets(log: &RoundLog, freed: &[Arrival]) -> BucketMask {
         }
     }
     for change in &log.other {
-        let flow_type = match change {
-            Logged::Create { flow_type, .. } => flow_type.as_slice(),
-            Logged::Raw(bytes) => match raw_create_header(bytes) {
-                Some((_, flow_type)) => flow_type,
-                None => continue,
-            },
-            Logged::Put { image: bytes, .. } => match put_image_flow_type(bytes) {
-                Some(flow_type) => flow_type,
-                None => continue,
-            },
-            _ => continue,
-        };
-        mask.insert(Waiters::bucket_for(flow_type));
+        insert_change_bucket(&mut mask, change);
     }
     mask
+}
+
+/// Marks the bucket of the Flow `change` creates or puts; a group marks
+/// those of its changes (a spawn logs its parent and children as one).
+fn insert_change_bucket(mask: &mut BucketMask, change: &Logged) {
+    let flow_type = match change {
+        Logged::Create { flow_type, .. } => flow_type.as_slice(),
+        Logged::Raw(bytes) => match raw_create_header(bytes) {
+            Some((_, flow_type)) => flow_type,
+            None => return,
+        },
+        Logged::Put { image: bytes, .. } => match put_image_flow_type(bytes) {
+            Some(flow_type) => flow_type,
+            None => return,
+        },
+        Logged::Group(changes) => {
+            for change in changes {
+                insert_change_bucket(mask, change);
+            }
+            return;
+        }
+        _ => return,
+    };
+    mask.insert(Waiters::bucket_for(flow_type));
 }
 
 fn push_raw_arrival(arrivals: &mut ArrivalCoalescer, bytes: &[u8], parked: BucketMask) {
@@ -128,30 +140,41 @@ pub(crate) fn arrivals_into(
         push_raw_arrival(out, raw, parked);
     }
     for change in &log.other {
-        match change {
-            Logged::Create {
-                partition,
-                flow_type,
-                state,
-                priority,
-                ..
-            } if parked.contains(Waiters::bucket_for(flow_type)) => {
-                out.push(Arrival {
-                    flow_type: flow_type.clone(),
-                    state: state.clone(),
-                    priority: *priority,
-                    partition: ArrivalPartition::from_partition(partition),
-                    count: 1,
-                });
-            }
-            Logged::Raw(bytes) => push_raw_arrival(out, bytes, parked),
-            // Only its type, state, priority and partition matter (ADR-029).
-            Logged::Put {
-                partition,
-                image: bytes,
-            } => push_put_arrival(out, partition, bytes, parked),
-            _ => {}
+        push_change_arrival(out, change, parked);
+    }
+}
+
+/// Pushes the arrival of the Flow `change` creates or puts when its bucket
+/// is parked; a group pushes those of its changes.
+fn push_change_arrival(out: &mut ArrivalCoalescer, change: &Logged, parked: BucketMask) {
+    match change {
+        Logged::Create {
+            partition,
+            flow_type,
+            state,
+            priority,
+            ..
+        } if parked.contains(Waiters::bucket_for(flow_type)) => {
+            out.push(Arrival {
+                flow_type: flow_type.clone(),
+                state: state.clone(),
+                priority: *priority,
+                partition: ArrivalPartition::from_partition(partition),
+                count: 1,
+            });
         }
+        Logged::Raw(bytes) => push_raw_arrival(out, bytes, parked),
+        // Only its type, state, priority and partition matter (ADR-029).
+        Logged::Put {
+            partition,
+            image: bytes,
+        } => push_put_arrival(out, partition, bytes, parked),
+        Logged::Group(changes) => {
+            for change in changes {
+                push_change_arrival(out, change, parked);
+            }
+        }
+        _ => {}
     }
 }
 

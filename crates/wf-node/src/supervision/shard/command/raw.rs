@@ -375,12 +375,7 @@ impl RoundLog {
 
     /// Whether any record in this round created or put a Flow.
     pub(crate) fn has_create(&self) -> bool {
-        self.raw_has_create
-            || self.other.iter().any(|change| match change {
-                Logged::Create { .. } | Logged::Put { .. } => true,
-                Logged::Raw(bytes) => raw_is_create(bytes),
-                _ => false,
-            })
+        self.raw_has_create || self.other.iter().any(super::stored::creates)
     }
 
     /// Iterates borrowed slices of all framed raw records in this round.

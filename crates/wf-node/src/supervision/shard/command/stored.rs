@@ -3,10 +3,22 @@
 
 use wf_application::commands::queue::Partition;
 
+use super::raw::raw_is_create;
 use super::{
     GOVERNANCE, GROUP, Logged, Malformed, Out, POLICY, PUT, RUN, Reader, SHARED, bin, decode,
     optional_bin, optional_u64, shared,
 };
+
+/// Whether `change` creates or puts a Flow; a group does when one of its
+/// changes does (a spawn logs its parent and children as one group).
+pub(super) fn creates(change: &Logged) -> bool {
+    match change {
+        Logged::Create { .. } | Logged::Put { .. } => true,
+        Logged::Raw(bytes) => raw_is_create(bytes),
+        Logged::Group(changes) => changes.iter().any(creates),
+        _ => false,
+    }
+}
 
 /// Records that store state as logged: a group, a shared value, an
 /// after-image, a run of after-images sharing a payload, a policy or a
