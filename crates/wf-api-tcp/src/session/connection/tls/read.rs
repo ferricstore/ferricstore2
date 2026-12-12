@@ -26,14 +26,15 @@ pub(super) enum ReadStage {
     Admit {
         header: Header,
         length: usize,
-        deadline: TokioInstant,
         wait: AdmitFut,
     },
+    /// Reading an admitted body: its frame time starts at the first read
+    /// that has to wait, as the plain reader's does.
     Body {
         header: Header,
         length: usize,
         permits: Permits,
-        deadline: TokioInstant,
+        deadline: Option<TokioInstant>,
         large: bool,
     },
     Eof,
@@ -47,13 +48,7 @@ pub(super) enum ReadOutcome {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
-    fn begin_body(
-        &mut self,
-        header: Header,
-        length: usize,
-        permits: Permits,
-        deadline: TokioInstant,
-    ) {
+    fn begin_body(&mut self, header: Header, length: usize, permits: Permits) {
         let large = length > MAX_READ_BUF_BYTES;
         if large {
             self.frames.prime_scratch(length);
@@ -64,12 +59,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
             header,
             length,
             permits,
-            deadline,
+            deadline: None,
             large,
         };
     }
 
-    fn accept_header(&mut self, header: Header, deadline: TokioInstant) -> ReadOutcome {
+    fn accept_header(&mut self, header: Header) -> ReadOutcome {
         let Ok(length) = usize::try_from(header.body_len) else {
             self.enter_eof();
             return ReadOutcome::Progress;
@@ -79,14 +74,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
             return ReadOutcome::Progress;
         }
         if let Some(permits) = self.budget.try_admit(length) {
-            self.begin_body(header, length, permits, deadline);
+            self.begin_body(header, length, permits);
             return ReadOutcome::Progress;
         }
         let budget = Arc::clone(&self.budget);
         self.stage = ReadStage::Admit {
             header,
             length,
-            deadline,
             wait: Box::pin(async move { budget.admit(length).await }),
         };
         ReadOutcome::Progress
@@ -109,12 +103,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
             self.enter_eof();
             return ReadOutcome::Progress;
         };
-        let deadline = self.frame_deadline();
         let budget = Arc::clone(&self.budget);
         self.stage = ReadStage::Admit {
             header,
             length,
-            deadline,
             wait: Box::pin(async move { budget.admit(length).await }),
         };
         ReadOutcome::Progress
@@ -125,12 +117,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
             return self.poll_buffered_complete(peeked);
         }
         if self.frames.available() >= HEADER_LEN {
-            let deadline = self.frame_deadline();
             let Some(header) = self.frames.take_header_buffered() else {
                 self.enter_eof();
                 return ReadOutcome::Progress;
             };
-            return self.accept_header(header, deadline);
+            return self.accept_header(header);
         }
         if self.frames.available() > 0 {
             self.stage = ReadStage::Header {
@@ -182,7 +173,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
         match self.frames.poll_fill_now(&mut self.stream, cx, HEADER_LEN) {
             FillNow::Done => {
                 if let Some(header) = self.frames.take_header_buffered() {
-                    self.accept_header(header, deadline)
+                    self.accept_header(header)
                 } else {
                     self.enter_eof();
                     ReadOutcome::Progress
@@ -206,7 +197,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
 
     fn poll_body_stage(
         &mut self,
-        (header, length, permits, deadline, large): (Header, usize, Permits, TokioInstant, bool),
+        (header, length, permits, deadline, large): (
+            Header,
+            usize,
+            Permits,
+            Option<TokioInstant>,
+            bool,
+        ),
         cx: &mut TaskContext<'_>,
     ) -> ReadOutcome {
         if length == 0 {
@@ -232,6 +229,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
                 ReadOutcome::Progress
             }
             FillNow::Pending => {
+                let deadline = deadline.unwrap_or_else(|| self.frame_deadline());
                 if self.poll_frame_deadline(deadline, cx) {
                     self.enter_eof();
                     ReadOutcome::Progress
@@ -240,7 +238,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
                         header,
                         length,
                         permits,
-                        deadline,
+                        deadline: Some(deadline),
                         large,
                     };
                     ReadOutcome::Pending
@@ -256,11 +254,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
             ReadStage::Admit {
                 header,
                 length,
-                deadline,
                 mut wait,
             } => match wait.as_mut().poll(cx) {
                 Poll::Ready(Some(permits)) => {
-                    self.begin_body(header, length, permits, deadline);
+                    self.begin_body(header, length, permits);
                     ReadOutcome::Progress
                 }
                 Poll::Ready(None) => {
@@ -271,7 +268,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
                     self.stage = ReadStage::Admit {
                         header,
                         length,
-                        deadline,
                         wait,
                     };
                     ReadOutcome::Pending
