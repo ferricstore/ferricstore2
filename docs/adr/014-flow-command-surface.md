@@ -590,12 +590,15 @@ Each step is one commit with its tests.
   `_MANY` batches `0x92`/`0x93`, `0x97`/`0x98`, `0x99`/`0x9A`, `0x9B`/`0x9C`)
   now execute directly in place inside the hot slab when the Flow has plain
   metadata, no installed retry policy, and no payload/meta updates, logging
-  compact delta WAL records (`Logged::Delta`, tags `13..=18`: `EXTEND_LEASE`,
+  compact delta WAL records (`Logged::Delta`, tags `16..=21`: `EXTEND_LEASE`,
   `TRANSITION`, `FAIL`, `RETRY`, `CANCEL`, `STEP_CONTINUE`) instead of full
-  `Logged::Put` after-images. Replay applies the same in-place domain reducers
-  (warming cold stubs if needed and preserving retained prior error values and
-  default retry history). Independent compact `_MANY` frames decode directly
-  into a single-slab `PackedMutationBatch` and coalesce across TCP frames in
+  `Logged::Put` after-images. Tags 13–15 stay reserved: they were the
+  withdrawn v0.2.0's key-value records, whose data directories must fail to
+  replay rather than replay as lifecycle changes. Replay applies the same
+  in-place domain reducers (warming cold stubs if needed and preserving
+  retained prior error values and default retry history). Independent
+  compact `_MANY` frames decode directly into a single-slab
+  `PackedMutationBatch` and coalesce across TCP frames in
   `BatchOp::MutatePacked`, while preserving typed replies (never `0x81` compact
   ok-list for non-`COMPLETE_MANY` batches); atomic batches and edge-case inputs
   fall back unchanged to the generic path.

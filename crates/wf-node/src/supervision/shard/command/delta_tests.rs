@@ -1,5 +1,5 @@
 //! Codec, exact-size buffer, `RoundLog` raw-encoder parity, and zero-alloc
-//! `peek_owner` routing tests for compact delta WAL records (`13..=18`).
+//! `peek_owner` routing tests for compact delta WAL records (`16..=21`).
 
 use wf_application::commands::queue::{Partition, shard_for_slot};
 
@@ -107,6 +107,51 @@ fn delta_records_round_trip_exact_size_and_peek_owner() -> Result<(), String> {
         {
             return Err(format!("case {idx}: truncated delta decoded"));
         }
+    }
+    Ok(())
+}
+
+/// v0.2.0 (withdrawn 9 Dec, still published) logged key-value changes as
+/// `KEY_SET` 13, `KEY_REMOVE` 14 and `KEY_EXPIRY` 15, with user keys and
+/// values. A data directory it wrote must be refused, never replayed as
+/// lifecycle changes, so no record may take those tags again.
+#[test]
+fn withdrawn_key_value_tags_never_decode() -> Result<(), String> {
+    for delta in sample_deltas() {
+        let mut bytes = Logged::Delta(delta).encode().ok_or("encode failed")?;
+        for tag in 13..=15 {
+            if let Some(first) = bytes.first_mut() {
+                *first = tag;
+            }
+            if Logged::decode(&bytes).is_some() {
+                return Err(format!("a record tagged {tag} decoded"));
+            }
+        }
+    }
+    // A v0.2.0 KEY_REMOVE, `[14][key length: u32][key]`, whose user key
+    // spells the rest of a lifecycle record.
+    let transition = |now| {
+        Logged::Delta(DeltaLogged::Transition {
+            now,
+            partition: Partition::Auto(1),
+            id: b"f".to_vec(),
+            from: b"a".to_vec(),
+            to: b"b".to_vec(),
+            fence: 1,
+            token: None,
+            run_at: None,
+        })
+    };
+    let probe = transition(0).encode().ok_or("encode failed")?;
+    let length = u32::try_from(probe.len().saturating_sub(5)).map_err(|_| "too long")?;
+    let spelled = transition(u64::from(length).wrapping_shl(32))
+        .encode()
+        .ok_or("encode failed")?;
+    let mut key_remove = vec![14_u8];
+    key_remove.extend_from_slice(&length.to_be_bytes());
+    key_remove.extend_from_slice(spelled.get(5..).ok_or("short record")?);
+    if Logged::decode(&key_remove).is_some() {
+        return Err("a v0.2.0 KEY_REMOVE decoded as a lifecycle change".into());
     }
     Ok(())
 }

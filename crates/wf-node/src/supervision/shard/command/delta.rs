@@ -1,4 +1,4 @@
-//! Compact delta WAL records (tags `13..=18`) for workflow lifecycle fast
+//! Compact delta WAL records (tags `16..=21`) for workflow lifecycle fast
 //! paths (`EXTEND_LEASE`, `TRANSITION`, `FAIL`, `RETRY`, `CANCEL`,
 //! `STEP_CONTINUE`): each shares the `[tag][now: u64][partition][id]...`
 //! header so follower shard peeking works with zero allocation.

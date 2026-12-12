@@ -25,12 +25,15 @@ const POLICY: u8 = 10;
 const GOVERNANCE: u8 = 11;
 /// After-images sharing one payload, logged with it once (perf note P1).
 const RUN: u8 = 12;
-const EXTEND_LEASE: u8 = 13;
-const TRANSITION: u8 = 14;
-const FAIL: u8 = 15;
-const RETRY: u8 = 16;
-const CANCEL: u8 = 17;
-const STEP_CONTINUE: u8 = 18;
+// 13, 14 and 15 were v0.2.0's `KEY_SET`, `KEY_REMOVE` and `KEY_EXPIRY`. That
+// release was withdrawn but stays published, so its data directories must
+// fail to replay, never replay as lifecycle changes: never reuse these tags.
+const EXTEND_LEASE: u8 = 16;
+const TRANSITION: u8 = 17;
+const FAIL: u8 = 18;
+const RETRY: u8 = 19;
+const CANCEL: u8 = 20;
+const STEP_CONTINUE: u8 = 21;
 
 mod delta;
 mod delta_raw;

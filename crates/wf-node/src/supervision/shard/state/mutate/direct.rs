@@ -1,6 +1,6 @@
 //! Direct in-place fast path for [`ShardState::mutate_into`]: routes eligible
 //! single-Flow lifecycle mutations through the zero-clone direct reducers and
-//! compact delta WAL records (`13..=18`), falling back cleanly to
+//! compact delta WAL records (`16..=21`), falling back cleanly to
 //! [`ShardState::try_mutate`] for any metadata, policy, FIFO, or cold-stub case.
 
 use wf_application::commands::flow::Term;

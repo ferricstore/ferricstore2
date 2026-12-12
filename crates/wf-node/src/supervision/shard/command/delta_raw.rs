@@ -1,5 +1,5 @@
 //! Direct exact-size framed encoders appending compact delta WAL records
-//! (`13..=18`) straight into [`RoundLog`]'s flat slab.
+//! (`16..=21`) straight into [`RoundLog`]'s flat slab.
 
 use wf_application::commands::queue::Partition;
 
