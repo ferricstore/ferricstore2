@@ -211,7 +211,7 @@ fn encode_count_shape(term: &Term, usage: &[u64; 11], out: &mut Vec<u8>) -> Opti
     }
     let result = term.get(b"result")?;
     map_of(result, 2)?;
-    if result.get(b"kind") != Some(&Term::Bin(b"count".to_vec())) {
+    if !matches!(result.get(b"kind"), Some(Term::Bin(b)) if b.as_slice() == b"count") {
         return None;
     }
     let value = non_neg_u64(result.get(b"value")?)?;
@@ -227,7 +227,7 @@ pub(crate) fn encode_compact_query_result(
     term: &Term,
     out: &mut Vec<u8>,
 ) -> Result<bool, ReplyTooLong> {
-    if term.get(b"version") != Some(&Term::Bin(RESULT_CONTRACT.to_vec())) {
+    if !matches!(term.get(b"version"), Some(Term::Bin(b)) if b.as_slice() == RESULT_CONTRACT) {
         return Ok(false);
     }
     let (Some(quality), Some(usage)) = (
@@ -279,3 +279,6 @@ pub(crate) fn encode_compact_query_result(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests;

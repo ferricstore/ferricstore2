@@ -264,3 +264,31 @@ pub fn state_meta_term(state_meta: &StateMeta) -> Term {
             .collect(),
     )
 }
+
+/// Encodes `attributes` directly as an FSNP typed-map (`Term::Map`) into `out`
+/// without allocating intermediate `Term` trees.
+pub fn encode_attributes_into(attributes: &Attributes, out: &mut Vec<u8>) -> Option<()> {
+    out.push(6);
+    out.extend_from_slice(&u32::try_from(attributes.len()).ok()?.to_be_bytes());
+    for (name, value) in attributes {
+        let key = name.as_bytes();
+        out.extend_from_slice(&u32::try_from(key.len()).ok()?.to_be_bytes());
+        out.extend_from_slice(key);
+        value.encode(out)?;
+    }
+    Some(())
+}
+
+/// Encodes `state_meta` directly as a nested FSNP typed-map (`Term::Map`) into
+/// `out` without allocating intermediate `Term` trees.
+pub fn encode_state_meta_into(state_meta: &StateMeta, out: &mut Vec<u8>) -> Option<()> {
+    out.push(6);
+    out.extend_from_slice(&u32::try_from(state_meta.len()).ok()?.to_be_bytes());
+    for (state, entries) in state_meta {
+        let state_bytes = state.as_bytes();
+        out.extend_from_slice(&u32::try_from(state_bytes.len()).ok()?.to_be_bytes());
+        out.extend_from_slice(state_bytes);
+        encode_attributes_into(entries, out)?;
+    }
+    Some(())
+}

@@ -280,7 +280,7 @@ pub(super) fn opened(query: &Query, key: &Key, now_ms: u64) -> Result<Option<Vec
     query
         .cursor
         .as_ref()
-        .map(|token| cursor::open(key, &query.digest, now_ms, token).map_err(Failure::new))
+        .map(|token| cursor::open(key, query.digest(), now_ms, token).map_err(Failure::new))
         .transpose()
 }
 
@@ -315,7 +315,7 @@ pub(super) fn page(
     let next = if has_more && query.mode == Mode::Execute {
         keyed
             .last()
-            .map(|(last, _)| cursor::issue(key, &query.digest, now_ms, last))
+            .map(|(last, _)| cursor::issue(key, query.digest(), now_ms, last))
     } else {
         None
     };
@@ -360,7 +360,7 @@ pub fn events(
         bytes
     };
     if let Some(token) = &query.cursor {
-        let after = cursor::open(key, &query.digest, now_ms, token).map_err(Failure::new)?;
+        let after = cursor::open(key, query.digest(), now_ms, token).map_err(Failure::new)?;
         let position = events
             .iter()
             .position(|event| encode(event.order) == after)
@@ -373,7 +373,7 @@ pub fn events(
     let next = if has_more && query.mode == Mode::Execute {
         events
             .last()
-            .map(|event| cursor::issue(key, &query.digest, now_ms, &encode(event.order)))
+            .map(|event| cursor::issue(key, query.digest(), now_ms, &encode(event.order)))
     } else {
         None
     };

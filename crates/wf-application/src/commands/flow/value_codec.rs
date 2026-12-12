@@ -60,11 +60,26 @@ pub fn load(stored: &[u8]) -> Term {
     }
 }
 
+/// Owned variant of [`load`]: moves plain unmarked binaries directly into
+/// [`Term::Bin`] without a second copy.
+#[must_use]
+pub fn load_owned(stored: Vec<u8>) -> Term {
+    if let Some(encoded) = stored.strip_prefix(&TERM)
+        && let Some((term, [])) = Term::decode(encoded)
+    {
+        return term;
+    }
+    match stored.strip_prefix(&ESCAPED) {
+        Some(bytes) => Term::Bin(bytes.to_vec()),
+        None => Term::Bin(stored),
+    }
+}
+
 /// Appends the FSNP typed-value wire encoding of [`load`] directly into `out`
-/// without allocating an intermediate [`Term::Bin`].
+/// without allocating an intermediate [`Term`] or [`Term::Bin`].
 pub fn encode_loaded(stored: &[u8], out: &mut Vec<u8>) -> Option<()> {
     if let Some(encoded) = stored.strip_prefix(&TERM)
-        && Term::decode(encoded).is_some_and(|(_, rest)| rest.is_empty())
+        && Term::validate_wire(encoded)
     {
         out.extend_from_slice(encoded);
         return Some(());
@@ -78,7 +93,7 @@ pub fn encode_loaded(stored: &[u8], out: &mut Vec<u8>) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{escape, load, store};
+    use super::{encode_loaded, escape, load, load_owned, store};
     use crate::commands::flow::term::Term;
 
     #[test]
@@ -96,6 +111,12 @@ mod tests {
         ] {
             let stored = store(&value).unwrap_or_default();
             assert_eq!(load(&stored), value, "{stored:?}");
+            assert_eq!(load_owned(stored.clone()), value, "{stored:?}");
+            let mut expected = Vec::new();
+            assert_eq!(value.encode(&mut expected), Some(()));
+            let mut actual = Vec::new();
+            assert_eq!(encode_loaded(&stored, &mut actual), Some(()));
+            assert_eq!(actual, expected, "{value:?}");
         }
     }
 

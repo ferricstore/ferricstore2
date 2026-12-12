@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::eval::{
-    NativeWalk, OrderPrefix, SmallSortKey, project_row, satisfies_row,
+    NativeWalk, OrderPrefix, RowRef, SmallSortKey, satisfies_row,
 };
 use wf_application::commands::flow::query::fql::Direction;
-use wf_application::commands::flow::term::Term;
 use wf_storage::cold::Location;
 
 use super::super::super::super::image::project::scan_query_row_selective;
@@ -105,10 +104,10 @@ pub(super) struct WalkGroup {
     pub(super) rejected: u32,
 }
 
-pub(super) enum ColdOutcome {
+pub(super) enum ColdOutcome<R> {
     Unreadable,
     Rejected,
-    Matched(SmallSortKey, Term),
+    Matched(SmallSortKey, R),
 }
 
 pub(super) struct WalkChunk<'a> {
@@ -155,12 +154,13 @@ impl WalkChunk<'_> {
     }
 }
 
-pub(super) fn eval_cold_walk_image(
+pub(super) fn eval_cold_walk_image<R>(
     query: &Query,
     need_state_meta: bool,
-    walk: &NativeWalk<'_>,
+    walk: &NativeWalk<'_, R>,
     bytes: &[u8],
-) -> ColdOutcome {
+    project: impl FnOnce(&RowRef<'_>) -> Option<R>,
+) -> ColdOutcome<R> {
     let Ok(row) = scan_query_row_selective(bytes, need_state_meta, true) else {
         return ColdOutcome::Unreadable;
     };
@@ -169,7 +169,10 @@ pub(super) fn eval_cold_walk_image(
     }
     let prefix = OrderPrefix::of_row(&row, &query.order_by);
     match walk.allows_after(&prefix, row.id) {
-        Some(full) => ColdOutcome::Matched(full, project_row(&row, query.projection.as_deref())),
+        Some(full) => match project(&row) {
+            Some(projected) => ColdOutcome::Matched(full, projected),
+            None => ColdOutcome::Unreadable,
+        },
         None => ColdOutcome::Rejected,
     }
 }

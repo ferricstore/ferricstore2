@@ -10,9 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::keys;
+use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::schedule::Command as ScheduleCommand;
 use wf_application::commands::flow::value;
-use wf_application::commands::flow::{EncodedGetReply, FlowCommand, FlowService, Term};
+use wf_application::commands::flow::{
+    EncodedGetReply, EncodedQueryReply, FlowCommand, FlowService, Term,
+};
 use wf_application::commands::queue::{Partition, Reply, ServiceError};
 
 use crate::supervision::scheduler::Job;
@@ -86,6 +89,23 @@ impl FlowService for QueueNode {
         router.when_readable(Box::new(move |readable| match readable {
             Ok(()) => reads::get_encoded_batch(&reading, gets),
             Err(error) => fail_gets(gets, &error),
+        }));
+    }
+
+    fn query_encoded(&self, query: Box<Query>, compact: bool, reply: EncodedQueryReply) {
+        let Some(router) = self.router.as_ref() else {
+            return reply(Err(ServiceError::Unavailable));
+        };
+        if router.reader.get().is_none() {
+            return match router.serving() {
+                Ok(()) => reads::query_encoded(router, query, compact, reply),
+                Err(error) => reply(Err(error)),
+            };
+        }
+        let reading = Arc::clone(router);
+        router.when_readable(Box::new(move |readable| match readable {
+            Ok(()) => reads::query_encoded(&reading, query, compact, reply),
+            Err(error) => reply(Err(error)),
         }));
     }
 }

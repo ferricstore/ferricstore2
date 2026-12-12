@@ -6,24 +6,25 @@ use super::super::cursor::{self, Key};
 use super::super::error::{Failure, Reason};
 use super::super::fql::Mode;
 use super::super::{Query, answer, run, walk};
+use super::encode::{EncodedQuery, WireFormat, encode_page};
 use super::sort::{OrderPrefix, SmallSortKey};
 use super::{RowRef, project_row, satisfies_row};
 
 /// Zero-`Term` native update-order page builder with reused per-timestamp
-/// scratch buffer and direct projection.
-pub struct NativeWalk<'a> {
+/// scratch buffer and direct projection or direct wire encoding.
+pub struct NativeWalk<'a, R = Term> {
     query: &'a Query,
     key: Key,
     now_ms: u64,
     after: Option<Vec<u8>>,
     start: Option<u64>,
     wanted: usize,
-    kept: Vec<(SmallSortKey, Term)>,
-    time_buf: Vec<(SmallSortKey, Term)>,
+    kept: Vec<(SmallSortKey, R)>,
+    time_buf: Vec<(SmallSortKey, R)>,
     scanned: usize,
 }
 
-impl<'a> NativeWalk<'a> {
+impl<'a, R> NativeWalk<'a, R> {
     /// Opens `query`'s cursor and prepares a native update-order walk.
     ///
     /// # Errors
@@ -85,14 +86,18 @@ impl<'a> NativeWalk<'a> {
     }
 
     /// Records a pre-evaluated, pre-projected matching row at the current time.
-    pub fn offer_prepared(&mut self, key: SmallSortKey, projected: Term) {
+    pub fn offer_prepared(&mut self, key: SmallSortKey, projected: R) {
         self.scanned = self.scanned.saturating_add(1);
         self.time_buf.push((key, projected));
     }
 
-    /// Evaluates one candidate row at the current update time, projecting it
-    /// only if it satisfies all predicates and comes after the cursor.
-    pub fn offer_row(&mut self, row: &RowRef<'_>) {
+    /// Evaluates one candidate row at the current update time, invoking
+    /// `project` only if it satisfies all predicates and comes after the cursor.
+    pub fn offer_row_with(
+        &mut self,
+        row: &RowRef<'_>,
+        project: impl FnOnce(&RowRef<'_>) -> Option<R>,
+    ) {
         self.scanned = self.scanned.saturating_add(1);
         if !satisfies_row(self.query, row) {
             return;
@@ -101,8 +106,9 @@ impl<'a> NativeWalk<'a> {
         let Some(full) = self.allows_after(&prefix, row.id) else {
             return;
         };
-        let projected = project_row(row, self.query.projection.as_deref());
-        self.time_buf.push((full, projected));
+        if let Some(projected) = project(row) {
+            self.time_buf.push((full, projected));
+        }
     }
 
     /// Commits all matches collected at the current timestamp; returns `false`
@@ -114,6 +120,45 @@ impl<'a> NativeWalk<'a> {
         let room = self.wanted.saturating_sub(self.kept.len());
         self.kept.extend(self.time_buf.drain(..).take(room));
         self.kept.len() < self.wanted
+    }
+
+    /// Finalizes the page directly into `format` wire bytes, streaming each
+    /// winning row through `write_row`.
+    pub fn finish_encoded(
+        self,
+        format: WireFormat,
+        est_row_bytes: usize,
+        mut write_row: impl FnMut(R, &mut Vec<u8>) -> Option<()>,
+    ) -> Option<EncodedQuery> {
+        let limit = self.query.limit.unwrap_or(1);
+        let has_more = self.kept.len() > limit;
+        let mut winners = self.kept;
+        winners.truncate(limit);
+        let last_key = winners.last().map(|(k, _)| *k);
+        let row_count = winners.len();
+        encode_page(
+            format,
+            self.query,
+            has_more,
+            last_key.as_ref().map(SmallSortKey::as_slice),
+            (&self.key, self.now_ms),
+            (self.scanned, row_count, est_row_bytes),
+            |out| {
+                for (_, row) in winners {
+                    write_row(row, out)?;
+                }
+                Some(())
+            },
+        )
+    }
+}
+
+impl NativeWalk<'_, Term> {
+    /// Evaluates one candidate row at the current update time, projecting it
+    /// only if it satisfies all predicates and comes after the cursor.
+    pub fn offer_row(&mut self, row: &RowRef<'_>) {
+        let projection = self.query.projection.as_deref();
+        self.offer_row_with(row, |r| Some(project_row(r, projection)));
     }
 
     /// Finalizes the page answer.
@@ -142,7 +187,7 @@ pub fn finish_page(
     let next = if has_more && query.mode == Mode::Execute {
         winners
             .last()
-            .map(|(last, _)| cursor::issue(key, &query.digest, now_ms, last.as_slice()))
+            .map(|(last, _)| cursor::issue(key, query.digest(), now_ms, last.as_slice()))
     } else {
         None
     };
@@ -164,7 +209,7 @@ pub fn open_event_cursor(
     let Some(token) = &query.cursor else {
         return Ok(None);
     };
-    let bytes = cursor::open(key, &query.digest, now_ms, token).map_err(Failure::new)?;
+    let bytes = cursor::open(key, query.digest(), now_ms, token).map_err(Failure::new)?;
     let (at_bytes, rest) = bytes
         .split_first_chunk::<8>()
         .ok_or_else(|| Failure::new(Reason::QueryCursorInvalid))?;
@@ -199,7 +244,7 @@ pub fn finish_events_page(
             if let Some(hi) = raw.get_mut(8..16) {
                 hi.copy_from_slice(&event.order.1.to_be_bytes());
             }
-            cursor::issue(key, &query.digest, now_ms, &raw)
+            cursor::issue(key, query.digest(), now_ms, &raw)
         })
     } else {
         None

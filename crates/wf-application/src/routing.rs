@@ -241,6 +241,15 @@ const fn decode_base64url_byte(byte: u8) -> Option<u8> {
     }
 }
 
+/// Whether `text` is valid URL-safe base64 without padding (exact match with
+/// `base64url_decode(text).is_some()` without heap allocation).
+pub(crate) fn base64url_valid(text: &[u8]) -> bool {
+    text.len().checked_rem(4) != Some(1)
+        && text
+            .iter()
+            .all(|&character| decode_base64url_byte(character).is_some())
+}
+
 /// Decodes base64 with the URL-safe alphabet and no padding; `None` for
 /// other characters or a dangling sextet.
 pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
@@ -260,15 +269,8 @@ pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
     (bits < 6).then_some(out)
 }
 
-/// Base64 with the URL-safe alphabet and no padding.
-pub(crate) fn base64url_nopad(bytes: &[u8]) -> String {
-    let capacity = bytes
-        .len()
-        .saturating_mul(4)
-        .saturating_add(2)
-        .checked_div(3)
-        .unwrap_or(0);
-    let mut out = String::with_capacity(capacity);
+/// Appends URL-safe unpadded base64 of `bytes` directly into `out`.
+pub(crate) fn write_base64url_nopad(bytes: &[u8], out: &mut Vec<u8>) {
     for chunk in bytes.chunks(3) {
         let (first, second, third) = match *chunk {
             [first, second, third] => (first, Some(second), Some(third)),
@@ -286,12 +288,24 @@ pub(crate) fn base64url_nopad(bytes: &[u8]) -> String {
         };
         for shift in [18_u32, 12, 6, 0].into_iter().take(characters) {
             let index = usize::try_from(group.wrapping_shr(shift) & 0x3F).unwrap_or(0);
-            if let Some(character) = BASE64URL.get(index) {
-                out.push(char::from(*character));
+            if let Some(&character) = BASE64URL.get(index) {
+                out.push(character);
             }
         }
     }
-    out
+}
+
+/// Base64 with the URL-safe alphabet and no padding.
+pub(crate) fn base64url_nopad(bytes: &[u8]) -> String {
+    let capacity = bytes
+        .len()
+        .saturating_mul(4)
+        .saturating_add(2)
+        .checked_div(3)
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(capacity);
+    write_base64url_nopad(bytes, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 #[cfg(test)]

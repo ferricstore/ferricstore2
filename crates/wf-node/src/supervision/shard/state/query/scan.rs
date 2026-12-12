@@ -4,14 +4,13 @@
 
 mod helpers;
 
+use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::eval::{
-    BoundedTopK, finish_page, is_stub_only_order, needs_state_meta, satisfies_row, satisfies_stub,
+    BoundedTopK, is_stub_only_order, needs_state_meta, satisfies_row, satisfies_stub,
 };
 use wf_application::commands::flow::query::field::Field;
 use wf_application::commands::flow::query::fql::Shape;
-use wf_application::commands::flow::query::{Failure, Query, answer};
-use wf_application::commands::flow::term::Term;
-use wf_application::commands::queue::Partition;
+use wf_application::commands::queue::{Partition, ServiceError};
 use wf_storage::cold::Location;
 
 use super::super::super::image::project::scan_query_row_selective;
@@ -20,10 +19,10 @@ use super::super::key::KeyRef;
 use super::super::records::Placed;
 use super::super::{Key, ShardState};
 use super::entry_row_ref;
+use super::sink::QuerySink;
 
 pub(super) use helpers::{
-    TopKItem, materialize_topk, offer_hot_row, offer_projected_row, prefer_reverse_scan,
-    visit_plan_keys,
+    TopKItem, offer_hot_row, offer_projected_row, prefer_reverse_scan, visit_plan_keys,
 };
 
 pub(super) const COLD_SCAN_BATCH: usize = 1024;
@@ -48,44 +47,53 @@ impl ShardState {
 
     /// Executes non-native `Shape::Collection`, general `Shape::Count`, and
     /// `run_id IN (...)` queries.
-    pub(super) fn scan_collection_or_count(
+    pub(super) fn scan_collection_or_count_with<S: QuerySink>(
         &self,
         query: &Query,
         partition: &Partition,
         now: u64,
-    ) -> Result<Term, Failure> {
+        sink: &mut S,
+    ) -> Result<S::Answer, ServiceError> {
         if let Some(run_ids) = query.only(&Field::RunId) {
             return if query.shape == Shape::Count {
-                Ok(self.count_run_ids(query, partition, &run_ids))
+                let (matched, scanned) = self.count_run_ids(query, partition, &run_ids);
+                sink.finish_count(query, matched, scanned)
             } else {
-                self.collect_run_ids(query, partition, &run_ids, now)
+                self.collect_run_ids_with(query, partition, &run_ids, now, sink)
             };
         }
         let Some(bounds) = query.updated_at_range() else {
             return if query.shape == Shape::Count {
-                Ok(answer::count_with_usage(query, 0, 0))
+                sink.finish_count(query, 0, 0)
             } else {
-                let _ = BoundedTopK::<Term>::new(query, &self.cursor_key, now)?;
-                Ok(finish_page(query, Vec::new(), (&self.cursor_key, now), 0))
+                let _ = BoundedTopK::<()>::new(query, &self.cursor_key, now)
+                    .map_err(|failure| ServiceError::Query(Box::new(failure)))?;
+                sink.finish_topk(query, Vec::new(), (&self.cursor_key, now), 0)
             };
         };
         let plan = self.query_plan(query, partition);
         if query.shape == Shape::Count {
-            return Ok(self.scan_count(query, &plan, bounds));
+            let (matched, scanned) = self.scan_count(query, &plan, bounds);
+            return sink.finish_count(query, matched, scanned);
         }
         if plan.all_predicates_in_ram
             && is_stub_only_order(query)
-            && let Some(page) = self.scan_stub_topk(query, &plan, bounds, now)?
+            && let Some(page) = self.scan_stub_topk_with(query, &plan, bounds, now, sink)?
         {
             return Ok(page);
         }
         if is_stub_only_order(query) {
-            return self.scan_ranked_cold_topk(query, &plan, bounds, now);
+            return self.scan_ranked_cold_topk_with(query, &plan, bounds, now, sink);
         }
-        self.scan_general_topk(query, &plan, bounds, now)
+        self.scan_general_topk_with(query, &plan, bounds, now, sink)
     }
 
-    fn count_run_ids(&self, query: &Query, partition: &Partition, run_ids: &[&[u8]]) -> Term {
+    fn count_run_ids(
+        &self,
+        query: &Query,
+        partition: &Partition,
+        run_ids: &[&[u8]],
+    ) -> (usize, usize) {
         let ctx = self.scan_ctx(query, None);
         let (mut matched, mut scanned, mut cold_locs) = (0_usize, 0_usize, Vec::new());
         for &id in run_ids {
@@ -100,22 +108,30 @@ impl ShardState {
             }
         }
         self.flush_count_cold(ctx, &cold_locs, &mut matched, &mut scanned);
-        answer::count_with_usage(query, matched, scanned)
+        (matched, scanned)
     }
 
-    fn collect_run_ids(
+    fn collect_run_ids_with<S: QuerySink>(
         &self,
         query: &Query,
         partition: &Partition,
         run_ids: &[&[u8]],
         now: u64,
-    ) -> Result<Term, Failure> {
+        sink: &S,
+    ) -> Result<S::Answer, ServiceError> {
         let ctx = self.scan_ctx(query, None);
-        let mut topk = BoundedTopK::<TopKItem<'_>>::new(query, &self.cursor_key, now)?;
+        let mut topk = BoundedTopK::<TopKItem<'_, S::TopKRow>>::new(query, &self.cursor_key, now)
+            .map_err(|failure| ServiceError::Query(Box::new(failure)))?;
         let (mut scanned, mut cold_locs) = (0_usize, Vec::new());
         for &id in run_ids {
             if let Some((stored, slot)) = self.records.get_key_value(&KeyRef::new(partition, id)) {
-                self.visit_topk_slot(ctx, stored, &slot, &mut topk, &mut scanned, &mut cold_locs);
+                self.visit_topk_slot(
+                    ctx,
+                    stored,
+                    &slot,
+                    (&mut topk, &mut scanned, &mut cold_locs),
+                    sink,
+                );
             }
         }
         self.flush_topk_cold(
@@ -124,13 +140,14 @@ impl ShardState {
             &cold_locs,
             &mut topk,
             &mut scanned,
+            sink,
         );
-        Ok(finish_page(
+        sink.finish_topk(
             query,
-            materialize_topk(query, topk.into_sorted_vec()),
+            topk.into_sorted_vec(),
             (&self.cursor_key, now),
             scanned,
-        ))
+        )
     }
 
     fn visit_count_slot(
@@ -182,14 +199,17 @@ impl ShardState {
         }
     }
 
-    fn visit_topk_slot<'a>(
+    fn visit_topk_slot<'a, S: QuerySink>(
         &'a self,
         ctx: ScanCtx<'_>,
         key: &'a Key,
         slot: &Placed<'a>,
-        topk: &mut BoundedTopK<TopKItem<'a>>,
-        scanned: &mut usize,
-        cold_locs: &mut Vec<Location>,
+        (topk, scanned, cold_locs): (
+            &mut BoundedTopK<TopKItem<'a, S::TopKRow>>,
+            &mut usize,
+            &mut Vec<Location>,
+        ),
+        sink: &S,
     ) {
         match *slot {
             Placed::Hot(entry) | Placed::Warm(entry, _) => {
@@ -215,19 +235,31 @@ impl ShardState {
                     && let Some(cached) = self.cold.cache.borrow().get(&loc)
                 {
                     *scanned = scanned.saturating_add(1);
-                    offer_projected_row(ctx.query, &entry_row_ref(key, &cached), topk);
+                    offer_projected_row(ctx.query, &entry_row_ref(key, &cached), topk, sink);
                     return;
                 }
                 cold_locs.push(loc);
                 if cold_locs.len() >= COLD_SCAN_BATCH {
-                    self.flush_topk_cold(ctx.query, ctx.need_state_meta, cold_locs, topk, scanned);
+                    self.flush_topk_cold(
+                        ctx.query,
+                        ctx.need_state_meta,
+                        cold_locs,
+                        topk,
+                        scanned,
+                        sink,
+                    );
                     cold_locs.clear();
                 }
             }
         }
     }
 
-    fn scan_count(&self, query: &Query, plan: &QueryPlan<'_>, bounds: (u64, u64)) -> Term {
+    fn scan_count(
+        &self,
+        query: &Query,
+        plan: &QueryPlan<'_>,
+        bounds: (u64, u64),
+    ) -> (usize, usize) {
         let ctx = self.scan_ctx(query, Some(plan));
         let stub_only = plan.all_predicates_in_ram;
         let (mut matched, mut scanned, mut cold_locs) = (0_usize, 0_usize, Vec::new());
@@ -243,7 +275,7 @@ impl ShardState {
             }
         });
         self.flush_count_cold(ctx, &cold_locs, &mut matched, &mut scanned);
-        answer::count_with_usage(query, matched, scanned)
+        (matched, scanned)
     }
 
     fn flush_count_cold(
@@ -268,20 +300,28 @@ impl ShardState {
         });
     }
 
-    fn scan_general_topk(
+    fn scan_general_topk_with<S: QuerySink>(
         &self,
         query: &Query,
         plan: &QueryPlan<'_>,
         bounds: (u64, u64),
         now: u64,
-    ) -> Result<Term, Failure> {
+        sink: &S,
+    ) -> Result<S::Answer, ServiceError> {
         let ctx = self.scan_ctx(query, Some(plan));
-        let mut topk = BoundedTopK::<TopKItem<'_>>::new(query, &self.cursor_key, now)?;
+        let mut topk = BoundedTopK::<TopKItem<'_, S::TopKRow>>::new(query, &self.cursor_key, now)
+            .map_err(|failure| ServiceError::Query(Box::new(failure)))?;
         let (mut scanned, mut cold_locs) = (0_usize, Vec::new());
         let reverse = prefer_reverse_scan(query);
         visit_plan_keys(&plan.sets, bounds, plan.needs_dedup, reverse, |key| {
             if let Some(slot) = self.records.get_key(key) {
-                self.visit_topk_slot(ctx, key, &slot, &mut topk, &mut scanned, &mut cold_locs);
+                self.visit_topk_slot(
+                    ctx,
+                    key,
+                    &slot,
+                    (&mut topk, &mut scanned, &mut cold_locs),
+                    sink,
+                );
             }
         });
         self.flush_topk_cold(
@@ -290,22 +330,24 @@ impl ShardState {
             &cold_locs,
             &mut topk,
             &mut scanned,
+            sink,
         );
-        Ok(finish_page(
+        sink.finish_topk(
             query,
-            materialize_topk(query, topk.into_sorted_vec()),
+            topk.into_sorted_vec(),
             (&self.cursor_key, now),
             scanned,
-        ))
+        )
     }
 
-    pub(super) fn flush_topk_cold(
+    pub(super) fn flush_topk_cold<S: QuerySink>(
         &self,
         query: &Query,
         need_state_meta: bool,
         locs: &[Location],
-        topk: &mut BoundedTopK<TopKItem<'_>>,
+        topk: &mut BoundedTopK<TopKItem<'_, S::TopKRow>>,
         scanned: &mut usize,
+        sink: &S,
     ) {
         if locs.is_empty() {
             return;
@@ -318,7 +360,7 @@ impl ShardState {
                 return;
             };
             *scanned = scanned.saturating_add(1);
-            offer_projected_row(query, &row, topk);
+            offer_projected_row(query, &row, topk, sink);
         });
     }
 }

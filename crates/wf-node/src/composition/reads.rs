@@ -5,8 +5,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::get::GetFlow;
-use wf_application::commands::flow::query;
-use wf_application::commands::flow::{EncodedGetReply, FlowCommand, Term};
+use wf_application::commands::flow::query::{self, Query};
+use wf_application::commands::flow::{EncodedGetReply, EncodedQueryReply, FlowCommand, Term};
 use wf_application::commands::queue::{Partition, Reply};
 
 use crate::supervision::shard::Request;
@@ -77,5 +77,30 @@ fn enqueue_get_encoded(
             done: reply,
         },
         wakes,
+    );
+}
+
+/// Answers `FLOW.QUERY` directly as compact `0xA0` or FSNP typed-map wire
+/// bytes without constructing intermediate `Term`s (Wave 10F).
+pub(super) fn query_encoded(
+    router: &Router,
+    query: Box<Query>,
+    compact: bool,
+    reply: EncodedQueryReply,
+) {
+    let partition =
+        Partition::for_new_flow(query.run_id().unwrap_or_default(), query.partition_key());
+    let index = router.route(&partition);
+    if let Err(error) = router.admit([index], Class::Other) {
+        return reply(Err(error));
+    }
+    router.send(
+        index,
+        Request::QueryEncoded {
+            query,
+            partition,
+            compact,
+            done: reply,
+        },
     );
 }

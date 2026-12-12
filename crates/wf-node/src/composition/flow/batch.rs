@@ -201,8 +201,8 @@ pub(in super::super) fn value_read(router: &Router, read: ValueMget, reply: Repl
         (0..router.shards.len()).map(|_| Vec::new()).collect();
     let mut misses = Vec::new();
     for (position, reference) in read.refs.into_iter().enumerate() {
-        let shard = value::parse_ref(&reference)
-            .and_then(|parsed| shard_for_slot(slot_for_tag(&parsed.tag), router.shard_count))
+        let shard = value::parse_ref_tag(&reference)
+            .and_then(|tag| shard_for_slot(slot_for_tag(tag), router.shard_count))
             .map(usize::from);
         match shard.and_then(|index| per_shard.get_mut(index)) {
             Some(items) => items.push((position, reference)),

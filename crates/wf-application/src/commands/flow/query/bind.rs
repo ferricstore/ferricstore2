@@ -7,6 +7,7 @@
 use std::cmp::Ordering;
 
 use super::super::term::Term;
+use super::ParamRef;
 use super::error::Reason;
 use super::field::{Field, ValueType};
 use super::fql::{Literal, Parsed, Predicate, Shape, Value};
@@ -36,32 +37,59 @@ const TIME_FIELDS: [Field; 4] = [
 ///
 /// # Errors
 /// The first failing check's reason.
-pub fn bind(mut parsed: Parsed, params: &[(Vec<u8>, Term)]) -> Result<Parsed, Reason> {
+pub fn bind(parsed: Parsed, params: &[(Vec<u8>, Term)]) -> Result<Parsed, Reason> {
+    bind_with(
+        parsed,
+        params.len(),
+        |name| {
+            params
+                .iter()
+                .find(|(k, _)| k.as_slice() == name.as_bytes())
+                .map(|(_, v)| v)
+        },
+        term_to_literal,
+    )
+}
+
+/// Zero-`Term` variant of [`bind`] accepting borrowed [`ParamRef`] slices.
+///
+/// # Errors
+/// The first failing check's reason.
+pub fn bind_borrowed(parsed: Parsed, params: &[(&[u8], ParamRef<'_>)]) -> Result<Parsed, Reason> {
+    bind_with(
+        parsed,
+        params.len(),
+        |name| {
+            params
+                .iter()
+                .find(|(k, _)| *k == name.as_bytes())
+                .map(|(_, v)| *v)
+        },
+        |supplied| Ok(param_ref_to_literal(supplied)),
+    )
+}
+
+fn bind_with<P>(
+    mut parsed: Parsed,
+    param_count: usize,
+    lookup: impl Fn(&str) -> Option<P>,
+    to_literal: impl Fn(P) -> Result<(Literal, Option<ValueType>), Reason>,
+) -> Result<Parsed, Reason> {
     validate(&parsed, false)?;
     let names = names(&parsed)?;
-    if params.len() > names.len() {
+    if param_count > names.len() {
         return Err(Reason::UnexpectedParameter);
     }
-    if names.iter().any(|name| {
-        !params
-            .iter()
-            .any(|(key, _)| key.as_slice() == name.as_bytes())
-    }) {
+    if names.iter().any(|name| lookup(name).is_none()) {
         return Err(Reason::MissingParameter);
     }
-    let lookup = |name: &str| {
-        params
-            .iter()
-            .find(|(key, _)| key.as_slice() == name.as_bytes())
-            .map(|(_, value)| value)
-    };
     for predicate in &mut parsed.predicates {
         for value in values_mut(predicate) {
-            *value = bound(value, &lookup)?;
+            *value = bound(value, &lookup, &to_literal)?;
         }
     }
     if let Some(cursor) = &mut parsed.cursor {
-        *cursor = bound(cursor, &lookup)?;
+        *cursor = bound(cursor, &lookup, &to_literal)?;
     }
     validate(&parsed, true)?;
     Ok(parsed)
@@ -129,19 +157,36 @@ fn names(parsed: &Parsed) -> Result<Vec<String>, Reason> {
     Ok(names)
 }
 
+fn term_to_literal(supplied: &Term) -> Result<(Literal, Option<ValueType>), Reason> {
+    match supplied {
+        Term::Bin(bytes) => Ok((Literal::Keyword(bytes.clone()), Some(ValueType::Keyword))),
+        Term::Int(number) => Ok((Literal::Integer(*number), Some(ValueType::Integer))),
+        Term::Float(number) => Ok((Literal::Float(*number), None)),
+        Term::Bool(flag) => Ok((Literal::Boolean(*flag), None)),
+        _ => Err(Reason::InvalidParameterType),
+    }
+}
+
+fn param_ref_to_literal(supplied: ParamRef<'_>) -> (Literal, Option<ValueType>) {
+    match supplied {
+        ParamRef::Bin(bytes) => (Literal::Keyword(bytes.to_vec()), Some(ValueType::Keyword)),
+        ParamRef::Int(number) => (Literal::Integer(number), Some(ValueType::Integer)),
+        ParamRef::Float(number) => (Literal::Float(number), None),
+        ParamRef::Bool(flag) => (Literal::Boolean(flag), None),
+    }
+}
+
 /// A parameter's value as a literal of its declared type.
-fn bound<'a>(value: &Value, lookup: &impl Fn(&str) -> Option<&'a Term>) -> Result<Value, Reason> {
+fn bound<P>(
+    value: &Value,
+    lookup: &impl Fn(&str) -> Option<P>,
+    to_literal: &impl Fn(P) -> Result<(Literal, Option<ValueType>), Reason>,
+) -> Result<Value, Reason> {
     let Value::Parameter(declared, name) = value else {
         return Ok(value.clone());
     };
     let supplied = lookup(name).ok_or(Reason::MissingParameter)?;
-    let (literal, actual) = match supplied {
-        Term::Bin(bytes) => (Literal::Keyword(bytes.clone()), Some(ValueType::Keyword)),
-        Term::Int(number) => (Literal::Integer(*number), Some(ValueType::Integer)),
-        Term::Float(number) => (Literal::Float(*number), None),
-        Term::Bool(flag) => (Literal::Boolean(*flag), None),
-        _ => return Err(Reason::InvalidParameterType),
-    };
+    let (literal, actual) = to_literal(supplied)?;
     if *declared == ValueType::Dynamic || actual == Some(*declared) {
         Ok(Value::Literal(literal))
     } else {

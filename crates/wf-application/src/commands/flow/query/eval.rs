@@ -2,6 +2,7 @@
 //! selection, native walk, and direct projection for hot entries, cold stubs,
 //! and zero-copy cold image scans (ADR-014 step 12).
 
+mod encode;
 mod project;
 mod sort;
 #[cfg(test)]
@@ -9,6 +10,7 @@ mod tests;
 mod walk;
 mod wire;
 
+pub use encode::{EncodedQuery, RowSlab, WireFormat, encode_count, encode_page, encode_row_into};
 pub use project::project_row;
 pub use sort::{BoundedTopK, OrderPrefix, SmallSortKey};
 pub use walk::{NativeWalk, finish_events_page, finish_page, open_event_cursor};

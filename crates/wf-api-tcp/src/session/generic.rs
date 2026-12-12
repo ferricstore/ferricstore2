@@ -5,6 +5,8 @@
 
 use wf_application::authorization::keys;
 use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::query::eval::EncodedQuery;
+use wf_application::commands::flow::query::fql::{Mode, Source};
 use wf_application::commands::flow::{self, EncodedGetReply, FlowCommand, claim};
 use wf_application::commands::queue::ServiceError;
 
@@ -68,6 +70,26 @@ fn send_compact_query(reply: ReplyTo, term: &flow::Term) {
             response::term_into(term, out)?;
             Ok(0)
         }
+    });
+}
+
+fn send_encoded_query(reply: ReplyTo, encoded: &EncodedQuery, want_compact: bool) {
+    if !encoded.compact
+        && want_compact
+        && let Some((term, [])) = flow::Term::decode(&encoded.bytes)
+    {
+        return send_compact_query(reply, &term);
+    }
+    let flags = if encoded.compact {
+        FLAG_CUSTOM_PAYLOAD
+    } else {
+        0
+    };
+    let cap = encoded.bytes.len().saturating_add(2);
+    reply.send_with_cap(flags, cap, |out| {
+        out.extend_from_slice(&response::STATUS_OK.to_be_bytes());
+        out.extend_from_slice(&encoded.bytes);
+        Ok(())
     });
 }
 
@@ -230,6 +252,29 @@ fn execute_with_codec(context: &Context, command: FlowCommand, codec: ReplyCodec
             get,
             Box::new(move |result| match result {
                 Ok(encoded) => send_encoded_get(reply, encoded.as_deref(), compact),
+                Err(error) => failed(reply, &error),
+            }),
+        );
+    }
+    if let FlowCommand::Query(query) = command {
+        if query.mode == Mode::Execute && query.source == Source::Runs {
+            let compact = matches!(codec, ReplyCodec::QueryCompact);
+            return context.service.query_encoded(
+                query,
+                compact,
+                Box::new(move |result| match result {
+                    Ok(encoded) => send_encoded_query(reply, &encoded, compact),
+                    Err(error) => failed(reply, &error),
+                }),
+            );
+        }
+        return context.service.execute(
+            FlowCommand::Query(query),
+            Box::new(move |result| match result {
+                Ok(term) => match codec {
+                    ReplyCodec::Typed | ReplyCodec::RecordCompact => send(reply, &term),
+                    ReplyCodec::QueryCompact => send_compact_query(reply, &term),
+                },
                 Err(error) => failed(reply, &error),
             }),
         );

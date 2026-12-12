@@ -6,7 +6,9 @@
 //! image scans (`image::project::scan_query_row`) without building
 //! `View::term()` or decoding payloads/history.
 
+mod events;
 mod scan;
+mod sink;
 mod stub;
 #[cfg(test)]
 mod tests;
@@ -16,16 +18,13 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 use sha2::{Digest, Sha256};
-use wf_application::commands::flow::history::{self, HistoryEvent};
-use wf_application::commands::flow::query::answer;
 use wf_application::commands::flow::query::eval::{
-    AttrSource, OrderPrefix, RowRef, SmallSortKey, StateMetaSource, StubRow, finish_events_page,
-    finish_page, open_event_cursor, project_row, satisfies_row,
+    AttrSource, EncodedQuery, RowRef, StateMetaSource, StubRow,
 };
 use wf_application::commands::flow::query::field::Field;
-use wf_application::commands::flow::query::fql::{Direction, Shape, Source};
+use wf_application::commands::flow::query::fql::{Mode, Shape, Source};
 use wf_application::commands::flow::query::walk as native_walk;
-use wf_application::commands::flow::query::{Failure, Query, Reason, cursor, run};
+use wf_application::commands::flow::query::{Query, cursor};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_types::version::TimestampMillis;
@@ -37,6 +36,7 @@ use super::cold::Stub;
 use super::key::KeyRef;
 use super::records::Placed;
 use super::{Entry, Key, ShardState};
+use sink::{QuerySink, TermSink, WireSink};
 
 /// A fresh cursor key: cursors this shard issues open only here and only
 /// until it restarts.
@@ -80,50 +80,6 @@ pub(super) fn entry_row_ref<'a>(key: &'a Key, entry: &'a Entry) -> RowRef<'a> {
     }
 }
 
-/// Slices the winning page of history events before calling `event_term`.
-fn slice_events(
-    events: &[HistoryEvent],
-    after: Option<(u64, u64)>,
-    descending: bool,
-    limit: usize,
-) -> Result<(Vec<&HistoryEvent>, bool), Failure> {
-    let remaining: &[HistoryEvent] = if let Some((target_at, target_ver)) = after {
-        let pos = events
-            .binary_search_by_key(&target_ver, |event| event.version)
-            .ok()
-            .filter(|&idx| events.get(idx).is_some_and(|event| event.at == target_at))
-            .or_else(|| {
-                events
-                    .iter()
-                    .position(|event| event.at == target_at && event.version == target_ver)
-            })
-            .ok_or_else(|| Failure::new(Reason::QueryCursorInvalid))?;
-        if descending {
-            events.get(..pos).unwrap_or(&[])
-        } else {
-            events.get(pos.saturating_add(1)..).unwrap_or(&[])
-        }
-    } else {
-        events
-    };
-    let has_more = remaining.len() > limit;
-    let picked: Vec<&HistoryEvent> = if descending {
-        remaining.iter().rev().take(limit).collect()
-    } else {
-        remaining.iter().take(limit).collect()
-    };
-    Ok((picked, has_more))
-}
-
-fn eval_point_row(query: &Query, row: &RowRef<'_>) -> Vec<(SmallSortKey, Term)> {
-    if !satisfies_row(query, row) {
-        return Vec::new();
-    }
-    let key = OrderPrefix::of_row(row, &query.order_by).with_id(row.id);
-    let projected = project_row(row, query.projection.as_deref());
-    vec![(key, projected)]
-}
-
 fn cold_unavailable(why: &dyn std::fmt::Display) -> ServiceError {
     tracing::warn!("a Flow on disk could not be read: {why}");
     ServiceError::Unavailable
@@ -151,86 +107,115 @@ impl ShardState {
     ) -> Result<Term, ServiceError> {
         match query.source {
             Source::Events => self.query_events_page(query, partition, now),
-            Source::Runs => self.query_runs(query, partition, now),
+            Source::Runs => {
+                let mut sink = TermSink;
+                self.query_runs_with(query, partition, now, &mut sink)
+            }
         }
     }
 
-    fn query_runs(
+    /// Answers `query` directly as compact `0xA0` (`flow_query_result_v1`) or
+    /// FSNP typed-map wire bytes without constructing intermediate [`Term`]s.
+    pub(crate) fn query_encoded(
         &self,
         query: &Query,
         partition: &Partition,
         now: u64,
-    ) -> Result<Term, ServiceError> {
+        compact: bool,
+    ) -> Result<EncodedQuery, ServiceError> {
+        if query.source == Source::Runs && query.mode == Mode::Execute {
+            let mut sink = WireSink::new(query, compact);
+            return self.query_runs_with(query, partition, now, &mut sink);
+        }
+        let term = self.query(query, partition, now)?;
+        let mut out = Vec::with_capacity(term.encoded_len());
+        term.encode(&mut out).ok_or(ServiceError::Unavailable)?;
+        Ok(EncodedQuery {
+            compact: false,
+            bytes: std::sync::Arc::from(out),
+        })
+    }
+
+    fn query_runs_with<S: QuerySink>(
+        &self,
+        query: &Query,
+        partition: &Partition,
+        now: u64,
+        sink: &mut S,
+    ) -> Result<S::Answer, ServiceError> {
         if query.shape == Shape::Point {
-            return self.query_point(query, partition, now);
+            return self.query_point_with(query, partition, now, sink);
         }
-        if let Some(counted) = self.fast_count(query, partition) {
-            return Ok(counted);
+        if let Some((total, scanned)) = self.fast_count(query, partition) {
+            return sink.finish_count(query, total, scanned);
         }
-        let answered = if query.only(&Field::RunId).is_none()
+        if query.only(&Field::RunId).is_none()
             && let Some(direction) = native_walk::native(query)
         {
-            self.walk_native(query, partition, direction, now)
+            self.walk_native_with(query, partition, direction, now, sink)
         } else {
-            self.scan_collection_or_count(query, partition, now)
-        };
-        answered.map_err(|failure| ServiceError::Query(Box::new(failure)))
+            self.scan_collection_or_count_with(query, partition, now, sink)
+        }
     }
 
-    fn query_point(
+    fn query_point_with<S: QuerySink>(
         &self,
         query: &Query,
         partition: &Partition,
         now: u64,
-    ) -> Result<Term, ServiceError> {
+        sink: &S,
+    ) -> Result<S::Answer, ServiceError> {
         let Some(id) = query.run_id() else {
-            return Ok(finish_page(query, Vec::new(), (&self.cursor_key, now), 0));
+            return sink.finish_point(query, None, (&self.cursor_key, now), 0);
         };
         let lookup = KeyRef::new(partition, id);
         let Some((stored, slot)) = self.records.get_key_value(&lookup) else {
-            return Ok(finish_page(query, Vec::new(), (&self.cursor_key, now), 0));
+            return sink.finish_point(query, None, (&self.cursor_key, now), 0);
         };
-        let winners = match slot {
+        match slot {
             Placed::Hot(entry) | Placed::Warm(entry, _) => {
-                eval_point_row(query, &entry_row_ref(stored, entry))
+                let row = entry_row_ref(stored, entry);
+                sink.finish_point(query, Some(&row), (&self.cursor_key, now), 1)
             }
-            Placed::Cold(stub) => self.eval_cold_point(query, stored, stub)?,
-        };
-        Ok(finish_page(query, winners, (&self.cursor_key, now), 1))
+            Placed::Cold(stub) => self.eval_cold_point_with(query, stored, stub, now, sink),
+        }
     }
 
-    fn eval_cold_point(
+    fn eval_cold_point_with<S: QuerySink>(
         &self,
         query: &Query,
         stored: &Key,
         stub: &Stub,
-    ) -> Result<Vec<(SmallSortKey, Term)>, ServiceError> {
+        now: u64,
+        sink: &S,
+    ) -> Result<S::Answer, ServiceError> {
         let loc = stub.location();
         if let Some(entry) = self.cold.cache.borrow().get(&loc) {
-            return Ok(eval_point_row(query, &entry_row_ref(stored, &entry)));
+            let row = entry_row_ref(stored, &entry);
+            return sink.finish_point(query, Some(&row), (&self.cursor_key, now), 1);
         }
         let read = self
             .cold
             .reader
             .borrow_mut()
             .read_with(loc, |bytes| {
-                scan_query_row(bytes).map(|row| eval_point_row(query, &row))
+                scan_query_row(bytes)
+                    .map(|row| sink.finish_point(query, Some(&row), (&self.cursor_key, now), 1))
             })
             .map_err(|error| cold_unavailable(&error))?;
-        read.map_err(|_| cold_unavailable(&"its image did not decode"))
+        read.map_err(|_| cold_unavailable(&"its image did not decode"))?
     }
 
-    fn fast_count(&self, query: &Query, partition: &Partition) -> Option<Term> {
+    fn fast_count(&self, query: &Query, partition: &Partition) -> Option<(usize, usize)> {
         if query.shape != Shape::Count || query.cursor.is_some() {
             return None;
         }
         if query.is_catalog_only() {
             let total = self.count_catalog(query, partition);
-            return Some(answer::count_with_usage(query, total, total));
+            return Some((total, total));
         }
         if query.is_catalog_and_updated_at_only() {
-            let (matched, scanned) = self.count_updated_at(query, partition);
-            return Some(answer::count_with_usage(query, matched, scanned));
+            return Some(self.count_updated_at(query, partition));
         }
         self.fast_count_indexed(query, partition)
     }
@@ -330,68 +315,5 @@ impl ShardState {
             target_part,
             wf_application::commands::flow::query::eval::is_stub_only_predicates(query),
         )
-    }
-
-    /// Answers `FROM events` by opening the cursor and slicing only the
-    /// `<= limit` winning events before materializing `event_term`.
-    fn query_events_page(
-        &self,
-        query: &Query,
-        partition: &Partition,
-        now: u64,
-    ) -> Result<Term, ServiceError> {
-        let defaults = self.defaults();
-        let loaded = match query.run_id() {
-            Some(id) => self.load_seen_kv(&KeyRef::new(partition, id))?,
-            None => None,
-        };
-        let after = open_event_cursor(query, &self.cursor_key, now)
-            .map_err(|failure| ServiceError::Query(Box::new(failure)))?;
-        let Some((key, entry)) = loaded else {
-            if after.is_some() {
-                return Err(ServiceError::Query(Box::new(Failure::new(
-                    Reason::QueryCursorInvalid,
-                ))));
-            }
-            return Ok(finish_events_page(
-                query,
-                Vec::new(),
-                false,
-                0,
-                (&self.cursor_key, now),
-            ));
-        };
-        let events = entry.history.events();
-        let scanned = events.len();
-        let descending = matches!(query.order_by.first(), Some((_, Direction::Desc)));
-        let limit = query.limit.unwrap_or(1);
-        let (picked, has_more) = slice_events(&events, after, descending, limit)
-            .map_err(|failure| ServiceError::Query(Box::new(failure)))?;
-        let meta = entry.meta.as_deref().unwrap_or(&defaults);
-        let formatted: Vec<run::Event> = picked
-            .into_iter()
-            .filter_map(|event| {
-                let order = (event.at, event.version);
-                let Term::List(parts) = history::event_term(event, &entry.record, &key.0, meta)
-                else {
-                    return None;
-                };
-                let mut parts = parts.into_iter();
-                let (Some(Term::Bin(event_id)), Some(fields)) = (parts.next(), parts.next()) else {
-                    return None;
-                };
-                Some(run::Event {
-                    order,
-                    row: run::event_row(event_id, fields),
-                })
-            })
-            .collect();
-        Ok(finish_events_page(
-            query,
-            formatted,
-            has_more,
-            scanned,
-            (&self.cursor_key, now),
-        ))
     }
 }

@@ -277,6 +277,8 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
 
 /// Reply callback for zero-`Term` encoded `FLOW.GET` wire bytes.
 pub type EncodedGetReply = Reply<Option<std::sync::Arc<[u8]>>>;
+/// Reply callback for zero-`Term` encoded `FLOW.QUERY` wire bytes.
+pub type EncodedQueryReply = Reply<query::eval::EncodedQuery>;
 
 /// Runs Flow commands; implemented by the node.
 pub trait FlowService: Send + Sync {
@@ -316,6 +318,27 @@ pub trait FlowService: Send + Sync {
         for (get, reply) in gets {
             self.get_encoded(get, reply);
         }
+    }
+
+    /// Executes `FLOW.QUERY` directly into compact `0xA0` (`flow_query_result_v1`)
+    /// or FSNP typed-map wire bytes without constructing intermediate [`Term`]s.
+    fn query_encoded(&self, query: Box<query::Query>, _compact: bool, reply: EncodedQueryReply) {
+        self.execute(
+            FlowCommand::Query(query),
+            Box::new(move |result| match result {
+                Ok(term) => {
+                    let mut out = Vec::with_capacity(term.encoded_len());
+                    match term.encode(&mut out) {
+                        Some(()) => reply(Ok(query::eval::EncodedQuery {
+                            compact: false,
+                            bytes: std::sync::Arc::from(out),
+                        })),
+                        None => reply(Err(ServiceError::Unavailable)),
+                    }
+                }
+                Err(error) => reply(Err(error)),
+            }),
+        );
     }
 }
 

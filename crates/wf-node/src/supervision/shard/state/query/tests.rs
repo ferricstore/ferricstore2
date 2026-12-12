@@ -251,15 +251,15 @@ fn cold_image_project_matches_decoded_view_and_extracts_retained_values() -> Tes
         version: 1,
     };
     assert!(matches!(
-        extract_cold_value(&rich_bytes, shard.cold_store(), &v2, 1024),
+        extract_cold_value(&rich_bytes, &v2, 1024),
         Some(ExtractedValue::Bytes(ref b)) if !b.is_empty()
     ));
     assert!(matches!(
-        extract_cold_value(&rich_bytes, shard.cold_store(), &v1, 1024),
+        extract_cold_value(&rich_bytes, &v1, 1024),
         Some(ExtractedValue::Bytes(ref b)) if !b.is_empty()
     ));
     assert!(matches!(
-        extract_cold_value(&rich_bytes, shard.cold_store(), &pay, 3),
+        extract_cold_value(&rich_bytes, &pay, 3),
         Some(ExtractedValue::Omitted(_))
     ));
     Ok(())

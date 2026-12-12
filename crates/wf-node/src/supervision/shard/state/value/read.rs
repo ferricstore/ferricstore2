@@ -1,125 +1,19 @@
 //! Reading owned and shared values by reference (`FLOW.VALUE.MGET`, audit
 //! gaps G10 / G36 / G37).
 
-use std::borrow::Cow;
+mod extract;
 
-use wf_application::commands::flow::record::{FlowMeta, RETAINED_NAMED, Retained};
+use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::flow::value::{self, ValueRef};
 use wf_application::commands::queue::Partition;
-use wf_domain::workflow::FlowValue;
 use wf_storage::cold::Location;
 
-use super::super::super::image;
 use super::super::super::image::project::{ExtractedValue, extract_cold_value};
+use super::super::ShardState;
 use super::super::key::KeyRef;
 use super::super::records::Placed;
-use super::super::{Entry, ShardState};
-
-enum ReadOutcome {
-    Missing,
-    Bytes(Vec<u8>),
-    Omitted(u64),
-}
-
-fn outcome_from_bytes(bytes: &[u8], max_bytes: u64) -> ReadOutcome {
-    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if size > max_bytes {
-        ReadOutcome::Omitted(size)
-    } else {
-        ReadOutcome::Bytes(bytes.to_vec())
-    }
-}
-
-fn outcome_from_extracted(value: ExtractedValue) -> ReadOutcome {
-    match value {
-        ExtractedValue::Bytes(bytes) => ReadOutcome::Bytes(bytes),
-        ExtractedValue::Omitted(size) => ReadOutcome::Omitted(size),
-    }
-}
-
-fn outcome_to_term(reference: &[u8], outcome: ReadOutcome, max_bytes: u64) -> Term {
-    match outcome {
-        ReadOutcome::Missing => Term::Nil,
-        ReadOutcome::Omitted(size) => value::omitted_term(reference, size),
-        ReadOutcome::Bytes(bytes) => value::read_term(reference, Some(&bytes), max_bytes),
-    }
-}
-
-fn read_flow_value(
-    store: &wf_storage::cold::ColdStore,
-    value: &FlowValue,
-    max_bytes: u64,
-) -> Option<ReadOutcome> {
-    let size = u64::try_from(value.len()).unwrap_or(u64::MAX);
-    if size > max_bytes {
-        return Some(ReadOutcome::Omitted(size));
-    }
-    image::value_bytes(store, value)
-        .map(Cow::into_owned)
-        .map(ReadOutcome::Bytes)
-}
-
-fn read_retained(
-    store: &wf_storage::cold::ColdStore,
-    kept: &Retained,
-    max_bytes: u64,
-) -> Option<ReadOutcome> {
-    let size = match kept {
-        Retained::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        Retained::Stored(stored) => u64::from(stored.length),
-    };
-    if size > max_bytes {
-        return Some(ReadOutcome::Omitted(size));
-    }
-    image::kept_bytes(store, kept)
-        .map(Cow::into_owned)
-        .map(ReadOutcome::Bytes)
-}
-
-fn extract_from_entry(
-    entry: &Entry,
-    defaults: &FlowMeta,
-    store: &wf_storage::cold::ColdStore,
-    target: &ValueRef,
-    max_bytes: u64,
-) -> Option<ReadOutcome> {
-    match target {
-        ValueRef::Flow { kind, version, .. } => {
-            let meta = entry.meta.as_deref().unwrap_or(defaults);
-            let record = &entry.record;
-            let (current, stored) = match *kind {
-                b'p' => (record.payload(), meta.payload_version),
-                b'r' => (record.result(), meta.result_version),
-                _ => (record.error(), meta.error_version),
-            };
-            if stored == *version {
-                current.and_then(|value| read_flow_value(store, value, max_bytes))
-            } else {
-                // A replaced version (ADR-016 phase C), on disk or not.
-                meta.retained(*kind, b"", *version)
-                    .and_then(|kept| read_retained(store, kept, max_bytes))
-            }
-        }
-        ValueRef::Named { name, version, .. } => {
-            let meta = entry.meta.as_deref()?;
-            match meta.values.get(name) {
-                Some(value) if value.version == *version => {
-                    let size = u64::try_from(value.bytes.len()).unwrap_or(u64::MAX);
-                    if size > max_bytes {
-                        Some(ReadOutcome::Omitted(size))
-                    } else {
-                        Some(ReadOutcome::Bytes(value.bytes.clone()))
-                    }
-                }
-                _ => meta
-                    .retained(RETAINED_NAMED, name, *version)
-                    .and_then(|kept| read_retained(store, kept, max_bytes)),
-            }
-        }
-        ValueRef::Shared => None,
-    }
-}
+use extract::{ReadOutcome, extract_from_entry, outcome_from_bytes, outcome_to_term, owner_of};
 
 struct PendingCold {
     slot: usize,
@@ -212,29 +106,33 @@ impl ShardState {
         let lookup = KeyRef::new(&partition, owner_id);
         match self.records.get(&lookup)? {
             Placed::Hot(entry) | Placed::Warm(entry, _) => {
-                extract_from_entry(entry, &defaults, self.cold_store(), target, max_bytes)
+                let mut reader = self.cold.reader.borrow_mut();
+                extract_from_entry(entry, &defaults, &mut reader, target, max_bytes)
             }
             Placed::Cold(stub) => {
                 let loc = stub.location();
                 if let Some(entry) = self.cold.cache.borrow().get(&loc) {
-                    return extract_from_entry(
-                        &entry,
-                        &defaults,
-                        self.cold_store(),
-                        target,
-                        max_bytes,
-                    );
+                    let mut reader = self.cold.reader.borrow_mut();
+                    return extract_from_entry(&entry, &defaults, &mut reader, target, max_bytes);
                 }
                 let extracted = self
                     .cold
                     .reader
                     .borrow_mut()
-                    .read_with(loc, |bytes| {
-                        extract_cold_value(bytes, self.cold_store(), target, max_bytes)
-                    })
+                    .read_with(loc, |bytes| extract_cold_value(bytes, target, max_bytes))
                     .ok()
                     .flatten()?;
-                Some(outcome_from_extracted(extracted))
+                match extracted {
+                    ExtractedValue::Bytes(bytes) => Some(ReadOutcome::Bytes(bytes)),
+                    ExtractedValue::Omitted(size) => Some(ReadOutcome::Omitted(size)),
+                    ExtractedValue::OnDisk(val_loc) => self
+                        .cold
+                        .reader
+                        .borrow_mut()
+                        .read_with(val_loc, <[u8]>::to_vec)
+                        .ok()
+                        .map(ReadOutcome::Bytes),
+                }
             }
         }
     }
@@ -310,34 +208,45 @@ impl ShardState {
         };
         let lookup = KeyRef::new(&partition, owner_id);
         match self.records.get(&lookup) {
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => BatchItem::Done(
-                extract_from_entry(
+            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+                let outcome = self.extract_entry_or_shared(
                     entry,
                     defaults,
-                    self.cold_store(),
+                    reference,
                     &parsed.target,
                     max_bytes,
-                )
-                .unwrap_or_else(|| self.moved_shared(reference, max_bytes)),
-            ),
+                );
+                BatchItem::Done(outcome)
+            }
             Some(Placed::Cold(stub)) => {
                 let loc = stub.location();
                 if let Some(entry) = self.cold.cache.borrow().get(&loc) {
-                    return BatchItem::Done(
-                        extract_from_entry(
-                            &entry,
-                            defaults,
-                            self.cold_store(),
-                            &parsed.target,
-                            max_bytes,
-                        )
-                        .unwrap_or_else(|| self.moved_shared(reference, max_bytes)),
+                    let outcome = self.extract_entry_or_shared(
+                        &entry,
+                        defaults,
+                        reference,
+                        &parsed.target,
+                        max_bytes,
                     );
+                    return BatchItem::Done(outcome);
                 }
                 BatchItem::Cold(loc, parsed.target)
             }
             None => BatchItem::Done(self.moved_shared(reference, max_bytes)),
         }
+    }
+
+    fn extract_entry_or_shared(
+        &self,
+        entry: &super::super::Entry,
+        defaults: &FlowMeta,
+        reference: &[u8],
+        target: &ValueRef,
+        max_bytes: u64,
+    ) -> ReadOutcome {
+        let mut reader = self.cold.reader.borrow_mut();
+        extract_from_entry(entry, defaults, &mut reader, target, max_bytes)
+            .unwrap_or_else(|| self.moved_shared(reference, max_bytes))
     }
 
     fn finish_cold_mget(
@@ -347,48 +256,95 @@ impl ShardState {
         max_bytes: u64,
         out: &mut [(usize, Term)],
     ) {
-        let mut resolved = vec![false; pending.len()];
-        let store = self.cold_store();
+        let mut acc = ColdMgetAcc {
+            resolved: vec![false; pending.len()],
+            on_disk_locs: Vec::new(),
+            on_disk_items: Vec::new(),
+        };
         self.cold
             .reader
             .borrow_mut()
             .read_batch_best_effort(locs, |idx, bytes| {
-                let Some(item) = pending.get(idx) else {
-                    return;
-                };
-                let Some(extracted) = extract_cold_value(bytes, store, &item.target, max_bytes)
-                else {
-                    return;
-                };
-                if let Some((_, slot_term)) = out.get_mut(item.slot) {
-                    *slot_term = outcome_to_term(
-                        &item.reference,
-                        outcome_from_extracted(extracted),
-                        max_bytes,
-                    );
-                }
-                if let Some(flag) = resolved.get_mut(idx) {
-                    *flag = true;
-                }
+                apply_cold_image_value(idx, bytes, pending, max_bytes, out, &mut acc);
             });
-        for (item, done) in pending.iter().zip(resolved) {
+        if !acc.on_disk_locs.is_empty() {
+            self.finish_on_disk_mget(pending, max_bytes, out, &mut acc);
+        }
+        for (item, done) in pending.iter().zip(acc.resolved) {
             if !done && let Some((_, slot_term)) = out.get_mut(item.slot) {
                 let fallback = self.moved_shared(&item.reference, max_bytes);
                 *slot_term = outcome_to_term(&item.reference, fallback, max_bytes);
             }
         }
     }
+
+    fn finish_on_disk_mget(
+        &self,
+        pending: &[PendingCold],
+        max_bytes: u64,
+        out: &mut [(usize, Term)],
+        acc: &mut ColdMgetAcc,
+    ) {
+        self.cold.reader.borrow_mut().read_batch_best_effort(
+            &acc.on_disk_locs,
+            |pos, val_bytes| {
+                let Some(item) = acc.on_disk_items.get(pos).and_then(|&idx| pending.get(idx))
+                else {
+                    return;
+                };
+                if let Some((_, slot_term)) = out.get_mut(item.slot) {
+                    *slot_term = value::read_term(&item.reference, Some(val_bytes), max_bytes);
+                }
+                if let Some(&idx) = acc.on_disk_items.get(pos)
+                    && let Some(flag) = acc.resolved.get_mut(idx)
+                {
+                    *flag = true;
+                }
+            },
+        );
+    }
+}
+
+struct ColdMgetAcc {
+    resolved: Vec<bool>,
+    on_disk_locs: Vec<Location>,
+    on_disk_items: Vec<usize>,
+}
+
+fn apply_cold_image_value(
+    idx: usize,
+    bytes: &[u8],
+    pending: &[PendingCold],
+    max_bytes: u64,
+    out: &mut [(usize, Term)],
+    acc: &mut ColdMgetAcc,
+) {
+    let Some(item) = pending.get(idx) else {
+        return;
+    };
+    let Some(extracted) = extract_cold_value(bytes, &item.target, max_bytes) else {
+        return;
+    };
+    let term = match extracted {
+        ExtractedValue::Bytes(bytes) => {
+            outcome_to_term(&item.reference, ReadOutcome::Bytes(bytes), max_bytes)
+        }
+        ExtractedValue::Omitted(size) => value::omitted_term(&item.reference, size),
+        ExtractedValue::OnDisk(val_loc) => {
+            acc.on_disk_locs.push(val_loc);
+            acc.on_disk_items.push(idx);
+            return;
+        }
+    };
+    if let Some((_, slot_term)) = out.get_mut(item.slot) {
+        *slot_term = term;
+    }
+    if let Some(flag) = acc.resolved.get_mut(idx) {
+        *flag = true;
+    }
 }
 
 enum BatchItem {
     Done(ReadOutcome),
     Cold(Location, ValueRef),
-}
-
-fn owner_of(target: &ValueRef) -> Option<&[u8]> {
-    match target {
-        ValueRef::Flow { id, .. } => Some(id.as_slice()),
-        ValueRef::Named { owner, .. } => Some(owner.as_slice()),
-        ValueRef::Shared => None,
-    }
 }

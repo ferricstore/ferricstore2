@@ -16,6 +16,7 @@ mod typed;
 mod typed_fast;
 mod typed_fast_get;
 mod typed_fast_orch;
+mod typed_fast_query;
 mod typed_fast_spawn;
 mod typed_fast_steps;
 mod typed_flow;

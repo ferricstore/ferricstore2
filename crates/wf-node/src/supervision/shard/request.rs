@@ -231,7 +231,8 @@ impl Request {
             Self::Read { .. }
             | Self::GovernanceList { .. }
             | Self::ValueRead { .. }
-            | Self::GetEncoded { .. } => true,
+            | Self::GetEncoded { .. }
+            | Self::QueryEncoded { .. } => true,
             _ => false,
         }
     }
@@ -249,6 +250,7 @@ impl Request {
             Self::Capture { done, .. } => done(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
             Self::GetEncoded { done, .. } => done(Err(error)),
+            Self::QueryEncoded { done, .. } => done(Err(error)),
             Self::FlowBatch { done, .. }
             | Self::CreateBatch { done, .. }
             | Self::RunSteps { done, .. } => done(Err(error)),

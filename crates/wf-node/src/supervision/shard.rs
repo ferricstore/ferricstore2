@@ -26,6 +26,8 @@ use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
 use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::flow::policy::Installed;
+use wf_application::commands::flow::query::Query;
+use wf_application::commands::flow::query::eval::EncodedQuery;
 use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::start::RunSteps;
 use wf_application::commands::flow::{FlowCommand, Term};
@@ -249,6 +251,13 @@ pub(crate) enum Request {
         include: Include,
         partition: Partition,
         done: Done<Option<Arc<[u8]>>>,
+    },
+    /// Zero-`Term` `FLOW.QUERY` returning compact `0xA0` or typed wire bytes (Wave 10F).
+    QueryEncoded {
+        query: Box<Query>,
+        partition: Partition,
+        compact: bool,
+        done: Done<EncodedQuery>,
     },
     /// Any other Flow command, for the Flow in `partition` (ADR-014).
     Flow {

@@ -3,22 +3,22 @@
 
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::eval::{
-    BoundedTopK, OrderPrefix, RowRef, SmallSortKey, project_row, satisfies_row,
+    BoundedTopK, OrderPrefix, RowRef, satisfies_row,
 };
 use wf_application::commands::flow::query::field::Field;
 use wf_application::commands::flow::query::fql::Direction;
-use wf_application::commands::flow::term::Term;
 
 use super::super::super::attr_index::Set;
 use super::super::super::catalog::Members;
 use super::super::super::{Entry, Key};
 use super::super::entry_row_ref;
+use super::super::sink::QuerySink;
 
 /// A winning candidate stored in [`BoundedTopK`]: hot rows stay borrowed and
-/// defer [`project_row`] until only the final `<= limit` page winners remain.
-pub(in super::super) enum TopKItem<'a> {
+/// defer projection/encoding until only the final `<= limit` page winners remain.
+pub(in super::super) enum TopKItem<'a, R> {
     Hot(&'a Key, &'a Entry),
-    Projected(Term),
+    Projected(R),
 }
 
 /// Prefers reverse (newest-first) traversal of `(updated_at, sequence)` sets
@@ -36,11 +36,11 @@ pub(in super::super) fn prefer_reverse_scan(query: &Query) -> bool {
     false
 }
 
-pub(in super::super) fn offer_hot_row<'a>(
+pub(in super::super) fn offer_hot_row<'a, R>(
     query: &Query,
     key: &'a Key,
     entry: &'a Entry,
-    topk: &mut BoundedTopK<TopKItem<'a>>,
+    topk: &mut BoundedTopK<TopKItem<'a, R>>,
 ) {
     let row = entry_row_ref(key, entry);
     if !satisfies_row(query, &row) {
@@ -50,38 +50,22 @@ pub(in super::super) fn offer_hot_row<'a>(
     topk.offer(prefix, row.id, || TopKItem::Hot(key, entry));
 }
 
-pub(in super::super) fn offer_projected_row(
+pub(in super::super) fn offer_projected_row<S: QuerySink>(
     query: &Query,
     row: &RowRef<'_>,
-    topk: &mut BoundedTopK<TopKItem<'_>>,
+    topk: &mut BoundedTopK<TopKItem<'_, S::TopKRow>>,
+    sink: &S,
 ) {
     if !satisfies_row(query, row) {
         return;
     }
     let prefix = OrderPrefix::of_row(row, &query.order_by);
-    topk.offer(prefix, row.id, || {
-        TopKItem::Projected(project_row(row, query.projection.as_deref()))
-    });
-}
-
-pub(in super::super) fn materialize_topk(
-    query: &Query,
-    selected: Vec<(SmallSortKey, TopKItem<'_>)>,
-) -> Vec<(SmallSortKey, Term)> {
-    let limit = query.limit.unwrap_or(1);
-    let projection = query.projection.as_deref();
-    selected
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (sort_key, item))| {
-            let term = match item {
-                TopKItem::Hot(..) if idx >= limit => Term::Nil,
-                TopKItem::Hot(key, entry) => project_row(&entry_row_ref(key, entry), projection),
-                TopKItem::Projected(term) => term,
-            };
-            (sort_key, term)
-        })
-        .collect()
+    if !topk.may_accept(&prefix, row.id) {
+        return;
+    }
+    if let Some(projected) = sink.project_topk_row(query, row) {
+        topk.offer(prefix, row.id, || TopKItem::Projected(projected));
+    }
 }
 
 fn visit_member_entries<'a>(

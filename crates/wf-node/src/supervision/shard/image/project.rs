@@ -14,7 +14,7 @@ use wf_application::commands::flow::query::eval::{
 };
 use wf_application::commands::flow::record::RETAINED_NAMED;
 use wf_application::commands::flow::value::ValueRef;
-use wf_storage::cold::{ColdStore, Location};
+use wf_storage::cold::Location;
 
 use super::super::command::{Malformed, Reader};
 use super::{KINDS, values};
@@ -25,6 +25,7 @@ const EMPTY_WIRE_MAP: [u8; 5] = [6, 0, 0, 0, 0];
 pub(crate) enum ExtractedValue {
     Bytes(Vec<u8>),
     Omitted(u64),
+    OnDisk(Location),
 }
 
 #[derive(Clone, Copy)]
@@ -285,16 +286,17 @@ fn outcome_from_slice(bytes: &[u8], max_bytes: u64) -> ExtractedValue {
     }
 }
 
-fn resolve_slot(store: &ColdStore, slot: ColdSlot<'_>, max_bytes: u64) -> Option<ExtractedValue> {
+fn resolve_slot(slot: ColdSlot<'_>, max_bytes: u64) -> Option<ExtractedValue> {
     match slot {
         ColdSlot::None => None,
         ColdSlot::Bytes(bytes) => Some(outcome_from_slice(bytes, max_bytes)),
         ColdSlot::OnDisk(loc) => {
             let size = u64::from(loc.length);
             if size > max_bytes {
-                return Some(ExtractedValue::Omitted(size));
+                Some(ExtractedValue::Omitted(size))
+            } else {
+                Some(ExtractedValue::OnDisk(loc))
             }
-            store.read(loc).ok().map(ExtractedValue::Bytes)
         }
     }
 }
@@ -323,7 +325,6 @@ fn find_retained(
 /// the record, history, attributes, or unrelated values.
 pub(crate) fn extract_cold_value(
     cold_image: &[u8],
-    store: &ColdStore,
     target: &ValueRef,
     max_bytes: u64,
 ) -> Option<ExtractedValue> {
@@ -342,7 +343,7 @@ pub(crate) fn extract_cold_value(
                     b'r' => result,
                     _ => error,
                 };
-                resolve_slot(store, slot, max_bytes)
+                resolve_slot(slot, max_bytes)
             }
             _ => None,
         };
@@ -380,7 +381,7 @@ pub(crate) fn extract_cold_value(
                 _ => (error, e_ver),
             };
             if stored_ver == *version {
-                return resolve_slot(store, slot, max_bytes);
+                return resolve_slot(slot, max_bytes);
             }
             skip_after_versions_to_indexed(&mut reader).ok()?;
             skip_indexed_to_retained(&mut reader).ok()?;

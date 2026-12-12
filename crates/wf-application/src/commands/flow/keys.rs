@@ -7,7 +7,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::routing::{Partition, base64url_nopad};
+use crate::routing::{Partition, write_base64url_nopad};
 
 fn push_u64(out: &mut Vec<u8>, mut value: u64) {
     let mut buf = [0_u8; 20];
@@ -56,25 +56,35 @@ pub fn value_ref(partition: &Partition, kind: char, id: &[u8], version: u64) -> 
     out
 }
 
+/// Appends [`named_value_ref`] directly into `out` without allocating.
+pub fn write_named_value_ref(
+    out: &mut Vec<u8>,
+    partition: &Partition,
+    owner: &[u8],
+    name: &[u8],
+    version: u64,
+) {
+    out.extend_from_slice(b"f:{");
+    partition.write_tag(out);
+    out.extend_from_slice(b"}:v:n:");
+    write_base64url_nopad(owner, out);
+    out.push(b':');
+    write_base64url_nopad(name, out);
+    out.push(b':');
+    push_u64(out, version);
+}
+
 /// The reference of a named value owned by Flow `owner`.
 #[must_use]
 pub fn named_value_ref(partition: &Partition, owner: &[u8], name: &[u8], version: u64) -> Vec<u8> {
-    let owner_b64 = base64url_nopad(owner);
-    let name_b64 = base64url_nopad(name);
     let mut out = Vec::with_capacity(
-        owner_b64
+        owner
             .len()
-            .saturating_add(name_b64.len())
+            .saturating_add(name.len())
+            .saturating_mul(2)
             .saturating_add(56),
     );
-    out.extend_from_slice(b"f:{");
-    partition.write_tag(&mut out);
-    out.extend_from_slice(b"}:v:n:");
-    out.extend_from_slice(owner_b64.as_bytes());
-    out.push(b':');
-    out.extend_from_slice(name_b64.as_bytes());
-    out.push(b':');
-    push_u64(&mut out, version);
+    write_named_value_ref(&mut out, partition, owner, name, version);
     out
 }
 
@@ -91,15 +101,28 @@ pub fn governance_prefix(partition: &Partition, kind: &str) -> Vec<u8> {
     out
 }
 
+/// Appends the 64-byte lowercase hex SHA-256 of `bytes` directly into `out`.
+pub fn write_digest(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0_u8; 64];
+    for (pair, byte) in hex
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(Sha256::digest(bytes))
+    {
+        *pair = [
+            HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+            HEX.get(usize::from(byte & 0x0F)).copied().unwrap_or(b'0'),
+        ];
+    }
+    out.extend_from_slice(&hex);
+}
+
 /// The lowercase hex SHA-256 of a stored value.
 #[must_use]
 pub fn digest(bytes: &[u8]) -> Vec<u8> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = Vec::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        for nibble in [byte >> 4, byte & 0x0F] {
-            out.push(HEX.get(usize::from(nibble)).copied().unwrap_or(b'0'));
-        }
-    }
+    write_digest(&mut out, bytes);
     out
 }

@@ -35,6 +35,22 @@ pub mod walk;
 
 pub use error::{Failure, Position, Reason};
 
+/// Borrowed parameter value passed by the zero-`Term` `FLOW.QUERY` decoder.
+#[derive(Clone, Copy, Debug)]
+pub enum ParamRef<'a> {
+    /// Binary / keyword parameter.
+    Bin(&'a [u8]),
+    /// Signed 64-bit integer parameter.
+    Int(i64),
+    /// 64-bit float parameter.
+    Float(f64),
+    /// Boolean parameter.
+    Bool(bool),
+}
+
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
 use sha2::{Digest, Sha256};
 
 use super::FlowError;
@@ -55,7 +71,7 @@ const PAYLOAD_KEYS: [&str; 5] = [
 ];
 
 /// A parsed, bound query.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Query {
     /// Execute, explain or analyze.
     pub mode: Mode,
@@ -75,8 +91,31 @@ pub struct Query {
     pub projection: Option<Vec<Selector>>,
     /// The query text, for its fingerprint.
     pub text: Vec<u8>,
-    /// What a cursor of this query binds to.
-    pub digest: [u8; 32],
+    /// Lazily computed SHA-256 binding a cursor to this query's semantic shape.
+    digest: OnceLock<[u8; 32]>,
+}
+
+impl PartialEq for Query {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.source == other.source
+            && self.shape == other.shape
+            && self.predicates == other.predicates
+            && self.order_by == other.order_by
+            && self.limit == other.limit
+            && self.cursor == other.cursor
+            && self.projection == other.projection
+            && self.text == other.text
+    }
+}
+
+struct HashWriter(Sha256);
+
+impl std::fmt::Write for HashWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
 }
 
 fn keyword_eq<'a>(predicates: &'a [Predicate], field: &Field) -> Option<&'a [u8]> {
@@ -99,6 +138,21 @@ impl Query {
     #[must_use]
     pub fn run_id(&self) -> Option<&[u8]> {
         keyword_eq(&self.predicates, &Field::RunId)
+    }
+
+    /// SHA-256 digest binding cursors to this query; computed lazily without
+    /// heap allocation on first cursor open or issue.
+    #[must_use]
+    pub fn digest(&self) -> &[u8; 32] {
+        self.digest.get_or_init(|| {
+            let mut hasher = HashWriter(Sha256::new());
+            let _written = write!(
+                hasher,
+                "{:?}|{:?}|{:?}|{:?}",
+                self.source, self.shape, self.predicates, self.order_by
+            );
+            hasher.0.finalize().into()
+        })
     }
 }
 
@@ -149,6 +203,29 @@ pub fn parse(args: &Term) -> Result<Query, FlowError> {
     }
     let parsed = fql::parse(text).map_err(|failure| failed(failure.diagnose(text)))?;
     let parsed = bind::bind(parsed, params).map_err(|reason| failed(Failure::new(reason)))?;
+    Ok(finish(parsed, text))
+}
+
+/// Zero-`Term` entry point for `FLOW.QUERY` from pre-validated wire parts.
+///
+/// # Errors
+/// The native layer's bad-request text or query failure.
+pub fn parse_borrowed(
+    version: &[u8],
+    text: &[u8],
+    params: &[(&[u8], ParamRef<'_>)],
+) -> Result<Query, FlowError> {
+    if params.len() > MAX_PARAMETERS {
+        return Err(bad_request(
+            "ERR native FLOW.QUERY accepts at most 64 named parameters",
+        ));
+    }
+    if version != VERSION {
+        return Err(failed(Failure::new(Reason::UnsupportedQueryVersion)));
+    }
+    let parsed = fql::parse(text).map_err(|failure| failed(failure.diagnose(text)))?;
+    let parsed =
+        bind::bind_borrowed(parsed, params).map_err(|reason| failed(Failure::new(reason)))?;
     Ok(finish(parsed, text))
 }
 
@@ -231,19 +308,12 @@ pub fn parse_text(args: &[Term]) -> Result<Query, FlowError> {
     Ok(finish(parsed, text))
 }
 
-/// The bound query with its cursor and digest.
+/// The bound query with its cursor and lazy digest.
 fn finish(parsed: fql::Parsed, text: &[u8]) -> Query {
     let cursor = match parsed.cursor {
         Some(Value::Literal(Literal::Keyword(token))) => Some(token),
         _ => None,
     };
-    let digest = Sha256::new()
-        .chain_update(format!(
-            "{:?}|{:?}|{:?}|{:?}",
-            parsed.source, parsed.shape, parsed.predicates, parsed.order_by
-        ))
-        .finalize()
-        .into();
     Query {
         mode: parsed.mode,
         source: parsed.source,
@@ -254,6 +324,6 @@ fn finish(parsed: fql::Parsed, text: &[u8]) -> Query {
         cursor,
         projection: parsed.projection,
         text: text.to_vec(),
-        digest,
+        digest: OnceLock::new(),
     }
 }

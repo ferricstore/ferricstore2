@@ -141,6 +141,13 @@ impl Term {
     pub fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
         decode(bytes, MAX_DEPTH)
     }
+
+    /// Validates that `bytes` is exactly one well-formed encoded [`Term`]
+    /// without allocating.
+    #[must_use]
+    pub fn validate_wire(bytes: &[u8]) -> bool {
+        skip(bytes, MAX_DEPTH).is_some_and(<[u8]>::is_empty)
+    }
 }
 
 fn put_bin(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
@@ -163,6 +170,37 @@ fn take_bin(bytes: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let (length, rest) = take_u32(bytes)?;
     let (value, rest) = take(rest, length)?;
     Some((value.to_vec(), rest))
+}
+
+fn skip(bytes: &[u8], depth: usize) -> Option<&[u8]> {
+    let depth = depth.checked_sub(1)?;
+    let (&tag, rest) = bytes.split_first()?;
+    match tag {
+        0..=2 => Some(rest),
+        3 | 7 => rest.get(8..),
+        4 => {
+            let (length, rest) = take_u32(rest)?;
+            let (_, rest) = take(rest, length)?;
+            Some(rest)
+        }
+        5 => {
+            let (count, mut rest) = take_u32(rest)?;
+            for _ in 0..count {
+                rest = skip(rest, depth)?;
+            }
+            Some(rest)
+        }
+        6 => {
+            let (count, mut rest) = take_u32(rest)?;
+            for _ in 0..count {
+                let (key_len, after_len) = take_u32(rest)?;
+                let (_, after_key) = take(after_len, key_len)?;
+                rest = skip(after_key, depth)?;
+            }
+            Some(rest)
+        }
+        _ => None,
+    }
 }
 
 fn decode(bytes: &[u8], depth: usize) -> Option<(Term, &[u8])> {
@@ -236,6 +274,15 @@ mod tests {
             let mut out = Vec::new();
             assert_eq!(term.encode(&mut out), Some(()));
             assert_eq!(term.encoded_len(), out.len(), "{term:?}");
+            assert!(Term::validate_wire(&out), "{term:?}");
+            let mut with_trail = out.clone();
+            with_trail.push(0);
+            assert!(!Term::validate_wire(&with_trail), "{term:?}");
+            if let Some(truncated) = out.get(..out.len().saturating_sub(1)) {
+                assert!(!Term::validate_wire(truncated), "{term:?}");
+            }
         }
+        assert!(!Term::validate_wire(&[9]));
+        assert!(!Term::validate_wire(&[]));
     }
 }

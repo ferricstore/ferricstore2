@@ -3,10 +3,8 @@
 //! `sequence` deduplication and optional `updated_at_ms` bounds (zero disk I/O).
 
 use wf_application::commands::flow::query::Query;
-use wf_application::commands::flow::query::answer;
 use wf_application::commands::flow::query::field::Field;
 use wf_application::commands::flow::query::fql::Shape;
-use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::Partition;
 
 use super::super::ShardState;
@@ -236,7 +234,7 @@ impl ShardState {
         target_part: u32,
         filter: &AttrFilter<'_>,
         has_updated: bool,
-    ) -> Option<Term> {
+    ) -> Option<(usize, usize)> {
         let [val_wire] = filter.values.as_slice() else {
             return None;
         };
@@ -245,10 +243,10 @@ impl ShardState {
             let total = sets
                 .into_iter()
                 .fold(0_usize, |acc, members| acc.saturating_add(members.len()));
-            return Some(answer::count_with_usage(query, total, total));
+            return Some((total, total));
         }
         let Some((lo, hi)) = query.updated_at_range() else {
-            return Some(answer::count_with_usage(query, 0, 0));
+            return Some((0, 0));
         };
         let (mut matched, mut scanned) = (0_usize, 0_usize);
         for members in sets {
@@ -257,16 +255,17 @@ impl ShardState {
                 matched = matched.saturating_add(usize::from(query.matches_updated_at(slot.0)));
             });
         }
-        Some(answer::count_with_usage(query, matched, scanned))
+        Some((matched, scanned))
     }
 
-    /// In-RAM `FLOW.QUERY COUNT` when every predicate is catalog + optional
-    /// `updated_at_ms` + one or more complete indexed `Eq`/`In` attributes.
+    /// In-RAM `FLOW.QUERY COUNT` returning `(matched, scanned)` when every
+    /// predicate is catalog + optional `updated_at_ms` + one or more complete
+    /// indexed `Eq`/`In` attributes.
     pub(in super::super) fn fast_count_indexed(
         &self,
         query: &Query,
         partition: &Partition,
-    ) -> Option<Term> {
+    ) -> Option<(usize, usize)> {
         if self.attr_index.is_disabled() || query.shape != Shape::Count || query.cursor.is_some() {
             return None;
         }
@@ -278,7 +277,7 @@ impl ShardState {
         }
         let (filters, has_updated) = parse_count_filters(query)?;
         let Some(target_part) = self.partitions.lookup(partition) else {
-            return Some(answer::count_with_usage(query, 0, 0));
+            return Some((0, 0));
         };
         if let [single] = filters.as_slice()
             && single.values.len() == 1
@@ -287,7 +286,7 @@ impl ShardState {
         }
         let type_ids = self.candidate_type_ids(query, target_part);
         if type_ids.is_empty() {
-            return Some(answer::count_with_usage(query, 0, 0));
+            return Some((0, 0));
         }
         let all_complete = filters.iter().all(|f| {
             type_ids
@@ -299,7 +298,7 @@ impl ShardState {
         }
         let bounds = if has_updated {
             let Some(range) = query.updated_at_range() else {
-                return Some(answer::count_with_usage(query, 0, 0));
+                return Some((0, 0));
             };
             Some(range)
         } else {
@@ -308,10 +307,10 @@ impl ShardState {
         let mut resolved = Vec::with_capacity(filters.len());
         for f in filters {
             if f.values.is_empty() {
-                return Some(answer::count_with_usage(query, 0, 0));
+                return Some((0, 0));
             }
             let Some(attr_id) = self.attr_index.attr_id(f.name) else {
-                return Some(answer::count_with_usage(query, 0, 0));
+                return Some((0, 0));
             };
             resolved.push(ResolvedFilter {
                 attr_id,
@@ -343,6 +342,6 @@ impl ShardState {
                 scanned = scanned.saturating_add(s);
             }
         }
-        Some(answer::count_with_usage(query, matched, scanned))
+        Some((matched, scanned))
     }
 }

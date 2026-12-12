@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::query::eval::EncodedQuery;
 use wf_application::commands::queue::{
     BatchOutcomes, ClaimedFlow, ItemOutcome, PackedClaimedFlows, Reply, ServiceError,
 };
@@ -161,6 +162,7 @@ pub(crate) enum Finish {
         Done<Option<Arc<[u8]>>>,
         Result<Option<Arc<[u8]>>, ServiceError>,
     ),
+    EncodedQuery(Done<EncodedQuery>, Result<EncodedQuery, ServiceError>),
     Boxed(Box<dyn FnOnce(Result<(), ServiceError>) + Send>),
 }
 
@@ -176,6 +178,7 @@ impl Finish {
             Self::ClaimPacked(done, claimed) => done(durable.map(|()| claimed)),
             Self::Flow(done, result) => done(durable.and(result)),
             Self::EncodedGet(done, result) => done(durable.and(result)),
+            Self::EncodedQuery(done, result) => done(durable.and(result)),
             Self::Boxed(done) => done(durable),
         }
     }

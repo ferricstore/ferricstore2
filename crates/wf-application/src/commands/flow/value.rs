@@ -11,7 +11,7 @@ use super::FlowError;
 use super::opts::Opts;
 use super::record::DEFAULT_PAYLOAD_MAX_BYTES;
 use super::term::Term;
-use crate::routing::base64url_decode;
+use crate::routing::{base64url_decode, base64url_valid};
 
 /// A value write.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +84,37 @@ fn split_last(bytes: &[u8]) -> Option<(&[u8], u64)> {
     let digits = tail.get(1..)?;
     let version = std::str::from_utf8(digits).ok()?.parse().ok()?;
     Some((head, version))
+}
+
+/// Validates `f:{<tag>}:v:<kind>:...` and borrows `<tag>` with zero heap
+/// allocations, matching `parse_ref(reference).is_some()` identically.
+#[must_use]
+pub fn parse_ref_tag(reference: &[u8]) -> Option<&[u8]> {
+    let rest = reference.strip_prefix(b"f:{")?;
+    let close = rest.iter().position(|byte| *byte == b'}')?;
+    let (tag, rest) = rest.split_at(close);
+    if tag.is_empty() {
+        return None;
+    }
+    let rest = rest.strip_prefix(b"}:v:")?;
+    let (&kind, rest) = rest.split_first()?;
+    let rest = rest.strip_prefix(b":")?;
+    match kind {
+        b'p' | b'r' | b'e' => {
+            let _ = split_last(rest)?;
+        }
+        b'n' => {
+            let (head, _) = split_last(rest)?;
+            let colon = head.iter().position(|byte| *byte == b':')?;
+            let (owner, name) = head.split_at(colon);
+            if !base64url_valid(owner) || !base64url_valid(name.get(1..)?) {
+                return None;
+            }
+        }
+        b's' => {}
+        _ => return None,
+    }
+    Some(tag)
 }
 
 /// Parses `f:{<tag>}:v:<kind>:...`; `None` for anything else.
@@ -254,6 +285,23 @@ pub fn read_term(reference: &[u8], value: Option<&[u8]>, max_bytes: u64) -> Term
                 omitted_term(reference, size)
             } else {
                 super::value_codec::load(bytes)
+            }
+        }
+    }
+}
+
+/// Owned variant of [`read_term`]: moves plain binary bytes directly into
+/// [`Term::Bin`] without a second copy.
+#[must_use]
+pub fn read_term_owned(reference: &[u8], value: Option<Vec<u8>>, max_bytes: u64) -> Term {
+    match value {
+        None => Term::Nil,
+        Some(bytes) => {
+            let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if size > max_bytes {
+                omitted_term(reference, size)
+            } else {
+                super::value_codec::load_owned(bytes)
             }
         }
     }

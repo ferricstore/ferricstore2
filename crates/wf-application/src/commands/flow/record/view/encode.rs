@@ -8,7 +8,6 @@ use wf_types::version::TimestampMillis;
 use super::super::super::create::MaxActive;
 use super::super::super::keys;
 use super::super::super::meta;
-use super::super::super::term::Term;
 use super::super::super::value_codec;
 use super::{Include, Values, View, fields};
 
@@ -85,9 +84,19 @@ impl<'a> MapWriter<'a> {
         }
     }
 
-    fn term(&mut self, key: &[u8], term: &Term) -> Option<()> {
+    fn bin_with(&mut self, key: &[u8], write: impl FnOnce(&mut Vec<u8>)) -> Option<()> {
         self.key(key)?;
-        term.encode(self.out)
+        self.out.push(4);
+        let len_at = self.out.len();
+        self.out.extend_from_slice(&[0_u8; 4]);
+        let start = self.out.len();
+        write(self.out);
+        let len = u32::try_from(self.out.len().checked_sub(start)?).ok()?;
+        let end = len_at.checked_add(4)?;
+        self.out
+            .get_mut(len_at..end)?
+            .copy_from_slice(&len.to_be_bytes());
+        Some(())
     }
 
     fn value_ref(
@@ -102,18 +111,9 @@ impl<'a> MapWriter<'a> {
         if !present {
             return self.nil(key);
         }
-        self.key(key)?;
-        self.out.push(4);
-        let len_at = self.out.len();
-        self.out.extend_from_slice(&[0_u8; 4]);
-        let start = self.out.len();
-        keys::write_value_ref(self.out, partition, kind, id, version);
-        let len = u32::try_from(self.out.len().checked_sub(start)?).ok()?;
-        let end = len_at.checked_add(4)?;
-        self.out
-            .get_mut(len_at..end)?
-            .copy_from_slice(&len.to_be_bytes());
-        Some(())
+        self.bin_with(key, |out| {
+            keys::write_value_ref(out, partition, kind, id, version);
+        })
     }
 
     fn empty_map(&mut self, key: &[u8]) -> Option<()> {
@@ -178,7 +178,7 @@ fn inline_payload_estimate(record: &WorkflowRecord, include: &Include) -> usize 
 
 impl View<'_> {
     /// Encodes the exact FSNP typed-map bytes of [`Self::term`] directly into
-    /// `out` without allocating an intermediate [`Term::Map`].
+    /// `out` without allocating an intermediate `Term::Map`.
     pub fn encode_term_into(&self, include: &Include, out: &mut Vec<u8>) -> Option<()> {
         let record = self.record;
         let meta = self.meta;
@@ -189,7 +189,8 @@ impl View<'_> {
             .saturating_add(payload_est);
         let mut w = MapWriter::begin(out, reserve);
         if !meta.attributes.is_empty() {
-            w.term(b"attributes", &meta::attributes_term(&meta.attributes))?;
+            w.key(b"attributes")?;
+            meta::encode_attributes_into(&meta.attributes, w.out)?;
         }
         w.bin(b"id", record.id().as_bytes())?;
         w.int(b"priority", i64::from(self.priority))?;
@@ -199,7 +200,8 @@ impl View<'_> {
         self.encode_lineage(&mut w)?;
         self.encode_lease(&mut w)?;
         if !meta.state_meta.is_empty() {
-            w.term(b"state_meta", &meta::state_meta_term(&meta.state_meta))?;
+            w.key(b"state_meta")?;
+            meta::encode_state_meta_into(&meta.state_meta, w.out)?;
         }
         let lease = record.lease();
         w.opt_bin(b"lease_owner", lease.map(|l| l.worker.as_slice()))?;
@@ -208,18 +210,18 @@ impl View<'_> {
             self.terminal_retention_until(),
         )?;
         if !meta.values.is_empty() || !meta.value_refs.is_empty() {
-            w.term(b"value_refs", &self.value_refs())?;
+            self.encode_value_refs(&mut w)?;
         }
         if meta.child_groups.is_empty() {
             w.empty_map(b"child_groups")?;
         } else {
-            let groups = Term::Map(
-                meta.child_groups
-                    .iter()
-                    .map(|(id, group)| (id.clone(), group.term()))
-                    .collect(),
-            );
-            w.term(b"child_groups", &groups)?;
+            w.key(b"child_groups")?;
+            let mut gw = MapWriter::begin(w.out, meta.child_groups.len().saturating_mul(256));
+            for (id, group) in &meta.child_groups {
+                gw.key(id)?;
+                group.encode_term_into(gw.out)?;
+            }
+            gw.finish()?;
         }
         w.opt_bin(
             b"parent_partition_key",
@@ -249,29 +251,73 @@ impl View<'_> {
         w.finish()
     }
 
-    fn encode_named_values(&self, w: &mut MapWriter<'_>, values: &Values) -> Option<()> {
-        let mut pairs: Vec<(Vec<u8>, Term)> = match values {
-            Values::None => return Some(()),
-            Values::All => self
-                .meta
-                .values
-                .iter()
-                .map(|(name, value)| (name.clone(), value_codec::load(&value.bytes)))
-                .collect(),
-            Values::Names(names) => names
-                .iter()
-                .filter_map(|name| {
-                    let value = self.meta.values.get(name)?;
-                    Some((name.clone(), value_codec::load(&value.bytes)))
-                })
-                .collect(),
-        };
-        if pairs.is_empty() {
-            return Some(());
+    fn encode_value_refs(&self, w: &mut MapWriter<'_>) -> Option<()> {
+        let owner = self.record.id().as_bytes();
+        w.key(b"value_refs")?;
+        let count = self
+            .meta
+            .values
+            .len()
+            .saturating_add(self.meta.value_refs.len());
+        let mut rw = MapWriter::begin(w.out, count.saturating_mul(192));
+        for (name, value) in &self.meta.values {
+            rw.key(name)?;
+            let mut ew = MapWriter::begin(rw.out, 160);
+            ew.u64(b"version", value.version)?;
+            ew.bin_with(b"ref", |out| {
+                keys::write_named_value_ref(out, self.partition, owner, name, value.version);
+            })?;
+            ew.bin_with(b"digest", |out| keys::write_digest(out, &value.bytes))?;
+            ew.finish()?;
         }
-        pairs.sort_by(|left, right| left.0.cmp(&right.0));
-        pairs.dedup_by(|left, right| left.0 == right.0);
-        w.term(b"values", &Term::Map(pairs))
+        for (name, reference) in &self.meta.value_refs {
+            rw.key(name)?;
+            let mut ew = MapWriter::begin(rw.out, reference.len().saturating_add(48));
+            ew.nil(b"digest")?;
+            ew.bin(b"ref", reference)?;
+            ew.nil(b"version")?;
+            ew.finish()?;
+        }
+        rw.finish()
+    }
+
+    fn encode_named_values(&self, w: &mut MapWriter<'_>, values: &Values) -> Option<()> {
+        match values {
+            Values::None => Some(()),
+            Values::All => {
+                if self.meta.values.is_empty() {
+                    return Some(());
+                }
+                w.key(b"values")?;
+                let mut vw = MapWriter::begin(w.out, self.meta.values.len().saturating_mul(64));
+                for (name, value) in &self.meta.values {
+                    vw.key(name)?;
+                    value_codec::encode_loaded(&value.bytes, vw.out)?;
+                }
+                vw.finish()
+            }
+            Values::Names(names) => {
+                let mut pairs: Vec<(&[u8], &[u8])> = names
+                    .iter()
+                    .filter_map(|name| {
+                        let value = self.meta.values.get(name)?;
+                        Some((name.as_slice(), value.bytes.as_slice()))
+                    })
+                    .collect();
+                if pairs.is_empty() {
+                    return Some(());
+                }
+                pairs.sort_by(|left, right| left.0.cmp(right.0));
+                pairs.dedup_by(|left, right| left.0 == right.0);
+                w.key(b"values")?;
+                let mut vw = MapWriter::begin(w.out, pairs.len().saturating_mul(64));
+                for (name, bytes) in pairs {
+                    vw.key(name)?;
+                    value_codec::encode_loaded(bytes, vw.out)?;
+                }
+                vw.finish()
+            }
+        }
     }
 
     fn encode_lineage(&self, w: &mut MapWriter<'_>) -> Option<()> {

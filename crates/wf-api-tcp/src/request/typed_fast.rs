@@ -16,6 +16,7 @@ use crate::codec::Reader;
 
 use super::typed_fast_get::fast_get;
 use super::typed_fast_orch::{fast_signal, fast_start_and_claim};
+use super::typed_fast_query::fast_query;
 use super::typed_fast_spawn::fast_spawn_children;
 use super::typed_fast_steps::fast_run_steps_many;
 use super::typed_flow::{fast_extend_lease, fast_step_continue};
@@ -216,6 +217,7 @@ pub(crate) fn fast_flow_command(
     match name {
         "FLOW.CREATE" => fast_create(body, client_clock),
         "FLOW.GET" => fast_get(body),
+        "FLOW.QUERY" => fast_query(body),
         "FLOW.EXTEND_LEASE" => fast_extend_lease(body, client_clock),
         "FLOW.STEP_CONTINUE" => fast_step_continue(body, client_clock),
         "FLOW.SIGNAL" => fast_signal(body, client_clock),
