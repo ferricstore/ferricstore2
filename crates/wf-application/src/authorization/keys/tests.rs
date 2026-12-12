@@ -5,7 +5,11 @@ use crate::commands::flow::term::map;
 use crate::commands::flow::{self, Term};
 use crate::commands::queue::{CompleteFlow, CreateFlows, NewFlow};
 
-use super::{Access, access, claimed, completed, created, flow as flow_keys};
+use super::super::{Grant, KeyPattern, KeyRules, Refusal};
+use super::{
+    Access, access, claimed, completed, created, flow as flow_keys, visit_claimed, visit_completed,
+    visit_created, visit_flow,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -13,13 +17,40 @@ fn text(value: &str) -> Term {
     Term::text(value)
 }
 
-/// The keys `name` with these options touches.
+fn strings(keys: &[&[u8]]) -> Vec<String> {
+    keys.iter()
+        .map(|key| String::from_utf8_lossy(key).into_owned())
+        .collect()
+}
+
+/// What a visitor emits, in order.
+fn visited(
+    visit: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), Refusal>) -> Result<(), Refusal>,
+) -> Vec<String> {
+    let mut seen = Vec::new();
+    let emitted = visit(&mut |key| {
+        seen.push(String::from_utf8_lossy(key).into_owned());
+        Ok(())
+    });
+    assert_eq!(emitted, Ok(()), "a collecting visitor refuses nothing");
+    seen
+}
+
+/// The same keys, in any order: the ACL checks each key alike, so only the
+/// first refusal's text can depend on the order.
+fn same_keys(mut visited: Vec<String>, mut listed: Vec<String>) {
+    visited.sort();
+    listed.sort();
+    assert_eq!(visited, listed, "the visitor touches what the list names");
+}
+
+/// The keys `name` with these options touches, as listed and as the ACL
+/// visits them.
 fn keys(name: &str, entries: Vec<(&str, Term)>) -> TestResult<Vec<String>> {
     let command = flow::parse(name, &map(entries))?;
-    Ok(flow_keys(&command)
-        .into_iter()
-        .map(|key| String::from_utf8_lossy(key).into_owned())
-        .collect())
+    let listed = strings(&flow_keys(&command));
+    same_keys(visited(|emit| visit_flow(&command, emit)), listed.clone());
+    Ok(listed)
 }
 
 fn create(id: &str, partition: Option<&str>) -> Vec<(&'static str, Term)> {
@@ -98,6 +129,10 @@ fn a_batch_touches_where_each_flow_lands() -> TestResult {
         ],
     };
     assert_eq!(created(&request), [b"a".as_slice(), b"p:1"]);
+    same_keys(
+        visited(|emit| visit_created(&request, emit)),
+        strings(&created(&request)),
+    );
     let completion = CompleteFlow {
         id: b"a".to_vec(),
         partition: Some(b"p:2".to_vec()),
@@ -105,7 +140,12 @@ fn a_batch_touches_where_each_flow_lands() -> TestResult {
         fence: 1,
         result: None,
     };
-    assert_eq!(completed(&[completion]), [b"p:2".as_slice()]);
+    let completions = [completion];
+    assert_eq!(completed(&completions), [b"p:2".as_slice()]);
+    same_keys(
+        visited(|emit| visit_completed(&completions, emit)),
+        strings(&completed(&completions)),
+    );
     Ok(())
 }
 
@@ -122,6 +162,10 @@ fn a_claim_query_or_count_touches_the_partitions_it_names_or_every_one() -> Test
             entries.push(("partition_key", text(partition)));
         }
         let parsed = claim::parse("FLOW.CLAIM_DUE", &map(entries))?;
+        same_keys(
+            visited(|emit| visit_claimed(&parsed.request, emit)),
+            strings(&claimed(&parsed.request)),
+        );
         Ok(claimed(&parsed.request)
             .into_iter()
             .map(<[u8]>::to_vec)
@@ -173,4 +217,97 @@ fn commands_read_or_write_their_keys_as_elixir_lists_them() {
     assert_eq!(access("FLOW.CREATE"), Access::Write);
     assert_eq!(access("FLOW.CLAIM_DUE"), Access::Write);
     assert_eq!(access("FLOW.QUERY.INDEXES"), Access::ReadWrite);
+}
+
+#[test]
+fn the_acl_visits_what_each_command_lists() -> TestResult {
+    let target = |entries: Vec<(&str, Term)>| {
+        let mut all = vec![("type", text("scheduled"))];
+        all.extend(entries);
+        map(all)
+    };
+    let schedule = |id: &str, target: Term| {
+        vec![
+            ("id", text(id)),
+            ("kind", text("one_shot")),
+            ("delay_ms", Term::Int(1_000)),
+            ("target", target),
+        ]
+    };
+    let approval = |id: &str, flow_id: &str, scope: &str| {
+        vec![
+            ("id", text(id)),
+            ("flow_id", text(flow_id)),
+            ("scope", text(scope)),
+        ]
+    };
+    for (name, entries, expected) in [
+        ("FLOW.GET", vec![("id", text("f1"))], vec!["*"]),
+        (
+            "FLOW.GET",
+            vec![("id", text("f1")), ("partition_key", text("GLOBAL"))],
+            vec!["*"],
+        ),
+        (
+            "FLOW.SCHEDULE.CREATE",
+            schedule("q:s", target(Vec::new())),
+            vec!["q:s", "*"],
+        ),
+        (
+            "FLOW.SCHEDULE.CREATE",
+            schedule("q:s", target(vec![("partition_key", text("p:t"))])),
+            vec!["q:s", "p:t"],
+        ),
+        (
+            "FLOW.SCHEDULE.CREATE",
+            schedule("q:s", target(vec![("id", text("f9"))])),
+            vec!["q:s", "f9"],
+        ),
+        (
+            "FLOW.APPROVAL.REQUEST",
+            approval("a1", "f1", "a1"),
+            vec!["a1", "f1"],
+        ),
+        (
+            "FLOW.APPROVAL.REQUEST",
+            approval("a1", "f1", "p:1"),
+            vec!["a1", "f1", "p:1"],
+        ),
+        ("FLOW.APPROVAL.GET", vec![("id", text("a1"))], vec!["*"]),
+    ] {
+        assert_eq!(keys(name, entries)?, expected, "{name}");
+    }
+    Ok(())
+}
+
+/// A schedule whose target names no partition is refused as such, even
+/// when its id is outside the user's patterns too, as the listed check did.
+#[test]
+fn a_schedule_without_a_target_partition_is_refused_before_its_id() -> TestResult {
+    let command = flow::parse(
+        "FLOW.SCHEDULE.CREATE",
+        &map(vec![
+            ("id", text("q:s")),
+            ("kind", text("one_shot")),
+            ("delay_ms", Term::Int(1_000)),
+            ("target", map(vec![("type", text("scheduled"))])),
+        ]),
+    )?;
+    let rules = KeyRules::Patterns(std::sync::Arc::new(vec![KeyPattern::new(
+        "p:*".to_owned(),
+        Grant::ReadWrite,
+    )]));
+    let listed = rules.check("FLOW.SCHEDULE.CREATE", &flow_keys(&command));
+    let streamed = rules.check_visit("FLOW.SCHEDULE.CREATE", &mut |emit| {
+        visit_flow(&command, emit)
+    });
+    assert_eq!(
+        streamed,
+        Err(Refusal::NoPerm(
+            "NOPERM generated schedule targets require an authorized partition_key for scoped users"
+                .to_owned()
+        ))
+    );
+    assert_eq!(streamed, listed);
+    Ok(())
 }
