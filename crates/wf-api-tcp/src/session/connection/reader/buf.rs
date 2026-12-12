@@ -1,0 +1,312 @@
+//! Reusable connection read buffer, large-frame scratch storage, and idle
+//! timer state shared between split-TCP [`super::FrameReader`] and single-task
+//! duplex TLS.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::sync::watch;
+use tokio::time::Instant as TokioInstant;
+
+use crate::frame::{HEADER_LEN, Header};
+
+use super::super::super::budget::ConnBudget;
+use super::super::BODY_CHUNK;
+use super::idle;
+
+/// Idle/initial user-space read buffer size (512 B).
+pub(super) const IDLE_READ_BUF_BYTES: usize = 512;
+/// First active growth target once a read fills the idle buffer (4 KiB).
+pub(super) const ACTIVE_READ_BUF_BYTES: usize = 4 * 1024;
+/// Maximum user-space read buffer size for buffered frames (64 KiB).
+pub(in super::super) const MAX_READ_BUF_BYTES: usize = 64 * 1024;
+const IDLE_TAIL_FILL_GROW: usize = IDLE_READ_BUF_BYTES / 2;
+const ACTIVE_TAIL_FILL_GROW: usize = ACTIVE_READ_BUF_BYTES / 2;
+const MAX_KEPT_SCRATCH_BYTES: usize = 256 * 1024;
+const SCRATCH_READ_CHUNK: usize = 16 * 1024;
+
+/// Where a read frame's body bytes live until the next read.
+#[derive(Clone, Copy)]
+pub(in super::super) enum BodyRef {
+    Buffered { start: usize, end: usize },
+    Scratch { len: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum FillNow {
+    Done,
+    Eof,
+    Pending,
+}
+
+/// Reusable read buffer + idle timer state.
+pub(in super::super) struct FrameBuf {
+    pub(super) buf: Vec<u8>,
+    pub(super) pos: usize,
+    pub(super) end: usize,
+    pub(super) scratch: Vec<u8>,
+    pub(super) idle: Box<idle::IdleState>,
+}
+
+impl FrameBuf {
+    pub(in super::super) fn new(auth_watch: Option<watch::Receiver<u64>>) -> Self {
+        Self {
+            buf: vec![0_u8; IDLE_READ_BUF_BYTES],
+            pos: 0,
+            end: 0,
+            scratch: Vec::new(),
+            idle: Box::new(idle::IdleState::new(auth_watch)),
+        }
+    }
+
+    pub(in super::super) fn available(&self) -> usize {
+        self.end.saturating_sub(self.pos)
+    }
+
+    pub(in super::super) fn last_activity(&self) -> TokioInstant {
+        self.idle.last_activity()
+    }
+
+    pub(in super::super) fn idle_waits(idle: Duration) -> (Duration, Duration) {
+        idle::idle_waits(idle)
+    }
+
+    pub(in super::super) fn peek_complete_buffered(&self) -> Option<Result<(Header, usize), ()>> {
+        if self.available() < HEADER_LEN {
+            return None;
+        }
+        let header_end = self.pos.saturating_add(HEADER_LEN);
+        let bytes: [u8; HEADER_LEN] = self.buf.get(self.pos..header_end)?.try_into().ok()?;
+        let Ok(header) = Header::parse_request(bytes) else {
+            return Some(Err(()));
+        };
+        let Ok(length) = usize::try_from(header.body_len) else {
+            return Some(Err(()));
+        };
+        if self.available().saturating_sub(HEADER_LEN) < length {
+            return None;
+        }
+        Some(Ok((header, length)))
+    }
+
+    pub(in super::super) fn take_complete_buffered(&mut self, length: usize) -> BodyRef {
+        let start = self.pos.saturating_add(HEADER_LEN);
+        let end = start.saturating_add(length);
+        self.pos = start;
+        BodyRef::Buffered { start, end }
+    }
+
+    pub(in super::super) fn take_header_buffered(&mut self) -> Option<Header> {
+        let header_end = self.pos.saturating_add(HEADER_LEN);
+        let bytes: [u8; HEADER_LEN] = self.buf.get(self.pos..header_end)?.try_into().ok()?;
+        self.pos = header_end;
+        if self.pos == self.end {
+            self.pos = 0;
+            self.end = 0;
+        }
+        Header::parse_request(bytes).ok()
+    }
+
+    pub(in super::super) fn body_slice(&self, body: &BodyRef) -> &[u8] {
+        match *body {
+            BodyRef::Buffered { start, end } => self.buf.get(start..end).unwrap_or_default(),
+            BodyRef::Scratch { len } => self.scratch.get(..len).unwrap_or_default(),
+        }
+    }
+
+    pub(in super::super) fn release_body(&mut self, body: BodyRef) {
+        match body {
+            BodyRef::Buffered { end, .. } => {
+                self.pos = end;
+                if self.pos == self.end {
+                    self.pos = 0;
+                    self.end = 0;
+                }
+            }
+            BodyRef::Scratch { .. } => {
+                self.scratch.clear();
+                if self.scratch.capacity() > MAX_KEPT_SCRATCH_BYTES {
+                    self.scratch.shrink_to(0);
+                }
+            }
+        }
+    }
+
+    pub(in super::super) fn take_buffered_body(&self, length: usize) -> BodyRef {
+        let start = self.pos;
+        BodyRef::Buffered {
+            start,
+            end: start.saturating_add(length),
+        }
+    }
+
+    pub(in super::super) fn record_read(&mut self, got: usize) {
+        if got > 0 {
+            self.end = self.end.saturating_add(got);
+            self.maybe_grow_after_fill(got);
+            self.idle.note_activity();
+        }
+    }
+
+    pub(in super::super) fn prepare_buffered(&mut self, needed: usize) {
+        if needed > self.buf.len() {
+            self.grow_buf_to(needed);
+        }
+        if self.buf.len().saturating_sub(self.pos) < needed {
+            self.compact();
+        }
+    }
+
+    pub(in super::super) fn prime_scratch(&mut self, length: usize) {
+        self.scratch.clear();
+        let avail = self.available();
+        let take_buf = avail.min(length);
+        if take_buf > 0 {
+            let slice_end = self.pos.saturating_add(take_buf);
+            if let Some(buffered) = self.buf.get(self.pos..slice_end) {
+                self.scratch.reserve(length.min(BODY_CHUNK).max(take_buf));
+                self.scratch.extend_from_slice(buffered);
+            }
+            self.pos = slice_end;
+            if self.pos == self.end {
+                self.pos = 0;
+                self.end = 0;
+            }
+        }
+    }
+
+    pub(in super::super) fn poll_idle_read<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        (idle_wait, shrink_wait, budget, extra_idle_cap): (Duration, Duration, &ConnBudget, bool),
+        (last_session_check, holds, on_idle): (
+            &mut TokioInstant,
+            &mut impl FnMut() -> bool,
+            &mut impl FnMut(),
+        ),
+        closed: &mut Pin<Box<impl Future<Output = ()> + ?Sized>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<usize>> {
+        self.pos = 0;
+        self.end = 0;
+        idle::poll_first_byte(
+            reader,
+            (&mut self.buf, &mut self.scratch),
+            &mut self.idle,
+            (idle_wait, shrink_wait, budget, extra_idle_cap),
+            (last_session_check, holds, on_idle),
+            closed,
+            cx,
+        )
+    }
+
+    pub(in super::super) fn poll_fill_now<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        cx: &mut Context<'_>,
+        needed: usize,
+    ) -> FillNow {
+        while self.available() < needed {
+            let Some(tail) = self.buf.get_mut(self.end..) else {
+                return FillNow::Eof;
+            };
+            let mut read_buf = ReadBuf::new(tail);
+            let polled = Pin::new(&mut *reader).poll_read(cx, &mut read_buf);
+            let got = read_buf.filled().len();
+            match polled {
+                Poll::Ready(Ok(())) if got == 0 => return FillNow::Eof,
+                Poll::Ready(Ok(())) => self.record_read(got),
+                Poll::Ready(Err(_)) => return FillNow::Eof,
+                Poll::Pending => return FillNow::Pending,
+            }
+        }
+        FillNow::Done
+    }
+
+    fn poll_scratch_step<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        cx: &mut Context<'_>,
+        rem: usize,
+        chunk: &mut [u8; SCRATCH_READ_CHUNK],
+    ) -> FillNow {
+        let want = rem.min(chunk.len());
+        let Some(dst) = chunk.get_mut(..want) else {
+            return FillNow::Eof;
+        };
+        let mut read_buf = ReadBuf::new(dst);
+        match Pin::new(reader).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) if read_buf.filled().is_empty() => FillNow::Eof,
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                self.scratch.reserve(rem.min(BODY_CHUNK).max(filled.len()));
+                self.scratch.extend_from_slice(filled);
+                self.idle.note_activity();
+                FillNow::Done
+            }
+            Poll::Ready(Err(_)) => FillNow::Eof,
+            Poll::Pending => FillNow::Pending,
+        }
+    }
+
+    pub(in super::super) fn poll_fill_scratch<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        cx: &mut Context<'_>,
+        length: usize,
+    ) -> FillNow {
+        let mut chunk = [0_u8; SCRATCH_READ_CHUNK];
+        while self.scratch.len() < length {
+            let rem = length.saturating_sub(self.scratch.len());
+            match self.poll_scratch_step(reader, cx, rem, &mut chunk) {
+                FillNow::Done => {}
+                other => return other,
+            }
+        }
+        FillNow::Done
+    }
+
+    fn grow_buf_to(&mut self, min_len: usize) {
+        let target = min_len
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_READ_BUF_BYTES)
+            .clamp(ACTIVE_READ_BUF_BYTES, MAX_READ_BUF_BYTES);
+        if target > self.buf.len() {
+            self.buf.resize(target, 0);
+        }
+    }
+
+    fn maybe_grow_after_fill(&mut self, got: usize) {
+        let min_fill = if self.buf.len() < ACTIVE_READ_BUF_BYTES {
+            IDLE_TAIL_FILL_GROW
+        } else {
+            ACTIVE_TAIL_FILL_GROW
+        };
+        if self.end == self.buf.len()
+            && (self.pos == 0 || got >= min_fill)
+            && self.buf.len() < MAX_READ_BUF_BYTES
+        {
+            let next = self
+                .buf
+                .len()
+                .saturating_mul(2)
+                .clamp(ACTIVE_READ_BUF_BYTES, MAX_READ_BUF_BYTES);
+            self.buf.resize(next, 0);
+        }
+    }
+
+    pub(super) fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        let avail = self.available();
+        if avail > 0 {
+            self.buf.copy_within(self.pos..self.end, 0);
+        }
+        self.pos = 0;
+        self.end = avail;
+    }
+}

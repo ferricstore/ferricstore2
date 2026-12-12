@@ -298,18 +298,26 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         // generation bump after `session()` is guaranteed to wake this watcher.
         let auth_watch = shared.auth_watch.clone();
         let context = shared.context(peer.ip());
-        let tls = tls.clone();
-        tokio::spawn(async move {
-            match tls {
-                Some(tls) => secured(stream, &tls, context, auth_watch).await,
-                None if context.info.clients.require_tls => refuse_plaintext(stream).await,
-                None => {
-                    let (reader, writer) = stream.into_split();
-                    connection::run(reader, writer, context, auth_watch).await;
-                }
-            }
-            drop(slot);
-        });
+        // Spawn plain, TLS-refused, and TLS tasks separately so plain TCP
+        // futures never pay for `TlsStream` / `TlsConn` state inside a
+        // combined enum future.
+        if let Some(tls) = tls.clone() {
+            tokio::spawn(async move {
+                secured(stream, &tls, context, auth_watch).await;
+                drop(slot);
+            });
+        } else if context.info.clients.require_tls {
+            tokio::spawn(async move {
+                refuse_plaintext(stream).await;
+                drop(slot);
+            });
+        } else {
+            tokio::spawn(async move {
+                let (reader, writer) = stream.into_split();
+                connection::run(reader, writer, context, auth_watch).await;
+                drop(slot);
+            });
+        }
     }
 }
 
@@ -324,10 +332,7 @@ async fn secured(
     let deadline = context.info.connections.frame_timeout;
     let peer = context.peer;
     match tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
-        Ok(Ok(stream)) => {
-            let (reader, writer) = tokio::io::split(stream);
-            connection::run(reader, writer, context, auth_watch).await;
-        }
+        Ok(Ok(stream)) => connection::run_tls(stream, context, auth_watch).await,
         Ok(Err(error)) => tracing::debug!("TLS handshake with {peer} failed: {error}"),
         Err(_) => tracing::debug!("TLS handshake with {peer} timed out"),
     }

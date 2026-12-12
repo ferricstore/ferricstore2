@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use tokio::io::AsyncRead;
 use tokio::sync::mpsc::UnboundedSender;
 use wf_application::commands::flow::EncodedGetReply;
 use wf_application::commands::flow::get::GetFlow;
@@ -15,21 +14,22 @@ use crate::frame::Header;
 use super::super::budget::ConnBudget;
 use super::super::dispatch::{self, Context, Negotiated};
 use super::super::generic;
+use super::reader::{BodyRef, FrameBuf};
 use super::{
-    FrameReader, MAX_COALESCED_FRAMES, MAX_COALESCED_GETS, Orders, Outgoing, ReplyTo,
-    dispatch_frame, reader, session_allows,
+    MAX_COALESCED_FRAMES, MAX_COALESCED_GETS, Orders, Outgoing, ReplyTo, dispatch_frame,
+    session_allows,
 };
 
 /// Coalesces consecutive buffered compact write batches (`CreateMany` /
 /// `CompleteMany` / `CompleteAndClaim` / compact `MutateMany`) into one
 /// `dispatch_batch` call so each touched shard is unparked once across the
 /// whole buffered burst.
-pub(super) fn dispatch_coalesced_burst<R: AsyncRead + Unpin>(
+pub(super) fn dispatch_coalesced_burst(
     context: &mut Context,
     negotiated: Negotiated,
-    frames: &mut FrameReader<R>,
+    frames: &mut FrameBuf,
     (budget, outgoing, orders): (&Arc<ConnBudget>, &UnboundedSender<Outgoing>, &mut Orders),
-    first: (Header, reader::BodyRef, ReplyTo),
+    first: (Header, BodyRef, ReplyTo),
     ops: &mut Vec<BatchOp>,
 ) {
     if ops.capacity() == 0 {
@@ -81,12 +81,12 @@ pub(super) fn dispatch_coalesced_burst<R: AsyncRead + Unpin>(
 
 /// Coalesces consecutive buffered plain `FLOW.GET` frames into one
 /// `get_encoded_batch` call so each touched shard wakes once across the burst.
-pub(super) fn dispatch_coalesced_gets<R: AsyncRead + Unpin>(
+pub(super) fn dispatch_coalesced_gets(
     context: &mut Context,
     negotiated: &mut Negotiated,
-    frames: &mut FrameReader<R>,
+    frames: &mut FrameBuf,
     (budget, outgoing, orders): (&Arc<ConnBudget>, &UnboundedSender<Outgoing>, &mut Orders),
-    first: (Header, reader::BodyRef, ReplyTo),
+    first: (Header, BodyRef, ReplyTo),
 ) {
     let (header, body_ref, reply) = first;
     let first_item = match generic::try_prepare_fast_get(

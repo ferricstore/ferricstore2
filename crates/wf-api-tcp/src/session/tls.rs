@@ -69,9 +69,11 @@ impl Tls {
                 builder.with_client_cert_verifier(verifier)
             }
         };
-        let config = builder
+        let mut config = builder
             .with_single_cert(chain, key)
             .map_err(|error| at(cert, error))?;
+        config.ticketer =
+            rustls::crypto::ring::Ticketer::new().map_err(|error| error.to_string())?;
         Ok(Self {
             acceptor: TlsAcceptor::from(Arc::new(config)),
         })

@@ -65,8 +65,8 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         let budget = make_budget();
         let mut frames = FrameReader::new(server, None);
         assert_eq!(IDLE_READ_BUF_BYTES, 512);
-        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
-        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
 
         // A small compact frame (e.g. PUSH.CREDIT / PING) stays at 512 B with zero realloc.
         let small = vec![b'c'; 32];
@@ -76,8 +76,8 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         assert_eq!(got_id, 1);
         assert_eq!(got_body, small);
         assert!(!is_scratch);
-        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
-        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
 
         // Filling the 512 B buffer steps straight up to 4 KiB.
         let step_body = vec![b's'; 600];
@@ -89,7 +89,7 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         assert_eq!(got_id, 2);
         assert_eq!(got_body, step_body);
         assert!(!is_scratch);
-        assert_eq!(frames.buf.len(), ACTIVE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), ACTIVE_READ_BUF_BYTES);
 
         // Pipelined burst (> 64 KiB) grows smoothly from 4 KiB up to 64 KiB.
         let payload = vec![b'p'; 512];
@@ -99,17 +99,17 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         }
         client.write_all(&burst).await?;
 
-        let mut max_seen = frames.buf.len();
+        let mut max_seen = frames.state.buf.len();
         for id in 3_u64..=202 {
             let (got_id, got_body, is_scratch) =
                 read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
             assert_eq!(got_id, id);
             assert_eq!(got_body, payload);
             assert!(!is_scratch);
-            max_seen = max_seen.max(frames.buf.len());
+            max_seen = max_seen.max(frames.state.buf.len());
         }
         assert_eq!(max_seen, MAX_READ_BUF_BYTES);
-        assert_eq!(frames.buf.len(), MAX_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), MAX_READ_BUF_BYTES);
 
         // Parking idle past IDLE_SHRINK_DELAY releases the grown buffer back to 512 B.
         let trailing = encode_request_frame(203, b"small")?;
@@ -123,8 +123,8 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         let _client = writer.await??;
         assert_eq!(got_id, 203);
         assert_eq!(got_body, b"small");
-        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
-        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
         Ok(())
     })
 }
@@ -147,7 +147,7 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
         assert_eq!(id, 1);
         assert_eq!(body, medium);
         assert!(!is_scratch);
-        assert_eq!(frames.buf.len(), 32 * 1024);
+        assert_eq!(frames.state.buf.len(), 32 * 1024);
 
         // Large frame (100 KiB: > 64 KiB) uses scratch and releases it when idle.
         let large = vec![0xCD_u8; 100 * 1024];
@@ -164,15 +164,15 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
         assert_eq!(id, 2);
         assert_eq!(body, large);
         assert!(is_scratch);
-        assert!(frames.scratch.capacity() >= 100 * 1024);
+        assert!(frames.state.scratch.capacity() >= 100 * 1024);
 
         let (id, body, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         let _client = writer.await??;
         assert_eq!(id, 3);
         assert_eq!(body, b"ok");
-        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
-        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
-        assert_eq!(frames.scratch.capacity(), 0);
+        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.scratch.capacity(), 0);
         Ok(())
     })
 }
@@ -308,20 +308,20 @@ fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> Te
         let permits = budget.try_admit(600).ok_or("admit failed")?;
         drop(permits);
         assert!(budget.has_local_reserves());
-        assert_eq!(frames.buf.len(), ACTIVE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), ACTIVE_READ_BUF_BYTES);
 
         // Active depth-1 arrival keeps buffer and local reserves warm!
         let (id2, _, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         assert_eq!(id2, 2);
         assert!(budget.has_local_reserves());
-        assert_eq!(frames.buf.len(), ACTIVE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), ACTIVE_READ_BUF_BYTES);
 
         // Quiet period past IDLE_SHRINK_DELAY flushes reserves and shrinks buffer.
         let (id3, _, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         let _client = writer.await??;
         assert_eq!(id3, 3);
         assert!(!budget.has_local_reserves());
-        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
         Ok(())
     })
 }

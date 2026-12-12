@@ -37,11 +37,13 @@ mod reader;
 mod reply;
 #[cfg(test)]
 mod tests;
+mod tls;
 mod writer;
 
 use coalesce::{dispatch_coalesced_burst, dispatch_coalesced_gets};
-use reader::FrameReader;
+use reader::{FrameBuf, FrameReader};
 pub(super) use reply::{Outgoing, ReplyTo, send_push_frame};
+pub(super) use tls::run_tls;
 use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
@@ -185,10 +187,10 @@ enum FrameAction {
     Auth(Result<(Vec<u8>, Vec<u8>), ServiceError>, ReplyTo),
 }
 
-fn dispatch_frame<R: AsyncRead + Unpin>(
+fn dispatch_frame(
     context: &mut Context,
     negotiated: &mut Negotiated,
-    frames: &mut FrameReader<R>,
+    frames: &mut FrameBuf,
     push_target: (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
     (header, body_ref, reply): (&Header, reader::BodyRef, ReplyTo),
 ) -> FrameAction {
@@ -238,7 +240,11 @@ pub(super) async fn run<R, W>(
     if super::auth::protected_refuses(protected, context.peer, auth_required) {
         tracing::debug!("client {} refused: protected mode", context.peer);
         if let Some(out) = super::refusal(super::auth::PROTECTED) {
-            let _sent = Box::pin(writer.write_all(&out)).await;
+            let _sent = Box::pin(async {
+                writer.write_all(&out).await?;
+                writer.flush().await
+            })
+            .await;
         }
         return;
     }
@@ -284,7 +290,7 @@ pub(super) async fn run<R, W>(
             dispatch_coalesced_burst(
                 &mut context,
                 negotiated,
-                &mut frames,
+                frames.buf_mut(),
                 (&budget, &outgoing, &mut orders),
                 (header, body_ref, reply),
                 &mut batch_ops,
@@ -295,7 +301,7 @@ pub(super) async fn run<R, W>(
             dispatch_coalesced_gets(
                 &mut context,
                 &mut negotiated,
-                &mut frames,
+                frames.buf_mut(),
                 (&budget, &outgoing, &mut orders),
                 (header, body_ref, reply),
             );
@@ -304,7 +310,7 @@ pub(super) async fn run<R, W>(
         let (credentials, reply) = match dispatch_frame(
             &mut context,
             &mut negotiated,
-            &mut frames,
+            frames.buf_mut(),
             (&outgoing, &budget),
             (&header, body_ref, reply),
         ) {

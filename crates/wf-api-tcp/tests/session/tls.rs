@@ -210,3 +210,63 @@ fn the_slot_table_names_the_tls_port() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn tls_backpressure_flushes_pending_ciphertext_when_client_resumes_reading() -> TestResult {
+    // Send enough pipelined PING requests with large echoed payloads while not
+    // reading so the kernel TCP send buffer fills and `TcpStream::poll_write`
+    // hits WouldBlock while ciphertext remains buffered inside rustls. Once
+    // the client starts draining, every single reply must still arrive without
+    // stalling until idle timeout.
+    let node = secured(false, false)?;
+    let mut stream = connect_tls(node.tls, client_config(false)?)?;
+    stream.sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let payload = super::typed::encode(&super::typed::map(&[(
+        "message",
+        super::typed::bin(&"x".repeat(32 * 1024)),
+    )]))?;
+    let count: u64 = 96;
+    let mut batch = Vec::new();
+    for id in 1..=count {
+        batch.extend_from_slice(b"FSNP\x01\x00");
+        batch.extend_from_slice(&0_u32.to_be_bytes());
+        batch.extend_from_slice(&PING.to_be_bytes());
+        batch.extend_from_slice(&id.to_be_bytes());
+        batch.extend_from_slice(&u32::try_from(payload.len())?.to_be_bytes());
+        batch.extend_from_slice(&payload);
+    }
+    let first_half = usize::try_from(64)? * (24 + payload.len());
+    stream.write_all(&batch[..first_half])?;
+    stream.flush()?;
+    std::thread::sleep(Duration::from_millis(80));
+    for id in 1..=64_u64 {
+        let (header, body) = receive(&mut stream)?;
+        assert_eq!(header.get(12..20), Some(&id.to_be_bytes()[..]));
+        assert_eq!(reply(&body)?.0, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn tls_session_resumption_uses_stateless_tickets() -> TestResult {
+    let node = secured(false, false)?;
+    let cfg = client_config(false)?;
+    // Connection 1 completes a full TLS 1.3 handshake and receives session tickets
+    // when reading the PING reply.
+    let mut first = connect_tls(node.tls, Arc::clone(&cfg))?;
+    assert_eq!(call(&mut first, PING)?.0, 0);
+    assert_eq!(
+        first.conn.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    drop(first);
+
+    // Connection 2 resumes via the stateless server ticket.
+    let mut resumed = connect_tls(node.tls, cfg)?;
+    assert_eq!(call(&mut resumed, PING)?.0, 0);
+    assert_eq!(
+        resumed.conn.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    Ok(())
+}

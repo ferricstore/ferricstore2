@@ -71,6 +71,10 @@ impl IdleState {
         }
     }
 
+    pub(super) const fn last_activity(&self) -> TokioInstant {
+        self.last_activity
+    }
+
     pub(super) const fn note_activity(&mut self) {
         self.had_activity = true;
         self.shrunk = false;
@@ -261,6 +265,53 @@ fn poll_timer_step(
     None
 }
 
+/// Computes `(idle_wait, shrink_wait)` from a connection's idle timeout.
+pub(super) fn idle_waits(idle: Duration) -> (Duration, Duration) {
+    let idle_wait = idle.max(Duration::from_millis(1));
+    let shrink_wait = idle_wait.min(IDLE_SHRINK_DELAY);
+    (idle_wait, shrink_wait)
+}
+
+/// Polls once for the first byte of the next frame, handling `closed`,
+/// `auth_watch`, deferred idle shrinking, and idle timeout without boxing.
+pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
+    state: &mut IdleState,
+    (idle_wait, shrink_wait, budget, extra_idle_cap): (Duration, Duration, &ConnBudget, bool),
+    (last_session_check, holds, on_idle): (
+        &mut TokioInstant,
+        &mut impl FnMut() -> bool,
+        &mut impl FnMut(),
+    ),
+    closed: &mut Pin<Box<impl Future<Output = ()> + ?Sized>>,
+    cx: &mut Context<'_>,
+) -> Poll<Option<usize>> {
+    loop {
+        let mut read_buf = ReadBuf::new(buf.as_mut_slice());
+        if let Poll::Ready(res) = Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+            return Poll::Ready(Some(res.map_or(0, |()| read_buf.filled().len())));
+        }
+        if closed.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        match poll_auth(state, cx, holds) {
+            AuthPoll::Pending => {}
+            AuthPoll::Revoked => return Poll::Ready(Some(0)),
+            AuthPoll::Rearm => continue,
+        }
+        if let Some(poll) = poll_timer_step(
+            (buf, scratch),
+            state,
+            (idle_wait, shrink_wait, budget, extra_idle_cap),
+            (last_session_check, holds, on_idle),
+            cx,
+        ) {
+            return poll;
+        }
+    }
+}
+
 /// Waits for the first byte of the next frame, returning `None` if `closed`
 /// fired, `Some(0)` on EOF / revocation / idle timeout, or `Some(n)` bytes
 /// read into `buf`.
@@ -272,32 +323,17 @@ pub(super) fn wait_first_byte<'a, R: AsyncRead + Unpin>(
     (holds, on_idle): (&'a mut impl FnMut() -> bool, &'a mut impl FnMut()),
     closed: &'a mut Pin<Box<impl Future<Output = ()>>>,
 ) -> impl Future<Output = Option<usize>> + 'a {
-    let idle_wait = idle.max(Duration::from_millis(1));
-    let shrink_wait = idle_wait.min(IDLE_SHRINK_DELAY);
+    let (idle_wait, shrink_wait) = idle_waits(idle);
     let mut last_session_check = state.last_activity;
     std::future::poll_fn(move |cx| {
-        loop {
-            let mut read_buf = ReadBuf::new(buf.as_mut_slice());
-            if let Poll::Ready(res) = Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-                return Poll::Ready(Some(res.map_or(0, |()| read_buf.filled().len())));
-            }
-            if closed.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(None);
-            }
-            match poll_auth(state, cx, holds) {
-                AuthPoll::Pending => {}
-                AuthPoll::Revoked => return Poll::Ready(Some(0)),
-                AuthPoll::Rearm => continue,
-            }
-            if let Some(poll) = poll_timer_step(
-                (buf, scratch),
-                state,
-                (idle_wait, shrink_wait, budget, extra_idle_cap),
-                (&mut last_session_check, holds, on_idle),
-                cx,
-            ) {
-                return poll;
-            }
-        }
+        poll_first_byte(
+            reader,
+            (buf, scratch),
+            state,
+            (idle_wait, shrink_wait, budget, extra_idle_cap),
+            (&mut last_session_check, holds, on_idle),
+            closed,
+            cx,
+        )
     })
 }

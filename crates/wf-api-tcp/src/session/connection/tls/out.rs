@@ -1,0 +1,237 @@
+//! Outgoing reply lane ordering, coalescing, write, and `poll_flush` state for
+//! the single-task duplex TLS connection driver.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{Instant as TokioInstant, Sleep};
+use tokio_rustls::server::TlsStream;
+
+use super::super::super::budget::{ConnBudget, Held};
+use super::super::super::stop::{self, Stop};
+use super::super::Outgoing;
+use super::super::writer::{Lanes, Told, push_ordered, release_written, shrink_idle_writer_vecs};
+
+pub(super) enum OutResult {
+    Finished,
+    Broken,
+}
+
+enum Drain {
+    Ready,
+    Idle,
+    Closed,
+}
+
+pub(super) struct TlsOut {
+    replies: UnboundedReceiver<Outgoing>,
+    lanes: Lanes,
+    frames: Vec<Vec<u8>>,
+    coalesce: Vec<u8>,
+    written: Vec<Held>,
+    write_off: usize,
+    in_coalesce: bool,
+    needs_flush: bool,
+    send_timeout: Duration,
+    send_sleep: Option<Pin<Box<Sleep>>>,
+    send_armed: bool,
+    told: Option<Told>,
+}
+
+impl TlsOut {
+    pub(super) fn new(
+        replies: UnboundedReceiver<Outgoing>,
+        send_timeout: Duration,
+        stop: Stop,
+    ) -> Self {
+        Self {
+            replies,
+            lanes: Lanes::default(),
+            frames: Vec::new(),
+            coalesce: Vec::new(),
+            written: Vec::new(),
+            write_off: 0,
+            in_coalesce: false,
+            needs_flush: false,
+            send_timeout,
+            send_sleep: None,
+            send_armed: false,
+            told: Some(Box::pin(stop.told())),
+        }
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.needs_flush || !self.frames.is_empty() || self.in_coalesce
+    }
+
+    pub(super) fn has_idle_cap(&self) -> bool {
+        !self.has_pending()
+            && (self.coalesce.capacity() > 4096
+                || self.frames.capacity() > 32
+                || self.written.capacity() > 32)
+    }
+
+    pub(super) fn shrink_idle(&mut self) {
+        if !self.has_pending() {
+            shrink_idle_writer_vecs(&mut self.frames, &mut self.coalesce, &mut self.written);
+        }
+    }
+
+    fn pending_slice(&self) -> &[u8] {
+        if self.in_coalesce {
+            self.coalesce.get(self.write_off..).unwrap_or_default()
+        } else {
+            self.frames
+                .first()
+                .and_then(|frame| frame.get(self.write_off..))
+                .unwrap_or_default()
+        }
+    }
+
+    fn prepare_batch(&mut self) {
+        self.write_off = 0;
+        if self.frames.len() <= 1 {
+            self.in_coalesce = false;
+            return;
+        }
+        self.coalesce.clear();
+        self.coalesce
+            .reserve(self.frames.iter().map(Vec::len).sum());
+        for frame in &self.frames {
+            self.coalesce.extend_from_slice(frame);
+        }
+        self.frames.clear();
+        self.in_coalesce = true;
+    }
+
+    fn drain_available(&mut self, first: Outgoing) -> bool {
+        push_ordered(&mut self.lanes, first, &mut self.frames, &mut self.written);
+        while let Ok(more) = self.replies.try_recv() {
+            push_ordered(&mut self.lanes, more, &mut self.frames, &mut self.written);
+        }
+        !self.frames.is_empty()
+    }
+
+    fn drain_replies(&mut self, cx: &mut Context<'_>, drain_eof: bool) -> Drain {
+        if let Some(told) = self.told.as_mut()
+            && let Poll::Ready(grace) = told.as_mut().poll(cx)
+        {
+            self.told = None;
+            let frame = stop::goaway(grace);
+            if !frame.is_empty() {
+                self.frames.push(frame);
+            }
+        }
+        while self.frames.is_empty() {
+            match self.replies.poll_recv(cx) {
+                Poll::Ready(Some(first)) => {
+                    let _ready = self.drain_available(first);
+                }
+                Poll::Ready(None) if drain_eof => return Drain::Closed,
+                Poll::Ready(None) | Poll::Pending => return Drain::Idle,
+            }
+        }
+        self.prepare_batch();
+        Drain::Ready
+    }
+
+    fn poll_send_deadline(&mut self, cx: &mut Context<'_>) -> Poll<OutResult> {
+        if !self.send_armed {
+            let target = TokioInstant::now()
+                .checked_add(self.send_timeout)
+                .unwrap_or_else(TokioInstant::now);
+            if let Some(sleep) = self.send_sleep.as_mut() {
+                sleep.as_mut().reset(target);
+            } else {
+                self.send_sleep = Some(Box::pin(tokio::time::sleep_until(target)));
+            }
+            self.send_armed = true;
+        }
+        if let Some(sleep) = self.send_sleep.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            self.send_armed = false;
+            return Poll::Ready(OutResult::Broken);
+        }
+        Poll::Pending
+    }
+
+    fn finish_flushed(&mut self, budget: &ConnBudget) {
+        self.needs_flush = false;
+        self.in_coalesce = false;
+        self.frames.clear();
+        self.coalesce.clear();
+        self.write_off = 0;
+        self.send_armed = false;
+        release_written(budget, &mut self.written);
+    }
+
+    fn poll_write_pending<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut TlsStream<S>,
+        cx: &mut Context<'_>,
+    ) -> Poll<OutResult> {
+        while !self.pending_slice().is_empty() {
+            let slice = self.pending_slice();
+            match Pin::new(&mut *stream).poll_write(cx, slice) {
+                Poll::Ready(Ok(0) | Err(_)) => return Poll::Ready(OutResult::Broken),
+                Poll::Ready(Ok(n)) => {
+                    self.write_off = self.write_off.saturating_add(n);
+                    self.needs_flush = true;
+                }
+                Poll::Pending => return self.poll_send_deadline(cx),
+            }
+        }
+        Poll::Ready(OutResult::Finished)
+    }
+
+    fn ensure_pending<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &TlsStream<S>,
+        drain_eof: bool,
+        cx: &mut Context<'_>,
+    ) -> Option<Poll<OutResult>> {
+        if self.has_pending() {
+            return None;
+        }
+        match self.drain_replies(cx, drain_eof) {
+            Drain::Ready => None,
+            Drain::Closed => Some(Poll::Ready(OutResult::Finished)),
+            Drain::Idle if stream.get_ref().1.wants_write() => {
+                self.needs_flush = true;
+                None
+            }
+            Drain::Idle => Some(Poll::Pending),
+        }
+    }
+
+    pub(super) fn poll_drive<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut TlsStream<S>,
+        budget: &ConnBudget,
+        drain_eof: bool,
+        cx: &mut Context<'_>,
+    ) -> Poll<OutResult> {
+        loop {
+            if let Some(done) = self.ensure_pending(stream, drain_eof, cx) {
+                return done;
+            }
+            match self.poll_write_pending(stream, cx) {
+                Poll::Ready(OutResult::Finished) => {}
+                other => return other,
+            }
+            if !self.needs_flush && !stream.get_ref().1.wants_write() {
+                continue;
+            }
+            match Pin::new(&mut *stream).poll_flush(cx) {
+                Poll::Ready(Ok(())) => self.finish_flushed(budget),
+                Poll::Ready(Err(_)) => return Poll::Ready(OutResult::Broken),
+                Poll::Pending => return self.poll_send_deadline(cx),
+            }
+        }
+    }
+}
