@@ -4,7 +4,6 @@
 //! before each `claim_due_packed` (`block_ms = Some(0)`), refunds any unclaimed remainder,
 //! and emits pushed batches from the durable callback (ADR-011, ADR-017).
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -32,35 +31,43 @@ const MAX_SUBSCRIPTIONS_PER_CONN: usize = 64;
 const MAX_PUSH_CREDITS: usize = 100_000;
 const MAX_PUSH_BATCH: usize = 10_000;
 /// Per-connection registry of active push subscriptions.
+#[derive(Default)]
 pub(super) struct Registry {
-    subs: Mutex<HashMap<u64, Arc<Subscription>>>,
-    outgoing: UnboundedSender<Outgoing>,
-    budget: Arc<ConnBudget>,
+    subs: Mutex<Vec<(u64, Arc<Subscription>)>>,
 }
 
 impl Registry {
-    pub(super) fn new(outgoing: UnboundedSender<Outgoing>, budget: Arc<ConnBudget>) -> Arc<Self> {
-        Arc::new(Self {
-            subs: Mutex::new(HashMap::new()),
-            outgoing,
-            budget,
-        })
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
     /// Cancels and removes every active subscription when the connection ends.
     pub(super) fn cancel_all(&self) {
-        let removed: Vec<Arc<Subscription>> = {
-            let mut map = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
-            map.drain().map(|(_, sub)| sub).collect()
+        let removed: Vec<(u64, Arc<Subscription>)> = {
+            let mut subs = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *subs)
         };
-        for sub in removed {
+        for (_, sub) in removed {
             sub.cancelled.cancel();
         }
     }
 
     fn remove(&self, id: u64) -> Option<Arc<Subscription>> {
-        let mut map = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
-        map.remove(&id)
+        let mut subs = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = subs.iter().position(|(sub_id, _)| *sub_id == id)?;
+        let (_, sub) = subs.swap_remove(index);
+        if subs.is_empty() {
+            subs.shrink_to(0);
+        }
+        Some(sub)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.subs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 
@@ -89,14 +96,18 @@ impl Drop for Subscription {
     }
 }
 
-/// Handles `FLOW.PUSH.SUBSCRIBE` (`0x025D`).
-pub(super) fn subscribe(context: &Context, header: &Header, body: &[u8], reply: ReplyTo) {
+/// Handles `FLOW.PUSH.SUBSCRIBE` (`0x025D`), lazily initializing the
+/// connection's subscription registry on the first valid subscription.
+pub(super) fn subscribe(
+    context: &mut Context,
+    (outgoing, budget): (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
+    header: &Header,
+    body: &[u8],
+    reply: ReplyTo,
+) {
     if let Err(refusal) = context.check("FLOW.CLAIM_DUE") {
         return generic::failed(reply, &refusal);
     }
-    let Some(registry) = context.subscriptions.as_ref() else {
-        return refuse(reply, "ERR push subscriptions unavailable");
-    };
     let PushSubscribe {
         subscription_id,
         initial_credits,
@@ -131,15 +142,16 @@ pub(super) fn subscribe(context: &Context, header: &Header, body: &[u8], reply: 
         return generic::failed(reply, &refusal);
     }
     let runtime = tokio::runtime::Handle::current();
+    let registry = context.subscriptions.get_or_insert_with(Registry::new);
     let sub = {
-        let mut map = registry.subs.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.contains_key(&subscription_id) {
+        let mut subs = registry.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        if subs.iter().any(|(id, _)| *id == subscription_id) {
             return refuse(reply, "ERR flow push subscription_id is already active");
         }
-        if map.len() >= MAX_SUBSCRIPTIONS_PER_CONN {
+        if subs.len() >= MAX_SUBSCRIPTIONS_PER_CONN {
             return refuse(reply, "ERR too many active push subscriptions");
         }
-        registry.budget.add_subscription();
+        budget.add_subscription();
         let sub = Arc::new(Subscription {
             id: subscription_id,
             base_claim,
@@ -151,12 +163,15 @@ pub(super) fn subscribe(context: &Context, header: &Header, body: &[u8], reply: 
             cancelled: Cancellation::new(),
             service: Arc::clone(&context.service),
             session: Mutex::new(context.session.clone()),
-            outgoing: registry.outgoing.clone(),
-            budget: Arc::clone(&registry.budget),
+            outgoing: outgoing.clone(),
+            budget: Arc::clone(budget),
             runtime,
             registry: Arc::downgrade(registry),
         });
-        map.insert(subscription_id, Arc::clone(&sub));
+        if subs.is_empty() && subs.capacity() == 0 {
+            subs.reserve_exact(1);
+        }
+        subs.push((subscription_id, Arc::clone(&sub)));
         sub
     };
     reply.send_with_cap(0, 9, |out| response::ok_text_into(b"OK", out));
@@ -178,8 +193,9 @@ pub(super) fn credit(context: &Context, header: &Header, body: &[u8], reply: Rep
         Err(error) => return refuse(reply, error.message()),
     };
     let Some(sub) = context.subscriptions.as_ref().and_then(|registry| {
-        let map = registry.subs.lock().unwrap_or_else(PoisonError::into_inner);
-        map.get(&subscription_id).cloned()
+        let subs = registry.subs.lock().unwrap_or_else(PoisonError::into_inner);
+        subs.iter()
+            .find_map(|(id, sub)| (*id == subscription_id).then(|| Arc::clone(sub)))
     }) else {
         return refuse(reply, "ERR unknown flow push subscription_id");
     };

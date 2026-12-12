@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use tokio::sync::mpsc::UnboundedSender;
 use wf_application::authorization::{KeyRules, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
@@ -11,7 +12,8 @@ use crate::request::{self, RequestError};
 use crate::response::{self, Handshake, STATUS_ERROR};
 
 use super::ServerInfo;
-use super::connection::ReplyTo;
+use super::budget::ConnBudget;
+use super::connection::{Outgoing, ReplyTo};
 use super::deadline::{self, Late};
 pub(super) use super::negotiated::Negotiated;
 use super::{cluster, complete_claim, exec, generic, pipeline, push, translate};
@@ -245,8 +247,9 @@ pub(super) fn push_batchable(
 
 /// Handles one request; the reply may be sent later from another thread.
 pub(super) fn handle(
-    context: &Context,
+    context: &mut Context,
     negotiated: &mut Negotiated,
+    push_target: (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
     header: &Header,
     body: &[u8],
     reply: ReplyTo,
@@ -327,7 +330,7 @@ pub(super) fn handle(
             complete_claim::handle(context, header, body, reply);
         }
         Some(Opcode::FlowPushSubscribe) => {
-            push::subscribe(context, header, body, reply);
+            push::subscribe(context, push_target, header, body, reply);
         }
         Some(Opcode::FlowPushCredit) => {
             push::credit(context, header, body, reply);

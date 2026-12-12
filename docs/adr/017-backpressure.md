@@ -82,6 +82,16 @@ and defaults (`wf-node` `settings::connections`, `wf-api-tcp`
   128 MiB; `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES`, 512 MiB): a reply
   that would pass a connection's or the node's bytes waiting to be written
   closes its connection, as Elixir's does.
+  To avoid global atomic contention across thousands of connections, each
+  connection may cache a per-connection local reserve of at most
+  `min(64 KiB, floor(max / (2 * max(max_connections, 64))))` bytes from
+  `node_outbound_bytes` (aligned to 1 KiB). Across all active connections,
+  cached reserves can hold at most `max/2`, placing the effective global
+  outbound ceiling for queued replies in `[max/2, max]` (while never
+  exceeding `max`). When the computed chunk is below 1 KiB (small limits),
+  connections use exact direct global accounting with no local reserve;
+  cached reserves are returned immediately when a connection parks idle,
+  on `close()`, and on `Drop`.
 - **The node's inbound share** (`FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`,
   256 MiB): request bytes in flight across every connection. Past it a
   connection's reader waits, as past its own limit, where Elixir closed

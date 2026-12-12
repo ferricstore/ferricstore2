@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use super::super::super::budget::{ConnBudget, Node};
 use super::super::super::{Connections, InFlight};
-use super::{BodyRef, FrameReader, INITIAL_READ_BUF_BYTES, MAX_READ_BUF_BYTES};
+use super::{ACTIVE_READ_BUF_BYTES, BodyRef, FrameReader, IDLE_READ_BUF_BYTES, MAX_READ_BUF_BYTES};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -58,7 +58,7 @@ async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
 }
 
 #[test]
-fn frame_reader_starts_at_4k_grows_to_64k_and_shrinks_when_idle() -> TestResult {
+fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
@@ -66,19 +66,43 @@ fn frame_reader_starts_at_4k_grows_to_64k_and_shrinks_when_idle() -> TestResult 
         let (mut client, server) = duplex(256 * 1024);
         let budget = make_budget();
         let mut frames = FrameReader::new(server);
-        assert_eq!(frames.buf.len(), INITIAL_READ_BUF_BYTES);
-        assert_eq!(frames.buf.capacity(), INITIAL_READ_BUF_BYTES);
+        assert_eq!(IDLE_READ_BUF_BYTES, 512);
+        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
 
-        // Pipelined burst (> 64 KiB) grows the buffer stepwise up to 64 KiB.
+        // A small compact frame (e.g. PUSH.CREDIT / PING) stays at 512 B with zero realloc.
+        let small = vec![b'c'; 32];
+        client.write_all(&encode_request_frame(1, &small)?).await?;
+        let (got_id, got_body, is_scratch) =
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+        assert_eq!(got_id, 1);
+        assert_eq!(got_body, small);
+        assert!(!is_scratch);
+        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
+
+        // Filling the 512 B buffer steps straight up to 4 KiB.
+        let step_body = vec![b's'; 600];
+        client
+            .write_all(&encode_request_frame(2, &step_body)?)
+            .await?;
+        let (got_id, got_body, is_scratch) =
+            read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
+        assert_eq!(got_id, 2);
+        assert_eq!(got_body, step_body);
+        assert!(!is_scratch);
+        assert_eq!(frames.buf.len(), ACTIVE_READ_BUF_BYTES);
+
+        // Pipelined burst (> 64 KiB) grows smoothly from 4 KiB up to 64 KiB.
         let payload = vec![b'p'; 512];
         let mut burst = Vec::new();
-        for id in 1_u64..=200 {
+        for id in 3_u64..=202 {
             burst.extend_from_slice(&encode_request_frame(id, &payload)?);
         }
         client.write_all(&burst).await?;
 
         let mut max_seen = frames.buf.len();
-        for id in 1_u64..=200 {
+        for id in 3_u64..=202 {
             let (got_id, got_body, is_scratch) =
                 read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
             assert_eq!(got_id, id);
@@ -89,8 +113,8 @@ fn frame_reader_starts_at_4k_grows_to_64k_and_shrinks_when_idle() -> TestResult 
         assert_eq!(max_seen, MAX_READ_BUF_BYTES);
         assert_eq!(frames.buf.len(), MAX_READ_BUF_BYTES);
 
-        // Parking idle releases the grown buffer back to 4 KiB before awaiting.
-        let trailing = encode_request_frame(201, b"small")?;
+        // Parking idle releases the grown buffer back to 512 B before awaiting.
+        let trailing = encode_request_frame(203, b"small")?;
         let writer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             client.write_all(&trailing).await?;
@@ -99,10 +123,10 @@ fn frame_reader_starts_at_4k_grows_to_64k_and_shrinks_when_idle() -> TestResult 
         let (got_id, got_body, _) =
             read_one_frame(&mut frames, &budget, Duration::from_secs(5), None).await?;
         let _client = writer.await??;
-        assert_eq!(got_id, 201);
+        assert_eq!(got_id, 203);
         assert_eq!(got_body, b"small");
-        assert_eq!(frames.buf.len(), INITIAL_READ_BUF_BYTES);
-        assert_eq!(frames.buf.capacity(), INITIAL_READ_BUF_BYTES);
+        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
         Ok(())
     })
 }
@@ -117,7 +141,7 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
         let budget = make_budget();
         let mut frames = FrameReader::new(server);
 
-        // Medium frame (20 KiB: > 4 KiB and <= 64 KiB) grows buf to 32 KiB without scratch.
+        // Medium frame (20 KiB: > 512 B and <= 64 KiB) grows buf to 32 KiB without scratch.
         let medium = vec![0xAB_u8; 20 * 1024];
         client.write_all(&encode_request_frame(1, &medium)?).await?;
         let (id, body, is_scratch) =
@@ -149,7 +173,8 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
         let _client = writer.await??;
         assert_eq!(id, 3);
         assert_eq!(body, b"ok");
-        assert_eq!(frames.buf.len(), INITIAL_READ_BUF_BYTES);
+        assert_eq!(frames.buf.len(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.buf.capacity(), IDLE_READ_BUF_BYTES);
         assert_eq!(frames.scratch.capacity(), 0);
         Ok(())
     })

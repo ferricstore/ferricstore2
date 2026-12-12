@@ -14,33 +14,23 @@ use tokio::time::timeout;
 
 use super::super::super::budget::ConnBudget;
 use super::super::SESSION_CHECK;
-use super::INITIAL_READ_BUF_BYTES;
-
-/// Polls `reader` once without arming a Tokio timer; returns `Some(n)` if data
-/// or EOF/error was immediately ready, `None` if it returned `Poll::Pending`.
-pub(super) async fn try_read_now<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut [u8],
-) -> Option<usize> {
-    std::future::poll_fn(|cx| {
-        let mut read_buf = ReadBuf::new(buf);
-        match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => Poll::Ready(Some(read_buf.filled().len())),
-            Poll::Ready(Err(_)) => Poll::Ready(Some(0)),
-            Poll::Pending => Poll::Ready(None),
-        }
-    })
-    .await
-}
+use super::IDLE_READ_BUF_BYTES;
 
 fn shrink_idle_buffers(buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
-    if buf.len() > INITIAL_READ_BUF_BYTES || buf.capacity() > INITIAL_READ_BUF_BYTES {
-        buf.truncate(INITIAL_READ_BUF_BYTES);
-        buf.shrink_to(INITIAL_READ_BUF_BYTES);
+    if buf.len() > IDLE_READ_BUF_BYTES || buf.capacity() > IDLE_READ_BUF_BYTES {
+        buf.truncate(IDLE_READ_BUF_BYTES);
+        buf.shrink_to(IDLE_READ_BUF_BYTES);
     }
     if scratch.is_empty() && scratch.capacity() > 0 {
         scratch.shrink_to(0);
     }
+}
+
+/// Releases temporarily grown read/scratch buffers and cached node budget
+/// reserves right before parking idle.
+pub(super) fn prepare_idle(buf: &mut Vec<u8>, scratch: &mut Vec<u8>, budget: &ConnBudget) {
+    shrink_idle_buffers(buf, scratch);
+    budget.release_idle_reserves();
 }
 
 enum FirstEvent {
@@ -72,6 +62,24 @@ async fn wait_first_event<R: AsyncRead + Unpin>(
     .await
 }
 
+/// Parks on `reader` (with `auth_watch` when available, or polling fallback)
+/// until bytes arrive, the session is revoked, or the idle timeout expires
+/// with nothing in flight. Always called inside [`unless_closing_pinned`] so
+/// the idle sleep/watch state never inflates the persistent connection future.
+pub(super) async fn read_first_idle<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    (idle, budget): (Duration, &ConnBudget),
+    holds: &mut impl FnMut() -> bool,
+    auth_watch: Option<&mut watch::Receiver<u64>>,
+) -> usize {
+    if let Some(auth_watch) = auth_watch {
+        read_first_watched(reader, buf, (idle, budget), holds, auth_watch).await
+    } else {
+        Box::pin(read_first_polling(reader, buf, (idle, budget), holds)).await
+    }
+}
+
 async fn read_first_watched<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut [u8],
@@ -93,7 +101,7 @@ async fn read_first_watched<R: AsyncRead + Unpin>(
                 if !holds() {
                     return 0;
                 }
-                return read_first_polling(reader, buf, (idle, budget), holds).await;
+                return Box::pin(read_first_polling(reader, buf, (idle, budget), holds)).await;
             }
             FirstEvent::Idle => {
                 if !holds() || budget.idle() {
@@ -129,27 +137,5 @@ async fn read_first_polling<R: AsyncRead + Unpin>(
             }
             waited = Duration::ZERO;
         }
-    }
-}
-
-/// Reads at least one byte (and up to `buf.len()`) into an empty `buf`,
-/// returning 0 once the client closed, was idle past `idle` with nothing in
-/// flight, or `holds` says its session no longer holds.
-pub(super) async fn read_first<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
-    (idle, budget): (Duration, &ConnBudget),
-    holds: &mut impl FnMut() -> bool,
-    auth_watch: Option<&mut watch::Receiver<u64>>,
-) -> usize {
-    if let Some(got) = try_read_now(reader, buf).await {
-        return got;
-    }
-    shrink_idle_buffers(buf, scratch);
-    budget.release_idle_reserves();
-    if let Some(auth_watch) = auth_watch {
-        read_first_watched(reader, buf, (idle, budget), holds, auth_watch).await
-    } else {
-        read_first_polling(reader, buf, (idle, budget), holds).await
     }
 }

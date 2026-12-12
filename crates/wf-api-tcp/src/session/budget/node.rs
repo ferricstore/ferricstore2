@@ -14,6 +14,15 @@ const MAX_RESERVE_CHUNK: usize = 64 * 1024;
 /// Minimum chunk size worth caching; smaller limits stay in exact direct mode.
 const MIN_RESERVE_CHUNK: usize = 1024;
 
+/// Computes the per-connection cached reserve chunk from a node-wide byte limit
+/// (`node_inbound_bytes` or `node_outbound_bytes`, ADR-017).
+///
+/// Bounding each chunk to at most `limit / (2 * max(max_connections, 64))`
+/// (and `64 KiB`) guarantees that active per-connection local reserves can hold
+/// at most `max/2` across the entire node, placing the effective global
+/// outbound ceiling in `[max/2, max]` without ever exceeding `max`. Smaller
+/// limits (chunk `< 1 KiB`) return `0` for exact direct accounting; cached
+/// reserves are returned immediately on idle, `close()`, and `Drop`.
 pub(super) fn reserve_chunk(limit: u64, max_connections: u32) -> usize {
     let divisor = u64::from(max_connections.max(64)).saturating_mul(2);
     let share = limit.checked_div(divisor).unwrap_or(0);
