@@ -110,6 +110,10 @@ external_normal = [
   # ADR-031: refused connections and sign-ins go to the node's log.
   { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
 ]
+external_dev = [
+  # The reader's idle shrink is tested on a paused clock.
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "test-util"], default_features = false },
+]
 
 [packages.wf-worker]
 kind = "runtime"

@@ -274,8 +274,12 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
 
 #[test]
 fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> TestResult {
+    // A paused clock moves only while every task waits, so a stalled test
+    // thread cannot fire the shrink timer and the writer's quiet sleep
+    // together, letting the next frame land before the shrink.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
+        .start_paused(true)
         .build()?;
     runtime.block_on(async {
         let (mut client, server) = duplex(64 * 1024);

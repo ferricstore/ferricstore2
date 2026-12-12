@@ -22,3 +22,7 @@ wf-types.workspace = true
 wf-domain.workspace = true
 wf-wire.workspace = true
 wf-application.workspace = true
+
+[dev-dependencies]
+# A paused clock for the reader's idle-shrink timing tests.
+tokio = { workspace = true, features = ["test-util"] }
