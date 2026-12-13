@@ -5,7 +5,7 @@
 
 mod child;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use wf_application::commands::flow::children::{self, ChildGroup, SpawnChildren, Wait};
 use wf_application::commands::flow::create::MAX_STATE_BYTES;
@@ -255,22 +255,16 @@ pub(super) fn fast_spawn_children(body: &[u8], client_clock: bool) -> Option<Flo
         }
         parsed_children.push(build_child(raw, f.defaults, partition_key, now_ms)?);
     }
-    let mut group = ChildGroup {
+    let mut group = ChildGroup::new(
         wait,
         fail_parent,
         cancel_children,
-        success: success.to_vec(),
-        failure: failure.to_vec(),
-        request_hash: Vec::new(),
-        children: BTreeMap::new(),
-        child_partitions: BTreeMap::new(),
-        results: BTreeMap::new(),
-        resolved: (wait == Wait::None).then(|| b"success".to_vec()),
-    };
+        success.to_vec(),
+        failure.to_vec(),
+    );
     group.request_hash = children::request_hash((group_id, wait_state), &group, &parsed_children);
     for child in &parsed_children {
-        group.children.insert(child.id.clone(), b"running".to_vec());
-        group.child_partitions.insert(
+        group.add_running(
             child.id.clone(),
             child
                 .partition_key

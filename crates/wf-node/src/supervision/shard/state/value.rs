@@ -12,10 +12,7 @@ use wf_application::commands::flow::record::{FlowMeta, NamedValue, RETAINED_NAME
 use wf_application::commands::flow::term::{Term, map};
 use wf_application::commands::flow::value::ValuePut;
 use wf_application::commands::queue::{Partition, ServiceError};
-use wf_domain::history::EventKind;
-use wf_domain::workflow::WorkflowRecord;
-use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
-use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
+use wf_domain::workflow;
 use wf_types::version::TimestampMillis;
 
 mod attached;
@@ -31,6 +28,8 @@ pub(super) use payload_ref::payload_ref_of;
 pub(super) use versions::{ValueCache, version_bytes, with_values};
 
 use super::super::command::Logged;
+use super::catalog::catalog_remove_in;
+use super::children::terminal;
 use super::flow::Executed;
 use super::{Key, ShardState, flow_key};
 
@@ -44,40 +43,26 @@ pub(crate) struct Shared {
     pub(crate) expires_at: Option<u64>,
 }
 
-/// The record with its version raised and its update time set to `now`.
-///
-/// The latest-event witness moves to the new version. Elixir's latest event
-/// becomes `value_put`, which the domain has no kind for; a retry witness
-/// becomes a lease-extension witness so a later retry with the same fence is
-/// not taken for a duplicate, as in Elixir.
-fn touched(record: &WorkflowRecord, now: u64) -> Option<WorkflowRecord> {
-    let (latest_kind, _, _) = record.latest_event_witness();
-    let latest_kind = match latest_kind {
-        EventKind::Retry => EventKind::LeaseExtended,
-        kind => kind,
-    };
-    let version = record.version().checked_add(1)?;
-    let data = WorkflowRecordData {
-        id: record.id().clone(),
-        workflow_type: record.workflow_type().to_vec(),
-        state: record.state().to_vec(),
-        version,
-        fence: record.fence(),
-        attempts: record.attempts(),
-        created_at: record.created_at(),
-        updated_at: TimestampMillis::new(now.max(record.updated_at().get())),
-        next_run_at: record.next_run_at(),
-        run_state: record.run_state().map(<[u8]>::to_vec),
-        lease: record.lease().cloned(),
-        payload: record.payload().cloned(),
-        result: record.result().cloned(),
-        error: record.error().cloned(),
-        latest_kind,
-        latest_version: version,
-        latest_fence: record.fence(),
-    };
-    let limits = AdmissionLimits::new(MAX_INLINE_BYTES, usize::MAX, 1).ok()?;
-    restore_record(data, limits).ok()
+fn named_put_reply(
+    partition: &Partition,
+    owner: &[u8],
+    name: &[u8],
+    version: u64,
+    stored: bool,
+    created: bool,
+) -> Term {
+    map(vec![
+        ("name", Term::Bin(name.to_vec())),
+        ("version", Term::int(version)),
+        (
+            "ref",
+            Term::Bin(keys::named_value_ref(partition, owner, name, version)),
+        ),
+        ("partition_key", Term::Bin(partition.name().to_vec())),
+        ("owner_flow_id", Term::Bin(owner.to_vec())),
+        ("stored", Term::Bool(stored)),
+        ("created", Term::Bool(created)),
+    ])
 }
 
 fn conflict(name: &[u8]) -> ServiceError {
@@ -121,13 +106,8 @@ pub(super) fn write_values<'a>(
         // Above every version the name has had, so a reference never
         // names two values.
         let version = meta.newest_named_version(name).saturating_add(1);
-        meta.values.insert(
-            name.clone(),
-            NamedValue {
-                version,
-                bytes: bytes.clone(),
-            },
-        );
+        meta.values
+            .insert(name.clone(), NamedValue::new(version, bytes.clone()));
     }
     Ok(())
 }
@@ -150,6 +130,87 @@ impl ShardState {
         }
     }
 
+    fn named_put_in_place(
+        &mut self,
+        now: u64,
+        put: &ValuePut,
+        (owner, name): (&[u8], &[u8]),
+        key: &Key,
+    ) -> Result<(Term, Option<Logged>), ServiceError> {
+        let defaults = self.defaults();
+        let (old_updated, new_updated, bucket, seq, before) = {
+            let entry = self
+                .records
+                .hot_key(key)
+                .ok_or_else(|| ServiceError::rejected("ERR flow not found".to_owned()))?;
+            let before = entry
+                .meta
+                .as_deref()
+                .and_then(|meta| meta.values.get(name))
+                .map(|existing| (existing.version, existing.bytes == put.value));
+            if let Some((version, true)) = before {
+                return Ok((
+                    named_put_reply(&key.0, owner, name, version, false, false),
+                    None,
+                ));
+            }
+            if before.is_some() && !put.override_value {
+                return Err(conflict(name));
+            }
+            entry
+                .record
+                .version()
+                .checked_add(1)
+                .ok_or(ServiceError::Unavailable)?;
+            let old = entry.record.updated_at().get();
+            (
+                old,
+                now.max(old),
+                (entry.type_id, entry.state_id, entry.part_id),
+                entry.sequence,
+                before.map(|(v, _)| v),
+            )
+        };
+        if new_updated != old_updated {
+            catalog_remove_in(&mut self.catalog, bucket, (old_updated, seq));
+            self.attr_index.remove(seq, old_updated);
+        }
+        let (version, retained_grew) = {
+            let entry = self
+                .records
+                .hot_mut_key(key)
+                .ok_or(ServiceError::Unavailable)?;
+            let meta = entry.meta.get_or_insert_with(|| Box::new(defaults));
+            let prev_retained = meta.retained.len();
+            if let Some(existing) = meta.values.get(name) {
+                let (kept, bytes) = (existing.version, existing.bytes.clone());
+                meta.retain((RETAINED_NAMED, name, kept), &bytes);
+            }
+            meta.value_refs.remove(name);
+            let version = meta.newest_named_version(name).saturating_add(1);
+            meta.values
+                .insert(name.to_vec(), NamedValue::new(version, put.value.clone()));
+            workflow::touch_in_place(&mut entry.record, TimestampMillis::new(now), None)
+                .map_err(|_| ServiceError::Unavailable)?;
+            let mut event = HistoryEvent::of(&entry.record, entry.priority, meta, &key.0);
+            event.kind = HistoryKind::ValuePut;
+            entry.history.push(&event, meta.history_max_events);
+            (version, meta.retained.len() > prev_retained)
+        };
+        if new_updated != old_updated {
+            self.reinsert_updated_indexes(key);
+        }
+        if retained_grew {
+            self.kept_new(key);
+        }
+        let logged = self.after_image(key)?;
+        let created = before.is_none();
+        Ok((
+            named_put_reply(&key.0, owner, name, version, true, created),
+            Some(logged),
+        ))
+    }
+
     fn named_put(
         &mut self,
         wall: u64,
@@ -159,6 +220,12 @@ impl ShardState {
     ) -> Result<(Term, Option<Logged>), ServiceError> {
         let now = put.now_ms.unwrap_or(wall);
         let key: Key = flow_key(partition, owner.to_vec());
+        if let Some(entry) = self.records.hot_key(&key)
+            && !terminal(entry.record.state())
+            && self.policy_indexed_matches(entry)
+        {
+            return self.named_put_in_place(now, put, (owner, name), &key);
+        }
         let defaults = self.defaults();
         let entry = self
             .hot(&key)
@@ -173,25 +240,16 @@ impl ShardState {
         write_values(&mut meta, [(&name.to_vec(), &put.value)], &overrides)?;
         let version = meta.values.get(name).map_or(1, |value| value.version);
         let stored = before != Some(version);
-        let reply = |partition: &Partition| {
-            map(vec![
-                ("name", Term::Bin(name.to_vec())),
-                ("version", Term::int(version)),
-                (
-                    "ref",
-                    Term::Bin(keys::named_value_ref(partition, owner, name, version)),
-                ),
-                ("partition_key", Term::Bin(partition.name().to_vec())),
-                ("owner_flow_id", Term::Bin(owner.to_vec())),
-                ("stored", Term::Bool(stored)),
-                ("created", Term::Bool(stored && before.is_none())),
-            ])
-        };
         if !stored {
-            return Ok((reply(&key.0), None));
+            return Ok((
+                named_put_reply(&key.0, owner, name, version, false, false),
+                None,
+            ));
         }
         let priority = entry.priority;
-        let record = touched(&entry.record, now).ok_or(ServiceError::Unavailable)?;
+        let mut record = entry.record.clone();
+        workflow::touch_in_place(&mut record, TimestampMillis::new(now), None)
+            .map_err(|_| ServiceError::Unavailable)?;
         let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
         event.kind = HistoryKind::ValuePut;
         self.put(
@@ -200,7 +258,10 @@ impl ShardState {
             Some(&event),
         );
         let logged = self.after_image(&key)?;
-        Ok((reply(&key.0), Some(logged)))
+        Ok((
+            named_put_reply(&key.0, owner, name, version, true, before.is_none()),
+            Some(logged),
+        ))
     }
 
     fn shared_put(

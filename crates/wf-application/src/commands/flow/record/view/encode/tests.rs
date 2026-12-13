@@ -130,13 +130,7 @@ fn direct_view_encoding_matches_rich_meta() -> Result<(), String> {
     let completed = sample_completed_record()?;
     let partition = Partition::parse(b"tenant-a");
     let mut values = BTreeMap::new();
-    values.insert(
-        b"v1".to_vec(),
-        NamedValue {
-            version: 2,
-            bytes: b"hello".to_vec(),
-        },
-    );
+    values.insert(b"v1".to_vec(), NamedValue::new(2, b"hello".to_vec()));
     let mut value_refs = BTreeMap::new();
     value_refs.insert(b"ext".to_vec(), b"f:{fa:1}:v:s:abc:1".to_vec());
     let mut attrs = BTreeMap::new();

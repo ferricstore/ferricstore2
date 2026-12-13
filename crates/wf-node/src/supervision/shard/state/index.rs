@@ -240,6 +240,33 @@ impl ShardState {
         Some((queue, (due, entry.sequence)))
     }
 
+    pub(super) fn policy_indexed_matches(&self, entry: &Entry) -> bool {
+        if !self.live {
+            return true;
+        }
+        let expected = self
+            .policy(entry.record.workflow_type())
+            .and_then(|installed| installed.policy.indexed_attributes.as_deref())
+            .unwrap_or(&[]);
+        let current = entry
+            .meta
+            .as_deref()
+            .map_or(&[][..], |meta| meta.indexed_attributes.as_slice());
+        current == expected
+    }
+
+    /// Re-keys a hot entry in `catalog` and `attr_index` after an in-place
+    /// `updated_at` change; caller removes `(old_updated, sequence)` beforehand.
+    pub(super) fn reinsert_updated_indexes(&mut self, key: &Key) {
+        if let Some(entry) = self.records.hot_key(key) {
+            let bucket = (entry.type_id, entry.state_id, entry.part_id);
+            let updated = entry.record.updated_at().get();
+            let seq = entry.sequence;
+            super::catalog::catalog_insert_in(&mut self.catalog, bucket, key, (updated, seq));
+            self.attr_index.insert(key, entry);
+        }
+    }
+
     pub(super) fn index_and_put(&mut self, key: Key, entry: Entry) {
         self.catalog_insert(&key, &entry);
         self.attr_index.insert(&key, &entry);

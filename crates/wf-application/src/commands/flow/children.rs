@@ -2,8 +2,6 @@
 //! `MutationAttrs.spawn_children_attrs/3`, `ChildPolicy` and the Elixir state
 //! machine's group bookkeeping read and update them.
 
-use std::collections::BTreeMap;
-
 use sha2::{Digest, Sha256};
 
 use super::FlowError;
@@ -221,18 +219,13 @@ fn empty_group(opts: &Opts<'_>) -> Result<ChildGroup, FlowError> {
         &["cancel_children", "abandon_children"],
     )? == "cancel_children";
     let (success, failure) = exhaust_to(opts)?;
-    Ok(ChildGroup {
+    Ok(ChildGroup::new(
         wait,
         fail_parent,
         cancel_children,
         success,
         failure,
-        request_hash: Vec::new(),
-        children: BTreeMap::new(),
-        child_partitions: BTreeMap::new(),
-        results: BTreeMap::new(),
-        resolved: (wait == Wait::None).then(|| b"success".to_vec()),
-    })
+    ))
 }
 
 /// The children to spawn: a non-empty list, capped as batches are (audit
@@ -353,8 +346,7 @@ pub fn parse(args: &Term) -> Result<SpawnChildren, FlowError> {
     let mut group = group;
     group.request_hash = request_hash((&group_id, wait_state.as_deref()), &group, &children);
     for child in &children {
-        group.children.insert(child.id.clone(), b"running".to_vec());
-        group.child_partitions.insert(
+        group.add_running(
             child.id.clone(),
             child
                 .partition_key

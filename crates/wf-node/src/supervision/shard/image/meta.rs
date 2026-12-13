@@ -19,7 +19,7 @@ use wf_application::commands::flow::Term;
 use wf_application::commands::flow::children::ChildGroup;
 use wf_application::commands::flow::create::MaxActive;
 use wf_application::commands::flow::effect::Governance;
-use wf_application::commands::flow::meta::{Attributes, StateMeta};
+use wf_application::commands::flow::meta::{self, Attributes, StateMeta};
 use wf_application::commands::flow::record::{
     FlowMeta, NamedValue, Placed, Retained, RetainedKey, RetainedMap,
 };
@@ -112,38 +112,9 @@ fn selected<'a>(meta: &'a FlowMeta, kept: Kept<'_>) -> Option<Selected<'a>> {
     Some(versions)
 }
 
-fn term(out: &mut Vec<u8>, value: &Term) -> Option<()> {
-    value.encode(out)
-}
-
 fn encode_maps(out: &mut Vec<u8>, meta: &FlowMeta) -> Option<()> {
-    if meta.attributes.is_empty() {
-        out.extend_from_slice(&[6, 0, 0, 0, 0]);
-    } else {
-        let attributes = meta
-            .attributes
-            .iter()
-            .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
-            .collect();
-        term(out, &Term::Map(attributes))?;
-    }
-    if meta.state_meta.is_empty() {
-        out.extend_from_slice(&[6, 0, 0, 0, 0]);
-    } else {
-        let state_meta = meta
-            .state_meta
-            .iter()
-            .map(|(state, entries)| {
-                let entries = entries
-                    .iter()
-                    .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
-                    .collect();
-                (state.as_bytes().to_vec(), Term::Map(entries))
-            })
-            .collect();
-        term(out, &Term::Map(state_meta))?;
-    }
-    Some(())
+    meta::encode_attributes_into(&meta.attributes, out)?;
+    meta::encode_state_meta_into(&meta.state_meta, out)
 }
 
 fn encode_retained(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Option<()> {
@@ -203,15 +174,11 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
         bin(out, key)?;
         bin(out, digest)?;
     }
-    if meta.child_groups.is_empty() {
-        out.extend_from_slice(&[6, 0, 0, 0, 0]);
-    } else {
-        let groups = meta
-            .child_groups
-            .iter()
-            .map(|(id, group)| (id.clone(), group.term()))
-            .collect();
-        term(out, &Term::Map(groups))?;
+    out.push(6);
+    out.extend_from_slice(&u32::try_from(meta.child_groups.len()).ok()?.to_be_bytes());
+    for (id, group) in &meta.child_groups {
+        bin(out, id)?;
+        group.encode_term_into(out)?;
     }
     optional_bin(out, meta.rewound_to.as_deref())?;
     out.extend_from_slice(
@@ -283,7 +250,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         let name = reader.bin()?.to_vec();
         let version = reader.u64()?;
         let bytes = reader.bin()?.to_vec();
-        values.insert(name, NamedValue { version, bytes });
+        values.insert(name, NamedValue::new(version, bytes));
     }
     Ok(FlowMeta {
         parent_flow_id,

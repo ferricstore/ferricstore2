@@ -15,7 +15,7 @@ use wf_domain::workflow::WorkflowRecord;
 
 use super::record::{DEFAULT_HISTORY_MAX_EVENTS, FlowMeta};
 use super::term::{Term, map};
-use super::{json, keys, meta};
+use super::{json, keys};
 use crate::routing::Partition;
 
 /// What a history event records: a lifecycle change the domain decided, or
@@ -89,33 +89,12 @@ const EXTRAS: [&str; 6] = [
 
 /// The JSON extras of a Flow's fields, as Elixir adds them to each event.
 fn extras(meta: &FlowMeta, partition: &Partition, id: &[u8]) -> [Option<Vec<u8>>; 7] {
-    let value_refs = (!meta.values.is_empty() || !meta.value_refs.is_empty()).then(|| {
-        let refs = meta
-            .values
-            .iter()
-            .map(|(name, value)| {
-                let entry = map(vec![
-                    ("digest", Term::Bin(keys::digest(&value.bytes))),
-                    (
-                        "ref",
-                        Term::Bin(keys::named_value_ref(partition, id, name, value.version)),
-                    ),
-                    ("version", Term::int(value.version)),
-                ]);
-                (name.clone(), entry)
-            })
-            .chain(
-                meta.value_refs
-                    .iter()
-                    .map(|(name, reference)| (name.clone(), super::record::attached(reference))),
-            )
-            .collect();
-        json::encode(&Term::Map(refs))
-    });
-    let attributes = (!meta.attributes.is_empty())
-        .then(|| json::encode(&meta::attributes_term(&meta.attributes)));
-    let state_meta = (!meta.state_meta.is_empty())
-        .then(|| json::encode(&meta::state_meta_term(&meta.state_meta)));
+    let value_refs = (!meta.values.is_empty() || !meta.value_refs.is_empty())
+        .then(|| json::encode_value_refs(&meta.values, &meta.value_refs, partition, id));
+    let attributes =
+        (!meta.attributes.is_empty()).then(|| json::encode_attributes(&meta.attributes));
+    let state_meta =
+        (!meta.state_meta.is_empty()).then(|| json::encode_state_meta(&meta.state_meta));
     [
         value_refs,
         attributes,

@@ -267,7 +267,7 @@ impl View<'_> {
             ew.bin_with(b"ref", |out| {
                 keys::write_named_value_ref(out, self.partition, owner, name, value.version);
             })?;
-            ew.bin_with(b"digest", |out| keys::write_digest(out, &value.bytes))?;
+            ew.bin(b"digest", value.digest())?;
             ew.finish()?;
         }
         for (name, reference) in &self.meta.value_refs {

@@ -209,43 +209,39 @@ fn rand_meta(rng: &mut Rng) -> FlowMeta {
         meta.signal_keys.insert(b"sig-1".to_vec(), b"dgst".to_vec());
     }
     if rng.flip() {
-        let mut group = ChildGroup {
-            wait: [Wait::All, Wait::Any, Wait::None]
-                .get(usize::try_from(rng.pick(3)).unwrap_or(0))
-                .copied()
-                .unwrap_or(Wait::All),
-            fail_parent: rng.flip(),
-            cancel_children: rng.flip(),
-            success: b"done".to_vec(),
-            failure: b"failed".to_vec(),
-            request_hash: b"h1".to_vec(),
-            children: BTreeMap::from([(b"c1".to_vec(), b"completed".to_vec())]),
-            child_partitions: BTreeMap::from([(b"c1".to_vec(), b"p1".to_vec())]),
-            results: BTreeMap::from([(
-                b"c1".to_vec(),
-                (b"completed".to_vec(), Some(b"ref-r".to_vec()), None),
-            )]),
-            resolved: rng.flip().then(|| b"success".to_vec()),
-        };
+        let wait = [Wait::All, Wait::Any, Wait::None]
+            .get(usize::try_from(rng.pick(3)).unwrap_or(0))
+            .copied()
+            .unwrap_or(Wait::All);
+        let mut group = ChildGroup::new(
+            wait,
+            rng.flip(),
+            rng.flip(),
+            b"done".to_vec(),
+            b"failed".to_vec(),
+        );
+        group.request_hash = b"h1".to_vec();
+        group.children.insert(b"c1".to_vec(), b"completed".to_vec());
+        group
+            .child_partitions
+            .insert(b"c1".to_vec(), b"p1".to_vec());
+        group.results.insert(
+            b"c1".to_vec(),
+            (b"completed".to_vec(), Some(b"ref-r".to_vec()), None),
+        );
+        group.resolved = rng.flip().then(|| b"success".to_vec());
         if rng.flip() {
             group.children.insert(b"c2".to_vec(), b"running".to_vec());
         }
+        group.sync_counts();
         meta.child_groups.insert(b"g1".to_vec(), group);
     }
     if rng.flip() {
-        meta.values.insert(
-            b"a".to_vec(),
-            NamedValue {
-                version: 1,
-                bytes: b"alpha".to_vec(),
-            },
-        );
+        meta.values
+            .insert(b"a".to_vec(), NamedValue::new(1, b"alpha".to_vec()));
         meta.values.insert(
             b"b".to_vec(),
-            NamedValue {
-                version: 2,
-                bytes: value_codec::store(&Term::Int(42)).unwrap_or_default(),
-            },
+            NamedValue::new(2, value_codec::store(&Term::Int(42)).unwrap_or_default()),
         );
     }
     if rng.flip() {

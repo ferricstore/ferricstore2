@@ -101,8 +101,9 @@ pub fn governance_prefix(partition: &Partition, kind: &str) -> Vec<u8> {
     out
 }
 
-/// Appends the 64-byte lowercase hex SHA-256 of `bytes` directly into `out`.
-pub fn write_digest(out: &mut Vec<u8>, bytes: &[u8]) {
+/// Returns the 64-byte lowercase hex SHA-256 of `bytes` on the stack.
+#[must_use]
+pub fn digest_hex(bytes: &[u8]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = [0_u8; 64];
     for (pair, byte) in hex
@@ -116,13 +117,16 @@ pub fn write_digest(out: &mut Vec<u8>, bytes: &[u8]) {
             HEX.get(usize::from(byte & 0x0F)).copied().unwrap_or(b'0'),
         ];
     }
-    out.extend_from_slice(&hex);
+    hex
+}
+
+/// Appends the 64-byte lowercase hex SHA-256 of `bytes` directly into `out`.
+pub fn write_digest(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&digest_hex(bytes));
 }
 
 /// The lowercase hex SHA-256 of a stored value.
 #[must_use]
 pub fn digest(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    write_digest(&mut out, bytes);
-    out
+    digest_hex(bytes).to_vec()
 }

@@ -131,7 +131,7 @@ impl View<'_> {
                                 value.version,
                             )),
                         ),
-                        ("digest", Term::Bin(keys::digest(&value.bytes))),
+                        ("digest", Term::Bin(value.digest().to_vec())),
                     ]);
                     (name.clone(), entry)
                 })

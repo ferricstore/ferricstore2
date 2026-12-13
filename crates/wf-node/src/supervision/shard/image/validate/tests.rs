@@ -136,33 +136,21 @@ fn rich_meta(with_group: bool) -> FlowMeta {
         String::from("queued"),
         BTreeMap::from([(String::from("owner"), Term::text("team-a"))]),
     );
-    meta.values.insert(
-        b"doc".to_vec(),
-        NamedValue {
-            version: 1,
-            bytes: b"val".to_vec(),
-        },
-    );
+    meta.values
+        .insert(b"doc".to_vec(), NamedValue::new(1, b"val".to_vec()));
     meta.signal_keys.insert(b"k1".to_vec(), b"d1".to_vec());
     meta.value_refs.insert(b"r1".to_vec(), b"ref:1".to_vec());
     meta.retained
         .insert((1, b"doc".to_vec(), 1), Retained::Bytes(b"old".to_vec()));
     if with_group {
-        meta.child_groups.insert(
-            b"grp-1".to_vec(),
-            ChildGroup {
-                wait: Wait::All,
-                fail_parent: true,
-                cancel_children: false,
-                success: b"done".to_vec(),
-                failure: b"err".to_vec(),
-                request_hash: b"h1".to_vec(),
-                children: BTreeMap::from([(b"c1".to_vec(), b"c1".to_vec())]),
-                child_partitions: BTreeMap::from([(b"c1".to_vec(), b"p1".to_vec())]),
-                results: BTreeMap::new(),
-                resolved: None,
-            },
-        );
+        let mut group = ChildGroup::new(Wait::All, true, false, b"done".to_vec(), b"err".to_vec());
+        group.request_hash = b"h1".to_vec();
+        group.children.insert(b"c1".to_vec(), b"c1".to_vec());
+        group
+            .child_partitions
+            .insert(b"c1".to_vec(), b"p1".to_vec());
+        group.sync_counts();
+        meta.child_groups.insert(b"grp-1".to_vec(), group);
         meta.governance = Some(Box::new(Governance::default()));
     }
     meta

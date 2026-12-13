@@ -188,13 +188,7 @@ pub(super) fn event_values(
                         .retained(RETAINED_NAMED, name, version)
                         .ok_or_else(not_found)?;
                     let bytes = image::kept_bytes(store, kept).ok_or(ServiceError::Unavailable)?;
-                    Ok((
-                        name.clone(),
-                        NamedValue {
-                            version,
-                            bytes: bytes.into_owned(),
-                        },
-                    ))
+                    Ok((name.clone(), NamedValue::new(version, bytes.into_owned())))
                 }
                 (_, None) => Err(not_found()),
             }

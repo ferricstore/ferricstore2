@@ -23,13 +23,34 @@ pub const DEFAULT_RETENTION_TTL_MS: u64 = 604_800_000;
 /// Elixir's default history cap.
 pub const DEFAULT_HISTORY_MAX_EVENTS: u64 = 100_000;
 
-/// One named value of a Flow.
+/// One named value of a Flow, carrying its precomputed 64-byte lowercase hex
+/// SHA-256 digest so history events and reads never re-hash unchanged values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedValue {
     /// Version, from 1, raised each time the value is replaced.
     pub version: u64,
     /// The stored bytes.
     pub bytes: Vec<u8>,
+    digest: [u8; 64],
+}
+
+impl NamedValue {
+    /// Builds a named value and computes its SHA-256 digest once.
+    #[must_use]
+    pub fn new(version: u64, bytes: Vec<u8>) -> Self {
+        let digest = super::keys::digest_hex(&bytes);
+        Self {
+            version,
+            bytes,
+            digest,
+        }
+    }
+
+    /// Cached 64-byte lowercase hex SHA-256 digest of `self.bytes`.
+    #[must_use]
+    pub const fn digest(&self) -> &[u8; 64] {
+        &self.digest
+    }
 }
 
 /// A Flow's fields beyond the lifecycle record.

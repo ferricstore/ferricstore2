@@ -144,15 +144,7 @@ impl ShardState {
         let values: BTreeMap<Vec<u8>, NamedValue> = create
             .values
             .iter()
-            .map(|(name, bytes)| {
-                (
-                    name.clone(),
-                    NamedValue {
-                        version: 1,
-                        bytes: bytes.clone(),
-                    },
-                )
-            })
+            .map(|(name, bytes)| (name.clone(), NamedValue::new(1, bytes.clone())))
             .collect();
         let defaults = self.defaults();
         // Elixir's `flow_lifecycle_for_create/2`: the type's policy for the

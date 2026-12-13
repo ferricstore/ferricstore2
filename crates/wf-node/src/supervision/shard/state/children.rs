@@ -18,6 +18,7 @@ use wf_domain::workflow::{self, WorkflowRecord};
 use wf_types::version::TimestampMillis;
 
 mod close;
+mod fanin;
 mod spawn;
 #[cfg(test)]
 mod tests;
@@ -192,6 +193,9 @@ impl ShardState {
     ) {
         // A parent that finished first may be on disk (ADR-016).
         if self.warm(parent).is_err() {
+            return;
+        }
+        if self.try_child_finished_in_place(parent, events, logged) {
             return;
         }
         let Some(entry) = self.hot(parent) else {

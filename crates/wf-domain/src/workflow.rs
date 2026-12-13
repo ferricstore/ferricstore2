@@ -21,6 +21,8 @@ mod in_place;
 mod lifecycle;
 mod plan;
 mod retry_transition;
+#[cfg(test)]
+mod tests;
 mod validation;
 
 pub mod active;
@@ -45,6 +47,7 @@ pub use direct_lifecycle::{
 };
 pub use direct_orch::{
     DirectStartAndClaim, parent_spawn_in_place, signal_in_place, start_and_claim_direct,
+    touch_in_place,
 };
 pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
@@ -56,9 +59,6 @@ use lifecycle::{
 };
 use retry_transition::{policy_retry_record, retry_record};
 use validation::{require_record, validate_run_at};
-
-#[cfg(test)]
-mod tests;
 
 /// Source numeric ceiling for admitted caller millisecond inputs.
 pub const MAX_EXACT_MILLIS: u64 = 9_007_199_254_740_991;

@@ -146,6 +146,33 @@ pub fn parent_spawn_in_place(
     Ok(())
 }
 
+/// Raises a Flow's version, updates `updated_at`, and updates the latest-event
+/// witness in place without cloning payload/result/error or state. When `kind`
+/// is `None` (`FLOW.VALUE.PUT`), a `Retry` witness becomes `LeaseExtended` so
+/// a later retry with the same fence is not treated as a duplicate.
+///
+/// # Errors
+/// Returns [`DomainError::CounterOverflow`] if the version counter overflows.
+pub fn touch_in_place(
+    record: &mut WorkflowRecord,
+    now: TimestampMillis,
+    kind: Option<EventKind>,
+) -> Result<(), DomainError> {
+    let latest_kind = kind.unwrap_or_else(|| match record.latest_event_witness().0 {
+        EventKind::Retry => EventKind::LeaseExtended,
+        existing => existing,
+    });
+    let version = next_version(record)?;
+    record.version = version;
+    record.updated_at = TimestampMillis::new(now.get().max(record.updated_at.get()));
+    record.latest_event = LatestEvent {
+        kind: latest_kind,
+        version,
+        fence: record.fence,
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use wf_types::identity::RecordId;
@@ -156,7 +183,7 @@ mod tests {
     use crate::workflow::restoration::{WorkflowRecordData, restore_record};
     use crate::workflow::{
         self, CommittedCommand, Operation, StartAndClaim, direct_orch::DirectStartAndClaim,
-        parent_spawn_in_place, signal_in_place, start_and_claim_direct,
+        parent_spawn_in_place, signal_in_place, start_and_claim_direct, touch_in_place,
     };
 
     #[test]
@@ -277,6 +304,45 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         assert_eq!(record, expected_parent);
+        Ok(())
+    }
+
+    #[test]
+    fn touch_in_place_matches_restored_record_and_rewrites_retry_witness() -> Result<(), String> {
+        let now = TimestampMillis::new(10_000);
+        let limits =
+            AdmissionLimits::new(MAX_INLINE_BYTES, usize::MAX, 1).map_err(|e| e.to_string())?;
+        let fence = wf_types::version::Fence::new(2);
+        let make_retry_data =
+            |version: u64, kind: EventKind| -> Result<WorkflowRecordData, String> {
+                Ok(WorkflowRecordData {
+                    id: RecordId::new(b"f-touch".to_vec()).map_err(|e| e.to_string())?,
+                    workflow_type: b"jobs".to_vec(),
+                    state: b"queued".to_vec(),
+                    version,
+                    fence,
+                    attempts: 1,
+                    created_at: now,
+                    updated_at: TimestampMillis::new(10_500),
+                    next_run_at: Some(TimestampMillis::new(12_000)),
+                    run_state: None,
+                    lease: None,
+                    payload: Some(crate::workflow::FlowValue::Bytes(b"p".to_vec())),
+                    result: None,
+                    error: None,
+                    latest_kind: kind,
+                    latest_version: version,
+                    latest_fence: fence,
+                })
+            };
+        let mut touched = restore_record(make_retry_data(5, EventKind::Retry)?, limits)
+            .map_err(|e| e.to_string())?;
+        touch_in_place(&mut touched, TimestampMillis::new(10_400), None)
+            .map_err(|e| e.to_string())?;
+        let expected_touched =
+            restore_record(make_retry_data(6, EventKind::LeaseExtended)?, limits)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(touched, expected_touched);
         Ok(())
     }
 }
