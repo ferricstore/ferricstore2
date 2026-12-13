@@ -50,12 +50,18 @@ fn claimed(node: &QueueNode, ids: &[&str]) -> TestResult {
             ],
         )??;
     }
+    assert_eq!(claim_due(node, 1_001)?, ids.len());
+    Ok(())
+}
+
+/// Claims every Flow of partition `p` due at `now` for `w1`; how many.
+fn claim_due(node: &QueueNode, now: i64) -> TestResult<usize> {
     let claim = flow::claim::parse(
         "FLOW.CLAIM_DUE",
         &options(&[
             ("type", text("t")),
             ("worker", text("w1")),
-            ("now_ms", Term::Int(1_001)),
+            ("now_ms", Term::Int(now)),
             ("limit", Term::Int(10)),
             ("partition_key", text("p")),
         ]),
@@ -63,8 +69,7 @@ fn claimed(node: &QueueNode, ids: &[&str]) -> TestResult {
     let claimed = call(|reply| {
         wf_application::commands::queue::QueueService::claim(node, claim.request, reply);
     })??;
-    assert_eq!(claimed.len(), ids.len());
-    Ok(())
+    Ok(claimed.len())
 }
 
 fn get(node: &QueueNode, id: &str) -> TestResult<Term> {
@@ -274,5 +279,125 @@ fn history_keeps_one_event_per_version_across_replay_and_snapshots() -> TestResu
         run(&node, "FLOW.HISTORY", &[("id", text("missing"))])??,
         Term::List(Vec::new())
     );
+    Ok(())
+}
+
+/// The text of the value `FLOW.GET` names in `reference`.
+fn value_of(node: &QueueNode, reference: Term) -> TestResult<Term> {
+    let values = run(
+        node,
+        "FLOW.VALUE.MGET",
+        &[("refs", Term::List(vec![reference]))],
+    )??;
+    let Term::List(mut found) = values else {
+        return Err("values are not a list".into());
+    };
+    found.pop().ok_or_else(|| "no value".into())
+}
+
+/// A Flow retried with an error and claimed again: version 4, fence 2, the
+/// error written by version 3.
+fn retried_and_reclaimed(node: &QueueNode, ids: &[&str]) -> TestResult {
+    claimed(node, ids)?;
+    for id in ids {
+        let mut retry = guard(id, "w1:1001:1", 1, 1_002);
+        retry.extend([("run_at_ms", Term::Int(1_003)), ("error", text("boom"))]);
+        assert_eq!(run(node, "FLOW.RETRY", &retry)??, text("OK"));
+    }
+    assert_eq!(claim_due(node, 1_003)?, ids.len());
+    Ok(())
+}
+
+fn assert_leased_with_error(node: &QueueNode, id: &str) -> TestResult {
+    let record = get(node, id)?;
+    assert_eq!(field(&record, "state"), text("running"));
+    assert_eq!(field(&record, "lease_token"), text("w1:1003:2"));
+    assert_eq!(field(&record, "fencing_token"), Term::Int(2));
+    assert_eq!(field(&record, "version"), Term::Int(4));
+    assert_eq!(field(&record, "attempts"), Term::Int(1));
+    let error = field(&record, "error_ref");
+    assert!(
+        matches!(&error, Term::Bin(name) if name.ends_with(b":v:e:a:3")),
+        "{error:?}"
+    );
+    assert_eq!(value_of(node, error)?, text("boom"));
+    Ok(())
+}
+
+/// A retry's error and a later result both stay on the Flow: leased with
+/// an error across a snapshot and restart, then completed, across a replay
+/// of the log and across another snapshot.
+#[test]
+fn a_retry_error_and_a_later_result_both_survive_snapshot_and_restart() -> TestResult {
+    let path = directory("flow-error-result")?;
+    {
+        let node = open(&path, 4)?;
+        retried_and_reclaimed(&node, &["a"])?;
+        assert_leased_with_error(&node, "a")?;
+        node.snapshot()?;
+    }
+    {
+        let node = open(&path, 3)?;
+        assert_leased_with_error(&node, "a")?;
+        let mut complete = guard("a", "w1:1003:2", 2, 1_010);
+        complete.push(("result", text("done")));
+        assert_eq!(run(&node, "FLOW.COMPLETE", &complete)??, text("OK"));
+    }
+    for restarts in 0..2 {
+        let node = open(&path, 2)?;
+        let record = get(&node, "a")?;
+        assert_eq!(field(&record, "state"), text("completed"), "{restarts}");
+        assert_eq!(field(&record, "lease_token"), Term::Nil);
+        assert_eq!(field(&record, "fencing_token"), Term::Int(2));
+        assert_eq!(field(&record, "version"), Term::Int(5));
+        let (error, result) = (field(&record, "error_ref"), field(&record, "result_ref"));
+        assert!(
+            matches!(&error, Term::Bin(name) if name.ends_with(b":v:e:a:3")),
+            "{error:?}"
+        );
+        assert!(
+            matches!(&result, Term::Bin(name) if name.ends_with(b":v:r:a:5")),
+            "{result:?}"
+        );
+        assert_eq!(value_of(&node, error)?, text("boom"));
+        assert_eq!(value_of(&node, result)?, text("done"));
+        // The second pass starts from a snapshot of the completed Flow.
+        node.snapshot()?;
+    }
+    Ok(())
+}
+
+/// A dependent batch that fails puts every Flow it touched back exactly:
+/// the lease token, fence and error a leased Flow had before.
+#[test]
+fn a_rolled_back_batch_restores_the_exact_lease_and_error() -> TestResult {
+    let path = directory("flow-rollback-lease")?;
+    let node = open(&path, 4)?;
+    retried_and_reclaimed(&node, &["a", "b"])?;
+    let item = |id: &str, token: &str, fence: i64| {
+        Term::List(vec![text(id), text(token), Term::Int(fence)])
+    };
+    let items = Term::List(vec![item("a", "w1:1003:2", 2), item("b", "w1:1:9", 9)]);
+    let stale = run(
+        &node,
+        "FLOW.RETRY_MANY",
+        &[
+            ("partition_key", text("p")),
+            ("now_ms", Term::Int(1_004)),
+            ("run_at_ms", Term::Int(5_000)),
+            ("error", text("again")),
+            ("independent", Term::Bool(false)),
+            ("items", items),
+        ],
+    )?;
+    assert_eq!(
+        stale,
+        Err(ServiceError::Domain(
+            wf_domain::value::DomainError::StaleLease
+        ))
+    );
+    assert_leased_with_error(&node, "a")?;
+    drop(node);
+    assert_leased_with_error(&open(&path, 2)?, "a")?;
     Ok(())
 }

@@ -3,6 +3,8 @@
 //! domain only carries the place; reading the bytes back and holding the
 //! file are the node's.
 
+use super::WorkflowRecord;
+
 /// Where a value's bytes are on disk: one record in a node's value file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OnDisk {
@@ -87,9 +89,108 @@ impl From<&[u8]> for FlowValue {
     }
 }
 
+/// The record's values by slot. They live here, with the value type, so the
+/// record's own file stays within its size limit; this module is a child of
+/// the record's, which is what lets it reach the private fields.
+impl WorkflowRecord {
+    /// Borrows the optional successful result.
+    #[must_use]
+    pub const fn result(&self) -> Option<&FlowValue> {
+        self.result.as_ref()
+    }
+    /// Borrows the optional error.
+    #[must_use]
+    pub const fn error(&self) -> Option<&FlowValue> {
+        self.error.as_ref()
+    }
+    /// Borrows the value in `slot`.
+    #[must_use]
+    pub const fn value(&self, slot: ValueSlot) -> Option<&FlowValue> {
+        match slot {
+            ValueSlot::Payload => self.payload.as_ref(),
+            ValueSlot::Result => self.result.as_ref(),
+            ValueSlot::Error => self.error.as_ref(),
+        }
+    }
+    /// Names where the value in `slot` is on disk instead of holding its
+    /// bytes, when `same` accepts the bytes it holds (ADR-029): the value
+    /// stays what it was, only its bytes move. Returns whether it moved.
+    pub fn put_on_disk(
+        &mut self,
+        slot: ValueSlot,
+        place: OnDisk,
+        same: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        let value = match slot {
+            ValueSlot::Payload => &mut self.payload,
+            ValueSlot::Result => &mut self.result,
+            ValueSlot::Error => &mut self.error,
+        };
+        match value {
+            Some(FlowValue::Bytes(bytes))
+                if usize::try_from(place.length).is_ok_and(|length| length == bytes.len())
+                    && same(bytes) =>
+            {
+                *value = Some(FlowValue::OnDisk(Box::new(place)));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FlowValue, OnDisk};
+    use wf_types::identity::RecordId;
+    use wf_types::version::{Fence, TimestampMillis};
+
+    use super::{FlowValue, OnDisk, ValueSlot};
+    use crate::history::EventKind;
+    use crate::lease::{Lease, LeaseToken};
+    use crate::workflow::WorkflowRecord;
+    use crate::workflow::admission::AdmissionLimits;
+    use crate::workflow::restoration::{WorkflowRecordData, restore_record};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A leased running record holding `values` as payload, result and error.
+    fn leased(values: [Option<&[u8]>; 3]) -> Result<WorkflowRecord, Box<dyn std::error::Error>> {
+        let [payload, result, error] = values.map(|bytes| bytes.map(FlowValue::from));
+        Ok(restore_record(
+            WorkflowRecordData {
+                id: RecordId::new(b"values".to_vec())?,
+                workflow_type: b"jobs".to_vec(),
+                state: b"running".to_vec(),
+                version: 6,
+                fence: Fence::new(3),
+                attempts: 2,
+                created_at: TimestampMillis::new(10),
+                updated_at: TimestampMillis::new(20),
+                next_run_at: Some(TimestampMillis::new(500)),
+                run_state: Some(b"work".to_vec()),
+                lease: Some(Lease {
+                    worker: b"worker-a".to_vec().into(),
+                    token: LeaseToken::new(b"token-a".to_vec())?,
+                    deadline: TimestampMillis::new(500),
+                }),
+                payload,
+                result,
+                error,
+                latest_kind: EventKind::Claimed,
+                latest_version: 6,
+                latest_fence: Fence::new(3),
+            },
+            AdmissionLimits::default(),
+        )?)
+    }
+
+    fn place(length: usize) -> Result<OnDisk, Box<dyn std::error::Error>> {
+        Ok(OnDisk {
+            file: 7,
+            offset: 64,
+            length: u32::try_from(length)?,
+        })
+    }
 
     #[test]
     fn a_value_takes_no_more_room_than_its_bytes_did() {
@@ -108,5 +209,94 @@ mod tests {
         assert_eq!(value.bytes(), None);
         assert_eq!(value.on_disk(), Some(place));
         assert_eq!(FlowValue::from(vec![1, 2]).bytes(), Some(&[1, 2][..]));
+    }
+
+    /// `record` is `whole` with only `slot` moved to `place`.
+    fn assert_only_moved(
+        record: &WorkflowRecord,
+        whole: &WorkflowRecord,
+        slot: ValueSlot,
+        place: OnDisk,
+    ) {
+        for other in ValueSlot::ALL {
+            let expected = (other == slot)
+                .then(|| FlowValue::OnDisk(Box::new(place)))
+                .or_else(|| whole.value(other).cloned());
+            assert_eq!(record.value(other).cloned(), expected, "{slot:?} {other:?}");
+        }
+        assert_eq!(record.lease(), whole.lease());
+        assert_eq!(record.version(), whole.version());
+    }
+
+    /// Each slot goes to disk only when its bytes are the length the place
+    /// names and `same` accepts them; nothing else about the record moves.
+    #[test]
+    fn put_on_disk_moves_each_slot_only_when_length_and_bytes_match() -> TestResult {
+        let values: [&[u8]; 3] = [b"payload-bytes", b"the-result", b"an-error!"];
+        for (slot, bytes) in ValueSlot::ALL.into_iter().zip(values) {
+            let whole = leased(values.map(Some))?;
+            let (mut record, mut seen) = (whole.clone(), None);
+            let moved = record.put_on_disk(slot, place(bytes.len())?, |held| {
+                seen = Some(held.to_vec());
+                true
+            });
+            assert!(moved, "{slot:?}");
+            assert_eq!(seen.as_deref(), Some(bytes), "{slot:?}");
+            assert_only_moved(&record, &whole, slot, place(bytes.len())?);
+            // Already on disk: nothing to move.
+            let on_disk = record.clone();
+            assert!(!record.put_on_disk(slot, place(bytes.len())?, |_| true));
+            assert_eq!(record, on_disk);
+            // A wrong length or bytes that differ leave the value alone.
+            let mut refused = whole.clone();
+            assert!(!refused.put_on_disk(slot, place(bytes.len() + 1)?, |_| true));
+            assert!(!refused.put_on_disk(slot, place(bytes.len())?, |_| false));
+            assert_eq!(refused, whole);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn put_on_disk_on_an_empty_slot_changes_nothing() -> TestResult {
+        for (index, slot) in ValueSlot::ALL.into_iter().enumerate() {
+            let mut values: [Option<&[u8]>; 3] = [Some(b"a"), Some(b"b"), Some(b"c")];
+            if let Some(empty) = values.get_mut(index) {
+                *empty = None;
+            }
+            let mut record = leased(values)?;
+            let before = record.clone();
+            assert!(!record.put_on_disk(slot, place(1)?, |_| true), "{slot:?}");
+            assert_eq!(record, before);
+            assert_eq!(record.value(slot), None);
+        }
+        Ok(())
+    }
+
+    /// A clone is deep: it keeps the lease, result and error, and a clone
+    /// without the payload drops only the payload (rollback in a batch
+    /// relies on it).
+    #[test]
+    fn a_clone_keeps_lease_result_and_error_and_a_clone_without_payload_drops_only_the_payload()
+    -> TestResult {
+        let record = leased([Some(b"in"), Some(b"out"), Some(b"err")])?;
+        assert_eq!(record.clone(), record);
+        let bare = record.clone_without_payload();
+        assert_eq!(bare.payload(), None);
+        assert_eq!(bare.lease(), record.lease());
+        assert_eq!(bare.result(), record.result());
+        assert_eq!(bare.error(), record.error());
+        assert_eq!(bare.fence(), record.fence());
+        assert_eq!(bare.run_state(), record.run_state());
+        assert_ne!(bare, record);
+
+        let mut copy = record.clone();
+        let Some(lease) = copy.lease.as_mut() else {
+            return Err("the clone lost its lease".into());
+        };
+        lease.deadline = TimestampMillis::new(999);
+        assert_eq!(copy.lease_deadline(), TimestampMillis::new(999));
+        assert_eq!(record.lease_deadline(), TimestampMillis::new(500));
+        assert_eq!(record.lease().map(|lease| lease.deadline.get()), Some(500));
+        Ok(())
     }
 }

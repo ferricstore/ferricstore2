@@ -10,9 +10,9 @@ use crate::workflow::direct_lifecycle_tests::{
     TestResult, assert_same_plan, cmd, guard, make_claimed, make_record,
 };
 use crate::workflow::{
-    Cancel, DirectCancel, DirectClaim, DirectFail, DirectRetry, DirectRetryOutcome, Operation,
-    Outcome, Terminal, WorkflowRecord, cancel_in_place, claim_in_place, fail_in_place,
-    reduce_public, retry_in_place,
+    Cancel, DirectCancel, DirectClaim, DirectComplete, DirectFail, DirectRetry, DirectRetryOutcome,
+    FlowValue, Operation, Outcome, Terminal, WorkflowRecord, cancel_in_place, claim_in_place,
+    complete_in_place, fail_in_place, reduce_public, retry_in_place,
 };
 
 struct FailCase<'a> {
@@ -273,6 +273,116 @@ fn retry_matches_reduce_public_and_replays_identically() -> TestResult {
         )
         .map_err(|e| format!("{e:?}"))?;
         rec = d_rec;
+    }
+    Ok(())
+}
+
+/// Claims `rec` again once its retry is due, as a worker would.
+fn reclaim(rec: &mut WorkflowRecord, now: u64) -> TestResult<Vec<u8>> {
+    let token = format!("worker-a:{now}:{}", rec.fence().get() + 1).into_bytes();
+    claim_in_place(
+        rec,
+        DirectClaim {
+            id: b"f6",
+            now: TimestampMillis::new(now),
+            expected_state: b"work",
+            worker: b"worker-a",
+            token: &token,
+            lease_ms: 30_000,
+            reclaim: false,
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(token)
+}
+
+/// A retry's error stays on the Flow when it later completes with a
+/// result: a record holds both, so they cannot share one slot. Failing
+/// instead replaces the error and hands the old one back.
+#[test]
+fn retry_error_survives_completion_so_result_and_error_coexist() -> TestResult {
+    let mut rec = make_claimed(b"f6", b"work", 100)?;
+    let first = rec
+        .lease()
+        .ok_or("missing lease")?
+        .token
+        .as_bytes()
+        .to_vec();
+    let fence = rec.fence();
+    let retried = retry_in_place(
+        &mut rec,
+        DirectRetry {
+            id: b"f6",
+            now: TimestampMillis::new(200),
+            token: &first,
+            fence,
+            explicit_run_at: Some(TimestampMillis::new(250)),
+            committed_run_at: None,
+            error: Some(b"first try".to_vec()),
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let DirectRetryOutcome::Scheduled { replaced_error, .. } = retried else {
+        return Err("expected Scheduled".into());
+    };
+    assert!(replaced_error.is_none());
+    let token = reclaim(&mut rec, 250)?;
+    assert_eq!(rec.error(), Some(&FlowValue::from(b"first try".to_vec())));
+    assert_eq!(rec.result(), None);
+
+    // Completing keeps the error beside the new result.
+    let before = rec.clone();
+    let fence = rec.fence();
+    let mut done = before.clone();
+    let out = complete_in_place(
+        &mut done,
+        DirectComplete {
+            id: b"f6",
+            now: TimestampMillis::new(300),
+            token: &token,
+            fence,
+            result: Some(b"done".to_vec()),
+        },
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(out, Outcome::Changed);
+    assert_eq!(done.result(), Some(&FlowValue::from(b"done".to_vec())));
+    assert_eq!(done.error(), Some(&FlowValue::from(b"first try".to_vec())));
+    assert_eq!(done.lease(), None);
+    let op = Operation::Complete(Terminal {
+        guard: guard(&token, fence.get())?,
+        payload: None,
+        value: Some(b"done".to_vec()),
+    });
+    let reduced = reduce_public(Some(&before), &cmd(b"f6", 300, op)?, None);
+    assert_same_plan("complete", Ok((out, done)), reduced, &before)?;
+
+    // Failing with a new error returns the old one; failing without one
+    // clears it and returns nothing.
+    for (new, returned, kept) in [
+        (
+            Some(&b"second"[..]),
+            Some(&b"first try"[..]),
+            Some(&b"second"[..]),
+        ),
+        (None, None, None),
+    ] {
+        let mut failed = before.clone();
+        let (out, replaced) = fail_in_place(
+            &mut failed,
+            DirectFail {
+                id: b"f6",
+                now: TimestampMillis::new(300),
+                token: &token,
+                fence,
+                error: new.map(<[u8]>::to_vec),
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(out, Outcome::Changed);
+        assert_eq!(replaced.as_ref().and_then(FlowValue::bytes), returned);
+        assert_eq!(failed.error().and_then(FlowValue::bytes), kept);
+        assert_eq!(failed.result(), None);
     }
     Ok(())
 }
