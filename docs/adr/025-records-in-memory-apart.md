@@ -82,7 +82,10 @@ waits behind it. It runs on every role, because the loop is the same.
   by itself. The indexes (catalog buckets, leased buckets and queues) are
   pruned when they doubled since the last prune past 1,024 buckets, or hold
   more than four per Flow (a shard whose Flows all expired without the
-  indexes growing).
+  indexes growing). Pruning keeps the order of the catalog's bucket lists
+  (`Catalog::prune_empty` drops entries in place instead of rebuilding them
+  from the hashed buckets), so a leader's listings (`schedules()`, the
+  fork's `group_keys`) do not change order when it prunes at idle.
 - **Cooldown and cold work.** At most one compaction and one prune per 5 s,
   and none while `needs_cool()`: entries about to be demoted would be moved
   for nothing, and the first trigger of a drained burst fires while they are

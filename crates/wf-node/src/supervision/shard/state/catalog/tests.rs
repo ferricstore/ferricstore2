@@ -12,7 +12,8 @@ use wf_domain::workflow::Outcome;
 use wf_storage::cold::{ColdQueue, ColdStore};
 
 use super::super::super::command::{Logged, RoundLog};
-use super::super::ShardState;
+use super::super::{ShardState, flow_key};
+use super::Catalog;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -228,4 +229,103 @@ fn compacting_a_burst_relocates_live_queue_slots_without_stale_ids() -> TestResu
         }
     );
     Ok(())
+}
+
+const TYPE: u32 = 1;
+const PART: u32 = 7;
+const STATES: u32 = 16;
+
+/// Puts one Flow in the bucket `(TYPE, state, PART)`, so the bucket lists
+/// learn it in the order `state` is first used.
+fn put(catalog: &mut Catalog, state: u32) {
+    let key = flow_key(Partition::Auto(0), state.to_be_bytes().to_vec());
+    catalog.insert((TYPE, state, PART), (1, u64::from(state)), key);
+}
+
+/// Takes that Flow out again, leaving the bucket empty.
+fn take(catalog: &mut Catalog, state: u32) {
+    catalog.remove(&(TYPE, state, PART), &(1, u64::from(state)));
+}
+
+fn by_part(states: &[u32]) -> Vec<(u32, u32)> {
+    states.iter().map(|&state| (TYPE, state)).collect()
+}
+
+fn by_type(states: &[u32]) -> Vec<(u32, u32)> {
+    states.iter().map(|&state| (state, PART)).collect()
+}
+
+/// A leader that prunes while it idles must list its buckets in the order
+/// they were made, as one that never pruned does: `schedules()` and the
+/// fork's `group_keys` read these lists unsorted. The buckets are hashed
+/// with a seed drawn per process, so a rebuild from them differs at random,
+/// and the check repeats on fresh catalogs.
+#[test]
+fn pruning_keeps_the_bucket_lists_in_creation_order() {
+    let emptied = [0, 3, 4, 9, 15];
+    let kept: Vec<u32> = (0..STATES).filter(|s| !emptied.contains(s)).collect();
+    for round in 0..20 {
+        let mut catalog = Catalog::default();
+        for state in 0..STATES {
+            put(&mut catalog, state);
+        }
+        // A bucket of another type and partition, emptied: its lists go.
+        let other = flow_key(Partition::Auto(0), b"other".to_vec());
+        catalog.insert((2, 100, 8), (1, 99), other);
+        catalog.remove(&(2, 100, 8), &(1, 99));
+        for &state in &emptied {
+            take(&mut catalog, state);
+        }
+        catalog.prune_empty();
+        assert_eq!(catalog.part_buckets(PART), by_part(&kept), "round {round}");
+        assert_eq!(catalog.type_buckets(TYPE), by_type(&kept), "round {round}");
+        assert!(catalog.part_buckets(8).is_empty() && catalog.type_buckets(2).is_empty());
+        assert_eq!(catalog.by_part.len(), 1, "an emptied key leaves its map");
+        assert_eq!(catalog.by_type.len(), 1, "an emptied key leaves its map");
+        assert_eq!(catalog.bucket_count(), kept.len());
+        // A pruned bucket comes back at the end, once; a bucket that stayed
+        // is not listed again.
+        put(&mut catalog, 3);
+        put(&mut catalog, kept[0]);
+        let mut expected = kept.clone();
+        expected.push(3);
+        assert_eq!(
+            catalog.part_buckets(PART),
+            by_part(&expected),
+            "round {round}"
+        );
+        assert_eq!(
+            catalog.type_buckets(TYPE),
+            by_type(&expected),
+            "round {round}"
+        );
+        // A second prune with nothing empty changes nothing.
+        catalog.prune_empty();
+        assert_eq!(
+            catalog.part_buckets(PART),
+            by_part(&expected),
+            "round {round}"
+        );
+        assert_eq!(
+            catalog.type_buckets(TYPE),
+            by_type(&expected),
+            "round {round}"
+        );
+    }
+}
+
+#[test]
+fn pruning_a_catalog_of_empty_buckets_leaves_nothing() {
+    let mut catalog = Catalog::default();
+    for state in 0..STATES {
+        put(&mut catalog, state);
+    }
+    for state in 0..STATES {
+        take(&mut catalog, state);
+    }
+    catalog.prune_empty();
+    assert_eq!(catalog.bucket_count(), 0);
+    assert!(catalog.by_part.is_empty() && catalog.by_type.is_empty());
+    assert_eq!(catalog.part_buckets(PART), []);
+    assert_eq!(catalog.type_buckets(TYPE), []);
 }

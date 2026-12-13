@@ -81,20 +81,24 @@ impl Catalog {
         self.buckets.len()
     }
 
+    /// Drops the empty buckets and their entries in the bucket lists, which
+    /// keep the order the buckets were made in: `schedules()` and the fork's
+    /// `group_keys` read them unsorted, so a leader that prunes while it idles
+    /// must list as one that never did. A bucket pruned and made again is
+    /// listed again by [`Self::insert`], at the end.
     pub(super) fn prune_empty(&mut self) {
         self.buckets.retain(|_, members| !members.is_empty());
-        self.by_part.clear();
-        self.by_type.clear();
-        for &(type_id, state_id, part_id) in self.buckets.keys() {
-            self.by_part
-                .entry(part_id)
-                .or_default()
-                .push((type_id, state_id));
-            self.by_type
-                .entry(type_id)
-                .or_default()
-                .push((state_id, part_id));
-        }
+        let buckets = &self.buckets;
+        self.by_part.retain(|&part_id, list| {
+            list.retain(|&(type_id, state_id)| buckets.contains_key(&(type_id, state_id, part_id)));
+            list.shrink_to_fit();
+            !list.is_empty()
+        });
+        self.by_type.retain(|&type_id, list| {
+            list.retain(|&(state_id, part_id)| buckets.contains_key(&(type_id, state_id, part_id)));
+            list.shrink_to_fit();
+            !list.is_empty()
+        });
     }
 
     pub(super) fn pack(&mut self) {
