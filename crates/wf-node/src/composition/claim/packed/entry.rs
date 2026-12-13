@@ -1,18 +1,22 @@
 //! Entrypoints for packed claims (`start_packed`, `start_packed_with_credits`,
 //! `start_packed_routed`, and `continue_packed_short` for short fused
-//! `COMPLETE_AND_CLAIM` rounds).
+//! `COMPLETE_AND_CLAIM` rounds), including the zero-`PackedRun` single-shard
+//! fast path.
 
 use std::sync::Arc;
 
-use wf_application::commands::queue::{ClaimFlows, PackedClaimedFlows, Partition, Reply};
+use wf_application::commands::queue::{
+    ClaimFlows, PackedClaimedFlows, Partition, Reply, ServiceError,
+};
 
+use crate::supervision::shard::Request;
 use crate::supervision::shard::state::credit::CreditPool;
 
 use super::super::super::admission::Class;
 use super::super::super::router::{Router, WakeMask};
 use super::super::round::{Exhausted, blocking_from_ms};
 use super::super::{Blocking, phased};
-use super::{PackedRun, attempt, claim_round, peek};
+use super::{PackedRun, attempt, claim_round, peek, send_to};
 
 /// Pre-routed claim plan shared between `complete_claim` and `claim::packed`
 /// to avoid re-parsing partitions, re-scanning holders, or re-consuming
@@ -74,18 +78,42 @@ pub(crate) fn continue_packed_short(
     claimed: PackedClaimedFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
+    continue_packed_short_with(
+        router,
+        request,
+        partitions,
+        None,
+        (blocking, epoch, first_shard),
+        Ok(claimed),
+        reply,
+    );
+}
+
+fn continue_packed_short_with(
+    router: &Arc<Router>,
+    request: Arc<ClaimFlows>,
+    partitions: Option<Arc<[Partition]>>,
+    credits: Option<Arc<CreditPool>>,
+    (blocking, epoch, first_shard): (Blocking, u64, usize),
+    result: Result<PackedClaimedFlows, ServiceError>,
+    reply: Reply<PackedClaimedFlows>,
+) {
     let mut exhausted = Exhausted::default();
     exhausted.reset(router.shards.len());
     exhausted.mark(first_shard);
+    let (claimed, failure) = match result {
+        Ok(flows) => (flows, None),
+        Err(error) => (PackedClaimedFlows::new(), Some(error)),
+    };
     let run = Box::new(PackedRun {
         router: Arc::downgrade(router),
         request,
         partitions,
-        credits: None,
+        credits,
         blocking,
         reply,
         claimed,
-        failure: None,
+        failure,
         epoch,
         rounds: 1,
         exhausted,
@@ -93,6 +121,81 @@ pub(crate) fn continue_packed_short(
         wait_ms: None,
     });
     peek(router, run, None);
+}
+
+fn start_packed_single_shard(
+    router: &Arc<Router>,
+    request: ClaimFlows,
+    partitions: Option<Arc<[Partition]>>,
+    credits: Option<Arc<CreditPool>>,
+    (shard, admitted): (usize, bool),
+    wakes: Option<&mut WakeMask>,
+    reply: Reply<PackedClaimedFlows>,
+) {
+    if !admitted && let Err(error) = router.admit(std::iter::once(shard), Class::Other) {
+        return reply(Err(error));
+    }
+    let blocking = blocking_from_ms(request.block_ms);
+    let single_possible = partitions.is_some() || router.shards.len() <= 1;
+    let limit = request.limit;
+    if blocking == Blocking::No && single_possible {
+        return send_to(
+            router,
+            shard,
+            Request::ClaimPacked {
+                request: Arc::new(request),
+                limit,
+                partitions,
+                credits,
+                done: reply,
+            },
+            wakes,
+        );
+    }
+    let epoch = if blocking == Blocking::No {
+        0
+    } else {
+        router.waiters.epoch_for(&request.flow_type)
+    };
+    let request = Arc::new(request);
+    let weak_router = Arc::downgrade(router);
+    let cb_request = Arc::clone(&request);
+    let cb_partitions = partitions.clone();
+    let cb_credits = credits.clone();
+    let done: Reply<PackedClaimedFlows> = Box::new(move |result| {
+        if let Ok(flows) = &result
+            && (flows.len() >= limit || (single_possible && !flows.is_empty()))
+        {
+            return reply(result);
+        }
+        if single_possible && result.is_err() {
+            return reply(result);
+        }
+        let Some(router) = weak_router.upgrade() else {
+            return reply(Err(ServiceError::Unavailable));
+        };
+        continue_packed_short_with(
+            &router,
+            cb_request,
+            cb_partitions,
+            cb_credits,
+            (blocking, epoch, shard),
+            result,
+            reply,
+        );
+    });
+    send_to(
+        router,
+        shard,
+        Request::ClaimPacked {
+            request,
+            limit,
+            partitions,
+            credits,
+            done,
+        },
+        wakes,
+    );
 }
 
 fn start_packed_inner(
@@ -121,6 +224,22 @@ fn start_packed_inner(
             .partitions
             .as_ref()
             .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
+        if request.limit > 0
+            && let Some(shard) = router.single_owner_shard(&request, partitions.as_deref())
+        {
+            return start_packed_single_shard(
+                router,
+                request,
+                partitions,
+                credits,
+                (shard, admitted),
+                wakes,
+                reply,
+            );
+        }
+        if request.block_ms.is_none() && !router.has_holder_shard(&request, partitions.as_deref()) {
+            return reply(Ok(PackedClaimedFlows::new()));
+        }
         let holders = router.holders(&request, partitions.as_deref());
         (partitions, holders, None, None)
     };

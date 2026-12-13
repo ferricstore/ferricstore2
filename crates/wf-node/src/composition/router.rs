@@ -3,13 +3,14 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError, shard_for_slot};
+use wf_application::commands::queue::{Partition, ServiceError, shard_for_slot};
 use wf_consensus::group::Reader;
 
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
+mod holders;
 mod split;
 pub(crate) use split::{first_round_shares, peek_shares};
 
@@ -264,135 +265,6 @@ impl Router {
             None => shard_for_slot(Partition::slot_of_bytes(name), self.shard_count)
                 .map_or(0, usize::from),
         }
-    }
-
-    /// Shards that may hold Flows the claim can take: the owners of its
-    /// partitions, or every shard with a nonzero weight.
-    pub(crate) fn holders(
-        &self,
-        request: &ClaimFlows,
-        partitions: Option<&[Partition]>,
-    ) -> Vec<(usize, u64)> {
-        match partitions {
-            Some(partitions) => {
-                let mut owners: Vec<usize> = partitions
-                    .iter()
-                    .map(|partition| self.route(partition))
-                    .collect();
-                owners.sort_unstable();
-                owners.dedup();
-                owners.into_iter().map(|owner| (owner, 1)).collect()
-            }
-            None => self.weights(request),
-        }
-    }
-
-    /// Borrows `holders` directly when no due-first filter applies, avoiding a
-    /// clone when `holders` is still needed if the fused path declines.
-    pub(crate) fn due_first_ref<'a>(
-        &self,
-        request: &ClaimFlows,
-        partitions: bool,
-        holders: &'a [(usize, u64)],
-    ) -> std::borrow::Cow<'a, [(usize, u64)]> {
-        if partitions || request.running_only() || request.reclaim.is_none() {
-            return std::borrow::Cow::Borrowed(holders);
-        }
-        let bit = ShardSummary::type_bit(&request.flow_type);
-        let ready: Vec<(usize, u64)> = holders
-            .iter()
-            .filter_map(|(index, _)| {
-                let summary = &self.shards.get(*index)?.summary;
-                if !summary.has_ready_bucket(bit, request.priority) {
-                    return None;
-                }
-                let count = summary.ready.load(Ordering::Relaxed).max(1);
-                Some((*index, count))
-            })
-            .collect();
-        if ready.is_empty() {
-            std::borrow::Cow::Borrowed(holders)
-        } else {
-            std::borrow::Cow::Owned(ready)
-        }
-    }
-
-    /// The first round's shards among `holders`: those with due-indexed
-    /// Flows, weighted by them, so ready work comes before expired leases
-    /// (Elixir's limit-one preference); `holders` itself for a claim of
-    /// expired leases only, one naming partitions, or when no shard has
-    /// due-indexed Flows.
-    pub(crate) fn due_first(
-        &self,
-        request: &ClaimFlows,
-        partitions: bool,
-        holders: Vec<(usize, u64)>,
-    ) -> Vec<(usize, u64)> {
-        if partitions || request.running_only() || request.reclaim.is_none() {
-            return holders;
-        }
-        match self.due_first_ref(request, partitions, &holders) {
-            std::borrow::Cow::Borrowed(_) => holders,
-            std::borrow::Cow::Owned(ready) => ready,
-        }
-    }
-
-    /// Whether a lease on some shard holding `flow_type`'s bucket has expired
-    /// by `now`, as of the shards' last rounds.
-    pub(crate) fn any_expired_for(&self, flow_type: &[u8], now: u64) -> bool {
-        let bit = ShardSummary::type_bit(flow_type);
-        self.shards.iter().any(|shard| {
-            shard.summary.expiry.load(Ordering::Relaxed) <= now
-                && shard.summary.has_leased_bucket(bit)
-        })
-    }
-
-    /// Whether due-indexed Flows of more than one priority are held in
-    /// `flow_type`'s 64-bucket slice, as of the shards' last rounds. A claim
-    /// without a priority filter then peeks first, so it takes the highest
-    /// priority its own Flows have (audit gaps G25, G30).
-    pub(crate) fn mixed_priorities_for(&self, flow_type: &[u8]) -> bool {
-        let bit = ShardSummary::type_bit(flow_type);
-        let mut mask = 0_u8;
-        for shard in &self.shards {
-            mask |= shard.summary.ready_priority_mask_for(bit);
-            if mask.count_ones() > 1 {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Per shard, the indexed Flows the claim may take: due-indexed Flows,
-    /// plus leased ones when it reclaims, pruned by `request.flow_type`'s
-    /// 64-bucket presence masks. Shards with none are left out.
-    fn weights(&self, request: &ClaimFlows) -> Vec<(usize, u64)> {
-        let running = request.running_only();
-        let reclaim = request.reclaim.is_some();
-        let bit = ShardSummary::type_bit(&request.flow_type);
-        let mut out = Vec::with_capacity(self.shards.len());
-        for (index, shard) in self.shards.iter().enumerate() {
-            let has_ready = !running && shard.summary.has_ready_bucket(bit, request.priority);
-            let has_leased = (running || reclaim) && shard.summary.has_leased_bucket(bit);
-            if !has_ready && !has_leased {
-                continue;
-            }
-            let ready = if has_ready {
-                shard.summary.ready.load(Ordering::Relaxed).max(1)
-            } else {
-                0
-            };
-            let leased = if has_leased {
-                shard.summary.leased.load(Ordering::Relaxed).max(1)
-            } else {
-                0
-            };
-            let weight = ready.saturating_add(leased);
-            if weight > 0 {
-                out.push((index, weight));
-            }
-        }
-        out
     }
 }
 

@@ -4,6 +4,10 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use wf_application::commands::queue::ClaimFlows;
+
+use crate::supervision::shard::state::Peeked;
+
 use super::Blocking;
 
 /// Blocking deadline helper shared between unpacked, packed, and fused claims.
@@ -84,4 +88,32 @@ pub(super) fn arrive<R, T>(round: &Gather<R, T>, part: Part<T>) -> Option<(Box<R
     }
     let run = round.run.take()?;
     Some((run, std::mem::take(&mut round.parts)))
+}
+
+/// Whether a claim takes due Flows, highest priority first, before
+/// expired leases: any claim but one of expired leases only.
+pub(crate) fn prefers_due(request: &ClaimFlows) -> bool {
+    !request.running_only()
+}
+
+/// The shards whose claimable due Flows reach the highest priority any
+/// has, with how many each holds at it (audit gap G30); `None` when no
+/// shard has due Flows, and expired leases are shared by count.
+pub(super) fn top_counts(parts: &[(usize, usize, Peeked)]) -> Option<Vec<(usize, u64)>> {
+    let best = parts
+        .iter()
+        .filter_map(|(_, _, peeked)| peeked.top)
+        .map(|(priority, _)| priority)
+        .max()?;
+    Some(
+        parts
+            .iter()
+            .filter_map(|(index, _, peeked)| match peeked.top {
+                Some((priority, count)) if priority == best => {
+                    Some((*index, u64::try_from(count).ok()?))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }

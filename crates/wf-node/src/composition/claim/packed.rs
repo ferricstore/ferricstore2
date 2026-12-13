@@ -68,7 +68,8 @@ fn attempt(
     if holders.is_empty() {
         return settle(router, run);
     }
-    if run.request.priority.is_none()
+    if holders.len() > 1
+        && run.request.priority.is_none()
         && prefers_due(&run.request)
         && router.mixed_priorities_for(&run.request.flow_type)
     {
@@ -218,6 +219,20 @@ fn peek(router: &Router, run: Box<PackedRun>, wakes: Option<&mut WakeMask>) {
         Arc::clone(&run.request),
         run.partitions.clone(),
     );
+    if candidates.len() == 1
+        && let Some(&index) = candidates.first()
+    {
+        let req = Request::Peek {
+            request,
+            limit: remaining,
+            partitions,
+            done: Box::new(move |peeked| {
+                peeked_round(run, &[(index, 0, peeked)]);
+            }),
+        };
+        send_to(router, index, req, wakes);
+        return;
+    }
     let round: Gather<PackedRun, Peeked> = gather(run, candidates.len());
     let mut local_wakes = wakes.is_none().then(WakeMask::default);
     let mut target_wakes = wakes.or(local_wakes.as_mut());

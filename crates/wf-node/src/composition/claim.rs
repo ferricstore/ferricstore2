@@ -5,12 +5,13 @@
 //! (not asked yet, or filled their share) count what they could claim now; the
 //! rest of the limit is split by those counts and claimed, for at most
 //! [`MAX_ROUNDS`] claim rounds. A claim without a priority filter, while
-//! Flows of more than one priority are held, counts first and each round
-//! goes to the shards whose Flows reach the highest priority, for as many
-//! as they hold at it (audit gap G30). A blocking claim that found nothing
-//! parks in the waiter thread and starts a new attempt when woken.
+//! Flows of more than one priority are held across multiple shards, counts
+//! first and each round goes to the shards whose Flows reach the highest
+//! priority, for as many as they hold at it (audit gap G30). A blocking claim
+//! that found nothing parks in the waiter thread and starts a new attempt when
+//! woken.
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition, Reply, ServiceError};
@@ -26,11 +27,15 @@ use super::router::{Router, WakeMask, first_round_shares, peek_shares};
 mod packed;
 mod phased;
 mod round;
+mod single;
+#[cfg(test)]
+mod single_tests;
 
 pub(crate) use packed::{
     ClaimPlan, continue_packed_short, start_packed, start_packed_routed, start_packed_with_credits,
 };
-pub(crate) use round::blocking_from_ms;
+use round::{Exhausted, Gather, arrive, gather, top_counts};
+pub(crate) use round::{blocking_from_ms, prefers_due};
 
 pub(crate) fn phased_applies(router: &Router, request: &ClaimFlows) -> bool {
     phased::applies(router, request)
@@ -57,7 +62,7 @@ struct ClaimRun {
     epoch: u64,
     rounds: u8,
     /// Shards known to have nothing more for this attempt.
-    exhausted: round::Exhausted,
+    exhausted: Exhausted,
     /// Whether shards reported their next due times in this attempt.
     timed: bool,
     wait_ms: Option<u64>,
@@ -80,6 +85,14 @@ pub(crate) fn start(
         .partitions
         .as_ref()
         .map(|names| names.iter().map(|name| Partition::parse(name)).collect());
+    if request.limit > 0
+        && let Some(shard) = router.single_owner_shard(&request, partitions.as_deref())
+    {
+        return single::start_single_shard(router, request, partitions, credits, shard, reply);
+    }
+    if request.block_ms.is_none() && !router.has_holder_shard(&request, partitions.as_deref()) {
+        return reply(Ok(Vec::new()));
+    }
     let holders = router.holders(&request, partitions.as_deref());
     let shards = holders.iter().map(|(index, _)| *index);
     if let Err(error) = router.admit(shards, Class::Other) {
@@ -96,7 +109,7 @@ pub(crate) fn start(
         failure: None,
         epoch: 0,
         rounds: 0,
-        exhausted: round::Exhausted::default(),
+        exhausted: Exhausted::default(),
         timed: false,
         wait_ms: None,
         credits,
@@ -117,9 +130,10 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
     if holders.is_empty() {
         return settle(router, run);
     }
-    // With priorities to choose between, the shards say what they hold
-    // first, so the claim takes its type's highest priority (audit G30).
-    if run.request.priority.is_none()
+    // With priorities to choose between across multiple shards, the shards say
+    // what they hold first, so the claim takes its type's highest priority (G30).
+    if holders.len() > 1
+        && run.request.priority.is_none()
         && prefers_due(&run.request)
         && router.mixed_priorities_for(&run.request.flow_type)
     {
@@ -137,43 +151,30 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
     claim_round(router, run, shares);
 }
 
-/// Parts of one round; the last part continues the claim.
-struct Round<T> {
-    remaining: usize,
-    parts: Vec<Part<T>>,
-    run: Option<Box<ClaimRun>>,
-}
-
-type Gather<T> = Arc<Mutex<Round<T>>>;
-
-fn gather<T>(run: Box<ClaimRun>, parts: usize) -> Gather<T> {
-    Arc::new(Mutex::new(Round {
-        remaining: parts,
-        parts: Vec::with_capacity(parts),
-        run: Some(run),
-    }))
-}
-
-/// A shard index, the share it was asked for, and its answer.
-type Part<T> = (usize, usize, T);
-
-/// Records one part; returns the run and every part once all have arrived.
-fn arrive<T>(round: &Gather<T>, part: Part<T>) -> Option<(Box<ClaimRun>, Vec<Part<T>>)> {
-    let mut round = round.lock().unwrap_or_else(PoisonError::into_inner);
-    round.parts.push(part);
-    round.remaining = round.remaining.saturating_sub(1);
-    if round.remaining > 0 {
-        return None;
-    }
-    let run = round.run.take()?;
-    Some((run, std::mem::take(&mut round.parts)))
-}
-
 fn claim_round(router: &Router, run: Box<ClaimRun>, shares: Vec<(usize, usize)>) {
     let request = Arc::clone(&run.request);
     let partitions = run.partitions.clone();
     let credits = run.credits.clone();
-    let round: Gather<Result<Vec<ClaimedFlow>, ServiceError>> = gather(run, shares.len());
+    if shares.len() == 1
+        && let Some(&(index, limit)) = shares.first()
+    {
+        router.send(
+            index,
+            Request::Claim {
+                request,
+                limit,
+                partitions,
+                credits,
+                done: Box::new(move |result| {
+                    let mut run = run;
+                    merge_part(&mut run, index, limit, result);
+                    after_claim_round(run);
+                }),
+            },
+        );
+        return;
+    }
+    let round: Gather<ClaimRun, Result<Vec<ClaimedFlow>, ServiceError>> = gather(run, shares.len());
     let mut wakes = WakeMask::default();
     for (index, limit) in shares {
         let part = Arc::clone(&round);
@@ -196,26 +197,29 @@ fn claim_round(router: &Router, run: Box<ClaimRun>, shares: Vec<(usize, usize)>)
     router.flush_wakes(&mut wakes);
 }
 
-fn claimed(
-    mut run: Box<ClaimRun>,
-    parts: Vec<(usize, usize, Result<Vec<ClaimedFlow>, ServiceError>)>,
+fn merge_part(
+    run: &mut ClaimRun,
+    index: usize,
+    share: usize,
+    result: Result<Vec<ClaimedFlow>, ServiceError>,
 ) {
-    for (index, share, result) in parts {
-        let short = match result {
-            Ok(flows) => {
-                let short = flows.len() < share;
-                run.claimed.extend(flows);
-                short
-            }
-            Err(error) => {
-                run.failure = Some(error);
-                true
-            }
-        };
-        if short {
-            run.exhausted.mark(index);
+    let short = match result {
+        Ok(flows) => {
+            let short = flows.len() < share;
+            run.claimed.extend(flows);
+            short
         }
+        Err(error) => {
+            run.failure = Some(error);
+            true
+        }
+    };
+    if short {
+        run.exhausted.mark(index);
     }
+}
+
+fn after_claim_round(mut run: Box<ClaimRun>) {
     run.rounds = run.rounds.saturating_add(1);
     if run.claimed.len() >= run.request.limit {
         return finish(*run);
@@ -224,6 +228,16 @@ fn claimed(
         Some(router) => peek(&router, run),
         None => fail(*run, ServiceError::Unavailable),
     }
+}
+
+fn claimed(
+    mut run: Box<ClaimRun>,
+    parts: Vec<(usize, usize, Result<Vec<ClaimedFlow>, ServiceError>)>,
+) {
+    for (index, share, result) in parts {
+        merge_part(&mut run, index, share, result);
+    }
+    after_claim_round(run);
 }
 
 /// Asks the shards that may still have Flows what they could claim now. A
@@ -249,7 +263,23 @@ fn peek(router: &Router, run: Box<ClaimRun>) {
     let remaining = run.request.limit.saturating_sub(run.claimed.len());
     let request = Arc::clone(&run.request);
     let partitions = run.partitions.clone();
-    let round: Gather<Peeked> = gather(run, candidates.len());
+    if candidates.len() == 1
+        && let Some(&index) = candidates.first()
+    {
+        router.send(
+            index,
+            Request::Peek {
+                request,
+                limit: remaining,
+                partitions,
+                done: Box::new(move |peeked| {
+                    peeked_round(run, &[(index, 0, peeked)]);
+                }),
+            },
+        );
+        return;
+    }
+    let round: Gather<ClaimRun, Peeked> = gather(run, candidates.len());
     let mut wakes = WakeMask::default();
     for index in candidates {
         let part = Arc::clone(&round);
@@ -307,34 +337,6 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
     let turn = router.next_claim_turn();
     let shares = peek_shares(remaining, &counts, turn);
     claim_round(&router, run, shares);
-}
-
-/// Whether a claim takes due Flows, highest priority first, before
-/// expired leases: any claim but one of expired leases only.
-pub(crate) fn prefers_due(request: &ClaimFlows) -> bool {
-    !request.running_only()
-}
-
-/// The shards whose claimable due Flows reach the highest priority any
-/// has, with how many each holds at it (audit gap G30); `None` when no
-/// shard has due Flows, and expired leases are shared by count.
-fn top_counts(parts: &[(usize, usize, Peeked)]) -> Option<Vec<(usize, u64)>> {
-    let best = parts
-        .iter()
-        .filter_map(|(_, _, peeked)| peeked.top)
-        .map(|(priority, _)| priority)
-        .max()?;
-    Some(
-        parts
-            .iter()
-            .filter_map(|(index, _, peeked)| match peeked.top {
-                Some((priority, count)) if priority == best => {
-                    Some((*index, u64::try_from(count).ok()?))
-                }
-                _ => None,
-            })
-            .collect(),
-    )
 }
 
 /// Replies, or parks a blocking claim that found nothing.

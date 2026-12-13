@@ -169,7 +169,8 @@ fn should_precompute_shares(router: &Router, claim: &ClaimFlows, holders: &[(usi
     if holders.is_empty() || claim::phased_applies(router, claim) {
         return false;
     }
-    if claim.priority.is_none()
+    if holders.len() > 1
+        && claim.priority.is_none()
         && claim::prefers_due(claim)
         && router.mixed_priorities_for(&claim.flow_type)
     {
