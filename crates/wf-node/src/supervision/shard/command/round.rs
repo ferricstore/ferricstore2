@@ -36,11 +36,12 @@ impl RoundLog {
         self.group_prefix = prefix;
     }
 
-    /// Pre-sizes the framed raw slab when empty and pure-raw.
+    /// Tops the flat slab up for `bytes` more framed records, once and exactly: the
+    /// round's retention `Expire` may already hold the front of it.
     pub(crate) fn reserve_raw(&mut self, bytes: usize) {
-        if self.other.is_empty() && self.raw_bytes.capacity() == 0 {
-            let extra = if self.group_prefix.is_some() { 9 } else { 0 };
-            self.raw_bytes.reserve(bytes.saturating_add(extra));
+        if self.other.is_empty() {
+            self.raw_bytes
+                .reserve_exact(bytes.saturating_add(self.prefix_lead()));
         }
     }
 

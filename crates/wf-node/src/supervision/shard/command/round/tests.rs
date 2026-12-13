@@ -216,3 +216,66 @@ fn flat_and_mixed_rounds_log_identical_bytes_for_random_sequences() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn reserve_raw_tops_up_exactly_after_a_flat_expire() -> Result<(), String> {
+    let partition = Partition::parse(b"tenant");
+    // A sweep's Expire is much bigger than the record the estimate still has to fit,
+    // so doubling would overshoot the exact top-up.
+    let expire = Logged::Expire {
+        now: 9,
+        keys: (0..8)
+            .map(|n| (partition.clone(), format!("flow-{n}").into_bytes()))
+            .collect(),
+    };
+    let shape = (b"jobs".as_slice(), b"ready".as_slice(), Some(5), 2);
+    let create = |round: &mut RoundLog| {
+        round.push_create_raw(1, &partition, b"flow-9", shape, Some(b"p"));
+    };
+    // What the create adds to the slab, measured on a scratch log.
+    let mut scratch = RoundLog::default();
+    scratch.push(expire.clone());
+    let flat_len = scratch.raw_bytes.len();
+    create(&mut scratch);
+    let need = scratch.raw_bytes.len().saturating_sub(flat_len);
+
+    // The sweep's Expire is written first, then the estimate tops the slab up once.
+    let mut round = RoundLog::default();
+    round.push(expire);
+    let len = round.raw_bytes.len();
+    if need >= len {
+        return Err("the Expire must be bigger than the create".into());
+    }
+    round.reserve_raw(need);
+    if round.raw_bytes.capacity() != len.saturating_add(need) {
+        return Err(format!(
+            "capacity {} for {len} held and {need} to come",
+            round.raw_bytes.capacity()
+        ));
+    }
+    let before = round.raw_bytes.as_ptr();
+    create(&mut round);
+    if round.raw_bytes.as_ptr() != before || round.raw_bytes.len() != len.saturating_add(need) {
+        return Err("the topped-up slab was moved by the record it was sized for".into());
+    }
+
+    // A fresh grouped round still reserves its 9-byte prefix with the records.
+    let mut grouped = RoundLog::default();
+    grouped.set_group_prefix(Some(GROUP_PREFIX));
+    grouped.reserve_raw(need);
+    if grouped.raw_bytes.capacity() < need.saturating_add(GROUP_PREFIX.len()) {
+        return Err("a grouped round reserves its prefix and its records".into());
+    }
+
+    // A mixed round keeps no slab.
+    let mut mixed = RoundLog::default();
+    mixed.push(Logged::Marker {
+        snapshot: 7,
+        shard: 1,
+    });
+    mixed.reserve_raw(need);
+    if mixed.raw_bytes.capacity() != 0 {
+        return Err("a mixed round reserves no slab".into());
+    }
+    Ok(())
+}
