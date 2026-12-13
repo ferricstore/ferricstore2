@@ -243,9 +243,8 @@ where
         Request::Change(member, role) => roles::change(raft, member, role)
             .await
             .map_or_else(Response::Failed, |()| Response::Changed),
-        // The leader authorizes from its bounded quorum-ack lease (falling back
-        // to an immediate quorum heartbeat when stale); a member that does not
-        // lead refuses.
+        // The leader confirms with a quorum that it still leads; a member
+        // that does not lead refuses.
         Request::ReadIndex => raft
             .get_local_read_linearizer(super::super::reads::read_option())
             .await

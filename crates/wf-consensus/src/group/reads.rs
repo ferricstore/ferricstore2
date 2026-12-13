@@ -1,9 +1,8 @@
 //! Reads on any member (ADR-018): a member answers a read once it applied
 //! everything the leader had committed when the read arrived. The leader
-//! authorizes reads from its bounded local quorum-ack lease (with automatic
-//! quorum-heartbeat fallback when stale or expired); followers ask the leader
-//! for its read index over a kept peer link, then wait for their own applied
-//! position to reach that index. While a member knows no leader (an election
+//! first confirms with a quorum that it still leads (`ReadPolicy::ReadIndex`);
+//! followers ask the leader for its read index over a kept peer link, then
+//! wait for their own applied position to reach that index. While a member knows no leader (an election
 //! under way, or the elected leader's first heartbeat not there yet), or
 //! the one it asks does not answer or no longer leads, it asks again, as a
 //! role change does (ADR-020). Reads that arrive while an ask is under way
@@ -13,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use openraft::type_config::async_runtime::watch::WatchReceiver;
-use openraft::{LinearizerOption, Raft};
+use openraft::{LinearizerOption, Raft, ReadPolicy};
 use tokio::sync::mpsc;
 
 use super::Config;
@@ -21,17 +20,12 @@ use super::machine::Bridge;
 use super::peer::{Link, read_index};
 use super::wire::{self, Recipient};
 
-/// Maximum age of a quorum acknowledgement accepted by a local lease read:
-/// 400 ms leaves a 600 ms safety margin below `leader_lease` (`1_000 ms`, set
-/// in `member`) while absorbing normal `100 ms` heartbeat cadence without
-/// sending extra quorum heartbeats. When stale or absent, `OpenRaft`
-/// broadcasts immediate heartbeats to confirm leadership (`ReadIndex`).
-const LEASE_READ_MAX_AGE: Duration = Duration::from_millis(400);
-
-/// Returns the linearizable read option used by both leader local reads and
-/// replica `Request::ReadIndex` answers.
+/// The read option for both the leader's own reads and its answers to a
+/// replica's `Request::ReadIndex`: the leader confirms with a quorum that it
+/// still leads (`ReadPolicy::ReadIndex`). A lease read would skip that round
+/// but rests on bounded clock drift and on the leader seeing its own pauses.
 pub(super) fn read_option() -> LinearizerOption {
-    LinearizerOption::new(Some(LEASE_READ_MAX_AGE), true)
+    LinearizerOption::from(ReadPolicy::ReadIndex)
 }
 
 /// How long a read looks for a leader that gives it a read index: one

@@ -37,6 +37,23 @@ fn a_leader_sends_a_member_up_to_4096_entries_a_request() -> TestResult {
     Ok(())
 }
 
+/// Reads confirm leadership with a quorum (`ReadPolicy::ReadIndex`), not a
+/// clock lease: a lease read is only as safe as the bound on clock drift and
+/// on pauses the leader does not see (ADR-018), so it stays off until it is
+/// chosen.
+#[test]
+fn reads_confirm_leadership_with_a_quorum_not_a_lease() -> TestResult {
+    assert_ne!(raft_config(1_000)?.enable_local_lease_read, Some(true));
+    assert_eq!(
+        format!("{:?}", super::super::reads::read_option()),
+        format!(
+            "{:?}",
+            openraft::LinearizerOption::from(openraft::ReadPolicy::ReadIndex)
+        ),
+    );
+    Ok(())
+}
+
 /// A stopped member's log and snapshot store take no more changes, so its
 /// work still running (a vote waiting on its disk) changes nothing more
 /// there for whatever opens them next.
