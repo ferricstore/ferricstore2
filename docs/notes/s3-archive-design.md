@@ -12,7 +12,7 @@ and are marked as such.
 ## 1. Today
 
 - **When a Flow finishes,** its whole image goes to a cold file and
-  memory keeps a 64-byte stub plus index entries, about 300 bytes in all
+  memory keeps a 56-byte stub plus index entries, about 300 bytes in all
   (ADR-016, ADR-026).
   - Checked: one cold writer thread serves every shard, and files are
     keyed by removal hour only, rolling at 64 MiB

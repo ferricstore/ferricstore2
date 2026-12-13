@@ -5,15 +5,16 @@
 //! fallback on unreadable cold files.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use wf_application::commands::flow::info::{Scope, StateFilter};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::Partition;
-use wf_storage::cold::ColdStore;
+use wf_storage::cold::{ColdStore, Location};
 
 use super::super::super::super::image;
-use super::super::super::ShardState;
+use super::super::super::{Key, ShardState};
 use super::super::rebuild::REBUILD_BATCH;
 use super::differential::{self, RETENTION_MS, cold_flows, compare_at, write_flows};
 use super::{
@@ -68,6 +69,32 @@ fn restore_from_snapshot(
         }
     }
     Ok(fresh)
+}
+
+/// A stub keeps its file and offset in 32 bits (ADR-026): every Flow a
+/// restart restores names the exact place the live shard had.
+#[test]
+fn a_stub_survives_a_restart_with_its_exact_location() -> TestResult {
+    let mut live = differential::start(false)?;
+    live.list_stubs();
+    add_unindexed_plain(&mut live)?;
+    live.cool();
+    live.settle_cold(SETTLE);
+    assert!(cold_flows(&live) >= 14);
+
+    let store = Arc::clone(&live.cold.store);
+    let restored = restore_from_snapshot(&mut live, store, 2_500)?;
+    let places = |shard: &ShardState| -> HashMap<Key, Location> {
+        shard
+            .records
+            .stubs()
+            .map(|(key, stub)| (key.clone(), stub.location()))
+            .collect()
+    };
+    let (before, after) = (places(&live), places(&restored));
+    assert!(before.len() >= 14);
+    assert_eq!(before, after);
+    Ok(())
 }
 
 #[test]

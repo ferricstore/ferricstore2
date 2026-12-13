@@ -121,7 +121,7 @@ impl ShardState {
             Slot::Cold(stub) => {
                 self.unindex_stub(&stored, &stub);
                 self.unlisted(&stub);
-                add_release(releases, stub.file);
+                add_release(releases, stub.file());
                 false
             }
             Slot::Warm(entry, stub) => {
@@ -130,7 +130,7 @@ impl ShardState {
                 self.unschedule_deadline(&entry);
                 self.expiries.remove(&(stub.removal, stub.sequence));
                 self.unlisted(&stub);
-                add_release(releases, stub.file);
+                add_release(releases, stub.file());
                 false
             }
             Slot::Hot(entry) => {

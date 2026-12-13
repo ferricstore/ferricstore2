@@ -124,13 +124,14 @@ fn a_flow_loaded_for_a_round_sits_beside_its_stub() {
 }
 
 /// A Flow on disk costs one bucket of the map of stubs, its key and its
-/// stub: 72 bytes (ADR-026).
+/// stub: 64 bytes (ADR-026).
 #[test]
-fn a_flow_on_disk_takes_a_bucket_of_72_bytes() {
+fn a_flow_on_disk_takes_a_bucket_of_64_bytes() {
     let table: Table = Records::<Entry, Stub>::default();
     assert_eq!(table.len(), 0);
+    assert!(size_of::<Stub>() <= 56, "{}", size_of::<Stub>());
     assert!(
-        size_of::<(Key, Stub)>() <= 72,
+        size_of::<(Key, Stub)>() <= 64,
         "{}",
         size_of::<(Key, Stub)>()
     );

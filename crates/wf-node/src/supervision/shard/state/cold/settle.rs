@@ -83,16 +83,17 @@ fn encode_framed_image_into(
     Some(len)
 }
 
-/// A stub from already-interned `(flow_type, state)` ids.
+/// A stub from already-interned `(flow_type, state)` ids; none when the
+/// file or offset of `loc` does not fit the stub's 32 bits (ADR-026).
 pub(super) fn stub_with_ids(
     loc: Location,
     (flow_type, state): (u32, u32),
     (updated_at, sequence, priority, removal): (u64, u64, u8, u64),
     (history, values): (u64, u64),
-) -> Stub {
-    Stub {
-        file: loc.file,
-        offset: loc.offset,
+) -> Option<Stub> {
+    Some(Stub {
+        file: u32::try_from(loc.file).ok()?,
+        offset: u32::try_from(loc.offset).ok()?,
         length: loc.length,
         flow_type,
         state,
@@ -103,7 +104,7 @@ pub(super) fn stub_with_ids(
         history: u32::try_from(history).unwrap_or(u32::MAX),
         values: u32::try_from(values).unwrap_or(u32::MAX),
         listed: false,
-    }
+    })
 }
 
 /// A finished Flow's packed metadata: `(removal_hour, image_len)`, version,
@@ -126,19 +127,20 @@ fn make_stub(
     let matches = entry.record.version() == version
         && super::super::retention::removal_slot_of(retention_ms, entry).map(|(until, _)| until)
             == Some(removal);
-    matches.then(|| {
-        stub_with_ids(
-            location,
-            (entry.type_id, entry.state_id),
-            (
-                entry.record.updated_at().get(),
-                entry.sequence,
-                entry.priority,
-                removal,
-            ),
-            (u64::from(entry.history.len()), u64::from(values(entry))),
-        )
-    })
+    if !matches {
+        return None;
+    }
+    stub_with_ids(
+        location,
+        (entry.type_id, entry.state_id),
+        (
+            entry.record.updated_at().get(),
+            entry.sequence,
+            entry.priority,
+            removal,
+        ),
+        (u64::from(entry.history.len()), u64::from(values(entry))),
+    )
 }
 
 impl ShardState {

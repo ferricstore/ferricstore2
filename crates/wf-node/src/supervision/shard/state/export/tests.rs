@@ -5,10 +5,11 @@ mod suite {
     use std::time::Duration;
 
     use wf_application::commands::queue::Partition;
-    use wf_storage::cold::{ColdQueue, ColdStore};
+    use wf_storage::cold::{ColdQueue, ColdStore, Location};
 
     use super::super::{Exported, Part, ShardState};
     use crate::supervision::shard::command::Logged;
+    use crate::supervision::shard::image::StubImage;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -83,6 +84,66 @@ mod suite {
             .ok_or("install_from")?;
         assert_eq!(restored.ready, live.ready);
         assert_eq!(restored.records.in_memory().count(), 350);
+        Ok(())
+    }
+
+    fn stub_image(file: u64, offset: u64) -> StubImage {
+        StubImage {
+            partition: Partition::Auto(3),
+            id: b"edge".to_vec(),
+            location: Location {
+                file,
+                offset,
+                length: 40,
+            },
+            flow_type: b"jobs".to_vec(),
+            state: b"completed".to_vec(),
+            updated_at: 5,
+            priority: 0,
+            removal: 100,
+            history: 2,
+            values: 1,
+        }
+    }
+
+    /// A stub keeps its file and offset in 32 bits (ADR-026); a location
+    /// beyond them is refused, never cut, and leaves nothing behind.
+    #[test]
+    fn a_location_past_u32_leaves_the_flow_in_memory() -> Result<(), Box<dyn std::error::Error>> {
+        let max = u64::from(u32::MAX);
+        let past = max.saturating_add(1);
+        let mut state = shard()?;
+        for (file, offset) in [(past, 0), (0, past), (past, past), (u64::MAX, u64::MAX)] {
+            assert!(state.restore_stub(stub_image(file, offset)).is_none());
+            assert_eq!(state.records.len(), 0);
+            assert_eq!(state.expiries.len(), 0);
+            assert!(state.cold_store().held().is_empty());
+            let location = Location {
+                file,
+                offset,
+                length: 40,
+            };
+            let named = (&b"jobs"[..], &b"completed"[..]);
+            assert!(
+                state
+                    .stub(location, named, (5, 9, 0, 100), (2, 1))
+                    .is_none()
+            );
+        }
+        let edge = Location {
+            file: max,
+            offset: max,
+            length: 40,
+        };
+        let stub = state
+            .stub(edge, (b"jobs", b"completed"), (5, 9, 0, 100), (2, 1))
+            .ok_or("an edge location fits")?;
+        assert_eq!((stub.location(), stub.file()), (edge, max));
+        assert!(state.restore_stub(stub_image(max, max)).is_some());
+        let restored: Vec<Location> = state.records.stubs().map(|(_, s)| s.location()).collect();
+        assert_eq!(restored, vec![edge]);
+        assert_eq!(state.expiries.len(), 1);
+        assert!(state.cold_store().held().contains(&max));
         Ok(())
     }
 

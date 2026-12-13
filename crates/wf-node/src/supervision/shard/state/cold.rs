@@ -52,13 +52,17 @@ pub(super) enum Slot {
     Cold(Stub),
 }
 
-/// What a finished Flow keeps in memory, in 64 bytes (ADR-026).
+/// What a finished Flow keeps in memory, in 56 bytes (ADR-026).
 #[derive(Clone, Debug)]
 pub(super) struct Stub {
     /// Where its image is ([`Location`]), field by field so the stub
-    /// packs them with its other fields.
-    pub(super) file: u64,
-    pub(super) offset: u64,
+    /// packs them with its other fields. File and offset take 32 bits,
+    /// which the cold writer keeps (a file is closed once past its cap and
+    /// its ids count up from the largest one on disk plus one);
+    /// [`settle::stub_with_ids`] refuses a
+    /// location beyond them rather than cut it.
+    file: u32,
+    offset: u32,
     pub(super) length: u32,
     /// Its type and state names by number ([`names::Names`]).
     pub(super) flow_type: u32,
@@ -76,11 +80,16 @@ pub(super) struct Stub {
 }
 
 impl Stub {
+    /// The cold file its image is in.
+    pub(super) fn file(&self) -> u64 {
+        u64::from(self.file)
+    }
+
     /// Where its image is.
-    pub(super) const fn location(&self) -> Location {
+    pub(super) fn location(&self) -> Location {
         Location {
-            file: self.file,
-            offset: self.offset,
+            file: u64::from(self.file),
+            offset: u64::from(self.offset),
             length: self.length,
         }
     }
@@ -340,7 +349,7 @@ impl ShardState {
     fn forget(&mut self, stub: &Stub) {
         self.unlisted(stub);
         // A failed delete leaves the file for the next restart's sweep.
-        drop(self.cold.store.release(stub.file, 1));
+        drop(self.cold.store.release(stub.file(), 1));
     }
 
     pub(super) fn unindex_stub(&mut self, key: &Key, stub: &Stub) {
@@ -360,7 +369,7 @@ impl ShardState {
     }
 
     /// A stub with its type and state names numbered; none once every
-    /// number is taken.
+    /// number is taken, or the location does not fit 32 bits.
     pub(super) fn stub(
         &mut self,
         location: Location,
@@ -369,7 +378,7 @@ impl ShardState {
         counts: (u64, u64),
     ) -> Option<Stub> {
         let ids = (self.names.id(flow_type)?, self.names.id(state)?);
-        Some(settle::stub_with_ids(location, ids, fields, counts))
+        settle::stub_with_ids(location, ids, fields, counts)
     }
 
     pub(super) fn cold_store(&self) -> &ColdStore {
@@ -378,6 +387,6 @@ impl ShardState {
 
     /// The cold files this shard's stubs name.
     pub(crate) fn cold_files(&self) -> HashSet<u64> {
-        self.records.stubs().map(|(_, stub)| stub.file).collect()
+        self.records.stubs().map(|(_, stub)| stub.file()).collect()
     }
 }

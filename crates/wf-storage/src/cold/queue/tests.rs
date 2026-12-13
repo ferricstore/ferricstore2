@@ -178,3 +178,42 @@ fn a_failed_sync_retires_the_file() -> TestResult {
     assert!(rig.reads(first, b"first image"), "{first:?}");
     Ok(())
 }
+
+/// A shard keeps a stub's file and offset in 32 bits (ADR-026), which is
+/// lossless only while every framed record starts below the file cap: a
+/// writer past it is retired before the next record, and a run stops once
+/// it reaches the cap. Losing this stops cold demotion without an error.
+#[test]
+fn every_framed_location_starts_below_the_file_cap() -> TestResult {
+    assert!(u32::try_from(MAX_FILE_BYTES).is_ok());
+    let cap = 64;
+    let mut rig = Rig::new("cap", cap)?;
+    let (small, big) = ([1_u8; 20], [2_u8; 100]);
+    let first: Vec<&[u8]> = (0..12).map(|_| small.as_slice()).collect();
+    let second: Vec<&[u8]> = vec![&small, &big, &small, &small, &small, &small];
+    let mut places: Vec<Location> = Vec::new();
+    for answers in [rig.round(&[&first]), rig.round(&[&second, &first])] {
+        for answer in &answers {
+            places.extend(
+                answer
+                    .as_ref()
+                    .map_err(|error| format!("{error:?}"))?
+                    .iter(),
+            );
+        }
+    }
+    assert_eq!(places.len(), 12 + 6 + 12);
+    assert!(places.iter().all(|place| place.offset < cap), "{places:?}");
+    // A file passes the cap only through its last record.
+    for place in &places {
+        let end = place.offset + 8 + u64::from(place.length);
+        let ends_past = end > cap;
+        let last = places
+            .iter()
+            .filter(|other| other.file == place.file)
+            .all(|other| other.offset <= place.offset);
+        assert!(!ends_past || last, "{place:?}");
+    }
+    assert!(places.iter().any(|place| place.offset > 0));
+    Ok(())
+}

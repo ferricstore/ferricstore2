@@ -75,7 +75,8 @@ to 63 entries); the sweep is not on a command's path.
 The key (128 bytes) is now the largest cost of a Flow on disk. One
 allocation holding partition and id with a thin pointer would save about
 48 bytes and an allocation a Flow, but needs `unsafe` or a new crate and
-changes how every index looks a Flow up; it is left for later.
+changes how every index looks a Flow up; it is left for later (the 13 Dec
+addendum records what a safe inline buffer would buy).
 
 ## Not taken: catalog members told apart by entry sequence (3 Dec)
 
@@ -86,3 +87,41 @@ level (leader 11.3 against 11.2 ms per 1k Flows, followers 7.3 each way)
 and RSS 90 to 110 MB higher: the catalog's cost is reaching the B-trees'
 nodes, about the same in both builds, not comparing keys. Members stay
 16 bytes (review log, 3 Dec).
+
+## Addendum: stub in 56 bytes (13 Dec 2026, wave 12C)
+
+A stub's file and offset are now 32 bits each (`cold::Stub`, private
+fields read through `file()` and `location()`), so the stub is 56 bytes
+and a bucket of the map of stubs 64 bytes, from 64 and 72. At the load of
+about 0.59 that is 13 bytes a finished Flow, a step function: buckets
+are powers of two, so the saving at a given Flow count depends on where
+the map sits in its doubling (not yet measured; measure several counts).
+
+- **Why 32 bits lose nothing.** A cold file rolls at `MAX_FILE_BYTES`
+  (64 MiB) and a record's offset is where the previous record ended: the
+  writer closes a file at or past the cap before each append run, and
+  a run stops once it reaches the cap, so every record starts below
+  the cap and a file only passes it through its last record. File ids are
+  a counter from the largest existing id plus one. Only `Framed` batches
+  give a stub its location (kept versions and placed values never do).
+  `wf-storage` pins this in `every_framed_location_starts_below_the_file_cap`;
+  losing it would stop cold demotion, so the test is the tripwire.
+- **A location that does not fit is refused, never cut.** `stub_with_ids`
+  returns `None`. At a snapshot restore that is the existing
+  `SnapshotImage` error. When a Flow finishes it is the same path as an
+  image that changed since it was encoded: the Flow stays in memory and
+  its file reference is released. That failure is silent, so a writer
+  that ever appended past 4 GiB would stop demotion with no error and
+  memory would grow; no release writes such a location.
+- **Not taken: ids inline in the key.** The key is still two allocations
+  and 128 to 160 bytes. A safe inline buffer exists
+  (`wf_domain::value::InlineBytes`), but the pipeline's real ids are 65
+  to 68 bytes (`vireale:<type>:<uuid>:<attempt>`, `llm:<64 hex>`), and a
+  fixed size of 38 would spill all of them and make the shared header 16
+  bytes larger. A size of about 70 would save 32 bytes on 57 to 68 byte
+  ids and cost 48 on longer ones; it needs an id-length histogram and a
+  Linux and macOS A/B first.
+- **Not taken: a 48-byte stub.** It needs `history` and `values` as 16
+  bits (the counts must stay exact for cleanup), the type and state
+  numbers as 16 bits (the bound "none once every number is taken"), or
+  48-bit times (exact millis go to 2^53).
