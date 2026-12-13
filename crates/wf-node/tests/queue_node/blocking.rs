@@ -80,10 +80,15 @@ fn a_blocking_claim_returns_nothing_at_its_deadline() -> TestResult {
     Ok(())
 }
 
+/// The Flow falls due 400 ms after `scheduled`; the claim must not take it
+/// sooner. Measured from before the create: a synced create can take a
+/// few hundred milliseconds on a loaded machine, and the claim then
+/// rightly waits less once it starts.
 #[test]
 fn a_blocking_claim_wakes_when_a_scheduled_flow_falls_due() -> TestResult {
     let directory = directory("block-due")?;
     let node = open(&directory, 4)?;
+    let scheduled = Instant::now();
     let request = CreateFlows {
         flow_type: b"jobs".to_vec(),
         state: b"queued".to_vec(),
@@ -95,8 +100,12 @@ fn a_blocking_claim_wakes_when_a_scheduled_flow_falls_due() -> TestResult {
     let started = Instant::now();
     let (result, at) = start(&node, blocking(1, 10_000)).recv_timeout(PATIENCE)?;
     assert_eq!(ids(&result?), vec![b"soon".as_slice()]);
+    let since_scheduled = at.duration_since(scheduled);
+    assert!(
+        since_scheduled >= Duration::from_millis(390),
+        "{since_scheduled:?}"
+    );
     let waited = at.duration_since(started);
-    assert!(waited >= Duration::from_millis(300), "{waited:?}");
     assert!(waited < Duration::from_secs(3), "{waited:?}");
     drop(node);
     std::fs::remove_dir_all(directory)?;
