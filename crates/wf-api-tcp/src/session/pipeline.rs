@@ -13,7 +13,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::keys;
 use wf_application::commands::flow::get::GetFlow;
-use wf_application::commands::flow::{self, EncodedGetReply, FlowCommand, Term, claim};
+use wf_application::commands::flow::query::Query;
+use wf_application::commands::flow::query::fql::{Mode, Source};
+use wf_application::commands::flow::{
+    self, EncodedGetReply, EncodedQueryReply, FlowCommand, Term, claim,
+};
 use wf_application::commands::queue::{Reply, ServiceError};
 
 use crate::codec::decode_term_exact;
@@ -32,6 +36,7 @@ type Outcome = Result<PipelineValue, ServiceError>;
 struct PipelineBatches {
     flows: Vec<(FlowCommand, Reply<Term>)>,
     gets: Vec<(GetFlow, EncodedGetReply)>,
+    queries: Vec<(Box<Query>, bool, EncodedQueryReply)>,
 }
 
 impl PipelineBatches {
@@ -39,6 +44,7 @@ impl PipelineBatches {
         Self {
             flows: Vec::with_capacity(cap),
             gets: Vec::new(),
+            queries: Vec::new(),
         }
     }
 
@@ -58,9 +64,22 @@ impl PipelineBatches {
         }
     }
 
+    fn flush_queries(&mut self, context: &Context) {
+        if !self.queries.is_empty() {
+            context
+                .service
+                .query_encoded_batch(std::mem::take(&mut self.queries));
+        }
+    }
+
+    fn flush_reads(&mut self, context: &Context) {
+        self.flush_gets(context);
+        self.flush_queries(context);
+    }
+
     fn flush_all(&mut self, context: &Context) {
         self.flush_flows(context);
-        self.flush_gets(context);
+        self.flush_reads(context);
     }
 }
 
@@ -230,8 +249,24 @@ fn dispatch_item(
                     }),
                 ));
             }
+            Ok(FlowCommand::Query(query))
+                if query.mode == Mode::Execute && query.source == Source::Runs =>
+            {
+                // Flush pending writes before queueing zero-`Term` queries so
+                // `[FLOW.CREATE, FLOW.QUERY]` stays strictly FIFO.
+                batches.flush_flows(context);
+                let part = Arc::clone(pending);
+                batches.queries.push((
+                    query,
+                    false,
+                    Box::new(move |result| {
+                        let outcome = result.map(|encoded| PipelineValue::Encoded(encoded.bytes));
+                        settle(&part, position, outcome);
+                    }),
+                ));
+            }
             Ok(parsed) => {
-                batches.flush_gets(context);
+                batches.flush_reads(context);
                 let part = Arc::clone(pending);
                 batches.flows.push((
                     parsed,

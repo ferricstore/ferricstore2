@@ -75,18 +75,37 @@ impl FrameBuf {
     }
 
     pub(in super::super) fn peek_complete_buffered(&self) -> Option<Result<(Header, usize), ()>> {
-        if self.available() < HEADER_LEN {
+        self.peek_complete_at(self.pos)
+    }
+
+    /// Peeks the complete frame immediately following an unreleased `body`
+    /// slice so coalesced dispatch only activates when a compatible follower is
+    /// already sitting in the read buffer.
+    pub(in super::super) fn peek_complete_after(
+        &self,
+        body: &BodyRef,
+    ) -> Option<Result<(Header, usize), ()>> {
+        let offset = match *body {
+            BodyRef::Buffered { end, .. } => end,
+            BodyRef::Scratch { .. } => self.pos,
+        };
+        self.peek_complete_at(offset)
+    }
+
+    fn peek_complete_at(&self, offset: usize) -> Option<Result<(Header, usize), ()>> {
+        let avail = self.end.saturating_sub(offset);
+        if avail < HEADER_LEN {
             return None;
         }
-        let header_end = self.pos.saturating_add(HEADER_LEN);
-        let bytes: [u8; HEADER_LEN] = self.buf.get(self.pos..header_end)?.try_into().ok()?;
+        let header_end = offset.saturating_add(HEADER_LEN);
+        let bytes: [u8; HEADER_LEN] = self.buf.get(offset..header_end)?.try_into().ok()?;
         let Ok(header) = Header::parse_request(bytes) else {
             return Some(Err(()));
         };
         let Ok(length) = usize::try_from(header.body_len) else {
             return Some(Err(()));
         };
-        if self.available().saturating_sub(HEADER_LEN) < length {
+        if avail.saturating_sub(HEADER_LEN) < length {
             return None;
         }
         Some(Ok((header, length)))

@@ -22,9 +22,8 @@ use wf_application::commands::queue::{BatchOp, ServiceError};
 use crate::frame::Header;
 
 use super::super::budget::{ConnBudget, Permits};
-use super::super::dispatch::{self, Context, Negotiated};
-use super::super::generic;
-use super::coalesce::{dispatch_coalesced_burst, dispatch_coalesced_gets};
+use super::super::dispatch::{Context, Negotiated};
+use super::coalesce::try_dispatch_coalesced;
 use super::reader::{BodyRef, FrameBuf};
 use super::{FrameAction, Orders, Outgoing, ReplyTo, dispatch_frame, wait_closed};
 
@@ -176,27 +175,16 @@ impl<S: DuplexStream> DuplexConn<S> {
             order: self.orders.next(header.lane),
             permits,
         };
-        if dispatch::is_batchable_write(&header) && self.frames.peek_complete_buffered().is_some() {
-            dispatch_coalesced_burst(
-                &mut self.context,
-                self.negotiated,
-                &mut self.frames,
-                (&self.budget, outgoing, &mut self.orders),
-                (header, body_ref, reply),
-                &mut self.batch_ops,
-            );
+        let Some((header, body_ref, reply)) = try_dispatch_coalesced(
+            &mut self.context,
+            &mut self.negotiated,
+            &mut self.frames,
+            (&self.budget, outgoing, &mut self.orders),
+            (header, body_ref, reply),
+            &mut self.batch_ops,
+        ) else {
             return ReadOutcome::Progress;
-        }
-        if generic::is_coalesceable_get(&header) && self.frames.peek_complete_buffered().is_some() {
-            dispatch_coalesced_gets(
-                &mut self.context,
-                &mut self.negotiated,
-                &mut self.frames,
-                (&self.budget, outgoing, &mut self.orders),
-                (header, body_ref, reply),
-            );
-            return ReadOutcome::Progress;
-        }
+        };
         match dispatch_frame(
             &mut self.context,
             &mut self.negotiated,

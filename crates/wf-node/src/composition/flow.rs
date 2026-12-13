@@ -34,7 +34,7 @@ impl FlowService for QueueNode {
             return reply(Err(ServiceError::Unavailable));
         };
         let mut wakes = WakeMask::default();
-        self.dispatch_one(router, command, reply, &mut wakes);
+        self.dispatch_one(router, command, reply, &mut wakes, None);
         router.flush_wakes(&mut wakes);
     }
 
@@ -49,9 +49,18 @@ impl FlowService for QueueNode {
             return;
         };
         let mut wakes = WakeMask::default();
-        for (command, reply) in commands {
-            self.dispatch_one(router, command, reply, &mut wakes);
+        if commands.len() == 1 {
+            for (command, reply) in commands {
+                self.dispatch_one(router, command, reply, &mut wakes, None);
+            }
+            router.flush_wakes(&mut wakes);
+            return;
         }
+        let mut buckets = reads::ShardBuckets::new(router.shards.len());
+        for (command, reply) in commands {
+            self.dispatch_one(router, command, reply, &mut wakes, Some(&mut buckets));
+        }
+        buckets.flush(router, &mut wakes);
         router.flush_wakes(&mut wakes);
     }
 
@@ -108,11 +117,47 @@ impl FlowService for QueueNode {
             Err(error) => reply(Err(error)),
         }));
     }
+
+    fn query_encoded_batch(&self, queries: Vec<(Box<Query>, bool, EncodedQueryReply)>) {
+        if queries.is_empty() {
+            return;
+        }
+        let Some(router) = self.router.as_ref() else {
+            return fail_queries(queries, &ServiceError::Unavailable);
+        };
+        if router.reader.get().is_none() {
+            return match router.serving() {
+                Ok(()) => reads::query_encoded_batch(router, queries),
+                Err(error) => fail_queries(queries, &error),
+            };
+        }
+        let reading = Arc::clone(router);
+        router.when_readable(Box::new(move |readable| match readable {
+            Ok(()) => reads::query_encoded_batch(&reading, queries),
+            Err(error) => fail_queries(queries, &error),
+        }));
+    }
 }
 
 fn fail_gets(gets: Vec<(GetFlow, EncodedGetReply)>, error: &ServiceError) {
     for (_, reply) in gets {
         reply(Err(error.clone()));
+    }
+}
+
+fn fail_queries(queries: Vec<(Box<Query>, bool, EncodedQueryReply)>, error: &ServiceError) {
+    for (_, _, reply) in queries {
+        reply(Err(error.clone()));
+    }
+}
+
+fn flush_buckets(
+    buckets: &mut Option<&mut reads::ShardBuckets>,
+    router: &Router,
+    wakes: &mut WakeMask,
+) {
+    if let Some(buckets) = buckets.as_deref_mut() {
+        buckets.flush(router, wakes);
     }
 }
 
@@ -123,17 +168,19 @@ impl QueueNode {
         command: FlowCommand,
         reply: Reply<Term>,
         wakes: &mut WakeMask,
+        mut buckets: Option<&mut reads::ShardBuckets>,
     ) {
         if command.reads_only() {
             if router.reader.get().is_none() {
                 return match router.serving() {
-                    Ok(()) => reads::read(router, command, reply, Some(wakes)),
+                    Ok(()) => reads::read(router, command, reply, Some(wakes), buckets),
                     Err(error) => reply(Err(error)),
                 };
             }
+            flush_buckets(&mut buckets, router, wakes);
             let reading = Arc::clone(router);
             return router.when_readable(Box::new(move |readable| match readable {
-                Ok(()) => reads::read(&reading, command, reply, None),
+                Ok(()) => reads::read(&reading, command, reply, None, None),
                 Err(error) => reply(Err(error)),
             }));
         }
@@ -141,21 +188,40 @@ impl QueueNode {
             return reply(Err(error));
         }
         let command = match command {
-            FlowCommand::Many(batch) => return batch::batch_mutation(router, *batch, reply, wakes),
+            FlowCommand::Many(batch) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return batch::batch_mutation(router, *batch, reply, wakes);
+            }
             FlowCommand::CreateMany(batch) => {
+                flush_buckets(&mut buckets, router, wakes);
                 return batch::batch_create(router, *batch, reply, wakes);
             }
-            FlowCommand::RunSteps(spec) => return batch::run_steps(router, *spec, reply, wakes),
-            FlowCommand::PolicySet(set) => return policy::set(router, set, reply),
-            FlowCommand::Fork(command) => return fork::run(router, *command, reply),
-            FlowCommand::RetentionCleanup(request) => return cleanup::run(router, &request, reply),
+            FlowCommand::RunSteps(spec) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return batch::run_steps(router, *spec, reply, wakes);
+            }
+            FlowCommand::PolicySet(set) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return policy::set(router, set, reply);
+            }
+            FlowCommand::Fork(command) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return fork::run(router, *command, reply);
+            }
+            FlowCommand::RetentionCleanup(request) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return cleanup::run(router, &request, reply);
+            }
             FlowCommand::Governance(mut command) => {
                 if let Err(error) = command.admit(router.shards.len()) {
                     return reply(Err(error));
                 }
                 FlowCommand::Governance(command)
             }
-            FlowCommand::Schedule(command) => return self.schedule(router, *command, reply),
+            FlowCommand::Schedule(command) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return self.schedule(router, *command, reply);
+            }
             FlowCommand::SpawnChildren(spawn) => {
                 // A spawn is decided on the parent's shard, so its children
                 // share the parent's slot: then they stay together under
@@ -179,22 +245,29 @@ impl QueueNode {
                 let partition = Partition::for_new_flow(&id, put.partition_key.as_deref());
                 put.shared_ref = Some(keys::value_ref(&partition, 's', &id, 1));
                 let index = router.route(&partition);
-                if let Err(error) = router.admit([index], Class::Other) {
+                let pending = buckets.as_deref().map_or(0, |b| b.pending_weight(index));
+                if let Err(error) = router.admit_shard_with_pending(index, pending, Class::Other) {
                     return reply(Err(error));
                 }
-                return router.send_deferred(
-                    index,
-                    Request::Flow {
-                        command: Box::new(FlowCommand::ValuePut(put)),
-                        partition,
-                        done: reply,
-                    },
-                    wakes,
-                );
+                let request = Request::Flow {
+                    command: Box::new(FlowCommand::ValuePut(put)),
+                    partition,
+                    done: reply,
+                };
+                if let Some(buckets) = buckets {
+                    buckets.push(index, request);
+                } else {
+                    router.send_deferred(index, request, wakes);
+                }
+                return;
             }
             command => command,
         };
-        single_deferred(router, command, reply, wakes);
+        if let Some(buckets) = buckets {
+            single_bucketed(router, command, reply, buckets);
+        } else {
+            single_deferred(router, command, reply, wakes);
+        }
     }
 
     /// Queues a schedule command for the schedule thread (ADR-014 step 13).
@@ -248,6 +321,34 @@ pub(super) fn single_deferred(
             done: reply,
         },
         wakes,
+    );
+}
+
+/// A command for one Flow, queued into `buckets` so same-shard items in a
+/// pipelined burst share one `ShardInbox` lock.
+pub(super) fn single_bucketed(
+    router: &Router,
+    command: FlowCommand,
+    reply: Reply<Term>,
+    buckets: &mut reads::ShardBuckets,
+) {
+    let Some((id, explicit)) = command.target() else {
+        return reply(Err(ServiceError::Unavailable));
+    };
+    let partition = Partition::for_new_flow(id, explicit);
+    let index = router.route(&partition);
+    if let Err(error) =
+        router.admit_shard_with_pending(index, buckets.pending_weight(index), Class::of(&command))
+    {
+        return reply(Err(error));
+    }
+    buckets.push(
+        index,
+        Request::Flow {
+            command: Box::new(command),
+            partition,
+            done: reply,
+        },
     );
 }
 

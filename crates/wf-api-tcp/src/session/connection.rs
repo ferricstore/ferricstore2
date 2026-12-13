@@ -40,8 +40,6 @@ use super::budget::ConnBudget;
 #[cfg(test)]
 use super::budget::Permits;
 use super::dispatch::{self, Context, Negotiated, Next};
-#[cfg(test)]
-use super::generic;
 
 mod coalesce;
 mod reader;
@@ -52,7 +50,7 @@ mod tls;
 mod writer;
 
 #[cfg(test)]
-use coalesce::{dispatch_coalesced_burst, dispatch_coalesced_gets};
+use coalesce::try_dispatch_coalesced;
 use reader::FrameBuf;
 #[cfg(test)]
 use reader::FrameReader;
@@ -65,8 +63,10 @@ use writer::write_loop;
 const BODY_CHUNK: usize = 64 * 1024;
 /// Most consecutive buffered write-batch frames coalesced into one shard wake.
 const MAX_COALESCED_FRAMES: usize = 16;
-/// Most consecutive buffered `FLOW.GET` frames coalesced into one shard wake.
+/// Most consecutive buffered `FLOW.GET` / `FLOW.QUERY` frames coalesced into one shard wake.
 const MAX_COALESCED_GETS: usize = 32;
+/// Most consecutive buffered plain typed-map `Flow` frames coalesced into one `execute_batch`.
+const MAX_COALESCED_FLOWS: usize = 32;
 /// How often a connection waiting for its next frame checks that its
 /// session still holds (ADR-030): a session whose user's credentials
 /// changed, or whose user was removed, closes within this, idle or with a
@@ -304,27 +304,16 @@ pub(super) async fn run<R, W>(
             order: orders.next(header.lane),
             permits,
         };
-        if dispatch::is_batchable_write(&header) && frames.peek_complete_buffered().is_some() {
-            dispatch_coalesced_burst(
-                &mut context,
-                negotiated,
-                frames.buf_mut(),
-                (&budget, &outgoing, &mut orders),
-                (header, body_ref, reply),
-                &mut batch_ops,
-            );
+        let Some((header, body_ref, reply)) = try_dispatch_coalesced(
+            &mut context,
+            &mut negotiated,
+            frames.buf_mut(),
+            (&budget, &outgoing, &mut orders),
+            (header, body_ref, reply),
+            &mut batch_ops,
+        ) else {
             continue;
-        }
-        if generic::is_coalesceable_get(&header) && frames.peek_complete_buffered().is_some() {
-            dispatch_coalesced_gets(
-                &mut context,
-                &mut negotiated,
-                frames.buf_mut(),
-                (&budget, &outgoing, &mut orders),
-                (header, body_ref, reply),
-            );
-            continue;
-        }
+        };
         let (credentials, reply) = match dispatch_frame(
             &mut context,
             &mut negotiated,

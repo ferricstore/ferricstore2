@@ -79,6 +79,36 @@ impl Router {
             Ok(())
         }
     }
+
+    /// Refuses a single-shard request when the shard's backlog plus `pending`
+    /// already queued in the caller's batch has reached its class's limit.
+    ///
+    /// # Errors
+    /// [`ServiceError::Busy`].
+    pub(crate) fn admit_shard_with_pending(
+        &self,
+        index: usize,
+        pending: usize,
+        class: Class,
+    ) -> Result<(), ServiceError> {
+        let limit = match class {
+            Class::New => self.admission.new_work,
+            Class::Other => self.admission.other,
+        };
+        let full = self.shards.get(index).is_some_and(|shard| {
+            shard
+                .summary
+                .backlog
+                .load(Ordering::Relaxed)
+                .saturating_add(pending)
+                >= limit
+        });
+        if full {
+            Err(ServiceError::Busy)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The shards a per-shard grouping sends to.

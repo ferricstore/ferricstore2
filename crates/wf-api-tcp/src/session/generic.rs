@@ -3,20 +3,26 @@
 //! is the term the node answers with (or its negotiated compact codec for
 //! `FLOW.QUERY` `0xA0` and `FLOW.GET` `0x84`).
 
+mod prepare;
+
 use wf_application::authorization::keys;
-use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::query::eval::EncodedQuery;
 use wf_application::commands::flow::query::fql::{Mode, Source};
-use wf_application::commands::flow::{self, EncodedGetReply, FlowCommand, claim};
+use wf_application::commands::flow::{self, FlowCommand, claim};
 use wf_application::commands::queue::ServiceError;
 
-use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
+use crate::frame::FLAG_CUSTOM_PAYLOAD;
 use crate::request;
 use crate::response;
 
 use super::connection::ReplyTo;
 use super::dispatch::{Context, Negotiated, refuse};
 use super::mutate_many;
+
+pub(super) use prepare::{
+    coalesceable_flow_name, is_coalesceable_get, is_coalesceable_query, prepare_coalesceable_flow,
+    try_prepare_fast_get, try_prepare_fast_query,
+};
 
 /// Runs a typed-map `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`: claims of every
 /// shape go through the multi-shard claim, and the reply is built from the
@@ -203,46 +209,6 @@ fn run_with_codec(
         return failed(reply, &refusal);
     }
     execute_with_codec(context, command, codec, reply);
-}
-
-/// Whether `header` is a plain typed-map `FLOW.GET` eligible for pipelined
-/// wakeup coalescing.
-pub(super) fn is_coalesceable_get(header: &Header) -> bool {
-    header.opcode == Opcode::Flow("FLOW.GET").code()
-        && header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS | FLAG_CUSTOM_PAYLOAD) == 0
-}
-
-/// Prepares one fast-path `FLOW.GET` for wakeup-coalesced batch dispatch;
-/// returns `Err(reply)` without side effects if ACL checks or fast decoding
-/// fall back to the single-frame path.
-pub(super) fn try_prepare_fast_get(
-    context: &Context,
-    negotiated: Negotiated,
-    body: &[u8],
-    reply: ReplyTo,
-) -> Result<(GetFlow, EncodedGetReply), ReplyTo> {
-    if context.check("FLOW.GET").is_err() {
-        return Err(reply);
-    }
-    let Some(command) = request::fast_flow_command("FLOW.GET", body, context.info.client_clock)
-    else {
-        return Err(reply);
-    };
-    if context
-        .check_keys_visit("FLOW.GET", |emit| keys::visit_flow(&command, emit))
-        .is_err()
-    {
-        return Err(reply);
-    }
-    let FlowCommand::Get(get) = command else {
-        return Err(reply);
-    };
-    let compact = negotiated.flow_record();
-    let done: EncodedGetReply = Box::new(move |result| match result {
-        Ok(encoded) => send_encoded_get(reply, encoded.as_deref(), compact),
-        Err(error) => failed(reply, &error),
-    });
-    Ok((get, done))
 }
 
 fn execute_with_codec(context: &Context, command: FlowCommand, codec: ReplyCodec, reply: ReplyTo) {

@@ -2,7 +2,7 @@
 //! durable, then releases its replies. Shard threads never wait for a sync,
 //! so they keep applying while the log writer groups their appends.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -15,6 +15,9 @@ use wf_application::commands::queue::{
 use wf_storage::log::GroupLog;
 
 use super::shard::{CompleteAndClaimDone, Done};
+
+#[cfg(test)]
+mod tests;
 
 /// One shard's per-item outcomes for a fast-path `Create` or `Complete` batch:
 /// zero allocations when every item succeeded (the 99.99% hot path).
@@ -63,68 +66,83 @@ impl OutcomeReply {
     }
 }
 
-struct FastOutcomes {
-    total: usize,
-    remaining: usize,
-    placed: usize,
+struct SlowOutcomes {
     errors: Vec<(usize, ServiceError)>,
     failure: Option<ServiceError>,
     reply: Option<OutcomeReply>,
 }
 
-impl FastOutcomes {
-    fn record(&mut self, outcomes: ShardOutcomes) {
-        match outcomes {
-            ShardOutcomes::AllOk(count) => {
-                self.placed = self.placed.saturating_add(count);
-            }
-            ShardOutcomes::WithErrors { count, errors } => {
-                self.placed = self.placed.saturating_add(count);
-                self.errors.extend(errors);
-            }
-        }
-    }
+/// Specialized gather for `ItemOutcome` batches: non-final `AllOk` shard
+/// completions never acquire a mutex (lock-free `placed`/`remaining` atomics),
+/// allocating zero per-item buffers when every item succeeds and materializing
+/// `Vec<ItemOutcome>` only if an item fails or the caller requested
+/// `Vec<ItemOutcome>`.
+pub(crate) struct OutcomeGather {
+    total: usize,
+    remaining: AtomicUsize,
+    placed: AtomicUsize,
+    slow: AtomicBool,
+    state: Mutex<SlowOutcomes>,
 }
-
-/// Specialized gather for `ItemOutcome` batches: allocates zero per-item
-/// buffers when every item succeeds, materializing `Vec<ItemOutcome>` only if
-/// an item fails or the caller requested `Vec<ItemOutcome>`.
-pub(crate) struct OutcomeGather(Mutex<FastOutcomes>);
 
 impl OutcomeGather {
     pub(crate) fn new(items: usize, parts: usize, reply: OutcomeReply) -> Self {
-        Self(Mutex::new(FastOutcomes {
+        Self {
             total: items,
-            remaining: parts,
-            placed: 0,
-            errors: Vec::new(),
-            failure: None,
-            reply: Some(reply),
-        }))
+            remaining: AtomicUsize::new(parts),
+            placed: AtomicUsize::new(0),
+            slow: AtomicBool::new(false),
+            state: Mutex::new(SlowOutcomes {
+                errors: Vec::new(),
+                failure: None,
+                reply: Some(reply),
+            }),
+        }
     }
 
     /// Records one shard's part; the last part sends the reply.
     pub(crate) fn part(&self, result: Result<ShardOutcomes, ServiceError>) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
-            Ok(outcomes) => state.record(outcomes),
-            Err(error) => state.failure = Some(error),
+            Ok(ShardOutcomes::AllOk(count)) => {
+                self.placed.fetch_add(count, Ordering::Relaxed);
+            }
+            Ok(ShardOutcomes::WithErrors { count, errors }) => {
+                self.placed.fetch_add(count, Ordering::Relaxed);
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.errors.extend(errors);
+                self.slow.store(true, Ordering::Relaxed);
+            }
+            Err(error) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.failure = Some(error);
+                self.slow.store(true, Ordering::Relaxed);
+            }
         }
-        state.remaining = state.remaining.saturating_sub(1);
-        if state.remaining > 0 {
+        // `AcqRel` chains every prior part's writes (`placed`, `slow`, and
+        // `state` updates released before this decrement) into the final part
+        // that observes `prev == 1`.
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(reply) = state.reply.take() else {
             return;
         };
-        let result = match state.failure.take() {
-            Some(error) => Err(error),
-            None if state.placed != state.total => Err(ServiceError::Unavailable),
-            None if state.errors.is_empty() => Ok(BatchOutcomes::AllOk(state.total)),
-            None => Ok(materialize_outcomes(
-                state.total,
-                std::mem::take(&mut state.errors),
-            )),
+        let placed = self.placed.load(Ordering::Relaxed);
+        let result = if self.slow.load(Ordering::Relaxed) {
+            match state.failure.take() {
+                Some(error) => Err(error),
+                None if placed != self.total => Err(ServiceError::Unavailable),
+                None if state.errors.is_empty() => Ok(BatchOutcomes::AllOk(self.total)),
+                None => Ok(materialize_outcomes(
+                    self.total,
+                    std::mem::take(&mut state.errors),
+                )),
+            }
+        } else if placed == self.total {
+            Ok(BatchOutcomes::AllOk(self.total))
+        } else {
+            Err(ServiceError::Unavailable)
         };
         drop(state);
         reply.send(result);

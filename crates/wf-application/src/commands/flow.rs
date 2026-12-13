@@ -340,6 +340,14 @@ pub trait FlowService: Send + Sync {
             }),
         );
     }
+
+    /// Executes a burst of `FLOW.QUERY`s directly into wire bytes, coalescing
+    /// shard wakeups and readability checks across the burst.
+    fn query_encoded_batch(&self, queries: Vec<(Box<query::Query>, bool, EncodedQueryReply)>) {
+        for (query, compact, reply) in queries {
+            self.query_encoded(query, compact, reply);
+        }
+    }
 }
 
 /// Everything a transport needs from the node: the queue fast path and the
