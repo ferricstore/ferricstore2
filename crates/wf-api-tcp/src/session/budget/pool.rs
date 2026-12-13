@@ -45,6 +45,10 @@ impl Drop for WaiterGuard<'_> {
 }
 
 /// Lock-free counting permit pool with exact cancellation safety.
+///
+/// Not fair: a waiter can be overtaken by a later `try_acquire`. It serves
+/// only limits with a single acquirer (one connection's reader); a limit
+/// that connections share stays a FIFO `tokio::sync::Semaphore`.
 pub(super) struct AtomicPermitPool {
     available: AtomicUsize,
     waiters: AtomicUsize,

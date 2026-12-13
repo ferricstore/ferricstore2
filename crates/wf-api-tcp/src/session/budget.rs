@@ -139,7 +139,7 @@ impl ConnBudget {
     fn flush_local_inbound(&self) {
         let inbound = self.inbound.local_inbound.swap(0, Ordering::AcqRel);
         if inbound > 0 {
-            self.node.inbound.pool.release(inbound);
+            self.node.inbound.semaphore.add_permits(inbound);
         }
     }
 
@@ -157,7 +157,10 @@ impl ConnBudget {
         if take_local_usize(&self.inbound.local_inbound, need) {
             return true;
         }
-        let Some(permit) = self.node.inbound.pool.try_acquire(chunk) else {
+        let Ok(ask) = u32::try_from(chunk) else {
+            return false;
+        };
+        let Ok(permit) = self.node.inbound.semaphore.try_acquire_many(ask) else {
             return false;
         };
         permit.forget();
@@ -179,7 +182,7 @@ impl ConnBudget {
             }
             self.flush_local_inbound();
         }
-        if let Some(permit) = self.node.inbound.pool.try_acquire(need) {
+        if let Ok(permit) = self.node.inbound.semaphore.try_acquire_many(node_bytes) {
             permit.forget();
             return true;
         }
@@ -243,12 +246,12 @@ impl ConnBudget {
     fn release_node_inbound(&self, node_bytes: usize) {
         let cap = self.inbound.inbound_chunk;
         if cap == 0 || self.is_closing() {
-            self.node.inbound.pool.release(node_bytes);
+            self.node.inbound.semaphore.add_permits(node_bytes);
             return;
         }
         let overflow = put_local_usize(&self.inbound.local_inbound, node_bytes, cap);
         if overflow > 0 {
-            self.node.inbound.pool.release(overflow);
+            self.node.inbound.semaphore.add_permits(overflow);
         }
         if self.is_closing() {
             self.flush_local_inbound();
@@ -341,12 +344,17 @@ impl ConnBudget {
         let conn_bytes = length.clamp(1, self.inbound.max_bytes);
         let node_bytes = length.clamp(1, self.node.inbound.max);
         let conn_need = usize::try_from(conn_bytes).unwrap_or(usize::MAX);
-        let node_need = usize::try_from(node_bytes).unwrap_or(usize::MAX);
         let request = self.inbound.requests.acquire(1).await;
         let bytes = self.inbound.bytes.acquire(conn_need).await;
         if !self.try_take_node_inbound(node_bytes) {
             self.flush_local_inbound();
-            let node = self.node.inbound.pool.acquire(node_need).await;
+            let node = self
+                .node
+                .inbound
+                .semaphore
+                .acquire_many(node_bytes)
+                .await
+                .ok()?;
             node.forget();
         }
         request.forget();

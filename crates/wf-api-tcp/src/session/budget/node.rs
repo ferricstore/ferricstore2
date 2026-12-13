@@ -5,8 +5,9 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use tokio::sync::Semaphore;
+
 use super::super::Connections;
-use super::pool::AtomicPermitPool;
 
 /// Maximum per-connection cached reserve from the node's global byte pool.
 const MAX_RESERVE_CHUNK: usize = 64 * 1024;
@@ -36,9 +37,14 @@ pub(super) fn reserve_chunk(limit: u64, max_connections: u32) -> usize {
 }
 
 /// Global inbound byte pool isolated on its own 64-byte cache line.
+///
+/// Many connections contend for it, so it stays a FIFO [`Semaphore`]: a
+/// frame waiting for bytes takes each released byte before any frame read
+/// after it, so a large frame cannot starve behind a stream of small ones.
+/// Connections touch it once per cached chunk, not once per frame.
 #[repr(align(64))]
 pub(super) struct InboundPool {
-    pub(super) pool: AtomicPermitPool,
+    pub(super) semaphore: Semaphore,
     pub(super) max: u32,
     pub(super) chunk: usize,
 }
@@ -66,7 +72,7 @@ impl Node {
             .unwrap_or(u64::MAX);
         Arc::new(Self {
             inbound: InboundPool {
-                pool: AtomicPermitPool::new(usize::try_from(max_inbound).unwrap_or(usize::MAX)),
+                semaphore: Semaphore::new(usize::try_from(max_inbound).unwrap_or(usize::MAX)),
                 max: max_inbound,
                 chunk: inbound_chunk,
             },

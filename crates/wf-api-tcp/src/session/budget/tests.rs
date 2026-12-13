@@ -85,7 +85,7 @@ fn small_limits_use_exact_direct_mode_and_enforce_bounds() -> TestResult {
 
     let budget = ConnBudget::new(InFlight::default(), guards, Arc::clone(&node));
     let permits = budget.try_admit(16).ok_or("expected 16-byte admit")?;
-    assert_eq!(node.inbound.pool.available(), 0);
+    assert_eq!(node.inbound.semaphore.available_permits(), 0);
     assert!(budget.try_admit(1).is_none());
 
     let held = permits.charge(16).ok_or("expected 16-byte outbound")?;
@@ -94,7 +94,7 @@ fn small_limits_use_exact_direct_mode_and_enforce_bounds() -> TestResult {
     assert!(budget.is_closing());
     drop(held);
     assert_eq!(node.outbound.used.load(Ordering::Acquire), 0);
-    assert_eq!(node.inbound.pool.available(), 16);
+    assert_eq!(node.inbound.semaphore.available_permits(), 16);
     Ok(())
 }
 
@@ -113,7 +113,7 @@ fn large_limits_amortize_global_ops_and_conserve_reserves_on_idle_and_drop() -> 
     budget.release_batch(r, cb, nb, ob);
     drop(held);
 
-    let steady_inbound = node.inbound.pool.available();
+    let steady_inbound = node.inbound.semaphore.available_permits();
     let steady_outbound = node.outbound.used.load(Ordering::Acquire);
     assert_eq!(
         steady_inbound,
@@ -127,12 +127,12 @@ fn large_limits_amortize_global_ops_and_conserve_reserves_on_idle_and_drop() -> 
         let mut h = permits.charge(200).ok_or("steady charge")?;
         let (r, cb, nb, ob) = h.take_all();
         budget.release_batch(r, cb, nb, ob);
-        assert_eq!(node.inbound.pool.available(), steady_inbound);
+        assert_eq!(node.inbound.semaphore.available_permits(), steady_inbound);
         assert_eq!(node.outbound.used.load(Ordering::Acquire), steady_outbound);
     }
 
     budget.release_idle_reserves();
-    assert_eq!(node.inbound.pool.available(), max_inbound);
+    assert_eq!(node.inbound.semaphore.available_permits(), max_inbound);
     assert_eq!(node.outbound.used.load(Ordering::Acquire), 0);
 
     // Re-populate local reserves and ensure Drop returns everything cleanly.
@@ -140,7 +140,7 @@ fn large_limits_amortize_global_ops_and_conserve_reserves_on_idle_and_drop() -> 
     let held = permits.charge(200).ok_or("second charge")?;
     drop(held);
     drop(budget);
-    assert_eq!(node.inbound.pool.available(), max_inbound);
+    assert_eq!(node.inbound.semaphore.available_permits(), max_inbound);
     assert_eq!(node.outbound.used.load(Ordering::Acquire), 0);
     Ok(())
 }
@@ -177,7 +177,7 @@ fn large_chunked_limits_enforce_global_ceiling_without_self_deadlock() -> TestRe
         assert!(c2.try_admit(1).is_none());
         drop(full);
         c1.release_idle_reserves();
-        assert_eq!(node.inbound.pool.available(), 256 * 1024);
+        assert_eq!(node.inbound.semaphore.available_permits(), 256 * 1024);
 
         // Outbound ceiling enforced strictly across connections even with chunking.
         let held1 = c1
@@ -191,7 +191,45 @@ fn large_chunked_limits_enforce_global_ceiling_without_self_deadlock() -> TestRe
         drop(c2);
         drop(c1);
         assert_eq!(node.outbound.used.load(Ordering::Acquire), 0);
-        assert_eq!(node.inbound.pool.available(), 256 * 1024);
+        assert_eq!(node.inbound.semaphore.available_permits(), 256 * 1024);
+        Ok(())
+    })
+}
+
+/// A frame waiting for node bytes keeps its place in line: a frame another
+/// connection reads later must not take the bytes it waits for, or a large
+/// frame can starve while smaller ones keep the node pool busy.
+#[test]
+fn a_waiting_node_admit_is_not_overtaken_by_later_frames() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let guards = Connections {
+            node_inbound_bytes: 16,
+            node_outbound_bytes: 16,
+            max_outbound_bytes: 64,
+            ..Connections::default()
+        };
+        let node = Node::new(&guards);
+        let holder = ConnBudget::new(InFlight::default(), guards, Arc::clone(&node));
+        let waiter = ConnBudget::new(InFlight::default(), guards, Arc::clone(&node));
+        let later = ConnBudget::new(InFlight::default(), guards, Arc::clone(&node));
+        let held = holder.try_admit(10).ok_or("holder admit")?;
+        let pending = tokio::spawn(async move { waiter.admit(16).await.is_some() });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if later.try_admit(4).is_some() {
+            return Err("a later frame took the bytes a waiting frame was owed".into());
+        }
+        drop(held);
+        let admitted = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .map_err(|_| "the waiting frame was never admitted")??;
+        if !admitted {
+            return Err("the waiting frame was refused".into());
+        }
         Ok(())
     })
 }
