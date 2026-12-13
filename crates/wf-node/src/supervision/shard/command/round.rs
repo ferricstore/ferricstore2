@@ -1,8 +1,11 @@
-//! Accumulated WAL records for one shard round (`RoundLog`): pure fast-path
-//! rounds pack `[u32_be len][record]...` into one flat `raw_bytes` buffer
-//! (reserving the 9-byte `[NORMAL, epoch]` Raft entry header in replicated mode
-//! so the buffer wraps directly into a zero-copy `Proposal`); mixed rounds
-//! flush cleanly to `other`.
+//! Accumulated WAL records for one shard round (`RoundLog`): fast-path rounds
+//! pack `[u32_be len][record]...` into one flat `raw_bytes` buffer (reserving
+//! the 9-byte `[NORMAL, epoch]` Raft entry header in replicated mode so the
+//! buffer wraps directly into a zero-copy `Proposal`). A retention `Expire`
+//! is written into that buffer by the same `Logged::write` the mixed path uses
+//! (Wave 12A), so it keeps the round flat; a `Put`, `Group`, `Shared`,
+//! `Policy`, `Governance` or `Marker` makes the round mixed and flushes it
+//! cleanly to `other`.
 
 use wf_application::commands::queue::Partition;
 
@@ -11,8 +14,9 @@ use super::raw::{
     raw_is_create, write_claim_raw, write_complete_raw, write_create_raw, write_start_and_claim_raw,
 };
 
-/// Accumulated WAL records for one shard round: pure fast-path rounds pack
-/// `[u32_be len][record]...` in `raw_bytes`; mixed rounds flush to `other`.
+/// Accumulated WAL records for one shard round: flat rounds (fast-path records
+/// and retention `Expire`s) pack `[u32_be len][record]...` in `raw_bytes`;
+/// mixed rounds flush to `other`.
 #[derive(Default)]
 pub(crate) struct RoundLog {
     pub(crate) raw_bytes: Vec<u8>,
@@ -88,24 +92,66 @@ impl RoundLog {
         (self.raw_count, self.raw_has_create, self.raw_prefix) = (0, false, 0);
     }
 
-    /// Appends `change`, framing raw records while pure-raw.
+    /// Appends `change`, framing raw records and retention `Expire`s while flat.
     pub(crate) fn push(&mut self, change: Logged) {
-        if self.other.is_empty()
-            && let Logged::Raw(ref bytes) = change
-            && let Ok(len) = u32::try_from(bytes.len())
-        {
-            if raw_is_create(bytes) {
-                self.raw_has_create = true;
-            }
-            self.ensure_prefix();
-            self.raw_bytes.reserve(bytes.len().saturating_add(4));
-            self.raw_bytes.extend_from_slice(&len.to_be_bytes());
-            self.raw_bytes.extend_from_slice(bytes);
-            self.raw_count = self.raw_count.saturating_add(1);
+        if self.other.is_empty() && self.push_flat(&change) {
             return;
         }
         self.flush_raw_to_other();
         self.other.push(change);
+    }
+
+    /// Writes `change` to the flat slab when it has a flat form; `false` leaves it alone.
+    fn push_flat(&mut self, change: &Logged) -> bool {
+        match change {
+            Logged::Raw(bytes) => self.push_framed(bytes),
+            Logged::Expire { .. } => self.push_encoded(change).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Frames an already-encoded record into the flat slab.
+    #[inline]
+    fn push_framed(&mut self, bytes: &[u8]) -> bool {
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        if raw_is_create(bytes) {
+            self.raw_has_create = true;
+        }
+        self.ensure_prefix();
+        self.raw_bytes.reserve(bytes.len().saturating_add(4));
+        self.raw_bytes.extend_from_slice(&len.to_be_bytes());
+        self.raw_bytes.extend_from_slice(bytes);
+        self.raw_count = self.raw_count.saturating_add(1);
+        true
+    }
+
+    /// Writes one `[u32 len][record]` at the record's exact size (ADR-032) with the
+    /// same `Logged::write` the mixed path uses; `None` leaves no record in the slab.
+    fn push_encoded(&mut self, change: &Logged) -> Option<()> {
+        let len = change.encoded_len()?;
+        let framed = u32::try_from(len).ok()?;
+        let total = len.checked_add(4)?;
+        // One allocation for the prefix and the record.
+        self.raw_bytes
+            .reserve(total.saturating_add(self.prefix_lead()));
+        self.ensure_prefix();
+        let start = self.raw_bytes.len();
+        self.raw_bytes.extend_from_slice(&framed.to_be_bytes());
+        if change.write(&mut self.raw_bytes).is_none() {
+            self.raw_bytes.truncate(start);
+            return None;
+        }
+        self.raw_count = self.raw_count.saturating_add(1);
+        Some(())
+    }
+
+    /// Bytes `ensure_prefix` is about to write: the group prefix while the slab is empty.
+    fn prefix_lead(&self) -> usize {
+        self.group_prefix
+            .filter(|_| self.raw_bytes.is_empty())
+            .map_or(0, |prefix| prefix.len())
     }
 
     pub(crate) fn extend(&mut self, changes: impl IntoIterator<Item = Logged>) {
@@ -243,3 +289,6 @@ impl RoundLog {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -287,15 +287,15 @@ fn a_packed_round_holds_its_changes_records_in_order() -> Result<(), String> {
 
 #[test]
 fn a_mixed_round_keeps_its_records_in_order_in_logs_and_proposals() -> Result<(), String> {
-    let expire = Logged::Expire {
-        now: 4,
-        keys: vec![(partition(), b"flow-0".to_vec())],
+    let marker = Logged::Marker {
+        snapshot: 7,
+        shard: 1,
     };
-    let round = round_of(Some(expire.clone()));
+    let round = round_of(Some(marker.clone()));
     if round.raw_count != 0 || !round.has_create() {
         return Err("a mixed round moves its packed records ahead of the change".into());
     }
-    let expected = expected_round(Some(&expire)).ok_or("not encoded")?;
+    let expected = expected_round(Some(&marker)).ok_or("not encoded")?;
     let taken = super::take_records(round.other.clone(), usize::MAX);
     if taken.as_ref() != Some(&expected) || super::records(&round.other, usize::MAX) != taken {
         return Err("the mixed round's log records differ from its changes'".into());
@@ -303,6 +303,37 @@ fn a_mixed_round_keeps_its_records_in_order_in_logs_and_proposals() -> Result<()
     let body = sink::proposal(&round.other).ok_or("no proposal")?;
     if sink::records(&body) != Some(expected) {
         return Err("the mixed round's proposal differs from its changes' records".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_expire_between_fast_records_keeps_the_round_flat() -> Result<(), String> {
+    let expire = Logged::Expire {
+        now: 4,
+        keys: vec![(partition(), b"flow-0".to_vec())],
+    };
+    let round = round_of(Some(expire.clone()));
+    if !round.other.is_empty() || round.raw_count != 4 || !round.has_create() {
+        return Err("an Expire between fast records stays on the flat slab".into());
+    }
+    let expected = expected_round(Some(&expire)).ok_or("not encoded")?;
+    let packed: Vec<Vec<u8>> = round.raw_slices().map(<[u8]>::to_vec).collect();
+    if packed != expected {
+        return Err("the flat round's records differ from its changes' records".into());
+    }
+    let mut framed = Vec::new();
+    for record in &expected {
+        let len = u32::try_from(record.len()).map_err(|_| "len overflow")?;
+        framed.extend_from_slice(&len.to_be_bytes());
+        framed.extend_from_slice(record);
+    }
+    if round.raw_bytes != framed {
+        return Err("the flat round's bytes differ from the framed records".into());
+    }
+    let slice = round.raw_slices().nth(2).ok_or("no third record")?;
+    if Logged::decode(slice).as_ref() != Some(&expire) {
+        return Err("the flat Expire does not read back as the change".into());
     }
     Ok(())
 }
