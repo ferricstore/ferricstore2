@@ -137,3 +137,165 @@ to 150 ms for 625k, and the transient peak is the old block plus the new one
 (twice the live count). During the drains above, upkeep compacted a shard at
 25,000 to 30,000 live Flows; the throughput of those drains is in the spread
 of the base runs.
+
+## Amendment: the lease and error out of line (13 Dec 2026, wave 12C)
+
+A Flow in memory lives in a slot of the slab, `Option<(Key, Entry)>`, and
+the entry held its whole record. The record carried its lease inline,
+152 bytes since the 10 Dec commits that stored the lease token and worker
+inline (f996b145, ab74d027, 2c7ff6a5), though only the Flows leased and in
+flight have one. Derived from the field types and confirmed by the size
+tests:
+
+| | record | entry | slab slot |
+|---|---|---|---|
+| before | 392 | 512 | 520 |
+| lease boxed | 248 | 368 | 376 |
+| lease and error boxed | 232 | 352 | 360 |
+
+So a Flow in memory with no lease, the case for every queued, waiting and
+finished-but-not-yet-demoted one, costs 160 bytes less of slab, 31%, and
+its record is four cache lines, not seven. A leased Flow in flight pays the
+slot and a 160-byte box: 520 bytes, level with before.
+
+- **`WorkflowRecord::lease` is `Option<Box<Lease>>`.** `Lease`, the token
+  and worker types and `WorkflowRecordData` are unchanged, so no WAL,
+  snapshot, cold image or wire byte moves. This partly reverses the choice
+  of 10 Dec to keep the lease inline: the box is one allocation where the
+  two byte vectors were two before those commits, so a claim still
+  allocates less than it did, but one more than at 0.2.7.
+- **`error` is `Option<Box<FlowValue>>`.** Most Flows have none. A record
+  can hold a result as well as an error (a retry's error stays when the
+  Flow later completes), so the two do not share a slot. The result stays
+  inline: boxing it would save 16 more bytes (slot 344) and cost an
+  allocation on every completion that carries a result; it is not done
+  without a bench of a result-carrying run.
+- **Allocation, per Flow.** The box is allocated by a claim (also on log
+  replay and follower apply), a start-and-claim, a restore of a leased
+  record, and every clone of a leased record, which includes the saved copy
+  of each item of a dependent `*_MANY` batch. It is freed by a completion,
+  failure, retry, cancel or transition, which clear the lease. Create,
+  lease extension and `STEP_CONTINUE` edit it in place and do not allocate.
+  A reclaim drops the old box and allocates a new one.
+- **Costs left as they were.** Reading an error is a second pointer hop,
+  only on a Flow that has one. The cold cache charges a decoded entry a
+  fixed 512 bytes (`FIXED_OVERHEAD_BYTES`), now 160 more than the entry,
+  which only makes it hold fewer entries than it could; it is not tuned
+  here because that changes cache hit rates.
+
+Measured (13 Dec, macOS arm64, 16 shards, release builds of main 4c089465
+and this wave in interleaved rounds, no errors; footprint is macOS's
+`footprint`, because `ps` RSS still counts pages the allocator has freed):
+
+- 800,000 queued Flows (64 B payload), six rounds each: RSS 922 to 686 MB
+  (-26%), footprint 821 to 639 MB (-22%); creating them 285k to 277k/s
+  (-2.6%, inside the spread of the runs, 237k to 319k) at 1.96 and 1.89 us
+  of CPU an operation.
+- The same with 300,000 of them leased (about 40 B worker names), six
+  rounds each: footprint 722 to 612 MB (-15%); claiming 328k to 325k/s
+  (-0.8%); CPU 1.48 to 1.60 us an operation (+8%, which is 0.45 and 0.48 CPU
+  seconds, below what the 10 ms sampler resolves between runs).
+- Saturated runs, three rounds each (`saturated_1000_cc`, `w10b`, `w11d`,
+  replicated `rep3_saturated_cc`): level. Throughput moved -4% to +8% and
+  CPU an operation -11% to +2%, each within its runs' spread; the
+  replicated followers' footprint was 6% lower.
+
+Instruction counts (14 Dec, Cachegrind and Callgrind in the Linux VM,
+aarch64; main 778031ec against this wave). The binary is the `wf-node` unit-test
+executable from `cargo test --release`, which builds with `[profile.release]`
+as the node does (fat LTO, one codegen unit, overflow checks on), with mimalloc
+as the global allocator. One shard is driven as a round does: creates, claims
+in batches of 100 (`claim_packed`), then completes (`apply_complete_direct`)
+with every lease live at once; per-op Ir is the difference of adjacent-phase
+runs over N Flows. Noise: three replicates at 1k differ by up to 32 Ir/op
+(complete on this wave; 21 on main; about 19 for create and claim). Only the
+1M claim was replicated (it differs by -0.9 on main and -8.7 here); the other
+1M rows are single runs.
+
+| step (1M Flows) | main | this wave | |
+|---|---:|---:|---:|
+| create | 3,309 | 3,160 | -4.5% (-149) |
+| claim | 2,606 | 2,696 | +3.4% (+90); replicate +3.1% (+82) |
+| complete | 1,978 | 2,020 | +2.1% (+42) |
+| create, claim and complete | 7,894 | 7,876 | -0.2% (-18) |
+| claim, then complete (phased) | 4,584 | 4,715 | +2.9% (+131) |
+| complete, then claim (the worker loop) | 4,344 | 4,429 | +2.0% (+86) |
+| extend a lease | 1,789 | 1,765 | -1.4% |
+
+At 1k Flows the claim is +3.25% (+82) and the complete +0.8% (+15, inside
+that step's spread). Callgrind toggled on the call, 100,000 Flows:
+`claim_packed` 2,517 against 2,593 (+3.0%, +77), and at 1k 2,444 against 2,520
+(+3.1%). Its window on a complete holds only the part of
+`apply_complete_direct` before it hands over to `finish_complete_direct`
+(642 against 671 of about 1,980 Ir), so that +30 is a partial capture. It
+agrees with the free's cost below but is not a step total.
+
+Claims and completes one Flow at a time (batch 1, single runs) came out +0.5%
+(claim), +0.8% (complete) and -0.5% (complete, then claim). There the box's own
+instructions are the same as at batch 100, but a per-call mimalloc aligned
+slow path that the change does not touch (about 93 Ir/op on main, 12 to 36
+here, cause not found) shrank by 57 to 81 and hides them. These runs neither
+confirm nor bound the box.
+
+In one shard step, then, a batched claim costs 3.1% to 3.4% more instructions
+(the review's line was about 3%), a claim and its completion 2.0% (worker
+loop) to 2.9% (every lease live) more, and a Flow's create, claim and
+complete together come out level (-18 of 7,894, inside the noise): the
+smaller entry saves about as many instructions at create as the box costs
+later. These are instruction counts of one shard step with the probe's own
+code in the denominator, not time. The create's saving is wide copies and the
+box's cost is allocator code, so the one measured CPU time of a claim (macOS,
++8% above) is the number to watch.
+
+`Catalog::insert` and `remove` move by up to about 12 Ir/op between runs of
+the same binary (the hasher is seeded per process; the mechanism is not
+confirmed), and sit inside the subtractions. The stable cost of the box is
+about +84 for the claim, +29 for the complete, +113 phased and +86 in the
+worker loop; the table's +90, +42 and +131 include that variation.
+
+Where the claim's +84 to +90 goes: the box's allocation, about +82
+(mimalloc +74, of which `mi_theap_malloc_aligned` +23, `_mi_page_malloc_zero`
++14, `mi_malloc_aligned` +10, the free-list and page refills +11 and about
++16 more over its slow path and size-class helpers; and `box_new_uninit` +8),
+writing the lease into it, +15 in `claim_in_place`, less 8 in the history push
+(code generation, not the lease), 3 net in drop glue (-5 for the old inline
+lease, +2 for the box) and 2 in the claim closure. The first run's other +6
+is `Catalog::insert`; the replicate is +82. The refills happen when every
+lease is live at once; the worker loop is +86.
+
+The complete's stable +29 is the free: `mi_free` +27 and the box's drop glue
++11, less 5 in the old drop glue and 5 in `complete_in_place`. A further +37
+in `builtin_state_tag`, an `#[inline]` function that this build outlines, is
+offset by -36 in `push_record_with_worker_arc`; no source in the history
+changed, and a claim does not call it.
+
+The create's -149: `memcpy` falls by 200 (the entry is 160 bytes smaller),
+of which about 55 comes back in `create_direct_keyed` (the former body of
+`apply_create_direct`, which is now a wrapper), as inline copies of the
+smaller slot and the `Result<Key>` return, and 4 more in the outlined
+history match.
+
+The simulated cache (32 KiB, 8-way L1; 32 MiB LL), at 1M Flows, agrees with
+the sizes: a create has 21 to 25% fewer write misses, a claim touches 0.9 more
+L1 write lines and 0.6 more last-level lines (the box's first write), and
+reads on a complete miss as often as before (D1mr 15.1 on main against 15.0
+here).
+
+Not measured here:
+
+- the error box (no step in the probe fails, retries or times out), the stub,
+  and `FLOW.CREATE_MANY`'s saved Key;
+- governed claims that stamp a credit (the record is cloned, so a leased
+  record pays one more allocation and free), and reclaiming claims (an
+  allocation over an existing box); both pay at least one more allocation
+  and free per Flow than the probed path;
+- FIFO, non-default-metadata and stub Flows, which go through `decide`, and
+  completes that carry a result;
+- follower and replay apply, which allocate and free the box per Flow on each
+  replica (only footprint was measured);
+- the released build: native releases use profile-guided optimisation
+  (`scripts/build-release-pgo.sh`), and inlining can fall differently there
+  (`builtin_state_tag` moved 37 Ir between the two builds here). The
+  allocator's share (+82 of the claim, +27 of the complete) is C code and
+  does not depend on inlining;
+- allocator costs on macOS and x86-64, and wall-clock time on Linux.

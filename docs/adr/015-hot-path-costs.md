@@ -114,6 +114,8 @@ Flows/s and RSS after the run.
     takes it out, changes it, and stores the same box. Six runs against
     item 10: median 7.95 ms (was 8.3), lower in all six pairs. Flows with
     payloads save more: the copy cloned the payload, result and error.
+    (13 Dec 2026: the record is 232 bytes with its lease and error out of
+    line, so a claim allocates the lease; see the amendment to ADR-025.)
 12. **A replicated member's entry log cuts by index.** The entries kept in
     memory since the last purge are one run of indexes, but every append
     dropped any entries from its index on with `VecDeque::retain`, which
