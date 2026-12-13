@@ -282,6 +282,36 @@ impl Router {
         }
     }
 
+    /// Borrows `holders` directly when no due-first filter applies, avoiding a
+    /// clone when `holders` is still needed if the fused path declines.
+    pub(crate) fn due_first_ref<'a>(
+        &self,
+        request: &ClaimFlows,
+        partitions: bool,
+        holders: &'a [(usize, u64)],
+    ) -> std::borrow::Cow<'a, [(usize, u64)]> {
+        if partitions || request.running_only() || request.reclaim.is_none() {
+            return std::borrow::Cow::Borrowed(holders);
+        }
+        let bit = ShardSummary::type_bit(&request.flow_type);
+        let ready: Vec<(usize, u64)> = holders
+            .iter()
+            .filter_map(|(index, _)| {
+                let summary = &self.shards.get(*index)?.summary;
+                if !summary.has_ready_bucket(bit, request.priority) {
+                    return None;
+                }
+                let count = summary.ready.load(Ordering::Relaxed).max(1);
+                Some((*index, count))
+            })
+            .collect();
+        if ready.is_empty() {
+            std::borrow::Cow::Borrowed(holders)
+        } else {
+            std::borrow::Cow::Owned(ready)
+        }
+    }
+
     /// The first round's shards among `holders`: those with due-indexed
     /// Flows, weighted by them, so ready work comes before expired leases
     /// (Elixir's limit-one preference); `holders` itself for a claim of
@@ -296,19 +326,10 @@ impl Router {
         if partitions || request.running_only() || request.reclaim.is_none() {
             return holders;
         }
-        let bit = ShardSummary::type_bit(&request.flow_type);
-        let ready: Vec<(usize, u64)> = holders
-            .iter()
-            .filter_map(|(index, _)| {
-                let summary = &self.shards.get(*index)?.summary;
-                if !summary.has_ready_bucket(bit, request.priority) {
-                    return None;
-                }
-                let count = summary.ready.load(Ordering::Relaxed).max(1);
-                Some((*index, count))
-            })
-            .collect();
-        if ready.is_empty() { holders } else { ready }
+        match self.due_first_ref(request, partitions, &holders) {
+            std::borrow::Cow::Borrowed(_) => holders,
+            std::borrow::Cow::Owned(ready) => ready,
+        }
     }
 
     /// Whether a lease on some shard holding `flow_type`'s bucket has expired

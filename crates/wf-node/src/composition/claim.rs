@@ -131,7 +131,7 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
         run.request.limit,
         &holders,
         turn,
-        run.partitions.is_some(),
+        (run.partitions.is_some(), run.request.any_partition),
         None,
     );
     claim_round(router, run, shares);

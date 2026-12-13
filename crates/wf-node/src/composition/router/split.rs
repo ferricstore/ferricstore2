@@ -39,8 +39,7 @@ pub(crate) fn split(limit: usize, weights: &[(usize, u64)], turn: usize) -> Vec<
 }
 
 /// Assigns `limit` greedily across weighted shards starting from `preferred`
-/// or from `turn % count`. Small limits (`limit <= count`) retain the
-/// one-per-shard rotation in [`split`] to preserve skew fairness.
+/// or from `turn % count`, packing every batch size onto the fewest shards.
 ///
 /// `preferred` keeps `FLOW.COMPLETE_AND_CLAIM` on its completion shard,
 /// except on every `count`-th turn, which hops to the next shard in a cycle
@@ -56,9 +55,6 @@ pub(crate) fn split_sticky(
     let count = weights.len();
     if count == 0 || limit == 0 {
         return Vec::new();
-    }
-    if limit <= count {
-        return split(limit, weights, turn);
     }
     let rotating = turn.checked_rem(count).unwrap_or(0);
     let start = match preferred {
@@ -95,15 +91,17 @@ pub(crate) fn split_sticky(
 }
 
 /// Selects first-round claim shares: named-partition filters keep proportional
-/// [`split`], while type-wide claims use [`split_sticky`] to stay shard-local.
+/// [`split`], unpreferred small-limit `any_partition` claims keep one-per-shard
+/// skew fairness, and auto-partitioned or preferred (`COMPLETE_AND_CLAIM`)
+/// claims use [`split_sticky`] for every batch size (`1..=usize::MAX`).
 pub(crate) fn first_round_shares(
     limit: usize,
     weights: &[(usize, u64)],
     turn: usize,
-    named_partitions: bool,
+    (named_partitions, any_partition): (bool, bool),
     preferred: Option<usize>,
 ) -> Vec<(usize, usize)> {
-    if named_partitions {
+    if named_partitions || (any_partition && preferred.is_none() && limit <= weights.len()) {
         split(limit, weights, turn)
     } else {
         split_sticky(limit, weights, turn, preferred)
@@ -133,15 +131,17 @@ pub(crate) fn peek_shares(
 
 #[cfg(test)]
 mod tests {
-    use super::split_sticky;
+    use super::{first_round_shares, split_sticky};
 
     #[test]
     fn split_sticky_keeps_batched_claims_on_one_shard_and_rotates() {
         let weights = [(0, 100), (1, 100), (2, 100), (3, 100)];
-        assert_eq!(split_sticky(32, &weights, 0, None), vec![(0, 32)]);
-        assert_eq!(split_sticky(32, &weights, 1, None), vec![(1, 32)]);
-        assert_eq!(split_sticky(32, &weights, 2, None), vec![(2, 32)]);
-        assert_eq!(split_sticky(32, &weights, 3, None), vec![(3, 32)]);
+        for limit in [1, 4, 8, 32] {
+            assert_eq!(split_sticky(limit, &weights, 0, None), vec![(0, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 1, None), vec![(1, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 2, None), vec![(2, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 3, None), vec![(3, limit)]);
+        }
     }
 
     #[test]
@@ -153,19 +153,41 @@ mod tests {
     #[test]
     fn split_sticky_honors_preferred_shard_and_rotates_periodically() {
         let weights = [(0, 100), (1, 100), (2, 100), (3, 100)];
-        assert_eq!(split_sticky(32, &weights, 1, Some(2)), vec![(2, 32)]);
-        assert_eq!(split_sticky(32, &weights, 3, Some(2)), vec![(2, 32)]);
-        assert_eq!(split_sticky(32, &weights, 4, Some(2)), vec![(1, 32)]);
-        assert_eq!(split_sticky(32, &weights, 8, Some(2)), vec![(2, 32)]);
-        assert_eq!(split_sticky(32, &weights, 16, Some(2)), vec![(0, 32)]);
+        for limit in [1, 4, 8, 32] {
+            assert_eq!(split_sticky(limit, &weights, 1, Some(2)), vec![(2, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 3, Some(2)), vec![(2, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 4, Some(2)), vec![(1, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 8, Some(2)), vec![(2, limit)]);
+            assert_eq!(split_sticky(limit, &weights, 16, Some(2)), vec![(0, limit)]);
+        }
     }
 
     #[test]
-    fn split_sticky_preserves_small_limit_skew_spread() {
+    fn first_round_shares_preserves_any_partition_small_limit_skew_spread() {
         let weights = [(0, 100), (1, 1)];
-        assert_eq!(split_sticky(2, &weights, 0, None), vec![(0, 1), (1, 1)]);
-        assert_eq!(split_sticky(1, &weights, 0, None), vec![(0, 1)]);
-        assert_eq!(split_sticky(1, &weights, 1, None), vec![(1, 1)]);
+        assert_eq!(
+            first_round_shares(2, &weights, 0, (false, true), None),
+            vec![(0, 1), (1, 1)]
+        );
+        assert_eq!(
+            first_round_shares(1, &weights, 0, (false, true), None),
+            vec![(0, 1)]
+        );
+        assert_eq!(
+            first_round_shares(1, &weights, 1, (false, true), None),
+            vec![(1, 1)]
+        );
+        // Auto-partitioned small limits stay shard-local instead of fanning out.
+        let wide = [(0, 100), (1, 100), (2, 100), (3, 100)];
+        assert_eq!(
+            first_round_shares(4, &wide, 1, (false, false), None),
+            vec![(1, 4)]
+        );
+        // Preferred small limits (COMPLETE_AND_CLAIM) stay on the completion shard.
+        assert_eq!(
+            first_round_shares(4, &wide, 1, (false, true), Some(2)),
+            vec![(2, 4)]
+        );
     }
 
     /// A `FLOW.COMPLETE_AND_CLAIM` worker prefers the shard it just
@@ -173,26 +195,34 @@ mod tests {
     /// every shard keeps more than a batch, so only the periodic hop moves
     /// it; the hop must visit every shard, or Flows on the others wait for
     /// as long as the backlog lasts.
-    #[test]
-    fn split_sticky_hops_a_preferring_worker_over_every_shard() {
-        let weights = [(0, 1_000), (1, 1_000), (2, 1_000), (3, 1_000)];
+    fn trace_preferring_worker(limit: usize, weights: &[(usize, u64)]) -> Option<[usize; 4]> {
         let mut preferred = None;
         let mut claimed_from = [0_usize; 4];
         for turn in 0..64 {
-            let shares = split_sticky(32, &weights, turn, preferred);
-            assert!(
-                matches!(shares.as_slice(), [(_, 32)]),
-                "one shard should fill the batch: {shares:?}"
-            );
-            let shard = shares.first().map(|(shard, _)| *shard);
-            if let Some(claims) = shard.and_then(|shard| claimed_from.get_mut(shard)) {
+            let shares = split_sticky(limit, weights, turn, preferred);
+            let &[(shard, got)] = shares.as_slice() else {
+                return None;
+            };
+            if got != limit {
+                return None;
+            }
+            if let Some(claims) = claimed_from.get_mut(shard) {
                 *claims = claims.saturating_add(1);
             }
-            preferred = shard;
+            preferred = Some(shard);
         }
-        assert!(
-            claimed_from.iter().all(|claims| *claims > 0),
-            "claims per shard: {claimed_from:?}"
-        );
+        Some(claimed_from)
+    }
+
+    #[test]
+    fn split_sticky_hops_a_preferring_worker_over_every_shard() {
+        let weights = [(0, 1_000), (1, 1_000), (2, 1_000), (3, 1_000)];
+        for limit in [1, 8, 32] {
+            let claimed_from = trace_preferring_worker(limit, &weights);
+            assert!(
+                claimed_from.is_some_and(|counts| counts.iter().all(|claims| *claims > 0)),
+                "claims per shard (limit={limit}): {claimed_from:?}"
+            );
+        }
     }
 }

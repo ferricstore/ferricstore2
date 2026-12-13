@@ -293,9 +293,15 @@ impl QueueNode {
             return self.complete_then_governed_claim(router, grouped, claim, reply);
         }
         let precomputed_shares = should_precompute_shares(router, &claim, &holders).then(|| {
-            let due = router.due_first(&claim, partitions.is_some(), holders.clone());
+            let due = router.due_first_ref(&claim, partitions.is_some(), &holders);
             let turn = router.next_claim_turn();
-            first_round_shares(claim.limit, &due, turn, partitions.is_some(), preferred)
+            first_round_shares(
+                claim.limit,
+                &due,
+                turn,
+                (partitions.is_some(), claim.any_partition),
+                preferred,
+            )
         });
         if let (RoutedCompletions::Single { shard, .. }, Some([(target, share)])) =
             (&grouped, precomputed_shares.as_deref())
