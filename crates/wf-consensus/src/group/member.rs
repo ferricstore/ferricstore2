@@ -28,10 +28,10 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
 
-use super::join::serve_member;
+use super::join::serve_member_with;
 use super::machine::Bridge;
 use super::proposer::{self, Proposer};
-use super::reads::{self, Asking, Reader};
+use super::reads::{self, Asking, ReadIndexCoalescer, Reader};
 use super::roles::{self, Role};
 use super::wire::{self, Recipient};
 use super::{Config, Link, LogStore, Peers};
@@ -253,8 +253,10 @@ impl Member {
             tokio::net::TcpListener::from_std(listener).map_err(|error| failed(&error))?
         };
         let (proposer, proposing) = proposer::start(raft.clone(), bridge.epoch());
+        let read_index = ReadIndexCoalescer::for_raft(raft.clone());
         let (reader, reading) = reads::start(Asking {
             raft: raft.clone(),
+            read_index: read_index.clone(),
             peers: peers.clone(),
             own: id,
             limit: max_frame_bytes,
@@ -277,11 +279,12 @@ impl Member {
                 (peers.clone(), own, max_frame_bytes),
                 snapshot_every,
             )),
-            runtime.spawn(serve_member(
+            runtime.spawn(serve_member_with(
                 listener,
                 raft.clone(),
                 (peers, id, voter),
                 (log, store, max_frame_bytes),
+                read_index,
             )),
             runtime.spawn(proposing),
             runtime.spawn(reading),

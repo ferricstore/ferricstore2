@@ -4,7 +4,8 @@
 //! still go to the leader.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::{self, FlowCommand, FlowService, Term};
@@ -233,5 +234,156 @@ fn a_leader_cut_off_from_the_others_answers_no_stale_read() -> TestResult {
         read == Ok(Term::text("ready")) || read == Err(ServiceError::Reroute),
         "the cut-off leader answered {read:?} after member {new} took the write"
     );
+    Ok(())
+}
+
+fn spawn_storm_reader(
+    target: Arc<QueueNode>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            let _read = state(&target, "probe");
+        }
+    })
+}
+
+fn spawn_state_read(
+    target: Arc<QueueNode>,
+    id: &'static str,
+) -> std::thread::JoinHandle<Result<Result<Term, ServiceError>, String>> {
+    std::thread::spawn(move || state(&target, id).map_err(|error| error.to_string()))
+}
+
+/// Concurrent background reads on the leader and both followers must never
+/// allow a post-write read to piggyback on an earlier in-flight `ReadIndex`
+/// round and miss a write acknowledged before the read arrived.
+#[test]
+fn concurrent_writes_and_coalesced_reads_on_leader_and_followers_are_linearizable() -> TestResult {
+    let path = directory("replica-reads-coalesced-lin")?;
+    let peers = peers()?;
+    let mut nodes: BTreeMap<u64, Arc<QueueNode>> = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, Arc::new(open(&path, id, &peers)?));
+    }
+    let probe_refs: BTreeMap<u64, &QueueNode> =
+        nodes.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+    let led = serving_refs(&probe_refs, "probe")?;
+    let leader = Arc::clone(nodes.get(&led).ok_or("no leader")?);
+    let followers: Vec<Arc<QueueNode>> = nodes
+        .iter()
+        .filter(|(id, _)| **id != led)
+        .map(|(_, node)| Arc::clone(node))
+        .collect();
+
+    // Background read storm keeping the coalescer continuously busy.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut storm = Vec::new();
+    for target in std::iter::once(Arc::clone(&leader)).chain(followers.iter().cloned()) {
+        for _ in 0..4 {
+            storm.push(spawn_storm_reader(Arc::clone(&target), Arc::clone(&stop)));
+        }
+    }
+
+    for round in 0..20 {
+        let fid = format!("lin-{round}");
+        create(&leader, &fid)??;
+        // Every post-write read on leader and both followers must see `ready`.
+        assert_eq!(state(&leader, &fid)?, Ok(Term::text("ready")));
+        for follower in &followers {
+            assert_eq!(state(follower, &fid)?, Ok(Term::text("ready")));
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    for handle in storm {
+        let _joined = handle.join();
+    }
+    Ok(())
+}
+
+/// Helper locating the current leader across `&QueueNode` references.
+fn serving_refs(nodes: &BTreeMap<u64, &QueueNode>, probe: &str) -> TestResult<u64> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        for (&id, node) in nodes {
+            if create(node, probe)?.is_ok() {
+                return Ok(id);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err("no leader served within 20s".into())
+}
+
+/// Sixteen concurrent coalesced reads hitting a partitioned former leader after
+/// the remaining quorum commits `"fresh"` must all refuse with `Reroute` (or
+/// see `"fresh"`), never returning stale `Nil`.
+#[test]
+fn concurrent_reads_on_partitioned_leader_all_refuse_without_stale_data() -> TestResult {
+    let path = directory("replica-reads-cut-off-burst")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let led = serving(&nodes, "probe")?;
+    let old = Arc::new(nodes.remove(&led).ok_or("no leader")?);
+    create(&old, "kept")??;
+    nodes.clear();
+    let mut elsewhere = BTreeMap::new();
+    for id in MEMBERS {
+        elsewhere.insert(id, loopback()?);
+    }
+    for id in MEMBERS.into_iter().filter(|id| *id != led) {
+        nodes.insert(id, open(&path, id, &elsewhere)?);
+    }
+    let new = serving(&nodes, "probe-after")?;
+    create(nodes.get(&new).ok_or("no new leader")?, "fresh")??;
+
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        handles.push(spawn_state_read(Arc::clone(&old), "fresh"));
+    }
+    for handle in handles {
+        let read = handle.join().map_err(|_| "reader thread panicked")??;
+        assert!(
+            read == Ok(Term::text("ready")) || read == Err(ServiceError::Reroute),
+            "cut-off leader returned stale {read:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Concurrent reads on a follower recover onto the newly elected leader when
+/// the previous leader stops right after committing a write.
+#[test]
+fn follower_reads_coalesce_and_recover_on_leader_failover() -> TestResult {
+    let path = directory("replica-reads-failover-burst")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let led = serving(&nodes, "probe")?;
+    create(nodes.get(&led).ok_or("no leader")?, "kept")??;
+    let follower_id = MEMBERS
+        .into_iter()
+        .find(|id| *id != led)
+        .ok_or("no follower")?;
+    drop(nodes.remove(&led));
+    let follower = Arc::new(nodes.remove(&follower_id).ok_or("no follower")?);
+    let asked = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        handles.push(spawn_state_read(Arc::clone(&follower), "kept"));
+    }
+    for handle in handles {
+        let read = handle.join().map_err(|_| "reader thread panicked")??;
+        if read == Err(ServiceError::Reroute) && asked.elapsed() >= Duration::from_secs(5) {
+            return Err("no leader".into());
+        }
+        assert_eq!(read, Ok(Term::text("ready")));
+    }
     Ok(())
 }

@@ -15,6 +15,7 @@ use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use super::super::ballot::Ballot;
 use super::super::machine::Bridge;
+use super::super::reads::ReadIndexCoalescer;
 use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::super::wire::{self, Recipient, Request, Response};
 use super::super::{Config, LogStore, codec, snapshot};
@@ -163,6 +164,7 @@ async fn served(root: &Root) -> TestResult<Served> {
         ballot: Arc::new(Ballot::new(false)),
         own,
         voter: true,
+        read_index: ReadIndexCoalescer::for_raft(raft.clone()),
     };
     let serving = serving(
         listener,

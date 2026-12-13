@@ -15,6 +15,7 @@ use tokio::net::{TcpListener, TcpStream};
 use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
 
 use super::super::ballot::Ballot;
+use super::super::reads::ReadIndexCoalescer;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
 use super::super::wire::{self, Held, Recipient, Request, Response};
@@ -32,6 +33,7 @@ pub(in super::super) struct Answering {
     pub(in super::super) ballot: Arc<Ballot>,
     pub(in super::super) own: Recipient,
     pub(in super::super) voter: bool,
+    pub(in super::super) read_index: ReadIndexCoalescer,
 }
 
 /// The answer to a vote request while this member may not vote.
@@ -56,6 +58,7 @@ pub async fn serve<SM>(
         ballot: Arc::new(Ballot::new(false)),
         own,
         voter: true,
+        read_index: ReadIndexCoalescer::for_raft(raft.clone()),
     };
     serving(listener, raft, answering, (MAX_FRAME_BYTES, store)).await;
 }
@@ -244,14 +247,12 @@ where
             .await
             .map_or_else(Response::Failed, |()| Response::Changed),
         // The leader confirms with a quorum that it still leads; a member
-        // that does not lead refuses.
-        Request::ReadIndex => raft
-            .get_local_read_linearizer(super::super::reads::read_option())
+        // that does not lead refuses. Concurrent asks share the next round.
+        Request::ReadIndex => answering
+            .read_index
+            .read_index()
             .await
-            .map_or_else(
-                |error| failed(&error),
-                |linearizer| Response::ReadIndex(linearizer.read_log_id().index()),
-            ),
+            .map_or_else(Response::Failed, Response::ReadIndex),
     };
     (response, None)
 }

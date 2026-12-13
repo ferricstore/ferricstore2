@@ -22,6 +22,7 @@ use wf_ports::consensus::log::{ConsensusLog, SnapshotStore};
 use super::Config;
 use super::ballot::Ballot;
 use super::peer::{self, Answering};
+use super::reads::ReadIndexCoalescer;
 use super::wire::{self, Held, Recipient};
 
 /// What a member that started without a log makes of what the others hold.
@@ -81,6 +82,26 @@ pub async fn serve_member<SM>(
 ) where
     SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
 {
+    let read_index = ReadIndexCoalescer::for_raft(raft.clone());
+    serve_member_with(
+        listener,
+        raft,
+        (peers, id, voter),
+        (log, store, limit),
+        read_index,
+    )
+    .await;
+}
+
+pub(super) async fn serve_member_with<SM>(
+    listener: TcpListener,
+    raft: Raft<Config, SM>,
+    (peers, id, voter): (BTreeMap<u64, String>, u64, bool),
+    (log, store, limit): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>, u32),
+    read_index: ReadIndexCoalescer,
+) where
+    SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
+{
     let fresh = !log.voter();
     let ballot = Arc::new(Ballot::new(fresh));
     let own = Recipient {
@@ -105,6 +126,7 @@ pub async fn serve_member<SM>(
                 ballot: Arc::clone(&ballot),
                 own,
                 voter,
+                read_index,
             },
             (limit, store),
         ),

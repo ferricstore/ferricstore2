@@ -8,17 +8,32 @@
 //! role change does (ADR-020). Reads that arrive while an ask is under way
 //! share the next one, so a burst of reads costs one round trip.
 
-use std::collections::BTreeMap;
+mod apply;
+mod coalesce;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use futures_util::future::{Either, select};
+use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
-use openraft::{LinearizerOption, Raft, ReadPolicy};
+use openraft::{LinearizerOption, Raft, RaftMetrics, ReadPolicy};
 use tokio::sync::mpsc;
+use tokio::time::Instant as TokioInstant;
+
+pub(super) use coalesce::ReadIndexCoalescer;
 
 use super::Config;
 use super::machine::Bridge;
 use super::peer::{Link, read_index};
 use super::wire::{self, Recipient};
+use apply::{PendingApply, RaftApplied, release};
+use coalesce::{RoundOutcome, RoundRx};
 
 /// The read option for both the leader's own reads and its answers to a
 /// replica's `Request::ReadIndex`: the leader confirms with a quorum that it
@@ -37,6 +52,9 @@ const ASK: Duration = Duration::from_secs(2);
 const AGAIN: Duration = Duration::from_millis(50);
 /// How long a read waits for this member to apply through the read index.
 const APPLY: Duration = Duration::from_secs(5);
+/// Cap on how many waiting reads Stage 1 drains in a single batch so completed
+/// rounds cannot be starved under continuous read load.
+const MAX_DRAIN_BATCH: usize = 1_024;
 
 /// Called once with whether the member may answer the read now.
 pub type Current = Box<dyn FnOnce(bool) + Send>;
@@ -59,10 +77,11 @@ impl Reader {
     }
 }
 
-/// Where a member's reads ask: its Raft, every member's Raft address, its
-/// own id and the frame limit.
+/// Where a member's reads ask: its Raft, shared leader `ReadIndex` coalescer,
+/// every member's Raft address, its own id and the frame limit.
 pub(super) struct Asking {
     pub(super) raft: Raft<Config, Bridge>,
+    pub(super) read_index: ReadIndexCoalescer,
     pub(super) peers: BTreeMap<u64, String>,
     pub(super) own: u64,
     pub(super) limit: u32,
@@ -74,40 +93,160 @@ pub(super) fn start(asking: Asking) -> (Reader, impl Future<Output = ()> + Send 
     (Reader { reads }, run(asking, waiting))
 }
 
-async fn run(asking: Asking, mut waiting: mpsc::UnboundedReceiver<Current>) {
-    let group = wire::group_id(&asking.peers);
-    let mut links: BTreeMap<u64, Link> = BTreeMap::new();
-    while let Some(first) = waiting.recv().await {
-        let mut batch = vec![first];
-        while let Ok(next) = waiting.try_recv() {
-            batch.push(next);
+type LeaderWait = Pin<Box<dyn Future<Output = Option<RoundOutcome>> + Send>>;
+
+struct LeaderRound {
+    round_id: u64,
+    wait: LeaderWait,
+    batch: Vec<Current>,
+}
+
+enum Stage1Event {
+    LeaderDone(Option<RoundOutcome>, Vec<Current>),
+    Arrived(Vec<Current>),
+    Closed,
+}
+
+fn box_round_wait(mut rx: RoundRx) -> LeaderWait {
+    Box::pin(async move {
+        rx.wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.as_ref().cloned())
+    })
+}
+
+async fn next_stage1_event(
+    pending: &mut VecDeque<LeaderRound>,
+    waiting: &mut mpsc::UnboundedReceiver<Current>,
+) -> Stage1Event {
+    std::future::poll_fn(|cx| {
+        if let Some(front) = pending.front_mut()
+            && let Poll::Ready(outcome) = front.wait.as_mut().poll(cx)
+            && let Some(done) = pending.pop_front()
+        {
+            return Poll::Ready(Stage1Event::LeaderDone(outcome, done.batch));
         }
-        // Asked after every read of the batch arrived, so the answer
-        // covers each of them.
-        let current = match read_point(&asking, group, &mut links).await {
-            Some(index) => {
-                let already_applied = asking
-                    .raft
-                    .metrics()
-                    .borrow_watched()
-                    .last_applied
-                    .is_some_and(|id| id.index >= index);
-                if already_applied {
-                    true
-                } else {
-                    asking
-                        .raft
-                        .wait(Some(APPLY))
-                        .applied_index_at_least(Some(index), "a read on this member")
-                        .await
-                        .is_ok()
+        match waiting.poll_recv(cx) {
+            Poll::Ready(Some(first)) => {
+                let mut batch = vec![first];
+                for _ in 1..MAX_DRAIN_BATCH {
+                    match waiting.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
                 }
+                Poll::Ready(Stage1Event::Arrived(batch))
             }
-            None => false,
-        };
-        for done in batch {
-            done(current);
+            Poll::Ready(None) if pending.is_empty() => Poll::Ready(Stage1Event::Closed),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
         }
+    })
+    .await
+}
+
+fn dispatch_apply(
+    metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>,
+    apply_tx: &mpsc::UnboundedSender<PendingApply>,
+    index: u64,
+    batch: Vec<Current>,
+) {
+    let already_applied = metrics
+        .borrow_watched()
+        .last_applied
+        .is_some_and(|id| id.index >= index);
+    if already_applied {
+        release(batch, true);
+        return;
+    }
+    let deadline = TokioInstant::now()
+        .checked_add(APPLY)
+        .unwrap_or_else(TokioInstant::now);
+    if let Err(returned) = apply_tx.send(PendingApply {
+        index,
+        deadline,
+        batch,
+    }) {
+        release(returned.0.batch, false);
+    }
+}
+
+async fn run(asking: Asking, waiting: mpsc::UnboundedReceiver<Current>) {
+    let apply_metrics = asking.raft.metrics();
+    let (apply_tx, apply_rx) = mpsc::unbounded_channel();
+    futures_util::future::join(
+        stage1(asking, waiting, apply_tx),
+        apply::run(RaftApplied(apply_metrics), apply_rx),
+    )
+    .await;
+}
+
+async fn stage1(
+    asking: Asking,
+    mut waiting: mpsc::UnboundedReceiver<Current>,
+    apply_tx: mpsc::UnboundedSender<PendingApply>,
+) {
+    let group = wire::group_id(&asking.peers);
+    let metrics = asking.raft.metrics();
+    let mut links: BTreeMap<u64, Link> = BTreeMap::new();
+    let mut pending_leader: VecDeque<LeaderRound> = VecDeque::new();
+    loop {
+        match next_stage1_event(&mut pending_leader, &mut waiting).await {
+            Stage1Event::Closed => return,
+            Stage1Event::LeaderDone(Some(Ok(index)), batch) => {
+                dispatch_apply(&metrics, &apply_tx, index, batch);
+            }
+            Stage1Event::LeaderDone(_, batch) => {
+                ask_and_dispatch(&asking, group, &mut links, &metrics, &apply_tx, batch).await;
+            }
+            Stage1Event::Arrived(mut batch) => {
+                if metrics.borrow_watched().current_leader == Some(asking.own) {
+                    enqueue_leader_batch(&asking.read_index, &mut pending_leader, batch);
+                    continue;
+                }
+                // Stepped down while earlier rounds were queued: combine them
+                // into the follower retry started strictly after both arrived.
+                let mut combined = Vec::new();
+                while let Some(stale) = pending_leader.pop_front() {
+                    combined.extend(stale.batch);
+                }
+                combined.append(&mut batch);
+                ask_and_dispatch(&asking, group, &mut links, &metrics, &apply_tx, combined).await;
+            }
+        }
+    }
+}
+
+fn enqueue_leader_batch(
+    read_index: &ReadIndexCoalescer,
+    pending: &mut VecDeque<LeaderRound>,
+    batch: Vec<Current>,
+) {
+    let (round_id, rx) = read_index.join();
+    if let Some(back) = pending.back_mut()
+        && back.round_id == round_id
+    {
+        back.batch.extend(batch);
+        return;
+    }
+    pending.push_back(LeaderRound {
+        round_id,
+        wait: box_round_wait(rx),
+        batch,
+    });
+}
+
+async fn ask_and_dispatch(
+    asking: &Asking,
+    group: u64,
+    links: &mut BTreeMap<u64, Link>,
+    metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>,
+    apply_tx: &mpsc::UnboundedSender<PendingApply>,
+    batch: Vec<Current>,
+) {
+    match read_point(asking, group, links).await {
+        Some(index) => dispatch_apply(metrics, apply_tx, index, batch),
+        None => release(batch, false),
     }
 }
 
@@ -127,6 +266,34 @@ async fn read_point(asking: &Asking, group: u64, links: &mut BTreeMap<u64, Link>
     }
 }
 
+/// Resolves once `metrics` reports a leader other than `expected` (or closes).
+async fn leader_changed(metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>, expected: u64) {
+    loop {
+        if metrics.borrow_watched().current_leader != Some(expected) {
+            return;
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Asks `link` for `leader`'s read index within `wait`, aborting early if this
+/// member learns that `leader` no longer leads.
+async fn read_index_until_moved(
+    link: &mut Link,
+    wait: Duration,
+    metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>,
+    leader: u64,
+) -> Option<Result<u64, std::io::Error>> {
+    let ask_fut = Box::pin(read_index(link, wait));
+    let moved_fut = Box::pin(leader_changed(metrics, leader));
+    match select(ask_fut, moved_fut).await {
+        Either::Left((result, _)) => Some(result),
+        Either::Right(((), _)) => None,
+    }
+}
+
 /// The read index of the leader this member knows within `left`: asked
 /// over a link kept per leader, or this member's own when it leads. A kept
 /// connection is dead once the leader's process restarted, and an exchange
@@ -136,7 +303,8 @@ async fn ask(
     (group, left): (u64, Duration),
     links: &mut BTreeMap<u64, Link>,
 ) -> Option<u64> {
-    let known = asking.raft.metrics().borrow_watched().current_leader;
+    let mut metrics = asking.raft.metrics();
+    let known = metrics.borrow_watched().current_leader;
     let leader = match known {
         Some(leader) => leader,
         None => {
@@ -153,12 +321,7 @@ async fn ask(
         }
     };
     if leader == asking.own {
-        let linearizer = asking
-            .raft
-            .get_local_read_linearizer(read_option())
-            .await
-            .ok()?;
-        return Some(linearizer.read_log_id().index());
+        return asking.read_index.read_index().await.ok();
     }
     let address = asking.peers.get(&leader)?;
     let link = links.entry(leader).or_insert_with(|| {
@@ -170,9 +333,13 @@ async fn ask(
     });
     let kept = link.connected();
     let wait = ASK.min(left.max(AGAIN));
-    match read_index(link, wait).await {
+    match read_index_until_moved(link, wait, &mut metrics, leader).await? {
         Ok(index) => Some(index),
-        Err(_) if kept => read_index(link, wait).await.ok(),
+        Err(_) if kept && metrics.borrow_watched().current_leader == Some(leader) => {
+            read_index_until_moved(link, wait, &mut metrics, leader)
+                .await?
+                .ok()
+        }
         Err(_) => None,
     }
 }
