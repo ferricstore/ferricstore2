@@ -1,6 +1,5 @@
 //! Reusable connection read buffer, large-frame scratch storage, and idle
-//! timer state shared between split-TCP [`super::FrameReader`] and single-task
-//! duplex TLS.
+//! timer state for the single-task duplex connection driver.
 
 use std::future::Future;
 use std::pin::Pin;

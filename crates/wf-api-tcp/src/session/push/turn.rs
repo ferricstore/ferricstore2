@@ -29,6 +29,7 @@ const RETRY_JITTER_MS: u64 = 50;
 const RESPONSE_LIMIT: &str = "ERR native response byte limit exceeded";
 
 pub(super) const STATE_IDLE: u8 = 0;
+pub(super) const AUTH_GEN_UNCHECKED: u64 = u64::MAX;
 const STATE_STARTING: u8 = 1;
 const STATE_IN_FLIGHT: u8 = 2;
 const STATE_DONE_SYNC: u8 = 3;
@@ -64,8 +65,17 @@ fn refused(refusal: Refusal) -> ServiceError {
 }
 
 fn check_session(sub: &Subscription) -> Result<(), ServiceError> {
+    let gen_before = sub.service.auth_generation();
+    if let Some(generation) = gen_before
+        && generation != AUTH_GEN_UNCHECKED
+        && sub.checked_auth_gen.load(Ordering::Acquire) == generation
+    {
+        return Ok(());
+    }
     let mut session = sub.session.lock().unwrap_or_else(PoisonError::into_inner);
     if !sub.service.current(&mut session) {
+        sub.checked_auth_gen
+            .store(AUTH_GEN_UNCHECKED, Ordering::Release);
         return Err(ServiceError::NoAuth(
             "NOAUTH session credentials changed".to_owned(),
         ));
@@ -77,7 +87,19 @@ fn check_session(sub: &Subscription) -> Result<(), ServiceError> {
         .check_keys_visit(&session, "FLOW.CLAIM_DUE", &mut |emit| {
             keys::visit_claimed(&sub.base_claim, emit)
         })
-        .map_err(refused)
+        .map_err(refused)?;
+    let next_gen = match (gen_before, sub.service.auth_generation()) {
+        (Some(before), Some(after))
+            if before == after
+                && before != AUTH_GEN_UNCHECKED
+                && session.expires_at_ms().is_none() =>
+        {
+            before
+        }
+        _ => AUTH_GEN_UNCHECKED,
+    };
+    sub.checked_auth_gen.store(next_gen, Ordering::Release);
+    Ok(())
 }
 
 fn terminate(sub: &Arc<Subscription>, error: &ServiceError) {

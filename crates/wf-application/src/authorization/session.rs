@@ -51,6 +51,12 @@ impl Session {
     pub(super) const fn is_open_default(&self) -> bool {
         self.user.is_none() && self.revision == 0 && !self.auth_required
     }
+
+    /// Expiry timestamp of this session's cached user, if any.
+    #[must_use]
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        self.cached.as_deref().and_then(CompiledUser::expires_at_ms)
+    }
 }
 
 /// What signing in as a user takes.

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use wf_application::authorization::{AccessService, Session};
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
@@ -24,8 +24,9 @@ use super::super::dispatch::{self, Context, Negotiated};
 use super::super::push::Registry;
 use super::super::stop::Stop;
 use super::super::{ClientRules, Connections, InFlight, ServerInfo};
-use super::writer::{Lanes, push_ordered, shrink_idle_writer_vecs, write_loop};
-use super::{Orders, Outgoing, ReplyTo, run};
+use super::tls::run_stream;
+use super::writer::{Lanes, push_ordered, shrink_idle_writer_vecs};
+use super::{Orders, Outgoing, ReplyTo, run_plain};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -159,18 +160,10 @@ fn future_size<A, F: Future>(_: impl FnOnce(A) -> F) -> usize {
     size_of::<F>()
 }
 
-type RunArgs = (
-    OwnedReadHalf,
-    OwnedWriteHalf,
+type PlainArgs = (
+    TcpStream,
     Context,
     Option<tokio::sync::watch::Receiver<u64>>,
-);
-type WriteArgs = (
-    OwnedWriteHalf,
-    tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
-    Duration,
-    Arc<ConnBudget>,
-    Stop,
 );
 
 #[test]
@@ -183,10 +176,10 @@ fn per_connection_structs_and_futures_stay_compact() {
     assert!(orders <= 24, "Orders = {orders}");
     assert!(lanes <= 64, "Lanes = {lanes}");
     assert!(reg <= 48, "Registry = {reg}");
-    let run_size = future_size(|(r, w, c, aw): RunArgs| run(r, w, c, aw));
-    let write_size = future_size(|(w, rx, t, b, s): WriteArgs| write_loop(w, rx, (t, b), s));
-    assert!(run_size <= 1024, "connection::run = {run_size}");
-    assert!(write_size <= 512, "writer::write_loop = {write_size}");
+    let plain_size = future_size(|(s, c, aw): PlainArgs| run_plain(s, c, aw));
+    // Single-task duplex future replaces the old reader (<= 1024 B) + writer
+    // (<= 512 B) pair in one task.
+    assert!(plain_size <= 1536, "connection::run_plain = {plain_size}");
 }
 
 #[test]
@@ -363,8 +356,7 @@ fn connection_disconnect_cancels_active_push_subscriptions() -> TestResult {
             cancelled: Arc::clone(&cancelled),
         });
         let (mut client, server) = duplex(16 * 1024);
-        let (server_read, server_write) = tokio::io::split(server);
-        let conn = tokio::spawn(run(server_read, server_write, make_context(svc), None));
+        let conn = tokio::spawn(run_stream(server, make_context(svc), None));
 
         let body = encode_subscribe_body(11, 2, 2)?;
         let sub = encode_frame(
@@ -385,7 +377,7 @@ fn connection_disconnect_cancels_active_push_subscriptions() -> TestResult {
         drop(client);
         tokio::time::timeout(Duration::from_secs(2), conn)
             .await
-            .map_err(|_| "connection::run did not exit on disconnect")??;
+            .map_err(|_| "connection::run_stream did not exit on disconnect")??;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !cancelled.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(5)).await;

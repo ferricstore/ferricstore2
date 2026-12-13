@@ -4,7 +4,7 @@
 //! before each `claim_due_packed` (`block_ms = Some(0)`), refunds any unclaimed remainder,
 //! and emits pushed batches from the durable callback (ADR-011, ADR-017).
 
-use std::sync::atomic::{AtomicU8, AtomicUsize};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,7 +18,7 @@ use crate::response;
 
 mod turn;
 
-use turn::{STATE_IDLE, add_credits, pump};
+use turn::{AUTH_GEN_UNCHECKED, STATE_IDLE, add_credits, pump};
 
 use super::budget::ConnBudget;
 use super::connection::{Outgoing, ReplyTo};
@@ -84,6 +84,10 @@ struct Subscription {
     cancelled: Cancellation,
     service: Arc<dyn NodeService>,
     session: Mutex<Session>,
+    /// Last `AccessService::auth_generation()` verified for this subscription's
+    /// non-expiring session, or [`AUTH_GEN_UNCHECKED`] when every turn must
+    /// re-verify under `session`.
+    checked_auth_gen: AtomicU64,
     outgoing: UnboundedSender<Outgoing>,
     budget: Arc<ConnBudget>,
     runtime: tokio::runtime::Handle,
@@ -165,6 +169,7 @@ pub(super) fn subscribe(
             cancelled: Cancellation::new(),
             service: Arc::clone(&context.service),
             session: Mutex::new(context.session.clone()),
+            checked_auth_gen: AtomicU64::new(AUTH_GEN_UNCHECKED),
             outgoing: outgoing.clone(),
             budget: Arc::clone(budget),
             runtime,

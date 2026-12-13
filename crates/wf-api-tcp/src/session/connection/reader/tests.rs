@@ -1,15 +1,30 @@
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncWriteExt, duplex};
+use tokio::io::{AsyncRead, AsyncWriteExt, duplex};
 use tokio::sync::watch;
+
+use crate::frame::{HEADER_LEN, Header};
 
 use super::super::super::budget::{ConnBudget, Node};
 use super::super::super::{Connections, InFlight};
-use super::{ACTIVE_READ_BUF_BYTES, BodyRef, FrameReader, IDLE_READ_BUF_BYTES, MAX_READ_BUF_BYTES};
+use super::{
+    ACTIVE_READ_BUF_BYTES, BodyRef, FillNow, FrameBuf, IDLE_READ_BUF_BYTES, MAX_READ_BUF_BYTES,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn rt(paused: bool) -> TestResult<tokio::runtime::Runtime> {
+    let mut b = tokio::runtime::Builder::new_current_thread();
+    b.enable_time();
+    if paused {
+        b.start_paused(true);
+    }
+    Ok(b.build()?)
+}
 
 fn make_budget() -> Arc<ConnBudget> {
     let guards = Connections::default();
@@ -29,44 +44,116 @@ fn encode_request_frame(request_id: u64, body: &[u8]) -> TestResult<Vec<u8>> {
     Ok(frame)
 }
 
-async fn read_one_frame<R: tokio::io::AsyncRead + Unpin>(
-    frames: &mut FrameReader<R>,
+struct BufDriver<R> {
+    reader: R,
+    state: FrameBuf,
+}
+
+impl<R: AsyncRead + Unpin> BufDriver<R> {
+    fn new(reader: R, auth_watch: Option<watch::Receiver<u64>>) -> Self {
+        Self {
+            reader,
+            state: FrameBuf::new(auth_watch),
+        }
+    }
+
+    async fn read_header(
+        &mut self,
+        idle: Duration,
+        budget: &ConnBudget,
+        holds: &mut impl FnMut() -> bool,
+    ) -> Option<Header> {
+        if self.state.available() == 0 {
+            let (idle_wait, shrink_wait) = FrameBuf::idle_waits(idle);
+            let mut last = self.state.last_activity();
+            let mut closed: Pin<Box<dyn std::future::Future<Output = ()>>> =
+                Box::pin(std::future::pending::<()>());
+            let mut noop = || {};
+            let read = std::future::poll_fn(|cx| {
+                self.state.poll_idle_read(
+                    &mut self.reader,
+                    (idle_wait, shrink_wait, budget, false),
+                    (&mut last, holds, &mut noop),
+                    &mut closed,
+                    cx,
+                )
+            })
+            .await?;
+            self.state.record_read(read);
+            if read == 0 {
+                return None;
+            }
+        }
+        if self.state.available() < HEADER_LEN {
+            self.state.prepare_buffered(HEADER_LEN);
+            if !self.fill_buffered(HEADER_LEN).await {
+                return None;
+            }
+        }
+        self.state.take_header_buffered()
+    }
+
+    async fn fill_buffered(&mut self, needed: usize) -> bool {
+        std::future::poll_fn(
+            |cx| match self.state.poll_fill_now(&mut self.reader, cx, needed) {
+                FillNow::Done => Poll::Ready(true),
+                FillNow::Eof => Poll::Ready(false),
+                FillNow::Pending => Poll::Pending,
+            },
+        )
+        .await
+    }
+
+    async fn read_body(&mut self, length: usize) -> Option<BodyRef> {
+        if length == 0 {
+            return Some(self.state.take_buffered_body(0));
+        }
+        if length <= MAX_READ_BUF_BYTES {
+            self.state.prepare_buffered(length);
+            return self
+                .fill_buffered(length)
+                .await
+                .then(|| self.state.take_buffered_body(length));
+        }
+        self.state.prime_scratch(length);
+        let ok = std::future::poll_fn(|cx| {
+            match self.state.poll_fill_scratch(&mut self.reader, cx, length) {
+                FillNow::Done => Poll::Ready(true),
+                FillNow::Eof => Poll::Ready(false),
+                FillNow::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        ok.then_some(BodyRef::Scratch { len: length })
+    }
+}
+
+async fn read_one_frame<R: AsyncRead + Unpin>(
+    frames: &mut BufDriver<R>,
     budget: &ConnBudget,
     idle: Duration,
 ) -> TestResult<(u64, Vec<u8>, bool)> {
-    let mut closed = Box::pin(std::future::pending::<()>());
     let header = frames
-        .read_header(
-            (idle, Duration::from_secs(5)),
-            (budget, false),
-            (&mut || true, &mut || {}),
-            &mut closed,
-        )
+        .read_header(idle, budget, &mut || true)
         .await
         .ok_or("unexpected EOF reading header")?;
     let len = usize::try_from(header.body_len)?;
     let body_ref = frames
-        .read_body(len, Duration::from_secs(5))
+        .read_body(len)
         .await
         .ok_or("unexpected EOF reading body")?;
     let is_scratch = matches!(body_ref, BodyRef::Scratch { .. });
-    let payload = frames.body_slice(&body_ref).to_vec();
-    frames.release_body(body_ref);
+    let payload = frames.state.body_slice(&body_ref).to_vec();
+    frames.state.release_body(body_ref);
     Ok((header.request_id, payload, is_scratch))
 }
 
 #[test]
 fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -> TestResult {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        // A paused clock: on a stalled runner the next frame and the idle
-        // shrink fall due together, and the reader rightly reads first.
-        .start_paused(true)
-        .build()?;
-    runtime.block_on(async {
+    rt(true)?.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
         let budget = make_budget();
-        let mut frames = FrameReader::new(server, None);
+        let mut frames = BufDriver::new(server, None);
         assert_eq!(IDLE_READ_BUF_BYTES, 512);
         assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
         assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
@@ -134,16 +221,10 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
 
 #[test]
 fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestResult {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        // A paused clock: on a stalled runner the next frame and the idle
-        // shrink fall due together, and the reader rightly reads first.
-        .start_paused(true)
-        .build()?;
-    runtime.block_on(async {
+    rt(true)?.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
         let budget = make_budget();
-        let mut frames = FrameReader::new(server, None);
+        let mut frames = BufDriver::new(server, None);
 
         // Medium frame (20 KiB: > 512 B and <= 64 KiB) grows buf to 32 KiB without scratch.
         let medium = vec![0xAB_u8; 20 * 1024];
@@ -185,14 +266,11 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
 
 #[test]
 fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    runtime.block_on(async {
+    rt(false)?.block_on(async {
         let (_client, server) = duplex(4096);
         let budget = make_budget();
         let (tx, rx) = watch::channel(0_u64);
-        let mut frames = FrameReader::new(server, Some(rx));
+        let mut frames = BufDriver::new(server, Some(rx));
         let holds = Arc::new(AtomicBool::new(true));
         let revoke = Arc::clone(&holds);
         tokio::spawn(async move {
@@ -201,14 +279,10 @@ fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult 
             tx.send_replace(1);
         });
         let started = Instant::now();
-        let mut closed = Box::pin(std::future::pending::<()>());
         let header = frames
-            .read_header(
-                (Duration::from_secs(60), Duration::from_secs(5)),
-                (&budget, false),
-                (&mut || holds.load(Ordering::Acquire), &mut || {}),
-                &mut closed,
-            )
+            .read_header(Duration::from_secs(60), &budget, &mut || {
+                holds.load(Ordering::Acquire)
+            })
             .await;
         let elapsed = started.elapsed();
         assert!(header.is_none());
@@ -222,28 +296,19 @@ fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult 
 
 #[test]
 fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() -> TestResult {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
-    runtime.block_on(async {
+    rt(false)?.block_on(async {
         // Unrelated auth change while valid does not close; idle timeout still fires.
         let (_client, server) = duplex(4096);
         let budget = make_budget();
         let (tx, rx) = watch::channel(0_u64);
-        let mut frames = FrameReader::new(server, Some(rx));
+        let mut frames = BufDriver::new(server, Some(rx));
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             tx.send_replace(1);
         });
         let started = Instant::now();
-        let mut closed = Box::pin(std::future::pending::<()>());
         let header = frames
-            .read_header(
-                (Duration::from_millis(90), Duration::from_secs(5)),
-                (&budget, false),
-                (&mut || true, &mut || {}),
-                &mut closed,
-            )
+            .read_header(Duration::from_millis(90), &budget, &mut || true)
             .await;
         assert!(header.is_none());
         assert!(started.elapsed() >= Duration::from_millis(75));
@@ -253,7 +318,7 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
         let active_budget = make_budget();
         active_budget.add_subscription();
         let (tx2, rx2) = watch::channel(0_u64);
-        let mut frames2 = FrameReader::new(server2, Some(rx2));
+        let mut frames2 = BufDriver::new(server2, Some(rx2));
         let holds = Arc::new(AtomicBool::new(true));
         let revoke = Arc::clone(&holds);
         tokio::spawn(async move {
@@ -262,14 +327,10 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
             tx2.send_replace(1);
         });
         let started = Instant::now();
-        let mut closed2 = Box::pin(std::future::pending::<()>());
         let header = frames2
-            .read_header(
-                (Duration::from_millis(40), Duration::from_secs(5)),
-                (&active_budget, false),
-                (&mut || holds.load(Ordering::Acquire), &mut || {}),
-                &mut closed2,
-            )
+            .read_header(Duration::from_millis(40), &active_budget, &mut || {
+                holds.load(Ordering::Acquire)
+            })
             .await;
         assert!(header.is_none());
         assert!(started.elapsed() >= Duration::from_millis(100));
@@ -280,18 +341,11 @@ fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() ->
 
 #[test]
 fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> TestResult {
-    // A paused clock moves only while every task waits, so a stalled test
-    // thread cannot fire the shrink timer and the writer's quiet sleep
-    // together, letting the next frame land before the shrink.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()?;
-    runtime.block_on(async {
+    rt(true)?.block_on(async {
         let (mut client, server) = duplex(64 * 1024);
         let budget = make_budget();
         let (_tx, rx) = watch::channel(0_u64);
-        let mut frames = FrameReader::new(server, Some(rx));
+        let mut frames = BufDriver::new(server, Some(rx));
 
         // First frame grows buffer to 4 KiB and populates local budget reserves.
         let body = vec![b'a'; 600];

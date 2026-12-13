@@ -1,4 +1,4 @@
-//! Non-blocking read-stage machine for [`super::TlsConn`].
+//! Non-blocking read-stage machine for [`super::DuplexConn`].
 
 use std::future::Future;
 use std::pin::Pin;

@@ -240,6 +240,10 @@ impl CompiledUser {
         &self.user
     }
 
+    pub(super) const fn expires_at_ms(&self) -> Option<u64> {
+        self.expires_at_ms
+    }
+
     pub(super) fn key_rules(&self) -> KeyRules {
         self.user.key_rules()
     }

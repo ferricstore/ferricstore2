@@ -1,4 +1,4 @@
-//! Idle-waiting and first-byte read helpers for [`super::FrameReader`]:
+//! Idle-waiting and first-byte read helpers for [`super::FrameBuf`]:
 //! reuses a single per-connection timer and auth-watch future inside one flat
 //! `poll_fn` so active depth-1 connections avoid per-frame `Box::pin`
 //! allocations, Tokio timer wheel mutex contention, and premature
@@ -47,7 +47,7 @@ enum Armed {
 }
 
 /// Persistent per-connection idle timer and auth-watch state owned behind a
-/// single `Box` by [`super::FrameReader`].
+/// single `Box` by [`super::FrameBuf`].
 pub(super) struct IdleState {
     sleep: Option<Pin<Box<Sleep>>>,
     armed: Armed,
@@ -310,31 +310,4 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
             return poll;
         }
     }
-}
-
-/// Waits for the first byte of the next frame, returning `None` if `closed`
-/// fired, `Some(0)` on EOF / revocation / idle timeout, or `Some(n)` bytes
-/// read into `buf`.
-#[cfg(test)]
-pub(super) fn wait_first_byte<'a, R: AsyncRead + Unpin>(
-    reader: &'a mut R,
-    (buf, scratch): (&'a mut Vec<u8>, &'a mut Vec<u8>),
-    state: &'a mut IdleState,
-    (idle, budget, extra_idle_cap): (Duration, &'a ConnBudget, bool),
-    (holds, on_idle): (&'a mut impl FnMut() -> bool, &'a mut impl FnMut()),
-    closed: &'a mut Pin<Box<impl Future<Output = ()>>>,
-) -> impl Future<Output = Option<usize>> + 'a {
-    let (idle_wait, shrink_wait) = idle_waits(idle);
-    let mut last_session_check = state.last_activity;
-    std::future::poll_fn(move |cx| {
-        poll_first_byte(
-            reader,
-            (buf, scratch),
-            state,
-            (idle_wait, shrink_wait, budget, extra_idle_cap),
-            (&mut last_session_check, holds, on_idle),
-            closed,
-            cx,
-        )
-    })
 }

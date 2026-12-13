@@ -1,9 +1,10 @@
-//! One connection: a reader loop and a writer task.
+//! One connection: shared lane ordering, dispatch helpers, and the
+//! single-task duplex driver ([`tls::run_plain`] / [`tls::run_tls`]).
 //!
 //! Every request gets the next order number on its lane. Replies arrive at
-//! the writer in any order; it holds each one until the replies before it on
-//! the same lane have gone, then writes everything ready in one call. A bad
-//! frame header closes the connection, since the stream cannot be resynced.
+//! the outbound driver in any order; it holds each one until the replies before
+//! it on the same lane have gone, then writes everything ready in one call. A
+//! bad frame header closes the connection, since the stream cannot be resynced.
 //! Each request holds permits for itself and its body's bytes, on its
 //! connection and on the node, until its reply is written; with none left,
 //! the reader waits (ADR-017). A frame must finish within the frame deadline
@@ -15,30 +16,16 @@
 //! request.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::future::Future;
-#[cfg(test)]
-use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(test)]
-use std::task::Poll;
 use std::time::Duration;
 
-#[cfg(test)]
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::UnboundedSender;
-#[cfg(test)]
-use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
-#[cfg(test)]
-use wf_application::commands::queue::BatchOp;
 use wf_application::commands::queue::ServiceError;
 
 use crate::frame::{Header, Opcode};
 
 use super::budget::ConnBudget;
-#[cfg(test)]
-use super::budget::Permits;
 use super::dispatch::{self, Context, Negotiated, Next};
 
 mod coalesce;
@@ -49,15 +36,9 @@ mod tests;
 mod tls;
 mod writer;
 
-#[cfg(test)]
-use coalesce::try_dispatch_coalesced;
 use reader::FrameBuf;
-#[cfg(test)]
-use reader::FrameReader;
 pub(super) use reply::{Outgoing, ReplyTo, send_push_frame};
 pub(super) use tls::{run_plain, run_tls};
-#[cfg(test)]
-use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
 const BODY_CHUNK: usize = 64 * 1024;
@@ -72,25 +53,6 @@ const MAX_COALESCED_FLOWS: usize = 32;
 /// changed, or whose user was removed, closes within this, idle or with a
 /// claim waiting, as Elixir pushes the close.
 const SESSION_CHECK: Duration = Duration::from_secs(1);
-
-/// Runs `work` (boxed eagerly so its state never bloats the caller's future)
-/// until it ends; `None` once the hoisted `closed` future resolves first.
-#[cfg(test)]
-pub(super) fn unless_closing_pinned<'a, F: Future + 'a>(
-    work: F,
-    mut closed: Pin<&'a mut (impl Future<Output = ()> + 'a)>,
-) -> impl Future<Output = Option<F::Output>> + 'a {
-    let mut work = Box::pin(work);
-    std::future::poll_fn(move |context| {
-        if let Poll::Ready(output) = work.as_mut().poll(context) {
-            return Poll::Ready(Some(output));
-        }
-        if closed.as_mut().poll(context).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    })
-}
 
 /// Inline lane slots covering the 16 default shard lanes `1..=16`.
 const EXTRA_INLINE_LANES: usize = 16;
@@ -141,63 +103,6 @@ fn session_allows(context: &mut Context, length: usize) -> bool {
             && length > super::auth::UNAUTHENTICATED_MAX_FRAME_BYTES)
 }
 
-/// Reads and admits the next frame, taking a synchronous fast path when the
-/// complete header and body are already sitting in `frames`.
-#[cfg(test)]
-async fn read_admitted<R: AsyncRead + Unpin>(
-    context: &mut Context,
-    frames: &mut FrameReader<R>,
-    budget: &Arc<ConnBudget>,
-    closed: &mut Pin<Box<impl Future<Output = ()>>>,
-    batch_ops: &mut Vec<BatchOp>,
-) -> Option<(Header, reader::BodyRef, Permits)> {
-    if let Some(peeked) = frames.peek_complete_buffered() {
-        let (header, length) = peeked.ok()?;
-        if !session_allows(context, length) {
-            return None;
-        }
-        let permits = if let Some(permits) = budget.try_admit(length) {
-            permits
-        } else {
-            unless_closing_pinned(budget.admit(length), closed.as_mut()).await??
-        };
-        let body_ref = frames.take_complete_buffered(length);
-        return Some((header, body_ref, permits));
-    }
-    let timeouts = (
-        context.info.connections.idle_timeout,
-        context.info.connections.frame_timeout,
-    );
-    let extra_idle_cap = batch_ops.capacity() > 0;
-    let header = frames
-        .read_header(
-            timeouts,
-            (budget, extra_idle_cap),
-            (
-                &mut || context.service.current(&mut context.session),
-                &mut || {
-                    if batch_ops.is_empty() && batch_ops.capacity() > 0 {
-                        batch_ops.shrink_to(0);
-                    }
-                },
-            ),
-            closed,
-        )
-        .await?;
-    let length = usize::try_from(header.body_len).ok()?;
-    if !session_allows(context, length) {
-        return None;
-    }
-    let permits = if let Some(permits) = budget.try_admit(length) {
-        permits
-    } else {
-        unless_closing_pinned(budget.admit(length), closed.as_mut()).await??
-    };
-    let frame_timeout = context.info.connections.frame_timeout;
-    let body_ref = frames.read_body(length, frame_timeout).await?;
-    Some((header, body_ref, permits))
-}
-
 enum FrameAction {
     Continue,
     Quit,
@@ -238,99 +143,4 @@ fn dispatch_frame(
         Next::Continue => FrameAction::Continue,
         Next::Quit => FrameAction::Quit,
     }
-}
-
-/// Runs one connection, read from `reader` and written to `writer` (a TCP
-/// socket's halves, or a TLS stream's), until the client closes it, sends
-/// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
-#[cfg(test)]
-pub(super) async fn run<R, W>(
-    reader: R,
-    mut writer: W,
-    mut context: Context,
-    auth_watch: Option<watch::Receiver<u64>>,
-) where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let auth_required = context.session.auth_pending();
-    let protected = context.info.clients.protected_mode;
-    if super::auth::protected_refuses(protected, context.peer, auth_required) {
-        tracing::debug!("client {} refused: protected mode", context.peer);
-        if let Some(out) = super::refusal(super::auth::PROTECTED) {
-            let _sent = Box::pin(async {
-                writer.write_all(&out).await?;
-                writer.flush().await
-            })
-            .await;
-        }
-        return;
-    }
-    let (outgoing, replies) = unbounded_channel();
-    let budget = ConnBudget::new(
-        context.info.in_flight,
-        context.info.connections,
-        Arc::clone(&context.node),
-    );
-    let writer = tokio::spawn(write_loop(
-        writer,
-        replies,
-        (context.info.connections.send_timeout, Arc::clone(&budget)),
-        context.stop.clone(),
-    ));
-    let mut closed = Box::pin(wait_closed(budget.closing()));
-    let mut frames = FrameReader::new(reader, auth_watch);
-    let mut orders = Orders::default();
-    let mut negotiated = Negotiated::default();
-    let mut batch_ops: Vec<BatchOp> = Vec::new();
-    loop {
-        if budget.is_closing() {
-            break;
-        }
-        let Some((header, body_ref, permits)) = read_admitted(
-            &mut context,
-            &mut frames,
-            &budget,
-            &mut closed,
-            &mut batch_ops,
-        )
-        .await
-        else {
-            break;
-        };
-        let reply = ReplyTo {
-            outgoing: outgoing.clone(),
-            header,
-            order: orders.next(header.lane),
-            permits,
-        };
-        let Some((header, body_ref, reply)) = try_dispatch_coalesced(
-            &mut context,
-            &mut negotiated,
-            frames.buf_mut(),
-            (&budget, &outgoing, &mut orders),
-            (header, body_ref, reply),
-            &mut batch_ops,
-        ) else {
-            continue;
-        };
-        let (credentials, reply) = match dispatch_frame(
-            &mut context,
-            &mut negotiated,
-            frames.buf_mut(),
-            (&outgoing, &budget),
-            (&header, body_ref, reply),
-        ) {
-            FrameAction::Continue => continue,
-            FrameAction::Quit => break,
-            FrameAction::Auth(credentials, reply) => (credentials, reply),
-        };
-        Box::pin(super::auth::authenticate(&mut context, credentials, reply)).await;
-    }
-    if let Some(subscriptions) = context.subscriptions.take() {
-        subscriptions.cancel_all();
-    }
-    context.closed.cancel();
-    drop(outgoing);
-    let _finished = writer.await;
 }
