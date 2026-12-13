@@ -40,7 +40,7 @@ fn step_continue_rotates_running_guard_once() -> TestResult {
     record.attempts = 7;
     record.payload = Some(FlowValue::from(b"old-payload".to_vec()));
     record.result = Some(FlowValue::from(b"retained-result".to_vec()));
-    record.error = Some(FlowValue::from(b"retained-error".to_vec()));
+    record.replace_error(Some(FlowValue::from(b"retained-error".to_vec())));
     let before = record.clone();
     let command = step_command(&record)?;
     let plan = reduce(Some(&record), &command)?;
@@ -179,7 +179,7 @@ fn step_continue_preserves_binary_owner_and_payload_presence() -> TestResult {
         .set_slice(&owner);
     record.payload = Some(FlowValue::from(b"old".to_vec()));
     record.result = Some(FlowValue::from(b"result".to_vec()));
-    record.error = Some(FlowValue::from(b"error".to_vec()));
+    record.replace_error(Some(FlowValue::from(b"error".to_vec())));
     let before = record.clone();
     for payload in [None, Some(Vec::new()), Some(vec![0xff, 0])] {
         for worker in [None, Some(owner.clone())] {

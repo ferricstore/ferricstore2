@@ -67,7 +67,7 @@ pub(super) fn retry_record(
     next.updated_at = command.now;
     next.next_run_at = Some(retry.run_at.committed());
     next.lease = None;
-    next.error = retry.error.clone().map(FlowValue::Bytes);
+    next.replace_error(retry.error.clone().map(FlowValue::Bytes));
     if let Some(payload) = &retry.payload {
         next.payload = Some(FlowValue::Bytes(payload.clone()));
     }
@@ -140,7 +140,7 @@ pub(super) fn policy_retry_record(
     next.updated_at = command.now;
     next.next_run_at = next_run_at;
     next.lease = None;
-    next.error = retry.error.clone().map(FlowValue::Bytes);
+    next.replace_error(retry.error.clone().map(FlowValue::Bytes));
     if let Some(payload) = &retry.payload {
         next.payload = Some(FlowValue::Bytes(payload.clone()));
     }

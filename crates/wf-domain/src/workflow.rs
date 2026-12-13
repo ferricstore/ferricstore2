@@ -98,7 +98,10 @@ pub struct WorkflowRecord {
     lease: Option<Box<Lease>>,
     payload: Option<FlowValue>,
     result: Option<FlowValue>,
-    error: Option<FlowValue>,
+    /// Out of line, like the lease: most Flows have none, and a record can
+    /// hold a result as well as an error (a retry's error stays when the
+    /// Flow later completes), so the two cannot share a slot.
+    error: Option<Box<FlowValue>>,
     latest_event: LatestEvent,
 }
 

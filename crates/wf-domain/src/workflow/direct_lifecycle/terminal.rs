@@ -108,7 +108,7 @@ pub fn fail_in_place(
     require_running_lease_bytes(record, input.token, input.fence)?;
     let version = next_version(record)?;
     let had_new = input.error.is_some();
-    let replaced = std::mem::replace(&mut record.error, input.error.map(FlowValue::Bytes));
+    let replaced = record.replace_error(input.error.map(FlowValue::Bytes));
     record.version = version;
     record.state.set_slice(b"failed");
     record.updated_at = input.now;
@@ -168,7 +168,7 @@ pub fn retry_in_place(
     let version = next_version(record)?;
     let run_state = SmallBytes::from_slice(retry_run_state(record));
     let had_new = input.error.is_some();
-    let replaced = std::mem::replace(&mut record.error, input.error.map(FlowValue::Bytes));
+    let replaced = record.replace_error(input.error.map(FlowValue::Bytes));
     record.version = version;
     record.state = run_state.clone();
     record.run_state = None;
@@ -227,7 +227,7 @@ pub fn cancel_in_place(
     }
     let version = next_version(record)?;
     let had_new = input.reason.is_some();
-    let replaced = std::mem::replace(&mut record.error, input.reason.map(FlowValue::Bytes));
+    let replaced = record.replace_error(input.reason.map(FlowValue::Bytes));
     record.version = version;
     record.state.set_slice(b"cancelled");
     record.updated_at = input.now;

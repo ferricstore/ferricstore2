@@ -100,17 +100,23 @@ impl WorkflowRecord {
     }
     /// Borrows the optional error.
     #[must_use]
-    pub const fn error(&self) -> Option<&FlowValue> {
-        self.error.as_ref()
+    pub fn error(&self) -> Option<&FlowValue> {
+        self.error.as_deref()
     }
     /// Borrows the value in `slot`.
     #[must_use]
-    pub const fn value(&self, slot: ValueSlot) -> Option<&FlowValue> {
+    pub fn value(&self, slot: ValueSlot) -> Option<&FlowValue> {
         match slot {
             ValueSlot::Payload => self.payload.as_ref(),
             ValueSlot::Result => self.result.as_ref(),
-            ValueSlot::Error => self.error.as_ref(),
+            ValueSlot::Error => self.error.as_deref(),
         }
+    }
+    /// Replaces the error with `new`, returning the one it held. The one
+    /// way the error changes, so the reducers need not know how it is
+    /// stored.
+    pub(super) fn replace_error(&mut self, new: Option<FlowValue>) -> Option<FlowValue> {
+        std::mem::replace(&mut self.error, new.map(Box::new)).map(|old| *old)
     }
     /// Names where the value in `slot` is on disk instead of holding its
     /// bytes, when `same` accepts the bytes it holds (ADR-029): the value
@@ -121,20 +127,21 @@ impl WorkflowRecord {
         place: OnDisk,
         same: impl FnOnce(&[u8]) -> bool,
     ) -> bool {
-        let value = match slot {
-            ValueSlot::Payload => &mut self.payload,
-            ValueSlot::Result => &mut self.result,
-            ValueSlot::Error => &mut self.error,
+        let Some(value) = (match slot {
+            ValueSlot::Payload => self.payload.as_mut(),
+            ValueSlot::Result => self.result.as_mut(),
+            ValueSlot::Error => self.error.as_deref_mut(),
+        }) else {
+            return false;
         };
-        match value {
-            Some(FlowValue::Bytes(bytes))
-                if usize::try_from(place.length).is_ok_and(|length| length == bytes.len())
-                    && same(bytes) =>
-            {
-                *value = Some(FlowValue::OnDisk(Box::new(place)));
-                true
-            }
-            _ => false,
+        let FlowValue::Bytes(bytes) = &*value else {
+            return false;
+        };
+        if usize::try_from(place.length).is_ok_and(|length| length == bytes.len()) && same(bytes) {
+            *value = FlowValue::OnDisk(Box::new(place));
+            true
+        } else {
+            false
         }
     }
 }
@@ -197,13 +204,16 @@ mod tests {
         assert_eq!(size_of::<Option<FlowValue>>(), size_of::<Option<Vec<u8>>>());
     }
 
-    /// A leased Flow is a small share of those in memory, so its lease is
-    /// out of line (ADR-025): the record is 4 cache lines, not 7.
+    /// A leased Flow is a small share of those in memory, and few carry an
+    /// error, so both are out of line (ADR-025): the record is 232 bytes,
+    /// not 392. The result stays inline: a Flow that completes with one
+    /// would pay an allocation for it.
     #[test]
-    fn a_record_in_memory_keeps_its_lease_out_of_line() {
+    fn a_record_in_memory_keeps_its_lease_and_error_out_of_line() {
         assert_eq!(size_of::<Option<Box<Lease>>>(), 8);
+        assert_eq!(size_of::<Option<Box<FlowValue>>>(), 8);
         assert!(
-            size_of::<WorkflowRecord>() <= 248,
+            size_of::<WorkflowRecord>() <= 232,
             "{}",
             size_of::<WorkflowRecord>()
         );
@@ -221,6 +231,27 @@ mod tests {
         assert_eq!(value.bytes(), None);
         assert_eq!(value.on_disk(), Some(place));
         assert_eq!(FlowValue::from(vec![1, 2]).bytes(), Some(&[1, 2][..]));
+    }
+
+    #[test]
+    fn replace_error_swaps_the_error_and_hands_back_the_old_one() -> TestResult {
+        let mut record = leased([Some(b"in"), Some(b"out"), Some(b"first")])?;
+        let second = FlowValue::from(b"second".to_vec());
+        assert_eq!(
+            record.replace_error(Some(second.clone())),
+            Some(FlowValue::from(b"first".to_vec()))
+        );
+        assert_eq!(record.error(), Some(&second));
+        assert_eq!(record.payload(), Some(&FlowValue::from(b"in".to_vec())));
+        assert_eq!(record.result(), Some(&FlowValue::from(b"out".to_vec())));
+        // An error already on disk comes back as it is, and none clears it.
+        assert!(record.put_on_disk(ValueSlot::Error, place(6)?, |_| true));
+        let on_disk = FlowValue::OnDisk(Box::new(place(6)?));
+        assert_eq!(record.replace_error(None), Some(on_disk));
+        assert_eq!(record.error(), None);
+        assert_eq!(record.replace_error(None), None);
+        assert_eq!(record.value(ValueSlot::Error), None);
+        Ok(())
     }
 
     /// `record` is `whole` with only `slot` moved to `place`.

@@ -77,7 +77,7 @@ pub fn restore_record(
         lease: data.lease.map(Box::new),
         payload: data.payload,
         result: data.result,
-        error: data.error,
+        error: data.error.map(Box::new),
         latest_event: LatestEvent {
             kind: data.latest_kind,
             version: data.latest_version,

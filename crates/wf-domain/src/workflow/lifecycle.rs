@@ -180,7 +180,7 @@ pub(super) fn terminal_change(
     if kind == EventKind::Completed {
         record.result = terminal.value.clone().map(FlowValue::Bytes);
     } else {
-        record.error = terminal.value.clone().map(FlowValue::Bytes);
+        record.replace_error(terminal.value.clone().map(FlowValue::Bytes));
     }
 }
 
@@ -257,7 +257,7 @@ pub(super) fn cancel_record(
     next.updated_at = command.now;
     next.next_run_at = None;
     next.lease = None;
-    next.error = cancel.error.clone().map(FlowValue::Bytes);
+    next.replace_error(cancel.error.clone().map(FlowValue::Bytes));
     Ok(changed_plan(
         Some(record),
         next,

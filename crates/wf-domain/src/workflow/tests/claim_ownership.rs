@@ -62,7 +62,7 @@ fn claim_ownership_record(
     record.run_state = saved.map(crate::value::small_bytes::SmallBytes::from_slice);
     record.payload = payload.map(FlowValue::from);
     record.result = result.map(FlowValue::from);
-    record.error = error.map(FlowValue::from);
+    record.replace_error(error.map(FlowValue::from));
     record.latest_event = LatestEvent {
         kind: EventKind::Created,
         version: 7,
@@ -137,7 +137,7 @@ mod cases {
             })),
             payload: payload.map(FlowValue::from),
             result: result.map(FlowValue::from),
-            error: error.map(FlowValue::from),
+            error: error.map(FlowValue::from).map(Box::new),
             latest_event: LatestEvent {
                 kind: EventKind::Claimed,
                 version: 8,

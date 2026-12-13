@@ -141,9 +141,9 @@ fn a_flow_on_disk_takes_a_bucket_of_64_bytes() {
 /// entry shrinks with the record it holds (ADR-025).
 #[test]
 fn an_entry_and_its_slab_slot_shrink_with_the_record() {
-    assert!(size_of::<Entry>() <= 368, "{}", size_of::<Entry>());
+    assert!(size_of::<Entry>() <= 352, "{}", size_of::<Entry>());
     assert!(
-        size_of::<Option<(Key, Entry)>>() <= 376,
+        size_of::<Option<(Key, Entry)>>() <= 360,
         "{}",
         size_of::<Option<(Key, Entry)>>()
     );

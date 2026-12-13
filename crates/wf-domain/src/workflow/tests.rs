@@ -185,7 +185,7 @@ fn installed_retry_overflow_and_restored_result_preservation_are_atomic() -> Tes
     let (_, write, _) = reduce(Some(&record), &claim_command(&record)?)?.into_parts();
     let mut running = write.ok_or("fixture claim missing")?.record;
     running.result = Some(FlowValue::from(b"retained-result".to_vec()));
-    running.error = Some(FlowValue::from(b"old-error".to_vec()));
+    running.replace_error(Some(FlowValue::from(b"old-error".to_vec())));
     let retry = PolicyRetry {
         guard: LeaseGuard {
             token: running
