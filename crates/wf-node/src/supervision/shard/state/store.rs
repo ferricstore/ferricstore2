@@ -113,14 +113,22 @@ impl ShardState {
         flow: (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         event: Option<&HistoryEvent>,
     ) {
-        let flow = self.stamped(flow);
-        let previous = self.take_entry(&key);
-        self.write(
+        self.put_with_events(
             key,
             flow,
-            previous,
             event.map(std::slice::from_ref).unwrap_or_default(),
         );
+    }
+
+    pub(super) fn put_with_events(
+        &mut self,
+        key: Key,
+        flow: (WorkflowRecord, u8, Option<Box<FlowMeta>>),
+        events: &[HistoryEvent],
+    ) {
+        let flow = self.stamped(flow);
+        let previous = self.take_entry(&key);
+        self.write(key, flow, previous, events);
     }
 
     /// Stores a logged after-image: it carries the value versions its

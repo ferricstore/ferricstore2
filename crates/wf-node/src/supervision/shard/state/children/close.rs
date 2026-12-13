@@ -32,15 +32,16 @@ impl ShardState {
         // A parent that closed first may be on disk (ADR-016).
         self.warm(parent).ok()?;
         let entry = self.hot(parent)?;
-        let mut meta = entry.meta.as_deref()?.clone();
+        let existing_meta = entry.meta.as_deref()?;
         let closed = terminal(entry.record.state());
-        let due = meta
+        let due = existing_meta
             .child_groups
             .values()
             .any(|group| group.cancels_children() && (closed || group.resolved.is_some()));
         if !due {
             return None;
         }
+        let mut meta = existing_meta.clone();
         let parent_partition = parent.0.name();
         let mut running = Vec::new();
         for group in meta

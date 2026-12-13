@@ -41,7 +41,7 @@ impl ShardState {
             )));
         }
         valid_id(args.id)?;
-        if !self.lanes.is_empty() || self.any_overdue(args.now) || args.result.is_some() {
+        if self.any_overdue(args.now) || args.result.is_some() {
             return Ok(DirectAttempt::Fallback);
         }
         let Some((slot_id, key, entry)) = self.records.hot_slot_kv_mut_ref(args.partition, args.id)
@@ -51,10 +51,16 @@ impl ShardState {
             }
             return Err(missing_error(args.id, args.now, Some(args.fence)));
         };
-        if entry
-            .meta
-            .as_deref()
-            .is_some_and(|meta| !meta.is_credit_only_default(self.retention_ms))
+        let is_laned = self.has_fifo_policy
+            && self
+                .policies
+                .get(entry.record.workflow_type())
+                .is_some_and(|installed| installed.flags.has_fifo());
+        if is_laned
+            || entry
+                .meta
+                .as_deref()
+                .is_some_and(|meta| !meta.is_direct_complete_default(self.retention_ms))
         {
             return Ok(DirectAttempt::Fallback);
         }
@@ -110,7 +116,7 @@ impl ShardState {
             || entry
                 .meta
                 .as_deref()
-                .is_some_and(|meta| !meta.is_credit_only_default(self.retention_ms))
+                .is_some_and(|meta| !meta.is_direct_complete_default(self.retention_ms))
             || args
                 .result
                 .as_ref()
@@ -207,8 +213,19 @@ impl ShardState {
                     .and_then(|governance| governance.credit.clone())
             })
             .flatten();
+        let has_parent = entry
+            .meta
+            .as_deref()
+            .is_some_and(|meta| meta.parent_flow_id.is_some());
         if let Some(credit) = credit {
             self.credit_releases.push(credit);
+        }
+        if has_parent
+            && let Some(child_event) = self.records.slot(slot_id).and_then(|entry| {
+                self.build_child_event(&key, &entry.record, entry.meta.as_deref())
+            })
+        {
+            self.child_events.push(child_event);
         }
         catalog_insert_in(
             &mut self.catalog,

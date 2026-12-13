@@ -3,9 +3,11 @@
 //!
 //! Spawning lives in [`spawn`]; parent-close cascading lives in [`close`].
 //! When a live change makes a Flow with a parent terminal, the write queues a
-//! child event; the round settles the queue before it appends: the parent's
-//! open group records the child's status and references, and a resolved group
-//! moves the parent to its success or failure state and makes it due.
+//! child event; the round settles the queue before it appends: same-round child
+//! events targeting the same parent coalesce into one parent update and one
+//! after-image WAL record carrying every child's history event in order.
+
+use std::collections::HashSet;
 
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::keys;
@@ -17,9 +19,11 @@ use wf_types::version::TimestampMillis;
 
 mod close;
 mod spawn;
+#[cfg(test)]
+mod tests;
 
 use super::super::command::Logged;
-use super::{Key, ShardState, flow_key};
+use super::{Key, Map, ShardState, flow_key};
 
 /// A child that became terminal, for its parent's group.
 pub(crate) struct ChildEvent {
@@ -59,21 +63,35 @@ pub(super) fn parent_next(
     Some(next)
 }
 
+fn group_events_by_parent(events: Vec<ChildEvent>) -> Vec<(Key, Vec<ChildEvent>)> {
+    let mut index: Map<Key, usize> = Map::default();
+    let mut grouped: Vec<(Key, Vec<ChildEvent>)> = Vec::new();
+    for event in events {
+        if let Some(&slot) = index.get(&event.parent) {
+            if let Some((_, bucket)) = grouped.get_mut(slot) {
+                bucket.push(event);
+            }
+        } else {
+            let slot = grouped.len();
+            let parent = event.parent.clone();
+            index.insert(parent.clone(), slot);
+            grouped.push((parent, vec![event]));
+        }
+    }
+    grouped
+}
+
 impl ShardState {
-    /// Queues the child event of a live change that made a Flow with a
-    /// parent terminal.
-    pub(super) fn note_child(
-        &mut self,
+    /// Builds a [`ChildEvent`] for a live terminal Flow with a parent, without
+    /// requiring a mutable borrow of `self`.
+    pub(super) fn build_child_event(
+        &self,
         key: &Key,
         record: &WorkflowRecord,
         meta: Option<&FlowMeta>,
-    ) {
-        let Some(meta) = meta.filter(|_| self.live) else {
-            return;
-        };
-        let Some(parent_id) = meta.parent_flow_id.clone() else {
-            return;
-        };
+    ) -> Option<ChildEvent> {
+        let meta = meta.filter(|_| self.live)?;
+        let parent_id = meta.parent_flow_id.clone()?;
         let parent_partition = meta
             .parent_partition_key
             .as_deref()
@@ -81,7 +99,7 @@ impl ShardState {
         let reference = |kind: char, present: bool, version: u64| {
             present.then(|| keys::value_ref(&key.0, kind, &key.1, version))
         };
-        self.child_events.push(ChildEvent {
+        Some(ChildEvent {
             parent: flow_key(parent_partition, parent_id),
             child: key.1.clone(),
             status: record.state().to_vec(),
@@ -90,7 +108,20 @@ impl ShardState {
                 reference('e', record.error().is_some(), meta.error_version),
             ),
             now: record.updated_at().get(),
-        });
+        })
+    }
+
+    /// Queues the child event of a live change that made a Flow with a
+    /// parent terminal.
+    pub(super) fn note_child(
+        &mut self,
+        key: &Key,
+        record: &WorkflowRecord,
+        meta: Option<&FlowMeta>,
+    ) {
+        if let Some(event) = self.build_child_event(key, record, meta) {
+            self.child_events.push(event);
+        }
     }
 
     /// Applies queued child events to parents on this shard and cancels
@@ -100,63 +131,145 @@ impl ShardState {
         let mut logged = Vec::new();
         loop {
             if !self.child_events.is_empty() {
-                let events = std::mem::take(&mut self.child_events);
-                logged.extend(
-                    events
-                        .iter()
-                        .filter_map(|event| self.child_finished(wall, event)),
-                );
+                self.settle_child_events(wall, &mut logged);
             } else if !self.closing.is_empty() {
-                let parents = std::mem::take(&mut self.closing);
-                logged.extend(
-                    parents
-                        .iter()
-                        .filter_map(|parent| self.close_children(wall, parent)),
-                );
+                self.settle_closing_parents(wall, &mut logged);
             } else {
                 return logged;
             }
         }
     }
 
-    fn child_finished(&mut self, wall: u64, event: &ChildEvent) -> Option<Logged> {
-        // A parent that finished first may be on disk (ADR-016).
-        self.warm(&event.parent).ok()?;
-        let entry = self.hot(&event.parent)?;
-        let mut meta = entry.meta.as_deref()?.clone();
-        let group = meta
-            .child_groups
-            .values_mut()
-            .find(|group| group.waits_for(&event.child))?;
-        group.finish(&event.child, &event.status, event.refs.clone());
-        let target = group.target().map(<[u8]>::to_vec);
-        let kind = match event.status.as_slice() {
-            b"completed" => EventKind::ChildCompleted,
-            b"failed" => EventKind::ChildFailed,
-            _ => EventKind::ChildCancelled,
-        };
-        let state = target
-            .clone()
-            .unwrap_or_else(|| entry.record.state().to_vec());
-        let due = match &target {
-            Some(state) if !terminal(state) => Some(event.now),
-            Some(_) => None,
-            None => entry.record.next_run_at().map(TimestampMillis::get),
-        };
-        let record = parent_next(&entry.record, &state, event.now, due, kind)?;
-        if terminal(record.state()) {
-            meta.terminal_until = Some(event.now.max(wall).saturating_add(meta.retention_ttl_ms));
+    fn settle_child_events(&mut self, wall: u64, logged: &mut Vec<Logged>) {
+        let events = std::mem::take(&mut self.child_events);
+        if events.len() == 1 {
+            if let Some(event) = events.into_iter().next() {
+                let parent = event.parent.clone();
+                self.child_finished_batch(wall, &parent, &[event], logged);
+            }
+            return;
         }
+        for (parent, batch) in group_events_by_parent(events) {
+            self.child_finished_batch(wall, &parent, &batch, logged);
+        }
+    }
+
+    fn settle_closing_parents(&mut self, wall: u64, logged: &mut Vec<Logged>) {
+        let parents = std::mem::take(&mut self.closing);
+        let mut seen: HashSet<Key> = HashSet::with_capacity(parents.len());
+        for parent in parents {
+            if seen.insert(parent.clone())
+                && let Some(change) = self.close_children(wall, &parent)
+            {
+                logged.push(change);
+            }
+        }
+    }
+
+    fn commit_parent_batch(
+        &mut self,
+        parent: &Key,
+        flow: (WorkflowRecord, u8, Box<FlowMeta>),
+        history: &[HistoryEvent],
+        resolved_any: bool,
+        logged: &mut Vec<Logged>,
+    ) {
+        self.put_with_events(parent.clone(), (flow.0, flow.1, Some(flow.2)), history);
+        if resolved_any {
+            self.closing.push(parent.clone());
+        }
+        if let Ok(change) = self.after_image_events(parent, history.len()) {
+            logged.push(change);
+        }
+    }
+
+    fn child_finished_batch(
+        &mut self,
+        wall: u64,
+        parent: &Key,
+        events: &[ChildEvent],
+        logged: &mut Vec<Logged>,
+    ) {
+        // A parent that finished first may be on disk (ADR-016).
+        if self.warm(parent).is_err() {
+            return;
+        }
+        let Some(entry) = self.hot(parent) else {
+            return;
+        };
+        let Some(mut meta) = entry.meta.as_deref().cloned() else {
+            return;
+        };
+        let mut record = entry.record.clone();
         let priority = entry.priority;
-        let mut history_event = HistoryEvent::of(&record, priority, &meta, &event.parent.0);
-        history_event.kind = HistoryKind::Event(kind);
-        self.put(
-            event.parent.clone(),
-            (record, priority, Some(Box::new(meta))),
-            Some(&history_event),
-        );
-        // A resolved group may cancel the children still running.
-        self.closing.push(event.parent.clone());
-        self.after_image(&event.parent).ok()
+        let mut history_events: Vec<HistoryEvent> = Vec::with_capacity(events.len());
+        let mut resolved_any = false;
+        let last_idx = events.len().saturating_sub(1);
+
+        for (idx, event) in events.iter().enumerate() {
+            let Some(group) = meta
+                .child_groups
+                .values_mut()
+                .find(|group| group.waits_for(&event.child))
+            else {
+                continue;
+            };
+            group.finish(&event.child, &event.status, event.refs.clone());
+            let target = group.target().map(<[u8]>::to_vec);
+            let kind = match event.status.as_slice() {
+                b"completed" => EventKind::ChildCompleted,
+                b"failed" => EventKind::ChildFailed,
+                _ => EventKind::ChildCancelled,
+            };
+            let state = target.clone().unwrap_or_else(|| record.state().to_vec());
+            let due = match &target {
+                Some(state) if !terminal(state) => Some(event.now),
+                Some(_) => None,
+                None => record.next_run_at().map(TimestampMillis::get),
+            };
+            if workflow::parent_spawn_in_place(
+                &mut record,
+                &state,
+                TimestampMillis::new(event.now),
+                due.map(TimestampMillis::new),
+                kind,
+            )
+            .is_err()
+            {
+                break;
+            }
+            let is_terminal = terminal(record.state());
+            if is_terminal {
+                meta.terminal_until =
+                    Some(event.now.max(wall).saturating_add(meta.retention_ttl_ms));
+            }
+            let mut history_event = HistoryEvent::of(&record, priority, &meta, &parent.0);
+            history_event.kind = HistoryKind::Event(kind);
+            history_events.push(history_event);
+            resolved_any |= target.is_some() || is_terminal;
+
+            // Flush immediately if the parent became terminal with more events
+            // remaining so grandparent cascades observe the exact transition.
+            if is_terminal && idx < last_idx {
+                self.commit_parent_batch(
+                    parent,
+                    (record.clone(), priority, Box::new(meta.clone())),
+                    &history_events,
+                    resolved_any,
+                    logged,
+                );
+                history_events.clear();
+                resolved_any = false;
+            }
+        }
+        if !history_events.is_empty() {
+            self.commit_parent_batch(
+                parent,
+                (record, priority, Box::new(meta)),
+                &history_events,
+                resolved_any,
+                logged,
+            );
+        }
     }
 }

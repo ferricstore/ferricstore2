@@ -133,16 +133,12 @@ impl Default for FlowMeta {
 }
 
 impl FlowMeta {
-    /// Whether this metadata carries nothing beyond an optional running-limit
-    /// credit on top of default lifecycle settings, allowing in-place fast
-    /// completion without full reducer `take_entry` / `insert`.
+    /// Whether this metadata carries nothing beyond lineage (`parent`/`root`/
+    /// `correlation`) or a running-limit credit on top of default lifecycle
+    /// settings, allowing in-place direct completion with child/credit hooks.
     #[must_use]
-    pub fn is_credit_only_default(&self, default_retention: u64) -> bool {
-        self.parent_flow_id.is_none()
-            && self.parent_partition_key.is_none()
-            && self.root_flow_id.is_none()
-            && self.correlation_id.is_none()
-            && self.retention_ttl_ms == default_retention
+    pub fn is_direct_complete_default(&self, default_retention: u64) -> bool {
+        self.retention_ttl_ms == default_retention
             && self.max_active_ms.is_none()
             && self.history_hot_max_events == 0
             && self.history_max_events == DEFAULT_HISTORY_MAX_EVENTS
@@ -167,5 +163,17 @@ impl FlowMeta {
             && self.governance.as_deref().is_none_or(|governance| {
                 governance.effects.is_empty() && governance.ledger.is_empty()
             })
+    }
+
+    /// Whether this metadata carries nothing beyond an optional running-limit
+    /// credit on top of default lifecycle settings, allowing in-place fast
+    /// completion without full reducer `take_entry` / `insert`.
+    #[must_use]
+    pub fn is_credit_only_default(&self, default_retention: u64) -> bool {
+        self.parent_flow_id.is_none()
+            && self.parent_partition_key.is_none()
+            && self.root_flow_id.is_none()
+            && self.correlation_id.is_none()
+            && self.is_direct_complete_default(default_retention)
     }
 }

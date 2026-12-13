@@ -57,14 +57,18 @@ pub struct ChildGroup {
 }
 
 impl ChildGroup {
-    fn count(&self, status: &[u8]) -> u64 {
-        u64::try_from(
-            self.children
-                .values()
-                .filter(|value| value.as_slice() == status)
-                .count(),
-        )
-        .unwrap_or(u64::MAX)
+    /// Counts `(completed, failed, cancelled)` children in one pass.
+    fn status_counts(&self) -> (u64, u64, u64) {
+        let (mut completed, mut failed, mut cancelled) = (0_u64, 0_u64, 0_u64);
+        for value in self.children.values() {
+            match value.as_slice() {
+                b"completed" => completed = completed.saturating_add(1),
+                b"failed" => failed = failed.saturating_add(1),
+                b"cancelled" => cancelled = cancelled.saturating_add(1),
+                _ => {}
+            }
+        }
+        (completed, failed, cancelled)
     }
 
     /// Whether `child` is a running member of this unresolved group.
@@ -128,10 +132,10 @@ impl ChildGroup {
         self.results
             .insert(child.to_vec(), (status.to_vec(), refs.0, refs.1));
         let total = u64::try_from(self.children.len()).unwrap_or(u64::MAX);
-        let completed = self.count(b"completed");
+        let (completed, failed_count, cancelled) = self.status_counts();
         let terminal = completed
-            .saturating_add(self.count(b"failed"))
-            .saturating_add(self.count(b"cancelled"));
+            .saturating_add(failed_count)
+            .saturating_add(cancelled);
         let failed = status != b"completed";
         self.resolved = match (self.wait, failed) {
             (Wait::Any, false) => Some(b"success".to_vec()),
@@ -179,6 +183,7 @@ impl ChildGroup {
                 (id.clone(), map(entries))
             })
             .collect();
+        let (completed, failed, cancelled) = self.status_counts();
         map(vec![
             ("child_partitions", texts(&self.child_partitions)),
             ("children", texts(&self.children)),
@@ -211,9 +216,9 @@ impl ChildGroup {
             (
                 "summary",
                 map(vec![
-                    ("cancelled", Term::int(self.count(b"cancelled"))),
-                    ("completed", Term::int(self.count(b"completed"))),
-                    ("failed", Term::int(self.count(b"failed"))),
+                    ("cancelled", Term::int(cancelled)),
+                    ("completed", Term::int(completed)),
+                    ("failed", Term::int(failed)),
                     (
                         "total",
                         Term::int(u64::try_from(self.children.len()).unwrap_or(u64::MAX)),
@@ -311,12 +316,13 @@ impl ChildGroup {
             put_key(out, b"status")?;
             put_bin_val(out, status)?;
         }
+        let (completed, failed, cancelled) = self.status_counts();
         put_key(out, b"summary")?;
         out.push(6);
         out.extend_from_slice(&4_u32.to_be_bytes());
-        put_u64_entry(out, b"cancelled", self.count(b"cancelled"))?;
-        put_u64_entry(out, b"completed", self.count(b"completed"))?;
-        put_u64_entry(out, b"failed", self.count(b"failed"))?;
+        put_u64_entry(out, b"cancelled", cancelled)?;
+        put_u64_entry(out, b"completed", completed)?;
+        put_u64_entry(out, b"failed", failed)?;
         put_u64_entry(
             out,
             b"total",
