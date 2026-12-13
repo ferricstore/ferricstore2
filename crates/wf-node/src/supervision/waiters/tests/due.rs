@@ -78,3 +78,60 @@ fn retry_woken_waiter_hands_its_due_timer_to_a_remaining_waiter() -> Result<(), 
     board.stop_all();
     Ok(())
 }
+
+/// A departing waiter's `due` timer goes only to a waiter that could claim
+/// the scheduled Flow: one parked for other states must not be woken for it
+/// once the queue ends without a compatible waiter.
+#[test]
+fn a_due_timer_is_not_handed_to_a_waiter_for_other_states() -> Result<(), String> {
+    let epochs = EpochTable::new();
+    let mut board = Board::new(epochs.clone());
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let t0 = Instant::now();
+    let epoch = epochs.epoch_for(b"staged");
+    let mut holder = parked_entry(1, b"staged", PartitionScope::Auto, epoch, &log);
+    holder.deadline = Some(t0 + Duration::from_secs(1));
+    holder.due = Some(t0 + Duration::from_secs(5));
+    board.park(holder, t0);
+    let mut other = parked_entry(2, b"staged", PartitionScope::Auto, epoch, &log);
+    other.states = vec![b"review".to_vec()];
+    other.deadline = Some(t0 + Duration::from_secs(10));
+    board.park(other, t0);
+
+    board.fire(t0 + Duration::from_secs(2));
+    assert_eq!(take_log(&log)?, vec![(1, Wake::Expired)]);
+    assert_eq!(board.next_timer(), Some(t0 + Duration::from_secs(10)));
+    board.stop_all();
+    Ok(())
+}
+
+/// When a compatible waiter already holds an earlier `due` timer, nothing is
+/// handed on, not even to an incompatible waiter parked ahead of it.
+#[test]
+fn a_due_timer_is_dropped_when_a_compatible_waiter_wakes_sooner() -> Result<(), String> {
+    let epochs = EpochTable::new();
+    let mut board = Board::new(epochs.clone());
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let t0 = Instant::now();
+    let epoch = epochs.epoch_for(b"staged");
+    let mut holder = parked_entry(1, b"staged", PartitionScope::Auto, epoch, &log);
+    holder.deadline = Some(t0 + Duration::from_secs(1));
+    holder.due = Some(t0 + Duration::from_secs(5));
+    board.park(holder, t0);
+    let mut other = parked_entry(2, b"staged", PartitionScope::Auto, epoch, &log);
+    other.states = vec![b"review".to_vec()];
+    other.deadline = Some(t0 + Duration::from_secs(10));
+    board.park(other, t0);
+    let mut sooner = parked_entry(3, b"staged", PartitionScope::Auto, epoch, &log);
+    sooner.deadline = Some(t0 + Duration::from_secs(10));
+    sooner.due = Some(t0 + Duration::from_secs(3));
+    board.park(sooner, t0);
+
+    board.fire(t0 + Duration::from_secs(2));
+    assert_eq!(take_log(&log)?, vec![(1, Wake::Expired)]);
+    board.fire(t0 + Duration::from_secs(3));
+    assert_eq!(take_log(&log)?, vec![(3, Wake::Retry)]);
+    assert_eq!(board.next_timer(), Some(t0 + Duration::from_secs(10)));
+    board.stop_all();
+    Ok(())
+}

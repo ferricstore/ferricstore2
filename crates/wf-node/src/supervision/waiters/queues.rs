@@ -173,8 +173,10 @@ impl Slab {
             }
             cursor = entry.next;
         }
+        // Only a scan cut short by its budget falls back to the first waiter
+        // seen; a queue that ends without a compatible waiter hands on nothing.
         if *budget == 0 {
-            ControlFlow::Break(None)
+            ControlFlow::Break(*fallback)
         } else {
             ControlFlow::Continue(())
         }

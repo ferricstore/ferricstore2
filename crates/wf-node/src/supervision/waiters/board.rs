@@ -241,11 +241,10 @@ impl Board {
         let queues = self.by_type.get(&departing.flow_type)?;
         let mut budget = DUE_PROPAGATE_SCAN;
         let mut fallback = None;
-        let found = queues.visit_due_heads(&departing.scope, |head| {
+        queues.visit_due_heads(&departing.scope, |head| {
             self.slab
                 .scan_due_chain(Some(head), departing, at, &mut budget, &mut fallback)
-        });
-        found.or(fallback)
+        })
     }
 
     pub(super) fn arrived(&mut self, arrivals: &[Arrival], now: Instant) {
