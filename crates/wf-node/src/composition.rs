@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use wf_application::commands::queue::{Partition, SLOTS};
 use wf_domain::retention::ResolvedRetention;
-use wf_storage::log::{GroupLog, GroupLogLimits, SegmentStorage};
+use wf_storage::log::{GroupLog, GroupLogLimits, SegmentStorage, WINDOW_BYTES};
 use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
 
@@ -61,6 +61,10 @@ const SCHEDULE_POLL: Duration = Duration::from_secs(1);
 /// Bytes of replaced value versions a running Flow keeps in memory by
 /// default (ADR-016 phase D): a dozen or so typical payloads.
 const KEPT_MEMORY_BYTES: u64 = 16 * 1024;
+/// Bytes of entry bytes a replicated member's log keeps in memory while it
+/// follows (ADR-024): a follower applies what it received, so the entries
+/// it holds are rarely read again; a leader keeps the log's own window.
+const FOLLOWER_LOG_WINDOW: usize = 8 * 1024 * 1024;
 /// How long a value above 64 KiB stays in memory before it goes to disk:
 /// a Flow done by then never writes it twice (ADR-029).
 const VALUE_DISK_AFTER: Duration = Duration::from_secs(2);
@@ -94,6 +98,13 @@ pub struct QueueNodeConfig {
     /// Whether every change to the users writes `acl.conf` (Elixir's
     /// `FERRICSTORE_ACL_AUTO_SAVE`; ADR-030).
     pub acl_auto_save: bool,
+    /// Bytes of entry bytes a replicated member's log keeps in memory while
+    /// it leads (ADR-024); a node that is not replicated ignores it.
+    pub leader_log_window: usize,
+    /// Bytes of entry bytes a replicated member's log keeps in memory while
+    /// it follows (ADR-024); one above `leader_log_window` raises the
+    /// leader's to it. A node that is not replicated ignores it.
+    pub follower_log_window: usize,
 }
 
 impl Default for QueueNodeConfig {
@@ -111,6 +122,8 @@ impl Default for QueueNodeConfig {
             kept_memory_bytes: KEPT_MEMORY_BYTES,
             value_disk_after: VALUE_DISK_AFTER,
             acl_auto_save: false,
+            leader_log_window: WINDOW_BYTES,
+            follower_log_window: FOLLOWER_LOG_WINDOW,
         }
     }
 }

@@ -150,6 +150,7 @@ impl QueueNode {
             store: "the entry log",
             why: format!("{}: {error}", group.display()),
         })?;
+        let log = Arc::new(log);
         let proposer = Arc::new(OnceLock::new());
         let poisoned = Arc::new(AtomicBool::new(false));
         let lost = Arc::new(OnceLock::new());
@@ -167,6 +168,7 @@ impl QueueNode {
         let machine = Arc::new(machine::Replicas {
             router: Arc::downgrade(&started.router),
             role,
+            log: Arc::clone(&log),
         });
         let replicas = Arc::clone(&machine);
         // Named for its member, so an event says which member emitted it.
@@ -189,7 +191,7 @@ impl QueueNode {
                 }
             })?;
         let stores = (
-            Arc::new(log) as Arc<dyn ConsensusLog>,
+            log as Arc<dyn ConsensusLog>,
             Arc::new(snapshots) as Arc<dyn SnapshotStore>,
         );
         let (member, proposing) =
@@ -229,6 +231,14 @@ impl QueueNode {
         let group = self.group.as_ref()?;
         group.machine.stop_serving();
         group.member.as_ref()?.hand_over(wait)
+    }
+
+    /// Bytes of entry bytes this member's entry log keeps in memory (the
+    /// window it keeps, ADR-024); `None` for a node that is not replicated.
+    #[must_use]
+    pub fn log_memory_bytes(&self) -> Option<usize> {
+        let group = self.group.as_ref()?;
+        Some(group.machine.log.memory_bytes())
     }
 
     /// The member that leads this node's group, as this member knows it;

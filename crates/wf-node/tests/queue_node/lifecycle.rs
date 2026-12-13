@@ -7,6 +7,8 @@ use wf_application::commands::queue::{
     QueueService, ServiceError,
 };
 use wf_domain::value::DomainError;
+use wf_node::composition::QueueNodeConfig;
+use wf_storage::log::WINDOW_BYTES;
 
 use super::{
     TestResult, call, claim, claim_request, complete, completion, create, directory, open,
@@ -83,6 +85,19 @@ fn a_node_opens_in_a_data_directory_that_does_not_exist_yet() -> TestResult {
     let path = directory("lifecycle-fresh")?.join("data");
     let node = open(&path, 2)?;
     assert!(create(&node, &["f1"])?.iter().all(Result::is_ok));
+    Ok(())
+}
+
+/// A replicated member's log keeps a window of entry bytes in memory (ADR-024):
+/// the log's own while it leads and a smaller one while it follows. A node
+/// that is not replicated has no such log to report.
+#[test]
+fn a_node_that_is_not_replicated_has_no_log_window_and_the_defaults_are_set() -> TestResult {
+    let node = open(&directory("log-window-single")?, 2)?;
+    assert_eq!(node.log_memory_bytes(), None);
+    let defaults = QueueNodeConfig::default();
+    assert_eq!(defaults.leader_log_window, WINDOW_BYTES);
+    assert_eq!(defaults.follower_log_window, 8 * 1024 * 1024);
     Ok(())
 }
 

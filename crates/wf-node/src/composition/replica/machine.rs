@@ -12,6 +12,7 @@ use wf_application::commands::queue::ServiceError;
 use wf_ports::consensus::log::{
     Applied, Captured, CommittedProposal, ConsensusLogError, ReplicatedMachine, SnapshotSource,
 };
+use wf_storage::log::EntryLog;
 
 use crate::supervision::shard::command::{self, Logged};
 use crate::supervision::shard::role::Role;
@@ -89,6 +90,8 @@ fn promoted(role: Role, done: Applied) -> Applied {
 pub(super) struct Replicas {
     pub(super) router: Weak<Router>,
     pub(super) role: Role,
+    /// The member's entry log, which keeps a window of entry bytes in memory.
+    pub(super) log: Arc<EntryLog>,
 }
 
 impl Replicas {
