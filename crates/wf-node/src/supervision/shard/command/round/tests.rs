@@ -130,19 +130,31 @@ fn random_fast(rng: &mut Rng) -> Logged {
 }
 
 /// Up to 40 pushes of fast records and Expires; a third of the sequences
-/// also hold Markers, which force a flush to the mixed form.
+/// also hold a Marker or a Put, which force a flush to the mixed form.
 fn random_sequence(rng: &mut Rng) -> Vec<Logged> {
-    let markers = rng.below(3) == 0;
+    let forcing = rng.below(3) == 0;
     (0..rng.below(41))
         .map(|_| match rng.below(8) {
-            0 if markers => Logged::Marker {
-                snapshot: rng.next(),
-                shard: 1,
-            },
+            0 if forcing => random_unflat(rng),
             1..=4 => random_expire(rng),
             _ => random_fast(rng),
         })
         .collect()
+}
+
+/// A record with no flat form: it ends the flat slab and takes `other`.
+fn random_unflat(rng: &mut Rng) -> Logged {
+    if rng.below(2) == 0 {
+        Logged::Marker {
+            snapshot: rng.next(),
+            shard: 1,
+        }
+    } else {
+        Logged::Put {
+            partition: Partition::Named(rng.bytes(b'p', 16)),
+            image: rng.bytes(b'm', 120),
+        }
+    }
 }
 
 /// Pushes `sequence` through `RoundLog::push` and holds its records, bytes and
@@ -160,7 +172,7 @@ fn check_sequence(sequence: &[Logged], prefix: Option<[u8; 9]>) -> Result<(), St
     let expected = take_records(sequence.to_vec(), usize::MAX).ok_or("legacy records")?;
     let flat = !sequence
         .iter()
-        .any(|change| matches!(change, Logged::Marker { .. }));
+        .any(|change| matches!(change, Logged::Marker { .. } | Logged::Put { .. }));
     if round.other.is_empty() != flat || round.has_create() != legacy.has_create() {
         return Err(format!("flat {flat}: {} others", round.other.len()));
     }

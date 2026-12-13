@@ -640,8 +640,9 @@ Each step is one commit with its tests.
     starts with an Expire keeps its zero-copy `Proposal` wrap (replicated) or
     its framed append (local) instead of flushing every later fast-path record
     into `RoundLog::other`. WAL block, Raft entry, snapshot and wire bytes are
-    identical, and tag `5` keeps its layout; `Put`, `Group`, `Shared`, `Policy`,
-    `Governance` and `Marker` still flush to `other` (shared-payload `RUN`
+    identical, and tag `5` keeps its layout; every other record that is not an
+    already-encoded fast-path one (`Put`, `Group`, `Shared`, `Policy`,
+    `Governance`, `Marker`) still flushes to `other` (shared-payload `RUN`
     merging and arrival extraction need them as `Logged` values).
     `RoundLog::reserve_raw` now tops the slab up once with `reserve_exact`, so
     the driver's estimate still fits after the Expire was written first. A

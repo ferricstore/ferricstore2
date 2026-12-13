@@ -3,9 +3,10 @@
 //! the 9-byte `[NORMAL, epoch]` Raft entry header in replicated mode so the
 //! buffer wraps directly into a zero-copy `Proposal`). A retention `Expire`
 //! is written into that buffer by the same `Logged::write` the mixed path uses
-//! (Wave 12A), so it keeps the round flat; a `Put`, `Group`, `Shared`,
-//! `Policy`, `Governance` or `Marker` makes the round mixed and flushes it
-//! cleanly to `other`.
+//! (Wave 12A), so it keeps the round flat; any other record (`Put`, `Group`,
+//! `Shared`, `Policy`, `Governance`, `Marker`, or a fast-path record that is
+//! not already encoded) makes the round mixed and flushes it cleanly to
+//! `other`.
 
 use wf_application::commands::queue::Partition;
 
