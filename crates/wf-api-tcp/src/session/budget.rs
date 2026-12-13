@@ -6,7 +6,7 @@
 //! `native_max_global_outbound_bytes` do.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{Semaphore, watch};
 
@@ -36,6 +36,7 @@ pub(super) struct ConnBudget {
     active_subscriptions: AtomicUsize,
     max_outbound: u64,
     max_response: u32,
+    closing_flag: AtomicBool,
     closing: watch::Sender<bool>,
 }
 
@@ -69,6 +70,7 @@ impl ConnBudget {
             active_subscriptions: AtomicUsize::new(0),
             max_outbound: guards.max_outbound_bytes,
             max_response: guards.max_response_bytes,
+            closing_flag: AtomicBool::new(false),
             closing: watch::Sender::new(false),
         })
     }
@@ -96,7 +98,7 @@ impl ConnBudget {
 
     /// Whether the connection is already marked closing.
     pub(super) fn is_closing(&self) -> bool {
-        *self.closing.borrow()
+        self.closing_flag.load(Ordering::Acquire)
     }
 
     /// Whether this connection currently holds cached node-level inbound or
@@ -296,6 +298,7 @@ impl ConnBudget {
     /// Sets the connection closing: its reader and writer stop, and any cached
     /// node reserves are immediately returned.
     pub(super) fn close(&self) {
+        self.closing_flag.store(true, Ordering::Release);
         self.closing.send_replace(true);
         self.flush_local_inbound();
         self.flush_local_outbound();

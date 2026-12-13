@@ -315,6 +315,7 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
 /// Waits for the first byte of the next frame, returning `None` if `closed`
 /// fired, `Some(0)` on EOF / revocation / idle timeout, or `Some(n)` bytes
 /// read into `buf`.
+#[cfg(test)]
 pub(super) fn wait_first_byte<'a, R: AsyncRead + Unpin>(
     reader: &'a mut R,
     (buf, scratch): (&'a mut Vec<u8>, &'a mut Vec<u8>),

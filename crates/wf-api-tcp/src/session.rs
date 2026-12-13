@@ -313,8 +313,7 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
             });
         } else {
             tokio::spawn(async move {
-                let (reader, writer) = stream.into_split();
-                connection::run(reader, writer, context, auth_watch).await;
+                connection::run_plain(stream, context, auth_watch).await;
                 drop(slot);
             });
         }

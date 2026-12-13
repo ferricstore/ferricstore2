@@ -5,7 +5,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant as TokioInstant;
 use wf_application::commands::queue::ServiceError;
 
@@ -14,7 +13,7 @@ use crate::frame::{HEADER_LEN, Header};
 use super::super::super::budget::Permits;
 use super::super::reader::{BodyRef, FillNow, MAX_READ_BUF_BYTES};
 use super::super::{ReplyTo, session_allows};
-use super::TlsConn;
+use super::{DuplexConn, DuplexStream};
 
 pub(super) type AdmitFut = Pin<Box<dyn Future<Output = Option<Permits>> + Send>>;
 
@@ -47,7 +46,7 @@ pub(super) enum ReadOutcome {
     Auth(Result<(Vec<u8>, Vec<u8>), ServiceError>, ReplyTo),
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConn<S> {
+impl<S: DuplexStream> DuplexConn<S> {
     fn begin_body(&mut self, header: Header, length: usize, permits: Permits) {
         let large = length > MAX_READ_BUF_BYTES;
         if large {

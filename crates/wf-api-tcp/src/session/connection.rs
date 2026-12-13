@@ -15,21 +15,32 @@
 //! request.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::future::Future;
+#[cfg(test)]
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(test)]
 use std::task::Poll;
 use std::time::Duration;
 
+#[cfg(test)]
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::UnboundedSender;
+#[cfg(test)]
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::watch;
-use wf_application::commands::queue::{BatchOp, ServiceError};
+#[cfg(test)]
+use wf_application::commands::queue::BatchOp;
+use wf_application::commands::queue::ServiceError;
 
 use crate::frame::{Header, Opcode};
 
-use super::budget::{ConnBudget, Permits};
+use super::budget::ConnBudget;
+#[cfg(test)]
+use super::budget::Permits;
 use super::dispatch::{self, Context, Negotiated, Next};
+#[cfg(test)]
 use super::generic;
 
 mod coalesce;
@@ -40,10 +51,14 @@ mod tests;
 mod tls;
 mod writer;
 
+#[cfg(test)]
 use coalesce::{dispatch_coalesced_burst, dispatch_coalesced_gets};
-use reader::{FrameBuf, FrameReader};
+use reader::FrameBuf;
+#[cfg(test)]
+use reader::FrameReader;
 pub(super) use reply::{Outgoing, ReplyTo, send_push_frame};
-pub(super) use tls::run_tls;
+pub(super) use tls::{run_plain, run_tls};
+#[cfg(test)]
 use writer::write_loop;
 
 /// The most of a body read ahead of its bytes arriving.
@@ -60,6 +75,7 @@ const SESSION_CHECK: Duration = Duration::from_secs(1);
 
 /// Runs `work` (boxed eagerly so its state never bloats the caller's future)
 /// until it ends; `None` once the hoisted `closed` future resolves first.
+#[cfg(test)]
 pub(super) fn unless_closing_pinned<'a, F: Future + 'a>(
     work: F,
     mut closed: Pin<&'a mut (impl Future<Output = ()> + 'a)>,
@@ -127,6 +143,7 @@ fn session_allows(context: &mut Context, length: usize) -> bool {
 
 /// Reads and admits the next frame, taking a synchronous fast path when the
 /// complete header and body are already sitting in `frames`.
+#[cfg(test)]
 async fn read_admitted<R: AsyncRead + Unpin>(
     context: &mut Context,
     frames: &mut FrameReader<R>,
@@ -226,6 +243,7 @@ fn dispatch_frame(
 /// Runs one connection, read from `reader` and written to `writer` (a TCP
 /// socket's halves, or a TLS stream's), until the client closes it, sends
 /// `QUIT` or sends a frame that is not FSNP, or a limit closes it.
+#[cfg(test)]
 pub(super) async fn run<R, W>(
     reader: R,
     mut writer: W,

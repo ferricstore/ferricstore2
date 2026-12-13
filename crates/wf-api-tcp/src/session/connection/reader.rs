@@ -1,16 +1,25 @@
 //! Buffered FSNP frame reader over one connection's [`AsyncRead`] half.
 
+#[cfg(test)]
 use std::future::Future;
+#[cfg(test)]
 use std::pin::Pin;
+#[cfg(test)]
 use std::task::Poll;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(test)]
 use tokio::sync::watch;
+#[cfg(test)]
 use tokio::time::timeout;
 
+#[cfg(test)]
 use crate::frame::{HEADER_LEN, Header};
 
+#[cfg(test)]
 use super::super::budget::ConnBudget;
 
 mod buf;
@@ -24,11 +33,13 @@ use buf::IDLE_READ_BUF_BYTES;
 pub(super) use buf::{BodyRef, FillNow, FrameBuf, MAX_READ_BUF_BYTES};
 
 /// A reusable buffered reader over one connection's [`AsyncRead`] half.
+#[cfg(test)]
 pub(super) struct FrameReader<R> {
     reader: R,
     state: FrameBuf,
 }
 
+#[cfg(test)]
 impl<R: AsyncRead + Unpin> FrameReader<R> {
     pub(super) fn new(reader: R, auth_watch: Option<watch::Receiver<u64>>) -> Self {
         Self {

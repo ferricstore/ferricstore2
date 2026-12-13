@@ -27,6 +27,7 @@ use super::run_tls;
 
 mod admit;
 mod no_reply;
+mod plain;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

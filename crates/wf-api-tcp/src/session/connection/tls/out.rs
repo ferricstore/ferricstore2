@@ -1,20 +1,22 @@
-//! Outgoing reply lane ordering, coalescing, write, and `poll_flush` state for
-//! the single-task duplex TLS connection driver.
+//! Outgoing reply lane ordering, coalescing/vectored writes, and `poll_flush`
+//! state for the single-task duplex connection driver (plain TCP and TLS).
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant as TokioInstant, Sleep};
-use tokio_rustls::server::TlsStream;
 
 use super::super::super::budget::{ConnBudget, Held};
 use super::super::super::stop::{self, Stop};
 use super::super::Outgoing;
-use super::super::writer::{Lanes, Told, push_ordered, release_written, shrink_idle_writer_vecs};
+use super::super::writer::{
+    Lanes, Told, advance_cursor, poll_vectored_once, push_ordered, release_written,
+    shrink_idle_writer_vecs,
+};
+use super::DuplexStream;
 
 pub(super) enum OutResult {
     Finished,
@@ -33,6 +35,7 @@ pub(super) struct TlsOut {
     frames: Vec<Vec<u8>>,
     coalesce: Vec<u8>,
     written: Vec<Held>,
+    frame_idx: usize,
     write_off: usize,
     in_coalesce: bool,
     needs_flush: bool,
@@ -54,6 +57,7 @@ impl TlsOut {
             frames: Vec::new(),
             coalesce: Vec::new(),
             written: Vec::new(),
+            frame_idx: 0,
             write_off: 0,
             in_coalesce: false,
             needs_flush: false,
@@ -92,9 +96,10 @@ impl TlsOut {
         }
     }
 
-    fn prepare_batch(&mut self) {
+    fn prepare_batch(&mut self, vectored: bool) {
+        self.frame_idx = 0;
         self.write_off = 0;
-        if self.frames.len() <= 1 {
+        if self.frames.len() <= 1 || vectored {
             self.in_coalesce = false;
             return;
         }
@@ -116,7 +121,7 @@ impl TlsOut {
         !self.frames.is_empty()
     }
 
-    fn drain_replies(&mut self, cx: &mut Context<'_>, drain_eof: bool) -> Drain {
+    fn drain_replies(&mut self, cx: &mut Context<'_>, drain_eof: bool, vectored: bool) -> Drain {
         if let Some(told) = self.told.as_mut()
             && let Poll::Ready(grace) = told.as_mut().poll(cx)
         {
@@ -135,7 +140,7 @@ impl TlsOut {
                 Poll::Ready(None) | Poll::Pending => return Drain::Idle,
             }
         }
-        self.prepare_batch();
+        self.prepare_batch(vectored);
         Drain::Ready
     }
 
@@ -173,16 +178,44 @@ impl TlsOut {
         self.in_coalesce = false;
         self.frames.clear();
         self.coalesce.clear();
+        self.frame_idx = 0;
         self.write_off = 0;
         self.send_armed = false;
         release_written(budget, &mut self.written);
     }
 
-    fn poll_write_pending<S: AsyncRead + AsyncWrite + Unpin>(
+    fn poll_write_vectored_pending<S: DuplexStream>(
         &mut self,
-        stream: &mut TlsStream<S>,
+        stream: &mut S,
         cx: &mut Context<'_>,
     ) -> Poll<OutResult> {
+        while self.frame_idx < self.frames.len() {
+            match poll_vectored_once(stream, cx, &self.frames, self.frame_idx, self.write_off) {
+                Poll::Ready((0, _)) => break,
+                Poll::Ready((_, Ok(0) | Err(_))) => return Poll::Ready(OutResult::Broken),
+                Poll::Ready((_, Ok(wrote))) => {
+                    advance_cursor(
+                        &self.frames,
+                        &mut self.frame_idx,
+                        &mut self.write_off,
+                        wrote,
+                    );
+                    self.needs_flush = true;
+                }
+                Poll::Pending => return self.poll_send_deadline(cx),
+            }
+        }
+        Poll::Ready(OutResult::Finished)
+    }
+
+    fn poll_write_pending<S: DuplexStream>(
+        &mut self,
+        stream: &mut S,
+        cx: &mut Context<'_>,
+    ) -> Poll<OutResult> {
+        if !self.in_coalesce && self.frames.len() > 1 {
+            return self.poll_write_vectored_pending(stream, cx);
+        }
         while !self.pending_slice().is_empty() {
             let slice = self.pending_slice();
             match Pin::new(&mut *stream).poll_write(cx, slice) {
@@ -197,19 +230,20 @@ impl TlsOut {
         Poll::Ready(OutResult::Finished)
     }
 
-    fn ensure_pending<S: AsyncRead + AsyncWrite + Unpin>(
+    fn ensure_pending<S: DuplexStream>(
         &mut self,
-        stream: &TlsStream<S>,
+        stream: &S,
         drain_eof: bool,
         cx: &mut Context<'_>,
     ) -> Option<Poll<OutResult>> {
         if self.has_pending() {
             return None;
         }
-        match self.drain_replies(cx, drain_eof) {
+        let vectored = stream.prefers_vectored();
+        match self.drain_replies(cx, drain_eof, vectored) {
             Drain::Ready => None,
             Drain::Closed => Some(Poll::Ready(OutResult::Finished)),
-            Drain::Idle if stream.get_ref().1.wants_write() => {
+            Drain::Idle if stream.wants_write() => {
                 self.needs_flush = true;
                 None
             }
@@ -217,9 +251,9 @@ impl TlsOut {
         }
     }
 
-    pub(super) fn poll_drive<S: AsyncRead + AsyncWrite + Unpin>(
+    pub(super) fn poll_drive<S: DuplexStream>(
         &mut self,
-        stream: &mut TlsStream<S>,
+        stream: &mut S,
         budget: &ConnBudget,
         drain_eof: bool,
         cx: &mut Context<'_>,
@@ -233,7 +267,7 @@ impl TlsOut {
                 Poll::Ready(OutResult::Finished) => {}
                 other => return other,
             }
-            if !self.needs_flush && !stream.get_ref().1.wants_write() {
+            if !self.needs_flush && !stream.wants_write() {
                 continue;
             }
             match Pin::new(&mut *stream).poll_flush(cx) {

@@ -1,19 +1,27 @@
 //! A connection's writer: replies in lane order, and the `GOAWAY` its
 //! server's stop sends (ADR-033).
 
+#[cfg(test)]
 use std::future::Future;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+#[cfg(test)]
 use tokio::sync::mpsc::UnboundedReceiver;
+#[cfg(test)]
 use tokio::time::timeout;
 
 use super::super::budget::{ConnBudget, Held};
+#[cfg(test)]
 use super::super::stop::{self, Stop};
+#[cfg(test)]
 use super::Outgoing;
 
 mod lanes;
@@ -28,6 +36,7 @@ const MAX_IDLE_COALESCE_CAP: usize = 4096;
 const MAX_IDLE_BATCH_CAP: usize = 32;
 
 /// What the writer does next.
+#[cfg(test)]
 enum Next {
     Reply(Outgoing),
     /// Tell the client to go within this grace.
@@ -35,10 +44,11 @@ enum Next {
     End,
 }
 
-pub(super) type Told = Pin<Box<dyn Future<Output = Duration> + Send>>;
+pub(super) type Told = Pin<Box<dyn std::future::Future<Output = Duration> + Send>>;
 
 /// The next reply, once there is one; the end once the connection closed
 /// or is set closing; the grace, once, when the server stops.
+#[cfg(test)]
 fn next<'a>(
     replies: &'a mut UnboundedReceiver<Outgoing>,
     closed: &'a mut Pin<Box<impl Future<Output = ()>>>,
@@ -60,7 +70,7 @@ fn next<'a>(
 
 /// Polls one vectored write building `IoSlice`s purely on the poll stack so the
 /// 1 KiB array never bloats the enclosing task future.
-fn poll_vectored_once<W: AsyncWrite + Unpin>(
+pub(super) fn poll_vectored_once<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cx: &mut std::task::Context<'_>,
     frames: &[Vec<u8>],
@@ -78,6 +88,7 @@ fn poll_vectored_once<W: AsyncWrite + Unpin>(
         .map(|res| (batch_bytes, res))
 }
 
+#[cfg(test)]
 enum WriteStart {
     Done,
     Flush,
@@ -87,6 +98,7 @@ enum WriteStart {
     Vectored(usize, usize),
 }
 
+#[cfg(test)]
 fn poll_flush_once<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cx: &mut std::task::Context<'_>,
@@ -98,6 +110,7 @@ fn poll_flush_once<W: AsyncWrite + Unpin>(
     }
 }
 
+#[cfg(test)]
 fn poll_slice_once<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cx: &mut std::task::Context<'_>,
@@ -112,6 +125,7 @@ fn poll_slice_once<W: AsyncWrite + Unpin>(
     }
 }
 
+#[cfg(test)]
 fn poll_write_frames_once<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cx: &mut std::task::Context<'_>,
@@ -146,6 +160,7 @@ fn poll_write_frames_once<W: AsyncWrite + Unpin>(
     }
 }
 
+#[cfg(test)]
 async fn write_frames_slow<W: AsyncWrite + Unpin>(
     writer: &mut W,
     (frames, coalesce): (&[Vec<u8>], &[u8]),
@@ -178,6 +193,7 @@ async fn write_frames_slow<W: AsyncWrite + Unpin>(
 /// Writes every slice in `frames` without copying when `writer` supports
 /// vectored I/O (plain TCP) or coalescing into `coalesce` otherwise (TLS),
 /// avoiding `Instant::now()` and boxing when the first write completes synchronously.
+#[cfg(test)]
 async fn write_frames_timed<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frames: &[Vec<u8>],
@@ -228,7 +244,12 @@ fn fill_iovecs<'a>(
     (count, total)
 }
 
-fn advance_cursor(frames: &[Vec<u8>], index: &mut usize, offset: &mut usize, mut wrote: usize) {
+pub(super) fn advance_cursor(
+    frames: &[Vec<u8>],
+    index: &mut usize,
+    offset: &mut usize,
+    mut wrote: usize,
+) {
     while let Some(frame) = frames.get(*index).filter(|_| wrote > 0) {
         let rem = frame.len().saturating_sub(*offset);
         if wrote >= rem {
@@ -242,6 +263,7 @@ fn advance_cursor(frames: &[Vec<u8>], index: &mut usize, offset: &mut usize, mut
     }
 }
 
+#[cfg(test)]
 async fn write_vectored_rest<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frames: &[Vec<u8>],
@@ -298,6 +320,7 @@ pub(super) fn release_written(budget: &ConnBudget, written: &mut Vec<Held>) {
 
 /// Writes replies in lane order until closed, timed out, or closing; once the
 /// server stops, sends `GOAWAY` and drains remaining replies.
+#[cfg(test)]
 pub(super) async fn write_loop<W: AsyncWrite + Unpin>(
     mut writer: W,
     mut replies: UnboundedReceiver<Outgoing>,
