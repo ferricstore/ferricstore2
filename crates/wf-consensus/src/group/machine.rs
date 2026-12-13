@@ -14,6 +14,7 @@
 //! not yet committed: a leader keeps a follower's snapshot it was offered
 //! instead, so it can drop its log behind it.
 
+mod contiguity;
 #[cfg(test)]
 mod tests;
 
@@ -306,7 +307,11 @@ impl Bridge {
     where
         Strm: Stream<Item = Result<EntryResponder<Config>, io::Error>> + Unpin + OptionalSend,
     {
+        // Entries follow one another from the applied position: a gap is an
+        // error, so the position stays before it (`apply` commits it).
+        let mut follows = self.contiguity();
         while let Some((entry, responder)) = entries.try_next().await? {
+            follows.take(entry.log_id.index)?;
             self.take_entry(entry, pending, last_log_id).await?;
             if let Some(responder) = responder {
                 responder.send(());

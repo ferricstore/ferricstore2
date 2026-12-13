@@ -1,3 +1,5 @@
+mod apply;
+
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::async_runtime::watch::WatchSender;
 use std::io::{Read, Write};
