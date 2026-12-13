@@ -12,24 +12,32 @@
 //!    credit exhaustion.
 //! 3. **Claim phase:** delegates to [`super::claim_with_credits`].
 
+mod lease;
+
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
-use wf_application::commands::flow::effect::denial::Field;
 use wf_application::commands::queue::{ClaimFlows, ServiceError};
 
 use super::super::router::Router;
 use super::cache::{self, Acquire};
 use super::fetch;
 use super::park::{self, Blocking, EmptyPark, ParkedGoverned};
+use super::waiters::{FreeProbeGuard, HeadProbeGuard};
 use super::{
-    Cache, ClaimReply, Governed, MAX_CHUNK, SpendReply, claim_with_credits, lease_command,
-    send_lease, send_spend, spend_command,
+    Cache, ClaimReply, Governed, SpendReply, claim_with_credits, send_spend, spend_command,
 };
 
-/// Bounded retries when another concurrent worker takes a freshly auto-leased
-/// credit while the limit owner still reports free capacity.
-const MAX_AUTO_LEASE_RETRIES: u8 = 32;
+pub(super) use lease::{has_free_capacity, is_owner_missing};
+
+/// Retry and probe state carried across wakeup retries of a governed claim.
+pub(super) struct RetryState {
+    pub(super) blocking: Blocking,
+    pub(super) credit_retried: bool,
+    pub(super) orig_id: Option<u64>,
+    pub(super) free_guard: Option<FreeProbeGuard>,
+    pub(super) probe_guard: Option<HeadProbeGuard>,
+}
 
 pub(super) struct GovernedRun {
     router: Weak<Router>,
@@ -42,6 +50,9 @@ pub(super) struct GovernedRun {
     arrival_epoch: u64,
     credit_epoch: Option<(u64, u64)>,
     credit_retried: bool,
+    orig_id: Option<u64>,
+    free_guard: Option<FreeProbeGuard>,
+    probe_guard: Option<HeadProbeGuard>,
     lease_retries: u8,
     pub(super) chunk_leases: u8,
     reply: ClaimReply,
@@ -76,6 +87,9 @@ impl GovernedRun {
             arrival_epoch: 0,
             credit_epoch: None,
             credit_retried: false,
+            orig_id: None,
+            free_guard: None,
+            probe_guard: None,
             lease_retries: 0,
             chunk_leases: 0,
             reply,
@@ -98,24 +112,39 @@ pub(super) fn start(
         request,
         governed,
         cache,
-        (blocking, false),
+        RetryState {
+            blocking,
+            credit_retried: false,
+            orig_id: None,
+            free_guard: None,
+            probe_guard: None,
+        },
         wall,
         reply,
     );
 }
 
 /// Starts or retries a governed claim while preserving its original `blocking`
-/// deadline.
+/// deadline, FIFO waiter rank, and active probe guards.
 pub(super) fn start_with(
     router: &Arc<Router>,
     request: ClaimFlows,
     governed: Governed,
     cache: &Cache,
-    (blocking, credit_retried): (Blocking, bool),
+    retry: RetryState,
     wall: u64,
     reply: ClaimReply,
 ) {
+    let RetryState {
+        blocking,
+        credit_retried,
+        orig_id,
+        free_guard,
+        probe_guard,
+    } = retry;
     if blocking.is_expired(Instant::now()) || park::is_cancelled(&request) {
+        drop(free_guard);
+        drop(probe_guard);
         return reply.empty();
     }
     let now = request.now_ms.unwrap_or(wall);
@@ -128,6 +157,8 @@ pub(super) fn start_with(
     if !governed.strict {
         let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
         if let Some(ids) = cache::take_hit(cache, &governed.scope, governed.shard_id, wanted, now) {
+            drop(free_guard);
+            drop(probe_guard);
             let park_ctx = (blocking != Blocking::No).then(|| EmptyPark {
                 cache: Arc::clone(cache),
                 blocking,
@@ -136,12 +167,29 @@ pub(super) fn start_with(
             return claim_with_credits(router, request, governed, ids, park_ctx, reply);
         }
     }
-    let skip_chunk = governed.strict
-        || credit_retried
-        || router
-            .running
-            .credit_waiters
-            .has_waiters(&governed.scope, governed.shard_id);
+    let has_waiters = router
+        .running
+        .credit_waiters
+        .has_waiters(&governed.scope, governed.shard_id);
+    let can_queue_directly = blocking == Blocking::Forever
+        && request.limit == 1
+        && request.now_ms.is_none()
+        && !credit_retried
+        && orig_id.is_none()
+        && has_waiters;
+    let (request, governed, reply) = if can_queue_directly {
+        match park::try_park_if_queued(router, request, governed, cache, blocking, reply) {
+            None => {
+                drop(free_guard);
+                drop(probe_guard);
+                return;
+            }
+            Some(returned) => returned,
+        }
+    } else {
+        (request, governed, reply)
+    };
+    let skip_chunk = governed.strict || credit_retried || orig_id.is_some() || has_waiters;
     let run = Box::new(GovernedRun {
         router: Arc::downgrade(router),
         cache: Arc::clone(cache),
@@ -153,6 +201,9 @@ pub(super) fn start_with(
         arrival_epoch,
         credit_epoch: None,
         credit_retried,
+        orig_id,
+        free_guard,
+        probe_guard,
         lease_retries: 0,
         chunk_leases: 0,
         reply,
@@ -194,95 +245,35 @@ pub(super) fn spend_strict(router: &Arc<Router>, mut run: Box<GovernedRun>) {
     );
 }
 
+fn complete_strict_spend(router: &Arc<Router>, mut run: Box<GovernedRun>, spent: SpendReply) {
+    // Release `free_guard` first so this completed spend does not reduce
+    // available sibling wakeup budget when cascading remaining free credits.
+    run.free_guard = None;
+    let lease_avail = usize::try_from(spent.lease_available).unwrap_or(usize::MAX);
+    let owner_free = usize::try_from(spent.owner_free).unwrap_or(usize::MAX);
+    if lease_avail > 0 || owner_free > 0 {
+        router.running.credit_waiters.wake_available(
+            Some(&router.waiters),
+            &run.governed.scope,
+            run.governed.shard_id,
+            lease_avail,
+            owner_free,
+        );
+    }
+    claim_from_run(router, *run, spent.ids);
+}
+
 fn after_strict_spend(run: Box<GovernedRun>, result: Result<SpendReply, ServiceError>) {
     let Some(router) = run.router.upgrade() else {
         return run.reply.fail(ServiceError::Unavailable);
     };
     match result {
-        Ok(spent) => claim_from_run(&router, *run, spent.ids),
+        Ok(spent) => complete_strict_spend(&router, run, spent),
         Err(error) if run.governed.auto.is_none() => handle_spend_refusal(&router, run, error),
         Err(error) if park::is_credit_exhausted(&error) && !has_free_capacity(&error) => {
             handle_spend_refusal(&router, run, error);
         }
-        Err(_) => auto_lease(&router, run),
-    }
-}
-
-fn auto_lease(router: &Arc<Router>, run: Box<GovernedRun>) {
-    let Some(auto) = &run.governed.auto else {
-        return handle_spend_refusal(router, run, ServiceError::Unavailable);
-    };
-    let command = lease_command(
-        &run.governed,
-        run.amount.max(auto.lease_size),
-        (run.request.now_ms, run.request.lease_ms),
-    );
-    let scope = run.governed.scope.clone();
-    send_lease(
-        router,
-        &scope,
-        command,
-        Box::new(move |result| after_auto_lease(run, result)),
-    );
-}
-
-fn after_auto_lease(run: Box<GovernedRun>, result: Result<(u64, u64), ServiceError>) {
-    let Some(router) = run.router.upgrade() else {
-        return run.reply.fail(ServiceError::Unavailable);
-    };
-    match result {
-        Ok(_) => spend_after_lease(&router, run),
-        Err(error) => handle_spend_refusal(&router, run, error),
-    }
-}
-
-fn spend_after_lease(router: &Arc<Router>, mut run: Box<GovernedRun>) {
-    capture_credit_epoch(router, &mut run);
-    let command = spend_command(
-        &run.governed,
-        run.amount,
-        (run.request.now_ms, run.request.lease_ms),
-    );
-    let scope = run.governed.scope.clone();
-    send_spend(
-        router,
-        &scope,
-        command,
-        Box::new(move |result| after_retry_spend(run, result)),
-    );
-}
-
-pub(super) fn has_free_capacity(error: &ServiceError) -> bool {
-    let ServiceError::Governance(denial) = error else {
-        return false;
-    };
-    denial
-        .fields
-        .iter()
-        .any(|(key, value)| *key == "free" && matches!(value, Field::Int(free) if *free > 0))
-}
-
-/// Whether a spend found no limit owner yet: a policy running limit's first
-/// lease creates it (`decide.rs`), so the spend should lease, not fall back.
-pub(super) fn is_owner_missing(error: &ServiceError) -> bool {
-    matches!(error, ServiceError::Rejected(text) if text == "ERR flow limit not found")
-}
-
-fn after_retry_spend(mut run: Box<GovernedRun>, result: Result<SpendReply, ServiceError>) {
-    let Some(router) = run.router.upgrade() else {
-        return run.reply.fail(ServiceError::Unavailable);
-    };
-    match result {
-        Ok(spent) => claim_from_run(&router, *run, spent.ids),
-        Err(error)
-            if run.amount <= MAX_CHUNK
-                && run.lease_retries < MAX_AUTO_LEASE_RETRIES
-                && has_free_capacity(&error) =>
-        {
-            run.lease_retries = run.lease_retries.saturating_add(1);
-            auto_lease(&router, run);
-        }
-        Err(error) => handle_spend_refusal(&router, run, error),
+        Err(_) => lease::auto_lease(&router, run),
     }
 }
 
@@ -295,6 +286,9 @@ fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: Serv
         blocking,
         arrival_epoch,
         credit_epoch,
+        orig_id,
+        free_guard,
+        probe_guard,
         reply,
         ..
     } = *run;
@@ -307,6 +301,9 @@ fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: Serv
         request,
         governed: explicit,
         blocking,
+        orig_id,
+        free_guard,
+        probe_guard,
         reply,
     };
     park::on_spend_refusal(
@@ -325,9 +322,13 @@ pub(super) fn claim_from_run(router: &Arc<Router>, run: GovernedRun, ids: Vec<Ve
         governed,
         blocking,
         arrival_epoch,
+        free_guard,
+        probe_guard,
         reply,
         ..
     } = run;
+    drop(free_guard);
+    drop(probe_guard);
     let park_ctx = (blocking != Blocking::No).then_some(EmptyPark {
         cache,
         blocking,

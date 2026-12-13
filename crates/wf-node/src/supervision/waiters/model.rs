@@ -291,5 +291,9 @@ pub(crate) enum Message {
     Arrived(Vec<Arrival>),
     /// Evicts a removable parked waiter by its non-zero tag without resuming it.
     Remove(u64),
+    /// Evicts a batch of removable parked waiters by their non-zero tags.
+    RemoveMany(Vec<u64>),
+    /// Arms or updates the `due` timer on an already-parked tagged waiter.
+    ArmTimer(u64, Instant),
     Stop,
 }

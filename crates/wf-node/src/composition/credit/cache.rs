@@ -1,31 +1,23 @@
-//! Node-local cache of credits spent ahead for approximate limits
-//! (ADR-014 step 15), with single-flight refill coalescing so concurrent cache
-//! misses do not over-spend the shard lease and starve each other.
+//! Node-local 64-way sharded cache of credits spent ahead for approximate
+//! limits (ADR-014 step 15), with single-flight refill coalescing so
+//! concurrent cache misses do not over-spend the shard lease and starve each
+//! other.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+mod store;
+
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use wf_application::commands::queue::ServiceError;
 
 use super::claim_run::GovernedRun;
 use super::{Governed, MAX_CHUNK, SpendReply};
-
-/// Per-scope, per-shard cache entries and single-flight refill waiters.
-#[derive(Default)]
-pub(crate) struct CacheState {
-    scopes: HashMap<Vec<u8>, HashMap<u64, Slot>>,
-}
+#[cfg(test)]
+pub(super) use store::stripe_index;
+use store::{ShardedCache, Slot};
 
 /// Credits spent ahead per limit scope and shard, with their lease's expiry.
-pub(crate) type Cache = Arc<Mutex<CacheState>>;
-
-#[derive(Default)]
-struct Slot {
-    expires: u64,
-    ids: Vec<Vec<u8>>,
-    in_flight: bool,
-    waiters: VecDeque<GovernedRun>,
-}
+pub(crate) type Cache = Arc<ShardedCache>;
 
 /// Drop guard for an active single-flight chunk refill (`in_flight == true`).
 ///
@@ -96,6 +88,7 @@ pub(super) enum FulfilledNext {
 /// Work released when an in-flight chunk spend succeeds.
 pub(super) struct Fulfilled {
     pub(super) ready: Vec<(GovernedRun, Vec<Vec<u8>>)>,
+    pub(super) cached_remaining: usize,
     pub(super) next: FulfilledNext,
     pub(super) fallback: Vec<GovernedRun>,
 }
@@ -143,16 +136,13 @@ fn desired_for_waiters(leader: &GovernedRun, rest: &VecDeque<GovernedRun>) -> u6
 /// bounded by `limit / shards` unless the policy configures a larger explicit
 /// `lease_size` or the leader itself asks for more.
 pub(super) fn lease_amount_for_fetch(cache: &Cache, leader: &GovernedRun) -> u64 {
-    let total = {
-        let state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .scopes
-            .get(&leader.governed.scope)
-            .and_then(|shards| shards.get(&leader.governed.shard_id))
+    let total = cache.with_stripe(&leader.governed.scope, leader.governed.shard_id, |slots| {
+        slots
+            .get(&leader.governed.scope, leader.governed.shard_id)
             .map_or(leader.amount, |slot| {
                 desired_for_waiters(leader, &slot.waiters)
             })
-    };
+    });
     let share = fair_share(&leader.governed).unwrap_or(MAX_CHUNK);
     let min_lease = leader
         .governed
@@ -170,17 +160,14 @@ pub(super) fn spend_batch_after_lease(
     leader: &GovernedRun,
     lease_available: u64,
 ) -> u64 {
-    let desired = {
-        let state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .scopes
-            .get(&leader.governed.scope)
-            .and_then(|shards| shards.get(&leader.governed.shard_id))
+    let desired = cache.with_stripe(&leader.governed.scope, leader.governed.shard_id, |slots| {
+        slots
+            .get(&leader.governed.scope, leader.governed.shard_id)
             .map_or_else(
                 || chunk_for_single(&leader.governed, leader.amount),
                 |slot| desired_for_waiters(leader, &slot.waiters),
             )
-    };
+    });
     if lease_available >= leader.amount {
         desired.min(lease_available).max(leader.amount)
     } else {
@@ -196,57 +183,52 @@ pub(super) fn take_hit(
     wanted: usize,
     now: u64,
 ) -> Option<Vec<Vec<u8>>> {
-    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = state.scopes.get_mut(scope)?.get_mut(&shard_id)?;
-    if slot.expires <= now {
-        slot.ids.clear();
-        slot.expires = 0;
-        return None;
-    }
-    if slot.ids.len() < wanted {
-        return None;
-    }
-    let start = slot.ids.len().saturating_sub(wanted);
-    Some(slot.ids.split_off(start))
+    cache.with_stripe(scope, shard_id, |slots| {
+        let slot = slots.get_mut(scope, shard_id)?;
+        if slot.expires <= now {
+            slot.ids.clear();
+            slot.expires = 0;
+            return None;
+        }
+        if slot.ids.len() < wanted {
+            return None;
+        }
+        let start = slot.ids.len().saturating_sub(wanted);
+        Some(slot.ids.split_off(start))
+    })
 }
 
 /// Acquires cached credits, joins an in-flight chunk refill, or becomes the
 /// single-flight fetcher for `(scope, shard_id)`.
 pub(super) fn acquire(cache: &Cache, run: Box<GovernedRun>) -> Acquire {
     let wanted = usize::try_from(run.amount).unwrap_or(usize::MAX);
-    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(slot) = state
-        .scopes
-        .get_mut(&run.governed.scope)
-        .and_then(|shards| shards.get_mut(&run.governed.shard_id))
-    {
-        if slot.expires <= run.now {
-            slot.ids.clear();
-            slot.expires = 0;
-        } else if slot.ids.len() >= wanted {
-            let start = slot.ids.len().saturating_sub(wanted);
-            let ids = slot.ids.split_off(start);
-            return Acquire::Hit(run, ids);
+    let scope = run.governed.scope.clone();
+    let shard_id = run.governed.shard_id;
+    cache.with_stripe(&scope, shard_id, |slots| {
+        if let Some(slot) = slots.get_mut(&scope, shard_id) {
+            if slot.expires <= run.now {
+                slot.ids.clear();
+                slot.expires = 0;
+            } else if slot.ids.len() >= wanted {
+                let start = slot.ids.len().saturating_sub(wanted);
+                let ids = slot.ids.split_off(start);
+                return Acquire::Hit(run, ids);
+            }
+            if slot.in_flight {
+                slot.waiters.push_back(*run);
+                return Acquire::Queued;
+            }
         }
-        if slot.in_flight {
-            slot.waiters.push_back(*run);
-            return Acquire::Queued;
+        let chunk = chunk_for_single(&run.governed, run.amount);
+        // Keep policy auto-leased limits inside single-flight even when `chunk ==
+        // amount` so cold-start `Op::Lease` requests coalesce per shard.
+        if chunk <= run.amount && run.governed.auto.is_none() {
+            return Acquire::Direct(run);
         }
-    }
-    let chunk = chunk_for_single(&run.governed, run.amount);
-    // Keep policy auto-leased limits inside single-flight even when `chunk ==
-    // amount` so cold-start `Op::Lease` requests coalesce per shard.
-    if chunk <= run.amount && run.governed.auto.is_none() {
-        return Acquire::Direct(run);
-    }
-    let slot = state
-        .scopes
-        .entry(run.governed.scope.clone())
-        .or_default()
-        .entry(run.governed.shard_id)
-        .or_default();
-    slot.in_flight = true;
-    Acquire::Fetch(FetchGuard::new(Arc::clone(cache), run), chunk)
+        let slot = slots.get_or_insert(&scope, shard_id);
+        slot.in_flight = true;
+        Acquire::Fetch(FetchGuard::new(Arc::clone(cache), run), chunk)
+    })
 }
 
 fn stash_into(slot: &mut Slot, expires: u64, now: u64, ids: Vec<Vec<u8>>) {
@@ -278,76 +260,84 @@ pub(super) fn complete_fetch(
     } = reply;
     let wanted = usize::try_from(leader.amount).unwrap_or(usize::MAX);
     let now = leader.now;
-    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let slot = state
-        .scopes
-        .entry(leader.governed.scope.clone())
-        .or_default()
-        .entry(leader.governed.shard_id)
-        .or_default();
-    if ids.len() < wanted {
-        stash_into(slot, expires, now, ids);
+    let scope = leader.governed.scope.clone();
+    let shard_id = leader.governed.shard_id;
+    cache.with_stripe(&scope, shard_id, |slots| {
+        let slot = slots.get_or_insert(&scope, shard_id);
+        if ids.len() < wanted {
+            stash_into(slot, expires, now, ids);
+            slot.in_flight = false;
+            let mut fallback = vec![*leader];
+            fallback.extend(slot.waiters.drain(..));
+            let cached_remaining = slot.ids.len();
+            return Fulfilled {
+                ready: Vec::new(),
+                cached_remaining,
+                next: FulfilledNext::None,
+                fallback,
+            };
+        }
+        let rest = ids.split_off(wanted);
+        let mut ready = vec![(*leader, ids)];
+        stash_into(slot, expires, now, rest);
+        let mut remaining = VecDeque::new();
+        while let Some(waiter) = slot.waiters.pop_front() {
+            let need = usize::try_from(waiter.amount).unwrap_or(usize::MAX);
+            if slot.expires > waiter.now && slot.ids.len() >= need {
+                let start = slot.ids.len().saturating_sub(need);
+                ready.push((waiter, slot.ids.split_off(start)));
+            } else {
+                remaining.push_back(waiter);
+            }
+        }
+        let cached_remaining = slot.ids.len();
+        let Some(next_leader) = remaining.pop_front() else {
+            slot.in_flight = false;
+            return Fulfilled {
+                ready,
+                cached_remaining,
+                next: FulfilledNext::None,
+                fallback: Vec::new(),
+            };
+        };
+        if lease_available >= next_leader.amount {
+            let desired = desired_for_waiters(&next_leader, &remaining);
+            let batch = desired.min(lease_available).max(next_leader.amount);
+            slot.waiters = remaining;
+            slot.in_flight = true;
+            return Fulfilled {
+                ready,
+                cached_remaining,
+                next: FulfilledNext::Spend(
+                    FetchGuard::new(Arc::clone(cache), Box::new(next_leader)),
+                    batch,
+                ),
+                fallback: Vec::new(),
+            };
+        }
+        if owner_free > 0 && next_leader.governed.auto.is_some() {
+            slot.waiters = remaining;
+            slot.in_flight = true;
+            return Fulfilled {
+                ready,
+                cached_remaining,
+                next: FulfilledNext::Lease(FetchGuard::new(
+                    Arc::clone(cache),
+                    Box::new(next_leader),
+                )),
+                fallback: Vec::new(),
+            };
+        }
         slot.in_flight = false;
-        let mut fallback = vec![*leader];
-        fallback.extend(slot.waiters.drain(..));
-        return Fulfilled {
-            ready: Vec::new(),
+        let mut fallback = vec![next_leader];
+        fallback.extend(remaining);
+        Fulfilled {
+            ready,
+            cached_remaining,
             next: FulfilledNext::None,
             fallback,
-        };
-    }
-    let rest = ids.split_off(wanted);
-    let mut ready = vec![(*leader, ids)];
-    stash_into(slot, expires, now, rest);
-    let mut remaining = VecDeque::new();
-    while let Some(waiter) = slot.waiters.pop_front() {
-        let need = usize::try_from(waiter.amount).unwrap_or(usize::MAX);
-        if slot.expires > waiter.now && slot.ids.len() >= need {
-            let start = slot.ids.len().saturating_sub(need);
-            ready.push((waiter, slot.ids.split_off(start)));
-        } else {
-            remaining.push_back(waiter);
         }
-    }
-    let Some(next_leader) = remaining.pop_front() else {
-        slot.in_flight = false;
-        return Fulfilled {
-            ready,
-            next: FulfilledNext::None,
-            fallback: Vec::new(),
-        };
-    };
-    if lease_available >= next_leader.amount {
-        let desired = desired_for_waiters(&next_leader, &remaining);
-        let batch = desired.min(lease_available).max(next_leader.amount);
-        slot.waiters = remaining;
-        slot.in_flight = true;
-        return Fulfilled {
-            ready,
-            next: FulfilledNext::Spend(
-                FetchGuard::new(Arc::clone(cache), Box::new(next_leader)),
-                batch,
-            ),
-            fallback: Vec::new(),
-        };
-    }
-    if owner_free > 0 && next_leader.governed.auto.is_some() {
-        slot.waiters = remaining;
-        slot.in_flight = true;
-        return Fulfilled {
-            ready,
-            next: FulfilledNext::Lease(FetchGuard::new(Arc::clone(cache), Box::new(next_leader))),
-            fallback: Vec::new(),
-        };
-    }
-    slot.in_flight = false;
-    let mut fallback = vec![next_leader];
-    fallback.extend(remaining);
-    Fulfilled {
-        ready,
-        next: FulfilledNext::None,
-        fallback,
-    }
+    })
 }
 
 /// Handles a failed chunk spend: bisects the batch while waiters are queued and
@@ -358,37 +348,31 @@ pub(super) fn fail_fetch(
     attempt: u64,
     allow_bisect: bool,
 ) -> FailAction {
-    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(slot) = state
-        .scopes
-        .get_mut(&run.governed.scope)
-        .and_then(|shards| shards.get_mut(&run.governed.shard_id))
-    else {
-        return FailAction::Fallback(run, Vec::new());
-    };
-    if allow_bisect && !slot.waiters.is_empty() {
-        let half = attempt.checked_div(2).unwrap_or(0);
-        if half > run.amount {
-            drop(state);
-            return FailAction::Retry(FetchGuard::new(Arc::clone(cache), run), half);
+    let scope = run.governed.scope.clone();
+    let shard_id = run.governed.shard_id;
+    cache.with_stripe(&scope, shard_id, |slots| {
+        let Some(slot) = slots.get_mut(&scope, shard_id) else {
+            return FailAction::Fallback(run, Vec::new());
+        };
+        if allow_bisect && !slot.waiters.is_empty() {
+            let half = attempt.checked_div(2).unwrap_or(0);
+            if half > run.amount {
+                return FailAction::Retry(FetchGuard::new(Arc::clone(cache), run), half);
+            }
         }
-    }
-    slot.in_flight = false;
-    let waiters = slot.waiters.drain(..).collect();
-    drop(state);
-    FailAction::Fallback(run, waiters)
+        slot.in_flight = false;
+        let waiters = slot.waiters.drain(..).collect();
+        FailAction::Fallback(run, waiters)
+    })
 }
 
 /// Clears `in_flight` and drains queued waiters when the router has stopped.
 pub(super) fn abort_fetch(cache: &Cache, scope: &[u8], shard_id: u64) -> Vec<GovernedRun> {
-    let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(slot) = state
-        .scopes
-        .get_mut(scope)
-        .and_then(|shards| shards.get_mut(&shard_id))
-    else {
-        return Vec::new();
-    };
-    slot.in_flight = false;
-    slot.waiters.drain(..).collect()
+    cache.with_stripe(scope, shard_id, |slots| {
+        let Some(slot) = slots.get_mut(scope, shard_id) else {
+            return Vec::new();
+        };
+        slot.in_flight = false;
+        slot.waiters.drain(..).collect()
+    })
 }

@@ -35,6 +35,8 @@ mod park;
 mod renew;
 pub(crate) mod running;
 #[cfg(test)]
+mod scale_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod wait_tests;
@@ -184,14 +186,14 @@ fn finish_governed_claim<T>(
         let Some(router) = weak_router.upgrade() else {
             return reply.fail(ServiceError::Unavailable);
         };
-        let task = park::ParkedGoverned {
-            router: weak_router,
-            cache: ctx.cache,
-            request: orig_request,
-            governed: explicit,
-            blocking: ctx.blocking,
+        let task = park::ParkedGoverned::new(
+            weak_router,
+            ctx.cache,
+            orig_request,
+            explicit,
+            ctx.blocking,
             reply,
-        };
+        );
         return park::park_after_empty_claim(&router, task, ctx.arrival_epoch);
     }
     reply_box(claimed);
@@ -288,15 +290,12 @@ pub(super) fn release_batches(
                 && let Some(router) = weak_router.upgrade()
             {
                 let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
-                for (shard_id, count) in notify_counts {
-                    router.running.credit_waiters.released(
-                        Some(&router.waiters),
-                        &notify_scope,
-                        shard_id,
-                        count,
-                        free_usize,
-                    );
-                }
+                router.running.credit_waiters.released_batch(
+                    Some(&router.waiters),
+                    &notify_scope,
+                    &notify_counts,
+                    free_usize,
+                );
             }
         }),
     });

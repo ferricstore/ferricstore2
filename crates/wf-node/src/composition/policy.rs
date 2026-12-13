@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::governance::policy::running_scope;
 use wf_application::commands::flow::policy::{Installed, PolicyGet, PolicySet};
 use wf_application::commands::queue::{Reply, ServiceError};
 
@@ -42,7 +43,14 @@ pub(super) fn set(router: &Arc<Router>, set: Box<PolicySet>, reply: Reply<Term>)
             done: Box::new(
                 move |result: Result<PolicyReply, ServiceError>| match result {
                     Ok((term, Some(installed))) => {
-                        super::credit::running::install(&shards.running, &installed);
+                        let still_governed =
+                            super::credit::running::install(&shards.running, &installed);
+                        let scope = running_scope(&installed.flow_type);
+                        shards.running.credit_waiters.on_policy_change(
+                            &shards.waiters,
+                            &scope,
+                            still_governed,
+                        );
                         copy(&shards, &installed, term, reply);
                     }
                     Ok((term, None)) => reply(Ok(term)),

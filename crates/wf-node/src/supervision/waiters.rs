@@ -122,6 +122,26 @@ impl Waiters {
         }
     }
 
+    /// Evicts a batch of removable parked claims in a single channel send.
+    pub(crate) fn remove_many(&self, tags: Vec<u64>) {
+        if tags.len() == 1
+            && let Some(&tag) = tags.first()
+        {
+            self.remove(tag);
+            return;
+        }
+        if !tags.is_empty() {
+            let _stopped = self.sender.send(Message::RemoveMany(tags));
+        }
+    }
+
+    /// Arms or updates the `due` timer on an already-parked tagged waiter.
+    pub(crate) fn arm_timer(&self, tag: u64, due: Instant) {
+        if tag != 0 {
+            let _stopped = self.sender.send(Message::ArmTimer(tag, due));
+        }
+    }
+
     /// Called by shard `shard` after a round that created or freed Flows in
     /// `touched` buckets; `arrivals` runs only when at least one touched
     /// bucket has a parked claim.
@@ -312,6 +332,18 @@ fn dispatch_message(
         Message::Remove(tag) => {
             pending.flush(board, now, wakes);
             board.remove_by_tag(tag, now);
+            true
+        }
+        Message::RemoveMany(tags) => {
+            pending.flush(board, now, wakes);
+            for tag in tags {
+                board.remove_by_tag(tag, now);
+            }
+            true
+        }
+        Message::ArmTimer(tag, due) => {
+            pending.flush(board, now, wakes);
+            board.arm_timer(tag, due);
             true
         }
         Message::Stop => {

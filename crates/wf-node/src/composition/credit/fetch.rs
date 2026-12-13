@@ -92,8 +92,13 @@ fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<SpendReply,
             let Some((cache, run)) = guard.disarm() else {
                 return;
             };
+            let scope = run.governed.scope.clone();
+            let shard_id = run.governed.shard_id;
+            let lease_avail = usize::try_from(spent.lease_available).unwrap_or(usize::MAX);
+            let owner_free = usize::try_from(spent.owner_free).unwrap_or(usize::MAX);
             let Fulfilled {
                 ready,
+                cached_remaining,
                 next,
                 fallback,
             } = cache::complete_fetch(&cache, run, spent);
@@ -101,7 +106,18 @@ fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<SpendReply,
                 claim_run::claim_from_run(&router, ready_run, ready_ids);
             }
             match next {
-                FulfilledNext::None => {}
+                FulfilledNext::None => {
+                    let avail = cached_remaining.max(lease_avail);
+                    if avail > 0 || owner_free > 0 {
+                        router.running.credit_waiters.wake_available(
+                            Some(&router.waiters),
+                            &scope,
+                            shard_id,
+                            avail,
+                            owner_free,
+                        );
+                    }
+                }
                 FulfilledNext::Spend(next_guard, batch) => spend_chunk(&router, next_guard, batch),
                 FulfilledNext::Lease(next_guard) => lease_for_chunk(&router, next_guard),
             }

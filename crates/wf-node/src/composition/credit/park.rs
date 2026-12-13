@@ -1,93 +1,26 @@
 //! Governed claim parking and wakeup coordination (ADR-014 step 15, ADR-037).
 
+mod credit;
+mod state;
+
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition, ServiceError};
+use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 
-#[cfg(test)]
-use crate::supervision::waiters::Waiters;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::super::router::Router;
+use super::claim_run::{self, RetryState};
 use super::empty::{self, EmptyOutcome};
-use super::waiters::ParkOutcome;
-use super::{Cache, ClaimReply, Governed, claim_run, running, wall_ms};
+use super::waiters::{FreeProbeGuard, HeadProbeGuard};
+use super::{Cache, ClaimReply, Governed, running, wall_ms};
 
-/// Backup retry delay for credit-exhausted claims (covers lease-TTL expiry,
-/// cross-shard reclaim, and external `FLOW.LIMIT.RELEASE` commands). Production
-/// adds deterministic `[0, 60)` ms jitter so parked herds do not fire in
-/// lockstep; unit tests use 2 s so only a durable release wakes them in time.
-#[cfg(not(test))]
-const CREDIT_BACKUP_DELAY: Duration = Duration::from_millis(120);
-#[cfg(not(test))]
-const CREDIT_BACKUP_JITTER_MS: u64 = 60;
+pub(super) use credit::try_park_if_queued;
+pub(super) use state::{Blocking, EmptyPark, has_holder_shards, is_cancelled, is_credit_exhausted};
 #[cfg(test)]
-const CREDIT_BACKUP_DELAY: Duration = Duration::from_secs(2);
-
-#[cfg(not(test))]
-fn backup_delay_for(waiter_id: u64) -> Duration {
-    let jitter = waiter_id
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_shr(32)
-        .checked_rem(CREDIT_BACKUP_JITTER_MS)
-        .unwrap_or(0);
-    CREDIT_BACKUP_DELAY.saturating_add(Duration::from_millis(jitter))
-}
-
-#[cfg(test)]
-const fn backup_delay_for(_waiter_id: u64) -> Duration {
-    CREDIT_BACKUP_DELAY
-}
-
-/// Two bucket-disjoint sentinel `flow_type` keys for companion backup timers in
-/// [`Router::waiters`] so creates on the governed queue itself never collide
-/// with its credit-wait backup timer's epoch bucket.
-#[cfg(test)]
-pub(super) const CREDIT_WAIT_KEY_A: &[u8] = b"\0wf:credit-wait:0";
-#[cfg(test)]
-pub(super) const CREDIT_WAIT_KEY_B: &[u8] = b"\0wf:credit-wait:1";
-
-/// Blocking mode of a governed claim, preserving the original deadline across
-/// wakeup retries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Blocking {
-    No,
-    Until(Instant),
-    Forever,
-}
-
-impl Blocking {
-    pub(super) fn from_block_ms(block_ms: Option<u64>) -> Self {
-        match block_ms {
-            None => Self::No,
-            Some(0) => Self::Forever,
-            Some(ms) => Instant::now()
-                .checked_add(Duration::from_millis(ms))
-                .map_or(Self::Forever, Self::Until),
-        }
-    }
-
-    pub(super) fn deadline(self) -> Option<Instant> {
-        match self {
-            Self::Until(deadline) => Some(deadline),
-            Self::No | Self::Forever => None,
-        }
-    }
-
-    pub(super) fn is_expired(self, now: Instant) -> bool {
-        matches!(self, Self::Until(deadline) if deadline <= now)
-    }
-}
-
-/// Context carried across [`super::claim_with_credits`] so a blocking claim
-/// that finds zero Flows parks on [`Router::waiters`] after releasing all
-/// unused credits.
-pub(super) struct EmptyPark {
-    pub(super) cache: Cache,
-    pub(super) blocking: Blocking,
-    pub(super) arrival_epoch: u64,
-}
+pub(super) use state::{CREDIT_WAIT_KEY_A, CREDIT_WAIT_KEY_B, credit_wait_key};
+use state::{parse_partitions, remaining_block_ms};
 
 /// Captured state of a parked governed claim, resumed at most once.
 pub(super) struct ParkedGoverned {
@@ -96,10 +29,40 @@ pub(super) struct ParkedGoverned {
     pub(super) request: ClaimFlows,
     pub(super) governed: Option<Governed>,
     pub(super) blocking: Blocking,
+    pub(super) orig_id: Option<u64>,
+    pub(super) free_guard: Option<FreeProbeGuard>,
+    pub(super) probe_guard: Option<HeadProbeGuard>,
     pub(super) reply: ClaimReply,
 }
 
 impl ParkedGoverned {
+    pub(super) fn new(
+        router: Weak<Router>,
+        cache: Cache,
+        request: ClaimFlows,
+        governed: Option<Governed>,
+        blocking: Blocking,
+        reply: ClaimReply,
+    ) -> Self {
+        Self {
+            router,
+            cache,
+            request,
+            governed,
+            blocking,
+            orig_id: None,
+            free_guard: None,
+            probe_guard: None,
+            reply,
+        }
+    }
+
+    fn clear_credit_probes(&mut self) {
+        self.orig_id = None;
+        self.free_guard = None;
+        self.probe_guard = None;
+    }
+
     pub(super) fn resume(self, wake: Wake) {
         self.resume_with(wake, false);
     }
@@ -155,6 +118,9 @@ impl ParkedGoverned {
             mut request,
             governed,
             blocking,
+            orig_id,
+            free_guard,
+            probe_guard,
             reply,
         } = self;
         match wake {
@@ -178,11 +144,19 @@ impl ParkedGoverned {
                         request,
                         governed,
                         &cache,
-                        (blocking, credit_retried),
+                        RetryState {
+                            blocking,
+                            credit_retried,
+                            orig_id,
+                            free_guard,
+                            probe_guard,
+                        },
                         wall_ms(),
                         reply,
                     );
                 } else {
+                    drop(free_guard);
+                    drop(probe_guard);
                     request.block_ms = remaining_block_ms(blocking);
                     reply.claim_ungoverned(&router, request);
                 }
@@ -194,61 +168,15 @@ impl ParkedGoverned {
     }
 }
 
-fn remaining_block_ms(blocking: Blocking) -> Option<u64> {
-    match blocking {
-        Blocking::No => None,
-        Blocking::Forever => Some(0),
-        Blocking::Until(deadline) => {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
-            Some(ms.max(1))
-        }
-    }
-}
-
-fn parse_partitions(request: &ClaimFlows) -> Option<Vec<Partition>> {
-    request
-        .partitions
-        .as_ref()
-        .map(|names| names.iter().map(|name| Partition::parse(name)).collect())
-}
-
-fn has_holder_shards(router: &Router, request: &ClaimFlows) -> bool {
-    let partitions = parse_partitions(request);
-    !router.holders(request, partitions.as_deref()).is_empty()
-}
-
-pub(super) fn is_cancelled(request: &ClaimFlows) -> bool {
-    request
-        .cancellation
-        .as_ref()
-        .is_some_and(Cancellation::is_cancelled)
-}
-
-pub(super) fn is_credit_exhausted(error: &ServiceError) -> bool {
-    matches!(
-        error,
-        ServiceError::Governance(denial) if denial.code() == b"GOVERNANCE_LIMIT_EXCEEDED"
-    )
-}
-
-#[cfg(test)]
-pub(super) fn credit_wait_key(flow_type: &[u8]) -> &'static [u8] {
-    if Waiters::bucket_for(flow_type) == Waiters::bucket_for(CREDIT_WAIT_KEY_A) {
-        CREDIT_WAIT_KEY_B
-    } else {
-        CREDIT_WAIT_KEY_A
-    }
-}
-
 /// Parks a blocking governed claim whose queue is currently empty directly on
 /// [`Router::waiters`] while holding zero credits.
 pub(super) fn park_empty(
     router: &Arc<Router>,
-    task: ParkedGoverned,
+    mut task: ParkedGoverned,
     arrival_epoch: u64,
     wait_ms: Option<u64>,
 ) {
+    task.clear_credit_probes();
     if let Err(error) = router.serving() {
         return task.reply.fail(error);
     }
@@ -270,63 +198,14 @@ pub(super) fn park_empty(
     router.waiters.park(parked);
 }
 
-/// Parks an indefinite single-slot credit-exhausted claim (`block_ms == Some(0)`,
-/// `limit == 1`) on `CreditWaiters` and registers a 120 ms companion backup
-/// timer in [`Router::waiters`] through one shared single-fire gate.
-pub(super) fn park_exhausted(
-    router: &Arc<Router>,
-    task: ParkedGoverned,
-    scope: Vec<u8>,
-    shard_id: u64,
-    credit_epoch: Option<(u64, u64)>,
-) {
-    if let Err(error) = router.serving() {
-        return task.reply.fail(error);
-    }
-    if is_cancelled(&task.request) {
-        return task.reply.empty();
-    }
-    let cancellation = task.request.cancellation.clone();
-    let (id, gate) = match router.running.credit_waiters.park(
-        &scope,
-        shard_id,
-        credit_epoch,
-        cancellation.clone(),
-        task,
-    ) {
-        ParkOutcome::RetryNow(task) => return (*task).resume_with(Wake::Retry, true),
-        ParkOutcome::Parked { id, gate } => (id, gate),
-    };
-    if !gate.is_live() {
-        return;
-    }
-    let due = Instant::now().checked_add(backup_delay_for(id));
-    let weak_router = Arc::downgrade(router);
-    let backup_gate = Arc::clone(&gate);
-    let parked = Parked::for_timer(
-        due,
-        cancellation,
-        Box::new(move |wake| {
-            let Some(task) = backup_gate.take() else {
-                return;
-            };
-            if let Some(router) = weak_router.upgrade() {
-                router.running.credit_waiters.remove(&scope, shard_id, id);
-            }
-            task.resume(wake);
-        }),
-    );
-    let tag = router.waiters.park_removable(parked);
-    gate.attach_backup(tag, &router.waiters);
-}
-
 /// Checks whether a blocking governed claim that claimed zero Flows has any
 /// future-scheduled Flows to wake for, then parks it on [`Router::waiters`].
 pub(super) fn park_after_empty_claim(
     router: &Arc<Router>,
-    task: ParkedGoverned,
+    mut task: ParkedGoverned,
     arrival_epoch: u64,
 ) {
+    task.clear_credit_probes();
     let weak_router = Arc::downgrade(router);
     let request_ref = task.request.clone();
     empty::check(
@@ -352,13 +231,14 @@ pub(super) fn park_after_empty_claim(
 /// indefinite single-slot credit exhaustion.
 pub(super) fn on_spend_refusal(
     router: &Arc<Router>,
-    task: ParkedGoverned,
+    mut task: ParkedGoverned,
     (scope, shard_id): (Vec<u8>, u64),
     (arrival_epoch, credit_epoch): (u64, Option<(u64, u64)>),
     error: ServiceError,
 ) {
     let blocking = task.blocking;
     if blocking == Blocking::No {
+        task.clear_credit_probes();
         let request = task.request;
         let reply = task.reply;
         return empty::check(
@@ -375,8 +255,9 @@ pub(super) fn on_spend_refusal(
         if !has_holder_shards(router, &task.request) {
             return park_empty(router, task, arrival_epoch, None);
         }
-        return park_exhausted(router, task, scope, shard_id, credit_epoch);
+        return credit::park_exhausted(router, task, scope, shard_id, credit_epoch);
     }
+    task.clear_credit_probes();
     let weak_router = task.router.clone();
     let request_ref = task.request.clone();
     empty::check(

@@ -234,6 +234,24 @@ impl Board {
         }
     }
 
+    /// Arms or updates the `due` timer on an already-parked tagged waiter in
+    /// O(1) (no-op if the waiter already fired or was evicted).
+    pub(super) fn arm_timer(&mut self, tag: u64, due: Instant) {
+        let Some(&id) = self.by_tag.get(&tag) else {
+            return;
+        };
+        let Some(entry) = self.slab.get_mut(id) else {
+            return;
+        };
+        if let Some(old_timer) = entry.parked.timer() {
+            self.timers.remove(&(old_timer, id));
+        }
+        entry.parked.due = Some(due);
+        if let Some(new_timer) = entry.parked.timer() {
+            self.timers.insert((new_timer, id));
+        }
+    }
+
     /// Passes an unexpired `due` timer from any departing waiter to the first
     /// compatible waiter remaining in the same `flow_type` so future-scheduled
     /// Flows and expiring leases never lose wakeups.

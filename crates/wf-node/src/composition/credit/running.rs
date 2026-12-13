@@ -2,13 +2,18 @@
 //! `policy_governance_limit/7` reads them: a claim of a type whose policy
 //! gives a claimed state `governance.limits.running` spends from the
 //! type's `flow-running:` limit, leasing it on demand with the strictest
-//! of the rules. The rules of every type are kept with the router, from
-//! the policies at open and each policy set.
+//! of the rules.
+//!
+//! Ungoverned `flow_type`s reject lock-free via a 256-bit atomic bloom filter
+//! (`present_mask`) even while other `flow_type`s carry active policies.
+//! Governed lookups spread across 16 cache-line-isolated `RwLock` stripes
+//! holding an immutable `Arc<PolicySnapshot>` (`foldhash` + precomputed scope)
+//! so 1,000 concurrent workers never contend on one global `RwLock` line.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use foldhash::{HashMap, HashMapExt};
 use wf_application::commands::flow::governance::policy::{
     RunningLimit, running_limit, running_scope,
 };
@@ -17,20 +22,89 @@ use wf_application::commands::queue::{ClaimFlows, Partition};
 
 use super::{AutoLease, Governed};
 
-/// One type's running-limit rules by state, with its policy generation.
+const POLICY_STRIPES: usize = 16;
+const POLICY_STRIPE_MASK: usize = 15;
+
+/// One type's running-limit rules by state, with its policy generation and
+/// precomputed `flow-running:<type>` scope bytes.
+#[derive(Clone)]
 pub(crate) struct RunningPolicy {
     generation: u64,
+    scope: Vec<u8>,
     rules: Vec<(Vec<u8>, RunningLimit)>,
 }
 
-/// Every type's running-limit rules, guarded by an atomic fast-path flag so
-/// ungoverned claims never touch the global `RwLock`, plus the event-driven
-/// credit-release waiter table for exhausted governed claims.
 #[derive(Default)]
+struct PolicySnapshot {
+    policies: HashMap<Vec<u8>, RunningPolicy>,
+}
+
+#[repr(align(64))]
+struct PolicyStripe {
+    snapshot: RwLock<Arc<PolicySnapshot>>,
+}
+
+impl PolicyStripe {
+    fn new(snapshot: Arc<PolicySnapshot>) -> Self {
+        Self {
+            snapshot: RwLock::new(snapshot),
+        }
+    }
+}
+
+/// Every type's running-limit rules, guarded by a lock-free atomic flag and
+/// 256-bit atomic presence filter plus 16 cache-line-padded reader stripes,
+/// alongside the event-driven credit-release waiter table.
 pub(crate) struct Running {
     has_rules: AtomicBool,
-    policies: RwLock<HashMap<Vec<u8>, RunningPolicy>>,
+    present_mask: [AtomicU64; 4],
+    writer: Mutex<HashMap<Vec<u8>, RunningPolicy>>,
+    stripes: [PolicyStripe; POLICY_STRIPES],
     pub(crate) credit_waiters: super::waiters::CreditWaiters,
+}
+
+impl Default for Running {
+    fn default() -> Self {
+        let empty = Arc::new(PolicySnapshot::default());
+        Self {
+            has_rules: AtomicBool::new(false),
+            present_mask: std::array::from_fn(|_| AtomicU64::new(0)),
+            writer: Mutex::new(HashMap::new()),
+            stripes: std::array::from_fn(|_| PolicyStripe::new(Arc::clone(&empty))),
+            credit_waiters: super::waiters::CreditWaiters::default(),
+        }
+    }
+}
+
+fn bloom_slot(flow_type: &[u8]) -> (usize, u64) {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in flow_type {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= hash.wrapping_shr(33);
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash.wrapping_shr(33);
+    let bit_idx = usize::try_from(hash & 255).unwrap_or(0);
+    let word = bit_idx >> 6;
+    let bit = 1_u64.wrapping_shl(u32::try_from(bit_idx & 63).unwrap_or(0));
+    (word, bit)
+}
+
+fn may_have_policy(running: &Running, flow_type: &[u8]) -> bool {
+    if !running.has_rules.load(Ordering::Acquire) {
+        return false;
+    }
+    let (word, bit) = bloom_slot(flow_type);
+    running
+        .present_mask
+        .get(word)
+        .is_some_and(|slot| (slot.load(Ordering::Acquire) & bit) != 0)
+}
+
+fn reader_stripe<'a>(running: &'a Running, worker: &[u8]) -> Option<&'a PolicyStripe> {
+    let idx = usize::from(Partition::slot_of_bytes(worker)) & POLICY_STRIPE_MASK;
+    running.stripes.get(idx).or_else(|| running.stripes.first())
 }
 
 /// A policy's running-limit rules, if any state has one.
@@ -44,8 +118,9 @@ fn rules(installed: &Installed) -> Option<RunningPolicy> {
             Some((state.clone(), rule))
         })
         .collect();
-    (!rules.is_empty()).then_some(RunningPolicy {
+    (!rules.is_empty()).then(|| RunningPolicy {
         generation: installed.generation,
+        scope: running_scope(&installed.flow_type),
         rules,
     })
 }
@@ -54,28 +129,49 @@ fn rules(installed: &Installed) -> Option<RunningPolicy> {
 pub(crate) fn opened(owner: Option<&crate::supervision::shard::state::ShardState>) -> Running {
     let running = Running::default();
     if let Some(owner) = owner {
-        owner
-            .policies()
-            .for_each(|installed| install(&running, installed));
+        owner.policies().for_each(|installed| {
+            let _still = install(&running, installed);
+        });
     }
     running
 }
 
-/// Keeps `installed`'s rules, replacing the type's earlier ones.
-pub(crate) fn install(running: &Running, installed: &Installed) {
+/// Keeps `installed`'s rules, replacing the type's earlier ones; returns
+/// whether `installed.flow_type` still carries at least one running limit.
+pub(crate) fn install(running: &Running, installed: &Installed) -> bool {
     let mut held = running
-        .policies
-        .write()
+        .writer
+        .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    match rules(installed) {
-        Some(policy) => {
-            held.insert(installed.flow_type.clone(), policy);
-        }
-        None => {
-            held.remove(&installed.flow_type);
+    let still_governed = if let Some(policy) = rules(installed) {
+        held.insert(installed.flow_type.clone(), policy);
+        true
+    } else {
+        held.remove(&installed.flow_type);
+        false
+    };
+    let mut mask = [0_u64; 4];
+    for flow_type in held.keys() {
+        let (word, bit) = bloom_slot(flow_type);
+        if let Some(slot) = mask.get_mut(word) {
+            *slot |= bit;
         }
     }
+    let snapshot = Arc::new(PolicySnapshot {
+        policies: held.clone(),
+    });
+    for stripe in &running.stripes {
+        let mut guard = stripe
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Arc::clone(&snapshot);
+    }
+    for (slot, bits) in running.present_mask.iter().zip(mask) {
+        slot.store(bits, Ordering::Release);
+    }
     running.has_rules.store(!held.is_empty(), Ordering::Release);
+    still_governed
 }
 
 /// Joins matching state rules in a single pass with zero heap allocation:
@@ -106,14 +202,17 @@ fn join_rules(
 /// Zero-allocation check for whether any claimed state of `request` is
 /// governed by a running-Flow limit policy.
 pub(crate) fn is_governed(running: &Running, request: &ClaimFlows) -> bool {
-    if !running.has_rules.load(Ordering::Acquire) {
+    if !may_have_policy(running, &request.flow_type) {
         return false;
     }
-    let held = running
-        .policies
+    let Some(stripe) = reader_stripe(running, &request.worker) else {
+        return false;
+    };
+    let guard = stripe
+        .snapshot
         .read()
         .unwrap_or_else(PoisonError::into_inner);
-    let Some(policy) = held.get(&request.flow_type) else {
+    let Some(policy) = guard.policies.get(&request.flow_type) else {
         return false;
     };
     policy
@@ -126,27 +225,26 @@ pub(crate) fn is_governed(running: &Running, request: &ClaimFlows) -> bool {
 /// joined (the lowest limit and lease size, strict if any rule is), or
 /// `None` when no claimed state has one.
 pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -> Option<Governed> {
-    if !running.has_rules.load(Ordering::Acquire) {
+    if !may_have_policy(running, &request.flow_type) {
         return None;
     }
     let amount = u64::try_from(request.limit).unwrap_or(u64::MAX);
-    let (limit, lease_size, strict, config_version) = {
-        let held = running
-            .policies
+    let (scope, limit, lease_size, strict, config_version) = {
+        let stripe = reader_stripe(running, &request.worker)?;
+        let guard = stripe
+            .snapshot
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let policy = held.get(&request.flow_type)?;
+        let policy = guard.policies.get(&request.flow_type)?;
         let (limit, lease_size, strict) = join_rules(&policy.rules, &request.states, amount)?;
         (
+            policy.scope.clone(),
             limit,
             lease_size,
             strict,
             (policy.generation > 0).then_some(policy.generation),
         )
     };
-    let scope = running_scope(&request.flow_type);
-    // Elixir hashes the worker with `phash2`; this node with its routing
-    // slot, so the lease shard id may differ.
     let slot = usize::from(Partition::slot_of_bytes(&request.worker));
     let shard_count = shards.max(1);
     Some(Governed {

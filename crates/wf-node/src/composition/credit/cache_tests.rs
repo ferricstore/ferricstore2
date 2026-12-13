@@ -60,16 +60,16 @@ mod suite {
         cancellation: Option<Cancellation>,
     ) -> (ParkedGoverned, mpsc::Receiver<ClaimBatch>) {
         let (tx, rx) = mpsc::channel();
-        let task = ParkedGoverned {
-            router: Weak::new(),
-            cache: Arc::clone(cache),
-            request: unit_request(1, cancellation),
-            governed: None,
-            blocking: Blocking::Forever,
-            reply: ClaimReply::Unpacked(Box::new(move |result| {
+        let task = ParkedGoverned::new(
+            Weak::new(),
+            Arc::clone(cache),
+            unit_request(1, cancellation),
+            None,
+            Blocking::Forever,
+            ClaimReply::Unpacked(Box::new(move |result| {
                 let _sent = tx.send(result);
             })),
-        };
+        );
         (task, rx)
     }
 
