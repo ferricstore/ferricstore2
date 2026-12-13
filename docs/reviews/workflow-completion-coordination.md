@@ -71227,3 +71227,36 @@ snapshot and replica invariants. No defect found; one test added.
 - Stress (16 copies x 10 rounds) on c9ee5760: look 0, liveness 627 (main
   516-636). PR CI green on Ubuntu and macOS. The A/B numbers are the
   swarm's; not measured again here.
+
+### Entry-log short read, new files (13 Dec)
+
+A read of the entry log that could not read an entry back returned the
+entries before it as if the log ended there (`read_range` stopped at the
+first entry `resolve_pending` could not read). `OpenRaft` 0.10.1 reports a
+batch applied up to its last index whatever its stream held (it checks that
+it reached that index in debug builds only), so a member could advance past
+entries it never took. Solo review under the 26 Oct override, against
+ADR-024 (amended) and ADR-018; no WAL, block, snapshot or wire format
+changes.
+
+New files, each one responsibility and under the line limits:
+
+- `wf-ports` `consensus/log.rs` gains `ReadFailed` (the entries read before
+  the failure, and the error naming the entry); the three read methods of
+  `ConsensusLog` return `Result<_, ReadFailed>`. A range past the log's end
+  or before its first kept entry stays a short answer; only an entry the log
+  keeps and cannot read back is a failure. `consensus/log/tests.rs` pins
+  the default budgeted and substituting reads.
+- `wf-storage` `tests/group_log/entries_cold_failure.rs`: damaged block in
+  the middle, damaged first entry, a segment cut short, damage past the
+  range, a budget cut before the damage, a substituted entry never read.
+  An entry a purge or truncation takes while a read goes on is the one
+  short, successful read left (`State::holds`).
+- `wf-consensus` `group/machine/contiguity.rs`: the bridge takes each entry
+  of a batch only if its index is the last one taken plus one, the first
+  one after the applied position (any first index when nothing was
+  applied, as after a snapshot or at the log's start). A gap is an error;
+  `apply` commits the position of the last entry before it, so the member
+  stops with a storage error. This is the defence that does not rest on
+  `OpenRaft`'s debug-only check. Tests: `machine/tests/apply.rs`; the log
+  store's readers: `tests/group/unreadable.rs`.
