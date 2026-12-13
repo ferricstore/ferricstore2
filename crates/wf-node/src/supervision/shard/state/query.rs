@@ -173,7 +173,7 @@ impl ShardState {
             return sink.finish_point(query, None, (&self.cursor_key, now), 0);
         };
         match slot {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => {
+            Placed::Hot(entry) | Placed::Warm(entry) => {
                 let row = entry_row_ref(stored, entry);
                 sink.finish_point(query, Some(&row), (&self.cursor_key, now), 1)
             }

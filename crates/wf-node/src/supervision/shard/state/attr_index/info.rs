@@ -33,7 +33,7 @@ pub(super) enum StatsTarget {
 impl ShardState {
     fn is_key_expired(&self, key: &super::super::Key, now: u64) -> bool {
         match self.records.get_key(key) {
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => self
+            Some(Placed::Hot(entry) | Placed::Warm(entry)) => self
                 .removal_slot(entry)
                 .is_some_and(|(until, _)| until <= now),
             Some(Placed::Cold(stub)) => stub.removal <= now,

@@ -207,7 +207,7 @@ impl ShardState {
         }
         for (_, key) in self.expiries.range(..=(now, u64::MAX)).take(remaining) {
             match self.records.get(key) {
-                Some(Placed::Hot(entry) | Placed::Warm(entry, _))
+                Some(Placed::Hot(entry) | Placed::Warm(entry))
                     if terminal(entry.record.state()) =>
                 {
                     history = history.saturating_add(u64::from(entry.history.len()));

@@ -39,7 +39,7 @@ pub(super) mod names;
 mod parts;
 pub(super) mod settle;
 
-pub(super) use parts::Exporting;
+pub(super) use parts::{ExportStub, Exporting};
 use settle::Ack;
 
 /// Where a Flow is.
@@ -226,7 +226,7 @@ impl ShardState {
     /// The Flow under `key` when it is in memory.
     pub(super) fn hot<Q: KeyLookup>(&self, key: &Q) -> Option<&Entry> {
         match self.records.get(key)? {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => Some(entry),
+            Placed::Hot(entry) | Placed::Warm(entry) => Some(entry),
             Placed::Cold(_) => None,
         }
     }
@@ -242,7 +242,7 @@ impl ShardState {
     /// The stored key and Flow under `key` when it is in memory.
     pub(super) fn hot_kv<Q: KeyLookup>(&self, key: &Q) -> Option<(&Key, &Entry)> {
         match self.records.get_key_value(key)? {
-            (key, Placed::Hot(entry) | Placed::Warm(entry, _)) => Some((key, entry)),
+            (key, Placed::Hot(entry) | Placed::Warm(entry)) => Some((key, entry)),
             (_, Placed::Cold(_)) => None,
         }
     }
@@ -251,7 +251,7 @@ impl ShardState {
     /// image that cannot be read reads as missing.
     pub(super) fn seen<Q: KeyLookup>(&self, key: &Q) -> Option<Seen<'_>> {
         match self.records.get(key)? {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => Some(Seen::Here(entry)),
+            Placed::Hot(entry) | Placed::Warm(entry) => Some(Seen::Here(entry)),
             Placed::Cold(stub) => self
                 .load_arc(key.key_parts().0, stub)
                 .ok()
@@ -263,7 +263,7 @@ impl ShardState {
     pub(super) fn seen_kv<Q: KeyLookup>(&self, key: &Q) -> Option<(&Key, Seen<'_>)> {
         let (stored, slot) = self.records.get_key_value(key)?;
         let seen = match slot {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => Seen::Here(entry),
+            Placed::Hot(entry) | Placed::Warm(entry) => Seen::Here(entry),
             Placed::Cold(stub) => Seen::Cached(self.load_arc(&stored.0, stub).ok()?),
         };
         Some((stored, seen))

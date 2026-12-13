@@ -321,7 +321,7 @@ impl ShardState {
         let mut expired_flags: Vec<bool> = Vec::new();
         for (_, key) in members.iter() {
             match self.records.get(key) {
-                Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+                Some(Placed::Hot(entry) | Placed::Warm(entry)) => {
                     let meta = entry.meta.as_deref();
                     counter.add(&Seen {
                         state,

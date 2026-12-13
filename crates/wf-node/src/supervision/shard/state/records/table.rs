@@ -13,7 +13,7 @@ pub(in super::super) type Table = Records<Entry, Stub>;
 /// A Flow's slot, borrowed.
 pub(in super::super) enum Placed<'a> {
     Hot(&'a Entry),
-    Warm(&'a Entry, &'a Stub),
+    Warm(&'a Entry),
     Cold(&'a Stub),
 }
 
@@ -29,7 +29,7 @@ impl<'a> From<Found<&'a Entry, &'a Stub>> for Placed<'a> {
     fn from(found: Found<&'a Entry, &'a Stub>) -> Self {
         match found {
             Found::Hot(entry) => Self::Hot(entry),
-            Found::Warm(entry, stub) => Self::Warm(entry, stub),
+            Found::Warm(entry, _) => Self::Warm(entry),
             Found::Stubbed(stub) => Self::Cold(stub),
         }
     }
@@ -49,16 +49,12 @@ impl Table {
         if self.stubbed.is_empty() {
             return None;
         }
-        let stub = self.stubbed.get(key)?;
-        let warm = if self.warm.is_empty() {
-            None
-        } else {
-            self.warm.get(key).map(Box::as_ref)
-        };
-        Some(match warm {
-            Some(warm) => Placed::Warm(warm, stub),
-            None => Placed::Cold(stub),
-        })
+        if !self.warm.is_empty()
+            && let Some(warm) = self.warm.get(key)
+        {
+            return Some(Placed::Warm(warm));
+        }
+        self.stubbed.get(key).map(Placed::Cold)
     }
 
     pub(in super::super) fn get_mut<Q: KeyLookup>(&mut self, key: &Q) -> Option<PlacedMut<'_>> {

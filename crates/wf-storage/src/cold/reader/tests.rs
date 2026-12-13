@@ -158,3 +158,86 @@ fn reader_drops_cached_fd_after_file_deletion() -> TestResult {
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
+
+#[test]
+fn read_sorted_bridges_gaps_handles_duplicates_unsorted_large_and_corrupt() -> TestResult {
+    let (dir, store) = temp_store()?;
+    let mut locs = Vec::new();
+    let mut payloads = Vec::new();
+
+    let mut w0 = store.writer()?;
+    for idx in 0_u8..6 {
+        let data = vec![idx.wrapping_add(11); 1024];
+        locs.push(w0.append(&data)?);
+        payloads.push(data);
+        if idx == 1 {
+            let _ = w0.append(&vec![0xAA; 12 * 1024])?;
+        }
+        if idx == 3 {
+            let _ = w0.append(&vec![0xBB; 48 * 1024])?;
+        }
+    }
+    let big = vec![0x5A_u8; 1_200 * 1024];
+    let big_loc = w0.append(&big)?;
+    w0.sync()?;
+    drop(w0);
+
+    let mut w1 = store.writer()?;
+    let tail_data = vec![0x77_u8; 512];
+    let tail_loc = w1.append(&tail_data)?;
+    w1.sync()?;
+    drop(w1);
+
+    let mut reader = store.reader_handle();
+    // Pre-sorted across two files with bridged gap, split gap, consecutive duplicate, and >1 MiB record.
+    let sorted_req = [
+        locs[0], locs[1], locs[2], locs[2], locs[3], locs[4], locs[5], big_loc, tail_loc,
+    ];
+    let sorted_exp = [
+        &payloads[0],
+        &payloads[1],
+        &payloads[2],
+        &payloads[2],
+        &payloads[3],
+        &payloads[4],
+        &payloads[5],
+        &big,
+        &tail_data,
+    ];
+    let mut got = Vec::new();
+    reader.read_sorted(&sorted_req, |bytes| got.push(bytes.to_vec()))?;
+    assert_eq!(got.len(), sorted_exp.len());
+    for (actual, exp) in got.iter().zip(sorted_exp) {
+        assert_eq!(actual, exp);
+    }
+
+    // Unsorted request still delivers results in exact caller order.
+    let unsorted_req = [tail_loc, locs[5], locs[1], locs[2], locs[0]];
+    let unsorted_exp = [
+        &tail_data,
+        &payloads[5],
+        &payloads[1],
+        &payloads[2],
+        &payloads[0],
+    ];
+    let mut got_unsorted = Vec::new();
+    reader.read_sorted(&unsorted_req, |bytes| got_unsorted.push(bytes.to_vec()))?;
+    for (actual, exp) in got_unsorted.iter().zip(unsorted_exp) {
+        assert_eq!(actual, exp);
+    }
+    assert!(store.open_reader_count() <= 64);
+
+    // Corrupt a byte inside the record after the bridged 12 KiB gap -> CRC error.
+    let path0 = dir.join(format!("{:020}.cold", locs[2].file));
+    let mut f0 = OpenOptions::new().write(true).open(&path0)?;
+    f0.seek(SeekFrom::Start(locs[2].offset.saturating_add(16)))?;
+    f0.write_all(&[0xEE])?;
+    f0.sync_all()?;
+    assert!(matches!(
+        reader.read_sorted(&sorted_req, |_| {}),
+        Err(ColdError::Corrupt)
+    ));
+
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}

@@ -177,7 +177,7 @@ impl ShardState {
         rejected: &mut u32,
     ) {
         match self.records.get_key(key) {
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+            Some(Placed::Hot(entry) | Placed::Warm(entry)) => {
                 chunk.items.push(WalkSlot::Hot(key, entry));
             }
             Some(Placed::Cold(stub)) => {
@@ -235,7 +235,7 @@ impl ShardState {
         sink: &mut S,
     ) -> Option<Location> {
         match self.records.get_key(key)? {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => {
+            Placed::Hot(entry) | Placed::Warm(entry) => {
                 walk.offer_row_with(&entry_row_ref(key, entry), |r| {
                     sink.project_walk_row(ctx.query, r)
                 });

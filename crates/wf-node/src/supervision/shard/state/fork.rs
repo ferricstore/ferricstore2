@@ -277,7 +277,7 @@ impl ShardState {
         let entry = match self.records.get(key) {
             None => return Found::Gone,
             Some(Placed::Cold(_)) => return Found::Terminal,
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => entry,
+            Some(Placed::Hot(entry) | Placed::Warm(entry)) => entry,
         };
         let record = &entry.record;
         if TERMINAL.contains(&record.state()) {

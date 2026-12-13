@@ -81,7 +81,7 @@ impl ShardState {
         let removable = !keys.is_empty()
             && keys.iter().all(|key| match self.records.get(key) {
                 Some(Placed::Cold(_)) => true,
-                Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => terminal(entry),
+                Some(Placed::Hot(entry) | Placed::Warm(entry)) => terminal(entry),
                 None => false,
             });
         if !removable {

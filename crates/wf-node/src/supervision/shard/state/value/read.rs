@@ -105,7 +105,7 @@ impl ShardState {
         let defaults = self.defaults();
         let lookup = KeyRef::new(&partition, owner_id);
         match self.records.get(&lookup)? {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => {
+            Placed::Hot(entry) | Placed::Warm(entry) => {
                 let mut reader = self.cold.reader.borrow_mut();
                 extract_from_entry(entry, &defaults, &mut reader, target, max_bytes)
             }
@@ -208,7 +208,7 @@ impl ShardState {
         };
         let lookup = KeyRef::new(&partition, owner_id);
         match self.records.get(&lookup) {
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+            Some(Placed::Hot(entry) | Placed::Warm(entry)) => {
                 let outcome = self.extract_entry_or_shared(
                     entry,
                     defaults,

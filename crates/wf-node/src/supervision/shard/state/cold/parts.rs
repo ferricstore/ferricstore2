@@ -6,20 +6,32 @@
 
 use std::collections::BTreeMap;
 
+use wf_storage::cold::Location;
+
 use super::super::super::image;
 use super::super::{Key, ShardState};
 use super::HOUR_MS;
 use super::listed::stub_mut;
 
+/// One finished Flow stub scheduled for snapshot export, carrying its removal
+/// deadline and cold file location so parts are grouped and read in ascending
+/// `(file, offset, length)` order without re-probing the records table.
+pub(in super::super) struct ExportStub {
+    pub(in super::super) key: Key,
+    pub(in super::super) removal: u64,
+    pub(in super::super) location: Location,
+}
+
 /// An export's view of its finished Flows: its section (earliest removal
 /// and gone Flows), the parts it names again, and the finished Flows made
-/// since the last export by removal hour.
-pub(in super::super) type Exporting = (Vec<u8>, Vec<u64>, Vec<(u64, Vec<Key>)>);
+/// since the last export by removal hour (each sorted by cold location).
+pub(in super::super) type Exporting = (Vec<u8>, Vec<u64>, Vec<(u64, Vec<ExportStub>)>);
 
 impl ShardState {
     /// Takes the finished Flows made since the last export (now listed),
-    /// and drops the parts and gone Flows the earliest scheduled removal
-    /// passed.
+    /// sorted per removal hour by `(file, offset, length)` for sequential
+    /// gap-bridged reads, and drops the parts and gone Flows the earliest
+    /// scheduled removal passed.
     pub(in super::super) fn export_stubs(&mut self) -> Option<Exporting> {
         let low = self
             .expiries
@@ -31,28 +43,47 @@ impl ShardState {
         let mut section = Vec::new();
         image::listed::encode(&mut section, low, &listed.gone)?;
         let named = listed.parts.values().flatten().copied().collect();
-        let mut hours: BTreeMap<u64, Vec<Key>> = BTreeMap::new();
+        let mut hours: BTreeMap<u64, Vec<ExportStub>> = BTreeMap::new();
         for key in self.take_fresh() {
             if let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) {
                 stub.listed = true;
-                hours.entry(stub.removal / HOUR_MS).or_default().push(key);
+                let item = ExportStub {
+                    key,
+                    removal: stub.removal,
+                    location: stub.location(),
+                };
+                hours.entry(item.removal / HOUR_MS).or_default().push(item);
             }
+        }
+        for stubs in hours.values_mut() {
+            stubs.sort_unstable_by_key(|item| {
+                (
+                    item.location.file,
+                    item.location.offset,
+                    item.location.length,
+                )
+            });
         }
         Some((section, named, hours.into_iter().collect()))
     }
 
-    /// Records that part `id` holds `keys`' finished Flows of `hour`; with
+    /// Records that part `id` holds `stubs`' finished Flows of `hour`; with
     /// no id (a store that keeps no parts) they are written again next
     /// time.
-    pub(in super::super) fn exported_part(&mut self, hour: u64, id: Option<u64>, keys: &[Key]) {
+    pub(in super::super) fn exported_part(
+        &mut self,
+        hour: u64,
+        id: Option<u64>,
+        stubs: &[ExportStub],
+    ) {
         if let Some(id) = id {
             self.cold.listed.parts.entry(hour).or_default().push(id);
             return;
         }
-        for key in keys {
-            if let Some(stub) = stub_mut(&mut self.records, key).filter(|stub| stub.listed) {
+        for item in stubs {
+            if let Some(stub) = stub_mut(&mut self.records, &item.key).filter(|stub| stub.listed) {
                 stub.listed = false;
-                self.cold.listed.fresh.push(key.clone());
+                self.cold.listed.fresh.push(item.key.clone());
             }
         }
     }

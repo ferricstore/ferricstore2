@@ -439,3 +439,44 @@ fn reader_cache_stays_bounded_below_64_across_many_files_and_readers() -> TestRe
     assert_eq!(store.open_reader_count(), 0);
     Ok(())
 }
+
+#[test]
+fn read_each_bridges_small_gaps_and_rejects_corrupt_after_gap() -> TestResult {
+    let path = directory("read-each-gap")?;
+    let store = ColdStore::open(&path)?;
+    let mut writer = store.writer()?;
+    let a = writer.append(&vec![0x11; 512])?;
+    let _small_gap = writer.append(&vec![0xCC; 10 * 1024])?;
+    let b = writer.append(&vec![0x22; 512])?;
+    let _big_gap = writer.append(&vec![0xDD; 48 * 1024])?;
+    let c = writer.append(&vec![0x33; 512])?;
+    writer.sync()?;
+    drop(writer);
+
+    let mut out = Vec::new();
+    store.read_each(&[a, b, b, c, a], |bytes| out.push(bytes.to_vec()))?;
+    assert_eq!(
+        out,
+        vec![
+            vec![0x11; 512],
+            vec![0x22; 512],
+            vec![0x22; 512],
+            vec![0x33; 512],
+            vec![0x11; 512],
+        ]
+    );
+
+    let file = path.join(format!("{:020}.cold", b.file));
+    let mut raw = std::fs::read(&file)?;
+    let corrupt_at = usize::try_from(b.offset)? + 12;
+    if let Some(byte) = raw.get_mut(corrupt_at) {
+        *byte ^= 0xFF;
+    }
+    std::fs::write(&file, &raw)?;
+    let reopened = ColdStore::open(&path)?;
+    assert!(matches!(
+        reopened.read_each(&[a, b, c], |_| {}),
+        Err(ColdError::Corrupt)
+    ));
+    Ok(())
+}

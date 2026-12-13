@@ -159,7 +159,7 @@ impl ShardState {
         (matched, scanned, cold_locs): (&mut usize, &mut usize, &mut Vec<Location>),
     ) {
         match slot {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => {
+            Placed::Hot(entry) | Placed::Warm(entry) => {
                 *scanned = scanned.saturating_add(1);
                 let hit = satisfies_row(ctx.query, &entry_row_ref(key, entry));
                 *matched = matched.saturating_add(usize::from(hit));
@@ -212,7 +212,7 @@ impl ShardState {
         sink: &S,
     ) {
         match *slot {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => {
+            Placed::Hot(entry) | Placed::Warm(entry) => {
                 *scanned = scanned.saturating_add(1);
                 offer_hot_row(ctx.query, key, entry, topk);
             }

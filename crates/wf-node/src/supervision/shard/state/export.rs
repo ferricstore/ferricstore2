@@ -21,7 +21,7 @@ use wf_storage::cold::Location;
 
 use super::super::Part;
 use super::super::image::{self, Kept, blocks, listed};
-use super::records::Placed;
+use super::cold::ExportStub;
 use super::{Entry, Key, ShardState, cold, flow_key};
 
 /// Records an install restores between moving finished Flows to disk.
@@ -151,12 +151,11 @@ impl ShardState {
             send(Exported::Reuse(named, answer)).then_some(())?;
             kept.recv().ok().filter(|kept| *kept)?;
         }
-        let mut read_buf = Vec::new();
-        for (hour, keys) in fresh {
+        for (hour, stubs) in fresh {
             let mut start = 0;
-            while start < keys.len() {
-                let (part, end) = self.part_from(&keys, start, &mut read_buf)?;
-                self.send_part(send, (hour, keys.get(start..end)?), part)?;
+            while start < stubs.len() {
+                let (part, end) = self.part_from(&stubs, start)?;
+                self.send_part(send, (hour, stubs.get(start..end)?), part)?;
                 start = end;
             }
         }
@@ -173,7 +172,7 @@ impl ShardState {
     fn send_part(
         &mut self,
         send: &mut dyn FnMut(Exported) -> bool,
-        (hour, written): (u64, &[Key]),
+        (hour, written): (u64, &[ExportStub]),
         part: Vec<u8>,
     ) -> Option<()> {
         if written.len() < MIN_PART_FLOWS && part.len() < MIN_PART_BYTES {
@@ -187,44 +186,40 @@ impl ShardState {
         Some(())
     }
 
-    /// The finished blocks of `keys` from `start` until about
-    /// [`PART_BYTES`], and where they stop: each Flow's cold image as its
-    /// cold file holds it, each run of adjacent images read at once.
-    fn part_from(
-        &self,
-        keys: &[Key],
-        start: usize,
-        read_buf: &mut Vec<u8>,
-    ) -> Option<(Vec<u8>, usize)> {
-        let mut finished = Vec::new();
+    /// The finished blocks of pre-sorted `stubs` from `start` until about
+    /// [`PART_BYTES`], and where they stop: each Flow's cold image read in
+    /// ascending `(file, offset)` order with 32 KiB gap-bridging through the
+    /// shard's [`ColdReader`](wf_storage::cold::ColdReader).
+    fn part_from(&self, stubs: &[ExportStub], start: usize) -> Option<(Vec<u8>, usize)> {
+        let mut selected = 0_usize;
         let mut bytes: usize = 0;
-        for key in keys.get(start..)? {
-            let stub = match self.records.get(key)? {
-                Placed::Warm(_, stub) | Placed::Cold(stub) => stub,
-                Placed::Hot(_) => return None,
-            };
-            let location = stub.location();
-            finished.push((stub.removal, location));
+        for stub in stubs.get(start..)? {
+            selected = selected.checked_add(1)?;
             bytes = bytes
-                .saturating_add(usize::try_from(location.length).ok()?)
+                .saturating_add(usize::try_from(stub.location.length).ok()?)
                 .saturating_add(listed::FINISHED_IDENTITY);
             if bytes >= PART_BYTES {
                 break;
             }
         }
-        let locations: Vec<Location> = finished.iter().map(|(_, location)| *location).collect();
-        let mut part = Vec::with_capacity(bytes.saturating_add(finished.len().saturating_mul(4)));
-        let mut identities = finished.iter();
+        let end = start.checked_add(selected)?;
+        let slice = stubs.get(start..end)?;
+        let locations: Vec<Location> = slice.iter().map(|stub| stub.location).collect();
+        let mut part = Vec::with_capacity(bytes.saturating_add(selected.saturating_mul(4)));
+        let mut identities = slice.iter();
         let mut framed = true;
-        self.cold_store()
-            .read_each_into(&locations, read_buf, |image| {
+        self.cold
+            .reader
+            .borrow_mut()
+            .read_sorted(&locations, |image| {
                 framed &= identities
                     .next()
-                    .and_then(|identity| finished_block(&mut part, *identity, image))
+                    .and_then(|stub| {
+                        finished_block(&mut part, (stub.removal, stub.location), image)
+                    })
                     .is_some();
             })
             .ok()?;
-        let end = start.checked_add(finished.len())?;
         framed.then_some((part, end))
     }
 

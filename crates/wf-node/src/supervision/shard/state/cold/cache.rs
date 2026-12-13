@@ -237,7 +237,7 @@ impl ShardState {
             return Ok(None);
         };
         let seen = match slot {
-            Placed::Hot(entry) | Placed::Warm(entry, _) => Seen::Here(entry),
+            Placed::Hot(entry) | Placed::Warm(entry) => Seen::Here(entry),
             Placed::Cold(stub) => Seen::Cached(self.load_arc(&stored.0, stub)?),
         };
         Ok(Some((stored, seen)))

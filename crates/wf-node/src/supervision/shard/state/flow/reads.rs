@@ -159,7 +159,7 @@ impl ShardState {
             include.values == Values::None && include.max_bytes == DEFAULT_MAX_BYTES;
         let cold_loc = match self.records.get(&lookup) {
             Some(Placed::Cold(stub)) => Some(stub.location()),
-            Some(Placed::Hot(_) | Placed::Warm(_, _)) => None,
+            Some(Placed::Hot(_) | Placed::Warm(_)) => None,
             None => return Ok(None),
         };
         if cacheable_shape

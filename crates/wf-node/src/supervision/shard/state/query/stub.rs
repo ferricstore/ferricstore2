@@ -56,7 +56,7 @@ impl ShardState {
         (scanned, saw_unranked): (&mut usize, &mut bool),
     ) {
         match self.records.get_key(key) {
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+            Some(Placed::Hot(entry) | Placed::Warm(entry)) => {
                 *scanned = scanned.saturating_add(1);
                 let row = entry_row_ref(key, entry);
                 if satisfies_row(query, &row) {
@@ -200,7 +200,7 @@ impl ShardState {
         sink: &S,
     ) {
         match self.records.get_key(key) {
-            Some(Placed::Hot(entry) | Placed::Warm(entry, _)) => {
+            Some(Placed::Hot(entry) | Placed::Warm(entry)) => {
                 state.scanned = state.scanned.saturating_add(1);
                 offer_hot_row(query, key, entry, &mut state.topk);
             }
