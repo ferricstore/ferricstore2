@@ -130,6 +130,7 @@ impl ShardState {
             other @ BorrowedRecord::ClaimCredited { .. } => {
                 self.apply_claim_credited_raw(other, worker_cache)
             }
+            BorrowedRecord::Limit(limit) => self.apply_limit_borrowed(&limit),
             other => self.apply_borrowed_delta(other),
         }
     }

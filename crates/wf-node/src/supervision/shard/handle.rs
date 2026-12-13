@@ -143,7 +143,7 @@ fn tally(state: &ShardState, now: u64, read: &Read, done: Done<Tally>) -> Finish
 /// This shard's part of a governance listing, answered once the round's
 /// writes are durable, as a count read is.
 fn governance_list(
-    state: &ShardState,
+    state: &mut ShardState,
     now: u64,
     command: &GovernanceCommand,
     done: Done<Listed>,
@@ -246,13 +246,11 @@ fn handle_extended(
         }
         Request::Limit(op) => match op {
             LimitOp::Spend { command, done } => {
-                let (result, change) = state.limit_spend_fast(now, &command);
-                log.extend(change);
+                let result = state.limit_spend_fast_into(now, &command, log);
                 Finish::boxed(move |durable| done(durable.and(result)))
             }
             LimitOp::Lease { command, done } => {
-                let (result, change) = state.limit_lease_fast(now, &command);
-                log.extend(change);
+                let result = state.limit_lease_fast_into(now, &command, log);
                 Finish::boxed(move |durable| done(durable.and(result)))
             }
             LimitOp::ReleaseBatch {
@@ -260,8 +258,7 @@ fn handle_extended(
                 batches,
                 done,
             } => {
-                let (result, change) = state.limit_release_batch(&scope, &batches);
-                log.extend(change);
+                let result = state.limit_release_batch_into(&scope, &batches, log);
                 Finish::boxed(move |durable| done(durable.and(result)))
             }
         },

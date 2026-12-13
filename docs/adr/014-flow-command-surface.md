@@ -624,3 +624,12 @@ Each step is one commit with its tests.
     `step_continue_in_place`, `complete_in_place`, `parent_spawn_in_place`,
     `create_direct`) and direct slab insertion, eliminating repeated record
     and payload cloning.
+- Compact limit-owner delta WAL records (Stage 6 Wave 11C):
+  - Internal `LimitOp` spend, lease, and batched release mutations mutate the
+    shard's cached `limit::Owner` in place and append compact delta WAL records
+    (`LIMIT_SPEND = 25`, `LIMIT_LEASE = 26`, `LIMIT_RELEASE = 27`; tags `13..=15`
+    remain reserved) directly into `RoundLog`'s flat raw slab instead of
+    re-encoding the full `Owner` record on every spend/release. `self.governance`
+    is lazily flushed from dirty cached limit owners before snapshot capture,
+    replica export, and governance listings. Refusal paths that mutated the
+    owner (e.g., reclaim-on-refusal) still fall back to full `Logged::Governance`.

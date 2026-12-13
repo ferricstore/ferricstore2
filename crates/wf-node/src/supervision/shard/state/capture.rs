@@ -73,7 +73,8 @@ impl ShardState {
 
     /// The parts of an image after its records: shared values, policies and
     /// governance records.
-    pub(super) fn encode_tail(&self, now: u64, out: &mut Vec<u8>) -> Option<()> {
+    pub(super) fn encode_tail(&mut self, now: u64, out: &mut Vec<u8>) -> Option<()> {
+        self.flush_dirty_limits()?;
         let shared: Vec<image::SharedEntry<'_>> = self
             .shared_values(now)
             .into_iter()

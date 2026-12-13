@@ -7,8 +7,9 @@ use wf_ports::consensus::log::CommittedProposal;
 
 use super::super::ReplayItem;
 use super::{
-    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, POLICY, PUT,
-    RECLAIM, RECLAIM_CREDITED, RETRY, Reader, SHARED, SIGNAL, STEP_CONTINUE, TRANSITION,
+    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, LIMIT_LEASE,
+    LIMIT_RELEASE, LIMIT_SPEND, POLICY, PUT, RECLAIM, RECLAIM_CREDITED, RETRY, Reader, SHARED,
+    SIGNAL, STEP_CONTINUE, TRANSITION,
 };
 
 /// Result of peeking a raw log record's owning shard without decoding fields.
@@ -42,7 +43,8 @@ pub(crate) fn peek_owner(record: &[u8], route_bytes: &impl Fn(&[u8]) -> usize) -
     };
     match tag {
         CREATE | CLAIM | COMPLETE | RECLAIM | EXTEND_LEASE | TRANSITION | FAIL | RETRY | CANCEL
-        | STEP_CONTINUE | SIGNAL | CLAIM_CREDITED | RECLAIM_CREDITED => {
+        | STEP_CONTINUE | SIGNAL | CLAIM_CREDITED | RECLAIM_CREDITED | LIMIT_SPEND
+        | LIMIT_LEASE | LIMIT_RELEASE => {
             if reader.u64().is_err() {
                 return PeekOwner::Decode;
             }

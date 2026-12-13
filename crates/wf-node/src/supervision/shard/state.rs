@@ -131,6 +131,10 @@ pub(crate) struct ShardState {
     /// Parsed in-memory cache of [`Kind::Limit`] owners by scope, eliminating
     /// per-op decode/clone churn; invalidated on restore/removal.
     limit_owners: Map<Vec<u8>, limit::Owner>,
+    /// Scopes whose cached `limit_owners` entry is ahead of `self.governance`
+    /// after compact limit delta WAL writes; flushed lazily before snapshots
+    /// and governance listings.
+    dirty_limits: std::collections::HashSet<Vec<u8>>,
     /// The node-wide view of the users and active flag, on shard 0 (ADR-030).
     users: Option<Arc<wf_application::authorization::Users>>,
     /// Credits of Flows that left `running`, to release (ADR-014 step 15).
@@ -202,6 +206,7 @@ impl ShardState {
             held: value::Held::default(),
             governance: BTreeMap::new(),
             limit_owners: Map::default(),
+            dirty_limits: std::collections::HashSet::new(),
             users: None,
             credit_releases: Vec::new(),
             schedule_wakes: Vec::new(),

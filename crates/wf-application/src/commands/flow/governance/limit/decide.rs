@@ -169,10 +169,9 @@ pub fn decide_in_memory(
     }
 }
 
-/// Fast-path internal `Op::Spend` returning [`SpendFast`] directly without
-/// building a 16-lease `Term::Map`.
-pub fn decide_spend_fast(
-    slot: &mut Option<Owner>,
+/// Fast-path internal `Op::Spend` mutating a cached [`Owner`] directly in place.
+pub fn decide_spend_owner(
+    owner: &mut Owner,
     command: &Command,
     wall: u64,
 ) -> (Result<SpendFast, FlowError>, bool) {
@@ -181,13 +180,26 @@ pub fn decide_spend_fast(
         Err(error) => return (Err(error.clone()), false),
     };
     let now = fields.now_ms.unwrap_or(wall);
-    let Some(owner) = slot.as_mut() else {
-        return (Err(rejected("ERR flow limit not found")), false);
-    };
     match spend_core(owner, command, fields, now) {
         Ok(pair) => pair,
         Err(error) => (Err(error), false),
     }
+}
+
+/// Fast-path internal `Op::Spend` returning [`SpendFast`] directly without
+/// building a 16-lease `Term::Map`.
+pub fn decide_spend_fast(
+    slot: &mut Option<Owner>,
+    command: &Command,
+    wall: u64,
+) -> (Result<SpendFast, FlowError>, bool) {
+    if let Err(error) = &command.fields {
+        return (Err(error.clone()), false);
+    }
+    let Some(owner) = slot.as_mut() else {
+        return (Err(rejected("ERR flow limit not found")), false);
+    };
+    decide_spend_owner(owner, command, wall)
 }
 
 /// Fast-path internal `Op::Lease` returning `(lease_available, owner_free)`
@@ -217,6 +229,33 @@ pub fn decide_lease_fast(
     (reply, created | configured | granted)
 }
 
+/// Batches releases across multiple `shard_id`s directly on an existing [`Owner`].
+pub fn release_many_owner(
+    owner: &mut Owner,
+    batches: &[(u64, Vec<Vec<u8>>)],
+) -> (Result<u64, FlowError>, bool) {
+    let mut changed = false;
+    let mut refused = None;
+    for (shard_id, ids) in batches {
+        let (released, did_change) = owner.release(*shard_id, ids);
+        changed |= did_change;
+        if let Err(error) = released {
+            refused.get_or_insert(error);
+        }
+    }
+    (refused.map_or(Ok(owner.free), Err), changed)
+}
+
+/// Releases one shard's borrowed reservation id slices on an existing [`Owner`]
+/// with zero `Vec<u8>` allocations (used by zero-alloc delta WAL replay).
+pub fn release_many_slices(
+    owner: &mut Owner,
+    shard_id: u64,
+    ids: &[&[u8]],
+) -> (Result<(), FlowError>, bool) {
+    owner.release(shard_id, ids)
+}
+
 /// Batches releases across multiple `shard_id`s of one limit owner in a single
 /// round, returning `(Ok(owner.free), changed)` without building `Term::Map`.
 /// Each shard's release stands alone, as when each was its own command: one
@@ -229,16 +268,7 @@ pub fn release_many_in_memory(
     let Some(owner) = slot.as_mut() else {
         return (Err(rejected("ERR flow limit not found")), false);
     };
-    let mut changed = false;
-    let mut refused = None;
-    for (shard_id, ids) in batches {
-        let (released, did_change) = owner.release(*shard_id, ids);
-        changed |= did_change;
-        if let Err(error) = released {
-            refused.get_or_insert(error);
-        }
-    }
-    (refused.map_or(Ok(owner.free), Err), changed)
+    release_many_owner(owner, batches)
 }
 
 impl Command {

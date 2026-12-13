@@ -5,9 +5,11 @@
 
 use wf_application::commands::queue::Partition;
 
+use super::limit_delta::{BorrowedLimit, decode_borrowed_limit};
 use super::{
-    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, Malformed, RECLAIM,
-    RECLAIM_CREDITED, RETRY, Reader, SIGNAL, STEP_CONTINUE, TRANSITION,
+    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, LIMIT_LEASE,
+    LIMIT_RELEASE, LIMIT_SPEND, Malformed, RECLAIM, RECLAIM_CREDITED, RETRY, Reader, SIGNAL,
+    STEP_CONTINUE, TRANSITION,
 };
 
 /// A decoded hot-path WAL record borrowing its byte slices directly from the
@@ -116,6 +118,7 @@ pub(crate) enum BorrowedRecord<'a> {
         shard_id: u64,
         reservation_id: &'a [u8],
     },
+    Limit(BorrowedLimit<'a>),
 }
 
 /// Decodes a hot-path WAL record into borrowed slices.
@@ -146,10 +149,21 @@ pub(in crate::supervision::shard) fn decode_borrowed(
             | SIGNAL
             | CLAIM_CREDITED
             | RECLAIM_CREDITED
+            | LIMIT_SPEND
+            | LIMIT_LEASE
+            | LIMIT_RELEASE
     ) {
         return Ok(None);
     }
     let now = reader.u64()?;
+    if matches!(tag, LIMIT_SPEND | LIMIT_LEASE | LIMIT_RELEASE) {
+        let limit = decode_borrowed_limit(tag, now, &mut reader)?;
+        return if reader.0.is_empty() {
+            Ok(Some(BorrowedRecord::Limit(limit)))
+        } else {
+            Err(Malformed)
+        };
+    }
     let partition = Partition::parse(reader.bin()?);
     let id = reader.bin()?;
     let decoded = match tag {

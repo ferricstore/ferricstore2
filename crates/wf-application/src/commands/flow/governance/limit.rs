@@ -21,7 +21,8 @@ mod stored;
 mod tests;
 
 pub use decide::{
-    SpendFast, decide_in_memory, decide_lease_fast, decide_spend_fast, release_many_in_memory,
+    SpendFast, decide_in_memory, decide_lease_fast, decide_spend_fast, decide_spend_owner,
+    release_many_in_memory, release_many_owner, release_many_slices,
 };
 pub use request::{Command, Configuration, Fields, List, Op, parse, parse_list};
 pub use stored::fingerprint;
@@ -356,11 +357,14 @@ impl Owner {
     /// its generation once nothing is in use. Reports whether the owner
     /// changed even when the retirement is refused, so that the release is
     /// still stored, as a refusal that changed the owner is.
-    fn release(&mut self, shard: u64, ids: &[Vec<u8>]) -> (Result<(), FlowError>, bool) {
+    fn release<B: AsRef<[u8]>>(&mut self, shard: u64, ids: &[B]) -> (Result<(), FlowError>, bool) {
         let Some(lease) = self.leases.get_mut(&shard) else {
             return (Ok(()), false);
         };
-        let freed = ids.iter().filter(|id| lease.active.remove(*id)).count();
+        let freed = ids
+            .iter()
+            .filter(|id| lease.active.remove(id.as_ref()))
+            .count();
         let released = u64::try_from(freed).unwrap_or(u64::MAX).min(lease.in_use);
         lease.in_use = lease.in_use.saturating_sub(released);
         lease.available = lease.available.saturating_add(released);

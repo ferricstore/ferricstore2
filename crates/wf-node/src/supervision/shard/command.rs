@@ -1,14 +1,8 @@
 //! Logged shard changes (ADR-011).
 //!
-//! Each change the domain accepted is logged as one record for one Flow, with
-//! its committed time and every input the reducer used, so replay decides it
-//! again identically. A retention sweep is logged as one record naming every
-//! Flow it removed (ADR-013). Records name partitions, so replay can route
-//! them even when the shard count changed. A command beyond the queue fast
-//! path logs the Flow's whole after-image instead (`Put`, ADR-014), so replay
-//! stores it without deciding anything. Layout: a tag byte, then fields; a
-//! binary is a `u32` length and bytes, an option a `0`/`1` byte then the
-//! value, and integers are big-endian.
+//! Each accepted change is logged as one record with committed time and inputs
+//! so replay decides identically; complex commands log after-images (`Put`).
+//! Layout: tag byte, big-endian integers, `u32`-length binaries, `0`/`1` options.
 
 use wf_application::commands::queue::Partition;
 
@@ -37,12 +31,16 @@ const STEP_CONTINUE: u8 = 21;
 const SIGNAL: u8 = 22;
 const CLAIM_CREDITED: u8 = 23;
 const RECLAIM_CREDITED: u8 = 24;
+const LIMIT_SPEND: u8 = 25;
+const LIMIT_LEASE: u8 = 26;
+const LIMIT_RELEASE: u8 = 27;
 
 pub(crate) mod borrowed;
 mod delta;
 mod delta_raw;
 #[cfg(test)]
 mod delta_tests;
+pub(crate) mod limit_delta;
 mod out;
 pub(crate) mod peek;
 mod raw;
@@ -274,14 +272,14 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
     let now = reader.u64()?;
     if tag == MARKER {
         let shard = u16::from_be_bytes(reader.array()?);
-        return if reader.0.is_empty() {
-            Ok(Logged::Marker {
+        return reader
+            .0
+            .is_empty()
+            .then_some(Logged::Marker {
                 snapshot: now,
                 shard,
             })
-        } else {
-            Err(Malformed)
-        };
+            .ok_or(Malformed);
     }
     if tag == EXPIRE {
         let count = u32::from_be_bytes(reader.array()?);
@@ -290,11 +288,16 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
             let partition = Partition::parse(reader.bin()?);
             keys.push((partition, reader.bin()?.to_vec()));
         }
-        return if reader.0.is_empty() && !keys.is_empty() {
-            Ok(Logged::Expire { now, keys })
-        } else {
-            Err(Malformed)
-        };
+        return (reader.0.is_empty() && !keys.is_empty())
+            .then_some(Logged::Expire { now, keys })
+            .ok_or(Malformed);
+    }
+    if let Some(delta) = limit_delta::decode_limit_delta(tag, now, &mut reader)? {
+        return reader
+            .0
+            .is_empty()
+            .then_some(Logged::Delta(delta))
+            .ok_or(Malformed);
     }
     let partition = Partition::parse(reader.bin()?);
     let id = reader.bin()?.to_vec();

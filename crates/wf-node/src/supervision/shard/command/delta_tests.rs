@@ -294,7 +294,7 @@ fn push_delta_raw(round: &mut RoundLog, delta: &DeltaLogged) {
             (from, to, token),
             (*fence, *lease_ms, worker.as_deref()),
         ),
-        DeltaLogged::Signal { .. } | DeltaLogged::ClaimCredited { .. } => {
+        DeltaLogged::Signal { .. } | DeltaLogged::ClaimCredited { .. } | DeltaLogged::Limit(_) => {
             push_signal_or_credit_raw(round, delta);
         }
     }

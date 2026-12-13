@@ -5,6 +5,7 @@
 
 use wf_application::commands::queue::Partition;
 
+use super::limit_delta::LimitDelta;
 use super::{
     CANCEL, CLAIM_CREDITED, EXTEND_LEASE, FAIL, Malformed, Out, RECLAIM_CREDITED, RETRY, Reader,
     SIGNAL, STEP_CONTINUE, TRANSITION, bin, head, optional_bin, optional_u64,
@@ -88,6 +89,7 @@ pub(crate) enum DeltaLogged {
         shard_id: u64,
         reservation_id: Vec<u8>,
     },
+    Limit(Box<LimitDelta>),
 }
 
 impl DeltaLogged {
@@ -101,6 +103,7 @@ impl DeltaLogged {
             | Self::StepContinue { partition, .. }
             | Self::Signal { partition, .. }
             | Self::ClaimCredited { partition, .. } => partition,
+            Self::Limit(limit) => limit.partition(),
         }
     }
 
@@ -185,6 +188,7 @@ impl DeltaLogged {
             Self::StepContinue { .. } | Self::Signal { .. } | Self::ClaimCredited { .. } => {
                 self.write_step_or_signal(out)?;
             }
+            Self::Limit(limit) => limit.write(out)?,
         }
         Some(())
     }

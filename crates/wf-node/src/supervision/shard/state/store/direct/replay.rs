@@ -113,7 +113,8 @@ impl ShardState {
             DeltaLogged::Fail { .. }
             | DeltaLogged::Cancel { .. }
             | DeltaLogged::Signal { .. }
-            | DeltaLogged::ClaimCredited { .. } => Ok(DirectAttempt::Fallback),
+            | DeltaLogged::ClaimCredited { .. }
+            | DeltaLogged::Limit(_) => Ok(DirectAttempt::Fallback),
         }
     }
 
@@ -184,6 +185,7 @@ impl ShardState {
                 None,
             )?,
             DeltaLogged::ClaimCredited { .. } => return self.replay_claim_credited(delta),
+            DeltaLogged::Limit(limit) => return self.apply_limit_delta(limit),
             other => self.replay_nonterminal(other)?,
         };
         match applied {
