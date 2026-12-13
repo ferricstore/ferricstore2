@@ -46,7 +46,9 @@ impl QueueSlot {
             PartitionScope::Listed(listed) if matches!(listed.as_ref(), [Partition::Named(_)]) => {
                 Self::Named
             }
-            PartitionScope::Any | PartitionScope::Listed(_) => Self::Broad,
+            PartitionScope::Any | PartitionScope::Listed(_) | PartitionScope::TimerOnly => {
+                Self::Broad
+            }
         }
     }
 
@@ -56,7 +58,7 @@ impl QueueSlot {
                 [Partition::Named(name)] => Some(name.as_slice()),
                 _ => None,
             },
-            PartitionScope::Any | PartitionScope::Auto => None,
+            PartitionScope::Any | PartitionScope::Auto | PartitionScope::TimerOnly => None,
         }
     }
 }
@@ -66,10 +68,10 @@ impl QueueSlot {
 pub(super) struct Entry {
     pub(super) parked: Parked,
     pub(super) seq: u64,
-    pub(super) queue_slot: QueueSlot,
+    pub(super) queue_slot: Option<QueueSlot>,
     pub(super) prev: Option<usize>,
     pub(super) next: Option<usize>,
-    pub(super) bucket: usize,
+    pub(super) bucket: Option<usize>,
 }
 
 /// Safe index-addressed slab for parked [`Entry`] nodes.

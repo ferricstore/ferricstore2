@@ -1,6 +1,5 @@
 //! Waiter request, arrival, and partition-matching types (ADR-013).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,6 +21,11 @@ pub(crate) enum PartitionScope {
     Any,
     Auto,
     Listed(Arc<[Partition]>),
+    /// Timer-only waiter (e.g., credit-waiter backup probe): tracked only in
+    /// the slab, `by_tag`, `timers`, and cancellation counters — never linked
+    /// into `by_type` arrival queues, never touches epoch buckets, and never
+    /// participates in Flow `due`-timer propagation.
+    TimerOnly,
 }
 
 /// Partition classification of an [`Arrival`].
@@ -125,23 +129,22 @@ impl Parked {
         }
     }
 
-    /// Builds a timer-only [`Parked`] sentinel entry without cloning a full
-    /// [`ClaimFlows`] request (used for credit-waiter backup timers).
+    /// Builds a timer-only [`Parked`] entry without cloning a [`ClaimFlows`]
+    /// request or touching any arrival epoch bucket (used for credit-waiter
+    /// backup timers).
     pub(crate) fn for_timer(
-        key: &[u8],
-        epoch: u64,
         due: Option<Instant>,
         cancellation: Option<Cancellation>,
         resume: Box<dyn FnOnce(Wake) + Send>,
     ) -> Self {
         Self {
-            flow_type: key.to_vec(),
+            flow_type: Vec::new(),
             states: Vec::new(),
             priority: None,
-            scope: PartitionScope::Listed(Arc::from([])),
+            scope: PartitionScope::TimerOnly,
             custom_clock: false,
             running_only: false,
-            epoch,
+            epoch: 0,
             deadline: None,
             due,
             tag: 0,
@@ -176,7 +179,9 @@ impl Parked {
             (PartitionScope::Any, _) | (PartitionScope::Auto, ArrivalPartition::Auto) => {
                 PartitionMatch::Guaranteed
             }
-            (PartitionScope::Auto, ArrivalPartition::Named(_)) => PartitionMatch::None,
+            (PartitionScope::Auto, ArrivalPartition::Named(_)) | (PartitionScope::TimerOnly, _) => {
+                PartitionMatch::None
+            }
             (PartitionScope::Listed(listed), ArrivalPartition::Auto) => {
                 if listed
                     .iter()
@@ -276,113 +281,6 @@ impl Arrival {
                 count: add,
                 ..arrival
             });
-        }
-    }
-}
-
-/// Distinct-key threshold above which [`ArrivalCoalescer`] switches from
-/// linear scan to a foldhash map so rounds with many distinct named partitions
-/// stay O(n) instead of O(n²).
-const COALESCE_HASH_THRESHOLD: usize = 8;
-
-#[derive(Hash, PartialEq, Eq)]
-struct ArrivalKey {
-    flow_type: Vec<u8>,
-    state: Vec<u8>,
-    priority: u8,
-    partition: ArrivalPartition,
-}
-
-/// Coalesces [`Arrival`]s by `(flow_type, state, priority, partition)`: uses a
-/// linear scan for small rounds (`<= 8` keys) and promotes without cloning to
-/// an O(1) hash map for wide rounds.
-pub(crate) struct ArrivalCoalescer(CoalescerInner);
-
-enum CoalescerInner {
-    Small(Vec<Arrival>),
-    Indexed(HashMap<ArrivalKey, usize, foldhash::fast::RandomState>),
-}
-
-impl Default for ArrivalCoalescer {
-    fn default() -> Self {
-        Self(CoalescerInner::Small(Vec::new()))
-    }
-}
-
-impl ArrivalCoalescer {
-    /// Adds one arrival, summing `count` onto an existing matching key.
-    pub(crate) fn push(&mut self, arrival: Arrival) {
-        let add = arrival.count.max(1);
-        match &mut self.0 {
-            CoalescerInner::Small(items) => {
-                if let Some(existing) = items.iter_mut().find(|item| {
-                    item.flow_type == arrival.flow_type
-                        && item.state == arrival.state
-                        && item.priority == arrival.priority
-                        && item.partition == arrival.partition
-                }) {
-                    existing.count = existing.count.saturating_add(add);
-                    return;
-                }
-                if items.len() < COALESCE_HASH_THRESHOLD {
-                    items.push(Arrival {
-                        count: add,
-                        ..arrival
-                    });
-                    return;
-                }
-                let mut map: HashMap<ArrivalKey, usize, foldhash::fast::RandomState> =
-                    HashMap::with_capacity_and_hasher(
-                        items.len().saturating_mul(2),
-                        foldhash::fast::RandomState::default(),
-                    );
-                for item in items.drain(..) {
-                    let key = ArrivalKey {
-                        flow_type: item.flow_type,
-                        state: item.state,
-                        priority: item.priority,
-                        partition: item.partition,
-                    };
-                    let entry = map.entry(key).or_insert(0);
-                    *entry = entry.saturating_add(item.count);
-                }
-                let key = ArrivalKey {
-                    flow_type: arrival.flow_type,
-                    state: arrival.state,
-                    priority: arrival.priority,
-                    partition: arrival.partition,
-                };
-                let entry = map.entry(key).or_insert(0);
-                *entry = entry.saturating_add(add);
-                self.0 = CoalescerInner::Indexed(map);
-            }
-            CoalescerInner::Indexed(map) => {
-                let key = ArrivalKey {
-                    flow_type: arrival.flow_type,
-                    state: arrival.state,
-                    priority: arrival.priority,
-                    partition: arrival.partition,
-                };
-                let entry = map.entry(key).or_insert(0);
-                *entry = entry.saturating_add(add);
-            }
-        }
-    }
-
-    /// Moves every coalesced arrival out without cloning.
-    pub(crate) fn into_vec(self) -> Vec<Arrival> {
-        match self.0 {
-            CoalescerInner::Small(items) => items,
-            CoalescerInner::Indexed(map) => map
-                .into_iter()
-                .map(|(key, count)| Arrival {
-                    flow_type: key.flow_type,
-                    state: key.state,
-                    priority: key.priority,
-                    partition: key.partition,
-                    count,
-                })
-                .collect(),
         }
     }
 }

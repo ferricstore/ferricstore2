@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition, ServiceError};
 
-use crate::supervision::waiters::{Parked, Waiters, Wake};
+#[cfg(test)]
+use crate::supervision::waiters::Waiters;
+use crate::supervision::waiters::{Parked, Wake};
 
 use super::super::router::Router;
 use super::empty::{self, EmptyOutcome};
@@ -41,7 +43,9 @@ const fn backup_delay_for(_waiter_id: u64) -> Duration {
 /// Two bucket-disjoint sentinel `flow_type` keys for companion backup timers in
 /// [`Router::waiters`] so creates on the governed queue itself never collide
 /// with its credit-wait backup timer's epoch bucket.
+#[cfg(test)]
 pub(super) const CREDIT_WAIT_KEY_A: &[u8] = b"\0wf:credit-wait:0";
+#[cfg(test)]
 pub(super) const CREDIT_WAIT_KEY_B: &[u8] = b"\0wf:credit-wait:1";
 
 /// Blocking mode of a governed claim, preserving the original deadline across
@@ -228,6 +232,7 @@ pub(super) fn is_credit_exhausted(error: &ServiceError) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(super) fn credit_wait_key(flow_type: &[u8]) -> &'static [u8] {
     if Waiters::bucket_for(flow_type) == Waiters::bucket_for(CREDIT_WAIT_KEY_A) {
         CREDIT_WAIT_KEY_B
@@ -281,7 +286,6 @@ pub(super) fn park_exhausted(
     if is_cancelled(&task.request) {
         return task.reply.empty();
     }
-    let flow_type = task.request.flow_type.clone();
     let cancellation = task.request.cancellation.clone();
     let (id, gate) = match router.running.credit_waiters.park(
         &scope,
@@ -296,14 +300,10 @@ pub(super) fn park_exhausted(
     if !gate.is_live() {
         return;
     }
-    let key = credit_wait_key(&flow_type);
-    let epoch = router.waiters.epoch_for(key);
     let due = Instant::now().checked_add(backup_delay_for(id));
     let weak_router = Arc::downgrade(router);
     let backup_gate = Arc::clone(&gate);
     let parked = Parked::for_timer(
-        key,
-        epoch,
         due,
         cancellation,
         Box::new(move |wake| {

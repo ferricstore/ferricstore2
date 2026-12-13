@@ -12,6 +12,7 @@
 //! never invalidate an idle queue's epoch or wake the waiter thread.
 
 mod board;
+mod coalesce;
 mod epochs;
 mod extract;
 mod model;
@@ -27,14 +28,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::shard::ShardInbox;
-use board::Board;
+use board::{Board, PendingWake};
 use epochs::EpochTable;
 
+pub(crate) use coalesce::ArrivalCoalescer;
 pub(crate) use epochs::{BucketMask, hash_flow_type};
 #[cfg(test)]
 pub(crate) use extract::arrivals_for;
 pub(crate) use extract::{arrival_buckets, arrivals_into};
-pub(crate) use model::{Arrival, ArrivalCoalescer, ArrivalPartition, Message, Parked, Wake};
+pub(crate) use model::{Arrival, ArrivalPartition, Message, Parked, Wake};
 
 /// Most claims parked at once; one more is refused.
 const MAX_PARKED: usize = 65_536;
@@ -44,6 +46,8 @@ const CANCEL_CHECK: Duration = Duration::from_millis(100);
 const SHARD_IDLE_TICK: Duration = Duration::from_millis(250);
 /// Most queued channel messages drained per loop tick before re-reading clocks.
 const MAX_DRAIN_PER_TICK: usize = 256;
+/// Shrink reusable pending-wake scratch buffer past this capacity when drained.
+const MAX_IDLE_WAKE_CAP: usize = 4_096;
 
 fn wake_idle_shards(shards: &[Arc<ShardInbox>]) {
     for shard in shards {
@@ -165,13 +169,15 @@ impl Waiters {
         #[cfg(test)]
         let mut board =
             Board::new(self.epochs.clone()).with_live_gauge(Arc::clone(&self.live_gauge));
+        let mut pending_wakes: Vec<PendingWake> = Vec::new();
         loop {
             let now = Instant::now();
-            board.fire(now);
+            board.fire_into(now, &mut pending_wakes);
             if now.saturating_duration_since(checked) >= CANCEL_CHECK {
-                board.cancelled(now);
+                board.cancelled_into(now, &mut pending_wakes);
                 checked = now;
             }
+            flush_wakes(&mut pending_wakes);
             if now.saturating_duration_since(last_shard_tick) >= SHARD_IDLE_TICK {
                 wake_idle_shards(shards);
                 last_shard_tick = now;
@@ -190,10 +196,14 @@ impl Waiters {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             let batch_now = Instant::now();
-            if !handle_batch(&mut board, messages, first, batch_now) {
+            let keep_going =
+                handle_batch(&mut board, messages, first, batch_now, &mut pending_wakes);
+            flush_wakes(&mut pending_wakes);
+            if !keep_going {
                 break;
             }
         }
+        flush_wakes(&mut pending_wakes);
         board.stop_all();
         while let Ok(message) = messages.try_recv() {
             if let Message::Park(parked) = message {
@@ -203,45 +213,110 @@ impl Waiters {
     }
 }
 
+fn flush_wakes(wakes: &mut Vec<PendingWake>) {
+    for (resume, wake) in wakes.drain(..) {
+        resume(wake);
+    }
+    if wakes.capacity() > MAX_IDLE_WAKE_CAP {
+        wakes.shrink_to(256);
+    }
+}
+
+enum PendingArrivals {
+    Empty,
+    One(Vec<Arrival>),
+    Many(ArrivalCoalescer),
+}
+
+impl PendingArrivals {
+    fn push(&mut self, items: Vec<Arrival>) {
+        if items.is_empty() {
+            return;
+        }
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One(items),
+            Self::One(first) => {
+                let mut coalescer = ArrivalCoalescer::default();
+                coalescer.extend_vec(first);
+                coalescer.extend_vec(items);
+                *self = Self::Many(coalescer);
+            }
+            Self::Many(mut coalescer) => {
+                coalescer.extend_vec(items);
+                *self = Self::Many(coalescer);
+            }
+        }
+    }
+
+    fn flush(&mut self, board: &mut Board, now: Instant, wakes: &mut Vec<PendingWake>) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => {}
+            Self::One(items) => board.arrived_into(&items, now, wakes),
+            Self::Many(coalescer) => {
+                let merged = coalescer.into_vec();
+                board.arrived_into(&merged, now, wakes);
+            }
+        }
+    }
+}
+
 /// Processes `first` and up to `MAX_DRAIN_PER_TICK - 1` immediately queued
-/// messages; returns `false` on shutdown.
+/// messages, coalescing consecutive `Message::Arrived` bursts while preserving
+/// strict channel FIFO order around parks, removals, timer arms, and stop.
 fn handle_batch(
     board: &mut Board,
     messages: &Receiver<Message>,
     first: Message,
     now: Instant,
+    wakes: &mut Vec<PendingWake>,
 ) -> bool {
-    if !dispatch_message(board, first, now) {
+    let mut pending = PendingArrivals::Empty;
+    if !dispatch_message(board, &mut pending, first, now, wakes) {
         return false;
     }
     for _ in 1..MAX_DRAIN_PER_TICK {
         match messages.try_recv() {
             Ok(message) => {
-                if !dispatch_message(board, message, now) {
+                if !dispatch_message(board, &mut pending, message, now, wakes) {
                     return false;
                 }
             }
             Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Disconnected) => {
+                pending.flush(board, now, wakes);
+                return false;
+            }
         }
     }
+    pending.flush(board, now, wakes);
     true
 }
 
-fn dispatch_message(board: &mut Board, message: Message, now: Instant) -> bool {
+fn dispatch_message(
+    board: &mut Board,
+    pending: &mut PendingArrivals,
+    message: Message,
+    now: Instant,
+    wakes: &mut Vec<PendingWake>,
+) -> bool {
     match message {
-        Message::Park(parked) => {
-            board.park(parked, now);
+        Message::Arrived(arrivals) => {
+            pending.push(arrivals);
             true
         }
-        Message::Arrived(arrivals) => {
-            board.arrived(&arrivals, now);
+        Message::Park(parked) => {
+            pending.flush(board, now, wakes);
+            board.park_into(parked, now, wakes);
             true
         }
         Message::Remove(tag) => {
+            pending.flush(board, now, wakes);
             board.remove_by_tag(tag, now);
             true
         }
-        Message::Stop => false,
+        Message::Stop => {
+            pending.flush(board, now, wakes);
+            false
+        }
     }
 }

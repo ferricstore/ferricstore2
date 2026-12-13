@@ -1,15 +1,16 @@
 //! Due-timer hand-over between parked waiters: a departing waiter passes an
 //! unexpired `due` time to a remaining compatible waiter.
 
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::Partition;
 
-use super::super::ArrivalPartition;
 use super::super::board::Board;
 use super::super::epochs::EpochTable;
-use super::super::model::{PartitionScope, Wake};
+use super::super::model::{Message, Parked, PartitionScope, Wake};
+use super::super::{ArrivalPartition, handle_batch};
 use super::{Log, arrival, parked_entry, take_log};
 
 #[test]
@@ -133,5 +134,93 @@ fn a_due_timer_is_dropped_when_a_compatible_waiter_wakes_sooner() -> Result<(), 
     assert_eq!(take_log(&log)?, vec![(3, Wake::Retry)]);
     assert_eq!(board.next_timer(), Some(t0 + Duration::from_secs(10)));
     board.stop_all();
+    Ok(())
+}
+
+/// Timer-only sentinels (used for credit-waiter backup timers) must never hand
+/// their jittered `due` onto sibling timer sentinels when evicted early, or a
+/// single early eviction collapses jitter across the entire parked queue.
+#[test]
+fn removing_timer_sentinel_does_not_collapse_sibling_jittered_due() -> Result<(), String> {
+    let epochs = EpochTable::new();
+    let mut board = Board::new(epochs.clone());
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let t0 = Instant::now();
+    let make = |id: usize, ms: u64| {
+        let log = Arc::clone(&log);
+        let mut p = Parked::for_timer(
+            Some(t0 + Duration::from_millis(ms)),
+            None,
+            Box::new(move |wake| {
+                if let Ok(mut guard) = log.lock() {
+                    guard.push((id, wake));
+                }
+            }),
+        );
+        p.tag = u64::try_from(id).unwrap_or(1);
+        p
+    };
+    board.park(make(1, 120), t0);
+    board.park(make(2, 170), t0);
+    board.park(make(3, 175), t0);
+
+    board.remove_by_tag(1, t0 + Duration::from_millis(5));
+    assert_eq!(board.next_timer(), Some(t0 + Duration::from_millis(170)));
+    board.fire(t0 + Duration::from_millis(130));
+    assert_eq!(take_log(&log)?, Vec::new());
+
+    board.remove_by_tag(2, t0 + Duration::from_millis(10));
+    assert_eq!(board.next_timer(), Some(t0 + Duration::from_millis(175)));
+    board.fire(t0 + Duration::from_millis(175));
+    assert_eq!(take_log(&log)?, vec![(3, Wake::Retry)]);
+    Ok(())
+}
+
+#[test]
+fn handle_batch_coalesces_consecutive_arrivals_and_preserves_fifo_around_parks()
+-> Result<(), String> {
+    let epochs = EpochTable::new();
+    let mut board = Board::new(epochs.clone());
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let t0 = Instant::now();
+    let epoch = epochs.epoch_for(b"burst");
+    board.park(
+        parked_entry(1, b"burst", PartitionScope::Auto, epoch, &log),
+        t0,
+    );
+    board.park(
+        parked_entry(2, b"burst", PartitionScope::Auto, epoch, &log),
+        t0,
+    );
+
+    // Two adjacent Arrived(count=1) merge into count=2 waking both 1 & 2,
+    // before a later Park(3) is processed (so 3 stays parked!).
+    let (tx, rx) = mpsc::channel();
+    let _sent = tx.send(Message::Arrived(vec![arrival(
+        b"burst",
+        ArrivalPartition::Auto,
+        1,
+    )]));
+    let _sent = tx.send(Message::Arrived(vec![arrival(
+        b"burst",
+        ArrivalPartition::Auto,
+        1,
+    )]));
+    let _sent = tx.send(Message::Park(parked_entry(
+        3,
+        b"burst",
+        PartitionScope::Auto,
+        epoch,
+        &log,
+    )));
+    let first = rx.try_recv().map_err(|e| e.to_string())?;
+    let mut wakes = Vec::new();
+    assert!(handle_batch(&mut board, &rx, first, t0, &mut wakes));
+    for (resume, wake) in wakes {
+        resume(wake);
+    }
+    assert_eq!(take_log(&log)?, vec![(1, Wake::Retry), (2, Wake::Retry)]);
+    board.stop_all();
+    assert_eq!(take_log(&log)?, vec![(3, Wake::Stopped)]);
     Ok(())
 }

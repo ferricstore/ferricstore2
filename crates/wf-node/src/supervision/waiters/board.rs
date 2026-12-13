@@ -2,6 +2,8 @@
 //! per-`flow_type` FIFO queues, O(1) cancel-epoch fast path, counted wakeups,
 //! and due-timer propagation.
 
+mod dispatch;
+
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::sync::Arc;
@@ -13,14 +15,15 @@ use foldhash::{HashMap, HashMapExt};
 use wf_application::commands::queue::Cancellation;
 
 use super::epochs::EpochTable;
-use super::model::{PartitionScope, WaiterAction};
+use super::model::PartitionScope;
 use super::queues::{Entry, QueueSlot, Slab, TypeQueues};
-use super::{Arrival, MAX_PARKED, Parked, Wake};
+use super::{MAX_PARKED, Parked, Wake};
 
 /// Max waiters inspected while propagating a departing waiter's `due` timer.
 const DUE_PROPAGATE_SCAN: usize = 64;
 
-type PendingWake = (Box<dyn FnOnce(Wake) + Send>, Wake);
+/// Deferred waiter callback queued for invocation after board updates finish.
+pub(super) type PendingWake = (Box<dyn FnOnce(Wake) + Send>, Wake);
 
 /// Waiter-thread-owned registry of all currently parked blocking claims.
 pub(super) struct Board {
@@ -64,10 +67,25 @@ impl Board {
         self.timers.first().map(|&(at, _)| at)
     }
 
-    pub(super) fn park(&mut self, parked: Parked, now: Instant) {
+    pub(super) fn park_into(&mut self, parked: Parked, now: Instant, wakes: &mut Vec<PendingWake>) {
         if parked.is_cancelled() {
             self.propagate_due_from(&parked, now);
-            (parked.resume)(Wake::Cancelled);
+            wakes.push((parked.resume, Wake::Cancelled));
+            return;
+        }
+        if matches!(parked.scope, PartitionScope::TimerOnly) {
+            let wake = if self.live >= MAX_PARKED {
+                Some(Wake::Full)
+            } else if parked.deadline.is_some_and(|deadline| deadline <= now) {
+                Some(Wake::Expired)
+            } else {
+                None
+            };
+            if let Some(wake) = wake {
+                wakes.push((parked.resume, wake));
+                return;
+            }
+            self.insert(parked, None);
             return;
         }
         let bucket = EpochTable::bucket_index(&parked.flow_type);
@@ -84,13 +102,13 @@ impl Board {
         if let Some(wake) = wake {
             self.epochs.park_leave(bucket);
             self.propagate_due_from(&parked, now);
-            (parked.resume)(wake);
+            wakes.push((parked.resume, wake));
             return;
         }
-        self.insert(parked, bucket);
+        self.insert(parked, Some(bucket));
     }
 
-    fn insert(&mut self, parked: Parked, bucket: usize) {
+    fn insert(&mut self, parked: Parked, bucket: Option<usize>) {
         let (id, seq) = self.slab.alloc();
         if let Some(at) = parked.timer() {
             self.timers.insert((at, id));
@@ -101,7 +119,12 @@ impl Board {
         if parked.custom_clock {
             self.custom_clock = self.custom_clock.saturating_add(1);
         }
-        let (queue_slot, prev) = self.link_tail(&parked.flow_type, &parked.scope, id);
+        let (queue_slot, prev) = if bucket.is_some() {
+            let (slot, prev) = self.link_tail(&parked.flow_type, &parked.scope, id);
+            (Some(slot), prev)
+        } else {
+            (None, None)
+        };
         if parked.tag != 0 {
             self.by_tag.insert(parked.tag, id);
         }
@@ -148,7 +171,9 @@ impl Board {
         self.live = self.live.saturating_sub(1);
         #[cfg(test)]
         self.live_gauge.store(self.live, Ordering::Relaxed);
-        self.epochs.park_leave(entry.bucket);
+        if let Some(bucket) = entry.bucket {
+            self.epochs.park_leave(bucket);
+        }
         if entry.parked.tag != 0 {
             self.by_tag.remove(&entry.parked.tag);
         }
@@ -161,12 +186,14 @@ impl Board {
         if let Some(at) = entry.parked.timer() {
             self.timers.remove(&(at, id));
         }
-        self.unlink_queue(&entry);
+        if let Some(slot) = entry.queue_slot {
+            self.unlink_queue(&entry, slot);
+        }
         self.slab.release(id, self.live);
         Some(entry)
     }
 
-    fn unlink_queue(&mut self, entry: &Entry) {
+    fn unlink_queue(&mut self, entry: &Entry, slot: QueueSlot) {
         if let Some(prev) = entry.prev
             && let Some(prev_entry) = self.slab.get_mut(prev)
         {
@@ -178,12 +205,7 @@ impl Board {
             next_entry.prev = entry.prev;
         }
         let empty = if let Some(queues) = self.by_type.get_mut(&entry.parked.flow_type) {
-            queues.unlink(
-                entry.queue_slot,
-                &entry.parked.scope,
-                entry.prev,
-                entry.next,
-            );
+            queues.unlink(slot, &entry.parked.scope, entry.prev, entry.next);
             queues.is_empty()
         } else {
             false
@@ -193,12 +215,12 @@ impl Board {
         }
     }
 
-    fn resume(&mut self, id: usize, wake: Wake, now: Instant) {
+    fn resume_into(&mut self, id: usize, wake: Wake, now: Instant, wakes: &mut Vec<PendingWake>) {
         let Some(entry) = self.unlink(id) else {
             return;
         };
         self.propagate_due_from(&entry.parked, now);
-        (entry.parked.resume)(wake);
+        wakes.push((entry.parked.resume, wake));
     }
 
     /// Evicts a removable waiter by its non-zero tag in O(1) without calling
@@ -216,6 +238,9 @@ impl Board {
     /// compatible waiter remaining in the same `flow_type` so future-scheduled
     /// Flows and expiring leases never lose wakeups.
     fn propagate_due_from(&mut self, departing: &Parked, now: Instant) {
+        if matches!(departing.scope, PartitionScope::TimerOnly) {
+            return;
+        }
         let Some(at) = departing.due.filter(|&due| due > now) else {
             return;
         };
@@ -247,117 +272,6 @@ impl Board {
         })
     }
 
-    pub(super) fn arrived(&mut self, arrivals: &[Arrival], now: Instant) {
-        let mut wakes: Vec<PendingWake> = Vec::new();
-        for arrival in arrivals {
-            self.arrived_one(arrival, now, &mut wakes);
-        }
-        for (resume, wake) in wakes {
-            resume(wake);
-        }
-    }
-
-    fn arrived_one(&mut self, arrival: &Arrival, now: Instant, wakes: &mut Vec<PendingWake>) {
-        let mut remaining = arrival.count.max(1);
-        let Some((mut broad, mut specific)) = self
-            .by_type
-            .get(&arrival.flow_type)
-            .map(|queues| queues.heads_for(&arrival.partition))
-        else {
-            return;
-        };
-        while let Some((from_broad, id)) = self.slab.pick_next_head(broad, specific) {
-            if remaining == 0 && self.custom_clock == 0 {
-                break;
-            }
-            let Some(entry) = self.slab.get(id) else {
-                break;
-            };
-            let next = entry.next;
-            let action = entry.parked.classify(arrival, now, remaining);
-            if from_broad {
-                broad = next;
-            } else {
-                specific = next;
-            }
-            self.apply_arrival_action(id, action, now, &mut remaining, wakes);
-        }
-    }
-
-    fn apply_arrival_action(
-        &mut self,
-        id: usize,
-        action: WaiterAction,
-        now: Instant,
-        remaining: &mut usize,
-        wakes: &mut Vec<PendingWake>,
-    ) {
-        let wake = match action {
-            WaiterAction::Skip => return,
-            WaiterAction::Cancel => Wake::Cancelled,
-            WaiterAction::Expire => Wake::Expired,
-            WaiterAction::WakeGuaranteed | WaiterAction::WakeConservative => Wake::Retry,
-        };
-        let Some(removed) = self.unlink(id) else {
-            return;
-        };
-        self.propagate_due_from(&removed.parked, now);
-        if action == WaiterAction::WakeGuaranteed {
-            *remaining = remaining.saturating_sub(1);
-        }
-        wakes.push((removed.parked.resume, wake));
-    }
-
-    pub(super) fn fire(&mut self, now: Instant) {
-        let mut wakes: Vec<PendingWake> = Vec::new();
-        while let Some(&(at, id)) = self.timers.first() {
-            if at > now {
-                break;
-            }
-            self.timers.remove(&(at, id));
-            let Some(entry) = self.unlink(id) else {
-                continue;
-            };
-            let expired = entry
-                .parked
-                .deadline
-                .is_some_and(|deadline| deadline <= now);
-            self.propagate_due_from(&entry.parked, now);
-            let wake = if expired { Wake::Expired } else { Wake::Retry };
-            wakes.push((entry.parked.resume, wake));
-        }
-        for (resume, wake) in wakes {
-            resume(wake);
-        }
-    }
-
-    pub(super) fn cancelled(&mut self, now: Instant) {
-        if self.cancellable == 0 {
-            self.last_cancel_epoch = Cancellation::global_epoch();
-            return;
-        }
-        let current = Cancellation::global_epoch();
-        if current == self.last_cancel_epoch {
-            return;
-        }
-        // Record before scanning so any concurrent `cancel()` after we inspect
-        // a slot leaves `global_epoch() > last_cancel_epoch` for the next tick.
-        self.last_cancel_epoch = current;
-        let gone: Vec<usize> = self
-            .slab
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(id, slot)| {
-                let entry = slot.as_ref()?;
-                entry.parked.is_cancelled().then_some(id)
-            })
-            .collect();
-        for id in gone {
-            self.resume(id, Wake::Cancelled, now);
-        }
-    }
-
     pub(super) fn stop_all(&mut self) {
         self.by_type.clear();
         self.by_tag.clear();
@@ -369,7 +283,9 @@ impl Board {
         self.cancellable = 0;
         self.custom_clock = 0;
         for entry in self.slab.slots.drain(..).flatten() {
-            self.epochs.park_leave(entry.bucket);
+            if let Some(bucket) = entry.bucket {
+                self.epochs.park_leave(bucket);
+            }
             (entry.parked.resume)(Wake::Stopped);
         }
     }
