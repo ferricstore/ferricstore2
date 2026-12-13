@@ -146,10 +146,14 @@ impl QueueNode {
             state.list_stubs();
         }
         let group = directory.join("group");
-        let log = EntryLog::open(&group, config.log).map_err(|error| NodeError::Store {
-            store: "the entry log",
-            why: format!("{}: {error}", group.display()),
-        })?;
+        // A member follows until it is elected: it starts at the follower's
+        // window and grows it as the leader's.
+        let log = EntryLog::open_keeping(&group, config.log, config.follower_log_window).map_err(
+            |error| NodeError::Store {
+                store: "the entry log",
+                why: format!("{}: {error}", group.display()),
+            },
+        )?;
         let log = Arc::new(log);
         let proposer = Arc::new(OnceLock::new());
         let poisoned = Arc::new(AtomicBool::new(false));
@@ -168,7 +172,10 @@ impl QueueNode {
         let machine = Arc::new(machine::Replicas {
             router: Arc::downgrade(&started.router),
             role,
-            log: Arc::clone(&log),
+            window: Arc::new(machine::LogWindow::new(
+                Arc::clone(&log),
+                (config.leader_log_window, config.follower_log_window),
+            )),
         });
         let replicas = Arc::clone(&machine);
         // Named for its member, so an event says which member emitted it.
@@ -238,7 +245,7 @@ impl QueueNode {
     #[must_use]
     pub fn log_memory_bytes(&self) -> Option<usize> {
         let group = self.group.as_ref()?;
-        Some(group.machine.log.memory_bytes())
+        Some(group.machine.window.memory_bytes())
     }
 
     /// The member that leads this node's group, as this member knows it;

@@ -84,3 +84,59 @@ applied: a release build advanced past a committed entry it never took.
 
 No WAL, on-disk, snapshot or wire change. Solo decision on the
 reviewer's finding; no independent review is claimed.
+
+## Amendment: followers keep a smaller window (13 Dec, Wave 12D)
+
+Solo decision, no independent review claimed. The design came from a
+read-only analyst and critic pass over v0.2.7 (a36f4b7a).
+
+**Policy.** A replicated member's log keeps a window by its role.
+`QueueNodeConfig::leader_log_window` (default `WINDOW_BYTES`, 64 MiB) and
+`follower_log_window` (default `FOLLOWER_LOG_WINDOW`, 8 MiB, one named
+constant in `composition.rs`) set them; a node that is not replicated
+ignores both, and there is no command-line or environment setting (a
+member's windows are fixed when its node is built). A member opens at the
+follower window. When its blank entry commits and its shards serve, the
+promotion grows the window to the leader's before the role flips to leader,
+so no round it logs as leader is dropped first; a demotion shrinks it to the
+follower's after the shards went quiet. The leader window is raised to the
+follower's when set below it, so a promotion never drops bytes. A mutex
+orders the two changes, so a demotion still dropping bytes never shrinks the
+log of a member promoted again meanwhile. `EntryLog::set_window` stores the
+window and drops the bytes of the oldest entries whose batch was written,
+4,096 entries per hold of the log's lock (a full 64 MiB window of small
+entries is hundreds of thousands, which in one hold would stall the new
+leader's appends and every reader); growing is O(1) and reads nothing back.
+Reads return the same entries whatever the window: a randomized differential
+of appends, truncations, purges, window changes and reopens against a model
+that knows no window checks it. Nothing on disk or on the wire changes.
+
+**Why it is safe for a follower that becomes leader.** Eviction drops bytes,
+not entries: a segment is removed only past the oldest kept entry, so an
+evicted entry stays readable until a purge. A member that evicted what it
+applied and then leads brings a lagging member up from its log (cold reads,
+a block at a time) or, behind its snapshot, with the snapshot; two node
+tests (`replica_trim`) run both paths with a follower window of one byte,
+and the consensus tests run OpenRaft's storage suite, a leader loss with a
+restart and the seeded lossy runs with every entry evicted.
+
+**Cost.** A follower more than a window behind its append tail applies
+cold: each block is a file open and a read, its CRC and a decode, and the
+entry is copied again on decode. That happens while a snapshot pauses the
+shards, on a GC or disk stall, or on the slow third member of a saturated
+group. The cost is follower CPU, not durability. A frame received from the
+leader (up to 16 MiB) stays alive while any of its entries is in memory, so
+the saving is below 64 MiB minus the window when frames are large; the
+window should not go below the typical frame. An entry above the window
+(entries go up to 32 MiB) is applied cold every time. Opening still reads
+every record and the member's recovery then reads what lies beyond the
+window again, so the restart peak is unchanged.
+
+**Measured.** Not yet: this wave ran no benchmark, and the 8 MiB default is
+provisional. The bench decides the default with variants that differ only in
+`FOLLOWER_LOG_WINDOW` (64, 16, 8 and 2 MiB), a uniform arm with the leader
+window also at the follower's, a two-lagging-members arm (the block cache
+holds one block behind one lock, so two members reading different places
+could thrash it) and a big-payload arm. If the uniform arm shows no
+regression in failover or in catching a lagging member up, the role hooks and
+the second window are not needed and one window is the simpler product.
