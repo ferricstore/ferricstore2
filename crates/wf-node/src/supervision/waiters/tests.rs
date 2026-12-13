@@ -20,6 +20,7 @@ use super::{
 };
 
 mod due;
+mod scale;
 
 type Log = Arc<Mutex<Vec<(usize, Wake)>>>;
 

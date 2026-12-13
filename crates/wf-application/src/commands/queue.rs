@@ -12,7 +12,7 @@ mod packed_mutate;
 mod route;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::flow::Term;
 use super::flow::record::Include;
@@ -126,6 +126,10 @@ impl ClaimFlows {
     }
 }
 
+/// Global monotonic counter bumped whenever any [`Cancellation`] transitions
+/// from uncancelled to cancelled, letting waiter boards skip quiet O(N) scans.
+static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Cancels a waiting claim; clones share one flag.
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation(Arc<AtomicBool>);
@@ -137,15 +141,23 @@ impl Cancellation {
         Self::default()
     }
 
+    /// Global monotonic counter bumped whenever any cancellation fires.
+    #[must_use]
+    pub fn global_epoch() -> u64 {
+        CANCEL_EPOCH.load(Ordering::Acquire)
+    }
+
     /// Sets the flag for every clone.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        if !self.0.swap(true, Ordering::AcqRel) {
+            CANCEL_EPOCH.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Whether any clone was cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::Acquire)
     }
 }
 

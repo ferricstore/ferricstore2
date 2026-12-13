@@ -1,10 +1,12 @@
-//! Per-`flow_type` cache-line-aligned arrival epochs and parked counts
-//! (ADR-013).
+//! Per-shard, per-`flow_type` cache-line-aligned arrival epochs and parked
+//! counts (ADR-013).
 //!
-//! Hashing each `flow_type` into one of [`EPOCH_BUCKETS`] independent
-//! cache-line-padded slots keeps Dekker's `SeqCst` protocol scoped per bucket:
-//! a busy queue creating Flows never invalidates an idle queue's epoch and
-//! never wakes the waiter thread while its own bucket has zero parked claims.
+//! Each shard owns its own 64-byte-aligned row of [`EPOCH_BUCKETS`] arrival
+//! epochs so concurrent shard write rounds never contend on a shared `SeqCst`
+//! cache line. Dekker's `SeqCst` protocol holds because shards increment their
+//! own row (`SeqCst`) then load the bucket's `parked` count (`SeqCst`), while
+//! parking increments `parked` (`SeqCst`) then sums every shard's row
+//! (`SeqCst`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -13,18 +15,31 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub(super) const EPOCH_BUCKETS: usize = 128;
 const BUCKET_MASK: u64 = 0x7f;
 
-/// One cache-line-padded bucket pairing an arrival epoch with the count of
-/// claims currently parked in this bucket (Dekker `SeqCst` pair).
+/// One shard's private array of bucket epochs, aligned to a cache line so
+/// neighboring shards never false-share writes.
 #[repr(align(64))]
-struct EpochBucket {
-    epoch: AtomicU64,
+struct ShardEpochs {
+    epochs: [AtomicU64; EPOCH_BUCKETS],
+}
+
+impl ShardEpochs {
+    fn new() -> Self {
+        Self {
+            epochs: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+/// One cache-line-padded parked count per bucket (read-only across shards when
+/// zero waiters are parked in that bucket).
+#[repr(align(64))]
+struct ParkedBucket {
     parked: AtomicUsize,
 }
 
-impl EpochBucket {
+impl ParkedBucket {
     const fn new() -> Self {
         Self {
-            epoch: AtomicU64::new(0),
             parked: AtomicUsize::new(0),
         }
     }
@@ -87,10 +102,11 @@ fn next_bucket(words: &mut [u64; 2], word_index: &mut usize) -> Option<usize> {
     None
 }
 
-/// Shared array of cache-line-padded epoch buckets.
+/// Shared sharded epoch table and per-bucket parked counts.
 #[derive(Clone)]
 pub(super) struct EpochTable {
-    buckets: Arc<[EpochBucket]>,
+    shards: Arc<[ShardEpochs]>,
+    parked: Arc<[ParkedBucket]>,
 }
 
 /// Deterministic 64-bit FNV-1a + `SplitMix64` hash for a `flow_type` name,
@@ -110,10 +126,18 @@ pub(crate) fn hash_flow_type(flow_type: &[u8]) -> u64 {
 }
 
 impl EpochTable {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
-        let buckets: Vec<EpochBucket> = (0..EPOCH_BUCKETS).map(|_| EpochBucket::new()).collect();
+        Self::with_shards(1)
+    }
+
+    pub(super) fn with_shards(shard_count: usize) -> Self {
+        let count = shard_count.max(1);
+        let shards: Vec<ShardEpochs> = (0..count).map(|_| ShardEpochs::new()).collect();
+        let parked: Vec<ParkedBucket> = (0..EPOCH_BUCKETS).map(|_| ParkedBucket::new()).collect();
         Self {
-            buckets: Arc::from(buckets),
+            shards: Arc::from(shards),
+            parked: Arc::from(parked),
         }
     }
 
@@ -123,40 +147,53 @@ impl EpochTable {
         usize::try_from(hash_flow_type(flow_type) & BUCKET_MASK).unwrap_or(0)
     }
 
+    fn sum_bucket(&self, bucket: usize) -> u64 {
+        let mut total = 0_u64;
+        for row in self.shards.iter() {
+            if let Some(epoch) = row.epochs.get(bucket) {
+                total = total.wrapping_add(epoch.load(Ordering::SeqCst));
+            }
+        }
+        total
+    }
+
     /// Loads `flow_type`'s arrival epoch (`SeqCst`) before a claim attempt.
     pub(super) fn epoch_for(&self, flow_type: &[u8]) -> u64 {
         let bucket = Self::bucket_index(flow_type);
-        self.buckets
-            .get(bucket)
-            .map_or(0, |slot| slot.epoch.load(Ordering::SeqCst))
+        self.sum_bucket(bucket)
     }
 
     /// Dekker park step: increments `bucket`'s parked count (`SeqCst`), then
-    /// loads its current epoch (`SeqCst`).
+    /// loads its summed epoch across all shards (`SeqCst`).
     pub(super) fn park_enter(&self, bucket: usize) -> u64 {
-        let Some(slot) = self.buckets.get(bucket) else {
+        let Some(slot) = self.parked.get(bucket) else {
             return 0;
         };
         slot.parked.fetch_add(1, Ordering::SeqCst);
-        slot.epoch.load(Ordering::SeqCst)
+        self.sum_bucket(bucket)
     }
 
     /// Decrements `bucket`'s parked count (`SeqCst`) when a waiter leaves.
     pub(super) fn park_leave(&self, bucket: usize) {
-        if let Some(slot) = self.buckets.get(bucket) {
+        if let Some(slot) = self.parked.get(bucket) {
             slot.parked.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
-    /// Dekker arrival step: bumps each touched bucket's epoch (`SeqCst`) and
-    /// returns the subset of touched buckets with at least one parked waiter.
-    pub(super) fn bump_and_parked(&self, touched: BucketMask) -> BucketMask {
+    /// Dekker arrival step on `shard`: bumps `shard`'s private row for each
+    /// touched bucket (`SeqCst`) and returns the subset with parked waiters.
+    pub(super) fn bump_and_parked(&self, shard: usize, touched: BucketMask) -> BucketMask {
         let mut parked = BucketMask::default();
+        let row_index = shard.checked_rem(self.shards.len()).unwrap_or(0);
+        let Some(row) = self.shards.get(row_index) else {
+            return parked;
+        };
         for bucket in touched.iter() {
-            let Some(slot) = self.buckets.get(bucket) else {
+            let (Some(epoch), Some(slot)) = (row.epochs.get(bucket), self.parked.get(bucket))
+            else {
                 continue;
             };
-            slot.epoch.fetch_add(1, Ordering::SeqCst);
+            epoch.fetch_add(1, Ordering::SeqCst);
             if slot.parked.load(Ordering::SeqCst) > 0 {
                 parked.insert(bucket);
             }

@@ -115,12 +115,14 @@ fn notify_waiters(links: &Links, state: &mut ShardState, log: &RoundLog) {
     }
     let mut touched = arrival_buckets(log, &freed);
     touched.merge(freed_buckets);
-    links.waiters.arrived_buckets(touched, |parked| {
-        let mut out = ArrivalCoalescer::default();
-        arrivals_into(log, freed, parked, &mut out);
-        state.drain_freed_entries(parked, &mut out);
-        out.into_vec()
-    });
+    links
+        .waiters
+        .arrived_buckets_on(usize::from(links.index), touched, |parked| {
+            let mut out = ArrivalCoalescer::default();
+            arrivals_into(log, freed, parked, &mut out);
+            state.drain_freed_entries(parked, &mut out);
+            out.into_vec()
+        });
     state.clear_freed_entries();
 }
 

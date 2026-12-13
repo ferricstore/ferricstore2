@@ -15,6 +15,7 @@ mod board;
 mod epochs;
 mod extract;
 mod model;
+mod queues;
 #[cfg(test)]
 mod tests;
 
@@ -63,10 +64,10 @@ pub(crate) struct Waiters {
 }
 
 impl Waiters {
-    pub(crate) fn new(sender: Sender<Message>, _shards: usize) -> Self {
+    pub(crate) fn new(sender: Sender<Message>, shards: usize) -> Self {
         Self {
             sender,
-            epochs: EpochTable::new(),
+            epochs: EpochTable::with_shards(shards),
             #[cfg(test)]
             live_gauge: Arc::new(AtomicUsize::new(0)),
         }
@@ -117,18 +118,19 @@ impl Waiters {
         }
     }
 
-    /// Called by a shard after a round that created or freed Flows in
+    /// Called by shard `shard` after a round that created or freed Flows in
     /// `touched` buckets; `arrivals` runs only when at least one touched
     /// bucket has a parked claim.
-    pub(crate) fn arrived_buckets(
+    pub(crate) fn arrived_buckets_on(
         &self,
+        shard: usize,
         touched: BucketMask,
         arrivals: impl FnOnce(BucketMask) -> Vec<Arrival>,
     ) {
         if touched.is_empty() {
             return;
         }
-        let parked = self.epochs.bump_and_parked(touched);
+        let parked = self.epochs.bump_and_parked(shard, touched);
         if !parked.is_empty() {
             let items = arrivals(parked);
             if !items.is_empty() {
@@ -136,6 +138,15 @@ impl Waiters {
                 let _stopped = self.sender.send(Message::Arrived(items));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arrived_buckets(
+        &self,
+        touched: BucketMask,
+        arrivals: impl FnOnce(BucketMask) -> Vec<Arrival>,
+    ) {
+        self.arrived_buckets_on(0, touched, arrivals);
     }
 
     /// Asks the thread to resume every parked claim as stopped and exit.
