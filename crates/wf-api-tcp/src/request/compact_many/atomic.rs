@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use wf_application::commands::flow::many::ManyMutation;
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::flow::mutate::{Change, Mutation};
-use wf_application::commands::flow::{FlowCommand, MAX_EXACT};
+use wf_application::commands::flow::{FlowCommand, MAX_EXACT, schedule};
 use wf_domain::policy::RetryOverride;
 
 use crate::codec::Reader;
@@ -105,6 +105,7 @@ fn read_atomic_items(
             continue;
         };
         if id.is_empty()
+            || id.starts_with(schedule::FLOW_ID_PREFIX.as_bytes())
             || item_part.is_some_and(<[u8]>::is_empty)
             || token.is_some_and(<[u8]>::is_empty)
         {
@@ -342,7 +343,11 @@ mod tests {
                 assert_eq!(fast, generic, "mismatch for {name} clock={client_clock}");
             }
         }
+        Ok(())
+    }
 
+    #[test]
+    fn atomic_compact_decoder_falls_back_on_duplicates_and_reserved_ids() -> Result<(), String> {
         // Duplicate id falls back (Ok(None)) for exact many::parse refusal.
         let dup = join(&[
             &[0x99],
@@ -359,6 +364,23 @@ mod tests {
         ]);
         assert!(
             compact_many_atomic_command("FLOW.CANCEL_MANY", &dup, false)
+                .map_err(|e| e.message().to_owned())?
+                .is_none()
+        );
+
+        // Reserved schedule id falls back (Ok(None)) for exact public_ids refusal.
+        let reserved = join(&[
+            &[0x99],
+            &bin("p0"),
+            &100_i64.to_be_bytes(),
+            &[1],
+            &1_u32.to_be_bytes(),
+            &bin("__ferricstore_schedule__:s1"),
+            &NONE,
+            &1_i64.to_be_bytes(),
+        ]);
+        assert!(
+            compact_many_atomic_command("FLOW.CANCEL_MANY", &reserved, false)
                 .map_err(|e| e.message().to_owned())?
                 .is_none()
         );

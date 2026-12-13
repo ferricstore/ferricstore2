@@ -6,13 +6,14 @@
 mod prepare;
 
 use wf_application::authorization::keys;
+use wf_application::commands::flow::claim::ClaimReturn;
 use wf_application::commands::flow::query::eval::EncodedQuery;
 use wf_application::commands::flow::query::fql::{Mode, Source};
 use wf_application::commands::flow::{self, FlowCommand, claim};
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::queue::{PackedClaimedFlows, ServiceError};
 
 use crate::frame::FLAG_CUSTOM_PAYLOAD;
-use crate::request;
+use crate::request::{self, ClaimShape};
 use crate::response;
 
 use super::connection::ReplyTo;
@@ -24,19 +25,24 @@ pub(super) use prepare::{
     try_prepare_fast_get, try_prepare_fast_query,
 };
 
-/// Runs a typed-map `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`: claims of every
-/// shape go through the multi-shard claim, and the reply is built from the
-/// claimed records.
+/// Runs a typed-map `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`: claims returning job
+/// maps or compact job arrays stay packed end-to-end without constructing full
+/// record terms, while record and attribute shapes use the unpacked claim path.
 pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) {
-    let args = match request::options(name, body).map(|args| context.admit(args)) {
-        Ok(Ok(args)) => args,
-        Ok(Err(late)) => return late.refuse(reply),
-        Err(error) => return refuse(reply, error.message()),
-    };
-    let mut parsed = match claim::parse(name, &args) {
-        Ok(parsed) => parsed,
-        Err(error) => return refuse(reply, &error.to_string()),
-    };
+    let mut parsed =
+        if let Some(parsed) = request::fast_claim(name, body, context.info.client_clock) {
+            parsed
+        } else {
+            let args = match request::options(name, body).map(|args| context.admit(args)) {
+                Ok(Ok(args)) => args,
+                Ok(Err(late)) => return late.refuse(reply),
+                Err(error) => return refuse(reply, error.message()),
+            };
+            match claim::parse(name, &args) {
+                Ok(parsed) => parsed,
+                Err(error) => return refuse(reply, &error.to_string()),
+            }
+        };
     if let Err(refusal) =
         context.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
     {
@@ -46,6 +52,26 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
         parsed.request.cancellation = Some(context.closed.clone());
     }
     let shape = parsed.shape;
+    if matches!(
+        shape,
+        ClaimReturn::Jobs | ClaimReturn::JobsCompact | ClaimReturn::JobsCompactState
+    ) {
+        let flow_type = if shape == ClaimReturn::Jobs {
+            parsed.request.flow_type.clone()
+        } else {
+            Vec::new()
+        };
+        parsed.request.records = None;
+        return context.service.claim_due_packed(
+            parsed.request,
+            Box::new(move |result| match result {
+                Ok(flows) => send_packed_typed_claim(reply, shape, &flow_type, &flows),
+                // A governed claim's refusal is a map (ADR-014 step 15), and
+                // an overload is the busy reply (ADR-017).
+                Err(error) => failed(reply, &error),
+            }),
+        );
+    }
     context.service.claim(
         parsed.request,
         Box::new(move |result| match result {
@@ -55,6 +81,32 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
             Err(error) => failed(reply, &error),
         }),
     );
+}
+
+fn send_packed_typed_claim(
+    reply: ReplyTo,
+    shape: ClaimReturn,
+    flow_type: &[u8],
+    flows: &PackedClaimedFlows,
+) {
+    let per_item = if shape == ClaimReturn::Jobs {
+        128_usize.saturating_add(flow_type.len())
+    } else {
+        48
+    };
+    let cap = flows
+        .data
+        .len()
+        .saturating_add(flows.items.len().saturating_mul(per_item))
+        .saturating_add(16);
+    reply.send_with_cap(0, cap, |out| match shape {
+        ClaimReturn::Jobs => response::typed_claim_job_maps_into(flow_type, flows, out),
+        ClaimReturn::JobsCompact => response::typed_claim_packed_into(flows, ClaimShape::Jobs, out),
+        ClaimReturn::JobsCompactState => {
+            response::typed_claim_packed_into(flows, ClaimShape::JobsState, out)
+        }
+        _ => Ok(()),
+    });
 }
 
 /// Sends a service error with its status and map.

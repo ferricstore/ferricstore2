@@ -14,7 +14,9 @@ mod push;
 mod term;
 mod typed;
 mod typed_fast;
+mod typed_fast_claim;
 mod typed_fast_get;
+mod typed_fast_mutate;
 mod typed_fast_orch;
 mod typed_fast_query;
 mod typed_fast_spawn;
@@ -43,6 +45,7 @@ pub(crate) use push::{
 pub use term::{Pipeline, PipelineCommand, options, pipeline};
 pub use typed::{complete, create, create_many};
 pub(crate) use typed_fast::fast_flow_command;
+pub(crate) use typed_fast_claim::fast_claim;
 
 /// A refused request body. The message is the reply text.
 #[derive(Clone, Debug, PartialEq, Eq)]

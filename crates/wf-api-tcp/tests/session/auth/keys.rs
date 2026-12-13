@@ -19,6 +19,12 @@ use super::{COMMAND_EXEC, Guarded, STATUS_NOPERM, auth, exec, message, serving};
 const CREATE: u16 = 0x0201;
 const GET: u16 = 0x0202;
 const CLAIM_DUE: u16 = 0x0203;
+const COMPLETE: u16 = 0x0204;
+const TRANSITION: u16 = 0x0205;
+const RETRY: u16 = 0x0206;
+const FAIL: u16 = 0x0207;
+const CANCEL: u16 = 0x0208;
+const VALUE_PUT: u16 = 0x020B;
 const CREATE_MANY: u16 = 0x020F;
 const COMPLETE_MANY: u16 = 0x0210;
 const PIPELINE: u16 = 0x000E;
@@ -199,6 +205,88 @@ fn frames_read_in_one_burst_are_checked_one_by_one() -> TestResult {
         (CREATE, typed_body(&create("b8", Some("p:4")))?),
     ];
     assert_eq!(burst(&mut client, &mixed)?, [0, STATUS_NOPERM, 0]);
+    Ok(())
+}
+
+/// Fast-path typed mutations (`FLOW.COMPLETE`, `FLOW.TRANSITION`,
+/// `FLOW.RETRY`, `FLOW.FAIL`, `FLOW.CANCEL`), `FLOW.VALUE.PUT`, and packed
+/// typed `FLOW.CLAIM_DUE` (`return: "jobs"`) check ACL key patterns per frame
+/// even when sent together in one TCP burst.
+#[test]
+fn fast_typed_mutations_value_put_and_claim_are_checked_in_a_burst() -> TestResult {
+    let (_running, mut client) = scoped()?;
+    let typed_body = |entries: &[(&str, Typed)]| encode(&map(entries));
+    let mut_frame = |opcode: u16, id: &str, part: &str, extra: &[(&str, Typed)]| {
+        let mut entries = vec![
+            ("id", bin(id)),
+            ("partition_key", bin(part)),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Typed::Int(1)),
+        ];
+        entries.extend_from_slice(extra);
+        Ok::<_, Box<dyn std::error::Error>>((opcode, typed_body(&entries)?))
+    };
+    let tr_extra = [("from_state", bin("running")), ("to_state", bin("next"))];
+    let val_frame = |part: &str| {
+        Ok::<_, Box<dyn std::error::Error>>((
+            VALUE_PUT,
+            typed_body(&[("value", bin("v")), ("partition_key", bin(part))])?,
+        ))
+    };
+    let claim_frame = |part: &str| {
+        Ok::<_, Box<dyn std::error::Error>>((
+            CLAIM_DUE,
+            typed_body(&[
+                ("type", bin("jobs")),
+                ("worker", bin("w1")),
+                ("limit", Typed::Int(1)),
+                ("return", bin("jobs")),
+                ("partition_key", bin(part)),
+            ])?,
+        ))
+    };
+
+    // Allowed frames touch `p:*` (status 0 on the guarded service); refused
+    // frames touch `q:*` or read-only `r:*` and must be rejected with
+    // STATUS_NOPERM.
+    let frames = [
+        mut_frame(COMPLETE, "f1", "p:1", &[])?,
+        mut_frame(COMPLETE, "f1", "q:1", &[])?,
+        mut_frame(TRANSITION, "f1", "p:1", &tr_extra)?,
+        mut_frame(TRANSITION, "f1", "r:1", &tr_extra)?,
+        mut_frame(RETRY, "f1", "p:1", &[])?,
+        mut_frame(RETRY, "f1", "q:1", &[])?,
+        mut_frame(FAIL, "f1", "p:1", &[])?,
+        mut_frame(FAIL, "f1", "r:1", &[])?,
+        mut_frame(CANCEL, "f1", "p:1", &[])?,
+        mut_frame(CANCEL, "f1", "q:1", &[])?,
+        val_frame("p:1")?,
+        val_frame("q:1")?,
+        val_frame("r:1")?,
+        claim_frame("p:1")?,
+        claim_frame("q:1")?,
+    ];
+    let statuses = burst(&mut client, &frames)?;
+    assert_eq!(
+        statuses,
+        [
+            0,
+            STATUS_NOPERM,
+            0,
+            STATUS_NOPERM,
+            0,
+            STATUS_NOPERM,
+            0,
+            STATUS_NOPERM,
+            0,
+            STATUS_NOPERM,
+            0,
+            STATUS_NOPERM,
+            STATUS_NOPERM,
+            0,
+            STATUS_NOPERM,
+        ]
+    );
     Ok(())
 }
 

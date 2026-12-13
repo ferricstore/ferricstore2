@@ -2,6 +2,7 @@
 //! typed value or a compact payload. Every shape here is byte-identical to
 //! the Elixir server for the replies captured in this crate's fixtures.
 
+mod claim_maps;
 mod complete_claim;
 mod encode;
 mod handshake;
@@ -300,6 +301,16 @@ pub(crate) fn typed_claim_packed_into(
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
     encode::encode_typed_claim_packed(flows, shape, out)
+}
+
+/// Appends a typed `return: "jobs"` claim reply directly from
+/// [`PackedClaimedFlows`] into `out`.
+pub(crate) fn typed_claim_job_maps_into(
+    flow_type: &[u8],
+    flows: &PackedClaimedFlows,
+    out: &mut Vec<u8>,
+) -> Result<(), ReplyTooLong> {
+    claim_maps::encode_typed_claim_job_maps(flow_type, flows, out)
 }
 
 /// Appends a compact `FLOW.COMPLETE_AND_CLAIM` reply (tag `0x8A`) into `out`.

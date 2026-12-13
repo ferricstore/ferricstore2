@@ -15,6 +15,7 @@ use wf_application::commands::flow::{FlowCommand, MAX_EXACT, MAX_FLOW_ID_BYTES, 
 use crate::codec::Reader;
 
 use super::typed_fast_get::fast_get;
+use super::typed_fast_mutate::{MutateKind, fast_mutate, fast_value_put};
 use super::typed_fast_orch::{fast_signal, fast_start_and_claim};
 use super::typed_fast_query::fast_query;
 use super::typed_fast_spawn::fast_spawn_children;
@@ -218,6 +219,12 @@ pub(crate) fn fast_flow_command(
         "FLOW.CREATE" => fast_create(body, client_clock),
         "FLOW.GET" => fast_get(body),
         "FLOW.QUERY" => fast_query(body),
+        "FLOW.COMPLETE" => fast_mutate(MutateKind::Complete, body, client_clock),
+        "FLOW.TRANSITION" => fast_mutate(MutateKind::Transition, body, client_clock),
+        "FLOW.RETRY" => fast_mutate(MutateKind::Retry, body, client_clock),
+        "FLOW.FAIL" => fast_mutate(MutateKind::Fail, body, client_clock),
+        "FLOW.CANCEL" => fast_mutate(MutateKind::Cancel, body, client_clock),
+        "FLOW.VALUE.PUT" => fast_value_put(body, client_clock),
         "FLOW.EXTEND_LEASE" => fast_extend_lease(body, client_clock),
         "FLOW.STEP_CONTINUE" => fast_step_continue(body, client_clock),
         "FLOW.SIGNAL" => fast_signal(body, client_clock),
