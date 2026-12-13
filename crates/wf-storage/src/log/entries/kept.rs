@@ -151,6 +151,7 @@ impl State {
         self.memory = self.memory.saturating_sub(dropped);
         self.entries.truncate(keep);
         self.resident = self.resident.min(self.entries.len());
+        self.shrink_entries();
     }
 
     /// Adds an entry after the last, replacing any from its index on.
@@ -201,6 +202,14 @@ impl State {
         }
         if self.purged.is_none_or(|purged| purged.index < upto.index) {
             self.purged = Some(upto);
+        }
+        self.shrink_entries();
+    }
+
+    fn shrink_entries(&mut self) {
+        let cap = self.entries.capacity();
+        if cap > 4_096 && self.entries.len().saturating_mul(4) < cap {
+            self.entries.shrink_to(self.entries.len().max(1_024));
         }
     }
 

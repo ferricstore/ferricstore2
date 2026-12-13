@@ -101,7 +101,11 @@ async fn connection<SM>(
         .is_ok()
     {
         let decoded = if wire::is_nonempty_append(&body) {
-            wire::decode_request_owned(&Arc::new(std::mem::take(&mut body)))
+            let mut owned = std::mem::take(&mut body);
+            if owned.capacity() > owned.len().saturating_add(4_096) {
+                owned.shrink_to_fit();
+            }
+            wire::decode_request_owned(&Arc::new(owned))
         } else {
             wire::decode_request(&body)
         };

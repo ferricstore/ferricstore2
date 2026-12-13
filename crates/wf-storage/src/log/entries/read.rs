@@ -26,6 +26,22 @@ pub(super) struct BlockCache {
 }
 
 impl BlockCache {
+    /// Drops any cached cold block (used on truncation or log close).
+    pub(super) fn clear(&self) {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Drops the cached cold block if it came from a purged segment.
+    pub(super) fn evict_before(&self, min_segment: u64) {
+        let mut guard = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_some_and(|((segment, _), _)| *segment < min_segment)
+        {
+            *guard = None;
+        }
+    }
+
     fn read_entry(&self, id: EntryId, position: Position, log: &GroupLog) -> Option<EntryBytes> {
         let mut guard = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (position.segment, position.offset);

@@ -265,7 +265,7 @@ impl ShardState {
         self.reserve_listed(acks.len());
         self.records.reserve_stubs(acks.len());
         let retention_ms = self.retention_ms;
-        let listing = self.lists_stubs();
+        let listing = self.tracks_fresh_stubs();
         let mut releases: Vec<(u64, u64)> = Vec::new();
         for ack in acks {
             let Ack {
@@ -287,9 +287,7 @@ impl ShardState {
         if !releases.is_empty() {
             drop(self.cold.store.release_batch(&releases));
         }
-        if self.cold.in_flight == 0 {
-            self.records.shrink();
-        }
+        self.records.shrink();
     }
 }
 

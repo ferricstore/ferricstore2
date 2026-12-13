@@ -318,6 +318,7 @@ impl EntryLog {
     pub fn truncate_after(&self, after: Option<u64>) -> Result<(), EntryLogError> {
         self.write_durably(vec![codec::truncate(after)])?;
         self.write_state().truncate(after);
+        self.block.clear();
         Ok(())
     }
 
@@ -355,6 +356,7 @@ impl EntryLog {
                 .unwrap_or_else(|| sequence.saturating_add(1));
             (keep_from, forget_before)
         };
+        self.block.evict_before(keep_from);
         let log = Arc::clone(&self.log);
         self.notifier.notify(
             sequence,
@@ -376,6 +378,7 @@ impl EntryLog {
     /// included, and nothing more reaches the segments; reading goes on
     /// ([`GroupLog::close`]).
     pub fn close(&self) {
+        self.block.clear();
         self.log.close();
     }
 }

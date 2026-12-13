@@ -320,11 +320,12 @@ pub(crate) enum Request {
     Quiet { done: Done<()> },
     /// The policies this shard holds.
     Policies { done: Done<Vec<Arc<Installed>>> },
-    /// This shard as a portable image, for a group snapshot (phase 3): its
-    /// blocks go to `blocks` (`image::blocks`), the shard waiting while the
-    /// snapshot writer catches up.
+    /// This shard as a portable image, for a group snapshot (phase 3): once
+    /// `gate` opens, its blocks go to `blocks` (`image::blocks`), the shard
+    /// waiting while the snapshot writer catches up.
     Export {
         blocks: SyncSender<state::Exported>,
+        gate: Receiver<()>,
         done: Done<()>,
     },
     /// Replace this shard with the one an installed snapshot's blocks

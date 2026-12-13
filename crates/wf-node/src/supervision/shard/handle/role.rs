@@ -46,8 +46,12 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             done(Ok(()));
         }
         Request::Policies { done } => done(Ok(state.policies().cloned().collect())),
-        Request::Export { blocks, done } => {
-            let sent = state.export_to(now, &mut |item| blocks.send(item).is_ok());
+        Request::Export { blocks, gate, done } => {
+            let sent = if gate.recv().is_ok() {
+                state.export_to(now, &mut |item| blocks.send(item).is_ok())
+            } else {
+                None
+            };
             // Dropped first: the writer stops reading on it before the answer.
             drop(blocks);
             done(sent.ok_or(ServiceError::Unavailable));

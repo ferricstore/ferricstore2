@@ -66,6 +66,12 @@ impl ShardState {
         self.cold.listed.listing
     }
 
+    /// Whether newly settled stubs are currently being tracked in `fresh`
+    /// (false on the leader or once `fresh` overflowed into `lost`).
+    pub(super) const fn tracks_fresh_stubs(&self) -> bool {
+        self.cold.listed.listing && !self.cold.listed.lost
+    }
+
     /// Reserves room in `fresh` for a batch of newly settled stubs.
     pub(super) fn reserve_listed(&mut self, extra: usize) {
         let listed = &mut self.cold.listed;
