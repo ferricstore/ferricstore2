@@ -2,7 +2,9 @@
 //! elected and its writes commit on every member; committed writes survive
 //! the leader's loss and a restarted member catches up; under message loss,
 //! cut links and restarts, every acknowledged write is applied exactly once,
-//! at the same index, on every member.
+//! at the same index, on every member. The leader's loss and the lossy runs
+//! also run with every entry evicted from memory (ADR-024): any member then
+//! leads from cold reads and brings a restarted one up.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -25,10 +27,22 @@ struct Group {
     root: TestResources,
     config: Arc<openraft::Config>,
     machines: BTreeMap<u64, Machine>,
+    /// Bytes of entry bytes each member's log keeps in memory; `None` for
+    /// the log's default.
+    window: Option<usize>,
 }
+
+/// A window under which every written entry is read back from disk.
+const EVERY_ENTRY_EVICTED: usize = 1;
 
 impl Group {
     async fn new(seed: u64) -> TestResult<Self> {
+        Self::with_window(seed, None).await
+    }
+
+    /// A group whose members' logs keep `window` bytes of entry bytes in
+    /// memory.
+    async fn with_window(seed: u64, window: Option<usize>) -> TestResult<Self> {
         let config = openraft::Config {
             heartbeat_interval: 50,
             election_timeout_min: 200,
@@ -40,6 +54,7 @@ impl Group {
             root: TestResources::new()?,
             config: Arc::new(config.validate()?),
             machines: BTreeMap::new(),
+            window,
         };
         for id in MEMBERS {
             group.start(id).await?;
@@ -52,10 +67,11 @@ impl Group {
     /// Starts member `id` on its log, with a state machine that applies
     /// again from the log.
     async fn start(&mut self, id: u64) -> TestResult {
-        let log = EntryLog::open(
-            &self.root.path().join(format!("m{id}")),
-            GroupLogLimits::default(),
-        )?;
+        let path = self.root.path().join(format!("m{id}"));
+        let log = match self.window {
+            Some(window) => EntryLog::open_keeping(&path, GroupLogLimits::default(), window)?,
+            None => EntryLog::open(&path, GroupLogLimits::default())?,
+        };
         let machine = Machine::default();
         let member = Raft::new(
             id,
@@ -212,36 +228,49 @@ fn a_leader_s_writes_commit_on_every_member() -> TestResult {
 
 #[test]
 fn committed_writes_survive_the_leader_s_loss_and_a_restart() -> TestResult {
+    runtime()?.block_on(async { leader_loss(Group::new(2).await?).await })
+}
+
+/// The leader of `group` is lost and restarted while writes go on.
+async fn leader_loss(mut group: Group) -> TestResult {
+    for value in 0..20_u32 {
+        group.write(&value.to_be_bytes()).await?;
+    }
+    let old = group.leader(Duration::from_secs(10)).await?;
+    group.stop(old).await?;
+    let mut last = 0;
+    for value in 20..40_u32 {
+        last = group.write(&value.to_be_bytes()).await?;
+    }
+    assert_ne!(group.leader(Duration::from_secs(10)).await?, old);
+    group.start(old).await?;
+    group.converge(last).await?;
+    let applied = group.applied();
+    let values: Vec<u32> = applied
+        .first()
+        .ok_or("no member")?
+        .iter()
+        .filter_map(|(_, bytes)| Some(u32::from_be_bytes(bytes.as_slice().try_into().ok()?)))
+        .collect();
+    assert_eq!(values, (0..40).collect::<Vec<_>>());
+    assert!(applied.windows(2).all(|pair| pair.first() == pair.get(1)));
+    Ok(())
+}
+
+/// Every member evicts each entry it wrote from memory, so whichever
+/// leads after the loss has its log's entries to read from disk, and the
+/// restarted member catches up from them.
+#[test]
+fn committed_writes_survive_the_leader_s_loss_and_a_restart_with_every_entry_evicted() -> TestResult
+{
     runtime()?.block_on(async {
-        let mut group = Group::new(2).await?;
-        for value in 0..20_u32 {
-            group.write(&value.to_be_bytes()).await?;
-        }
-        let old = group.leader(Duration::from_secs(10)).await?;
-        group.stop(old).await?;
-        let mut last = 0;
-        for value in 20..40_u32 {
-            last = group.write(&value.to_be_bytes()).await?;
-        }
-        assert_ne!(group.leader(Duration::from_secs(10)).await?, old);
-        group.start(old).await?;
-        group.converge(last).await?;
-        let applied = group.applied();
-        let values: Vec<u32> = applied
-            .first()
-            .ok_or("no member")?
-            .iter()
-            .filter_map(|(_, bytes)| Some(u32::from_be_bytes(bytes.as_slice().try_into().ok()?)))
-            .collect();
-        assert_eq!(values, (0..40).collect::<Vec<_>>());
-        assert!(applied.windows(2).all(|pair| pair.first() == pair.get(1)));
-        Ok(())
+        leader_loss(Group::with_window(2, Some(EVERY_ENTRY_EVICTED)).await?).await
     })
 }
 
 /// One seeded run: loss, cuts and restarts while writing.
-async fn lossy_run(seed: u64) -> TestResult {
-    let mut group = Group::new(seed).await?;
+async fn lossy_run(seed: u64, window: Option<usize>) -> TestResult {
+    let mut group = Group::with_window(seed, window).await?;
     group.router.faults().loss = 100;
     let mut acknowledged = Vec::new();
     for value in 0..60_u32 {
@@ -296,7 +325,17 @@ async fn lossy_run(seed: u64) -> TestResult {
 fn loss_cuts_and_restarts_keep_every_acknowledged_write_once_everywhere() -> TestResult {
     let runtime = runtime()?;
     for seed in [7, 11, 13] {
-        runtime.block_on(lossy_run(seed))?;
+        runtime.block_on(lossy_run(seed, None))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn loss_cuts_and_restarts_with_every_entry_evicted_keep_every_acknowledged_write_once_everywhere()
+-> TestResult {
+    let runtime = runtime()?;
+    for seed in [7, 11, 13] {
+        runtime.block_on(lossy_run(seed, Some(EVERY_ENTRY_EVICTED)))?;
     }
     Ok(())
 }
