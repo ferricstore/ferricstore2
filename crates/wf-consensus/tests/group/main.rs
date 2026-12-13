@@ -12,6 +12,7 @@ mod network;
 mod peer;
 mod shared;
 mod suite;
+mod unreadable;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

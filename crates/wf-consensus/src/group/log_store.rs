@@ -27,10 +27,22 @@ fn failed(error: ConsensusLogError) -> io::Error {
     io::Error::other(error)
 }
 
-/// The entries a read got, whatever stopped it short (the readers still
-/// take a failed read for a short one: the next change makes them fail).
-fn short(read: Result<Vec<Entry>, ReadFailed>) -> Vec<Entry> {
-    read.unwrap_or_else(|failure| failure.prefix)
+/// A read's entries, and the failure that ended it if one did: an entry the
+/// log keeps could not be read back. A read is short for no other reason
+/// than that its range reaches past the log or its byte budget ends it, so
+/// every reader below tells the failure from the end of the log.
+fn split(answer: Result<Vec<Entry>, ReadFailed>) -> (Vec<Entry>, Option<io::Error>) {
+    match answer {
+        Ok(entries) => (entries, None),
+        Err(ReadFailed { prefix, error }) => (prefix, Some(failed(error))),
+    }
+}
+
+fn decoded(entries: Vec<Entry>) -> io::Result<Vec<EntryOf<Config>>> {
+    entries
+        .into_iter()
+        .map(|(id, bytes)| codec::decode(id, bytes))
+        .collect()
 }
 
 /// A group's log store, over the consensus log port; clones share the log.
@@ -98,12 +110,16 @@ impl LogStore {
 
 impl LogStore {
     /// The entries in `range` from its start until they reach
-    /// [`REQUEST_BYTES`], read in a single shared lock acquisition.
+    /// [`REQUEST_BYTES`], read in a single shared lock acquisition. A request
+    /// may be answered with less than it asked for (`OpenRaft` asks again
+    /// from the entry after the last): when an entry cannot be read back,
+    /// the entries before it. A read that got none fails, so the request is
+    /// not answered with an empty read, which says the log ends there.
     fn budgeted(&self, range: Range<u64>) -> io::Result<Vec<EntryOf<Config>>> {
-        short(self.log.entries_budgeted(range, REQUEST_BYTES))
-            .into_iter()
-            .map(|(id, bytes)| codec::decode(id, bytes))
-            .collect()
+        match split(self.log.entries_budgeted(range, REQUEST_BYTES)) {
+            (entries, Some(failure)) if entries.is_empty() => Err(failure),
+            (entries, _) => decoded(entries),
+        }
     }
 }
 
@@ -116,14 +132,19 @@ impl RaftLogReader<Config> for LogStore {
     where
         RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
-        let entries = short(match &self.own {
+        let (entries, failure) = split(match &self.own {
             Some((node, stub)) => self.log.entries_substituting(indexes(&range), *node, stub),
             None => self.log.entries(indexes(&range)),
         });
+        // The stream ends with the failure, at the first entry that cannot
+        // be read: the entries before it are the member's to apply, and
+        // whoever takes the stream's end for the log's end stops at the
+        // error instead.
         ready(futures_util::stream::iter(
             entries
                 .into_iter()
-                .map(|(id, bytes)| codec::decode(id, bytes)),
+                .map(|(id, bytes)| codec::decode(id, bytes))
+                .chain(failure.map(Err)),
         ))
     }
 
@@ -131,12 +152,10 @@ impl RaftLogReader<Config> for LogStore {
         &mut self,
         range: RB,
     ) -> impl Future<Output = Result<Vec<EntryOf<Config>>, io::Error>> + Send {
-        ready(
-            short(self.log.entries(indexes(&range)))
-                .into_iter()
-                .map(|(id, bytes)| codec::decode(id, bytes))
-                .collect(),
-        )
+        ready(match split(self.log.entries(indexes(&range))) {
+            (_, Some(failure)) => Err(failure),
+            (entries, None) => decoded(entries),
+        })
     }
 
     fn limited_get_log_entries(
