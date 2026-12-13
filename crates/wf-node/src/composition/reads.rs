@@ -2,6 +2,7 @@
 //! the leader's, or a follower's once it applied what the leader had
 //! committed when the read arrived (ADR-018).
 
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::get::GetFlow;
@@ -69,6 +70,29 @@ pub(super) fn read(
             (None, None) => flow::single(router, command, reply),
         },
     }
+}
+
+/// Runs a burst of consecutive clustered read-only commands behind a single
+/// `when_readable` barrier, bucketing same-shard reads under one `ShardInbox`
+/// lock and waking each touched shard once.
+pub(super) fn read_batch(router: &Arc<Router>, batch: Vec<(FlowCommand, Reply<Term>)>) {
+    let reading = Arc::clone(router);
+    router.when_readable(Box::new(move |readable| match readable {
+        Ok(()) => {
+            let mut wakes = WakeMask::default();
+            let mut buckets = ShardBuckets::new(reading.shards.len());
+            for (command, reply) in batch {
+                read(&reading, command, reply, Some(&mut wakes), Some(&mut buckets));
+            }
+            buckets.flush(&reading, &mut wakes);
+            reading.flush_wakes(&mut wakes);
+        }
+        Err(error) => {
+            for (_, reply) in batch {
+                reply(Err(error.clone()));
+            }
+        }
+    }));
 }
 
 /// Inline shard slots for zero-heap bucketing on `<= 16`-shard nodes.

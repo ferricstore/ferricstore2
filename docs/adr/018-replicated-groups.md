@@ -102,8 +102,11 @@ machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
   `SHARDS`. A read-only command (queries, explain, query indexes, gets,
   history, info, policy gets, value reads, governance listings) is
   answered by any member: a follower asks the leader for its read index
-  (the leader first confirms with a quorum that it still leads,
-  OpenRaft's `ReadPolicy::ReadIndex`), waits until it applied through it,
+  (the leader authorizes from its bounded 400 ms local quorum-ack lease via
+  OpenRaft's `enable_local_lease_read`, leaving a 600 ms safety margin below
+  the 1 s `leader_lease` that followers honor across heartbeats and restarts,
+  and automatically falling back to an immediate quorum heartbeat
+  `ReadIndex` round when the lease is stale or absent), waits until it applied through it,
   then reads its own shards, so it sees every write acknowledged before
   the read arrived; reads that arrive during one ask share the next.
   While a member knows no leader (an election under way, or the elected

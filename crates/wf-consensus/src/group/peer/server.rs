@@ -9,7 +9,7 @@ use std::sync::Arc;
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
-use openraft::{Raft, ReadPolicy, Snapshot};
+use openraft::{Raft, Snapshot};
 use tokio::io::{AsyncRead, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
@@ -239,14 +239,15 @@ where
         Request::Change(member, role) => roles::change(raft, member, role)
             .await
             .map_or_else(Response::Failed, |()| Response::Changed),
-        // The leader confirms with a quorum that it still leads; a member
-        // that does not lead refuses.
+        // The leader authorizes from its bounded quorum-ack lease (falling back
+        // to an immediate quorum heartbeat when stale); a member that does not
+        // lead refuses.
         Request::ReadIndex => raft
-            .get_read_log_id(ReadPolicy::ReadIndex)
+            .get_local_read_linearizer(super::super::reads::read_option())
             .await
             .map_or_else(
                 |error| failed(&error),
-                |(read, _)| Response::ReadIndex(read.index()),
+                |linearizer| Response::ReadIndex(linearizer.read_log_id().index()),
             ),
     };
     (response, None)

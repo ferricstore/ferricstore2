@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use openraft::errors::{ClientWriteError, ForwardReason, ForwardToLeader};
 use openraft::impls::Membership;
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::raft::ClientWriteResult;
@@ -10,7 +11,7 @@ use openraft::{Instant, LogId, RaftMetrics, StoredMembership};
 
 use super::super::Config;
 use super::heard;
-use super::responder::{BatchCommit, GroupResponder, LaneTracker};
+use super::responder::{BatchCommit, GroupResponder, LaneTracker, SlotOutcome};
 
 type Moment = openraft::type_config::alias::InstantOf<Config>;
 
@@ -115,4 +116,59 @@ fn group_responder_and_lane_tracker_preserve_fifo_and_fail_stop() {
             (0, 4, false),
         ]
     );
+}
+
+#[test]
+fn group_responder_on_complete_classifies_errors_and_poisons_lane() {
+    type LaneOutcomes = Arc<Mutex<Vec<(u16, Result<(), String>)>>>;
+
+    let lanes = Arc::new(LaneTracker::default());
+    let batch = BatchCommit::new(3, Arc::clone(&lanes));
+
+    let r_lease = GroupResponder::<ClientWriteResult<Config>>::new(Arc::clone(&batch), 0);
+    let mut lease_fwd = ForwardToLeader::<Config>::empty();
+    lease_fwd.reason = ForwardReason::LeaseExpired;
+    r_lease.on_complete(Err(ClientWriteError::ForwardToLeader(lease_fwd)));
+    assert!(matches!(
+        batch.first_outcome(),
+        Some(SlotOutcome::LeaseExpired)
+    ));
+
+    let r_fwd = GroupResponder::<ClientWriteResult<Config>>::new(Arc::clone(&batch), 1);
+    let mut other_fwd = ForwardToLeader::<Config>::empty();
+    other_fwd.leader_id = Some(2);
+    r_fwd.on_complete(Err(ClientWriteError::ForwardToLeader(other_fwd)));
+
+    let r_failed = GroupResponder::<ClientWriteResult<Config>>::new(Arc::clone(&batch), 2);
+    let err: ClientWriteError<Config> = ClientWriteError::ChangeMembershipError(
+        openraft::errors::ChangeMembershipError::EmptyMembership(
+            openraft::errors::EmptyMembership {},
+        ),
+    );
+    r_failed.on_complete(Err(err));
+
+    let outcomes: LaneOutcomes = Arc::new(Mutex::new(Vec::new()));
+    let push = |lane: u16| -> super::Committed {
+        let outcomes = Arc::clone(&outcomes);
+        Box::new(move |res| {
+            outcomes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((lane, res));
+        })
+    };
+    lanes.attach_batch(
+        vec![
+            (0, push(0), Some(1)),
+            (0, push(0), None),
+            (1, push(1), Some(2)),
+        ],
+        Some(&batch),
+        None,
+    );
+    let results = outcomes.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(results.len(), 3);
+    assert!(results.first().is_some_and(|(l, r)| *l == 0 && r.is_err()));
+    assert!(results.get(1).is_some_and(|(l, r)| *l == 0 && r.is_err()));
+    assert!(results.get(2).is_some_and(|(l, r)| *l == 1 && r.is_err()));
 }

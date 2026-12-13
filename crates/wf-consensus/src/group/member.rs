@@ -106,6 +106,10 @@ fn raft_config(keep_logs: u64) -> Result<openraft::Config, MemberError> {
         // so one cut off from a leader they still hear does not come back
         // in a higher term and unseat it (ADR-018).
         enable_pre_vote: Some(true),
+        // Publish coherent leader-lease state for lock-free local linearizable
+        // reads on the leader and zero-heartbeat ReadIndex answers to replicas
+        // (ADR-018). Stale or expired leases fall back to quorum heartbeats.
+        enable_local_lease_read: Some(true),
         max_payload_entries: PAYLOAD_ENTRIES,
         ..openraft::Config::default()
     }

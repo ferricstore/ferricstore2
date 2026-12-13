@@ -1,8 +1,9 @@
 //! Reads on any member (ADR-018): a member answers a read once it applied
-//! everything the leader had committed when the read arrived. It asks the
-//! leader for its read index (the leader first confirms with a quorum that
-//! it still leads: `ReadPolicy::ReadIndex`), then waits for its own applied
-//! position to reach that index. While it knows no leader (an election
+//! everything the leader had committed when the read arrived. The leader
+//! authorizes reads from its bounded local quorum-ack lease (with automatic
+//! quorum-heartbeat fallback when stale or expired); followers ask the leader
+//! for its read index over a kept peer link, then wait for their own applied
+//! position to reach that index. While a member knows no leader (an election
 //! under way, or the elected leader's first heartbeat not there yet), or
 //! the one it asks does not answer or no longer leads, it asks again, as a
 //! role change does (ADR-020). Reads that arrive while an ask is under way
@@ -11,13 +12,27 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use openraft::{Raft, ReadPolicy};
+use openraft::type_config::async_runtime::watch::WatchReceiver;
+use openraft::{LinearizerOption, Raft};
 use tokio::sync::mpsc;
 
 use super::Config;
 use super::machine::Bridge;
 use super::peer::{Link, read_index};
 use super::wire::{self, Recipient};
+
+/// Maximum age of a quorum acknowledgement accepted by a local lease read:
+/// 400 ms leaves a 600 ms safety margin below `leader_lease` (`1_000 ms`, set
+/// in `member`) while absorbing normal `100 ms` heartbeat cadence without
+/// sending extra quorum heartbeats. When stale or absent, `OpenRaft`
+/// broadcasts immediate heartbeats to confirm leadership (`ReadIndex`).
+const LEASE_READ_MAX_AGE: Duration = Duration::from_millis(400);
+
+/// Returns the linearizable read option used by both leader local reads and
+/// replica `Request::ReadIndex` answers.
+pub(super) fn read_option() -> LinearizerOption {
+    LinearizerOption::new(Some(LEASE_READ_MAX_AGE), true)
+}
 
 /// How long a read looks for a leader that gives it a read index: one
 /// known and answering, as a role change asks for one (ADR-020).
@@ -76,12 +91,24 @@ async fn run(asking: Asking, mut waiting: mpsc::UnboundedReceiver<Current>) {
         // Asked after every read of the batch arrived, so the answer
         // covers each of them.
         let current = match read_point(&asking, group, &mut links).await {
-            Some(index) => asking
-                .raft
-                .wait(Some(APPLY))
-                .applied_index_at_least(Some(index), "a read on this member")
-                .await
-                .is_ok(),
+            Some(index) => {
+                let already_applied = asking
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .last_applied
+                    .is_some_and(|id| id.index >= index);
+                if already_applied {
+                    true
+                } else {
+                    asking
+                        .raft
+                        .wait(Some(APPLY))
+                        .applied_index_at_least(Some(index), "a read on this member")
+                        .await
+                        .is_ok()
+                }
+            }
             None => false,
         };
         for done in batch {
@@ -115,23 +142,29 @@ async fn ask(
     (group, left): (u64, Duration),
     links: &mut BTreeMap<u64, Link>,
 ) -> Option<u64> {
-    let leader = asking
-        .raft
-        .wait(Some(left))
-        .metrics(
-            |metrics| metrics.current_leader.is_some(),
-            "a leader for a read",
-        )
-        .await
-        .ok()?
-        .current_leader?;
+    let known = asking.raft.metrics().borrow_watched().current_leader;
+    let leader = match known {
+        Some(leader) => leader,
+        None => {
+            asking
+                .raft
+                .wait(Some(left))
+                .metrics(
+                    |metrics| metrics.current_leader.is_some(),
+                    "a leader for a read",
+                )
+                .await
+                .ok()?
+                .current_leader?
+        }
+    };
     if leader == asking.own {
-        let (read, _) = asking
+        let linearizer = asking
             .raft
-            .get_read_log_id(ReadPolicy::ReadIndex)
+            .get_local_read_linearizer(read_option())
             .await
             .ok()?;
-        return Some(read.index());
+        return Some(linearizer.read_log_id().index());
     }
     let address = asking.peers.get(&leader)?;
     let link = links.entry(leader).or_insert_with(|| {

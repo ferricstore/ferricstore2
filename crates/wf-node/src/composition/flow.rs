@@ -48,6 +48,7 @@ impl FlowService for QueueNode {
             }
             return;
         };
+        let clustered = router.reader.get().is_some();
         let mut wakes = WakeMask::default();
         if commands.len() == 1 {
             for (command, reply) in commands {
@@ -57,10 +58,22 @@ impl FlowService for QueueNode {
             return;
         }
         let mut buckets = reads::ShardBuckets::new(router.shards.len());
+        let mut pending_reads: Vec<(FlowCommand, Reply<Term>)> = Vec::new();
         for (command, reply) in commands {
+            if clustered && command.reads_only() {
+                buckets.flush(router, &mut wakes);
+                pending_reads.push((command, reply));
+                continue;
+            }
+            if !pending_reads.is_empty() {
+                reads::read_batch(router, std::mem::take(&mut pending_reads));
+            }
             self.dispatch_one(router, command, reply, &mut wakes, Some(&mut buckets));
         }
         buckets.flush(router, &mut wakes);
+        if !pending_reads.is_empty() {
+            reads::read_batch(router, pending_reads);
+        }
         router.flush_wakes(&mut wakes);
     }
 
