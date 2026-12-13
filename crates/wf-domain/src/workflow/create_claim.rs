@@ -97,11 +97,11 @@ pub(super) fn start_and_claim_record(
         updated_at: command.now,
         next_run_at: Some(deadline),
         run_state: Some(SmallBytes::from_slice(&start.state)),
-        lease: Some(Lease {
+        lease: Some(Box::new(Lease {
             worker: WorkerBytes::from_slice(&start.worker),
             token,
             deadline,
-        }),
+        })),
         payload: start.payload.clone().map(FlowValue::Bytes),
         result: None,
         error: None,
@@ -177,11 +177,11 @@ pub(super) fn claim_change(
     record.updated_at = command.now;
     record.next_run_at = Some(decided.deadline);
     record.run_state = Some(run_state);
-    record.lease = Some(Lease {
+    record.lease = Some(Box::new(Lease {
         worker: WorkerBytes::from_slice(&claim.worker),
         token: claim.token.clone(),
         deadline: decided.deadline,
-    });
+    }));
 }
 
 pub(super) fn claim_record(

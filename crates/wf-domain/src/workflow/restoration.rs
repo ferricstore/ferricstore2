@@ -74,7 +74,7 @@ pub fn restore_record(
         updated_at: data.updated_at,
         next_run_at: data.next_run_at,
         run_state: data.run_state.map(SmallBytes::from_vec_move),
-        lease: data.lease,
+        lease: data.lease.map(Box::new),
         payload: data.payload,
         result: data.result,
         error: data.error,

@@ -197,6 +197,18 @@ mod tests {
         assert_eq!(size_of::<Option<FlowValue>>(), size_of::<Option<Vec<u8>>>());
     }
 
+    /// A leased Flow is a small share of those in memory, so its lease is
+    /// out of line (ADR-025): the record is 4 cache lines, not 7.
+    #[test]
+    fn a_record_in_memory_keeps_its_lease_out_of_line() {
+        assert_eq!(size_of::<Option<Box<Lease>>>(), 8);
+        assert!(
+            size_of::<WorkflowRecord>() <= 248,
+            "{}",
+            size_of::<WorkflowRecord>()
+        );
+    }
+
     #[test]
     fn a_value_on_disk_has_its_length_and_no_bytes() {
         let place = OnDisk {

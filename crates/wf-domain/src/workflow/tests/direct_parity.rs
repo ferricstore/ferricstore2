@@ -40,7 +40,7 @@ fn records() -> Result<Vec<WorkflowRecord>, Box<dyn std::error::Error>> {
         with(&|record| {
             record.state = SmallBytes::from_slice(b"running");
             record.run_state = Some(SmallBytes::from_slice(b"queued"));
-            record.lease = Some(lease(b"tok", 5)?);
+            record.lease = Some(Box::new(lease(b"tok", 5)?));
             record.fence = Fence::new(3);
             record.next_run_at = Some(TimestampMillis::new(5));
             record.payload = Some(FlowValue::Bytes(vec![1, 2]));
@@ -49,14 +49,14 @@ fn records() -> Result<Vec<WorkflowRecord>, Box<dyn std::error::Error>> {
         with(&|record| {
             record.state = SmallBytes::from_slice(b"running");
             record.run_state = None;
-            record.lease = Some(lease(b"tok", 5)?);
+            record.lease = Some(Box::new(lease(b"tok", 5)?));
             record.next_run_at = Some(TimestampMillis::new(5));
             Ok(())
         })?,
         with(&|record| {
             record.state = SmallBytes::from_slice(b"running");
             record.run_state = Some(SmallBytes::from_slice(b""));
-            record.lease = Some(lease(b"tok", 5)?);
+            record.lease = Some(Box::new(lease(b"tok", 5)?));
             record.attempts = 2;
             record.next_run_at = Some(TimestampMillis::new(5));
             Ok(())
@@ -67,7 +67,7 @@ fn records() -> Result<Vec<WorkflowRecord>, Box<dyn std::error::Error>> {
             Ok(())
         })?,
         with(&|record| {
-            record.lease = Some(lease(b"tok", 5)?);
+            record.lease = Some(Box::new(lease(b"tok", 5)?));
             Ok(())
         })?,
         with(&|record| {

@@ -69,11 +69,11 @@ fn claim_ownership_record(
         fence: Fence::new(11),
     };
     record.lease = if reclaim {
-        Some(Lease {
+        Some(Box::new(Lease {
             worker: vec![255; 1_024].into(),
             token: LeaseToken::new(vec![0; 128])?,
             deadline: TimestampMillis::new(50),
-        })
+        }))
     } else {
         None
     };
@@ -130,11 +130,11 @@ mod cases {
                     &[255, 0, 2]
                 },
             )),
-            lease: Some(Lease {
+            lease: Some(Box::new(Lease {
                 worker: vec![0, 255, 3].into(),
                 token: LeaseToken::new(vec![255, 0, 4])?,
                 deadline: TimestampMillis::new(55),
-            }),
+            })),
             payload: payload.map(FlowValue::from),
             result: result.map(FlowValue::from),
             error: error.map(FlowValue::from),

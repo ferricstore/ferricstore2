@@ -71,11 +71,11 @@ pub fn start_and_claim_direct(
         updated_at: input.now,
         next_run_at: Some(deadline),
         run_state: Some(SmallBytes::from_slice(input.state)),
-        lease: Some(Lease {
+        lease: Some(Box::new(Lease {
             worker: WorkerBytes::from_slice(input.worker),
             token,
             deadline,
-        }),
+        })),
         payload: input.payload.map(FlowValue::Bytes),
         result: None,
         error: None,

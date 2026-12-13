@@ -93,7 +93,9 @@ pub struct WorkflowRecord {
     updated_at: TimestampMillis,
     next_run_at: Option<TimestampMillis>,
     run_state: Option<SmallBytes>,
-    lease: Option<Lease>,
+    /// Out of line: only the leased Flows in flight hold one, so the record
+    /// of every other Flow in memory is 144 bytes smaller (ADR-025).
+    lease: Option<Box<Lease>>,
     payload: Option<FlowValue>,
     result: Option<FlowValue>,
     error: Option<FlowValue>,
@@ -153,8 +155,8 @@ impl WorkflowRecord {
     }
     /// Borrows the current lease, if any.
     #[must_use]
-    pub const fn lease(&self) -> Option<&Lease> {
-        self.lease.as_ref()
+    pub fn lease(&self) -> Option<&Lease> {
+        self.lease.as_deref()
     }
     /// Reads source-compatible zero when no lease exists.
     #[must_use]
