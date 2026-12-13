@@ -633,3 +633,17 @@ Each step is one commit with its tests.
     is lazily flushed from dirty cached limit owners before snapshot capture,
     replica export, and governance listings. Refusal paths that mutated the
     owner (e.g., reclaim-on-refusal) still fall back to full `Logged::Governance`.
+- Flat retention `Expire` in the round slab (Stage 7 Wave 12A):
+  - `RoundLog::push` encodes the retention sweep's `Logged::Expire` straight
+    into the flat `raw_bytes` slab with the same `Logged::write` the mixed path
+    uses (`push_encoded`), framed as `[u32_be len][record]`, so a round that
+    starts with an Expire keeps its zero-copy `Proposal` wrap (replicated) or
+    its framed append (local) instead of flushing every later fast-path record
+    into `RoundLog::other`. WAL block, Raft entry, snapshot and wire bytes are
+    identical, and tag `5` keeps its layout; `Put`, `Group`, `Shared`, `Policy`,
+    `Governance` and `Marker` still flush to `other` (shared-payload `RUN`
+    merging and arrival extraction need them as `Logged` values).
+    `RoundLog::reserve_raw` now tops the slab up once with `reserve_exact`, so
+    the driver's estimate still fits after the Expire was written first. A
+    randomized flat-vs-mixed differential and a replicated retention guard
+    (`tests/queue_node/replica_retention.rs`) pin the equivalence.

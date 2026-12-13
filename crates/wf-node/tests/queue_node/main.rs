@@ -63,6 +63,7 @@ mod replica_handover;
 mod replica_lease;
 mod replica_parts;
 mod replica_reads;
+mod replica_retention;
 mod replica_roles;
 mod replica_stop;
 mod replica_trim;
