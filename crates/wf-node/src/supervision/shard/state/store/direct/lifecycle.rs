@@ -171,11 +171,14 @@ impl ShardState {
             return Err(missing_error(args.id, args.now, Some(args.fence)));
         };
         if !args.replay
-            && !self.policies.is_empty()
             && entry
                 .meta
                 .as_deref()
                 .is_some_and(|meta| !meta.attributes.is_empty())
+            && self
+                .policies
+                .get(entry.record.workflow_type())
+                .is_some_and(|installed| installed.flags.has_indexed_attrs())
         {
             return Ok(DirectAttempt::Fallback);
         }
@@ -263,7 +266,10 @@ impl ShardState {
                 .meta
                 .as_deref()
                 .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms))
-                || self.policies.contains_key(entry.record.workflow_type()))
+                || self
+                    .policies
+                    .get(entry.record.workflow_type())
+                    .is_some_and(|installed| installed.flags.blocks_direct_transition()))
         {
             return Ok(DirectAttempt::Fallback);
         }

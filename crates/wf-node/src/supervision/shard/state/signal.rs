@@ -151,8 +151,10 @@ impl ShardState {
         };
         if !args.replay {
             if terminal(entry.record.state())
-                || self.policies.contains_key(entry.record.workflow_type())
-                || !self.lanes.is_empty()
+                || self
+                    .policies
+                    .get(entry.record.workflow_type())
+                    .is_some_and(|installed| installed.flags.blocks_direct_transition())
                 || args.transition_to == Some(b"running")
                 || entry.meta.as_deref().is_some_and(|meta| {
                     meta.governance.is_some()

@@ -126,6 +126,9 @@ impl ShardState {
     /// Before retention removes the Flow under `key`, moves its values that
     /// other Flows hold to the shared values.
     pub(in crate::supervision::shard::state) fn keep_held(&mut self, now: u64, key: &Parts) {
+        if self.held.owners.is_empty() {
+            return;
+        }
         let owner = (key.0.tag().into_bytes(), key.1.clone());
         if !self.held.owners.contains_key(&owner) {
             return;

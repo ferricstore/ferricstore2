@@ -64,9 +64,65 @@ fn b64_triple(a: u8, b: u8, c: u8) -> [u8; 4] {
     ]
 }
 
+/// Number of lock-free direct-mapped named-partition cache slots.
+const NAMED_CACHE_SLOTS: usize = 1024;
+/// Maximum named-partition length cached (keeps process-wide cache <= ~128 KiB).
+const NAMED_CACHE_MAX_LEN: usize = 128;
+
+struct CachedNamed {
+    name: Box<[u8]>,
+    tag: [u8; 24],
+    slot: u16,
+}
+
+fn named_cache() -> &'static [OnceLock<CachedNamed>] {
+    static CACHE: OnceLock<Box<[OnceLock<CachedNamed>; NAMED_CACHE_SLOTS]>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))
+        .as_slice()
+}
+
+fn fnv1a_cache_slot(name: &[u8]) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in name {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    usize::try_from((hash ^ hash.wrapping_shr(16)) & 0x3FF).unwrap_or(0)
+}
+
+/// Computes (or hits the lock-free direct-mapped cache for) the 24-byte hash
+/// tag and 10-bit routing slot of a named partition using a single Acquire load
+/// on cache hit with zero mutexes and zero atomic writes.
+fn named_tag_and_slot(name: &[u8]) -> ([u8; 24], u16) {
+    if name.len() > NAMED_CACHE_MAX_LEN {
+        let tag = compute_named_tag_bytes(name);
+        return (tag, slot_for_tag(&tag));
+    }
+    if let Some(cell) = named_cache().get(fnv1a_cache_slot(name)) {
+        if let Some(entry) = cell.get() {
+            if entry.name.as_ref() == name {
+                return (entry.tag, entry.slot);
+            }
+            let tag = compute_named_tag_bytes(name);
+            return (tag, slot_for_tag(&tag));
+        }
+        let tag = compute_named_tag_bytes(name);
+        let slot = slot_for_tag(&tag);
+        let _raced = cell.set(CachedNamed {
+            name: Box::from(name),
+            tag,
+            slot,
+        });
+        return (tag, slot);
+    }
+    let tag = compute_named_tag_bytes(name);
+    (tag, slot_for_tag(&tag))
+}
+
 /// The 24-byte hash tag `f:<22-char base64url(sha256(name)[..16])>` on the
 /// stack, without heap allocation.
-fn named_tag_bytes(name: &[u8]) -> [u8; 24] {
+fn compute_named_tag_bytes(name: &[u8]) -> [u8; 24] {
     let digest = Sha256::digest(name);
     let head: [u8; 16] = digest
         .get(..16)
@@ -159,7 +215,7 @@ impl Partition {
                     out.extend_from_slice(tag.as_bytes());
                 }
             }
-            Self::Named(name) => out.extend_from_slice(&named_tag_bytes(name)),
+            Self::Named(name) => out.extend_from_slice(&named_tag_and_slot(name).0),
         }
     }
 
@@ -173,7 +229,7 @@ impl Partition {
                 .cloned()
                 .unwrap_or_else(|| format!("fa:{bucket}")),
             Self::Named(name) => {
-                String::from_utf8(named_tag_bytes(name).to_vec()).unwrap_or_else(|_| String::new())
+                String::from_utf8(named_tag_and_slot(name).0.to_vec()).unwrap_or_default()
             }
         }
     }
@@ -187,7 +243,7 @@ impl Partition {
                 .get(usize::from(*bucket))
                 .copied()
                 .unwrap_or_else(|| slot_for_tag(self.tag().as_bytes())),
-            Self::Named(name) => slot_for_tag(&named_tag_bytes(name)),
+            Self::Named(name) => named_tag_and_slot(name).1,
         }
     }
 
@@ -197,7 +253,7 @@ impl Partition {
         if let Some(bucket) = Self::auto_bucket(name) {
             Self::Auto(bucket).slot()
         } else {
-            slot_for_tag(&named_tag_bytes(name))
+            named_tag_and_slot(name).1
         }
     }
 }

@@ -72,13 +72,9 @@ impl ShardState {
     /// Whether lanes are kept for `flow_type`.
     pub(super) fn laned(&self, flow_type: &[u8]) -> bool {
         self.has_fifo_policy
-            && self.policy(flow_type).is_some_and(|installed| {
-                installed
-                    .policy
-                    .states
-                    .values()
-                    .any(|state| state.mode == Some(Mode::Fifo))
-            })
+            && self
+                .policy(flow_type)
+                .is_some_and(|installed| installed.flags.has_fifo())
     }
 
     /// Elixir's `flow_require_fifo_entry/4` for a Flow about to be stored;

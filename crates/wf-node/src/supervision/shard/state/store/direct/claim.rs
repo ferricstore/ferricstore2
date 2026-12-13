@@ -148,7 +148,13 @@ impl ShardState {
                 InputField::LeaseToken,
             )));
         }
-        if !self.lanes.is_empty() {
+        if self.has_fifo_policy
+            && self.records.slot(args.slot).is_some_and(|entry| {
+                self.policies
+                    .get(entry.record.workflow_type())
+                    .is_some_and(|installed| installed.flags.has_fifo())
+            })
+        {
             let Some(key) = self.records.slot_kv(args.slot).map(|(k, _)| k.clone()) else {
                 return Ok(None);
             };
@@ -214,9 +220,6 @@ impl ShardState {
             )));
         }
         valid_id(args.id)?;
-        if !self.lanes.is_empty() {
-            return self.apply_claim_via_decide(args, on_changed);
-        }
         let found = match args.slot {
             Some(slot_id) => self
                 .records
@@ -227,6 +230,14 @@ impl ShardState {
         let Some(found) = found else {
             return self.claim_cold_or_missing(args, on_changed);
         };
+        if self.has_fifo_policy
+            && self
+                .policies
+                .get(found.2.record.workflow_type())
+                .is_some_and(|installed| installed.flags.has_fifo())
+        {
+            return self.apply_claim_via_decide(args, on_changed);
+        }
         claim_entry_in_place(
             found,
             ClaimIndexes {

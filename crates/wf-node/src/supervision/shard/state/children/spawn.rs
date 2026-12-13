@@ -135,9 +135,11 @@ impl ShardState {
         group: ChildGroup,
     ) -> Result<(), ServiceError> {
         let can_in_place = !terminal(state)
-            && self.lanes.is_empty()
             && self.hot(key).is_some_and(|entry| {
-                !self.policies.contains_key(entry.record.workflow_type())
+                !self
+                    .policies
+                    .get(entry.record.workflow_type())
+                    .is_some_and(|installed| installed.flags.blocks_direct_transition())
                     && entry.record.payload().is_none_or(|p| p.len() <= 64 * 1024)
                     && entry.meta.as_deref().is_none_or(|meta| {
                         meta.governance.is_none()

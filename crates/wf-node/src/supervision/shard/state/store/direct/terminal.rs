@@ -135,7 +135,10 @@ impl ShardState {
                 .meta
                 .as_deref()
                 .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms))
-                || self.policies.contains_key(entry.record.workflow_type()))
+                || self
+                    .policies
+                    .get(entry.record.workflow_type())
+                    .is_some_and(|installed| installed.flags.blocks_direct_terminal()))
         {
             return Ok(DirectAttempt::Fallback);
         }
@@ -224,7 +227,10 @@ impl ShardState {
                 .meta
                 .as_deref()
                 .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms))
-                || self.policies.contains_key(entry.record.workflow_type()))
+                || self
+                    .policies
+                    .get(entry.record.workflow_type())
+                    .is_some_and(|installed| installed.flags.blocks_direct_terminal()))
         {
             return Ok(DirectAttempt::Fallback);
         }

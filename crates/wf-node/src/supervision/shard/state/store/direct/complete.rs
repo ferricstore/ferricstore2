@@ -40,17 +40,20 @@ impl ShardState {
             )));
         }
         valid_id(args.id)?;
-        if !self.lanes.is_empty() {
-            return self.apply_complete_via_decide(args, log);
-        }
         let Some((slot_id, key, entry)) = self.records.hot_slot_kv_mut_ref(args.partition, args.id)
         else {
             return self.complete_cold_or_missing(args, log);
         };
-        if entry
-            .meta
-            .as_deref()
-            .is_some_and(|meta| !meta.is_credit_only_default(self.retention_ms))
+        let is_laned = self.has_fifo_policy
+            && self
+                .policies
+                .get(entry.record.workflow_type())
+                .is_some_and(|installed| installed.flags.has_fifo());
+        if is_laned
+            || entry
+                .meta
+                .as_deref()
+                .is_some_and(|meta| !meta.is_credit_only_default(self.retention_ms))
             || args
                 .result
                 .as_ref()

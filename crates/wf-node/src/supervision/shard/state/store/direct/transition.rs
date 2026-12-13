@@ -152,7 +152,11 @@ impl ShardState {
             }
             return Err(missing_error(args.id, args.now, Some(args.fence)));
         };
-        if !args.replay && !direct_eligible(entry, self.retention_ms, &self.policies) {
+        if !args.replay
+            && !direct_eligible(entry, self.retention_ms, &self.policies, |flags| {
+                flags.blocks_direct_transition()
+            })
+        {
             return Ok(DirectAttempt::Fallback);
         }
         let old_state_id = entry.state_id;
@@ -258,7 +262,11 @@ impl ShardState {
                 args.explicit_run_at,
             ));
         };
-        if !args.replay && !direct_eligible(entry, self.retention_ms, &self.policies) {
+        if !args.replay
+            && !direct_eligible(entry, self.retention_ms, &self.policies, |flags| {
+                flags.blocks_direct_retry()
+            })
+        {
             return Ok(DirectAttempt::Fallback);
         }
         let old_state_id = entry.state_id;
@@ -332,16 +340,23 @@ impl ShardState {
     }
 }
 
-fn direct_eligible<V, S: std::hash::BuildHasher>(
+fn direct_eligible<S: std::hash::BuildHasher>(
     entry: &super::super::super::Entry,
     retention_ms: u64,
-    policies: &std::collections::HashMap<Vec<u8>, V, S>,
+    policies: &std::collections::HashMap<
+        Vec<u8>,
+        std::sync::Arc<wf_application::commands::flow::policy::Installed>,
+        S,
+    >,
+    blocks: impl FnOnce(wf_application::commands::flow::policy::PolicyFlags) -> bool,
 ) -> bool {
     entry
         .meta
         .as_deref()
         .is_none_or(|meta| is_plain_meta(meta, retention_ms))
-        && !policies.contains_key(entry.record.workflow_type())
+        && !policies
+            .get(entry.record.workflow_type())
+            .is_some_and(|installed| blocks(installed.flags))
 }
 
 fn push_retry_history(

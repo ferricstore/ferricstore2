@@ -185,13 +185,8 @@ impl ShardState {
     /// (requiring the full `stamp_credit` + `Logged::Put` path to refresh
     /// `meta.indexed_attributes`).
     pub(super) fn has_indexed_attr_policy(&self, flow_type: &[u8]) -> bool {
-        self.policy(flow_type).is_some_and(|installed| {
-            installed
-                .policy
-                .indexed_attributes
-                .as_ref()
-                .is_some_and(|names| !names.is_empty())
-        })
+        self.policy(flow_type)
+            .is_some_and(|installed| installed.flags.has_indexed_attrs())
     }
 
     /// Stamps a claimed Flow with its credit; the claim is then logged as
