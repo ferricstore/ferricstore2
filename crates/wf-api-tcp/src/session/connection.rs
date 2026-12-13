@@ -37,7 +37,7 @@ mod tls;
 mod writer;
 
 use reader::FrameBuf;
-pub(super) use reply::{Outgoing, ReplyTo, send_push_frame};
+pub(super) use reply::{INLINE_BODY_CAP, Outgoing, ReplyFrame, ReplyTo, send_push_frame};
 pub(super) use tls::{run_plain, run_tls};
 
 /// The most of a body read ahead of its bytes arriving.

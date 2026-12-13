@@ -26,7 +26,7 @@ use super::super::stop::Stop;
 use super::super::{ClientRules, Connections, InFlight, ServerInfo};
 use super::tls::run_stream;
 use super::writer::{Lanes, push_ordered, shrink_idle_writer_vecs};
-use super::{Orders, Outgoing, ReplyTo, run_plain};
+use super::{Orders, Outgoing, ReplyFrame, ReplyTo, run_plain};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -206,7 +206,7 @@ fn orders_keeps_lane_zero_inline_and_orders_extra_and_overflow_lanes() {
 struct LaneHarness {
     budget: Arc<ConnBudget>,
     lanes: Lanes,
-    frames: Vec<Vec<u8>>,
+    frames: Vec<ReplyFrame>,
     written: Vec<super::super::budget::Held>,
 }
 
@@ -217,11 +217,15 @@ impl LaneHarness {
             lane,
             order,
             unsolicited,
-            frame: tag.to_vec(),
+            frame: ReplyFrame::from_vec(tag.to_vec()),
             held,
         };
         push_ordered(&mut self.lanes, out, &mut self.frames, &mut self.written);
         Ok(())
+    }
+
+    fn slices(&self) -> Vec<&[u8]> {
+        self.frames.iter().map(ReplyFrame::as_slice).collect()
     }
 
     fn clear(&mut self) {
@@ -243,9 +247,9 @@ fn writer_lanes_keeps_lane_zero_inline_and_orders_multi_lane_replies() -> TestRe
     h.push(0, 1, false, b"l0-1")?;
     assert_eq!(h.frames.len(), 0);
     h.push(0, 99, true, b"push")?;
-    assert_eq!(h.frames, [b"push".as_slice()]);
+    assert_eq!(h.slices(), [b"push".as_slice()]);
     h.push(0, 0, false, b"l0-0")?;
-    assert_eq!(h.frames, [b"push".as_slice(), b"l0-0", b"l0-1"]);
+    assert_eq!(h.slices(), [b"push".as_slice(), b"l0-0", b"l0-1"]);
     assert!(!h.lanes.has_extra(), "lane 0 must not allocate ExtraLanes");
 
     h.clear();
@@ -257,7 +261,7 @@ fn writer_lanes_keeps_lane_zero_inline_and_orders_multi_lane_replies() -> TestRe
         h.push(lane, 1, false, t1)?;
         assert_eq!(h.frames.len(), 0, "lane {lane} emitted out-of-order");
         h.push(lane, 0, false, t0)?;
-        assert_eq!(h.frames, [t0, t1]);
+        assert_eq!(h.slices(), [t0, t1]);
         h.clear();
     }
     assert!(h.lanes.has_extra());
@@ -266,7 +270,7 @@ fn writer_lanes_keeps_lane_zero_inline_and_orders_multi_lane_replies() -> TestRe
 
 #[test]
 fn writer_idle_shrink_releases_oversized_buffers_and_keeps_small_ones() {
-    let mut frames: Vec<Vec<u8>> = Vec::with_capacity(64);
+    let mut frames: Vec<ReplyFrame> = Vec::with_capacity(64);
     let mut coalesce: Vec<u8> = Vec::with_capacity(8192);
     coalesce.extend_from_slice(&[1_u8; 64]);
     let mut written = Vec::with_capacity(64);

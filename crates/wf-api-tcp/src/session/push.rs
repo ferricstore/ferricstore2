@@ -14,7 +14,6 @@ use wf_application::commands::queue::{Cancellation, ClaimFlows};
 
 use crate::frame::Header;
 use crate::request::{self, ClaimShape, PushCredit, PushSubscribe, PushUnsubscribe};
-use crate::response;
 
 mod turn;
 
@@ -181,7 +180,7 @@ pub(super) fn subscribe(
         subs.push((subscription_id, Arc::clone(&sub)));
         sub
     };
-    reply.send_with_cap(0, 9, |out| response::ok_text_into(b"OK", out));
+    reply.send_ok_text(b"OK");
     if initial_credits > 0 {
         pump(&sub);
     }
@@ -208,7 +207,7 @@ pub(super) fn credit(context: &Context, header: &Header, body: &[u8], reply: Rep
     };
     let delta = usize::try_from(grant_credits).unwrap_or(MAX_PUSH_CREDITS);
     add_credits(&sub.credits, delta);
-    reply.send_with_cap(0, 9, |out| response::ok_text_into(b"OK", out));
+    reply.send_ok_text(b"OK");
     if delta > 0 {
         pump(&sub);
     }
@@ -230,5 +229,5 @@ pub(super) fn unsubscribe(context: &Context, header: &Header, body: &[u8], reply
     {
         sub.cancelled.cancel();
     }
-    reply.send_with_cap(0, 9, |out| response::ok_text_into(b"OK", out));
+    reply.send_ok_text(b"OK");
 }

@@ -8,6 +8,7 @@ use std::task::Poll;
 use tokio::io::AsyncWrite;
 
 use super::super::budget::{ConnBudget, Held};
+use super::ReplyFrame;
 
 mod lanes;
 
@@ -25,7 +26,7 @@ const MAX_IDLE_BATCH_CAP: usize = 32;
 pub(super) fn poll_vectored_once<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cx: &mut std::task::Context<'_>,
-    frames: &[Vec<u8>],
+    frames: &[ReplyFrame],
     index: usize,
     offset: usize,
 ) -> Poll<(usize, io::Result<usize>)> {
@@ -41,7 +42,7 @@ pub(super) fn poll_vectored_once<W: AsyncWrite + Unpin>(
 }
 
 fn fill_iovecs<'a>(
-    frames: &'a [Vec<u8>],
+    frames: &'a [ReplyFrame],
     index: usize,
     offset: usize,
     slices: &mut [IoSlice<'a>; MAX_IOVECS],
@@ -66,7 +67,7 @@ fn fill_iovecs<'a>(
 }
 
 pub(super) fn advance_cursor(
-    frames: &[Vec<u8>],
+    frames: &[ReplyFrame],
     index: &mut usize,
     offset: &mut usize,
     mut wrote: usize,
@@ -85,7 +86,7 @@ pub(super) fn advance_cursor(
 }
 
 pub(super) fn shrink_idle_writer_vecs(
-    frames: &mut Vec<Vec<u8>>,
+    frames: &mut Vec<ReplyFrame>,
     coalesce: &mut Vec<u8>,
     written: &mut Vec<Held>,
 ) {

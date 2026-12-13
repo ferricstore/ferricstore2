@@ -39,11 +39,9 @@ fn millis(value: i64, field: &str) -> Result<u64, String> {
 
 fn send_all_ok(reply: ReplyTo, count: usize, single_ok: bool, compact: bool) {
     if single_ok {
-        reply.send_with_cap(0, 9, |out| response::ok_text_into(b"OK", out));
+        reply.send_ok_text(b"OK");
     } else if compact {
-        reply.send_with_cap(FLAG_CUSTOM_PAYLOAD, 7, |out| {
-            response::compact_ok_list_into(count, out)
-        });
+        reply.send_compact_ok_list(count);
     } else {
         reply.send_with_cap(0, count.saturating_mul(7).saturating_add(7), |out| {
             response::ok_text_list_into(count, out)
@@ -52,11 +50,8 @@ fn send_all_ok(reply: ReplyTo, count: usize, single_ok: bool, compact: bool) {
 }
 
 fn send_outcomes(reply: ReplyTo, outcomes: &[ItemOutcome]) {
-    reply.send_with_cap(
-        0,
-        outcomes.len().saturating_mul(16).saturating_add(7),
-        |out| response::queue_outcomes_into(outcomes, out),
-    );
+    let cap = outcomes.len().saturating_mul(16).saturating_add(7);
+    reply.send_with_cap(0, cap, |out| response::queue_outcomes_into(outcomes, out));
 }
 
 fn batch_reply(
@@ -251,6 +246,9 @@ fn claim_reply(
         Ok(flows) => flows,
         Err(error) => return generic::failed(reply, &error),
     };
+    if flows.items.is_empty() {
+        return reply.send_empty_claim(compact);
+    }
     let item_bytes = if compact { 28 } else { 38 };
     let cap = flows
         .data

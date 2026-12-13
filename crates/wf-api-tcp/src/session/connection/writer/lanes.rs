@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::super::super::budget::Held;
-use super::super::Outgoing;
+use super::super::{Outgoing, ReplyFrame};
 
 #[derive(Default)]
 struct Lane {
     next: u64,
-    held: BTreeMap<u64, (Vec<u8>, Held)>,
+    held: BTreeMap<u64, (ReplyFrame, Held)>,
 }
 
 const EXTRA_INLINE_LANES: usize = 16;
@@ -45,7 +45,12 @@ impl Lanes {
     }
 }
 
-fn emit_frame(frame: Vec<u8>, held: Held, frames: &mut Vec<Vec<u8>>, written: &mut Vec<Held>) {
+fn emit_frame(
+    frame: ReplyFrame,
+    held: Held,
+    frames: &mut Vec<ReplyFrame>,
+    written: &mut Vec<Held>,
+) {
     if !frame.is_empty() {
         frames.push(frame);
     }
@@ -57,7 +62,7 @@ fn emit_frame(frame: Vec<u8>, held: Held, frames: &mut Vec<Vec<u8>>, written: &m
 pub(in super::super) fn push_ordered(
     lanes: &mut Lanes,
     outgoing: Outgoing,
-    frames: &mut Vec<Vec<u8>>,
+    frames: &mut Vec<ReplyFrame>,
     written: &mut Vec<Held>,
 ) {
     if outgoing.unsolicited {

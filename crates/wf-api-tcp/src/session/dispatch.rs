@@ -307,12 +307,16 @@ pub(super) fn handle(
         }
         Some(Opcode::Shards) => shards_reply(context, reply),
         Some(Opcode::Ping) => {
-            let message = crate::request::options("PING", body)
-                .map_or_else(|_| Term::text("PONG"), |body| pipeline::pong(&body));
-            reply.send_with(0, |out| response::term_into(&message, out));
+            if body.is_empty() {
+                reply.send_ok_text(b"PONG");
+            } else {
+                let message = crate::request::options("PING", body)
+                    .map_or_else(|_| Term::text("PONG"), |body| pipeline::pong(&body));
+                generic::send(reply, &message);
+            }
         }
         Some(Opcode::Quit) => {
-            reply.send_with(0, |out| response::ok_text_into(b"OK", out));
+            reply.send_ok_text(b"OK");
             return Next::Quit;
         }
         Some(Opcode::FlowCreateMany) => {

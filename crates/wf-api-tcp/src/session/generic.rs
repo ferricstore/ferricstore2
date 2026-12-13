@@ -16,7 +16,7 @@ use crate::frame::FLAG_CUSTOM_PAYLOAD;
 use crate::request::{self, ClaimShape};
 use crate::response;
 
-use super::connection::ReplyTo;
+use super::connection::{INLINE_BODY_CAP, ReplyTo};
 use super::dispatch::{Context, Negotiated, refuse};
 use super::mutate_many;
 
@@ -89,6 +89,10 @@ fn send_packed_typed_claim(
     flow_type: &[u8],
     flows: &PackedClaimedFlows,
 ) {
+    if flows.items.is_empty() {
+        reply.send(0, &[0, 0, 5, 0, 0, 0, 0]);
+        return;
+    }
     let per_item = if shape == ClaimReturn::Jobs {
         128_usize.saturating_add(flow_type.len())
     } else {
@@ -115,8 +119,22 @@ pub(super) fn failed(reply: ReplyTo, error: &ServiceError) {
 }
 
 pub(super) fn send(reply: ReplyTo, term: &flow::Term) {
-    let cap = term.encoded_len().saturating_add(2);
-    reply.send_with_cap(0, cap, |out| response::term_into(term, out));
+    match term {
+        flow::Term::Nil => reply.send(0, &[0, 0, 0]),
+        flow::Term::Bool(flag) => reply.send(0, &[0, 0, if *flag { 1 } else { 2 }]),
+        flow::Term::Int(value) => {
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = value.to_be_bytes();
+            reply.send(0, &[0, 0, 3, b0, b1, b2, b3, b4, b5, b6, b7]);
+        }
+        flow::Term::Bin(bytes) if bytes.len().saturating_add(7) <= INLINE_BODY_CAP => {
+            reply.send_ok_text(bytes);
+        }
+        flow::Term::List(items) if items.is_empty() => reply.send(0, &[0, 0, 5, 0, 0, 0, 0]),
+        _ => {
+            let cap = term.encoded_len().saturating_add(2);
+            reply.send_with_cap(0, cap, |out| response::term_into(term, out));
+        }
+    }
 }
 
 fn send_compact_query(reply: ReplyTo, term: &flow::Term) {
@@ -143,8 +161,19 @@ fn send_encoded_query(reply: ReplyTo, encoded: &EncodedQuery, want_compact: bool
     } else {
         0
     };
-    let cap = encoded.bytes.len().saturating_add(2);
-    reply.send_with_cap(flags, cap, |out| {
+    let body_len = encoded.bytes.len().saturating_add(2);
+    if body_len <= INLINE_BODY_CAP {
+        reply.send_inline_body(flags, body_len, |dst| {
+            if let Some(status) = dst.get_mut(..2) {
+                status.copy_from_slice(&response::STATUS_OK.to_be_bytes());
+            }
+            if let Some(payload) = dst.get_mut(2..) {
+                payload.copy_from_slice(&encoded.bytes);
+            }
+        });
+        return;
+    }
+    reply.send_with_cap(flags, body_len, |out| {
         out.extend_from_slice(&response::STATUS_OK.to_be_bytes());
         out.extend_from_slice(&encoded.bytes);
         Ok(())

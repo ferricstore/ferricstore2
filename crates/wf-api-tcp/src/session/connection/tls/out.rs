@@ -11,11 +11,11 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 
 use super::super::super::budget::{ConnBudget, Held};
 use super::super::super::stop::{self, Stop, ToldWait};
-use super::super::Outgoing;
 use super::super::writer::{
     Lanes, advance_cursor, poll_vectored_once, push_ordered, release_written,
     shrink_idle_writer_vecs,
 };
+use super::super::{Outgoing, ReplyFrame};
 use super::DuplexStream;
 
 pub(super) enum OutResult {
@@ -32,7 +32,7 @@ enum Drain {
 pub(super) struct TlsOut {
     replies: UnboundedReceiver<Outgoing>,
     lanes: Lanes,
-    frames: Vec<Vec<u8>>,
+    frames: Vec<ReplyFrame>,
     coalesce: Vec<u8>,
     written: Vec<Held>,
     frame_idx: usize,
@@ -105,9 +105,9 @@ impl TlsOut {
         }
         self.coalesce.clear();
         self.coalesce
-            .reserve(self.frames.iter().map(Vec::len).sum());
+            .reserve(self.frames.iter().map(ReplyFrame::len).sum());
         for frame in &self.frames {
-            self.coalesce.extend_from_slice(frame);
+            self.coalesce.extend_from_slice(frame.as_slice());
         }
         self.frames.clear();
         self.in_coalesce = true;
@@ -128,7 +128,7 @@ impl TlsOut {
             self.told = None;
             let frame = stop::goaway(grace);
             if !frame.is_empty() {
-                self.frames.push(frame);
+                self.frames.push(ReplyFrame::from_vec(frame));
             }
         }
         while self.frames.is_empty() {

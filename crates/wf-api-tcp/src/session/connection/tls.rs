@@ -73,6 +73,11 @@ impl DuplexStream for tokio::io::DuplexStream {
     }
 }
 
+/// Maximum complete already-buffered frames dispatched in one read burst before
+/// flushing ready replies, letting pipelined mixed/synchronous bursts coalesce
+/// into one `write_vectored` call or TLS record without starving backpressure.
+const MAX_BURST_DISPATCH: usize = 32;
+
 enum Step {
     Exit,
     Auth(Result<(Vec<u8>, Vec<u8>), ServiceError>, ReplyTo),
@@ -228,6 +233,40 @@ impl<S: DuplexStream> DuplexConn<S> {
         false
     }
 
+    fn poll_buffered_burst(&mut self, cx: &mut TaskContext<'_>) -> Option<Step> {
+        let mut dispatched = 1_usize;
+        while dispatched < MAX_BURST_DISPATCH
+            && !self.out.has_pending()
+            && !self.stream.wants_write()
+            && !self.budget.is_closing()
+            && matches!(self.stage, ReadStage::Idle)
+            && self.frames.peek_complete_buffered().is_some()
+        {
+            match self.poll_read_stage(cx) {
+                ReadOutcome::Progress => dispatched = dispatched.saturating_add(1),
+                ReadOutcome::Exit => return Some(Step::Exit),
+                ReadOutcome::Auth(credentials, reply) => {
+                    return Some(Step::Auth(credentials, reply));
+                }
+                ReadOutcome::Pending => break,
+            }
+        }
+        None
+    }
+
+    fn poll_read_step(&mut self, cx: &mut TaskContext<'_>) -> Option<Poll<Step>> {
+        let had_wants_write = self.stream.wants_write();
+        match self.poll_read_stage(cx) {
+            ReadOutcome::Progress => self.poll_buffered_burst(cx).map(Poll::Ready),
+            ReadOutcome::Exit => Some(Poll::Ready(Step::Exit)),
+            ReadOutcome::Auth(credentials, reply) => {
+                Some(Poll::Ready(Step::Auth(credentials, reply)))
+            }
+            ReadOutcome::Pending if !had_wants_write && self.stream.wants_write() => None,
+            ReadOutcome::Pending => Some(Poll::Pending),
+        }
+    }
+
     fn poll_step(&mut self, cx: &mut TaskContext<'_>) -> Poll<Step> {
         loop {
             if self.poll_closed(cx) {
@@ -248,15 +287,8 @@ impl<S: DuplexStream> DuplexConn<S> {
             if matches!(self.stage, ReadStage::Eof) {
                 return Poll::Pending;
             }
-            let had_wants_write = self.stream.wants_write();
-            match self.poll_read_stage(cx) {
-                ReadOutcome::Progress => {}
-                ReadOutcome::Exit => return Poll::Ready(Step::Exit),
-                ReadOutcome::Auth(credentials, reply) => {
-                    return Poll::Ready(Step::Auth(credentials, reply));
-                }
-                ReadOutcome::Pending if !had_wants_write && self.stream.wants_write() => {}
-                ReadOutcome::Pending => return Poll::Pending,
+            if let Some(done) = self.poll_read_step(cx) {
+                return done;
             }
         }
     }
