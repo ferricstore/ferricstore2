@@ -71260,3 +71260,26 @@ New files, each one responsibility and under the line limits:
   stops with a storage error. This is the defence that does not rest on
   `OpenRaft`'s debug-only check. Tests: `machine/tests/apply.rs`; the log
   store's readers: `tests/group/unreadable.rs`.
+
+### Wave 12A, retention Expire in the flat round slab, new files (13 Dec)
+
+Solo review under the 26 Oct override, against ADR-014 (Wave 12A bullet) and
+ADR-018. A retention sweep's `Logged::Expire` made the whole round mixed:
+every later fast-path record went to `RoundLog::other`, and the replicated
+round lost its zero-copy `Proposal` wrap. `RoundLog::push` now encodes an
+Expire into the flat `raw_bytes` slab with the same `Logged::write` the mixed
+path uses; `Put`, `Group`, `Shared`, `Policy`, `Governance` and `Marker` still
+make the round mixed. No WAL, Raft entry, snapshot or wire byte changes (the
+tag `5` record is the same bytes, flat or mixed).
+
+New files, each one responsibility and under the line limits:
+
+- `wf-node` `supervision/shard/command/round/tests.rs` (`mod tests;` at the
+  end of `round.rs`, which is 295 lines): the round's own tests, kept out of
+  `command/tests.rs` (339 lines) so that file stays below its limit. A
+  randomized differential of flat and mixed rounds (same bytes, with and
+  without the group prefix), the zero-copy wrap for a round that starts with
+  an Expire, and the exact top-up of `reserve_raw`.
+- `wf-node` `tests/queue_node/replica_retention.rs`: a replicated guard that
+  a leader's retention removals reach its followers and the next leader,
+  so the flat form's replicated bytes are applied, not only compared.
