@@ -4,6 +4,8 @@
 mod claim;
 mod complete;
 mod lifecycle;
+#[cfg(test)]
+mod policy_parity_tests;
 mod raw_replay;
 mod replay;
 mod terminal;
