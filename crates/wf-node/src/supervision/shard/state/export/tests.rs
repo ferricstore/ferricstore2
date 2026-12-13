@@ -22,7 +22,11 @@ mod suite {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
-        let store = ColdStore::open(&dir).map_err(|e| format!("{e:?}"))?;
+        shard_in(&dir)
+    }
+
+    fn shard_in(dir: &std::path::Path) -> Result<ShardState, Box<dyn std::error::Error>> {
+        let store = ColdStore::open(dir).map_err(|e| format!("{e:?}"))?;
         let queue = Arc::new(ColdQueue::spawn(&store).map_err(|e| format!("{e:?}"))?);
         Ok(ShardState::new(
             60_000,
@@ -144,6 +148,41 @@ mod suite {
         assert_eq!(restored, vec![edge]);
         assert_eq!(state.expiries.len(), 1);
         assert!(state.cold_store().held().contains(&max));
+        Ok(())
+    }
+
+    /// A finished Flow whose image lands in a cold file with an id past 32
+    /// bits cannot take a stub: it stays in memory, whole, rather than name
+    /// the wrong file (ADR-026). The files of a store count up from its
+    /// highest, so one file named past `u32::MAX` makes every new one so.
+    #[test]
+    fn a_finished_flow_in_a_file_past_u32_stays_in_memory() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "wf-export-past-u32-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let past = u64::from(u32::MAX).saturating_add(1);
+        std::fs::File::create(dir.join(format!("{past:020}.cold")))?;
+        let mut state = shard_in(&dir)?;
+        state.apply(&Logged::Create {
+            now: 10,
+            partition: Partition::Auto(4),
+            id: b"done".to_vec(),
+            flow_type: b"jobs".to_vec(),
+            state: b"completed".to_vec(),
+            run_at: None,
+            payload: Some(vec![9; 256]),
+            priority: 0,
+        })?;
+        state.cool();
+        state.settle_cold(Duration::from_secs(5));
+        assert_eq!(state.records.stubs().count(), 0);
+        assert_eq!(state.records.in_memory().count(), 1);
+        assert!(state.cold_store().held().is_empty());
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
