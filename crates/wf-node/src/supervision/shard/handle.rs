@@ -114,24 +114,41 @@ fn schedule(
 
 /// A claim, governed or not; its Flows are answered once durable.
 fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog) -> Option<Finish> {
-    let Request::Claim {
-        request,
-        limit,
-        partitions,
-        credits,
-        done,
-    } = request
-    else {
-        return None;
-    };
-    let taken = state.claim(
-        now,
-        &request,
-        (limit, credits.as_deref()),
-        partitions.as_deref(),
-    );
-    log.extend(taken.logged);
-    Some(Finish::Claim(done, taken.claimed))
+    match request {
+        Request::Claim {
+            request,
+            limit,
+            partitions,
+            credits,
+            done,
+        } => {
+            let taken = state.claim(
+                now,
+                &request,
+                (limit, credits.as_deref()),
+                partitions.as_deref(),
+            );
+            log.extend(taken.logged);
+            Some(Finish::Claim(done, taken.claimed))
+        }
+        Request::ClaimPacked {
+            request,
+            limit,
+            partitions,
+            credits,
+            done,
+        } => Some(Finish::ClaimPacked(
+            done,
+            state.claim_packed(
+                now,
+                &request,
+                (limit, credits.as_deref()),
+                partitions.as_deref(),
+                log,
+            ),
+        )),
+        _ => None,
+    }
 }
 
 /// This shard's part of a count or discovery read, once durable.
@@ -234,6 +251,14 @@ fn handle_extended(
             let result = state.get_flow_encoded(now, &id, &include, &partition);
             Finish::EncodedGet(done, result)
         }
+        Request::HistoryEncoded {
+            query,
+            partition,
+            done,
+        } => {
+            let result = state.history_encoded(&query, &partition);
+            Finish::EncodedHistory(done, result)
+        }
         Request::QueryEncoded {
             query,
             partition,
@@ -286,11 +311,16 @@ pub(super) fn handle(
             priority,
             items,
             done,
-        } => {
-            let shape = (&*flow_type, &*initial, run_at_ms, priority);
-            let outcomes = create(state, now, shape, items, log);
-            Finish::Outcomes(done, outcomes)
-        }
+        } => Finish::Outcomes(
+            done,
+            create(
+                state,
+                now,
+                (&*flow_type, &*initial, run_at_ms, priority),
+                items,
+                log,
+            ),
+        ),
         Request::CreatePacked {
             data,
             flow_type,
@@ -306,25 +336,10 @@ pub(super) fn handle(
                 run_at_ms,
                 priority,
             );
-            let outcomes = create_packed(state, now, &data, shape, items, log);
-            Finish::Outcomes(done, outcomes)
+            Finish::Outcomes(done, create_packed(state, now, &data, shape, items, log))
         }
-        request @ Request::Claim { .. } => claim(state, now, request, log)?,
-        Request::ClaimPacked {
-            request,
-            limit,
-            partitions,
-            credits,
-            done,
-        } => {
-            let claimed = state.claim_packed(
-                now,
-                &request,
-                (limit, credits.as_deref()),
-                partitions.as_deref(),
-                log,
-            );
-            Finish::ClaimPacked(done, claimed)
+        request @ (Request::Claim { .. } | Request::ClaimPacked { .. }) => {
+            claim(state, now, request, log)?
         }
         Request::Peek {
             request,
@@ -362,6 +377,7 @@ pub(super) fn handle(
         | Request::CreateBatch { .. }
         | Request::FlowBatch { .. }
         | Request::GetEncoded { .. }
+        | Request::HistoryEncoded { .. }
         | Request::QueryEncoded { .. }
         | Request::Limit(_)) => {
             return handle_extended(state, now, request, (log, renew));

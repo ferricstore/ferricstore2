@@ -3,9 +3,12 @@
 
 use wf_application::authorization::keys;
 use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::fql::{Mode, Source};
-use wf_application::commands::flow::{self, EncodedGetReply, EncodedQueryReply, FlowCommand, Term};
+use wf_application::commands::flow::{
+    self, EncodedGetReply, EncodedHistoryReply, EncodedQueryReply, FlowCommand, Term,
+};
 use wf_application::commands::queue::Reply;
 
 use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
@@ -13,12 +16,19 @@ use crate::request;
 
 use super::super::connection::ReplyTo;
 use super::super::dispatch::{Context, Negotiated, refuse};
-use super::{failed, send, send_encoded_get, send_encoded_query};
+use super::{failed, send, send_encoded_get, send_encoded_history, send_encoded_query};
 
 /// Whether `header` is a plain typed-map `FLOW.GET` eligible for pipelined
 /// wakeup coalescing.
 pub(in super::super) fn is_coalesceable_get(header: &Header) -> bool {
     header.opcode == Opcode::Flow("FLOW.GET").code()
+        && header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS | FLAG_CUSTOM_PAYLOAD) == 0
+}
+
+/// Whether `header` is a plain typed-map `FLOW.HISTORY` eligible for pipelined
+/// wakeup coalescing via `history_encoded_batch`.
+pub(in super::super) fn is_coalesceable_history(header: &Header) -> bool {
+    header.opcode == Opcode::Flow("FLOW.HISTORY").code()
         && header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS | FLAG_CUSTOM_PAYLOAD) == 0
 }
 
@@ -30,13 +40,18 @@ pub(in super::super) fn is_coalesceable_query(header: &Header) -> bool {
 }
 
 /// Returns the Flow command name if `header` is a plain typed-map Flow frame
-/// (other than `FLOW.GET` / `FLOW.QUERY`) eligible for coalesced `execute_batch`.
+/// (other than `FLOW.GET` / `FLOW.HISTORY` / `FLOW.QUERY`) eligible for
+/// coalesced `execute_batch`.
 pub(in super::super) fn coalesceable_flow_name(header: &Header) -> Option<&'static str> {
     if header.flags & (FLAG_COMPRESSED | FLAG_MORE_CHUNKS | FLAG_CUSTOM_PAYLOAD) != 0 {
         return None;
     }
     match Opcode::from_code(header.opcode) {
-        Some(Opcode::Flow(name)) if name != "FLOW.GET" && name != "FLOW.QUERY" => Some(name),
+        Some(Opcode::Flow(name))
+            if name != "FLOW.GET" && name != "FLOW.HISTORY" && name != "FLOW.QUERY" =>
+        {
+            Some(name)
+        }
         _ => None,
     }
 }
@@ -72,6 +87,37 @@ pub(in super::super) fn try_prepare_fast_get(
         Err(error) => failed(reply, &error),
     });
     Ok((get, done))
+}
+
+/// Prepares one fast-path `FLOW.HISTORY` for wakeup-coalesced batch dispatch;
+/// returns `Err(reply)` without side effects if ACL checks or fast decoding
+/// fall back to the single-frame path.
+pub(in super::super) fn try_prepare_fast_history(
+    context: &Context,
+    body: &[u8],
+    reply: ReplyTo,
+) -> Result<(HistoryQuery, EncodedHistoryReply), ReplyTo> {
+    if context.check("FLOW.HISTORY").is_err() {
+        return Err(reply);
+    }
+    let Some(command) = request::fast_flow_command("FLOW.HISTORY", body, context.info.client_clock)
+    else {
+        return Err(reply);
+    };
+    if context
+        .check_keys_visit("FLOW.HISTORY", |emit| keys::visit_flow(&command, emit))
+        .is_err()
+    {
+        return Err(reply);
+    }
+    let FlowCommand::History(query) = command else {
+        return Err(reply);
+    };
+    let done: EncodedHistoryReply = Box::new(move |result| match result {
+        Ok(encoded) => send_encoded_history(reply, &encoded),
+        Err(error) => failed(reply, &error),
+    });
+    Ok((query, done))
 }
 
 /// Prepares one fast-path `FLOW.QUERY` (`Mode::Execute`, `Source::Runs`) for

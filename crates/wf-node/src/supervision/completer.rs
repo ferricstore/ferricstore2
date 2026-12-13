@@ -182,6 +182,7 @@ pub(crate) enum Finish {
         Done<Option<Arc<[u8]>>>,
         Result<Option<Arc<[u8]>>, ServiceError>,
     ),
+    EncodedHistory(Done<Arc<[u8]>>, Result<Arc<[u8]>, ServiceError>),
     EncodedQuery(Done<EncodedQuery>, Result<EncodedQuery, ServiceError>),
     Boxed(Box<dyn FnOnce(Result<(), ServiceError>) + Send>),
 }
@@ -201,6 +202,7 @@ impl Finish {
             }
             Self::Flow(done, result) => done(durable.and(result)),
             Self::EncodedGet(done, result) => done(durable.and(result)),
+            Self::EncodedHistory(done, result) => done(durable.and(result)),
             Self::EncodedQuery(done, result) => done(durable.and(result)),
             Self::Boxed(done) => done(durable),
         }

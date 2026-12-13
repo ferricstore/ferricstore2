@@ -7,10 +7,11 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use wf_application::authorization::{AccessService, Session};
 use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::eval::EncodedQuery;
 use wf_application::commands::flow::{
-    EncodedGetReply, EncodedQueryReply, FlowCommand, FlowService, Term,
+    EncodedGetReply, EncodedHistoryReply, EncodedQueryReply, FlowCommand, FlowService, Term,
 };
 use wf_application::commands::queue::{
     Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
@@ -32,6 +33,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct Counters {
     get_batches: AtomicUsize,
     get_items: AtomicUsize,
+    history_batches: AtomicUsize,
+    history_items: AtomicUsize,
     query_batches: AtomicUsize,
     query_items: AtomicUsize,
     flow_batches: AtomicUsize,
@@ -78,6 +81,16 @@ impl FlowService for CountingService {
             .fetch_add(gets.len(), Ordering::Relaxed);
         for (_, reply) in gets {
             reply(Ok(None));
+        }
+    }
+
+    fn history_encoded_batch(&self, histories: Vec<(HistoryQuery, EncodedHistoryReply)>) {
+        self.counts.history_batches.fetch_add(1, Ordering::Relaxed);
+        self.counts
+            .history_items
+            .fetch_add(histories.len(), Ordering::Relaxed);
+        for (_, reply) in histories {
+            reply(Ok(Arc::from([5_u8, 0, 0, 0, 0].as_slice())));
         }
     }
 
@@ -282,6 +295,53 @@ fn pipeline_flow_queries_route_through_query_encoded_batch() -> TestResult {
             .map_err(|_| "connection did not exit")??;
         assert_eq!(counts.query_batches.load(Ordering::Relaxed), 1);
         assert_eq!(counts.query_items.load(Ordering::Relaxed), 3);
+        Ok(())
+    })
+}
+
+#[test]
+fn pipelined_and_pipeline_flow_histories_coalesce_into_history_encoded_batch() -> TestResult {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let counts = Arc::new(Counters::default());
+        let (mut client, server) = duplex(64 * 1024);
+        let conn = tokio::spawn(run_stream(server, make_context(Arc::clone(&counts)), None));
+
+        let mut burst = Vec::new();
+        for i in 1_u64..=3 {
+            let body = encode_map(vec![("id", Value::Bin(format!("h{i}").into_bytes()))])?;
+            push_frame(&mut burst, Opcode::Flow("FLOW.HISTORY"), i, &body)?;
+        }
+        let hist_item = |req_id: i64| -> Value {
+            let inner = Value::Map(vec![(b"id".to_vec(), Value::Bin(b"h-pipe".to_vec()))]);
+            Value::Map(vec![
+                (b"lane_id".to_vec(), Value::Int(0)),
+                (
+                    b"opcode".to_vec(),
+                    Value::Int(i64::from(Opcode::Flow("FLOW.HISTORY").code())),
+                ),
+                (b"request_id".to_vec(), Value::Int(req_id)),
+                (b"body".to_vec(), inner),
+            ])
+        };
+        let pipe_body = encode_map(vec![
+            ("commands", Value::Arr(vec![hist_item(10), hist_item(11)])),
+            ("result_format", Value::Bin(b"pairs".to_vec())),
+        ])?;
+        push_frame(&mut burst, Opcode::Pipeline, 4, &pipe_body)?;
+        client.write_all(&burst).await?;
+        for expected_id in 1_u64..=4 {
+            let (got_id, _) = read_reply(&mut client).await?;
+            assert_eq!(got_id, expected_id);
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), conn)
+            .await
+            .map_err(|_| "connection did not exit")??;
+        assert_eq!(counts.history_batches.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.history_items.load(Ordering::Relaxed), 5);
         Ok(())
     })
 }

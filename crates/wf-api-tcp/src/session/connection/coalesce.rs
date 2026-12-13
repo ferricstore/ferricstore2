@@ -1,17 +1,16 @@
 //! Coalesced dispatch of consecutive buffered pipelined frames (`CreateMany`,
 //! `CompleteMany`, `CompleteAndClaim`, compact `MutateMany`, plain `FLOW.GET`,
-//! plain `FLOW.QUERY`, and plain typed-map `Flow` commands) so each touched
-//! shard locks its inbox and unparks once per buffered burst.
+//! plain `FLOW.HISTORY`, plain `FLOW.QUERY`, and plain typed-map `Flow`
+//! commands) so each touched shard locks its inbox and unparks once per burst.
 
+mod reads;
 #[cfg(test)]
 mod tests;
 
 use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
-use wf_application::commands::flow::get::GetFlow;
-use wf_application::commands::flow::query::Query;
-use wf_application::commands::flow::{EncodedGetReply, EncodedQueryReply, FlowCommand, Term};
+use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{BatchOp, Reply};
 
 use crate::frame::Header;
@@ -20,10 +19,7 @@ use super::super::budget::ConnBudget;
 use super::super::dispatch::{self, Context, Negotiated};
 use super::super::generic;
 use super::reader::{BodyRef, FrameBuf};
-use super::{
-    MAX_COALESCED_FLOWS, MAX_COALESCED_FRAMES, MAX_COALESCED_GETS, Orders, Outgoing, ReplyTo,
-    dispatch_frame, session_allows,
-};
+use super::{MAX_COALESCED_FLOWS, MAX_COALESCED_FRAMES, Orders, Outgoing, ReplyTo, session_allows};
 
 type Frame = (Header, BodyRef, ReplyTo);
 type Pipe<'a> = (
@@ -59,11 +55,15 @@ pub(super) fn try_dispatch_coalesced(
         return None;
     }
     if generic::is_coalesceable_get(&first.0) && generic::is_coalesceable_get(&next) {
-        dispatch_coalesced_gets(context, negotiated, frames, pipe, first);
+        reads::dispatch_coalesced_gets(context, negotiated, frames, pipe, first);
+        return None;
+    }
+    if generic::is_coalesceable_history(&first.0) && generic::is_coalesceable_history(&next) {
+        reads::dispatch_coalesced_histories(context, negotiated, frames, pipe, first);
         return None;
     }
     if generic::is_coalesceable_query(&first.0) && generic::is_coalesceable_query(&next) {
-        dispatch_coalesced_queries(context, negotiated, frames, pipe, first);
+        reads::dispatch_coalesced_queries(context, negotiated, frames, pipe, first);
         return None;
     }
     if let (Some(name), Some(_)) = (
@@ -132,167 +132,6 @@ fn dispatch_coalesced_burst(
     }
     if !ops.is_empty() {
         context.service.dispatch_batch(ops);
-    }
-}
-
-/// Coalesces consecutive buffered plain `FLOW.GET` frames into one
-/// `get_encoded_batch` call so each touched shard wakes once across the burst.
-fn dispatch_coalesced_gets(
-    context: &mut Context,
-    negotiated: &mut Negotiated,
-    frames: &mut FrameBuf,
-    (budget, outgoing, orders): Pipe<'_>,
-    first: Frame,
-) {
-    let (header, body_ref, reply) = first;
-    let first_item = match generic::try_prepare_fast_get(
-        context,
-        *negotiated,
-        frames.body_slice(&body_ref),
-        reply,
-    ) {
-        Ok(item) => {
-            frames.release_body(body_ref);
-            item
-        }
-        Err(reply) => {
-            let _ = dispatch_frame(
-                context,
-                negotiated,
-                frames,
-                (outgoing, budget),
-                (&header, body_ref, reply),
-            );
-            return;
-        }
-    };
-    let mut batch: Vec<(GetFlow, EncodedGetReply)> = Vec::with_capacity(MAX_COALESCED_GETS);
-    batch.push(first_item);
-    while batch.len() < MAX_COALESCED_GETS && !budget.is_closing() {
-        let Some(Ok((next_header, length))) = frames.peek_complete_buffered() else {
-            break;
-        };
-        if !generic::is_coalesceable_get(&next_header) || !session_allows(context, length) {
-            break;
-        }
-        let Some(permits) = budget.try_admit(length) else {
-            break;
-        };
-        let next_body = frames.take_complete_buffered(length);
-        let next_reply = ReplyTo {
-            outgoing: outgoing.clone(),
-            header: next_header,
-            order: orders.next(next_header.lane),
-            permits,
-        };
-        match generic::try_prepare_fast_get(
-            context,
-            *negotiated,
-            frames.body_slice(&next_body),
-            next_reply,
-        ) {
-            Ok(item) => {
-                frames.release_body(next_body);
-                batch.push(item);
-            }
-            Err(next_reply) => {
-                context
-                    .service
-                    .get_encoded_batch(std::mem::take(&mut batch));
-                let _ = dispatch_frame(
-                    context,
-                    negotiated,
-                    frames,
-                    (outgoing, budget),
-                    (&next_header, next_body, next_reply),
-                );
-                return;
-            }
-        }
-    }
-    if !batch.is_empty() {
-        context.service.get_encoded_batch(batch);
-    }
-}
-
-/// Coalesces consecutive buffered plain `FLOW.QUERY` frames into one
-/// `query_encoded_batch` call so each touched shard wakes once across the burst.
-fn dispatch_coalesced_queries(
-    context: &mut Context,
-    negotiated: &mut Negotiated,
-    frames: &mut FrameBuf,
-    (budget, outgoing, orders): Pipe<'_>,
-    first: Frame,
-) {
-    let (header, body_ref, reply) = first;
-    let first_item = match generic::try_prepare_fast_query(
-        context,
-        *negotiated,
-        frames.body_slice(&body_ref),
-        reply,
-    ) {
-        Ok(item) => {
-            frames.release_body(body_ref);
-            item
-        }
-        Err(reply) => {
-            let _ = dispatch_frame(
-                context,
-                negotiated,
-                frames,
-                (outgoing, budget),
-                (&header, body_ref, reply),
-            );
-            return;
-        }
-    };
-    let mut batch: Vec<(Box<Query>, bool, EncodedQueryReply)> =
-        Vec::with_capacity(MAX_COALESCED_GETS);
-    batch.push(first_item);
-    while batch.len() < MAX_COALESCED_GETS && !budget.is_closing() {
-        let Some(Ok((next_header, length))) = frames.peek_complete_buffered() else {
-            break;
-        };
-        if !generic::is_coalesceable_query(&next_header) || !session_allows(context, length) {
-            break;
-        }
-        let Some(permits) = budget.try_admit(length) else {
-            break;
-        };
-        let next_body = frames.take_complete_buffered(length);
-        let next_reply = ReplyTo {
-            outgoing: outgoing.clone(),
-            header: next_header,
-            order: orders.next(next_header.lane),
-            permits,
-        };
-        match generic::try_prepare_fast_query(
-            context,
-            *negotiated,
-            frames.body_slice(&next_body),
-            next_reply,
-        ) {
-            Ok(item) => {
-                frames.release_body(next_body);
-                batch.push(item);
-            }
-            Err(next_reply) => {
-                context
-                    .service
-                    .query_encoded_batch(std::mem::take(&mut batch));
-                let _ = dispatch_frame(
-                    context,
-                    negotiated,
-                    frames,
-                    (outgoing, budget),
-                    (&next_header, next_body, next_reply),
-                );
-                return;
-            }
-        }
-    }
-    if !batch.is_empty() {
-        context.service.query_encoded_batch(batch);
     }
 }
 

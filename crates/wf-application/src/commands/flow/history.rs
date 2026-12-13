@@ -6,8 +6,12 @@
 //! in Elixir's history streams, with an empty string for nil. Event ids are
 //! `<at>-<version>`.
 
+mod encode;
+#[cfg(test)]
+mod encode_tests;
 mod query;
 
+pub use encode::{EncodedValuePair, encode_history_into, encode_value_pair_into};
 pub use query::{HistoryQuery, parse};
 
 use wf_domain::history::{EventKind, RetryHistory};
@@ -78,7 +82,7 @@ pub struct HistoryEvent {
 }
 
 /// Names of [`HistoryEvent::extras`], in order.
-const EXTRAS: [&str; 6] = [
+pub(super) const EXTRAS: [&str; 6] = [
     "value_refs",
     "attributes",
     "state_meta",

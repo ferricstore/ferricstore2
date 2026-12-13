@@ -2,17 +2,22 @@
 //! the leader's, or a follower's once it applied what the leader had
 //! committed when the read arrived (ADR-018).
 
+mod encoded;
+
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wf_application::commands::flow::get::GetFlow;
-use wf_application::commands::flow::query::{self, Query};
-use wf_application::commands::flow::{EncodedGetReply, EncodedQueryReply, FlowCommand, Term};
-use wf_application::commands::queue::{Partition, Reply};
+use wf_application::commands::flow::query;
+use wf_application::commands::flow::{FlowCommand, Term};
+use wf_application::commands::queue::Reply;
 
 use crate::supervision::shard::Request;
 
-use super::admission::Class;
+pub(super) use encoded::{
+    get_encoded, get_encoded_batch, history_encoded, history_encoded_batch, query_encoded,
+    query_encoded_batch,
+};
+
 use super::router::{Router, WakeMask};
 use super::{flow, governance, info, policy};
 
@@ -238,135 +243,4 @@ impl ShardBuckets {
             }
         }
     }
-}
-
-/// Answers `FLOW.GET` directly as FSNP typed-map wire bytes without
-/// constructing an intermediate `Term::Map` (Wave 10C).
-pub(super) fn get_encoded(router: &Router, get: GetFlow, reply: EncodedGetReply) {
-    let mut wakes = WakeMask::default();
-    enqueue_get_encoded(router, get, reply, &mut wakes);
-    router.flush_wakes(&mut wakes);
-}
-
-/// Answers a pipelined burst of `FLOW.GET`s directly as FSNP typed-map wire
-/// bytes, bucketing all same-shard reads under one `ShardInbox` lock per shard
-/// and waking each touched shard once across the burst.
-pub(super) fn get_encoded_batch(router: &Router, gets: Vec<(GetFlow, EncodedGetReply)>) {
-    let mut wakes = WakeMask::default();
-    if gets.len() <= 1 {
-        for (get, reply) in gets {
-            enqueue_get_encoded(router, get, reply, &mut wakes);
-        }
-        router.flush_wakes(&mut wakes);
-        return;
-    }
-    let mut buckets = ShardBuckets::new(router.shards.len());
-    for (get, reply) in gets {
-        let partition = Partition::for_new_flow(&get.id, get.partition_key.as_deref());
-        let index = router.route(&partition);
-        if let Err(error) =
-            router.admit_shard_with_pending(index, buckets.pending_weight(index), Class::Other)
-        {
-            reply(Err(error));
-            continue;
-        }
-        buckets.push(
-            index,
-            Request::GetEncoded {
-                id: get.id,
-                include: get.include,
-                partition,
-                done: reply,
-            },
-        );
-    }
-    buckets.flush(router, &mut wakes);
-    router.flush_wakes(&mut wakes);
-}
-
-fn enqueue_get_encoded(
-    router: &Router,
-    get: GetFlow,
-    reply: EncodedGetReply,
-    wakes: &mut WakeMask,
-) {
-    let partition = Partition::for_new_flow(&get.id, get.partition_key.as_deref());
-    let index = router.route(&partition);
-    if let Err(error) = router.admit([index], Class::Other) {
-        return reply(Err(error));
-    }
-    router.send_deferred(
-        index,
-        Request::GetEncoded {
-            id: get.id,
-            include: get.include,
-            partition,
-            done: reply,
-        },
-        wakes,
-    );
-}
-
-/// Answers `FLOW.QUERY` directly as compact `0xA0` or FSNP typed-map wire
-/// bytes without constructing intermediate `Term`s (Wave 10F).
-pub(super) fn query_encoded(
-    router: &Router,
-    query: Box<Query>,
-    compact: bool,
-    reply: EncodedQueryReply,
-) {
-    let partition =
-        Partition::for_new_flow(query.run_id().unwrap_or_default(), query.partition_key());
-    let index = router.route(&partition);
-    if let Err(error) = router.admit([index], Class::Other) {
-        return reply(Err(error));
-    }
-    router.send(
-        index,
-        Request::QueryEncoded {
-            query,
-            partition,
-            compact,
-            done: reply,
-        },
-    );
-}
-
-/// Answers a pipelined burst of `FLOW.QUERY`s directly as wire bytes,
-/// bucketing same-shard queries under one `ShardInbox` lock per shard and
-/// waking each touched shard once across the burst.
-pub(super) fn query_encoded_batch(
-    router: &Router,
-    queries: Vec<(Box<Query>, bool, EncodedQueryReply)>,
-) {
-    if queries.len() <= 1 {
-        for (query, compact, reply) in queries {
-            query_encoded(router, query, compact, reply);
-        }
-        return;
-    }
-    let mut wakes = WakeMask::default();
-    let mut buckets = ShardBuckets::new(router.shards.len());
-    for (query, compact, reply) in queries {
-        let partition =
-            Partition::for_new_flow(query.run_id().unwrap_or_default(), query.partition_key());
-        let index = router.route(&partition);
-        if let Err(error) =
-            router.admit_shard_with_pending(index, buckets.pending_weight(index), Class::Other)
-        {
-            reply(Err(error));
-            continue;
-        }
-        buckets.push(
-            index,
-            Request::QueryEncoded {
-                query,
-                partition,
-                compact,
-                done: reply,
-            },
-        );
-    }
-    buckets.flush(router, &mut wakes);
-    router.flush_wakes(&mut wakes);
 }

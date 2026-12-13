@@ -157,6 +157,20 @@ pub fn parse(args: &Term) -> Result<HistoryQuery, FlowError> {
 }
 
 impl HistoryQuery {
+    /// Whether no event/time/version/kind/worker filter is active, allowing
+    /// callers to decode only the newest `count` events directly.
+    #[must_use]
+    pub const fn is_unfiltered(&self) -> bool {
+        self.from_event.is_none()
+            && self.to_event.is_none()
+            && self.from_ms.is_none()
+            && self.to_ms.is_none()
+            && self.from_version.is_none()
+            && self.to_version.is_none()
+            && self.event.is_none()
+            && self.worker.is_none()
+    }
+
     fn matches(&self, event: &HistoryEvent) -> bool {
         let key = (event.at, event.version);
         self.from_event.is_none_or(|from| key >= from)

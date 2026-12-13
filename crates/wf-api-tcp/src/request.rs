@@ -16,6 +16,7 @@ mod typed;
 mod typed_fast;
 mod typed_fast_claim;
 mod typed_fast_get;
+mod typed_fast_history;
 mod typed_fast_mutate;
 mod typed_fast_orch;
 mod typed_fast_query;

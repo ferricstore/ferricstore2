@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::keys;
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::schedule::Command as ScheduleCommand;
 use wf_application::commands::flow::value;
 use wf_application::commands::flow::{
-    EncodedGetReply, EncodedQueryReply, FlowCommand, FlowService, Term,
+    EncodedGetReply, EncodedHistoryReply, EncodedQueryReply, FlowCommand, FlowService, Term,
 };
 use wf_application::commands::queue::{Partition, Reply, ServiceError};
 
@@ -78,88 +79,61 @@ impl FlowService for QueueNode {
     }
 
     fn get_encoded(&self, get: GetFlow, reply: EncodedGetReply) {
-        let Some(router) = self.router.as_ref() else {
-            return reply(Err(ServiceError::Unavailable));
-        };
-        if router.reader.get().is_none() {
-            return match router.serving() {
-                Ok(()) => reads::get_encoded(router, get, reply),
-                Err(error) => reply(Err(error)),
-            };
-        }
-        let reading = Arc::clone(router);
-        router.when_readable(Box::new(move |readable| match readable {
-            Ok(()) => reads::get_encoded(&reading, get, reply),
-            Err(error) => reply(Err(error)),
-        }));
+        self.with_readable(
+            (get, reply),
+            |router, (get, reply)| reads::get_encoded(router, get, reply),
+            |(_, reply), err| reply(Err(err)),
+        );
     }
 
     fn get_encoded_batch(&self, gets: Vec<(GetFlow, EncodedGetReply)>) {
         if gets.is_empty() {
             return;
         }
-        let Some(router) = self.router.as_ref() else {
-            return fail_gets(gets, &ServiceError::Unavailable);
-        };
-        if router.reader.get().is_none() {
-            return match router.serving() {
-                Ok(()) => reads::get_encoded_batch(router, gets),
-                Err(error) => fail_gets(gets, &error),
-            };
+        self.with_readable(gets, reads::get_encoded_batch, |gets, err| {
+            fail_pairs(gets, &err);
+        });
+    }
+
+    fn history_encoded(&self, query: HistoryQuery, reply: EncodedHistoryReply) {
+        self.with_readable(
+            (query, reply),
+            |router, (query, reply)| reads::history_encoded(router, query, reply),
+            |(_, reply), err| reply(Err(err)),
+        );
+    }
+
+    fn history_encoded_batch(&self, histories: Vec<(HistoryQuery, EncodedHistoryReply)>) {
+        if histories.is_empty() {
+            return;
         }
-        let reading = Arc::clone(router);
-        router.when_readable(Box::new(move |readable| match readable {
-            Ok(()) => reads::get_encoded_batch(&reading, gets),
-            Err(error) => fail_gets(gets, &error),
-        }));
+        self.with_readable(histories, reads::history_encoded_batch, |histories, err| {
+            fail_pairs(histories, &err);
+        });
     }
 
     fn query_encoded(&self, query: Box<Query>, compact: bool, reply: EncodedQueryReply) {
-        let Some(router) = self.router.as_ref() else {
-            return reply(Err(ServiceError::Unavailable));
-        };
-        if router.reader.get().is_none() {
-            return match router.serving() {
-                Ok(()) => reads::query_encoded(router, query, compact, reply),
-                Err(error) => reply(Err(error)),
-            };
-        }
-        let reading = Arc::clone(router);
-        router.when_readable(Box::new(move |readable| match readable {
-            Ok(()) => reads::query_encoded(&reading, query, compact, reply),
-            Err(error) => reply(Err(error)),
-        }));
+        self.with_readable(
+            (query, compact, reply),
+            |router, (query, compact, reply)| reads::query_encoded(router, query, compact, reply),
+            |(_, _, reply), err| reply(Err(err)),
+        );
     }
 
     fn query_encoded_batch(&self, queries: Vec<(Box<Query>, bool, EncodedQueryReply)>) {
         if queries.is_empty() {
             return;
         }
-        let Some(router) = self.router.as_ref() else {
-            return fail_queries(queries, &ServiceError::Unavailable);
-        };
-        if router.reader.get().is_none() {
-            return match router.serving() {
-                Ok(()) => reads::query_encoded_batch(router, queries),
-                Err(error) => fail_queries(queries, &error),
-            };
-        }
-        let reading = Arc::clone(router);
-        router.when_readable(Box::new(move |readable| match readable {
-            Ok(()) => reads::query_encoded_batch(&reading, queries),
-            Err(error) => fail_queries(queries, &error),
-        }));
+        self.with_readable(queries, reads::query_encoded_batch, |queries, err| {
+            for (_, _, reply) in queries {
+                reply(Err(err.clone()));
+            }
+        });
     }
 }
 
-fn fail_gets(gets: Vec<(GetFlow, EncodedGetReply)>, error: &ServiceError) {
-    for (_, reply) in gets {
-        reply(Err(error.clone()));
-    }
-}
-
-fn fail_queries(queries: Vec<(Box<Query>, bool, EncodedQueryReply)>, error: &ServiceError) {
-    for (_, _, reply) in queries {
+fn fail_pairs<T, R>(items: Vec<(T, Reply<R>)>, error: &ServiceError) {
+    for (_, reply) in items {
         reply(Err(error.clone()));
     }
 }
@@ -175,6 +149,28 @@ fn flush_buckets(
 }
 
 impl QueueNode {
+    fn with_readable<T: Send + 'static>(
+        &self,
+        item: T,
+        run: impl FnOnce(&Router, T) + Send + 'static,
+        fail: impl FnOnce(T, ServiceError) + Send + 'static,
+    ) {
+        let Some(router) = self.router.as_ref() else {
+            return fail(item, ServiceError::Unavailable);
+        };
+        if router.reader.get().is_none() {
+            return match router.serving() {
+                Ok(()) => run(router, item),
+                Err(error) => fail(item, error),
+            };
+        }
+        let reading = Arc::clone(router);
+        router.when_readable(Box::new(move |readable| match readable {
+            Ok(()) => run(&reading, item),
+            Err(error) => fail(item, error),
+        }));
+    }
+
     fn dispatch_one(
         &self,
         router: &Arc<Router>,

@@ -15,6 +15,7 @@ use wf_application::commands::flow::{FlowCommand, MAX_FLOW_ID_BYTES, fork, sched
 use crate::codec::Reader;
 
 use super::typed_fast_get::fast_get;
+use super::typed_fast_history::fast_history;
 use super::typed_fast_mutate::{
     MutateKind, fast_mutate, fast_value_put, read_bin_strict, read_bool_strict, read_now_ms,
     read_pos_u64_exact, read_priority_strict, read_u64_exact,
@@ -207,6 +208,7 @@ pub(crate) fn fast_flow_command(
     match name {
         "FLOW.CREATE" => fast_create(body, client_clock),
         "FLOW.GET" => fast_get(body),
+        "FLOW.HISTORY" => fast_history(body),
         "FLOW.QUERY" => fast_query(body),
         "FLOW.COMPLETE" => fast_mutate(MutateKind::Complete, body, client_clock),
         "FLOW.TRANSITION" => fast_mutate(MutateKind::Transition, body, client_clock),

@@ -24,6 +24,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed, limit};
+use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::flow::policy::Installed;
 use wf_application::commands::flow::query::Query;
@@ -289,6 +290,12 @@ pub(crate) enum Request {
         include: Include,
         partition: Partition,
         done: Done<Option<Arc<[u8]>>>,
+    },
+    /// Zero-`Term` `FLOW.HISTORY` returning pre-encoded FSNP typed-list bytes (Wave 11F).
+    HistoryEncoded {
+        query: Box<HistoryQuery>,
+        partition: Partition,
+        done: Done<Arc<[u8]>>,
     },
     /// Zero-`Term` `FLOW.QUERY` returning compact `0xA0` or typed wire bytes (Wave 10F).
     QueryEncoded {

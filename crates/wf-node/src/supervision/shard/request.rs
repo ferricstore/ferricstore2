@@ -55,6 +55,7 @@ impl Request {
             | Self::GovernanceList { .. }
             | Self::ValueRead { .. }
             | Self::GetEncoded { .. }
+            | Self::HistoryEncoded { .. }
             | Self::QueryEncoded { .. } => true,
             _ => false,
         }
@@ -79,6 +80,7 @@ impl Request {
                 LimitOp::ReleaseBatch { done, .. } => done(Err(error)),
             },
             Self::GetEncoded { done, .. } => done(Err(error)),
+            Self::HistoryEncoded { done, .. } => done(Err(error)),
             Self::QueryEncoded { done, .. } => done(Err(error)),
             Self::FlowBatch { done, .. }
             | Self::CreateBatch { done, .. }

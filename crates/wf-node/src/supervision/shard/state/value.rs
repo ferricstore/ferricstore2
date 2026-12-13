@@ -25,7 +25,9 @@ pub(super) use attached::{attach, requested_refs};
 pub(crate) use held::Held;
 pub(super) use held::check_slot;
 pub(super) use payload_ref::payload_ref_of;
-pub(super) use versions::{ValueCache, version_bytes, with_values};
+pub(super) use versions::{
+    EncodedValueCache, ValueCache, hydrate_encoded_values, version_bytes, with_values,
+};
 
 use super::super::command::Logged;
 use super::catalog::catalog_remove_in;

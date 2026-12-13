@@ -277,6 +277,8 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
 
 /// Reply callback for zero-`Term` encoded `FLOW.GET` wire bytes.
 pub type EncodedGetReply = Reply<Option<std::sync::Arc<[u8]>>>;
+/// Reply callback for zero-`Term` encoded `FLOW.HISTORY` wire bytes.
+pub type EncodedHistoryReply = Reply<std::sync::Arc<[u8]>>;
 /// Reply callback for zero-`Term` encoded `FLOW.QUERY` wire bytes.
 pub type EncodedQueryReply = Reply<query::eval::EncodedQuery>;
 
@@ -317,6 +319,30 @@ pub trait FlowService: Send + Sync {
     fn get_encoded_batch(&self, gets: Vec<(get::GetFlow, EncodedGetReply)>) {
         for (get, reply) in gets {
             self.get_encoded(get, reply);
+        }
+    }
+
+    /// Executes `FLOW.HISTORY` directly into FSNP typed-list wire bytes.
+    fn history_encoded(&self, query: history::HistoryQuery, reply: EncodedHistoryReply) {
+        self.execute(
+            FlowCommand::History(query),
+            Box::new(move |result| match result {
+                Ok(term) => {
+                    let mut out = Vec::with_capacity(term.encoded_len());
+                    match term.encode(&mut out) {
+                        Some(()) => reply(Ok(std::sync::Arc::from(out))),
+                        None => reply(Err(ServiceError::Unavailable)),
+                    }
+                }
+                Err(error) => reply(Err(error)),
+            }),
+        );
+    }
+
+    /// Executes a burst of `FLOW.HISTORY`s directly into wire bytes.
+    fn history_encoded_batch(&self, histories: Vec<(history::HistoryQuery, EncodedHistoryReply)>) {
+        for (query, reply) in histories {
+            self.history_encoded(query, reply);
         }
     }
 

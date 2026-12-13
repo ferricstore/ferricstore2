@@ -9,14 +9,17 @@
 //! commands into one `FlowService::execute_batch` wakeup burst, and encodes
 //! the reply directly into the frame buffer without wrapper `Term` nodes.
 
-use std::sync::{Arc, Mutex, PoisonError};
+mod pending;
+
+use std::sync::Arc;
 
 use wf_application::authorization::keys;
 use wf_application::commands::flow::get::GetFlow;
+use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::query::Query;
 use wf_application::commands::flow::query::fql::{Mode, Source};
 use wf_application::commands::flow::{
-    self, EncodedGetReply, EncodedQueryReply, FlowCommand, Term, claim,
+    self, EncodedGetReply, EncodedHistoryReply, EncodedQueryReply, FlowCommand, Term, claim,
 };
 use wf_application::commands::queue::{Reply, ServiceError};
 
@@ -30,12 +33,12 @@ use crate::response::{self, PipelineMeta, PipelineValue};
 use super::connection::ReplyTo;
 use super::dispatch::{Context, refuse, refuse_request};
 use super::generic;
-
-type Outcome = Result<PipelineValue, ServiceError>;
+use pending::{Outcome, Pending};
 
 struct PipelineBatches {
     flows: Vec<(FlowCommand, Reply<Term>)>,
     gets: Vec<(GetFlow, EncodedGetReply)>,
+    histories: Vec<(HistoryQuery, EncodedHistoryReply)>,
     queries: Vec<(Box<Query>, bool, EncodedQueryReply)>,
 }
 
@@ -44,6 +47,7 @@ impl PipelineBatches {
         Self {
             flows: Vec::with_capacity(cap),
             gets: Vec::new(),
+            histories: Vec::new(),
             queries: Vec::new(),
         }
     }
@@ -64,6 +68,14 @@ impl PipelineBatches {
         }
     }
 
+    fn flush_histories(&mut self, context: &Context) {
+        if !self.histories.is_empty() {
+            context
+                .service
+                .history_encoded_batch(std::mem::take(&mut self.histories));
+        }
+    }
+
     fn flush_queries(&mut self, context: &Context) {
         if !self.queries.is_empty() {
             context
@@ -74,6 +86,7 @@ impl PipelineBatches {
 
     fn flush_reads(&mut self, context: &Context) {
         self.flush_gets(context);
+        self.flush_histories(context);
         self.flush_queries(context);
     }
 
@@ -81,37 +94,6 @@ impl PipelineBatches {
         self.flush_flows(context);
         self.flush_reads(context);
     }
-}
-
-struct Pending {
-    outcomes: Vec<Option<Outcome>>,
-    remaining: usize,
-    reply: Option<ReplyTo>,
-    meta: Vec<PipelineMeta>,
-    /// Answer `[status, value]` pairs instead of maps (audit gap G59).
-    pairs: bool,
-}
-
-fn settle(pending: &Mutex<Pending>, position: usize, outcome: Outcome) {
-    let mut state = pending.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(slot) = state.outcomes.get_mut(position) {
-        *slot = Some(outcome);
-    }
-    state.remaining = state.remaining.saturating_sub(1);
-    if state.remaining > 0 {
-        return;
-    }
-    let Some(reply) = state.reply.take() else {
-        return;
-    };
-    let outcomes = std::mem::take(&mut state.outcomes);
-    let meta = std::mem::take(&mut state.meta);
-    let pairs = state.pairs;
-    drop(state);
-    let cap = response::pipeline_encoded_cap(&outcomes, pairs);
-    reply.send_with_cap(0, cap, |out| {
-        response::pipeline_outcomes_into(&meta, &outcomes, pairs, out)
-    });
 }
 
 /// `PING`'s reply: its `message`, or `PONG`, as Elixir's
@@ -211,9 +193,72 @@ fn coordinated(command: &BorrowedPipelineCommand<'_>) -> bool {
     }
 }
 
+fn dispatch_flow_item(
+    context: &Context,
+    pending: &Arc<Pending>,
+    batches: &mut PipelineBatches,
+    position: usize,
+    name: &str,
+    body: Option<&[u8]>,
+) {
+    match prepare_flow(context, name, body) {
+        Ok(FlowCommand::Get(get)) => {
+            // Flush pending writes/other Flow commands before queueing a
+            // get batch so `[FLOW.CREATE, FLOW.GET]` stays strictly FIFO.
+            batches.flush_flows(context);
+            let part = Arc::clone(pending);
+            batches.gets.push((
+                get,
+                Box::new(move |result| {
+                    let outcome = result.map(|encoded| match encoded {
+                        Some(bytes) => PipelineValue::Encoded(bytes),
+                        None => PipelineValue::Nil,
+                    });
+                    part.settle(position, outcome);
+                }),
+            ));
+        }
+        Ok(FlowCommand::History(query)) => {
+            batches.flush_flows(context);
+            let part = Arc::clone(pending);
+            batches.histories.push((
+                query,
+                Box::new(move |result| {
+                    part.settle(position, result.map(PipelineValue::Encoded));
+                }),
+            ));
+        }
+        Ok(FlowCommand::Query(query))
+            if query.mode == Mode::Execute && query.source == Source::Runs =>
+        {
+            batches.flush_flows(context);
+            let part = Arc::clone(pending);
+            batches.queries.push((
+                query,
+                false,
+                Box::new(move |result| {
+                    let outcome = result.map(|encoded| PipelineValue::Encoded(encoded.bytes));
+                    part.settle(position, outcome);
+                }),
+            ));
+        }
+        Ok(parsed) => {
+            batches.flush_reads(context);
+            let part = Arc::clone(pending);
+            batches.flows.push((
+                parsed,
+                Box::new(move |outcome| {
+                    part.settle(position, outcome.map(PipelineValue::Term));
+                }),
+            ));
+        }
+        Err(error) => pending.settle(position, Err(error)),
+    }
+}
+
 fn dispatch_item(
     context: &Context,
-    pending: &Arc<Mutex<Pending>>,
+    pending: &Arc<Pending>,
     batches: &mut PipelineBatches,
     position: usize,
     command: BorrowedPipelineCommand<'_>,
@@ -225,58 +270,15 @@ fn dispatch_item(
     };
     match opcode {
         Some(Opcode::Ping) => match context.check("PING") {
-            Ok(()) => settle(
-                pending,
+            Ok(()) => pending.settle(
                 position,
                 Ok(PipelineValue::Term(pong_borrowed(command.body))),
             ),
-            Err(refusal) => settle(pending, position, Err(refusal)),
+            Err(refusal) => pending.settle(position, Err(refusal)),
         },
-        Some(Opcode::Flow(name)) => match prepare_flow(context, name, command.body) {
-            Ok(FlowCommand::Get(get)) => {
-                // Flush pending writes/other Flow commands before queueing a
-                // get batch so `[FLOW.CREATE, FLOW.GET]` stays strictly FIFO.
-                batches.flush_flows(context);
-                let part = Arc::clone(pending);
-                batches.gets.push((
-                    get,
-                    Box::new(move |result| {
-                        let outcome = result.map(|encoded| match encoded {
-                            Some(bytes) => PipelineValue::Encoded(bytes),
-                            None => PipelineValue::Nil,
-                        });
-                        settle(&part, position, outcome);
-                    }),
-                ));
-            }
-            Ok(FlowCommand::Query(query))
-                if query.mode == Mode::Execute && query.source == Source::Runs =>
-            {
-                // Flush pending writes before queueing zero-`Term` queries so
-                // `[FLOW.CREATE, FLOW.QUERY]` stays strictly FIFO.
-                batches.flush_flows(context);
-                let part = Arc::clone(pending);
-                batches.queries.push((
-                    query,
-                    false,
-                    Box::new(move |result| {
-                        let outcome = result.map(|encoded| PipelineValue::Encoded(encoded.bytes));
-                        settle(&part, position, outcome);
-                    }),
-                ));
-            }
-            Ok(parsed) => {
-                batches.flush_reads(context);
-                let part = Arc::clone(pending);
-                batches.flows.push((
-                    parsed,
-                    Box::new(move |outcome| {
-                        settle(&part, position, outcome.map(PipelineValue::Term));
-                    }),
-                ));
-            }
-            Err(error) => settle(pending, position, Err(error)),
-        },
+        Some(Opcode::Flow(name)) => {
+            dispatch_flow_item(context, pending, batches, position, name, command.body);
+        }
         Some(op @ (Opcode::FlowClaimDue | Opcode::FlowReclaim)) => {
             batches.flush_all(context);
             let part = Arc::clone(pending);
@@ -284,7 +286,7 @@ fn dispatch_item(
                 context,
                 op,
                 command.body,
-                Box::new(move |outcome| settle(&part, position, outcome)),
+                Box::new(move |outcome| part.settle(position, outcome)),
             );
         }
         Some(Opcode::CommandExec) => {
@@ -296,11 +298,11 @@ fn dispatch_item(
                         context,
                         &raw,
                         Box::new(move |outcome| {
-                            settle(&part, position, outcome.map(PipelineValue::Term));
+                            part.settle(position, outcome.map(PipelineValue::Term));
                         }),
                     );
                 }
-                Err(error) => settle(pending, position, Err(error)),
+                Err(error) => pending.settle(position, Err(error)),
             }
         }
         _ => {
@@ -311,7 +313,7 @@ fn dispatch_item(
                     command.opcode
                 )),
             };
-            settle(pending, position, Err(error));
+            pending.settle(position, Err(error));
         }
     }
 }
@@ -358,13 +360,7 @@ pub(super) fn pipeline(context: &Context, flags: u8, body: &[u8], reply: ReplyTo
             })
             .collect()
     };
-    let pending = Arc::new(Mutex::new(Pending {
-        outcomes: (0..commands.len()).map(|_| None).collect(),
-        remaining: commands.len(),
-        reply: Some(reply),
-        meta,
-        pairs,
-    }));
+    let pending = Arc::new(Pending::new(commands.len(), reply, meta, pairs));
     let mut batches = PipelineBatches::with_capacity(commands.len());
     for (position, command) in commands.into_iter().enumerate() {
         dispatch_item(context, &pending, &mut batches, position, command);

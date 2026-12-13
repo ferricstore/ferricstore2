@@ -85,6 +85,29 @@ pub(in super::super) struct Outgoing {
     pub(super) held: Held,
 }
 
+#[cfg(test)]
+impl Outgoing {
+    pub(in super::super) fn frame_bytes(&self) -> &[u8] {
+        self.frame.as_slice()
+    }
+}
+#[cfg(test)]
+impl ReplyTo {
+    pub(in super::super) const fn for_test(
+        outgoing: UnboundedSender<Outgoing>,
+        header: Header,
+        order: u64,
+        permits: Permits,
+    ) -> Self {
+        Self {
+            outgoing,
+            header,
+            order,
+            permits,
+        }
+    }
+}
+
 /// Encodes and enqueues an unsolicited server-pushed frame on lane 0 with
 /// `request_id = 0` (ADR-037), respecting the connection's max response size
 /// and outbound budget (ADR-017). Returns `false` if the connection is closed

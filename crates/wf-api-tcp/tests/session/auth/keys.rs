@@ -24,6 +24,7 @@ const TRANSITION: u16 = 0x0205;
 const RETRY: u16 = 0x0206;
 const FAIL: u16 = 0x0207;
 const CANCEL: u16 = 0x0208;
+const HISTORY: u16 = 0x020A;
 const VALUE_PUT: u16 = 0x020B;
 const CREATE_MANY: u16 = 0x020F;
 const COMPLETE_MANY: u16 = 0x0210;
@@ -196,6 +197,16 @@ fn frames_read_in_one_burst_are_checked_one_by_one() -> TestResult {
     ];
     assert_eq!(
         burst(&mut client, &gets)?,
+        [0, STATUS_NOPERM, 0, STATUS_NOPERM]
+    );
+    let histories = [
+        (HISTORY, get("b1", "p:1")?),
+        (HISTORY, get("b2", "q:1")?),
+        (HISTORY, get("r1", "r:1")?),
+        (HISTORY, typed_body(&[("id", bin("p:b5"))])?),
+    ];
+    assert_eq!(
+        burst(&mut client, &histories)?,
         [0, STATUS_NOPERM, 0, STATUS_NOPERM]
     );
     // A write under a read-only pattern, between allowed writes.

@@ -13,6 +13,7 @@ pub(super) const NAMES: &[&str] = &[
     "FLOW.CLAIM_DUE",
     "FLOW.RECLAIM",
     "FLOW.GET",
+    "FLOW.HISTORY",
     "FLOW.CREATE",
     "FLOW.SIGNAL",
     "FLOW.EXTEND_LEASE",
@@ -59,6 +60,12 @@ pub(super) const BINS: &[&str] = &[
     "__bad_group",
     "tok",
     "w1",
+    "0-0",
+    "1000-1",
+    "01-1",
+    "1-02",
+    "1-",
+    "-1",
 ];
 
 pub(super) const INTS: &[i64] = &[
@@ -154,6 +161,17 @@ pub(super) const KEYS: &[&str] = &[
     "payload_max_bytes",
     "retention_ttl_ms",
     "value_max_bytes",
+    "count",
+    "from_event",
+    "to_event",
+    "from_ms",
+    "to_ms",
+    "from_version",
+    "to_version",
+    "rev",
+    "event",
+    "include_cold",
+    "consistent_projection",
 ];
 
 pub(super) const CHILD_KEYS: &[&str] = &[
@@ -214,6 +232,11 @@ pub(super) fn base(name: &str) -> Vec<(&'static str, Value)> {
             ("to_state", bin("s2")),
         ]),
         "FLOW.GET" => vec![("id", bin("id1")), ("partition_key", bin("p1"))],
+        "FLOW.HISTORY" => vec![
+            ("id", bin("id1")),
+            ("partition_key", bin("p1")),
+            ("count", Value::Int(10)),
+        ],
         "FLOW.CREATE" => vec![
             ("id", bin("id1")),
             ("type", bin("jobs")),

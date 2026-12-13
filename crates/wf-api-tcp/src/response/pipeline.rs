@@ -3,7 +3,7 @@
 //! request_id, status, value}` map straight into the output frame buffer without
 //! allocating wrapper `Term::Map` / `Term::List` nodes.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
@@ -148,13 +148,13 @@ fn encode_map_item(
 
 /// Estimates encoded reply size for a `PIPELINE` response.
 pub(crate) fn pipeline_encoded_cap(
-    outcomes: &[Option<Result<PipelineValue, ServiceError>>],
+    outcomes: &[OnceLock<Result<PipelineValue, ServiceError>>],
     pairs: bool,
 ) -> usize {
     let shell: usize = if pairs { 20 } else { 112 };
     let mut cap = 7_usize;
-    for outcome in outcomes {
-        let val_len = match outcome {
+    for slot in outcomes {
+        let val_len = match slot.get() {
             Some(Ok(value)) => value.encoded_len(),
             Some(Err(_)) | None => 64,
         };
@@ -168,7 +168,7 @@ pub(crate) fn pipeline_encoded_cap(
 /// may be empty.
 pub(crate) fn pipeline_outcomes_into(
     meta: &[PipelineMeta],
-    outcomes: &[Option<Result<PipelineValue, ServiceError>>],
+    outcomes: &[OnceLock<Result<PipelineValue, ServiceError>>],
     pairs: bool,
     out: &mut Vec<u8>,
 ) -> Result<(), ReplyTooLong> {
@@ -178,14 +178,14 @@ pub(crate) fn pipeline_outcomes_into(
     if pairs {
         put_len(outcomes.len(), out)?;
         for slot in outcomes {
-            let outcome = slot.as_ref().unwrap_or(&unavailable);
+            let outcome = slot.get().unwrap_or(&unavailable);
             encode_pair(outcome, out)?;
         }
         return Ok(());
     }
     put_len(meta.len(), out)?;
     for (&command, slot) in meta.iter().zip(outcomes) {
-        let outcome = slot.as_ref().unwrap_or(&unavailable);
+        let outcome = slot.get().unwrap_or(&unavailable);
         encode_map_item(command, outcome, out)?;
     }
     Ok(())
@@ -193,7 +193,7 @@ pub(crate) fn pipeline_outcomes_into(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use wf_application::commands::flow::{self, Term};
     use wf_application::commands::queue::ServiceError;
@@ -285,15 +285,22 @@ mod tests {
             Some(Ok(sample_map)),
             Some(Ok(Term::Nil)),
         ];
-        let outcomes = vec![
-            Some(Ok(PipelineValue::Term(Term::text("OK")))),
-            Some(Ok(PipelineValue::Term(Term::text("PONG")))),
-            Some(Err(ServiceError::BadRequest("bad".to_owned()))),
-            Some(Err(ServiceError::Busy)),
-            Some(Err(ServiceError::NoPerm("denied".to_owned()))),
-            Some(Ok(PipelineValue::Encoded(Arc::from(encoded_map)))),
-            Some(Ok(PipelineValue::Nil)),
-        ];
+        let outcomes: Vec<OnceLock<Result<PipelineValue, ServiceError>>> = [
+            Ok(PipelineValue::Term(Term::text("OK"))),
+            Ok(PipelineValue::Term(Term::text("PONG"))),
+            Err(ServiceError::BadRequest("bad".to_owned())),
+            Err(ServiceError::Busy),
+            Err(ServiceError::NoPerm("denied".to_owned())),
+            Ok(PipelineValue::Encoded(Arc::from(encoded_map))),
+            Ok(PipelineValue::Nil),
+        ]
+        .into_iter()
+        .map(|item| {
+            let cell = OnceLock::new();
+            let _set = cell.set(item);
+            cell
+        })
+        .collect();
 
         for pairs in [false, true] {
             let mut direct = Vec::new();

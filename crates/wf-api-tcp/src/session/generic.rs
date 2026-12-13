@@ -21,8 +21,9 @@ use super::dispatch::{Context, Negotiated, refuse};
 use super::mutate_many;
 
 pub(super) use prepare::{
-    coalesceable_flow_name, is_coalesceable_get, is_coalesceable_query, prepare_coalesceable_flow,
-    try_prepare_fast_get, try_prepare_fast_query,
+    coalesceable_flow_name, is_coalesceable_get, is_coalesceable_history, is_coalesceable_query,
+    prepare_coalesceable_flow, try_prepare_fast_get, try_prepare_fast_history,
+    try_prepare_fast_query,
 };
 
 /// Runs a typed-map `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`: claims returning job
@@ -180,6 +181,26 @@ fn send_encoded_query(reply: ReplyTo, encoded: &EncodedQuery, want_compact: bool
     });
 }
 
+fn send_encoded_history(reply: ReplyTo, bytes: &[u8]) {
+    let body_len = bytes.len().saturating_add(2);
+    if body_len <= INLINE_BODY_CAP {
+        reply.send_inline_body(0, body_len, |dst| {
+            if let Some(status) = dst.get_mut(..2) {
+                status.copy_from_slice(&response::STATUS_OK.to_be_bytes());
+            }
+            if let Some(payload) = dst.get_mut(2..) {
+                payload.copy_from_slice(bytes);
+            }
+        });
+        return;
+    }
+    reply.send_with_cap(0, body_len, |out| {
+        out.extend_from_slice(&response::STATUS_OK.to_be_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    });
+}
+
 fn send_encoded_get(reply: ReplyTo, encoded: Option<&[u8]>, compact: bool) {
     let Some(bytes) = encoded else {
         return reply.send(0, &[0, 0, 0]);
@@ -310,6 +331,15 @@ fn execute_with_codec(context: &Context, command: FlowCommand, codec: ReplyCodec
             get,
             Box::new(move |result| match result {
                 Ok(encoded) => send_encoded_get(reply, encoded.as_deref(), compact),
+                Err(error) => failed(reply, &error),
+            }),
+        );
+    }
+    if let FlowCommand::History(query) = command {
+        return context.service.history_encoded(
+            query,
+            Box::new(move |result| match result {
+                Ok(encoded) => send_encoded_history(reply, &encoded),
                 Err(error) => failed(reply, &error),
             }),
         );

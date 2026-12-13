@@ -2,6 +2,7 @@
 //! as history with `values: true` shows them.
 
 use std::borrow::Cow;
+use wf_application::commands::flow::history::{EncodedValuePair, encode_value_pair_into};
 use wf_application::commands::flow::record::{
     FlowMeta, RETAINED_ERROR, RETAINED_PAYLOAD, RETAINED_RESULT, Retained, hydrated, omitted,
 };
@@ -18,6 +19,11 @@ use super::super::Map;
 /// disk at most once.
 pub(in crate::supervision::shard::state) type ValueCache =
     Map<(u8, u64), Option<[(&'static str, Term); 2]>>;
+
+/// Per-`FLOW.HISTORY` cache of pre-encoded FSNP map-entry bytes keyed by
+/// `(kind, version)` for direct zero-`Term` history serialization.
+pub(in crate::supervision::shard::state) type EncodedValueCache =
+    Map<(u8, u64), Option<EncodedValuePair>>;
 
 /// The stored bytes of a payload, result or error version, current or kept
 /// (ADR-016 phase C), read from `store` when on disk (phase D).
@@ -111,4 +117,30 @@ pub(in crate::supervision::shard::state) fn with_values(
         }
     }
     Term::List(parts)
+}
+
+/// Resolves optional pre-encoded `[payload, result, error]` FSNP value pairs
+/// for one history event, caching encoded bytes per `(kind, version)`.
+pub(in crate::supervision::shard::state) fn hydrate_encoded_values(
+    (record, meta): (&WorkflowRecord, &FlowMeta),
+    store: &ColdStore,
+    (refs, max_bytes): ([Option<u64>; 3], u64),
+    cache: &mut EncodedValueCache,
+    out: &mut [Option<EncodedValuePair>; 3],
+) {
+    let kinds = [
+        ("payload", RETAINED_PAYLOAD),
+        ("result", RETAINED_RESULT),
+        ("error", RETAINED_ERROR),
+    ];
+    for (((name, kind), version), slot) in kinds.into_iter().zip(refs).zip(out.iter_mut()) {
+        let Some(v) = version else {
+            continue;
+        };
+        let entry = cache.entry((kind, v)).or_insert_with(|| {
+            let pair = hydrate_version((record, meta), store, (name, kind, v), max_bytes)?;
+            encode_value_pair_into(&pair)
+        });
+        slot.clone_from(entry);
+    }
 }
