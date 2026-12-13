@@ -175,7 +175,7 @@ impl ShardState {
             catalog_remove_in(&mut self.catalog, bucket, (old_updated, seq));
             self.attr_index.remove(seq, old_updated);
         }
-        let (version, retained_grew) = {
+        let (version, retained_grew, event) = {
             let entry = self
                 .records
                 .hot_mut_key(key)
@@ -194,8 +194,10 @@ impl ShardState {
                 .map_err(|_| ServiceError::Unavailable)?;
             let mut event = HistoryEvent::of(&entry.record, entry.priority, meta, &key.0);
             event.kind = HistoryKind::ValuePut;
-            entry.history.push(&event, meta.history_max_events);
-            (version, meta.retained.len() > prev_retained)
+            entry
+                .history
+                .push_clamped(&mut event, meta.history_max_events);
+            (version, meta.retained.len() > prev_retained, event)
         };
         if new_updated != old_updated {
             self.reinsert_updated_indexes(key);
@@ -203,7 +205,7 @@ impl ShardState {
         if retained_grew {
             self.kept_new(key);
         }
-        let logged = self.after_image(key)?;
+        let logged = self.after_image_with_events(key, std::slice::from_ref(&event))?;
         let created = before.is_none();
         Ok((
             named_put_reply(&key.0, owner, name, version, true, created),

@@ -1,3 +1,4 @@
+mod packed;
 mod spill;
 
 use wf_application::commands::flow::history::HistoryEvent;

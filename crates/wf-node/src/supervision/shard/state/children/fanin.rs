@@ -75,11 +75,15 @@ fn plan_non_resolving_fanin(entry: &Entry, events: &[ChildEvent]) -> Option<NonR
     })
 }
 
-fn apply_non_resolving_events(entry: &mut Entry, parent: &Key, events: &[ChildEvent]) -> usize {
+fn apply_non_resolving_events(
+    entry: &mut Entry,
+    parent: &Key,
+    events: &[ChildEvent],
+    out: &mut Vec<HistoryEvent>,
+) {
     let Some(meta) = entry.meta.as_deref_mut() else {
-        return 0;
+        return;
     };
-    let mut applied = 0_usize;
     for event in events {
         let Some(group) = meta
             .child_groups
@@ -101,10 +105,11 @@ fn apply_non_resolving_events(entry: &mut Entry, parent: &Key, events: &[ChildEv
         }
         let mut history_event = HistoryEvent::of(&entry.record, entry.priority, meta, &parent.0);
         history_event.kind = HistoryKind::Event(kind);
-        entry.history.push(&history_event, meta.history_max_events);
-        applied = applied.saturating_add(1);
+        entry
+            .history
+            .push_clamped(&mut history_event, meta.history_max_events);
+        out.push(history_event);
     }
-    applied
 }
 
 impl ShardState {
@@ -128,15 +133,15 @@ impl ShardState {
             catalog_remove_in(&mut self.catalog, plan.bucket, (plan.old_updated, plan.seq));
             self.attr_index.remove(plan.seq, plan.old_updated);
         }
-        let applied = self
-            .records
-            .hot_mut_key(parent)
-            .map_or(0, |entry| apply_non_resolving_events(entry, parent, events));
+        let mut applied = Vec::with_capacity(plan.matched);
+        if let Some(entry) = self.records.hot_mut_key(parent) {
+            apply_non_resolving_events(entry, parent, events, &mut applied);
+        }
         if plan.final_updated != plan.old_updated {
             self.reinsert_updated_indexes(parent);
         }
-        if applied > 0
-            && let Ok(change) = self.after_image_events(parent, applied)
+        if !applied.is_empty()
+            && let Ok(change) = self.after_image_with_events(parent, &applied)
         {
             logged.push(change);
         }

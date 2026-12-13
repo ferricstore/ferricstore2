@@ -11,7 +11,8 @@ mod reads;
 
 pub(super) use create::is_plain_create;
 
-use wf_application::commands::flow::record::{FlowMeta, View};
+use wf_application::commands::flow::history::HistoryEvent;
+use wf_application::commands::flow::record::{DEFAULT_HISTORY_MAX_EVENTS, FlowMeta, View};
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Partition, ServiceError};
 
@@ -146,15 +147,32 @@ impl ShardState {
         } else {
             entry.history.last_n(count)
         };
+        self.after_image_with_events(key, &latest)
+    }
+
+    /// Encodes the after-image of `key` using the caller's already-constructed
+    /// `latest` history events (trimmed to `history_max_events`), avoiding a
+    /// full encode-then-redecode roundtrip on multi-step and fan-in writes.
+    pub(super) fn after_image_with_events(
+        &mut self,
+        key: &Key,
+        latest: &[HistoryEvent],
+    ) -> Result<Logged, ServiceError> {
+        let entry = self.hot(key).ok_or(ServiceError::Unavailable)?;
+        let cap = entry
+            .meta
+            .as_deref()
+            .map_or(DEFAULT_HISTORY_MAX_EVENTS, |meta| meta.history_max_events)
+            .max(1);
+        let max_len = usize::try_from(cap).unwrap_or(usize::MAX);
+        let tail = latest
+            .get(latest.len().saturating_sub(max_len)..)
+            .unwrap_or(latest);
         let image = image::encode_one(
             &key.0,
             &key.1,
             entry.priority,
-            (
-                &entry.record,
-                entry.meta.as_deref(),
-                Some(latest.as_slice()),
-            ),
+            (&entry.record, entry.meta.as_deref(), Some(tail)),
             Kept::Unlogged(self.cold_store()),
         )
         .ok_or(ServiceError::Unavailable)?;

@@ -78,6 +78,13 @@ impl<'a> Cursor<'a> {
         Some(head)
     }
 
+    fn skip_bytes(&mut self) -> Option<()> {
+        let length = usize::try_from(self.varint()?).ok()?;
+        let (_, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        Some(())
+    }
+
     /// A value stored plus one, with 0 for none.
     fn optional(&mut self) -> Result<Option<u64>, Truncated> {
         self.varint()
@@ -86,9 +93,9 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn encode(out: &mut Vec<u8>, event: &HistoryEvent) -> Option<()> {
+fn encode_with_at(out: &mut Vec<u8>, event: &HistoryEvent, at: u64) -> Option<()> {
     out.push(kind_code(event.kind));
-    for number in [event.at, event.version, event.fence, event.attempts] {
+    for number in [at, event.version, event.fence, event.attempts] {
         varint(out, number);
     }
     bytes(out, &event.state);
@@ -233,27 +240,70 @@ fn decode(cursor: &mut Cursor<'_>) -> Option<HistoryEvent> {
     })
 }
 
+fn skip_retry(cursor: &mut Cursor<'_>) -> Option<()> {
+    match cursor.u8()? {
+        0 | 1 => {}
+        _ => return None,
+    }
+    cursor.skip_bytes()?;
+    let _next_run_at = cursor.varint()?;
+    let _max_retries = u16::try_from(cursor.varint()?).ok()?;
+    let _kind = BACKOFFS.get(usize::from(cursor.u8()?))?;
+    let _base_ms = cursor.varint()?;
+    let _max_ms = cursor.varint()?;
+    let _jitter = cursor.u8()?;
+    cursor.skip_bytes()
+}
+
+/// Advances `cursor` across one encoded event without allocating any buffers,
+/// matching [`decode`] validation byte-for-byte.
+fn skip_one(cursor: &mut Cursor<'_>) -> Option<()> {
+    let _kind = kind_of(cursor.u8()?)?;
+    for _ in 0..4 {
+        let _num = cursor.varint()?;
+    }
+    cursor.skip_bytes()?;
+    match cursor.u8()? {
+        0 => {}
+        1 => {
+            cursor.skip_bytes()?;
+            let _deadline = cursor.varint()?;
+        }
+        _ => return None,
+    }
+    let _next_run_at = cursor.varint()?;
+    let _priority = cursor.u8()?;
+    for _ in 0..3 {
+        let _ref_ver = cursor.varint()?;
+    }
+    match cursor.u8()? {
+        0 => {}
+        1 => skip_retry(cursor)?,
+        _ => return None,
+    }
+    let present = cursor.u8()?;
+    for bit in 0_u32..7 {
+        if present & 1_u8.checked_shl(bit)? != 0 {
+            cursor.skip_bytes()?;
+        }
+    }
+    Some(())
+}
+
 impl EncodedHistory {
     pub(super) fn push(&mut self, event: &HistoryEvent, cap: u64) {
         let start = self.bytes.len();
-        let mut encoded = Vec::with_capacity(64);
         // Event ids rise, as Elixir's stream ids do: an event stamped before
         // the last one (a claim whose time is behind the Flow's) takes the
         // last one's time (audit gap G23).
-        let floor = self.last_at();
-        let written = if event.at < floor {
-            let mut later = event.clone();
-            later.at = floor;
-            encode(&mut encoded, &later)
-        } else {
-            encode(&mut encoded, event)
-        };
-        if written.is_none() {
+        let at = event.at.max(self.last_at());
+        // Appending directly into `self.bytes` uses `Vec`'s geometric growth
+        // (amortized O(1), avoiding O(E^2) `reserve_exact` copies) without
+        // prematurely doubling `INITIAL_HISTORY_CAP` on short spilled Flows.
+        if encode_with_at(&mut self.bytes, event, at).is_none() {
+            self.bytes.truncate(start);
             return;
         }
-        // Most Flows keep a few events: grow exactly instead of doubling.
-        self.bytes.reserve_exact(encoded.len());
-        self.bytes.extend_from_slice(&encoded);
         self.last_start = u32::try_from(start).unwrap_or(u32::MAX);
         self.count = self.count.saturating_add(1);
         while u64::from(self.count) > cap.max(1) && self.drop_first() {}
@@ -261,7 +311,7 @@ impl EncodedHistory {
 
     pub(super) fn drop_first(&mut self) -> bool {
         let mut cursor = Cursor(&self.bytes);
-        if decode(&mut cursor).is_none() {
+        if skip_one(&mut cursor).is_none() {
             return false;
         }
         let length = self.bytes.len().saturating_sub(cursor.0.len());
@@ -289,6 +339,33 @@ impl EncodedHistory {
     pub(super) fn events(&self) -> Vec<HistoryEvent> {
         let mut cursor = Cursor(&self.bytes);
         let mut events = Vec::with_capacity(usize::try_from(self.count).unwrap_or(0));
+        while !cursor.0.is_empty() {
+            match decode(&mut cursor) {
+                Some(event) => events.push(event),
+                None => break,
+            }
+        }
+        events
+    }
+
+    /// Decodes only the newest `count` events, skipping earlier events without
+    /// heap allocation.
+    pub(super) fn last_n(&self, count: usize) -> Vec<HistoryEvent> {
+        let total = usize::try_from(self.count).unwrap_or(0);
+        if count == 0 || total == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            return self.last().into_iter().collect();
+        }
+        let mut cursor = Cursor(&self.bytes);
+        let skip = total.saturating_sub(count);
+        for _ in 0..skip {
+            if skip_one(&mut cursor).is_none() {
+                return Vec::new();
+            }
+        }
+        let mut events = Vec::with_capacity(count.min(total));
         while !cursor.0.is_empty() {
             match decode(&mut cursor) {
                 Some(event) => events.push(event),

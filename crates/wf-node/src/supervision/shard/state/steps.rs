@@ -309,7 +309,6 @@ impl ShardState {
         let removal_at = at.max(wall).saturating_add(meta.retention_ttl_ms);
         meta.terminal_until = Some(removal_at);
         events.push(HistoryEvent::of(&record, 0, &meta, &key.0));
-        let count = events.len();
         let plain_terminal = !self.policies.contains_key(&spec.flow_type)
             && spec.payload.as_ref().is_none_or(|p| p.len() <= 64 * 1024)
             && spec.result.as_ref().is_none_or(|r| r.len() <= 64 * 1024);
@@ -318,7 +317,7 @@ impl ShardState {
         } else {
             self.put_events(key.clone(), (record, 0, Some(Box::new(meta))), &events);
         }
-        self.after_image_events(&key, count)
+        self.after_image_with_events(&key, &events)
     }
 
     fn insert_completed_chain(

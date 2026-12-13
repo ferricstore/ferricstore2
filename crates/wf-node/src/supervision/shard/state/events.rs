@@ -202,6 +202,32 @@ impl History {
         self.with_encoded(|encoded| encoded.push(event, cap));
     }
 
+    /// Appends `event` after clamping `event.at` to the monotonic floor so the
+    /// caller retains the exact stored timestamp for WAL logging without
+    /// re-decoding from the stream.
+    pub(crate) fn push_clamped(&mut self, event: &mut HistoryEvent, cap: u64) {
+        self.with_encoded(|encoded| {
+            event.at = event.at.max(encoded.last_at());
+            encoded.push(event, cap);
+        });
+    }
+
+    /// Timestamp of the newest stored event, or 0 when empty.
+    pub(crate) fn last_at(&self) -> u64 {
+        match &self.0 {
+            Repr::Inline {
+                base_at,
+                events,
+                len,
+                ..
+            } => usize::from(*len)
+                .checked_sub(1)
+                .and_then(|idx| events.get(idx))
+                .map_or(0, |event| event.at(*base_at)),
+            Repr::Encoded(encoded) => encoded.last_at(),
+        }
+    }
+
     /// How many events are kept.
     pub(crate) fn len(&self) -> u32 {
         match &self.0 {
@@ -255,12 +281,7 @@ impl History {
                     })
                     .collect()
             }
-            Repr::Encoded(encoded) => {
-                let mut events = encoded.events();
-                let skip = events.len().saturating_sub(count);
-                events.drain(..skip);
-                events
-            }
+            Repr::Encoded(encoded) => encoded.last_n(count),
         }
     }
 

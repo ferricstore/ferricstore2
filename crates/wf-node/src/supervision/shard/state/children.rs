@@ -171,15 +171,20 @@ impl ShardState {
         &mut self,
         parent: &Key,
         flow: (WorkflowRecord, u8, Box<FlowMeta>),
-        history: &[HistoryEvent],
+        history: &mut [HistoryEvent],
         resolved_any: bool,
         logged: &mut Vec<Logged>,
     ) {
+        let mut floor = self.hot(parent).map_or(0, |entry| entry.history.last_at());
+        for event in history.iter_mut() {
+            event.at = event.at.max(floor);
+            floor = event.at;
+        }
         self.put_with_events(parent.clone(), (flow.0, flow.1, Some(flow.2)), history);
         if resolved_any {
             self.closing.push(parent.clone());
         }
-        if let Ok(change) = self.after_image_events(parent, history.len()) {
+        if let Ok(change) = self.after_image_with_events(parent, history) {
             logged.push(change);
         }
     }
@@ -258,7 +263,7 @@ impl ShardState {
                 self.commit_parent_batch(
                     parent,
                     (record.clone(), priority, Box::new(meta.clone())),
-                    &history_events,
+                    &mut history_events,
                     resolved_any,
                     logged,
                 );
@@ -270,7 +275,7 @@ impl ShardState {
             self.commit_parent_batch(
                 parent,
                 (record, priority, Box::new(meta)),
-                &history_events,
+                &mut history_events,
                 resolved_any,
                 logged,
             );
