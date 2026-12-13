@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use super::super::group::{GroupLog, Position, Recovered};
 use super::codec::{self, Record};
-use super::{EntryBytes, EntryId, EntryLogError};
+use super::{EntryBytes, EntryId, EntryLog, EntryLogError};
 
 /// Where an entry is on disk.
 #[derive(Clone, Copy)]
@@ -17,6 +17,11 @@ pub(super) enum Disk {
     /// Its record.
     At(Position),
 }
+
+/// Entries whose bytes [`EntryLog::set_window`] drops under one hold of the
+/// entries' lock: a window cut over a full one takes many, and appends and
+/// readers wait for the lock.
+const EVICT_CHUNK: usize = 4_096;
 
 /// Leading bytes of each entry kept inline in [`Kept`] even after eviction,
 /// enough for prefix-based substitution without reading evicted blocks back.
@@ -237,18 +242,31 @@ impl State {
     /// Drops the bytes of the oldest entries in memory, down to the
     /// window, for those whose batch `log` wrote; the rest wait.
     pub(super) fn evict(&mut self, log: &GroupLog) {
+        let _done = self.evict_some(log, usize::MAX);
+    }
+
+    /// As [`Self::evict`], dropping the bytes of at most `max_entries`
+    /// entries; whether the window is met or the next entry's batch is not
+    /// written yet, so there is nothing more to drop for now.
+    pub(super) fn evict_some(&mut self, log: &GroupLog, max_entries: usize) -> bool {
+        let mut left = max_entries;
         while self.memory > self.window {
+            if left == 0 {
+                return false;
+            }
             let Some(at) = self.position_of(self.resident, log) else {
-                return;
+                return true;
             };
             let Some(kept) = self.entries.get_mut(self.resident) else {
-                return;
+                return true;
             };
             kept.disk = Disk::At(at);
             let bytes = kept.bytes.take().map_or(0, |bytes| bytes.len());
             self.memory = self.memory.saturating_sub(bytes);
             self.resident = self.resident.saturating_add(1);
+            left = left.saturating_sub(1);
         }
+        true
     }
 
     /// Where entry `at` is on disk, once its batch was written: a batch's
@@ -278,5 +296,17 @@ impl State {
             Disk::At(position) => Some(position),
             Disk::Batch(..) => None,
         }
+    }
+}
+
+impl EntryLog {
+    /// Keeps at most `window` bytes of entry bytes in memory from now on.
+    /// A smaller window drops the oldest bytes at once, a fixed chunk of
+    /// entries at a time (so one hold of the log's lock stays short); a larger one keeps the entries appended after it
+    /// (bytes dropped are read back from their blocks when asked for, as
+    /// before). What reads return does not change.
+    pub fn set_window(&self, window: usize) {
+        self.write_state().window = window;
+        while !self.write_state().evict_some(&self.log, EVICT_CHUNK) {}
     }
 }

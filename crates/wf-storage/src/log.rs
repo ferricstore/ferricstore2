@@ -12,7 +12,9 @@ mod recovery;
 mod store;
 mod write;
 
-pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, ReadFailed};
+pub use entries::{
+    Durable, EntryBytes, EntryId, EntryLog, EntryLogError, ReadFailed, WINDOW_BYTES,
+};
 pub use group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, Recovered, SegmentStorage,
     SegmentWriter,
