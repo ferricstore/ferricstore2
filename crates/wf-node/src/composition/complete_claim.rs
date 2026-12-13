@@ -181,7 +181,7 @@ fn should_precompute_shares(router: &Router, claim: &ClaimFlows, holders: &[(usi
 fn is_governed(router: &Router, claim: &ClaimFlows) -> bool {
     claim.records.is_some()
         || claim.governance.given
-        || running::governed(&router.running, claim, router.shards.len()).is_some()
+        || running::is_governed(&router.running, claim)
 }
 
 fn dispatch_fused(

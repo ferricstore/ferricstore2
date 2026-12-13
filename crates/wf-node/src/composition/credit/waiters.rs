@@ -20,6 +20,12 @@ use super::park::ParkedGoverned;
 const RELEASE_EPOCH_BUCKETS: usize = 64;
 const RELEASE_EPOCH_MASK: u64 = 63;
 
+#[repr(align(64))]
+struct PaddedU64(AtomicU64);
+
+#[repr(align(64))]
+struct PaddedUsize(AtomicUsize);
+
 struct GateState {
     task: Option<ParkedGoverned>,
     backup_tag: u64,
@@ -110,9 +116,10 @@ pub(super) enum ParkOutcome {
 
 /// Per-scope, per-shard FIFO registry of credit-exhausted governed claims.
 pub(crate) struct CreditWaiters {
-    shard_epochs: [AtomicU64; RELEASE_EPOCH_BUCKETS],
-    scope_free_epochs: [AtomicU64; RELEASE_EPOCH_BUCKETS],
-    shard_parked: [AtomicUsize; RELEASE_EPOCH_BUCKETS],
+    shard_epochs: [PaddedU64; RELEASE_EPOCH_BUCKETS],
+    scope_free_epochs: [PaddedU64; RELEASE_EPOCH_BUCKETS],
+    shard_parked: [PaddedUsize; RELEASE_EPOCH_BUCKETS],
+    total_parked: PaddedUsize,
     table: Mutex<WaiterTable>,
     #[cfg(test)]
     woken_by_release: AtomicU64,
@@ -121,9 +128,10 @@ pub(crate) struct CreditWaiters {
 impl Default for CreditWaiters {
     fn default() -> Self {
         Self {
-            shard_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
-            scope_free_epochs: std::array::from_fn(|_| AtomicU64::new(0)),
-            shard_parked: std::array::from_fn(|_| AtomicUsize::new(0)),
+            shard_epochs: std::array::from_fn(|_| PaddedU64(AtomicU64::new(0))),
+            scope_free_epochs: std::array::from_fn(|_| PaddedU64(AtomicU64::new(0))),
+            shard_parked: std::array::from_fn(|_| PaddedUsize(AtomicUsize::new(0))),
+            total_parked: PaddedUsize(AtomicUsize::new(0)),
             table: Mutex::new(WaiterTable::default()),
             #[cfg(test)]
             woken_by_release: AtomicU64::new(0),
@@ -160,7 +168,8 @@ fn shard_bucket(scope: &[u8], shard_id: u64) -> usize {
 
 fn drain_queue(
     queue: &mut BTreeMap<u64, CreditWaiter>,
-    parked_counter: Option<&AtomicUsize>,
+    parked_counter: Option<&PaddedUsize>,
+    total_parked: &PaddedUsize,
     budget: &mut usize,
     out: &mut Vec<(ParkedGoverned, Wake, u64)>,
 ) {
@@ -169,8 +178,9 @@ fn drain_queue(
             break;
         };
         if let Some(counter) = parked_counter {
-            counter.fetch_sub(1, Ordering::Relaxed);
+            counter.0.fetch_sub(1, Ordering::Relaxed);
         }
+        total_parked.0.fetch_sub(1, Ordering::Relaxed);
         if waiter.is_cancelled() {
             if let Some((task, tag)) = waiter.gate.take_with_tag() {
                 out.push((task, Wake::Cancelled, tag));
@@ -186,11 +196,10 @@ fn drain_queue(
 
 fn wake_scope_waiters(
     table: &mut WaiterTable,
-    shard_parked: &[AtomicUsize; RELEASE_EPOCH_BUCKETS],
+    (shard_parked, total_parked): (&[PaddedUsize; RELEASE_EPOCH_BUCKETS], &PaddedUsize),
     scope: &[u8],
     shard_id: u64,
-    released_count: usize,
-    free: usize,
+    (released_count, free): (usize, usize),
     out: &mut Vec<(ParkedGoverned, Wake, u64)>,
 ) {
     let Some(shards) = table.by_scope.get_mut(scope) else {
@@ -199,7 +208,7 @@ fn wake_scope_waiters(
     let mut budget = released_count;
     if let Some(queue) = shards.get_mut(&shard_id) {
         let counter = shard_parked.get(shard_bucket(scope, shard_id));
-        drain_queue(queue, counter, &mut budget, out);
+        drain_queue(queue, counter, total_parked, &mut budget, out);
         if queue.is_empty() {
             shards.remove(&shard_id);
         }
@@ -208,7 +217,7 @@ fn wake_scope_waiters(
     if free_budget > 0 {
         shards.retain(|&sibling_shard, queue| {
             let counter = shard_parked.get(shard_bucket(scope, sibling_shard));
-            drain_queue(queue, counter, &mut free_budget, out);
+            drain_queue(queue, counter, total_parked, &mut free_budget, out);
             !queue.is_empty()
         });
     }
@@ -225,11 +234,11 @@ impl CreditWaiters {
         let shard = self
             .shard_epochs
             .get(shard_bucket(scope, shard_id))
-            .map_or(0, |slot| slot.load(Ordering::Acquire));
+            .map_or(0, |slot| slot.0.load(Ordering::SeqCst));
         let free = self
             .scope_free_epochs
             .get(scope_bucket(scope))
-            .map_or(0, |slot| slot.load(Ordering::Acquire));
+            .map_or(0, |slot| slot.0.load(Ordering::SeqCst));
         (shard, free)
     }
 
@@ -238,7 +247,7 @@ impl CreditWaiters {
     pub(super) fn has_waiters(&self, scope: &[u8], shard_id: u64) -> bool {
         self.shard_parked
             .get(shard_bucket(scope, shard_id))
-            .is_some_and(|slot| slot.load(Ordering::Relaxed) > 0)
+            .is_some_and(|slot| slot.0.load(Ordering::Relaxed) > 0)
     }
 
     pub(super) fn park(
@@ -250,9 +259,13 @@ impl CreditWaiters {
         task: ParkedGoverned,
     ) -> ParkOutcome {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        // Publish presence with SeqCst before reading epochs so a concurrent
+        // lock-free `released()` cannot miss both our presence and its own bump.
+        self.total_parked.0.fetch_add(1, Ordering::SeqCst);
         if let Some(seen) = seen_epoch
             && self.epoch(scope, shard_id) != seen
         {
+            self.total_parked.0.fetch_sub(1, Ordering::SeqCst);
             return ParkOutcome::RetryNow(Box::new(task));
         }
         let id = table.next_id;
@@ -270,7 +283,7 @@ impl CreditWaiters {
             .or_default()
             .insert(id, waiter);
         if let Some(counter) = self.shard_parked.get(shard_bucket(scope, shard_id)) {
-            counter.fetch_add(1, Ordering::Relaxed);
+            counter.0.fetch_add(1, Ordering::Relaxed);
         }
         ParkOutcome::Parked { id, gate }
     }
@@ -280,15 +293,17 @@ impl CreditWaiters {
         let Some(shards) = table.by_scope.get_mut(scope) else {
             return;
         };
-        if let Some(queue) = shards.get_mut(&shard_id) {
-            if queue.remove(&id).is_some()
-                && let Some(counter) = self.shard_parked.get(shard_bucket(scope, shard_id))
-            {
-                counter.fetch_sub(1, Ordering::Relaxed);
+        let removed = shards
+            .get_mut(&shard_id)
+            .is_some_and(|queue| queue.remove(&id).is_some());
+        if removed {
+            if let Some(counter) = self.shard_parked.get(shard_bucket(scope, shard_id)) {
+                counter.0.fetch_sub(1, Ordering::Relaxed);
             }
-            if queue.is_empty() {
-                shards.remove(&shard_id);
-            }
+            self.total_parked.0.fetch_sub(1, Ordering::Relaxed);
+        }
+        if shards.get(&shard_id).is_some_and(BTreeMap::is_empty) {
+            shards.remove(&shard_id);
         }
         if shards.is_empty() {
             table.by_scope.remove(scope);
@@ -307,24 +322,27 @@ impl CreditWaiters {
         released_count: usize,
         free: usize,
     ) {
+        if let Some(slot) = self.shard_epochs.get(shard_bucket(scope, shard_id)) {
+            slot.0.fetch_add(1, Ordering::SeqCst);
+        }
+        if free > 0
+            && let Some(slot) = self.scope_free_epochs.get(scope_bucket(scope))
+        {
+            slot.0.fetch_add(1, Ordering::SeqCst);
+        }
+        // Lock-free fast path when no governed claims are parked on credits.
+        if self.total_parked.0.load(Ordering::SeqCst) == 0 {
+            return;
+        }
         let mut woken = Vec::new();
         {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(slot) = self.shard_epochs.get(shard_bucket(scope, shard_id)) {
-                slot.fetch_add(1, Ordering::Release);
-            }
-            if free > 0
-                && let Some(slot) = self.scope_free_epochs.get(scope_bucket(scope))
-            {
-                slot.fetch_add(1, Ordering::Release);
-            }
             wake_scope_waiters(
                 &mut table,
-                &self.shard_parked,
+                (&self.shard_parked, &self.total_parked),
                 scope,
                 shard_id,
-                released_count,
-                free,
+                (released_count, free),
                 &mut woken,
             );
         }

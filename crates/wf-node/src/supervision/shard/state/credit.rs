@@ -36,18 +36,41 @@ impl CreditPool {
         }
     }
 
-    /// The next credit, if any is left.
-    pub(crate) fn take(&self) -> Option<Credit> {
-        let id = self
-            .ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()?;
-        Some(Credit {
+    /// Drains up to `count` reservation ids under a single lock acquisition so
+    /// a shard batch does not lock the pool once per Flow.
+    pub(crate) fn take_up_to(&self, count: usize) -> Vec<Vec<u8>> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut guard = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        let take = count.min(guard.len());
+        let mut taken = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(id) = guard.pop_front() {
+                taken.push(id);
+            }
+        }
+        taken
+    }
+
+    /// Returns any unused reservation ids back to the pool in a single lock.
+    pub(crate) fn return_unused(&self, unused: Vec<Vec<u8>>) {
+        if unused.is_empty() {
+            return;
+        }
+        let mut guard = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in unused.into_iter().rev() {
+            guard.push_front(id);
+        }
+    }
+
+    /// Wraps a previously taken reservation id into a [`Credit`].
+    pub(crate) fn credit(&self, reservation_id: Vec<u8>) -> Credit {
+        Credit {
             scope: self.scope.clone(),
             shard_id: self.shard_id,
-            reservation_id: id,
-        })
+            reservation_id,
+        }
     }
 
     /// The credits no Flow took.

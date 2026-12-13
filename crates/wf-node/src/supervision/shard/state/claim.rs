@@ -220,6 +220,10 @@ impl ShardState {
         let reclaim = mode == Mode::Expired;
         let fast_credit = credits.is_some() && !self.has_indexed_attr_policy(&request.flow_type);
         let mut cached_state: Option<(u32, Arc<[u8]>)> = None;
+        let mut reserved_ids = credits
+            .map(|pool| pool.take_up_to(candidates.len()))
+            .unwrap_or_default();
+        let mut next_credit = 0_usize;
         let mut timed_out = 0_usize;
         for candidate in &candidates {
             if any_overdue && let Some(key) = self.overdue_slot(candidate.slot, now) {
@@ -249,12 +253,17 @@ impl ShardState {
             ) else {
                 continue;
             };
+            let credit = credits.and_then(|pool| {
+                let slot = reserved_ids.get_mut(next_credit)?;
+                next_credit = next_credit.saturating_add(1);
+                Some(pool.credit(std::mem::take(slot)))
+            });
             let change = self.stamp_and_encode_claim(
                 candidate.slot,
                 &key,
                 (now, expected_state, &request.worker, &lease_token),
                 (request.lease_ms, reclaim),
-                (credits.and_then(CreditPool::take), fast_credit),
+                (credit, fast_credit),
             );
             let record = request.records.as_ref().and_then(|include| {
                 let term = self.record_term(&key, include)?;
@@ -270,6 +279,11 @@ impl ShardState {
                 record,
             });
             taken.logged.extend(change);
+        }
+        if let Some(pool) = credits
+            && next_credit < reserved_ids.len()
+        {
+            pool.return_unused(reserved_ids.split_off(next_credit));
         }
         candidates.clear();
         self.claim_scratch = candidates;

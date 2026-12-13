@@ -13,13 +13,30 @@ use super::waiters::ParkOutcome;
 use super::{Cache, ClaimReply, Governed, claim_run, running, wall_ms};
 
 /// Backup retry delay for credit-exhausted claims (covers lease-TTL expiry,
-/// cross-shard reclaim, and external `FLOW.LIMIT.RELEASE` commands). Unit
-/// tests use 2 s so only a durable release can wake a parked claim in time,
-/// even on a loaded machine.
+/// cross-shard reclaim, and external `FLOW.LIMIT.RELEASE` commands). Production
+/// adds deterministic `[0, 60)` ms jitter so parked herds do not fire in
+/// lockstep; unit tests use 2 s so only a durable release wakes them in time.
 #[cfg(not(test))]
 const CREDIT_BACKUP_DELAY: Duration = Duration::from_millis(120);
+#[cfg(not(test))]
+const CREDIT_BACKUP_JITTER_MS: u64 = 60;
 #[cfg(test)]
 const CREDIT_BACKUP_DELAY: Duration = Duration::from_secs(2);
+
+#[cfg(not(test))]
+fn backup_delay_for(waiter_id: u64) -> Duration {
+    let jitter = waiter_id
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_shr(32)
+        .checked_rem(CREDIT_BACKUP_JITTER_MS)
+        .unwrap_or(0);
+    CREDIT_BACKUP_DELAY.saturating_add(Duration::from_millis(jitter))
+}
+
+#[cfg(test)]
+const fn backup_delay_for(_waiter_id: u64) -> Duration {
+    CREDIT_BACKUP_DELAY
+}
 
 /// Two bucket-disjoint sentinel `flow_type` keys for companion backup timers in
 /// [`Router::waiters`] so creates on the governed queue itself never collide
@@ -98,9 +115,7 @@ impl ParkedGoverned {
         if self.blocking.is_expired(Instant::now()) || is_cancelled(&self.request) {
             return self.reply.empty();
         }
-        if self.governed.is_none()
-            && running::governed(&router.running, &self.request, router.shards.len()).is_none()
-        {
+        if self.governed.is_none() && !running::is_governed(&router.running, &self.request) {
             let mut request = self.request;
             request.block_ms = remaining_block_ms(self.blocking);
             return self.reply.claim_ungoverned(&router, request);
@@ -268,29 +283,29 @@ pub(super) fn park_exhausted(
     }
     let flow_type = task.request.flow_type.clone();
     let cancellation = task.request.cancellation.clone();
-    let base_request = task.request.clone();
-    let (id, gate) =
-        match router
-            .running
-            .credit_waiters
-            .park(&scope, shard_id, credit_epoch, cancellation, task)
-        {
-            ParkOutcome::RetryNow(task) => return (*task).resume_with(Wake::Retry, true),
-            ParkOutcome::Parked { id, gate } => (id, gate),
-        };
+    let (id, gate) = match router.running.credit_waiters.park(
+        &scope,
+        shard_id,
+        credit_epoch,
+        cancellation.clone(),
+        task,
+    ) {
+        ParkOutcome::RetryNow(task) => return (*task).resume_with(Wake::Retry, true),
+        ParkOutcome::Parked { id, gate } => (id, gate),
+    };
     if !gate.is_live() {
         return;
     }
     let key = credit_wait_key(&flow_type);
     let epoch = router.waiters.epoch_for(key);
-    let due = Instant::now().checked_add(CREDIT_BACKUP_DELAY);
+    let due = Instant::now().checked_add(backup_delay_for(id));
     let weak_router = Arc::downgrade(router);
     let backup_gate = Arc::clone(&gate);
-    let mut parked = Parked::for_claim(
-        &base_request,
-        Some(Arc::from([])),
+    let parked = Parked::for_timer(
+        key,
         epoch,
-        (None, due),
+        due,
+        cancellation,
         Box::new(move |wake| {
             let Some(task) = backup_gate.take() else {
                 return;
@@ -301,11 +316,6 @@ pub(super) fn park_exhausted(
             task.resume(wake);
         }),
     );
-    parked.flow_type = key.to_vec();
-    parked.states.clear();
-    parked.priority = None;
-    parked.custom_clock = false;
-    parked.running_only = false;
     let tag = router.waiters.park_removable(parked);
     gate.attach_backup(tag, &router.waiters);
 }

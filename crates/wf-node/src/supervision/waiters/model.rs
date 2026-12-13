@@ -9,35 +9,25 @@ use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition};
 /// What a parked claim does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
-    /// Try again: a matching Flow may be claimable.
     Retry,
-    /// The deadline passed.
     Expired,
-    /// The requester is gone.
     Cancelled,
-    /// The node is stopping.
     Stopped,
-    /// Too many claims are parked.
     Full,
 }
 
 /// Partition scope of a parked claim, mirroring `ClaimFlows::allows`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PartitionScope {
-    /// Accepts every partition (`partitions.is_none() && any_partition`).
     Any,
-    /// Accepts every auto bucket (`partitions.is_none() && !any_partition`).
     Auto,
-    /// Accepts only the explicitly listed partitions.
     Listed(Arc<[Partition]>),
 }
 
 /// Partition classification of an [`Arrival`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ArrivalPartition {
-    /// One or more auto-bucket Flows (`Partition::Auto(_)`).
     Auto,
-    /// One or more Flows in one named partition (`Partition::Named(_)`).
     Named(Vec<u8>),
 }
 
@@ -131,6 +121,31 @@ impl Parked {
             due,
             tag: 0,
             cancellation: request.cancellation.clone(),
+            resume,
+        }
+    }
+
+    /// Builds a timer-only [`Parked`] sentinel entry without cloning a full
+    /// [`ClaimFlows`] request (used for credit-waiter backup timers).
+    pub(crate) fn for_timer(
+        key: &[u8],
+        epoch: u64,
+        due: Option<Instant>,
+        cancellation: Option<Cancellation>,
+        resume: Box<dyn FnOnce(Wake) + Send>,
+    ) -> Self {
+        Self {
+            flow_type: key.to_vec(),
+            states: Vec::new(),
+            priority: None,
+            scope: PartitionScope::Listed(Arc::from([])),
+            custom_clock: false,
+            running_only: false,
+            epoch,
+            deadline: None,
+            due,
+            tag: 0,
+            cancellation,
             resume,
         }
     }

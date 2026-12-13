@@ -103,6 +103,25 @@ fn join_rules(
     joined
 }
 
+/// Zero-allocation check for whether any claimed state of `request` is
+/// governed by a running-Flow limit policy.
+pub(crate) fn is_governed(running: &Running, request: &ClaimFlows) -> bool {
+    if !running.has_rules.load(Ordering::Acquire) {
+        return false;
+    }
+    let held = running
+        .policies
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Some(policy) = held.get(&request.flow_type) else {
+        return false;
+    };
+    policy
+        .rules
+        .iter()
+        .any(|(state, _)| request.states.is_empty() || request.states.contains(state))
+}
+
 /// How the type's policy governs `request`: the claimed states' rules
 /// joined (the lowest limit and lease size, strict if any rule is), or
 /// `None` when no claimed state has one.
@@ -128,7 +147,7 @@ pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -
     let scope = running_scope(&request.flow_type);
     // Elixir hashes the worker with `phash2`; this node with its routing
     // slot, so the lease shard id may differ.
-    let slot = usize::from(Partition::parse(&request.worker).slot());
+    let slot = usize::from(Partition::slot_of_bytes(&request.worker));
     let shard_count = shards.max(1);
     Some(Governed {
         scope,
