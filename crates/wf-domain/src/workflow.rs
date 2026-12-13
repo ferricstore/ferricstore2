@@ -168,6 +168,35 @@ impl WorkflowRecord {
     pub const fn payload(&self) -> Option<&FlowValue> {
         self.payload.as_ref()
     }
+    /// Clones metadata and lifecycle fields without duplicating `payload`.
+    #[must_use]
+    pub fn clone_without_payload(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            workflow_type: self.workflow_type.clone(),
+            state: self.state.clone(),
+            version: self.version,
+            fence: self.fence,
+            attempts: self.attempts,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            next_run_at: self.next_run_at,
+            run_state: self.run_state.clone(),
+            lease: self.lease.clone(),
+            payload: None,
+            result: self.result.clone(),
+            error: self.error.clone(),
+            latest_event: self.latest_event,
+        }
+    }
+    /// Moves `payload` out of this record so rollback can reattach it.
+    pub fn take_payload(&mut self) -> Option<FlowValue> {
+        self.payload.take()
+    }
+    /// Reattaches a preserved `payload` onto a rollback snapshot.
+    pub fn set_payload(&mut self, payload: Option<FlowValue>) {
+        self.payload = payload;
+    }
     /// Borrows the optional successful result.
     #[must_use]
     pub const fn result(&self) -> Option<&FlowValue> {

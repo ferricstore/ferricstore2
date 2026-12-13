@@ -11,10 +11,12 @@
 //! cancel) and its fence; a transition item has its fence, then an optional
 //! lease token.
 
+mod atomic;
 mod direct;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use atomic::compact_many_atomic_command;
 pub(crate) use direct::compact_many_direct;
 
 use wf_application::commands::flow::Term;

@@ -9,6 +9,8 @@
 mod create;
 mod reads;
 
+pub(super) use create::is_plain_create;
+
 use wf_application::commands::flow::record::{FlowMeta, View};
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Partition, ServiceError};

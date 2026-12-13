@@ -22,7 +22,7 @@ use super::super::store::CreateArgs;
 use super::super::{Entry, Key, ShardState, flow_key};
 use super::{Executed, ok};
 
-fn is_plain_create(create: &CreateFlow) -> bool {
+pub(in super::super) fn is_plain_create(create: &CreateFlow) -> bool {
     !super::super::children::terminal(&create.state)
         && create.parent_flow_id.is_none()
         && create.root_flow_id.is_none()

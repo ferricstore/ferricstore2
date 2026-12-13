@@ -165,7 +165,18 @@ pub(super) fn flow(
         let Some(reply) = mutate_many::try_direct_compact(context, name, body, reply) else {
             return;
         };
-        reply
+        match request::compact_many_atomic_command(name, body, context.info.client_clock) {
+            Ok(Some(command)) => {
+                if let Err(refusal) =
+                    context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit))
+                {
+                    return failed(reply, &refusal);
+                }
+                return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
+            }
+            Ok(None) => reply,
+            Err(error) => return refuse(reply, error.message()),
+        }
     } else {
         reply
     };

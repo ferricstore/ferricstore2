@@ -14,8 +14,8 @@ use wf_domain::workflow::Outcome;
 use super::super::super::command::RoundLog;
 use super::super::key::KeyRef;
 use super::super::store::{
-    CancelArgs, DirectAttempt, ExtendLeaseArgs, FailArgs, RetryArgs, StepContinueArgs,
-    TransitionArgs,
+    CancelArgs, CompleteArgs, DirectAttempt, ExtendLeaseArgs, FailArgs, RetryArgs,
+    StepContinueArgs, TransitionArgs,
 };
 use super::super::{Key, ShardState, flow_key};
 
@@ -167,6 +167,11 @@ impl ShardState {
                 priority: None,
                 payload: None,
             } => self.direct_transition(now, mutation, partition, (from, to, *run_at_ms), log),
+            Change::Complete {
+                payload: None,
+                result: None,
+                ttl_ms: None,
+            } if mutation.now_ms.is_none() => self.direct_complete(now, mutation, partition, log),
             Change::Fail {
                 payload: None,
                 error,
@@ -221,6 +226,30 @@ impl ShardState {
                 token,
                 run_at,
                 replay: false,
+            },
+            Some(log),
+        );
+        map_direct(res, || Term::text("OK"))
+    }
+
+    fn direct_complete(
+        &mut self,
+        now: u64,
+        mutation: &Mutation,
+        partition: &Partition,
+        log: &mut RoundLog,
+    ) -> Result<DirectAttempt<Term>, ServiceError> {
+        let Some(token) = mutation.lease_token.as_deref().filter(|t| !t.is_empty()) else {
+            return Ok(DirectAttempt::Fallback);
+        };
+        let res = self.try_complete_direct(
+            &CompleteArgs {
+                now,
+                partition,
+                id: &mutation.id,
+                token,
+                fence: mutation.fence,
+                result: None,
             },
             Some(log),
         );

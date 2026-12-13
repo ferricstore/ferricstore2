@@ -218,8 +218,7 @@ fn handle_extended(
             Finish::boxed(move |durable| done(durable.map(|()| values)))
         }
         Request::CreateBatch { items, unit, done } => {
-            let (replies, changes) = state.create_batch(now, items, unit);
-            log.extend(changes);
+            let replies = state.create_batch_into(now, items, unit, log);
             Finish::boxed(move |durable| done(durable.map(|()| replies)))
         }
         Request::FlowBatch { items, unit, done } => {

@@ -112,6 +112,28 @@ impl RoundLog {
         }
     }
 
+    /// Appends every record from `unit` into `self` and clears `unit`, copying
+    /// framed raw slabs directly when both logs are pure-raw.
+    pub(crate) fn append_from(&mut self, unit: &mut Self) {
+        if self.other.is_empty() && unit.other.is_empty() {
+            if unit.raw_count > 0
+                && let Some(body) = unit.raw_bytes.get(unit.raw_prefix..)
+            {
+                self.ensure_prefix();
+                self.raw_bytes.extend_from_slice(body);
+                self.raw_count = self.raw_count.saturating_add(unit.raw_count);
+                self.raw_has_create |= unit.raw_has_create;
+            }
+            unit.reset();
+            return;
+        }
+        for raw in unit.raw_slices() {
+            self.push(Logged::Raw(raw.to_vec()));
+        }
+        self.extend(unit.other.drain(..));
+        unit.reset();
+    }
+
     pub(super) fn push_raw(
         &mut self,
         create: bool,
