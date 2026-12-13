@@ -165,3 +165,47 @@ fn fast_typed_mutations_fall_back_on_edge_cases() -> Result<(), String> {
     assert!(fast_flow_command("FLOW.VALUE.PUT", &int_val, false).is_none());
     Ok(())
 }
+
+/// A `now_ms` above `i64::MAX` is a frame the generic decoder refuses, so a
+/// fast decoder must not accept it, even on a connection that ignores
+/// client time.
+#[test]
+fn fast_decoders_leave_an_out_of_range_now_ms_to_the_generic_parser() -> Result<(), String> {
+    let cases: [(&str, Vec<(&str, Value)>); 3] = [
+        (
+            "FLOW.COMPLETE",
+            vec![
+                ("id", Value::Bin(b"f1".to_vec())),
+                ("lease_token", Value::Bin(b"tok".to_vec())),
+                ("fencing_token", Value::Int(1)),
+            ],
+        ),
+        (
+            "FLOW.CANCEL",
+            vec![
+                ("id", Value::Bin(b"f1".to_vec())),
+                ("fencing_token", Value::Int(1)),
+            ],
+        ),
+        (
+            "FLOW.CREATE",
+            vec![
+                ("id", Value::Bin(b"f1".to_vec())),
+                ("type", Value::Bin(b"jobs".to_vec())),
+                ("state", Value::Bin(b"queued".to_vec())),
+            ],
+        ),
+    ];
+    for (name, mut entries) in cases {
+        entries.push(("now_ms", Value::Unsigned(u64::MAX)));
+        let body = encode_map(entries)?;
+        assert!(request::options(name, &body).is_err(), "{name}");
+        for client_clock in [false, true] {
+            assert!(
+                fast_flow_command(name, &body, client_clock).is_none(),
+                "{name} clock={client_clock}"
+            );
+        }
+    }
+    Ok(())
+}

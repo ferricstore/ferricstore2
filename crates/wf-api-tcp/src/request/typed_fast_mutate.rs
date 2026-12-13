@@ -17,6 +17,8 @@ use crate::codec::Reader;
 use super::typed_fast::{read_opt_bin, read_opt_u64};
 
 #[cfg(test)]
+mod diff_tests;
+#[cfg(test)]
 mod tests;
 mod value;
 

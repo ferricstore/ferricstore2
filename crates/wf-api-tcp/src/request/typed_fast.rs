@@ -38,7 +38,13 @@ pub(super) fn read_opt_u64(reader: &mut Reader<'_>) -> Result<Option<u64>, ()> {
         3 => Ok(Some(
             u64::try_from(reader.i64().ok_or(())?).map_err(|_| ())?,
         )),
-        8 => Ok(Some(reader.u64().ok_or(())?)),
+        // The generic decoder holds integers as `i64` and refuses a frame
+        // with a larger one, so the fast path leaves such a frame to it.
+        8 => {
+            let value = reader.u64().ok_or(())?;
+            i64::try_from(value).map_err(|_| ())?;
+            Ok(Some(value))
+        }
         _ => Err(()),
     }
 }
