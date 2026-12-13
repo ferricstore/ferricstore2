@@ -100,7 +100,7 @@ impl ShardState {
         for (position, create, partition) in items {
             let (outcome, inserted) =
                 self.create_item_into(wall, create, partition, allow_direct, unit_log);
-            if let Some(key) = inserted {
+            if atomic && let Some(key) = inserted {
                 created.push(key);
             }
             let Err(error) = outcome else {
@@ -139,7 +139,6 @@ impl ShardState {
                 .contains_key(&KeyRef::new(&partition, &create.id))
         {
             let now = create.now_ms.unwrap_or(wall);
-            let key = flow_key(partition.clone(), create.id.clone());
             let args = CreateArgs {
                 now,
                 partition,
@@ -150,8 +149,8 @@ impl ShardState {
                 payload: create.payload,
                 priority: create.priority,
             };
-            return match self.apply_create_direct(args, Some(log)) {
-                Ok(_) => (Ok(Term::text("OK")), Some(key)),
+            return match self.create_direct_keyed(args, Some(log)) {
+                Ok(key) => (Ok(Term::text("OK")), Some(key)),
                 Err(error) => (Err(error), None),
             };
         }
@@ -224,6 +223,29 @@ mod tests {
             value_refs: BTreeMap::new(),
             payload_ref: None,
         }
+    }
+
+    /// The Key a plain item returns is the one the records table holds: the
+    /// item builds it once (an Arc, an id copy and, for a named partition, a
+    /// partition copy).
+    #[test]
+    fn create_many_item_stores_the_key_it_returns() -> Result<(), String> {
+        let mut state = fresh_shard()?;
+        for (index, partition) in [Partition::Auto(7), Partition::Named(b"p1".to_vec())]
+            .into_iter()
+            .enumerate()
+        {
+            let mut log = RoundLog::default();
+            let id = format!("key-{index}");
+            let create = item(id.as_bytes(), vec![b'x'; 8]);
+            let (outcome, key) = state.create_item_into(1_000, create, partition, true, &mut log);
+            assert!(outcome.is_ok(), "{outcome:?}");
+            let key = key.ok_or("a created item returns its key")?;
+            assert_eq!(log.raw_count, 1);
+            let (stored, _) = state.records.find_key_value(&key).ok_or("stored")?;
+            assert!(key.shares(stored), "a second Key was built");
+        }
+        Ok(())
     }
 
     #[test]

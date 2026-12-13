@@ -208,6 +208,14 @@ impl<'a> Borrow<dyn KeyLookup + 'a> for Key {
     }
 }
 
+#[cfg(test)]
+impl Key {
+    /// Whether both are the one allocation, not two equal keys.
+    pub(crate) fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The key of the Flow `id` in `partition`, precomputing its seeded hash once.
 pub(crate) fn flow_key(partition: Partition, id: Vec<u8>) -> Key {
     let hash = hash_key_parts(&partition, &id);

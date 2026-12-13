@@ -67,6 +67,18 @@ impl ShardState {
         args: CreateArgs<'_>,
         log: Option<&mut RoundLog>,
     ) -> Result<Outcome, ServiceError> {
+        self.create_direct_keyed(args, log)
+            .map(|_| Outcome::Changed)
+    }
+
+    /// [`Self::apply_create_direct`], returning the Key it stored the Flow
+    /// under, so a caller that must name the Flow again (an all-or-nothing
+    /// unit taking it back) does not build a second one.
+    pub(in super::super) fn create_direct_keyed(
+        &mut self,
+        args: CreateArgs<'_>,
+        log: Option<&mut RoundLog>,
+    ) -> Result<Key, ServiceError> {
         valid_id(&args.id)?;
         let record_id = RecordId::new(args.id.clone()).map_err(|_| ServiceError::InvalidId)?;
         let record = workflow::create_direct(
@@ -160,7 +172,7 @@ impl ShardState {
         if needs_place || needs_lane {
             self.finish_create_rare(&key, needs_place, needs_lane);
         }
-        Ok(Outcome::Changed)
+        Ok(key)
     }
 
     fn finish_create_rare(&mut self, key: &Key, needs_place: bool, needs_lane: bool) {
