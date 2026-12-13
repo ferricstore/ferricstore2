@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use wf_ports::consensus::log::{
-    ConsensusLog, ConsensusLogError, Durable, Entry, EntryId, SnapshotStore,
+    ConsensusLog, ConsensusLogError, Durable, Entry, EntryBytes, EntryId, SnapshotStore,
 };
 use wf_storage::log::{EntryLog, GroupLogLimits};
 use wf_storage::snapshot::files::group::GroupSnapshots;
@@ -68,6 +68,14 @@ impl ConsensusLog for Stalling {
 
     fn entries(&self, range: Range<u64>) -> Vec<Entry> {
         ConsensusLog::entries(&self.log, range)
+    }
+
+    fn entries_budgeted(&self, range: Range<u64>, max_bytes: usize) -> Vec<Entry> {
+        ConsensusLog::entries_budgeted(&self.log, range, max_bytes)
+    }
+
+    fn entries_substituting(&self, range: Range<u64>, node: u64, stub: &EntryBytes) -> Vec<Entry> {
+        ConsensusLog::entries_substituting(&self.log, range, node, stub)
     }
 
     fn truncate_after(&self, after: Option<u64>) -> Result<(), ConsensusLogError> {

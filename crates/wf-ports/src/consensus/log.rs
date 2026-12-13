@@ -89,6 +89,31 @@ pub trait ConsensusLog: Send + Sync {
     /// The kept entries with indexes in `range`, in order.
     fn entries(&self, range: Range<u64>) -> Vec<Entry>;
 
+    /// Like [`Self::entries`], stopping once the returned entries' byte
+    /// lengths reach `max_bytes` (taking at least one entry when `range` is
+    /// non-empty, with the last entry allowed to cross `max_bytes`).
+    fn entries_budgeted(&self, range: Range<u64>, max_bytes: usize) -> Vec<Entry> {
+        let mut read = Vec::new();
+        let mut bytes = 0_usize;
+        for (id, entry) in self.entries(range) {
+            if !read.is_empty() && bytes >= max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(entry.len());
+            read.push((id, entry));
+        }
+        read
+    }
+
+    /// Like [`Self::entries`], substituting `stub` for any entry from `node`
+    /// whose bytes begin with `stub`, allowing the log to avoid cloning
+    /// stored payloads or reading evicted entries back from disk.
+    /// Implementations may return the full entry instead.
+    fn entries_substituting(&self, range: Range<u64>, node: u64, stub: &EntryBytes) -> Vec<Entry> {
+        let _ = (node, stub);
+        self.entries(range)
+    }
+
     /// Drops every entry after index `after` (all with `None`); returns once
     /// durable.
     ///

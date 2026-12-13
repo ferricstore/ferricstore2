@@ -6,13 +6,33 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
+use wf_ports::consensus::log::{ConsensusLogError, Durable as PortDurable};
+
 use super::super::group::{GroupLog, GroupLogError};
 
 /// Called once with the outcome of an append's sync.
 pub type Durable = Box<dyn FnOnce(Result<(), GroupLogError>) + Send>;
 
+/// Completion queued on the notifier thread without a second heap box for the
+/// consensus log port adapter.
+pub(super) enum Completion {
+    Group(Durable),
+    Port(PortDurable),
+}
+
+impl Completion {
+    pub(super) fn call(self, outcome: Result<(), GroupLogError>) {
+        match self {
+            Self::Group(done) => done(outcome),
+            Self::Port(done) => {
+                done(outcome.map_err(|error| ConsensusLogError::new(error.to_string())));
+            }
+        }
+    }
+}
+
 pub(super) struct Notifier {
-    queue: Option<Sender<(u64, Durable)>>,
+    queue: Option<Sender<(u64, Completion)>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -30,19 +50,19 @@ impl Notifier {
     }
 
     /// Calls `done` once `sequence` is durable or the log failed.
-    pub(super) fn notify(&self, sequence: u64, done: Durable) {
+    pub(super) fn notify(&self, sequence: u64, done: Completion) {
         match &self.queue {
             Some(queue) => {
                 if let Err(returned) = queue.send((sequence, done)) {
-                    (returned.0.1)(Err(GroupLogError::Closed));
+                    returned.0.1.call(Err(GroupLogError::Closed));
                 }
             }
-            None => done(Err(GroupLogError::Closed)),
+            None => done.call(Err(GroupLogError::Closed)),
         }
     }
 }
 
-fn run(log: &GroupLog, waits: &Receiver<(u64, Durable)>) {
+fn run(log: &GroupLog, waits: &Receiver<(u64, Completion)>) {
     let mut durable_up_to: u64 = 0;
     while let Ok((sequence, done)) = waits.recv() {
         let outcome = if sequence <= durable_up_to {
@@ -54,7 +74,7 @@ fn run(log: &GroupLog, waits: &Receiver<(u64, Durable)>) {
             }
             outcome
         };
-        done(outcome);
+        done.call(outcome);
     }
 }
 

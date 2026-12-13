@@ -10,10 +10,11 @@ use std::io;
 use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
+use futures_util::Stream;
 use openraft::OptionalSend;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
-use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes, EntryId};
+use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes};
 
 use super::Config;
 use super::codec;
@@ -21,8 +22,6 @@ use super::codec;
 /// The entry bytes a read for one member's request takes: entries are taken
 /// until they reach it, the last one crossing it, at least one.
 const REQUEST_BYTES: usize = 16 * 1024 * 1024;
-/// Entries read from the log at a time while a request's budget lasts.
-const READ_ENTRIES: u64 = 512;
 
 fn failed(error: ConsensusLogError) -> io::Error {
     io::Error::other(error)
@@ -32,13 +31,29 @@ fn failed(error: ConsensusLogError) -> io::Error {
 #[derive(Clone)]
 pub struct LogStore {
     log: Arc<dyn ConsensusLog>,
+    /// When set for a running member (`(node_id, stub)` where `stub` is
+    /// `[NORMAL, own_epoch_be]`), [`RaftLogReader::entries_stream`] (used only
+    /// by the state machine apply reader) substitutes `stub` for entries this
+    /// process already applied locally, avoiding payload clones and evicted
+    /// cold-block reads.
+    own: Option<(u64, EntryBytes)>,
 }
 
 impl LogStore {
-    /// The log store over `log`.
+    /// The log store over `log`, returning full entries on every read path.
     #[must_use]
     pub fn new(log: Arc<dyn ConsensusLog>) -> Self {
-        Self { log }
+        Self { log, own: None }
+    }
+
+    /// The log store for running member `node` in process epoch `epoch`.
+    #[must_use]
+    pub(super) fn for_member(log: Arc<dyn ConsensusLog>, node: u64, epoch: u64) -> Self {
+        let stub = codec::normal(&[&epoch.to_be_bytes()]);
+        Self {
+            log,
+            own: Some((node, stub)),
+        }
     }
 }
 
@@ -75,49 +90,38 @@ impl LogStore {
     }
 }
 
-/// Decodes `chunk`'s entries into `read` while the bytes taken, `bytes`
-/// before, are under [`REQUEST_BYTES`]; returns the bytes taken after.
-fn taken(
-    chunk: Vec<(EntryId, EntryBytes)>,
-    (read, mut bytes): (&mut Vec<EntryOf<Config>>, usize),
-) -> io::Result<usize> {
-    for (id, entry) in chunk {
-        if bytes >= REQUEST_BYTES {
-            break;
-        }
-        bytes = bytes.saturating_add(entry.len());
-        read.push(codec::decode(id, entry)?);
-    }
-    Ok(bytes)
-}
-
 impl LogStore {
     /// The entries in `range` from its start until they reach
-    /// [`REQUEST_BYTES`], read [`READ_ENTRIES`] at a time; fewer where the
-    /// log ends.
+    /// [`REQUEST_BYTES`], read in a single shared lock acquisition.
     fn budgeted(&self, range: Range<u64>) -> io::Result<Vec<EntryOf<Config>>> {
-        let mut read = Vec::new();
-        let mut bytes = 0_usize;
-        let mut next = range.start;
-        while next < range.end && bytes < REQUEST_BYTES {
-            let upto = next.saturating_add(READ_ENTRIES).min(range.end);
-            let chunk = self.log.entries(next..upto);
-            let Some(last) = chunk.last().map(|(id, _)| id.index) else {
-                break;
-            };
-            bytes = taken(chunk, (&mut read, bytes))?;
-            // The log holds no more past a short chunk.
-            if last.saturating_add(1) < upto {
-                break;
-            }
-            next = upto;
-        }
-        Ok(read)
+        self.log
+            .entries_budgeted(range, REQUEST_BYTES)
+            .into_iter()
+            .map(|(id, bytes)| codec::decode(id, bytes))
+            .collect()
     }
 }
 
 // The port answers synchronously, so each method returns a ready future.
 impl RaftLogReader<Config> for LogStore {
+    fn entries_stream<RB>(
+        &mut self,
+        range: RB,
+    ) -> impl Future<Output = impl Stream<Item = Result<EntryOf<Config>, io::Error>> + OptionalSend> + Send
+    where
+        RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
+    {
+        let entries = match &self.own {
+            Some((node, stub)) => self.log.entries_substituting(indexes(&range), *node, stub),
+            None => self.log.entries(indexes(&range)),
+        };
+        ready(futures_util::stream::iter(
+            entries
+                .into_iter()
+                .map(|(id, bytes)| codec::decode(id, bytes)),
+        ))
+    }
+
     fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
@@ -197,5 +201,132 @@ impl RaftLogStorage<Config> for LogStore {
         log_id: LogIdOf<Config>,
     ) -> impl Future<Output = Result<(), io::Error>> + Send {
         ready(self.log.purge(codec::entry_id(&log_id)).map_err(failed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+    use openraft::storage::RaftLogReader;
+    use openraft::{EntryPayload, Membership};
+    use wf_ports::consensus::log::{ConsensusLog, EntryId};
+    use wf_storage::log::{EntryLog, GroupLogLimits};
+
+    use super::{LogStore, codec};
+    use crate::group::machine;
+    use crate::group::testing::{Root, TestResult};
+
+    #[test]
+    fn entries_stream_for_member_substitutes_own_normal_entries_only() -> TestResult {
+        let root = Root::new();
+        std::fs::create_dir_all(root.path())?;
+        let log: Arc<dyn ConsensusLog> = Arc::new(EntryLog::open(
+            &root.path().join("log"),
+            GroupLogLimits::default(),
+        )?);
+        let own_node = 1_u64;
+        let own_epoch = 42_u64;
+        let other_epoch = 99_u64;
+        let own_prop = machine::wrap(own_epoch, b"own-round-payload");
+        let old_prop = machine::wrap(other_epoch, b"previous-process-payload");
+        let peer_prop = machine::wrap(own_epoch, b"peer-same-epoch-payload");
+        let membership = Membership::new(vec![BTreeSet::from([1, 2])], BTreeSet::from([1, 2]))?;
+        let raw_membership = codec::encode(&openraft::Entry {
+            log_id: codec::log_id(EntryId {
+                term: 1,
+                node: own_node,
+                index: 5,
+            }),
+            payload: EntryPayload::Membership(membership.clone()),
+        })?;
+        let rows = vec![
+            (
+                EntryId {
+                    term: 1,
+                    node: own_node,
+                    index: 1,
+                },
+                own_prop.entry().clone(),
+            ),
+            (
+                EntryId {
+                    term: 1,
+                    node: own_node,
+                    index: 2,
+                },
+                old_prop.entry().clone(),
+            ),
+            (
+                EntryId {
+                    term: 1,
+                    node: 2,
+                    index: 3,
+                },
+                peer_prop.entry().clone(),
+            ),
+            (
+                EntryId {
+                    term: 1,
+                    node: own_node,
+                    index: 4,
+                },
+                wf_ports::consensus::log::EntryBytes::from_slice(&[0]),
+            ),
+            (
+                EntryId {
+                    term: 1,
+                    node: own_node,
+                    index: 5,
+                },
+                raw_membership,
+            ),
+        ];
+        let (sender, durable) = mpsc::channel();
+        log.append(
+            rows,
+            Box::new(move |outcome| {
+                let _sent = sender.send(outcome);
+            }),
+        )?;
+        durable.recv_timeout(Duration::from_secs(10))??;
+
+        let rt = crate::group::testing::runtime()?;
+        let mut store = LogStore::for_member(Arc::clone(&log), own_node, own_epoch);
+        let streamed: Vec<_> = rt.block_on(async {
+            store
+                .entries_stream(1..6)
+                .await
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        assert_eq!(streamed.len(), 5);
+        // Entry 1: own node + own epoch -> stubbed to 8-byte epoch only.
+        match &streamed[0].payload {
+            EntryPayload::Normal(proposal) => {
+                assert_eq!(proposal.bytes(), &own_epoch.to_be_bytes());
+            }
+            other => return Err(format!("expected Normal stub, got {other:?}").into()),
+        }
+        // Entry 2: same node, older epoch -> full payload preserved.
+        assert_eq!(streamed[1].payload, EntryPayload::Normal(old_prop));
+        // Entry 3: other node, same epoch -> full payload preserved.
+        assert_eq!(streamed[2].payload, EntryPayload::Normal(peer_prop));
+        // Entry 4: Blank -> preserved.
+        assert_eq!(streamed[3].payload, EntryPayload::Blank);
+        // Entry 5: Membership -> preserved.
+        assert_eq!(streamed[4].payload, EntryPayload::Membership(membership));
+
+        // Replication read paths still return full own payload.
+        let replicated = rt.block_on(store.limited_get_log_entries(1, 2))?;
+        assert_eq!(replicated.len(), 1);
+        assert_eq!(replicated[0].payload, EntryPayload::Normal(own_prop));
+        Ok(())
     }
 }

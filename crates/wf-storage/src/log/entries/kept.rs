@@ -18,13 +18,39 @@ pub(super) enum Disk {
     At(Position),
 }
 
+/// Leading bytes of each entry kept inline in [`Kept`] even after eviction,
+/// enough for prefix-based substitution without reading evicted blocks back.
+pub(super) const HEAD_BYTES: usize = 9;
+
 pub(super) struct Kept {
     pub(super) id: EntryId,
     /// Its bytes while it is among the newest entries.
     pub(super) bytes: Option<EntryBytes>,
+    /// Original byte length, kept even after eviction for budgeted reads.
+    pub(super) len: usize,
+    /// Leading bytes of the entry, kept even after eviction.
+    head: [u8; HEAD_BYTES],
+    head_len: u8,
     /// The segment holding it, or an earlier one.
     pub(super) segment: u64,
     pub(super) disk: Disk,
+}
+
+impl Kept {
+    /// Whether this entry's bytes start with `prefix` (non-empty).
+    pub(super) fn matches_prefix(&self, prefix: &[u8]) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        if prefix.len() <= HEAD_BYTES {
+            usize::from(self.head_len) >= prefix.len()
+                && self.head.get(..prefix.len()) == Some(prefix)
+        } else {
+            self.bytes
+                .as_ref()
+                .is_some_and(|bytes| bytes.as_slice().starts_with(prefix))
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,12 +67,7 @@ pub(super) struct State {
     /// The position in `entries` of the oldest entry still in memory; every
     /// one before it is read from disk.
     resident: usize,
-    /// The block read last: catching up reads a run.
-    block: Option<Read>,
 }
-
-/// A block read back: its segment and offset, and its records.
-type Read = ((u64, u64), Vec<Vec<u8>>);
 
 impl State {
     /// An empty state keeping at most `window` bytes of entry bytes in
@@ -146,10 +167,21 @@ impl State {
         if expected != Some(id.index) {
             return Err(EntryLogError::Gap { index: id.index });
         }
-        self.memory = self.memory.saturating_add(bytes.len());
+        let len = bytes.len();
+        let mut head = [0_u8; HEAD_BYTES];
+        let copy_len = len.min(HEAD_BYTES);
+        if let (Some(dst), Some(src)) = (head.get_mut(..copy_len), bytes.as_slice().get(..copy_len))
+        {
+            dst.copy_from_slice(src);
+        }
+        let head_len = u8::try_from(copy_len).unwrap_or(0);
+        self.memory = self.memory.saturating_add(len);
         self.entries.push_back(Kept {
             id,
             bytes: Some(bytes),
+            len,
+            head,
+            head_len,
             segment,
             disk,
         });
@@ -223,28 +255,6 @@ impl State {
         match self.entries.get(at)?.disk {
             Disk::At(position) => Some(position),
             Disk::Batch(..) => None,
-        }
-    }
-
-    /// The bytes of the entry at `at`, from memory or its block.
-    pub(super) fn bytes(&mut self, at: usize, log: &GroupLog) -> Option<EntryBytes> {
-        let kept = self.entries.get(at)?;
-        if let Some(bytes) = &kept.bytes {
-            return Some(bytes.clone());
-        }
-        let (Disk::At(position), id) = (kept.disk, kept.id) else {
-            return None;
-        };
-        let key = (position.segment, position.offset);
-        if self.block.as_ref().is_none_or(|(read, _)| *read != key) {
-            let records = log.read_block(position.segment, position.offset).ok()?;
-            self.block = Some((key, records));
-        }
-        let (_, records) = self.block.as_ref()?;
-        let record = records.get(usize::try_from(position.index).ok()?)?;
-        match codec::decode(record)? {
-            Record::Entry(read, bytes) if read == id => Some(EntryBytes::from_vec(bytes)),
-            _ => None,
         }
     }
 }

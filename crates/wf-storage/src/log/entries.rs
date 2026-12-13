@@ -20,20 +20,22 @@ mod codec;
 mod kept;
 mod notifier;
 mod port;
+mod read;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, SegmentStorage,
 };
 use kept::{Disk, State};
 pub use notifier::Durable;
-use notifier::Notifier;
+use notifier::{Completion, Notifier};
+use read::BlockCache;
 pub use wf_ports::consensus::log::{EntryBytes, EntryId};
 
 /// A refused open or change.
@@ -80,7 +82,8 @@ pub const WINDOW_BYTES: usize = 64 * 1024 * 1024;
 /// The open entry log.
 pub struct EntryLog {
     notifier: Notifier,
-    state: Mutex<State>,
+    state: RwLock<State>,
+    block: BlockCache,
     log: Arc<GroupLog>,
 }
 
@@ -130,27 +133,32 @@ impl EntryLog {
         let log = Arc::new(log);
         Ok(Self {
             notifier: Notifier::start(Arc::clone(&log))?,
-            state: Mutex::new(state),
+            state: RwLock::new(state),
+            block: BlockCache::default(),
             log,
         })
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read_state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The last purged id and the last entry's id (the purged one when no
     /// entry is kept).
     #[must_use]
     pub fn bounds(&self) -> (Option<EntryId>, Option<EntryId>) {
-        let state = self.state();
+        let state = self.read_state();
         (state.purged, state.last())
     }
 
     /// The last saved vote.
     #[must_use]
     pub fn vote(&self) -> Option<Vec<u8>> {
-        self.state().vote.clone()
+        self.read_state().vote.clone()
     }
 
     fn write_durably(&self, records: Vec<Vec<u8>>) -> Result<(), EntryLogError> {
@@ -164,7 +172,7 @@ impl EntryLog {
     /// Bytes of entry bytes in memory.
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
-        self.state().memory
+        self.read_state().memory
     }
 
     /// Saves `vote`; returns once it is durable.
@@ -173,14 +181,14 @@ impl EntryLog {
     /// The group log's refusals.
     pub fn save_vote(&self, vote: &[u8]) -> Result<(), EntryLogError> {
         self.write_durably(vec![codec::vote(vote)])?;
-        self.state().vote = Some(vote.to_vec());
+        self.write_state().vote = Some(vote.to_vec());
         Ok(())
     }
 
     /// Whether the log's member may vote (ADR-019).
     #[must_use]
     pub fn voter(&self) -> bool {
-        self.state().voter
+        self.read_state().voter
     }
 
     /// Marks that the log's member may vote; returns once it is durable.
@@ -190,7 +198,7 @@ impl EntryLog {
     pub fn save_voter(&self) -> Result<(), EntryLogError> {
         if !self.voter() {
             self.write_durably(vec![codec::voter()])?;
-            self.state().voter = true;
+            self.write_state().voter = true;
         }
         Ok(())
     }
@@ -206,7 +214,15 @@ impl EntryLog {
         entries: Vec<(EntryId, EntryBytes)>,
         done: Durable,
     ) -> Result<(), EntryLogError> {
-        let mut state = self.state();
+        self.append_with(entries, Completion::Group(done))
+    }
+
+    fn append_with(
+        &self,
+        entries: Vec<(EntryId, EntryBytes)>,
+        done: Completion,
+    ) -> Result<(), EntryLogError> {
+        let mut state = self.write_state();
         let mut next = state.last().and_then(|last| last.index.checked_add(1));
         for (id, _) in &entries {
             if next.is_some_and(|next| id.index > next) {
@@ -241,7 +257,7 @@ impl EntryLog {
         drop(state);
         match sequence {
             Some(sequence) => self.notifier.notify(sequence, done),
-            None => done(Ok(())),
+            None => done.call(Ok(())),
         }
         Ok(())
     }
@@ -266,27 +282,32 @@ impl EntryLog {
     /// The kept entries with indexes in `range`, in order.
     #[must_use]
     pub fn entries(&self, range: Range<u64>) -> Vec<(EntryId, EntryBytes)> {
-        let mut state = self.state();
-        let Some(first) = state.entries.front().map(|kept| kept.id.index) else {
-            return Vec::new();
-        };
-        let skip = usize::try_from(range.start.saturating_sub(first)).unwrap_or(usize::MAX);
-        let count = range.end.saturating_sub(range.start.max(first));
-        let end = skip
-            .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
-            .min(state.entries.len());
-        let mut read = Vec::with_capacity(end.saturating_sub(skip));
-        for at in skip..end {
-            // An entry that cannot be read ends the run here.
-            let (Some(id), Some(bytes)) = (
-                state.entries.get(at).map(|kept| kept.id),
-                state.bytes(at, &self.log),
-            ) else {
-                break;
-            };
-            read.push((id, bytes));
-        }
-        read
+        self.read_range(range, None, None)
+    }
+
+    /// Kept entries in `range` up to `max_bytes` (taking at least one entry
+    /// when `range` is non-empty, with the last entry allowed to cross
+    /// `max_bytes`).
+    #[must_use]
+    pub fn entries_budgeted(
+        &self,
+        range: Range<u64>,
+        max_bytes: usize,
+    ) -> Vec<(EntryId, EntryBytes)> {
+        self.read_range(range, Some(max_bytes), None)
+    }
+
+    /// Kept entries in `range`, substituting `stub` for any entry from `node`
+    /// whose bytes begin with `stub` (without cloning stored payloads or
+    /// reading evicted entries back from disk).
+    #[must_use]
+    pub fn entries_substituting(
+        &self,
+        range: Range<u64>,
+        node: u64,
+        stub: &EntryBytes,
+    ) -> Vec<(EntryId, EntryBytes)> {
+        self.read_range(range, None, Some((node, stub)))
     }
 
     /// Drops every entry after index `after` (all with `None`); returns once
@@ -296,7 +317,7 @@ impl EntryLog {
     /// The group log's refusals.
     pub fn truncate_after(&self, after: Option<u64>) -> Result<(), EntryLogError> {
         self.write_durably(vec![codec::truncate(after)])?;
-        self.state().truncate(after);
+        self.write_state().truncate(after);
         Ok(())
     }
 
@@ -312,15 +333,18 @@ impl EntryLog {
     /// # Errors
     /// The group log's refusals of the purge's record.
     pub fn purge(&self, upto: EntryId) -> Result<(), EntryLogError> {
-        let vote = self.vote();
+        let (vote, voter) = {
+            let state = self.read_state();
+            (state.vote.clone(), state.voter)
+        };
         let mut records = vec![codec::purge(upto)];
         records.extend(vote.as_deref().map(codec::vote));
-        records.extend(self.voter().then(codec::voter));
+        records.extend(voter.then(codec::voter));
         // The markers land in this segment or a later one.
         let markers = self.log.current_segment();
         let sequence = self.log.append_batch(records)?;
         let (keep_from, forget_before) = {
-            let mut state = self.state();
+            let mut state = self.write_state();
             state.purge(upto);
             let keep_from = state
                 .entries
@@ -334,7 +358,7 @@ impl EntryLog {
         let log = Arc::clone(&self.log);
         self.notifier.notify(
             sequence,
-            Box::new(move |durable| {
+            Completion::Group(Box::new(move |durable| {
                 // Not an entry: nothing reads it back; also drop purged
                 // batches' tracked positions so `Positions` stays bounded.
                 let _position = log.position(sequence);
@@ -342,7 +366,7 @@ impl EntryLog {
                     log.forget_positions_before(forget_before);
                     let _removed = log.remove_before(keep_from);
                 }
-            }),
+            })),
         );
         Ok(())
     }

@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes};
 
+use super::notifier::Completion;
 use super::{EntryId, EntryLog};
 
 fn port_error(error: impl fmt::Display) -> ConsensusLogError {
@@ -38,16 +39,25 @@ impl ConsensusLog for EntryLog {
         entries: Vec<(EntryId, EntryBytes)>,
         done: wf_ports::consensus::log::Durable,
     ) -> Result<(), ConsensusLogError> {
-        Self::append(
-            self,
-            entries,
-            Box::new(move |durable| done(durable.map_err(port_error))),
-        )
-        .map_err(port_error)
+        self.append_with(entries, Completion::Port(done))
+            .map_err(port_error)
     }
 
     fn entries(&self, range: Range<u64>) -> Vec<(EntryId, EntryBytes)> {
         Self::entries(self, range)
+    }
+
+    fn entries_budgeted(&self, range: Range<u64>, max_bytes: usize) -> Vec<(EntryId, EntryBytes)> {
+        Self::entries_budgeted(self, range, max_bytes)
+    }
+
+    fn entries_substituting(
+        &self,
+        range: Range<u64>,
+        node: u64,
+        stub: &EntryBytes,
+    ) -> Vec<(EntryId, EntryBytes)> {
+        Self::entries_substituting(self, range, node, stub)
     }
 
     fn truncate_after(&self, after: Option<u64>) -> Result<(), ConsensusLogError> {

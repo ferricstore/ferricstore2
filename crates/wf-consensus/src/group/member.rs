@@ -239,7 +239,7 @@ impl Member {
                 id,
                 Arc::new(raft_config),
                 Peers::limited(peers.clone(), max_frame_bytes),
-                LogStore::new(Arc::clone(&log)),
+                LogStore::for_member(Arc::clone(&log), id, bridge.epoch()),
                 bridge.clone(),
             ))
             .map_err(|error| failed(&error))?;

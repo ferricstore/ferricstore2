@@ -239,3 +239,142 @@ fn a_log_reopens_after_a_purge_removed_the_entries_after_an_older_purge() -> Tes
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+/// Budgeted reads stop once the accumulated entry bytes reach the budget,
+/// taking at least one entry and handling mixed evicted and resident ranges.
+#[test]
+fn entries_budgeted_stops_at_budget_and_handles_evicted_entries() -> TestResult {
+    let directory = directory("entries-budgeted")?;
+    let path = directory.join("log");
+    // Keep only ~2 entries in memory so earlier entries are evicted to disk.
+    let log = EntryLog::open_keeping(&path, GroupLogLimits::default(), 200)?;
+    let payload = |index: u64| EntryBytes::from_vec(vec![u8::try_from(index).unwrap_or(0); 100]);
+    for index in 1..=6 {
+        let (sender, durable) = mpsc::channel();
+        log.append(
+            vec![(id(1, index), payload(index))],
+            Box::new(move |outcome| {
+                let _sent = sender.send(outcome);
+            }),
+        )?;
+        durable.recv_timeout(Duration::from_secs(10))??;
+    }
+    assert!(
+        log.memory_bytes() <= 200,
+        "expected eviction, memory={}",
+        log.memory_bytes()
+    );
+    // Budget smaller than one entry still returns at least one entry.
+    let one = log.entries_budgeted(1..7, 10);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0], (id(1, 1), payload(1)));
+    // Budget of 250 takes entries 1, 2, 3 (300 >= 250) spanning evicted + cold.
+    let three = log.entries_budgeted(1..7, 250);
+    assert_eq!(three.len(), 3);
+    for (offset, (entry_id, entry_bytes)) in three.iter().enumerate() {
+        let index = u64::try_from(offset).unwrap_or(0).saturating_add(1);
+        assert_eq!(*entry_id, id(1, index));
+        assert_eq!(*entry_bytes, payload(index));
+    }
+    // Unbounded budget reads all 6 across evicted and resident entries.
+    let all = log.entries_budgeted(1..7, usize::MAX);
+    assert_eq!(all.len(), 6);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+/// Appends one entry and waits for its durability callback.
+fn append_one(log: &EntryLog, entry_id: EntryId, payload: EntryBytes) -> TestResult {
+    let (sender, durable) = mpsc::channel();
+    log.append(
+        vec![(entry_id, payload)],
+        Box::new(move |outcome| {
+            let _sent = sender.send(outcome);
+        }),
+    )?;
+    durable.recv_timeout(Duration::from_secs(10))??;
+    Ok(())
+}
+
+/// Prefix substitution replaces matching own-node entries with the stub even
+/// after eviction, while returning full payloads for other nodes, other
+/// prefixes, and short entries.
+#[test]
+fn entries_substituting_replaces_own_prefix_even_after_eviction() -> TestResult {
+    let directory = directory("entries-substituting")?;
+    let path = directory.join("log");
+    let log = EntryLog::open_keeping(&path, GroupLogLimits::default(), 1)?;
+    let epoch_own: u64 = 0x1122_3344_5566_7788;
+    let epoch_old: u64 = 0x99aa_bbcc_ddee_ff00;
+    let mut stub_vec = Vec::with_capacity(9);
+    stub_vec.push(1);
+    stub_vec.extend_from_slice(&epoch_own.to_be_bytes());
+    let stub = EntryBytes::from_vec(stub_vec);
+    let prefixed = |epoch: u64, tag: u8| {
+        let mut raw = Vec::with_capacity(128);
+        raw.push(1);
+        raw.extend_from_slice(&epoch.to_be_bytes());
+        raw.extend_from_slice(&[tag; 119]);
+        EntryBytes::from_vec(raw)
+    };
+    let own_1 = prefixed(epoch_own, 0xAA);
+    let old_2 = prefixed(epoch_old, 0xBB);
+    let peer_3 = prefixed(epoch_own, 0xCC);
+    let blank_4 = EntryBytes::from_slice(&[0]);
+    let own_5 = prefixed(epoch_own, 0xDD);
+    let tail_6 = prefixed(epoch_own, 0xEE);
+    for (node, index, payload) in [
+        (1, 1, own_1.clone()),
+        (1, 2, old_2.clone()),
+        (2, 3, peer_3.clone()),
+        (1, 4, blank_4.clone()),
+        (1, 5, own_5.clone()),
+        (1, 6, tail_6.clone()),
+    ] {
+        append_one(
+            &log,
+            EntryId {
+                term: 1,
+                node,
+                index,
+            },
+            payload,
+        )?;
+    }
+
+    let replaced = log.entries_substituting(1..7, 1, &stub);
+    assert_eq!(replaced.len(), 6);
+    assert!(replaced[0].1.ptr_eq(&stub), "evicted own entry substituted");
+    assert_eq!(replaced[1].1, old_2, "older epoch kept intact");
+    assert_eq!(replaced[2].1, peer_3, "other node kept intact");
+    assert_eq!(replaced[3].1, blank_4, "short blank entry kept intact");
+    assert!(replaced[4].1.ptr_eq(&stub), "own entry 5 substituted");
+    assert!(
+        replaced[5].1.ptr_eq(&stub),
+        "resident own entry 6 substituted"
+    );
+
+    let full = log.entries(1..7);
+    assert_eq!(full[0].1, own_1);
+    assert_eq!(full[4].1, own_5);
+    assert_eq!(full[5].1, tail_6);
+
+    let port: &dyn wf_ports::consensus::log::ConsensusLog = &log;
+    let (sender, durable) = mpsc::channel();
+    let seventh = EntryId {
+        term: 1,
+        node: 1,
+        index: 7,
+    };
+    port.append(
+        vec![(seventh, bytes(7))],
+        Box::new(move |outcome| {
+            let _sent = sender.send(outcome);
+        }),
+    )?;
+    durable.recv_timeout(Duration::from_secs(10))??;
+    assert_eq!(port.entries(7..8), vec![(seventh, bytes(7))]);
+
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
