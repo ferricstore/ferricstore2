@@ -2,6 +2,11 @@
 //! per-Flow `Box<Entry>` heap allocations and frees by reusing slots in LIFO
 //! order, and compacts holes on snapshot/export so bursts never leak memory.
 
+/// Slots a slab may reserve per live entry before it counts as sparse.
+// Wired into the shard's upkeep by the next commit.
+#[cfg(test)]
+const SPARSE_RATIO: usize = 4;
+
 /// Index of a hot Flow inside its shard's [`Slab`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in super::super) struct SlotId(u32);
@@ -113,6 +118,20 @@ impl<T> Slab<T> {
         self.len = self.len.saturating_sub(1);
         self.free.push(id.0);
         true
+    }
+
+    /// Whether the slab reserves more than [`SPARSE_RATIO`] slots per live
+    /// entry, with at least `floor` slots reserved. It reads the capacity, not
+    /// `slots.len()`: [`Self::trim_trailing`] pops only vacant tail slots, so
+    /// a slab can stay at 8x its live entries with `slots.len()` under 4x.
+    /// Past this [`Self::compact_with`] always runs (its own guard begins with
+    /// the same test) and its `shrink_to(2 * len)` is under half the old size,
+    /// which is what lets an allocator move the block and free the old one.
+    // Wired into the shard's upkeep by the next commit.
+    #[cfg(test)]
+    pub(super) fn is_sparse(&self, floor: usize) -> bool {
+        let capacity = self.slots.capacity();
+        capacity >= floor && capacity / SPARSE_RATIO > self.len
     }
 
     /// Iterates live values sequentially in slab order.

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use wf_application::commands::queue::Partition;
 
 use super::super::Entry;
 use super::super::cold::Stub;
-use super::{Found, Records, Table};
+use super::{Found, Records, SlotId, Table};
 use crate::supervision::shard::state::{Key, flow_key};
 
 fn key(number: u32) -> Key {
@@ -164,4 +166,162 @@ fn a_slab_reuses_freed_slots_and_compacts_after_a_burst() {
         let slot = records.hot_slot_key(&flow);
         assert_eq!(slot.and_then(|id| records.slot(id)), Some(&number));
     }
+}
+
+/// Floor above which a slab can be sparse (the shard's own is 4,096).
+const FLOOR: usize = 4_096;
+
+/// `SplitMix64`, so churn tests replay from a seed without a dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: u32) -> u32 {
+        u32::try_from(self.next() % u64::from(bound.max(1))).unwrap_or(0)
+    }
+}
+
+/// Whether a slab is sparse by its capacity: past a floor and with more than
+/// four slots reserved per live entry, since `compact` shrinks it to two.
+#[test]
+fn a_slab_is_sparse_by_capacity_past_the_floor_and_four_to_one() {
+    let mut records = Test::default();
+    for number in 0..8_192 {
+        let _ = records.put_hot(key(number), number);
+    }
+    let capacity = records.slab_capacity();
+    assert!(capacity >= 8_192, "{capacity}");
+    assert!(!records.slab_sparse(FLOOR), "a full slab is not sparse");
+    // Down to exactly four slots of capacity per live entry: not sparse.
+    let four_to_one = u32::try_from(capacity / 4).unwrap_or(0);
+    for number in (four_to_one..8_192).rev() {
+        records.put_stubbed(key(number), "cold");
+    }
+    assert!(!records.slab_sparse(FLOOR), "4:1 is not past 4:1");
+    // One entry fewer is past it, but only above the floor.
+    records.put_stubbed(key(four_to_one - 1), "cold");
+    assert!(records.slab_sparse(FLOOR), "just past 4:1 is sparse");
+    assert!(
+        records.slab_sparse(capacity),
+        "capacity at the floor counts"
+    );
+    assert!(!records.slab_sparse(capacity + 1), "below the floor is not");
+    // Compacting leaves two slots per live entry: not sparse again.
+    records.compact(|_, _, _| {});
+    assert!(
+        !records.slab_sparse(0),
+        "compaction left {}",
+        records.slab_capacity()
+    );
+}
+
+/// `trim_trailing` pops only vacant tail slots, so a slab can hold 8x its
+/// live entries with `slots.len()` under 4x of them; the capacity is what
+/// stays resident, and what the predicate reads.
+#[test]
+fn a_slab_with_a_trimmed_tail_and_a_big_capacity_is_still_sparse() {
+    let mut records = Test::default();
+    for number in 0..8_192 {
+        let _ = records.put_hot(key(number), number);
+    }
+    // Every third Flow below 3,072 stays; the rest and the whole tail go.
+    for number in 0..8_192 {
+        if number >= 3_072 || number % 3 != 0 {
+            records.put_stubbed(key(number), "cold");
+        }
+    }
+    records.shrink();
+    assert_eq!(records.hot().count(), 1_024);
+    assert!(
+        records.slab_capacity() >= 8_192,
+        "{}",
+        records.slab_capacity()
+    );
+    assert!(
+        records.slab_free_len() > 1_900,
+        "{}",
+        records.slab_free_len()
+    );
+    assert!(records.slab_sparse(FLOOR));
+}
+
+/// Checks every hot slot against `held`, the ids an index outside the table
+/// keeps: the slot a held id names holds its own key and number.
+fn check_held(records: &Test, held: &HashMap<u32, SlotId>) -> Result<(), String> {
+    for (&number, &id) in held {
+        let flow = key(number);
+        if records.hot_slot_key(&flow) != Some(id) {
+            return Err(format!(
+                "flow {number}: table says {:?}, held {id:?}",
+                records.hot_slot_key(&flow)
+            ));
+        }
+        match records.slot_kv(id) {
+            Some((stored, &value)) if *stored == flow && value == number => {}
+            other => return Err(format!("flow {number}: slot {id:?} holds {other:?}")),
+        }
+    }
+    if records.slab.len() != held.len() || records.hot.len() != held.len() {
+        return Err(format!(
+            "{} held, {} in the slab, {} in the map",
+            held.len(),
+            records.slab.len(),
+            records.hot.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Random bursts of puts and demotions with compaction in between: an index
+/// that follows every relocation always finds its own entry (review rule 4).
+#[test]
+fn compaction_keeps_held_slot_ids_on_their_own_entries_under_random_churn() -> Result<(), String> {
+    let mut rng = Rng(0x5EED_0001);
+    let mut records = Test::default();
+    let mut held: HashMap<u32, SlotId> = HashMap::new();
+    let mut compactions = 0_u32;
+    for step in 0..60_000_u32 {
+        let number = rng.below(3_000);
+        // Phases of growth, then of mass demotion, so slabs turn sparse.
+        let growing = (step / 6_000) % 2 == 0;
+        let demote_odds = if growing { 1 } else { 9 };
+        if rng.below(10) < demote_odds {
+            records.put_stubbed(key(number), "cold");
+            held.remove(&number);
+        } else {
+            let id = records.put_hot(key(number), number);
+            held.insert(number, id);
+        }
+        if rng.below(400) == 0 {
+            let mut moved = 0_u32;
+            records.compact(|old, new, &value| {
+                moved += 1;
+                assert_eq!(
+                    held.get(&value),
+                    Some(&old),
+                    "flow {value} was not at {old:?}"
+                );
+                held.insert(value, new);
+            });
+            compactions += u32::from(moved > 0);
+            check_held(&records, &held)?;
+        }
+        if rng.below(500) == 0 {
+            records.shrink();
+            check_held(&records, &held)?;
+        }
+    }
+    check_held(&records, &held)?;
+    assert!(
+        compactions >= 5,
+        "only {compactions} compactions moved entries"
+    );
+    Ok(())
 }

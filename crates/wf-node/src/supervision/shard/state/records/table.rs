@@ -107,3 +107,14 @@ impl Table {
         self.hot()
     }
 }
+
+impl<H, S> Records<H, S> {
+    /// Whether the hot slab holds more than four slots per live Flow and at
+    /// least `floor` slots, so compacting it gives memory back (see
+    /// `Slab::is_sparse`). Generic so the table's unit tests can ask it too.
+    // Wired into the shard's upkeep by the next commit.
+    #[cfg(test)]
+    pub(in super::super) fn slab_sparse(&self, floor: usize) -> bool {
+        self.slab.is_sparse(floor)
+    }
+}
