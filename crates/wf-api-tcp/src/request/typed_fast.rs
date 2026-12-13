@@ -10,12 +10,15 @@ use wf_application::commands::flow::create::{
 };
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::flow::value_codec;
-use wf_application::commands::flow::{FlowCommand, MAX_EXACT, MAX_FLOW_ID_BYTES, fork, schedule};
+use wf_application::commands::flow::{FlowCommand, MAX_FLOW_ID_BYTES, fork, schedule};
 
 use crate::codec::Reader;
 
 use super::typed_fast_get::fast_get;
-use super::typed_fast_mutate::{MutateKind, fast_mutate, fast_value_put};
+use super::typed_fast_mutate::{
+    MutateKind, fast_mutate, fast_value_put, read_bin_strict, read_bool_strict, read_now_ms,
+    read_pos_u64_exact, read_priority_strict, read_u64_exact,
+};
 use super::typed_fast_orch::{fast_signal, fast_start_and_claim};
 use super::typed_fast_query::fast_query;
 use super::typed_fast_spawn::fast_spawn_children;
@@ -49,15 +52,6 @@ pub(super) fn read_opt_u64(reader: &mut Reader<'_>) -> Result<Option<u64>, ()> {
     }
 }
 
-pub(super) fn read_opt_bool(reader: &mut Reader<'_>) -> Result<Option<bool>, ()> {
-    match reader.u8().ok_or(())? {
-        0 => Ok(None),
-        1 => Ok(Some(true)),
-        2 => Ok(Some(false)),
-        _ => Err(()),
-    }
-}
-
 #[derive(Default)]
 struct CreateFields<'a> {
     id: Option<&'a [u8]>,
@@ -69,24 +63,24 @@ struct CreateFields<'a> {
     run_at_ms: Option<u64>,
     now_ms: Option<u64>,
     retention_ttl_ms: Option<u64>,
-    priority: Option<u64>,
+    priority: Option<u8>,
     idempotent: bool,
     seen: u16,
 }
 
 impl<'a> CreateFields<'a> {
-    fn read_entry(&mut self, reader: &mut Reader<'a>) -> Option<()> {
+    fn read_entry(&mut self, client_clock: bool, reader: &mut Reader<'a>) -> Option<()> {
         let bit: u16 = match reader.bin()? {
             b"id" => {
-                self.id = read_opt_bin(reader).ok()?;
+                self.id = Some(read_bin_strict(reader)?);
                 1 << 0
             }
             b"type" => {
-                self.flow_type = read_opt_bin(reader).ok()?;
+                self.flow_type = Some(read_bin_strict(reader)?);
                 1 << 1
             }
             b"state" => {
-                self.state = read_opt_bin(reader).ok()?;
+                self.state = Some(read_bin_strict(reader)?);
                 1 << 2
             }
             b"partition_key" => {
@@ -102,23 +96,23 @@ impl<'a> CreateFields<'a> {
                 1 << 5
             }
             b"run_at_ms" => {
-                self.run_at_ms = read_opt_u64(reader).ok()?;
+                self.run_at_ms = Some(read_u64_exact(reader)?);
                 1 << 6
             }
             b"now_ms" => {
-                self.now_ms = read_opt_u64(reader).ok()?;
+                self.now_ms = read_now_ms(reader, client_clock).ok()?;
                 1 << 7
             }
             b"retention_ttl_ms" => {
-                self.retention_ttl_ms = read_opt_u64(reader).ok()?;
+                self.retention_ttl_ms = Some(read_pos_u64_exact(reader)?);
                 1 << 8
             }
             b"priority" => {
-                self.priority = read_opt_u64(reader).ok()?;
+                self.priority = Some(read_priority_strict(reader)?);
                 1 << 9
             }
             b"idempotent" => {
-                self.idempotent = read_opt_bool(reader).ok()?.unwrap_or(false);
+                self.idempotent = read_bool_strict(reader)?;
                 1 << 10
             }
             _ => return None,
@@ -144,7 +138,7 @@ pub(crate) fn fast_create(body: &[u8], client_clock: bool) -> Option<FlowCommand
     }
     let mut fields = CreateFields::default();
     for _ in 0..count {
-        fields.read_entry(&mut reader)?;
+        fields.read_entry(client_clock, &mut reader)?;
     }
     if !reader.is_empty() {
         return None;
@@ -173,19 +167,8 @@ pub(crate) fn fast_create(body: &[u8], client_clock: bool) -> Option<FlowCommand
     {
         return None;
     }
-    let priority = match fields.priority {
-        None => 0_u8,
-        Some(value) if value <= 2 => u8::try_from(value).ok()?,
-        Some(_) => return None,
-    };
-    if fields.retention_ttl_ms == Some(0) {
-        return None;
-    }
-    let now_ms = client_clock.then_some(fields.now_ms).flatten();
-    if now_ms.is_some_and(|ms| ms > MAX_EXACT) || fields.run_at_ms.is_some_and(|ms| ms > MAX_EXACT)
-    {
-        return None;
-    }
+    let priority = fields.priority.unwrap_or(0);
+    let now_ms = fields.now_ms;
     let run_at_ms = fields.run_at_ms.or(now_ms);
     let payload = fields
         .payload

@@ -9,11 +9,15 @@ use std::collections::{BTreeMap, HashSet};
 
 use wf_application::commands::flow::children::{self, ChildGroup, SpawnChildren, Wait};
 use wf_application::commands::flow::create::MAX_STATE_BYTES;
-use wf_application::commands::flow::{FlowCommand, MAX_EXACT, schedule};
+use wf_application::commands::flow::{FlowCommand, schedule};
 
 use crate::codec::Reader;
 
-use super::typed_fast::{read_opt_bin, read_opt_bool, read_opt_u64};
+use super::typed_fast::read_opt_bin;
+use super::typed_fast_mutate::{
+    read_bin_strict, read_bool_strict, read_now_ms, read_pos_u64_exact, read_priority_strict,
+    read_u64_exact,
+};
 use child::{ChildDefaults, RawChild, build_child, read_children};
 
 const MAX_FAST_ENTRIES: usize = 24;
@@ -33,11 +37,11 @@ fn read_exhaust_to<'a>(reader: &mut Reader<'a>) -> Option<(&'a [u8], &'a [u8])> 
     for _ in 0..count {
         let bit = match reader.bin()? {
             b"success" => {
-                success = read_opt_bin(reader).ok()?;
+                success = Some(read_bin_strict(reader)?);
                 1 << 0
             }
             b"failure" => {
-                failure = read_opt_bin(reader).ok()?;
+                failure = Some(read_bin_strict(reader)?);
                 1 << 1
             }
             _ => return None,
@@ -74,30 +78,30 @@ struct SpawnFields<'a> {
 }
 
 impl<'a> SpawnFields<'a> {
-    fn read_entry(&mut self, reader: &mut Reader<'a>) -> Option<()> {
+    fn read_entry(&mut self, client_clock: bool, reader: &mut Reader<'a>) -> Option<()> {
         let bit: u32 = match reader.bin()? {
             b"id" => {
-                self.parent_id = read_opt_bin(reader).ok()?;
+                self.parent_id = Some(read_bin_strict(reader)?);
                 1 << 0
             }
             b"partition_key" => {
-                self.partition_key = read_opt_bin(reader).ok()?;
+                self.partition_key = Some(read_bin_strict(reader)?);
                 1 << 1
             }
             b"group_id" => {
-                self.group_id = read_opt_bin(reader).ok()?;
+                self.group_id = Some(read_bin_strict(reader)?);
                 1 << 2
             }
             b"wait" => {
-                self.wait = read_opt_bin(reader).ok()?;
+                self.wait = Some(read_bin_strict(reader)?);
                 1 << 3
             }
             b"on_child_failed" => {
-                self.on_child_failed = read_opt_bin(reader).ok()?;
+                self.on_child_failed = Some(read_bin_strict(reader)?);
                 1 << 4
             }
             b"on_parent_closed" => {
-                self.on_parent_closed = read_opt_bin(reader).ok()?;
+                self.on_parent_closed = Some(read_bin_strict(reader)?);
                 1 << 5
             }
             b"exhaust_to" => {
@@ -105,11 +109,11 @@ impl<'a> SpawnFields<'a> {
                 1 << 6
             }
             b"success" => {
-                self.success = read_opt_bin(reader).ok()?;
+                self.success = Some(read_bin_strict(reader)?);
                 1 << 7
             }
             b"failure" => {
-                self.failure = read_opt_bin(reader).ok()?;
+                self.failure = Some(read_bin_strict(reader)?);
                 1 << 8
             }
             b"from_state" => {
@@ -125,19 +129,19 @@ impl<'a> SpawnFields<'a> {
                 1 << 11
             }
             b"fencing_token" => {
-                self.fence = read_opt_u64(reader).ok()?;
+                self.fence = Some(read_u64_exact(reader)?);
                 1 << 12
             }
             b"now_ms" => {
-                self.now_ms = read_opt_u64(reader).ok()?;
+                self.now_ms = read_now_ms(reader, client_clock).ok()?;
                 1 << 13
             }
             b"type" => {
-                self.defaults.flow_type = read_opt_bin(reader).ok()?;
+                self.defaults.flow_type = Some(read_bin_strict(reader)?);
                 1 << 14
             }
             b"state" => {
-                self.defaults.state = read_opt_bin(reader).ok()?;
+                self.defaults.state = Some(read_bin_strict(reader)?);
                 1 << 15
             }
             b"payload" => {
@@ -149,19 +153,19 @@ impl<'a> SpawnFields<'a> {
                 1 << 17
             }
             b"run_at_ms" => {
-                self.defaults.run_at_ms = read_opt_u64(reader).ok()?;
+                self.defaults.run_at_ms = Some(read_u64_exact(reader)?);
                 1 << 18
             }
             b"priority" => {
-                self.defaults.priority = read_opt_u64(reader).ok()?;
+                self.defaults.priority = Some(read_priority_strict(reader)?);
                 1 << 19
             }
             b"idempotent" => {
-                self.defaults.idempotent = read_opt_bool(reader).ok()?;
+                self.defaults.idempotent = Some(read_bool_strict(reader)?);
                 1 << 20
             }
             b"retention_ttl_ms" => {
-                self.defaults.retention_ttl_ms = read_opt_u64(reader).ok()?;
+                self.defaults.retention_ttl_ms = Some(read_pos_u64_exact(reader)?);
                 1 << 21
             }
             b"children" => {
@@ -200,7 +204,7 @@ pub(super) fn fast_spawn_children(body: &[u8], client_clock: bool) -> Option<Flo
     }
     let mut f = SpawnFields::default();
     for _ in 0..count {
-        f.read_entry(&mut reader)?;
+        f.read_entry(client_clock, &mut reader)?;
     }
     if !reader.is_empty() {
         return None;
@@ -240,11 +244,8 @@ pub(super) fn fast_spawn_children(body: &[u8], client_clock: bool) -> Option<Flo
     if f.lease_token.is_some_and(<[u8]>::is_empty) {
         return None;
     }
-    let fence = f.fence.filter(|&v| v <= MAX_EXACT)?;
-    let now_ms = client_clock.then_some(f.now_ms).flatten();
-    if now_ms.is_some_and(|ms| ms > MAX_EXACT) {
-        return None;
-    }
+    let fence = f.fence?;
+    let now_ms = f.now_ms;
     let raw_children = f.children.take()?;
     let mut parsed_children = Vec::with_capacity(raw_children.len());
     let mut seen_ids = HashSet::with_capacity(raw_children.len());

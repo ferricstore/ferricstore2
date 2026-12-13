@@ -7,11 +7,13 @@ use wf_application::commands::flow::create::{
     CreateFlow, MAX_CORRELATION_ID_BYTES, MAX_PARTITION_KEY_BYTES, MAX_STATE_BYTES, MAX_TYPE_BYTES,
 };
 use wf_application::commands::flow::meta::Attributes;
-use wf_application::commands::flow::{MAX_EXACT, MAX_FLOW_ID_BYTES, fork, schedule, value_codec};
+use wf_application::commands::flow::{MAX_FLOW_ID_BYTES, fork, schedule, value_codec};
 
 use crate::codec::Reader;
 
-use super::super::typed_fast::{read_opt_bin, read_opt_bool, read_opt_u64};
+use super::super::typed_fast_mutate::{
+    read_bin_strict, read_bool_strict, read_pos_u64_exact, read_priority_strict, read_u64_exact,
+};
 
 const MAX_CHILDREN: usize = 100_000;
 
@@ -24,7 +26,7 @@ pub(super) struct RawChild<'a> {
     payload: Option<&'a [u8]>,
     correlation_id: Option<&'a [u8]>,
     run_at_ms: Option<u64>,
-    priority: Option<u64>,
+    priority: Option<u8>,
     idempotent: Option<bool>,
     retention_ttl_ms: Option<u64>,
 }
@@ -36,7 +38,7 @@ pub(super) struct ChildDefaults<'a> {
     pub(super) payload: Option<&'a [u8]>,
     pub(super) correlation_id: Option<&'a [u8]>,
     pub(super) run_at_ms: Option<u64>,
-    pub(super) priority: Option<u64>,
+    pub(super) priority: Option<u8>,
     pub(super) idempotent: Option<bool>,
     pub(super) retention_ttl_ms: Option<u64>,
 }
@@ -56,7 +58,7 @@ fn read_child<'a>(reader: &mut Reader<'a>) -> Option<RawChild<'a>> {
     let mut payload: Option<&'a [u8]> = None;
     let mut correlation_id: Option<&'a [u8]> = None;
     let mut run_at_ms: Option<u64> = None;
-    let mut priority: Option<u64> = None;
+    let mut priority: Option<u8> = None;
     let mut idempotent: Option<bool> = None;
     let mut retention_ttl_ms: Option<u64> = None;
     let mut seen: u16 = 0;
@@ -64,43 +66,43 @@ fn read_child<'a>(reader: &mut Reader<'a>) -> Option<RawChild<'a>> {
     for _ in 0..count {
         let bit: u16 = match reader.bin()? {
             b"id" => {
-                id = read_opt_bin(reader).ok()?;
+                id = Some(read_bin_strict(reader)?);
                 1 << 0
             }
             b"type" => {
-                flow_type = read_opt_bin(reader).ok()?;
+                flow_type = Some(read_bin_strict(reader)?);
                 1 << 1
             }
             b"state" => {
-                state = read_opt_bin(reader).ok()?;
+                state = Some(read_bin_strict(reader)?);
                 1 << 2
             }
             b"partition_key" => {
-                partition_key = read_opt_bin(reader).ok()?;
+                partition_key = Some(read_bin_strict(reader)?);
                 1 << 3
             }
             b"payload" => {
-                payload = read_opt_bin(reader).ok()?;
+                payload = Some(read_bin_strict(reader)?);
                 1 << 4
             }
             b"correlation_id" => {
-                correlation_id = read_opt_bin(reader).ok()?;
+                correlation_id = Some(read_bin_strict(reader)?);
                 1 << 5
             }
             b"run_at_ms" => {
-                run_at_ms = read_opt_u64(reader).ok()?;
+                run_at_ms = Some(read_u64_exact(reader)?);
                 1 << 6
             }
             b"priority" => {
-                priority = read_opt_u64(reader).ok()?;
+                priority = Some(read_priority_strict(reader)?);
                 1 << 7
             }
             b"idempotent" => {
-                idempotent = read_opt_bool(reader).ok()?;
+                idempotent = Some(read_bool_strict(reader)?);
                 1 << 8
             }
             b"retention_ttl_ms" => {
-                retention_ttl_ms = read_opt_u64(reader).ok()?;
+                retention_ttl_ms = Some(read_pos_u64_exact(reader)?);
                 1 << 9
             }
             _ => return None,
@@ -168,19 +170,9 @@ pub(super) fn build_child(
     if correlation_id.is_some_and(|cid| cid.len() > MAX_CORRELATION_ID_BYTES) {
         return None;
     }
-    let priority = match raw.priority.or(defaults.priority) {
-        None => 0_u8,
-        Some(v) if v <= 2 => u8::try_from(v).ok()?,
-        Some(_) => return None,
-    };
+    let priority = raw.priority.or(defaults.priority).unwrap_or(0);
     let retention_ttl_ms = raw.retention_ttl_ms.or(defaults.retention_ttl_ms);
-    if retention_ttl_ms == Some(0) {
-        return None;
-    }
     let run_at_ms = raw.run_at_ms.or(defaults.run_at_ms).or(now_ms);
-    if run_at_ms.is_some_and(|ms| ms > MAX_EXACT) {
-        return None;
-    }
     let payload = raw
         .payload
         .or(defaults.payload)

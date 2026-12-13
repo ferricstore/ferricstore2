@@ -1,11 +1,12 @@
 //! Zero-`Term` fast-path typed-map decoder for `FLOW.RUN_STEPS_MANY` (Wave 10B).
 
 use wf_application::commands::flow::start::RunSteps;
-use wf_application::commands::flow::{FlowCommand, MAX_EXACT, value_codec};
+use wf_application::commands::flow::{FlowCommand, value_codec};
 
 use crate::codec::Reader;
 
-use super::typed_fast::{read_opt_bin, read_opt_u64};
+use super::typed_fast::read_opt_bin;
+use super::typed_fast_mutate::{read_bin_strict, read_now_ms, read_pos_u64_exact};
 
 const MAX_FAST_ENTRIES: usize = 16;
 const DEFAULT_LEASE_MS: u64 = 30_000;
@@ -58,7 +59,7 @@ fn read_step_items(reader: &mut Reader<'_>) -> Option<Vec<StepItem>> {
         for _ in 0..entries {
             let bit = match reader.bin()? {
                 b"id" => {
-                    id = read_opt_bin(reader).ok()?;
+                    id = Some(read_bin_strict(reader)?);
                     1 << 0
                 }
                 b"partition_key" => {
@@ -97,10 +98,10 @@ struct StepsFields<'a> {
 }
 
 impl<'a> StepsFields<'a> {
-    fn read_entry(&mut self, reader: &mut Reader<'a>) -> Option<()> {
+    fn read_entry(&mut self, client_clock: bool, reader: &mut Reader<'a>) -> Option<()> {
         let bit: u16 = match reader.bin()? {
             b"type" => {
-                self.flow_type = read_opt_bin(reader).ok()?;
+                self.flow_type = Some(read_bin_strict(reader)?);
                 1 << 0
             }
             b"states" => {
@@ -108,19 +109,19 @@ impl<'a> StepsFields<'a> {
                 1 << 1
             }
             b"steps" => {
-                self.steps = read_opt_u64(reader).ok()?;
+                self.steps = Some(read_pos_u64_exact(reader)?);
                 1 << 2
             }
             b"worker" => {
-                self.worker = read_opt_bin(reader).ok()?;
+                self.worker = Some(read_bin_strict(reader)?);
                 1 << 3
             }
             b"lease_ms" => {
-                self.lease_ms = read_opt_u64(reader).ok()?;
+                self.lease_ms = Some(read_pos_u64_exact(reader)?);
                 1 << 4
             }
             b"now_ms" => {
-                self.now_ms = read_opt_u64(reader).ok()?;
+                self.now_ms = read_now_ms(reader, client_clock).ok()?;
                 1 << 5
             }
             b"payload" => {
@@ -132,7 +133,7 @@ impl<'a> StepsFields<'a> {
                 1 << 7
             }
             b"retention_ttl_ms" => {
-                self.retention_ttl_ms = read_opt_u64(reader).ok()?;
+                self.retention_ttl_ms = Some(read_pos_u64_exact(reader)?);
                 1 << 8
             }
             b"items" => {
@@ -162,7 +163,7 @@ pub(super) fn fast_run_steps_many(body: &[u8], client_clock: bool) -> Option<Flo
     }
     let mut f = StepsFields::default();
     for _ in 0..count {
-        f.read_entry(&mut reader)?;
+        f.read_entry(client_clock, &mut reader)?;
     }
     if !reader.is_empty() {
         return None;
@@ -183,18 +184,7 @@ pub(super) fn fast_run_steps_many(body: &[u8], client_clock: bool) -> Option<Flo
         return None;
     }
     let lease_ms = f.lease_ms.unwrap_or(DEFAULT_LEASE_MS);
-    if lease_ms == 0 || lease_ms > MAX_EXACT {
-        return None;
-    }
-    if f.retention_ttl_ms
-        .is_some_and(|ttl| ttl == 0 || ttl > MAX_EXACT)
-    {
-        return None;
-    }
-    let now_ms = client_clock.then_some(f.now_ms).flatten();
-    if now_ms.is_some_and(|ms| ms > MAX_EXACT) {
-        return None;
-    }
+    let now_ms = f.now_ms;
     Some(FlowCommand::RunSteps(Box::new(RunSteps {
         flow_type: flow_type.to_vec(),
         states,

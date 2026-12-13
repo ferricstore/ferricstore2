@@ -36,6 +36,10 @@ pub(super) enum MutateKind {
     Cancel,
 }
 
+pub(super) fn read_bin_strict<'a>(reader: &mut Reader<'a>) -> Option<&'a [u8]> {
+    (reader.u8()? == 4).then(|| reader.bin()).flatten()
+}
+
 pub(super) fn read_u64_exact(reader: &mut Reader<'_>) -> Option<u64> {
     let value = match reader.u8()? {
         3 => u64::try_from(reader.i64()?).ok()?,
@@ -47,6 +51,11 @@ pub(super) fn read_u64_exact(reader: &mut Reader<'_>) -> Option<u64> {
 
 pub(super) fn read_pos_u64_exact(reader: &mut Reader<'_>) -> Option<u64> {
     read_u64_exact(reader).filter(|value| *value > 0)
+}
+
+pub(super) fn read_priority_strict(reader: &mut Reader<'_>) -> Option<u8> {
+    let value = read_u64_exact(reader)?;
+    (value <= 2).then(|| u8::try_from(value).ok()).flatten()
 }
 
 pub(super) fn read_bool_strict(reader: &mut Reader<'_>) -> Option<bool> {

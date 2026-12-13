@@ -1,5 +1,7 @@
-//! Randomized differential check: every request a fast decoder accepts must
-//! parse to the same command through the generic parser.
+//! Randomized differential check: every request any typed fast decoder
+//! accepts must parse to the same command through its generic parser.
+
+mod corpus;
 
 use std::collections::BTreeMap;
 
@@ -8,112 +10,7 @@ use wf_application::commands::flow::{self, claim};
 use crate::codec::Value;
 use crate::request::{self, fast_claim, fast_flow_command};
 
-/// The fast decoders checked here; each must agree with its generic parser.
-const NAMES: &[&str] = &[
-    "FLOW.COMPLETE",
-    "FLOW.TRANSITION",
-    "FLOW.RETRY",
-    "FLOW.FAIL",
-    "FLOW.CANCEL",
-    "FLOW.VALUE.PUT",
-    "FLOW.CLAIM_DUE",
-    "FLOW.RECLAIM",
-    "FLOW.GET",
-];
-
-const BINS: &[&str] = &[
-    "",
-    "a",
-    "id1",
-    "p1",
-    "running",
-    "completed",
-    "failed",
-    "cancelled",
-    "queued",
-    "s2",
-    "any",
-    "ANY",
-    "jobs",
-    "JOBS",
-    "records",
-    "full",
-    "jobs_compact",
-    "jobs_compact_state",
-    "jobs_compact_attrs",
-    "__ferricstore_schedule__:x",
-    "__flow_auto__:3",
-    "tok",
-    "w1",
-];
-
-const INTS: &[i64] = &[
-    0,
-    -1,
-    1,
-    3,
-    100,
-    101,
-    255,
-    256,
-    10_000,
-    10_001,
-    30_000,
-    4_294_967_296,
-    9_007_199_254_740_991,
-    9_007_199_254_740_992,
-    i64::MAX,
-];
-
-const UNSIGNED: &[u64] = &[
-    0,
-    1,
-    100,
-    10_001,
-    9_007_199_254_740_991,
-    9_007_199_254_740_992,
-    u64::MAX,
-];
-
-const KEYS: &[&str] = &[
-    "id",
-    "partition_key",
-    "lease_token",
-    "fencing_token",
-    "now_ms",
-    "from_state",
-    "to_state",
-    "run_at_ms",
-    "priority",
-    "payload",
-    "result",
-    "error",
-    "reason",
-    "ttl_ms",
-    "expected_version",
-    "name",
-    "value",
-    "override",
-    "owner_flow_id",
-    "type",
-    "worker",
-    "state",
-    "states",
-    "lease_ms",
-    "limit",
-    "block_ms",
-    "return",
-    "reclaim_expired",
-    "reclaim_ratio",
-    "partition_keys",
-    "attributes",
-    "values",
-    "zzz",
-    "full",
-    "payload_max_bytes",
-    "retention_ttl_ms",
-    "value_max_bytes",
-];
+use corpus::{BINS, CHILD_KEYS, INTS, KEYS, NAMES, UNSIGNED, base, bin, map};
 
 /// Xorshift; deterministic so a failure replays.
 struct Rng(u64);
@@ -137,12 +34,8 @@ impl Rng {
     }
 }
 
-fn bin(text: &str) -> Value {
-    Value::Bin(text.as_bytes().to_vec())
-}
-
 fn random_value(rng: &mut Rng) -> Value {
-    match rng.below(9) {
+    match rng.below(11) {
         0 => Value::Nil,
         1 => Value::Bool(rng.below(2) == 0),
         2 => Value::Int(rng.pick(INTS, 0)),
@@ -154,45 +47,20 @@ fn random_value(rng: &mut Rng) -> Value {
         }
         6 => Value::Map(Vec::new()),
         7 => Value::Bin(vec![b'w'; rng.pick(&[64_usize, 65, 256, 257], 1)]),
+        8 => Value::Float(f64::NAN),
+        9 => map(vec![
+            ("success", bin(rng.pick(BINS, "s2"))),
+            ("failure", bin(rng.pick(BINS, "failed"))),
+        ]),
         _ => bin(rng.pick(BINS, "")),
     }
 }
 
-/// A valid request for `name`, before random edits.
-fn base(name: &str) -> Vec<(&'static str, Value)> {
-    let fenced = |extra: Vec<(&'static str, Value)>| {
-        let mut entries = vec![
-            ("id", bin("id1")),
-            ("partition_key", bin("p1")),
-            ("fencing_token", Value::Int(1)),
-        ];
-        entries.extend(extra);
-        entries
-    };
-    match name {
-        "FLOW.CLAIM_DUE" | "FLOW.RECLAIM" => vec![
-            ("type", bin("jobs")),
-            ("worker", bin("w1")),
-            ("state", bin("queued")),
-            ("return", bin("jobs")),
-        ],
-        "FLOW.VALUE.PUT" => vec![
-            ("name", bin("v1")),
-            ("value", bin("x")),
-            ("owner_flow_id", bin("id1")),
-            ("partition_key", bin("p1")),
-        ],
-        "FLOW.TRANSITION" => fenced(vec![("from_state", bin("queued")), ("to_state", bin("s2"))]),
-        "FLOW.GET" => vec![("id", bin("id1")), ("partition_key", bin("p1"))],
-        _ => fenced(vec![("lease_token", bin("tok"))]),
-    }
-}
-
-/// Removes, replaces or adds up to four entries.
+/// Removes, replaces, adds, or mutates nested maps inside `entries`.
 fn mutate(rng: &mut Rng, entries: &mut Vec<(&'static str, Value)>) {
     for _ in 0..rng.below(5) {
         let index = rng.below(entries.len());
-        match rng.below(4) {
+        match rng.below(5) {
             0 if index < entries.len() => {
                 entries.remove(index);
             }
@@ -201,10 +69,33 @@ fn mutate(rng: &mut Rng, entries: &mut Vec<(&'static str, Value)>) {
                     entry.1 = random_value(rng);
                 }
             }
+            2 => mutate_nested(rng, entries),
             _ => {
                 let key = rng.pick(KEYS, "zzz");
                 entries.push((key, random_value(rng)));
             }
+        }
+    }
+}
+
+fn mutate_nested(rng: &mut Rng, entries: &mut [(&'static str, Value)]) {
+    for (key, value) in entries {
+        match (*key, value) {
+            ("children" | "items", Value::Arr(list)) => {
+                if let Some(Value::Map(child)) = list.first_mut() {
+                    let k = rng.pick(CHILD_KEYS, "id");
+                    child.push((k.as_bytes().to_vec(), random_value(rng)));
+                }
+            }
+            ("params", Value::Map(params)) => {
+                let k = rng.pick(&["p", "q", "r"], "p");
+                params.push((k.as_bytes().to_vec(), random_value(rng)));
+            }
+            ("exhaust_to", Value::Map(exhaust)) => {
+                let k = rng.pick(&["success", "failure", "extra"], "success");
+                exhaust.push((k.as_bytes().to_vec(), random_value(rng)));
+            }
+            _ => {}
         }
     }
 }
@@ -248,31 +139,65 @@ fn compare(name: &str, body: &[u8], clock: bool) -> Option<Result<(), String>> {
     })
 }
 
+fn record_result<'a>(
+    name: &'a str,
+    clock: bool,
+    entries: &[(&str, Value)],
+    result: Option<Result<(), String>>,
+    accepted: &mut BTreeMap<&'a str, u64>,
+    by_name: &mut BTreeMap<&'a str, (usize, String)>,
+    total_failures: &mut usize,
+) {
+    match result {
+        None => {}
+        Some(Ok(())) => {
+            let count = accepted.entry(name).or_default();
+            *count = count.saturating_add(1);
+        }
+        Some(Err(detail)) => {
+            *total_failures = total_failures.saturating_add(1);
+            let entry = by_name
+                .entry(name)
+                .or_insert_with(|| (0, format!("{name} clock={clock} {entries:?}\n  {detail}")));
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+}
+
 #[test]
 fn fast_decoders_agree_with_generic_parsers_on_random_requests() -> Result<(), String> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut accepted = BTreeMap::<&str, u64>::new();
-    let mut failures = Vec::new();
-    for _ in 0..100_000 {
+    let mut by_name = BTreeMap::<&str, (usize, String)>::new();
+    let mut total_failures = 0_usize;
+    for _ in 0..200_000 {
         let name = rng.pick(NAMES, "FLOW.GET");
         let mut entries = base(name);
         mutate(&mut rng, &mut entries);
         let body = encode(&entries)?;
         for clock in [false, true] {
-            match compare(name, &body, clock) {
-                None => {}
-                Some(Ok(())) => {
-                    let count = accepted.entry(name).or_default();
-                    *count = count.saturating_add(1);
-                }
-                Some(Err(detail)) => {
-                    failures.push(format!("{name} clock={clock} {entries:?}\n  {detail}"));
-                }
-            }
+            let result = compare(name, &body, clock);
+            record_result(
+                name,
+                clock,
+                &entries,
+                result,
+                &mut accepted,
+                &mut by_name,
+                &mut total_failures,
+            );
         }
     }
-    if let Some(first) = failures.first() {
-        return Err(format!("{} disagreements; first:\n{first}", failures.len()));
+    if total_failures > 0 {
+        let summary: Vec<String> = by_name
+            .into_iter()
+            .map(|(name, (n, first))| format!("=== {name}: {n} failures; first:\n{first}"))
+            .collect();
+        return Err(format!(
+            "{total_failures} disagreements across {} decoders:\n{}",
+            summary.len(),
+            summary.join("\n")
+        ));
     }
     // Each decoder must take a fair share of the random frames, or the check
     // proves nothing about it.

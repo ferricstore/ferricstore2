@@ -11,27 +11,11 @@ use wf_application::commands::flow::mutate::{Change, Mutation};
 
 use crate::codec::Reader;
 
+use super::typed_fast::read_opt_bin;
+use super::typed_fast_mutate::{read_bin_strict, read_now_ms, read_pos_u64_exact, read_u64_exact};
+
 const DEFAULT_LEASE_MS: u64 = 30_000;
 const MAX_FAST_ENTRIES: usize = 16;
-
-fn read_opt_bin<'a>(reader: &mut Reader<'a>) -> Result<Option<&'a [u8]>, ()> {
-    match reader.u8().ok_or(())? {
-        0 => Ok(None),
-        4 => Ok(Some(reader.bin().ok_or(())?)),
-        _ => Err(()),
-    }
-}
-
-fn read_opt_u64(reader: &mut Reader<'_>) -> Result<Option<u64>, ()> {
-    match reader.u8().ok_or(())? {
-        0 => Ok(None),
-        3 => Ok(Some(
-            u64::try_from(reader.i64().ok_or(())?).map_err(|_| ())?,
-        )),
-        8 => Ok(Some(reader.u64().ok_or(())?)),
-        _ => Err(()),
-    }
-}
 
 fn build_mutation(
     id: &[u8],
@@ -84,7 +68,7 @@ pub(crate) fn fast_extend_lease(body: &[u8], client_clock: bool) -> Option<FlowC
         let key = reader.bin()?;
         let bit: u8 = match key {
             b"id" => {
-                id = read_opt_bin(&mut reader).ok()?;
+                id = Some(read_bin_strict(&mut reader)?);
                 1 << 0
             }
             b"partition_key" => {
@@ -92,19 +76,19 @@ pub(crate) fn fast_extend_lease(body: &[u8], client_clock: bool) -> Option<FlowC
                 1 << 1
             }
             b"lease_token" => {
-                lease_token = read_opt_bin(&mut reader).ok()?;
+                lease_token = Some(read_bin_strict(&mut reader)?);
                 1 << 2
             }
             b"fencing_token" => {
-                fence = read_opt_u64(&mut reader).ok()?;
+                fence = Some(read_u64_exact(&mut reader)?);
                 1 << 3
             }
             b"lease_ms" => {
-                lease_ms = read_opt_u64(&mut reader).ok()?;
+                lease_ms = Some(read_pos_u64_exact(&mut reader)?);
                 1 << 4
             }
             b"now_ms" => {
-                now_ms = read_opt_u64(&mut reader).ok()?;
+                now_ms = read_now_ms(&mut reader, client_clock).ok()?;
                 1 << 5
             }
             b"return" => {
@@ -132,13 +116,10 @@ pub(crate) fn fast_extend_lease(body: &[u8], client_clock: bool) -> Option<FlowC
     }
     let fence = fence?;
     let lease_ms = lease_ms.unwrap_or(DEFAULT_LEASE_MS);
-    if lease_ms == 0 {
-        return None;
-    }
     Some(build_mutation(
         id,
         partition_key,
-        client_clock.then_some(now_ms).flatten(),
+        now_ms,
         fence,
         lease_token,
         Change::ExtendLease {
@@ -165,10 +146,10 @@ struct StepFields<'a> {
 }
 
 impl<'a> StepFields<'a> {
-    fn read_entry(&mut self, reader: &mut Reader<'a>) -> Option<()> {
+    fn read_entry(&mut self, client_clock: bool, reader: &mut Reader<'a>) -> Option<()> {
         let bit: u16 = match reader.bin()? {
             b"id" => {
-                self.id = read_opt_bin(reader).ok()?;
+                self.id = Some(read_bin_strict(reader)?);
                 1 << 0
             }
             b"partition_key" => {
@@ -176,23 +157,23 @@ impl<'a> StepFields<'a> {
                 1 << 1
             }
             b"lease_token" => {
-                self.lease_token = read_opt_bin(reader).ok()?;
+                self.lease_token = Some(read_bin_strict(reader)?);
                 1 << 2
             }
             b"fencing_token" => {
-                self.fence = read_opt_u64(reader).ok()?;
+                self.fence = Some(read_u64_exact(reader)?);
                 1 << 3
             }
             b"from_state" => {
-                self.from_state = read_opt_bin(reader).ok()?;
+                self.from_state = Some(read_bin_strict(reader)?);
                 1 << 4
             }
             b"to_state" => {
-                self.to_state = read_opt_bin(reader).ok()?;
+                self.to_state = Some(read_bin_strict(reader)?);
                 1 << 5
             }
             b"lease_ms" => {
-                self.lease_ms = read_opt_u64(reader).ok()?;
+                self.lease_ms = Some(read_pos_u64_exact(reader)?);
                 1 << 6
             }
             b"worker" => {
@@ -200,7 +181,7 @@ impl<'a> StepFields<'a> {
                 1 << 7
             }
             b"now_ms" => {
-                self.now_ms = read_opt_u64(reader).ok()?;
+                self.now_ms = read_now_ms(reader, client_clock).ok()?;
                 1 << 8
             }
             b"return" => {
@@ -235,7 +216,7 @@ pub(crate) fn fast_step_continue(body: &[u8], client_clock: bool) -> Option<Flow
     }
     let mut fields = StepFields::default();
     for _ in 0..count {
-        fields.read_entry(&mut reader)?;
+        fields.read_entry(client_clock, &mut reader)?;
     }
     if !reader.is_empty() {
         return None;
@@ -253,13 +234,10 @@ pub(crate) fn fast_step_continue(body: &[u8], client_clock: bool) -> Option<Flow
     }
     let fence = fields.fence?;
     let lease_ms = fields.lease_ms.unwrap_or(DEFAULT_LEASE_MS);
-    if lease_ms == 0 {
-        return None;
-    }
     Some(build_mutation(
         id,
         fields.partition_key,
-        client_clock.then_some(fields.now_ms).flatten(),
+        fields.now_ms,
         fence,
         lease_token,
         Change::StepContinue {
