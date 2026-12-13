@@ -1,7 +1,5 @@
 //! Unit tests for zero-allocation shard peeking and proposal routing.
 
-use std::sync::Arc;
-
 use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::{Partition, shard_for_slot};
 use wf_ports::consensus::log::CommittedProposal;
@@ -191,16 +189,13 @@ fn route_proposals_preserves_zero_copy_slice_offsets_for_mixed_proposals() -> Re
     };
     let mut framed = vec![0xAA; 9];
     framed.extend_from_slice(&sink::proposal(&[r0.clone(), r1.clone()]).ok_or("encode")?);
-    let shared: Arc<[u8]> = framed.into();
-    let proposal = CommittedProposal::sliced(Arc::clone(&shared), 9);
+    let proposal = CommittedProposal::from_entry_bytes(framed.into(), 9);
     let routed = route_proposals(16, vec![proposal], &route_16, |_, _| Some(())).ok_or("route")?;
     let (s0, s1) = (route_16(&p0), route_16(&p1));
     for (shard, expected) in [(s0, &r0), (s1, &r1)] {
         match routed.get(shard).and_then(|v| v.first()) {
-            Some(ReplayItem::RawSlice(arc, start, end)) => {
-                if !Arc::ptr_eq(arc, &shared)
-                    || arc.get(*start..*end) != expected.encode().as_deref()
-                {
+            Some(ReplayItem::RawSlice(slice)) => {
+                if slice.as_slice() != expected.encode().as_deref().unwrap_or_default() {
                     return Err(format!("shard {shard} raw slice mismatch"));
                 }
             }

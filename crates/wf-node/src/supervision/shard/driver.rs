@@ -154,6 +154,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
         now = committed_now(now);
         let serving = links.role.serves();
         log.reset();
+        log.set_group_prefix(links.sink.proposal_prefix());
         if !failed && serving {
             log.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
             log.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));

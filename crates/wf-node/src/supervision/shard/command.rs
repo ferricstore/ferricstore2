@@ -46,6 +46,7 @@ mod delta_tests;
 mod out;
 pub(crate) mod peek;
 mod raw;
+mod round;
 mod shared;
 mod stored;
 #[cfg(test)]
@@ -53,7 +54,8 @@ mod tests;
 
 pub(crate) use delta::DeltaLogged;
 pub(crate) use delta_raw::encode_claim_credited_raw;
-pub(crate) use raw::{RoundLog, encode_claim_raw, raw_create_arrival};
+pub(crate) use raw::{encode_claim_raw, raw_create_arrival};
+pub(crate) use round::RoundLog;
 pub(crate) use shared::{records, take_records};
 
 pub(super) use out::{Count, Out, bin, optional_bin, optional_u64};

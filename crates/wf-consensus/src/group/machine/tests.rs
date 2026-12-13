@@ -293,7 +293,7 @@ fn another_member_s_round_with_the_same_epoch_is_applied() -> TestResult {
     let machine = Arc::new(Machine::default());
     let bridge = Bridge::new(Arc::clone(&machine) as _, (2, 7), store()?);
     let proposal = super::wrap(7, b"round");
-    let expected_ptr = Arc::clone(proposal.entry());
+    let expected_ptr = proposal.entry().clone();
     let proposed_by = |node: u64| openraft::Entry {
         log_id: codec::log_id(EntryId {
             term: 2,
@@ -307,7 +307,7 @@ fn another_member_s_round_with_the_same_epoch_is_applied() -> TestResult {
     runtime.block_on(bridge.take(proposed_by(3), &mut pending))?;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].as_slice(), b"round");
-    assert!(Arc::ptr_eq(pending[0].parts().0, &expected_ptr));
+    assert!(pending[0].shares_backing(&expected_ptr));
     // Its own round was applied when its shards decided it.
     let mut own = Vec::new();
     runtime.block_on(bridge.take(proposed_by(2), &mut own))?;

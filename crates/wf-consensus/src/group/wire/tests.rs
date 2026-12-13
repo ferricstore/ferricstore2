@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use openraft::impls::{Entry, EntryPayload, Membership, Vote};
 use openraft::raft::{
@@ -12,8 +13,9 @@ use wf_ports::consensus::log::EntryId;
 use super::super::roles::Role;
 use super::super::{Proposal, codec};
 use super::{
-    Held, Recipient, Request, Response, decode_request, decode_response, encode_append,
-    encode_request, encode_response, group_id,
+    AppendWire, Held, Recipient, Request, Response, decode_request, decode_request_owned,
+    decode_response, encode_append, encode_append_wire, encode_request, encode_response, group_id,
+    is_nonempty_append,
 };
 
 fn id(term: u64, index: u64) -> EntryId {
@@ -314,6 +316,65 @@ fn a_hand_over_and_its_answers_read_back_as_sent() -> std::io::Result<()> {
         let bytes = encode_response(&Response::Transferred(answer.clone()))?;
         let read = decode_response(&bytes)?;
         assert!(matches!(read, Response::Transferred(read) if read == answer));
+    }
+    Ok(())
+}
+
+/// Large single-frame `AppendEntries` uses `AppendWire::Vectored`, produces
+/// bytes identical to `encode_request`, and round-trips via single-`Arc`
+/// zero-copy `decode_request_owned`.
+#[test]
+fn vectored_append_matches_encode_request_and_decodes_owned() -> std::io::Result<()> {
+    let entries: Vec<_> = (10..18)
+        .map(|index| Entry {
+            log_id: codec::log_id(id(4, index)),
+            payload: EntryPayload::Normal(Proposal::new(&vec![
+                u8::try_from(index).unwrap_or(0);
+                1_024
+            ])),
+        })
+        .collect();
+    let append = AppendEntriesRequest {
+        vote: Vote::new_committed(4, 2),
+        prev_log_id: Some(codec::log_id(id(4, 9))),
+        entries,
+        leader_commit: Some(codec::log_id(id(4, 10))),
+    };
+    let mut headers = Vec::new();
+    let wire = encode_append_wire(RECIPIENT, &append, 1 << 20, &mut headers)?;
+    let AppendWire::Vectored {
+        total_len,
+        segments,
+    } = wire
+    else {
+        return Err(std::io::Error::other("expected AppendWire::Vectored"));
+    };
+    let mut assembled = Vec::with_capacity(total_len);
+    for ((start, end), payload) in segments {
+        assembled.extend_from_slice(headers.get(start..end).unwrap_or_default());
+        assembled.extend_from_slice(payload);
+    }
+    assert_eq!(assembled.len(), total_len);
+    assert!(is_nonempty_append(&assembled));
+    let expected = encode_request(RECIPIENT, &Request::Append(append.clone()))?;
+    assert_eq!(assembled, expected);
+    let (recipient, Request::Append(decoded)) = decode_request_owned(&Arc::new(assembled))? else {
+        return Err(std::io::Error::other("expected Request::Append"));
+    };
+    assert_eq!(recipient, RECIPIENT);
+    assert_eq!(format!("{decoded:?}"), format!("{append:?}"));
+    if let (
+        Some(Entry {
+            payload: EntryPayload::Normal(first),
+            ..
+        }),
+        Some(Entry {
+            payload: EntryPayload::Normal(last),
+            ..
+        }),
+    ) = (decoded.entries.first(), decoded.entries.last())
+    {
+        assert!(first.entry().ptr_eq(last.entry()));
     }
     Ok(())
 }

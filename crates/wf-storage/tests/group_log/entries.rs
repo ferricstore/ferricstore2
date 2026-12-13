@@ -3,10 +3,10 @@
 //! through their completion; a purge removes whole segments and keeps the
 //! vote.
 
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use wf_storage::log::{EntryId, EntryLog, EntryLogError, GroupLogLimits};
+use wf_storage::log::{EntryBytes, EntryId, EntryLog, EntryLogError, GroupLogLimits};
 
 use super::{TestResult, directory};
 
@@ -18,8 +18,8 @@ fn id(term: u64, index: u64) -> EntryId {
     }
 }
 
-fn bytes(index: u64) -> Arc<[u8]> {
-    format!("entry-{index}").into_bytes().into()
+fn bytes(index: u64) -> EntryBytes {
+    EntryBytes::from_vec(format!("entry-{index}").into_bytes())
 }
 
 /// Appends entries `range` in `term` and waits for their completion.
@@ -36,7 +36,7 @@ fn append(log: &EntryLog, term: u64, range: std::ops::Range<u64>) -> TestResult 
     Ok(())
 }
 
-fn kept(log: &EntryLog, range: std::ops::Range<u64>) -> Vec<(EntryId, Arc<[u8]>)> {
+fn kept(log: &EntryLog, range: std::ops::Range<u64>) -> Vec<(EntryId, EntryBytes)> {
     log.entries(range)
 }
 

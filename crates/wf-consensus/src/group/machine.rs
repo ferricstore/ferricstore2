@@ -272,8 +272,8 @@ impl Bridge {
                 // members started at once can share an epoch.
                 let own = entry.log_id.leader_id.node_id == self.id && epoch == self.epoch;
                 if !own {
-                    pending.push(CommittedProposal::sliced(
-                        Arc::clone(proposal.entry()),
+                    pending.push(CommittedProposal::from_entry_bytes(
+                        proposal.into_entry(),
                         ENTRY_BODY_OFFSET,
                     ));
                 }

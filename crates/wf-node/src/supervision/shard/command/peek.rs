@@ -2,8 +2,6 @@
 //! followers can route committed proposals to shards in parallel without
 //! serial `Logged::decode` on the Raft apply thread.
 
-use std::sync::Arc;
-
 use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::Partition;
 use wf_ports::consensus::log::CommittedProposal;
@@ -164,7 +162,6 @@ pub(crate) fn route_proposals(
             }
             ProposalRoute::Mixed => {}
         }
-        let (buf, base_offset) = proposal.parts();
         let mut pos = 0_usize;
         while let Some(tail) = body.get(pos..) {
             if tail.is_empty() {
@@ -177,13 +174,9 @@ pub(crate) fn route_proposals(
             let record = after_len.get(..len)?;
             match peek_owner(record, route_partition) {
                 PeekOwner::Shard(shard) => {
-                    let abs_start = base_offset.checked_add(start)?;
-                    let abs_end = base_offset.checked_add(end)?;
-                    per_shard.get_mut(shard)?.push(ReplayItem::RawSlice(
-                        Arc::clone(buf),
-                        abs_start,
-                        abs_end,
-                    ));
+                    per_shard
+                        .get_mut(shard)?
+                        .push(ReplayItem::RawSlice(proposal.subslice(start, len)));
                 }
                 PeekOwner::Decode => {
                     decode_record(

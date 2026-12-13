@@ -1,0 +1,200 @@
+//! Accumulated WAL records for one shard round (`RoundLog`): pure fast-path
+//! rounds pack `[u32_be len][record]...` into one flat `raw_bytes` buffer
+//! (reserving the 9-byte `[NORMAL, epoch]` Raft entry header in replicated mode
+//! so the buffer wraps directly into a zero-copy `Proposal`); mixed rounds
+//! flush cleanly to `other`.
+
+use wf_application::commands::queue::Partition;
+
+use super::Logged;
+use super::raw::{raw_is_create, write_claim_raw, write_complete_raw, write_create_raw};
+
+/// Accumulated WAL records for one shard round: pure fast-path rounds pack
+/// `[u32_be len][record]...` in `raw_bytes`; mixed rounds flush to `other`.
+#[derive(Default)]
+pub(crate) struct RoundLog {
+    pub(crate) raw_bytes: Vec<u8>,
+    pub(crate) raw_count: usize,
+    pub(crate) raw_has_create: bool,
+    /// Leading reserved bytes written at the front of `raw_bytes` (9 in
+    /// replicated mode for `[NORMAL, epoch_be]`, 0 in local mode).
+    pub(crate) raw_prefix: usize,
+    group_prefix: Option<[u8; 9]>,
+    pub(crate) other: Vec<Logged>,
+}
+
+impl RoundLog {
+    /// Configures the optional 9-byte `[NORMAL, epoch_be]` prefix to place at
+    /// offset 0 of `raw_bytes` when this round logs any raw records.
+    pub(crate) const fn set_group_prefix(&mut self, prefix: Option<[u8; 9]>) {
+        self.group_prefix = prefix;
+    }
+
+    /// Pre-sizes the framed raw slab when empty and pure-raw.
+    pub(crate) fn reserve_raw(&mut self, bytes: usize) {
+        if self.other.is_empty() && self.raw_bytes.capacity() == 0 {
+            let extra = if self.group_prefix.is_some() { 9 } else { 0 };
+            self.raw_bytes.reserve(bytes.saturating_add(extra));
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.raw_count == 0 && self.other.is_empty()
+    }
+
+    /// Resets the buffer for the next round, keeping modest capacities warm.
+    pub(crate) fn reset(&mut self) {
+        self.raw_bytes.clear();
+        if self.raw_bytes.capacity() > 65_536 {
+            self.raw_bytes.shrink_to(8_192);
+        }
+        (self.raw_count, self.raw_has_create, self.raw_prefix) = (0, false, 0);
+        self.group_prefix = None;
+        self.other.clear();
+        if self.other.capacity() > 4_096 {
+            self.other.shrink_to(256);
+        }
+    }
+
+    fn ensure_prefix(&mut self) {
+        if self.raw_bytes.is_empty()
+            && let Some(prefix) = self.group_prefix
+        {
+            self.raw_bytes.extend_from_slice(&prefix);
+            self.raw_prefix = prefix.len();
+        }
+    }
+
+    fn flush_raw_to_other(&mut self) {
+        if self.raw_count == 0 {
+            self.raw_bytes.clear();
+            self.raw_prefix = 0;
+            return;
+        }
+        let mut cursor = self.raw_bytes.get(self.raw_prefix..).unwrap_or_default();
+        while let Some((prefix, tail)) = cursor.split_first_chunk::<4>() {
+            let Ok(len) = usize::try_from(u32::from_be_bytes(*prefix)) else {
+                break;
+            };
+            let Some((record, rest)) = tail.split_at_checked(len) else {
+                break;
+            };
+            self.other.push(Logged::Raw(record.to_vec()));
+            cursor = rest;
+        }
+        self.raw_bytes.clear();
+        (self.raw_count, self.raw_has_create, self.raw_prefix) = (0, false, 0);
+    }
+
+    /// Appends `change`, framing raw records while pure-raw.
+    pub(crate) fn push(&mut self, change: Logged) {
+        if self.other.is_empty()
+            && let Logged::Raw(ref bytes) = change
+            && let Ok(len) = u32::try_from(bytes.len())
+        {
+            if raw_is_create(bytes) {
+                self.raw_has_create = true;
+            }
+            self.ensure_prefix();
+            self.raw_bytes.reserve(bytes.len().saturating_add(4));
+            self.raw_bytes.extend_from_slice(&len.to_be_bytes());
+            self.raw_bytes.extend_from_slice(bytes);
+            self.raw_count = self.raw_count.saturating_add(1);
+            return;
+        }
+        self.flush_raw_to_other();
+        self.other.push(change);
+    }
+
+    pub(crate) fn extend(&mut self, changes: impl IntoIterator<Item = Logged>) {
+        for change in changes {
+            self.push(change);
+        }
+    }
+
+    pub(super) fn push_raw(
+        &mut self,
+        create: bool,
+        write: impl FnOnce(&mut Vec<u8>, bool) -> Option<()>,
+    ) {
+        if self.other.is_empty() {
+            self.ensure_prefix();
+            if write(&mut self.raw_bytes, true).is_some() {
+                self.raw_count = self.raw_count.saturating_add(1);
+                self.raw_has_create |= create;
+            }
+            return;
+        }
+        let mut bytes = Vec::new();
+        if write(&mut bytes, false).is_some() {
+            self.other.push(Logged::Raw(bytes));
+        }
+    }
+
+    /// Encodes a fast-path `Create` directly into this round's framed slab.
+    pub(crate) fn push_create_raw(
+        &mut self,
+        now: u64,
+        partition: &Partition,
+        id: &[u8],
+        shape: (&[u8], &[u8], Option<u64>, u8),
+        payload: Option<&[u8]>,
+    ) {
+        self.push_raw(true, |out, framed| {
+            write_create_raw((out, framed), (now, partition, id), shape, payload)
+        });
+    }
+
+    /// Encodes a fast-path `Claim`/`Reclaim` directly into this round's framed slab.
+    pub(crate) fn push_claim_raw(
+        &mut self,
+        now: u64,
+        partition: &Partition,
+        id: &[u8],
+        fields: (&[u8], &[u8], &[u8]),
+        lease_ms: u64,
+        reclaim: bool,
+    ) {
+        self.push_raw(false, |out, framed| {
+            write_claim_raw(
+                (out, framed),
+                (now, partition, id),
+                fields,
+                lease_ms,
+                reclaim,
+            )
+        });
+    }
+
+    /// Encodes a fast-path `Complete` directly into this round's framed slab.
+    pub(crate) fn push_complete_raw(
+        &mut self,
+        now: u64,
+        partition: &Partition,
+        id: &[u8],
+        token: &[u8],
+        fence: u64,
+        result: Option<&[u8]>,
+    ) {
+        self.push_raw(false, |out, framed| {
+            write_complete_raw((out, framed), (now, partition, id), token, fence, result)
+        });
+    }
+
+    /// Whether any record in this round created or put a Flow.
+    pub(crate) fn has_create(&self) -> bool {
+        self.raw_has_create || self.other.iter().any(super::stored::creates)
+    }
+
+    /// Iterates borrowed slices of all framed raw records in this round.
+    pub(crate) fn raw_slices(&self) -> impl Iterator<Item = &[u8]> {
+        let mut cursor = self.raw_bytes.get(self.raw_prefix..).unwrap_or_default();
+        std::iter::from_fn(move || {
+            let (prefix, tail) = cursor.split_first_chunk::<4>()?;
+            let len = usize::try_from(u32::from_be_bytes(*prefix)).ok()?;
+            let (slice, rest) = tail.split_at_checked(len)?;
+            cursor = rest;
+            Some(slice)
+        })
+    }
+}

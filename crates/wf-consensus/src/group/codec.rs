@@ -8,17 +8,16 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::Arc;
 
 use openraft::impls::leader_id_adv::LeaderId;
 use openraft::type_config::alias::{EntryOf, LogIdOf, MembershipOf, VoteOf};
 use openraft::{EntryPayload, LogId, Membership, Vote};
-use wf_ports::consensus::log::EntryId;
+use wf_ports::consensus::log::{EntryBytes, EntryId};
 
 use super::{Config, Proposal};
 
 const BLANK: u8 = 0;
-const NORMAL: u8 = 1;
+pub(super) const NORMAL: u8 = 1;
 const MEMBERSHIP: u8 = 2;
 
 fn invalid(what: &str) -> io::Error {
@@ -56,37 +55,30 @@ fn put_ids(out: &mut Vec<u8>, ids: &BTreeSet<u64>) -> Option<()> {
 }
 
 /// An entry's payload as bytes: a proposal's own, shared.
-pub(super) fn encode(entry: &EntryOf<Config>) -> io::Result<Arc<[u8]>> {
+pub(super) fn encode(entry: &EntryOf<Config>) -> io::Result<EntryBytes> {
     match &entry.payload {
-        EntryPayload::Blank => Ok(Arc::from([BLANK].as_slice())),
-        EntryPayload::Normal(proposal) => Ok(Arc::clone(proposal.entry())),
+        EntryPayload::Blank => Ok(EntryBytes::from_slice(&[BLANK])),
+        EntryPayload::Normal(proposal) => Ok(proposal.entry().clone()),
         EntryPayload::Membership(membership) => {
             let mut out = vec![MEMBERSHIP];
             put_membership(&mut out, membership)?;
-            Ok(out.into())
+            Ok(EntryBytes::from_vec(out))
         }
     }
 }
 
 /// The bytes of a proposal's entry: its kind, then `parts` one after
-/// another, written once into the shared allocation.
-pub(super) fn normal(parts: &[&[u8]]) -> Arc<[u8]> {
-    let kind = [NORMAL];
-    let all = || std::iter::once(kind.as_slice()).chain(parts.iter().copied());
-    let length = all().fold(0_usize, |length, part| length.saturating_add(part.len()));
-    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, length).collect();
-    let Some(mut rest) = Arc::get_mut(&mut bytes) else {
-        // A fresh allocation has no other owner; this is never taken.
-        return all().collect::<Vec<_>>().concat().into();
-    };
-    for part in all() {
-        let Some((head, tail)) = std::mem::take(&mut rest).split_at_mut_checked(part.len()) else {
-            break;
-        };
-        head.copy_from_slice(part);
-        rest = tail;
+/// another, written once into an exact-capacity buffer without zero-filling.
+pub(super) fn normal(parts: &[&[u8]]) -> EntryBytes {
+    let length = parts
+        .iter()
+        .fold(1_usize, |length, part| length.saturating_add(part.len()));
+    let mut out = Vec::with_capacity(length);
+    out.push(NORMAL);
+    for part in parts {
+        out.extend_from_slice(part);
     }
-    bytes
+    EntryBytes::from_vec(out)
 }
 
 /// A membership: its joint configurations, each a count and its voters,
@@ -136,12 +128,16 @@ pub(super) fn membership(bytes: &[u8]) -> Option<MembershipOf<Config>> {
     Membership::new(configs, members).ok()
 }
 
-/// The entry with `id` whose payload is `bytes`; a proposal shares them.
-pub(super) fn decode(id: EntryId, bytes: &Arc<[u8]>) -> io::Result<EntryOf<Config>> {
-    let (&kind, rest) = bytes.split_first().ok_or_else(|| invalid("entry"))?;
+/// The entry with `id` whose payload is `bytes`; a proposal takes ownership
+/// of `bytes` without cloning.
+pub(super) fn decode(id: EntryId, bytes: EntryBytes) -> io::Result<EntryOf<Config>> {
+    let (&kind, rest) = bytes
+        .as_slice()
+        .split_first()
+        .ok_or_else(|| invalid("entry"))?;
     let payload = match kind {
         BLANK if rest.is_empty() => EntryPayload::Blank,
-        NORMAL => EntryPayload::Normal(Proposal::from_entry(Arc::clone(bytes))),
+        NORMAL => EntryPayload::Normal(Proposal::from_entry(bytes)),
         MEMBERSHIP => {
             EntryPayload::Membership(membership(rest).ok_or_else(|| invalid("membership"))?)
         }

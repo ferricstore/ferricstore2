@@ -54,6 +54,23 @@ pub(super) async fn read_frame<R: AsyncRead + Unpin>(
     Ok(body)
 }
 
+/// Writes `slices` completely via vectored I/O in chunks up to `MAX_IOV`.
+async fn write_all_vectored<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    slices: &mut [IoSlice<'_>],
+) -> io::Result<()> {
+    let mut rest = slices;
+    while !rest.is_empty() {
+        match stream.write_vectored(rest).await {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(wrote) => IoSlice::advance_slices(&mut rest, wrote),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Writes `body` as one length-prefixed frame using vectored I/O without
 /// copying `body`.
 pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
@@ -63,14 +80,38 @@ pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
     let length = u32::try_from(body.len()).map_err(io::Error::other)?;
     let header = length.to_be_bytes();
     let mut slices = [IoSlice::new(&header), IoSlice::new(body)];
-    let mut rest = slices.as_mut_slice();
-    while !rest.is_empty() {
-        match stream.write_vectored(rest).await {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(wrote) => IoSlice::advance_slices(&mut rest, wrote),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+    write_all_vectored(stream, &mut slices).await
+}
+
+/// Writes a length-prefixed frame assembled from `(header_range, payload)`
+/// segments via vectored I/O without copying payloads into a contiguous buffer.
+pub(super) async fn write_vectored_segments<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    total_body_len: usize,
+    headers: &[u8],
+    segments: &[((usize, usize), &[u8])],
+) -> io::Result<()> {
+    const MAX_IOV: usize = 64;
+    let length = u32::try_from(total_body_len).map_err(io::Error::other)?;
+    let frame_len = length.to_be_bytes();
+    let mut iovs: Vec<IoSlice<'_>> =
+        Vec::with_capacity(MAX_IOV.min(segments.len().saturating_mul(2).saturating_add(1)));
+    iovs.push(IoSlice::new(&frame_len));
+    for &((start, end), payload) in segments {
+        if iovs.len().saturating_add(2) > MAX_IOV {
+            write_all_vectored(stream, &mut iovs).await?;
+            iovs.clear();
         }
+        let header = headers.get(start..end).unwrap_or_default();
+        if !header.is_empty() {
+            iovs.push(IoSlice::new(header));
+        }
+        if !payload.is_empty() {
+            iovs.push(IoSlice::new(payload));
+        }
+    }
+    if !iovs.is_empty() {
+        write_all_vectored(stream, &mut iovs).await?;
     }
     Ok(())
 }

@@ -100,7 +100,12 @@ async fn connection<SM>(
         .await
         .is_ok()
     {
-        let (response, follows) = match wire::decode_request(&body) {
+        let decoded = if wire::is_nonempty_append(&body) {
+            wire::decode_request_owned(&Arc::new(std::mem::take(&mut body)))
+        } else {
+            wire::decode_request(&body)
+        };
+        let (response, follows) = match decoded {
             Ok((recipient, Request::Snapshot(vote, meta, length))) if recipient == own => {
                 let Ok(stored) = receive(&mut stream, (&store, &meta, length), limit).await else {
                     return;

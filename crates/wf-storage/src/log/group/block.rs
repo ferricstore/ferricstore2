@@ -220,13 +220,17 @@ fn push_batch<'rec>(
 }
 
 fn push_prefixed<'rec>(
-    records: &'rec [([u8; super::record::PREFIX_BYTES], std::sync::Arc<[u8]>)],
+    records: &'rec [(
+        [u8; super::record::PREFIX_BYTES],
+        wf_ports::consensus::log::EntryBytes,
+    )],
     has_in_place: bool,
     write: &mut Builder<'_, 'rec>,
     hasher: &mut crc32fast::Hasher,
     unhashed: &mut usize,
 ) -> Result<(), GroupLogError> {
     for (prefix, body) in records {
+        let body = body.as_slice();
         let len = prefix.len().saturating_add(body.len());
         let length = u32::try_from(len).map_err(|_| GroupLogError::TooLarge)?;
         write.buffer.extend_from_slice(&length.to_be_bytes());

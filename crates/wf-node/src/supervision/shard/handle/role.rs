@@ -15,9 +15,9 @@ fn apply_replay_item(state: &mut ShardState, item: &ReplayItem) -> bool {
                 state.apply_raw_record(record) == Ok(Outcome::Changed)
             })
         }
-        ReplayItem::RawSlice(proposal, start, end) => proposal
-            .get(*start..*end)
-            .is_some_and(|record| state.apply_raw_record(record) == Ok(Outcome::Changed)),
+        ReplayItem::RawSlice(record) => {
+            state.apply_raw_record(record.as_slice()) == Ok(Outcome::Changed)
+        }
         ReplayItem::Decoded(change) => state.apply(change) == Ok(Outcome::Changed),
     }
 }

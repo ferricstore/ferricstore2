@@ -120,6 +120,14 @@ impl Proposer {
         self.propose_prepared(lane, proposal, done);
     }
 
+    /// The 9-byte `[NORMAL, epoch_be]` entry header so callers can encode a
+    /// round directly into one buffer and wrap via [`Proposal::from_prefixed_vec`].
+    #[must_use]
+    pub const fn entry_prefix(&self) -> [u8; 9] {
+        let [e0, e1, e2, e3, e4, e5, e6, e7] = self.epoch.to_be_bytes();
+        [super::codec::NORMAL, e0, e1, e2, e3, e4, e5, e6, e7]
+    }
+
     /// Wraps `parts` with this proposer's epoch into a shared [`Proposal`]
     /// directly on the caller's thread for [`Self::propose_prepared`].
     #[must_use]

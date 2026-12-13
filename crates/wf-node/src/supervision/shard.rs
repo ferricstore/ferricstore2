@@ -36,7 +36,7 @@ use wf_application::commands::queue::{
     PackedCompleteItem, PackedCreateItem, PackedMutationItem, PackedMutationKind, Partition,
     ServiceError,
 };
-use wf_ports::consensus::log::CommittedProposal;
+use wf_ports::consensus::log::{CommittedProposal, EntryBytes};
 
 use super::completer::{OutcomeDone, ShardOutcomes};
 use super::waiters::Waiters;
@@ -134,8 +134,8 @@ pub(crate) enum ReplayItem {
     /// A whole framed proposal (`[u32_be len][record]...`) whose records all
     /// belong to this shard, sharing the entry's allocation without copying.
     WholeProposal(CommittedProposal),
-    /// A single raw record byte range `[start..end]` inside a shared proposal.
-    RawSlice(Arc<[u8]>, usize, usize),
+    /// A single raw record sliced from a shared proposal (zero-copy).
+    RawSlice(EntryBytes),
     /// A multi-shard or special change already decoded and routed (`Expire`/`Group`/`Run`).
     Decoded(Logged),
 }

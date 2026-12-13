@@ -23,7 +23,7 @@ use wf_ports::consensus::log::{SnapshotSink, SnapshotSource};
 
 use super::super::Config;
 use super::super::snapshot::{Stored, aside};
-use super::super::wire::{self, Recipient, Request, Response};
+use super::super::wire::{self, AppendWire, Recipient, Request, Response};
 use super::{CONNECT_TIMEOUT, SNAPSHOT_TIMEOUT, frame, unreachable};
 
 /// One client's connection to a member.
@@ -97,6 +97,51 @@ impl Link {
         Ok(length)
     }
 
+    /// Sends a vectored frame whose headers live in `headers` and whose
+    /// payloads are borrowed via `segments`, and reads the answer.
+    async fn exchange_vectored(
+        &mut self,
+        total_len: usize,
+        headers: &[u8],
+        segments: &[((usize, usize), &[u8])],
+    ) -> io::Result<Response> {
+        let mut stream = if let Some(stream) = self.stream.take() {
+            stream
+        } else {
+            self.connect().await?
+        };
+        frame::write_vectored_segments(&mut stream, total_len, headers, segments).await?;
+        frame::read_frame_into(&mut stream, self.limit, &mut self.read_buf).await?;
+        self.stream = Some(stream);
+        wire::decode_response(&self.read_buf)
+    }
+
+    async fn call_vectored(
+        &mut self,
+        total_len: usize,
+        headers: &[u8],
+        segments: &[((usize, usize), &[u8])],
+        deadline: Duration,
+    ) -> Result<Response, RPCError<Config>> {
+        match tokio::time::timeout(
+            deadline,
+            self.exchange_vectored(total_len, headers, segments),
+        )
+        .await
+        {
+            Ok(Ok(Response::Failed(text))) => Err(RPCError::Unreachable(unreachable(&text))),
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => {
+                self.stream = None;
+                Err(RPCError::Unreachable(unreachable(&error)))
+            }
+            Err(elapsed) => {
+                self.stream = None;
+                Err(RPCError::Unreachable(unreachable(&elapsed)))
+            }
+        }
+    }
+
     /// Sends the encoded request `body` (and `follows`) within `deadline`;
     /// a failed or late exchange drops the connection.
     async fn call(
@@ -158,15 +203,26 @@ impl RaftNetworkV2<Config> for Link {
         let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
         let deadline = option.hard_ttl();
         let mut single = std::mem::take(&mut self.write_buf);
-        let encoded = wire::encode_append_into(self.recipient, &rpc, limit, &mut single);
+        let encoded = wire::encode_append_wire(self.recipient, &rpc, limit, &mut single);
         let result = match encoded {
             Err(error) => Err(RPCError::Unreachable(unreachable(&error))),
-            Ok(None) => match self.call(&single, None, deadline).await {
+            Ok(AppendWire::Buffered) => match self.call(&single, None, deadline).await {
                 Ok(Response::Append(answer)) => Ok(answer),
                 Ok(_) => Err(mismatched()),
                 Err(error) => Err(error),
             },
-            Ok(Some(parts)) => self.send_append_parts(parts, deadline).await,
+            Ok(AppendWire::Vectored {
+                total_len,
+                segments,
+            }) => match self
+                .call_vectored(total_len, &single, &segments, deadline)
+                .await
+            {
+                Ok(Response::Append(answer)) => Ok(answer),
+                Ok(_) => Err(mismatched()),
+                Err(error) => Err(error),
+            },
+            Ok(AppendWire::Parts(parts)) => self.send_append_parts(parts, deadline).await,
         };
         single.clear();
         if single.capacity() > MAX_RETAINED_WRITE {

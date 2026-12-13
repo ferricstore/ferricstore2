@@ -227,7 +227,7 @@ impl GroupLog {
     /// into the block buffer without an intermediate copy (entry log).
     pub(super) fn append_prefixed_batch(
         &self,
-        records: Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>,
+        records: Vec<([u8; PREFIX_BYTES], wf_ports::consensus::log::EntryBytes)>,
     ) -> Result<u64, GroupLogError> {
         self.enqueue_batch(RawBatch::Prefixed(records))
     }

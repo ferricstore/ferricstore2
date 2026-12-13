@@ -34,7 +34,7 @@ use super::group::{
 use kept::{Disk, State};
 pub use notifier::Durable;
 use notifier::Notifier;
-pub use wf_ports::consensus::log::EntryId;
+pub use wf_ports::consensus::log::{EntryBytes, EntryId};
 
 /// A refused open or change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,7 +203,7 @@ impl EntryLog {
     /// A gap, and the group log's refusals; `done` is then not called.
     pub fn append(
         &self,
-        entries: Vec<(EntryId, Arc<[u8]>)>,
+        entries: Vec<(EntryId, EntryBytes)>,
         done: Durable,
     ) -> Result<(), EntryLogError> {
         let mut state = self.state();
@@ -220,8 +220,8 @@ impl EntryLog {
             .max_block_bytes
             .checked_div(2)
             .unwrap_or(0);
-        let mut chunk: Vec<(EntryId, Arc<[u8]>)> = Vec::with_capacity(entries.len());
-        let mut records: Vec<([u8; PREFIX_BYTES], Arc<[u8]>)> = Vec::with_capacity(entries.len());
+        let mut chunk: Vec<(EntryId, EntryBytes)> = Vec::with_capacity(entries.len());
+        let mut records: Vec<([u8; PREFIX_BYTES], EntryBytes)> = Vec::with_capacity(entries.len());
         let mut chunk_bytes = 0_usize;
         let mut sequence = None;
         for (id, bytes) in entries {
@@ -232,7 +232,7 @@ impl EntryLog {
                 chunk_bytes = 0;
             }
             chunk_bytes = chunk_bytes.saturating_add(size);
-            records.push((header, Arc::clone(&bytes)));
+            records.push((header, bytes.clone()));
             chunk.push((id, bytes));
         }
         if !records.is_empty() {
@@ -250,8 +250,8 @@ impl EntryLog {
     fn write_chunk(
         &self,
         state: &mut State,
-        chunk: &mut Vec<(EntryId, Arc<[u8]>)>,
-        records: &mut Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>,
+        chunk: &mut Vec<(EntryId, EntryBytes)>,
+        records: &mut Vec<([u8; PREFIX_BYTES], EntryBytes)>,
     ) -> Result<u64, EntryLogError> {
         let segment = self.log.current_segment();
         let sequence = self.log.append_prefixed_batch(std::mem::take(records))?;
@@ -265,7 +265,7 @@ impl EntryLog {
 
     /// The kept entries with indexes in `range`, in order.
     #[must_use]
-    pub fn entries(&self, range: Range<u64>) -> Vec<(EntryId, Arc<[u8]>)> {
+    pub fn entries(&self, range: Range<u64>) -> Vec<(EntryId, EntryBytes)> {
         let mut state = self.state();
         let Some(first) = state.entries.front().map(|kept| kept.id.index) else {
             return Vec::new();

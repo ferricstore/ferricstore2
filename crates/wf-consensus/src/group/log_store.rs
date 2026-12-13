@@ -13,7 +13,7 @@ use std::sync::Arc;
 use openraft::OptionalSend;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
-use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryId};
+use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes, EntryId};
 
 use super::Config;
 use super::codec;
@@ -78,7 +78,7 @@ impl LogStore {
 /// Decodes `chunk`'s entries into `read` while the bytes taken, `bytes`
 /// before, are under [`REQUEST_BYTES`]; returns the bytes taken after.
 fn taken(
-    chunk: Vec<(EntryId, Arc<[u8]>)>,
+    chunk: Vec<(EntryId, EntryBytes)>,
     (read, mut bytes): (&mut Vec<EntryOf<Config>>, usize),
 ) -> io::Result<usize> {
     for (id, entry) in chunk {
@@ -86,7 +86,7 @@ fn taken(
             break;
         }
         bytes = bytes.saturating_add(entry.len());
-        read.push(codec::decode(id, &entry)?);
+        read.push(codec::decode(id, entry)?);
     }
     Ok(bytes)
 }
@@ -126,7 +126,7 @@ impl RaftLogReader<Config> for LogStore {
             self.log
                 .entries(indexes(&range))
                 .into_iter()
-                .map(|(id, bytes)| codec::decode(id, &bytes))
+                .map(|(id, bytes)| codec::decode(id, bytes))
                 .collect(),
         )
     }

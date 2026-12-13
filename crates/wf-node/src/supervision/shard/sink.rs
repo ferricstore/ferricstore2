@@ -3,6 +3,8 @@
 //! replicated group's proposer, which releases them after the commit. A
 //! round without changes waits for the shard's earlier rounds either way.
 
+mod codec;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
@@ -13,6 +15,10 @@ use wf_storage::log::GroupLog;
 
 use super::super::completer::{Completion, Finish, GroupCompletion, ShardSeq};
 use super::command::{self, Logged, RoundLog};
+use codec::proposal_with_prefix;
+#[cfg(test)]
+pub(crate) use codec::records;
+pub(crate) use codec::{for_each_record, proposal};
 
 /// A shard's sink.
 #[derive(Clone)]
@@ -108,90 +114,41 @@ fn append_framed(log: &GroupLog, bytes: Vec<u8>, max_bytes: usize, previous: u64
     Some(sequence)
 }
 
-/// A round's records as one proposal: each a `u32` length and its bytes;
-/// empty for a round without changes. A run of after-images sharing a
-/// payload is one record however long: the proposal holds the round
-/// whole either way.
-pub(crate) fn proposal(logged: &[Logged]) -> Option<Vec<u8>> {
-    if !logged
-        .iter()
-        .any(|change| matches!(change, Logged::Put { .. }))
-    {
-        return proposal_direct(logged);
-    }
-    let records = command::records(logged, usize::MAX)?;
-    let size = records.iter().try_fold(0_usize, |total, record| {
-        total.checked_add(record.len().checked_add(4)?)
-    })?;
-    // In a buffer of its exact size, as each record is (ADR-032).
-    let mut body = Vec::with_capacity(size);
-    for record in records {
-        body.extend_from_slice(&u32::try_from(record.len()).ok()?.to_be_bytes());
-        body.extend_from_slice(&record);
-    }
-    Some(body)
-}
-
-/// Writes non-`Put` changes directly into one exact-size proposal buffer
-/// without allocating intermediate per-record `Vec<u8>`s.
-fn proposal_direct(logged: &[Logged]) -> Option<Vec<u8>> {
-    let size = logged.iter().try_fold(0_usize, |total, change| {
-        total.checked_add(change.encoded_len()?.checked_add(4)?)
-    })?;
-    let mut body = Vec::with_capacity(size);
-    for change in logged {
-        let len = change.encoded_len()?;
-        body.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
-        change.write(&mut body)?;
-    }
-    Some(body)
-}
-
-/// Visits every length-prefixed record in a proposal without allocating.
-pub(crate) fn for_each_record(mut body: &[u8], mut visit: impl FnMut(&[u8]) -> bool) -> bool {
-    while let Some((length, rest)) = body.split_first_chunk::<4>() {
-        let Some((record, next)) = usize::try_from(u32::from_be_bytes(*length))
-            .ok()
-            .and_then(|len| rest.split_at_checked(len))
-        else {
-            return false;
-        };
-        if !visit(record) {
-            return false;
-        }
-        body = next;
-    }
-    body.is_empty()
-}
-
-/// A proposal's records.
-#[cfg(test)]
-pub(crate) fn records(body: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    for_each_record(body, |record| {
-        out.push(record.to_vec());
-        true
-    })
-    .then_some(out)
-}
-
 fn take_group_round(proposer: &OnceLock<Proposer>, round: RoundLog) -> Option<Pending> {
-    let body = if round.other.is_empty() {
-        round.raw_bytes
-    } else {
-        proposal(&round.other)?
-    };
-    if body.is_empty() {
+    if round.is_empty() {
         return Some(Pending::Prepared(None));
     }
-    if let Some(proposer) = proposer.get() {
-        Some(Pending::Prepared(Some(proposer.prepare(&[&body]))))
-    } else {
-        Some(Pending::Proposed(body))
+    if round.other.is_empty() {
+        if round.raw_prefix == 9 {
+            return Proposal::from_prefixed_vec(round.raw_bytes)
+                .map(|proposal| Pending::Prepared(Some(proposal)));
+        }
+        if let Some(proposer) = proposer.get() {
+            return Some(Pending::Prepared(Some(
+                proposer.prepare(&[&round.raw_bytes]),
+            )));
+        }
+        return Some(Pending::Proposed(round.raw_bytes));
     }
+    if let Some(proposer) = proposer.get() {
+        let body = proposal_with_prefix(&proposer.entry_prefix(), &round.other)?;
+        return Some(Pending::Prepared(Some(Proposal::from_prefixed_vec(body)?)));
+    }
+    let body = proposal(&round.other)?;
+    Some(Pending::Proposed(body))
 }
 
 impl Sink {
+    /// Returns the 9-byte `[NORMAL, epoch_be]` proposal header when running in
+    /// replicated mode and the proposer is initialized, so `RoundLog` encodes
+    /// straight into a zero-copy proposal buffer.
+    pub(crate) fn proposal_prefix(&self) -> Option<[u8; 9]> {
+        match self {
+            Self::Group { proposer, .. } => proposer.get().map(Proposer::entry_prefix),
+            Self::Local { .. } => None,
+        }
+    }
+
     /// Takes a shard round's accumulated changes; `None` when the sink failed
     /// for good.
     pub(crate) fn take_round(&self, round: RoundLog, previous: u64) -> Option<Pending> {

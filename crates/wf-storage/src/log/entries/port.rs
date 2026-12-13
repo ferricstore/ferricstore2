@@ -3,9 +3,8 @@
 
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
 
-use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError};
+use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes};
 
 use super::{EntryId, EntryLog};
 
@@ -36,7 +35,7 @@ impl ConsensusLog for EntryLog {
 
     fn append(
         &self,
-        entries: Vec<(EntryId, Arc<[u8]>)>,
+        entries: Vec<(EntryId, EntryBytes)>,
         done: wf_ports::consensus::log::Durable,
     ) -> Result<(), ConsensusLogError> {
         Self::append(
@@ -47,7 +46,7 @@ impl ConsensusLog for EntryLog {
         .map_err(port_error)
     }
 
-    fn entries(&self, range: Range<u64>) -> Vec<(EntryId, Arc<[u8]>)> {
+    fn entries(&self, range: Range<u64>) -> Vec<(EntryId, EntryBytes)> {
         Self::entries(self, range)
     }
 

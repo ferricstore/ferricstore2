@@ -63,6 +63,15 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
+    /// Reads a length-prefixed byte slice and returns its `(offset, length)`
+    /// inside a backing buffer of `total_len` bytes without copying.
+    pub(super) fn bytes_span(&mut self, total_len: usize) -> io::Result<(usize, usize)> {
+        let length = usize::try_from(self.u32()?).map_err(|_| invalid())?;
+        let start = total_len.checked_sub(self.0.len()).ok_or_else(invalid)?;
+        let _ = self.take(length)?;
+        Ok((start, length))
+    }
+
     /// A snapshot's metadata and length.
     pub(super) fn snapshot(&mut self) -> io::Result<(SnapshotMetaOf<Config>, u64)> {
         let meta = snapshot::parse_meta(self.bytes()?)?;

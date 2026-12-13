@@ -3,11 +3,10 @@
 //! read back from their blocks in the group log's segments.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use super::super::group::{GroupLog, Position, Recovered};
 use super::codec::{self, Record};
-use super::{EntryId, EntryLogError};
+use super::{EntryBytes, EntryId, EntryLogError};
 
 /// Where an entry is on disk.
 #[derive(Clone, Copy)]
@@ -22,7 +21,7 @@ pub(super) enum Disk {
 pub(super) struct Kept {
     pub(super) id: EntryId,
     /// Its bytes while it is among the newest entries.
-    pub(super) bytes: Option<Arc<[u8]>>,
+    pub(super) bytes: Option<EntryBytes>,
     /// The segment holding it, or an earlier one.
     pub(super) segment: u64,
     pub(super) disk: Disk,
@@ -93,7 +92,7 @@ impl State {
                         .get(position)
                         .copied()
                         .ok_or(EntryLogError::Malformed { record: position })?;
-                    state.push(id, bytes.into(), (segment, Disk::At(at)))?;
+                    state.push(id, EntryBytes::from_vec(bytes), (segment, Disk::At(at)))?;
                 }
                 Record::Truncate(after) => state.truncate(after),
                 Record::Vote(vote) => state.vote = Some(vote),
@@ -107,7 +106,7 @@ impl State {
 }
 
 fn size(kept: &Kept) -> usize {
-    kept.bytes.as_ref().map_or(0, |bytes| bytes.len())
+    kept.bytes.as_ref().map_or(0, EntryBytes::len)
 }
 
 impl State {
@@ -137,7 +136,7 @@ impl State {
     pub(super) fn push(
         &mut self,
         id: EntryId,
-        bytes: Arc<[u8]>,
+        bytes: EntryBytes,
         (segment, disk): (u64, Disk),
     ) -> Result<(), EntryLogError> {
         self.truncate(id.index.checked_sub(1));
@@ -228,10 +227,10 @@ impl State {
     }
 
     /// The bytes of the entry at `at`, from memory or its block.
-    pub(super) fn bytes(&mut self, at: usize, log: &GroupLog) -> Option<Arc<[u8]>> {
+    pub(super) fn bytes(&mut self, at: usize, log: &GroupLog) -> Option<EntryBytes> {
         let kept = self.entries.get(at)?;
         if let Some(bytes) = &kept.bytes {
-            return Some(Arc::clone(bytes));
+            return Some(bytes.clone());
         }
         let (Disk::At(position), id) = (kept.disk, kept.id) else {
             return None;
@@ -244,7 +243,7 @@ impl State {
         let (_, records) = self.block.as_ref()?;
         let record = records.get(usize::try_from(position.index).ok()?)?;
         match codec::decode(record)? {
-            Record::Entry(read, bytes) if read == id => Some(bytes.into()),
+            Record::Entry(read, bytes) if read == id => Some(EntryBytes::from_vec(bytes)),
             _ => None,
         }
     }

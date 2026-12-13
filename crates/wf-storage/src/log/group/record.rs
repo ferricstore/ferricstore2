@@ -2,7 +2,7 @@
 //! record buffers (`append_packed_batch`), or fixed-prefix + shared-body
 //! records (zero-copy entry log appends).
 
-use std::sync::Arc;
+use wf_ports::consensus::log::EntryBytes;
 
 use super::GroupLogError;
 use super::block::{self, BLOCK_HEADER_BYTES, IN_PLACE_BYTES};
@@ -24,7 +24,7 @@ pub(super) enum RawBatch {
     /// `GroupLog::append_framed_batch`), matching block payload layout directly.
     Framed(Vec<u8>),
     /// Fixed-prefix + shared-body records (`EntryLog::append`).
-    Prefixed(Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>),
+    Prefixed(Vec<([u8; PREFIX_BYTES], EntryBytes)>),
 }
 
 /// Validated batch payload ready for the group log writer.
@@ -32,7 +32,7 @@ pub(super) enum BatchKind {
     Owned(Vec<Vec<u8>>),
     Packed { bytes: Vec<u8>, lengths: Vec<u32> },
     Framed(Vec<u8>),
-    Prefixed(Vec<([u8; PREFIX_BYTES], Arc<[u8]>)>),
+    Prefixed(Vec<([u8; PREFIX_BYTES], EntryBytes)>),
 }
 
 /// One validated batch queued for the writer, carrying precomputed metadata
@@ -202,7 +202,7 @@ fn validate_framed(
 }
 
 fn validate_prefixed(
-    records: &[([u8; PREFIX_BYTES], Arc<[u8]>)],
+    records: &[([u8; PREFIX_BYTES], EntryBytes)],
     max_record_bytes: usize,
     max_block_bytes: usize,
 ) -> Result<(usize, bool), GroupLogError> {

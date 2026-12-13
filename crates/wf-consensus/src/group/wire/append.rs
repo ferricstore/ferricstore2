@@ -20,6 +20,24 @@ const ENTRY_HEAD: usize = 1 + 24 + 4;
 const BASE_HEAD: usize = 8 + 8 + 1 + 17 + 1 + 1 + 4;
 /// Body bytes of a present log id (term, node, index).
 const LOG_ID_BODY: usize = 24;
+/// Payload threshold above which single-frame `AppendEntries` streams entry
+/// payloads via vectored TCP writes instead of copying them into `Link.write_buf`.
+const VECTORED_THRESHOLD: usize = 4_096;
+
+/// Encoded form of an `AppendEntries` request ready for peer transmission.
+pub(crate) enum AppendWire<'a> {
+    /// Complete single frame already written into the caller's scratch buffer.
+    Buffered,
+    /// Single frame whose headers live in the caller's scratch buffer and whose
+    /// entry payloads are borrowed directly via `(header_range, payload)` pairs.
+    Vectored {
+        total_len: usize,
+        segments: Vec<((usize, usize), &'a [u8])>,
+    },
+    /// Multi-frame or membership-bearing append frames.
+    Parts(Vec<Vec<u8>>),
+}
+
 /// Static payload for a blank entry (`codec::BLANK`).
 const BLANK_PAYLOAD: [u8; 1] = [0];
 
@@ -64,20 +82,22 @@ fn write_head(
     put_log_id(out, append.leader_commit.as_ref());
 }
 
-/// Encodes `append` directly into reusable `out` when it fits in one frame
-/// (returning `Ok(None)`), or splits it into multiple frames (returning
-/// `Ok(Some(parts))`) when entries exceed `limit`. Avoids `Arc::clone` on
-/// proposals and avoids allocating per RPC on the single-frame fast path.
+/// Encodes `append` for peer transmission:
+/// - heartbeats and small single frames (`< VECTORED_THRESHOLD`) write into `out`
+///   (`AppendWire::Buffered`);
+/// - larger single frames write only headers into `out` and borrow entry bytes
+///   directly for vectored TCP I/O (`AppendWire::Vectored`, zero payload copy);
+/// - oversized or membership-bearing appends split into `AppendWire::Parts`.
 ///
 /// # Errors
 /// An entry too large for the format or, with the request around it, for
 /// `limit`.
-pub(crate) fn encode_append_into(
+pub(crate) fn encode_append_wire<'a>(
     recipient: Recipient,
-    append: &AppendEntriesRequest<Config>,
+    append: &'a AppendEntriesRequest<Config>,
     limit: usize,
     out: &mut Vec<u8>,
-) -> io::Result<Option<Vec<Vec<u8>>>> {
+) -> io::Result<AppendWire<'a>> {
     let commit_extra = if append.leader_commit.is_some() {
         LOG_ID_BODY
     } else {
@@ -97,14 +117,12 @@ pub(crate) fn encode_append_into(
         out.reserve(capacity);
         write_head(out, recipient, append, append.prev_log_id.as_ref());
         out.extend_from_slice(&0_u32.to_be_bytes());
-        return Ok(None);
+        return Ok(AppendWire::Buffered);
     }
     // Upper bound on header size when `prev_log_id` is present.
     let fixed = BASE_HEAD
         .saturating_add(LOG_ID_BODY)
         .saturating_add(commit_extra);
-    // Check whether all entries fit in one frame without allocating a Vec of
-    // payloads (zero Arc clones for normal proposals!).
     let mut total_entries_bytes = 0_usize;
     let mut has_membership = false;
     let mut fits_one = true;
@@ -133,26 +151,55 @@ pub(crate) fn encode_append_into(
     }
     if fits_one && !has_membership {
         let count = u32::try_from(append.entries.len()).map_err(|_| invalid())?;
-        let capacity = BASE_HEAD
+        let total_len = BASE_HEAD
             .saturating_add(prev_extra)
             .saturating_add(commit_extra)
             .saturating_add(total_entries_bytes);
+        if total_entries_bytes >= VECTORED_THRESHOLD {
+            let header_cap = BASE_HEAD
+                .saturating_add(prev_extra)
+                .saturating_add(commit_extra)
+                .saturating_add(append.entries.len().saturating_mul(ENTRY_HEAD));
+            out.clear();
+            out.reserve(header_cap);
+            write_head(out, recipient, append, append.prev_log_id.as_ref());
+            out.extend_from_slice(&count.to_be_bytes());
+            let mut segments = Vec::with_capacity(append.entries.len());
+            let mut hdr_start = 0_usize;
+            for entry in &append.entries {
+                put_log_id(out, Some(&entry.log_id));
+                let bytes = match &entry.payload {
+                    EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
+                    EntryPayload::Normal(proposal) => proposal.entry().as_slice(),
+                    EntryPayload::Membership(_) => return Err(invalid()),
+                };
+                let len = u32::try_from(bytes.len()).map_err(|_| invalid())?;
+                out.extend_from_slice(&len.to_be_bytes());
+                let hdr_end = out.len();
+                segments.push(((hdr_start, hdr_end), bytes));
+                hdr_start = hdr_end;
+            }
+            return Ok(AppendWire::Vectored {
+                total_len,
+                segments,
+            });
+        }
         out.clear();
-        out.reserve(capacity);
+        out.reserve(total_len);
         write_head(out, recipient, append, append.prev_log_id.as_ref());
         out.extend_from_slice(&count.to_be_bytes());
         for entry in &append.entries {
             put_log_id(out, Some(&entry.log_id));
             let bytes = match &entry.payload {
                 EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
-                EntryPayload::Normal(proposal) => proposal.entry(),
+                EntryPayload::Normal(proposal) => proposal.entry().as_slice(),
                 EntryPayload::Membership(_) => return Err(invalid()),
             };
             put_bytes(out, bytes)?;
         }
-        return Ok(None);
+        return Ok(AppendWire::Buffered);
     }
-    encode_append_parts(recipient, append, limit, fixed).map(Some)
+    encode_append_parts(recipient, append, limit, fixed).map(AppendWire::Parts)
 }
 
 /// Multi-part or membership-bearing append encoding.
@@ -221,8 +268,19 @@ pub(crate) fn encode_append(
     limit: usize,
 ) -> io::Result<Vec<Vec<u8>>> {
     let mut single = Vec::new();
-    match encode_append_into(recipient, append, limit, &mut single)? {
-        None => Ok(vec![single]),
-        Some(parts) => Ok(parts),
+    match encode_append_wire(recipient, append, limit, &mut single)? {
+        AppendWire::Buffered => Ok(vec![single]),
+        AppendWire::Vectored {
+            total_len,
+            segments,
+        } => {
+            let mut flat = Vec::with_capacity(total_len);
+            for ((start, end), payload) in segments {
+                flat.extend_from_slice(single.get(start..end).unwrap_or_default());
+                flat.extend_from_slice(payload);
+            }
+            Ok(vec![flat])
+        }
+        AppendWire::Parts(parts) => Ok(parts),
     }
 }
