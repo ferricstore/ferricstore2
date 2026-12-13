@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -34,21 +34,62 @@ enum Stage {
 
 /// What a listener and a connection see of their server's stop.
 #[derive(Clone)]
-pub(super) struct Stop(watch::Receiver<Stage>);
+pub(super) struct Stop(Option<watch::Receiver<Stage>>);
+
+/// Cached-waker waiter for [`Stop::told`]: polls the underlying `watch` future
+/// once to register the task waker, then checks `probe.has_changed()` with one
+/// lock-free atomic load until the server begins shutting down or the waker
+/// changes.
+pub(super) struct ToldWait {
+    probe: watch::Receiver<Stage>,
+    fut: Pin<Box<dyn Future<Output = Duration> + Send>>,
+    waker: Option<Waker>,
+}
+
+impl ToldWait {
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
+        if self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+            && matches!(self.probe.has_changed(), Ok(false))
+        {
+            return Poll::Pending;
+        }
+        match self.fut.as_mut().poll(cx) {
+            Poll::Ready(grace) => Poll::Ready(grace),
+            Poll::Pending => {
+                self.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+async fn wait_told(mut stage: watch::Receiver<Stage>) -> Duration {
+    let going = stage
+        .wait_for(|stage| matches!(stage, Stage::Going(_)))
+        .await
+        .ok()
+        .map(|stage| *stage);
+    match going {
+        Some(Stage::Going(grace)) => grace,
+        _ => std::future::pending().await,
+    }
+}
 
 impl Stop {
     /// A stop that never comes, for a server served until its listener
     /// fails.
-    pub(super) fn never() -> Self {
-        let (_serving, stage) = watch::channel(Stage::Serving);
-        Self(stage)
+    pub(super) const fn never() -> Self {
+        Self(None)
     }
 
     /// Resolves once the server stops taking connections; never for one
     /// that does not.
-    pub(super) async fn closing(mut self) {
-        if self
-            .0
+    pub(super) async fn closing(self) {
+        let Some(mut stage) = self.0 else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if stage
             .wait_for(|stage| *stage != Stage::Serving)
             .await
             .is_err()
@@ -57,19 +98,16 @@ impl Stop {
         }
     }
 
-    /// The grace once the server tells its clients to go; never for one
-    /// that does not.
-    pub(super) async fn told(mut self) -> Duration {
-        let going = self
-            .0
-            .wait_for(|stage| matches!(stage, Stage::Going(_)))
-            .await
-            .ok()
-            .map(|stage| *stage);
-        match going {
-            Some(Stage::Going(grace)) => grace,
-            _ => std::future::pending().await,
-        }
+    /// Returns a lock-free-guarded waiter for `Stage::Going(grace)`, or `None`
+    /// for a server that never stops.
+    pub(super) fn told_wait(self) -> Option<Box<ToldWait>> {
+        let rx = self.0?;
+        let probe = rx.clone();
+        Some(Box::new(ToldWait {
+            probe,
+            fut: Box::pin(wait_told(rx)),
+            waker: None,
+        }))
     }
 }
 
@@ -136,7 +174,7 @@ impl Server {
     ) -> Self {
         let max = info.connections.max.max(1);
         let (stage, stop) = watch::channel(Stage::Serving);
-        let shared = Shared::new(service, info, Stop(stop));
+        let shared = Shared::new(service, info, Stop(Some(stop)));
         let mut listeners = Vec::with_capacity(2);
         if let Some((secured, tls)) = tls {
             listeners.push(tokio::spawn(accept(
@@ -173,5 +211,63 @@ impl Server {
         usize::try_from(self.max)
             .unwrap_or(usize::MAX)
             .saturating_sub(self.slots.available_permits())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::time::Duration;
+
+    use tokio::sync::watch;
+
+    use super::{Stage, Stop};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn told_wait_wakes_across_closing_to_going_and_waker_migration() {
+        assert!(Stop::never().told_wait().is_none());
+
+        let (tx, rx) = watch::channel(Stage::Serving);
+        let Some(mut wait) = Stop(Some(rx)).told_wait() else {
+            return;
+        };
+
+        let w1 = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker1 = Waker::from(Arc::clone(&w1));
+        let mut cx1 = Context::from_waker(&waker1);
+        for _ in 0..8 {
+            assert_eq!(wait.poll(&mut cx1), Poll::Pending);
+        }
+
+        // Switching tasks/wakers must re-register the new waker cleanly.
+        let w2 = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker2 = Waker::from(Arc::clone(&w2));
+        let mut cx2 = Context::from_waker(&waker2);
+        assert_eq!(wait.poll(&mut cx2), Poll::Pending);
+
+        // `Closing` consumes the first watch notification; polling must re-arm
+        // so `Going(grace)` wakes `w2` and resolves immediately.
+        tx.send_replace(Stage::Closing);
+        assert_eq!(w2.0.load(Ordering::Acquire), 1);
+        assert_eq!(wait.poll(&mut cx2), Poll::Pending);
+
+        let grace = Duration::from_secs(3);
+        tx.send_replace(Stage::Going(grace));
+        assert_eq!(w2.0.load(Ordering::Acquire), 2);
+        assert_eq!(wait.poll(&mut cx2), Poll::Ready(grace));
     }
 }

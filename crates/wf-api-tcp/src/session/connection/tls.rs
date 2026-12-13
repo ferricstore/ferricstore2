@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -36,6 +36,11 @@ use out::{OutResult, TlsOut};
 use read::{ReadOutcome, ReadStage};
 
 type ClosedFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+struct ClosedWait {
+    fut: ClosedFut,
+    waker: Option<Waker>,
+}
 
 /// Stream capabilities distinguishing plain TCP (vectored writes, no internal
 /// write queue) from TLS (`rustls` `wants_write`, coalesced single write).
@@ -78,7 +83,7 @@ struct DuplexConn<S> {
     context: Context,
     budget: Arc<ConnBudget>,
     outgoing: Option<UnboundedSender<Outgoing>>,
-    closed: ClosedFut,
+    closed: Box<ClosedWait>,
     frames: FrameBuf,
     orders: Orders,
     negotiated: Negotiated,
@@ -99,7 +104,10 @@ impl<S: DuplexStream> DuplexConn<S> {
             context.info.connections,
             Arc::clone(&context.node),
         );
-        let closed: ClosedFut = Box::pin(wait_closed(budget.closing()));
+        let closed = Box::new(ClosedWait {
+            fut: Box::pin(wait_closed(budget.closing())),
+            waker: None,
+        });
         let idle_waits = FrameBuf::idle_waits(context.info.connections.idle_timeout);
         let frame_timeout = context.info.connections.frame_timeout;
         let out = TlsOut::new(
@@ -201,9 +209,28 @@ impl<S: DuplexStream> DuplexConn<S> {
         }
     }
 
+    fn poll_closed(&mut self, cx: &mut TaskContext<'_>) -> bool {
+        if self.budget.is_closing() {
+            return true;
+        }
+        if self
+            .closed
+            .waker
+            .as_ref()
+            .is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            return false;
+        }
+        if self.closed.fut.as_mut().poll(cx).is_ready() {
+            return true;
+        }
+        self.closed.waker = Some(cx.waker().clone());
+        false
+    }
+
     fn poll_step(&mut self, cx: &mut TaskContext<'_>) -> Poll<Step> {
         loop {
-            if self.budget.is_closing() || self.closed.as_mut().poll(cx).is_ready() {
+            if self.poll_closed(cx) {
                 return Poll::Ready(Step::Exit);
             }
             let drain_eof = matches!(self.stage, ReadStage::Eof);
@@ -235,7 +262,7 @@ impl<S: DuplexStream> DuplexConn<S> {
     }
 
     fn poll_flush_pending(&mut self, cx: &mut TaskContext<'_>) -> Poll<bool> {
-        if self.budget.is_closing() || self.closed.as_mut().poll(cx).is_ready() {
+        if self.poll_closed(cx) {
             return Poll::Ready(false);
         }
         if !self.out.has_pending() && !self.stream.wants_write() {

@@ -1,7 +1,6 @@
 //! Reusable connection read buffer, large-frame scratch storage, and idle
 //! timer state for the single-task duplex connection driver.
 
-use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -205,7 +204,6 @@ impl FrameBuf {
             &mut impl FnMut() -> bool,
             &mut impl FnMut(),
         ),
-        closed: &mut Pin<Box<impl Future<Output = ()> + ?Sized>>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<usize>> {
         self.pos = 0;
@@ -216,7 +214,6 @@ impl FrameBuf {
             &mut self.idle,
             (idle_wait, shrink_wait, budget, extra_idle_cap),
             (last_session_check, holds, on_idle),
-            closed,
             cx,
         )
     }

@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
@@ -31,7 +31,11 @@ type AuthFuture = Pin<Box<dyn Future<Output = Option<watch::Receiver<u64>>> + Se
 enum AuthWatch {
     Polling,
     Idle(watch::Receiver<u64>),
-    Waiting(AuthFuture),
+    Waiting {
+        fut: AuthFuture,
+        probe: watch::Receiver<u64>,
+        waker: Option<Waker>,
+    },
 }
 
 async fn wait_auth_change(mut rx: watch::Receiver<u64>) -> Option<watch::Receiver<u64>> {
@@ -115,7 +119,12 @@ impl IdleState {
         if matches!(self.auth, AuthWatch::Idle(_))
             && let AuthWatch::Idle(rx) = std::mem::replace(&mut self.auth, AuthWatch::Polling)
         {
-            self.auth = AuthWatch::Waiting(Box::pin(wait_auth_change(rx)));
+            let probe = rx.clone();
+            self.auth = AuthWatch::Waiting {
+                fut: Box::pin(wait_auth_change(rx)),
+                probe,
+                waker: None,
+            };
         }
     }
 }
@@ -155,10 +164,16 @@ fn poll_auth(
     holds: &mut impl FnMut() -> bool,
 ) -> AuthPoll {
     state.arm_auth_watch();
-    let AuthWatch::Waiting(future) = &mut state.auth else {
+    let AuthWatch::Waiting { fut, probe, waker } = &mut state.auth else {
         return AuthPoll::Pending;
     };
-    let Poll::Ready(next_rx) = future.as_mut().poll(cx) else {
+    if waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
+        && matches!(probe.has_changed(), Ok(false))
+    {
+        return AuthPoll::Pending;
+    }
+    let Poll::Ready(next_rx) = fut.as_mut().poll(cx) else {
+        *waker = Some(cx.waker().clone());
         return AuthPoll::Pending;
     };
     state.auth = next_rx.map_or(AuthWatch::Polling, AuthWatch::Idle);
@@ -272,7 +287,7 @@ pub(super) fn idle_waits(idle: Duration) -> (Duration, Duration) {
     (idle_wait, shrink_wait)
 }
 
-/// Polls once for the first byte of the next frame, handling `closed`,
+/// Polls once for the first byte of the next frame, handling `budget.is_closing()`,
 /// `auth_watch`, deferred idle shrinking, and idle timeout without boxing.
 pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -284,7 +299,6 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
         &mut impl FnMut() -> bool,
         &mut impl FnMut(),
     ),
-    closed: &mut Pin<Box<impl Future<Output = ()> + ?Sized>>,
     cx: &mut Context<'_>,
 ) -> Poll<Option<usize>> {
     loop {
@@ -292,7 +306,7 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
         if let Poll::Ready(res) = Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
             return Poll::Ready(Some(res.map_or(0, |()| read_buf.filled().len())));
         }
-        if closed.as_mut().poll(cx).is_ready() {
+        if budget.is_closing() {
             return Poll::Ready(None);
         }
         match poll_auth(state, cx, holds) {

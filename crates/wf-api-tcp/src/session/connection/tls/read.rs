@@ -146,7 +146,6 @@ impl<S: DuplexStream> DuplexConn<S> {
                     out.shrink_idle();
                 },
             ),
-            &mut self.closed,
             cx,
         );
         match polled {

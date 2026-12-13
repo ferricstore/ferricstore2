@@ -25,11 +25,15 @@ impl Permits {
     pub(in super::super) fn charge(mut self, outbound_bytes: u64) -> Option<Held> {
         let budget = self.budget.take()?;
         let mine = budget
+            .outbound
             .queued
             .fetch_add(outbound_bytes, Ordering::AcqRel)
             .saturating_add(outbound_bytes);
-        if mine > budget.max_outbound || !budget.charge_node_outbound(outbound_bytes) {
-            budget.queued.fetch_sub(outbound_bytes, Ordering::AcqRel);
+        if mine > budget.outbound.max_outbound || !budget.charge_node_outbound(outbound_bytes) {
+            budget
+                .outbound
+                .queued
+                .fetch_sub(outbound_bytes, Ordering::AcqRel);
             budget.release_batch(
                 1,
                 usize::try_from(self.conn_bytes).unwrap_or(usize::MAX),

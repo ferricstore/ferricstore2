@@ -4,7 +4,6 @@
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::Duration;
 
 use tokio::io::AsyncWrite;
 
@@ -20,8 +19,6 @@ const MAX_IOVECS: usize = 64;
 const MAX_IDLE_COALESCE_CAP: usize = 4096;
 /// Capacity above which `frames` and `written` are released before parking idle.
 const MAX_IDLE_BATCH_CAP: usize = 32;
-
-pub(super) type Told = Pin<Box<dyn std::future::Future<Output = Duration> + Send>>;
 
 /// Polls one vectored write building `IoSlice`s purely on the poll stack so the
 /// 1 KiB array never bloats the enclosing task future.

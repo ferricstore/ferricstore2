@@ -1,4 +1,3 @@
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
@@ -66,15 +65,12 @@ impl<R: AsyncRead + Unpin> BufDriver<R> {
         if self.state.available() == 0 {
             let (idle_wait, shrink_wait) = FrameBuf::idle_waits(idle);
             let mut last = self.state.last_activity();
-            let mut closed: Pin<Box<dyn std::future::Future<Output = ()>>> =
-                Box::pin(std::future::pending::<()>());
             let mut noop = || {};
             let read = std::future::poll_fn(|cx| {
                 self.state.poll_idle_read(
                     &mut self.reader,
                     (idle_wait, shrink_wait, budget, false),
                     (&mut last, holds, &mut noop),
-                    &mut closed,
                     cx,
                 )
             })

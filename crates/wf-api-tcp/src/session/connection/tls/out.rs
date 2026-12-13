@@ -10,10 +10,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant as TokioInstant, Sleep};
 
 use super::super::super::budget::{ConnBudget, Held};
-use super::super::super::stop::{self, Stop};
+use super::super::super::stop::{self, Stop, ToldWait};
 use super::super::Outgoing;
 use super::super::writer::{
-    Lanes, Told, advance_cursor, poll_vectored_once, push_ordered, release_written,
+    Lanes, advance_cursor, poll_vectored_once, push_ordered, release_written,
     shrink_idle_writer_vecs,
 };
 use super::DuplexStream;
@@ -42,7 +42,7 @@ pub(super) struct TlsOut {
     send_timeout: Duration,
     send_sleep: Option<Pin<Box<Sleep>>>,
     send_armed: bool,
-    told: Option<Told>,
+    told: Option<Box<ToldWait>>,
 }
 
 impl TlsOut {
@@ -64,7 +64,7 @@ impl TlsOut {
             send_timeout,
             send_sleep: None,
             send_armed: false,
-            told: Some(Box::pin(stop.told())),
+            told: stop.told_wait(),
         }
     }
 
@@ -123,7 +123,7 @@ impl TlsOut {
 
     fn drain_replies(&mut self, cx: &mut Context<'_>, drain_eof: bool, vectored: bool) -> Drain {
         if let Some(told) = self.told.as_mut()
-            && let Poll::Ready(grace) = told.as_mut().poll(cx)
+            && let Poll::Ready(grace) = told.poll(cx)
         {
             self.told = None;
             let frame = stop::goaway(grace);
