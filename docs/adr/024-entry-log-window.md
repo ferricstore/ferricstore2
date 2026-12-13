@@ -49,3 +49,38 @@ earlier one's: a leader saves its vote after its group's first entry, so
 the vote's batch dropped that entry's position and the leader never let
 any entry go (found measuring: the leader's memory did not fall;
 `a_vote_saved_after_an_entry_leaves_the_entries_before_it_to_disk`).
+
+## Amendment (2026-12-13): a failed cold read is an error
+
+Found by the project reviewer at a36f4b7a (released 0.2.7): `EntryLog`
+read an entry it had dropped from memory from its block, and when that
+failed (an I/O error, a checksum mismatch, a segment cut short) it
+stopped and answered the entries before it, as if the log ended there.
+`LogStore` decoded whatever it got, so the state machine's apply stream
+ended early and OpenRaft 0.10.1, which checks that the stream reached
+the batch's last index only under `debug_assertions`, reported the batch
+applied: a release build advanced past a committed entry it never took.
+
+- **Reads fail.** `entries`, `entries_budgeted` and `entries_substituting`
+  (and the `ConsensusLog` port) return `Result<Vec<Entry>, ReadFailed>`;
+  `ReadFailed` holds the entries read before the failure and an error
+  naming the entry. A plain short `Ok` is no failure and no longer stands
+  for one: a range past the last entry or before the first kept one, a
+  byte budget that ends a read before the entry that would fail (it is
+  never read), and an own-node entry substituted from its head bytes
+  (never read from disk) stay `Ok`. An entry a purge or truncation took
+  while the read went on is gone, not unreadable, and ends the read
+  short.
+- **The log store.** `entries_stream` yields the entries before the
+  failure and then the error; `try_get_log_entries` returns the error;
+  `limited_get_log_entries`, which OpenRaft lets answer less than asked,
+  returns the entries before the failure, or the error when there are
+  none.
+- **The bridge.** `Bridge::drain_entries` takes an entry only at the
+  previous index plus one, the first at the applied position plus one
+  (any first index while nothing was applied), so a stream that skips an
+  entry or ended before its batch did stops the member with a storage
+  error whatever OpenRaft checks.
+
+No WAL, on-disk, snapshot or wire change. Solo decision on the
+reviewer's finding; no independent review is claimed.
