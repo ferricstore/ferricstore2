@@ -36,7 +36,7 @@ use kept::{Disk, State};
 pub use notifier::Durable;
 use notifier::{Completion, Notifier};
 use read::BlockCache;
-pub use wf_ports::consensus::log::{EntryBytes, EntryId};
+pub use wf_ports::consensus::log::{EntryBytes, EntryId, ReadFailed};
 
 /// A refused open or change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,34 +279,46 @@ impl EntryLog {
         Ok(sequence)
     }
 
-    /// The kept entries with indexes in `range`, in order.
-    #[must_use]
-    pub fn entries(&self, range: Range<u64>) -> Vec<(EntryId, EntryBytes)> {
+    /// The kept entries with indexes in `range`, in order. A range past the
+    /// last entry, or reaching back before the first one kept, answers the
+    /// entries kept: that is a short answer, not a failure.
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when a kept entry in `range` cannot be read back from
+    /// its block (ADR-024), with the entries before it.
+    pub fn entries(&self, range: Range<u64>) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         self.read_range(range, None, None)
     }
 
     /// Kept entries in `range` up to `max_bytes` (taking at least one entry
     /// when `range` is non-empty, with the last entry allowed to cross
-    /// `max_bytes`).
-    #[must_use]
+    /// `max_bytes`); an entry past that point is not read, so it cannot
+    /// fail the read.
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry the read takes cannot be read back,
+    /// with the entries before it.
     pub fn entries_budgeted(
         &self,
         range: Range<u64>,
         max_bytes: usize,
-    ) -> Vec<(EntryId, EntryBytes)> {
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         self.read_range(range, Some(max_bytes), None)
     }
 
     /// Kept entries in `range`, substituting `stub` for any entry from `node`
     /// whose bytes begin with `stub` (without cloning stored payloads or
     /// reading evicted entries back from disk).
-    #[must_use]
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry that is not substituted cannot be read
+    /// back, with the entries before it.
     pub fn entries_substituting(
         &self,
         range: Range<u64>,
         node: u64,
         stub: &EntryBytes,
-    ) -> Vec<(EntryId, EntryBytes)> {
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         self.read_range(range, None, Some((node, stub)))
     }
 

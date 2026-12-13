@@ -4,7 +4,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes};
+use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes, ReadFailed};
 
 use super::notifier::Completion;
 use super::{EntryId, EntryLog};
@@ -43,11 +43,15 @@ impl ConsensusLog for EntryLog {
             .map_err(port_error)
     }
 
-    fn entries(&self, range: Range<u64>) -> Vec<(EntryId, EntryBytes)> {
+    fn entries(&self, range: Range<u64>) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         Self::entries(self, range)
     }
 
-    fn entries_budgeted(&self, range: Range<u64>, max_bytes: usize) -> Vec<(EntryId, EntryBytes)> {
+    fn entries_budgeted(
+        &self,
+        range: Range<u64>,
+        max_bytes: usize,
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         Self::entries_budgeted(self, range, max_bytes)
     }
 
@@ -56,7 +60,7 @@ impl ConsensusLog for EntryLog {
         range: Range<u64>,
         node: u64,
         stub: &EntryBytes,
-    ) -> Vec<(EntryId, EntryBytes)> {
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         Self::entries_substituting(self, range, node, stub)
     }
 

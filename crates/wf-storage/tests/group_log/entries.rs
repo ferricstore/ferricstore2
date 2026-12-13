@@ -36,8 +36,8 @@ fn append(log: &EntryLog, term: u64, range: std::ops::Range<u64>) -> TestResult 
     Ok(())
 }
 
-fn kept(log: &EntryLog, range: std::ops::Range<u64>) -> Vec<(EntryId, EntryBytes)> {
-    log.entries(range)
+fn kept(log: &EntryLog, range: std::ops::Range<u64>) -> TestResult<Vec<(EntryId, EntryBytes)>> {
+    Ok(log.entries(range)?)
 }
 
 #[test]
@@ -53,14 +53,14 @@ fn entries_votes_and_truncations_survive_a_reopen() -> TestResult {
         log.truncate_after(Some(3))?;
         append(&log, 2, 4..6)?;
         assert_eq!(
-            kept(&log, 3..5),
+            kept(&log, 3..5)?,
             vec![(id(1, 3), bytes(3)), (id(2, 4), bytes(4))]
         );
     }
     let log = EntryLog::open(&path, GroupLogLimits::default())?;
     assert_eq!(log.bounds(), (None, Some(id(2, 5))));
     assert_eq!(log.vote(), Some(b"vote-2".to_vec()));
-    let terms: Vec<u64> = kept(&log, 0..100).iter().map(|(id, _)| id.term).collect();
+    let terms: Vec<u64> = kept(&log, 0..100)?.iter().map(|(id, _)| id.term).collect();
     assert_eq!(terms, vec![1, 1, 1, 2, 2]);
     log.truncate_after(None)?;
     assert_eq!(log.bounds(), (None, None));
@@ -105,13 +105,13 @@ fn a_purge_removes_whole_segments_and_keeps_the_vote() -> TestResult {
         }
         assert!(after < before, "{before} segments, then {after}");
         assert_eq!(log.bounds(), (Some(id(1, 30)), Some(id(1, 39))));
-        assert_eq!(kept(&log, 0..31), Vec::new());
+        assert_eq!(kept(&log, 0..31)?, Vec::new());
     }
     let log = EntryLog::open(&path, limits)?;
     assert_eq!(log.bounds(), (Some(id(1, 30)), Some(id(1, 39))));
     assert_eq!(log.vote(), Some(b"vote-1".to_vec()));
     assert_eq!(
-        kept(&log, 31..33),
+        kept(&log, 31..33)?,
         vec![(id(1, 31), bytes(31)), (id(1, 32), bytes(32))]
     );
     // The next entry follows the kept ones; after a purge of everything it
@@ -191,13 +191,13 @@ fn a_closed_entry_log_refuses_every_change_and_still_answers_reads() -> TestResu
         assert!(append(&log, 1, 10..11).is_err());
         assert_eq!(log.bounds(), (None, Some(id(1, 9))));
         assert_eq!(log.vote(), Some(b"vote-1".to_vec()));
-        assert_eq!(kept(&log, 1..2), vec![(id(1, 1), bytes(1))]);
+        assert_eq!(kept(&log, 1..2)?, vec![(id(1, 1), bytes(1))]);
     }
     let log = EntryLog::open(&path, limits)?;
     assert_eq!(log.bounds(), (None, Some(id(1, 9))));
     assert_eq!(log.vote(), Some(b"vote-1".to_vec()));
     assert!(!log.voter());
-    assert_eq!(kept(&log, 0..100).len(), 9);
+    assert_eq!(kept(&log, 0..100)?.len(), 9);
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
@@ -231,7 +231,7 @@ fn a_log_reopens_after_a_purge_removed_the_entries_after_an_older_purge() -> Tes
     let log = EntryLog::open(&path, limits)?;
     assert_eq!(log.bounds(), (Some(id(1, 6)), Some(id(1, 9))));
     assert_eq!(
-        kept(&log, 0..100),
+        kept(&log, 0..100)?,
         (7..=9)
             .map(|index| (id(1, index), bytes(index)))
             .collect::<Vec<_>>()
@@ -265,11 +265,11 @@ fn entries_budgeted_stops_at_budget_and_handles_evicted_entries() -> TestResult 
         log.memory_bytes()
     );
     // Budget smaller than one entry still returns at least one entry.
-    let one = log.entries_budgeted(1..7, 10);
+    let one = log.entries_budgeted(1..7, 10)?;
     assert_eq!(one.len(), 1);
     assert_eq!(one[0], (id(1, 1), payload(1)));
     // Budget of 250 takes entries 1, 2, 3 (300 >= 250) spanning evicted + cold.
-    let three = log.entries_budgeted(1..7, 250);
+    let three = log.entries_budgeted(1..7, 250)?;
     assert_eq!(three.len(), 3);
     for (offset, (entry_id, entry_bytes)) in three.iter().enumerate() {
         let index = u64::try_from(offset).unwrap_or(0).saturating_add(1);
@@ -277,7 +277,7 @@ fn entries_budgeted_stops_at_budget_and_handles_evicted_entries() -> TestResult 
         assert_eq!(*entry_bytes, payload(index));
     }
     // Unbounded budget reads all 6 across evicted and resident entries.
-    let all = log.entries_budgeted(1..7, usize::MAX);
+    let all = log.entries_budgeted(1..7, usize::MAX)?;
     assert_eq!(all.len(), 6);
     std::fs::remove_dir_all(directory)?;
     Ok(())
@@ -342,7 +342,7 @@ fn entries_substituting_replaces_own_prefix_even_after_eviction() -> TestResult 
         )?;
     }
 
-    let replaced = log.entries_substituting(1..7, 1, &stub);
+    let replaced = log.entries_substituting(1..7, 1, &stub)?;
     assert_eq!(replaced.len(), 6);
     assert!(replaced[0].1.ptr_eq(&stub), "evicted own entry substituted");
     assert_eq!(replaced[1].1, old_2, "older epoch kept intact");
@@ -354,7 +354,7 @@ fn entries_substituting_replaces_own_prefix_even_after_eviction() -> TestResult 
         "resident own entry 6 substituted"
     );
 
-    let full = log.entries(1..7);
+    let full = log.entries(1..7)?;
     assert_eq!(full[0].1, own_1);
     assert_eq!(full[4].1, own_5);
     assert_eq!(full[5].1, tail_6);
@@ -373,7 +373,7 @@ fn entries_substituting_replaces_own_prefix_even_after_eviction() -> TestResult 
         }),
     )?;
     durable.recv_timeout(Duration::from_secs(10))??;
-    assert_eq!(port.entries(7..8), vec![(seventh, bytes(7))]);
+    assert_eq!(port.entries(7..8)?, vec![(seventh, bytes(7))]);
 
     std::fs::remove_dir_all(directory)?;
     Ok(())

@@ -2,10 +2,11 @@
 //! what it adds or drops, not every entry kept since the last purge, and
 //! the kept entries stay one run of indexes.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::kept::{Disk, State};
-use super::{EntryBytes, EntryId};
+use super::{DirectoryStorage, EntryBytes, EntryId, EntryLog, GroupLogLimits};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -70,5 +71,92 @@ fn truncations_and_purges_keep_one_run_of_indexes() -> TestResult {
     assert_eq!(indexes(&state), vec![(3, 3)]);
     state.truncate(None);
     assert_eq!(indexes(&state), vec![]);
+    Ok(())
+}
+
+/// Entries 1 to 8 of 100 bytes, the first six on disk only, in a log of
+/// `directory`.
+fn cold_log(directory: &std::path::Path) -> TestResult<EntryLog> {
+    let log = EntryLog::open_keeping(&directory.join("log"), GroupLogLimits::default(), 200)?;
+    for index in 1..=8 {
+        let (sender, durable) = mpsc::channel();
+        log.append(
+            vec![(id(1, index), EntryBytes::from_vec(vec![7; 100]))],
+            Box::new(move |outcome| {
+                let _sent = sender.send(outcome);
+            }),
+        )?;
+        durable.recv_timeout(Duration::from_secs(10))??;
+    }
+    Ok(log)
+}
+
+/// An entry read from disk that a purge or a truncation takes while the read
+/// goes on is gone, not unreadable (a purge removes the segments of the
+/// entries it drops): the read ends with what it took, where one that fails
+/// on an entry the log still keeps is a failure.
+#[test]
+fn an_entry_taken_while_a_read_goes_on_ends_the_read_short_not_failed() -> TestResult {
+    let directory = std::env::temp_dir().join(format!(
+        "wf-entries-race-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos())
+    ));
+    std::fs::create_dir(&directory)?;
+    let log = cold_log(&directory)?;
+    let kept = |log: &EntryLog, range: std::ops::Range<u64>| {
+        let (ready, pending) = log.collect(range, None, None);
+        (ready, pending)
+    };
+    let (ready, pending) = kept(&log, 1..9);
+    let (ready_later, pending_later) = kept(&log, 4..9);
+    let (ready_cut, pending_cut) = kept(&log, 6..9);
+    // The segment is gone, as a purge's removal leaves it.
+    std::fs::remove_file(DirectoryStorage::open(&directory.join("log"))?.segment_path(0))?;
+    // Nothing took entry 1: it is kept, and cannot be read.
+    let failed = log
+        .resolve(ready, pending)
+        .err()
+        .ok_or("the read did not fail")?;
+    assert_eq!(
+        (failed.prefix.len(), failed.to_string().contains("entry 1 ")),
+        (0, true)
+    );
+    // A purge took entries 4 and 5 after the read started.
+    log.purge(id(1, 5))?;
+    assert_eq!(
+        log.resolve(ready_later, pending_later)
+            .map(|read| read.len()),
+        Ok(0)
+    );
+    // A truncation took entries 6 to 8.
+    log.truncate_after(Some(5))?;
+    assert_eq!(
+        log.resolve(ready_cut, pending_cut).map(|read| read.len()),
+        Ok(0)
+    );
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn the_state_holds_an_entry_until_a_purge_or_a_new_entry_takes_it() -> TestResult {
+    let mut state = State::new(usize::MAX, None);
+    assert!(!state.holds(id(1, 1)), "an empty log holds nothing");
+    let bytes = EntryBytes::from_slice(b"entry");
+    for index in 3..=6 {
+        state.push(id(1, index), bytes.clone(), (0, Disk::Batch(0, 0)))?;
+    }
+    assert!(state.holds(id(1, 3)) && state.holds(id(1, 6)));
+    assert!(!state.holds(id(1, 2)), "before the first kept");
+    assert!(!state.holds(id(1, 7)), "after the last");
+    assert!(!state.holds(id(2, 4)), "another term's entry at its index");
+    state.purge(id(1, 4));
+    assert!(!state.holds(id(1, 4)) && state.holds(id(1, 5)));
+    state.push(id(2, 6), bytes, (0, Disk::Batch(0, 0)))?;
+    assert!(!state.holds(id(1, 6)), "replaced by a new leader's entry");
+    assert!(state.holds(id(2, 6)));
     Ok(())
 }

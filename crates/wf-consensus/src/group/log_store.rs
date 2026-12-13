@@ -14,7 +14,7 @@ use futures_util::Stream;
 use openraft::OptionalSend;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
-use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, EntryBytes};
+use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, Entry, EntryBytes, ReadFailed};
 
 use super::Config;
 use super::codec;
@@ -25,6 +25,12 @@ const REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 fn failed(error: ConsensusLogError) -> io::Error {
     io::Error::other(error)
+}
+
+/// The entries a read got, whatever stopped it short (the readers still
+/// take a failed read for a short one: the next change makes them fail).
+fn short(read: Result<Vec<Entry>, ReadFailed>) -> Vec<Entry> {
+    read.unwrap_or_else(|failure| failure.prefix)
 }
 
 /// A group's log store, over the consensus log port; clones share the log.
@@ -94,8 +100,7 @@ impl LogStore {
     /// The entries in `range` from its start until they reach
     /// [`REQUEST_BYTES`], read in a single shared lock acquisition.
     fn budgeted(&self, range: Range<u64>) -> io::Result<Vec<EntryOf<Config>>> {
-        self.log
-            .entries_budgeted(range, REQUEST_BYTES)
+        short(self.log.entries_budgeted(range, REQUEST_BYTES))
             .into_iter()
             .map(|(id, bytes)| codec::decode(id, bytes))
             .collect()
@@ -111,10 +116,10 @@ impl RaftLogReader<Config> for LogStore {
     where
         RB: RangeBounds<u64> + Clone + Debug + OptionalSend,
     {
-        let entries = match &self.own {
+        let entries = short(match &self.own {
             Some((node, stub)) => self.log.entries_substituting(indexes(&range), *node, stub),
             None => self.log.entries(indexes(&range)),
-        };
+        });
         ready(futures_util::stream::iter(
             entries
                 .into_iter()
@@ -127,8 +132,7 @@ impl RaftLogReader<Config> for LogStore {
         range: RB,
     ) -> impl Future<Output = Result<Vec<EntryOf<Config>>, io::Error>> + Send {
         ready(
-            self.log
-                .entries(indexes(&range))
+            short(self.log.entries(indexes(&range)))
                 .into_iter()
                 .map(|(id, bytes)| codec::decode(id, bytes))
                 .collect(),

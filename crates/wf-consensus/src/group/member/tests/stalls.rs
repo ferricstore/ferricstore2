@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use wf_ports::consensus::log::{
-    ConsensusLog, ConsensusLogError, Durable, Entry, EntryBytes, EntryId, SnapshotStore,
+    ConsensusLog, ConsensusLogError, Durable, Entry, EntryBytes, EntryId, ReadFailed, SnapshotStore,
 };
 use wf_storage::log::{EntryLog, GroupLogLimits};
 use wf_storage::snapshot::files::group::GroupSnapshots;
@@ -66,15 +66,24 @@ impl ConsensusLog for Stalling {
         ConsensusLog::append(&self.log, entries, done)
     }
 
-    fn entries(&self, range: Range<u64>) -> Vec<Entry> {
+    fn entries(&self, range: Range<u64>) -> Result<Vec<Entry>, ReadFailed> {
         ConsensusLog::entries(&self.log, range)
     }
 
-    fn entries_budgeted(&self, range: Range<u64>, max_bytes: usize) -> Vec<Entry> {
+    fn entries_budgeted(
+        &self,
+        range: Range<u64>,
+        max_bytes: usize,
+    ) -> Result<Vec<Entry>, ReadFailed> {
         ConsensusLog::entries_budgeted(&self.log, range, max_bytes)
     }
 
-    fn entries_substituting(&self, range: Range<u64>, node: u64, stub: &EntryBytes) -> Vec<Entry> {
+    fn entries_substituting(
+        &self,
+        range: Range<u64>,
+        node: u64,
+        stub: &EntryBytes,
+    ) -> Result<Vec<Entry>, ReadFailed> {
         ConsensusLog::entries_substituting(&self.log, range, node, stub)
     }
 

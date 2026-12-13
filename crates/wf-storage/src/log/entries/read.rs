@@ -2,14 +2,20 @@
 //! are served under a shared `RwLock` read guard without blocking appends or
 //! other readers; evicted entries are read back from their group log blocks
 //! only after dropping the `State` guard, using a separate single-block cache.
+//! An entry the log keeps that cannot be read back fails the read, with the
+//! entries before it: a read is never short for any reason but that its range
+//! reaches past the log, or its byte budget ends it.
 
+use std::fmt::Display;
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
+
+use wf_ports::consensus::log::ConsensusLogError;
 
 use super::super::group::{GroupLog, Position};
 use super::codec::{self, Record};
 use super::kept::{Disk, Kept, State};
-use super::{EntryBytes, EntryId, EntryLog};
+use super::{EntryBytes, EntryId, EntryLog, ReadFailed};
 
 /// A block read back: its segment and offset, and its records.
 type CachedBlock = ((u64, u64), Vec<Vec<u8>>);
@@ -42,45 +48,78 @@ impl BlockCache {
         }
     }
 
-    fn read_entry(&self, id: EntryId, position: Position, log: &GroupLog) -> Option<EntryBytes> {
+    /// The bytes of entry `id` from its block at `position`.
+    fn read_entry(
+        &self,
+        id: EntryId,
+        position: Position,
+        log: &GroupLog,
+    ) -> Result<EntryBytes, ConsensusLogError> {
         let mut guard = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (position.segment, position.offset);
         if guard.as_ref().is_none_or(|(read, _)| *read != key) {
-            let records = log.read_block(position.segment, position.offset).ok()?;
+            let records = log
+                .read_block(position.segment, position.offset)
+                .map_err(|error| unreadable(id, error))?;
             *guard = Some((key, records));
         }
-        let (_, records) = guard.as_ref()?;
-        let record = records.get(usize::try_from(position.index).ok()?)?;
-        match codec::decode(record)? {
-            Record::Entry(read, bytes) if read == id => Some(EntryBytes::from_vec(bytes)),
-            _ => None,
+        let record = guard
+            .as_ref()
+            .zip(usize::try_from(position.index).ok())
+            .and_then(|((_, records), at)| records.get(at))
+            .ok_or_else(|| unreadable(id, "its block holds fewer records"))?;
+        match codec::decode(record) {
+            Some(Record::Entry(read, bytes)) if read == id => Ok(EntryBytes::from_vec(bytes)),
+            Some(Record::Entry(..)) => Err(unreadable(id, "its record holds another entry")),
+            _ => Err(unreadable(id, "its record is not an entry")),
         }
     }
 }
 
-enum Pending {
+/// Why entry `id` cannot be read back, for the failure of a read.
+fn unreadable(id: EntryId, cause: impl Display) -> ConsensusLogError {
+    ConsensusLogError::new(format!(
+        "entry {} of term {} cannot be read back from the log: {cause}",
+        id.index, id.term
+    ))
+}
+
+/// An entry still to resolve once the `State` guard is dropped.
+pub(super) enum Pending {
     Ready(EntryId, EntryBytes),
-    Cold(EntryId, Position),
+    /// Not in memory: read from its block. No position means the log never
+    /// saw its batch written; the entry was dropped from memory with none,
+    /// which eviction never does, so the read fails rather than skips it.
+    Cold(EntryId, Option<Position>),
+}
+
+impl Pending {
+    fn id(&self) -> EntryId {
+        match self {
+            Self::Ready(id, _) | Self::Cold(id, _) => *id,
+        }
+    }
 }
 
 enum Picked {
     Ready(EntryId, EntryBytes),
-    Cold(EntryId, Position, usize),
+    Cold(EntryId, Option<Position>, usize),
 }
 
-fn pick_entry(kept: &Kept, substitute: Option<(u64, &EntryBytes)>) -> Option<Picked> {
+fn pick_entry(kept: &Kept, substitute: Option<(u64, &EntryBytes)>) -> Picked {
     if let Some((node, stub)) = substitute
         && kept.id.node == node
         && kept.matches_prefix(stub.as_slice())
     {
-        return Some(Picked::Ready(kept.id, stub.clone()));
+        return Picked::Ready(kept.id, stub.clone());
     }
     if let Some(bytes) = &kept.bytes {
-        return Some(Picked::Ready(kept.id, bytes.clone()));
+        return Picked::Ready(kept.id, bytes.clone());
     }
     match kept.disk {
-        Disk::At(position) => Some(Picked::Cold(kept.id, position, kept.len)),
-        Disk::Batch(..) => None,
+        Disk::At(position) => Picked::Cold(kept.id, Some(position), kept.len),
+        // Not in memory and not written: it cannot be read, and is said so.
+        Disk::Batch(..) => Picked::Cold(kept.id, None, kept.len),
     }
 }
 
@@ -118,11 +157,8 @@ fn collect_snapshot(
         if max_bytes.is_some_and(|limit| taken_count > 0 && taken_bytes >= limit) {
             break;
         }
-        let Some(picked) = pick_entry(kept, substitute) else {
-            break;
-        };
         taken_count = taken_count.saturating_add(1);
-        match picked {
+        match pick_entry(kept, substitute) {
             Picked::Ready(id, bytes) => {
                 taken_bytes = taken_bytes.saturating_add(bytes.len());
                 push_ready(&mut ready, &mut pending, initial_cap, id, bytes);
@@ -157,37 +193,66 @@ fn push_ready(
 }
 
 impl EntryLog {
-    /// Reads kept entries in `range` under one shared `State` read lock; if
-    /// any entry in the slice was evicted to disk, drops the `State` guard
-    /// first and resolves cold entries via [`BlockCache`].
+    /// Reads kept entries in `range`: those in memory under one shared
+    /// `State` read lock, then, with the guard dropped, those evicted to
+    /// disk. An entry that cannot be read back ends the read with a
+    /// [`ReadFailed`] holding the entries before it.
     pub(super) fn read_range(
         &self,
         range: Range<u64>,
         max_bytes: Option<usize>,
         substitute: Option<(u64, &EntryBytes)>,
-    ) -> Vec<(EntryId, EntryBytes)> {
-        let (mut ready, pending) = {
-            let state = self.read_state();
-            collect_snapshot(&state, range, max_bytes, substitute)
-        };
-        if pending.is_empty() {
-            return ready;
-        }
-        ready.reserve(pending.len());
-        for item in pending {
-            let Some(entry) = self.resolve_pending(item) else {
-                break;
-            };
-            ready.push(entry);
-        }
-        ready
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
+        let (ready, pending) = self.collect(range, max_bytes, substitute);
+        self.resolve(ready, pending)
     }
 
-    fn resolve_pending(&self, item: Pending) -> Option<(EntryId, EntryBytes)> {
+    /// The entries in memory in `range` up to its first evicted one, and
+    /// every entry after it still to resolve.
+    pub(super) fn collect(
+        &self,
+        range: Range<u64>,
+        max_bytes: Option<usize>,
+        substitute: Option<(u64, &EntryBytes)>,
+    ) -> (Vec<(EntryId, EntryBytes)>, Vec<Pending>) {
+        let state = self.read_state();
+        collect_snapshot(&state, range, max_bytes, substitute)
+    }
+
+    /// Reads back the evicted entries of `pending` after `ready`, through
+    /// the block cache.
+    pub(super) fn resolve(
+        &self,
+        mut ready: Vec<(EntryId, EntryBytes)>,
+        pending: Vec<Pending>,
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
+        ready.reserve(pending.len());
+        for item in pending {
+            let id = item.id();
+            match self.resolve_pending(item) {
+                Ok(entry) => ready.push(entry),
+                // A purge or a truncation took the entry while this read
+                // went on: it is gone, not unreadable, and the read ends
+                // with what it took before.
+                Err(_) if !self.read_state().holds(id) => break,
+                Err(error) => {
+                    return Err(ReadFailed {
+                        prefix: ready,
+                        error,
+                    });
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    fn resolve_pending(&self, item: Pending) -> Result<(EntryId, EntryBytes), ConsensusLogError> {
         match item {
-            Pending::Ready(id, bytes) => Some((id, bytes)),
+            Pending::Ready(id, bytes) => Ok((id, bytes)),
             Pending::Cold(id, position) => {
-                Some((id, self.block.read_entry(id, position, &self.log)?))
+                let position =
+                    position.ok_or_else(|| unreadable(id, "its block was never written"))?;
+                Ok((id, self.block.read_entry(id, position, &self.log)?))
             }
         }
     }

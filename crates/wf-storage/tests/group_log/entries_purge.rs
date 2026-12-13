@@ -61,7 +61,7 @@ fn a_purge_returns_before_its_sync_and_its_segments_go_once_durable() -> TestRes
     });
     purged.recv_timeout(Duration::from_secs(2))??;
     assert_eq!(log.bounds(), (Some(id(30)), Some(id(40))));
-    assert_eq!(log.entries(1..31), Vec::new());
+    assert_eq!(log.entries(1..31)?, Vec::new());
     assert_eq!(
         segments(&path)?,
         before,

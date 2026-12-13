@@ -135,6 +135,19 @@ impl State {
         self.entries.back().map(|kept| kept.id).or(self.purged)
     }
 
+    /// Whether the log keeps entry `id` now: a purge, or a truncation and
+    /// a new entry at its index, took it otherwise.
+    pub(super) fn holds(&self, id: EntryId) -> bool {
+        let Some(first) = self.entries.front() else {
+            return false;
+        };
+        id.index
+            .checked_sub(first.id.index)
+            .and_then(|at| usize::try_from(at).ok())
+            .and_then(|at| self.entries.get(at))
+            .is_some_and(|kept| kept.id == id)
+    }
+
     /// Drops the entries after index `after` (all with `None`); the
     /// entries are one run of indexes, so the cut is found by arithmetic,
     /// not by looking at every one.

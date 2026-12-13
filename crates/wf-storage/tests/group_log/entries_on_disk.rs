@@ -51,13 +51,14 @@ fn append(log: &EntryLog, term: u64, range: std::ops::Range<u64>) -> TestResult 
 }
 
 /// Checks that `log` holds entries `range` of `term`, every one as written.
-fn holds(log: &EntryLog, term: u64, range: std::ops::Range<u64>) {
-    let read = log.entries(range.clone());
+fn holds(log: &EntryLog, term: u64, range: std::ops::Range<u64>) -> TestResult {
+    let read = log.entries(range.clone())?;
     assert_eq!(read.len(), range.clone().count(), "entries {range:?}");
     for ((read_id, read_bytes), index) in read.into_iter().zip(range) {
         assert_eq!(read_id, id(term, index));
         assert!(*read_bytes == *bytes(term, index), "entry {index}");
     }
+    Ok(())
 }
 
 fn limits() -> GroupLogLimits {
@@ -78,8 +79,8 @@ fn only_the_newest_entries_stay_in_memory_and_the_rest_read_from_disk() -> TestR
             "{} bytes of 2 MiB of entries kept in memory",
             log.memory_bytes()
         );
-        holds(&log, 1, 1..513);
-        holds(&log, 1, 200..210);
+        holds(&log, 1, 1..513)?;
+        holds(&log, 1, 200..210)?;
     }
     let log = EntryLog::open_keeping(&path, limits(), WINDOW)?;
     assert!(
@@ -87,7 +88,7 @@ fn only_the_newest_entries_stay_in_memory_and_the_rest_read_from_disk() -> TestR
         "reopened: {}",
         log.memory_bytes()
     );
-    holds(&log, 1, 1..513);
+    holds(&log, 1, 1..513)?;
     Ok(())
 }
 
@@ -99,15 +100,15 @@ fn entries_read_from_disk_follow_truncations_and_purges() -> TestResult {
     // A new leader's entries replace a suffix already read from disk.
     log.truncate_after(Some(300))?;
     append(&log, 2, 301..341)?;
-    holds(&log, 1, 1..301);
-    holds(&log, 2, 301..341);
+    holds(&log, 1, 1..301)?;
+    holds(&log, 2, 301..341)?;
     log.purge(id(1, 100))?;
-    assert_eq!(log.entries(1..101).len(), 0, "purged");
-    holds(&log, 1, 101..301);
+    assert_eq!(log.entries(1..101)?.len(), 0, "purged");
+    holds(&log, 1, 101..301)?;
     drop(log);
     let log = EntryLog::open_keeping(&path, limits(), WINDOW)?;
-    holds(&log, 1, 101..301);
-    holds(&log, 2, 301..341);
+    holds(&log, 1, 101..301)?;
+    holds(&log, 2, 301..341)?;
     Ok(())
 }
 
@@ -125,6 +126,6 @@ fn a_vote_saved_after_an_entry_leaves_the_entries_before_it_to_disk() -> TestRes
         "{} bytes of 2 MiB of entries kept in memory",
         log.memory_bytes()
     );
-    holds(&log, 1, 1..513);
+    holds(&log, 1, 1..513)?;
     Ok(())
 }

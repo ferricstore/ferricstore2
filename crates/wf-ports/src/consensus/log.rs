@@ -4,6 +4,8 @@
 //! library; `wf-node` wires the two.
 
 mod bytes;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 use std::ops::Range;
@@ -50,6 +52,39 @@ pub type Durable = Box<dyn FnOnce(Result<(), ConsensusLogError>) + Send>;
 /// An entry's id and bytes.
 pub type Entry = (EntryId, EntryBytes);
 
+/// A read that stopped at an entry the log keeps but could not read back
+/// (its storage failed, or holds other bytes than were written): never a
+/// short answer in its place, so a reader does not take the entries that
+/// follow for the end of the log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReadFailed {
+    /// The entries read before it, in order; none when the first entry
+    /// asked for could not be read. A reader that may take less than it
+    /// asked for (a replication request) can use them.
+    pub prefix: Vec<Entry>,
+    /// What went wrong, naming the entry.
+    pub error: ConsensusLogError,
+}
+
+impl fmt::Debug for ReadFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The entries read are not listed: a request's can be megabytes.
+        formatter
+            .debug_struct("ReadFailed")
+            .field("entries_read", &self.prefix.len())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl fmt::Display for ReadFailed {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for ReadFailed {}
+
 /// A durable log of identified entries.
 pub trait ConsensusLog: Send + Sync {
     /// The last purged id and the last entry's id (the purged one when no
@@ -86,30 +121,65 @@ pub trait ConsensusLog: Send + Sync {
     /// A gap, or the storage's refusal; `done` is then not called.
     fn append(&self, entries: Vec<Entry>, done: Durable) -> Result<(), ConsensusLogError>;
 
-    /// The kept entries with indexes in `range`, in order.
-    fn entries(&self, range: Range<u64>) -> Vec<Entry>;
+    /// The kept entries with indexes in `range`, in order. A range that
+    /// reaches past the last entry or before the first kept one answers
+    /// the entries kept: that is a short answer, not a failure.
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry the log keeps in `range` cannot be
+    /// read back, with the entries before it.
+    fn entries(&self, range: Range<u64>) -> Result<Vec<Entry>, ReadFailed>;
 
     /// Like [`Self::entries`], stopping once the returned entries' byte
     /// lengths reach `max_bytes` (taking at least one entry when `range` is
-    /// non-empty, with the last entry allowed to cross `max_bytes`).
-    fn entries_budgeted(&self, range: Range<u64>, max_bytes: usize) -> Vec<Entry> {
+    /// non-empty, with the last entry allowed to cross `max_bytes`); an
+    /// entry past that point is not read, so it cannot fail the read.
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry the read takes cannot be read back.
+    fn entries_budgeted(
+        &self,
+        range: Range<u64>,
+        max_bytes: usize,
+    ) -> Result<Vec<Entry>, ReadFailed> {
+        let (entries, failure) = match self.entries(range) {
+            Ok(entries) => (entries, None),
+            Err(ReadFailed { prefix, error }) => (prefix, Some(error)),
+        };
         let mut read = Vec::new();
         let mut bytes = 0_usize;
-        for (id, entry) in self.entries(range) {
+        for (id, entry) in entries {
             if !read.is_empty() && bytes >= max_bytes {
-                break;
+                return Ok(read);
             }
             bytes = bytes.saturating_add(entry.len());
             read.push((id, entry));
         }
-        read
+        match failure {
+            // The entry that failed would have been past the budget.
+            Some(_) if !read.is_empty() && bytes >= max_bytes => Ok(read),
+            Some(error) => Err(ReadFailed {
+                prefix: read,
+                error,
+            }),
+            None => Ok(read),
+        }
     }
 
     /// Like [`Self::entries`], substituting `stub` for any entry from `node`
     /// whose bytes begin with `stub`, allowing the log to avoid cloning
     /// stored payloads or reading evicted entries back from disk.
     /// Implementations may return the full entry instead.
-    fn entries_substituting(&self, range: Range<u64>, node: u64, stub: &EntryBytes) -> Vec<Entry> {
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry that is not substituted cannot be read
+    /// back.
+    fn entries_substituting(
+        &self,
+        range: Range<u64>,
+        node: u64,
+        stub: &EntryBytes,
+    ) -> Result<Vec<Entry>, ReadFailed> {
         let _ = (node, stub);
         self.entries(range)
     }
