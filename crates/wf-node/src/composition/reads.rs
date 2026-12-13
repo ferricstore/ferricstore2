@@ -82,7 +82,13 @@ pub(super) fn read_batch(router: &Arc<Router>, batch: Vec<(FlowCommand, Reply<Te
             let mut wakes = WakeMask::default();
             let mut buckets = ShardBuckets::new(reading.shards.len());
             for (command, reply) in batch {
-                read(&reading, command, reply, Some(&mut wakes), Some(&mut buckets));
+                read(
+                    &reading,
+                    command,
+                    reply,
+                    Some(&mut wakes),
+                    Some(&mut buckets),
+                );
             }
             buckets.flush(&reading, &mut wakes);
             reading.flush_wakes(&mut wakes);

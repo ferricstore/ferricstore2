@@ -14,6 +14,10 @@ fn route_16(partition: &Partition) -> usize {
     shard_for_slot(partition.slot(), 16).map_or(0, usize::from)
 }
 
+fn route_bytes_16(bytes: &[u8]) -> usize {
+    shard_for_slot(Partition::slot_of_bytes(bytes), 16).map_or(0, usize::from)
+}
+
 fn expected_owner(change: &Logged) -> PeekOwner {
     let users = Kind::User.tag();
     match change {
@@ -100,7 +104,7 @@ fn peek_owner_matches_full_decode_routing_across_every_variant() -> Result<(), S
     ];
     for (idx, change) in cases.into_iter().enumerate() {
         let encoded = change.encode().ok_or("encode failed")?;
-        let peeked = peek_owner(&encoded, &route_16);
+        let peeked = peek_owner(&encoded, &route_bytes_16);
         let expected = expected_owner(&change);
         if peeked != expected {
             return Err(format!("case {idx}: peeked {peeked:?} != {expected:?}"));
@@ -137,7 +141,7 @@ fn single_shard_proposal_detects_homogeneous_and_mixed_proposals() -> Result<(),
         },
     ];
     let same_body = sink::proposal(&same_records).ok_or("encode same")?;
-    if single_shard_proposal(&same_body, &route_16) != ProposalRoute::Single(route_16(&p0)) {
+    if single_shard_proposal(&same_body, &route_bytes_16) != ProposalRoute::Single(route_16(&p0)) {
         return Err("homogeneous proposal should resolve to single shard".into());
     }
     let mixed_records = vec![
@@ -152,13 +156,13 @@ fn single_shard_proposal_detects_homogeneous_and_mixed_proposals() -> Result<(),
         },
     ];
     let mixed_body = sink::proposal(&mixed_records).ok_or("encode mixed")?;
-    if single_shard_proposal(&mixed_body, &route_16) != ProposalRoute::Mixed {
+    if single_shard_proposal(&mixed_body, &route_bytes_16) != ProposalRoute::Mixed {
         return Err("mixed proposal should return Mixed".into());
     }
     let truncated = same_body
         .get(..same_body.len().saturating_sub(1))
         .ok_or("slice")?;
-    if single_shard_proposal(truncated, &route_16) != ProposalRoute::Malformed {
+    if single_shard_proposal(truncated, &route_bytes_16) != ProposalRoute::Malformed {
         return Err("truncated proposal must return Malformed".into());
     }
     Ok(())
@@ -190,7 +194,8 @@ fn route_proposals_preserves_zero_copy_slice_offsets_for_mixed_proposals() -> Re
     let mut framed = vec![0xAA; 9];
     framed.extend_from_slice(&sink::proposal(&[r0.clone(), r1.clone()]).ok_or("encode")?);
     let proposal = CommittedProposal::from_entry_bytes(framed.into(), 9);
-    let routed = route_proposals(16, vec![proposal], &route_16, |_, _| Some(())).ok_or("route")?;
+    let routed =
+        route_proposals(16, vec![proposal], &route_bytes_16, |_, _| Some(())).ok_or("route")?;
     let (s0, s1) = (route_16(&p0), route_16(&p1));
     for (shard, expected) in [(s0, &r0), (s1, &r1)] {
         match routed.get(shard).and_then(|v| v.first()) {

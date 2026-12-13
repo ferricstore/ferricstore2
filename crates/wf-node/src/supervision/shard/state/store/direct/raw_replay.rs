@@ -1,5 +1,7 @@
 //! Zero-allocation raw WAL record replay dispatcher for replicated followers.
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::queue::ServiceError;
 use wf_domain::workflow::Outcome;
@@ -27,10 +29,30 @@ fn finish_direct(
     }
 }
 
+fn cached_worker_arc<'a>(cache: &'a mut Option<Arc<[u8]>>, worker: &[u8]) -> &'a Arc<[u8]> {
+    let matches = cache.as_deref() == Some(worker);
+    if !matches {
+        *cache = Some(Arc::from(worker));
+    }
+    cache.get_or_insert_with(|| Arc::from(worker))
+}
+
 impl ShardState {
     /// Decodes and applies one raw WAL record directly from its framed bytes,
     /// avoiding owned `Logged` allocations on hot-path lifecycle tags.
+    #[cfg(test)]
     pub(crate) fn apply_raw_record(&mut self, record: &[u8]) -> Result<Outcome, ServiceError> {
+        let mut cache = None;
+        self.apply_raw_record_cached(record, &mut cache)
+    }
+
+    /// Decodes and applies one raw WAL record, sharing `worker_cache` across
+    /// consecutive claims by the same worker inside one follower replay batch.
+    pub(crate) fn apply_raw_record_cached(
+        &mut self,
+        record: &[u8],
+        worker_cache: &mut Option<Arc<[u8]>>,
+    ) -> Result<Outcome, ServiceError> {
         let Ok(decoded) = decode_borrowed(record) else {
             return Err(ServiceError::Unavailable);
         };
@@ -72,17 +94,21 @@ impl ShardState {
                 token,
                 lease_ms,
                 reclaim,
-            } => self.apply_claim_direct(ClaimArgs {
-                slot: None,
-                now,
-                partition: &partition,
-                id,
-                expected_state,
-                worker,
-                token,
-                lease_ms,
-                reclaim,
-            }),
+            } => {
+                let worker_arc = cached_worker_arc(worker_cache, worker);
+                self.apply_claim_direct(ClaimArgs {
+                    slot: None,
+                    now,
+                    partition: &partition,
+                    id,
+                    expected_state,
+                    worker,
+                    worker_arc: Some(worker_arc),
+                    token,
+                    lease_ms,
+                    reclaim,
+                })
+            }
             BorrowedRecord::Complete {
                 now,
                 partition,
@@ -101,7 +127,9 @@ impl ShardState {
                 },
                 None,
             ),
-            other @ BorrowedRecord::ClaimCredited { .. } => self.apply_claim_credited_raw(other),
+            other @ BorrowedRecord::ClaimCredited { .. } => {
+                self.apply_claim_credited_raw(other, worker_cache)
+            }
             other => self.apply_borrowed_delta(other),
         }
     }
@@ -109,6 +137,7 @@ impl ShardState {
     fn apply_claim_credited_raw(
         &mut self,
         borrowed: BorrowedRecord<'_>,
+        worker_cache: &mut Option<Arc<[u8]>>,
     ) -> Result<Outcome, ServiceError> {
         let BorrowedRecord::ClaimCredited {
             now,
@@ -126,6 +155,7 @@ impl ShardState {
         else {
             return Err(ServiceError::Unavailable);
         };
+        let worker_arc = cached_worker_arc(worker_cache, worker);
         let outcome = self.apply_claim_direct(ClaimArgs {
             slot: None,
             now,
@@ -133,6 +163,7 @@ impl ShardState {
             id,
             expected_state,
             worker,
+            worker_arc: Some(worker_arc),
             token,
             lease_ms,
             reclaim,

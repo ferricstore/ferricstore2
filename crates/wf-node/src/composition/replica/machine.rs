@@ -122,7 +122,7 @@ fn route_proposals(
     command::peek::route_proposals(
         router.shards.len(),
         proposals,
-        &|partition| router.route(partition),
+        &|bytes| router.route_bytes(bytes),
         |record, tmp| route_into(Logged::decode(record)?, router.shard_count, tmp),
     )
 }

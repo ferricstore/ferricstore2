@@ -27,6 +27,7 @@ pub(in super::super::super) struct ClaimArgs<'a> {
     pub(in super::super::super) id: &'a [u8],
     pub(in super::super::super) expected_state: &'a [u8],
     pub(in super::super::super) worker: &'a [u8],
+    pub(in super::super::super) worker_arc: Option<&'a Arc<[u8]>>,
     pub(in super::super::super) token: &'a [u8],
     pub(in super::super::super) lease_ms: u64,
     pub(in super::super::super) reclaim: bool,
@@ -159,6 +160,7 @@ impl ShardState {
                     id: &key.1,
                     expected_state: args.expected_state,
                     worker: args.worker,
+                    worker_arc: args.worker_arc,
                     token: args.token,
                     lease_ms: args.lease_ms,
                     reclaim: args.reclaim,
@@ -249,7 +251,7 @@ impl ShardState {
                 lease_ms: args.lease_ms,
                 reclaim: args.reclaim,
             },
-            None,
+            args.worker_arc,
             on_changed,
         )
     }

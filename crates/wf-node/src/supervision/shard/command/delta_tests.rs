@@ -11,6 +11,10 @@ fn route_16(partition: &Partition) -> usize {
     shard_for_slot(partition.slot(), 16).map_or(0, usize::from)
 }
 
+fn route_bytes_16(bytes: &[u8]) -> usize {
+    shard_for_slot(Partition::slot_of_bytes(bytes), 16).map_or(0, usize::from)
+}
+
 fn sample_deltas() -> Vec<DeltaLogged> {
     let auto = Partition::Auto(7);
     let named = Partition::parse(b"tenant-delta");
@@ -151,7 +155,7 @@ fn delta_records_round_trip_exact_size_and_peek_owner() -> Result<(), String> {
         if Logged::decode(&encoded).as_ref() != Some(&logged) {
             return Err(format!("case {idx}: decode mismatch"));
         }
-        if peek_owner(&encoded, &route_16) != PeekOwner::Shard(expected_shard) {
+        if peek_owner(&encoded, &route_bytes_16) != PeekOwner::Shard(expected_shard) {
             return Err(format!("case {idx}: peek_owner mismatch"));
         }
         // Truncating any byte must fail decode.
@@ -374,7 +378,9 @@ fn round_log_raw_delta_encoders_match_logged_encode_byte_for_byte() -> Result<()
         }),
     ];
     let proposal = sink::proposal(&single_records).ok_or("proposal")?;
-    if single_shard_proposal(&proposal, &route_16) != ProposalRoute::Single(route_16(&same_part)) {
+    if single_shard_proposal(&proposal, &route_bytes_16)
+        != ProposalRoute::Single(route_16(&same_part))
+    {
         return Err("single-shard delta proposal should route directly".into());
     }
     Ok(())

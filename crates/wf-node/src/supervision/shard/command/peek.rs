@@ -3,7 +3,6 @@
 //! serial `Logged::decode` on the Raft apply thread.
 
 use wf_application::commands::flow::governance::Kind;
-use wf_application::commands::queue::Partition;
 use wf_ports::consensus::log::CommittedProposal;
 
 use super::super::ReplayItem;
@@ -36,10 +35,7 @@ pub(crate) enum ProposalRoute {
 
 /// Peeks the owning shard of a raw encoded [`super::Logged`] record without
 /// allocating owned `Vec<u8>` fields.
-pub(crate) fn peek_owner(
-    record: &[u8],
-    route_partition: &impl Fn(&Partition) -> usize,
-) -> PeekOwner {
+pub(crate) fn peek_owner(record: &[u8], route_bytes: &impl Fn(&[u8]) -> usize) -> PeekOwner {
     let mut reader = Reader(record);
     let Ok(tag) = reader.u8() else {
         return PeekOwner::Decode;
@@ -53,13 +49,13 @@ pub(crate) fn peek_owner(
             let Ok(part_bytes) = reader.bin() else {
                 return PeekOwner::Decode;
             };
-            PeekOwner::Shard(route_partition(&Partition::parse(part_bytes)))
+            PeekOwner::Shard(route_bytes(part_bytes))
         }
         PUT | SHARED => {
             let Ok(part_bytes) = reader.bin() else {
                 return PeekOwner::Decode;
             };
-            PeekOwner::Shard(route_partition(&Partition::parse(part_bytes)))
+            PeekOwner::Shard(route_bytes(part_bytes))
         }
         POLICY => PeekOwner::Shard(0),
         GOVERNANCE => {
@@ -72,7 +68,7 @@ pub(crate) fn peek_owner(
             if kind == Kind::User.tag() {
                 PeekOwner::Shard(0)
             } else {
-                PeekOwner::Shard(route_partition(&Partition::parse(part_bytes)))
+                PeekOwner::Shard(route_bytes(part_bytes))
             }
         }
         _ => PeekOwner::Decode,
@@ -83,7 +79,7 @@ pub(crate) fn peek_owner(
 /// every record routes to the same single shard.
 pub(crate) fn single_shard_proposal(
     proposal: &[u8],
-    route_partition: &impl Fn(&Partition) -> usize,
+    route_bytes: &impl Fn(&[u8]) -> usize,
 ) -> ProposalRoute {
     let mut cursor = proposal;
     let mut owner: Option<usize> = None;
@@ -99,7 +95,7 @@ pub(crate) fn single_shard_proposal(
         if mixed {
             continue;
         }
-        match peek_owner(record, route_partition) {
+        match peek_owner(record, route_bytes) {
             PeekOwner::Shard(shard) => match owner {
                 None => owner = Some(shard),
                 Some(prev) if prev == shard => {}
@@ -144,14 +140,14 @@ fn decode_record(
 pub(crate) fn route_proposals(
     shards: usize,
     proposals: Vec<CommittedProposal>,
-    route_partition: &impl Fn(&Partition) -> usize,
+    route_bytes: &impl Fn(&[u8]) -> usize,
     mut decode_fallback: impl FnMut(&[u8], &mut [Vec<super::Logged>]) -> Option<()>,
 ) -> Option<Vec<Vec<ReplayItem>>> {
     let mut per_shard: Vec<Vec<ReplayItem>> = (0..shards).map(|_| Vec::new()).collect();
     let mut decoded_tmp: Vec<Vec<super::Logged>> = Vec::new();
     for proposal in proposals {
         let body = proposal.as_slice();
-        match single_shard_proposal(body, route_partition) {
+        match single_shard_proposal(body, route_bytes) {
             ProposalRoute::Empty => continue,
             ProposalRoute::Malformed => return None,
             ProposalRoute::Single(shard) => {
@@ -172,7 +168,7 @@ pub(crate) fn route_proposals(
             let start = pos.checked_add(4)?;
             let end = start.checked_add(len)?;
             let record = after_len.get(..len)?;
-            match peek_owner(record, route_partition) {
+            match peek_owner(record, route_bytes) {
                 PeekOwner::Shard(shard) => {
                     per_shard
                         .get_mut(shard)?

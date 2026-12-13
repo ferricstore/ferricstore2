@@ -70,39 +70,20 @@ impl Writer {
     /// Writes `self.pending` (appended as `self.sequences`) and syncs them.
     fn write(&mut self, shared: &Shared) -> Result<(), GroupLogError> {
         shared.open()?;
-        let added = {
-            let encoded = block::encode_into(
-                &self.pending,
-                self.max_block_bytes,
-                self.length,
-                &mut self.scratch,
-            )?;
-            let added = u64::try_from(encoded.len()).map_err(|_| GroupLogError::TooLarge)?;
-            let grown = self
-                .length
-                .checked_add(added)
-                .ok_or(GroupLogError::TooLarge)?;
-            if self.length > 0 && grown > self.max_segment_bytes {
-                None
-            } else {
-                encoded
-                    .write_to(self.current.as_mut())
-                    .map_err(|_| GroupLogError::Uncertain)?;
-                Some(added)
-            }
-        };
-        let added = if let Some(added) = added {
-            added
-        } else {
+        let (copied, planned_len) =
+            block::plan_write(&self.pending, self.max_block_bytes, &mut self.scratch)?;
+        let grown = self
+            .length
+            .checked_add(planned_len)
+            .ok_or(GroupLogError::TooLarge)?;
+        if self.length > 0 && grown > self.max_segment_bytes {
             self.rotate(shared)?;
-            let encoded =
-                block::encode_into(&self.pending, self.max_block_bytes, 0, &mut self.scratch)?;
-            let added = u64::try_from(encoded.len()).map_err(|_| GroupLogError::TooLarge)?;
-            encoded
-                .write_to(self.current.as_mut())
-                .map_err(|_| GroupLogError::Uncertain)?;
-            added
-        };
+        }
+        let encoded = block::encode_planned(&self.pending, copied, self.length, &mut self.scratch)?;
+        let added = u64::try_from(encoded.len()).map_err(|_| GroupLogError::TooLarge)?;
+        encoded
+            .write_to(self.current.as_mut())
+            .map_err(|_| GroupLogError::Uncertain)?;
         shared.open()?; // Closed meanwhile: never acknowledged, so no sync.
         self.current.sync().map_err(|_| GroupLogError::Uncertain)?;
         shared.positions.record(

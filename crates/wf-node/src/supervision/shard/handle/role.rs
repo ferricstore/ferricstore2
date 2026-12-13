@@ -1,6 +1,8 @@
 //! Replicated group shard requests (ADR-018): follower replay, leadership
 //! promotion/demotion, policy queries, and snapshot export/install.
 
+use std::sync::Arc;
+
 use wf_application::commands::queue::ServiceError;
 use wf_domain::workflow::Outcome;
 
@@ -8,15 +10,19 @@ use super::super::sink;
 use super::super::state::ShardState;
 use super::super::{ReplayItem, Request};
 
-fn apply_replay_item(state: &mut ShardState, item: &ReplayItem) -> bool {
+fn apply_replay_item(
+    state: &mut ShardState,
+    item: &ReplayItem,
+    worker_cache: &mut Option<Arc<[u8]>>,
+) -> bool {
     match item {
         ReplayItem::WholeProposal(proposal) => {
             sink::for_each_record(proposal.as_slice(), |record| {
-                state.apply_raw_record(record) == Ok(Outcome::Changed)
+                state.apply_raw_record_cached(record, worker_cache) == Ok(Outcome::Changed)
             })
         }
         ReplayItem::RawSlice(record) => {
-            state.apply_raw_record(record.as_slice()) == Ok(Outcome::Changed)
+            state.apply_raw_record_cached(record.as_slice(), worker_cache) == Ok(Outcome::Changed)
         }
         ReplayItem::Decoded(change) => state.apply(change) == Ok(Outcome::Changed),
     }
@@ -26,7 +32,10 @@ fn apply_replay_item(state: &mut ShardState, item: &ReplayItem) -> bool {
 pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
     match request {
         Request::Replay { items, done } => {
-            let applied = items.iter().all(|item| apply_replay_item(state, item));
+            let mut worker_cache = None;
+            let applied = items
+                .iter()
+                .all(|item| apply_replay_item(state, item, &mut worker_cache));
             done(if applied {
                 Ok(())
             } else {

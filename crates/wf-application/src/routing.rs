@@ -125,13 +125,18 @@ impl Partition {
         )
     }
 
+    /// Recognises canonical auto bucket names (`__flow_auto__:` and 0..=255
+    /// without leading zeros) without allocating.
+    #[must_use]
+    pub fn auto_bucket(name: &[u8]) -> Option<u8> {
+        name.strip_prefix(AUTO_PREFIX).and_then(parse_bucket)
+    }
+
     /// Reads a client-supplied partition, recognising canonical auto bucket
     /// names (`__flow_auto__:` and 0 through 255 without leading zeros).
     #[must_use]
     pub fn parse(name: &[u8]) -> Self {
-        name.strip_prefix(AUTO_PREFIX)
-            .and_then(parse_bucket)
-            .map_or_else(|| Self::Named(name.to_vec()), Self::Auto)
+        Self::auto_bucket(name).map_or_else(|| Self::Named(name.to_vec()), Self::Auto)
     }
 
     /// The name clients see.
@@ -183,6 +188,16 @@ impl Partition {
                 .copied()
                 .unwrap_or_else(|| slot_for_tag(self.tag().as_bytes())),
             Self::Named(name) => slot_for_tag(&named_tag_bytes(name)),
+        }
+    }
+
+    /// The routing slot for a raw partition name without allocating.
+    #[must_use]
+    pub fn slot_of_bytes(name: &[u8]) -> u16 {
+        if let Some(bucket) = Self::auto_bucket(name) {
+            Self::Auto(bucket).slot()
+        } else {
+            slot_for_tag(&named_tag_bytes(name))
         }
     }
 }

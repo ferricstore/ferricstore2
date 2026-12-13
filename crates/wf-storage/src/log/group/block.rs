@@ -48,17 +48,20 @@ pub(super) fn batch_fits(
 pub(super) type Placed = (usize, u32);
 
 /// Plans consecutive blocks covering `batches` up to `max_block_bytes` per
-/// block in O(batches) using each batch's precomputed metadata.
-fn plan_blocks(
+/// block in O(batches), returning `(copied_bytes, total_encoded_bytes)` so the
+/// writer can decide whether to rotate before copying or computing CRC32.
+pub(super) fn plan_write(
     batches: &[Batch],
     max_block_bytes: usize,
-    blocks: &mut Vec<BlockPlan>,
-) -> Result<usize, GroupLogError> {
+    scratch: &mut Scratch,
+) -> Result<(usize, u64), GroupLogError> {
+    let blocks = &mut scratch.blocks;
     blocks.clear();
     let mut first_batch = 0_usize;
     let mut payload = 0_usize;
     let mut records = 0_usize;
     let mut copied = 0_usize;
+    let mut total_payload = 0_u64;
     for (index, batch) in batches.iter().enumerate() {
         copied = copied.saturating_add(batch.copied_bytes());
         let joined = HEADER_BYTES
@@ -72,6 +75,9 @@ fn plan_blocks(
                 records,
                 payload,
             });
+            total_payload = total_payload
+                .checked_add(u64::try_from(payload).map_err(|_| GroupLogError::TooLarge)?)
+                .ok_or(GroupLogError::TooLarge)?;
             first_batch = index;
             records = 0;
             payload = 0;
@@ -90,22 +96,30 @@ fn plan_blocks(
             records,
             payload,
         });
+        total_payload = total_payload
+            .checked_add(u64::try_from(payload).map_err(|_| GroupLogError::TooLarge)?)
+            .ok_or(GroupLogError::TooLarge)?;
     }
-    Ok(copied.saturating_add(blocks.len().saturating_mul(HEADER_BYTES)))
+    let headers = blocks
+        .len()
+        .checked_mul(HEADER_BYTES)
+        .ok_or(GroupLogError::TooLarge)?;
+    let headers_u64 = u64::try_from(headers).map_err(|_| GroupLogError::TooLarge)?;
+    let total = total_payload
+        .checked_add(headers_u64)
+        .ok_or(GroupLogError::TooLarge)?;
+    Ok((copied.saturating_add(headers), total))
 }
 
-/// Encodes queued batches into `scratch` as consecutive blocks of one write
-/// that begins at `write_start` in its segment, packing whole batches into
-/// each block up to `max_block_bytes`, and records where each batch went in
-/// `scratch.placed`. Short records are copied once into `scratch.buffer`;
-/// big records are written in place via vectored I/O.
-pub(super) fn encode_into<'a>(
+/// Encodes already-planned batches (`scratch.blocks`) into `scratch` for a
+/// write beginning at `write_start` in its segment, recording where each batch
+/// landed in `scratch.placed`.
+pub(super) fn encode_planned<'a>(
     batches: &'a [Batch],
-    max_block_bytes: usize,
+    copied: usize,
     write_start: u64,
     scratch: &'a mut Scratch,
 ) -> Result<Encoded<'a>, GroupLogError> {
-    let copied = plan_blocks(batches, max_block_bytes, &mut scratch.blocks)?;
     scratch.placed.clear();
     scratch.placed.reserve(batches.len());
     let mut write = Builder::new(&mut scratch.buffer, copied);
@@ -127,6 +141,17 @@ pub(super) fn encode_into<'a>(
         push_block(slice, (plan.records, plan.payload, write_start), &mut write)?;
     }
     Ok(write.finish())
+}
+
+#[cfg(test)]
+pub(super) fn encode_into<'a>(
+    batches: &'a [Batch],
+    max_block_bytes: usize,
+    write_start: u64,
+    scratch: &'a mut Scratch,
+) -> Result<Encoded<'a>, GroupLogError> {
+    let (copied, _) = plan_write(batches, max_block_bytes, scratch)?;
+    encode_planned(batches, copied, write_start, scratch)
 }
 
 /// The size of the block whose header starts `header` (at least

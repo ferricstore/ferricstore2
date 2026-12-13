@@ -71,34 +71,123 @@ fn header(file: &File, id: u64) -> io::Result<(u64, u64, [u8; 32])> {
     Ok((stored, u64::from_be_bytes(inlined), expected))
 }
 
+/// Buffered positioned reader over `[HEADER_BYTES, end)` so scanning snapshot
+/// part references performs 8 KiB `pread` chunks instead of per-item 1-byte
+/// and 4/8-byte syscalls.
+struct AtReader<'a> {
+    file: &'a File,
+    buf: [u8; 8 * 1024],
+    pos: usize,
+    filled: usize,
+    file_off: u64,
+    end: u64,
+}
+
+impl<'a> AtReader<'a> {
+    const fn new(file: &'a File, start: u64, end: u64) -> Self {
+        Self {
+            file,
+            buf: [0; 8 * 1024],
+            pos: 0,
+            filled: 0,
+            file_off: start,
+            end,
+        }
+    }
+
+    fn position(&self) -> u64 {
+        let buffered = u64::try_from(self.filled.saturating_sub(self.pos)).unwrap_or(0);
+        self.file_off.saturating_sub(buffered)
+    }
+
+    fn refill(&mut self, id: u64) -> io::Result<()> {
+        let left = self.end.saturating_sub(self.file_off);
+        if left == 0 {
+            return Err(corrupt(id));
+        }
+        let want = usize::try_from(left)
+            .unwrap_or(self.buf.len())
+            .min(self.buf.len());
+        let slice = self.buf.get_mut(..want).unwrap_or_default();
+        let got = self.file.read_at(slice, self.file_off)?;
+        if got == 0 {
+            return Err(corrupt(id));
+        }
+        self.pos = 0;
+        self.filled = got;
+        self.file_off = self
+            .file_off
+            .saturating_add(u64::try_from(got).map_err(io::Error::other)?);
+        Ok(())
+    }
+
+    fn read_exact(&mut self, out: &mut [u8], id: u64) -> io::Result<()> {
+        let mut written = 0_usize;
+        while written < out.len() {
+            let avail = self.filled.saturating_sub(self.pos);
+            if avail == 0 {
+                self.refill(id)?;
+                continue;
+            }
+            let take = avail.min(out.len().saturating_sub(written));
+            let src = self
+                .buf
+                .get(self.pos..self.pos.saturating_add(take))
+                .unwrap_or_default();
+            let dst = out
+                .get_mut(written..written.saturating_add(take))
+                .unwrap_or_default();
+            dst.copy_from_slice(src);
+            self.pos = self.pos.saturating_add(take);
+            written = written.saturating_add(take);
+        }
+        Ok(())
+    }
+
+    fn skip(&mut self, bytes: u64, id: u64) -> io::Result<()> {
+        let avail = self.filled.saturating_sub(self.pos);
+        if let Ok(skip_usize) = usize::try_from(bytes)
+            && skip_usize <= avail
+        {
+            self.pos = self.pos.saturating_add(skip_usize);
+            return Ok(());
+        }
+        let target = self
+            .position()
+            .checked_add(bytes)
+            .filter(|&next| next <= self.end)
+            .ok_or_else(|| corrupt(id))?;
+        self.pos = 0;
+        self.filled = 0;
+        self.file_off = target;
+        Ok(())
+    }
+}
+
 /// The parts snapshot file `file` (snapshot `id`) names, in order.
 pub(super) fn references(file: &File, id: u64) -> io::Result<Vec<u64>> {
     let (stored, _, _) = header(file, id)?;
     let end = HEADER_BYTES.saturating_add(stored);
-    let mut at = HEADER_BYTES;
+    let mut reader = AtReader::new(file, HEADER_BYTES, end);
     let mut named = Vec::new();
-    while at < end {
+    while reader.position() < end {
         let mut tag = [0; 1];
-        file.read_exact_at(&mut tag, at)?;
-        at = at.saturating_add(1);
+        reader.read_exact(&mut tag, id)?;
         match tag {
             [INLINE] => {
                 let mut length = [0; 4];
-                file.read_exact_at(&mut length, at)?;
-                at = at
-                    .saturating_add(4)
-                    .saturating_add(u64::from(u32::from_be_bytes(length)));
+                reader.read_exact(&mut length, id)?;
+                reader.skip(u64::from(u32::from_be_bytes(length)), id)?;
             }
             [PART] => {
                 let mut part = [0; 8];
-                file.read_exact_at(&mut part, at)?;
-                at = at.saturating_add(8);
+                reader.read_exact(&mut part, id)?;
                 named.push(u64::from_be_bytes(part));
             }
             _ => return Err(corrupt(id)),
         }
     }
-    if at == end {
+    if reader.position() == end {
         Ok(named)
     } else {
         Err(corrupt(id))

@@ -55,7 +55,7 @@ impl Scratch {
 /// big record where it is (ADR-032), and its total byte length.
 pub(in super::super) struct Encoded<'a> {
     buffer: &'a [u8],
-    spans: Vec<Span<'a>>,
+    spans: Spans<'a>,
     total_len: usize,
 }
 
@@ -64,18 +64,39 @@ enum Span<'a> {
     Record(&'a [u8]),
 }
 
+/// Inline single-span representation so normal WAL flushes (all records below
+/// [`IN_PLACE_BYTES`]) allocate zero heap vectors for spans.
+enum Spans<'a> {
+    Empty,
+    One(Span<'a>),
+    Many(Vec<Span<'a>>),
+}
+
+impl<'a> Spans<'a> {
+    fn push(&mut self, span: Span<'a>) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One(span),
+            Self::One(first) => *self = Self::Many(vec![first, span]),
+            Self::Many(mut list) => {
+                list.push(span);
+                *self = Self::Many(list);
+            }
+        }
+    }
+}
+
 impl Encoded<'_> {
     /// Writes all pieces to `writer` without allocating for the common
     /// single-buffer case.
     pub(in super::super) fn write_to(&self, writer: &mut dyn SegmentWriter) -> io::Result<()> {
-        match self.spans.as_slice() {
-            [] => Ok(()),
-            [Span::Buffer(start, end)] => {
+        match &self.spans {
+            Spans::Empty => Ok(()),
+            Spans::One(Span::Buffer(start, end)) => {
                 let slice = self.buffer.get(*start..*end).unwrap_or_default();
                 writer.append_all(&[slice])
             }
-            [Span::Record(record)] => writer.append_all(&[record]),
-            spans => {
+            Spans::One(Span::Record(record)) => writer.append_all(&[*record]),
+            Spans::Many(spans) => {
                 let pieces: Vec<&[u8]> = spans
                     .iter()
                     .map(|span| match span {
@@ -99,7 +120,7 @@ impl Encoded<'_> {
 /// A write being encoded into a reusable buffer.
 pub(super) struct Builder<'buf, 'rec> {
     pub(super) buffer: &'buf mut Vec<u8>,
-    spans: Vec<Span<'rec>>,
+    spans: Spans<'rec>,
     /// Where the buffer's bytes not yet in a span start.
     open: usize,
     /// The bytes of the records written where they are.
@@ -113,7 +134,7 @@ impl<'buf, 'rec> Builder<'buf, 'rec> {
         buffer.reserve(copied);
         Self {
             buffer,
-            spans: Vec::with_capacity(1),
+            spans: Spans::Empty,
             open: 0,
             in_place: 0,
         }

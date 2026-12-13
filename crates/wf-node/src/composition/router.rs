@@ -251,13 +251,18 @@ impl Router {
 
     pub(crate) fn route(&self, partition: &Partition) -> usize {
         match partition {
-            Partition::Auto(bucket) => usize::from(
-                self.auto_shard
-                    .get(usize::from(*bucket))
-                    .copied()
-                    .unwrap_or(0),
-            ),
+            Partition::Auto(b) => {
+                usize::from(self.auto_shard.get(usize::from(*b)).copied().unwrap_or(0))
+            }
             Partition::Named(_) => shard_index(partition, self.shard_count).unwrap_or(0),
+        }
+    }
+
+    pub(crate) fn route_bytes(&self, name: &[u8]) -> usize {
+        match Partition::auto_bucket(name) {
+            Some(b) => usize::from(self.auto_shard.get(usize::from(b)).copied().unwrap_or(0)),
+            None => shard_for_slot(Partition::slot_of_bytes(name), self.shard_count)
+                .map_or(0, usize::from),
         }
     }
 

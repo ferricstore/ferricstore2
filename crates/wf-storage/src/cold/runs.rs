@@ -62,9 +62,24 @@ impl ColdStore {
     pub fn read_each(
         &self,
         locations: &[Location],
-        mut each: impl FnMut(&[u8]),
+        each: impl FnMut(&[u8]),
     ) -> Result<(), ColdError> {
         let mut buffer = Vec::new();
+        self.read_each_into(locations, &mut buffer, each)
+    }
+
+    /// Like [`Self::read_each`], reusing `buffer` across calls and caching the
+    /// last opened cold file reader across consecutive runs in the same file.
+    ///
+    /// # Errors
+    /// As [`Self::read`]; images before the failing one were handed over.
+    pub fn read_each_into(
+        &self,
+        locations: &[Location],
+        buffer: &mut Vec<u8>,
+        mut each: impl FnMut(&[u8]),
+    ) -> Result<(), ColdError> {
+        let mut cached_reader: Option<(u64, std::sync::Arc<std::fs::File>)> = None;
         let mut rest = locations;
         while let Some(first) = rest.first() {
             let (count, end) = run(rest, first)?;
@@ -73,8 +88,15 @@ impl ColdStore {
                 .and_then(|length| usize::try_from(length).ok())
                 .ok_or(ColdError::Corrupt)?;
             buffer.resize(length, 0);
-            self.reader(first.file)?
-                .read_exact_at(&mut buffer, first.offset)?;
+            let file = match &cached_reader {
+                Some((id, file)) if *id == first.file => std::sync::Arc::clone(file),
+                _ => {
+                    let opened = self.reader(first.file)?;
+                    cached_reader = Some((first.file, std::sync::Arc::clone(&opened)));
+                    opened
+                }
+            };
+            file.read_exact_at(buffer, first.offset)?;
             let (run, after) = rest.split_at_checked(count).ok_or(ColdError::Corrupt)?;
             let mut bytes = buffer.as_slice();
             for location in run {
