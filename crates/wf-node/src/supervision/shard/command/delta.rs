@@ -1,14 +1,15 @@
-//! Compact delta WAL records (tags `16..=21`) for workflow lifecycle fast
+//! Compact delta WAL records (tags `16..=28`) for workflow lifecycle fast
 //! paths (`EXTEND_LEASE`, `TRANSITION`, `FAIL`, `RETRY`, `CANCEL`,
-//! `STEP_CONTINUE`): each shares the `[tag][now: u64][partition][id]...`
-//! header so follower shard peeking works with zero allocation.
+//! `STEP_CONTINUE`, `SIGNAL`, credited claims, limit ops, and
+//! `START_AND_CLAIM`): each shares `[tag][now: u64][partition][id]...` so
+//! follower shard peeking works with zero allocation.
 
 use wf_application::commands::queue::Partition;
 
 use super::limit_delta::LimitDelta;
 use super::{
     CANCEL, CLAIM_CREDITED, EXTEND_LEASE, FAIL, Malformed, Out, RECLAIM_CREDITED, RETRY, Reader,
-    SIGNAL, STEP_CONTINUE, TRANSITION, bin, head, optional_bin, optional_u64,
+    SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION, bin, head, optional_bin, optional_u64,
 };
 
 /// One compact delta lifecycle change logged without the Flow's payload.
@@ -89,6 +90,17 @@ pub(crate) enum DeltaLogged {
         shard_id: u64,
         reservation_id: Vec<u8>,
     },
+    StartAndClaim {
+        now: u64,
+        partition: Partition,
+        id: Vec<u8>,
+        flow_type: Vec<u8>,
+        state: Vec<u8>,
+        worker: Vec<u8>,
+        lease_ms: u64,
+        payload: Option<Vec<u8>>,
+        priority: u8,
+    },
     Limit(Box<LimitDelta>),
 }
 
@@ -102,7 +114,8 @@ impl DeltaLogged {
             | Self::Cancel { partition, .. }
             | Self::StepContinue { partition, .. }
             | Self::Signal { partition, .. }
-            | Self::ClaimCredited { partition, .. } => partition,
+            | Self::ClaimCredited { partition, .. }
+            | Self::StartAndClaim { partition, .. } => partition,
             Self::Limit(limit) => limit.partition(),
         }
     }
@@ -185,7 +198,10 @@ impl DeltaLogged {
                 optional_bin(out, token.as_deref())?;
                 optional_bin(out, reason.as_deref())?;
             }
-            Self::StepContinue { .. } | Self::Signal { .. } | Self::ClaimCredited { .. } => {
+            Self::StepContinue { .. }
+            | Self::Signal { .. }
+            | Self::ClaimCredited { .. }
+            | Self::StartAndClaim { .. } => {
                 self.write_step_or_signal(out)?;
             }
             Self::Limit(limit) => limit.write(out)?,
@@ -255,6 +271,26 @@ impl DeltaLogged {
                 bin(out, scope)?;
                 out.put(&shard_id.to_be_bytes());
                 bin(out, reservation_id)?;
+            }
+            Self::StartAndClaim {
+                now,
+                partition,
+                id,
+                flow_type,
+                state,
+                worker,
+                lease_ms,
+                payload,
+                priority,
+            } => {
+                out.byte(START_AND_CLAIM);
+                head(out, *now, partition, id)?;
+                bin(out, flow_type)?;
+                bin(out, state)?;
+                bin(out, worker)?;
+                out.put(&lease_ms.to_be_bytes());
+                optional_bin(out, payload.as_deref())?;
+                out.byte(*priority);
             }
             _ => {}
         }
@@ -344,6 +380,17 @@ pub(super) fn decode_delta(
             scope: reader.bin()?.to_vec(),
             shard_id: reader.u64()?,
             reservation_id: reader.bin()?.to_vec(),
+        },
+        START_AND_CLAIM => DeltaLogged::StartAndClaim {
+            now,
+            partition,
+            id,
+            flow_type: reader.bin()?.to_vec(),
+            state: reader.bin()?.to_vec(),
+            worker: reader.bin()?.to_vec(),
+            lease_ms: reader.u64()?,
+            payload: reader.optional_bin()?,
+            priority: reader.u8()?,
         },
         _ => return Ok(None),
     };

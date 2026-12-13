@@ -9,7 +9,7 @@ use super::limit_delta::{BorrowedLimit, decode_borrowed_limit};
 use super::{
     CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, LIMIT_LEASE,
     LIMIT_RELEASE, LIMIT_SPEND, Malformed, RECLAIM, RECLAIM_CREDITED, RETRY, Reader, SIGNAL,
-    STEP_CONTINUE, TRANSITION,
+    START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
 };
 
 /// A decoded hot-path WAL record borrowing its byte slices directly from the
@@ -118,6 +118,17 @@ pub(crate) enum BorrowedRecord<'a> {
         shard_id: u64,
         reservation_id: &'a [u8],
     },
+    StartAndClaim {
+        now: u64,
+        partition: Partition,
+        id: &'a [u8],
+        flow_type: &'a [u8],
+        state: &'a [u8],
+        worker: &'a [u8],
+        lease_ms: u64,
+        payload: Option<&'a [u8]>,
+        priority: u8,
+    },
     Limit(BorrowedLimit<'a>),
 }
 
@@ -152,6 +163,7 @@ pub(in crate::supervision::shard) fn decode_borrowed(
             | LIMIT_SPEND
             | LIMIT_LEASE
             | LIMIT_RELEASE
+            | START_AND_CLAIM
     ) {
         return Ok(None);
     }
@@ -284,6 +296,17 @@ fn decode_borrowed_delta<'a>(
             scope: reader.bin()?,
             shard_id: reader.u64()?,
             reservation_id: reader.bin()?,
+        },
+        START_AND_CLAIM => BorrowedRecord::StartAndClaim {
+            now,
+            partition,
+            id,
+            flow_type: reader.bin()?,
+            state: reader.bin()?,
+            worker: reader.bin()?,
+            lease_ms: reader.u64()?,
+            payload: reader.optional_bin_slice()?,
+            priority: reader.u8()?,
         },
         _ => return Err(Malformed),
     })

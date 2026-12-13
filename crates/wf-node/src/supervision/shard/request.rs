@@ -222,4 +222,60 @@ mod tests {
         assert_eq!(ready, 0);
         assert!(est >= 250 * 230);
     }
+
+    #[test]
+    fn estimated_raw_bytes_matches_framed_start_and_claim_exactly() {
+        use std::collections::BTreeMap;
+        use wf_application::commands::flow::FlowCommand;
+        use wf_application::commands::flow::create::CreateFlow;
+        use wf_application::commands::flow::meta::Attributes;
+        use wf_application::commands::flow::start::StartAndClaim;
+
+        let part = Partition::Named(b"tenant-a".to_vec());
+        let make_req = |payload: Option<Vec<u8>>| Request::Flow {
+            command: Box::new(FlowCommand::StartAndClaim(Box::new(StartAndClaim {
+                create: CreateFlow {
+                    id: b"sc-1".to_vec(),
+                    flow_type: b"jobs".to_vec(),
+                    state: b"step1".to_vec(),
+                    partition_key: Some(b"tenant-a".to_vec()),
+                    payload,
+                    parent_flow_id: None,
+                    root_flow_id: None,
+                    correlation_id: None,
+                    idempotent: false,
+                    now_ms: None,
+                    run_at_ms: None,
+                    priority: 2,
+                    retention_ttl_ms: None,
+                    max_active_ms: None,
+                    history_hot_max_events: None,
+                    history_max_events: None,
+                    attributes: Attributes::new(),
+                    state_meta: BTreeMap::new(),
+                    values: BTreeMap::new(),
+                    value_refs: BTreeMap::new(),
+                    payload_ref: None,
+                },
+                worker: b"worker-9".to_vec(),
+                lease_ms: 30_000,
+            }))),
+            partition: part.clone(),
+            done: Box::new(|_| {}),
+        };
+        for payload in [Some(b"hello-world".to_vec()), None] {
+            let mut ready = 0;
+            let est = make_req(payload.clone()).estimated_raw_bytes(&mut ready, 0);
+            let mut log = RoundLog::default();
+            log.push_start_and_claim_raw(
+                1_000,
+                &part,
+                b"sc-1",
+                (b"jobs", b"step1", b"worker-9"),
+                (30_000, 2),
+                payload.as_deref(),
+            );
+            assert_eq!(est, log.raw_bytes.len());
+        }
+    }
 }

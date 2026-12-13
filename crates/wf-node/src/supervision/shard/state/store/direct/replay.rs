@@ -7,6 +7,7 @@ use wf_domain::workflow::Outcome;
 use super::super::super::super::command::{DeltaLogged, Logged};
 use super::super::super::super::image;
 use super::super::super::signal::SignalDirectArgs;
+use super::super::super::steps::StartAndClaimArgs;
 use super::super::super::{ShardState, flow_key};
 use super::CreateArgs;
 use super::claim::ClaimArgs;
@@ -114,6 +115,7 @@ impl ShardState {
             | DeltaLogged::Cancel { .. }
             | DeltaLogged::Signal { .. }
             | DeltaLogged::ClaimCredited { .. }
+            | DeltaLogged::StartAndClaim { .. }
             | DeltaLogged::Limit(_) => Ok(DirectAttempt::Fallback),
         }
     }
@@ -184,7 +186,9 @@ impl ShardState {
                 },
                 None,
             )?,
-            DeltaLogged::ClaimCredited { .. } => return self.replay_claim_credited(delta),
+            DeltaLogged::ClaimCredited { .. } | DeltaLogged::StartAndClaim { .. } => {
+                return self.replay_claim_or_start(delta);
+            }
             DeltaLogged::Limit(limit) => return self.apply_limit_delta(limit),
             other => self.replay_nonterminal(other)?,
         };
@@ -194,47 +198,69 @@ impl ShardState {
         }
     }
 
-    fn replay_claim_credited(&mut self, delta: &DeltaLogged) -> Result<Outcome, ServiceError> {
-        let DeltaLogged::ClaimCredited {
-            now,
-            partition,
-            id,
-            expected_state,
-            worker,
-            token,
-            lease_ms,
-            reclaim,
-            scope,
-            shard_id,
-            reservation_id,
-        } = delta
-        else {
-            return Err(ServiceError::Unavailable);
-        };
-        let outcome = self.apply_claim_direct(super::claim::ClaimArgs {
-            slot: None,
-            now: *now,
-            partition,
-            id,
-            expected_state,
-            worker,
-            worker_arc: None,
-            token,
-            lease_ms: *lease_ms,
-            reclaim: *reclaim,
-        })?;
-        if outcome == Outcome::Changed {
-            let _ = self.stamp_credit_in_place(
+    fn replay_claim_or_start(&mut self, delta: &DeltaLogged) -> Result<Outcome, ServiceError> {
+        match delta {
+            DeltaLogged::StartAndClaim {
+                now,
                 partition,
                 id,
-                Credit {
-                    scope: scope.clone(),
-                    shard_id: *shard_id,
-                    reservation_id: reservation_id.clone(),
-                },
-            );
+                flow_type,
+                state,
+                worker,
+                lease_ms,
+                payload,
+                priority,
+            } => self.apply_start_and_claim_direct(StartAndClaimArgs {
+                now: *now,
+                partition: partition.clone(),
+                id: id.clone(),
+                flow_type,
+                state,
+                worker,
+                lease_ms: *lease_ms,
+                payload: payload.clone(),
+                priority: *priority,
+            }),
+            DeltaLogged::ClaimCredited {
+                now,
+                partition,
+                id,
+                expected_state,
+                worker,
+                token,
+                lease_ms,
+                reclaim,
+                scope,
+                shard_id,
+                reservation_id,
+            } => {
+                let outcome = self.apply_claim_direct(super::claim::ClaimArgs {
+                    slot: None,
+                    now: *now,
+                    partition,
+                    id,
+                    expected_state,
+                    worker,
+                    worker_arc: None,
+                    token,
+                    lease_ms: *lease_ms,
+                    reclaim: *reclaim,
+                })?;
+                if outcome == Outcome::Changed {
+                    let _ = self.stamp_credit_in_place(
+                        partition,
+                        id,
+                        Credit {
+                            scope: scope.clone(),
+                            shard_id: *shard_id,
+                            reservation_id: reservation_id.clone(),
+                        },
+                    );
+                }
+                Ok(outcome)
+            }
+            _ => Err(ServiceError::Unavailable),
         }
-        Ok(outcome)
     }
 
     /// Applies a change that stores state as logged instead of deciding it:
@@ -257,24 +283,19 @@ impl ShardState {
                 );
                 Ok(Outcome::Changed)
             }
-            Logged::Put { image: bytes, .. } => match image::decode_one_with(
-                bytes,
-                Some(&|key, slot| self.current_value(key, slot)),
-            ) {
-                Some(restored) => {
-                    self.put_logged(
-                        flow_key(restored.partition, restored.id),
-                        (
-                            restored.record,
-                            restored.priority,
-                            restored.meta.map(Box::new),
-                        ),
-                        &restored.history.unwrap_or_default(),
-                    );
-                    Ok(Outcome::Changed)
-                }
-                None => Err(ServiceError::Unavailable),
-            },
+            Logged::Put { image: bytes, .. } => {
+                let Some(r) = image::decode_one_with(bytes, Some(&|k, s| self.current_value(k, s)))
+                else {
+                    return Some(Err(ServiceError::Unavailable));
+                };
+                let hist = r.history.unwrap_or_default();
+                self.put_logged(
+                    flow_key(r.partition, r.id),
+                    (r.record, r.priority, r.meta.map(Box::new)),
+                    &hist,
+                );
+                Ok(Outcome::Changed)
+            }
             Logged::Policy {
                 flow_type,
                 generation,
@@ -291,10 +312,9 @@ impl ShardState {
                 .map(|change| self.apply(change))
                 .find(Result::is_err)
                 .unwrap_or(Ok(Outcome::Changed)),
-            Logged::Raw(bytes) => match Logged::decode(bytes) {
-                Some(decoded) => self.apply(&decoded),
-                None => Err(ServiceError::Unavailable),
-            },
+            Logged::Raw(bytes) => Logged::decode(bytes)
+                .ok_or(ServiceError::Unavailable)
+                .and_then(|decoded| self.apply(&decoded)),
             Logged::Create { .. }
             | Logged::Claim { .. }
             | Logged::Complete { .. }

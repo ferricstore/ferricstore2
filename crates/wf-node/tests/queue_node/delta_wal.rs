@@ -355,3 +355,167 @@ fn signal_on_attributed_flow_updates_query_index() -> TestResult {
     assert_eq!(field(&records[0], "id"), txt("attr-1"));
     Ok(())
 }
+
+fn snapshot_start_and_claim(node: &QueueNode) -> TestResult<[Term; 4]> {
+    Ok([
+        exec(
+            node,
+            "FLOW.GET",
+            &[("id", txt("sc-pay")), ("partition_key", txt("p1"))],
+        )?,
+        exec(
+            node,
+            "FLOW.HISTORY",
+            &[("id", txt("sc-pay")), ("partition_key", txt("p1"))],
+        )?,
+        exec(
+            node,
+            "FLOW.GET",
+            &[("id", txt("sc-attr")), ("partition_key", txt("p1"))],
+        )?,
+        exec(
+            node,
+            "FLOW.GET",
+            &[("id", txt("sc-tiny-0")), ("partition_key", txt("p1"))],
+        )?,
+    ])
+}
+
+fn seed_start_and_claim(node: &QueueNode) -> TestResult<(Vec<u8>, Term)> {
+    for i in 0..20 {
+        let reply = exec(
+            node,
+            "FLOW.START_AND_CLAIM",
+            &[
+                ("id", txt(&format!("sc-tiny-{i}"))),
+                ("type", txt("wf")),
+                ("initial_state", txt("s1")),
+                ("partition_key", txt("p1")),
+                ("worker", txt("w1")),
+                ("lease_ms", Term::Int(60_000)),
+                ("priority", Term::Int(2)),
+            ],
+        )?;
+        if field(&reply, "state") != txt("running") || field(&reply, "priority") != Term::Int(2) {
+            return Err("unexpected start_and_claim reply".into());
+        }
+    }
+    let plain_reply = exec(
+        node,
+        "FLOW.START_AND_CLAIM",
+        &[
+            ("id", txt("sc-pay")),
+            ("type", txt("wf")),
+            ("initial_state", txt("s1")),
+            ("partition_key", txt("p1")),
+            ("worker", txt("w1")),
+            ("lease_ms", Term::Int(60_000)),
+            ("payload", txt("hello-start-claim")),
+            ("priority", Term::Int(1)),
+        ],
+    )?;
+    let Term::Bin(tok_plain) = field(&plain_reply, "lease_token") else {
+        return Err("missing lease_token on plain start_and_claim".into());
+    };
+    let reclaim_reply = exec(
+        node,
+        "FLOW.START_AND_CLAIM",
+        &[
+            ("id", txt("sc-reclaim")),
+            ("type", txt("wf")),
+            ("initial_state", txt("s1")),
+            ("partition_key", txt("p1")),
+            ("worker", txt("w1")),
+            ("lease_ms", Term::Int(1)),
+            ("now_ms", Term::Int(100)),
+        ],
+    )?;
+    exec(
+        node,
+        "FLOW.START_AND_CLAIM",
+        &[
+            ("id", txt("sc-attr")),
+            ("type", txt("wf")),
+            ("initial_state", txt("s1")),
+            ("partition_key", txt("p1")),
+            ("worker", txt("w1")),
+            ("lease_ms", Term::Int(60_000)),
+            ("attributes", opts(&[("env", txt("prod"))])),
+        ],
+    )?;
+    Ok((tok_plain, field(&reclaim_reply, "lease_token")))
+}
+
+#[test]
+fn start_and_claim_compact_wal_replays_identically_and_preserves_lease_and_fallbacks() -> TestResult
+{
+    let path = directory("start-and-claim-wal")?;
+    let (before, tok_plain, tok_reclaim);
+    {
+        let node = open(&path, 4)?;
+        let wal_start = log_bytes(&path)?;
+        let (tok, reclaim_tok) = seed_start_and_claim(&node)?;
+        let wal_bytes = log_bytes(&path)?.saturating_sub(wal_start);
+        assert!(
+            wal_bytes < 6_144,
+            "expected compact tag-28 WAL (< 6 KiB), got {wal_bytes} bytes"
+        );
+        tok_plain = tok;
+        tok_reclaim = reclaim_tok;
+        let dup = exec(
+            &node,
+            "FLOW.START_AND_CLAIM",
+            &[
+                ("id", txt("sc-pay")),
+                ("type", txt("wf")),
+                ("initial_state", txt("s1")),
+                ("partition_key", txt("p1")),
+                ("worker", txt("w1")),
+                ("lease_ms", Term::Int(60_000)),
+            ],
+        );
+        assert!(dup.is_err());
+        before = snapshot_start_and_claim(&node)?;
+    }
+    let node = open(&path, 2)?;
+    assert_eq!(snapshot_start_and_claim(&node)?, before);
+    let completed = exec(
+        &node,
+        "FLOW.COMPLETE",
+        &[
+            ("id", txt("sc-pay")),
+            ("partition_key", txt("p1")),
+            ("lease_token", Term::Bin(tok_plain)),
+            ("fencing_token", Term::Int(1)),
+            ("result", txt("done")),
+            ("return", txt("ok_on_success")),
+        ],
+    )?;
+    assert_eq!(completed, txt("OK"));
+    let reclaimed = call(|reply| {
+        node.claim(
+            ClaimFlows {
+                flow_type: b"wf".to_vec(),
+                states: vec![b"s1".to_vec()],
+                worker: b"w2".to_vec(),
+                lease_ms: 30_000,
+                limit: 1,
+                priority: None,
+                partitions: Some(vec![b"p1".to_vec()]),
+                any_partition: false,
+                reclaim: Some(1),
+                block_ms: None,
+                cancellation: None,
+                now_ms: None,
+                records: None,
+                governance: wf_application::commands::queue::ClaimGovernance::default(),
+            },
+            reply,
+        );
+    })??;
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].id, b"sc-reclaim");
+    assert_eq!(reclaimed[0].fence, 2);
+    assert_ne!(Term::Bin(reclaimed[0].lease_token.clone()), tok_reclaim);
+    Ok(())
+}

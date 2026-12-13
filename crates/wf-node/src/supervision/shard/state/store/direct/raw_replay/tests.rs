@@ -291,6 +291,17 @@ fn credited_claim_records(part: &Partition) -> Vec<Logged> {
             fence: 2,
             result: Some(b"ok".to_vec()),
         },
+        Logged::Delta(DeltaLogged::StartAndClaim {
+            now: 6_200,
+            partition: part.clone(),
+            id: b"f-start-claim".to_vec(),
+            flow_type: b"jobs".to_vec(),
+            state: b"step1".to_vec(),
+            worker: b"w-sc".to_vec(),
+            lease_ms: 5_000,
+            payload: Some(b"sc-payload".to_vec()),
+            priority: 2,
+        }),
     ]
 }
 
@@ -314,6 +325,7 @@ fn apply_raw_record_matches_decoded_apply_for_all_hot_tags_and_stored_fallback()
         b"f-cancel",
         b"f-signal",
         b"f-credited",
+        b"f-start-claim",
     ] {
         let key = flow_key(part.clone(), id.to_vec());
         let (Some(Found::Hot(left)), Some(Found::Hot(right))) =

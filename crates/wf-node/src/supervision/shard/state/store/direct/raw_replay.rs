@@ -10,6 +10,7 @@ use super::super::super::super::command::Logged;
 use super::super::super::super::command::borrowed::{BorrowedRecord, decode_borrowed};
 use super::super::super::ShardState;
 use super::super::super::signal::SignalDirectArgs;
+use super::super::super::steps::StartAndClaimArgs;
 use super::CreateArgs;
 use super::claim::ClaimArgs;
 use super::complete::CompleteArgs;
@@ -284,6 +285,27 @@ impl ShardState {
         borrowed: BorrowedRecord<'_>,
     ) -> Result<Outcome, ServiceError> {
         match borrowed {
+            BorrowedRecord::StartAndClaim {
+                now,
+                partition,
+                id,
+                flow_type,
+                state,
+                worker,
+                lease_ms,
+                payload,
+                priority,
+            } => self.apply_start_and_claim_direct(StartAndClaimArgs {
+                now,
+                partition,
+                id: id.to_vec(),
+                flow_type,
+                state,
+                worker,
+                lease_ms,
+                payload: payload.map(<[u8]>::to_vec),
+                priority,
+            }),
             BorrowedRecord::Retry {
                 now,
                 partition,

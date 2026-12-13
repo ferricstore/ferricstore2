@@ -7,7 +7,9 @@
 use wf_application::commands::queue::Partition;
 
 use super::Logged;
-use super::raw::{raw_is_create, write_claim_raw, write_complete_raw, write_create_raw};
+use super::raw::{
+    raw_is_create, write_claim_raw, write_complete_raw, write_create_raw, write_start_and_claim_raw,
+};
 
 /// Accumulated WAL records for one shard round: pure fast-path rounds pack
 /// `[u32_be len][record]...` in `raw_bytes`; mixed rounds flush to `other`.
@@ -200,6 +202,27 @@ impl RoundLog {
     ) {
         self.push_raw(false, |out, framed| {
             write_complete_raw((out, framed), (now, partition, id), token, fence, result)
+        });
+    }
+
+    /// Encodes a plain `StartAndClaim` directly into this round's framed slab.
+    pub(crate) fn push_start_and_claim_raw(
+        &mut self,
+        now: u64,
+        partition: &Partition,
+        id: &[u8],
+        fields: (&[u8], &[u8], &[u8]),
+        lease_priority: (u64, u8),
+        payload: Option<&[u8]>,
+    ) {
+        self.push_raw(false, |out, framed| {
+            write_start_and_claim_raw(
+                (out, framed),
+                (now, partition, id),
+                fields,
+                lease_priority,
+                payload,
+            )
         });
     }
 

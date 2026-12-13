@@ -158,6 +158,13 @@ fn flow_command_raw_bytes(
             .saturating_add(signal.id.len())
             .saturating_add(signal.signal.len())
             .saturating_add(opt_vec_bytes(signal.transition_to.as_ref())),
+        FlowCommand::StartAndClaim(start) => 42_usize
+            .saturating_add(partition_len)
+            .saturating_add(start.create.id.len())
+            .saturating_add(start.create.flow_type.len())
+            .saturating_add(start.create.state.len())
+            .saturating_add(start.worker.len())
+            .saturating_add(opt_vec_bytes(start.create.payload.as_ref())),
         _ => 0,
     }
 }

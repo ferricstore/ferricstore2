@@ -1,21 +1,22 @@
 //! Codec, exact-size buffer, `RoundLog` raw-encoder parity, and zero-alloc
 //! `peek_owner` routing tests for compact delta WAL records (`16..=21`).
 
+mod raw_parity_tests;
+
 use wf_application::commands::queue::{Partition, shard_for_slot};
 
-use super::peek::{PeekOwner, ProposalRoute, peek_owner, single_shard_proposal};
-use super::{DeltaLogged, Logged, RoundLog};
-use crate::supervision::shard::sink;
+use super::peek::{PeekOwner, peek_owner};
+use super::{DeltaLogged, Logged};
 
-fn route_16(partition: &Partition) -> usize {
+pub(super) fn route_16(partition: &Partition) -> usize {
     shard_for_slot(partition.slot(), 16).map_or(0, usize::from)
 }
 
-fn route_bytes_16(bytes: &[u8]) -> usize {
+pub(super) fn route_bytes_16(bytes: &[u8]) -> usize {
     shard_for_slot(Partition::slot_of_bytes(bytes), 16).map_or(0, usize::from)
 }
 
-fn sample_deltas() -> Vec<DeltaLogged> {
+pub(super) fn sample_deltas() -> Vec<DeltaLogged> {
     let auto = Partition::Auto(7);
     let named = Partition::parse(b"tenant-delta");
     let mut deltas = sample_lifecycle_deltas(&auto, &named);
@@ -125,7 +126,7 @@ fn sample_signal_and_credit_deltas(auto: Partition, named: Partition) -> Vec<Del
         },
         DeltaLogged::ClaimCredited {
             now: 1011,
-            partition: named,
+            partition: named.clone(),
             id: b"f-cc2".to_vec(),
             expected_state: b"running".to_vec(),
             worker: b"w2".to_vec(),
@@ -135,6 +136,17 @@ fn sample_signal_and_credit_deltas(auto: Partition, named: Partition) -> Vec<Del
             scope: b"flow-running:jobs".to_vec(),
             shard_id: 7,
             reservation_id: b"res-2".to_vec(),
+        },
+        DeltaLogged::StartAndClaim {
+            now: 1012,
+            partition: named,
+            id: b"f-sc1".to_vec(),
+            flow_type: b"jobs".to_vec(),
+            state: b"step1".to_vec(),
+            worker: b"w3".to_vec(),
+            lease_ms: 30_000,
+            payload: Some(b"hello".to_vec()),
+            priority: 2,
         },
     ]
 }
@@ -209,179 +221,6 @@ fn withdrawn_key_value_tags_never_decode() -> Result<(), String> {
     key_remove.extend_from_slice(spelled.get(5..).ok_or("short record")?);
     if Logged::decode(&key_remove).is_some() {
         return Err("a v0.2.0 KEY_REMOVE decoded as a lifecycle change".into());
-    }
-    Ok(())
-}
-
-fn push_delta_raw(round: &mut RoundLog, delta: &DeltaLogged) {
-    match delta {
-        DeltaLogged::ExtendLease {
-            now,
-            partition,
-            id,
-            token,
-            fence,
-            lease_ms,
-        } => round.push_extend_lease_raw(*now, partition, id, token, *fence, *lease_ms),
-        DeltaLogged::Transition {
-            now,
-            partition,
-            id,
-            from,
-            to,
-            fence,
-            token,
-            run_at,
-        } => round.push_transition_raw(
-            *now,
-            partition,
-            id,
-            (from, to, *fence),
-            (token.as_deref(), *run_at),
-        ),
-        DeltaLogged::Fail {
-            now,
-            partition,
-            id,
-            token,
-            fence,
-            error,
-        } => round.push_fail_raw(*now, partition, id, token, *fence, error.as_deref()),
-        DeltaLogged::Retry {
-            now,
-            partition,
-            id,
-            token,
-            fence,
-            run_at,
-            error,
-        } => round.push_retry_raw(
-            *now,
-            partition,
-            id,
-            (token, *fence, *run_at),
-            error.as_deref(),
-        ),
-        DeltaLogged::Cancel {
-            now,
-            partition,
-            id,
-            fence,
-            token,
-            reason,
-        } => round.push_cancel_raw(
-            *now,
-            partition,
-            id,
-            *fence,
-            token.as_deref(),
-            reason.as_deref(),
-        ),
-        DeltaLogged::StepContinue {
-            now,
-            partition,
-            id,
-            from,
-            to,
-            token,
-            fence,
-            lease_ms,
-            worker,
-        } => round.push_step_continue_raw(
-            *now,
-            partition,
-            id,
-            (from, to, token),
-            (*fence, *lease_ms, worker.as_deref()),
-        ),
-        DeltaLogged::Signal { .. } | DeltaLogged::ClaimCredited { .. } | DeltaLogged::Limit(_) => {
-            push_signal_or_credit_raw(round, delta);
-        }
-    }
-}
-
-fn push_signal_or_credit_raw(round: &mut RoundLog, delta: &DeltaLogged) {
-    match delta {
-        DeltaLogged::Signal {
-            now,
-            partition,
-            id,
-            signal,
-            transition_to,
-            run_at,
-        } => round.push_signal_raw(
-            *now,
-            partition,
-            id,
-            signal,
-            transition_to.as_deref(),
-            *run_at,
-        ),
-        DeltaLogged::ClaimCredited {
-            now,
-            partition,
-            id,
-            expected_state,
-            worker,
-            token,
-            lease_ms,
-            reclaim,
-            scope,
-            shard_id,
-            reservation_id,
-        } => round.push_claim_credited_raw(
-            *now,
-            partition,
-            id,
-            (expected_state, worker, token),
-            (*lease_ms, *reclaim),
-            (scope, *shard_id, reservation_id),
-        ),
-        _ => {}
-    }
-}
-
-#[test]
-fn round_log_raw_delta_encoders_match_logged_encode_byte_for_byte() -> Result<(), String> {
-    let mut round = RoundLog::default();
-    let deltas = sample_deltas();
-    for delta in &deltas {
-        push_delta_raw(&mut round, delta);
-    }
-    let raw_items: Vec<&[u8]> = round.raw_slices().collect();
-    if raw_items.len() != deltas.len() {
-        return Err(format!("raw count {} != {}", raw_items.len(), deltas.len()));
-    }
-    for (idx, (raw, delta)) in raw_items.iter().zip(&deltas).enumerate() {
-        let via_logged = Logged::Delta(delta.clone()).encode().ok_or("encode")?;
-        if *raw != via_logged.as_slice() {
-            return Err(format!("case {idx}: raw bytes differ from Logged::encode"));
-        }
-    }
-    let same_part = Partition::Auto(7);
-    let single_records = vec![
-        Logged::Delta(DeltaLogged::ExtendLease {
-            now: 1,
-            partition: same_part.clone(),
-            id: b"a".to_vec(),
-            token: b"t".to_vec(),
-            fence: 1,
-            lease_ms: 1000,
-        }),
-        Logged::Delta(DeltaLogged::Cancel {
-            now: 2,
-            partition: same_part.clone(),
-            id: b"a".to_vec(),
-            fence: 1,
-            token: Some(b"t".to_vec()),
-            reason: None,
-        }),
-    ];
-    let proposal = sink::proposal(&single_records).ok_or("proposal")?;
-    if single_shard_proposal(&proposal, &route_bytes_16)
-        != ProposalRoute::Single(route_16(&same_part))
-    {
-        return Err("single-shard delta proposal should route directly".into());
     }
     Ok(())
 }

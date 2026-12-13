@@ -50,6 +50,9 @@ impl ShardState {
             FlowCommand::Mutate(mutation) => self.mutate_into(now, &mutation, partition, log),
             FlowCommand::Create(create) => self.create_flow_into(now, *create, partition, log),
             FlowCommand::Signal(signal) => self.signal_into(now, &signal, partition, log),
+            FlowCommand::StartAndClaim(start) => {
+                self.start_and_claim_into(now, *start, partition, log)
+            }
             other => {
                 let (result, change) = self.execute(now, other, partition);
                 log.extend(change);

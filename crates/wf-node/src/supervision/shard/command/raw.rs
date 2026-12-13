@@ -4,7 +4,7 @@
 
 use wf_application::commands::queue::Partition;
 
-use super::{CLAIM, COMPLETE, CREATE, RECLAIM, Reader};
+use super::{CLAIM, COMPLETE, CREATE, RECLAIM, Reader, START_AND_CLAIM};
 
 #[inline]
 pub(super) fn write_len_bytes(out: &mut Vec<u8>, len: u32, bytes: &[u8]) {
@@ -141,6 +141,42 @@ pub(super) fn write_complete_raw(
             let [r0, r1, r2, r3] = res_len.to_be_bytes();
             out.extend_from_slice(&[f0, f1, f2, f3, f4, f5, f6, f7, 1, r0, r1, r2, r3]);
             out.extend_from_slice(bytes);
+        }
+    }
+    Some(())
+}
+
+pub(super) fn write_start_and_claim_raw(
+    (out, framed): (&mut Vec<u8>, bool),
+    (now, partition, id): (u64, &Partition, &[u8]),
+    (flow_type, state, worker): (&[u8], &[u8], &[u8]),
+    (lease_ms, priority): (u64, u8),
+    payload: Option<&[u8]>,
+) -> Option<()> {
+    let part = partition.name();
+    let type_len = u32::try_from(flow_type.len()).ok()?;
+    let state_len = u32::try_from(state.len()).ok()?;
+    let worker_len = u32::try_from(worker.len()).ok()?;
+    let (opt_payload, checked_payload) = checked_opt_bin(payload)?;
+    let size = 38_usize
+        .checked_add(part.len())?
+        .checked_add(id.len())?
+        .checked_add(flow_type.len())?
+        .checked_add(state.len())?
+        .checked_add(worker.len())?
+        .checked_add(opt_payload)?;
+    write_head(out, (framed, size), (START_AND_CLAIM, now), (part, id))?;
+    write_len_bytes(out, type_len, flow_type);
+    write_len_bytes(out, state_len, state);
+    write_len_bytes(out, worker_len, worker);
+    out.extend_from_slice(&lease_ms.to_be_bytes());
+    match checked_payload {
+        None => out.extend_from_slice(&[0, priority]),
+        Some((len, bytes)) => {
+            let [l0, l1, l2, l3] = len.to_be_bytes();
+            out.extend_from_slice(&[1, l0, l1, l2, l3]);
+            out.extend_from_slice(bytes);
+            out.push(priority);
         }
     }
     Some(())
