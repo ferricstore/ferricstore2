@@ -71283,3 +71283,38 @@ New files, each one responsibility and under the line limits:
 - `wf-node` `tests/queue_node/replica_retention.rs`: a replicated guard that
   a leader's retention removals reach its followers and the next leader,
   so the flat form's replicated bytes are applied, not only compared.
+
+### Wave 12B, idle slab compaction and index pruning, new files (13 Dec)
+
+Solo review under the 26 Oct override, against ADR-025 (Wave 12B amendment),
+ADR-022 and ADR-023. A leader takes no snapshots, and a follower's snapshot is
+the only place `Records::compact` and `prune_empty_indexes` ran, so a leader
+kept the slots of a burst while one Flow created late stayed live. The idle
+branch of the shard loop now calls `ShardState::upkeep`; the busy path is
+unchanged. No WAL, snapshot, on-disk or wire byte changes.
+
+New files, each one responsibility and under the line limits:
+
+- `wf-node` `supervision/shard/state/upkeep.rs` (186 lines): the `Upkeep`
+  type (when it last compacted and pruned, the index size after the last
+  prune, the two floors) and `ShardState::upkeep`, `prune_empty_indexes`
+  (moved from `index.rs`, which was near its limit), `compact_slab`,
+  `prune_indexes`, `shrink_scratch`. The slab and the indexes stay owned by
+  `ShardState`; `Upkeep` owns only its own counters. The test-only floors and
+  counters are `cfg(test)`.
+- Tests: `upkeep/tests.rs` (a leader's slab that no snapshot visits is
+  compacted; idle upkeep gives memory back only once cold work is done, with
+  a slab that is sparse while that work is in flight), `tests/cooldown.rs`
+  (one compaction and one prune per cooldown; partitions and buckets nothing
+  is in any more are given back), `tests/slots.rs` (every way a shard
+  compacts leaves each queue slot on its own Flow: queued at every priority,
+  scheduled and running), and `tests/differential.rs` with
+  `differential/{observe,ops}.rs`: a shard that compacts and a shard that
+  never does take the same random operations and must answer with equal
+  replies, WAL bytes, rows and counters, with `check_slot_indexes()` after
+  each round. `attr_index/tests/upkeep.rs`: idle upkeep prunes postings and
+  buckets without changing any `FLOW.STATS` or `FLOW.QUERY` answer.
+- `Catalog::prune_empty` now drops entries in place from the bucket lists
+  instead of rebuilding them from the hashed bucket map, so a leader's
+  `schedules()` and the fork's `group_keys` keep their order when it prunes
+  at idle (it was a per-process random order before).
