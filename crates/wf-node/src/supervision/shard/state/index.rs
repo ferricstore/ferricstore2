@@ -87,7 +87,7 @@ pub(super) fn queue_insert_in(
 
 /// Removes `(slot, slot_id)` from `queues[queue]` and decrements counters;
 /// empty inner maps stay allocated transiently to avoid alloc/free oscillation
-/// and are pruned on snapshot/export.
+/// and are pruned on snapshot/export, or by idle upkeep.
 pub(super) fn queue_remove_in(
     queues: &mut Map<QueueKey, Due>,
     counters: &mut QueueCounters<'_>,

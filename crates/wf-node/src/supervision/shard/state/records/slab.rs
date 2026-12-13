@@ -1,6 +1,7 @@
 //! Contiguous shard-local slab for hot Flow entries (ADR-025/026): avoids
 //! per-Flow `Box<Entry>` heap allocations and frees by reusing slots in LIFO
-//! order, and compacts holes on snapshot/export so bursts never leak memory.
+//! order, and compacts holes on snapshot/export, and while the shard idles
+//! (`ShardState::upkeep`), so bursts never leak memory.
 
 /// Slots a slab may reserve per live entry before it counts as sparse.
 const SPARSE_RATIO: usize = 4;
@@ -122,9 +123,10 @@ impl<T> Slab<T> {
     /// entry, with at least `floor` slots reserved. It reads the capacity, not
     /// `slots.len()`: [`Self::trim_trailing`] pops only vacant tail slots, so
     /// a slab can stay at 8x its live entries with `slots.len()` under 4x.
-    /// Past this [`Self::compact_with`] always runs (its own guard begins with
-    /// the same test) and its `shrink_to(2 * len)` is under half the old size,
-    /// which is what lets an allocator move the block and free the old one.
+    /// From a floor of 64 slots up, [`Self::compact_with`] then always runs
+    /// (its own guard is `capacity / 4 > len.max(16)`; upkeep's floor is
+    /// 4,096) and its `shrink_to(2 * len)` is under half the old size, which
+    /// is what lets an allocator move the block and free the old one.
     pub(super) fn is_sparse(&self, floor: usize) -> bool {
         let capacity = self.slots.capacity();
         capacity >= floor && capacity / SPARSE_RATIO > self.len

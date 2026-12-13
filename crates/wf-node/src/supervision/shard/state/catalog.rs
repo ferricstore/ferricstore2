@@ -122,7 +122,7 @@ pub(super) fn catalog_insert_in(
 
 /// Removes `(updated, sequence)` under `(type_id, state_id, part_id)`;
 /// empty inner maps stay transiently to avoid churn and are pruned on
-/// snapshot/export.
+/// snapshot/export, or by idle upkeep.
 pub(super) fn catalog_remove_in(
     catalog: &mut Catalog,
     bucket: (u32, u32, u32),

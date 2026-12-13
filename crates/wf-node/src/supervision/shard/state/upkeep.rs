@@ -76,8 +76,6 @@ impl ShardState {
         if !compact && !prune {
             return;
         }
-        // Empty at rest; made explicit before any slot moves.
-        self.claim_scratch.clear();
         if prune {
             self.prune_indexes();
             self.upkeep.index_len = self.index_len();
@@ -160,6 +158,9 @@ impl ShardState {
 
     /// Compacts the hot slab, moving each queue's slot id with its Flow.
     fn compact_slab(&mut self) {
+        // Holds slot ids only inside a claim and is empty at rest; made
+        // explicit before any slot moves.
+        self.claim_scratch.clear();
         let queues = &mut self.queues;
         self.records.compact(|_, new_slot, entry| {
             if let Some((queue, qslot)) = Self::queue_slot(entry)
