@@ -4,6 +4,8 @@
 //! needs a pattern of the user's taking it: one granting reads for a read,
 //! writes for a write. alice may read and write `p:*` and read `r:*`.
 
+use std::io::Write;
+
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 
 use super::super::compact_create::{Batch, INDEPENDENT, body};
@@ -127,6 +129,76 @@ fn text_and_pipelined_commands_are_checked_alike() -> TestResult {
         [bin("ok"), bin("noperm"), bin("noperm")],
         "each item on its own"
     );
+    Ok(())
+}
+
+/// Writes `frames` in one write, so the server reads them as one buffered
+/// burst and takes its coalesced dispatch, and returns each reply's status.
+fn burst(client: &mut Client, frames: &[(u16, Vec<u8>)]) -> TestResult<Vec<u16>> {
+    let mut out = Vec::new();
+    let mut ids = Vec::new();
+    for (opcode, body) in frames {
+        let id = client.next_id;
+        client.next_id += 1;
+        out.extend_from_slice(b"FSNP\x01\x00");
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        out.extend_from_slice(&opcode.to_be_bytes());
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(body.len())?.to_be_bytes());
+        out.extend_from_slice(body);
+        ids.push(id);
+    }
+    client.stream.write_all(&out)?;
+    let mut statuses = Vec::new();
+    for id in ids {
+        let frame = client.receive()?;
+        assert_eq!(frame.request_id, id);
+        let (status, value) = reply(&frame.body)?;
+        if status == STATUS_NOPERM {
+            assert_eq!(message(&value)?, bin(KEYS));
+        }
+        statuses.push(status);
+    }
+    Ok(statuses)
+}
+
+/// Back-to-back Flow frames in one read are dispatched together; each is
+/// still checked on its own, so one outside the user's keys is refused
+/// without refusing or letting through its neighbours.
+#[test]
+fn frames_read_in_one_burst_are_checked_one_by_one() -> TestResult {
+    let (_running, mut client) = scoped()?;
+    let typed_body = |entries: &[(&str, Typed)]| encode(&map(entries));
+    let creates = [
+        (CREATE, typed_body(&create("b1", Some("p:1")))?),
+        (CREATE, typed_body(&create("b2", Some("q:1")))?),
+        (CREATE, typed_body(&create("b3", Some("p:2")))?),
+        (CREATE, typed_body(&create("b4", None))?),
+    ];
+    assert_eq!(
+        burst(&mut client, &creates)?,
+        [0, STATUS_NOPERM, 0, STATUS_NOPERM]
+    );
+    let get = |id: &str, partition: &str| {
+        typed_body(&[("id", bin(id)), ("partition_key", bin(partition))])
+    };
+    let gets = [
+        (GET, get("b1", "p:1")?),
+        (GET, get("b2", "q:1")?),
+        (GET, get("r1", "r:1")?),
+        (GET, typed_body(&[("id", bin("p:b5"))])?),
+    ];
+    assert_eq!(
+        burst(&mut client, &gets)?,
+        [0, STATUS_NOPERM, 0, STATUS_NOPERM]
+    );
+    // A write under a read-only pattern, between allowed writes.
+    let mixed = [
+        (CREATE, typed_body(&create("b6", Some("p:3")))?),
+        (CREATE, typed_body(&create("b7", Some("r:1")))?),
+        (CREATE, typed_body(&create("b8", Some("p:4")))?),
+    ];
+    assert_eq!(burst(&mut client, &mixed)?, [0, STATUS_NOPERM, 0]);
     Ok(())
 }
 
