@@ -97,8 +97,17 @@ fn a_node_that_is_not_replicated_has_no_log_window_and_the_defaults_are_set() ->
     assert_eq!(node.log_memory_bytes(), None);
     let defaults = QueueNodeConfig::default();
     assert_eq!(defaults.leader_log_window, WINDOW_BYTES);
-    assert_eq!(defaults.follower_log_window, 8 * 1024 * 1024);
     Ok(())
+}
+
+/// No bench has picked a smaller follower window yet (ADR-024), so a follower
+/// keeps what a leader keeps and a node's memory is what it was before the
+/// two windows existed. A measured follow-up changes this pin with the value.
+#[test]
+fn until_a_bench_picks_one_a_follower_keeps_the_window_a_leader_keeps() {
+    let defaults = QueueNodeConfig::default();
+    assert_eq!(defaults.follower_log_window, WINDOW_BYTES);
+    assert_eq!(defaults.follower_log_window, defaults.leader_log_window);
 }
 
 fn push_span(slab: &mut Vec<u8>, bytes: &[u8]) -> ByteSpan {

@@ -63,8 +63,12 @@ const SCHEDULE_POLL: Duration = Duration::from_secs(1);
 const KEPT_MEMORY_BYTES: u64 = 16 * 1024;
 /// Bytes of entry bytes a replicated member's log keeps in memory while it
 /// follows (ADR-024): a follower applies what it received, so the entries
-/// it holds are rarely read again; a leader keeps the log's own window.
-const FOLLOWER_LOG_WINDOW: usize = 8 * 1024 * 1024;
+/// it holds are rarely read again, and a smaller window than the leader's
+/// would save its memory. No bench has measured what that costs a follower
+/// that falls behind, so it keeps the leader's window (the log's own) and a
+/// node's memory is what it was before the two windows existed; a measured
+/// follow-up sets the smaller value (64, 16, 8 or 2 MiB are the candidates).
+const FOLLOWER_LOG_WINDOW: usize = WINDOW_BYTES;
 /// How long a value above 64 KiB stays in memory before it goes to disk:
 /// a Flow done by then never writes it twice (ADR-029).
 const VALUE_DISK_AFTER: Duration = Duration::from_secs(2);

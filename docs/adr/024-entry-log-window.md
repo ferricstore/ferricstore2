@@ -91,25 +91,29 @@ Solo decision, no independent review claimed. The design came from a
 read-only analyst and critic pass over v0.2.7 (a36f4b7a).
 
 **Policy.** A replicated member's log keeps a window by its role.
-`QueueNodeConfig::leader_log_window` (default `WINDOW_BYTES`, 64 MiB) and
-`follower_log_window` (default `FOLLOWER_LOG_WINDOW`, 8 MiB, one named
-constant in `composition.rs`) set them; a node that is not replicated
-ignores both, and there is no command-line or environment setting (a
-member's windows are fixed when its node is built). A member opens at the
-follower window. When its blank entry commits and its shards serve, the
-promotion grows the window to the leader's before the role flips to leader,
-so no round it logs as leader is dropped first; a demotion shrinks it to the
-follower's after the shards went quiet. The leader window is raised to the
-follower's when set below it, so a promotion never drops bytes. A mutex
-orders the two changes, so a demotion still dropping bytes never shrinks the
-log of a member promoted again meanwhile. `EntryLog::set_window` stores the
-window and drops the bytes of the oldest entries whose batch was written,
-4,096 entries per hold of the log's lock (a full 64 MiB window of small
-entries is hundreds of thousands, which in one hold would stall the new
-leader's appends and every reader); growing is O(1) and reads nothing back.
-Reads return the same entries whatever the window: a randomized differential
-of appends, truncations, purges, window changes and reopens against a model
-that knows no window checks it. Nothing on disk or on the wire changes.
+`QueueNodeConfig::leader_log_window` and `follower_log_window` set them,
+both defaulting to `WINDOW_BYTES` (64 MiB; the follower's through one named
+constant, `FOLLOWER_LOG_WINDOW` in `composition.rs`): no bench has measured
+a smaller follower window, so the machinery ships with both windows equal,
+and a node keeps the memory it kept before the two windows existed. A node
+that is not replicated ignores both, and there is no command-line or
+environment setting (a member's windows are fixed when its node is built). A
+member opens at the follower window. When its blank entry commits and its
+shards serve, the promotion grows the window to the leader's before the role
+flips to leader, so no round it logs as leader is dropped first; a demotion
+shrinks it to the follower's once the member no longer serves as leader (the
+shards are told to go quiet, and the shrink does not wait for them). The leader window
+is raised to the follower's when set below it, so a promotion never drops
+bytes. A mutex orders the two changes, so a demotion still dropping bytes
+never shrinks the log of a member promoted again meanwhile.
+`EntryLog::set_window` stores the window and drops the bytes of the oldest
+entries whose batch was written, 4,096 entries per hold of the log's lock (a
+full 64 MiB window of small entries is hundreds of thousands, which in one
+hold would stall the new leader's appends and every reader); growing is O(1)
+and reads nothing back. Reads return the same entries whatever the window: a
+randomized differential of appends, truncations, purges, window changes and
+reopens against a model that knows no window checks it. Nothing on disk or
+on the wire changes.
 
 **Why it is safe for a follower that becomes leader.** Eviction drops bytes,
 not entries: a segment is removed only past the oldest kept entry, so an
@@ -120,23 +124,49 @@ tests (`replica_trim`) run both paths with a follower window of one byte,
 and the consensus tests run OpenRaft's storage suite, a leader loss with a
 restart and the seeded lossy runs with every entry evicted.
 
-**Cost.** A follower more than a window behind its append tail applies
-cold: each block is a file open and a read, its CRC and a decode, and the
-entry is copied again on decode. That happens while a snapshot pauses the
-shards, on a GC or disk stall, or on the slow third member of a saturated
-group. The cost is follower CPU, not durability. A frame received from the
-leader (up to 16 MiB) stays alive while any of its entries is in memory, so
-the saving is below 64 MiB minus the window when frames are large; the
-window should not go below the typical frame. An entry above the window
-(entries go up to 32 MiB) is applied cold every time. Opening still reads
-every record and the member's recovery then reads what lies beyond the
-window again, so the restart peak is unchanged.
+**Cost.** With a follower window below the leader's, a follower more than a
+window behind its append tail applies cold: each block is a file open and a
+read, its CRC and a decode, and the entry is copied again on decode. That
+happens while a snapshot pauses the shards, on a GC or disk stall, or on the
+slow third member of a saturated group. The cost is follower CPU, not
+durability. A frame received from the leader (up to 16 MiB) stays alive
+while any of its entries is in memory, so the saving is below 64 MiB minus
+the window when frames are large; the window should not go below the typical
+frame. An entry above the window (entries go up to 32 MiB) is applied cold
+every time. Opening still reads every record and the member's recovery then
+reads what lies beyond the window again, so the restart peak is unchanged.
 
-**Measured.** Not yet: this wave ran no benchmark, and the 8 MiB default is
-provisional. The bench decides the default with variants that differ only in
-`FOLLOWER_LOG_WINDOW` (64, 16, 8 and 2 MiB), a uniform arm with the leader
-window also at the follower's, a two-lagging-members arm (the block cache
-holds one block behind one lock, so two members reading different places
-could thrash it) and a big-payload arm. If the uniform arm shows no
-regression in failover or in catching a lagging member up, the role hooks and
-the second window are not needed and one window is the simpler product.
+**Measured.** The default stays at 64 MiB because no variant showed a gain
+that stands out from the run-to-run spread. Interleaved release builds on
+one quiet Mac (16 shards, three members in one process group, 0 errors),
+differing only in `FOLLOWER_LOG_WINDOW` (a 64 MiB control that runs the new
+code, 16, 8 and 2 MiB) and in a uniform arm (both windows 8 MiB). Physical
+footprint is the figure: macOS `ps` RSS keeps pages the allocator freed.
+
+| Scenario (runs) | Arm | Followers' footprint | Leader footprint | Throughput | CPU |
+|---|---|---:|---:|---:|---:|
+| `rep3_saturated_cc` (3) | base | 878 MB | 387 MB | | |
+| | 64 (control) | 903 MB | | | |
+| | 16 | 771 MB (-12%) | | | |
+| | 8 | 843 MB (-4%) | | | |
+| | 2 | 802 MB (-9%) | | | |
+| | uniform 8 | 798 MB (-9%) | 294 MB (-24%) | | |
+| `rep3_saturated_cc` (6) | 16 vs base | 847 -> 830 MB (-1.9%) | +5% | +2.3% | +7.5% |
+| | 8 vs base | +2.3% | | -1.2% | +10% |
+| `w12d_rep3_backlog`, 1M queued Flows (3) | 16 vs base | 1,971 -> 1,950 MB (-1.1%) | +3.0% | -2.3% | +2.3% |
+| | uniform 8 vs base | 1,971 -> 1,890 MB (-4.1%) | 960 -> 942 MB (-1.9%) | -2.2% | -2.3% |
+
+The 64 MiB control differs from base by +3% in the first set, which is the
+spread of this measurement: CPU about 10%, throughput 8-15%, footprint
+3-5%. Every follower-window result is inside it. The bound explains why:
+the window caps what a member keeps, and even at 1M Flows each member's
+group log is 141 MB (283 MB on the two followers), so a 16 MiB window can
+free at most 48 MiB a follower, about 5% of the followers' footprint. The
+record state, not the entry log, is what grows with the backlog.
+`rep3_snapshot_under_load` showed no stall, throughput or p99 cost in any
+arm. The uniform arm's leader saving (-24% in the first set, -1.9% in the
+second) is not reproduced, and no bench exercises a failover or a lagging
+member behind a small leader window, so it is not proposed. The role
+hooks and the second window ship as machinery with equal windows; a change
+of `FOLLOWER_LOG_WINDOW` needs a bench in which the log is far larger than
+the window (a long lag or a slow member) and a failover with a lagging member.
