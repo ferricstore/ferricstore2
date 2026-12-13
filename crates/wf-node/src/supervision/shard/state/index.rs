@@ -316,41 +316,6 @@ impl ShardState {
             );
         }
     }
-
-    /// Drops empty inner maps left by transient queue drains, compacts the
-    /// hot entry slab and updates any relocated queue [`SlotId`]s, shrinks
-    /// scratch buffers, and gives back numbers of partitions no Flow is in any
-    /// more: every Flow, hot or on disk, is in the catalog under its
-    /// partition's number.
-    pub(super) fn prune_empty_indexes(&mut self) {
-        self.queues.retain(|_, due| !due.is_empty());
-        self.catalog.prune_empty();
-        self.attr_index.prune_empty();
-        self.leased_by_bucket.retain(|_, count| *count > 0);
-        let queues = &mut self.queues;
-        self.records.compact(|_, new_slot, entry| {
-            if let Some((queue, qslot)) = Self::queue_slot(entry)
-                && let Some(due) = queues.get_mut(&queue)
-            {
-                let _ = due.replace(&qslot, new_slot);
-            }
-        });
-        if self.claim_scratch.capacity() > 64 {
-            self.claim_scratch.clear();
-            self.claim_scratch.shrink_to_fit();
-        }
-        if self.token_scratch.capacity() > 128 {
-            self.token_scratch.clear();
-            self.token_scratch.shrink_to_fit();
-        }
-        self.cold.reader.borrow_mut().clear_scratch();
-        self.partitions.keep_only(
-            self.catalog
-                .keys()
-                .map(|&(_, _, part)| part)
-                .chain(self.freed.active_part_ids()),
-        );
-    }
 }
 
 #[cfg(test)]

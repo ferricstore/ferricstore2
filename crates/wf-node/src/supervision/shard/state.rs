@@ -43,6 +43,7 @@ mod signal;
 mod steps;
 mod store;
 mod timeout;
+mod upkeep;
 mod users;
 mod value;
 
@@ -175,6 +176,8 @@ pub(crate) struct ShardState {
     claim_scratch: Vec<claim::Candidate>,
     /// Reusable lease-token formatting buffer for packed claims.
     token_scratch: Vec<u8>,
+    /// What idle upkeep remembers: when it last compacted and pruned.
+    upkeep: upkeep::Upkeep,
 }
 
 fn valid_id(id: &[u8]) -> Result<(), ServiceError> {
@@ -227,6 +230,7 @@ impl ShardState {
             cold: cold::Cold::new(cold),
             claim_scratch: Vec::new(),
             token_scratch: Vec::new(),
+            upkeep: upkeep::Upkeep::default(),
         }
     }
 

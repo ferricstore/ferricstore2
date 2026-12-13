@@ -126,6 +126,23 @@ fn notify_waiters(links: &Links, state: &mut ShardState, log: &RoundLog) {
     state.clear_freed_entries();
 }
 
+/// What a shard does when a round brings nothing: settles its cold work,
+/// steps the attribute-index rebuild and, once no cold work is pending, lets
+/// [`ShardState::upkeep`] give memory back. Only here, never after a round
+/// with requests, so the pause an upkeep can take never stands in front of a
+/// queued request and the busy path pays nothing for it.
+pub(super) fn idle(state: &mut ShardState, now: u64) {
+    if state.needs_cool() {
+        state.cool();
+    }
+    if state.needs_attr_rebuild() {
+        state.step_attr_rebuild();
+    }
+    if !state.needs_cool() {
+        state.upkeep(now);
+    }
+}
+
 /// The shard thread's loop; returns when the router drops its sender.
 pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links) {
     inbox.bind_current_thread();
@@ -162,12 +179,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
             log.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
         }
         if round.is_empty() && log.is_empty() && !state.has_credit_releases() {
-            if state.needs_cool() {
-                state.cool();
-            }
-            if state.needs_attr_rebuild() {
-                state.step_attr_rebuild();
-            }
+            idle(&mut state, now);
             continue;
         }
         let mut all_reads_only = log.is_empty();

@@ -3,8 +3,6 @@
 //! order, and compacts holes on snapshot/export so bursts never leak memory.
 
 /// Slots a slab may reserve per live entry before it counts as sparse.
-// Wired into the shard's upkeep by the next commit.
-#[cfg(test)]
 const SPARSE_RATIO: usize = 4;
 
 /// Index of a hot Flow inside its shard's [`Slab`].
@@ -127,8 +125,6 @@ impl<T> Slab<T> {
     /// Past this [`Self::compact_with`] always runs (its own guard begins with
     /// the same test) and its `shrink_to(2 * len)` is under half the old size,
     /// which is what lets an allocator move the block and free the old one.
-    // Wired into the shard's upkeep by the next commit.
-    #[cfg(test)]
     pub(super) fn is_sparse(&self, floor: usize) -> bool {
         let capacity = self.slots.capacity();
         capacity >= floor && capacity / SPARSE_RATIO > self.len

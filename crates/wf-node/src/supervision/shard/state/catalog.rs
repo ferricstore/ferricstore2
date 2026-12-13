@@ -76,6 +76,11 @@ impl Catalog {
         }
     }
 
+    /// The buckets held, empty ones included until the next pruning.
+    pub(super) fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
     pub(super) fn prune_empty(&mut self) {
         self.buckets.retain(|_, members| !members.is_empty());
         self.by_part.clear();

@@ -6,6 +6,7 @@ mod differential;
 mod discovery;
 mod plan;
 mod restart;
+mod upkeep;
 
 use std::cell::RefCell;
 use std::sync::Arc;
