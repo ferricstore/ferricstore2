@@ -29,7 +29,7 @@ use super::super::catalog::catalog_insert_in;
 use super::super::cold::names::is_terminal_id;
 use super::super::events::History;
 use super::super::index::{QueueCounters, queue_insert_in};
-use super::super::{Entry, Key, ShardState, flow_key, valid_id};
+use super::super::{Entry, Key, KeyHash, ShardState, flow_key, flow_key_hashed, valid_id};
 
 /// Inputs for [`ShardState::apply_create_direct`].
 pub(in super::super) struct CreateArgs<'a> {
@@ -79,6 +79,33 @@ impl ShardState {
         args: CreateArgs<'_>,
         log: Option<&mut RoundLog>,
     ) -> Result<Key, ServiceError> {
+        self.create_direct_with(args, flow_key, log)
+    }
+
+    /// [`Self::create_direct_keyed`] for a caller that looked the Flow up and
+    /// has the key's hash ([`ShardState::absent_key_hash`]): the stored key is
+    /// built with it, so the bytes are hashed once.
+    pub(in super::super) fn create_direct_hashed(
+        &mut self,
+        args: CreateArgs<'_>,
+        hash: KeyHash,
+        log: Option<&mut RoundLog>,
+    ) -> Result<Key, ServiceError> {
+        self.create_direct_with(
+            args,
+            |partition, id| flow_key_hashed(partition, id, hash),
+            log,
+        )
+    }
+
+    /// The create, storing the Flow under the key `key_of` builds from its
+    /// partition and id (two instances, so neither pays for the other's way).
+    fn create_direct_with(
+        &mut self,
+        args: CreateArgs<'_>,
+        key_of: impl FnOnce(Partition, Vec<u8>) -> Key,
+        log: Option<&mut RoundLog>,
+    ) -> Result<Key, ServiceError> {
         valid_id(&args.id)?;
         let record_id = RecordId::new(args.id.clone()).map_err(|_| ServiceError::InvalidId)?;
         let record = workflow::create_direct(
@@ -93,7 +120,7 @@ impl ShardState {
             },
         )
         .map_err(ServiceError::Domain)?;
-        let key = flow_key(args.partition, args.id);
+        let key = key_of(args.partition, args.id);
         if self.records.has_stub_key(&key) {
             self.warm(&key)?;
             return Err(ServiceError::Domain(DomainError::AlreadyExists));

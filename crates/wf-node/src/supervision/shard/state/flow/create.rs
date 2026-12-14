@@ -19,7 +19,7 @@ use super::super::super::command::RoundLog;
 use super::super::super::image;
 use super::super::key::KeyRef;
 use super::super::store::CreateArgs;
-use super::super::{Entry, Key, ShardState, flow_key};
+use super::super::{Entry, Key, KeyHash, ShardState, flow_key};
 use super::{Executed, ok};
 
 pub(in super::super) fn is_plain_create(create: &CreateFlow) -> bool {
@@ -39,6 +39,18 @@ pub(in super::super) fn is_plain_create(create: &CreateFlow) -> bool {
 }
 
 impl ShardState {
+    /// The hash of `(partition, id)` when no Flow of that key is stored: what
+    /// a create that takes a direct path carries from this check to the key
+    /// it stores, so the key's bytes are hashed once.
+    pub(in super::super) fn absent_key_hash(
+        &self,
+        partition: &Partition,
+        id: &[u8],
+    ) -> Option<KeyHash> {
+        let lookup = KeyRef::new(partition, id);
+        (!self.records.contains_key(&lookup)).then(|| lookup.hash())
+    }
+
     /// Plain default `FLOW.CREATE` takes the single-lookup in-place create path
     /// and logs a compact raw `CREATE` WAL record instead of boxing `FlowMeta`
     /// and encoding a full `Logged::Put` after-image.
@@ -49,12 +61,10 @@ impl ShardState {
         partition: Partition,
         log: &mut RoundLog,
     ) -> Result<Term, ServiceError> {
-        let plain = is_plain_create(&create)
+        if is_plain_create(&create)
             && !self.policies.contains_key(&create.flow_type)
-            && !self
-                .records
-                .contains_key(&KeyRef::new(&partition, &create.id));
-        if plain {
+            && let Some(hash) = self.absent_key_hash(&partition, &create.id)
+        {
             let now = create.now_ms.unwrap_or(wall);
             let args = CreateArgs {
                 now,
@@ -66,7 +76,7 @@ impl ShardState {
                 payload: create.payload,
                 priority: create.priority,
             };
-            self.apply_create_direct(args, Some(log))?;
+            self.create_direct_hashed(args, hash, Some(log))?;
             return Ok(ok());
         }
         let (result, change) = self.execute(

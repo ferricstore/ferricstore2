@@ -19,8 +19,7 @@ use super::super::cold::names::STATE_RUNNING;
 use super::super::events::History;
 use super::super::flow::Executed;
 use super::super::index::{QueueCounters, queue_insert_in};
-use super::super::key::KeyRef;
-use super::super::{Entry, Key, ShardState, flow_key};
+use super::super::{Entry, Key, ShardState, flow_key, flow_key_hashed};
 
 /// Inputs for [`ShardState::apply_start_and_claim_direct`].
 pub(in super::super) struct StartAndClaimArgs<'a> {
@@ -92,14 +91,12 @@ impl ShardState {
         partition: Partition,
         log: &mut RoundLog,
     ) -> Result<Term, ServiceError> {
-        let plain = is_plain_start(&start.create)
+        if is_plain_start(&start.create)
             && !self.policies.contains_key(&start.create.flow_type)
-            && !self
-                .records
-                .contains_key(&KeyRef::new(&partition, &start.create.id));
-        if plain {
+            && let Some(hash) = self.absent_key_hash(&partition, &start.create.id)
+        {
             let now = start.create.now_ms.unwrap_or(wall);
-            let key = flow_key(partition, start.create.id);
+            let key = flow_key_hashed(partition, start.create.id, hash);
             let fields = StartDirectFields {
                 now,
                 flow_type: &start.create.flow_type,

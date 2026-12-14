@@ -11,7 +11,6 @@ use wf_application::commands::queue::{Partition, ServiceError};
 use super::super::command::{Logged, RoundLog};
 use super::batch::{Unit, units};
 use super::flow::is_plain_create;
-use super::key::KeyRef;
 use super::store::CreateArgs;
 use super::{BatchReplies, Key, ShardState, flow_key};
 
@@ -134,9 +133,7 @@ impl ShardState {
         if allow_direct
             && is_plain_create(&create)
             && !self.policies.contains_key(&create.flow_type)
-            && !self
-                .records
-                .contains_key(&KeyRef::new(&partition, &create.id))
+            && let Some(hash) = self.absent_key_hash(&partition, &create.id)
         {
             let now = create.now_ms.unwrap_or(wall);
             let args = CreateArgs {
@@ -149,7 +146,7 @@ impl ShardState {
                 payload: create.payload,
                 priority: create.priority,
             };
-            return match self.create_direct_keyed(args, Some(log)) {
+            return match self.create_direct_hashed(args, hash, Some(log)) {
                 Ok(key) => (Ok(Term::text("OK")), Some(key)),
                 Err(error) => (Err(error), None),
             };

@@ -25,16 +25,29 @@ static KEY_HASHER: OnceLock<foldhash::fast::RandomState> = OnceLock::new();
 pub(crate) fn hash_key_parts(partition: &Partition, id: &[u8]) -> u64 {
     #[cfg(test)]
     hash_calls::bump();
+    seeded_hash(partition, id)
+}
+
+#[inline]
+fn seeded_hash(partition: &Partition, id: &[u8]) -> u64 {
     KEY_HASHER
         .get_or_init(foldhash::fast::RandomState::default)
         .hash_one((partition, id))
 }
+
+/// The hash of a Flow's partition and id, as [`KeyRef`] computed it. A caller
+/// that looked the Flow up and then stores it builds the stored [`Key`] with
+/// [`flow_key_hashed`] instead of hashing the same bytes again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyHash(u64);
 
 /// Test seam: how many Flow keys were hashed on this thread, so a test can
 /// hold a path to one hash of the key per Flow it touches.
 #[cfg(test)]
 pub(crate) mod hash_calls {
     use std::cell::Cell;
+
+    use super::{KeyHash, Partition, seeded_hash};
 
     thread_local! {
         static CALLS: Cell<usize> = const { Cell::new(0) };
@@ -47,6 +60,16 @@ pub(crate) mod hash_calls {
     /// The hashes since the last call on this thread, and back to none.
     pub(crate) fn take() -> usize {
         CALLS.with(|calls| calls.replace(0))
+    }
+
+    /// Checks that `hash` is the hash of these bytes: a hash handed on for
+    /// another key would store the Flow where no lookup of it looks.
+    pub(super) fn assert_hash_of(hash: KeyHash, partition: &Partition, id: &[u8]) {
+        assert_eq!(
+            hash.0,
+            seeded_hash(partition, id),
+            "the hash of another key"
+        );
     }
 }
 
@@ -132,6 +155,14 @@ impl<'a> KeyRef<'a> {
             id,
             hash: hash_key_parts(partition, id),
         }
+    }
+}
+
+impl KeyRef<'_> {
+    /// The hash this lookup carries.
+    #[inline]
+    pub(crate) const fn hash(&self) -> KeyHash {
+        KeyHash(self.hash)
     }
 }
 
@@ -236,6 +267,17 @@ impl Key {
     pub(crate) fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+}
+
+/// The key of the Flow `id` in `partition` with the hash a [`KeyRef`] of the
+/// same bytes already computed (checked in tests).
+pub(crate) fn flow_key_hashed(partition: Partition, id: Vec<u8>, hash: KeyHash) -> Key {
+    #[cfg(test)]
+    hash_calls::assert_hash_of(hash, &partition, &id);
+    Key(Arc::new(KeyInner {
+        hash: hash.0,
+        parts: (partition, id),
+    }))
 }
 
 /// The key of the Flow `id` in `partition`, precomputing its seeded hash once.

@@ -54,7 +54,7 @@ pub(crate) use capture::Captured;
 pub(crate) use claim::Peeked;
 pub(crate) use create_many::CreateItems;
 pub(crate) use export::Exported;
-pub(crate) use key::{Key, Map, Parts, flow_key};
+pub(crate) use key::{Key, KeyHash, Map, Parts, flow_key, flow_key_hashed};
 pub(crate) use mutate::PackedMutationSpec;
 pub(crate) use policy::{PolicyCommand, PolicyReply};
 pub(crate) use schedule::{ScheduleOp, ScheduleReply};
