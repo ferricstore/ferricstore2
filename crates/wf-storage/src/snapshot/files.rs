@@ -164,18 +164,29 @@ impl SnapshotFiles {
     /// the directory could not be synced after the rename: the snapshot is
     /// in place and may or may not survive a crash.
     pub fn write(&self, id: u64, parts: &[&[u8]]) -> Result<(), SnapshotError> {
+        let temp = self.path(id, TEMP_SUFFIX);
+        if let Err(error) = self.place(id, &temp, parts) {
+            // Every attempt has an id of its own: a temp file left here is a
+            // full snapshot on disk until the next open removes it.
+            drop(fs::remove_file(&temp));
+            return Err(error);
+        }
+        sync_directory(&self.directory).map_err(|_| SnapshotError::Unsynced)
+    }
+
+    /// Writes the body to `temp`, syncs it and renames it to snapshot `id`.
+    fn place(&self, id: u64, temp: &Path, parts: &[&[u8]]) -> Result<(), SnapshotError> {
         let length: usize = parts.iter().map(|part| part.len()).sum();
         let length = u64::try_from(length).map_err(|_| SnapshotError::Unavailable)?;
         let mut header = MAGIC.to_vec();
         header.extend_from_slice(&id.to_be_bytes());
         header.extend_from_slice(&length.to_be_bytes());
         let mut hasher = Sha256::new();
-        let temp = self.path(id, TEMP_SUFFIX);
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&temp)
+            .open(temp)
             .map_err(unavailable)?;
         for part in std::iter::once(header.as_slice()).chain(parts.iter().copied()) {
             hasher.update(part);
@@ -184,8 +195,7 @@ impl SnapshotFiles {
         file.write_all(&hasher.finalize()).map_err(unavailable)?;
         file.sync_all().map_err(unavailable)?;
         drop(file);
-        fs::rename(&temp, self.path(id, SUFFIX)).map_err(unavailable)?;
-        sync_directory(&self.directory).map_err(|_| SnapshotError::Unsynced)
+        fs::rename(temp, self.path(id, SUFFIX)).map_err(unavailable)
     }
 
     /// The newest snapshot's id and body, if any. The directory is synced
