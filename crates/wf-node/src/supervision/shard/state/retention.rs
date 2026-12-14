@@ -76,7 +76,7 @@ impl ShardState {
             .expiries
             .range(..=(now, u64::MAX))
             .take(max)
-            .map(|(_, key)| ((**key).clone(), key.cached_hash()))
+            .map(|(_, key)| (key.to_parts(), key.cached_hash()))
             .unzip();
         if keys.is_empty() {
             return None;

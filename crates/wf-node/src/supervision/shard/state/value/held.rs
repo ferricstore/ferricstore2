@@ -83,7 +83,7 @@ impl ShardState {
             let Some(owner) = owner(reference) else {
                 continue;
             };
-            if owner.0 == tag && owner.1 == key.1 {
+            if owner.0 == tag && owner.1 == *key.1 {
                 continue;
             }
             let held = self.held.by_flow.entry(key.clone()).or_default();

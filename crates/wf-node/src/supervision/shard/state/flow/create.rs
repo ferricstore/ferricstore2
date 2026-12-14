@@ -227,7 +227,7 @@ impl ShardState {
             .unwrap_or_else(|| create.id.clone());
         let identity = record.workflow_type() == create.flow_type.as_slice()
             && meta.parent_flow_id == create.parent_flow_id
-            && meta.root_flow_id.clone().unwrap_or_else(|| key.1.clone()) == root
+            && meta.root_flow_id.clone().unwrap_or_else(|| key.1.to_vec()) == root
             && meta.correlation_id == create.correlation_id;
         let payload = self.same_value(record.payload(), create.payload.as_deref());
         let matches = if record.version() > 1 {

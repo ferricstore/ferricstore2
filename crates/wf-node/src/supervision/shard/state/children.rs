@@ -102,7 +102,7 @@ impl ShardState {
         };
         Some(ChildEvent {
             parent: flow_key(parent_partition, parent_id),
-            child: key.1.clone(),
+            child: key.1.to_vec(),
             status: record.state().to_vec(),
             refs: (
                 reference('r', record.result().is_some(), meta.result_version),

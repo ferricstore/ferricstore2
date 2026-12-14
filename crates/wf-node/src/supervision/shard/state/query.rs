@@ -89,7 +89,7 @@ impl ShardState {
     /// Borrows in-RAM query fields from a cold [`Stub`] and its [`Key`].
     pub(super) fn stub_row<'a>(&'a self, key: &'a Key, stub: &Stub) -> Option<StubRow<'a>> {
         Some(StubRow {
-            id: key.1.as_slice(),
+            id: &key.1,
             partition_key: key.0.name(),
             flow_type: self.names.name(stub.flow_type)?.as_ref(),
             state: self.names.name(stub.state)?.as_ref(),

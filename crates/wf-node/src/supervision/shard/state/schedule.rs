@@ -119,7 +119,7 @@ impl ShardState {
         if let Some(Term::Bin(schedule)) =
             meta.and_then(|meta| meta.attributes.get(SCHEDULE_ATTRIBUTE))
         {
-            self.schedule_wakes.push((schedule.clone(), key.1.clone()));
+            self.schedule_wakes.push((schedule.clone(), key.1.to_vec()));
         }
     }
 
@@ -220,7 +220,7 @@ impl ShardState {
                 data
             }
             None => WorkflowRecordData {
-                id: RecordId::new(key.1.clone()).map_err(|_| ServiceError::InvalidId)?,
+                id: RecordId::new(key.1.to_vec()).map_err(|_| ServiceError::InvalidId)?,
                 workflow_type: SCHEDULE_TYPE.as_bytes().to_vec(),
                 state: b"active".to_vec(),
                 version: 0,

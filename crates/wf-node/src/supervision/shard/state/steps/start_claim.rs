@@ -214,7 +214,7 @@ impl ShardState {
             Logged::Delta(DeltaLogged::StartAndClaim {
                 now,
                 partition: key.0.clone(),
-                id: key.1.clone(),
+                id: key.1.to_vec(),
                 flow_type: create.flow_type,
                 state: create.state,
                 worker,
@@ -239,7 +239,7 @@ impl ShardState {
         payload: Option<Vec<u8>>,
         log: Option<&mut RoundLog>,
     ) -> Result<(), ServiceError> {
-        let record_id = RecordId::new(key.1.clone()).map_err(|_| ServiceError::InvalidId)?;
+        let record_id = RecordId::new(key.1.to_vec()).map_err(|_| ServiceError::InvalidId)?;
         let record = workflow::start_and_claim_direct(DirectStartAndClaim {
             id: record_id,
             now: TimestampMillis::new(fields.now),

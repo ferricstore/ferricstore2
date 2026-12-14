@@ -237,7 +237,7 @@ impl ShardState {
                     version: record.version(),
                     attempts: record.attempts(),
                     updated_at_ms: record.updated_at().get(),
-                    id: key.1.clone(),
+                    id: key.1.to_vec(),
                 })
             })
             .collect()
@@ -263,8 +263,8 @@ impl ShardState {
                 outcome
             });
             match outcome {
-                Ok(_) => cancelled.push(key.1.clone()),
-                Err(error) => failed.push((key.1.clone(), error.to_string())),
+                Ok(_) => cancelled.push(key.1.to_vec()),
+                Err(error) => failed.push((key.1.to_vec(), error.to_string())),
             }
         }
         let logged = (!logged.is_empty()).then_some(Logged::Group(logged));
@@ -284,7 +284,7 @@ impl ShardState {
             return Found::Terminal;
         }
         let mut fields = vec![
-            ("id", Term::Bin(key.1.clone())),
+            ("id", Term::Bin(key.1.to_vec())),
             ("partition_key", Term::Bin(cancel.group.partition.clone())),
             ("reason", Term::Bin(cancel.reason.clone())),
             ("fencing_token", Term::int(record.fence().get())),

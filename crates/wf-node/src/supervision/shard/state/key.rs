@@ -16,6 +16,10 @@ pub(crate) type Map<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
 /// [`Key`] by it without allocating one.
 pub(crate) type Parts = (Partition, Vec<u8>);
 
+/// What a [`Key`] holds: the partition and the id, which is exactly as long
+/// as it is, so a Key's block stays in mimalloc's 64-byte class.
+pub(crate) type KeyParts = (Partition, Box<[u8]>);
+
 /// Process-wide randomly seeded foldhash state (ADR-015) used once when a
 /// [`Key`] or [`KeyRef`] is created so repeated table lookups and rehashes
 /// reuse the cached 64-bit hash with zero byte hashing.
@@ -204,10 +208,22 @@ impl KeyLookup for Parts {
     }
 }
 
+impl KeyLookup for KeyParts {
+    #[inline]
+    fn key_parts(&self) -> (&Partition, &[u8]) {
+        (&self.0, &self.1)
+    }
+
+    #[inline]
+    fn key_hash(&self) -> u64 {
+        hash_key_parts(&self.0, &self.1)
+    }
+}
+
 #[derive(Debug)]
 struct KeyInner {
     hash: u64,
-    parts: Parts,
+    parts: KeyParts,
 }
 
 /// A Flow's partition and id, shared by the records table and every index
@@ -217,6 +233,11 @@ struct KeyInner {
 pub(crate) struct Key(Arc<KeyInner>);
 
 impl Key {
+    /// The partition and id as the owned pair a command or a lookup carries.
+    pub(crate) fn to_parts(&self) -> Parts {
+        (self.0.parts.0.clone(), self.0.parts.1.to_vec())
+    }
+
     /// The hash computed when this key was built.
     #[inline]
     pub(crate) fn cached_hash(&self) -> KeyHash {
@@ -225,10 +246,10 @@ impl Key {
 }
 
 impl Deref for Key {
-    type Target = Parts;
+    type Target = KeyParts;
 
     #[inline]
-    fn deref(&self) -> &Parts {
+    fn deref(&self) -> &KeyParts {
         &self.0.parts
     }
 }
@@ -267,7 +288,7 @@ impl Hash for Key {
 impl KeyLookup for Key {
     #[inline]
     fn key_parts(&self) -> (&Partition, &[u8]) {
-        (&self.0.parts.0, self.0.parts.1.as_slice())
+        (&self.0.parts.0, &self.0.parts.1)
     }
 
     #[inline]
@@ -304,7 +325,7 @@ pub(crate) fn flow_key_hashed(partition: Partition, id: Vec<u8>, hash: KeyHash) 
     hash_calls::assert_hash_of(hash, &partition, &id);
     Key(Arc::new(KeyInner {
         hash: hash.0,
-        parts: (partition, id),
+        parts: (partition, id.into_boxed_slice()),
     }))
 }
 
@@ -313,6 +334,6 @@ pub(crate) fn flow_key(partition: Partition, id: Vec<u8>) -> Key {
     let hash = hash_key_parts(&partition, &id);
     Key(Arc::new(KeyInner {
         hash,
-        parts: (partition, id),
+        parts: (partition, id.into_boxed_slice()),
     }))
 }

@@ -68,7 +68,7 @@ impl ShardState {
         let holdings: Vec<image::HoldingEntry<'_>> = self
             .holdings()
             .into_iter()
-            .map(|(key, refs)| ((&key.0, key.1.as_slice()), refs))
+            .map(|(key, refs)| ((&key.0, &*key.1), refs))
             .collect();
         image::encode_holdings(out, &holdings)
     }
@@ -136,7 +136,11 @@ impl ShardState {
     /// The ids of the stubs this shard holds, in order.
     #[cfg(test)]
     pub(crate) fn stub_ids(&self) -> Vec<Vec<u8>> {
-        let mut ids: Vec<Vec<u8>> = self.records.stubs().map(|(key, _)| key.1.clone()).collect();
+        let mut ids: Vec<Vec<u8>> = self
+            .records
+            .stubs()
+            .map(|(key, _)| key.1.to_vec())
+            .collect();
         ids.sort();
         ids
     }

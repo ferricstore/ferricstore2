@@ -89,7 +89,7 @@ impl ShardState {
             retention_ttl_ms: spec.retention_ttl_ms.unwrap_or(self.retention_ms),
             ..self.defaults()
         };
-        let record_id = RecordId::new(key.1.clone()).map_err(|_| ServiceError::InvalidId)?;
+        let record_id = RecordId::new(key.1.to_vec()).map_err(|_| ServiceError::InvalidId)?;
         let mut record = workflow::start_and_claim_direct(DirectStartAndClaim {
             id: record_id,
             now: TimestampMillis::new(now),

@@ -43,7 +43,7 @@ impl ShardState {
             Term::Bin(lease.token.as_bytes().to_vec())
         });
         Term::List(vec![
-            Term::Bin(key.1.clone()),
+            Term::Bin(key.1.to_vec()),
             Term::Bin(key.0.name().to_vec()),
             lease_token,
             Term::int(entry.record.fence().get()),

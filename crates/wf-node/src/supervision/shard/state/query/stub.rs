@@ -214,7 +214,7 @@ impl ShardState {
                     return;
                 }
                 let prefix = OrderPrefix::of_stub(&srow, &query.order_by);
-                if !state.topk.may_accept(&prefix, key.1.as_slice()) {
+                if !state.topk.may_accept(&prefix, &key.1) {
                     state.scanned = state.scanned.saturating_add(1);
                     return;
                 }
@@ -243,7 +243,7 @@ impl ShardState {
             let before = state.cold_candidates.len();
             state
                 .cold_candidates
-                .retain(|cand| state.topk.may_accept(&cand.prefix, cand.key.1.as_slice()));
+                .retain(|cand| state.topk.may_accept(&cand.prefix, &cand.key.1));
             state.scanned = state
                 .scanned
                 .saturating_add(before.saturating_sub(state.cold_candidates.len()));
@@ -260,7 +260,7 @@ impl ShardState {
             if state.topk.exceeds_worst_prefix(&cand.prefix) {
                 break;
             }
-            if !state.topk.may_accept(&cand.prefix, cand.key.1.as_slice()) {
+            if !state.topk.may_accept(&cand.prefix, &cand.key.1) {
                 state.scanned = state.scanned.saturating_add(1);
                 continue;
             }

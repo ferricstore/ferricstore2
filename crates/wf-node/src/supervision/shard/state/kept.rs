@@ -212,7 +212,7 @@ impl ShardState {
                     .iter()
                     .filter_map(move |(kept, version)| match version {
                         Retained::Stored(on_disk) => {
-                            Some(((&key.0, key.1.as_slice()), kept, location(on_disk)))
+                            Some(((&key.0, &*key.1), kept, location(on_disk)))
                         }
                         Retained::Bytes(_) => None,
                     })

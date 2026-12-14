@@ -311,7 +311,7 @@ impl ShardState {
 /// A stub as images encode it, with its names.
 fn entry<'a>(key: &'a Key, stub: &Stub, names: &'a Names) -> Option<StubEntry<'a>> {
     Some((
-        (&key.0, key.1.as_slice()),
+        (&key.0, &key.1),
         stub.location(),
         (&**names.name(stub.flow_type)?, &**names.name(stub.state)?),
         (stub.updated_at, stub.priority, stub.removal),

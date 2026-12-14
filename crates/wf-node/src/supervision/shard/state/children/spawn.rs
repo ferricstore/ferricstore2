@@ -295,7 +295,7 @@ impl ShardState {
             .meta
             .as_deref()
             .and_then(|meta| meta.root_flow_id.clone())
-            .unwrap_or_else(|| parent.1.clone());
+            .unwrap_or_else(|| parent.1.to_vec());
         let mut prepared = Vec::with_capacity(children.len());
         for child in children {
             let partition = Partition::for_new_flow(&child.id, child.partition_key.as_deref());
@@ -310,7 +310,7 @@ impl ShardState {
                 Some(child.partition_key.is_some()),
             )?;
             let mut meta = self.new_meta(&child)?;
-            meta.parent_flow_id = Some(parent.1.clone());
+            meta.parent_flow_id = Some(parent.1.to_vec());
             meta.parent_partition_key = Some(parent.0.name().to_vec());
             meta.root_flow_id = Some(root.clone()).filter(|root| *root != child.id);
             let record_id = RecordId::new(child.id).map_err(|_| ServiceError::InvalidId)?;

@@ -271,7 +271,7 @@ impl ShardState {
                 Some(self.with_payload_ref(term, now, payload_ref, include))
             });
             taken.claimed.push(ClaimedFlow {
-                id: key.1.clone(),
+                id: key.1.to_vec(),
                 partition: key.0.name().to_vec(),
                 lease_token,
                 fence: new_fence,

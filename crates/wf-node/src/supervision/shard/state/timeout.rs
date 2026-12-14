@@ -98,7 +98,7 @@ impl ShardState {
 
     /// Whether the live Flow under `key` is past its active-time deadline
     /// at `now`.
-    pub(super) fn overdue(&self, key: &super::Parts, now: u64) -> bool {
+    pub(super) fn overdue(&self, key: &super::KeyParts, now: u64) -> bool {
         self.any_overdue(now)
             && self
                 .hot(key)
@@ -215,12 +215,12 @@ impl ShardState {
                 {
                     history = history.saturating_add(u64::from(entry.history.len()));
                     values_count = values_count.saturating_add(u64::from(values(entry)));
-                    keys.push((**key).clone());
+                    keys.push(key.to_parts());
                 }
                 Some(Placed::Cold(stub)) => {
                     history = history.saturating_add(u64::from(stub.history));
                     values_count = values_count.saturating_add(u64::from(stub.values));
-                    keys.push((**key).clone());
+                    keys.push(key.to_parts());
                 }
                 _ => {}
             }
