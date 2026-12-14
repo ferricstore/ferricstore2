@@ -102,6 +102,27 @@ fn a_leftover_temp_file_is_ignored_and_removed() -> TestResult {
     Ok(())
 }
 
+/// Each attempt has an id of its own, so the temp file of a write that fails
+/// after it was created would be one more full snapshot on disk, until the
+/// next open removes it: a disk that fills or a sync that fails is tried
+/// again and again.
+#[test]
+fn a_write_that_fails_leaves_no_temp_file() -> TestResult {
+    let root = directory("failed-write")?;
+    let files = SnapshotFiles::open(&root)?;
+    files.write(1, &[b"kept"])?;
+    // A directory where snapshot 2 belongs: the rename refuses it.
+    let blocked = format!("{:020}.snapshot", 2);
+    std::fs::create_dir(root.join(&blocked))?;
+    assert_eq!(
+        files.write(2, &[b"refused"]),
+        Err(SnapshotError::Unavailable)
+    );
+    assert_eq!(names(&root)?, vec![format!("{:020}.snapshot", 1), blocked]);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn missing_parent_directories_are_created() -> TestResult {
     let root = directory("nested")?;
