@@ -71318,3 +71318,46 @@ New files, each one responsibility and under the line limits:
   instead of rebuilding them from the hashed bucket map, so a leader's
   `schedules()` and the fork's `group_keys` keep their order when it prunes
   at idle (it was a per-process random order before).
+
+### Wave 13, new files (14 Dec)
+
+Solo review under the 26 Oct override; each PR was reviewed, gated and
+stress-run by the review thread. Against ADR-021, ADR-024, ADR-025 and
+ADR-026. Wave 13-FIX (#41-#46) closed holes in the stub files and snapshots,
+13A (#47-#49) removed clones and hashes from the apply path, 13B (#50-#53)
+gives memory back. No WAL, snapshot, on-disk or wire byte changes in any of
+them.
+
+New files, each one responsibility and under the line limits:
+
+- #43 (ADR-021 `gone` hole): `wf-node` `state/export/gone.rs` (323 lines,
+  tests in a `cfg(test)` module: the stubs that left a listed snapshot and
+  what an expiry prunes of them), `composition/snapshot/restore.rs` (79:
+  restoring the stubs of the stub files a snapshot names, and which skipped
+  stub spends which listing), `composition/snapshot/tests.rs` (378) with
+  `tests/model.rs` (139: random Flows, expiries, failing snapshots and
+  restarts restore exactly what the snapshot captured), `tests/room.rs` (36:
+  the room the stubs that left take goes with their stub file) and
+  `tests/shards.rs` (187: a listing is spent by the shard that made it, once
+  per stub).
+- #45 (open path syncs the snapshots directory): `wf-storage`
+  `snapshot/files/fault.rs` (26, test-only failure of the next sync of one
+  directory) and `snapshot/files/tests.rs` (77: a newest snapshot is not read
+  while its directory cannot be synced; an empty one does not open; an
+  unsynced one is read once it is synced).
+- #46 (snapshot backoff): `wf-node` `composition/snapshot/schedule.rs` (100:
+  when a snapshot is tried, a wait that doubles with each failure in a row up
+  to 60 s), `schedule/tests.rs` (72) and `tests/queue_node/snapshot_backoff.rs`
+  (151: failed snapshots are tried less and less often; a snapshot in place
+  starts the waits again).
+- #47 (REC): `wf-node` `supervision/shard/sink/tests.rs` (119: a Put-bearing
+  round moves its raw records into the proposal, and the owned proposal is the
+  borrowed one byte for byte).
+- #48/#49 (KS-H1, E1a): `supervision/shard/state/hash_tests.rs` (246: a Flow's
+  key is hashed once on every create path, none on a leader's expiry, one per
+  Flow on a replica; counted through `key::hash_calls`).
+- #52 (1.3-S): `supervision/shard/state/upkeep/tests/stubs.rs` (96: live
+  stubs are left alone; the map of stubs a burst left is given back by an idle
+  tick; two shrinks wait out the cooldown). #53 (W13-A): `wf-storage`
+  `cold/reader/files.rs` (47: the reader's open files, `release_stale` and
+  `open_files`, moved out of `reader.rs`, which was at 396 of 400 lines).

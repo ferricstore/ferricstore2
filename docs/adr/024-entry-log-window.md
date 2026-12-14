@@ -84,3 +84,18 @@ applied: a release build advanced past a committed entry it never took.
 
 No WAL, on-disk, snapshot or wire change. Solo decision on the
 reviewer's finding; no independent review is claimed.
+
+## Amendment: recovery replays the records it read by value (14 Dec, Wave 13B)
+
+`State::replay` decoded every recovered record twice (once to find the last
+purge, once to apply it) and copied each entry's bytes out of its record, so
+opening a log held the log twice. It now takes `Recovered` by value, finds the
+purge with the allocation-free `purge_of`, and keeps each entry inside the
+record it was read in (`EntryBytes::from_vec(record).into_slice_from(25)`,
+the tag and 24-byte id staying in the allocation like the 9-byte prefix on a
+leader's rounds). Opening a 315 MB log on Linux (glibc, 64 MiB window):
+VmHWM 698 to 421 MB, open 280 to 155 ms. Streaming recovery (a segment at a
+time) is not built: it needs the restart peak to be the reason to.
+Pinned by `replay_makes_each_entry_of_the_record_it_was_recovered_in` and
+`a_reopened_log_keeps_its_entries_purge_truncation_vote_and_voter`. No
+on-disk change.

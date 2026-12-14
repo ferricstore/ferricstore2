@@ -104,10 +104,10 @@ waits behind it. It runs on every role, because the loop is the same.
   after each round.
 - **Not done.** Posting buckets of the attribute index do not count toward
   the prune trigger (they are pruned when another trigger fires), and
-  `Records::stubbed` never shrinks. A shard that is never idle never
-  compacts, as before; its holes are reused in LIFO order. A tail evacuation
-  in bounded steps from the loop tail is the escalation if a bench shows it
-  matters.
+  `Records::stubbed` never shrank (done in Wave 13B, below). A shard that
+  is never idle never compacts, as before; its holes are reused in LIFO
+  order. A tail evacuation in bounded steps from the loop tail is the
+  escalation if a bench shows it matters.
 
 Physical layout and timing only: no WAL, snapshot, on-disk or wire byte
 changes.
@@ -299,3 +299,34 @@ Not measured here:
   allocator's share (+82 of the claim, +27 of the complete) is C code and
   does not depend on inlining;
 - allocator costs on macOS and x86-64, and wall-clock time on Linux.
+
+## Amendment: three memory fixes in Wave 13B (14 Dec)
+
+Solo decision from the Wave 13 audit (items K1, 1.3-S, W13-A); measured on the
+kit's Linux Docker runs; no independent review is claimed.
+
+- **K1, the key block.** `Key` is an `Arc` of `KeyInner { hash, parts }`, and
+  `parts` was `(Partition, Vec<u8>)`: 56 B of inner plus the 16 B header is
+  72 B, which mimalloc rounds up to its 80 B class. The id is now a
+  `Box<[u8]>` (`KeyParts`, which `Key` derefs to): 64 B, an exact class.
+  `Parts` (`(Partition, Vec<u8>)`) stays the type of the log, lookups and
+  commands, and `Key::to_parts` makes one. Resident-set slope on Linux
+  (mimalloc, 100k to 800k Flows, two identical rounds): a stub 399.4 to
+  384.5 B (-3.7%), a hot Flow 973.8 to 959.8 B (-1.4%); Cachegrind Ir of the
+  packed lifecycle within 0.6%. The size is pinned by
+  `a_flow_key_block_stays_in_the_64_byte_class`.
+- **1.3-S, the map of stubs.** `Records::stubbed` kept the room of its
+  largest burst: hashbrown's `capacity()` falls through tombstones, so
+  `shrink()` never saw it sparse, and nothing shrank it. `Records::shrink`
+  now also shrinks the map when its capacity is over four times its length
+  (`shrink_to(2 * len)`), and `upkeep` has a third trigger (capacity at the
+  4,096 floor, over four times the stubs, 5 s cooldown of its own). The
+  12B shape (11,000 stubs a shard) holds 1.06 MB a shard, 17 MB a node, after
+  a burst; one idle tick gives it back.
+- **W13-A step 1, deleted cold files.** `ColdReader` dropped the handles of
+  files the store deleted only when it read a file after `delete_epoch`
+  moved, so an idle shard kept every deleted file open; on Linux a deleted
+  file's blocks are freed with its last descriptor. `ColdReader::release_stale`
+  does that drop and `ShardState::upkeep` calls it first, on every idle tick.
+  Step 2 (the cold cache and scratch at idle) needs `c.cold.retained_b` of at
+  least 16 MiB measured first and is not built.
