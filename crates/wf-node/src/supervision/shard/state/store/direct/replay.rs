@@ -268,7 +268,11 @@ impl ShardState {
     /// change the reducer decides.
     fn apply_stored(&mut self, logged: &Logged) -> Option<Result<Outcome, ServiceError>> {
         Some(match logged {
-            Logged::Expire { keys, .. } => Ok(self.expire(keys)),
+            // The logged `now` bounds no pruning: a cleanup logs the
+            // request's, which may be a client's, ahead of the clock. A
+            // follower drains what left with its exports, and a leader
+            // prunes by its own clock.
+            Logged::Expire { keys, .. } => Ok(self.expire(keys, None)),
             Logged::Shared {
                 partition,
                 reference,

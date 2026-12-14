@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod suite {
+pub(super) mod suite {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -13,7 +13,7 @@ mod suite {
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    fn shard() -> Result<ShardState, Box<dyn std::error::Error>> {
+    pub(in super::super) fn shard() -> Result<ShardState, Box<dyn std::error::Error>> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
@@ -91,7 +91,7 @@ mod suite {
         Ok(())
     }
 
-    fn stub_image(file: u64, offset: u64) -> StubImage {
+    pub(in super::super) fn stub_image(file: u64, offset: u64) -> StubImage {
         StubImage {
             partition: Partition::Auto(3),
             id: b"edge".to_vec(),

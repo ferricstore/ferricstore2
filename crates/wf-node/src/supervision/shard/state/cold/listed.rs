@@ -2,7 +2,9 @@
 //! made since its last capture, which the next capture hands over to be
 //! appended to stub files, and the stubs already written that left, which
 //! each capture names until the shard's earliest scheduled removal passes
-//! them.
+//! them. A shard that leads takes no capture: it prunes them as stubs expire,
+//! once the time they were removed at has passed too, and an export that finds
+//! a removal scheduled behind what it pruned writes every finished Flow again.
 
 use std::collections::BTreeMap;
 
@@ -31,12 +33,49 @@ pub(in super::super) struct Listed {
     /// Stubs written to a stub file or part that left, as removal and
     /// location.
     pub(super) gone: Vec<(u64, Location)>,
+    /// How many entries `gone` may hold before it is pruned: twice what the
+    /// last pruning left, and never less than [`GONE_FLOOR`] (0 until the
+    /// first pruning).
+    pub(super) gone_limit: usize,
+    /// Whether the shard leads (ADR-022): only a leader prunes `gone` as
+    /// stubs expire, as it exports nothing to drain it.
+    pub(super) leading: bool,
+    /// One past the highest removal of a stub that left and was dropped from
+    /// `gone`. A stub file or part may still hold such a stub, and a restore
+    /// skips it only while its removal is before the snapshot's earliest
+    /// scheduled one: an export whose earliest scheduled removal lies below
+    /// this (a Flow scheduled behind what was pruned) writes every finished
+    /// Flow again instead.
+    pub(super) pruned_below: u64,
     /// The stubs the last capture handed over, until its snapshot is known
     /// to be written.
     pending: Option<(u64, Vec<Key>)>,
     /// A replicated member's parts holding its finished Flows, by removal
     /// hour.
     pub(super) parts: BTreeMap<u64, Vec<u64>>,
+}
+
+/// The fewest entries `Listed::gone` grows to before expiry prunes it.
+const GONE_FLOOR: usize = 256;
+
+impl Listed {
+    /// Drops the stubs that left with a removal before `low`: no snapshot
+    /// restores a stub removed before the earliest removal it schedules, so
+    /// none needs to name one that left.
+    pub(super) fn prune_gone(&mut self, low: u64) {
+        let mut highest = None;
+        self.gone.retain(|(removal, _)| {
+            let kept = *removal >= low;
+            if !kept {
+                highest = highest.max(Some(*removal));
+            }
+            kept
+        });
+        if let Some(highest) = highest {
+            self.pruned_below = self.pruned_below.max(highest.saturating_add(1));
+        }
+        self.gone_limit = self.gone.len().saturating_mul(2).max(GONE_FLOOR);
+    }
 }
 
 /// A shard's stubs for one snapshot: its image's section, and the chunks
@@ -101,7 +140,13 @@ impl ShardState {
         if listed.listing {
             listed.fresh = Vec::new();
             listed.lost = true;
+            listed.leading = true;
         }
+    }
+
+    /// The shard follows again: its exports drain what left.
+    pub(crate) fn follow(&mut self) {
+        self.cold.listed.leading = false;
     }
 
     /// The stubs made since the last capture, or every stub not listed yet
@@ -125,6 +170,32 @@ impl ShardState {
         }
     }
 
+    /// Prunes the stubs that left once `now` has passed their removal, after
+    /// an expiry at `now`. A capture or an export drains them, and a shard
+    /// that leads takes none: a follower that became leader would keep every stub it
+    /// expires. Only a removal before `now` and before every one still
+    /// scheduled goes: a stub removed early (rewound, replaced) has a
+    /// removal still ahead, and a Flow finishing later is scheduled no
+    /// earlier than `now` (one scheduled behind the clock is found by the
+    /// export, see `pruned_below`).
+    pub(in super::super) fn prune_gone(&mut self, now: u64) {
+        let listed = &self.cold.listed;
+        if !listed.leading || listed.gone.len() < listed.gone_limit.max(GONE_FLOOR) {
+            return;
+        }
+        let low = self
+            .expiries
+            .first_key_value()
+            .map_or(now, |((removal, _), _)| (*removal).min(now));
+        self.cold.listed.prune_gone(low);
+    }
+
+    /// How many stubs that left a snapshot may still name.
+    #[cfg(test)]
+    pub(in super::super) fn gone_count(&self) -> usize {
+        self.cold.listed.gone.len()
+    }
+
     /// A stub restored from a stub file that had left before the snapshot.
     pub(crate) fn stub_gone(&mut self, removal: u64, location: Location) {
         self.cold.listed.gone.push((removal, location));
@@ -144,7 +215,7 @@ impl ShardState {
             .expiries
             .first_key_value()
             .map_or(u64::MAX, |((removal, _), _)| *removal);
-        listed.gone.retain(|(removal, _)| *removal >= low);
+        listed.prune_gone(low);
         // Each new stub encoded into its hour's chunk, after room for the
         // chunk's count.
         let mut hours: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
@@ -215,4 +286,81 @@ fn entry<'a>(key: &'a Key, stub: &Stub, names: &'a Names) -> Option<StubEntry<'a
         (stub.updated_at, stub.priority, stub.removal),
         (u64::from(stub.history), u64::from(stub.values)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use wf_storage::cold::Location;
+
+    use super::{GONE_FLOOR, Listed};
+
+    fn leaving(removal: u64) -> (u64, Location) {
+        let location = Location {
+            file: 1,
+            offset: removal,
+            length: 40,
+        };
+        (removal, location)
+    }
+
+    fn removals(listed: &Listed) -> Vec<u64> {
+        listed.gone.iter().map(|(removal, _)| *removal).collect()
+    }
+
+    /// A stub that left with a removal at or after the earliest still
+    /// scheduled stays named: a snapshot would restore it from its stub file.
+    #[test]
+    fn pruning_keeps_the_stubs_that_left_from_the_earliest_removal_on() {
+        let mut listed = Listed {
+            gone: [10, 49, 50, 900].map(leaving).to_vec(),
+            ..Listed::default()
+        };
+        listed.prune_gone(50);
+        assert_eq!(removals(&listed), vec![50, 900]);
+        assert_eq!(listed.gone_limit, GONE_FLOOR);
+    }
+
+    /// What pruning dropped is remembered as one past its highest removal,
+    /// which only rises, and nothing dropped leaves it alone.
+    #[test]
+    fn pruning_remembers_one_past_the_highest_removal_it_dropped() {
+        let mut listed = Listed {
+            gone: [10, 49, 50].map(leaving).to_vec(),
+            ..Listed::default()
+        };
+        listed.prune_gone(50);
+        assert_eq!(listed.pruned_below, 50);
+        listed.prune_gone(50);
+        assert_eq!(listed.pruned_below, 50, "nothing was dropped");
+        listed.gone = vec![leaving(5)];
+        listed.prune_gone(6);
+        assert_eq!(listed.pruned_below, 50, "a lower removal does not lower it");
+        listed.gone = vec![leaving(80)];
+        listed.prune_gone(100);
+        assert_eq!(listed.pruned_below, 81);
+    }
+
+    /// Nothing scheduled means every stub that left is behind: all go.
+    #[test]
+    fn pruning_with_nothing_scheduled_drops_them_all() {
+        let mut listed = Listed {
+            gone: [10, 900].map(leaving).to_vec(),
+            ..Listed::default()
+        };
+        listed.prune_gone(u64::MAX);
+        assert_eq!(removals(&listed), Vec::<u64>::new());
+    }
+
+    /// What pruning cannot drop is not pruned again at every stub that
+    /// leaves: the next pruning waits for twice as many entries.
+    #[test]
+    fn the_next_pruning_waits_for_twice_what_one_left() {
+        let mut listed = Listed {
+            gone: (1_000..1_300_u64).map(leaving).collect(),
+            ..Listed::default()
+        };
+        listed.prune_gone(0);
+        assert_eq!(listed.gone.len(), 300);
+        assert_eq!(listed.gone_limit, 600);
+    }
 }

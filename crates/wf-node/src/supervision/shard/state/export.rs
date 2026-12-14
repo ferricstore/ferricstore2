@@ -312,4 +312,6 @@ impl ShardState {
 }
 
 #[cfg(test)]
+mod gone;
+#[cfg(test)]
 mod tests;

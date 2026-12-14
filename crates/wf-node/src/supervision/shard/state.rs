@@ -243,6 +243,7 @@ impl ShardState {
     /// (ADR-018), so pending child events and credit releases are dropped.
     pub(crate) fn go_quiet(&mut self) {
         self.live = false;
+        self.follow();
         self.child_events.clear();
         self.closing.clear();
         self.credit_releases.clear();

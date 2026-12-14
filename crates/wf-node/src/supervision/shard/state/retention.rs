@@ -72,12 +72,13 @@ impl ShardState {
         if keys.is_empty() {
             return None;
         }
-        (self.expire(&keys) == Outcome::Changed).then_some(Logged::Expire { now, keys })
+        (self.expire(&keys, Some(now)) == Outcome::Changed).then_some(Logged::Expire { now, keys })
     }
 
     /// Removes every named record, or none when one is missing or not
-    /// terminal.
-    pub(super) fn expire(&mut self, keys: &[Parts]) -> Outcome {
+    /// terminal. `now` is the clock the expiry prunes the stubs that left by
+    /// (see `prune_gone`); a replayed expiry has none and prunes nothing.
+    pub(super) fn expire(&mut self, keys: &[Parts], now: Option<u64>) -> Outcome {
         let removable = !keys.is_empty()
             && keys.iter().all(|key| match self.records.get(key) {
                 Some(Placed::Cold(_)) => true,
@@ -87,13 +88,14 @@ impl ShardState {
         if !removable {
             return Outcome::NotEligible;
         }
-        self.expire_verified(keys);
+        self.expire_verified(keys, now);
         Outcome::Changed
     }
 
     /// Removes `keys` (already verified cold or terminal), batching cold file
-    /// stub releases into one [`ColdStore::release_batch`] call.
-    pub(super) fn expire_verified(&mut self, keys: &[Parts]) {
+    /// stub releases into one [`ColdStore::release_batch`] call, then prunes
+    /// the stubs that left by `now` (none for a replayed expiry).
+    pub(super) fn expire_verified(&mut self, keys: &[Parts], now: Option<u64>) {
         let mut releases: Vec<(u64, u64)> = Vec::new();
         let mut removed_hot = false;
         for key in keys {
@@ -110,6 +112,9 @@ impl ShardState {
         }
         if removed_hot {
             self.records.shrink();
+        }
+        if let Some(now) = now {
+            self.prune_gone(now);
         }
     }
 

@@ -170,7 +170,10 @@ impl ShardState {
         let (keys, history, values_count) = self.collect_expired(now, remaining);
         let flows = keys.len();
         if !keys.is_empty() {
-            self.expire_verified(&keys);
+            // A request's `now` may run ahead of the clock: what expiry
+            // prunes goes by the smaller of the two (the record logs the
+            // request's).
+            self.expire_verified(&keys, Some(now.min(wall)));
             logged.push(Logged::Expire { now, keys });
         }
         let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
