@@ -12,7 +12,7 @@
 //! never mistaken for a written snapshot.
 
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::queue::Partition;
 use wf_storage::cold::ColdStore;
@@ -29,8 +29,10 @@ use super::replay::Cut;
 use super::router::{Router, shard_index};
 
 mod restore;
+mod schedule;
 
 use restore::{Gone, restore_stubs};
+use schedule::Backoff;
 
 /// Version 16 images (values in the value codec's form, attached
 /// references, the references Flows hold and payload references; audit
@@ -62,6 +64,8 @@ pub(crate) struct Snapshots {
     cold: Arc<ColdStore>,
     every: u64,
     progress: Mutex<Progress>,
+    /// How long after a failed snapshot the next is tried.
+    backoff: Mutex<Backoff>,
 }
 
 /// A snapshot body's parts.
@@ -212,27 +216,7 @@ impl Snapshots {
                 written: None,
                 stubs,
             }),
-        }
-    }
-
-    /// Whether the log moved `every` segments past the last snapshot.
-    fn due(&self) -> bool {
-        let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        self.every > 0 && self.log.current_segment() >= progress.base.saturating_add(self.every)
-    }
-
-    /// Takes a snapshot when one is due and the node still runs.
-    pub(crate) fn check(&self, router: &Weak<Router>) {
-        if !self.due() {
-            return;
-        }
-        if let Some(router) = router.upgrade() {
-            // A failed snapshot leaves the log as it was; the next check
-            // tries again.
-            match self.take(&router) {
-                Ok(id) => tracing::info!("snapshot {id} taken"),
-                Err(error) => tracing::warn!("a snapshot failed: {error}"),
-            }
+            backoff: Mutex::new(Backoff::default()),
         }
     }
 
@@ -292,6 +276,8 @@ impl Snapshots {
         }
         progress.written = Some(id);
         progress.base = base;
+        // However it was asked for, a snapshot in place ends the waits.
+        self.reset_waits();
         // A stub file not deleted now is deleted when the node opens next.
         let _deleted = progress.stubs.written(&named);
         self.log.remove_before(base)?;

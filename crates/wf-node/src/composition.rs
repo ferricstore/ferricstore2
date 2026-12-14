@@ -166,7 +166,9 @@ fn start_snapshots(
     let snapshots = Arc::clone(snapshots);
     let router = Arc::downgrade(router);
     let thread = supervision::spawn("wf-snapshots".into(), move || {
-        snapshots::run(&stop, SNAPSHOT_CHECK, || snapshots.check(&router));
+        snapshots::run(&stop, SNAPSHOT_CHECK, || {
+            snapshots.check(&router, SNAPSHOT_CHECK);
+        });
     })
     .ok_or(NodeError::Thread)?;
     Ok((stop_sender, thread))
@@ -295,7 +297,8 @@ impl QueueNode {
     ///
     /// # Errors
     /// Refuses when the log cannot rotate or remove segments, a shard does
-    /// not capture, or snapshot storage fails; the log then stays as it was.
+    /// not capture, or snapshot storage fails; the log is then rotated but not
+    /// trimmed.
     pub fn snapshot(&self) -> Result<u64, NodeError> {
         let router = self.router.as_ref().ok_or(NodeError::Stopped)?;
         let snapshots = self.snapshots.as_ref().ok_or(NodeError::Group(

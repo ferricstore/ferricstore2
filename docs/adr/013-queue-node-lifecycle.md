@@ -156,3 +156,16 @@ forever on that.
   entries (and `ArrivalCoalescer` in `waiters`) in O(n) via foldhash above
   8 distinct keys so rounds with hundreds of distinct named partitions avoid
   O(n²) scans.
+- Wave 13: failed snapshots wait (14 Dec). The snapshot thread asked every
+  250 ms, and a failed attempt rotates the log but moves the base, so the
+  snapshot stays due: a fault that lasted left a log segment per attempt,
+  and a full snapshot file per attempt when only the directory sync failed
+  (ADR-021): up to 345,600 attempts a day. Each failure in a row now doubles
+  the wait before the next try (250 ms, 500 ms, 1 s, ... up to 60 s: a
+  snapshot is due by segments, not by time, so there is no cadence to cap it
+  at; about a minute is the longest a node waits to notice the fault is
+  gone, up to 1,440 attempts a day); a snapshot in place, taken by the
+  thread or by `QueueNode::snapshot()`, starts the waits again, and
+  `QueueNode::snapshot()` is not itself waited for. The wait bounds the
+  rate, not the bytes: a fault that lasts still leaves a snapshot and a
+  segment per attempt until one is taken.
