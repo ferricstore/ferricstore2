@@ -19,6 +19,8 @@ use codec::proposal_with_prefix;
 #[cfg(test)]
 pub(crate) use codec::records;
 pub(crate) use codec::{for_each_record, proposal};
+#[cfg(test)]
+mod tests;
 
 /// A shard's sink.
 #[derive(Clone)]

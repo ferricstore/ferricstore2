@@ -23,11 +23,35 @@ pub(crate) fn records(logged: &[Logged], max_bytes: usize) -> Option<Vec<Vec<u8>
             records.push(encode(shared)?);
             rest = after;
         } else {
+            #[cfg(test)]
+            if matches!(first, Logged::Raw(_)) {
+                raw_clones::bump();
+            }
             records.push(first.encode()?);
             rest = tail;
         }
     }
     Some(records)
+}
+
+/// Test seam: how many already-encoded `Logged::Raw` buffers [`records`]
+/// cloned on this thread, so a test can tell a clone from a move.
+#[cfg(test)]
+pub(crate) mod raw_clones {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CLONED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn bump() {
+        CLONED.with(|count| count.set(count.get().saturating_add(1)));
+    }
+
+    /// The clones so far on this thread, and back to none.
+    pub(crate) fn take() -> usize {
+        CLONED.with(|count| count.replace(0))
+    }
 }
 
 /// Consumes `logged` into log records, moving already-encoded [`Logged::Raw`]

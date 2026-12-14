@@ -46,7 +46,7 @@ mod out;
 pub(crate) mod peek;
 mod raw;
 mod round;
-mod shared;
+pub(super) mod shared;
 mod stored;
 #[cfg(test)]
 mod tests;
