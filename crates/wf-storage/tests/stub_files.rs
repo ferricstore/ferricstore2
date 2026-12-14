@@ -175,3 +175,33 @@ fn a_kept_snapshot_keeps_its_lengths_and_every_file() -> TestResult {
     );
     Ok(())
 }
+
+/// A file's directory entry is synced by the next sync when the sync that
+/// tried first failed: a snapshot may name the file by then.
+#[cfg(unix)]
+#[test]
+fn a_failed_directory_sync_is_tried_again_by_the_next() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory("created");
+    let mut files = StubFiles::open(&path)?;
+    let mode = |mode| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+    mode(0o300)?;
+    if std::fs::File::open(&path).is_ok() {
+        // Permission bits do not bind this user (root).
+        return mode(0o700).map_err(Into::into);
+    }
+    files.append(7, b"first")?;
+    let refused = files.sync();
+    files.abandon();
+    // The file exists now, and its directory entry is not known to be
+    // durable: the next sync is the one that makes it so.
+    files.append(7, b"again")?;
+    let again = files.sync();
+    mode(0o700)?;
+    assert!(refused.is_err(), "the directory could not be synced");
+    assert!(again.is_err(), "its sync is tried again");
+    files.append(7, b"later")?;
+    files.sync()?;
+    Ok(())
+}

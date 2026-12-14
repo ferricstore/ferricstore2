@@ -164,8 +164,10 @@ impl StubFiles {
         for file in std::mem::take(&mut self.open).into_values() {
             file.sync_data().map_err(unavailable)?;
         }
-        if std::mem::take(&mut self.created) {
+        if self.created {
             sync_directory(&self.directory).map_err(unavailable)?;
+            // Only once it held: a failed sync is tried again by the next.
+            self.created = false;
         }
         Ok(())
     }
