@@ -159,6 +159,39 @@ fn reader_drops_cached_fd_after_file_deletion() -> TestResult {
     Ok(())
 }
 
+/// A handle keeps the blocks of a deleted file on disk until it is dropped, and
+/// a reader only looked for deleted files when it next read: an idle shard
+/// pinned them for as long as it stayed idle.
+#[test]
+fn an_idle_reader_releases_the_handle_of_a_deleted_file() -> TestResult {
+    let (dir, store) = temp_store()?;
+    let mut writer = store.writer()?;
+    let loc = writer.append(b"ephemeral")?;
+    store.hold(loc.file, 1);
+    writer.seal()?;
+
+    let mut reader = store.reader_handle();
+    assert_eq!(reader.read_with(loc, <[u8]>::to_vec)?, b"ephemeral");
+    assert_eq!(reader.open_files(), 1);
+    reader.release_stale();
+    assert_eq!(reader.open_files(), 1, "the file is still there to read");
+
+    store.release(loc.file, 1)?;
+    assert_eq!(reader.open_files(), 1, "nothing told the reader");
+    reader.release_stale();
+    assert_eq!(reader.open_files(), 0, "the deleted file is let go");
+    // A file that is still there is opened again by the next read.
+    let mut second = store.writer()?;
+    let kept = second.append(b"kept")?;
+    store.hold(kept.file, 1);
+    second.seal()?;
+    assert_eq!(reader.read_with(kept, <[u8]>::to_vec)?, b"kept");
+    assert_eq!(reader.open_files(), 1);
+
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}
+
 #[test]
 fn read_sorted_bridges_gaps_handles_duplicates_unsorted_large_and_corrupt() -> TestResult {
     let (dir, store) = temp_store()?;

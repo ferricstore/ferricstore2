@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 
 use super::{ColdError, ColdStore, HEADER_BYTES, Location};
 
+mod files;
 mod sorted;
 #[cfg(test)]
 mod tests;
