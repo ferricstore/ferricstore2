@@ -9,6 +9,7 @@ use wf_domain::workflow::{Outcome, WorkflowStatus};
 
 use super::cold::Slot;
 use super::cold::settle::add_release;
+use super::key::{KeyHash, KeyRef};
 use super::records::Placed;
 use super::{Entry, Key, Logged, Parts, ShardState};
 
@@ -34,6 +35,13 @@ pub(super) fn removal_slot_of(retention_ms: u64, entry: &Entry) -> Option<(u64, 
             entry.sequence,
         )
     })
+}
+
+/// The hash of each key, once.
+fn hash_all(keys: &[Parts]) -> Vec<KeyHash> {
+    keys.iter()
+        .map(|(partition, id)| KeyRef::new(partition, id).hash())
+        .collect()
 }
 
 impl ShardState {
@@ -63,32 +71,43 @@ impl ShardState {
         {
             return None;
         }
-        let keys: Vec<Parts> = self
+        // The due list holds each key with its hash: the sweep hashes nothing.
+        let (keys, hashes): (Vec<Parts>, Vec<KeyHash>) = self
             .expiries
             .range(..=(now, u64::MAX))
             .take(max)
-            .map(|(_, key)| (**key).clone())
-            .collect();
+            .map(|(_, key)| ((**key).clone(), key.cached_hash()))
+            .unzip();
         if keys.is_empty() {
             return None;
         }
-        (self.expire(&keys, Some(now)) == Outcome::Changed).then_some(Logged::Expire { now, keys })
+        (self.expire_hashed(&keys, &hashes, Some(now)) == Outcome::Changed)
+            .then_some(Logged::Expire { now, keys })
     }
 
     /// Removes every named record, or none when one is missing or not
     /// terminal. `now` is the clock the expiry prunes the stubs that left by
     /// (see `prune_gone`); a replayed expiry has none and prunes nothing.
     pub(super) fn expire(&mut self, keys: &[Parts], now: Option<u64>) -> Outcome {
+        let hashes = hash_all(keys);
+        self.expire_hashed(keys, &hashes, now)
+    }
+
+    /// [`Self::expire`] with each key's hash (`hashes[i]` is `keys[i]`'s): the
+    /// tables are probed with it, so no key is hashed again.
+    fn expire_hashed(&mut self, keys: &[Parts], hashes: &[KeyHash], now: Option<u64>) -> Outcome {
         let removable = !keys.is_empty()
-            && keys.iter().all(|key| match self.records.get(key) {
-                Some(Placed::Cold(_)) => true,
-                Some(Placed::Hot(entry) | Placed::Warm(entry)) => terminal(entry),
-                None => false,
+            && keys.iter().zip(hashes).all(|((partition, id), hash)| {
+                match self.records.get(&KeyRef::with_hash(partition, id, *hash)) {
+                    Some(Placed::Cold(_)) => true,
+                    Some(Placed::Hot(entry) | Placed::Warm(entry)) => terminal(entry),
+                    None => false,
+                }
             });
         if !removable {
             return Outcome::NotEligible;
         }
-        self.expire_verified(keys, now);
+        self.expire_verified_hashed(keys, hashes, now);
         Outcome::Changed
     }
 
@@ -96,13 +115,19 @@ impl ShardState {
     /// stub releases into one [`ColdStore::release_batch`] call, then prunes
     /// the stubs that left by `now` (none for a replayed expiry).
     pub(super) fn expire_verified(&mut self, keys: &[Parts], now: Option<u64>) {
+        let hashes = hash_all(keys);
+        self.expire_verified_hashed(keys, &hashes, now);
+    }
+
+    fn expire_verified_hashed(&mut self, keys: &[Parts], hashes: &[KeyHash], now: Option<u64>) {
         let mut releases: Vec<(u64, u64)> = Vec::new();
         let mut removed_hot = false;
-        for key in keys {
+        for (key, hash) in keys.iter().zip(hashes) {
             // Values other Flows hold outlive their owner (audit gap G10);
             // the time only matters to shared values, which are not held.
             self.keep_held(0, key);
-            if self.remove_expired_one(key, &mut releases) {
+            let lookup = KeyRef::with_hash(&key.0, &key.1, *hash);
+            if self.remove_expired_one(&lookup, &mut releases) {
                 removed_hot = true;
             }
             self.release(key);
@@ -118,7 +143,7 @@ impl ShardState {
         }
     }
 
-    fn remove_expired_one(&mut self, key: &Parts, releases: &mut Vec<(u64, u64)>) -> bool {
+    fn remove_expired_one(&mut self, key: &KeyRef<'_>, releases: &mut Vec<(u64, u64)>) -> bool {
         let Some((stored, slot_id, slot)) = self.records.remove_entry_with_slot(key) else {
             return false;
         };

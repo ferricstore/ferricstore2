@@ -158,7 +158,21 @@ impl<'a> KeyRef<'a> {
     }
 }
 
-impl KeyRef<'_> {
+impl<'a> KeyRef<'a> {
+    /// A lookup that carries a hash already computed for these bytes (by a
+    /// [`KeyRef`] or the [`Key`] stored under them), so no table probe of it
+    /// hashes them again. Checked in tests.
+    #[inline]
+    pub(crate) fn with_hash(partition: &'a Partition, id: &'a [u8], hash: KeyHash) -> Self {
+        #[cfg(test)]
+        hash_calls::assert_hash_of(hash, partition, id);
+        Self {
+            partition,
+            id,
+            hash: hash.0,
+        }
+    }
+
     /// The hash this lookup carries.
     #[inline]
     pub(crate) const fn hash(&self) -> KeyHash {
@@ -201,6 +215,14 @@ struct KeyInner {
 /// index entry costs a reference count and zero re-hashing (ADR-015).
 #[derive(Clone, Debug)]
 pub(crate) struct Key(Arc<KeyInner>);
+
+impl Key {
+    /// The hash computed when this key was built.
+    #[inline]
+    pub(crate) fn cached_hash(&self) -> KeyHash {
+        KeyHash(self.0.hash)
+    }
+}
 
 impl Deref for Key {
     type Target = Parts;
