@@ -4,6 +4,7 @@
 mod cooldown;
 mod differential;
 mod slots;
+mod stubs;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -115,4 +115,10 @@ impl<H, S> Records<H, S> {
     pub(in super::super) fn slab_sparse(&self, floor: usize) -> bool {
         self.slab.is_sparse(floor)
     }
+
+    /// Slots the map of stubs reserves.
+    #[cfg(test)]
+    pub(in super::super) fn stub_capacity(&self) -> usize {
+        self.stubbed.capacity()
+    }
 }
