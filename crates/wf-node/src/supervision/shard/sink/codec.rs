@@ -4,32 +4,54 @@ use super::command::{self, Logged};
 
 /// A round's records as one proposal prefixed with `prefix` (empty for none):
 /// each a `u32` length and its bytes.
+#[cfg(test)]
 pub(super) fn proposal_with_prefix(prefix: &[u8], logged: &[Logged]) -> Option<Vec<u8>> {
     if logged.is_empty() {
         return Some(Vec::new());
     }
-    if !logged
-        .iter()
-        .any(|change| matches!(change, Logged::Put { .. }))
-    {
+    if !has_put(logged) {
         return proposal_direct(prefix, logged);
     }
-    let records = command::records(logged, usize::MAX)?;
+    framed(prefix, &command::shared::records(logged, usize::MAX)?)
+}
+
+/// [`proposal_with_prefix`] for a round that owns its changes: the
+/// already-encoded `Logged::Raw` records move into the proposal's records
+/// instead of being cloned, one buffer and one copy less for each.
+pub(super) fn proposal_with_prefix_owned(prefix: &[u8], logged: Vec<Logged>) -> Option<Vec<u8>> {
+    if logged.is_empty() {
+        return Some(Vec::new());
+    }
+    if !has_put(&logged) {
+        return proposal_direct(prefix, &logged);
+    }
+    framed(prefix, &command::take_records(logged, usize::MAX)?)
+}
+
+fn has_put(logged: &[Logged]) -> bool {
+    logged
+        .iter()
+        .any(|change| matches!(change, Logged::Put { .. }))
+}
+
+/// `records` as one proposal after `prefix`, in a buffer of its exact size
+/// (ADR-032).
+fn framed(prefix: &[u8], records: &[Vec<u8>]) -> Option<Vec<u8>> {
     let size = records.iter().try_fold(prefix.len(), |total, record| {
         total.checked_add(record.len().checked_add(4)?)
     })?;
-    // In a buffer of its exact size, as each record is (ADR-032).
     let mut body = Vec::with_capacity(size);
     body.extend_from_slice(prefix);
     for record in records {
         body.extend_from_slice(&u32::try_from(record.len()).ok()?.to_be_bytes());
-        body.extend_from_slice(&record);
+        body.extend_from_slice(record);
     }
     Some(body)
 }
 
 /// A round's records as one proposal: each a `u32` length and its bytes;
 /// empty for a round without changes.
+#[cfg(test)]
 pub(crate) fn proposal(logged: &[Logged]) -> Option<Vec<u8>> {
     proposal_with_prefix(&[], logged)
 }

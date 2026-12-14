@@ -55,7 +55,7 @@ pub(crate) use delta::DeltaLogged;
 pub(crate) use delta_raw::encode_claim_credited_raw;
 pub(crate) use raw::{encode_claim_raw, raw_create_arrival};
 pub(crate) use round::RoundLog;
-pub(crate) use shared::{records, take_records};
+pub(crate) use shared::take_records;
 
 pub(super) use out::{Count, Out, bin, optional_bin, optional_u64};
 use stored::decode_stored;

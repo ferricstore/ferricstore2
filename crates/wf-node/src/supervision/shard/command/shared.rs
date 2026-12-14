@@ -13,6 +13,7 @@ use super::{Logged, Malformed, RUN, Reader, bin};
 /// The round's changes as log records, each run of after-images holding
 /// one payload as one record of at most `max_bytes` (a single change's
 /// record may be larger, as before).
+#[cfg(test)]
 pub(crate) fn records(logged: &[Logged], max_bytes: usize) -> Option<Vec<Vec<u8>>> {
     let mut records = Vec::with_capacity(logged.len());
     let mut rest = logged;

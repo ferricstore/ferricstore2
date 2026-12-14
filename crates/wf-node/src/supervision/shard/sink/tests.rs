@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use wf_application::commands::queue::Partition;
 
 use super::super::command::{Logged, RoundLog, shared::raw_clones};
+use super::codec::{proposal_with_prefix, proposal_with_prefix_owned};
 use super::{Pending, Sink, proposal};
 
 fn partition() -> Partition {
@@ -67,6 +68,52 @@ fn a_put_bearing_round_moves_its_raw_records_into_the_proposal() -> Result<(), S
         return Err(format!(
             "{cloned} raw records were cloned into the proposal"
         ));
+    }
+    Ok(())
+}
+
+/// Rounds of every shape the sink sees: empty, only fast-path records after a marker (no `Put`),
+/// a `Put` at the head, in the middle and alone.
+fn rounds() -> Vec<Vec<Logged>> {
+    let put = || Logged::Put {
+        partition: partition(),
+        image: vec![9_u8; 40],
+    };
+    let mixed = mixed_round().other;
+    let mut head = vec![put()];
+    head.extend(
+        mixed
+            .iter()
+            .filter(|c| matches!(c, Logged::Raw(_)))
+            .cloned(),
+    );
+    let markered: Vec<Logged> = std::iter::once(Logged::Marker {
+        snapshot: 7,
+        shard: 1,
+    })
+    .chain(
+        mixed
+            .iter()
+            .filter(|c| matches!(c, Logged::Raw(_)))
+            .cloned(),
+    )
+    .collect();
+    vec![Vec::new(), markered, head, mixed, vec![put()]]
+}
+
+#[test]
+fn the_owned_proposal_is_the_borrowed_one_byte_for_byte() -> Result<(), String> {
+    for prefix in [&[][..], &[1_u8, 0, 0, 0, 0, 0, 0, 0, 2][..]] {
+        for (kind, round) in rounds().into_iter().enumerate() {
+            let borrowed = proposal_with_prefix(prefix, &round);
+            let owned = proposal_with_prefix_owned(prefix, round);
+            if owned != borrowed || owned.is_none() {
+                return Err(format!(
+                    "round {kind} with a {}-byte prefix: {owned:?} != {borrowed:?}",
+                    prefix.len()
+                ));
+            }
+        }
     }
     Ok(())
 }

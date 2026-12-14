@@ -297,7 +297,9 @@ fn a_mixed_round_keeps_its_records_in_order_in_logs_and_proposals() -> Result<()
     }
     let expected = expected_round(Some(&marker)).ok_or("not encoded")?;
     let taken = super::take_records(round.other.clone(), usize::MAX);
-    if taken.as_ref() != Some(&expected) || super::records(&round.other, usize::MAX) != taken {
+    if taken.as_ref() != Some(&expected)
+        || super::shared::records(&round.other, usize::MAX) != taken
+    {
         return Err("the mixed round's log records differ from its changes'".into());
     }
     let body = sink::proposal(&round.other).ok_or("no proposal")?;

@@ -15,10 +15,12 @@ use wf_storage::log::GroupLog;
 
 use super::super::completer::{Completion, Finish, GroupCompletion, ShardSeq};
 use super::command::{self, Logged, RoundLog};
-use codec::proposal_with_prefix;
+pub(crate) use codec::for_each_record;
+#[cfg(test)]
+pub(crate) use codec::proposal;
+use codec::proposal_with_prefix_owned;
 #[cfg(test)]
 pub(crate) use codec::records;
-pub(crate) use codec::{for_each_record, proposal};
 #[cfg(test)]
 mod tests;
 
@@ -133,10 +135,10 @@ fn take_group_round(proposer: &OnceLock<Proposer>, round: RoundLog) -> Option<Pe
         return Some(Pending::Proposed(round.raw_bytes));
     }
     if let Some(proposer) = proposer.get() {
-        let body = proposal_with_prefix(&proposer.entry_prefix(), &round.other)?;
+        let body = proposal_with_prefix_owned(&proposer.entry_prefix(), round.other)?;
         return Some(Pending::Prepared(Some(Proposal::from_prefixed_vec(body)?)));
     }
-    let body = proposal(&round.other)?;
+    let body = proposal_with_prefix_owned(&[], round.other)?;
     Some(Pending::Proposed(body))
 }
 
