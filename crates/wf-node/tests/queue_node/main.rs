@@ -71,6 +71,7 @@ mod restart;
 mod retention;
 mod selection;
 mod snapshot;
+mod snapshot_backoff;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
