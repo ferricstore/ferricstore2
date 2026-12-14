@@ -44,7 +44,7 @@ fn restore_from_snapshot(
     now: u64,
 ) -> TestResult<ShardState> {
     let captured = source
-        .image(now, (1, None))
+        .image(now, (1, None), u64::MAX)
         .ok_or("snapshot capture returned None")?;
     let decoded = image::decode(&captured.image).ok_or("snapshot image decode failed")?;
     let mut fresh = shard_with_store(RETENTION_MS, cold_store)?;

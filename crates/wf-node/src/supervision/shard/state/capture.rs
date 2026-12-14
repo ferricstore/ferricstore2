@@ -19,11 +19,13 @@ pub(crate) struct Captured {
 impl ShardState {
     /// Encodes every record in creation order and hands over the stubs made
     /// since the last capture, for snapshot `snapshot` after the last
-    /// snapshot `written`; `None` when one cannot be imaged.
+    /// snapshot `written`, when the oldest stub file that exists is of hour
+    /// `oldest`; `None` when one cannot be imaged.
     pub(crate) fn image(
         &mut self,
         now: u64,
-        (snapshot, written): (u64, Option<u64>),
+        snapshot: (u64, Option<u64>),
+        oldest: u64,
     ) -> Option<Captured> {
         self.records.shrink();
         self.prune_empty_indexes();
@@ -50,7 +52,7 @@ impl ShardState {
             }
         }
         self.encode_tail(now, &mut out)?;
-        let stubs = self.capture_stubs(snapshot, written)?;
+        let stubs = self.capture_stubs(snapshot, oldest)?;
         out.extend_from_slice(&stubs.section);
         self.encode_holdings(&mut out)?;
         image::encode_stored(&mut out, &self.kept_on_disk())?;
@@ -129,6 +131,14 @@ impl ShardState {
         stub.listed = self.lists_stubs();
         self.records.insert(key, Slot::Cold(stub));
         Some(())
+    }
+
+    /// The ids of the stubs this shard holds, in order.
+    #[cfg(test)]
+    pub(crate) fn stub_ids(&self) -> Vec<Vec<u8>> {
+        let mut ids: Vec<Vec<u8>> = self.records.stubs().map(|(key, _)| key.1.clone()).collect();
+        ids.sort();
+        ids
     }
 
     /// Stores a record from a snapshot image, indexed like any other.

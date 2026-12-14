@@ -179,8 +179,10 @@ impl StubFiles {
     /// written, and deletes the files it does not name.
     ///
     /// # Errors
-    /// [`SnapshotError::Unavailable`] when a file cannot be deleted; it is
-    /// tried again after the next snapshot.
+    /// [`SnapshotError::Unavailable`] when a file cannot be deleted (the files
+    /// after it are not tried); it is no longer known, so it is deleted when
+    /// the directory is adopted at the next open, or cut when its hour is
+    /// appended to.
     pub fn written(&mut self, named: &[(u64, u64)]) -> Result<(), SnapshotError> {
         let unnamed: Vec<u64> = self
             .lengths()

@@ -11,13 +11,11 @@
 //! starts above every marker in the log, so markers of a failed attempt are
 //! never mistaken for a written snapshot.
 
-use std::collections::HashSet;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use wf_application::commands::queue::Partition;
 use wf_storage::cold::ColdStore;
-use wf_storage::cold::Location;
 use wf_storage::log::GroupLog;
 use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
@@ -29,6 +27,10 @@ use crate::supervision::shard::state::{Captured, ShardState};
 use super::NodeError;
 use super::replay::Cut;
 use super::router::{Router, shard_index};
+
+mod restore;
+
+use restore::{Gone, restore_stubs};
 
 /// Version 16 images (values in the value codec's form, attached
 /// references, the references Flows hold and payload references; audit
@@ -133,7 +135,7 @@ pub(crate) fn load(
         .map(|bytes| image::decode(bytes).ok_or(NodeError::SnapshotImage))
         .collect::<Result<Vec<_>, _>>()?;
     let mut lows = Vec::with_capacity(decoded.len());
-    let mut gone = HashSet::new();
+    let mut gone = Gone::new();
     let mut after = Vec::with_capacity(decoded.len());
     for decoded in decoded {
         for value in decoded.shared {
@@ -160,11 +162,15 @@ pub(crate) fn load(
         for restored in decoded.records {
             state_for(states, &restored.partition, shards)?.restore(restored);
         }
+        let shard = lows.len();
         lows.push(decoded.listed.low);
-        gone.extend(decoded.listed.gone);
+        for (removal, location) in decoded.listed.gone {
+            let listings = gone.entry((shard, removal, location)).or_insert(0);
+            *listings = listings.saturating_add(1);
+        }
         after.push((decoded.holdings, decoded.stored));
     }
-    restore_stubs(states, (count, shards), (&lows, &gone), (stubs, &named))?;
+    restore_stubs(states, (count, shards), (&lows, &mut gone), (stubs, &named))?;
     stubs.adopt(&named)?;
     for (holdings, stored) in after {
         for holding in holdings {
@@ -183,49 +189,6 @@ pub(crate) fn load(
         }
     }
     Ok(Cut::new(id, base, count))
-}
-
-/// Restores every stub of the named stub files except those gone: removed
-/// before the earliest removal their shard (by the snapshot's `count`) had
-/// scheduled, or listed as gone (ADR-021).
-fn restore_stubs(
-    states: &mut [ShardState],
-    (count, shards): (u16, u16),
-    (lows, gone): (&[u64], &HashSet<(u64, Location)>),
-    (stubs, named): (&StubFiles, &[(u64, u64)]),
-) -> Result<(), NodeError> {
-    for &(hour, length) in named {
-        let chunks = stubs.read(hour, length)?.ok_or(NodeError::SnapshotImage)?;
-        for chunk in chunks {
-            let entries = image::listed::decode_chunk(&chunk).ok_or(NodeError::SnapshotImage)?;
-            for stub in entries {
-                restore_stub(states, (count, shards), (lows, gone), stub)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn restore_stub(
-    states: &mut [ShardState],
-    (count, shards): (u16, u16),
-    (lows, gone): (&[u64], &HashSet<(u64, Location)>),
-    stub: image::StubImage,
-) -> Result<(), NodeError> {
-    let low = shard_index(&stub.partition, count)
-        .and_then(|index| lows.get(index))
-        .ok_or(NodeError::SnapshotImage)?;
-    if stub.removal < *low {
-        return Ok(());
-    }
-    let state = state_for(states, &stub.partition, shards)?;
-    if gone.contains(&(stub.removal, stub.location)) {
-        // Still in a named file: listed as gone again.
-        state.stub_gone(stub.removal, stub.location);
-    } else {
-        state.restore_stub(stub).ok_or(NodeError::SnapshotImage)?;
-    }
-    Ok(())
 }
 
 impl Snapshots {
@@ -281,7 +244,9 @@ impl Snapshots {
         let base = self.log.rotate()?;
         // Cold files unused from here on may still be named by a capture.
         let begun = self.cold.snapshot_begins();
-        let captured = capture(router, id, progress.written)?;
+        // A stub that left stays listed as gone while its file can be named.
+        let oldest = oldest_hour(&progress.stubs);
+        let captured = capture(router, id, (progress.written, oldest))?;
         let named = match stage(&mut progress.stubs, &captured) {
             Ok(named) => named,
             Err(error) => {
@@ -315,7 +280,7 @@ impl Snapshots {
         }
         progress.written = Some(id);
         progress.base = base;
-        // A stub file not deleted now is tried again after the next one.
+        // A stub file not deleted now is deleted when the node opens next.
         let _deleted = progress.stubs.written(&named);
         self.log.remove_before(base)?;
         self.files.remove_before(id)?;
@@ -333,6 +298,12 @@ impl Snapshots {
         self.files.remove_before(cut.id)?;
         Ok(())
     }
+}
+
+/// The hour of the oldest stub file that exists (`u64::MAX` when none does):
+/// a stub that left from an earlier hour sits in no file a snapshot can name.
+fn oldest_hour(stubs: &StubFiles) -> u64 {
+    stubs.lengths().into_keys().next().unwrap_or(u64::MAX)
 }
 
 /// Appends every shard's new stubs to their stub files and syncs them;
@@ -358,8 +329,13 @@ fn stage(stubs: &mut StubFiles, captured: &[Captured]) -> Result<Vec<(u64, u64)>
 }
 
 /// Every shard's capture for snapshot `id`, in shard order, after the last
-/// snapshot `written`, each image and new stub checked to decode.
-fn capture(router: &Router, id: u64, written: Option<u64>) -> Result<Vec<Captured>, NodeError> {
+/// snapshot `written`, with the hour of the `oldest` stub file that exists,
+/// each image and new stub checked to decode.
+fn capture(
+    router: &Router,
+    id: u64,
+    (written, oldest): (Option<u64>, u64),
+) -> Result<Vec<Captured>, NodeError> {
     let shards = router.shards.len();
     let (sender, receiver) = mpsc::channel();
     for index in 0..shards {
@@ -368,6 +344,7 @@ fn capture(router: &Router, id: u64, written: Option<u64>) -> Result<Vec<Capture
             index,
             Request::Capture {
                 snapshot: (id, written),
+                oldest,
                 done: Box::new(move |captured| {
                     // The snapshot may have failed and stopped listening.
                     let _gone = sender.send((index, captured));
@@ -395,3 +372,6 @@ fn capture(router: &Router, id: u64, written: Option<u64>) -> Result<Vec<Capture
         .map(|part| part.ok_or(NodeError::Capture))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

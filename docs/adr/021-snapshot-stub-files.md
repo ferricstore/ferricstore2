@@ -38,17 +38,31 @@ retention removes stubs in removal order.
   snapshot, whose body names each stub file it uses with its length.
 - **What a shard image keeps of its stubs.** Its low removal: the earliest
   removal it has scheduled, so every stub of an earlier removal is gone;
-  and the stubs written to a stub file that left out of removal order (a
+  and the stubs written to a stub file that left from that removal on (a
   rewind or a change, or a removal while an earlier one is still pending),
   each as its removal time and cold location, the identity of a stub on
-  disk. Removals in order cost nothing: the low removal passes them.
+  disk. A stub that left stays listed by its shard for as long as its stub
+  file exists: a snapshot names every file from the hour of its lowest low
+  removal on, so a Flow finishing later with an earlier removal (a shorter
+  retention, a clock gone back, a node opened with another retention) would
+  name the file again, and restore a stub the low removal had passed. Each
+  capture is told the hour of the oldest stub file that exists and drops
+  the entries of earlier hours, whose files no snapshot can name again; it
+  writes only those from the low removal on, as the restore skips the rest.
 - **Loading** reads each named stub file up to its length, checks every
   chunk and restores each stub unless its removal is before the low removal
   of the shard it belonged to, found by partition with the snapshot's shard
   count, or it is listed as gone. Restored stubs are found by partition
   with the node's shard count, as before, so a restart may change it; a
-  gone stub still in a named file stays listed by the shard it now belongs
-  to.
+  stub it skips (gone, or removed before the low removal) stays listed as
+  gone by the shard it now belongs to, so a later snapshot that names its
+  file under a lower low removal does not restore it. A stub is told from
+  one that left by the order of the stub file: a cold file's id is used
+  again once the highest files were deleted before a restart, so a Flow
+  that finishes later can share a stub's removal and cold location (as
+  can the stubs of two shards), so each listing as gone, kept by the shard
+  that listed it, skips one stub of that shard, the first in the stub
+  files.
 - **Lifetime.** A snapshot names the stub files of every hour from the
   hour of its lowest low removal on; one it no longer names is deleted once
   it is written. Opening truncates each named file to its named length (a
@@ -66,7 +80,11 @@ and the stubs made since the last snapshot, not every Flow kept; a restart
 still reads every kept stub once. Stub files take about 200 bytes per kept
 finished Flow on disk (314 MB after 1.6M Flows), as the stub section did
 in each snapshot, and the current hour's file also keeps the stubs already
-removed during that hour until it ends.
+removed during that hour until it ends; the shard lists those stubs as
+gone for as long: 32 bytes each in its memory, and the vector's room at most
+four times that (11.5 MB of entries at the end of an hour of 100 removals a
+second; with a retention under an hour, more than the stubs kept), and in a
+snapshot's image only those removed from its low removal on.
 
 Measured against fa11d41 on the SDK queue benchmark (4 clients),
 alternating runs: 400k Flows level (8.0 ms of CPU per 1k Flows either
@@ -82,3 +100,33 @@ capture), and the larger catalog, removal schedule and table cost the rest
 of what grows. Not decided here: shrinking the stub encoding, a table of
 hot Flows for the capture, and the same change for replicated members'
 snapshots.
+
+## Amendment: a stub that left stays listed while its file can be named (14 Dec, Wave 13)
+
+A capture dropped the stubs that left with a removal before the shard's low
+removal, and a restore skipped such stubs without listing them. Both
+assumed the low removal never falls: a Flow that finishes later with an
+earlier removal (a shorter retention, a clock gone back, a node opened with
+another retention) lowers it, the next snapshot names the file again, and a
+restore brought back the stub of a Flow that had been rewound or replaced.
+A restore puts such a stub in place of the live Flow of its key without an
+error (`put_stubbed` replaces), so the node opened with the wrong Flow.
+
+- A shard lists a stub that left until the oldest stub file that exists is
+  of a later hour (each capture is told that hour), and its image writes the
+  entries from its low removal on.
+- A restore lists every stub it skips as gone again, by the shard it now
+  belongs to.
+- The listings are a multiset kept per shard of the snapshot: each skips
+  one stub, the first of that shard in the stub files with the removal and
+  cold location, so a Flow that took the place of a stub that left (a cold
+  file's id is used again after a restart) or a stub of another shard with
+  the same removal and place is restored. A stub below its shard's low
+  removal takes none.
+- `pruned_below` with a rewrite, the rule of replicated snapshot parts
+  (ADR-022), was not used: a stub file is appended to under the lengths the
+  previous snapshot still names, so every live stub written again would be
+  restored twice, and writing new files needs another file name scheme.
+
+No byte of the snapshot, the WAL or the wire changes (body version 18).
+

@@ -208,9 +208,11 @@ pub(crate) enum Request {
     /// Encode this shard's records for a snapshot and log its marker; the
     /// image, with the stubs made since the last capture, is handed over
     /// once the marker is durable. `snapshot` is the snapshot's id and the
-    /// last snapshot written (ADR-021).
+    /// last snapshot written, `oldest` the hour of the oldest stub file that
+    /// exists (ADR-021).
     Capture {
         snapshot: (u64, Option<u64>),
+        oldest: u64,
         done: Done<state::Captured>,
     },
     /// Complete Flows; items keep their request position.

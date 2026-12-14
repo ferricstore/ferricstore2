@@ -1,8 +1,8 @@
 //! What a shard image keeps of its finished Flows' stubs (ADR-021), which
 //! snapshots write once to stub files: the earliest removal the shard has
-//! scheduled, so every stub with an earlier one is gone, and the stubs
-//! written before that left out of removal order, each as its removal and
-//! cold location. A stub file chunk is a `u64` count and that many stubs in
+//! scheduled, so every stub with an earlier one is gone (a restore skips it),
+//! and the stubs written before that left from that removal on, each as its
+//! removal and cold location. A stub file chunk is a `u64` count and that many stubs in
 //! the stub encoding. A replicated member's finished block (ADR-022) is a
 //! finished Flow's removal and cold location, then its cold image as its
 //! cold file holds it (the record and its packed history), copied, not

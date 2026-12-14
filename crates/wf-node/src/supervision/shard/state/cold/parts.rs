@@ -112,4 +112,10 @@ impl ShardState {
             stub.listed = false;
         }
     }
+
+    /// How many entries `gone` has room for.
+    #[cfg(test)]
+    pub(crate) fn gone_room(&self) -> usize {
+        self.cold.listed.gone.capacity()
+    }
 }

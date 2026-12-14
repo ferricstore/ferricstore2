@@ -174,11 +174,11 @@ fn governance_list(
 fn capture(
     state: &mut ShardState,
     (index, now): (u16, u64),
-    snapshot: (u64, Option<u64>),
+    (snapshot, oldest): ((u64, Option<u64>), u64),
     log: &mut RoundLog,
     done: Done<Captured>,
 ) -> Finish {
-    let image = state.image(now, snapshot);
+    let image = state.image(now, snapshot, oldest);
     log.push(Logged::Marker {
         snapshot: snapshot.0,
         shard: index,
@@ -303,7 +303,11 @@ pub(super) fn handle(
     (log, renew): (&mut RoundLog, &RenewFirst),
 ) -> Option<Finish> {
     let finish: Finish = match request {
-        Request::Capture { snapshot, done } => capture(state, (index, now), snapshot, log, done),
+        Request::Capture {
+            snapshot,
+            oldest,
+            done,
+        } => capture(state, (index, now), (snapshot, oldest), log, done),
         Request::Create {
             flow_type,
             state: initial,

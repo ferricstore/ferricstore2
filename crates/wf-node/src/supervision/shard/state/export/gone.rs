@@ -33,10 +33,10 @@ mod suite {
         }
     }
 
-    /// A shard that leads takes no snapshot of its own, and a capture is the
+    /// A shard that leads exports nothing of its own, and an export is the
     /// only thing that drains the stubs that left (`gone`): a follower that
     /// became leader would hold 32 bytes for each stub it expired for as long
-    /// as it led. Expiry prunes them, as a capture does.
+    /// as it led. Expiry prunes them, as an export does.
     #[test]
     fn the_stubs_a_leader_expires_do_not_pile_up_in_gone() -> Result<(), Box<dyn std::error::Error>>
     {

@@ -1,7 +1,7 @@
 //! Stubs a node's snapshots write once (ADR-021): a shard keeps the stubs
 //! made since its last capture, which the next capture hands over to be
 //! appended to stub files, and the stubs already written that left, which
-//! each capture names until the shard's earliest scheduled removal passes
+//! each capture names for as long as a snapshot can name the file that holds
 //! them. A shard that leads takes no capture: it prunes them as stubs expire,
 //! once the time they were removed at has passed too, and an export that finds
 //! a removal scheduled behind what it pruned writes every finished Flow again.
@@ -31,7 +31,9 @@ pub(in super::super) struct Listed {
     /// every stub not listed yet.
     pub(super) lost: bool,
     /// Stubs written to a stub file or part that left, as removal and
-    /// location.
+    /// location. A capture keeps one while its stub file exists: a snapshot
+    /// names every stub file from the hour of the earliest removal it
+    /// schedules, so a lower one scheduled later names the file again.
     pub(super) gone: Vec<(u64, Location)>,
     /// How many entries `gone` may hold before it is pruned: twice what the
     /// last pruning left, and never less than [`GONE_FLOOR`] (0 until the
@@ -41,7 +43,8 @@ pub(in super::super) struct Listed {
     /// stubs expire, as it exports nothing to drain it.
     pub(super) leading: bool,
     /// One past the highest removal of a stub that left and was dropped from
-    /// `gone`. A stub file or part may still hold such a stub, and a restore
+    /// `gone` by an export or by a leader's expiry (ADR-022; a capture drops
+    /// by file, ADR-021). A part may still hold such a stub, and a restore
     /// skips it only while its removal is before the snapshot's earliest
     /// scheduled one: an export whose earliest scheduled removal lies below
     /// this (a Flow scheduled behind what was pruned) writes every finished
@@ -59,9 +62,9 @@ pub(in super::super) struct Listed {
 const GONE_FLOOR: usize = 256;
 
 impl Listed {
-    /// Drops the stubs that left with a removal before `low`: no snapshot
-    /// restores a stub removed before the earliest removal it schedules, so
-    /// none needs to name one that left.
+    /// Drops the stubs that left with a removal before `low`: an export (a
+    /// replicated member's, ADR-022) restores none removed before the
+    /// earliest removal it schedules, so none needs to name one that left.
     pub(super) fn prune_gone(&mut self, low: u64) {
         let mut highest = None;
         self.gone.retain(|(removal, _)| {
@@ -75,6 +78,19 @@ impl Listed {
             self.pruned_below = self.pruned_below.max(highest.saturating_add(1));
         }
         self.gone_limit = self.gone.len().saturating_mul(2).max(GONE_FLOOR);
+    }
+
+    /// Drops the stubs that left from a stub file of an hour before `oldest`,
+    /// the hour of the oldest stub file that exists: no snapshot can name
+    /// those files again.
+    pub(super) fn drop_gone_before(&mut self, oldest: u64) {
+        self.gone
+            .retain(|(removal, _)| *removal / HOUR_MS >= oldest);
+        // An hour's worth of them goes with its file: the room goes too.
+        let kept = self.gone.len().saturating_mul(2).max(GONE_FLOOR);
+        if self.gone.capacity() > kept.saturating_mul(2) {
+            self.gone.shrink_to(kept);
+        }
     }
 }
 
@@ -171,7 +187,7 @@ impl ShardState {
     }
 
     /// Prunes the stubs that left once `now` has passed their removal, after
-    /// an expiry at `now`. A capture or an export drains them, and a shard
+    /// an expiry at `now`. An export drains them (a capture does not, ADR-021), and a shard
     /// that leads takes none: a follower that became leader would keep every stub it
     /// expires. Only a removal before `now` and before every one still
     /// scheduled goes: a stub removed early (rewound, replaced) has a
@@ -192,7 +208,7 @@ impl ShardState {
 
     /// How many stubs that left a snapshot may still name.
     #[cfg(test)]
-    pub(in super::super) fn gone_count(&self) -> usize {
+    pub(crate) fn gone_count(&self) -> usize {
         self.cold.listed.gone.len()
     }
 
@@ -202,9 +218,14 @@ impl ShardState {
     }
 
     /// This shard's stubs for snapshot `snapshot`, told the last snapshot
-    /// `written`: the stubs of a capture whose snapshot was not written are
-    /// handed over again.
-    pub(crate) fn capture_stubs(&mut self, snapshot: u64, written: Option<u64>) -> Option<Stubs> {
+    /// `written` and the hour of the `oldest` stub file that exists: the
+    /// stubs of a capture whose snapshot was not written are handed over
+    /// again.
+    pub(crate) fn capture_stubs(
+        &mut self,
+        (snapshot, written): (u64, Option<u64>),
+        oldest: u64,
+    ) -> Option<Stubs> {
         if let Some((id, keys)) = self.cold.listed.pending.take()
             && written.is_none_or(|written| written < id)
         {
@@ -215,7 +236,7 @@ impl ShardState {
             .expiries
             .first_key_value()
             .map_or(u64::MAX, |((removal, _), _)| *removal);
-        listed.prune_gone(low);
+        listed.drop_gone_before(oldest);
         // Each new stub encoded into its hour's chunk, after room for the
         // chunk's count.
         let mut hours: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
@@ -255,8 +276,18 @@ impl ShardState {
                 (hour, chunk)
             })
             .collect();
+        // A restore skips every stub removed before `low` and lists it as
+        // gone again: only the stubs that left from `low` on are written.
+        let outliving: Vec<(u64, Location)> = self
+            .cold
+            .listed
+            .gone
+            .iter()
+            .filter(|(removal, _)| *removal >= low)
+            .copied()
+            .collect();
         let mut section = Vec::new();
-        image::listed::encode(&mut section, low, &self.cold.listed.gone)?;
+        image::listed::encode(&mut section, low, &outliving)?;
         Some(Stubs {
             section,
             chunks,

@@ -1,7 +1,7 @@
 //! Stub files (ADR-021): a snapshot writes each finished Flow's stub once,
-//! to the stub file of its removal hour, and keeps of the stubs written
-//! before only what left out of removal order; a restart reads them back,
-//! with any shard count.
+//! to the stub file of its removal hour, and lists the stubs written before
+//! that left for as long as their file can be named; a restart reads them
+//! back, with any shard count.
 
 use std::path::Path;
 use std::time::Duration;
@@ -142,6 +142,87 @@ fn a_stub_that_left_stays_gone_after_a_restart() -> TestResult {
         "the latest stub, not the first: {events:?}"
     );
     assert_finished(&node, &[kept])?;
+    Ok(())
+}
+
+/// A node whose finished Flows are kept for `retention_ms`.
+fn kept_for(path: &Path, retention_ms: u64) -> TestResult<QueueNode> {
+    open_with(
+        path,
+        QueueNodeConfig {
+            shards: 2,
+            retention_ms,
+            ..QueueNodeConfig::default()
+        },
+    )
+}
+
+/// A Flow finished first, one a moment later, and the first rewound and
+/// claimed again: it left its stub file before its removal, and the earliest
+/// removal left is the second Flow's, past the first's. Returns the first and
+/// its state, which is not a finished one.
+fn rewound_before_the_next_removal(node: &QueueNode) -> TestResult<(String, Term)> {
+    let first = finish(node, "l", 1)?;
+    std::thread::sleep(Duration::from_millis(50));
+    let second = finish(node, "m", 1)?;
+    settle(node, &[first.clone(), second].concat())?;
+    node.snapshot()?;
+    let [rewound] = <[String; 1]>::try_from(first).map_err(|_| "one Flow")?;
+    rewind_to_created(node, &rewound)?;
+    assert_eq!(claim(node, 1)?.len(), 1, "the rewound Flow runs again");
+    node.snapshot()?;
+    let state = field(&get(node, &rewound)?, "state");
+    assert_ne!(state, Term::text("completed"), "the Flow is not finished");
+    assert_ne!(state, Term::Nil, "the Flow exists");
+    Ok((rewound, state))
+}
+
+/// A snapshot names every stub file from the hour of the earliest removal
+/// scheduled, so a Flow finishing under a shorter retention (the node opened
+/// with another) names again the files of a Flow rewound before, which must
+/// stay gone: its old stub would take the place of the Flow that runs now.
+#[test]
+fn a_rewound_flow_stays_rewound_when_a_shorter_retention_lowers_the_earliest_removal() -> TestResult
+{
+    let path = directory("stubs-lower-low")?;
+    let (rewound, state) = rewound_before_the_next_removal(&open(&path, 2)?)?;
+    {
+        let node = kept_for(&path, 60_000)?;
+        let later = finish(&node, "n", 1)?;
+        settle(&node, &later)?;
+        node.snapshot()?;
+    }
+    let node = open(&path, 2)?;
+    assert_eq!(
+        field(&get(&node, &rewound)?, "state"),
+        state,
+        "the old stub took the place of the rewound Flow"
+    );
+    Ok(())
+}
+
+/// The same, through a restart between: the restored node lists the stub as
+/// gone again, whatever reason it was skipped for.
+#[test]
+fn a_rewound_flow_stays_rewound_through_a_restart_and_a_shorter_retention() -> TestResult {
+    let path = directory("stubs-lower-low-twice")?;
+    let (rewound, state) = rewound_before_the_next_removal(&open(&path, 2)?)?;
+    {
+        let node = open(&path, 3)?;
+        node.snapshot()?;
+    }
+    {
+        let node = kept_for(&path, 60_000)?;
+        let later = finish(&node, "n", 1)?;
+        settle(&node, &later)?;
+        node.snapshot()?;
+    }
+    let node = open(&path, 2)?;
+    assert_eq!(
+        field(&get(&node, &rewound)?, "state"),
+        state,
+        "the old stub took the place of the rewound Flow"
+    );
     Ok(())
 }
 
