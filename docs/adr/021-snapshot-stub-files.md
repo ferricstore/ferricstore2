@@ -69,7 +69,12 @@ retention removes stubs in removal order.
   failed snapshot's appends) and deletes stub files no snapshot names.
 - **A failed snapshot** leaves the stubs it would have written to the next
   one: each capture is told the last snapshot written, and a shard writes
-  again the stubs of a capture whose snapshot was not.
+  again the stubs of a capture whose snapshot was not. A snapshot that is in
+  place but whose directory could not be synced is not failed in that way:
+  after a crash it or the one before is the newest, so the stub files keep
+  every length it names and every file the one before names, the shards
+  keep its stubs as written, and the log and the older snapshots stay until
+  a later snapshot is durable.
 - Snapshot body version 18. Replicated members' snapshots (ADR-018, every
   Flow in full) do not change here.
 
@@ -129,4 +134,16 @@ error (`put_stubbed` replaces), so the node opened with the wrong Flow.
   restored twice, and writing new files needs another file name scheme.
 
 No byte of the snapshot, the WAL or the wire changes (body version 18).
+
+## Amendment: a snapshot in place whose directory sync failed (14 Dec, Wave 13)
+
+`SnapshotFiles::write` renames the snapshot into place and then syncs the
+directory. When that sync failed, the node treated the snapshot as not
+written and cut the stub files back to the lengths the one before names,
+under a snapshot that was already in place; a crash before the next one
+landed left a newest snapshot naming stub files that were shorter or
+rewritten, and the node did not open (`SnapshotImage`). A sync that fails
+after the rename now ends in `SnapshotError::Unsynced`, and the node keeps
+the stub files as that snapshot names them (`StubFiles::keep`), stays on
+the older snapshots and the log, and reports the failure as before.
 

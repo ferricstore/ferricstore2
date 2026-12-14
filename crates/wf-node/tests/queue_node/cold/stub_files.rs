@@ -34,6 +34,15 @@ fn stub_bytes(path: &Path) -> TestResult<u64> {
     bytes_in(&path.join("stubs"), ".stubs")
 }
 
+/// The snapshot files in place.
+fn snapshot_files(path: &Path) -> TestResult<usize> {
+    let mut count = 0;
+    for entry in std::fs::read_dir(path.join("snapshots"))? {
+        count += usize::from(entry?.file_name().to_string_lossy().ends_with(".snapshot"));
+    }
+    Ok(count)
+}
+
 /// Longer than the cold writer's coalescing window (120 ms, ADR-016) and
 /// its sync, with room for a loaded machine.
 const COLD_WAIT: Duration = Duration::from_millis(400);
@@ -281,5 +290,137 @@ fn a_failed_snapshot_leaves_its_stubs_to_the_next() -> TestResult {
     };
     let node = open(&path, 2)?;
     assert_finished(&node, &all)?;
+    Ok(())
+}
+
+/// A snapshot renamed into place whose directory could not be synced is
+/// there, and may be the newest after a crash: the stub files it names are
+/// not cut by the attempt after it, which fails before its body.
+#[cfg(unix)]
+#[test]
+fn a_snapshot_in_place_keeps_its_stub_files_when_the_next_attempt_fails() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory("stubs-unsynced")?;
+    let snapshots = path.join("snapshots");
+    let mode = |mode| std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(mode));
+    let all = {
+        let node = open(&path, 2)?;
+        let first = finish(&node, "u", 10)?;
+        settle(&node, &first)?;
+        node.snapshot()?;
+        let second = finish(&node, "v", 10)?;
+        settle(&node, &second)?;
+        // Written but not opened: the rename lands, the directory sync fails.
+        mode(0o300)?;
+        let unsynced = node.snapshot();
+        mode(0o700)?;
+        if unsynced.is_ok() {
+            // Permission bits do not bind this user (root).
+            return Ok(());
+        }
+        assert_eq!(snapshot_files(&path)?, 2, "the snapshot is in place");
+        let third = finish(&node, "w", 10)?;
+        settle(&node, &third)?;
+        // Not written: no snapshot, and the stub files it appended to go.
+        mode(0o500)?;
+        let refused = node.snapshot();
+        mode(0o700)?;
+        assert!(
+            refused.is_err(),
+            "the snapshots directory could not be written"
+        );
+        [first, second, third].concat()
+    };
+    // The newest snapshot is the one that was in place: it names its files.
+    let node = open(&path, 2)?;
+    assert_finished(&node, &all)?;
+    Ok(())
+}
+
+/// The stubs of a snapshot in place are written, not handed over again: the
+/// next snapshot appends nothing for them.
+#[cfg(unix)]
+#[test]
+fn a_snapshot_in_place_is_not_written_again_by_the_next() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory("stubs-unsynced-once")?;
+    let snapshots = path.join("snapshots");
+    let all = {
+        let node = open(&path, 2)?;
+        let first = finish(&node, "u", 10)?;
+        settle(&node, &first)?;
+        node.snapshot()?;
+        let second = finish(&node, "v", 10)?;
+        settle(&node, &second)?;
+        let mode =
+            |mode| std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(mode));
+        mode(0o300)?;
+        let unsynced = node.snapshot();
+        mode(0o700)?;
+        if unsynced.is_ok() {
+            // Permission bits do not bind this user (root).
+            return Ok(());
+        }
+        let written = stub_bytes(&path)?;
+        node.snapshot()?;
+        assert_eq!(stub_bytes(&path)?, written, "their stubs were written once");
+        [first, second].concat()
+    };
+    let node = open(&path, 2)?;
+    assert_finished(&node, &all)?;
+    Ok(())
+}
+
+/// The snapshot in place names fewer stub files than the one before (a Flow
+/// of an earlier hour expired, the next finishes hours later), and its
+/// rename is lost in the crash: the one before is the newest, and finds the
+/// stub file only it names and the log it starts from.
+#[cfg(unix)]
+#[test]
+fn a_snapshot_in_place_leaves_what_the_one_before_needs() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory("stubs-unsynced-before")?;
+    let early = {
+        let node = kept_for(&path, 1_500)?;
+        let early = finish(&node, "p", 5)?;
+        settle(&node, &early)?;
+        node.snapshot()?;
+        std::thread::sleep(Duration::from_millis(2_500));
+        for id in &early {
+            assert_eq!(get(&node, id)?, Term::Nil, "{id} removed");
+        }
+        early
+    };
+    let later = {
+        let node = kept_for(&path, 7_200_000)?;
+        let later = finish(&node, "q", 5)?;
+        settle(&node, &later)?;
+        let snapshots = path.join("snapshots");
+        let mode =
+            |mode| std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(mode));
+        mode(0o300)?;
+        let unsynced = node.snapshot();
+        mode(0o700)?;
+        if unsynced.is_ok() {
+            // Permission bits do not bind this user (root).
+            return Ok(());
+        }
+        assert_eq!(snapshot_files(&path)?, 2, "the snapshot is in place");
+        later
+    };
+    // The rename did not reach the disk: the snapshot before is the newest.
+    let mut snapshots: Vec<_> = std::fs::read_dir(path.join("snapshots"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()?;
+    snapshots.sort();
+    std::fs::remove_file(snapshots.last().ok_or("a snapshot")?)?;
+    let node = open(&path, 2)?;
+    assert_finished(&node, &later)?;
+    for id in &early {
+        assert_eq!(get(&node, id)?, Term::Nil, "{id} stays removed");
+    }
     Ok(())
 }

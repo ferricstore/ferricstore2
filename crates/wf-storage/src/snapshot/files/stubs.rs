@@ -9,7 +9,10 @@
 //! then tells the files it was written ([`StubFiles::written`]), which
 //! deletes those it no longer names. An attempt that fails before its body
 //! is written is abandoned: the next appends start at the named lengths
-//! again. Opening adopts what the loaded snapshot names
+//! again. One whose body is in place but whose directory could not be synced
+//! is kept ([`StubFiles::keep`]): after a crash it or the snapshot before is
+//! the newest, and each finds the files it names. Opening adopts what the
+//! loaded snapshot names
 //! ([`StubFiles::adopt`]): files cut back to their named lengths, the rest
 //! deleted.
 
@@ -206,6 +209,16 @@ impl StubFiles {
     /// Drops an attempt that failed before its body was written: the next
     /// appends start at the named lengths again.
     pub fn abandon(&mut self) {
+        self.staged.clear();
+        self.open.clear();
+    }
+
+    /// Keeps an attempt whose body is in place but whose directory could not
+    /// be synced: after a crash it or the snapshot before is the newest, so
+    /// no file is deleted and none is cut below what this attempt names; the
+    /// next appends start after it.
+    pub fn keep(&mut self) {
+        self.named = self.lengths();
         self.staged.clear();
         self.open.clear();
     }

@@ -130,3 +130,48 @@ fn a_damaged_chunk_is_refused() -> TestResult {
     assert_eq!(files.read(3, length)?, None);
     Ok(())
 }
+
+/// A snapshot in place whose directory could not be synced may be the newest
+/// after a crash, or the one before: no file is deleted, none is cut below
+/// what it names, and the next attempt appends after it.
+#[test]
+fn a_kept_snapshot_keeps_its_lengths_and_every_file() -> TestResult {
+    let path = directory("kept");
+    let mut files = StubFiles::open(&path)?;
+    files.append(5, b"early")?;
+    files.append(7, b"first")?;
+    files.sync()?;
+    let first = named(&files);
+    files.written(&first)?;
+    files.append(7, b"second")?;
+    files.append(9, b"later hour")?;
+    files.sync()?;
+    let second = named(&files);
+    // The snapshot that names hours 7 and 9 only: hour 5's file is still
+    // named by the one before.
+    files.keep();
+    assert_eq!(named(&files), second, "what it names is named");
+    assert!(
+        names(&path)?.iter().any(|name| name.contains('5')),
+        "no file deleted"
+    );
+    // The next attempt fails, and is dropped: back to the kept lengths.
+    files.append(7, b"abandoned")?;
+    files.sync()?;
+    files.abandon();
+    files.append(7, b"third")?;
+    files.sync()?;
+    let third = named(&files);
+    files.written(&third)?;
+    let seven = third.iter().find(|(hour, _)| *hour == 7).ok_or("hour 7")?;
+    assert_eq!(
+        files.read(7, seven.1)?,
+        Some(vec![
+            b"first".to_vec(),
+            b"second".to_vec(),
+            b"third".to_vec()
+        ]),
+        "the second chunk was not cut"
+    );
+    Ok(())
+}

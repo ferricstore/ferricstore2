@@ -129,3 +129,13 @@ to `.part`, and syncs the `parts/` directory before syncing and renaming the
 snapshot file. Dropping an unfinished `Sink` removes its staged `.part.tmp`
 files and releases all holds. On-disk part format (`WFGPRT02`) and crash-safety
 guarantees are unchanged.
+
+## Amendment: install skips finished blocks by identity (14 Dec, Wave 13)
+
+An install skips a finished block whose removal and cold location are listed
+as gone, whichever block of that identity comes first or later. ADR-021's
+restore counts its listings instead, because a stub file outlives the
+process and a cold file's id can be used again after a restart. Here no
+two blocks of one export can share an identity: what a member knows of its
+parts and of the stubs that left is in memory and dies with the process, and
+after a restart its finished Flows are exported again under new identities.

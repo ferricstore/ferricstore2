@@ -124,3 +124,47 @@ fn removal_keeps_the_named_snapshot_and_newer() -> TestResult {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A directory that can be written but not opened for its sync (no read
+/// permission), as the permission bits of a disk that refuses the sync
+/// stand for: the snapshot is renamed into place, then the sync fails.
+#[cfg(unix)]
+#[test]
+fn a_snapshot_whose_directory_sync_failed_is_in_place_and_says_so() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = directory("unsynced")?;
+    let files = SnapshotFiles::open(&root)?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300))?;
+    let opened = std::fs::File::open(&root).is_ok();
+    let written = files.write(1, &[b"body"]);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    if opened {
+        // Permission bits do not bind this user (root): nothing to refuse.
+        return Ok(());
+    }
+    assert_eq!(written, Err(SnapshotError::Unsynced));
+    assert_eq!(files.newest()?, Some((1, b"body".to_vec())), "in place");
+    Ok(())
+}
+
+/// A directory that cannot be written refuses the snapshot before it is in
+/// place: it is not visible.
+#[cfg(unix)]
+#[test]
+fn a_snapshot_that_could_not_be_written_is_not_in_place() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = directory("refused")?;
+    let files = SnapshotFiles::open(&root)?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500))?;
+    let written = files.write(1, &[b"body"]);
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    if written.is_ok() {
+        // Permission bits do not bind this user (root).
+        return Ok(());
+    }
+    assert_eq!(written, Err(SnapshotError::Unavailable));
+    assert_eq!(files.ids()?, Vec::<u64>::new());
+    Ok(())
+}

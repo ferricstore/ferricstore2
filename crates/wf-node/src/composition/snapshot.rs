@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use wf_application::commands::queue::Partition;
 use wf_storage::cold::ColdStore;
 use wf_storage::log::GroupLog;
-use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
+use wf_storage::snapshot::files::{SnapshotError, SnapshotFiles};
 
 use crate::supervision::shard::Request;
 use crate::supervision::shard::image;
@@ -274,9 +274,21 @@ impl Snapshots {
             parts.push(length);
             parts.push(&part.image);
         }
-        if let Err(error) = self.files.write(id, &parts) {
-            progress.stubs.abandon();
-            return Err(error.into());
+        match self.files.write(id, &parts) {
+            Ok(()) => {}
+            Err(SnapshotError::Unsynced) => {
+                // In place, and perhaps durable: a crash leaves it or the
+                // one before as the newest, so the stub files keep what it
+                // names, the log and the older snapshots stay, and the
+                // shards keep its stubs written.
+                progress.stubs.keep();
+                progress.written = Some(id);
+                return Err(SnapshotError::Unsynced.into());
+            }
+            Err(error) => {
+                progress.stubs.abandon();
+                return Err(error.into());
+            }
         }
         progress.written = Some(id);
         progress.base = base;

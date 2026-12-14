@@ -34,6 +34,9 @@ pub enum SnapshotError {
         /// The snapshot's id, from its file name.
         id: u64,
     },
+    /// The snapshot is in place, but the directory could not be synced after
+    /// the rename: after a crash it or the one before is the newest.
+    Unsynced,
 }
 
 impl std::fmt::Display for SnapshotError {
@@ -41,6 +44,7 @@ impl std::fmt::Display for SnapshotError {
         match self {
             Self::Unavailable => formatter.write_str("snapshot storage unavailable"),
             Self::Corrupt { id } => write!(formatter, "snapshot {id} is corrupt"),
+            Self::Unsynced => formatter.write_str("snapshot in place, its directory not synced"),
         }
     }
 }
@@ -145,7 +149,9 @@ impl SnapshotFiles {
     ///
     /// # Errors
     /// [`SnapshotError::Unavailable`] when a write, sync or rename fails; no
-    /// snapshot with `id` is then visible.
+    /// snapshot with `id` is then visible. [`SnapshotError::Unsynced`] when
+    /// the directory could not be synced after the rename: the snapshot is
+    /// in place and may or may not survive a crash.
     pub fn write(&self, id: u64, parts: &[&[u8]]) -> Result<(), SnapshotError> {
         let length: usize = parts.iter().map(|part| part.len()).sum();
         let length = u64::try_from(length).map_err(|_| SnapshotError::Unavailable)?;
@@ -168,7 +174,7 @@ impl SnapshotFiles {
         file.sync_all().map_err(unavailable)?;
         drop(file);
         fs::rename(&temp, self.path(id, SUFFIX)).map_err(unavailable)?;
-        sync_directory(&self.directory).map_err(unavailable)
+        sync_directory(&self.directory).map_err(|_| SnapshotError::Unsynced)
     }
 
     /// The newest snapshot's id and body, if any.
