@@ -79,11 +79,18 @@ pub(super) fn claim_token(worker: &[u8], now: u64, lease_fence: u64) -> Vec<u8> 
 }
 
 /// Normalizes worker bytes identically to `String::from_utf8_lossy` once per
-/// claim pass instead of once per claimed Flow.
+/// claim pass instead of once per claimed Flow. A name is nearly always
+/// ASCII, which `is_ascii` checks a word at a time and which is text as it
+/// is; other text goes through `str::from_utf8`. The lossy conversion walks
+/// every byte through its chunk iterator (329 Ir per claim call at the
+/// Vireale shape) and is only needed when the name is not text.
 pub(super) fn worker_text(worker: &[u8]) -> Cow<'_, [u8]> {
-    match String::from_utf8_lossy(worker) {
-        Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
-        Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+    if worker.is_ascii() {
+        return Cow::Borrowed(worker);
+    }
+    match std::str::from_utf8(worker) {
+        Ok(text) => Cow::Borrowed(text.as_bytes()),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(worker).into_owned().into_bytes()),
     }
 }
 
