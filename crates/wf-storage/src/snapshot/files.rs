@@ -6,7 +6,9 @@
 //! body length, the body and a SHA-256 over everything before it. Reading
 //! refuses a file whose checksum, length or id does not hold; the caller
 //! decides whether an older snapshot may be used instead. Opening creates
-//! missing directories and removes leftover temp files.
+//! missing directories and removes leftover temp files; asking for the
+//! newest snapshot syncs the directory first, so what an open deletes on its
+//! word is deleted on the word of a snapshot known durable.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -16,6 +18,11 @@ use sha2::{Digest, Sha256};
 
 pub mod group;
 pub mod stubs;
+
+#[cfg(test)]
+mod fault;
+#[cfg(test)]
+mod tests;
 
 const MAGIC: &[u8; 8] = b"WFSNAP01";
 const SUFFIX: &str = ".snapshot";
@@ -68,6 +75,10 @@ fn at(path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
 }
 
 fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if fault::take(directory) {
+        return Err(std::io::Error::other("injected directory sync failure"));
+    }
     File::open(directory)
         .and_then(|handle| handle.sync_all())
         .map_err(at(directory))
@@ -177,12 +188,18 @@ impl SnapshotFiles {
         sync_directory(&self.directory).map_err(|_| SnapshotError::Unsynced)
     }
 
-    /// The newest snapshot's id and body, if any.
+    /// The newest snapshot's id and body, if any. The directory is synced
+    /// first: a snapshot that was in place only in memory (its rename not
+    /// synced, [`SnapshotError::Unsynced`], or a process killed before the
+    /// sync) must not be the one an open deletes the older snapshot's stub
+    /// files, cold files and log for.
     ///
     /// # Errors
     /// [`SnapshotError::Corrupt`] when the newest snapshot is damaged;
-    /// [`SnapshotError::Unavailable`] when it cannot be read.
+    /// [`SnapshotError::Unavailable`] when the directory cannot be synced or
+    /// the snapshot cannot be read.
     pub fn newest(&self) -> Result<Option<(u64, Vec<u8>)>, SnapshotError> {
+        sync_directory(&self.directory).map_err(unavailable)?;
         let Some(id) = self.ids()?.last().copied() else {
             return Ok(None);
         };

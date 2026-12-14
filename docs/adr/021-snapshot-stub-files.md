@@ -147,3 +147,17 @@ after the rename now ends in `SnapshotError::Unsynced`, and the node keeps
 the stub files as that snapshot names them (`StubFiles::keep`), stays on
 the older snapshots and the log, and reports the failure as before.
 
+## Amendment: opening syncs the snapshots directory first (14 Dec, Wave 13)
+
+A snapshot visible in the directory is not known durable until the directory
+is synced: it may have been renamed into place and its sync failed
+(`Unsynced`) or the process may have been killed between the two. An open
+that loaded it deleted the stub files it does not name, the cold files and
+the log segments it makes redundant before anything synced the directory;
+a power loss that lost its rename then left the snapshot before it newest,
+with the files it names gone. `SnapshotFiles::newest` now syncs the
+directory before it reads, and a node whose snapshots directory cannot be
+synced does not open. For a restart this replaces "stay until a later snapshot
+is durable" (a snapshot in place whose directory could not be synced, above):
+an open that syncs the directory makes that snapshot durable, and trims by it.
+
