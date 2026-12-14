@@ -83,6 +83,16 @@ impl State {
     /// Rebuilds the in-memory state by replaying recovered group log records
     /// from the highest purge.
     pub(super) fn replay(
+        recovered: Recovered,
+        window: usize,
+        log: &GroupLog,
+    ) -> Result<Self, EntryLogError> {
+        let state = Self::replay_borrowed(&recovered, window, log);
+        drop(recovered);
+        state
+    }
+
+    fn replay_borrowed(
         recovered: &Recovered,
         window: usize,
         log: &GroupLog,

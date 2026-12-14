@@ -129,7 +129,7 @@ impl EntryLog {
     ) -> Result<Self, EntryLogError> {
         let (log, recovered) = GroupLog::open_with(storage, limits)?;
         log.track_positions();
-        let state = State::replay(&recovered, window, &log)?;
+        let state = State::replay(recovered, window, &log)?;
         let log = Arc::new(log);
         Ok(Self {
             notifier: Notifier::start(Arc::clone(&log))?,
