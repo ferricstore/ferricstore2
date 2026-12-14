@@ -23,9 +23,31 @@ static KEY_HASHER: OnceLock<foldhash::fast::RandomState> = OnceLock::new();
 
 #[inline]
 pub(crate) fn hash_key_parts(partition: &Partition, id: &[u8]) -> u64 {
+    #[cfg(test)]
+    hash_calls::bump();
     KEY_HASHER
         .get_or_init(foldhash::fast::RandomState::default)
         .hash_one((partition, id))
+}
+
+/// Test seam: how many Flow keys were hashed on this thread, so a test can
+/// hold a path to one hash of the key per Flow it touches.
+#[cfg(test)]
+pub(crate) mod hash_calls {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn bump() {
+        CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    }
+
+    /// The hashes since the last call on this thread, and back to none.
+    pub(crate) fn take() -> usize {
+        CALLS.with(|calls| calls.replace(0))
+    }
 }
 
 /// Pass-through hasher for [`KeyMap`], consuming the precomputed randomly

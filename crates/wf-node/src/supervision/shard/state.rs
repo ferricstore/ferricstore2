@@ -27,6 +27,8 @@ mod flow;
 mod fork;
 mod freed;
 mod governance;
+#[cfg(test)]
+mod hash_tests;
 mod index;
 mod kept;
 mod key;
