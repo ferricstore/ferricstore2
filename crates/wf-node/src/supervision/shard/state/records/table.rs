@@ -6,6 +6,10 @@ use super::super::key::KeyLookup;
 use super::super::{Entry, Key};
 use super::{Found, Records, SlotId};
 
+/// Slots per stub above which the map of stubs is worth shrinking (as the
+/// slab's own ratio).
+const STUBS_SPARSE_RATIO: usize = 4;
+
 /// A shard's records table: hot Flows live inline in the slab, stubs in
 /// `stubbed`.
 pub(in super::super) type Table = Records<Entry, Stub>;
@@ -114,6 +118,25 @@ impl<H, S> Records<H, S> {
     /// `Slab::is_sparse`). Generic so the table's unit tests can ask it too.
     pub(in super::super) fn slab_sparse(&self, floor: usize) -> bool {
         self.slab.is_sparse(floor)
+    }
+
+    /// Whether the map of stubs holds more than four slots per stub (sixteen
+    /// at least) and at least `floor` slots, so shrinking it gives memory
+    /// back: expiry removes stubs but never gives the map their room.
+    pub(in super::super) fn stubs_sparse(&self, floor: usize) -> bool {
+        let capacity = self.stubbed.capacity();
+        capacity >= floor && capacity / STUBS_SPARSE_RATIO > self.stubbed.len().max(16)
+    }
+
+    /// Gives back the room of the map of stubs when it holds more than four
+    /// slots per stub (sixteen at least): the same rule as the hot map, so a
+    /// shrink moves the table to under half its size, which is what lets an
+    /// allocator free the old one.
+    pub(in super::super) fn shrink_stubs(&mut self) {
+        let len = self.stubbed.len();
+        if self.stubbed.capacity() / STUBS_SPARSE_RATIO > len.max(16) {
+            self.stubbed.shrink_to(len.saturating_mul(2));
+        }
     }
 
     /// Slots the map of stubs reserves.

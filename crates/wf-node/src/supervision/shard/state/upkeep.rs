@@ -29,6 +29,7 @@ const COOLDOWN_MS: u64 = 5_000;
 pub(super) struct Upkeep {
     compacted_at: Option<u64>,
     pruned_at: Option<u64>,
+    stubs_shrunk_at: Option<u64>,
     /// Buckets the indexes held right after the last prune.
     index_len: usize,
     /// Slots the slab must reserve to count as sparse.
@@ -46,6 +47,7 @@ impl Default for Upkeep {
         Self {
             compacted_at: None,
             pruned_at: None,
+            stubs_shrunk_at: None,
             index_len: 0,
             floor: COMPACT_FLOOR_SLOTS,
             index_floor: INDEX_FLOOR,
@@ -65,7 +67,8 @@ fn cooled(at: Option<u64>, now: u64) -> bool {
 impl ShardState {
     /// Gives memory back at `now`, a tick of an idle shard with no cold work
     /// in flight: compacts the hot slab when it reserves more than four slots
-    /// per live Flow, and prunes the indexes when their buckets doubled since
+    /// per live Flow, shrinks the map of stubs when it reserves more than four
+    /// per stub, and prunes the indexes when their buckets doubled since
     /// the last prune or outnumber the Flows four to one. Each at most once per
     /// cooldown, so a shard with churn never spends its time here, and each
     /// costs one walk of what it gives back, on the shard thread.
@@ -73,7 +76,9 @@ impl ShardState {
         let compact =
             self.records.slab_sparse(self.upkeep.floor) && cooled(self.upkeep.compacted_at, now);
         let prune = self.indexes_grown() && cooled(self.upkeep.pruned_at, now);
-        if !compact && !prune {
+        let stubs = self.records.stubs_sparse(self.upkeep.floor)
+            && cooled(self.upkeep.stubs_shrunk_at, now);
+        if !compact && !prune && !stubs {
             return;
         }
         if prune {
@@ -92,6 +97,10 @@ impl ShardState {
             {
                 self.upkeep.compactions = self.upkeep.compactions.saturating_add(1);
             }
+        }
+        if stubs {
+            self.records.shrink_stubs();
+            self.upkeep.stubs_shrunk_at = Some(now);
         }
         self.shrink_scratch();
     }

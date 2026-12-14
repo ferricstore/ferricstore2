@@ -356,14 +356,15 @@ impl<H, S> Records<H, S> {
         self.stubbed.values_mut()
     }
 
-    /// Shrinks the hot key map and trims trailing vacant slab slots without
-    /// relocating any live [`SlotId`].
+    /// Shrinks the hot key map and the map of stubs and trims trailing vacant
+    /// slab slots without relocating any live [`SlotId`].
     pub(super) fn shrink(&mut self) {
         let len = self.hot.len();
         if self.hot.capacity() / 4 > len.max(16) {
             self.hot.shrink_to(len.saturating_mul(2));
         }
         self.slab.trim_trailing();
+        self.shrink_stubs();
     }
 
     /// Compacts sparse hot slab storage after a burst, updating `hot` and
