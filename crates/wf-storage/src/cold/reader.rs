@@ -163,23 +163,6 @@ impl ColdReader {
         self.sorted = Vec::new();
     }
 
-    fn file(&mut self, file: u64) -> io::Result<Arc<File>> {
-        let current = self.store.delete_epoch();
-        if current != self.epoch {
-            self.files.clear();
-            self.epoch = current;
-        }
-        if let Some(handle) = self.files.get(&file) {
-            return Ok(Arc::clone(handle));
-        }
-        let handle = self.store.reader(file)?;
-        if self.files.len() >= 32 {
-            self.files.clear();
-        }
-        self.files.insert(file, Arc::clone(&handle));
-        Ok(handle)
-    }
-
     fn trim_scratch(&mut self) {
         if self.scratch.capacity() > SCRATCH_RETAIN_MAX {
             self.scratch = Vec::new();
