@@ -71361,3 +71361,48 @@ New files, each one responsibility and under the line limits:
   tick; two shrinks wait out the cooldown). #53 (W13-A): `wf-storage`
   `cold/reader/files.rs` (47: the reader's open files, `release_stale` and
   `open_files`, moved out of `reader.rs`, which was at 396 of 400 lines).
+- #55 (13C-C1): `supervision/shard/state/claim/select/worker_tests.rs` (81:
+  the worker name a claim reads is what `String::from_utf8_lossy` makes of it
+  for every 1- and 2-byte name, the 3- and 4-byte grids, a cut 4-byte
+  character, a surrogate and an overlong form; it is borrowed exactly when the
+  name is valid, and a valid name comes back as the same pointer).
+
+### Wave 13C: one change shipped, two measured and dropped (14 Dec)
+
+Solo decision from the Wave 13 audit; no independent review is claimed beyond
+the review thread's. Measured in the kit (Linux Docker, Cachegrind `--null`
+without the test seams, 100,000 ops per phase, two rounds of 80 jobs, none
+failed). The numbers are Ir of the apply step, which is about 4 to 11% of a
+job's CPU in production; they are not throughput. D_job is 11,941 Ir for the
+worker shape (batch of 100) and 17,879 Ir for the Vireale shape (batch of 1).
+
+- **C1 shipped (#55).** `worker_text` takes `is_ascii`, then `str::from_utf8`,
+  and only an invalid name goes through the lossy conversion (same bytes).
+  Vireale-shape claim: -293.5 and -277.1 Ir per call (1.55 to 1.64% of
+  D_job, above the 1.5% bar); `Utf8Chunks::next` 329 Ir to 0, `worker_text`
+  69 Ir. The worker shape is within noise.
+- **C2 dropped: a stack-buffer `encode_fast_event`.** The old encoder pushes
+  into the `Vec` and costs about 5.7 Ir per byte already, so the premise (the
+  per-byte pushes are the cost) did not hold. Two designs, both slower in the
+  cool phase than main: the first +405 Ir (worker shape) and +402 Ir
+  (Vireale shape) per job; the second (`#[inline]`, one-word store, cold wide
+  varint) +284 and +296. The compiler left `Section::varint` out of line
+  both times (one symbol of +558 Ir in the second), so the calls and the
+  extra copy into the output cost more than the pushes they replaced. Do not
+  retry the stack-buffer shape.
+- **C3 dropped: a shard-level cache of the worker name `Arc`.** It worked as
+  designed (one allocation per name change, bytes compared on every call), but
+  it saved about 73 Ir per Vireale job (0.41% of D_job, under the 0.5% bar A:
+  claim -17 to -18, cool -38 to -55, because the `Arc` is freed later), the
+  worker shape moved +5.8 Ir on claim in both rounds (not explained), and it
+  adds per-shard state, a test seam and an `Arc` that outlives the claim.
+  Memory gain: one shared `Arc` per leased Flow (about 22 leased Flows per
+  Vireale node).
+- **Lesson for the kit's checks.** The first C2 bound summed `encode_fast_event`
+  and `encode_packed_into` (388 + 96 = 484 Ir, under 546) and passed while
+  the cool phase was 405 Ir worse: the helper was not inlined and its cost
+  showed up under its own symbol. A Cachegrind bound has to cover the whole
+  phase (every symbol of the module, and the phase total against a reference
+  build), not the named functions. `kit/13c/check.py` now does both.
+- 13C-C4 (the allocations of the cool phase per call, Vireale shape) stays
+  held until the kit runs with the real cold writer.
