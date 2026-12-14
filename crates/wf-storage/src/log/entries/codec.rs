@@ -4,7 +4,7 @@
 //! (entries up to the id are gone), `W` the mark that the log's member
 //! votes (ADR-019).
 
-use super::EntryId;
+use super::{EntryBytes, EntryId};
 
 const ENTRY: u8 = b'E';
 const TRUNCATE: u8 = b'T';
@@ -81,6 +81,35 @@ pub(super) fn purge(id: EntryId) -> Vec<u8> {
     let mut out = vec![PURGE];
     put_id(&mut out, id);
     out
+}
+
+/// Bytes before an entry's own in its record: the tag and the id.
+const ENTRY_HEADER: usize = 25;
+
+/// The id a purge record names, read without allocating; `None` for every
+/// other record.
+pub(super) fn purge_of(record: &[u8]) -> Option<EntryId> {
+    match record.split_first() {
+        Some((&PURGE, rest)) if rest.len() == 24 => id_at(rest, 0),
+        _ => None,
+    }
+}
+
+/// Reads an entry record by value: the entry's bytes stay in the record's
+/// allocation, behind the header, where [`decode`] copies them out. Any other
+/// record, and a damaged entry, comes back untouched.
+pub(super) fn take_entry(record: Vec<u8>) -> Result<(EntryId, EntryBytes), Vec<u8>> {
+    let id = match record.split_first() {
+        Some((&ENTRY, rest)) if rest.len() >= 24 => id_at(rest, 0),
+        _ => None,
+    };
+    match id {
+        Some(id) => Ok((
+            id,
+            EntryBytes::from_vec(record).into_slice_from(ENTRY_HEADER),
+        )),
+        None => Err(record),
+    }
 }
 
 /// Reads one record; `None` for bytes no version of this log wrote.

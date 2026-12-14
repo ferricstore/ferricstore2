@@ -81,54 +81,53 @@ impl State {
     }
 
     /// Rebuilds the in-memory state by replaying recovered group log records
-    /// from the highest purge.
+    /// from the highest purge. Each record is consumed: an entry keeps the
+    /// bytes of the record it came in (behind its header), where copying them
+    /// out held the whole log twice at the peak of every restart.
     pub(super) fn replay(
         recovered: Recovered,
         window: usize,
         log: &GroupLog,
     ) -> Result<Self, EntryLogError> {
-        let state = Self::replay_borrowed(&recovered, window, log);
-        drop(recovered);
-        state
-    }
-
-    fn replay_borrowed(
-        recovered: &Recovered,
-        window: usize,
-        log: &GroupLog,
-    ) -> Result<Self, EntryLogError> {
-        let purged = recovered
-            .records
+        let Recovered {
+            records,
+            positions,
+            segments,
+            starts,
+            ..
+        } = recovered;
+        let purged = records
             .iter()
-            .filter_map(|record| match codec::decode(record) {
-                Some(Record::Purge(upto)) => Some(upto),
-                _ => None,
-            })
+            .filter_map(|record| codec::purge_of(record))
             .max_by_key(|upto| upto.index);
         let mut state = Self::new(window, purged);
-        for (position, record) in recovered.records.iter().enumerate() {
-            match codec::decode(record).ok_or(EntryLogError::Malformed { record: position })? {
-                Record::Entry(id, _)
-                    if state.purged.is_some_and(|purged| id.index <= purged.index) => {}
-                Record::Entry(id, bytes) => {
-                    let segment = recovered
-                        .segments
+        for (position, record) in records.into_iter().enumerate() {
+            let record = match codec::take_entry(record) {
+                Ok((id, _)) if state.purged.is_some_and(|purged| id.index <= purged.index) => {
+                    continue;
+                }
+                Ok((id, bytes)) => {
+                    let segment = segments
                         .iter()
-                        .zip(&recovered.starts)
+                        .zip(&starts)
                         .take_while(|(_, start)| **start <= position)
                         .last()
                         .map_or(0, |(segment, _)| *segment);
-                    let at = recovered
-                        .positions
+                    let at = positions
                         .get(position)
                         .copied()
                         .ok_or(EntryLogError::Malformed { record: position })?;
-                    state.push(id, EntryBytes::from_vec(bytes), (segment, Disk::At(at)))?;
+                    state.push(id, bytes, (segment, Disk::At(at)))?;
+                    continue;
                 }
+                Err(record) => record,
+            };
+            match codec::decode(&record).ok_or(EntryLogError::Malformed { record: position })? {
                 Record::Truncate(after) => state.truncate(after),
                 Record::Vote(vote) => state.vote = Some(vote),
                 Record::Purge(upto) => state.purge(upto),
                 Record::Voter => state.voter = true,
+                Record::Entry(..) => return Err(EntryLogError::Malformed { record: position }),
             }
         }
         state.evict(log);
