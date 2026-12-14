@@ -149,6 +149,15 @@ fn an_entry_and_its_slab_slot_shrink_with_the_record() {
     );
 }
 
+/// A Flow's key is the one allocation the records table and every index of
+/// the Flow share, so its size is paid once per Flow, hot or on disk. The
+/// allocator rounds a block of more than 64 bytes up to its 80-byte class, so
+/// the key stays in 64 (ADR-026).
+#[test]
+fn a_flow_key_block_stays_in_the_64_byte_class() {
+    assert!(Key::block_bytes() <= 64, "{}", Key::block_bytes());
+}
+
 #[test]
 fn a_slab_reuses_freed_slots_and_compacts_after_a_burst() {
     let mut records = Test::default();

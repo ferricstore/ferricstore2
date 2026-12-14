@@ -289,6 +289,12 @@ impl Key {
     pub(crate) fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Bytes of the one allocation a key makes: the two counts of the `Arc`
+    /// and what it shares.
+    pub(crate) const fn block_bytes() -> usize {
+        size_of::<KeyInner>() + 2 * size_of::<usize>()
+    }
 }
 
 /// The key of the Flow `id` in `partition` with the hash a [`KeyRef`] of the
