@@ -13,6 +13,8 @@ use super::super::{Key, ShardState};
 use super::{Candidate, Due, Mode};
 
 mod matching;
+#[cfg(test)]
+mod worker_tests;
 
 /// Entries scanned for a partition match before the earliest due time of
 /// the whole queue is reported instead.
