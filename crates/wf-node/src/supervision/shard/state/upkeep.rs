@@ -71,8 +71,12 @@ impl ShardState {
     /// per stub, and prunes the indexes when their buckets doubled since
     /// the last prune or outnumber the Flows four to one. Each at most once per
     /// cooldown, so a shard with churn never spends its time here, and each
-    /// costs one walk of what it gives back, on the shard thread.
+    /// costs one walk of what it gives back, on the shard thread. It also lets
+    /// go of the open handles of cold files the store deleted, on every tick.
     pub(crate) fn upkeep(&mut self, now: u64) {
+        // A deleted cold file stays on disk while a handle to it is open: let
+        // go of those on every tick (one atomic load when none was deleted).
+        self.cold.reader.borrow_mut().release_stale();
         let compact =
             self.records.slab_sparse(self.upkeep.floor) && cooled(self.upkeep.compacted_at, now);
         let prune = self.indexes_grown() && cooled(self.upkeep.pruned_at, now);
