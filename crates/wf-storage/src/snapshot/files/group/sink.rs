@@ -221,3 +221,57 @@ impl Drop for Sink {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Two staged parts in a new directory, the second's final name taken
+    /// by a directory that is not empty (its rename fails).
+    fn staged_pair() -> io::Result<(Parts, PathBuf, Vec<StagedPart>)> {
+        let directory = std::env::temp_dir().join(format!(
+            "wf-sink-commit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let parts = Parts::open(directory.clone())?;
+        let staged = vec![parts.stage(b"one")?, parts.stage(b"two")?];
+        let second = staged.get(1).map_or(0, |part| part.id);
+        fs::create_dir_all(directory.join(format!("{second:020}.part")).join("x"))?;
+        Ok((parts, directory, staged))
+    }
+
+    fn temps(directory: &Path) -> io::Result<usize> {
+        let mut count = 0;
+        for entry in fs::read_dir(directory)? {
+            count += usize::from(entry?.file_name().to_string_lossy().ends_with(".part.tmp"));
+        }
+        Ok(count)
+    }
+
+    #[test]
+    fn a_commit_that_fails_removes_the_temp_files_it_did_not_rename() -> io::Result<()> {
+        let (parts, directory, staged) = staged_pair()?;
+        assert!(
+            parts
+                .commit_staged(staged, &AtomicBool::new(false))
+                .is_err()
+        );
+        assert_eq!(temps(&directory)?, 0);
+        Ok(())
+    }
+
+    /// A closed store's temp files are left to the store opened next.
+    #[test]
+    fn a_commit_that_finds_the_store_closed_leaves_its_temp_files() -> io::Result<()> {
+        let (parts, directory, staged) = staged_pair()?;
+        assert!(parts.commit_staged(staged, &AtomicBool::new(true)).is_err());
+        assert_eq!(temps(&directory)?, 2);
+        Ok(())
+    }
+}

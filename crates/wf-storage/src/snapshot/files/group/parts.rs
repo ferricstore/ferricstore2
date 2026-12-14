@@ -216,7 +216,9 @@ impl Parts {
     }
 
     /// Syncs every staged part file and renames each `.part.tmp` into place
-    /// once `closed` is still false.
+    /// once `closed` is still false. A commit that fails removes the temp
+    /// files it did not rename, unless the store closed: those are left to
+    /// the store opened next, as [`Self::discard_staged`] leaves them.
     pub(super) fn commit_staged(
         &self,
         staged: Vec<StagedPart>,
@@ -226,12 +228,29 @@ impl Parts {
             return Ok(());
         }
         let ids: Vec<u64> = staged.iter().map(|part| part.id).collect();
+        let committed = self.sync_and_rename(staged, &ids, closed);
+        if committed.is_err() && !closed.load(Ordering::Acquire) {
+            for id in ids {
+                // One renamed already is a part now: nothing named it, so
+                // the next collection takes it.
+                let _removed = remove_gone_or(&self.path(id, TEMP));
+            }
+        }
+        committed
+    }
+
+    fn sync_and_rename(
+        &self,
+        staged: Vec<StagedPart>,
+        ids: &[u64],
+        closed: &AtomicBool,
+    ) -> io::Result<()> {
         sync_files(staged)?;
         if closed.load(Ordering::Acquire) {
             return Err(io::Error::other("the group's snapshot store is closed"));
         }
         for id in ids {
-            fs::rename(self.path(id, TEMP), self.path(id, SUFFIX))?;
+            fs::rename(self.path(*id, TEMP), self.path(*id, SUFFIX))?;
         }
         Ok(())
     }

@@ -291,3 +291,42 @@ fn a_snapshot_of_many_parts_keeps_few_staged_at_once() -> TestResult {
     assert_eq!((parts(&path)?, staged(&path)?), (200, 0));
     Ok(())
 }
+
+/// A rename that fails while a snapshot commits its staged parts (a name
+/// taken by a directory stands for a full disk or a lost directory) must
+/// not leave the parts' temp files behind: they would sit on the disk,
+/// exactly when it is full, until the next restart.
+#[test]
+fn a_failed_part_commit_leaves_no_temp_files() -> TestResult {
+    let path = directory("commit-fails")?;
+    let store = GroupSnapshots::open(&path)?;
+    // Part 1's final name is taken by a directory that is not empty.
+    let taken = path.join("parts").join(format!("{:020}.part", 1));
+    std::fs::create_dir_all(&taken)?;
+    std::fs::write(taken.join("in the way"), b"x")?;
+    let mut sink = store.create(1)?;
+    for index in 0_u8..3 {
+        sink.part(&[index; 4096])?.ok_or("the store keeps parts")?;
+    }
+    assert_eq!(staged(&path)?, 3, "the parts wait for the commit");
+    assert!(sink.finish().is_err(), "the rename onto a directory fails");
+    assert_eq!(staged(&path)?, 0, "a failed commit leaves its temps behind");
+    Ok(())
+}
+
+/// A closed store leaves its temp files to the store opened next, which
+/// removes them (ADR-018: a stopping member's write may still rename one).
+#[test]
+fn a_closed_store_leaves_its_temp_files_to_the_store_opened_next() -> TestResult {
+    let path = directory("commit-closed")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    sink.part(&[1; 4096])?.ok_or("the store keeps parts")?;
+    sink.part(&[2; 4096])?.ok_or("the store keeps parts")?;
+    store.close();
+    assert!(sink.finish().is_err(), "a closed store finishes nothing");
+    assert_eq!(staged(&path)?, 2, "the closed store leaves its temps alone");
+    drop(GroupSnapshots::open(&path)?);
+    assert_eq!(staged(&path)?, 0, "the store opened next removes them");
+    Ok(())
+}
