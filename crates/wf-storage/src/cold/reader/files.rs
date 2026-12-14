@@ -40,8 +40,8 @@ impl ColdReader {
     }
 
     /// How many files this reader holds open.
-    #[cfg(test)]
-    pub(super) fn open_files(&self) -> usize {
+    #[must_use]
+    pub fn open_files(&self) -> usize {
         self.files.len()
     }
 }

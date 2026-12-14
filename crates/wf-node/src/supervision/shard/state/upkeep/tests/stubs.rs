@@ -74,3 +74,23 @@ fn upkeep_waits_out_its_cooldown_between_two_shrinks_of_the_map_of_stubs() -> Te
     assert!(shard.records.stub_capacity() <= 64);
     Ok(())
 }
+
+#[test]
+fn an_idle_tick_releases_the_cold_files_the_expired_stubs_were_read_from() -> TestResult {
+    let mut shard = shard(RETENTION_MS)?;
+    let keys = stubbed(&mut shard, ("done", 100))?;
+    let location = shard
+        .records
+        .stubs()
+        .map(|(_, stub)| stub.location())
+        .next()
+        .ok_or("no stub")?;
+    shard.cold.reader.borrow_mut().read_with(location, |_| ())?;
+    assert_eq!(shard.cold.reader.borrow().open_files(), 1);
+    expire(&mut shard, &keys)?;
+    // The shard is idle: no read comes to look for the file the stubs left.
+    shard.upkeep(100_000);
+    let open = shard.cold.reader.borrow().open_files();
+    assert_eq!(open, 0, "the reader still holds {open} deleted files");
+    Ok(())
+}
