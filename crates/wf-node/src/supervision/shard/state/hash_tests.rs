@@ -1,5 +1,7 @@
 //! A Flow's key is hashed once per Flow on every create path (KS-H1): the lookup that checks the
-//! Flow is new and the key that stores it share one hash. Counted through `key::hash_calls`.
+//! Flow is new and the key that stores it share one hash. An expiry (E1a) hashes none on the
+//! leader, whose due list holds the keys with their hashes, and one per Flow on a replica, which
+//! replays the keys it was sent. Counted through `key::hash_calls`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,9 +13,10 @@ use wf_application::commands::flow::create::CreateFlow;
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::flow::start::StartAndClaim;
 use wf_application::commands::queue::{ByteSpan, PackedCreateItem, Partition};
-use wf_storage::cold::{ColdQueue, ColdStore};
+use wf_storage::cold::{ColdQueue, ColdStore, Location};
 
-use super::super::command::RoundLog;
+use super::super::command::{Logged, RoundLog};
+use super::super::image::StubImage;
 use super::ShardState;
 use super::batch::Unit;
 use super::key::hash_calls;
@@ -64,11 +67,11 @@ fn partition_of(id: &[u8]) -> Partition {
     Partition::for_new_flow(id, None)
 }
 
-fn expect_once(what: &str, hashes: usize, flows: usize) -> Result<(), String> {
-    if hashes == flows {
+fn expect_hashes(what: &str, hashes: usize, expected: usize) -> Result<(), String> {
+    if hashes == expected {
         return Ok(());
     }
-    Err(format!("{what}: {hashes} key hashes for {flows} Flows"))
+    Err(format!("{what}: {hashes} key hashes, {expected} expected"))
 }
 
 #[test]
@@ -83,7 +86,7 @@ fn a_plain_flow_create_hashes_its_key_once() -> Result<(), String> {
             .execute_into(1_000, command, partition_of(&id), &mut log)
             .map_err(|e| format!("{e:?}"))?;
     }
-    expect_once("FLOW.CREATE", hash_calls::take(), 3)
+    expect_hashes("FLOW.CREATE", hash_calls::take(), 3)
 }
 
 #[test]
@@ -101,7 +104,7 @@ fn create_many_items_hash_their_key_once() -> Result<(), String> {
     if let Some((_, Err(error))) = replies.iter().find(|(_, reply)| reply.is_err()) {
         return Err(format!("{error:?}"));
     }
-    expect_once("FLOW.CREATE_MANY item", hash_calls::take(), 3)
+    expect_hashes("FLOW.CREATE_MANY item", hash_calls::take(), 3)
 }
 
 #[test]
@@ -121,7 +124,7 @@ fn a_plain_start_and_claim_hashes_its_key_once() -> Result<(), String> {
             .execute_into(1_000, command, partition_of(&id), &mut log)
             .map_err(|e| format!("{e:?}"))?;
     }
-    expect_once("FLOW.START_AND_CLAIM", hash_calls::take(), 3)
+    expect_hashes("FLOW.START_AND_CLAIM", hash_calls::take(), 3)
 }
 
 /// The packed create already hashed once: pinned so no change makes it two.
@@ -143,5 +146,101 @@ fn a_packed_create_hashes_its_key_once() -> Result<(), String> {
             .create_packed_into(1_000, &data, shape, &item, partition_of(id), &mut log)
             .map_err(|e| format!("{e:?}"))?;
     }
-    expect_once("packed create", hash_calls::take(), 3)
+    expect_hashes("packed create", hash_calls::take(), 3)
+}
+
+/// Three stubs removed at 100, 101 and 102, the Flows a shard keeps on disk after they finish.
+fn with_stubs() -> Result<ShardState, String> {
+    let mut state = fresh_shard()?;
+    for index in 0..3_u8 {
+        let image = StubImage {
+            partition: Partition::Auto(3),
+            id: vec![b'x', index],
+            location: Location {
+                file: 1,
+                offset: u64::from(index) * 100,
+                length: 40,
+            },
+            flow_type: b"jobs".to_vec(),
+            state: b"completed".to_vec(),
+            updated_at: 5,
+            priority: 0,
+            removal: 100 + u64::from(index),
+            history: 2,
+            values: 1,
+        };
+        state.restore_stub(image).ok_or("stub")?;
+    }
+    Ok(state)
+}
+
+/// Three Flows created finished, so they sit in memory until their retention ends.
+fn with_hot_terminal() -> Result<ShardState, String> {
+    let mut state = fresh_shard()?;
+    let mut log = RoundLog::default();
+    for index in 0..3_u8 {
+        let id = [b'h', index];
+        let mut create = plain(&id);
+        create.state = b"completed".to_vec();
+        let command = FlowCommand::Create(Box::new(create));
+        state
+            .execute_into(1_000, command, partition_of(&id), &mut log)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(state)
+}
+
+/// What the leader logged for the sweep, and the key hashes the sweep took.
+fn swept(state: &mut ShardState, now: u64) -> Result<(Vec<super::Parts>, usize), String> {
+    let _ = hash_calls::take();
+    let Some(Logged::Expire { keys, .. }) = state.sweep(now, 100) else {
+        return Err("the sweep logged no expiry".into());
+    };
+    let hashes = hash_calls::take();
+    if keys.len() != 3 || state.records.len() != 0 {
+        return Err(format!(
+            "{} keys swept, {} Flows left",
+            keys.len(),
+            state.records.len()
+        ));
+    }
+    Ok((keys, hashes))
+}
+
+#[test]
+fn a_leader_expires_stubs_without_hashing_their_keys() -> Result<(), String> {
+    let (_, hashes) = swept(&mut with_stubs()?, 10_000)?;
+    expect_hashes("stub expiry on the leader", hashes, 0)
+}
+
+#[test]
+fn a_replica_expires_stubs_hashing_each_key_once() -> Result<(), String> {
+    let (keys, _) = swept(&mut with_stubs()?, 10_000)?;
+    let mut replica = with_stubs()?;
+    let _ = hash_calls::take();
+    replica.expire(&keys, None);
+    expect_hashes("replayed stub expiry", hash_calls::take(), 3)?;
+    if replica.records.len() != 0 {
+        return Err("the replica kept a Flow".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leader_expires_finished_flows_without_hashing_their_keys() -> Result<(), String> {
+    let (_, hashes) = swept(&mut with_hot_terminal()?, 100_000)?;
+    expect_hashes("hot expiry on the leader", hashes, 0)
+}
+
+#[test]
+fn a_replica_expires_finished_flows_hashing_each_key_once() -> Result<(), String> {
+    let (keys, _) = swept(&mut with_hot_terminal()?, 100_000)?;
+    let mut replica = with_hot_terminal()?;
+    let _ = hash_calls::take();
+    replica.expire(&keys, None);
+    expect_hashes("replayed hot expiry", hash_calls::take(), 3)?;
+    if replica.records.len() != 0 {
+        return Err("the replica kept a Flow".into());
+    }
+    Ok(())
 }
