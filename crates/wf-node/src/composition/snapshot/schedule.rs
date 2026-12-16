@@ -20,12 +20,20 @@ pub(super) struct Backoff {
     failures: u32,
     /// Not before this.
     until: Option<Instant>,
+    /// Incremented on every successful snapshot so a concurrent stale failure
+    /// cannot overwrite a newer `succeeded()` reset.
+    generation: u64,
 }
 
 impl Backoff {
     /// Whether an attempt may be made at `now`.
     pub(super) fn ready(&self, now: Instant) -> bool {
         self.until.is_none_or(|until| now >= until)
+    }
+
+    /// Returns the current generation when an attempt may be made at `now`.
+    pub(super) fn ready_at(&self, now: Instant) -> Option<u64> {
+        self.ready(now).then_some(self.generation)
     }
 
     /// Notes a failure at `now`; returns the wait before the next attempt:
@@ -41,9 +49,21 @@ impl Backoff {
         wait
     }
 
+    /// Notes a failure only if no newer snapshot succeeded since `generation`.
+    pub(super) fn failed_if(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        first: Duration,
+    ) -> Option<Duration> {
+        (self.generation == generation).then(|| self.failed(now, first))
+    }
+
     /// Notes a snapshot taken: the next failure waits `first` again.
     pub(super) fn succeeded(&mut self) {
-        *self = Self::default();
+        self.failures = 0;
+        self.until = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -61,26 +81,31 @@ impl Snapshots {
             return;
         }
         let now = Instant::now();
-        if !self
+        let Some(generation) = self
             .backoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .ready(now)
-        {
+            .ready_at(now)
+        else {
             return;
-        }
-        if let Some(router) = router.upgrade() {
-            // A failed attempt rotated the log and moved nothing else; the
-            // next one is after a wait that grows with the failures in a row.
-            match self.take(&router) {
-                Ok(id) => tracing::info!("snapshot {id} taken"),
-                Err(error) => {
-                    let wait = self
-                        .backoff
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .failed(Instant::now(), check);
+        };
+        let Some(router) = router.upgrade() else {
+            return;
+        };
+        // A failed attempt rotated the log and moved nothing else; the
+        // next one is after a wait that grows with the failures in a row.
+        match self.take(&router) {
+            Ok(id) => tracing::info!("snapshot {id} taken"),
+            Err(error) => {
+                let wait = self
+                    .backoff
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .failed_if(generation, Instant::now(), check);
+                if let Some(wait) = wait {
                     tracing::warn!("a snapshot failed: {error}; the next try is in {wait:?}");
+                } else {
+                    tracing::warn!("a snapshot failed: {error}");
                 }
             }
         }

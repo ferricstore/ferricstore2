@@ -42,6 +42,8 @@ pub(super) struct Sink {
     pub(super) pending: Vec<u8>,
     /// Parts this snapshot names, held until it is dropped.
     pub(super) named: Vec<u64>,
+    /// The parts among them this snapshot wrote.
+    pub(super) created: Vec<u64>,
     /// New parts written to `.part.tmp` and awaiting batch sync + rename,
     /// at [`Self::complete`] or once [`MAX_STAGED_PARTS`] wait.
     pub(super) staged_parts: Vec<StagedPart>,
@@ -176,6 +178,7 @@ impl SnapshotWrite for Sink {
             self.parts.release(&[id]);
             return Err(error);
         }
+        self.created.push(id);
         self.staged_parts.push(staged);
         if self.staged_parts.len() >= MAX_STAGED_PARTS {
             let staged = std::mem::take(&mut self.staged_parts);
@@ -192,7 +195,9 @@ impl SnapshotWrite for Sink {
             Ok(None) => Ok(false),
             Err(error) => Err(error),
         };
-        if !matches!(named, Ok(true)) {
+        if matches!(named, Ok(true)) {
+            self.parts.mark_shared(id);
+        } else {
             self.parts.release(&[id]);
         }
         named
@@ -213,11 +218,13 @@ impl Drop for Sink {
         if !staged.is_empty() {
             self.parts.discard_staged(staged, &self.closed);
         }
-        self.parts.release(&self.named);
         // Not finished: nothing of it may stay visible, unless the store
         // closed, when its files are left to the store opened next.
         if !self.renamed && !self.is_closed() {
             drop(fs::remove_file(&self.temp));
+            self.parts.release_removing(&self.named, &self.created);
+        } else {
+            self.parts.release(&self.named);
         }
     }
 }

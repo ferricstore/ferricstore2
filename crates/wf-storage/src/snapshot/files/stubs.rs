@@ -36,6 +36,8 @@ pub struct StubFiles {
     staged: BTreeMap<u64, u64>,
     /// Files appended to since the last sync.
     open: BTreeMap<u64, File>,
+    /// Hours whose `.stubs` file was created by the current uncommitted attempt.
+    new_files: Vec<u64>,
     /// Whether a file was created since the last sync.
     created: bool,
 }
@@ -53,6 +55,7 @@ impl StubFiles {
             named: BTreeMap::new(),
             staged: BTreeMap::new(),
             open: BTreeMap::new(),
+            new_files: Vec::new(),
             created: false,
         })
     }
@@ -82,6 +85,7 @@ impl StubFiles {
         self.named = named.iter().copied().collect();
         self.staged.clear();
         self.open.clear();
+        self.new_files.clear();
         for hour in self.hours()? {
             let path = self.path(hour);
             match self.named.get(&hour) {
@@ -131,13 +135,17 @@ impl StubFiles {
         };
         if !self.open.contains_key(&hour) {
             let path = self.path(hour);
-            self.created |= !path.exists();
+            let existed = path.exists();
+            self.created |= !existed;
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .open(&path)
                 .map_err(unavailable)?;
+            if !existed && !self.named.contains_key(&hour) && !self.new_files.contains(&hour) {
+                self.new_files.push(hour);
+            }
             // What an abandoned attempt appended goes.
             file.set_len(start).map_err(unavailable)?;
             self.open.insert(hour, file);
@@ -161,9 +169,10 @@ impl StubFiles {
     /// # Errors
     /// [`SnapshotError::Unavailable`] when a sync fails.
     pub fn sync(&mut self) -> Result<(), SnapshotError> {
-        for file in std::mem::take(&mut self.open).into_values() {
+        for file in self.open.values() {
             file.sync_data().map_err(unavailable)?;
         }
+        self.open.clear();
         if self.created {
             sync_directory(&self.directory).map_err(unavailable)?;
             // Only once it held: a failed sync is tried again by the next.
@@ -197,6 +206,7 @@ impl StubFiles {
         self.named = named.iter().copied().collect();
         self.staged.clear();
         self.open.clear();
+        self.new_files.clear();
         for hour in unnamed {
             match fs::remove_file(self.path(hour)) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -209,10 +219,17 @@ impl StubFiles {
     }
 
     /// Drops an attempt that failed before its body was written: the next
-    /// appends start at the named lengths again.
+    /// appends start at the named lengths again, and newly created `.stubs`
+    /// files not named by any written snapshot are removed.
     pub fn abandon(&mut self) {
         self.staged.clear();
         self.open.clear();
+        let created = std::mem::take(&mut self.new_files);
+        for hour in created {
+            if !self.named.contains_key(&hour) {
+                drop(fs::remove_file(self.path(hour)));
+            }
+        }
     }
 
     /// Keeps an attempt whose body is in place but whose directory could not
@@ -223,6 +240,7 @@ impl StubFiles {
         self.named = self.lengths();
         self.staged.clear();
         self.open.clear();
+        self.new_files.clear();
     }
 }
 

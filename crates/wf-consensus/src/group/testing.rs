@@ -49,7 +49,7 @@ pub(super) struct Machine;
 struct Written;
 
 impl Capture for Written {
-    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
+    fn write_to(&mut self, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         out.write_all(b"captured")
             .map_err(|error| ConsensusLogError::new(error.to_string()))
     }

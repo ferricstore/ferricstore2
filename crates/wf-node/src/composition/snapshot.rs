@@ -238,21 +238,13 @@ impl Snapshots {
                 return Err(error);
             }
         };
-        let count = u16::try_from(captured.len()).map_err(|_| NodeError::Capture)?;
-        let mut header = vec![VERSION];
-        header.extend_from_slice(&count.to_be_bytes());
-        header.extend_from_slice(&base.to_be_bytes());
-        let files = u64::try_from(named.len()).map_err(|_| NodeError::Capture)?;
-        header.extend_from_slice(&files.to_be_bytes());
-        for (hour, length) in &named {
-            header.extend_from_slice(&hour.to_be_bytes());
-            header.extend_from_slice(&length.to_be_bytes());
-        }
-        let lengths: Vec<[u8; 8]> = captured
-            .iter()
-            .map(|part| u64::try_from(part.image.len()).map(u64::to_be_bytes))
-            .collect::<Result<_, _>>()
-            .map_err(|_| NodeError::Capture)?;
+        let (header, lengths) = match encode_header(base, &named, &captured) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                progress.stubs.abandon();
+                return Err(error);
+            }
+        };
         let mut parts: Vec<&[u8]> = vec![&header];
         for (length, part) in lengths.iter().zip(&captured) {
             parts.push(length);
@@ -296,6 +288,30 @@ impl Snapshots {
         self.files.remove_before(cut.id)?;
         Ok(())
     }
+}
+
+/// Encodes the snapshot body header and per-shard image length prefixes.
+fn encode_header(
+    base: u64,
+    named: &[(u64, u64)],
+    captured: &[Captured],
+) -> Result<(Vec<u8>, Vec<[u8; 8]>), NodeError> {
+    let count = u16::try_from(captured.len()).map_err(|_| NodeError::Capture)?;
+    let mut header = vec![VERSION];
+    header.extend_from_slice(&count.to_be_bytes());
+    header.extend_from_slice(&base.to_be_bytes());
+    let files = u64::try_from(named.len()).map_err(|_| NodeError::Capture)?;
+    header.extend_from_slice(&files.to_be_bytes());
+    for (hour, length) in named {
+        header.extend_from_slice(&hour.to_be_bytes());
+        header.extend_from_slice(&length.to_be_bytes());
+    }
+    let lengths: Vec<[u8; 8]> = captured
+        .iter()
+        .map(|part| u64::try_from(part.image.len()).map(u64::to_be_bytes))
+        .collect::<Result<_, _>>()
+        .map_err(|_| NodeError::Capture)?;
+    Ok((header, lengths))
 }
 
 /// The hour of the oldest stub file that exists (`u64::MAX` when none does):

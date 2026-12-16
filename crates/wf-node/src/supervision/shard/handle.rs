@@ -315,16 +315,10 @@ pub(super) fn handle(
             priority,
             items,
             done,
-        } => Finish::Outcomes(
-            done,
-            create(
-                state,
-                now,
-                (&*flow_type, &*initial, run_at_ms, priority),
-                items,
-                log,
-            ),
-        ),
+        } => {
+            let shape = (&*flow_type, &*initial, run_at_ms, priority);
+            Finish::Outcomes(done, create(state, now, shape, items, log))
+        }
         Request::CreatePacked {
             data,
             flow_type,
@@ -391,7 +385,8 @@ pub(super) fn handle(
         | Request::Quiet { .. }
         | Request::Policies { .. }
         | Request::Export { .. }
-        | Request::Install { .. }) => {
+        | Request::Install { .. }
+        | Request::ForgetParts) => {
             role_change(state, now, request);
             return None;
         }

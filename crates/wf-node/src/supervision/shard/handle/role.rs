@@ -69,6 +69,7 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             let installed = state.install_from(&mut || blocks.recv().ok());
             done(installed.ok_or(ServiceError::Unavailable));
         }
+        Request::ForgetParts => state.forget_parts(),
         other => other.fail(ServiceError::Unavailable),
     }
 }

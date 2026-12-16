@@ -6,6 +6,10 @@ mod suite {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use wf_ports::consensus::log::SnapshotStore;
+
+    use super::super::group::GroupSnapshots;
+    use super::super::stubs::StubFiles;
     use super::super::{SnapshotError, SnapshotFiles, fault};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -72,6 +76,48 @@ mod suite {
         fault::arm(&root.0);
         assert_eq!(files.newest(), Err(SnapshotError::Unavailable));
         assert_eq!(files.newest()?, Some((1, b"body".to_vec())));
+        Ok(())
+    }
+
+    /// Replicated group snapshots obey the same open rule: `newest()` refuses
+    /// to read while the snapshot directory cannot be synced.
+    #[test]
+    fn group_snapshots_newest_fails_while_its_directory_cannot_be_synced() -> TestResult {
+        let root = Dir::new()?;
+        let store = GroupSnapshots::open(&root.0)?;
+        let mut sink = store.create(1)?;
+        std::io::Write::write_all(&mut *sink, b"body")?;
+        sink.finish()?;
+        store.adopt(1)?;
+        fault::arm(&root.0);
+        assert!(store.newest().is_err());
+        assert_eq!(store.newest()?, Some(1));
+        Ok(())
+    }
+
+    /// An abandoned attempt removes newly created `.stubs` files that no
+    /// written snapshot names, while keeping previously named files intact.
+    #[test]
+    fn stub_files_abandon_removes_newly_created_files_only() -> TestResult {
+        let root = Dir::new()?;
+        let mut stubs = StubFiles::open(&root.0)?;
+        stubs.append(10, b"committed")?;
+        stubs.sync()?;
+        let lengths: Vec<(u64, u64)> = stubs.lengths().into_iter().collect();
+        stubs.written(&lengths)?;
+        // New attempt writes to both an existing named hour and a new hour.
+        stubs.append(10, b"extra")?;
+        stubs.append(20, b"uncommitted")?;
+        assert!(root.0.join(format!("{:020}.stubs", 20)).exists());
+        stubs.abandon();
+        assert!(
+            !root.0.join(format!("{:020}.stubs", 20)).exists(),
+            "abandoned newly created stub file must be removed"
+        );
+        assert!(
+            root.0.join(format!("{:020}.stubs", 10)).exists(),
+            "previously named stub file must stay"
+        );
         Ok(())
     }
 }

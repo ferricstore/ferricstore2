@@ -41,6 +41,7 @@ impl Request {
                 | Self::Policies { .. }
                 | Self::Export { .. }
                 | Self::Install { .. }
+                | Self::ForgetParts
                 | Self::Capture { .. }
         )
     }
@@ -97,6 +98,7 @@ impl Request {
             }
             Self::Policies { done } => done(Err(error)),
             Self::Install { done, .. } | Self::Export { done, .. } => done(Err(error)),
+            Self::ForgetParts => {}
         }
     }
 }

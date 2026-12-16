@@ -330,3 +330,164 @@ fn a_closed_store_leaves_its_temp_files_to_the_store_opened_next() -> TestResult
     assert_eq!(staged(&path)?, 0, "the store opened next removes them");
     Ok(())
 }
+
+/// A snapshot that does not finish leaves none of the parts it wrote: they
+/// are named by no snapshot, and nothing collects them until a later one is
+/// adopted (never, while the disk stays full). A part it reused from a kept
+/// snapshot stays.
+#[test]
+fn a_snapshot_that_fails_leaves_none_of_the_parts_it_wrote() -> TestResult {
+    let path = directory("fails-parts")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut first = store.create(1)?;
+    let kept = first.part(b"kept")?.ok_or("the store keeps parts")?;
+    first.finish()?;
+    store.adopt(1)?;
+    // Snapshot 2 reuses `kept` and writes 70 parts: 1..=64 commit at the
+    // first batch; part 67's name is taken by a directory so finish fails.
+    let taken = path.join("parts").join(format!("{:020}.part", 67));
+    std::fs::create_dir_all(&taken)?;
+    std::fs::write(taken.join("in the way"), b"x")?;
+    let mut sink = store.create(2)?;
+    assert!(sink.reuse(kept)?, "the part snapshot 1 names");
+    for index in 0_u8..70 {
+        sink.part(&[index; 1024])?.ok_or("the store keeps parts")?;
+    }
+    assert!(sink.finish().is_err(), "the rename onto a directory fails");
+    // The kept part and the directory in the way are all that is left.
+    assert_eq!((parts(&path)?, staged(&path)?), (2, 0));
+    assert_eq!(read(&store, 1)?, b"kept");
+    Ok(())
+}
+
+/// A part a snapshot wrote can be named by another once it is committed
+/// (its id reaches the caller as soon as it is written): the snapshot that
+/// does not finish must not take it from the one that did.
+#[test]
+fn a_failed_snapshot_leaves_a_part_another_snapshot_reused() -> TestResult {
+    let path = directory("fails-reused")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut failing = store.create(1)?;
+    let mut first = None;
+    for index in 0_u8..64 {
+        let id = failing
+            .part(&[index; 1024])?
+            .ok_or("the store keeps parts")?;
+        first = first.or(Some(id));
+    }
+    assert_eq!((parts(&path)?, staged(&path)?), (64, 0));
+    let first = first.ok_or("a part was written")?;
+    let mut other = store.create(2)?;
+    assert!(other.reuse(first)?, "a part in place, though not yet named");
+    drop(failing);
+    other.finish()?;
+    store.adopt(2)?;
+    assert_eq!(parts(&path)?, 1, "only the part the other names is left");
+    assert_eq!(read(&store, 2)?, vec![0; 1024]);
+    Ok(())
+}
+
+/// A closed store leaves the parts of an unfinished snapshot, the ones in
+/// place too, to the store opened next: a stopping member's write may still
+/// rename one (ADR-018), and nothing here may delete under it.
+#[test]
+fn a_closed_store_leaves_the_parts_of_an_unfinished_snapshot_to_the_next() -> TestResult {
+    let path = directory("fails-closed")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut sink = store.create(1)?;
+    for index in 0_u8..66 {
+        sink.part(&[index; 1024])?.ok_or("the store keeps parts")?;
+    }
+    assert_eq!((parts(&path)?, staged(&path)?), (66, 2));
+    store.close();
+    drop(sink);
+    assert_eq!((parts(&path)?, staged(&path)?), (66, 2), "left alone");
+    drop(GroupSnapshots::open(&path)?);
+    assert_eq!(parts(&path)?, 0, "the store opened next removes them");
+    Ok(())
+}
+
+/// The snapshot that reused the part may finish, be adopted and be dropped
+/// before the one that wrote it is: the part is named by an adopted snapshot
+/// then, and holds are gone, so only a rule that remembers the reuse keeps it.
+#[test]
+fn a_failed_snapshot_leaves_a_part_an_adopted_snapshot_reused() -> TestResult {
+    let path = directory("fails-adopted")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut failing = store.create(1)?;
+    let mut first = None;
+    for index in 0_u8..64 {
+        let id = failing
+            .part(&[index; 1024])?
+            .ok_or("the store keeps parts")?;
+        first = first.or(Some(id));
+    }
+    let first = first.ok_or("a part was written")?;
+    let mut other = store.create(2)?;
+    assert!(other.reuse(first)?, "a part in place, though not yet named");
+    other.finish()?;
+    store.adopt(2)?;
+    drop(failing);
+    assert_eq!(
+        read(&store, 2)?,
+        vec![0; 1024],
+        "the adopted snapshot's part"
+    );
+    assert_eq!(parts(&path)?, 1);
+    Ok(())
+}
+
+/// Two snapshots that both fail leave the part one reused from the other to
+/// the next collection, which knows what the kept snapshots name.
+#[test]
+fn a_part_two_failed_snapshots_shared_is_left_to_the_next_collection() -> TestResult {
+    let path = directory("fails-shared")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut failing = store.create(1)?;
+    let mut first = None;
+    for index in 0_u8..64 {
+        let id = failing
+            .part(&[index; 1024])?
+            .ok_or("the store keeps parts")?;
+        first = first.or(Some(id));
+    }
+    let first = first.ok_or("a part was written")?;
+    let mut other = store.create(2)?;
+    assert!(other.reuse(first)?);
+    drop(failing);
+    drop(other);
+    assert_eq!(parts(&path)?, 1, "left to the next collection");
+    drop(GroupSnapshots::open(&path)?);
+    assert_eq!(parts(&path)?, 0, "no kept snapshot names it");
+    Ok(())
+}
+
+/// A failed `reuse` of a part that is not yet committed (still staged) must
+/// not mark it shared, so dropping its writer still cleans it up.
+#[test]
+fn a_failed_reuse_of_an_uncommitted_part_does_not_pin_it_on_drop() -> TestResult {
+    let path = directory("fails-reuse-staged")?;
+    let store = GroupSnapshots::open(&path)?;
+    let mut failing = store.create(1)?;
+    let first = failing
+        .part(&[1_u8; 1024])?
+        .ok_or("the store keeps parts")?;
+    // Part `first` is still staged (.part.tmp), not yet committed (.part).
+    let mut other = store.create(2)?;
+    assert!(!other.reuse(first)?, "staged part cannot be reused yet");
+    drop(other);
+    // Commit batch 1..=64, then drop `failing` unfinished.
+    for index in 1_u8..64 {
+        failing
+            .part(&[index; 1024])?
+            .ok_or("the store keeps parts")?;
+    }
+    assert_eq!((parts(&path)?, staged(&path)?), (64, 0));
+    drop(failing);
+    assert_eq!(
+        parts(&path)?,
+        0,
+        "a failed reuse must not leave the part orphaned"
+    );
+    Ok(())
+}

@@ -3,6 +3,7 @@
 
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Weak};
 
 use wf_application::commands::queue::ServiceError;
 use wf_ports::consensus::log::{Capture, ConsensusLogError, SnapshotSource, SnapshotWrite};
@@ -33,13 +34,15 @@ struct ExportPart {
 
 /// Each shard's export, in shard order.
 pub(super) struct Exported {
+    router: Weak<Router>,
     parts: Vec<ExportPart>,
+    committed: bool,
 }
 
 /// Enqueues `Request::Export` on every shard at once so each captures the
 /// exact state left by proposals applied so far, while gating buffer
 /// allocation to [`EXPORT_AHEAD`] shards ahead of `write_to`.
-pub(super) fn export(router: &Router) -> Exported {
+pub(super) fn export(router: &Arc<Router>) -> Exported {
     let parts = (0..router.shards.len())
         .map(|index| {
             let (blocks, arriving) = mpsc::sync_channel(EXPORT_BLOCKS_AHEAD);
@@ -63,7 +66,26 @@ pub(super) fn export(router: &Router) -> Exported {
             }
         })
         .collect();
-    Exported { parts }
+    Exported {
+        router: Arc::downgrade(router),
+        parts,
+        committed: false,
+    }
+}
+
+impl Drop for Exported {
+    fn drop(&mut self) {
+        // Close shard export channels first so any shard still exporting
+        // stops before `ForgetParts` runs behind it in FIFO inbox order.
+        self.parts.clear();
+        if !self.committed
+            && let Some(router) = self.router.upgrade()
+        {
+            for index in 0..router.shards.len() {
+                router.send(index, Request::ForgetParts);
+            }
+        }
+    }
 }
 
 fn written(error: &std::io::Error) -> ConsensusLogError {
@@ -74,7 +96,7 @@ fn written(error: &std::io::Error) -> ConsensusLogError {
 /// blocks in shard order, each a `u32` length and its bytes; a shard's
 /// finished Flows go in parts (ADR-022), whose bytes are such blocks.
 impl Capture for Exported {
-    fn write_to(mut self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
+    fn write_to(&mut self, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         let count = u16::try_from(self.parts.len())
             .map_err(|_| machine_error("too many shards for a snapshot"))?;
         out.write_all(&count.to_be_bytes())
@@ -98,6 +120,10 @@ impl Capture for Exported {
                 .map_err(|error| machine_error(&error.to_string()))?;
         }
         Ok(())
+    }
+
+    fn committed(mut self: Box<Self>) {
+        self.committed = true;
     }
 }
 
@@ -230,3 +256,6 @@ pub(super) fn install(
     }
     outcome
 }
+
+#[cfg(test)]
+mod tests;

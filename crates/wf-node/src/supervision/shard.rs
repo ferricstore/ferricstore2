@@ -343,6 +343,9 @@ pub(crate) enum Request {
         blocks: Receiver<Part>,
         done: Done<()>,
     },
+    /// Forgets tracked snapshot parts after a group snapshot failed before
+    /// finishing so the next export rewrites finished Flows cleanly (ADR-022).
+    ForgetParts,
 }
 
 /// What an installing shard reads: a block of its image, then the commit

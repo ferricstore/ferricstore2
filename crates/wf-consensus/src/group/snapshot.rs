@@ -166,7 +166,7 @@ pub(super) async fn aside<T: Send + 'static>(
 fn store_capture(
     store: &Arc<dyn SnapshotStore>,
     meta: &SnapshotMetaOf<Config>,
-    capture: Box<dyn MachineCapture>,
+    mut capture: Box<dyn MachineCapture>,
 ) -> io::Result<Stored> {
     let id = id_of(meta);
     let mut sink = store.create(id).map_err(other)?;
@@ -174,6 +174,7 @@ fn store_capture(
     // The sink itself, so its parts reach the store (ADR-022).
     capture.write_to(&mut *sink).map_err(other)?;
     let length = sink.finish().map_err(other)?;
+    capture.committed();
     Ok(Stored::new(Arc::clone(store), id, length))
 }
 

@@ -35,20 +35,30 @@ impl ShardState {
     /// dropped from `gone`, it forgets the parts first
     /// ([`Self::forget_parts`]).
     pub(in super::super) fn export_stubs(&mut self) -> Option<Exporting> {
-        let low = self
-            .expiries
-            .first_key_value()
-            .map_or(u64::MAX, |((removal, _), _)| *removal);
-        if low < self.cold.listed.pruned_below {
-            // A Flow was scheduled behind a removal pruned from `gone` (a
-            // shorter retention than the Flows before it, a clock that went
-            // back): a part may still hold that stub, and no snapshot would
-            // skip it, so every finished Flow is written again.
-            self.forget_parts();
-        }
+        let low = if let Some(((removal, _), _)) = self.expiries.first_key_value() {
+            let low = *removal;
+            if low < self.cold.listed.pruned_below {
+                // A Flow was scheduled behind a removal pruned from `gone` (a
+                // shorter retention than the Flows before it, a clock that went
+                // back): a part may still hold that stub, and no snapshot would
+                // skip it, so every finished Flow is written again.
+                self.forget_parts();
+            }
+            let listed = &mut self.cold.listed;
+            listed.prune_gone(low);
+            listed.parts = listed.parts.split_off(&(low / HOUR_MS));
+            low
+        } else {
+            // No finished Flows are scheduled: every old part and gone entry
+            // (including `removal == u64::MAX`) can be dropped at once.
+            let listed = &mut self.cold.listed;
+            listed.parts.clear();
+            listed.gone = Vec::new();
+            listed.gone_limit = 0;
+            listed.pruned_below = 0;
+            u64::MAX
+        };
         let listed = &mut self.cold.listed;
-        listed.prune_gone(low);
-        listed.parts = listed.parts.split_off(&(low / HOUR_MS));
         let mut section = Vec::new();
         image::listed::encode(&mut section, low, &listed.gone)?;
         let named = listed.parts.values().flatten().copied().collect();
@@ -100,10 +110,10 @@ impl ShardState {
     /// After an export failed, a part it named was gone, or a Flow was
     /// scheduled behind a stub dropped from `gone`: the next export writes
     /// every finished Flow again.
-    pub(in super::super) fn forget_parts(&mut self) {
+    pub(crate) fn forget_parts(&mut self) {
         let listed = &mut self.cold.listed;
         listed.parts.clear();
-        listed.gone.clear();
+        listed.gone = Vec::new();
         listed.gone_limit = 0;
         listed.pruned_below = 0;
         listed.fresh = Vec::new();

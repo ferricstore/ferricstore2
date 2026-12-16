@@ -69,4 +69,19 @@ mod suite {
         assert!(backoff.ready(now));
         assert_eq!(backoff.failed(now, CHECK), CHECK);
     }
+
+    #[test]
+    fn a_stale_failure_does_not_overwrite_a_newer_success() {
+        let mut backoff = Backoff::default();
+        let now = Instant::now();
+        let started_gen = backoff.ready_at(now);
+        assert!(started_gen.is_some());
+        // Another caller's snapshot succeeded and reset waits before our failed attempt returned.
+        backoff.succeeded();
+        assert_eq!(
+            backoff.failed_if(started_gen.unwrap_or(u64::MAX), now, CHECK),
+            None
+        );
+        assert!(backoff.ready(now));
+    }
 }

@@ -274,7 +274,12 @@ pub trait Capture: Send {
     ///
     /// # Errors
     /// A part that cannot be captured, and `out`'s failures.
-    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError>;
+    fn write_to(&mut self, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError>;
+
+    /// Called once `out` finished and became visible to the store (ADR-022):
+    /// a capture dropped without this call knows its parts were not kept and
+    /// may forget them.
+    fn committed(self: Box<Self>) {}
 }
 
 /// Called once with a machine's capture, or why it failed.

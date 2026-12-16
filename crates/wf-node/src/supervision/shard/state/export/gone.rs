@@ -320,4 +320,63 @@ mod suite {
         assert_eq!(named, vec![8]);
         Ok(())
     }
+
+    /// A stub handed to a failed capture that expires before the next capture
+    /// must not leave a phantom entry in `gone`.
+    #[test]
+    fn failed_capture_then_expiry_drops_phantom_gone_on_next_capture()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = shard()?;
+        state.list_stubs();
+        let keys = list(&mut state, "ephemeral", (5, 1_000_000));
+        // Unmark listed so capture_stubs treats them as fresh (as newly cooled stubs).
+        state.forget_parts();
+        let first = state.capture_stubs((1, None), 0).ok_or("capture 1")?;
+        assert_ne!(first.chunks.len(), 0);
+        // Snapshot 1 failed (written stays None), and these stubs expire/leave.
+        forget(&mut state, &keys);
+        assert_eq!(state.gone_count(), 5);
+        // Next capture knows snapshot 1 was never written and drops the phantoms.
+        let _second = state.capture_stubs((2, None), 0).ok_or("capture 2")?;
+        assert_eq!(
+            state.gone_count(),
+            0,
+            "phantoms from failed capture must be removed"
+        );
+        Ok(())
+    }
+
+    /// When all stubs leave (even one with `removal == u64::MAX`), both
+    /// `export_stubs` and `capture_stubs` release max-hour parts/files and
+    /// `forget_parts` drops `gone`'s oversized backing buffer.
+    #[test]
+    fn empty_expiries_releases_max_hour_parts_and_forget_parts_shrinks_gone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = shard()?;
+        state.list_stubs();
+        let keys = list(&mut state, "forever", (1, u64::MAX));
+        let max_hour = u64::MAX / 3_600_000;
+        state.exported_part(max_hour, Some(99), &[]);
+        forget(&mut state, &keys);
+        assert_eq!(state.gone_count(), 1);
+        let (_, named, _) = state.export_stubs().ok_or("export")?;
+        assert!(
+            named.is_empty(),
+            "empty expiries must not pin max-hour part"
+        );
+        assert_eq!(state.gone_count(), 0);
+        let captured = state.capture_stubs((1, None), 0).ok_or("capture")?;
+        assert_eq!(
+            captured.low_hour,
+            u64::MAX,
+            "empty expiries must report u64::MAX low_hour"
+        );
+        // Also verify forget_parts releases oversized gone capacity.
+        let burst = list(&mut state, "burst", (2_000, 1_000_000));
+        forget(&mut state, &burst);
+        assert!(state.gone_room() >= 2_000);
+        state.forget_parts();
+        assert_eq!(state.gone_room(), 0);
+        Ok(())
+    }
 }

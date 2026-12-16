@@ -29,7 +29,7 @@ struct Machine {
 struct Written(&'static [u8]);
 
 impl Capture for Written {
-    fn write_to(self: Box<Self>, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
+    fn write_to(&mut self, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         out.write_all(self.0)
             .map_err(|error| ConsensusLogError::new(error.to_string()))
     }

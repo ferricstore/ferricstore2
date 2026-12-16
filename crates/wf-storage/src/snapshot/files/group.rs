@@ -15,8 +15,10 @@
 //! and so are the parts no kept file names and nothing holds. The newest
 //! adopted file is what a restart restores. A reader checks the digest as
 //! it reads: the read that reaches the body's end fails when the bytes
-//! differ from what was written. Opening the directory removes temp and
-//! finished files left by a stopped process.
+//! differ from what was written. A snapshot that does not finish removes its
+//! temp files and the parts it wrote (a part another snapshot has reused
+//! stays for the next collection), and opening the directory removes the ones a
+//! stopped process left.
 //!
 //! Two writes of one snapshot may run at once: a member's build of index N
 //! and its fetch of a follower's snapshot of N once it leads. Each writes a
@@ -210,6 +212,7 @@ impl GroupSnapshots {
             inlined: 0,
             pending: Vec::new(),
             named: Vec::new(),
+            created: Vec::new(),
             staged_parts: Vec::new(),
             wrote_part: false,
         })
@@ -273,6 +276,7 @@ impl SnapshotStore for GroupSnapshots {
     }
 
     fn newest(&self) -> Result<Option<u64>, ConsensusLogError> {
+        sync_directory(&self.directory).map_err(|error| failed(&error))?;
         Ok(self
             .ids(ADOPTED)
             .map_err(|error| failed(&error))?
