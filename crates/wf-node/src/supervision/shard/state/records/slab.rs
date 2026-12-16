@@ -129,7 +129,7 @@ impl<T> Slab<T> {
     /// is what lets an allocator move the block and free the old one.
     pub(super) fn is_sparse(&self, floor: usize) -> bool {
         let capacity = self.slots.capacity();
-        capacity >= floor && capacity / SPARSE_RATIO > self.len
+        capacity >= floor && capacity / SPARSE_RATIO > self.len.max(16)
     }
 
     /// Iterates live values sequentially in slab order.

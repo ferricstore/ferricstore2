@@ -31,7 +31,11 @@ impl ColdReader {
         if let Some(handle) = self.files.get(&file) {
             return Ok(Arc::clone(handle));
         }
-        let handle = self.store.reader(file)?;
+        let (handle, epoch) = self.store.reader_at_epoch(file)?;
+        if epoch != self.epoch {
+            self.files.clear();
+            self.epoch = epoch;
+        }
         if self.files.len() >= OPEN_FILES_MAX {
             self.files.clear();
         }

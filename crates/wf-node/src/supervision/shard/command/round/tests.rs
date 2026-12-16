@@ -52,6 +52,39 @@ fn a_round_that_starts_with_an_expire_wraps_zero_copy_with_the_group_prefix() ->
     Ok(())
 }
 
+#[test]
+fn a_round_with_delta_records_stays_flat_and_matches_mixed_proposal() -> Result<(), String> {
+    let partition = Partition::parse(b"tenant");
+    let delta = Logged::Delta(super::super::delta::DeltaLogged::ExtendLease {
+        now: 123,
+        partition: partition.clone(),
+        id: b"flow-9".to_vec(),
+        token: b"tok".to_vec(),
+        fence: 1,
+        lease_ms: 5_000,
+    });
+    let mut round = RoundLog::default();
+    round.set_group_prefix(Some(GROUP_PREFIX));
+    round.push(delta.clone());
+    if !round.other.is_empty() || round.raw_count != 1 || round.raw_prefix != 9 {
+        return Err("Logged::Delta must stay in the flat raw_bytes slab".into());
+    }
+    let expected = sink::proposal(&[delta]).ok_or("proposal")?;
+    if round.raw_bytes.get(9..) != Some(expected.as_slice()) {
+        return Err("flat Delta encoding differs from mixed proposal".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_expire_refuses_to_encode() {
+    let empty = Logged::Expire {
+        now: 1,
+        keys: Vec::new(),
+    };
+    assert_eq!(empty.encode(), None);
+}
+
 /// Xorshift; deterministic so a failure replays.
 struct Rng(u64);
 

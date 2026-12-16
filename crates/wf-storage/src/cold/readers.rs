@@ -82,25 +82,25 @@ impl ColdStore {
     }
 
     pub(super) fn reader(&self, file: u64) -> io::Result<Arc<File>> {
-        if let Some(reader) = self
-            .readers
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(file)
+        Ok(self.reader_at_epoch(file)?.0)
+    }
+
+    pub(super) fn reader_at_epoch(&self, file: u64) -> io::Result<(Arc<File>, u64)> {
         {
-            return Ok(reader);
+            let guard = self.readers.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(reader) = guard.get(file) {
+                return Ok((reader, self.delete_epoch()));
+            }
         }
         let reader = Arc::new(File::open(self.path(file))?);
-        let evicted = {
-            let mut guard = self.readers.write().unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard.get(file) {
-                return Ok(existing);
-            }
-            guard.insert(file, Arc::clone(&reader))
-        };
+        let mut guard = self.readers.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.get(file) {
+            return Ok((existing, self.delete_epoch()));
+        }
+        let evicted = guard.insert(file, Arc::clone(&reader));
         if evicted {
             self.delete_epoch.fetch_add(1, Ordering::Release);
         }
-        Ok(reader)
+        Ok((reader, self.delete_epoch()))
     }
 }

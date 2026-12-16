@@ -138,9 +138,21 @@ pub(super) fn idle(state: &mut ShardState, now: u64) {
     if state.needs_attr_rebuild() {
         state.step_attr_rebuild();
     }
+    state.release_stale_cold_files();
     if !state.needs_cool() {
         state.upkeep(now);
     }
+}
+
+/// Settles a cold-writer completion wakeup without invoking idle compaction.
+pub(super) fn settle_cold_wake(state: &mut ShardState) {
+    if state.needs_cool() {
+        state.cool();
+    }
+    if state.needs_attr_rebuild() {
+        state.step_attr_rebuild();
+    }
+    state.release_stale_cold_files();
 }
 
 /// The shard thread's loop; returns when the router drops its sender.
@@ -179,7 +191,11 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
             log.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
         }
         if round.is_empty() && log.is_empty() && !state.has_credit_releases() {
-            idle(&mut state, now);
+            if outcome == Some(RecvOutcome::ColdWake) {
+                settle_cold_wake(&mut state);
+            } else {
+                idle(&mut state, now);
+            }
             continue;
         }
         let mut all_reads_only = log.is_empty();
@@ -238,5 +254,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
         if state.needs_attr_rebuild() {
             state.step_attr_rebuild();
         }
+        // One atomic load so busy hot-only shards never pin deleted cold files.
+        state.release_stale_cold_files();
     }
 }

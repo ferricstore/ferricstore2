@@ -2,9 +2,11 @@
 //! `run_state` at 22B inline = 24B; `Lease.worker` at 62B inline = 64B;
 //! `LeaseToken` at 78B inline = 80B): typical worker ids (up to 62B, incl.
 //! UUID-prefixed SDK workers) and `<worker>:<ts>:<fence>` lease tokens (up to
-//! 78B) live inline with zero heap allocation on Claim and zero `mi_free` on
-//! Complete; longer values spill to an exact-size `Box<[u8]>`.
-//! `Option<InlineBytes<N>>` keeps the same size via enum niche optimization.
+//! 78B) live inline inside `Lease` (boxed behind `Option<Box<Lease>>` per
+//! ADR-025 so queued Flows pay 8B instead of 152B), avoiding nested
+//! `String`/`Vec` heap allocations on Claim and Complete; longer values spill
+//! to an exact-size `Box<[u8]>`. `Option<InlineBytes<N>>` keeps the same size
+//! via enum niche optimization.
 
 use std::fmt;
 use std::ops::Deref;

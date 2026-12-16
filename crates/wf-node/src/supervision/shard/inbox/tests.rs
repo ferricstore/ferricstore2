@@ -162,3 +162,15 @@ fn push_many_preserves_order_and_fails_cleanly_when_closed() {
     assert_eq!(sender.push_many(&mut rejected, true), Err(()));
     assert_eq!(rejected.len(), 1);
 }
+
+#[test]
+fn wake_cold_returns_cold_wake_distinct_from_idle_tick() {
+    let inbox = ShardInbox::new();
+    let mut round = Vec::new();
+    inbox.wake_cold();
+    assert_eq!(
+        inbox.try_recv_round(&mut round, 8),
+        Some(RecvOutcome::ColdWake)
+    );
+    assert_eq!(inbox.try_recv_round(&mut round, 8), None);
+}

@@ -33,8 +33,10 @@ pub(super) enum Found<H, S> {
 /// lookups and rehashes do zero byte hashing.
 pub(super) struct Records<H, S> {
     hot: KeyMap<SlotId>,
+    hot_peak_cap: usize,
     slab: Slab<(Key, H)>,
     stubbed: KeyMap<S>,
+    stubbed_peak_cap: usize,
     warm: KeyMap<Box<H>>,
 }
 
@@ -42,8 +44,10 @@ impl<H, S> Default for Records<H, S> {
     fn default() -> Self {
         Self {
             hot: KeyMap::default(),
+            hot_peak_cap: 0,
             slab: Slab::default(),
             stubbed: KeyMap::default(),
+            stubbed_peak_cap: 0,
             warm: KeyMap::default(),
         }
     }
@@ -164,7 +168,7 @@ impl<H, S> Records<H, S> {
     /// Stores a slot only in memory under `key`, returning its [`SlotId`].
     pub(super) fn put_hot(&mut self, key: Key, hot: H) -> SlotId {
         use std::collections::hash_map::Entry as MapEntry;
-        match self.hot.entry(key) {
+        let slot = match self.hot.entry(key) {
             MapEntry::Occupied(occupied) => {
                 let slot = *occupied.get();
                 let stored = occupied.key().clone();
@@ -176,7 +180,9 @@ impl<H, S> Records<H, S> {
                 vacant.insert(slot);
                 slot
             }
-        }
+        };
+        self.note_hot_cap();
+        slot
     }
 
     /// Direct O(1) borrow of a hot slab entry by [`SlotId`].
@@ -262,20 +268,23 @@ impl<H, S> Records<H, S> {
         make: impl FnOnce() -> H,
     ) -> Option<SlotId> {
         use std::collections::hash_map::Entry as MapEntry;
-        match self.hot.entry(key) {
-            MapEntry::Occupied(_) => None,
+        let slot = match self.hot.entry(key) {
+            MapEntry::Occupied(_) => return None,
             MapEntry::Vacant(vacant) => {
                 let stored = vacant.key().clone();
                 let slot = self.slab.insert_with(|| (stored, make()));
                 vacant.insert(slot);
-                Some(slot)
+                slot
             }
-        }
+        };
+        self.note_hot_cap();
+        Some(slot)
     }
 
     /// Pre-reserves room in `stubbed` for a batch of settled cold images.
     pub(super) fn reserve_stubs(&mut self, additional: usize) {
         self.stubbed.reserve(additional);
+        self.note_stub_cap();
     }
 
     /// Demotes a hot entry to a stub in one `hot` map lookup (avoiding
@@ -296,6 +305,7 @@ impl<H, S> Records<H, S> {
                 let _ = self.slab.discard(slot);
                 self.unload(&stored);
                 self.stubbed.insert(stored, stub);
+                self.note_stub_cap();
                 true
             }
             MapEntry::Vacant(_) => false,
@@ -310,6 +320,7 @@ impl<H, S> Records<H, S> {
         }
         self.unload(&key);
         self.stubbed.insert(key, stub);
+        self.note_stub_cap();
     }
 
     /// Keeps the boxed record of the stub under `key`, loaded for this round.
@@ -354,31 +365,6 @@ impl<H, S> Records<H, S> {
     /// [`Self::stubs`], to change them.
     pub(super) fn stubs_mut(&mut self) -> impl Iterator<Item = &mut S> {
         self.stubbed.values_mut()
-    }
-
-    /// Shrinks the hot key map and the map of stubs and trims trailing vacant
-    /// slab slots without relocating any live [`SlotId`].
-    pub(super) fn shrink(&mut self) {
-        let len = self.hot.len();
-        if self.hot.capacity() / 4 > len.max(16) {
-            self.hot.shrink_to(len.saturating_mul(2));
-        }
-        self.slab.trim_trailing();
-        self.shrink_stubs();
-    }
-
-    /// Compacts sparse hot slab storage after a burst, updating `hot` and
-    /// notifying `on_relocate(old_slot, new_slot, value)` for every moved
-    /// entry so external [`SlotId`] indexes stay exact.
-    pub(super) fn compact(&mut self, mut on_relocate: impl FnMut(SlotId, SlotId, &H)) {
-        let hot = &mut self.hot;
-        self.slab.compact_with(|old_slot, new_slot, (key, value)| {
-            if let Some(stored) = hot.get_mut(key) {
-                *stored = new_slot;
-            }
-            on_relocate(old_slot, new_slot, value);
-        });
-        self.shrink();
     }
 
     #[cfg(test)]

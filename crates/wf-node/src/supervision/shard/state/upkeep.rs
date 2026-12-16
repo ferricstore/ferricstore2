@@ -31,7 +31,7 @@ pub(super) struct Upkeep {
     pruned_at: Option<u64>,
     stubs_shrunk_at: Option<u64>,
     /// Buckets the indexes held right after the last prune.
-    index_len: usize,
+    pub(super) index_len: usize,
     /// Slots the slab must reserve to count as sparse.
     floor: usize,
     /// Buckets the indexes must hold before they count as grown.
@@ -59,12 +59,26 @@ impl Default for Upkeep {
     }
 }
 
+/// Shrinks an oversized hash map to `2 * len` once its capacity exceeds `4 * max(len, 16)`.
+pub(super) fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut super::Map<K, V>) {
+    let len = map.len();
+    if map.capacity() / 4 > len.max(16) {
+        map.shrink_to(len.saturating_mul(2));
+    }
+}
+
 /// Whether `cooldown` has passed since `at`, if ever.
 fn cooled(at: Option<u64>, now: u64) -> bool {
     at.is_none_or(|at| now.saturating_sub(at) >= COOLDOWN_MS)
 }
 
 impl ShardState {
+    /// Releases open handles of cold files the store deleted (one atomic load
+    /// when nothing was deleted).
+    pub(crate) fn release_stale_cold_files(&mut self) {
+        self.cold.reader.borrow_mut().release_stale();
+    }
+
     /// Gives memory back at `now`, a tick of an idle shard with no cold work
     /// in flight: compacts the hot slab when it reserves more than four slots
     /// per live Flow, shrinks the map of stubs when it reserves more than four
@@ -76,7 +90,7 @@ impl ShardState {
     pub(crate) fn upkeep(&mut self, now: u64) {
         // A deleted cold file stays on disk while a handle to it is open: let
         // go of those on every tick (one atomic load when none was deleted).
-        self.cold.reader.borrow_mut().release_stale();
+        self.release_stale_cold_files();
         let compact =
             self.records.slab_sparse(self.upkeep.floor) && cooled(self.upkeep.compacted_at, now);
         let prune = self.indexes_grown() && cooled(self.upkeep.pruned_at, now);
@@ -130,13 +144,14 @@ impl ShardState {
     pub(super) fn prune_empty_indexes(&mut self) {
         self.prune_indexes();
         self.compact_slab();
+        self.records.shrink_stubs();
         self.shrink_scratch();
         self.upkeep.index_len = self.index_len();
     }
 
     /// Buckets the indexes hold: catalog buckets, leased buckets and queues,
     /// each counted in O(1).
-    fn index_len(&self) -> usize {
+    pub(super) fn index_len(&self) -> usize {
         self.catalog
             .bucket_count()
             .saturating_add(self.leased_by_bucket.len())
@@ -158,9 +173,11 @@ impl ShardState {
     /// postings, and the numbers of partitions no Flow is in.
     fn prune_indexes(&mut self) {
         self.queues.retain(|_, due| !due.is_empty());
+        shrink_map(&mut self.queues);
         self.catalog.prune_empty();
         self.attr_index.prune_empty();
         self.leased_by_bucket.retain(|_, count| *count > 0);
+        shrink_map(&mut self.leased_by_bucket);
         self.partitions.keep_only(
             self.catalog
                 .keys()

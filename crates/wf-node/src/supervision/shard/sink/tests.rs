@@ -5,8 +5,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::Partition;
+use wf_domain::workflow::{DirectCreate, create_direct};
+use wf_types::identity::RecordId;
+use wf_types::version::TimestampMillis;
 
 use super::super::command::{Logged, RoundLog, shared::raw_clones};
+use super::super::image::{self, Kept};
 use super::codec::{proposal_with_prefix, proposal_with_prefix_owned};
 use super::{Pending, Sink, proposal};
 
@@ -72,9 +76,36 @@ fn a_put_bearing_round_moves_its_raw_records_into_the_proposal() -> Result<(), S
     Ok(())
 }
 
+/// Two real after-images sharing a payload so `RUN`-coalescing fires in
+/// `take_records`.
+fn shared_payload_puts() -> Option<Vec<Logged>> {
+    let payload = vec![0xAB_u8; 64];
+    let mut puts = Vec::with_capacity(2);
+    for id in [b"shared-1".as_slice(), b"shared-2".as_slice()] {
+        let record = create_direct(
+            None,
+            DirectCreate {
+                id: RecordId::new(id.to_vec()).ok()?,
+                now: TimestampMillis::new(10),
+                workflow_type: b"jobs",
+                state: b"queued",
+                run_at: None,
+                payload: Some(payload.clone()),
+            },
+        )
+        .ok()?;
+        let image = image::encode_one(&partition(), id, 0, (&record, None, None), Kept::Resident)?;
+        puts.push(Logged::Put {
+            partition: partition(),
+            image,
+        });
+    }
+    Some(puts)
+}
+
 /// Rounds of every shape the sink sees: empty, only fast-path records after a marker (no `Put`),
-/// a `Put` at the head, in the middle and alone.
-fn rounds() -> Vec<Vec<Logged>> {
+/// a `Put` at the head, in the middle, alone, and consecutive `Put`s sharing a payload (`RUN`).
+fn rounds() -> Result<Vec<Vec<Logged>>, String> {
     let put = || Logged::Put {
         partition: partition(),
         image: vec![9_u8; 40],
@@ -98,13 +129,30 @@ fn rounds() -> Vec<Vec<Logged>> {
             .cloned(),
     )
     .collect();
-    vec![Vec::new(), markered, head, mixed, vec![put()]]
+    let mut coalesced = shared_payload_puts().ok_or("shared_payload_puts failed")?;
+    if coalesced.len() != 2 {
+        return Err("expected two shared-payload Puts".into());
+    }
+    coalesced.extend(
+        mixed
+            .iter()
+            .filter(|c| matches!(c, Logged::Raw(_)))
+            .cloned(),
+    );
+    Ok(vec![
+        Vec::new(),
+        markered,
+        head,
+        mixed,
+        vec![put()],
+        coalesced,
+    ])
 }
 
 #[test]
 fn the_owned_proposal_is_the_borrowed_one_byte_for_byte() -> Result<(), String> {
     for prefix in [&[][..], &[1_u8, 0, 0, 0, 0, 0, 0, 0, 2][..]] {
-        for (kind, round) in rounds().into_iter().enumerate() {
+        for (kind, round) in rounds()?.into_iter().enumerate() {
             let borrowed = proposal_with_prefix(prefix, &round);
             let owned = proposal_with_prefix_owned(prefix, round);
             if owned != borrowed || owned.is_none() {

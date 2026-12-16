@@ -91,9 +91,17 @@ pub(super) fn stub_with_ids(
     (updated_at, sequence, priority, removal): (u64, u64, u8, u64),
     (history, values): (u64, u64),
 ) -> Option<Stub> {
+    let (Ok(file), Ok(offset)) = (u32::try_from(loc.file), u32::try_from(loc.offset)) else {
+        tracing::warn!(
+            file = loc.file,
+            offset = loc.offset,
+            "cold stub location exceeds u32 bounds; keeping Flow hot"
+        );
+        return None;
+    };
     Some(Stub {
-        file: u32::try_from(loc.file).ok()?,
-        offset: u32::try_from(loc.offset).ok()?,
+        file,
+        offset,
         length: loc.length,
         flow_type,
         state,
@@ -289,7 +297,7 @@ impl ShardState {
         if !releases.is_empty() {
             drop(self.cold.store.release_batch(&releases));
         }
-        self.records.shrink();
+        self.records.shrink_hot();
     }
 }
 

@@ -244,3 +244,20 @@ fn a_replica_expires_finished_flows_hashing_each_key_once() -> Result<(), String
     }
     Ok(())
 }
+
+#[test]
+fn cleanup_and_expiry_with_active_value_holdings_do_not_rehash_keys() -> Result<(), String> {
+    let mut state = with_hot_terminal()?;
+    // Populate `self.held.by_flow` with an unrelated Flow so `release()` runs.
+    let holder = super::flow_key(Partition::parse(b"other"), b"holder".to_vec());
+    let shared_ref = b"vref:other:owner:payload".to_vec();
+    state.hold(&holder, std::iter::once(&shared_ref));
+
+    let _ = hash_calls::take();
+    let (cleaned, _logged) = state.cleanup(100_000, 100_000, 100);
+    let hashes = hash_calls::take();
+    if cleaned.flows != 3 {
+        return Err(format!("expected 3 cleaned flows, got {}", cleaned.flows));
+    }
+    expect_hashes("cleanup with active holdings", hashes, 0)
+}

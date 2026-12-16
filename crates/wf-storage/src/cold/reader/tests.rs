@@ -274,3 +274,37 @@ fn read_sorted_bridges_gaps_handles_duplicates_unsorted_large_and_corrupt() -> T
     drop(std::fs::remove_dir_all(&dir));
     Ok(())
 }
+
+/// Opening a cold file that triggers eviction inside `ReaderCache` bumps
+/// `delete_epoch`; `ColdReader::file` must refresh its epoch before inserting
+/// the new handle so the very next read stays a cache hit instead of wiping it.
+#[test]
+fn reader_stays_cached_after_triggering_global_cache_eviction() -> TestResult {
+    let (dir, store) = temp_store()?;
+    let mut locs = Vec::new();
+    for idx in 0_u32..65 {
+        let mut writer = store.writer()?;
+        let loc = writer.append(&idx.to_be_bytes())?;
+        store.hold(loc.file, 1);
+        writer.seal()?;
+        locs.push(loc);
+    }
+    let mut reader = store.reader_handle();
+    for (idx, loc) in locs.iter().enumerate() {
+        let bytes = reader.read_with(*loc, <[u8]>::to_vec)?;
+        assert_eq!(bytes, u32::try_from(idx)?.to_be_bytes());
+    }
+    // Reading file 65 (index 64) triggered ReaderCache eviction and bumped
+    // delete_epoch. `ColdReader::file` must already have synced its epoch and
+    // cleared old entries before caching file 65, so `open_files() == 1` and
+    // `release_stale()` leaves file 65 cached.
+    assert_eq!(reader.open_files(), 1);
+    reader.release_stale();
+    assert_eq!(
+        reader.open_files(),
+        1,
+        "freshly opened handle must not be wiped by the eviction it caused"
+    );
+    drop(std::fs::remove_dir_all(&dir));
+    Ok(())
+}

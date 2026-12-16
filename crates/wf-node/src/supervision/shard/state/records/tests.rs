@@ -347,3 +347,37 @@ fn compaction_keeps_held_slot_ids_on_their_own_entries_under_random_churn() -> R
     );
     Ok(())
 }
+
+#[test]
+fn slab_is_sparse_agrees_with_compact_at_floor_64() {
+    let mut records = Test::default();
+    for number in 0..64 {
+        let _ = records.put_hot(key(number), number);
+    }
+    assert_eq!(records.slab_capacity(), 64);
+    for number in 0..64 {
+        let _ = records.take(&key(number));
+    }
+    assert!(
+        !records.slab_sparse(64),
+        "capacity 64 cannot compact because compact_with requires capacity / 4 > 16"
+    );
+}
+
+#[test]
+fn hot_map_with_tombstones_still_shrinks() {
+    let mut records = Test::default();
+    for number in 0..4_000 {
+        let _ = records.put_hot(key(number), number);
+    }
+    assert!(records.hot_capacity() >= 4_000);
+    for number in 0..4_000 {
+        let _ = records.take(&key(number));
+    }
+    records.shrink_hot();
+    assert!(
+        records.hot_capacity() <= 64,
+        "hot capacity {} stayed oversized",
+        records.hot_capacity()
+    );
+}

@@ -232,6 +232,18 @@ impl Partitions {
                 self.free.push(id);
             }
         }
+        while self.by_id.last().is_some_and(Option::is_none) {
+            self.by_id.pop();
+        }
+        let bound = u32::try_from(self.by_id.len()).unwrap_or(u32::MAX);
+        self.free.retain(|&id| id < bound);
+        if self.by_id.capacity() / 4 > self.by_id.len().max(16) {
+            self.by_id.shrink_to(self.by_id.len().saturating_mul(2));
+        }
+        if self.free.capacity() / 4 > self.free.len().max(16) {
+            self.free.shrink_to(self.free.len().saturating_mul(2));
+        }
+        super::super::upkeep::shrink_map(&mut self.ids);
     }
 
     /// The number of `partition` if already interned, without mutating.
@@ -256,6 +268,11 @@ impl Partitions {
     #[cfg(test)]
     pub(in super::super) fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn capacity(&self) -> usize {
+        self.ids.capacity().max(self.by_id.capacity())
     }
 }
 

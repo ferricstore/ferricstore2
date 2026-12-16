@@ -179,11 +179,17 @@ pub fn claim_in_place(
     record.fence = fence;
     record.updated_at = input.now;
     record.next_run_at = Some(deadline);
-    record.lease = Some(Box::new(Lease {
-        worker: WorkerBytes::from_slice(input.worker),
-        token,
-        deadline,
-    }));
+    if let Some(existing) = record.lease.as_deref_mut() {
+        existing.worker = WorkerBytes::from_slice(input.worker);
+        existing.token = token;
+        existing.deadline = deadline;
+    } else {
+        record.lease = Some(Box::new(Lease {
+            worker: WorkerBytes::from_slice(input.worker),
+            token,
+            deadline,
+        }));
+    }
     mark_event(record, EventKind::Claimed);
     Ok(Outcome::Changed)
 }

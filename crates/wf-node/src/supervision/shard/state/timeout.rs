@@ -23,6 +23,7 @@ use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_types::version::TimestampMillis;
 
 use super::cold::values;
+use super::key::KeyHash;
 use super::records::Placed;
 use super::{Entry, Key, Logged, ShardState};
 
@@ -98,10 +99,11 @@ impl ShardState {
 
     /// Whether the live Flow under `key` is past its active-time deadline
     /// at `now`.
-    pub(super) fn overdue(&self, key: &super::KeyParts, now: u64) -> bool {
+    pub(super) fn overdue(&self, key: &Key, now: u64) -> bool {
         self.any_overdue(now)
             && self
-                .hot(key)
+                .records
+                .hot_key(key)
                 .and_then(Self::deadline_slot)
                 .is_some_and(|(deadline, _)| deadline <= now)
     }
@@ -167,13 +169,13 @@ impl ShardState {
         let mut logged = self.time_out(wall, now, max);
         let timeouts = logged.len();
         let remaining = max.saturating_sub(timeouts);
-        let (keys, history, values_count) = self.collect_expired(now, remaining);
+        let (keys, hashes, history, values_count) = self.collect_expired(now, remaining);
         let flows = keys.len();
         if !keys.is_empty() {
             // A request's `now` may run ahead of the clock: what expiry
             // prunes goes by the smaller of the two (the record logs the
             // request's).
-            self.expire_verified(&keys, Some(now.min(wall)));
+            self.expire_verified_hashed(&keys, &hashes, Some(now.min(wall)));
             logged.push(Logged::Expire { now, keys });
         }
         let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
@@ -194,10 +196,15 @@ impl ShardState {
         (cleaned, logged)
     }
 
-    /// Single-pass scan over due removals returning keys and aggregate
-    /// `(history, values)` counts from memory/stubs (ADR-016).
-    fn collect_expired(&self, now: u64, remaining: usize) -> (Vec<super::Parts>, u64, u64) {
+    /// Single-pass scan over due removals returning keys, their cached hashes,
+    /// and aggregate `(history, values)` counts from memory/stubs (ADR-016).
+    fn collect_expired(
+        &self,
+        now: u64,
+        remaining: usize,
+    ) -> (Vec<super::Parts>, Vec<KeyHash>, u64, u64) {
         let mut keys = Vec::new();
+        let mut hashes = Vec::new();
         let mut history = 0_u64;
         let mut values_count = 0_u64;
         if remaining == 0
@@ -206,25 +213,27 @@ impl ShardState {
                 .first_key_value()
                 .is_none_or(|((until, _), _)| *until > now)
         {
-            return (keys, history, values_count);
+            return (keys, hashes, history, values_count);
         }
         for (_, key) in self.expiries.range(..=(now, u64::MAX)).take(remaining) {
-            match self.records.get(key) {
+            match self.records.get_key(key) {
                 Some(Placed::Hot(entry) | Placed::Warm(entry))
                     if terminal(entry.record.state()) =>
                 {
                     history = history.saturating_add(u64::from(entry.history.len()));
                     values_count = values_count.saturating_add(u64::from(values(entry)));
                     keys.push(key.to_parts());
+                    hashes.push(key.cached_hash());
                 }
                 Some(Placed::Cold(stub)) => {
                     history = history.saturating_add(u64::from(stub.history));
                     values_count = values_count.saturating_add(u64::from(stub.values));
                     keys.push(key.to_parts());
+                    hashes.push(key.cached_hash());
                 }
                 _ => {}
             }
         }
-        (keys, history, values_count)
+        (keys, hashes, history, values_count)
     }
 }

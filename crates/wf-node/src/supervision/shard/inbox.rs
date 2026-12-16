@@ -17,15 +17,25 @@ pub(crate) enum RecvOutcome {
     Requests,
     /// An idle sweep tick fired while the queue was empty.
     IdleTick,
+    /// A cold-writer completion woke the shard to settle cold stubs without
+    /// triggering idle compaction.
+    ColdWake,
     /// The router dropped its sender and no requests remain.
     Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingWake {
+    None,
+    Cold,
+    Idle,
 }
 
 struct InboxState {
     queue: VecDeque<Request>,
     closed: bool,
     parked: bool,
-    idle_tick: bool,
+    wake: PendingWake,
 }
 
 /// Shared inbox between the router, the shard thread, and the waiter thread's
@@ -55,7 +65,7 @@ impl ShardInbox {
                 queue: VecDeque::with_capacity(64),
                 closed: false,
                 parked: false,
-                idle_tick: false,
+                wake: PendingWake::None,
             }),
             parked: AtomicBool::new(false),
             thread: OnceLock::new(),
@@ -141,7 +151,7 @@ impl ShardInbox {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.closed && guard.parked && guard.queue.is_empty() {
                 guard.parked = false;
-                guard.idle_tick = true;
+                guard.wake = PendingWake::Idle;
                 self.parked.store(false, Ordering::Relaxed);
                 true
             } else {
@@ -153,17 +163,19 @@ impl ShardInbox {
         }
     }
 
-    /// Marks an idle wakeup for a newly arrived cold-writer answer and unparks
-    /// the shard if parked; sets `idle_tick` even when mid-round so an ack
-    /// sent right before parking is settled immediately instead of waiting for
-    /// the next 250 ms idle tick.
+    /// Marks a cold-settle wakeup for a newly arrived cold-writer answer and
+    /// unparks the shard if parked; sets `Cold` even when mid-round so an ack
+    /// sent right before parking is settled immediately without running idle
+    /// compaction (`upkeep`).
     pub(crate) fn wake_cold(&self) {
         let should_wake = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.closed {
                 return;
             }
-            guard.idle_tick = true;
+            if guard.wake == PendingWake::None {
+                guard.wake = PendingWake::Cold;
+            }
             if guard.parked {
                 guard.parked = false;
                 self.parked.store(false, Ordering::Relaxed);
@@ -195,18 +207,18 @@ impl ShardInbox {
         max: usize,
     ) -> Option<RecvOutcome> {
         if !guard.queue.is_empty() {
-            guard.idle_tick = false;
+            guard.wake = PendingWake::None;
             take_queue(&mut guard.queue, round, max);
             return Some(RecvOutcome::Requests);
         }
         if guard.closed {
             return Some(RecvOutcome::Disconnected);
         }
-        if guard.idle_tick {
-            guard.idle_tick = false;
-            return Some(RecvOutcome::IdleTick);
+        match std::mem::replace(&mut guard.wake, PendingWake::None) {
+            PendingWake::Idle => Some(RecvOutcome::IdleTick),
+            PendingWake::Cold => Some(RecvOutcome::ColdWake),
+            PendingWake::None => None,
         }
-        None
     }
 
     /// Takes up to `max` queued requests, or marks the thread parked.

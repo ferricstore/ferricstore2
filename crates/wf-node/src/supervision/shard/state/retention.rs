@@ -97,6 +97,7 @@ impl ShardState {
     /// tables are probed with it, so no key is hashed again.
     fn expire_hashed(&mut self, keys: &[Parts], hashes: &[KeyHash], now: Option<u64>) -> Outcome {
         let removable = !keys.is_empty()
+            && keys.len() == hashes.len()
             && keys.iter().zip(hashes).all(|((partition, id), hash)| {
                 match self.records.get(&KeyRef::with_hash(partition, id, *hash)) {
                     Some(Placed::Cold(_)) => true,
@@ -111,15 +112,19 @@ impl ShardState {
         Outcome::Changed
     }
 
-    /// Removes `keys` (already verified cold or terminal), batching cold file
-    /// stub releases into one [`ColdStore::release_batch`] call, then prunes
-    /// the stubs that left by `now` (none for a replayed expiry).
-    pub(super) fn expire_verified(&mut self, keys: &[Parts], now: Option<u64>) {
-        let hashes = hash_all(keys);
-        self.expire_verified_hashed(keys, &hashes, now);
-    }
-
-    fn expire_verified_hashed(&mut self, keys: &[Parts], hashes: &[KeyHash], now: Option<u64>) {
+    /// Removes `keys` (already verified cold or terminal) using their cached
+    /// hashes, batching cold file stub releases into one
+    /// [`ColdStore::release_batch`] call, then prunes the stubs that left by
+    /// `now` (none for a replayed expiry).
+    pub(super) fn expire_verified_hashed(
+        &mut self,
+        keys: &[Parts],
+        hashes: &[KeyHash],
+        now: Option<u64>,
+    ) {
+        if keys.len() != hashes.len() {
+            return;
+        }
         let mut releases: Vec<(u64, u64)> = Vec::new();
         let mut removed_hot = false;
         for (key, hash) in keys.iter().zip(hashes) {
@@ -130,13 +135,13 @@ impl ShardState {
             if self.remove_expired_one(&lookup, &mut releases) {
                 removed_hot = true;
             }
-            self.release(key);
+            self.release(&lookup);
         }
         if !releases.is_empty() {
             drop(self.cold.store.release_batch(&releases));
         }
         if removed_hot {
-            self.records.shrink();
+            self.records.shrink_hot();
         }
         if let Some(now) = now {
             self.prune_gone(now);

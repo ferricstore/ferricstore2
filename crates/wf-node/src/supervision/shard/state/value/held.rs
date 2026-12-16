@@ -100,7 +100,10 @@ impl ShardState {
 
     /// The Flow under `key` is gone: it holds nothing, and a moved value
     /// no Flow holds any more goes too.
-    pub(in crate::supervision::shard::state) fn release(&mut self, key: &Parts) {
+    pub(in crate::supervision::shard::state) fn release<Q: super::super::key::KeyLookup>(
+        &mut self,
+        key: &Q,
+    ) {
         if self.held.by_flow.is_empty() {
             return;
         }

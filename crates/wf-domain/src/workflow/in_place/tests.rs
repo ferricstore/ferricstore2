@@ -217,3 +217,45 @@ fn claim_in_place_fits_long_sdk_worker_and_token_inline_and_matches_reduce() -> 
     assert_eq!(record, expected);
     Ok(())
 }
+
+#[test]
+fn claim_in_place_reclaim_reuses_existing_lease_box() -> TestResult {
+    let mut record = queued(None, None)?;
+    assert_eq!(
+        super::super::claim_in_place(
+            &mut record,
+            super::super::DirectClaim {
+                id: b"flow",
+                now: TimestampMillis::new(20),
+                expected_state: b"queued",
+                worker: b"w1",
+                token: b"tok-1",
+                lease_ms: 50,
+                reclaim: false,
+            }
+        )?,
+        Outcome::Changed
+    );
+    let before = std::ptr::from_ref(record.lease().ok_or("lease after claim")?).addr();
+    assert_eq!(
+        super::super::claim_in_place(
+            &mut record,
+            super::super::DirectClaim {
+                id: b"flow",
+                now: TimestampMillis::new(80),
+                expected_state: b"running",
+                worker: b"w2",
+                token: b"tok-2",
+                lease_ms: 50,
+                reclaim: true,
+            }
+        )?,
+        Outcome::Changed
+    );
+    let after = std::ptr::from_ref(record.lease().ok_or("lease after reclaim")?).addr();
+    assert_eq!(
+        after, before,
+        "reclaim should overwrite existing Box<Lease> in place"
+    );
+    Ok(())
+}

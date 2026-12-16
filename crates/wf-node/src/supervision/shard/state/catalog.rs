@@ -81,6 +81,14 @@ impl Catalog {
         self.buckets.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.buckets
+            .capacity()
+            .max(self.by_part.capacity())
+            .max(self.by_type.capacity())
+    }
+
     /// Drops the empty buckets and their entries in the bucket lists, which
     /// keep the order the buckets were made in: `schedules()` and the fork's
     /// `group_keys` read them unsorted, so a leader that prunes while it idles
@@ -99,6 +107,9 @@ impl Catalog {
             list.shrink_to_fit();
             !list.is_empty()
         });
+        super::upkeep::shrink_map(&mut self.buckets);
+        super::upkeep::shrink_map(&mut self.by_part);
+        super::upkeep::shrink_map(&mut self.by_type);
     }
 
     pub(super) fn pack(&mut self) {
@@ -290,6 +301,7 @@ impl ShardState {
         for due in self.queues.values_mut() {
             due.pack();
         }
+        self.upkeep.index_len = self.index_len();
     }
 
     /// This shard's part of `read` at wall time `now`.

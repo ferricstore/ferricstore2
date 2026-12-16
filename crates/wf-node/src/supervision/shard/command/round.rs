@@ -107,7 +107,7 @@ impl RoundLog {
     fn push_flat(&mut self, change: &Logged) -> bool {
         match change {
             Logged::Raw(bytes) => self.push_framed(bytes),
-            Logged::Expire { .. } => self.push_encoded(change).is_some(),
+            Logged::Expire { .. } | Logged::Delta(_) => self.push_encoded(change).is_some(),
             _ => false,
         }
     }
@@ -142,7 +142,12 @@ impl RoundLog {
         let start = self.raw_bytes.len();
         self.raw_bytes.extend_from_slice(&framed.to_be_bytes());
         if change.write(&mut self.raw_bytes).is_none() {
-            self.raw_bytes.truncate(start);
+            if self.raw_count == 0 {
+                self.raw_bytes.clear();
+                self.raw_prefix = 0;
+            } else {
+                self.raw_bytes.truncate(start);
+            }
             return None;
         }
         self.raw_count = self.raw_count.saturating_add(1);

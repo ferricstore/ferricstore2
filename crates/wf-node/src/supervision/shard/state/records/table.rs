@@ -113,6 +113,16 @@ impl Table {
 }
 
 impl<H, S> Records<H, S> {
+    #[inline]
+    pub(super) fn note_hot_cap(&mut self) {
+        self.hot_peak_cap = self.hot_peak_cap.max(self.hot.capacity());
+    }
+
+    #[inline]
+    pub(super) fn note_stub_cap(&mut self) {
+        self.stubbed_peak_cap = self.stubbed_peak_cap.max(self.stubbed.capacity());
+    }
+
     /// Whether the hot slab holds more than four slots per live Flow and at
     /// least `floor` slots, so compacting it gives memory back (see
     /// `Slab::is_sparse`). Generic so the table's unit tests can ask it too.
@@ -122,9 +132,11 @@ impl<H, S> Records<H, S> {
 
     /// Whether the map of stubs holds more than four slots per stub (sixteen
     /// at least) and at least `floor` slots, so shrinking it gives memory
-    /// back: expiry removes stubs but never gives the map their room.
+    /// back: expiry removes stubs but leaves tombstones that depress
+    /// `HashMap::capacity()` even while the backing table stays large, so
+    /// we track the peak capacity since the last shrink.
     pub(in super::super) fn stubs_sparse(&self, floor: usize) -> bool {
-        let capacity = self.stubbed.capacity();
+        let capacity = self.stubbed.capacity().max(self.stubbed_peak_cap);
         capacity >= floor && capacity / STUBS_SPARSE_RATIO > self.stubbed.len().max(16)
     }
 
@@ -134,9 +146,44 @@ impl<H, S> Records<H, S> {
     /// allocator free the old one.
     pub(in super::super) fn shrink_stubs(&mut self) {
         let len = self.stubbed.len();
-        if self.stubbed.capacity() / STUBS_SPARSE_RATIO > len.max(16) {
+        let capacity = self.stubbed.capacity().max(self.stubbed_peak_cap);
+        if capacity / STUBS_SPARSE_RATIO > len.max(16) {
             self.stubbed.shrink_to(len.saturating_mul(2));
+            self.stubbed_peak_cap = self.stubbed.capacity();
         }
+    }
+
+    /// Shrinks the hot key map and trims trailing vacant slab slots without
+    /// relocating any live [`SlotId`] or touching `stubbed`.
+    pub(in super::super) fn shrink_hot(&mut self) {
+        let len = self.hot.len();
+        let capacity = self.hot.capacity().max(self.hot_peak_cap);
+        if capacity / STUBS_SPARSE_RATIO > len.max(16) {
+            self.hot.shrink_to(len.saturating_mul(2));
+            self.hot_peak_cap = self.hot.capacity();
+        }
+        self.slab.trim_trailing();
+    }
+
+    /// Shrinks both hot and stub maps and trims trailing vacant slab slots.
+    pub(in super::super) fn shrink(&mut self) {
+        self.shrink_hot();
+        self.shrink_stubs();
+    }
+
+    /// Compacts sparse hot slab storage after a burst, updating `hot` and
+    /// notifying `on_relocate(old_slot, new_slot, value)` for every moved
+    /// entry so external [`SlotId`] indexes stay exact. Does not shrink
+    /// `stubbed` so upkeep's stub cooldown remains independent.
+    pub(in super::super) fn compact(&mut self, mut on_relocate: impl FnMut(SlotId, SlotId, &H)) {
+        let hot = &mut self.hot;
+        self.slab.compact_with(|old_slot, new_slot, (key, value)| {
+            if let Some(stored) = hot.get_mut(key) {
+                *stored = new_slot;
+            }
+            on_relocate(old_slot, new_slot, value);
+        });
+        self.shrink_hot();
     }
 
     /// Slots the map of stubs reserves.

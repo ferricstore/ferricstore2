@@ -241,6 +241,7 @@ impl Logged {
                 out.put(&shard.to_be_bytes());
             }
             Self::Expire { now, keys } => {
+                (!keys.is_empty()).then_some(())?;
                 out.byte(EXPIRE);
                 out.put(&now.to_be_bytes());
                 out.put(&u32::try_from(keys.len()).ok()?.to_be_bytes());
@@ -336,11 +337,7 @@ fn decode(bytes: &[u8]) -> Result<Logged, Malformed> {
             None => return Err(Malformed),
         },
     };
-    if reader.0.is_empty() {
-        Ok(logged)
-    } else {
-        Err(Malformed)
-    }
+    reader.0.is_empty().then_some(logged).ok_or(Malformed)
 }
 
 #[inline]
