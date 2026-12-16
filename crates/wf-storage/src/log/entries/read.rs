@@ -229,19 +229,29 @@ impl EntryLog {
         ready.reserve(pending.len());
         for item in pending {
             let id = item.id();
-            match self.resolve_pending(item) {
-                Ok(entry) => ready.push(entry),
-                // A purge or a truncation took the entry while this read
-                // went on: it is gone, not unreadable, and the read ends
-                // with what it took before.
-                Err(_) if !self.read_state().holds(id) => break,
-                Err(error) => {
-                    return Err(ReadFailed {
-                        prefix: ready,
-                        error,
-                    });
+            let error = match self.resolve_pending(item) {
+                Ok(entry) => {
+                    ready.push(entry);
+                    continue;
                 }
+                Err(error) => error,
+            };
+            // A purge or a truncation took the entry while this read
+            // went on: it is gone, not unreadable. A prefix purge before
+            // any entry was emitted skips the purged prefix so remaining
+            // kept entries are still returned; once entries were emitted
+            // (or on a suffix truncation), the read ends contiguously.
+            let state = self.read_state();
+            if state.holds(id) {
+                return Err(ReadFailed {
+                    prefix: ready,
+                    error,
+                });
             }
+            if state.is_purged(id) && ready.is_empty() {
+                continue;
+            }
+            break;
         }
         Ok(ready)
     }

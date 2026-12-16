@@ -316,3 +316,16 @@ fn another_member_s_round_with_the_same_epoch_is_applied() -> TestResult {
     assert_eq!(own.len(), 0);
     Ok(())
 }
+
+impl Bridge {
+    async fn take(
+        &self,
+        entry: openraft::type_config::alias::EntryOf<crate::group::Config>,
+        pending: &mut Vec<CommittedProposal>,
+    ) -> std::io::Result<()> {
+        let mut last_log_id = None;
+        self.take_entry(entry, pending, &mut last_log_id).await?;
+        self.commit_last_log_id(&mut last_log_id);
+        Ok(())
+    }
+}

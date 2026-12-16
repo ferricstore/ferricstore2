@@ -221,15 +221,22 @@ impl Bridge {
     fn leads_in(&self, term: u64) -> bool {
         self.metrics.get().is_some_and(|metrics| {
             let metrics = metrics.borrow_watched();
-            metrics.current_leader == Some(self.id) && metrics.current_term == term
+            metrics.running_state.is_ok()
+                && metrics.current_leader == Some(self.id)
+                && metrics.current_term == term
         })
     }
 
     /// Promotes the machine for `term`, every earlier entry applied. A
     /// promotion that ends after another member took over is undone: the
     /// watcher may have demoted the machine before it ended.
-    async fn promote(&self, term: u64, pending: &mut Vec<CommittedProposal>) -> io::Result<()> {
-        self.flush(pending).await?;
+    async fn promote(
+        &self,
+        term: u64,
+        pending: &mut Vec<CommittedProposal>,
+        last_log_id: &mut Option<LogIdOf<Config>>,
+    ) -> io::Result<()> {
+        self.flush_and_commit(pending, last_log_id).await?;
         machine_call(|done| self.machine.promote(done)).await?;
         if !self.leads_in(term) {
             self.machine.demote();
@@ -237,12 +244,23 @@ impl Bridge {
         Ok(())
     }
 
-    async fn flush(&self, pending: &mut Vec<CommittedProposal>) -> io::Result<()> {
-        if pending.is_empty() {
-            return Ok(());
+    /// Applies any buffered peer proposals and advances the stored position
+    /// only once they succeed. On failure `last_log_id` is cleared so a
+    /// surrounding batch cannot commit an unapplied index.
+    async fn flush_and_commit(
+        &self,
+        pending: &mut Vec<CommittedProposal>,
+        last_log_id: &mut Option<LogIdOf<Config>>,
+    ) -> io::Result<()> {
+        if !pending.is_empty() {
+            let proposals = std::mem::take(pending);
+            if let Err(error) = machine_call(|done| self.machine.apply(proposals, done)).await {
+                *last_log_id = None;
+                return Err(error);
+            }
         }
-        let proposals = std::mem::take(pending);
-        machine_call(|done| self.machine.apply(proposals, done)).await
+        self.commit_last_log_id(last_log_id);
+        Ok(())
     }
 }
 
@@ -283,16 +301,15 @@ impl Bridge {
             EntryPayload::Blank => {
                 let leader = entry.log_id.leader_id;
                 if leader.node_id == self.id && self.leads_in(leader.term) {
-                    self.commit_last_log_id(last_log_id);
-                    self.promote(leader.term, pending).await?;
+                    self.promote(leader.term, pending, last_log_id).await?;
                 }
                 *last_log_id = Some(entry.log_id);
             }
             EntryPayload::Membership(membership) => {
+                self.flush_and_commit(pending, last_log_id).await?;
                 let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
                 position.0 = Some(entry.log_id);
                 position.1 = StoredMembership::new(Some(entry.log_id), membership);
-                *last_log_id = None;
             }
         }
         Ok(())
@@ -319,18 +336,6 @@ impl Bridge {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    async fn take(
-        &self,
-        entry: EntryOf<Config>,
-        pending: &mut Vec<CommittedProposal>,
-    ) -> io::Result<()> {
-        let mut last_log_id = None;
-        self.take_entry(entry, pending, &mut last_log_id).await?;
-        self.commit_last_log_id(&mut last_log_id);
-        Ok(())
-    }
 }
 
 impl RaftStateMachine<Config> for Bridge {
@@ -350,9 +355,9 @@ impl RaftStateMachine<Config> for Bridge {
         let outcome = self
             .drain_entries(&mut entries, &mut pending, &mut last_log_id)
             .await;
-        self.commit_last_log_id(&mut last_log_id);
-        outcome?;
-        self.flush(&mut pending).await
+        self.flush_and_commit(&mut pending, &mut last_log_id)
+            .await?;
+        outcome
     }
 
     fn try_create_snapshot_builder(

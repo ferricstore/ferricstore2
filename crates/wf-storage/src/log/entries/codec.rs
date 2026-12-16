@@ -95,21 +95,19 @@ pub(super) fn purge_of(record: &[u8]) -> Option<EntryId> {
     }
 }
 
-/// Reads an entry record by value: the entry's bytes stay in the record's
-/// allocation, behind the header, where [`decode`] copies them out. Any other
-/// record, and a damaged entry, comes back untouched.
-pub(super) fn take_entry(record: Vec<u8>) -> Result<(EntryId, EntryBytes), Vec<u8>> {
-    let id = match record.split_first() {
+/// The id an entry record carries, read without allocating; `None` for any
+/// other record or a damaged entry.
+pub(super) fn entry_id_of(record: &[u8]) -> Option<EntryId> {
+    match record.split_first() {
         Some((&ENTRY, rest)) if rest.len() >= 24 => id_at(rest, 0),
         _ => None,
-    };
-    match id {
-        Some(id) => Ok((
-            id,
-            EntryBytes::from_vec(record).into_slice_from(ENTRY_HEADER),
-        )),
-        None => Err(record),
     }
+}
+
+/// Wraps a verified entry record by value so its payload stays in the
+/// record's allocation behind the 25-byte header.
+pub(super) fn take_entry_bytes(record: Vec<u8>) -> EntryBytes {
+    EntryBytes::from_vec(record).into_slice_from(ENTRY_HEADER)
 }
 
 /// Reads one record; `None` for bytes no version of this log wrote.
@@ -131,7 +129,10 @@ pub(super) fn decode(record: &[u8]) -> Option<Record> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntryId, Record, decode, entry, purge, truncate, vote, voter};
+    use super::{
+        EntryId, Record, decode, entry, entry_id_of, purge, purge_of, take_entry_bytes, truncate,
+        vote, voter,
+    };
 
     #[test]
     fn every_record_reads_back() {
@@ -154,5 +155,28 @@ mod tests {
         assert_eq!(decode(b"E"), None);
         assert_eq!(decode(b"Z"), None);
         assert_eq!(decode(b"Wx"), None);
+    }
+
+    #[test]
+    fn fast_header_readers_match_decode_on_boundaries() {
+        let id = EntryId {
+            term: 9,
+            node: 4,
+            index: 12,
+        };
+        let empty = entry(id, b"");
+        let full = entry(id, b"payload");
+        assert_eq!(entry_id_of(&empty), Some(id));
+        assert_eq!(take_entry_bytes(empty).as_slice(), b"");
+        assert_eq!(entry_id_of(&full), Some(id));
+        assert_eq!(take_entry_bytes(full).as_slice(), b"payload");
+        assert_eq!(entry_id_of(&[]), None);
+        assert_eq!(entry_id_of(&[b'E'; 24]), None);
+        let p = purge(id);
+        assert_eq!(purge_of(&p), Some(id));
+        assert_eq!(purge_of(&p[..24]), None);
+        let mut long_purge = p;
+        long_purge.push(0);
+        assert_eq!(purge_of(&long_purge), None);
     }
 }

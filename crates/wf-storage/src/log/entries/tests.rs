@@ -111,9 +111,9 @@ fn an_entry_taken_while_a_read_goes_on_ends_the_read_short_not_failed() -> TestR
         (ready, pending)
     };
     let (ready, pending) = kept(&log, 1..9);
-    let (ready_later, pending_later) = kept(&log, 4..9);
-    let (ready_cut, pending_cut) = kept(&log, 6..9);
-    // The segment is gone, as a purge's removal leaves it.
+    let (ready_partial, pending_partial) = kept(&log, 4..9);
+    let (ready_purged, pending_purged) = kept(&log, 4..9);
+    // Segment 0 holds cold entries 1..=6; entries 7..=8 are still in memory.
     std::fs::remove_file(DirectoryStorage::open(&directory.join("log"))?.segment_path(0))?;
     // Nothing took entry 1: it is kept, and cannot be read.
     let failed = log
@@ -124,17 +124,37 @@ fn an_entry_taken_while_a_read_goes_on_ends_the_read_short_not_failed() -> TestR
         (failed.prefix.len(), failed.to_string().contains("entry 1 ")),
         (0, true)
     );
-    // A purge took entries 4 and 5 after the read started.
+    // Purging through 5 takes 4 and 5, so resolve skips them; kept entry 6
+    // is still missing from deleted segment 0, so the read fails on 6.
     log.purge(id(1, 5))?;
+    let failed_kept = log
+        .resolve(ready_partial, pending_partial)
+        .err()
+        .ok_or("missing kept entry 6 did not fail")?;
     assert_eq!(
-        log.resolve(ready_later, pending_later)
-            .map(|read| read.len()),
-        Ok(0)
+        (
+            failed_kept.prefix.len(),
+            failed_kept.to_string().contains("entry 6 ")
+        ),
+        (0, true)
     );
-    // A truncation took entries 6 to 8.
-    log.truncate_after(Some(5))?;
+    // Purging through 6 takes every entry in segment 0; entries 7 and 8
+    // remain kept in memory and must still be returned.
+    log.purge(id(1, 6))?;
+    let after_purge = log.resolve(ready_purged, pending_purged)?;
+    let got: Vec<u64> = after_purge.iter().map(|(entry, _)| entry.index).collect();
+    assert_eq!(got, vec![7, 8]);
+    // A truncation took entries 6 to 8 on an unpurged log: ends short, not failed.
+    let trunc_dir = directory.join("trunc");
+    std::fs::create_dir(&trunc_dir)?;
+    let trunc_log = cold_log(&trunc_dir)?;
+    let (ready_cut, pending_cut) = kept(&trunc_log, 6..9);
+    std::fs::remove_file(DirectoryStorage::open(&trunc_dir.join("log"))?.segment_path(0))?;
+    trunc_log.truncate_after(Some(5))?;
     assert_eq!(
-        log.resolve(ready_cut, pending_cut).map(|read| read.len()),
+        trunc_log
+            .resolve(ready_cut, pending_cut)
+            .map(|read| read.len()),
         Ok(0)
     );
     std::fs::remove_dir_all(directory)?;
@@ -254,6 +274,10 @@ fn a_reopened_log_keeps_its_entries_purge_truncation_vote_and_voter() -> TestRes
             .map(|(entry, bytes)| (entry, bytes.as_slice().first().copied().unwrap_or(0)))
             .collect();
         assert_eq!(read, expected, "window {window}");
+        let stub = EntryBytes::from_slice(&[13; 9]);
+        let substituted = log.entries_substituting(3..5, 1, &stub)?;
+        assert_eq!(substituted[0].1.as_slice(), stub.as_slice());
+        assert_eq!(substituted[1].1.len(), 100);
     }
     std::fs::remove_dir_all(directory)?;
     Ok(())

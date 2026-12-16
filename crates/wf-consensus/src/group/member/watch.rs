@@ -34,12 +34,17 @@ pub(super) async fn watch(
                 logged = Some(leadership);
                 log_leadership(id, leadership);
             }
-            seen.current_leader == Some(id) && roles::held(&seen, id) == Some(Role::Voter)
+            seen.running_state.is_ok()
+                && seen.current_leader == Some(id)
+                && roles::held(&seen, id) == Some(Role::Voter)
         };
         if !serves {
             machine.demote();
         }
         if metrics.changed().await.is_err() {
+            if serves {
+                machine.demote();
+            }
             return;
         }
     }
@@ -51,5 +56,102 @@ fn log_leadership(id: u64, (leader, term): (Option<u64>, u64)) {
         tracing::info!("member {id}: member {leader} leads in term {term}");
     } else {
         tracing::info!("member {id}: no leader in term {term}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use openraft::error::Fatal;
+    use openraft::type_config::TypeConfigExt;
+    use openraft::type_config::async_runtime::watch::WatchSender;
+    use openraft::{Membership, RaftMetrics, ServerState, StoredMembership};
+    use tokio::sync::Notify;
+    use wf_ports::consensus::log::{
+        Applied, Captured, CommittedProposal, ReplicatedMachine, SnapshotSource,
+    };
+
+    use super::watch;
+    use crate::group::Config;
+
+    #[derive(Default)]
+    struct CountingDemote {
+        count: AtomicUsize,
+        demoted: Notify,
+    }
+
+    impl ReplicatedMachine for CountingDemote {
+        fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
+            done(Ok(()));
+        }
+        fn promote(&self, done: Applied) {
+            done(Ok(()));
+        }
+        fn demote(&self) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.demoted.notify_waiters();
+        }
+        fn snapshot(&self, _done: Captured) -> bool {
+            false
+        }
+        fn install(&self, _snapshot: Box<dyn SnapshotSource>, done: Applied) {
+            done(Ok(()));
+        }
+    }
+
+    fn leader_metrics(id: u64) -> Result<RaftMetrics<Config>, Box<dyn std::error::Error>> {
+        let mut metrics = RaftMetrics::new_initial(id);
+        let voters = BTreeSet::from([id]);
+        metrics.current_leader = Some(id);
+        metrics.membership_config = Arc::new(StoredMembership::new(
+            None,
+            Membership::new(vec![voters.clone()], voters)?,
+        ));
+        Ok(metrics)
+    }
+
+    #[test]
+    fn fatal_storage_error_or_closed_metrics_demotes_a_leader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(async {
+            let machine = Arc::new(CountingDemote::default());
+            let mut metrics = leader_metrics(1)?;
+            let (tx, rx) = Config::watch_channel(metrics.clone());
+            let task = tokio::spawn(watch(rx, 1, Arc::clone(&machine) as _));
+            let notified = machine.demoted.notified();
+            metrics.state = ServerState::Shutdown;
+            metrics.running_state = Err(Fatal::Stopped);
+            tx.send(metrics)?;
+            tokio::time::timeout(Duration::from_secs(2), notified).await?;
+            assert!(
+                machine.count.load(Ordering::SeqCst) >= 1,
+                "shutdown with current_leader still set must demote"
+            );
+            drop(tx);
+            task.await?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dropping_metrics_channel_while_leading_demotes() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(async {
+            let machine = Arc::new(CountingDemote::default());
+            let (tx, rx) = Config::watch_channel(leader_metrics(1)?);
+            let task = tokio::spawn(watch(rx, 1, Arc::clone(&machine) as _));
+            drop(tx);
+            task.await?;
+            assert!(
+                machine.count.load(Ordering::SeqCst) >= 1,
+                "dropped metrics channel must demote"
+            );
+            Ok(())
+        })
     }
 }

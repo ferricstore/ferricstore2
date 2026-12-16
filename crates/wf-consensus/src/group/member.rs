@@ -324,10 +324,12 @@ impl Member {
         self.reader.clone()
     }
 
-    /// Whether this member leads.
+    /// Whether this member leads and its Raft core is still running.
     #[must_use]
     pub fn leads(&self) -> bool {
-        self.leader() == Some(self.id)
+        let metrics = self.raft.metrics();
+        let seen = metrics.borrow_watched();
+        seen.running_state.is_ok() && seen.current_leader == Some(self.id)
     }
 
     /// This member's role in its group's membership as it knows it, or the

@@ -90,11 +90,7 @@ impl State {
         log: &GroupLog,
     ) -> Result<Self, EntryLogError> {
         let Recovered {
-            records,
-            positions,
-            segments,
-            starts,
-            ..
+            records, positions, ..
         } = recovered;
         let purged = records
             .iter()
@@ -102,26 +98,10 @@ impl State {
             .max_by_key(|upto| upto.index);
         let mut state = Self::new(window, purged);
         for (position, record) in records.into_iter().enumerate() {
-            let record = match codec::take_entry(record) {
-                Ok((id, _)) if state.purged.is_some_and(|purged| id.index <= purged.index) => {
-                    continue;
-                }
-                Ok((id, bytes)) => {
-                    let segment = segments
-                        .iter()
-                        .zip(&starts)
-                        .take_while(|(_, start)| **start <= position)
-                        .last()
-                        .map_or(0, |(segment, _)| *segment);
-                    let at = positions
-                        .get(position)
-                        .copied()
-                        .ok_or(EntryLogError::Malformed { record: position })?;
-                    state.push(id, bytes, (segment, Disk::At(at)))?;
-                    continue;
-                }
-                Err(record) => record,
-            };
+            if let Some(id) = codec::entry_id_of(&record) {
+                state.replay_entry(id, record, positions.get(position).copied(), position)?;
+                continue;
+            }
             match codec::decode(&record).ok_or(EntryLogError::Malformed { record: position })? {
                 Record::Truncate(after) => state.truncate(after),
                 Record::Vote(vote) => state.vote = Some(vote),
@@ -133,6 +113,21 @@ impl State {
         state.evict(log);
         Ok(state)
     }
+
+    fn replay_entry(
+        &mut self,
+        id: EntryId,
+        record: Vec<u8>,
+        at: Option<Position>,
+        position: usize,
+    ) -> Result<(), EntryLogError> {
+        if self.is_purged(id) {
+            return Ok(());
+        }
+        let at = at.ok_or(EntryLogError::Malformed { record: position })?;
+        let bytes = codec::take_entry_bytes(record);
+        self.push(id, bytes, (at.segment, Disk::At(at)))
+    }
 }
 
 fn size(kept: &Kept) -> usize {
@@ -142,6 +137,11 @@ fn size(kept: &Kept) -> usize {
 impl State {
     pub(super) fn last(&self) -> Option<EntryId> {
         self.entries.back().map(|kept| kept.id).or(self.purged)
+    }
+
+    /// Whether entry `id` falls at or before the highest purge.
+    pub(super) fn is_purged(&self, id: EntryId) -> bool {
+        self.purged.is_some_and(|purged| id.index <= purged.index)
     }
 
     /// Whether the log keeps entry `id` now: a purge, or a truncation and
