@@ -141,6 +141,22 @@ mod suite {
         Ok(keys)
     }
 
+    /// Parts in place and parts still staged (`.part.tmp`).
+    fn staged_count(dir: &std::path::Path) -> TestResult<usize> {
+        let Ok(entries) = std::fs::read_dir(dir.join("parts")) else {
+            return Ok(0);
+        };
+        let mut count = 0;
+        for entry in entries {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".part") || name.ends_with(".part.tmp") {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     fn part_count(dir: &std::path::Path) -> TestResult<usize> {
         let Ok(entries) = std::fs::read_dir(dir.join("parts")) else {
             return Ok(0);
@@ -183,6 +199,11 @@ mod suite {
             let mut capture: Box<dyn Capture> = Box::new(export(router));
             let mut sink = store.create(1)?;
             capture.write_to(&mut *sink)?;
+            let staged = staged_count(&snap_dir)?;
+            assert!(
+                staged > 0,
+                "attempt 1 staged no parts: nothing to roll back"
+            );
             drop(sink);
             drop(capture);
         }

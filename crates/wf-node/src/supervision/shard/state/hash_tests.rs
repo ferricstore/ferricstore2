@@ -261,3 +261,16 @@ fn cleanup_and_expiry_with_active_value_holdings_do_not_rehash_keys() -> Result<
     }
     expect_hashes("cleanup with active holdings", hashes, 0)
 }
+
+/// The leader logs an expiry naming every key it removes, and replicas remove them all: hashes that
+/// do not match the keys in number must not make the leader keep them.
+#[test]
+fn an_expiry_with_mismatched_hashes_still_removes_every_key() -> Result<(), String> {
+    let (keys, _) = swept(&mut with_stubs()?, 10_000)?;
+    let mut state = with_stubs()?;
+    state.expire_verified_hashed(&keys, &[], Some(10_000));
+    if state.records.len() != 0 {
+        return Err(format!("{} Flows kept", state.records.len()));
+    }
+    Ok(())
+}

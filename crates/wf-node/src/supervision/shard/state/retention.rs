@@ -115,16 +115,22 @@ impl ShardState {
     /// Removes `keys` (already verified cold or terminal) using their cached
     /// hashes, batching cold file stub releases into one
     /// [`ColdStore::release_batch`] call, then prunes the stubs that left by
-    /// `now` (none for a replayed expiry).
+    /// `now` (none for a replayed expiry). Every key goes, as the record the
+    /// caller logs names them all: hashes that do not match the keys in
+    /// number are computed again rather than the expiry being skipped.
     pub(super) fn expire_verified_hashed(
         &mut self,
         keys: &[Parts],
         hashes: &[KeyHash],
         now: Option<u64>,
     ) {
-        if keys.len() != hashes.len() {
-            return;
-        }
+        let computed;
+        let hashes = if keys.len() == hashes.len() {
+            hashes
+        } else {
+            computed = hash_all(keys);
+            computed.as_slice()
+        };
         let mut releases: Vec<(u64, u64)> = Vec::new();
         let mut removed_hot = false;
         for (key, hash) in keys.iter().zip(hashes) {
