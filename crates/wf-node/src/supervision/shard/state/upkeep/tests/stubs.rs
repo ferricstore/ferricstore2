@@ -208,35 +208,33 @@ fn settle_cold_wake_does_not_run_upkeep_compaction() -> TestResult {
 /// Tombstones in hashbrown depress `HashMap::capacity()` (`len + growth_left`)
 /// even while the backing table holds thousands of buckets. `shrink_map` must
 /// still reclaim the oversized backing table when `capacity()` looks small.
+///
+/// How many tombstones a removal leaves depends on the SIMD group width (16 on
+/// x86-64, 8 on aarch64), so the test asserts only what a shrunk table gives,
+/// which is exact on every platform: a table kept at 4,096 buckets fails it
+/// whatever its tombstones (rehashed in place by the `reserve`, or left with a
+/// `capacity()` above 1,792).
 #[test]
 fn shrink_map_reclaims_tombstone_filled_table_whose_capacity_looks_small() {
-    // Case 1: non-empty map (`len == 250`) on a 4,096-bucket table filled near
-    // 7/8 load (`3,580 / 3,584`) before removal, so tombstones depress
-    // `capacity()` below `4 * len` (`1,000`) even though the table is 4,096 buckets.
+    // Case 1: 500 entries left on a 4,096-bucket table filled near 7/8 load
+    // (3,580 of 3,584). `shrink_map` asks for 1,000 slots: 2,048 buckets,
+    // `capacity()` 1,792 and room for 1,292 more without growing.
     let mut map: Map<u32, u32> = Map::default();
     for key in 0..3_580_u32 {
         map.insert(key, key);
     }
     let peak = map.capacity();
     assert!(peak >= 3_580, "expected 4,096-bucket table, got {peak}");
-    for key in 250..3_580_u32 {
+    for key in 500..3_580_u32 {
         map.remove(&key);
     }
-    let depressed_cap = map.capacity();
-    assert!(
-        depressed_cap / 4 <= map.len(),
-        "precondition: tombstones must hide the table from `capacity() / 4 > len`, got cap={depressed_cap} len={}",
-        map.len()
-    );
-    let before_growth_left = depressed_cap.saturating_sub(map.len());
     shrink_map(&mut map);
-    // Requesting 1 slot beyond the pre-shrink `growth_left` forces hashbrown to
-    // clear tombstones in place if the 4,096-bucket table was kept (jumping
-    // `capacity()` back to 3,584), while a table shrunk to 1,024 buckets
-    // (`target = 500`, `capacity() == 896`) stays <= 1,024.
-    map.reserve(before_growth_left.saturating_add(1));
+    // A 4,096-bucket table with fewer than 1,292 free slots (tombstones)
+    // rehashes in place here, back to `capacity()` 3,584; one with more
+    // already shows over 1,792.
+    map.reserve(1_292);
     assert!(
-        map.capacity() <= 1_024,
+        map.capacity() <= 1_792,
         "non-empty tombstone table stayed oversized after shrink_map: capacity {}",
         map.capacity()
     );
@@ -251,7 +249,6 @@ fn shrink_map_reclaims_tombstone_filled_table_whose_capacity_looks_small() {
     for key in 0..3_580_u32 {
         empty.remove(&key);
     }
-    assert!(empty.capacity() < peak / 2, "tombstones depressed capacity");
     shrink_map(&mut empty);
     assert_eq!(
         empty.capacity(),
