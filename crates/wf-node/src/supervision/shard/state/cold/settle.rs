@@ -92,11 +92,6 @@ pub(super) fn stub_with_ids(
     (history, values): (u64, u64),
 ) -> Option<Stub> {
     let (Ok(file), Ok(offset)) = (u32::try_from(loc.file), u32::try_from(loc.offset)) else {
-        tracing::warn!(
-            file = loc.file,
-            offset = loc.offset,
-            "cold stub location exceeds u32 bounds; keeping Flow hot"
-        );
         return None;
     };
     Some(Stub {
@@ -121,10 +116,10 @@ type Encoded = ((u64, u32), u64, u64);
 
 /// A durable image of a Flow that finished, as the writer thread answers.
 pub(in super::super) struct Ack {
-    key: Key,
-    version: u64,
-    location: Location,
-    removal: u64,
+    pub(in super::super) key: Key,
+    pub(in super::super) version: u64,
+    pub(in super::super) location: Location,
+    pub(in super::super) removal: u64,
 }
 
 fn make_stub(
@@ -269,6 +264,24 @@ impl ShardState {
         Some(((removal / HOUR_MS, len), entry.record.version(), removal))
     }
 
+    /// Emits a `tracing::warn!` at most once per cold file when a stub
+    /// location exceeds 32-bit bounds (ADR-026). Returns `true` when this call
+    /// emitted the warning.
+    pub(in super::super) fn warn_overflow_once(&mut self, location: Location) -> bool {
+        const MAX_TRACKED_OVERFLOW_FILES: usize = 1_024;
+        if self.cold.warned_overflow_files.len() >= MAX_TRACKED_OVERFLOW_FILES
+            || !self.cold.warned_overflow_files.insert(location.file)
+        {
+            return false;
+        }
+        tracing::warn!(
+            file = location.file,
+            offset = location.offset,
+            "cold stub location exceeds u32 bounds; keeping affected Flows hot"
+        );
+        true
+    }
+
     /// Turns Flows whose images are durable into stubs; a Flow changed
     /// since keeps memory and its image is dropped.
     fn settle(&mut self, acks: Vec<Ack>) {
@@ -284,6 +297,11 @@ impl ShardState {
                 location,
                 removal,
             } = ack;
+            if u32::try_from(location.file).is_err() || u32::try_from(location.offset).is_err() {
+                let _ = self.warn_overflow_once(location);
+                add_release(&mut releases, location.file);
+                continue;
+            }
             let listed_key = listing.then(|| key.clone());
             let demoted = self.records.demote_if(key, |entry| {
                 make_stub(retention_ms, (version, location, removal), entry)

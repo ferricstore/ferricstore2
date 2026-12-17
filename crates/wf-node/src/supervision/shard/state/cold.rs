@@ -156,6 +156,8 @@ pub(super) struct Cold {
     /// Incremented on every policy change so pre-encoded cold `FLOW.GET` cache
     /// entries refresh `indexed_state_meta` automatically (audit gap G31).
     pub(super) policy_epoch: u64,
+    /// Cold files already warned about exceeding 32-bit stub bounds (capped).
+    pub(super) warned_overflow_files: HashSet<u64>,
     #[cfg(test)]
     pub(super) disk_reads: std::cell::Cell<usize>,
 }
@@ -194,6 +196,7 @@ impl Cold {
             listed: listed::Listed::default(),
             wake: None,
             policy_epoch: 0,
+            warned_overflow_files: HashSet::new(),
             #[cfg(test)]
             disk_reads: std::cell::Cell::new(0),
         }
@@ -378,7 +381,10 @@ impl ShardState {
         counts: (u64, u64),
     ) -> Option<Stub> {
         let ids = (self.names.id(flow_type)?, self.names.id(state)?);
-        settle::stub_with_ids(location, ids, fields, counts)
+        settle::stub_with_ids(location, ids, fields, counts).or_else(|| {
+            let _ = self.warn_overflow_once(location);
+            None
+        })
     }
 
     pub(super) fn cold_store(&self) -> &ColdStore {

@@ -1,8 +1,11 @@
 //! Multi-shard group snapshot rollback tests (ADR-022): a failed export
-//! forgets tracked parts on every shard so the next retry succeeds at once.
+//! forgets tracked parts on shards that staged new parts (or hit a failed
+//! Reuse) so the next retry succeeds at once while untouched shards keep their
+//! committed parts.
 
 #[cfg(test)]
 mod suite {
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -56,25 +59,33 @@ mod suite {
         Ok(rx.recv_timeout(Duration::from_secs(20))?)
     }
 
-    fn get_flow(node: &QueueNode, id: &str) -> TestResult<Term> {
-        let options = Term::Map(vec![
+    fn get_flow(node: &QueueNode, id: &str, partition: Option<&[u8]>) -> TestResult<Term> {
+        let mut fields = vec![
             (b"id".to_vec(), Term::text(id)),
             (b"full".to_vec(), Term::Bool(true)),
-        ]);
-        let command = flow::parse("FLOW.GET", &options)?;
+        ];
+        if let Some(partition) = partition {
+            fields.push((b"partition_key".to_vec(), Term::Bin(partition.to_vec())));
+        }
+        let command = flow::parse("FLOW.GET", &Term::Map(fields))?;
         Ok(call(|reply| node.execute(command, reply))??)
     }
 
-    fn finish_across_shards(node: &QueueNode, count: usize) -> TestResult<Vec<String>> {
+    fn finish_flows(
+        node: &QueueNode,
+        prefix: &str,
+        partition: Option<&[u8]>,
+        count: usize,
+    ) -> TestResult<Vec<String>> {
         let payload = vec![b'x'; 256];
         let mut keys = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
         for idx in 0..count {
-            let id = format!("f-{idx:04}");
+            let id = format!("{prefix}-{idx:04}");
             keys.push(id.clone());
             flows.push(NewFlow {
                 id: id.into_bytes(),
-                partition: None,
+                partition: partition.map(<[u8]>::to_vec),
                 payload: Some(payload.clone()),
             });
         }
@@ -90,8 +101,9 @@ mod suite {
                 reply,
             );
         })??;
-        assert_eq!(created.len(), count);
-        assert!(created.iter().all(Result::is_ok));
+        if created.len() != count || !created.iter().all(Result::is_ok) {
+            return Err("expected every flow to be created".into());
+        }
 
         let mut completed = 0;
         while completed < count {
@@ -116,7 +128,9 @@ mod suite {
                     reply,
                 );
             })??;
-            assert!(!claimed.is_empty(), "expected claimable flows");
+            if claimed.is_empty() {
+                return Err("expected claimable flows".into());
+            }
             let completions: Vec<CompleteFlow> = claimed
                 .into_iter()
                 .map(|job| CompleteFlow {
@@ -129,16 +143,40 @@ mod suite {
                 .collect();
             completed += completions.len();
             let outcomes = call(|reply| node.complete(completions, reply))??;
-            assert!(outcomes.iter().all(Result::is_ok));
+            if !outcomes.iter().all(Result::is_ok) {
+                return Err("expected every flow completion to succeed".into());
+            }
         }
 
         for _ in 0..2 {
             std::thread::sleep(Duration::from_millis(350));
             for id in &keys {
-                let _ = get_flow(node, id)?;
+                let _ = get_flow(node, id, partition)?;
             }
         }
         Ok(keys)
+    }
+
+    fn finish_across_shards(node: &QueueNode, count: usize) -> TestResult<Vec<String>> {
+        finish_flows(node, "f", None, count)
+    }
+
+    fn part_names(dir: &std::path::Path) -> TestResult<BTreeSet<String>> {
+        let Ok(entries) = std::fs::read_dir(dir.join("parts")) else {
+            return Ok(BTreeSet::new());
+        };
+        let mut names = BTreeSet::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"))
+            {
+                names.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Ok(names)
     }
 
     /// Parts in place and parts still staged (`.part.tmp`).
@@ -240,11 +278,92 @@ mod suite {
         let dst_router = dst.router.as_ref().ok_or("dst router")?;
         install(dst_router, store.open(3)?)?;
         for id in &keys {
-            let term = get_flow(&dst, id)?;
+            let term = get_flow(&dst, id, None)?;
             assert!(
                 !matches!(term, Term::Nil),
                 "flow {id} missing after install"
             );
+        }
+        Ok(())
+    }
+
+    /// After a failed snapshot attempt, only shards that wrote a new part (or
+    /// saw a failed Reuse) receive `ForgetParts`. Shards that only reused
+    /// committed parts keep them instead of rewriting every finished Flow.
+    #[test]
+    fn failed_export_keeps_committed_parts_on_shards_without_new_parts() -> TestResult {
+        let root = TempDir::new("selective-forget")?;
+        let cfg = QueueNodeConfig {
+            shards: 4,
+            snapshot_segments: 0,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&root.0.join("src"), cfg)?;
+        let base_keys = finish_flows(&node, "base", None, 512)?;
+        let router = node.router.as_ref().ok_or("running node router")?;
+
+        let snap_dir = root.0.join("snaps");
+        let store = GroupSnapshots::open(&snap_dir)?;
+
+        // Snapshot 1: every shard commits at least one `.part`.
+        let mut capture1: Box<dyn Capture> = Box::new(export(router));
+        let mut sink1 = store.create(1)?;
+        capture1.write_to(&mut *sink1)?;
+        let _len = sink1.finish()?;
+        capture1.committed();
+        store.adopt(1)?;
+        let parts_1 = part_names(&snap_dir)?;
+        assert!(
+            parts_1.len() >= 4,
+            "expected at least 4 committed parts, got {}",
+            parts_1.len()
+        );
+
+        // Add 80 finished Flows in one named partition so only 1 of 4 shards
+        // stages a new `.part` (> MIN_PART_FLOWS = 64); the other 3 only Reuse.
+        let one_part = b"single-shard-only";
+        let extra_keys = finish_flows(&node, "extra", Some(one_part), 80)?;
+
+        // Snapshot 2 fails after write_to: sink drops its newly staged part and
+        // capture drops without committed().
+        {
+            let mut capture2: Box<dyn Capture> = Box::new(export(router));
+            let mut sink2 = store.create(2)?;
+            capture2.write_to(&mut *sink2)?;
+            assert!(
+                staged_count(&snap_dir)? > parts_1.len(),
+                "expected the dirty shard to stage a new part in attempt 2"
+            );
+            drop(sink2);
+            drop(capture2);
+        }
+
+        // Snapshot 3 retries and commits: the 3 clean shards must reuse their
+        // original Snapshot 1 `.part` files rather than rewriting them.
+        let mut capture3: Box<dyn Capture> = Box::new(export(router));
+        let mut sink3 = store.create(3)?;
+        capture3.write_to(&mut *sink3)?;
+        let _len = sink3.finish()?;
+        capture3.committed();
+        store.adopt(3)?;
+        let parts_3 = part_names(&snap_dir)?;
+        let reused = parts_1.intersection(&parts_3).count();
+        assert!(
+            reused >= 3,
+            "expected >= 3 untouched shards to reuse Snapshot 1 parts, only {reused} of {} survived",
+            parts_1.len()
+        );
+
+        // Snapshot 3 installs cleanly and preserves both original and new Flows.
+        let dst = QueueNode::open(&root.0.join("dst"), cfg)?;
+        let dst_router = dst.router.as_ref().ok_or("dst router")?;
+        install(dst_router, store.open(3)?)?;
+        for id in [&base_keys[0], &base_keys[base_keys.len() - 1]] {
+            assert!(!matches!(get_flow(&dst, id, None)?, Term::Nil));
+        }
+        for id in [&extra_keys[0], &extra_keys[extra_keys.len() - 1]] {
+            assert!(!matches!(get_flow(&dst, id, Some(one_part))?, Term::Nil));
         }
         Ok(())
     }

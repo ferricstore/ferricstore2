@@ -59,12 +59,22 @@ impl Default for Upkeep {
     }
 }
 
-/// Shrinks an oversized hash map to `2 * len` once its capacity exceeds `4 * max(len, 16)`.
+/// Shrinks an oversized hash map via `shrink_to` directly, avoiding hashbrown's
+/// tombstone blind spot where `HashMap::capacity()` (`len + growth_left`) looks
+/// small even while the backing bucket table remains large.
+///
+/// Empty maps free their backing table (`shrink_to(0)`). Non-empty maps ask for
+/// `max(2 * len, 32)`, which compares directly against the actual bucket count
+/// inside hashbrown: healthy maps are an O(1) no-op, while oversized tables
+/// (with or without tombstones) shrink to at most ~2x target.
 pub(super) fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut super::Map<K, V>) {
     let len = map.len();
-    if map.capacity() / 4 > len.max(16) {
-        map.shrink_to(len.saturating_mul(2));
-    }
+    let target = if len == 0 {
+        0
+    } else {
+        len.saturating_mul(2).max(32)
+    };
+    map.shrink_to(target);
 }
 
 /// Whether `cooldown` has passed since `at`, if ever.

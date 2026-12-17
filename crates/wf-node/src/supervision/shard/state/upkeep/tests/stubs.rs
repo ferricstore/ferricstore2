@@ -2,9 +2,19 @@
 //! when their retention ran out (ADR-025 addendum, 1.3-S): expiry removes the
 //! stubs but never gave the map their room.
 
-use wf_application::commands::queue::Partition;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::super::ShardState;
+use tracing::Level;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use wf_application::commands::flow::{self, Term};
+use wf_application::commands::queue::Partition;
+use wf_storage::cold::Location;
+
+use super::super::super::super::command::Logged;
+use super::super::super::cold::{Answer, settle::Ack};
+use super::super::super::{Map, ShardState, flow_key};
+use super::super::shrink_map;
 use super::{RETENTION_MS, SETTLE, TestResult, burst, expire, shard};
 
 /// `count` finished Flows of `tag`, on disk as stubs; their keys.
@@ -192,5 +202,181 @@ fn settle_cold_wake_does_not_run_upkeep_compaction() -> TestResult {
         "cold wake must not invoke upkeep compaction"
     );
     assert_eq!(shard.upkeep_counts(), (0, 0));
+    Ok(())
+}
+
+/// Tombstones in hashbrown depress `HashMap::capacity()` (`len + growth_left`)
+/// even while the backing table holds thousands of buckets. `shrink_map` must
+/// still reclaim the oversized backing table when `capacity()` looks small.
+#[test]
+fn shrink_map_reclaims_tombstone_filled_table_whose_capacity_looks_small() {
+    // Case 1: non-empty map (`len == 250`) on a 4,096-bucket table filled near
+    // 7/8 load (`3,580 / 3,584`) before removal, so tombstones depress
+    // `capacity()` below `4 * len` (`1,000`) even though the table is 4,096 buckets.
+    let mut map: Map<u32, u32> = Map::default();
+    for key in 0..3_580_u32 {
+        map.insert(key, key);
+    }
+    let peak = map.capacity();
+    assert!(peak >= 3_580, "expected 4,096-bucket table, got {peak}");
+    for key in 250..3_580_u32 {
+        map.remove(&key);
+    }
+    let depressed_cap = map.capacity();
+    assert!(
+        depressed_cap / 4 <= map.len(),
+        "precondition: tombstones must hide the table from `capacity() / 4 > len`, got cap={depressed_cap} len={}",
+        map.len()
+    );
+    let before_growth_left = depressed_cap.saturating_sub(map.len());
+    shrink_map(&mut map);
+    // Requesting 1 slot beyond the pre-shrink `growth_left` forces hashbrown to
+    // clear tombstones in place if the 4,096-bucket table was kept (jumping
+    // `capacity()` back to 3,584), while a table shrunk to 1,024 buckets
+    // (`target = 500`, `capacity() == 896`) stays <= 1,024.
+    map.reserve(before_growth_left.saturating_add(1));
+    assert!(
+        map.capacity() <= 1_024,
+        "non-empty tombstone table stayed oversized after shrink_map: capacity {}",
+        map.capacity()
+    );
+
+    // Case 2: empty map (`len == 0`) on a 4,096-bucket table. At `len == 0`,
+    // `shrink_map` must free the table completely (`capacity() == 0`) even
+    // when tombstones depressed `capacity()`.
+    let mut empty: Map<u32, u32> = Map::default();
+    for key in 0..3_580_u32 {
+        empty.insert(key, key);
+    }
+    for key in 0..3_580_u32 {
+        empty.remove(&key);
+    }
+    assert!(empty.capacity() < peak / 2, "tombstones depressed capacity");
+    shrink_map(&mut empty);
+    assert_eq!(
+        empty.capacity(),
+        0,
+        "empty map must free its backing allocation on shrink_map"
+    );
+}
+
+struct WarnCounter(Arc<AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCounter {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if *event.metadata().level() == Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Cold stub locations beyond `u32::MAX` must log at most one warning per cold
+/// file rather than once per Flow.
+#[test]
+fn overflowed_cold_location_warns_once_per_file() -> TestResult {
+    let mut shard = shard(RETENTION_MS)?;
+    let warns = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warns)));
+    let overflow = u64::from(u32::MAX) + 1;
+    let part = Partition::Named(b"ov".to_vec());
+    super::finish(&mut shard, &part, "hot-1")?;
+    let acks: Vec<Ack> = (0..4_u64)
+        .map(|seq| Ack {
+            key: flow_key(part.clone(), b"hot-1".to_vec()),
+            version: 3,
+            location: Location {
+                file: 9,
+                offset: overflow + seq * 32,
+                length: 16,
+            },
+            removal: 100,
+        })
+        .collect();
+    tracing::subscriber::with_default(subscriber, || {
+        for (file, count) in [(7_u64, 5_u64), (8, 3)] {
+            for seq in 0..count {
+                let loc = Location {
+                    file,
+                    offset: overflow + seq * 32,
+                    length: 16,
+                };
+                assert!(
+                    shard
+                        .stub(loc, (b"job", b"completed"), (1, seq, 0, 100), (1, 1))
+                        .is_none()
+                );
+            }
+        }
+        shard.cold.demote.clear();
+        shard.cold.in_flight = shard.cold.in_flight.saturating_add(1);
+        assert!(shard.cold.acks.0.send(Answer::Cold(acks)).is_ok());
+        shard.cool();
+    });
+    assert_eq!(warns.load(Ordering::Relaxed), 3);
+    assert!(
+        shard
+            .records
+            .hot_key(&flow_key(part, b"hot-1".to_vec()))
+            .is_some()
+    );
+    Ok(())
+}
+
+/// `overdue` only checks `hot_key`: live Flows with `max_active_ms` stay hot
+/// and report overdue past their deadline, while terminal Flows (even after
+/// cooling to cold stubs and warming back) have no deadline and never report
+/// overdue.
+#[test]
+fn overdue_checks_live_hot_flows_and_ignores_terminal_flows() -> TestResult {
+    let mut shard = shard(RETENTION_MS)?;
+    let part = Partition::Named(b"p1".to_vec());
+    for id in ["live", "done"] {
+        let cmd = flow::parse(
+            "FLOW.CREATE",
+            &Term::Map(vec![
+                (b"id".to_vec(), Term::text(id)),
+                (b"type".to_vec(), Term::text("jobs")),
+                (b"state".to_vec(), Term::text("queued")),
+                (b"partition_key".to_vec(), Term::text("p1")),
+                (b"max_active_ms".to_vec(), Term::int(100)),
+            ]),
+        )?;
+        let (reply, _) = shard.execute(10, cmd, part.clone());
+        let _ = reply?;
+    }
+    let live_key = flow_key(part.clone(), b"live".to_vec());
+    let done_key = flow_key(part.clone(), b"done".to_vec());
+    assert!(!shard.overdue(&live_key, 100));
+    assert!(shard.overdue(&live_key, 110));
+
+    // Complete "done" before its deadline, cool it to a cold stub, then warm it
+    // so it sits in `Placed::Warm` while `any_overdue(200)` is true via "live".
+    let claim = Logged::Claim {
+        now: 20,
+        partition: part.clone(),
+        id: b"done".to_vec(),
+        expected_state: b"queued".to_vec(),
+        worker: b"w1".to_vec(),
+        token: b"t1".to_vec(),
+        lease_ms: 60_000,
+        reclaim: false,
+    };
+    super::apply(&mut shard, &claim)?;
+    let complete = Logged::Complete {
+        now: 30,
+        partition: part,
+        id: b"done".to_vec(),
+        token: b"t1".to_vec(),
+        fence: 1,
+        result: None,
+    };
+    super::apply(&mut shard, &complete)?;
+    shard.cool();
+    shard.settle_cold(SETTLE);
+    assert!(shard.any_overdue(200));
+    assert!(!shard.overdue(&done_key, 200));
+    shard.warm(&done_key)?;
+    assert!(!shard.overdue(&done_key, 200));
+    assert!(shard.overdue(&live_key, 200));
     Ok(())
 }

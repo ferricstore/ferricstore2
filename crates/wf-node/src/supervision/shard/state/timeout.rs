@@ -99,6 +99,11 @@ impl ShardState {
 
     /// Whether the live Flow under `key` is past its active-time deadline
     /// at `now`.
+    ///
+    /// Checking only `hot_key` (skipping `Warm` and `Cold` slots) relies on two
+    /// invariants: [`Self::deadline_slot`] returns `None` for every terminal
+    /// state, and only terminal Flows are cooled to a stub or warmed beside
+    /// one. Any Flow with an active-time deadline therefore lives in `hot`.
     pub(super) fn overdue(&self, key: &Key, now: u64) -> bool {
         self.any_overdue(now)
             && self

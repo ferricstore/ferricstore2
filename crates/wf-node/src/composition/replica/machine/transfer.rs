@@ -24,9 +24,10 @@ const EXPORT_BLOCKS_AHEAD: usize = 4;
 /// the next shard pipelined.
 const EXPORT_AHEAD: usize = 2;
 
-/// A shard's export: its start gate (released `EXPORT_AHEAD` shards ahead),
-/// its blocks and parts as they come, then its outcome.
+/// A shard's export: its shard index, its start gate (released `EXPORT_AHEAD`
+/// shards ahead), its blocks and parts as they come, then its outcome.
 struct ExportPart {
+    index: usize,
     go: Option<Sender<()>>,
     arriving: Receiver<Item>,
     answered: Receiver<Result<(), ServiceError>>,
@@ -36,7 +37,37 @@ struct ExportPart {
 pub(super) struct Exported {
     router: Weak<Router>,
     parts: Vec<ExportPart>,
+    /// Shards that wrote a new part id or hit a failed Reuse in this attempt
+    /// and therefore need `ForgetParts` if the snapshot is not committed.
+    dirty: Vec<usize>,
     committed: bool,
+}
+
+impl Exported {
+    fn mark_dirty(&mut self, index: usize) {
+        if self.dirty.last() != Some(&index) {
+            self.dirty.push(index);
+        }
+    }
+
+    fn write_shard(
+        &mut self,
+        out: &mut dyn SnapshotWrite,
+        part: ExportPart,
+    ) -> Result<(), ConsensusLogError> {
+        for item in part.arriving {
+            let track_err = matches!(item, Item::Part(..) | Item::Reuse(..));
+            let wrote = write_item(out, item);
+            if matches!(wrote, Ok(true)) || (wrote.is_err() && track_err) {
+                self.mark_dirty(part.index);
+            }
+            let _dirty = wrote?;
+        }
+        part.answered
+            .recv()
+            .map_err(|_| machine_error("a shard did not answer its export"))?
+            .map_err(|error| machine_error(&error.to_string()))
+    }
 }
 
 /// Enqueues `Request::Export` on every shard at once so each captures the
@@ -60,6 +91,7 @@ pub(super) fn export(router: &Arc<Router>) -> Exported {
                 Some(go)
             };
             ExportPart {
+                index,
                 go,
                 arriving,
                 answered,
@@ -69,6 +101,7 @@ pub(super) fn export(router: &Arc<Router>) -> Exported {
     Exported {
         router: Arc::downgrade(router),
         parts,
+        dirty: Vec::new(),
         committed: false,
     }
 }
@@ -79,9 +112,10 @@ impl Drop for Exported {
         // stops before `ForgetParts` runs behind it in FIFO inbox order.
         self.parts.clear();
         if !self.committed
+            && !self.dirty.is_empty()
             && let Some(router) = self.router.upgrade()
         {
-            for index in 0..router.shards.len() {
+            for &index in &self.dirty {
                 router.send(index, Request::ForgetParts);
             }
         }
@@ -103,7 +137,7 @@ impl Capture for Exported {
             .map_err(|error| written(&error))?;
         let mut parts = std::mem::take(&mut self.parts).into_iter();
         while let Some(part) = parts.next() {
-            if let Some(go) = part.go {
+            if let Some(go) = part.go.as_ref() {
                 let _sent = go.send(());
             }
             if let Some(ahead) = parts.as_mut_slice().get_mut(EXPORT_AHEAD.saturating_sub(1))
@@ -111,13 +145,7 @@ impl Capture for Exported {
             {
                 let _sent = go.send(());
             }
-            for item in part.arriving {
-                write_item(out, item)?;
-            }
-            part.answered
-                .recv()
-                .map_err(|_| machine_error("a shard did not answer its export"))?
-                .map_err(|error| machine_error(&error.to_string()))?;
+            self.write_shard(out, part)?;
         }
         Ok(())
     }
@@ -128,21 +156,27 @@ impl Capture for Exported {
 }
 
 /// Writes one item of a shard's export, answering the shard's question.
-fn write_item(out: &mut dyn SnapshotWrite, item: Item) -> Result<(), ConsensusLogError> {
+/// Returns `Ok(true)` when the shard recorded a new part id that must be
+/// forgotten if the snapshot is not committed.
+fn write_item(out: &mut dyn SnapshotWrite, item: Item) -> Result<bool, ConsensusLogError> {
     match item {
         Item::Block(block) => {
             let length = u32::try_from(block.len())
                 .map_err(|_| machine_error("a snapshot block is too large"))?;
             out.write_all(&length.to_be_bytes())
                 .and_then(|()| out.write_all(&block))
-                .map_err(|error| written(&error))
+                .map_err(|error| written(&error))?;
+            Ok(false)
         }
-        Item::Framed(bytes) => out.write_all(&bytes).map_err(|error| written(&error)),
+        Item::Framed(bytes) => {
+            out.write_all(&bytes).map_err(|error| written(&error))?;
+            Ok(false)
+        }
         Item::Part(bytes, answer) => {
             let id = out.part(&bytes).map_err(|error| written(&error))?;
             // The shard may have stopped waiting.
             let _waited = answer.send(id);
-            Ok(())
+            Ok(id.is_some())
         }
         Item::Reuse(ids, answer) => {
             let mut kept = true;
@@ -154,7 +188,7 @@ fn write_item(out: &mut dyn SnapshotWrite, item: Item) -> Result<(), ConsensusLo
             }
             let _waited = answer.send(kept);
             if kept {
-                Ok(())
+                Ok(false)
             } else {
                 Err(machine_error(
                     "a snapshot part an earlier snapshot wrote is gone",
