@@ -77,6 +77,38 @@ fn tls(settings: &BTreeMap<String, String>) -> Result<Option<(PathBuf, PathBuf)>
     }
 }
 
+/// The host names a page may reach a listener without TLS under, between
+/// commas (`wf_api_http`'s `middleware::origin`).
+///
+/// # Errors
+/// An entry that is more than a host's name: no request's host is it, so
+/// it would allow nothing.
+fn allowed_hosts(settings: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
+    const NAME: &str = "FERRICSTORE_HTTP_ALLOWED_HOSTS";
+    let named = |name: &str| {
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    };
+    let Some(value) = settings.get(NAME) else {
+        return Ok(Vec::new());
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if named(name) {
+                Ok(name.to_owned())
+            } else {
+                Err(format!(
+                    "{NAME} takes host names between commas, each with no port, scheme or \
+                     pattern, not {name:?}"
+                ))
+            }
+        })
+        .collect()
+}
+
 /// What the listener takes and how long it waits, `ferricstore-http`'s
 /// defaults unless given.
 fn limits(settings: &BTreeMap<String, String>) -> Result<Settings, String> {
@@ -124,6 +156,7 @@ fn limits(settings: &BTreeMap<String, String>) -> Result<Settings, String> {
         )?,
         sessions,
         console: switch(settings, "FERRICSTORE_HTTP_CONSOLE_ENABLED", false)?,
+        allowed_hosts: allowed_hosts(settings)?,
         ..defaults
     })
 }

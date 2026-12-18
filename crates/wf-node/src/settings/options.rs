@@ -192,7 +192,7 @@ impl Options {
             },
             client_clock: self.client_clock,
             health: self.health_port.is_some(),
-            ..http.limits
+            ..http.limits.clone()
         }
     }
 }

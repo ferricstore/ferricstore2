@@ -127,7 +127,7 @@ test('credentials the node refuses leave the form up, saying so', async () => {
   assert.match(root.classed('failure')[0].textContent, /The node did not take this user and password\./);
   assert.equal(root.tags('nav').length, 0);
   await signIn(root, 'alice', 'wrong');
-  assert.match(root.classed('failure')[0].textContent, /Too many wrong passwords/);
+  assert.match(root.classed('failure')[0].textContent, /Too many sign-in attempts/);
 });
 
 test('the address chooses the page', async () => {

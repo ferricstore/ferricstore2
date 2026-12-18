@@ -102,15 +102,18 @@ pub(super) async fn authenticate(
         Ok(credentials) => credentials,
         Err(error) => return generic::failed(reply, &error),
     };
-    if let Err(wait) = context.limiter.permit(context.peer, &user, Instant::now()) {
-        tracing::debug!(
-            "sign-in as {:?} from {} refused: too many attempts",
-            String::from_utf8_lossy(&user),
-            context.peer
-        );
-        let text = format!("ERR too many authentication attempts; retry after {wait} ms");
-        return generic::failed(reply, &ServiceError::NoAuth(text));
-    }
+    let attempt = match context.limiter.permit(context.peer, &user, Instant::now()) {
+        Ok(attempt) => attempt,
+        Err(wait) => {
+            tracing::debug!(
+                "sign-in as {:?} from {} refused: too many attempts",
+                String::from_utf8_lossy(&user),
+                context.peer
+            );
+            let text = format!("ERR too many authentication attempts; retry after {wait} ms");
+            return generic::failed(reply, &ServiceError::NoAuth(text));
+        }
+    };
     let (sender, answer) = tokio::sync::oneshot::channel();
     context.service.authenticate(
         &user,
@@ -122,7 +125,7 @@ pub(super) async fn authenticate(
     );
     match answer.await {
         Ok(Ok(Some(session))) => {
-            context.limiter.success(context.peer, &user);
+            context.limiter.success(attempt);
             context.session = session;
             generic::send(reply, &Term::text("OK"));
         }
@@ -134,7 +137,15 @@ pub(super) async fn authenticate(
             );
             generic::failed(reply, &ServiceError::NoAuth(WRONGPASS.to_owned()));
         }
-        Ok(Err(error)) => generic::failed(reply, &error),
-        Err(_) => generic::failed(reply, &ServiceError::Unavailable),
+        // The node did not check it: it said nothing about the password,
+        // so it is no attempt.
+        Ok(Err(error)) => {
+            context.limiter.undo(attempt);
+            generic::failed(reply, &error);
+        }
+        Err(_) => {
+            context.limiter.undo(attempt);
+            generic::failed(reply, &ServiceError::Unavailable);
+        }
     }
 }

@@ -1,13 +1,13 @@
-//! A request's time (`request_timeout`): its body must arrive within it,
-//! a command that would start after it answers `deadline_exceeded` in its
-//! place, and a waiting claim ends at it. A waiting claim also ends once
-//! its client is gone.
+//! A request's time (`request_timeout`): its sign-in must be checked and
+//! its body must arrive within it, a command that would start after it
+//! answers `deadline_exceeded` in its place, and a waiting claim ends at
+//! it. A waiting claim also ends once its client is gone.
 
 use std::time::{Duration, Instant};
 
 use wf_api_http::server::Settings;
 
-use super::client::DEFAULT;
+use super::client::{DEFAULT, JSON};
 use super::{Running, TestResult, WAITING_CLAIM, eventually};
 
 /// A request's time in the tests whose first command has to start within
@@ -20,6 +20,29 @@ fn timed(timeout: Duration) -> TestResult<Running> {
         request_timeout: timeout,
         ..Settings::default()
     })
+}
+
+/// A sign-in waits for the node's password threads, and many sign-ins
+/// can keep them busy. The wait is within the request's time: past it the
+/// request is told the node cannot check a password now, and no longer
+/// holds a place among the running batches.
+#[test]
+fn a_sign_in_not_checked_within_the_request_s_time_is_refused() -> TestResult {
+    let time = Duration::from_millis(300);
+    let running = timed(time)?;
+    let mut client = running.client()?;
+    let began = Instant::now();
+    // "held:x": the node's password thread is busy until it is released.
+    let ping = br#"{"commands":[["PING"]]}"#;
+    let answer = client.post_as("Basic aGVsZDp4", JSON, ping)?;
+    assert!(began.elapsed() >= time, "{:?}", began.elapsed());
+    assert_eq!(answer.status, 503, "{}", answer.text());
+    assert_eq!(
+        answer.text(),
+        r#"{"error":{"code":"authentication_unavailable"}}"#
+    );
+    running.node.release();
+    Ok(())
 }
 
 #[test]

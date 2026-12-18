@@ -178,6 +178,14 @@ a console that only reads. It is off by default, keeps the password in
 the page only and stores nothing on the node
 ([Console](../docs/transports/http.md#console)).
 
+A browser reaches a listener without TLS only by address, as `localhost`,
+or under a host name listed in `FERRICSTORE_HTTP_ALLOWED_HOSTS` (names
+between commas): the owner of any other name could point it at the node
+from a page of their own. With `FERRICSTORE_HTTP_TLS_ENABLED` no list is
+needed; behind a proxy that ends TLS, list the name people open
+([Browsers](../docs/transports/http.md#browsers)). SDKs and `curl` are
+not affected.
+
 ## Logs
 
 The node logs to standard error, where its supervisor collects it;

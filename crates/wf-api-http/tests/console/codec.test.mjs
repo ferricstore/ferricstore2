@@ -96,3 +96,13 @@ test('an integer past what a number holds is read exactly', () => {
   assert.equal(parse('9007199254740991'), 9007199254740991);
   assert.equal(parse('9007199254740992'), 9007199254740992n);
 });
+
+test('a stored key that is the name parse marks integers with stays a key', () => {
+  // The envelope carries every key and every text as base64 in a marker,
+  // so nothing a client stored reaches `parse` as an object's own name.
+  const bytes = (text) => ({ $ferricstore_bytes: toBase64(utf8(text)) });
+  const stored = JSON.stringify({ $ferricstore_map: [[bytes('$console_integer'), bytes('5')]] });
+  const shown = decode(parse(stored));
+  assert.deepEqual(Object.keys(shown), ['$console_integer']);
+  assert.equal(shown.$console_integer, '5');
+});

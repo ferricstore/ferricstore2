@@ -164,7 +164,8 @@ test('a failure says what the node said, and where a query went wrong', () => {
   // A request refused whole is told in words a person can act on.
   assert.match(failure(new ApiError(0, 'unreachable', 'the node did not answer')).textContent, /did not answer/);
   assert.match(failure(new ApiError(503, 'server_overloaded')).textContent, /busy/);
-  assert.match(failure(new ApiError(429, 'rate_limited')).textContent, /Too many/);
+  assert.match(failure(new ApiError(429, 'rate_limited')).textContent, /Too many sign-in attempts\. Wait a minute/);
+  assert.match(failure(new ApiError(503, 'authentication_unavailable')).textContent, /cannot check a password right now/);
   assert.match(failure(new ApiError(403, 'forbidden', 'ERR TLS required')).textContent, /ERR TLS required/);
   // Anything else is shown as it is, so a fault in the page is seen.
   assert.match(failure(new TypeError('x is not a function')).textContent, /x is not a function/);

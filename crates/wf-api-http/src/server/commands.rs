@@ -18,9 +18,6 @@ use crate::response::{self, Reply};
 use super::body::{self, Unread};
 use super::{Shared, batch};
 
-/// What a request from another site is told.
-const FOREIGN: &str = "ERR the request's Origin is another site than its Host";
-
 /// The value of header `name`, when the request carries it.
 pub(super) fn header<'a>(request: &'a Request<Incoming>, name: &HeaderName) -> Option<&'a [u8]> {
     request
@@ -44,8 +41,10 @@ async fn run(
     if request.method() != Method::POST {
         return Err(Refusal::MethodNotAllowed { allow: "POST" });
     }
-    if origin::foreign(header(&request, &ORIGIN), header(&request, &HOST)) {
-        return Err(Refusal::Forbidden { message: FOREIGN });
+    let (page, host) = (header(&request, &ORIGIN), header(&request, &HOST));
+    let allowed = &shared.settings.allowed_hosts;
+    if let Some(message) = origin::turns_away(page, host, shared.secure, allowed) {
+        return Err(Refusal::Forbidden { message });
     }
     let Ok(_running) = shared.in_flight.try_acquire() else {
         return Err(Refusal::ServerOverloaded);
@@ -58,10 +57,13 @@ async fn run(
     let deadline = Instant::now()
         .checked_add(shared.settings.request_timeout)
         .ok_or(Refusal::Internal)?;
-    let session = shared
-        .gate
-        .admit(peer, header(&request, &AUTHORIZATION))
-        .await?;
+    // A sign-in waits for the password threads: within the request's
+    // time, or the node cannot check the password now.
+    let admitted = shared.gate.admit(peer, header(&request, &AUTHORIZATION));
+    let session = match tokio::time::timeout_at(deadline, admitted).await {
+        Ok(admitted) => admitted?,
+        Err(_) => return Err(Refusal::AuthenticationUnavailable),
+    };
     let max = shared.settings.max_body_bytes;
     let body = match body::read(request.into_body(), max, deadline).await {
         Ok(body) => body,

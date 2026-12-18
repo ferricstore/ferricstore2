@@ -4,6 +4,7 @@
 //! cannot be removed.
 
 use std::path::Path;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use wf_application::authorization::AccessService;
 use wf_application::commands::flow::Term;
@@ -307,5 +308,59 @@ fn key_patterns_are_kept_shown_enforced_and_saved() -> TestResult {
     drop(node);
     let node = open(&path, 4)?;
     assert_eq!(node.user(b"carol"), kept, "kept across a restart");
+    Ok(())
+}
+
+/// ADR-038: the native port and the HTTP listener count sign-in attempts
+/// in the node's one limiter.
+#[test]
+fn the_node_counts_every_transport_s_sign_in_attempts_in_one_place() -> TestResult {
+    let node = open(&directory("acl-attempts")?, 2)?;
+    let first = node.attempts().ok_or("the node gave no limiter")?;
+    let second = node.attempts().ok_or("the node gave no limiter")?;
+    assert!(Arc::ptr_eq(&first, &second), "each transport got its own");
+    Ok(())
+}
+
+/// A sign-in waits for a password thread with its password, and outlasts
+/// a client that hangs up (review of ADR-038, F5): only so many wait, and
+/// the rest are told to come back.
+#[test]
+fn sign_ins_that_wait_for_the_password_threads_are_bounded() -> TestResult {
+    let node = open(&directory("acl-waiting")?, 2)?;
+    // Eight megabytes of passwords may wait; each of these is one.
+    let password = vec![b'p'; 1024 * 1024];
+    let (answer, answers) = mpsc::channel();
+    let sent = 40_usize;
+    for index in 0..sent {
+        let answer = answer.clone();
+        node.authenticate(
+            format!("user-{index}").as_bytes(),
+            password.clone(),
+            Box::new(move |checked| {
+                let _sent = answer.send(checked);
+            }),
+        );
+    }
+    let (mut checked, mut refused) = (0_usize, 0_usize);
+    for _ in 0..sent {
+        match answers.recv_timeout(Duration::from_secs(120))? {
+            Ok(None) => checked += 1,
+            Ok(Some(_)) => return Err("a user nobody made signed in".into()),
+            Err(ServiceError::NoAuth(text)) => {
+                assert_eq!(
+                    text,
+                    "ERR too many authentication attempts; retry after 1000 ms"
+                );
+                refused += 1;
+            }
+            Err(other) => return Err(other.into()),
+        }
+    }
+    // Eight waited, a few more were with the threads already.
+    assert!(checked >= 8, "{checked} were checked");
+    assert!(refused >= 16, "{refused} were told to come back");
+    // The threads free again, the next one is checked.
+    assert!(!authenticates(&node, "bob", "secret")?);
     Ok(())
 }

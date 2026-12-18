@@ -131,7 +131,8 @@ function told(error) {
   const known = {
     unreachable: 'The node did not answer.',
     server_overloaded: 'The node is busy. Try again in a moment.',
-    rate_limited: 'Too many wrong passwords. Wait a minute and try again.',
+    rate_limited: 'Too many sign-in attempts. Wait a minute and try again.',
+    authentication_unavailable: 'The node cannot check a password right now. Try again in a moment.',
     unauthenticated: 'The node did not take this user and password.',
     signed_out: 'Nobody is signed in.',
   };

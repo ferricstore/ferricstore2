@@ -12,6 +12,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use wf_api_http::server::{Settings, Tls};
 
 use super::client::Client;
+use super::hosts::page;
 use super::node::Scripted;
 use super::{Running, TestResult};
 
@@ -61,6 +62,17 @@ fn https_serves_the_same_api() -> TestResult {
     // A client that names no protocol is served HTTP/1.1 as well.
     let mut client = connect(&running, config(&[])?)?;
     assert_eq!(client.post(r#"{"commands":[["PING"]]}"#)?.status, 200);
+    Ok(())
+}
+
+/// Nobody else holds the certificate of the name a page was opened under,
+/// so no other site's page reaches the listener under it.
+#[test]
+fn a_page_reaches_a_tls_listener_under_any_name() -> TestResult {
+    let running = secured()?;
+    let mut client = connect(&running, config(&[b"http/1.1"])?)?;
+    let answer = page(&mut client, "https", "db.example.com")?;
+    assert_eq!(answer.status, 200, "{}", answer.text());
     Ok(())
 }
 

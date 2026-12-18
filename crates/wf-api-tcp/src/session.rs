@@ -225,7 +225,9 @@ impl Shared {
             )),
             node: budget::Node::new(&info.connections),
             clients: AtomicU64::new(0),
-            limiter: Arc::new(auth::Limiter::default()),
+            // The node's one limiter (ADR-038): an attempt on another
+            // port counts here.
+            limiter: service.attempts().unwrap_or_default(),
             service,
             info,
             stop,

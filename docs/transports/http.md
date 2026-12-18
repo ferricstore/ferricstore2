@@ -175,14 +175,14 @@ as it takes no answer at all.
 | 400 | `malformed_command` (`index`) | The command at `index` is neither shape, or nests too deep. |
 | 400 | `unsupported_command` (`index`, `command`) | The command needs a connection of its own. |
 | 401 | `unauthenticated` | No usable `Authorization: Basic`, or no active user has that password. Carries `www-authenticate: Basic realm="FerricStore"`. |
-| 403 | `forbidden` (`message`) | The request comes from another site ([browsers](#browsers)), or the node turns the client away (protected mode, required TLS). |
+| 403 | `forbidden` (`message`) | The request comes from another site, or from a page opened under a name the listener was not told ([browsers](#browsers)), or the node turns the client away (protected mode, required TLS). |
 | 404 | `not_found` | No such path. |
 | 405 | `method_not_allowed` | Carries `allow`. |
 | 408 | `request_timeout` | The body did not arrive within the request's time. |
 | 413 | `body_too_large`, `too_many_commands` (`max`) | Past `FERRICSTORE_HTTP_MAX_BODY_BYTES` or `FERRICSTORE_HTTP_MAX_BATCH_COMMANDS`. |
-| 429 | `rate_limited` | Too many failed sign-ins from this address as this user. Carries `retry-after`. |
+| 429 | `rate_limited` | Too many failed sign-ins from this address as this user, or 64 sign-ins from this address already under way ([signing in](#signing-in)). Carries `retry-after`. |
 | 500 | `internal_error` | The node failed to answer. |
-| 503 | `authentication_unavailable` | The node cannot check a password now. |
+| 503 | `authentication_unavailable` | The node cannot check a password now: as many checks wait for its password threads as it takes (not counted as an attempt), or this one was not checked within the request's time. |
 | 503 | `server_overloaded` | `FERRICSTORE_HTTP_MAX_IN_FLIGHT_REQUESTS` batches already run. Carries `retry-after: 1`. |
 
 A request line or a header block past the parser's limits (100 headers,
@@ -206,8 +206,23 @@ password signs in with any. What the user may run and which partitions it
 may touch are its ACL rules, checked for every command as on the native
 port.
 
-Failed sign-ins are limited by client address and user, with the native
-port's limiter and counts.
+Failed sign-ins are limited by client address and user: ten in a minute,
+and a sign-in that succeeds clears them. The node counts them in one place
+for this listener and the native port, so an attempt through one counts
+through the other. A sign-in told to come back (429) or one the node could
+not check (503) is not an attempt.
+
+A password check runs on the node's password threads, and it outlasts a
+request whose client hung up. Two bounds keep sign-ins from piling up
+there:
+
+- One client address has at most 64 sign-ins under way on this listener;
+  one more answers 429 with `retry-after: 1`. Requests that arrive together
+  with the same credentials share one check, so they count once.
+- The node keeps at most 4,096 checks, or 8 MiB of passwords, waiting for
+  its password threads, whichever port they came through. Past that a
+  sign-in answers 503 `authentication_unavailable` here, and on the native
+  port `ERR too many authentication attempts; retry after 1000 ms`.
 
 A sign-in checks a PBKDF2 hash, so the listener keeps a signed-in session
 for `FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS` (5 minutes), by an HMAC of the
@@ -220,10 +235,11 @@ password on every request.
 ## Time
 
 A request has `FERRICSTORE_HTTP_REQUEST_TIMEOUT_MS` (30 s) from the moment
-it is admitted. Its body must arrive within it (408). A command that would
-start after it answers `deadline_exceeded` in its place and does not run; a
-command that started is waited for, since its change may already be
-durable.
+it is admitted. Its sign-in must be checked within it (503
+`authentication_unavailable`) and its body must arrive within it (408). A
+command that would start after it answers `deadline_exceeded` in its place
+and does not run; a command that started is waited for, since its change
+may already be durable.
 
 `FLOW.CLAIM_DUE ... BLOCK <ms>` waits as on the native port. The wait
 ends early, and the claim answers what it has (an empty list when nothing
@@ -244,6 +260,7 @@ and below the timeout of any proxy in between.
 | `FERRICSTORE_HTTP_IDLE_TIMEOUT_MS` | 60,000 | How long an answer may wait for its client to read it; then the connection closes. |
 | `FERRICSTORE_HTTP_MAX_KEEPALIVE_REQUESTS` | 1,000 | Requests one connection serves; the last answer carries `connection: close`. |
 | `FERRICSTORE_HTTP_AUTH_CACHE_ENABLED`, `_TTL_MS`, `_MAX_ENTRIES` | `true`, 300,000, 10,000 | Kept sessions. |
+| `FERRICSTORE_HTTP_ALLOWED_HOSTS` | none | The host names a browser's page may reach a listener without TLS under ([browsers](#browsers)). |
 
 Each has a flag (`ferricstore2 --help`). The listener serves HTTP/1.1 with
 keep-alive. A connection's next request is read only once the one before
@@ -259,6 +276,26 @@ without this rule a page on another site could run commands as a
 signed-in user. SDKs and scripts send no `Origin`. The listener sends no
 CORS header: a page on another origin cannot call it.
 
+A page of another site can also point its own name at the listener (DNS
+rebinding): the browser then sends that name as both `Origin` and `Host`,
+as it does for the console, and on a node whose `default` user has no
+password the page would need nothing else. So a listener without TLS takes
+a request that carries `Origin` only when its `Host` is an address,
+`localhost`, or a name in `FERRICSTORE_HTTP_ALLOWED_HOSTS`
+(`--http-allowed-hosts`): host names between commas, without ports,
+compared whatever their case. Under any other name the request answers
+403 `forbidden`, and the message names the setting.
+
+```sh
+FERRICSTORE_HTTP_ALLOWED_HOSTS=ferricstore.internal,console.example.com
+```
+
+A listener with TLS needs no list: no other site holds the certificate of
+its name. Behind a proxy that ends TLS the listener itself has none, so
+pass the request's `Host` through and list the name people open. Requests
+without `Origin` are not asked their name: an SDK reaches the listener
+under whatever name resolves to it.
+
 ## Console
 
 ```sh
@@ -268,7 +305,9 @@ FERRICSTORE_HTTP_ENABLED=true FERRICSTORE_HTTP_CONSOLE_ENABLED=true \
 
 Then open `http://127.0.0.1:8080/console`. The console is off by default
 (`FERRICSTORE_HTTP_CONSOLE_ENABLED`, `--http-console-enabled`) and is
-served by the HTTP listener only. It is a page the node serves from files
+served by the HTTP listener only. Opened under a host name on a listener
+without TLS, it signs in only when that name is in
+`FERRICSTORE_HTTP_ALLOWED_HOSTS` ([browsers](#browsers)). It is a page the node serves from files
 built into its binary: it loads nothing from anywhere else and needs
 nothing installed.
 

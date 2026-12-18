@@ -7,12 +7,15 @@
 //!
 //! Requests that arrive together with the same credentials share one
 //! sign-in: the first leads it and the rest wait for its outcome, so a
-//! burst costs one hash and counts as one attempt.
+//! burst costs one hash and counts as one attempt. A client address has
+//! only so many sign-ins under way: a check outlasts a client that hangs
+//! up, so without that one client could queue any number of them.
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -56,6 +59,8 @@ struct State {
     kept: HashMap<Tag, Kept>,
     /// The sign-ins under way, and who waits for each.
     flights: HashMap<Tag, Vec<oneshot::Sender<Outcome>>>,
+    /// How many of them each client address led.
+    under_way: HashMap<IpAddr, usize>,
 }
 
 impl State {
@@ -148,6 +153,32 @@ impl Sessions {
         let leads = waiting.is_empty();
         waiting.push(sender);
         (receiver, leads)
+    }
+
+    /// Takes a place for one more sign-in led from `peer`; `false` when
+    /// it has `most` under way. A place taken is given back with
+    /// [`Self::end`].
+    pub(crate) fn begin(&self, peer: IpAddr, most: usize) -> bool {
+        let mut state = self.state();
+        let under_way = state.under_way.get(&peer).copied().unwrap_or(0);
+        if under_way >= most {
+            return false;
+        }
+        state.under_way.insert(peer, under_way.saturating_add(1));
+        true
+    }
+
+    /// Gives back a place [`Self::begin`] took for `peer`.
+    pub(crate) fn end(&self, peer: IpAddr) {
+        let mut state = self.state();
+        match state.under_way.get(&peer).copied() {
+            Some(under_way) if under_way > 1 => {
+                state.under_way.insert(peer, under_way.saturating_sub(1));
+            }
+            _ => {
+                state.under_way.remove(&peer);
+            }
+        }
     }
 
     /// Ends the sign-in for `tag` with `outcome`, kept from `now` when it

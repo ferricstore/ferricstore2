@@ -139,6 +139,17 @@ pub(crate) fn write(out: &mut Vec<u8>, value: &Term) -> Option<()> {
     Some(())
 }
 
+/// The most values room is made for before any of them is read.
+const MADE_AHEAD: usize = 256;
+
+/// Room for the first of the `count` values a list or a map says it
+/// holds; it grows as they are read. A count may be as large as the bytes
+/// left, at each depth, so room for all of it at once would be many times
+/// the document, for values that never come.
+fn room<T>(count: usize) -> Vec<T> {
+    Vec::with_capacity(count.min(MADE_AHEAD))
+}
+
 /// What is left to read.
 struct Reader<'a>(&'a [u8]);
 
@@ -182,11 +193,11 @@ impl<'a> Reader<'a> {
 
     fn list(&mut self, count: usize, depth: usize) -> Option<Term> {
         // Every value takes a byte at least, so a count past what is left
-        // is refused before anything is reserved for it.
+        // is refused before any of it is read.
         if count > self.0.len() {
             return None;
         }
-        let mut items = Vec::with_capacity(count);
+        let mut items = room(count);
         for _ in 0..count {
             items.push(self.value(depth)?);
         }
@@ -197,7 +208,7 @@ impl<'a> Reader<'a> {
         if count > self.0.len() / 2 {
             return None;
         }
-        let mut entries = Vec::with_capacity(count);
+        let mut entries = room(count);
         for _ in 0..count {
             let key = self.key()?;
             entries.push((key, self.value(depth)?));

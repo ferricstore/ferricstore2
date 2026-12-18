@@ -97,6 +97,13 @@ pub trait AccessService: Send + Sync {
         reply(Ok(None));
     }
 
+    /// Where every transport counts sign-in attempts (ADR-038): the
+    /// node's one limiter, so an attempt on one port counts on the
+    /// others. A service without one leaves each transport its own.
+    fn attempts(&self) -> Option<std::sync::Arc<attempts::Limiter>> {
+        None
+    }
+
     /// Runs `ACL` with `args` (the subcommand first) for user `caller`.
     fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
         drop((caller, args));

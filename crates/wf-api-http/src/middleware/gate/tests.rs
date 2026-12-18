@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use wf_application::authorization::attempts::MAX_ATTEMPTS;
+use wf_application::authorization::attempts::{Limiter, MAX_ATTEMPTS};
 use wf_application::authorization::{
     AccessService, Credential, Refusal as Denied, Session, Users, parse_rule,
 };
@@ -17,6 +17,8 @@ use crate::error::Refusal;
 use crate::middleware::sessions::Keep;
 
 use super::Gate;
+
+mod limits;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -41,6 +43,10 @@ struct Node {
     held: Mutex<Option<Vec<Held>>>,
     /// The thread is gone: it drops what it is asked.
     gone: AtomicBool,
+    /// The limiter the node counts every transport's attempts in.
+    attempts: Option<Arc<Limiter>>,
+    /// As many sign-ins wait for the thread as may: it takes no more.
+    full: AtomicBool,
 }
 
 impl Node {
@@ -123,9 +129,16 @@ impl AccessService for Node {
         self.users.check(session, command, 0)
     }
 
+    fn attempts(&self) -> Option<Arc<Limiter>> {
+        self.attempts.clone()
+    }
+
     fn authenticate(&self, name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
         if self.gone.load(Ordering::SeqCst) {
             return drop(reply);
+        }
+        if self.full.load(Ordering::SeqCst) {
+            return reply(Err(ServiceError::NoAuth("ERR come back".to_owned())));
         }
         self.checks.fetch_add(1, Ordering::SeqCst);
         let session = match self.users.credential(name, 0) {

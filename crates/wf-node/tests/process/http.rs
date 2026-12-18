@@ -157,6 +157,58 @@ fn a_node_serves_the_console_only_when_asked_to() -> TestResult {
     })
 }
 
+/// Posts a batch as a browser's page opened at `http://host` does: the
+/// page's name is both the request's `Host` and its `Origin`.
+fn post_from_page(port: u16, host: &str) -> TestResult<(u16, String)> {
+    let body = r#"{"commands":[["PING"]]}"#;
+    exchange(
+        port,
+        &format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+             Authorization: {DEFAULT}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+/// The owner of a name can point it at the node (DNS rebinding), so a
+/// page reaches a listener without TLS only by address, as `localhost`, or
+/// under a name the node was told.
+#[test]
+fn a_page_reaches_the_node_only_under_a_name_it_was_told() -> TestResult {
+    const PONG: &str = r#"{"results":[{"status":"ok","value":"PONG"}]}"#;
+    with_node("http-hosts-none", &ON, |_node, port| {
+        let (status, body) = post_from_page(port, &format!("console.example:{port}"))?;
+        assert_eq!(status, 403, "{body}");
+        assert!(body.contains(r#""code":"forbidden""#), "{body}");
+        assert!(body.contains("FERRICSTORE_HTTP_ALLOWED_HOSTS"), "{body}");
+        for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
+            assert_eq!(
+                post_from_page(port, &host)?,
+                (200, PONG.to_owned()),
+                "{host}"
+            );
+        }
+        Ok(())
+    })?;
+    let told = [
+        ON[0],
+        ON[1],
+        (
+            "FERRICSTORE_HTTP_ALLOWED_HOSTS",
+            "db.internal, console.example",
+        ),
+    ];
+    with_node("http-hosts-told", &told, |_node, port| {
+        let host = format!("Console.Example:{port}");
+        assert_eq!(post_from_page(port, &host)?, (200, PONG.to_owned()));
+        let (status, body) = post_from_page(port, &format!("other.example:{port}"))?;
+        assert_eq!(status, 403, "{body}");
+        Ok(())
+    })
+}
+
 /// A claim that waits for work ends when the node stops (ADR-033): its
 /// request is answered, and the node exits within its grace.
 #[test]

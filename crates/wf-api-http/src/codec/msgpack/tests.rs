@@ -1,6 +1,6 @@
 use wf_application::commands::flow::{Term, term};
 
-use super::{decode, write};
+use super::{decode, room, write};
 
 /// `value` packed; nothing when it cannot be written.
 fn packed(value: &Term) -> Vec<u8> {
@@ -199,4 +199,35 @@ fn nesting_past_the_limit_is_refused() {
     assert!(decode(&nested(super::MAX_DEPTH.saturating_sub(1))).is_some());
     assert_eq!(decode(&nested(super::MAX_DEPTH)), None);
     assert_eq!(decode(&nested(100_000)), None);
+}
+
+/// A list may say it holds as many values as the document has bytes left,
+/// and so may each list inside it: room made for all of them at once would
+/// be many times the document, for values that never come.
+#[test]
+fn room_is_made_ahead_for_few_values_only() {
+    for count in [0, 1, 100, 1_000_000] {
+        let held = room::<Term>(count).capacity();
+        assert!(
+            held <= 256,
+            "room for {held} values made for a count of {count}"
+        );
+        let held = room::<(Vec<u8>, Term)>(count).capacity();
+        assert!(
+            held <= 256,
+            "room for {held} entries made for a count of {count}"
+        );
+    }
+}
+
+#[test]
+fn a_list_longer_than_the_room_made_ahead_is_read_whole() {
+    let items: Vec<Term> = (0..5_000).map(Term::Int).collect();
+    let list = Term::List(items);
+    assert_eq!(decode(&packed(&list)), Some(list));
+    let entries: Vec<(Vec<u8>, Term)> = (0..5_000_i64)
+        .map(|index| (index.to_string().into_bytes(), Term::Int(index)))
+        .collect();
+    let map = Term::Map(entries);
+    assert_eq!(decode(&packed(&map)), Some(map));
 }

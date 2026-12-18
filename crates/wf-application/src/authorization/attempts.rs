@@ -4,8 +4,10 @@
 //! protected mode.
 
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -15,7 +17,8 @@ mod tests;
 pub const MAX_ATTEMPTS: u32 = 10;
 /// The window attempts count in.
 pub const WINDOW: Duration = Duration::from_secs(60);
-/// Addresses and users kept; past it, ended windows are forgotten.
+/// Addresses and users kept. At it, ended windows are forgotten, and then
+/// the older half of the ones still running.
 const MAX_ENTRIES: usize = 10_000;
 
 /// What protected mode tells a client it turns away, in Elixir's words.
@@ -31,42 +34,105 @@ pub fn protected_refuses(protected: bool, peer: IpAddr, auth_required: bool) -> 
     protected && !peer.to_canonical().is_loopback() && !auth_required
 }
 
-/// Attempts grouped by client address and username so lookups and clears
-/// borrow `&[u8]` without allocating `Vec<u8>`.
+/// One counted attempt: the client address, and its user as the limiter
+/// keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempt {
+    peer: IpAddr,
+    user: u64,
+}
+
+/// The attempts' windows by client address and user: each a count and
+/// when it began.
 #[derive(Debug, Default)]
 struct Attempts {
-    by_peer: HashMap<IpAddr, HashMap<Vec<u8>, (u32, Instant)>>,
+    by_peer: HashMap<IpAddr, HashMap<u64, (u32, Instant)>>,
     entries: usize,
 }
 
 impl Attempts {
+    fn count(&mut self) {
+        self.entries = self.by_peer.values().map(HashMap::len).sum();
+    }
+
     fn prune(&mut self, now: Instant) {
         self.by_peer.retain(|_, by_user| {
             by_user.retain(|_, (_, since)| now.saturating_duration_since(*since) < WINDOW);
             !by_user.is_empty()
         });
-        self.entries = self.by_peer.values().map(HashMap::len).sum();
+        self.count();
+    }
+
+    /// Forgets the older half of the windows. More began within one
+    /// window than are kept, so the oldest make room: what is kept stays
+    /// bounded whatever is sent.
+    fn forget_oldest(&mut self) {
+        let mut began: Vec<(Instant, IpAddr, u64)> = self
+            .by_peer
+            .iter()
+            .flat_map(|(peer, by_user)| {
+                by_user
+                    .iter()
+                    .map(|(user, (_, since))| (*since, *peer, *user))
+            })
+            .collect();
+        let half = began.len() / 2;
+        if half == 0 {
+            return;
+        }
+        began.select_nth_unstable_by_key(half, |(since, _, _)| *since);
+        for (_, peer, user) in began.iter().take(half) {
+            self.forget(*peer, *user);
+        }
+        self.count();
+    }
+
+    /// Forgets the window of `peer` and `user`; whether there was one.
+    fn forget(&mut self, peer: IpAddr, user: u64) -> bool {
+        let Some(by_user) = self.by_peer.get_mut(&peer) else {
+            return false;
+        };
+        let forgot = by_user.remove(&user).is_some();
+        if by_user.is_empty() {
+            self.by_peer.remove(&peer);
+        }
+        forgot
     }
 }
 
-/// Authentication attempts by client address and user.
+/// Authentication attempts by client address and user. A user is kept by
+/// a digest of its name under a key made with the limiter, never the
+/// name: what a client makes the limiter hold does not grow with what it
+/// sends, and at most 10,000 windows are kept.
 #[derive(Debug, Default)]
 pub struct Limiter {
+    keyed: RandomState,
     attempts: Mutex<Attempts>,
 }
 
 impl Limiter {
+    fn attempts(&self) -> MutexGuard<'_, Attempts> {
+        self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Counts an attempt made at `now`.
     ///
     /// # Errors
     /// The milliseconds to wait when there were too many.
-    pub fn permit(&self, peer: IpAddr, user: &[u8], now: Instant) -> Result<(), u64> {
-        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+    pub fn permit(&self, peer: IpAddr, user: &[u8], now: Instant) -> Result<Attempt, u64> {
+        let attempt = Attempt {
+            peer,
+            user: self.keyed.hash_one(user),
+        };
+        let mut attempts = self.attempts();
         if attempts.entries >= MAX_ENTRIES {
             attempts.prune(now);
         }
-        let by_user = attempts.by_peer.entry(peer).or_default();
-        if let Some((count, since)) = by_user.get_mut(user) {
+        let window = attempts
+            .by_peer
+            .get_mut(&peer)
+            .and_then(|by_user| by_user.get_mut(&attempt.user));
+        if let Some((count, since)) = window {
             if now.saturating_duration_since(*since) >= WINDOW {
                 (*count, *since) = (0, now);
             }
@@ -75,27 +141,48 @@ impl Limiter {
                 return Err(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
             }
             *count = count.saturating_add(1);
-            return Ok(());
+            return Ok(attempt);
         }
-        by_user.insert(user.to_vec(), (1, now));
+        if attempts.entries >= MAX_ENTRIES {
+            attempts.forget_oldest();
+        }
+        let by_user = attempts.by_peer.entry(peer).or_default();
+        by_user.insert(attempt.user, (1, now));
         attempts.entries = attempts.entries.saturating_add(1);
-        Ok(())
+        Ok(attempt)
     }
 
-    /// Clears the attempts of a client address and user that succeeded.
-    pub fn success(&self, peer: IpAddr, user: &[u8]) {
-        let mut guard = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        let attempts = &mut *guard;
-        let empty = if let Some(by_user) = attempts.by_peer.get_mut(&peer) {
-            if by_user.remove(user).is_some() {
-                attempts.entries = attempts.entries.saturating_sub(1);
-            }
-            by_user.is_empty()
-        } else {
-            false
+    /// The bytes of what users sent that the limiter holds.
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        self.attempts()
+            .entries
+            .saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// Takes `attempt` back: the node could not check it, so it told its
+    /// client nothing and is not counted.
+    pub fn undo(&self, attempt: Attempt) {
+        let mut attempts = self.attempts();
+        let window = attempts
+            .by_peer
+            .get_mut(&attempt.peer)
+            .and_then(|by_user| by_user.get_mut(&attempt.user));
+        let Some((count, _)) = window else {
+            return;
         };
-        if empty {
-            attempts.by_peer.remove(&peer);
+        *count = count.saturating_sub(1);
+        if *count == 0 && attempts.forget(attempt.peer, attempt.user) {
+            attempts.entries = attempts.entries.saturating_sub(1);
+        }
+    }
+
+    /// Clears the attempts of the client address and user of `attempt`,
+    /// which succeeded.
+    pub fn success(&self, attempt: Attempt) {
+        let mut attempts = self.attempts();
+        if attempts.forget(attempt.peer, attempt.user) {
+            attempts.entries = attempts.entries.saturating_sub(1);
         }
     }
 }

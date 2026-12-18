@@ -168,8 +168,8 @@ impl<S: Read + Write> Client<S> {
         self.answer_to(true)
     }
 
-    /// Sends a request with `headers`; a `Host` and, with a body, its
-    /// length are added.
+    /// Sends a request with `headers`; a `Host`, unless they name one, and,
+    /// with a body, its length are added.
     pub(crate) fn begin(
         &mut self,
         method: &str,
@@ -177,7 +177,10 @@ impl<S: Read + Write> Client<S> {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> TestResult {
-        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: test.local\r\n");
+        let mut head = format!("{method} {path} HTTP/1.1\r\n");
+        if !headers.iter().any(|(name, _)| *name == "Host") {
+            head.push_str("Host: test.local\r\n");
+        }
         for (name, value) in headers {
             write!(head, "{name}: {value}\r\n")?;
         }

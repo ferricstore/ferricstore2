@@ -3,7 +3,9 @@
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{CryptoJob, IoJob, check, hash, start_with_workers};
+use super::{
+    CryptoJob, IoJob, MAX_WAITING_BYTES, MAX_WAITING_CHECKS, check, hash, start_with_workers,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -37,6 +39,7 @@ fn parallel_crypto_pool_runs_concurrently_without_blocking_io() -> TestResult {
         pool.send_crypto(CryptoJob::Check {
             hash: stored,
             password: password.to_vec(),
+            room: pool.room(password.len()).ok_or("no room for a check")?,
             done: Box::new(move |matched| {
                 entered.wait();
                 release.wait();
@@ -119,5 +122,73 @@ fn password_hashes_finish_in_the_order_they_were_sent() -> TestResult {
         order_rx.recv_timeout(Duration::from_secs(10))?,
     ];
     assert_eq!(order, [("first", true), ("second", true)]);
+    Ok(())
+}
+
+/// A check waits for a worker with its password and outlasts a client
+/// that hangs up, so only so many wait (review of ADR-038, F5).
+#[test]
+fn only_so_many_checks_wait_for_a_worker() -> TestResult {
+    let pool = start_with_workers(1).ok_or("failed to start auth pool")?;
+    let mut rooms = Vec::new();
+    for _ in 0..MAX_WAITING_CHECKS {
+        rooms.push(pool.room(8).ok_or("no room below the most")?);
+    }
+    assert_eq!(pool.waiting(), (MAX_WAITING_CHECKS, MAX_WAITING_CHECKS * 8));
+    assert!(pool.room(8).is_none(), "one more than may wait");
+    rooms.pop();
+    assert!(pool.room(8).is_some(), "room given back is room again");
+    Ok(())
+}
+
+#[test]
+fn waiting_checks_hold_only_so_many_bytes_of_passwords() -> TestResult {
+    let pool = start_with_workers(1).ok_or("failed to start auth pool")?;
+    let half = MAX_WAITING_BYTES / 2;
+    let first = pool.room(half).ok_or("no room for half the bytes")?;
+    let second = pool.room(half).ok_or("no room for the other half")?;
+    assert!(pool.room(1).is_none(), "one byte more than may wait");
+    drop(first);
+    let again = pool.room(half);
+    assert!(again.is_some(), "room given back is room again");
+    drop((second, again));
+    assert_eq!(pool.waiting(), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn a_check_waits_no_more_once_a_worker_has_it() -> TestResult {
+    let pool = start_with_workers(1).ok_or("failed to start auth pool")?;
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (done_tx, done_rx) = mpsc::channel();
+    // The one worker takes the first check and is held in its answer.
+    let (inside, held, first_done) = (Arc::clone(&entered), Arc::clone(&release), done_tx.clone());
+    pool.send_crypto(CryptoJob::Check {
+        hash: "pbkdf2-sha256$1$AA$AA".to_owned(),
+        password: b"first".to_vec(),
+        room: pool.room(5).ok_or("no room for a check")?,
+        done: Box::new(move |_matched| {
+            inside.wait();
+            held.wait();
+            let _sent = first_done.send(1_u8);
+        }),
+    });
+    entered.wait();
+    assert_eq!(pool.waiting(), (0, 0), "the worker has it");
+    // The second waits behind it, with its password.
+    pool.send_crypto(CryptoJob::Check {
+        hash: "pbkdf2-sha256$1$AA$AA".to_owned(),
+        password: b"second!".to_vec(),
+        room: pool.room(7).ok_or("no room for a check")?,
+        done: Box::new(move |_matched| {
+            let _sent = done_tx.send(2_u8);
+        }),
+    });
+    assert_eq!(pool.waiting(), (1, 7));
+    release.wait();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(5))?, 1);
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(5))?, 2);
+    assert_eq!(pool.waiting(), (0, 0));
     Ok(())
 }

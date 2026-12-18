@@ -12,6 +12,7 @@ const TLS: &str = "FERRICSTORE_HTTP_TLS_ENABLED";
 const CERT: &str = "FERRICSTORE_HTTP_TLS_CERT_FILE";
 const KEY: &str = "FERRICSTORE_HTTP_TLS_KEY_FILE";
 const CONSOLE: &str = "FERRICSTORE_HTTP_CONSOLE_ENABLED";
+const HOSTS: &str = "FERRICSTORE_HTTP_ALLOWED_HOSTS";
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -115,6 +116,45 @@ fn the_console_is_served_only_when_asked_for() -> Result<(), String> {
     assert_eq!(console(&[(CONSOLE, "true")])?, None);
     assert_eq!(console(&[(CONSOLE, "perhaps")])?, None);
     Ok(())
+}
+
+#[test]
+fn the_names_a_page_may_reach_the_listener_under_are_a_list() -> Result<(), String> {
+    let hosts = |pairs: &[(&str, &str)]| {
+        http(&given(pairs)).map(|http| http.map(|http| http.limits.allowed_hosts))
+    };
+    assert_eq!(hosts(&[ON])?, Some(Vec::new()));
+    assert_eq!(hosts(&[ON, (HOSTS, " ")])?, Some(Vec::new()));
+    assert_eq!(
+        hosts(&[ON, (HOSTS, " db.example.com, Console_1.internal ,,node-2 ")])?,
+        Some(vec![
+            "db.example.com".to_owned(),
+            "Console_1.internal".to_owned(),
+            "node-2".to_owned(),
+        ])
+    );
+    Ok(())
+}
+
+/// A name with a port, a scheme or a pattern would never be a request's
+/// host: it is refused at start, not left to match nothing.
+#[test]
+fn a_host_given_as_more_than_its_name_is_refused() {
+    for value in [
+        "db.example.com:8080",
+        "http://db.example.com",
+        "db example.com",
+        "db.example.com/console",
+        "*.example.com",
+        "[::1]",
+        "db.example.com,:8080",
+    ] {
+        let refused = http(&given(&[ON, (HOSTS, value)]));
+        assert!(
+            matches!(&refused, Err(message) if message.contains(HOSTS)),
+            "{value}: {refused:?}"
+        );
+    }
 }
 
 #[test]
@@ -234,6 +274,7 @@ fn every_setting_has_a_flag_and_none_is_named_as_unread() {
         ("--http-tls-cert-file", CERT),
         ("--http-tls-key-file", KEY),
         ("--http-console-enabled", CONSOLE),
+        ("--http-allowed-hosts", HOSTS),
     ];
     for (flag, name) in flags {
         assert!(FLAGS.contains(&(flag, name)), "{flag}");

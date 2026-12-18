@@ -247,12 +247,13 @@ fn a_request_from_another_site_is_refused() -> TestResult {
     let ping = br#"{"commands":[["FLOW.GET","f1"]]}"#;
     let from = |origin: &'static str| {
         [
+            ("Host", "localhost"),
             ("Authorization", DEFAULT),
             ("Content-Type", "text/plain"),
             ("Origin", origin),
         ]
     };
-    for origin in ["https://evil.example", "null", "http://test.local:8080"] {
+    for origin in ["https://evil.example", "null", "http://localhost:8080"] {
         let answer = client.request("POST", "/v1/commands", &from(origin), ping)?;
         assert_eq!(answer.status, 403, "{origin}");
         assert_eq!(answer.header("cache-control"), Some("no-store"));
@@ -267,7 +268,7 @@ fn a_request_from_another_site_is_refused() -> TestResult {
     }
     assert!(running.node.asked().is_empty(), "nothing ran");
     // The page's own site is let through.
-    let answer = client.request("POST", "/v1/commands", &from("http://test.local"), ping)?;
+    let answer = client.request("POST", "/v1/commands", &from("http://localhost"), ping)?;
     assert_eq!(answer.status, 200, "{}", answer.text());
     assert_eq!(answer.header("access-control-allow-origin"), None);
     Ok(())

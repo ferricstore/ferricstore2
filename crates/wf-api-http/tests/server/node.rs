@@ -227,8 +227,17 @@ impl AccessService for Scripted {
     }
 
     /// The password thread's answer, with `secret` standing for the hash
-    /// of a user who has one.
+    /// of a user who has one. The thread is busy for a sign-in as `held`:
+    /// it answers once the test lets the Flow `held` answer.
     fn authenticate(&self, name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
+        if name == b"held" {
+            let released = Arc::clone(&self.released);
+            std::thread::spawn(move || {
+                until(|| released.load(Ordering::SeqCst));
+                reply(Ok(None));
+            });
+            return;
+        }
         reply(Ok(match self.users.credential(name, 0) {
             Credential::Refused => None,
             Credential::Open(session) => Some(session),

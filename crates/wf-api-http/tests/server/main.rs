@@ -13,6 +13,7 @@ mod commands;
 mod connection;
 mod console;
 mod deadline;
+mod hosts;
 mod node;
 mod probes;
 mod refusals;

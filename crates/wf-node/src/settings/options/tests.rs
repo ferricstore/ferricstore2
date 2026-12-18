@@ -33,6 +33,7 @@ fn the_http_listener_takes_the_node_s_answer_limit_client_rules_and_health() -> 
         ("FERRICSTORE_DATA_DIR", "/tmp/unused"),
         ("FERRICSTORE_HTTP_ENABLED", "true"),
         ("FERRICSTORE_HTTP_MAX_BATCH_COMMANDS", "7"),
+        ("FERRICSTORE_HTTP_ALLOWED_HOSTS", "db.example.com"),
         ("FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES", "4096"),
         ("FERRICSTORE_NATIVE_TLS_PORT", "6390"),
         ("FERRICSTORE_NATIVE_TLS_CERT_FILE", "/tmp/unused/cert.pem"),
@@ -49,6 +50,7 @@ fn the_http_listener_takes_the_node_s_answer_limit_client_rules_and_health() -> 
         (limits.max_batch_commands, limits.max_response_bytes),
         (7, 4_096)
     );
+    assert_eq!(limits.allowed_hosts, ["db.example.com"]);
     let clients = ClientRules {
         require_tls: true,
         protected_mode: true,

@@ -63,7 +63,8 @@ pointed at `http://` or `https://` needs no change:
 - **Sign-in.** Every request carries `Authorization: Basic`, the ACL user
   and its password (ADR-030); without it the answer is 401, also on a node
   whose `default` user has no password (`-u default:` signs in there).
-  Attempts are limited by client address and user as on the native port.
+  Attempts are limited by client address and user in the one limiter the
+  node keeps for both ports (below).
 - **Errors.** The fixed codes and statuses of `ferricstore-http`: 400
   (`malformed_json`, `malformed_msgpack`, `malformed_envelope`,
   `malformed_binary_envelope`, `malformed_command`, `unsupported_command`),
@@ -96,6 +97,16 @@ across connections, and the trusted `x-ferricstore-*` identity headers.
   `Origin` names another host than its `Host`. A browser sends cached
   Basic credentials with a cross-site form post, and a JSON body passes as
   `text/plain`; SDKs send no `Origin`. No CORS header is ever sent.
+- **A page under a name the listener was not told is refused** (403
+  `forbidden`) by a listener without TLS. The owner of a name can point
+  it at the listener (DNS rebinding), and the browser then sends that
+  name as both `Origin` and `Host`, as it does for the console; on a node
+  whose `default` user has no password such a page would need nothing
+  more. A request that carries `Origin` is taken only when its `Host` is
+  an address, `localhost`, or a name in `FERRICSTORE_HTTP_ALLOWED_HOSTS`.
+  With TLS the certificate has named the listener, and requests without
+  `Origin` (SDKs, scripts) are not asked. Vite's `allowedHosts` and
+  Geth's `--http.vhosts` are the same rule.
 - **A request line or header block past the parser's limits** (100
   headers, 64 KiB of head) answers 414 or 431 with an empty body, where
   `ferricstore-http` names a code and reads four settings for the sizes.
@@ -188,6 +199,47 @@ so a changed password or rule takes effect on the next request. Requests
 that arrive together with the same credentials share one check and count
 as one attempt.
 
+### Sign-ins are bounded (review of 18 Dec 2026)
+
+A full review of the listener found that a client without a password
+could cost the node more than a request should, in the ways below. This
+amends ADR-030 where it touches the limiter both ports use:
+
+- **What the limiter keeps.** It kept each user name a client sent, with
+  no bound inside a window: 3,000 failed sign-ins with 47 KB names held
+  183 MB. It keeps a 64-bit digest of the name under a key made at start
+  (`RandomState`), and at most 10,000 windows: at that count ended windows
+  go first, then the older half. A forgotten window gives its address and
+  user ten attempts again, which is the cost of a bound.
+- **One limiter.** Each adapter made its own, so a user had ten attempts
+  a minute through each port. The node owns one
+  (`AccessService::attempts`) and both adapters count in it.
+- **Checks that wait.** A check outlasts a client that hangs up, and
+  nothing bounded how many waited for the password threads: 6,000 sign-ins
+  sent and dropped in 3.3 s left a sign-in from another address waiting
+  46 s, past its request's time. The password threads take at most 4,096
+  waiting checks, or 8 MiB of their passwords, from every port (past
+  that: 503 `authentication_unavailable` here, `ERR too many
+  authentication attempts; retry after 1000 ms` on the native port), and
+  the HTTP adapter lets one client address have 64 sign-ins under way
+  (past that: 429, `retry-after: 1`). An address's place is given back
+  before its answer is told, so a client at the limit can send its next
+  at once.
+- **An unchecked sign-in is not an attempt.** One the node could not
+  check, or told to come back, said nothing about the password; both
+  adapters take the attempt back, so an overload locks nobody out.
+- **The wait is within the request's time.** A sign-in waited for the
+  password threads without end, its request holding a place among the
+  running batches. Past the request's time it answers 503
+  `authentication_unavailable`, as `ferricstore-http`'s cache does at its
+  fetch timeout; the check itself still runs and counts.
+
+Not changed: attempts are counted for an address and user together, so
+one address is not slowed by trying many user names. Elixir counts an
+address and a user each on its own. That is a change of policy on the
+native port as well, with a cost (one client can use up the attempts of
+everyone behind its address), and is left for the user to decide.
+
 ### Settings
 
 The Elixir server's names and defaults, each with a flag, off by default
@@ -201,7 +253,10 @@ bounds the wait for a kept-alive connection's next request, as Cowboy's
 auth cache's three, and `_HTTP_TLS_ENABLED` with `_HTTP_TLS_CERT_FILE` and
 `_HTTP_TLS_KEY_FILE` (rustls, as ADR-028). TLS asked for in part refuses to
 start: the switch without both files, or a file without the switch; an
-explicit `false` ignores the files. The largest answer is the native
+explicit `false` ignores the files. One setting is the node's own:
+`FERRICSTORE_HTTP_ALLOWED_HOSTS`, the host names a browser's page may
+reach a listener without TLS under (above); an entry with a port, a
+scheme or a pattern refuses to start. The largest answer is the native
 port's response limit. Elixir's other HTTP settings (the header sizes, the
 acceptor count, HTTP/2, metrics, batching and the invocation runner) are
 not read, and the node names them at start as it names every setting it
@@ -377,6 +432,20 @@ a claim behind it (refused: `ERR stale flow lease`), a schedule paused
 and one resumed, an approval approved and one rejected. After each the
 node was asked beside the browser and held what the page said; Escape
 and "Never mind" sent nothing.
+
+The review of 18 Dec 2026 read everything between v0.2.8 and step 4 and
+tried each suspicion against a running node or a failing test before
+calling it a fault. Measured on release builds on one machine (about 95
+password checks a second), before and after: 3,000 failed sign-ins with
+47 KB user names grew the node by 183 MB, then by 29 MB (32 MB after
+9,000: the open connections' buffers, not the count); 6,000 sign-ins sent
+and dropped in 3.3 s grew it by 316 MB and kept a sign-in from another
+address waiting 46 s, then by 21 MB with that sign-in answered in 0.7 s;
+a page under a name pointed at the listener ran `PING` as `default`, then
+answered 403. The MessagePack reader made room
+for as many values as a list said it held, at every depth (64 levels of
+32 MB for a 1 MiB document); it makes room for 256 and grows as values
+come.
 
 Not decided here: HTTP/2, a metrics route, the invocation routes, a
 leader redirect or forwarding for clusters, a command that lists Flow

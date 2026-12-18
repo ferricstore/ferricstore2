@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use wf_application::authorization::attempts::Limiter;
 use wf_application::authorization::{
     self, AccessService, Credential, KeyRules, KeyVisit, Refusal, Rule, Session, User, Users,
     parse_rule,
@@ -24,6 +25,10 @@ use super::router::Router;
 /// Shard 0, which keeps the users.
 const OWNER: usize = 0;
 
+/// What a sign-in is told while as many wait for the password threads as
+/// may: to come back, in the words of an attempt past the limit.
+const TOO_MANY_WAIT: &str = "ERR too many authentication attempts; retry after 1000 ms";
+
 /// The node's users, its auth worker pool, and the directory of its users'
 /// file. 64-byte aligned so `Router` (`#[repr(C)]`) isolates its leading
 /// `claim_turn` atomic on its own cache line ahead of `access`.
@@ -32,6 +37,8 @@ pub(crate) struct Access {
     pub(crate) users: Arc<Users>,
     pool: AuthPool,
     directory: PathBuf,
+    /// The sign-in attempts of every transport (ADR-038).
+    attempts: Arc<Limiter>,
 }
 
 impl Access {
@@ -40,6 +47,7 @@ impl Access {
             users,
             pool,
             directory,
+            attempts: Arc::default(),
         }
     }
 
@@ -151,12 +159,22 @@ impl AccessService for QueueNode {
             Credential::Open(session) => (STAND_IN.to_owned(), Some(session), true),
             Credential::Hash(hash, session) => (hash, Some(session), false),
         };
+        // A check outlasts a client that hangs up, so only so many wait.
+        let Some(room) = router.access.pool.room(password.len()) else {
+            return reply(Err(ServiceError::NoAuth(TOO_MANY_WAIT.to_owned())));
+        };
         let job = CryptoJob::Check {
             hash,
             password,
+            room,
             done: Box::new(move |matched| reply(Ok(session.filter(|_| open || matched)))),
         };
         router.access.send_crypto(job);
+    }
+
+    fn attempts(&self) -> Option<Arc<Limiter>> {
+        let router = self.router.as_ref()?;
+        Some(Arc::clone(&router.access.attempts))
     }
 
     fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {

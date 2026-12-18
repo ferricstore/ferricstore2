@@ -53,20 +53,22 @@ async fn serve<S>(stream: S, peer: IpAddr, shared: Arc<Shared>, watcher: Watcher
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let settings = shared.settings;
+    let settings = &shared.settings;
+    let most = settings.max_keepalive_requests;
+    let (head, idle) = (settings.header_timeout, settings.idle_timeout);
     let served = AtomicU32::new(0);
     let service = service_fn(move |request| {
         let shared = Arc::clone(&shared);
         let count = served.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-        let last = count >= settings.max_keepalive_requests;
+        let last = count >= most;
         async move { Ok::<_, Infallible>(route::answer(&shared, peer, last, request).await) }
     });
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
-        .header_read_timeout(settings.header_timeout)
+        .header_read_timeout(head)
         .max_headers(MAX_HEADERS)
         .max_buf_size(MAX_HEAD_BYTES);
-    let io = TokioIo::new(Stall::new(stream, settings.idle_timeout));
+    let io = TokioIo::new(Stall::new(stream, idle));
     if let Err(error) = watcher.watch(http.serve_connection(io, service)).await {
         tracing::debug!("HTTP connection from {peer} ended: {error}");
     }

@@ -34,6 +34,38 @@ pub(crate) const STAND_IN: &str =
     "pbkdf2-sha256$100000$cpGVdTNT-nWd6GJx7sm_Gg$bDf4QhZYOM8ME3eAiDzF51dtMn48mUNTHxD97UILLog";
 const SALT_BYTES: usize = 16;
 const DIGEST_BYTES: usize = 32;
+/// The most sign-in checks that wait for a worker. A check waits with its
+/// password, and outlasts a client that hangs up, so they are bounded in
+/// count and in bytes: without that, a client that sends sign-ins and
+/// hangs up could queue any number of them.
+const MAX_WAITING_CHECKS: usize = 4_096;
+/// The most bytes of passwords the waiting checks hold.
+const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
+
+/// The checks that wait for a worker: how many, and the bytes of their
+/// passwords.
+#[derive(Default)]
+struct Waiting(Mutex<(usize, usize)>);
+
+impl Waiting {
+    fn held(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Room for one check to wait for a worker, given back once a worker
+/// takes the check or the check is dropped.
+pub(crate) struct Room {
+    waiting: Arc<Waiting>,
+    bytes: usize,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut held = self.waiting.held();
+        *held = (held.0.saturating_sub(1), held.1.saturating_sub(self.bytes));
+    }
+}
 
 /// A save's answer: the error in Elixir's words when not saved.
 type Saved = Box<dyn FnOnce(Result<(), String>) + Send>;
@@ -42,10 +74,11 @@ type Loaded = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
 
 /// A CPU-bound password job for the PBKDF2 worker pool.
 pub(crate) enum CryptoJob {
-    /// Checks `password` against `hash`.
+    /// Checks `password` against `hash`. It waits for a worker in `room`.
     Check {
         hash: String,
         password: Vec<u8>,
+        room: Room,
         done: Box<dyn FnOnce(bool) + Send>,
     },
     /// Hashes `password` with a fresh salt; `None` if the system gave no
@@ -107,9 +140,32 @@ impl IoJob {
 pub(crate) struct AuthPool {
     crypto: Mutex<mpsc::Sender<CryptoJob>>,
     io: Mutex<mpsc::Sender<IoJob>>,
+    waiting: Arc<Waiting>,
 }
 
 impl AuthPool {
+    /// Room for a check of a password of `bytes` to wait for a worker;
+    /// `None` while as many wait as may.
+    pub(crate) fn room(&self, bytes: usize) -> Option<Room> {
+        let mut held = self.waiting.held();
+        let (checks, passwords) = *held;
+        let with = passwords.saturating_add(bytes);
+        if checks >= MAX_WAITING_CHECKS || with > MAX_WAITING_BYTES {
+            return None;
+        }
+        *held = (checks.saturating_add(1), with);
+        Some(Room {
+            waiting: Arc::clone(&self.waiting),
+            bytes,
+        })
+    }
+
+    /// How many checks wait for a worker, and the bytes of their passwords.
+    #[cfg(test)]
+    fn waiting(&self) -> (usize, usize) {
+        *self.waiting.held()
+    }
+
     /// Submits a CPU-bound password job; fails immediately if the pool stopped.
     /// A sign-in check runs on any worker; a hash for `ACL SETUSER` runs on the
     /// I/O thread, so users' changes apply in the order they came, as Elixir's
@@ -195,6 +251,7 @@ fn start_with_workers(workers: usize) -> Option<AuthPool> {
     Some(AuthPool {
         crypto: Mutex::new(crypto_tx),
         io: Mutex::new(io_tx),
+        waiting: Arc::default(),
     })
 }
 
@@ -212,8 +269,13 @@ fn run_crypto(job: CryptoJob, random: &SystemRandom) {
         CryptoJob::Check {
             hash,
             password,
+            room,
             done,
-        } => done(check(&hash, &password)),
+        } => {
+            // A worker has it: it waits no more.
+            drop(room);
+            done(check(&hash, &password));
+        }
         CryptoJob::Hash { password, done } => done(hash(random, &password)),
     }
 }

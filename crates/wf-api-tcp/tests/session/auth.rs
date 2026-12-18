@@ -12,15 +12,18 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo};
+use wf_application::authorization::attempts::Limiter;
 use wf_application::authorization::{
     AccessService, Credential, KeyRules, Refusal, Session, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
     ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService, Reply,
+    ServiceError,
 };
 
 use super::connection_guards::closed;
@@ -32,8 +35,11 @@ const AUTH: u16 = 0x0002;
 const HELLO: u16 = 0x0001;
 const COMMAND_EXEC: u16 = 0x0100;
 const STATUS_AUTH: u16 = 2;
+/// What the node tells a sign-in while as many wait as may.
+const COME_BACK: &str = "ERR too many authentication attempts; retry after 1000 ms";
 const STATUS_NOPERM: u16 = 3;
 
+mod attempts;
 mod keys;
 
 /// alice's rules: `+@flow -flow.policy.set`, a stand-in hash.
@@ -48,13 +54,24 @@ const ALICE: [&str; 5] = [
 /// The scripted service with a real view of the users.
 pub(super) struct Guarded {
     users: Users,
+    /// The limiter the node counts every transport's attempts in.
+    attempts: Option<Arc<Limiter>>,
+    /// As many sign-ins wait for the password thread as may.
+    full: AtomicBool,
 }
 
 impl Guarded {
     /// With alice.
     pub(super) fn new() -> TestResult<Arc<Self>> {
+        Self::counting(None)
+    }
+
+    /// With alice, on a node that counts sign-in attempts in `attempts`.
+    fn counting(attempts: Option<Arc<Limiter>>) -> TestResult<Arc<Self>> {
         let guarded = Arc::new(Self {
             users: Users::default(),
+            attempts,
+            full: AtomicBool::new(false),
         });
         guarded.alice(&ALICE)?;
         Ok(guarded)
@@ -114,9 +131,16 @@ impl AccessService for Guarded {
         self.users.key_rules(session)
     }
 
+    fn attempts(&self) -> Option<Arc<Limiter>> {
+        self.attempts.clone()
+    }
+
     /// The password thread's answer, with `secret` standing for alice's
     /// hash.
     fn authenticate(&self, name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
+        if self.full.load(Ordering::SeqCst) {
+            return reply(Err(ServiceError::NoAuth(COME_BACK.to_owned())));
+        }
         reply(Ok(match self.users.credential(name, 0) {
             Credential::Refused => None,
             Credential::Open(session) => Some(session),
@@ -265,6 +289,8 @@ fn a_connection_opened_before_any_password_keeps_running_as_default() -> TestRes
     // admin connection sets users up with passwords and goes on.
     let (running, guarded) = serving(Arc::new(Guarded {
         users: Users::default(),
+        attempts: None,
+        full: AtomicBool::new(false),
     }))?;
     let mut admin = Client::connect(&running)?;
     assert_eq!(reply(&admin.call(PING, 0, 0, &[])?.body)?.0, 0);
@@ -335,6 +361,8 @@ fn in_protected_mode_a_client_on_this_host_is_served() -> TestResult {
     // host only; the refusal is `session::auth`'s own test.
     let guarded = Arc::new(Guarded {
         users: Users::default(),
+        attempts: None,
+        full: AtomicBool::new(false),
     });
     let running = serving_as(guarded, |port| ServerInfo {
         clients: ClientRules {

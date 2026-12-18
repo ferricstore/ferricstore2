@@ -46,7 +46,7 @@ impl ClientRules {
 }
 
 /// What the listener takes and how long it waits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// The largest request body, in bytes.
     pub max_body_bytes: usize,
@@ -83,6 +83,10 @@ pub struct Settings {
     pub health: bool,
     /// Whether the console's files are served under `/console`.
     pub console: bool,
+    /// The names a page may reach a listener without TLS under, besides
+    /// an address and `localhost`: the owner of any other name can point
+    /// it at the listener (`middleware::origin`).
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for Settings {
@@ -105,6 +109,7 @@ impl Default for Settings {
             client_clock: false,
             health: false,
             console: false,
+            allowed_hosts: Vec::new(),
         }
     }
 }
