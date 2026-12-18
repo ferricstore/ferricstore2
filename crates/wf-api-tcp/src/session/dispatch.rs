@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 use wf_application::authorization::{KeyEmit, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
+use wf_application::commands::gateway::{Caller, refused};
 use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
 
 use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
@@ -80,12 +81,19 @@ impl Context {
         }
         args
     }
-}
 
-fn refused(refusal: Refusal) -> ServiceError {
-    match refusal {
-        Refusal::NoAuth => ServiceError::NoAuth("NOAUTH Authentication required.".to_owned()),
-        Refusal::NoPerm(text) => ServiceError::NoPerm(text),
+    /// The connection's user and node, as the gateway every transport
+    /// shares runs a command for them (ADR-038).
+    pub(super) fn caller(&self) -> Caller<'_> {
+        Caller {
+            service: &*self.service,
+            session: &self.session,
+            members: &*self.info,
+            health: self.info.health,
+            client_clock: self.info.client_clock,
+            closed: &self.closed,
+            now_ms: deadline::now_ms,
+        }
     }
 }
 

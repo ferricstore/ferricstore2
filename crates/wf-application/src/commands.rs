@@ -10,6 +10,7 @@ use crate::error::PreparationError;
 
 pub mod claim;
 pub mod flow;
+pub mod gateway;
 pub mod independent;
 pub mod queue;
 

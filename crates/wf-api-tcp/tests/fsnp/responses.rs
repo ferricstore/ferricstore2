@@ -157,3 +157,63 @@ fn batch_replies_match_elixir() -> TestResult {
     );
     Ok(())
 }
+
+/// A reply body's status and its typed value.
+fn status_and_term(body: &[u8]) -> TestResult<(u16, wf_application::commands::flow::Term)> {
+    let (status, rest) = body.split_at_checked(2).ok_or("reply without a status")?;
+    let (term, left) =
+        wf_application::commands::flow::Term::decode(rest).ok_or("reply is not a typed value")?;
+    if !left.is_empty() {
+        return Err("bytes after the reply's value".into());
+    }
+    Ok((u16::from_be_bytes(status.try_into()?), term))
+}
+
+#[test]
+fn a_failed_commands_reply_is_the_gateways_error_map() -> TestResult {
+    use wf_application::commands::flow::effect::denial::Denial;
+    use wf_application::commands::flow::{self, Term};
+    use wf_application::commands::gateway::failure;
+    use wf_application::commands::queue::ServiceError;
+
+    // A query with a parameter it was not given: a diagnostic with context.
+    let text = "FROM runs WHERE partition_key = @partition AND type = @type \
+                ORDER BY updated_at_ms DESC LIMIT 10 RETURN RECORDS";
+    let args: Vec<Term> = ["FQL1", text, "partition", "tenant-a"]
+        .iter()
+        .map(|word| Term::text(word))
+        .collect();
+    let Err(query) = flow::text::parse_with_clock(b"FLOW.QUERY", &args, false) else {
+        return Err("a query without its parameter parsed".into());
+    };
+    assert!(matches!(query, ServiceError::Query(_)), "{query:?}");
+    let denial = Denial::new(
+        "GOVERNANCE_BUDGET_EXHAUSTED",
+        b"ERR governance budget exhausted".to_vec(),
+        vec![("policy", Some(b"default".to_vec())), ("scope", None)],
+    );
+    let errors = [
+        ServiceError::rejected("ERR flow not found".to_owned()),
+        ServiceError::flow("id", "must be a non-empty string"),
+        ServiceError::InvalidId,
+        ServiceError::Unavailable,
+        ServiceError::TooManyWaiting,
+        ServiceError::Busy,
+        ServiceError::Reroute,
+        ServiceError::BadRequest("ERR native request deadline is invalid".to_owned()),
+        ServiceError::NoAuth("NOAUTH Authentication required.".to_owned()),
+        ServiceError::NoPerm("NOPERM this user has no permissions".to_owned()),
+        ServiceError::Governance(Box::new(denial)),
+        query,
+    ];
+    let mut statuses = Vec::new();
+    for error in &errors {
+        let (status, term) = status_and_term(&response::service_error(error)?)?;
+        let shared = failure::of(error);
+        assert_eq!(status, shared.status.code(), "{error:?}");
+        assert_eq!(term, shared.details, "{error:?}");
+        statuses.push(status);
+    }
+    assert_eq!(statuses, [1, 1, 1, 1, 1, 4, 5, 6, 2, 3, 1, 6]);
+    Ok(())
+}

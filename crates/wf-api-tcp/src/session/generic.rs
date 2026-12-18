@@ -36,7 +36,7 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
         } else {
             let args = match request::options(name, body).map(|args| context.admit(args)) {
                 Ok(Ok(args)) => args,
-                Ok(Err(late)) => return late.refuse(reply),
+                Ok(Err(late)) => return super::deadline::refuse(late, reply),
                 Err(error) => return refuse(reply, error.message()),
             };
             match claim::parse(name, &args) {
@@ -312,7 +312,7 @@ fn run_with_codec(
 ) {
     let args = match context.admit(args) {
         Ok(args) => args,
-        Err(late) => return late.refuse(reply),
+        Err(late) => return super::deadline::refuse(late, reply),
     };
     let command = match flow::parse(name, &args) {
         Ok(command) => command,

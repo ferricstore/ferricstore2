@@ -1,0 +1,112 @@
+//! Commands sent as text: their name and arguments.
+
+use crate::commands::flow::{FlowCommand, Term};
+use crate::commands::queue::ServiceError;
+
+use super::{Recorder, Scene, refusal, words};
+
+#[test]
+fn ping_answers_as_text_and_as_its_opcode() {
+    let scene = Scene::new();
+    assert_eq!(scene.text("ping", &[]), Ok(Term::text("PONG")));
+    assert_eq!(scene.text("PING", &words(&["hi"])), Ok(Term::text("hi")));
+    assert_eq!(
+        refusal(scene.text("PING", &words(&["a", "b"]))),
+        "ERR wrong number of arguments for 'ping' command"
+    );
+    assert_eq!(scene.typed("PING", vec![]), Ok(Term::text("PONG")));
+    assert_eq!(
+        scene.typed("PING", vec![("message", Term::text("hi"))]),
+        Ok(Term::text("hi"))
+    );
+}
+
+#[test]
+fn a_command_that_is_not_a_flow_command_is_not_served() {
+    let scene = Scene::new();
+    assert_eq!(
+        refusal(scene.text("set", &words(&["k", "v"]))),
+        "ERR command set is not supported by this server"
+    );
+    assert_eq!(
+        refusal(scene.typed("SET", vec![])),
+        "ERR command SET is not supported by this server"
+    );
+    assert_eq!(scene.node.seen().executed, Vec::<FlowCommand>::new());
+}
+
+#[test]
+fn capabilities_name_what_the_node_serves() {
+    let scene = Scene::new();
+    let answered = scene.text("ferricstore.capabilities", &[]);
+    let health = answered.as_ref().ok().and_then(|map| map.get(b"health"));
+    assert_eq!(health, Some(&Term::Bool(true)));
+    let acl = answered
+        .as_ref()
+        .ok()
+        .and_then(|map| map.get(b"acl_management"));
+    assert_eq!(acl, Some(&Term::Bool(true)));
+    assert_eq!(
+        refusal(scene.text("FERRICSTORE.CAPABILITIES", &words(&["x"]))),
+        "ERR wrong number of arguments for 'ferricstore.capabilities' command"
+    );
+}
+
+#[test]
+fn the_users_rules_come_before_the_command() {
+    let scene = Scene::over(Recorder {
+        denied: Some("FLOW.GET"),
+        ..Recorder::default()
+    });
+    assert_eq!(
+        scene.text("flow.get", &words(&["f1"])),
+        Err(ServiceError::NoPerm("NOPERM no FLOW.GET".to_owned()))
+    );
+    assert_eq!(
+        scene.typed("FLOW.GET", vec![("id", Term::text("f1"))]),
+        Err(ServiceError::NoPerm("NOPERM no FLOW.GET".to_owned()))
+    );
+    assert_eq!(scene.node.seen().executed, Vec::<FlowCommand>::new());
+    // `ACL` is checked by its subcommand where Elixir's categories name it.
+    assert_eq!(
+        scene.text("acl", &words(&["whoami"])),
+        Ok(Term::text("acl"))
+    );
+    assert_eq!(scene.text("ACL", &words(&["users"])), Ok(Term::text("acl")));
+    let seen = scene.node.seen();
+    assert_eq!(seen.checked, ["FLOW.GET", "FLOW.GET", "ACL.WHOAMI", "ACL"]);
+    assert_eq!(
+        seen.acl,
+        [
+            (b"default".to_vec(), vec![b"whoami".to_vec()]),
+            (b"default".to_vec(), vec![b"users".to_vec()]),
+        ]
+    );
+}
+
+#[test]
+fn acl_arguments_must_be_binaries() {
+    let scene = Scene::new();
+    assert_eq!(
+        refusal(scene.text("ACL", &[Term::text("GETUSER"), Term::Int(1)])),
+        "ERR ACL arguments must be binaries"
+    );
+    assert_eq!(scene.node.seen().acl, Vec::new());
+}
+
+#[test]
+fn a_text_command_and_its_typed_form_run_the_same_command() {
+    let scene = Scene::new();
+    assert_eq!(
+        scene.text("flow.get", &words(&["f1"])),
+        Ok(Term::text("OK"))
+    );
+    assert_eq!(
+        scene.typed("FLOW.GET", vec![("id", Term::text("f1"))]),
+        Ok(Term::text("OK"))
+    );
+    let seen = scene.node.seen();
+    assert_eq!(seen.executed.len(), 2);
+    assert_eq!(seen.executed.first(), seen.executed.get(1));
+    assert!(matches!(seen.executed.first(), Some(FlowCommand::Get(_))));
+}

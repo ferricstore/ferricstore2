@@ -1,0 +1,208 @@
+# ADR-038: The HTTP API and the console
+
+Status: accepted (2026-12-18). Solo decision on the user's request ("lets
+do the http and console"); no independent review is claimed. It replaces
+the HTTP design proposed on 9 Oct 2026 (`docs/transports/http.md`), which
+predates the node's shape (ADR-011) and was never built.
+
+Built in four steps. Landed so far: the shared command runner and the
+opcode table (no change in behaviour). To come: the listener, the
+console's pages, and the console's actions.
+
+## Context
+
+The node speaks one protocol, FSNP on a TCP port. A caller that cannot
+hold a socket open (a function, a browser, a shell script) has no way in,
+and there is no page to look at Flows with.
+
+FerricStore already has an HTTP protocol. `ferricstore-http` (Elixir,
+0.1.1) serves `POST /v1/commands`, and all five SDKs carry an HTTP
+transport for it: one ordered batch of commands in, one result per
+command out, as JSON (`ferricstore-json-v1`, or the older plain form) or
+MessagePack (`ferricstore-msgpack-v1`), with HTTP Basic credentials
+checked against the ACL users. The Python SDK's HTTP integration script
+runs its integration tests through that route.
+
+## Decision
+
+### The protocol is the existing one
+
+The node serves `POST /v1/commands` as `ferricstore-http` does, so an SDK
+pointed at `http://` or `https://` needs no change:
+
+- **Formats.** `Content-Type: application/vnd.ferricstore.commands+msgpack`
+  is MessagePack; anything else is JSON. The answer, errors included,
+  comes back in the request's format. Three envelopes: `ferricstore-json-v1`
+  (every binary is `{"$ferricstore_bytes": "<base64>"}`, every map is
+  `{"$ferricstore_map": [[key, value], ...]}`), `ferricstore-msgpack-v1`,
+  and the plain `{"commands": [["PING"]]}`. No new format.
+- **Commands.** A command is a list (its name, then its arguments), which
+  runs as `COMMAND_EXEC` runs it on the native port, or a descriptor of
+  exactly `command`, `opcode` and `payload`, which runs as that opcode's
+  typed-map frame does. The payload is the options map, not frame bytes;
+  the compact codecs stay on the native port.
+- **Order.** The whole batch is checked before any of it runs. Commands
+  then run one after another, each after the one before it answered, as
+  the Elixir gateway runs them. A failed command answers in its place and
+  the rest still run.
+- **Stateless.** `AUTH`, `CLIENT`, `HELLO`, `QUIT`, `SELECT`, the
+  subscribe commands and the transaction commands are refused before the
+  batch runs (`unsupported_command`). `FLOW.COMPLETE_AND_CLAIM` and the
+  push opcodes (ADR-036, ADR-037) have compact frames only, so a
+  descriptor naming one answers an error in its place.
+- **Waiting claims.** `FLOW.CLAIM_DUE ... BLOCK` waits as on the native
+  port. The wait ends when the request's deadline passes or the client
+  goes, and the claim then answers what it has, as a waiting claim on a
+  closed connection does.
+- **Sign-in.** Every request carries `Authorization: Basic`, the ACL user
+  and its password (ADR-030); without it the answer is 401, also on a node
+  whose `default` user has no password (`-u default:` signs in there).
+  Attempts are limited by client address and user as on the native port.
+- **Errors.** The fixed codes and statuses of `ferricstore-http`: 400
+  (`malformed_json`, `malformed_msgpack`, `malformed_envelope`,
+  `malformed_binary_envelope`, `malformed_command`, `unsupported_command`),
+  401 (`unauthenticated`), 405, 408 (`request_timeout`), 413
+  (`body_too_large`, `too_many_commands`), 429 (`rate_limited`), 503
+  (`authentication_unavailable`, `server_overloaded`) and 500
+  (`internal_error`), each with `Cache-Control: no-store`. A command's own
+  failure is the error map the native port sends for it (`code`,
+  `message`, `retryable`, `safe_to_retry`, `retry_after_ms`, and a query's
+  `detail`, `hint`, `position` and `context`), bounded as
+  `ferricstore-http` bounds it.
+
+`GET /health` and `GET /ready` answer on the same port, as they do there.
+
+Left out: the invocation routes and the runner that calls `http_endpoint`
+targets (they need stored definitions), `/metrics`, request batching
+across connections, and the trusted `x-ferricstore-*` identity headers.
+
+### What differs from `ferricstore-http`, and why
+
+- **A member that does not lead answers `reroute`** for the commands it
+  cannot run, as it does on the native port; Elixir forwards them. An HTTP
+  client has no slot table, so `GET /leader` answers 200 on the member
+  that leads (and on a node on its own) and 503 elsewhere: a balancer
+  that checks it sends requests to the leader.
+- **A request from another site is refused** (403 `forbidden`) when its
+  `Origin` names another host than its `Host`. A browser sends cached
+  Basic credentials with a cross-site form post, and a JSON body passes as
+  `text/plain`; SDKs send no `Origin`. No CORS header is ever sent.
+- **A request line or header block past hyper's limits** answers 414 or
+  431 with an empty body, where `ferricstore-http` names a code.
+- **Protected mode and required TLS** (ADR-028, ADR-030) hold here too: a
+  client on another host is refused while no user has a password, and
+  when TLS is required and the HTTP listener has none.
+
+### HTTP/1.1 first
+
+The listener serves HTTP/1.1 with keep-alive. `ferricstore-http` does the
+same by default and keeps HTTP/2 an opt-in switch for deployments that
+measured a gain; functions, ingresses and balancers all speak 1.1.
+HTTP/2 is one hyper feature and an ALPN entry away, not built here.
+
+### Libraries
+
+- **hyper 1.13.0** (features `http1`, `server`) parses and writes
+  HTTP/1.1, and **hyper-util 0.1.21** (`tokio`, `server-graceful`) gives
+  it Tokio's sockets and timers and a clean stop. `library-decisions.md`
+  named Axum and Tower; they add a router, extractors and about twenty
+  crates for a table of seven fixed paths whose error bodies the protocol
+  fixes byte for byte, so the adapter routes by hand. Request parsing is
+  not written by hand: request smuggling, chunked bodies and slow clients
+  are hyper's audited ground, and HTTP/2 later needs it anyway. hyper
+  1.13.1 (7 Dec) and hyper-util 0.1.22 (9 Dec) are under two weeks old
+  (ADR-028's rule); 1.13.1 fixes the order of a `100 Continue` behind a
+  buffered pipelined answer and is the next bump.
+- **serde_json 1.0.157** reads request JSON into a value tree, as
+  `library-decisions.md` chose; it was a test-only dependency before and
+  is pinned by RUSTSEC-2026-0649/0650. Answers are written by hand
+  straight from the node's terms.
+- **MessagePack and base64 are written by hand**: the eleven value kinds
+  the envelopes use, bounded in depth and length, with no extension
+  types. The workspace had no crate for either.
+- Seven crates join the lock: hyper, hyper-util, http, http-body,
+  httparse, httpdate and atomic-waker, all MIT or Apache-2.0.
+
+### One command runner for both transports
+
+The text command runner (`COMMAND_EXEC`: the ACL check, `ACL`, `PING`,
+`FERRICSTORE.CAPABILITIES`, the member role commands, the Flow commands
+and waiting claims) moves from `wf-api-tcp` to
+`wf_application::commands::gateway`, beside a runner for typed option
+maps and the error map of a failed command as a term. Both adapters call
+it; `wf-api-tcp` keeps its frames, codecs and compact paths. The opcode
+table moves to `wf_wire::operation`, where both adapters read it. The
+clock stays at the edge: the gateway takes the time from its caller.
+
+### Sign-in costs one hash, once
+
+A sign-in checks a PBKDF2 hash on the password thread (ADR-030), which
+the native port pays once a connection and HTTP would pay every request.
+The adapter keeps signed-in sessions by an HMAC-SHA256 of the credentials
+under a key made at start (never the credentials), for
+`FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS` (5 minutes) and at most
+`FERRICSTORE_HTTP_AUTH_CACHE_MAX_ENTRIES` (10,000), `ferricstore-http`'s
+defaults. A kept session is used only while the node says it still holds
+(`AccessService::current`: the user unchanged, not removed, not expired),
+so a changed password or rule takes effect on the next request.
+
+### Settings
+
+Elixir's names, off by default, bound to `127.0.0.1`:
+`FERRICSTORE_HTTP_ENABLED`, `_HTTP_BIND`, `_HTTP_PORT` (8080),
+`_HTTP_MAX_BODY_BYTES` (1 MiB), `_HTTP_MAX_BATCH_COMMANDS` (1,000),
+`_HTTP_REQUEST_TIMEOUT_MS` (30 s), `_HTTP_MAX_CONNECTIONS` (1,024),
+`_HTTP_MAX_IN_FLIGHT_REQUESTS` (1,024), `_HTTP_IDLE_TIMEOUT_MS` (60 s),
+`_HTTP_HEADER_TIMEOUT_MS` (5 s), `_HTTP_MAX_KEEPALIVE_REQUESTS` (1,000),
+the auth cache's three, and `_HTTP_TLS_ENABLED` with `_HTTP_TLS_CERT_FILE`
+and `_HTTP_TLS_KEY_FILE` (rustls, as ADR-028). The node prints
+` http_port=<port>` on its `READY` line. A stopping node (ADR-033) takes
+no new HTTP connection and lets the requests in flight finish within the
+grace.
+
+### The console
+
+`FERRICSTORE_HTTP_CONSOLE_ENABLED` (off by default) serves a console at
+`/console` from the same listener: static HTML, CSS and JavaScript built
+into the binary, with no build step and no third-party script. It calls
+`POST /v1/commands` and nothing else, so it can do exactly what its
+signed-in ACL user may do and adds no stored state and no second API.
+
+- **Sign-in is the console's own form.** It keeps the user and password
+  in the page's memory and sends them as `Authorization: Basic` with
+  `credentials: "omit"`, so the browser neither stores them nor attaches
+  them to another site's request. Reloading the page signs out.
+- **Pages.** Overview (types, states, counts), a query box (FQL), one
+  Flow (record, history, values, children, fork arms), schedules, and
+  governance (approvals, budgets, limits, circuits).
+- **Actions**, each a command the user could send by hand: retry, cancel,
+  rewind, fork, signal, approve and reject, and pause and resume a
+  schedule. Each asks before it runs.
+- **Headers.** A strict `Content-Security-Policy` (`default-src 'self'`,
+  no inline script), `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- **Embedding.** The files are included with `include_str!` in one
+  module, `wf_api_http::console::assets`; the architecture check allows
+  that macro there and nowhere else.
+
+## Consequences
+
+- A batch's commands wait for one another. A hundred writes in one
+  request take a hundred commits one after another, where a native
+  pipeline sends them together; bulk work belongs in the `_MANY`
+  commands, as with `ferricstore-http`. Running independent commands
+  together is left for a measured need.
+- JSON costs base64 for every binary (a third more bytes) and a value
+  tree per request; MessagePack carries bytes as they are.
+- Basic credentials cross the wire on every request. Off the loopback
+  address the listener needs its TLS switch or a TLS-ending proxy.
+- The plain JSON envelope cannot carry a value that is not UTF-8; such an
+  answer is a 500 after the batch ran, as with `ferricstore-http`. SDKs
+  send `ferricstore-json-v1`.
+- `wf-api-http` gains Tokio, hyper and serde_json; the node binary grows
+  by their code. The native port's hot paths are untouched: only the text
+  runner moved.
+
+Not decided here: HTTP/2, a metrics route, the invocation routes, a
+leader redirect or forwarding for clusters, and console sign-in other
+than an ACL user's password.

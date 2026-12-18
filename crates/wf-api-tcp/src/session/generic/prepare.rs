@@ -187,7 +187,7 @@ pub(in super::super) fn prepare_coalesceable_flow(
             let args = match context.admit(args) {
                 Ok(args) => args,
                 Err(late) => {
-                    late.refuse(reply);
+                    crate::session::deadline::refuse(late, reply);
                     return None;
                 }
             };
