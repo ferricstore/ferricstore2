@@ -6,16 +6,15 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant as TokioInstant, Sleep};
 
 use super::super::super::budget::{ConnBudget, Held};
-use super::super::super::stop::{self, Stop, ToldWait};
+use super::super::super::stop::{self, Stop};
 use super::super::writer::{
     Lanes, advance_cursor, poll_vectored_once, push_ordered, release_written,
     shrink_idle_writer_vecs,
 };
-use super::super::{Outgoing, ReplyFrame};
+use super::super::{Outgoing, ReplyFrame, outbox};
 use super::DuplexStream;
 
 pub(super) enum OutResult {
@@ -30,7 +29,7 @@ enum Drain {
 }
 
 pub(super) struct TlsOut {
-    replies: UnboundedReceiver<Outgoing>,
+    replies: outbox::Receiver,
     lanes: Lanes,
     frames: Vec<ReplyFrame>,
     coalesce: Vec<u8>,
@@ -42,15 +41,12 @@ pub(super) struct TlsOut {
     send_timeout: Duration,
     send_sleep: Option<Pin<Box<Sleep>>>,
     send_armed: bool,
-    told: Option<Box<ToldWait>>,
+    /// The server's stop, until this connection told its client of it.
+    told: Stop,
 }
 
 impl TlsOut {
-    pub(super) fn new(
-        replies: UnboundedReceiver<Outgoing>,
-        send_timeout: Duration,
-        stop: Stop,
-    ) -> Self {
+    pub(super) fn new(replies: outbox::Receiver, send_timeout: Duration, stop: Stop) -> Self {
         Self {
             replies,
             lanes: Lanes::default(),
@@ -64,24 +60,47 @@ impl TlsOut {
             send_timeout,
             send_sleep: None,
             send_armed: false,
-            told: stop.told_wait(),
+            told: stop,
         }
+    }
+
+    /// Queues `frame` to be written as it is, ahead of any reply.
+    pub(super) fn push(&mut self, frame: Vec<u8>) {
+        self.frames.push(ReplyFrame::from_vec(frame));
     }
 
     pub(super) fn has_pending(&self) -> bool {
         self.needs_flush || !self.frames.is_empty() || self.in_coalesce
     }
 
+    /// Whether the writer, with nothing to write, holds memory it would
+    /// give back once the connection is idle.
     pub(super) fn has_idle_cap(&self) -> bool {
         !self.has_pending()
-            && (self.coalesce.capacity() > 4096
-                || self.frames.capacity() > 32
-                || self.written.capacity() > 32)
+            && (self.coalesce.capacity() > 0
+                || self.frames.capacity() > 0
+                || self.written.capacity() > 0
+                || self.replies.has_capacity())
+    }
+
+    /// The bytes the writer's queues and batch buffers hold.
+    #[cfg(test)]
+    pub(super) fn held_bytes(&self) -> usize {
+        self.replies
+            .held_bytes()
+            .saturating_add(
+                self.frames
+                    .capacity()
+                    .saturating_mul(size_of::<ReplyFrame>()),
+            )
+            .saturating_add(self.written.capacity().saturating_mul(size_of::<Held>()))
+            .saturating_add(self.coalesce.capacity())
     }
 
     pub(super) fn shrink_idle(&mut self) {
         if !self.has_pending() {
             shrink_idle_writer_vecs(&mut self.frames, &mut self.coalesce, &mut self.written);
+            self.replies.shrink_idle();
         }
     }
 
@@ -122,10 +141,7 @@ impl TlsOut {
     }
 
     fn drain_replies(&mut self, cx: &mut Context<'_>, drain_eof: bool, vectored: bool) -> Drain {
-        if let Some(told) = self.told.as_mut()
-            && let Poll::Ready(grace) = told.poll(cx)
-        {
-            self.told = None;
+        if let Some(grace) = self.told.told() {
             let frame = stop::goaway(grace);
             if !frame.is_empty() {
                 self.frames.push(ReplyFrame::from_vec(frame));

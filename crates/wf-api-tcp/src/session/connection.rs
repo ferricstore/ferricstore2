@@ -19,8 +19,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::watch;
 use wf_application::commands::queue::ServiceError;
 
 use crate::frame::{Header, Opcode};
@@ -29,6 +27,7 @@ use super::budget::ConnBudget;
 use super::dispatch::{self, Context, Negotiated, Next};
 
 mod coalesce;
+pub(super) mod outbox;
 mod reader;
 mod reply;
 #[cfg(test)]
@@ -93,10 +92,6 @@ impl Orders {
     }
 }
 
-async fn wait_closed(mut closing: watch::Receiver<bool>) {
-    let _closed = closing.wait_for(|closing| *closing).await;
-}
-
 fn session_allows(context: &mut Context, length: usize) -> bool {
     context.service.current(&mut context.session)
         && !(context.session.auth_pending()
@@ -113,7 +108,7 @@ fn dispatch_frame(
     context: &mut Context,
     negotiated: &mut Negotiated,
     frames: &mut FrameBuf,
-    push_target: (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
+    push_target: (&outbox::Sender, &Arc<ConnBudget>),
     (header, body_ref, reply): (&Header, reader::BodyRef, ReplyTo),
 ) -> FrameAction {
     if header.opcode == Opcode::Auth.code() || header.opcode == Opcode::CommandExec.code() {

@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedSender;
 use wf_application::authorization::{KeyEmit, Refusal, Session};
 use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::gateway::{Caller, refused};
@@ -14,7 +13,7 @@ use crate::response::{self, Handshake, STATUS_ERROR};
 
 use super::ServerInfo;
 use super::budget::ConnBudget;
-use super::connection::{Outgoing, ReplyTo};
+use super::connection::{ReplyTo, outbox};
 use super::deadline::{self, Late};
 pub(super) use super::negotiated::Negotiated;
 use super::{cluster, complete_claim, exec, generic, mutate_many, pipeline, push, translate};
@@ -39,6 +38,13 @@ pub(super) struct Context {
     pub(super) stop: super::stop::Stop,
     /// Per-connection active credit-based push subscriptions (ADR-037).
     pub(super) subscriptions: Option<Arc<push::Registry>>,
+    /// The connection's place among the tasks its server wakes when it
+    /// tells clients to go or the users change (ADR-039).
+    pub(super) watching: super::watchers::Watching,
+    /// The connection's place among those the listener may hold at once,
+    /// given back when the connection ends. Kept here so the connection's
+    /// task holds nothing but the connection (ADR-039).
+    pub(super) _place: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Context {
@@ -275,7 +281,7 @@ pub(super) fn push_batchable(
 pub(super) fn handle(
     context: &mut Context,
     negotiated: &mut Negotiated,
-    push_target: (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
+    push_target: (&outbox::Sender, &Arc<ConnBudget>),
     header: &Header,
     body: &[u8],
     reply: ReplyTo,

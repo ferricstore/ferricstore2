@@ -1,7 +1,6 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use tokio::sync::mpsc::unbounded_channel;
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::PackedClaimedFlows;
 
@@ -11,14 +10,12 @@ use crate::response;
 
 use super::super::super::budget::{ConnBudget, Node};
 use super::super::super::{Connections, InFlight, generic};
-use super::{INLINE_BODY_CAP, Outgoing, ReplyFrame, ReplyTo};
+use super::super::outbox;
+use super::{INLINE_BODY_CAP, ReplyFrame, ReplyTo};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-fn make_reply(
-    outgoing: &tokio::sync::mpsc::UnboundedSender<Outgoing>,
-    budget: &Arc<ConnBudget>,
-) -> TestResult<ReplyTo> {
+fn make_reply(outgoing: &outbox::Sender, budget: &Arc<ConnBudget>) -> TestResult<ReplyTo> {
     let permits = budget.try_admit(16).ok_or("admit failed")?;
     Ok(ReplyTo {
         outgoing: outgoing.clone(),
@@ -57,7 +54,7 @@ fn reply_frame_inline_stays_compact_and_matches_reference_encoders() -> TestResu
     );
     let guards = Connections::default();
     let budget = ConnBudget::new(InFlight::default(), guards, Node::new(&guards));
-    let (tx, mut rx) = unbounded_channel();
+    let (tx, mut rx) = outbox::channel();
 
     // `send_ok_text(b"OK")` stays inline and matches `ok_text_into`.
     let r = make_reply(&tx, &budget)?;

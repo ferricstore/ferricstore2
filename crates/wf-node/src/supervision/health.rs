@@ -5,7 +5,7 @@
 //! line is read.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -16,10 +16,30 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Whether the node is ready.
 pub type Ready = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// Answers probes on `listener` until it fails.
+/// How long the listener waits after a probe it could not take before it
+/// tries again, and the least time between two warnings of it.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
+/// Answers probes on `listener` for as long as its task runs. A probe it
+/// cannot take, as while the node may open no more files, is waited out:
+/// the listener used to end there, and the node then failed every probe
+/// until it was restarted (ADR-039).
 pub async fn serve(listener: TcpListener, ready: Ready) {
-    while let Ok((stream, _peer)) = listener.accept().await {
-        tokio::spawn(answer(stream, Arc::clone(&ready)));
+    let mut warned: Option<Instant> = None;
+    loop {
+        match listener.accept().await {
+            Ok((stream, _peer)) => {
+                tokio::spawn(answer(stream, Arc::clone(&ready)));
+            }
+            Err(error) => {
+                if warned.is_none_or(|warned| warned.elapsed() >= WARN_EVERY) {
+                    warned = Some(Instant::now());
+                    tracing::warn!("cannot take a health probe: {error}; trying again");
+                }
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+            }
+        }
     }
 }
 

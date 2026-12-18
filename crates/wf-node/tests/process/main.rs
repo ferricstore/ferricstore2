@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod connections;
 mod http;
+mod open_files;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -48,7 +51,11 @@ fn launch(
     stop_with_stdin: bool,
     settings: &[(&str, &str)],
 ) -> TestResult<(Child, u16)> {
-    let (mut child, line) = ready(dir, stop_with_stdin, settings)?;
+    with_port(ready(dir, stop_with_stdin, settings)?)
+}
+
+/// A started node with the port its `READY` line names.
+fn with_port((mut child, line): (Child, String)) -> TestResult<(Child, u16)> {
     let port = line
         .strip_prefix("READY port=")
         .and_then(|rest| rest.split_whitespace().next())
@@ -67,15 +74,22 @@ fn ready(
     stop_with_stdin: bool,
     settings: &[(&str, &str)],
 ) -> TestResult<(Child, String)> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
-        .args(["--data-dir"])
-        .arg(dir)
-        .args(["--port", "0", "--shards", "2"])
+    let mut node = Command::new(env!("CARGO_BIN_EXE_ferricstore2"));
+    node.args(["--port", "0", "--shards", "2"])
         .env(
             "FERRICSTORE_STOP_WITH_STDIN",
             if stop_with_stdin { "true" } else { "false" },
         )
-        .envs(settings.iter().copied())
+        .envs(settings.iter().copied());
+    serving(node, dir)
+}
+
+/// Starts `node` on `dir` and waits for its `READY` line; standard input
+/// is a pipe this test holds.
+fn serving(mut node: Command, dir: &Path) -> TestResult<(Child, String)> {
+    let mut child = node
+        .arg("--data-dir")
+        .arg(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -89,6 +103,16 @@ fn ready(
         return Err(format!("the node did not start: {line:?}").into());
     }
     Ok((child, line))
+}
+
+/// `program` under a shell that first lets it hold `descriptors` open
+/// files: safe Rust cannot set that limit, and a shell can.
+fn with_descriptors(program: &OsStr, descriptors: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "ulimit -n \"$0\" && exec \"$@\"", descriptors])
+        .arg(program);
+    command
 }
 
 /// The child's exit status once it exits within `limit`.

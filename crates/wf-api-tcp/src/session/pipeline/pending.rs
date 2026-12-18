@@ -66,14 +66,13 @@ impl Pending {
 mod tests {
     use std::sync::Arc;
 
-    use tokio::sync::mpsc;
     use wf_application::commands::flow::Term;
 
     use crate::codec::decode_term_exact;
     use crate::frame::{HEADER_LEN, Header};
     use crate::response::PipelineValue;
     use crate::session::budget::{ConnBudget, Node};
-    use crate::session::connection::{Outgoing, ReplyTo};
+    use crate::session::connection::{ReplyTo, outbox};
     use crate::session::{Connections, InFlight};
 
     use super::Pending;
@@ -88,7 +87,7 @@ mod tests {
     #[test]
     fn concurrent_out_of_order_settles_emit_exact_ordered_reply_once() -> Result<(), String> {
         const N: usize = 64;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        let (tx, mut rx) = outbox::channel();
         let guards = Connections::default();
         let budget = Arc::new(ConnBudget::new(
             InFlight::default(),

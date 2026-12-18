@@ -6,12 +6,12 @@
 //! `native_max_global_outbound_bytes` do.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-
-use tokio::sync::watch;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::Waker;
 
 use super::{Connections, InFlight};
 
+mod closing;
 mod node;
 mod permits;
 mod pool;
@@ -52,8 +52,7 @@ pub(super) struct ConnBudget {
     node: Arc<Node>,
     active_subscriptions: AtomicUsize,
     max_response: u32,
-    closing_flag: AtomicBool,
-    closing: watch::Sender<bool>,
+    closing: closing::Closing,
 }
 
 impl Drop for ConnBudget {
@@ -90,8 +89,7 @@ impl ConnBudget {
             node,
             active_subscriptions: AtomicUsize::new(0),
             max_response: guards.max_response_bytes,
-            closing_flag: AtomicBool::new(false),
-            closing: watch::Sender::new(false),
+            closing: closing::Closing::default(),
         })
     }
 
@@ -118,7 +116,7 @@ impl ConnBudget {
 
     /// Whether the connection is already marked closing.
     pub(super) fn is_closing(&self) -> bool {
-        self.closing_flag.load(Ordering::Acquire)
+        self.closing.is_set()
     }
 
     /// Whether this connection currently holds cached node-level inbound or
@@ -306,15 +304,15 @@ impl ConnBudget {
     /// Sets the connection closing: its reader and writer stop, and any cached
     /// node reserves are immediately returned.
     pub(super) fn close(&self) {
-        self.closing_flag.store(true, Ordering::Release);
-        self.closing.send_replace(true);
+        self.closing.set();
         self.flush_local_inbound();
         self.flush_local_outbound();
     }
 
-    /// Wakes once the connection is set closing.
-    pub(super) fn closing(&self) -> watch::Receiver<bool> {
-        self.closing.subscribe()
+    /// Has `waker` woken once the connection is set closing; whether it is
+    /// closing already.
+    pub(super) fn watch_close(&self, waker: &Waker) -> bool {
+        self.closing.watch(waker)
     }
 
     /// Synchronous fast path when all three pools have permits available.

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
@@ -39,9 +40,14 @@ pub(in super::super) struct Answering {
 /// The answer to a vote request while this member may not vote.
 const NOT_VOTING: &str = "member catching up: no vote";
 
+/// How long the server waits after a connection it could not take before
+/// it tries again, and the least time between two warnings of it.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+const WARN_EVERY: Duration = Duration::from_secs(10);
+
 /// Serves Raft requests from other members to `raft`, member `id` of the
 /// group `peers` lists and a member that votes, keeping the snapshots it
-/// receives in `store`, until the listener fails.
+/// receives in `store`, for as long as its task runs.
 pub async fn serve<SM>(
     listener: TcpListener,
     raft: Raft<Config, SM>,
@@ -77,7 +83,23 @@ pub(in super::super) async fn serving<SM>(
     // The connections stop with the server, so a peer that still holds one
     // to a stopped member reconnects to the next.
     let mut connections = tokio::task::JoinSet::new();
-    while let Ok((stream, _peer)) = listener.accept().await {
+    let mut warned: Option<Instant> = None;
+    loop {
+        // A peer it cannot take, as while the node may open no more files,
+        // is waited out: the server used to end there, with every peer's
+        // connection, and the member then heard from no other until it
+        // was restarted (ADR-039).
+        let stream = match listener.accept().await {
+            Ok((stream, _peer)) => stream,
+            Err(error) => {
+                if warned.is_none_or(|warned| warned.elapsed() >= WARN_EVERY) {
+                    warned = Some(Instant::now());
+                    tracing::warn!("cannot take a peer's connection: {error}; trying again");
+                }
+                tokio::time::sleep(ACCEPT_PAUSE).await;
+                continue;
+            }
+        };
         while connections.try_join_next().is_some() {}
         if stream.set_nodelay(true).is_err() {
             continue;

@@ -1,0 +1,169 @@
+//! A reader that waits for a request, as the users change.
+//!
+//! The reader looks at the users when its task is woken; its server wakes
+//! every connection's task at a change (ADR-039).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::io::duplex;
+use tokio::sync::watch;
+
+use super::super::super::super::watchers::Watchers;
+use super::super::idle::IdleState;
+use super::{BufDriver, TestResult, make_budget, rt};
+
+/// What a reader keeps while it waits: a timer, and the users as it last
+/// saw them. It keeps no future of its own to hear of a change.
+#[test]
+fn a_waiting_reader_keeps_no_future_to_hear_of_a_change_of_users() {
+    let idle = std::mem::size_of::<IdleState>();
+    assert!(idle <= 64, "IdleState = {idle}");
+}
+
+#[test]
+fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult {
+    rt(false)?.block_on(async {
+        let (_client, server) = duplex(4096);
+        let budget = make_budget();
+        let watchers = Arc::new(Watchers::default());
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::watched(server, Some(rx), &watchers);
+        let holds = Arc::new(AtomicBool::new(true));
+        let revoke = Arc::clone(&holds);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            revoke.store(false, Ordering::Release);
+            tx.send_replace(1);
+            watchers.wake();
+        });
+        let started = Instant::now();
+        let header = frames
+            .read_header(Duration::from_secs(60), &budget, &mut || {
+                holds.load(Ordering::Acquire)
+            })
+            .await;
+        let elapsed = started.elapsed();
+        assert!(header.is_none());
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "expected immediate watch wake, took {elapsed:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() -> TestResult {
+    rt(false)?.block_on(async {
+        // Unrelated auth change while valid does not close; idle timeout still fires.
+        let (_client, server) = duplex(4096);
+        let budget = make_budget();
+        let watchers = Arc::new(Watchers::default());
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::watched(server, Some(rx), &watchers);
+        let waking = Arc::clone(&watchers);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(1);
+            waking.wake();
+        });
+        let started = Instant::now();
+        let header = frames
+            .read_header(Duration::from_millis(90), &budget, &mut || true)
+            .await;
+        assert!(header.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(75));
+
+        // Active subscription spares idle timeout until revoked via auth watch.
+        let (_client2, server2) = duplex(4096);
+        let active_budget = make_budget();
+        active_budget.add_subscription();
+        let (tx2, rx2) = watch::channel(0_u64);
+        let mut frames2 = BufDriver::watched(server2, Some(rx2), &watchers);
+        let holds = Arc::new(AtomicBool::new(true));
+        let revoke = Arc::clone(&holds);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            revoke.store(false, Ordering::Release);
+            tx2.send_replace(1);
+            watchers.wake();
+        });
+        let started = Instant::now();
+        let header = frames2
+            .read_header(Duration::from_millis(40), &active_budget, &mut || {
+                holds.load(Ordering::Acquire)
+            })
+            .await;
+        assert!(header.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        active_budget.remove_subscription();
+        Ok(())
+    })
+}
+
+/// A change the reader's task was not woken for is seen when it next
+/// wakes: the reader looks at the users each time, whatever woke it.
+#[test]
+fn a_reader_sees_a_change_of_users_whatever_woke_it() -> TestResult {
+    rt(true)?.block_on(async {
+        let (_client, server) = duplex(4096);
+        let budget = make_budget();
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::new(server, Some(rx));
+        let holds = Arc::new(AtomicBool::new(true));
+        let revoke = Arc::clone(&holds);
+        // Nothing wakes the reader for the change.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            revoke.store(false, Ordering::Release);
+            tx.send_replace(1);
+            std::future::pending::<()>().await;
+        });
+        let started = tokio::time::Instant::now();
+        let mut held = || holds.load(Ordering::Acquire);
+        let mut read = Box::pin(frames.read_header(Duration::from_secs(60), &budget, &mut held));
+        // Something else wakes its task every 10 ms.
+        let mut other = tokio::time::interval(Duration::from_millis(10));
+        let header = std::future::poll_fn(|cx| {
+            while other.poll_tick(cx).is_ready() {}
+            read.as_mut().poll(cx)
+        })
+        .await;
+        assert!(header.is_none());
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(30) && waited < Duration::from_secs(1),
+            "the change was seen after {waited:?}"
+        );
+        Ok(())
+    })
+}
+
+/// With its server's watcher gone, nothing tells a reader of a change:
+/// it checks its session on a timer from then on, as a reader of a server
+/// that never watched its users does.
+#[test]
+fn a_reader_whose_users_are_no_longer_watched_checks_its_session_on_a_timer() -> TestResult {
+    rt(true)?.block_on(async {
+        let (_client, server) = duplex(4096);
+        let budget = make_budget();
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::new(server, Some(rx));
+        drop(tx);
+        let started = tokio::time::Instant::now();
+        let header = frames
+            .read_header(Duration::from_secs(60), &budget, &mut || {
+                started.elapsed() < Duration::from_millis(1_500)
+            })
+            .await;
+        let waited = started.elapsed();
+        assert!(header.is_none());
+        assert!(
+            waited >= Duration::from_millis(1_500) && waited < Duration::from_secs(5),
+            "the session was found ended after {waited:?}"
+        );
+        Ok(())
+    })
+}

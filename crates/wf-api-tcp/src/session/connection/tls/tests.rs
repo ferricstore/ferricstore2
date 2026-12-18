@@ -22,10 +22,12 @@ use super::super::super::auth::Limiter;
 use super::super::super::budget::Node;
 use super::super::super::dispatch::Context;
 use super::super::super::stop::Stop;
+use super::super::super::watchers::Watching;
 use super::super::super::{ClientRules, Connections, InFlight, ServerInfo, Tls};
 use super::run_tls;
 
 mod admit;
+mod idle;
 mod no_reply;
 mod plain;
 
@@ -105,6 +107,8 @@ fn make_context_with(
         limiter: Arc::new(Limiter::default()),
         stop: Stop::never(),
         subscriptions: None,
+        watching: Watching::new(Arc::default()),
+        _place: None,
     }
 }
 

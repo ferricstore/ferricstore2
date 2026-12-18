@@ -25,6 +25,7 @@ use crate::session::budget::Node;
 use crate::session::connection::tls::run_stream;
 use crate::session::dispatch::Context;
 use crate::session::stop::Stop;
+use crate::session::watchers::Watching;
 use crate::session::{ClientRules, Connections, InFlight, ServerInfo};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -135,6 +136,8 @@ fn make_context(counts: Arc<Counters>) -> Context {
         limiter: Arc::new(Limiter::default()),
         stop: Stop::never(),
         subscriptions: None,
+        watching: Watching::new(Arc::default()),
+        _place: None,
     }
 }
 

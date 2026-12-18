@@ -16,10 +16,6 @@ pub(super) use lanes::{Lanes, push_ordered};
 
 /// Maximum `IoSlice` entries passed to one `write_vectored` call.
 const MAX_IOVECS: usize = 64;
-/// Capacity above which `coalesce` is released before parking idle.
-const MAX_IDLE_COALESCE_CAP: usize = 4096;
-/// Capacity above which `frames` and `written` are released before parking idle.
-const MAX_IDLE_BATCH_CAP: usize = 32;
 
 /// Polls one vectored write building `IoSlice`s purely on the poll stack so the
 /// 1 KiB array never bloats the enclosing task future.
@@ -85,6 +81,8 @@ pub(super) fn advance_cursor(
     }
 }
 
+/// Gives back what the last batches grew, once nothing waits to be written:
+/// a connection waiting for its next request holds none of it (ADR-039).
 pub(super) fn shrink_idle_writer_vecs(
     frames: &mut Vec<ReplyFrame>,
     coalesce: &mut Vec<u8>,
@@ -93,16 +91,9 @@ pub(super) fn shrink_idle_writer_vecs(
     if !frames.is_empty() || !written.is_empty() {
         return;
     }
-    if frames.capacity() > MAX_IDLE_BATCH_CAP {
-        frames.shrink_to(0);
-    }
-    coalesce.clear();
-    if coalesce.capacity() > MAX_IDLE_COALESCE_CAP {
-        coalesce.shrink_to(0);
-    }
-    if written.capacity() > MAX_IDLE_BATCH_CAP {
-        written.shrink_to(0);
-    }
+    *frames = Vec::new();
+    *coalesce = Vec::new();
+    *written = Vec::new();
 }
 
 /// Releases accumulated inbound permits and outbound bytes for a batch.

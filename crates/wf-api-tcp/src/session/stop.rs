@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -17,6 +17,7 @@ use wf_application::commands::flow::NodeService;
 
 use crate::{frame, response};
 
+use super::watchers::Watchers;
 use super::{ServerInfo, Shared, Tls, accept};
 
 /// The `GOAWAY` opcode, as Elixir's native protocol numbers it.
@@ -35,45 +36,6 @@ enum Stage {
 /// What a listener and a connection see of their server's stop.
 #[derive(Clone)]
 pub(super) struct Stop(Option<watch::Receiver<Stage>>);
-
-/// Cached-waker waiter for [`Stop::told`]: polls the underlying `watch` future
-/// once to register the task waker, then checks `probe.has_changed()` with one
-/// lock-free atomic load until the server begins shutting down or the waker
-/// changes.
-pub(super) struct ToldWait {
-    probe: watch::Receiver<Stage>,
-    fut: Pin<Box<dyn Future<Output = Duration> + Send>>,
-    waker: Option<Waker>,
-}
-
-impl ToldWait {
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
-        if self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
-            && matches!(self.probe.has_changed(), Ok(false))
-        {
-            return Poll::Pending;
-        }
-        match self.fut.as_mut().poll(cx) {
-            Poll::Ready(grace) => Poll::Ready(grace),
-            Poll::Pending => {
-                self.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
-}
-
-async fn wait_told(mut stage: watch::Receiver<Stage>) -> Duration {
-    let going = stage
-        .wait_for(|stage| matches!(stage, Stage::Going(_)))
-        .await
-        .ok()
-        .map(|stage| *stage);
-    match going {
-        Some(Stage::Going(grace)) => grace,
-        _ => std::future::pending().await,
-    }
-}
 
 impl Stop {
     /// A stop that never comes, for a server served until its listener
@@ -98,16 +60,28 @@ impl Stop {
         }
     }
 
-    /// Returns a lock-free-guarded waiter for `Stage::Going(grace)`, or `None`
-    /// for a server that never stops.
-    pub(super) fn told_wait(self) -> Option<Box<ToldWait>> {
-        let rx = self.0?;
-        let probe = rx.clone();
-        Some(Box::new(ToldWait {
-            probe,
-            fut: Box::pin(wait_told(rx)),
-            waker: None,
-        }))
+    /// The grace, once, when the server tells its clients to go: `None`
+    /// before, and after it was given. Looking costs one atomic load while
+    /// the stop stands as last seen. The connection's task is woken to look
+    /// when clients are told (`Watchers`), where a future of its own cost
+    /// every connection a quarter of a kilobyte (ADR-039).
+    pub(super) fn told(&mut self) -> Option<Duration> {
+        let stage = self.0.as_mut()?;
+        let ended = match stage.has_changed() {
+            Ok(false) => return None,
+            Ok(true) => false,
+            // The server ended its stop; what it last said still stands.
+            Err(_) => true,
+        };
+        let said = *stage.borrow_and_update();
+        if let Stage::Going(grace) = said {
+            self.0 = None;
+            return Some(grace);
+        }
+        if ended {
+            self.0 = None;
+        }
+        None
     }
 }
 
@@ -156,6 +130,7 @@ pub struct Server {
     listeners: Vec<JoinHandle<()>>,
     slots: Arc<Semaphore>,
     max: u32,
+    watchers: Arc<Watchers>,
 }
 
 impl Server {
@@ -184,12 +159,14 @@ impl Server {
             )));
         }
         let slots = Arc::clone(&shared.slots);
+        let watchers = Arc::clone(&shared.watchers);
         listeners.push(tokio::spawn(accept(listener, None, shared)));
         Self {
             stage,
             listeners,
             slots,
             max,
+            watchers,
         }
     }
 
@@ -203,6 +180,8 @@ impl Server {
             let _closed = listener.await;
         }
         self.stage.send_replace(Stage::Going(grace));
+        // Each connection looks at the stop when its task wakes.
+        self.watchers.wake();
         // Each connection holds a slot until it ends.
         let every = self.slots.acquire_many(self.max);
         if tokio::time::timeout(grace, every).await.is_ok() {
@@ -216,58 +195,53 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     use tokio::sync::watch;
 
     use super::{Stage, Stop};
 
-    struct CountingWaker(AtomicUsize);
+    const GRACE: Duration = Duration::from_secs(3);
 
-    impl Wake for CountingWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::AcqRel);
-        }
+    #[test]
+    fn a_connection_is_told_to_go_once_with_the_grace() {
+        assert_eq!(Stop::never().told(), None);
 
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.fetch_add(1, Ordering::AcqRel);
-        }
+        let (stage, seen) = watch::channel(Stage::Serving);
+        let mut stop = Stop(Some(seen));
+        assert_eq!(stop.told(), None);
+        // The listeners closing tells no client to go.
+        stage.send_replace(Stage::Closing);
+        assert_eq!(stop.told(), None);
+        stage.send_replace(Stage::Going(GRACE));
+        assert_eq!(stop.told(), Some(GRACE));
+        assert_eq!(stop.told(), None, "told twice");
     }
 
     #[test]
-    fn told_wait_wakes_across_closing_to_going_and_waker_migration() {
-        assert!(Stop::never().told_wait().is_none());
+    fn a_connection_that_starts_as_clients_are_told_to_go_is_told_at_its_first_look() {
+        let (stage, seen) = watch::channel(Stage::Serving);
+        let server = Stop(Some(seen));
+        stage.send_replace(Stage::Closing);
+        stage.send_replace(Stage::Going(GRACE));
+        // Each connection has its server's stop as the server first saw it.
+        let mut late = server.clone();
+        assert_eq!(late.told(), Some(GRACE));
+        // As has one whose server ended its stop meanwhile.
+        let mut later = server.clone();
+        drop(stage);
+        assert_eq!(later.told(), Some(GRACE));
+    }
 
-        let (tx, rx) = watch::channel(Stage::Serving);
-        let Some(mut wait) = Stop(Some(rx)).told_wait() else {
-            return;
-        };
-
-        let w1 = Arc::new(CountingWaker(AtomicUsize::new(0)));
-        let waker1 = Waker::from(Arc::clone(&w1));
-        let mut cx1 = Context::from_waker(&waker1);
-        for _ in 0..8 {
-            assert_eq!(wait.poll(&mut cx1), Poll::Pending);
-        }
-
-        // Switching tasks/wakers must re-register the new waker cleanly.
-        let w2 = Arc::new(CountingWaker(AtomicUsize::new(0)));
-        let waker2 = Waker::from(Arc::clone(&w2));
-        let mut cx2 = Context::from_waker(&waker2);
-        assert_eq!(wait.poll(&mut cx2), Poll::Pending);
-
-        // `Closing` consumes the first watch notification; polling must re-arm
-        // so `Going(grace)` wakes `w2` and resolves immediately.
-        tx.send_replace(Stage::Closing);
-        assert_eq!(w2.0.load(Ordering::Acquire), 1);
-        assert_eq!(wait.poll(&mut cx2), Poll::Pending);
-
-        let grace = Duration::from_secs(3);
-        tx.send_replace(Stage::Going(grace));
-        assert_eq!(w2.0.load(Ordering::Acquire), 2);
-        assert_eq!(wait.poll(&mut cx2), Poll::Ready(grace));
+    #[test]
+    fn a_connection_whose_server_is_gone_is_never_told() {
+        let (stage, seen) = watch::channel(Stage::Serving);
+        let mut stop = Stop(Some(seen));
+        drop(stage);
+        assert_eq!(stop.told(), None);
+        assert!(
+            stop.0.is_none(),
+            "it still looks for a stop that cannot come"
+        );
     }
 }

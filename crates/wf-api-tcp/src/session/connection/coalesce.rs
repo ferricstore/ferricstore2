@@ -9,7 +9,6 @@ mod tests;
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedSender;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{BatchOp, Reply};
 
@@ -19,14 +18,10 @@ use super::super::budget::ConnBudget;
 use super::super::dispatch::{self, Context, Negotiated};
 use super::super::generic;
 use super::reader::{BodyRef, FrameBuf};
-use super::{MAX_COALESCED_FLOWS, MAX_COALESCED_FRAMES, Orders, Outgoing, ReplyTo, session_allows};
+use super::{MAX_COALESCED_FLOWS, MAX_COALESCED_FRAMES, Orders, ReplyTo, outbox, session_allows};
 
 type Frame = (Header, BodyRef, ReplyTo);
-type Pipe<'a> = (
-    &'a Arc<ConnBudget>,
-    &'a UnboundedSender<Outgoing>,
-    &'a mut Orders,
-);
+type Pipe<'a> = (&'a Arc<ConnBudget>, &'a outbox::Sender, &'a mut Orders);
 
 fn peek_next_header(frames: &FrameBuf, body: &BodyRef) -> Option<Header> {
     frames

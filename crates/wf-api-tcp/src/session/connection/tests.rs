@@ -1,14 +1,10 @@
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::mem::size_of;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-use tokio::net::TcpStream;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use wf_application::authorization::{AccessService, Session};
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
@@ -21,12 +17,14 @@ use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header, Opcode};
 use super::super::auth::Limiter;
 use super::super::budget::{ConnBudget, Node};
 use super::super::dispatch::{self, Context, Negotiated};
-use super::super::push::Registry;
 use super::super::stop::Stop;
+use super::super::watchers::Watching;
 use super::super::{ClientRules, Connections, InFlight, ServerInfo};
 use super::tls::run_stream;
 use super::writer::{Lanes, push_ordered, shrink_idle_writer_vecs};
-use super::{Orders, Outgoing, ReplyFrame, ReplyTo, run_plain};
+use super::{Orders, Outgoing, ReplyFrame, ReplyTo, outbox};
+
+mod sizes;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -91,6 +89,8 @@ fn make_context(service: Arc<TrackingService>) -> Context {
         limiter: Arc::new(Limiter::default()),
         stop: Stop::never(),
         subscriptions: None,
+        watching: Watching::new(Arc::default()),
+        _place: None,
     }
 }
 
@@ -134,7 +134,7 @@ fn encode_subscribe_body(sub_id: u64, initial_credits: u32, max_batch: u32) -> T
 fn dispatch_one(
     ctx: &mut Context,
     neg: &mut Negotiated,
-    (outgoing, budget): (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
+    (outgoing, budget): (&outbox::Sender, &Arc<ConnBudget>),
     (opcode, flags, id): (u16, u8, u64),
     body: &[u8],
 ) -> TestResult {
@@ -154,32 +154,6 @@ fn dispatch_one(
     };
     dispatch::handle(ctx, neg, (outgoing, budget), &header, body, reply);
     Ok(())
-}
-
-fn future_size<A, F: Future>(_: impl FnOnce(A) -> F) -> usize {
-    size_of::<F>()
-}
-
-type PlainArgs = (
-    TcpStream,
-    Context,
-    Option<tokio::sync::watch::Receiver<u64>>,
-);
-
-#[test]
-fn per_connection_structs_and_futures_stay_compact() {
-    let (orders, lanes, reg) = (
-        size_of::<Orders>(),
-        size_of::<Lanes>(),
-        size_of::<Registry>(),
-    );
-    assert!(orders <= 24, "Orders = {orders}");
-    assert!(lanes <= 64, "Lanes = {lanes}");
-    assert!(reg <= 48, "Registry = {reg}");
-    let plain_size = future_size(|(s, c, aw): PlainArgs| run_plain(s, c, aw));
-    // Single-task duplex future replaces the old reader (<= 1024 B) + writer
-    // (<= 512 B) pair in one task.
-    assert!(plain_size <= 1536, "connection::run_plain = {plain_size}");
 }
 
 #[test]
@@ -268,25 +242,31 @@ fn writer_lanes_keeps_lane_zero_inline_and_orders_multi_lane_replies() -> TestRe
     Ok(())
 }
 
+/// An idle connection keeps none of the writer's buffers, large or small
+/// (ADR-039); one with replies still to write keeps them all.
 #[test]
-fn writer_idle_shrink_releases_oversized_buffers_and_keeps_small_ones() {
-    let mut frames: Vec<ReplyFrame> = Vec::with_capacity(64);
-    let mut coalesce: Vec<u8> = Vec::with_capacity(8192);
-    coalesce.extend_from_slice(&[1_u8; 64]);
-    let mut written = Vec::with_capacity(64);
+fn writer_idle_shrink_gives_every_buffer_back_once_nothing_waits() {
+    for (batch, bytes) in [(64, 8192), (8, 512)] {
+        let mut frames: Vec<ReplyFrame> = Vec::with_capacity(batch);
+        let mut coalesce: Vec<u8> = Vec::with_capacity(bytes);
+        coalesce.extend_from_slice(&[1_u8; 64]);
+        let mut written = Vec::with_capacity(batch);
+        shrink_idle_writer_vecs(&mut frames, &mut coalesce, &mut written);
+        assert_eq!(
+            (frames.capacity(), coalesce.capacity(), written.capacity()),
+            (0, 0, 0)
+        );
+    }
+
+    let mut frames = Vec::with_capacity(8);
+    frames.push(ReplyFrame::empty());
+    let (mut coalesce, mut written) = (Vec::with_capacity(512), Vec::with_capacity(8));
     shrink_idle_writer_vecs(&mut frames, &mut coalesce, &mut written);
     assert_eq!(
         (frames.capacity(), coalesce.capacity(), written.capacity()),
-        (0, 0, 0)
+        (8, 512, 8),
+        "a frame still waits to be written"
     );
-
-    let (mut sf, mut sc, mut sw) = (
-        Vec::with_capacity(8),
-        Vec::with_capacity(512),
-        Vec::with_capacity(8),
-    );
-    shrink_idle_writer_vecs(&mut sf, &mut sc, &mut sw);
-    assert_eq!((sf.capacity(), sc.capacity(), sw.capacity()), (8, 512, 8));
 }
 
 fn rt() -> TestResult<tokio::runtime::Runtime> {
@@ -302,7 +282,7 @@ fn push_registry_is_lazy_until_valid_subscribe() -> TestResult {
             cancelled: Arc::new(AtomicBool::new(false)),
         });
         let (mut ctx, budget) = (make_context(svc), make_budget());
-        let (outgoing, mut rx) = unbounded_channel();
+        let (outgoing, mut rx) = outbox::channel();
         let mut neg = Negotiated::default();
 
         // Non-push, unknown credit, and invalid subscribe never allocate Registry.

@@ -186,6 +186,24 @@ needed; behind a proxy that ends TLS, list the name people open
 ([Browsers](../docs/transports/http.md#browsers)). SDKs and `curl` are
 not affected.
 
+## Connections
+
+The native port holds `FERRICSTORE_MAX_CONNECTIONS` (`--max-connections`,
+10,000) clients at once and leaves the next in the listener's queue until
+one closes. A client that asks for nothing costs the node about 2 KB of
+memory, one waiting on a claim about 4 KB, and one over TLS about 11 KB
+([ADR-039](../docs/adr/039-what-a-waiting-connection-holds.md)); the
+operating system's own memory for the socket comes on top. The HTTP port
+holds `FERRICSTORE_HTTP_MAX_CONNECTIONS` (1,024) at about 21 KB each.
+
+Every connection is an open file, and the node opens files for its data
+as well, so let it open a few hundred more than the connections it may
+hold: `ulimit -n`, `LimitNOFILE=` under systemd, `ulimits` in a compose
+file. Where nothing sets it the limit is often 1,024, under the default
+`--max-connections`. A node that reaches it keeps the connections it has,
+logs `cannot take a connection` as a warning, and takes the next as soon
+as one closes.
+
 ## Logs
 
 The node logs to standard error, where its supervisor collects it;

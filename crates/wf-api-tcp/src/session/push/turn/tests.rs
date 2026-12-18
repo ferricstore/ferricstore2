@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use tokio::sync::mpsc::unbounded_channel;
 use wf_application::authorization::{AccessService, KeyVisit, Refusal, Rule, Session, User, Users};
 use wf_application::commands::flow::{FlowCommand, FlowService, NodeService, Term};
 use wf_application::commands::queue::{
@@ -12,6 +11,7 @@ use wf_application::commands::queue::{
 };
 
 use super::super::super::budget::{ConnBudget, Node};
+use super::super::super::connection::outbox;
 use super::super::super::{Connections, InFlight};
 use super::super::Subscription;
 use super::{
@@ -77,15 +77,12 @@ fn make_subscription_with_session(
     max_batch: usize,
     credits: usize,
     runtime: tokio::runtime::Handle,
-) -> (
-    Arc<Subscription>,
-    tokio::sync::mpsc::UnboundedReceiver<super::super::super::connection::Outgoing>,
-) {
+) -> (Arc<Subscription>, outbox::Receiver) {
     let guards = Connections::default();
     let node = Node::new(&guards);
     let budget = ConnBudget::new(InFlight::default(), guards, node);
     budget.add_subscription();
-    let (outgoing, rx) = unbounded_channel();
+    let (outgoing, rx) = outbox::channel();
     let sub = Arc::new(Subscription {
         id: 7,
         base_claim: ClaimFlows {
@@ -124,10 +121,7 @@ fn make_subscription_with_session(
 fn make_subscription(
     service: Arc<dyn NodeService>,
     runtime: tokio::runtime::Handle,
-) -> (
-    Arc<Subscription>,
-    tokio::sync::mpsc::UnboundedReceiver<super::super::super::connection::Outgoing>,
-) {
+) -> (Arc<Subscription>, outbox::Receiver) {
     make_subscription_with_session(service, Session::default(), 4, 1, runtime)
 }
 

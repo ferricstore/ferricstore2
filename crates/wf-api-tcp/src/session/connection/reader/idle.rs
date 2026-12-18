@@ -1,13 +1,14 @@
 //! Idle-waiting and first-byte read helpers for [`super::FrameBuf`]:
-//! reuses a single per-connection timer and auth-watch future inside one flat
-//! `poll_fn` so active depth-1 connections avoid per-frame `Box::pin`
-//! allocations, Tokio timer wheel mutex contention, and premature
-//! buffer/budget-reserve thrashing, while keeping the connection future
-//! compact and shrinking truly idle connections after [`IDLE_SHRINK_DELAY`].
+//! reuses a single per-connection timer inside one flat `poll_fn` so active
+//! depth-1 connections avoid per-frame `Box::pin` allocations, Tokio timer
+//! wheel mutex contention, and premature buffer/budget-reserve thrashing,
+//! while keeping the connection future compact and shrinking truly idle
+//! connections after [`IDLE_SHRINK_DELAY`].
 
 use std::future::Future;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
@@ -26,23 +27,6 @@ const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(15);
 #[cfg(test)]
 const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(5);
 
-type AuthFuture = Pin<Box<dyn Future<Output = Option<watch::Receiver<u64>>> + Send>>;
-
-enum AuthWatch {
-    Polling,
-    Idle(watch::Receiver<u64>),
-    Waiting {
-        fut: AuthFuture,
-        probe: watch::Receiver<u64>,
-        waker: Option<Waker>,
-    },
-}
-
-async fn wait_auth_change(mut rx: watch::Receiver<u64>) -> Option<watch::Receiver<u64>> {
-    rx.changed().await.ok()?;
-    Some(rx)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Armed {
     None,
@@ -50,25 +34,27 @@ enum Armed {
     Idle,
 }
 
-/// Persistent per-connection idle timer and auth-watch state owned behind a
-/// single `Box` by [`super::FrameBuf`].
+/// Persistent per-connection idle timer and what the connection last saw of
+/// the users, owned behind a single `Box` by [`super::FrameBuf`].
 pub(super) struct IdleState {
     sleep: Option<Pin<Box<Sleep>>>,
     armed: Armed,
     armed_wait: Duration,
-    auth: AuthWatch,
+    /// The users' generation as last seen here; `None` when nothing tells
+    /// of a change, and a timer checks the session instead.
+    users: Option<watch::Receiver<u64>>,
     last_activity: TokioInstant,
     had_activity: bool,
     shrunk: bool,
 }
 
 impl IdleState {
-    pub(super) fn new(auth_watch: Option<watch::Receiver<u64>>) -> Self {
+    pub(super) fn new(users: Option<watch::Receiver<u64>>) -> Self {
         Self {
             sleep: None,
             armed: Armed::None,
             armed_wait: Duration::ZERO,
-            auth: auth_watch.map_or(AuthWatch::Polling, AuthWatch::Idle),
+            users,
             last_activity: TokioInstant::now(),
             had_activity: false,
             shrunk: true,
@@ -85,7 +71,7 @@ impl IdleState {
     }
 
     const fn uses_polling(&self) -> bool {
-        matches!(self.auth, AuthWatch::Polling)
+        self.users.is_none()
     }
 
     fn arm_sleep(&mut self, target: TokioInstant, mode: Armed, wait: Duration) {
@@ -114,35 +100,44 @@ impl IdleState {
         }
         true
     }
-
-    fn arm_auth_watch(&mut self) {
-        if matches!(self.auth, AuthWatch::Idle(_))
-            && let AuthWatch::Idle(rx) = std::mem::replace(&mut self.auth, AuthWatch::Polling)
-        {
-            let probe = rx.clone();
-            self.auth = AuthWatch::Waiting {
-                fut: Box::pin(wait_auth_change(rx)),
-                probe,
-                waker: None,
-            };
-        }
-    }
 }
 
 fn needs_buf_shrink(buf: &Vec<u8>, scratch: &Vec<u8>) -> bool {
-    buf.len() > IDLE_READ_BUF_BYTES
-        || buf.capacity() > IDLE_READ_BUF_BYTES
-        || (scratch.is_empty() && scratch.capacity() > 0)
+    buf.capacity() > 0 || (scratch.is_empty() && scratch.capacity() > 0)
 }
 
+/// Gives back the read buffer, which holds no unread byte while the
+/// connection waits for a request, and the emptied scratch.
 fn shrink_idle_buffers(buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
-    if buf.len() > IDLE_READ_BUF_BYTES || buf.capacity() > IDLE_READ_BUF_BYTES {
-        buf.truncate(IDLE_READ_BUF_BYTES);
-        buf.shrink_to(IDLE_READ_BUF_BYTES);
-    }
+    *buf = Vec::new();
     if scratch.is_empty() && scratch.capacity() > 0 {
         scratch.shrink_to(0);
     }
+}
+
+/// Reads a request's first bytes for a connection that holds no read
+/// buffer, and gives it one with the bytes in it. The bytes are read onto
+/// the stack, so a connection that only waits costs no buffer.
+fn poll_first_read<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cx: &mut Context<'_>,
+) -> Poll<usize> {
+    let mut first = [MaybeUninit::<u8>::uninit(); IDLE_READ_BUF_BYTES];
+    let mut read_buf = ReadBuf::uninit(&mut first);
+    let Poll::Ready(read) = Pin::new(reader).poll_read(cx, &mut read_buf) else {
+        return Poll::Pending;
+    };
+    let filled = read_buf.filled();
+    if read.is_err() || filled.is_empty() {
+        return Poll::Ready(0);
+    }
+    let mut fresh = vec![0_u8; IDLE_READ_BUF_BYTES];
+    if let Some(start) = fresh.get_mut(..filled.len()) {
+        start.copy_from_slice(filled);
+    }
+    *buf = fresh;
+    Poll::Ready(filled.len())
 }
 
 /// Releases temporarily grown read/scratch buffers and cached node budget
@@ -152,36 +147,22 @@ pub(super) fn prepare_idle(buf: &mut Vec<u8>, scratch: &mut Vec<u8>, budget: &Co
     budget.release_idle_reserves();
 }
 
-enum AuthPoll {
-    Pending,
-    Revoked,
-    Rearm,
-}
-
-fn poll_auth(
-    state: &mut IdleState,
-    cx: &mut Context<'_>,
-    holds: &mut impl FnMut() -> bool,
-) -> AuthPoll {
-    state.arm_auth_watch();
-    let AuthWatch::Waiting { fut, probe, waker } = &mut state.auth else {
-        return AuthPoll::Pending;
+/// Whether the users changed since the connection last looked and its
+/// session no longer holds. Looking costs one atomic load while they stand
+/// as last seen. The connection's task is woken to look when they change
+/// (`Watchers`), where a future of its own cost every connection a fifth
+/// of a kilobyte (ADR-039).
+fn session_ended(state: &mut IdleState, holds: &mut impl FnMut() -> bool) -> bool {
+    let Some(users) = state.users.as_mut() else {
+        return false;
     };
-    if waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()))
-        && matches!(probe.has_changed(), Ok(false))
-    {
-        return AuthPoll::Pending;
+    match users.has_changed() {
+        Ok(false) => return false,
+        Ok(true) => users.mark_unchanged(),
+        // Nothing tells of a change any more: the timer checks from now on.
+        Err(_) => state.users = None,
     }
-    let Poll::Ready(next_rx) = fut.as_mut().poll(cx) else {
-        *waker = Some(cx.waker().clone());
-        return AuthPoll::Pending;
-    };
-    state.auth = next_rx.map_or(AuthWatch::Polling, AuthWatch::Idle);
-    if holds() {
-        AuthPoll::Rearm
-    } else {
-        AuthPoll::Revoked
-    }
+    !holds()
 }
 
 fn next_deadline(
@@ -288,7 +269,7 @@ pub(super) fn idle_waits(idle: Duration) -> (Duration, Duration) {
 }
 
 /// Polls once for the first byte of the next frame, handling `budget.is_closing()`,
-/// `auth_watch`, deferred idle shrinking, and idle timeout without boxing.
+/// a change of the users, deferred idle shrinking, and idle timeout without boxing.
 pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
     reader: &mut R,
     (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
@@ -302,17 +283,22 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
     cx: &mut Context<'_>,
 ) -> Poll<Option<usize>> {
     loop {
-        let mut read_buf = ReadBuf::new(buf.as_mut_slice());
-        if let Poll::Ready(res) = Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-            return Poll::Ready(Some(res.map_or(0, |()| read_buf.filled().len())));
+        let read = if buf.is_empty() {
+            poll_first_read(reader, buf, cx)
+        } else {
+            let mut read_buf = ReadBuf::new(buf.as_mut_slice());
+            Pin::new(&mut *reader)
+                .poll_read(cx, &mut read_buf)
+                .map(|read| read.map_or(0, |()| read_buf.filled().len()))
+        };
+        if let Poll::Ready(got) = read {
+            return Poll::Ready(Some(got));
         }
         if budget.is_closing() {
             return Poll::Ready(None);
         }
-        match poll_auth(state, cx, holds) {
-            AuthPoll::Pending => {}
-            AuthPoll::Revoked => return Poll::Ready(Some(0)),
-            AuthPoll::Rearm => continue,
+        if session_ended(state, holds) {
+            return Poll::Ready(Some(0));
         }
         if let Some(poll) = poll_timer_step(
             (buf, scratch),

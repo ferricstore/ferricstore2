@@ -23,6 +23,8 @@ mod push;
 mod stop;
 mod tls;
 mod translate;
+mod untaken;
+mod watchers;
 
 #[cfg(test)]
 mod auth_watch_tests;
@@ -35,7 +37,7 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{frame, response};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::Cancellation;
 
@@ -174,11 +176,16 @@ const AUTH_POLL: Duration = Duration::from_millis(200);
 
 /// Spawns one shared watcher task for the entire server when the service
 /// exposes a monotonic auth generation counter; exits cleanly once all
-/// receivers (`Shared` and open connections) are dropped.
-fn spawn_auth_watcher(service: &Arc<dyn NodeService>) -> Option<watch::Receiver<u64>> {
+/// receivers (`Shared` and open connections) are dropped. At a change it
+/// wakes every connection, which then looks at the users (ADR-039).
+fn spawn_auth_watcher(
+    service: &Arc<dyn NodeService>,
+    watchers: &Arc<watchers::Watchers>,
+) -> Option<watch::Receiver<u64>> {
     let initial = service.auth_generation()?;
     let (tx, rx) = watch::channel(initial);
     let weak = Arc::downgrade(service);
+    let watchers = Arc::clone(watchers);
     tokio::spawn(async move {
         let mut last = initial;
         let mut closed = Box::pin(tx.closed());
@@ -197,6 +204,8 @@ fn spawn_auth_watcher(service: &Arc<dyn NodeService>) -> Option<watch::Receiver<
             {
                 last = current;
                 tx.send_replace(current);
+                // Each connection looks at the users when its task wakes.
+                watchers.wake();
             }
         }
     });
@@ -214,11 +223,15 @@ struct Shared {
     limiter: Arc<auth::Limiter>,
     stop: stop::Stop,
     auth_watch: Option<watch::Receiver<u64>>,
+    /// Every connection's task, woken when the server tells clients to go
+    /// or the users change (ADR-039).
+    watchers: Arc<watchers::Watchers>,
 }
 
 impl Shared {
     fn new(service: Arc<dyn NodeService>, info: Arc<ServerInfo>, stop: stop::Stop) -> Arc<Self> {
-        let auth_watch = spawn_auth_watcher(&service);
+        let watchers = Arc::default();
+        let auth_watch = spawn_auth_watcher(&service, &watchers);
         Arc::new(Self {
             slots: Arc::new(Semaphore::new(
                 usize::try_from(info.connections.max.max(1)).unwrap_or(1),
@@ -232,10 +245,11 @@ impl Shared {
             info,
             stop,
             auth_watch,
+            watchers,
         })
     }
 
-    fn context(&self, peer: std::net::IpAddr) -> dispatch::Context {
+    fn context(&self, peer: std::net::IpAddr, place: OwnedSemaphorePermit) -> dispatch::Context {
         let client_id = self
             .clients
             .fetch_add(1, Ordering::Relaxed)
@@ -251,13 +265,15 @@ impl Shared {
             limiter: Arc::clone(&self.limiter),
             stop: self.stop.clone(),
             subscriptions: None,
+            watching: watchers::Watching::new(Arc::clone(&self.watchers)),
+            _place: Some(place),
         }
     }
 }
 
 /// Accepts connections on the plain `listener` and, with `tls`, on its TLS
 /// listener, sharing one connection limit and the node's byte limits
-/// (ADR-028), until the plain listener fails.
+/// (ADR-028), for as long as its task runs.
 pub async fn serve_listeners(
     listener: TcpListener,
     tls: Option<(TcpListener, Arc<Tls>)>,
@@ -271,16 +287,17 @@ pub async fn serve_listeners(
     accept(listener, None, shared).await;
 }
 
-/// Accepts connections on `listener` until it fails; each connection runs
+/// Accepts connections on `listener` for as long as its task runs; each connection runs
 /// as its own task on the current Tokio runtime.
 pub async fn serve(listener: TcpListener, service: Arc<dyn NodeService>, info: Arc<ServerInfo>) {
     serve_listeners(listener, None, service, info).await;
 }
 
-/// Takes `listener`'s connections, through `tls` when given, until it
-/// fails or the server stops taking them, and then closes it.
+/// Takes `listener`'s connections, through `tls` when given, until the
+/// server stops taking them, and then closes it.
 async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared>) {
     let mut closing = Box::pin(shared.stop.clone().closing());
+    let mut untaken = untaken::Untaken::default();
     loop {
         // At the limit the listener waits for a connection to close before
         // it takes the next (audit gap G67).
@@ -288,9 +305,19 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         let Some(Ok(slot)) = stop::until(slots.acquire_owned(), closing.as_mut()).await else {
             return;
         };
-        let Some(Ok((stream, peer))) = stop::until(listener.accept(), closing.as_mut()).await
-        else {
+        let Some(taken) = stop::until(listener.accept(), closing.as_mut()).await else {
             return;
+        };
+        let (stream, peer) = match taken {
+            Ok(taken) => taken,
+            Err(error) => {
+                // Out of open files, say: the listener stays, and takes
+                // the next client once the node can (ADR-039).
+                if untaken.wait(&error, closing.as_mut()).await {
+                    continue;
+                }
+                return;
+            }
         };
         // Small request and reply frames should leave at once.
         if stream.set_nodelay(true).is_err() {
@@ -299,49 +326,47 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         // Subscribe before capturing the connection's session so any auth
         // generation bump after `session()` is guaranteed to wake this watcher.
         let auth_watch = shared.auth_watch.clone();
-        let context = shared.context(peer.ip());
+        // The context keeps the connection's slot until the connection
+        // ends, so its task holds the connection and nothing else
+        // (ADR-039).
+        let context = shared.context(peer.ip(), slot);
         // Spawn plain, TLS-refused, and TLS tasks separately so plain TCP
         // futures never pay for `TlsStream` / `TlsConn` state inside a
         // combined enum future.
         if let Some(tls) = tls.clone() {
-            tokio::spawn(async move {
-                secured(stream, &tls, context, auth_watch).await;
-                drop(slot);
-            });
+            tokio::spawn(secured(stream, tls, context, auth_watch));
         } else if context.info.clients.require_tls {
-            tokio::spawn(async move {
-                refuse_plaintext(stream).await;
-                drop(slot);
-            });
+            tokio::spawn(refuse_plaintext(stream, context));
         } else {
-            tokio::spawn(async move {
-                connection::run_plain(stream, context, auth_watch).await;
-                drop(slot);
-            });
+            tokio::spawn(connection::run_plain(stream, context, auth_watch));
         }
     }
 }
 
-/// Runs a connection after its TLS handshake, which must end within the
-/// frame deadline.
+/// Starts a connection after its TLS handshake, which must end within the
+/// frame deadline. The connection then runs as a task of its own, which
+/// holds nothing of the handshake (ADR-039).
 async fn secured(
     stream: TcpStream,
-    tls: &Tls,
+    tls: Arc<Tls>,
     context: dispatch::Context,
     auth_watch: Option<watch::Receiver<u64>>,
 ) {
     let deadline = context.info.connections.frame_timeout;
     let peer = context.peer;
     match tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
-        Ok(Ok(stream)) => connection::run_tls(stream, context, auth_watch).await,
+        Ok(Ok(stream)) => {
+            tokio::spawn(connection::run_tls(stream, context, auth_watch));
+        }
         Ok(Err(error)) => tracing::debug!("TLS handshake with {peer} failed: {error}"),
         Err(_) => tracing::debug!("TLS handshake with {peer} timed out"),
     }
 }
 
 /// Tells a plaintext client TLS is required, as Elixir does (an error on
-/// lane 0, opcode 0 and request 0), and closes its connection.
-async fn refuse_plaintext(mut stream: TcpStream) {
+/// lane 0, opcode 0 and request 0), and closes its connection, whose slot
+/// `held` keeps until then.
+async fn refuse_plaintext(mut stream: TcpStream, held: dispatch::Context) {
     if let Ok(peer) = stream.peer_addr() {
         tracing::debug!("plaintext client {} refused: TLS is required", peer.ip());
     }
@@ -349,6 +374,7 @@ async fn refuse_plaintext(mut stream: TcpStream) {
         // The connection closes either way.
         let _sent = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;
     }
+    drop(held);
 }
 
 /// The frame a connection refused before its first request gets: an error

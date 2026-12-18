@@ -15,7 +15,8 @@ use super::super::super::budget::ConnBudget;
 use super::super::BODY_CHUNK;
 use super::idle;
 
-/// Idle/initial user-space read buffer size (512 B).
+/// The read buffer a connection gets with the first bytes of a request
+/// (512 B). While it waits for one it holds none (ADR-039).
 pub(super) const IDLE_READ_BUF_BYTES: usize = 512;
 /// First active growth target once a read fills the idle buffer (4 KiB).
 pub(super) const ACTIVE_READ_BUF_BYTES: usize = 4 * 1024;
@@ -52,7 +53,7 @@ pub(in super::super) struct FrameBuf {
 impl FrameBuf {
     pub(in super::super) fn new(auth_watch: Option<watch::Receiver<u64>>) -> Self {
         Self {
-            buf: vec![0_u8; IDLE_READ_BUF_BYTES],
+            buf: Vec::new(),
             pos: 0,
             end: 0,
             scratch: Vec::new(),

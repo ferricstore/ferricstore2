@@ -3,13 +3,13 @@
 use std::ops::RangeFrom;
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedSender;
 use wf_application::commands::queue::ServiceError;
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, FLAG_NO_REPLY, HEADER_LEN, Header};
 use crate::response::{self, ReplyTooLong};
 
 use super::super::budget::{ConnBudget, Held, Permits};
+use super::outbox;
 
 #[cfg(test)]
 mod tests;
@@ -94,7 +94,7 @@ impl Outgoing {
 #[cfg(test)]
 impl ReplyTo {
     pub(in super::super) const fn for_test(
-        outgoing: UnboundedSender<Outgoing>,
+        outgoing: outbox::Sender,
         header: Header,
         order: u64,
         permits: Permits,
@@ -113,7 +113,7 @@ impl ReplyTo {
 /// and outbound budget (ADR-017). Returns `false` if the connection is closed
 /// or the outbound budget rejected the frame.
 pub(in super::super) fn send_push_frame(
-    outgoing: &UnboundedSender<Outgoing>,
+    outgoing: &outbox::Sender,
     budget: &Arc<ConnBudget>,
     opcode: u16,
     body_cap: usize,
@@ -159,7 +159,7 @@ pub(in super::super) fn send_push_frame(
 
 /// Where one request's reply goes.
 pub(in super::super) struct ReplyTo {
-    pub(super) outgoing: UnboundedSender<Outgoing>,
+    pub(super) outgoing: outbox::Sender,
     pub(super) header: Header,
     pub(super) order: u64,
     pub(super) permits: Permits,

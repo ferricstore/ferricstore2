@@ -1,13 +1,16 @@
 //! Plain-TCP single-task duplex (`run_stream` / `run_plain`) tests: vectored
 //! multi-frame bursts, `NO_REPLY` permit release, and half-close reply drain.
 
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncWriteExt, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 use crate::frame::{FLAG_NO_REPLY, Opcode};
 
-use super::super::super::super::{Connections, InFlight};
+use super::super::super::super::auth::PROTECTED;
+use super::super::super::super::{Connections, InFlight, refusal};
 use super::super::run_stream;
 use super::{TestResult, make_context, ping_frame, read_reply};
 
@@ -83,6 +86,37 @@ fn plain_duplex_releases_no_reply_permits_and_tracks_is_closing() -> TestResult 
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .map_err(|_| "plain duplex did not exit")??;
+        Ok(())
+    })
+}
+
+/// A client protected mode turns away is told why in one frame, as Elixir
+/// tells it, and its connection ends.
+#[test]
+fn a_client_protected_mode_turns_away_is_told_and_its_connection_ends() -> TestResult {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let (mut client, server_io) = duplex(8 * 1024);
+        let mut context = make_context(InFlight::default(), Connections::default());
+        // A client on another host, while no user has a password.
+        context.peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        Arc::get_mut(&mut context.info)
+            .ok_or("the context shares its server's settings")?
+            .clients
+            .protected_mode = true;
+        let server = tokio::spawn(run_stream(server_io, context, None));
+        // A request sent meanwhile is never answered.
+        client.write_all(&ping_frame(1, b"anyone?")?).await?;
+        let mut told = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut told))
+            .await
+            .map_err(|_| "the refused connection stayed open")??;
+        assert_eq!(told, refusal(PROTECTED).ok_or("no refusal frame")?);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .map_err(|_| "the refused connection's task did not end")??;
         Ok(())
     })
 }

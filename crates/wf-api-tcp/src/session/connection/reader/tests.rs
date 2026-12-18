@@ -1,7 +1,6 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWriteExt, duplex};
 use tokio::sync::watch;
@@ -9,10 +8,13 @@ use tokio::sync::watch;
 use crate::frame::{HEADER_LEN, Header};
 
 use super::super::super::budget::{ConnBudget, Node};
+use super::super::super::watchers::{Watchers, Watching};
 use super::super::super::{Connections, InFlight};
 use super::{
     ACTIVE_READ_BUF_BYTES, BodyRef, FillNow, FrameBuf, IDLE_READ_BUF_BYTES, MAX_READ_BUF_BYTES,
 };
+
+mod users;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -46,13 +48,25 @@ fn encode_request_frame(request_id: u64, body: &[u8]) -> TestResult<Vec<u8>> {
 struct BufDriver<R> {
     reader: R,
     state: FrameBuf,
+    /// The task's place among its server's watchers, as a connection has.
+    watching: Watching,
 }
 
 impl<R: AsyncRead + Unpin> BufDriver<R> {
     fn new(reader: R, auth_watch: Option<watch::Receiver<u64>>) -> Self {
+        Self::watched(reader, auth_watch, &Arc::default())
+    }
+
+    /// A reader whose task `watchers` wakes when the users change.
+    fn watched(
+        reader: R,
+        auth_watch: Option<watch::Receiver<u64>>,
+        watchers: &Arc<Watchers>,
+    ) -> Self {
         Self {
             reader,
             state: FrameBuf::new(auth_watch),
+            watching: Watching::new(Arc::clone(watchers)),
         }
     }
 
@@ -67,6 +81,7 @@ impl<R: AsyncRead + Unpin> BufDriver<R> {
             let mut last = self.state.last_activity();
             let mut noop = || {};
             let read = std::future::poll_fn(|cx| {
+                self.watching.keep(cx.waker());
                 self.state.poll_idle_read(
                     &mut self.reader,
                     (idle_wait, shrink_wait, budget, false),
@@ -144,15 +159,76 @@ async fn read_one_frame<R: AsyncRead + Unpin>(
     Ok((header.request_id, payload, is_scratch))
 }
 
+/// A connection that waits for its next request holds no read buffer
+/// (ADR-039): none before its first byte, and none again once it has been
+/// quiet for the shrink delay.
 #[test]
-fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -> TestResult {
+fn a_reader_waiting_for_a_request_holds_no_buffer() -> TestResult {
+    rt(true)?.block_on(async {
+        let (mut client, server) = duplex(4096);
+        let budget = make_budget();
+        let mut frames = BufDriver::new(server, None);
+        assert_eq!(frames.state.buf.capacity(), 0, "set aside before a byte");
+
+        client
+            .write_all(&encode_request_frame(1, b"first")?)
+            .await?;
+        let (id, body, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
+        assert_eq!((id, body.as_slice()), (1, &b"first"[..]));
+        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
+
+        // Quiet past the shrink delay, it gives the buffer back.
+        let waited = tokio::time::timeout(
+            Duration::from_millis(50),
+            frames.read_header(Duration::from_secs(60), &budget, &mut || true),
+        )
+        .await;
+        assert!(waited.is_err(), "nothing was sent");
+        assert_eq!(frames.state.buf.capacity(), 0, "kept while idle");
+
+        // The next request is read as any other.
+        client
+            .write_all(&encode_request_frame(2, b"second")?)
+            .await?;
+        let (id, body, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
+        assert_eq!((id, body.as_slice()), (2, &b"second"[..]));
+        Ok(())
+    })
+}
+
+/// A first read that brings more than the header is kept whole.
+#[test]
+fn a_reader_keeps_every_byte_its_first_read_brought() -> TestResult {
+    rt(true)?.block_on(async {
+        let (mut client, server) = duplex(64 * 1024);
+        let budget = make_budget();
+        let mut frames = BufDriver::new(server, None);
+        // Three requests in one write: more than the 512 bytes a first
+        // read takes, so the rest follows through the grown buffer.
+        let bodies = [vec![b'a'; 300], vec![b'b'; 300], vec![b'c'; 300]];
+        let mut burst = Vec::new();
+        for (id, body) in (1_u64..).zip(&bodies) {
+            burst.extend_from_slice(&encode_request_frame(id, body)?);
+        }
+        client.write_all(&burst).await?;
+        for (id, body) in (1_u64..).zip(&bodies) {
+            let (got_id, got_body, _) =
+                read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
+            assert_eq!(got_id, id);
+            assert_eq!(&got_body, body);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn frame_reader_grows_from_512b_through_4k_to_64k_and_shrinks_when_idle() -> TestResult {
     rt(true)?.block_on(async {
         let (mut client, server) = duplex(256 * 1024);
         let budget = make_budget();
         let mut frames = BufDriver::new(server, None);
         assert_eq!(IDLE_READ_BUF_BYTES, 512);
-        assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
-        assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
+        assert_eq!(frames.state.buf.capacity(), 0);
 
         // A small compact frame (e.g. PUSH.CREDIT / PING) stays at 512 B with zero realloc.
         let small = vec![b'c'; 32];
@@ -197,7 +273,8 @@ fn frame_reader_starts_at_512b_grows_through_4k_to_64k_and_shrinks_when_idle() -
         assert_eq!(max_seen, MAX_READ_BUF_BYTES);
         assert_eq!(frames.state.buf.len(), MAX_READ_BUF_BYTES);
 
-        // Parking idle past IDLE_SHRINK_DELAY releases the grown buffer back to 512 B.
+        // Parking idle past IDLE_SHRINK_DELAY releases the grown buffer; the
+        // next request starts from 512 B again.
         let trailing = encode_request_frame(203, b"small")?;
         let writer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -256,81 +333,6 @@ fn frame_reader_grows_for_medium_body_and_uses_scratch_for_large_body() -> TestR
         assert_eq!(frames.state.buf.len(), IDLE_READ_BUF_BYTES);
         assert_eq!(frames.state.buf.capacity(), IDLE_READ_BUF_BYTES);
         assert_eq!(frames.state.scratch.capacity(), 0);
-        Ok(())
-    })
-}
-
-#[test]
-fn auth_watch_closes_idle_reader_immediately_without_1s_polling() -> TestResult {
-    rt(false)?.block_on(async {
-        let (_client, server) = duplex(4096);
-        let budget = make_budget();
-        let (tx, rx) = watch::channel(0_u64);
-        let mut frames = BufDriver::new(server, Some(rx));
-        let holds = Arc::new(AtomicBool::new(true));
-        let revoke = Arc::clone(&holds);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            revoke.store(false, Ordering::Release);
-            tx.send_replace(1);
-        });
-        let started = Instant::now();
-        let header = frames
-            .read_header(Duration::from_secs(60), &budget, &mut || {
-                holds.load(Ordering::Acquire)
-            })
-            .await;
-        let elapsed = started.elapsed();
-        assert!(header.is_none());
-        assert!(
-            elapsed < Duration::from_millis(400),
-            "expected immediate watch wake, took {elapsed:?}"
-        );
-        Ok(())
-    })
-}
-
-#[test]
-fn auth_watch_spares_valid_session_and_honors_idle_and_active_subscriptions() -> TestResult {
-    rt(false)?.block_on(async {
-        // Unrelated auth change while valid does not close; idle timeout still fires.
-        let (_client, server) = duplex(4096);
-        let budget = make_budget();
-        let (tx, rx) = watch::channel(0_u64);
-        let mut frames = BufDriver::new(server, Some(rx));
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            tx.send_replace(1);
-        });
-        let started = Instant::now();
-        let header = frames
-            .read_header(Duration::from_millis(90), &budget, &mut || true)
-            .await;
-        assert!(header.is_none());
-        assert!(started.elapsed() >= Duration::from_millis(75));
-
-        // Active subscription spares idle timeout until revoked via auth watch.
-        let (_client2, server2) = duplex(4096);
-        let active_budget = make_budget();
-        active_budget.add_subscription();
-        let (tx2, rx2) = watch::channel(0_u64);
-        let mut frames2 = BufDriver::new(server2, Some(rx2));
-        let holds = Arc::new(AtomicBool::new(true));
-        let revoke = Arc::clone(&holds);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            revoke.store(false, Ordering::Release);
-            tx2.send_replace(1);
-        });
-        let started = Instant::now();
-        let header = frames2
-            .read_header(Duration::from_millis(40), &active_budget, &mut || {
-                holds.load(Ordering::Acquire)
-            })
-            .await;
-        assert!(header.is_none());
-        assert!(started.elapsed() >= Duration::from_millis(100));
-        active_budget.remove_subscription();
         Ok(())
     })
 }

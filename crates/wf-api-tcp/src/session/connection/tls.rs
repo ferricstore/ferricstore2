@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::{Instant as TokioInstant, Sleep};
 use tokio_rustls::server::TlsStream;
@@ -24,8 +23,9 @@ use crate::frame::Header;
 use super::super::budget::{ConnBudget, Permits};
 use super::super::dispatch::{Context, Negotiated};
 use super::coalesce::try_dispatch_coalesced;
+use super::outbox;
 use super::reader::{BodyRef, FrameBuf};
-use super::{FrameAction, Orders, Outgoing, ReplyTo, dispatch_frame, wait_closed};
+use super::{FrameAction, Orders, ReplyTo, dispatch_frame};
 
 mod out;
 mod read;
@@ -34,13 +34,6 @@ mod tests;
 
 use out::{OutResult, TlsOut};
 use read::{ReadOutcome, ReadStage};
-
-type ClosedFut = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-struct ClosedWait {
-    fut: ClosedFut,
-    waker: Option<Waker>,
-}
 
 /// Stream capabilities distinguishing plain TCP (vectored writes, no internal
 /// write queue) from TLS (`rustls` `wants_write`, coalesced single write).
@@ -78,17 +71,24 @@ impl DuplexStream for tokio::io::DuplexStream {
 /// into one `write_vectored` call or TLS record without starving backpressure.
 const MAX_BURST_DISPATCH: usize = 32;
 
+/// An `AUTH` frame's credentials and where its answer goes.
+type Asked = (Result<(Vec<u8>, Vec<u8>), ServiceError>, ReplyTo);
+
 enum Step {
     Exit,
-    Auth(Result<(Vec<u8>, Vec<u8>), ServiceError>, ReplyTo),
+    /// Boxed, so a connection's task keeps no room for a sign-in while
+    /// none is under way.
+    Auth(Box<Asked>),
 }
 
-struct DuplexConn<S> {
+pub(super) struct DuplexConn<S> {
     stream: S,
     context: Context,
     budget: Arc<ConnBudget>,
-    outgoing: Option<UnboundedSender<Outgoing>>,
-    closed: Box<ClosedWait>,
+    outgoing: Option<outbox::Sender>,
+    /// The waker woken once the connection is set closing, and when its
+    /// server tells clients to go or the users change.
+    close_waker: Option<Waker>,
     frames: FrameBuf,
     orders: Orders,
     negotiated: Negotiated,
@@ -103,16 +103,12 @@ struct DuplexConn<S> {
 
 impl<S: DuplexStream> DuplexConn<S> {
     fn new(stream: S, context: Context, auth_watch: Option<watch::Receiver<u64>>) -> Self {
-        let (outgoing, replies) = unbounded_channel();
+        let (outgoing, replies) = outbox::channel();
         let budget = ConnBudget::new(
             context.info.in_flight,
             context.info.connections,
             Arc::clone(&context.node),
         );
-        let closed = Box::new(ClosedWait {
-            fut: Box::pin(wait_closed(budget.closing())),
-            waker: None,
-        });
         let idle_waits = FrameBuf::idle_waits(context.info.connections.idle_timeout);
         let frame_timeout = context.info.connections.frame_timeout;
         let out = TlsOut::new(
@@ -127,7 +123,7 @@ impl<S: DuplexStream> DuplexConn<S> {
             context,
             budget,
             outgoing: Some(outgoing),
-            closed,
+            close_waker: None,
             frames,
             orders: Orders::default(),
             negotiated: Negotiated::default(),
@@ -219,18 +215,24 @@ impl<S: DuplexStream> DuplexConn<S> {
             return true;
         }
         if self
-            .closed
-            .waker
+            .close_waker
             .as_ref()
             .is_some_and(|w| w.will_wake(cx.waker()))
         {
             return false;
         }
-        if self.closed.fut.as_mut().poll(cx).is_ready() {
-            return true;
+        self.close_waker = Some(cx.waker().clone());
+        self.context.watching.keep(cx.waker());
+        self.budget.watch_close(cx.waker())
+    }
+
+    /// Turns the client away: `text` is the one frame it gets, as Elixir
+    /// sends it, before its connection ends.
+    fn refuse(&mut self, text: &str) {
+        if let Some(frame) = super::super::refusal(text) {
+            self.out.push(frame);
         }
-        self.closed.waker = Some(cx.waker().clone());
-        false
+        self.enter_eof();
     }
 
     fn poll_buffered_burst(&mut self, cx: &mut TaskContext<'_>) -> Option<Step> {
@@ -246,7 +248,7 @@ impl<S: DuplexStream> DuplexConn<S> {
                 ReadOutcome::Progress => dispatched = dispatched.saturating_add(1),
                 ReadOutcome::Exit => return Some(Step::Exit),
                 ReadOutcome::Auth(credentials, reply) => {
-                    return Some(Step::Auth(credentials, reply));
+                    return Some(Step::Auth(Box::new((credentials, reply))));
                 }
                 ReadOutcome::Pending => break,
             }
@@ -260,7 +262,7 @@ impl<S: DuplexStream> DuplexConn<S> {
             ReadOutcome::Progress => self.poll_buffered_burst(cx).map(Poll::Ready),
             ReadOutcome::Exit => Some(Poll::Ready(Step::Exit)),
             ReadOutcome::Auth(credentials, reply) => {
-                Some(Poll::Ready(Step::Auth(credentials, reply)))
+                Some(Poll::Ready(Step::Auth(Box::new((credentials, reply)))))
             }
             ReadOutcome::Pending if !had_wants_write && self.stream.wants_write() => None,
             ReadOutcome::Pending => Some(Poll::Pending),
@@ -317,38 +319,23 @@ impl<S: DuplexStream> DuplexConn<S> {
     }
 }
 
-/// Runs any [`DuplexStream`] connection in one duplex task without splitting.
-pub(super) async fn run_stream<S: DuplexStream>(
-    mut stream: S,
-    context: Context,
-    auth_watch: Option<watch::Receiver<u64>>,
-) {
-    let auth_required = context.session.auth_pending();
-    let protected = context.info.clients.protected_mode;
-    if super::super::auth::protected_refuses(protected, context.peer, auth_required) {
-        tracing::debug!("client {} refused: protected mode", context.peer);
-        if let Some(out) = super::super::refusal(super::super::auth::PROTECTED) {
-            let _sent = async {
-                stream.write_all(&out).await?;
-                stream.flush().await
-            }
-            .await;
-        }
-        return;
-    }
-    let mut conn = DuplexConn::new(stream, context, auth_watch);
+/// Drives a connection to its end. An `async fn` keeps each argument
+/// twice, so the connection comes boxed: a connection that waits for a
+/// request is then held once, with a task of a few words to drive it
+/// (ADR-039). A sign-in under way is boxed too.
+async fn drive<S: DuplexStream>(mut conn: Box<DuplexConn<S>>) {
     loop {
         match std::future::poll_fn(|cx| conn.poll_step(cx)).await {
             Step::Exit => break,
-            Step::Auth(credentials, reply) => {
+            Step::Auth(asked) => {
                 if !std::future::poll_fn(|cx| conn.poll_flush_pending(cx)).await {
                     break;
                 }
-                Box::pin(super::super::auth::authenticate(
-                    &mut conn.context,
-                    credentials,
-                    reply,
-                ))
+                let context = &mut conn.context;
+                Box::pin(async move {
+                    let (credentials, reply) = *asked;
+                    super::super::auth::authenticate(context, credentials, reply).await;
+                })
                 .await;
             }
         }
@@ -356,22 +343,44 @@ pub(super) async fn run_stream<S: DuplexStream>(
     conn.enter_eof();
 }
 
+/// Runs any [`DuplexStream`] connection in one duplex task without
+/// splitting. The connection is made here, by the caller, and the future
+/// only drives it.
+pub(super) fn run_stream<S: DuplexStream>(
+    stream: S,
+    context: Context,
+    auth_watch: Option<watch::Receiver<u64>>,
+) -> impl Future<Output = ()> + Send + 'static {
+    let auth_required = context.session.auth_pending();
+    let protected = context.info.clients.protected_mode;
+    let refused = super::super::auth::protected_refuses(protected, context.peer, auth_required);
+    if refused {
+        tracing::debug!("client {} refused: protected mode", context.peer);
+    }
+    let mut conn = Box::new(DuplexConn::new(stream, context, auth_watch));
+    if refused {
+        conn.refuse(super::super::auth::PROTECTED);
+    }
+    drive(conn)
+}
+
 /// Runs a plain TCP connection in one duplex task without `into_split`.
-pub(in super::super) async fn run_plain(
+pub(in super::super) fn run_plain(
     stream: TcpStream,
     context: Context,
     auth_watch: Option<watch::Receiver<u64>>,
-) {
-    run_stream(stream, context, auth_watch).await;
+) -> impl Future<Output = ()> + Send + 'static {
+    run_stream(stream, context, auth_watch)
 }
 
 /// Runs a TLS connection in one duplex task without `tokio::io::split`.
-pub(in super::super) async fn run_tls<S>(
+pub(in super::super) fn run_tls<S>(
     stream: TlsStream<S>,
     context: Context,
     auth_watch: Option<watch::Receiver<u64>>,
-) where
+) -> impl Future<Output = ()> + Send + 'static
+where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    run_stream(stream, context, auth_watch).await;
+    run_stream(stream, context, auth_watch)
 }

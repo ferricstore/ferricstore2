@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -118,45 +119,74 @@ fn encode_auth_frame() -> TestResult<Vec<u8>> {
     Ok(frame)
 }
 
-#[test]
-fn shared_auth_watcher_closes_idle_tcp_connection_fast_and_drains_cleanly() -> TestResult {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+/// The `GOAWAY` opcode.
+const GOAWAY: u16 = 0x000A;
+
+fn runtime() -> TestResult<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_io()
         .enable_time()
-        .build()?;
-    runtime.block_on(async {
+        .build()?)
+}
+
+/// A server over `service` on a loopback port. Its users are watched and
+/// its idle timeout is long, so nothing but the server itself wakes a
+/// connection that waits for a request.
+async fn started(service: &Arc<WatchedAuthService>) -> TestResult<(Server, SocketAddr)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let info = Arc::new(ServerInfo {
+        node: "watch-test".into(),
+        host: "127.0.0.1".into(),
+        port: addr.port(),
+        shard_count: 1,
+        client_clock: false,
+        in_flight: InFlight::default(),
+        members: BTreeMap::new(),
+        connections: Connections {
+            idle_timeout: Duration::from_secs(60),
+            ..Connections::default()
+        },
+        health: false,
+        tls_port: None,
+        clients: ClientRules::default(),
+    });
+    let server = Server::start(listener, None, Arc::clone(service) as Arc<_>, info);
+    Ok((server, addr))
+}
+
+/// Reads one frame: its opcode and its body.
+async fn read_frame(stream: &mut TcpStream) -> TestResult<(u16, Vec<u8>)> {
+    let mut hdr = [0_u8; 24];
+    stream.read_exact(&mut hdr).await?;
+    let opcode = u16::from_be_bytes(hdr.get(10..12).ok_or("short header")?.try_into()?);
+    let body_len = usize::try_from(u32::from_be_bytes(
+        hdr.get(20..24).ok_or("short header")?.try_into()?,
+    ))?;
+    let mut body = vec![0_u8; body_len];
+    stream.read_exact(&mut body).await?;
+    Ok((opcode, body))
+}
+
+/// A connection signed in as alice.
+async fn signed_in(addr: SocketAddr) -> TestResult<TcpStream> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(&encode_auth_frame()?).await?;
+    let (_, reply_body) = read_frame(&mut stream).await?;
+    // Status 0 (OK) is the first two bytes of reply body.
+    if reply_body.get(..2) != Some([0_u8, 0_u8].as_slice()) {
+        return Err("alice was not signed in".into());
+    }
+    Ok(stream)
+}
+
+#[test]
+fn shared_auth_watcher_closes_idle_tcp_connection_fast_and_drains_cleanly() -> TestResult {
+    runtime()?.block_on(async {
         let service = WatchedAuthService::new()?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let info = Arc::new(ServerInfo {
-            node: "watch-test".into(),
-            host: "127.0.0.1".into(),
-            port: addr.port(),
-            shard_count: 1,
-            client_clock: false,
-            in_flight: InFlight::default(),
-            members: BTreeMap::new(),
-            connections: Connections {
-                idle_timeout: Duration::from_secs(60),
-                ..Connections::default()
-            },
-            health: false,
-            tls_port: None,
-            clients: ClientRules::default(),
-        });
-        let server = Server::start(listener, None, Arc::clone(&service) as Arc<_>, info);
-        let mut stream = TcpStream::connect(addr).await?;
-        stream.write_all(&encode_auth_frame()?).await?;
-        let mut hdr = [0_u8; 24];
-        stream.read_exact(&mut hdr).await?;
-        let body_len = usize::try_from(u32::from_be_bytes(
-            hdr.get(20..24).ok_or("short header")?.try_into()?,
-        ))?;
-        let mut reply_body = vec![0_u8; body_len];
-        stream.read_exact(&mut reply_body).await?;
-        // Status 0 (OK) is the first two bytes of reply body.
-        assert_eq!(reply_body.get(..2), Some([0_u8, 0_u8].as_slice()));
+        let (server, addr) = started(&service).await?;
+        let mut stream = signed_in(addr).await?;
 
         // Revoke alice while the connection sits completely idle; the single
         // server-wide 200ms watcher must close it well before 1s SESSION_CHECK.
@@ -174,6 +204,33 @@ fn shared_auth_watcher_closes_idle_tcp_connection_fast_and_drains_cleanly() -> T
         );
         drop(stream);
         assert_eq!(server.drain(Duration::from_secs(2)).await, 0);
+        Ok(())
+    })
+}
+
+/// A client that sent nothing for a while, or nothing at all, is told to go
+/// as soon as one that just did. Its connection waits for nothing else
+/// that would wake it: the server wakes every connection when it stops
+/// (ADR-039).
+#[test]
+fn a_quiet_client_is_told_to_go_as_soon_as_its_server_stops() -> TestResult {
+    runtime()?.block_on(async {
+        let service = WatchedAuthService::new()?;
+        let (server, addr) = started(&service).await?;
+        let mut quiet = signed_in(addr).await?;
+        let mut silent = TcpStream::connect(addr).await?;
+        // Past the short time a connection stays ready for its next request.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let stopping = tokio::spawn(server.drain(Duration::from_secs(30)));
+        for client in [&mut quiet, &mut silent] {
+            let (opcode, _) = tokio::time::timeout(Duration::from_secs(2), read_frame(client))
+                .await
+                .map_err(|_| "a quiet client was not told to go within 2 s")??;
+            assert_eq!(opcode, GOAWAY);
+        }
+        drop((quiet, silent));
+        assert_eq!(stopping.await?, 0, "a connection was still open");
         Ok(())
     })
 }

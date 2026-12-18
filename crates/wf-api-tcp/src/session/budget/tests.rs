@@ -1,6 +1,7 @@
 use std::mem::offset_of;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Wake, Waker};
 use std::time::Duration;
 
 use super::super::{Connections, InFlight};
@@ -232,4 +233,42 @@ fn a_waiting_node_admit_is_not_overtaken_by_later_frames() -> TestResult {
         }
         Ok(())
     })
+}
+
+/// Counts how often the task it stands for was woken.
+#[derive(Default)]
+struct Woken(AtomicUsize);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A reply past a limit sets its connection closing from the thread that
+/// made it; the connection's task, waiting for its client, is woken to
+/// end (ADR-039: by its waker, with no channel kept for it).
+#[test]
+fn closing_a_connection_wakes_the_task_watching_for_it_once() {
+    let guards = Connections::default();
+    let budget = ConnBudget::new(InFlight::default(), guards, Node::new(&guards));
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    assert!(!budget.watch_close(&waker), "it is not closing yet");
+    assert_eq!(woken.0.load(Ordering::SeqCst), 0);
+    budget.close();
+    assert!(budget.is_closing());
+    assert_eq!(woken.0.load(Ordering::SeqCst), 1, "the task was not woken");
+    budget.close();
+    assert_eq!(woken.0.load(Ordering::SeqCst), 1, "woken by a second close");
+    assert!(
+        budget.watch_close(&waker),
+        "a task that starts watching a closing connection is told at once"
+    );
+}
+
+#[test]
+fn a_connection_s_budget_stays_within_five_cache_lines() {
+    let size = size_of::<ConnBudget>();
+    assert!(size <= 320, "ConnBudget = {size}");
 }

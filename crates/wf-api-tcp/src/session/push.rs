@@ -7,7 +7,6 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use tokio::sync::mpsc::UnboundedSender;
 use wf_application::authorization::{Session, keys};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::{Cancellation, ClaimFlows};
@@ -20,7 +19,7 @@ mod turn;
 use turn::{AUTH_GEN_UNCHECKED, STATE_IDLE, add_credits, pump};
 
 use super::budget::ConnBudget;
-use super::connection::{Outgoing, ReplyTo};
+use super::connection::{ReplyTo, outbox};
 use super::dispatch::{Context, refuse};
 use super::{generic, translate};
 
@@ -87,7 +86,7 @@ struct Subscription {
     /// non-expiring session, or [`AUTH_GEN_UNCHECKED`] when every turn must
     /// re-verify under `session`.
     checked_auth_gen: AtomicU64,
-    outgoing: UnboundedSender<Outgoing>,
+    outgoing: outbox::Sender,
     budget: Arc<ConnBudget>,
     runtime: tokio::runtime::Handle,
     registry: Weak<Registry>,
@@ -103,7 +102,7 @@ impl Drop for Subscription {
 /// connection's subscription registry on the first valid subscription.
 pub(super) fn subscribe(
     context: &mut Context,
-    (outgoing, budget): (&UnboundedSender<Outgoing>, &Arc<ConnBudget>),
+    (outgoing, budget): (&outbox::Sender, &Arc<ConnBudget>),
     header: &Header,
     body: &[u8],
     reply: ReplyTo,
