@@ -208,16 +208,20 @@ fn every_file_the_page_names_is_served() -> TestResult {
             assert!(!text.contains(banned), "{name} uses {banned}");
         }
     }
-    // The page reaches its entry, its app, every page and its look.
+    // The page reaches its entry, its app, every page, what the pages can
+    // do, and its look.
     for name in [
         "main.mjs",
         "app.mjs",
         "api.mjs",
+        "actions.mjs",
         "codec.mjs",
         "dom.mjs",
+        "views/act.mjs",
         "views/overview.mjs",
         "views/query.mjs",
         "views/flow.mjs",
+        "views/flow-actions.mjs",
         "views/schedules.mjs",
         "views/governance.mjs",
         "console.css",

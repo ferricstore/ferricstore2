@@ -51,15 +51,22 @@ export function flowLink(id, partition) {
   return h('a', { href: hrefOf('flow', { id, partition }) }, id);
 }
 
+/** The head of the column that holds what can be done to a row. */
+export function actsHead() {
+  return h('th', { scope: 'col', class: 'acts', 'aria-label': 'Actions' });
+}
+
 /**
  * A table with a column for each of `columns` and a row for each of
- * `rows`. `link` gives the address a row's cell leads to, if any.
+ * `rows`. `link` gives the address a row's cell leads to, if any. With
+ * `acts`, each row ends in what it gives for that row: what can be done.
  */
-export function table(columns, rows, now, link = () => null) {
+export function table(columns, rows, now, link = () => null, acts = null) {
   const head = h(
     'tr',
     {},
     columns.map((name) => h('th', { scope: 'col' }, label(name))),
+    acts === null ? null : actsHead(),
   );
   const body = rows.map((row) =>
     h(
@@ -70,6 +77,7 @@ export function table(columns, rows, now, link = () => null) {
         const href = link(row, name);
         return h('td', {}, href === null ? value : h('a', { href }, value));
       }),
+      acts === null ? null : h('td', { class: 'acts' }, acts(row)),
     ),
   );
   return h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, head), h('tbody', {}, body)));
@@ -114,6 +122,9 @@ export function fields(record, now, skip = []) {
 
 /** What went wrong, in words a person can act on. */
 function told(error) {
+  if (error instanceof CommandError && error.code === 'reroute') {
+    return 'This member does not lead its group. Open the console on the leader to do this.';
+  }
   if (!(error instanceof ApiError)) {
     return error instanceof Error ? error.message : String(error);
   }
@@ -131,7 +142,8 @@ function told(error) {
 export function failure(error) {
   const details = error instanceof CommandError ? error.details : {};
   const { line, column } = details.position ?? {};
-  const code = error instanceof ApiError || error instanceof CommandError ? error.code : null;
+  // A code that only says "error" adds nothing to what is said.
+  const code = (error instanceof ApiError || error instanceof CommandError) && error.code !== 'error' ? error.code : null;
   return h(
     'div',
     { class: 'failure', role: 'alert' },

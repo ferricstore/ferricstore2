@@ -215,3 +215,38 @@ test('a console whose files did not load says so instead of signing in', async (
   assert.match(root.classed('failure')[0].textContent, /could not load its list of commands/);
   assert.deepEqual(commands(), []);
 });
+
+test('what a change did is said once, over the page drawn again', async () => {
+  const nightly = (state) => ({ id: 'nightly', kind: 'interval', state, every_ms: 86400000, fire_count: 0 });
+  const { env, root, commands, go } = surroundings(
+    results('default'),
+    results(GOVERNANCE, []),
+    results([nightly('active')]),
+    results(nightly('paused')),
+    results([nightly('paused')]),
+    results([nightly('paused')]),
+  );
+  start(env);
+  await settle();
+  await signIn(root);
+  await go('#/schedules');
+  const main = root.tags('main')[0];
+  main.labelled('button', 'Pause…').dispatch('click');
+  main.tags('form')[0].dispatch('submit');
+  await settle();
+  assert.deepEqual(
+    commands().slice(3).map((call) => call.body.commands[0].command),
+    ['FLOW.SCHEDULE.PAUSE', 'FLOW.SCHEDULE.LIST'],
+  );
+  // The page is read again, and says over it what was done.
+  const [done] = main.classed('done');
+  assert.equal(done.textContent, 'Schedule nightly is paused.');
+  assert.equal(done.getAttribute('role'), 'status');
+  assert.equal(main.children[0], done, 'above the page');
+  assert.equal(main.labelled('button', 'Resume…').tagName, 'BUTTON');
+  // It is said once: the next drawing does not repeat it.
+  main.labelled('button', 'Refresh').dispatch('click');
+  await settle();
+  assert.equal(main.classed('done').length, 0);
+  assert.equal(commands().length, 6);
+});

@@ -592,6 +592,100 @@ details.raw summary {
   background: var(--wait-ground);
 }
 
+.done {
+  border-left: 0.25rem solid var(--good);
+  background: var(--good-ground);
+  color: var(--ink);
+  padding: 0.55rem 0.8rem;
+  border-radius: 0 0.4rem 0.4rem 0;
+  margin: 0 0 1rem;
+  overflow-wrap: anywhere;
+}
+
+/* What can be done, and the question asked before it is. */
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.7rem 0 0.2rem;
+}
+
+.event .actions {
+  margin: 0.35rem 0 0;
+}
+
+.event .actions button,
+td.acts button {
+  font-size: 0.82rem;
+  padding: 0.12rem 0.55rem;
+}
+
+td.acts {
+  text-align: right;
+}
+
+/* What can be done to a row stays in sight beside a table wider than the
+   page. */
+
+th.acts,
+td.acts {
+  position: sticky;
+  right: 0;
+  background: var(--surface);
+}
+
+tbody tr:hover td.acts {
+  background: var(--ground);
+}
+
+td.acts button + button {
+  margin-left: 0.4rem;
+}
+
+button.danger {
+  color: var(--ground);
+  background: var(--bad);
+  border-color: var(--bad);
+}
+
+form.ask {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  max-width: 46rem;
+  margin: 0.7rem 0 0.4rem;
+  padding: 0.85rem 1rem;
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-left: 0.25rem solid var(--accent);
+  border-radius: 0 0.5rem 0.5rem 0;
+  white-space: normal;
+}
+
+form.ask h3,
+form.ask p {
+  margin: 0;
+}
+
+form.ask label {
+  max-width: 28rem;
+}
+
+form.ask input {
+  background: var(--surface);
+}
+
+.sends {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+code.command {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
 /* Signing in. */
 
 .signin {

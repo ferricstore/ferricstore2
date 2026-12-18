@@ -1,11 +1,14 @@
 // The schedules page (ADR-038): every schedule as a row, and the one the
-// address names in full.
+// address names in full. A schedule that runs can be paused from its row,
+// and a paused one resumed.
 
+import { scheduleCommand } from '../actions.mjs';
 import { CommandError } from '../api.mjs';
 import { fill, h } from '../dom.mjs';
 import { span } from '../format.mjs';
 import { LISTED, hrefOf, schedulesCommand } from '../model.mjs';
-import { badge, cut, failure, fields, shown } from './parts.mjs';
+import { asking } from './act.mjs';
+import { actsHead, badge, cut, failure, fields, shown } from './parts.mjs';
 
 /** How often `schedule` runs, in words. */
 function repeats(schedule) {
@@ -26,8 +29,30 @@ function starts(schedule) {
   return `${target.type ?? '—'}${named}${where}`;
 }
 
-/** The list as a table. */
-function listed(all, now) {
+/** The question that pauses `schedule`, or resumes it. */
+function switching(app, schedule, pause) {
+  return {
+    label: pause ? 'Pause…' : 'Resume…',
+    title: `${pause ? 'Pause' : 'Resume'} ${schedule.id}`,
+    says: pause
+      ? 'The schedule starts no more Flows until it is resumed. The Flows it has started are not touched.'
+      : 'The schedule starts Flows again from its next run. If that time passed while it was paused, a run starts right away.',
+    confirm: pause ? 'Pause the schedule' : 'Resume the schedule',
+    command: () => scheduleCommand(app.operations, pause, schedule.id),
+    done: () => (pause ? `Schedule ${schedule.id} is paused.` : `Schedule ${schedule.id} runs again.`),
+  };
+}
+
+/** What can be done to `schedule`, asked about in `place`: nothing once it ended. */
+function switched(app, schedule, place) {
+  if (typeof schedule.id !== 'string' || (schedule.state !== 'active' && schedule.state !== 'paused')) {
+    return null;
+  }
+  return asking(app, place, switching(app, schedule, schedule.state === 'active'));
+}
+
+/** The list as a table; what can be done to a row is asked about in `place`. */
+function listed(app, all, now, place) {
   const heads = ['Schedule', 'State', 'Kind', 'Next run', 'Repeats', 'Fired', 'Last fired', 'Starts'];
   return h(
     'div',
@@ -38,7 +63,12 @@ function listed(all, now) {
       h(
         'thead',
         {},
-        h('tr', {}, heads.map((head) => h('th', head === 'Fired' ? { scope: 'col', class: 'number' } : { scope: 'col' }, head))),
+        h(
+          'tr',
+          {},
+          heads.map((head) => h('th', head === 'Fired' ? { scope: 'col', class: 'number' } : { scope: 'col' }, head)),
+          actsHead(),
+        ),
       ),
       h(
         'tbody',
@@ -55,6 +85,7 @@ function listed(all, now) {
             h('td', { class: 'number' }, String(schedule.fire_count ?? '—')),
             h('td', {}, shown('last_fire_at_ms', schedule.last_fire_at_ms, now)),
             h('td', {}, starts(schedule)),
+            h('td', { class: 'acts' }, switched(app, schedule, place)),
           ),
         ),
       ),
@@ -98,5 +129,6 @@ export async function schedules(app, root, params) {
   const now = app.now();
   const open = typeof params.id === 'string' && params.id !== '' ? opened(all, params.id, now) : null;
   const whole = all.length < LISTED ? null : cut(LISTED, 'schedules');
-  fill(root, title, h('section', { class: 'card' }, listed(all, now), whole), open);
+  const place = h('div', { class: 'asked' });
+  fill(root, title, h('section', { class: 'card' }, listed(app, all, now, place), place, whole), open);
 }

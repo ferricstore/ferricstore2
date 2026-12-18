@@ -137,6 +137,29 @@ fn a_head_past_the_limits_is_refused_by_the_parser() -> TestResult {
     Ok(())
 }
 
+/// More than a connection's buffers hold at both ends together, so a write
+/// of it cannot end unless the node reads it.
+const UNSENDABLE: usize = 16 * 1024 * 1024;
+
+#[test]
+fn a_request_refused_while_it_is_still_being_sent_is_answered_first() -> TestResult {
+    let running = Running::start(Settings::default())?;
+    // A head the parser gives up on long before it is all sent: the node
+    // answers, then closes under the client's write.
+    let mut client = running.client()?;
+    let filler = "x".repeat(UNSENDABLE);
+    let answer = client.request("GET", "/health", &[("X-Filler", &filler)], b"")?;
+    assert_eq!(answer.status, 431);
+    assert!(client.closed()?);
+    // A body refused by its declared length, none of it read.
+    let mut client = running.client()?;
+    let answer = client.post(&" ".repeat(UNSENDABLE))?;
+    assert_eq!(answer.status, 413);
+    assert_eq!(answer.text(), r#"{"error":{"code":"body_too_large"}}"#);
+    assert!(client.closed()?);
+    Ok(())
+}
+
 #[test]
 fn the_listener_holds_no_more_connections_than_its_limit() -> TestResult {
     let settings = Settings {

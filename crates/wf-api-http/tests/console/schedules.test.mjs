@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 
 import { schedules } from '../../src/console/assets/views/schedules.mjs';
-import { install } from './fake-dom.mjs';
-import { SCHEDULES, kit, map, ok, refused, scripted } from './view-kit.mjs';
+import { install, settle } from './fake-dom.mjs';
+import { SCHEDULES, kit, map, ok, refused, scripted, sent, told } from './view-kit.mjs';
 
 const schedule = (fields) =>
   map({
@@ -39,13 +39,14 @@ test('every schedule is a row: when it runs next, how often, and what it starts'
   assert.deepEqual(client.batches, [[SCHEDULES]]);
   assert.deepEqual(
     root.tags('th').map((head) => head.textContent),
-    ['Schedule', 'State', 'Kind', 'Next run', 'Repeats', 'Fired', 'Last fired', 'Starts'],
+    ['Schedule', 'State', 'Kind', 'Next run', 'Repeats', 'Fired', 'Last fired', 'Starts', ''],
   );
   const rows = root.tags('tbody')[0].children.map((row) => row.tags('td').map((cell) => cell.textContent));
+  // A row ends in what can be done to its schedule.
   assert.deepEqual(rows, [
-    ['nightly', 'active', 'interval', '2026-12-18 10:02:23.195Z', 'every 1 d', '0', '—', 'report in tenant-a'],
-    ['weekdays', 'active', 'cron', '2026-12-18 10:02:23.195Z', '0 9 * * 1-5 Europe/Paris', '41', '—', 'report in tenant-a'],
-    ['once', 'paused', 'one_shot', '2026-12-18 10:02:23.195Z', 'once', '0', '—', 'report r-1'],
+    ['nightly', 'active', 'interval', '2026-12-18 10:02:23.195Z', 'every 1 d', '0', '—', 'report in tenant-a', 'Pause…'],
+    ['weekdays', 'active', 'cron', '2026-12-18 10:02:23.195Z', '0 9 * * 1-5 Europe/Paris', '41', '—', 'report in tenant-a', 'Pause…'],
+    ['once', 'paused', 'one_shot', '2026-12-18 10:02:23.195Z', 'once', '0', '—', 'report r-1', 'Resume…'],
   ]);
   // A row leads to its schedule in full.
   assert.deepEqual(
@@ -94,4 +95,34 @@ test('no schedules, and schedules the user may not read, are each said', async (
   const denied = kit(scripted([refused("NOPERM this user has no permissions to run the 'flow.schedule.list' command", 'noperm')]));
   await schedules(denied.app, denied.root, {});
   assert.match(denied.root.classed('failure')[0].textContent, /flow\.schedule\.list/);
+});
+
+test('a schedule that runs can be paused, and a paused one resumed', async () => {
+  const client = scripted([listed], [ok(schedule({ state: 'paused' }))]);
+  const { app, root, went } = kit(client);
+  await schedules(app, root, {});
+  const rows = root.tags('tbody')[0].children;
+  rows[0].labelled('button', 'Pause…').dispatch('click');
+  const form = root.tags('form')[0];
+  assert.equal(form.tags('h3')[0].textContent, 'Pause nightly');
+  assert.equal(form.tags('input').length, 0, 'there is nothing to fill in');
+  assert.equal(form.classed('command')[0].textContent, 'FLOW.SCHEDULE.PAUSE {"id":"nightly"}');
+  form.dispatch('submit');
+  await settle();
+  assert.deepEqual(client.batches[1], [sent('FLOW.SCHEDULE.PAUSE', { id: 'nightly' })]);
+  assert.equal(told(went[0][1]), 'Schedule nightly is paused.');
+
+  const resuming = kit(scripted([listed], [ok(schedule({ id: 'once' }))]));
+  await schedules(resuming.app, resuming.root, {});
+  resuming.root.tags('tbody')[0].children[2].labelled('button', 'Resume…').dispatch('click');
+  resuming.root.tags('form')[0].dispatch('submit');
+  await settle();
+  assert.deepEqual(resuming.app.client.batches[1], [sent('FLOW.SCHEDULE.RESUME', { id: 'once' })]);
+  assert.equal(told(resuming.went[0][1]), 'Schedule once runs again.');
+
+  // A schedule that ended is neither paused nor resumed.
+  const ended = ok(['completed', 'failed', 'cancelled', 'running'].map((state) => schedule({ id: state, state })));
+  const over = kit(scripted([ended]));
+  await schedules(over.app, over.root, {});
+  assert.equal(over.root.tags('tbody')[0].tags('button').length, 0);
 });

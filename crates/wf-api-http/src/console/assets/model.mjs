@@ -143,7 +143,7 @@ export function schedulesCommand(operations) {
 }
 
 /** The words that name `partition` to a command; none for no partition. */
-const scoped = (partition) => (partition === '' ? [] : ['PARTITION', partition]);
+export const scoped = (partition) => (partition === '' ? [] : ['PARTITION', partition]);
 
 /** The commands that count `watch`: each type, then each of its other states. */
 export function countCommands(watch) {

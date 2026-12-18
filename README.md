@@ -6,7 +6,7 @@ The design preserves explicit durable workflow transitions, leases, fencing, ret
 
 Values above 64 KiB do not stay in memory. A running Flow's payload, result or error moves to disk once it has waited 2 s, and a finished Flow's values go with it to the cold files, as Elixir keeps values above `hot_cache_max_value_size` (64 KiB) on disk only. Reads are unchanged: inline up to 64 KiB, larger ones reported with their size and read with `FLOW.VALUE.MGET` ([ADR-029](docs/adr/029-big-values-on-disk.md)).
 
-With `FERRICSTORE_HTTP_ENABLED=true` the node also serves the FerricStore HTTP protocol (`POST /v1/commands`, JSON or MessagePack, HTTP Basic sign-in as an ACL user), so the SDKs' HTTP transports and plain `curl` reach it without a socket held open ([the HTTP API](docs/transports/http.md), [ADR-038](docs/adr/038-http-api-and-console.md)). `FERRICSTORE_HTTP_CONSOLE_ENABLED=true` adds a console at `/console` on that listener: pages for looking at Flows, schedules and governance, signed in as an ACL user ([Console](docs/transports/http.md#console)).
+With `FERRICSTORE_HTTP_ENABLED=true` the node also serves the FerricStore HTTP protocol (`POST /v1/commands`, JSON or MessagePack, HTTP Basic sign-in as an ACL user), so the SDKs' HTTP transports and plain `curl` reach it without a socket held open ([the HTTP API](docs/transports/http.md), [ADR-038](docs/adr/038-http-api-and-console.md)). `FERRICSTORE_HTTP_CONSOLE_ENABLED=true` adds a console at `/console` on that listener: pages for looking at Flows, schedules and governance and for acting on them, each change asked about first, signed in as an ACL user ([Console](docs/transports/http.md#console)).
 
 ## Development
 

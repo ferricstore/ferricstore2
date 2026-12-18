@@ -4,6 +4,7 @@ import { beforeEach, test } from 'node:test';
 
 import { ApiError, CommandError } from '../../src/console/assets/api.mjs';
 import { badge, failure, fields, flowLink, raw, shown, table, tiles } from '../../src/console/assets/views/parts.mjs';
+import { h } from '../../src/console/assets/dom.mjs';
 import { install } from './fake-dom.mjs';
 
 const NOW = 1797585480000;
@@ -87,6 +88,29 @@ test('a table has a column for each name and a row for each record', () => {
   );
 });
 
+test('a table can end each row in what can be done to its record', () => {
+  const rows = [map({ id: 'ap-1', status: 'pending' }), map({ id: 'ap-2', status: 'approved' })];
+  const acts = (row) => (row.status === 'pending' ? h('button', { type: 'button' }, `Approve ${row.id}`) : null);
+  const drawn = table(['id', 'status'], rows, NOW, () => null, acts);
+  const heads = drawn.tags('th');
+  assert.deepEqual(
+    heads.map((cell) => cell.textContent),
+    ['id', 'status', ''],
+  );
+  // The column has no words over it, and still a name for who cannot see it.
+  assert.equal(heads[2].getAttribute('aria-label'), 'Actions');
+  // It wears the class that keeps it in sight beside a wide table.
+  assert.equal(heads[2].getAttribute('class'), 'acts');
+  const cells = drawn.tags('tbody')[0].children.map((row) => row.children.at(-1));
+  assert.deepEqual(
+    cells.map((cell) => [cell.getAttribute('class'), cell.textContent]),
+    [
+      ['acts', 'Approve ap-1'],
+      ['acts', ''],
+    ],
+  );
+});
+
 test('a record is its fields that hold something, and the names of the ones that do not', () => {
   const record = map({
     id: 'nightly',
@@ -144,6 +168,24 @@ test('a failure says what the node said, and where a query went wrong', () => {
   assert.match(failure(new ApiError(403, 'forbidden', 'ERR TLS required')).textContent, /ERR TLS required/);
   // Anything else is shown as it is, so a fault in the page is seen.
   assert.match(failure(new TypeError('x is not a function')).textContent, /x is not a function/);
+});
+
+test('a failure names its code only when the code says something', () => {
+  const coded = failure(new CommandError(map({ code: 'noperm', message: 'NOPERM this user may not' })));
+  assert.deepEqual(
+    coded.tags('code').map((code) => code.textContent),
+    ['noperm'],
+  );
+  // That an error is an error is already said.
+  assert.equal(failure(new CommandError(map({ code: 'error', message: 'ERR flow wrong state' }))).tags('code').length, 0);
+  assert.equal(failure(new CommandError(map({ message: 'ERR flow wrong state' }))).tags('code').length, 0);
+});
+
+test('a member that does not lead says where to go instead', () => {
+  const rerouted = failure(new CommandError(map({ code: 'reroute', message: 'ERR not the leader', retryable: true })));
+  assert.match(rerouted.textContent, /This member does not lead its group\./);
+  assert.match(rerouted.textContent, /on the leader/);
+  assert.match(rerouted.tags('code')[0].textContent, /reroute/);
 });
 
 test('an answer can be read as it came', () => {

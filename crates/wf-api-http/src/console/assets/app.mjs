@@ -83,7 +83,8 @@ export function start(env) {
         env.location.hash = href;
       }
     },
-    redraw: () => draw(),
+    // A page that changed something is drawn again under what it did.
+    redraw: (said = null) => draw(said),
   };
 
   /** Asks the node's probes and shows what they say. */
@@ -96,8 +97,11 @@ export function start(env) {
     }
   }
 
-  /** Draws the page the address names. */
-  async function draw() {
+  /**
+   * Draws the page the address names, under `said` when there is something
+   * to say: once, for the next drawing says nothing.
+   */
+  async function draw(said = null) {
     if (client.user() === null) {
       return;
     }
@@ -111,7 +115,7 @@ export function start(env) {
     // Each drawing has a place of its own: one that finishes late writes
     // where nobody looks.
     const place = h('section', { class: 'page' });
-    fill(main, place);
+    fill(main, said === null ? null : h('p', { class: 'done', role: 'status' }, said), place);
     check();
     const [, , view] = PAGES.find(([name]) => name === page);
     try {

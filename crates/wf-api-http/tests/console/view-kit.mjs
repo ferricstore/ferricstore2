@@ -1,6 +1,7 @@
 // What the tests of the console's pages share: a node that answers by
 // script, and the things a page is handed.
 
+import { CommandError } from '../../src/console/assets/api.mjs';
 import { h } from '../../src/console/assets/dom.mjs';
 
 /** The moment the pages are drawn at: 2026-12-18 09:18:00 UTC. */
@@ -9,6 +10,10 @@ export const NOW = 1797585480000;
 /** The opcodes the pages' typed commands go by. */
 export const OPERATIONS = {
   'FLOW.SCHEDULE.LIST': 553,
+  'FLOW.SCHEDULE.PAUSE': 555,
+  'FLOW.SCHEDULE.RESUME': 556,
+  'FLOW.APPROVAL.APPROVE': 583,
+  'FLOW.APPROVAL.REJECT': 584,
   'FLOW.GOVERNANCE.OVERVIEW': 596,
 };
 
@@ -36,12 +41,20 @@ export function scripted(...answers) {
       }
       return next;
     },
+    async one(command) {
+      const [only] = await this.run([command]);
+      if (!only.ok) {
+        throw new CommandError(only.error);
+      }
+      return only.value;
+    },
   };
 }
 
 /**
  * What a page is handed: the client, the opcodes, a store holding `kept`,
- * the time, and a record of where it asked to go.
+ * the time, and a record of where it asked to go and what it asked to be
+ * drawn again with.
  */
 export function kit(client, kept = {}) {
   const store = new Map(Object.entries(kept));
@@ -55,7 +68,7 @@ export function kit(client, kept = {}) {
     },
     now: () => NOW,
     go: (page, params) => went.push([page, params]),
-    redraw: () => went.push(['redraw']),
+    redraw: (said = null) => went.push(said === null ? ['redraw'] : ['redraw', said]),
   };
   return { app, store, went, root: h('section') };
 }
@@ -72,3 +85,6 @@ export const bare = (name) => sent(name);
 
 /** The schedules in every state, as many as the node lists at once. */
 export const SCHEDULES = sent('FLOW.SCHEDULE.LIST', { state: 'all', count: 1000 });
+
+/** What a page asked to be said, as the words a person reads. */
+export const told = (said) => h('p', {}, said).textContent;

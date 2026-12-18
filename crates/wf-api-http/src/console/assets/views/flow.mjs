@@ -1,5 +1,6 @@
 // The Flow page (ADR-038): one Flow's record, the values stored for it,
-// and its history, newest first, each event with what it changed.
+// and its history, newest first, each event with what it changed; and
+// beside them what can be done to the Flow (`flow-actions.mjs`).
 
 import { CommandError } from '../api.mjs';
 import { parse } from '../codec.mjs';
@@ -7,6 +8,7 @@ import { fill, h } from '../dom.mjs';
 import { hex, json, label, size, time } from '../format.mjs';
 import { loadWatch, saveWatch, watchWith } from '../memory.mjs';
 import { flowCommands, flowScope, timeline } from '../model.mjs';
+import { eventActions, flowActions, rewindNote } from './flow-actions.mjs';
 import { badge, failure, fields, flowLink, shown } from './parts.mjs';
 
 /** The values a full read carries beside the record. */
@@ -88,19 +90,21 @@ function watching(app, record) {
   return h('button', { type: 'button', class: 'quiet', onclick: watch }, `Watch ${type}${where}`);
 }
 
-/** The history of a Flow as a list of its events. */
-function events(result, now) {
+/**
+ * The history of a Flow as a list of its events, `past`, newest first.
+ * `acts` gives what can be done from an event, if anything.
+ */
+function events(result, past, now, acts) {
   if (!result.ok) {
     return failure(new CommandError(result.error));
   }
-  const all = timeline(result.value);
-  if (all.length === 0) {
+  if (past.length === 0) {
     return h('p', { class: 'muted' }, 'No history is kept for this Flow.');
   }
   return h(
     'ol',
     { class: 'events' },
-    all.map((entry) =>
+    past.map((entry, index) =>
       h(
         'li',
         { class: 'event' },
@@ -120,6 +124,7 @@ function events(result, now) {
             h('li', {}, label(name), ' ', shown(name, before, now), ' → ', shown(name, after, now)),
           ),
         ),
+        acts(entry, index === 0),
       ),
     ),
   );
@@ -136,7 +141,12 @@ export async function flow(app, root, params) {
       app.go('flow', { id: id.value.trim(), partition: partition.value.trim() });
     }
   };
-  const title = h('header', { class: 'title' }, h('h1', {}, 'Flow'));
+  const title = h(
+    'header',
+    { class: 'title' },
+    h('h1', {}, 'Flow'),
+    named ? h('button', { type: 'button', onclick: () => app.redraw() }, 'Refresh') : null,
+  );
   const form = h(
     'form',
     { class: 'card inline', onsubmit: open },
@@ -168,6 +178,7 @@ export async function flow(app, root, params) {
     return;
   }
   const now = app.now();
+  const past = history.ok ? timeline(history.value) : [];
   const skipped = STORED.flatMap((kind) => [kind, `${kind}_size`, `${kind}_omitted`]);
   fill(
     root,
@@ -187,9 +198,16 @@ export async function flow(app, root, params) {
       ),
       relations(record),
       watching(app, record),
+      flowActions(app, record, scope, past),
       fields(record, now, skipped),
       STORED.map((kind) => stored(record, kind)),
     ),
-    h('section', { class: 'card' }, h('h2', {}, 'History'), events(history, now)),
+    h(
+      'section',
+      { class: 'card' },
+      h('h2', {}, 'History'),
+      past.length === 0 ? null : rewindNote(record),
+      events(history, past, now, (entry, newest) => eventActions(app, record, scope, entry, newest)),
+    ),
   );
 }

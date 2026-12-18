@@ -1,9 +1,11 @@
 // The governance page (ADR-038): approvals, budgets, limits and circuits,
-// read in one command.
+// read in one command; an approval that waits can be decided from here.
 
+import { decideCommand } from '../actions.mjs';
 import { CommandError, typed } from '../api.mjs';
 import { fill, h } from '../dom.mjs';
 import { hrefOf } from '../model.mjs';
+import { asking } from './act.mjs';
 import { failure, raw, table, tiles } from './parts.mjs';
 
 /** The four kinds: the key each comes under, its columns, and its links. */
@@ -35,8 +37,31 @@ const KINDS = [
   },
 ];
 
-/** One kind's card: its table, and its records as they came. */
-function kind(shape, held, now) {
+/** The question that decides `approval`, approved or rejected. */
+function deciding(app, approval, approve) {
+  const user = app.client.user();
+  const verb = approve ? 'Approve' : 'Reject';
+  const outcome = approve ? 'approved' : 'rejected';
+  return {
+    label: `${verb}…`,
+    title: `${verb} ${approval.id}`,
+    says: [
+      `Approval ${approval.id} is decided as ${outcome}, as ${user}: the name you are signed in under is kept as who decided.`,
+      'A decision is final.',
+    ],
+    fields: [{ name: 'reason', label: 'Reason' }],
+    confirm: verb,
+    danger: !approve,
+    command: (values) => decideCommand(app.operations, approve, approval.id, user, values.reason),
+    done: () => `Approval ${approval.id} was ${outcome}.`,
+  };
+}
+
+/**
+ * One kind's card: its table, and its records as they came. With `acts`,
+ * each row ends in what `acts.of` gives for it, asked about in `acts.place`.
+ */
+function kind(shape, held, now, acts = null) {
   const all = (Array.isArray(held) ? held : []).filter((entry) => entry !== null && typeof entry === 'object');
   const heading = h('h2', {}, shape.title);
   if (all.length === 0) {
@@ -46,7 +71,8 @@ function kind(shape, held, now) {
     'section',
     { class: 'card' },
     heading,
-    table(shape.columns, all.map(shape.row ?? ((row) => row)), now, shape.link),
+    table(shape.columns, all.map(shape.row ?? ((row) => row)), now, shape.link, acts === null ? null : acts.of),
+    acts === null ? null : acts.place,
     raw('As they came', all),
   );
 }
@@ -68,6 +94,12 @@ export async function governance(app, root) {
   const held = result.value ?? {};
   const counts = held.counts ?? {};
   const now = app.now();
+  // An approval that still waits can be decided; one that was is only read.
+  const place = h('div', { class: 'asked' });
+  const decided = (approval) =>
+    approval.status === 'pending' && typeof approval.id === 'string'
+      ? [asking(app, place, deciding(app, approval, true)), asking(app, place, deciding(app, approval, false))]
+      : null;
   fill(
     root,
     title,
@@ -79,6 +111,6 @@ export async function governance(app, root) {
       ['Budgets', counts.budgets],
       ['Limits', counts.limits],
     ]),
-    KINDS.map((shape) => kind(shape, held[shape.key], now)),
+    KINDS.map((shape) => kind(shape, held[shape.key], now, shape.key === 'approvals' ? { of: decided, place } : null)),
   );
 }

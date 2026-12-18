@@ -163,7 +163,9 @@ them (a `message` is cut at 1,024 bytes).
 
 A refused request ran nothing. It answers its status with
 `{"error":{"code":"..."}}` in the request's wire form and
-`cache-control: no-store`.
+`cache-control: no-store`. The one exception is `internal_error`: the node
+failed, and it may have failed after commands ran, so a client takes it
+as it takes no answer at all.
 
 | Status | `code` | When |
 |---|---|---|
@@ -185,6 +187,14 @@ A refused request ran nothing. It answers its status with
 
 A request line or a header block past the parser's limits (100 headers,
 64 KiB of head) answers 414 or 431 with an empty body.
+
+A request can be refused before all of it has arrived: a head past those
+limits, or a body whose declared length is past the limit. The node
+answers, leaves the rest unread and closes the connection. A client still
+sending finds its write failing; the answer was sent first, and a client
+that reads after its write failed gets it. The node does not wait for a
+client to stop sending, so one that gives up at the failed write sees
+only a closed connection.
 
 ## Signing in
 
@@ -285,7 +295,48 @@ a state of your own) and remembers that list in the browser, in
 console stores. A count is of one partition, as `FLOW.INFO` counts: name
 the partition, or leave it empty for the Flows that were given none.
 
-The console reads; it changes nothing on the node.
+**Changing things.** Every change is asked about first. A button opens a
+question that says what will happen and shows the command as it will be
+sent; nothing goes to the node before you confirm, and then that one
+command goes, as the signed-in user. What that user's rules do not allow
+the node refuses, and the question says so. When the node has run the
+command, the page is read again and says what was done.
+
+| Where | What can be done | What is sent |
+|---|---|---|
+| Flow | **Signal** a Flow that has not ended. The signal is written to its history; name a state as well and the Flow moves there, which takes it from a worker that holds it. | `FLOW.SIGNAL` under an idempotency key of the question's own, with `IF_STATE` the state the page saw when the Flow is to move |
+| Flow | **Cancel** a Flow that has not ended. | `FLOW.CANCEL` with the Flow's fence and, when a worker holds it, that worker's lease |
+| Flow | **Retry** a Flow that failed or was cancelled: it goes back to the last event at which it waited and runs again from there. | `FLOW.REWIND` to that event |
+| An event of a Flow's history | **Rewind to here**: the Flow goes back to how it stood at that event. | `FLOW.REWIND` with `EXPECT_STATE` the state the page saw |
+| An event of a Flow's history | **Fork from here**: the Flow as it stood at that event is copied into 1 to 100 runs of an arm in a group. The Flow is not changed, and the answer leads to the runs. | `FLOW.FORK` |
+| Schedules | **Pause** a schedule that is active, **resume** one that is paused. | `FLOW.SCHEDULE.PAUSE`, `FLOW.SCHEDULE.RESUME` |
+| Governance | **Approve** or **reject** an approval that waits. The approver is the signed-in user, and a decision is final. | `FLOW.APPROVAL.APPROVE`, `FLOW.APPROVAL.REJECT` |
+
+The console offers a change only where the node takes it. A rewind is
+not offered to a claim (only a worker enters `running`), to the newest
+event (the Flow is there already), for a Flow a worker holds, or for one
+with a parent or children; a fork is offered at an event where the Flow
+waited, and not for a run that is itself a fork. The page says why a Flow
+cannot be rewound.
+
+A command names what the page saw: the fence, the lease, the state. One
+made from a page that is out of date is therefore refused and not applied
+to a Flow that has moved on; read the page again and decide again. If the
+node does not answer a change, or the answer does not say whether it was
+made (`internal_error`, a server error from something in between such as
+a proxy's 502, the command's `ERR flow store unavailable`), the page says
+that the change may have been made. Confirming again then does nothing
+twice: a second cancel,
+decision, pause or resume is refused by what the first one changed; a
+second rewind is refused the same way, or restores the same event once
+more; a fork makes only the runs that are missing; and a signal sent
+twice under its key is taken as one.
+
+"Retry" is the operator's retry. `FLOW.RETRY` is the command a worker
+sends for a Flow it holds, and the console does not send it.
+
+To give someone a console that only reads, sign them in as a user whose
+rules allow the reads and not the commands above.
 
 The bar shows whether the node is ready and whether it leads (`/ready`,
 `/leader`). On a member that does not lead, what only the leader runs

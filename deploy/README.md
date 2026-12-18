@@ -170,9 +170,12 @@ HTTP port. [The HTTP API](../docs/transports/http.md) lists the formats,
 answers, error codes, limits and settings.
 
 `FERRICSTORE_HTTP_CONSOLE_ENABLED=true` adds a console at `/console` on
-that port: pages for looking at Flows, schedules and governance, signed
-in as an ACL user and held to that user's rules. It is off by default,
-keeps the password in the page only and stores nothing on the node
+that port: pages for looking at Flows, schedules and governance and for
+acting on them (signal, cancel, retry, rewind, fork, pause and resume,
+approve and reject), each change asked about first. It is signed in as an
+ACL user and held to that user's rules, so a user who may only read gets
+a console that only reads. It is off by default, keeps the password in
+the page only and stores nothing on the node
 ([Console](../docs/transports/http.md#console)).
 
 ## Logs

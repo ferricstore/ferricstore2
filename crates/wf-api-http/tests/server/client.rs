@@ -52,10 +52,11 @@ pub(crate) struct Client<S = TcpStream> {
 }
 
 impl Client {
-    /// Connects to `address`; a read waits at most five seconds.
+    /// Connects to `address`; a read or a write waits at most five seconds.
     pub(crate) fn connect(address: SocketAddr) -> TestResult<Self> {
         let stream = TcpStream::connect(address)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         stream.set_nodelay(true)?;
         Ok(Self::over(stream))
     }
@@ -189,7 +190,10 @@ impl<S: Read + Write> Client<S> {
         self.send(&bytes)
     }
 
-    /// Sends a request and reads its answer.
+    /// Sends a request and reads its answer. A server may refuse a request
+    /// by its first part and close before the rest is sent, which fails the
+    /// write; its answer was sent first and is still read. The write's
+    /// failure is the error only when no answer came.
     pub(crate) fn request(
         &mut self,
         method: &str,
@@ -197,8 +201,12 @@ impl<S: Read + Write> Client<S> {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> TestResult<Answer> {
-        self.begin(method, path, headers, body)?;
-        self.answer_to(method != "HEAD")
+        let sent = self.begin(method, path, headers, body);
+        match (sent, self.answer_to(method != "HEAD")) {
+            (_, Ok(answer)) => Ok(answer),
+            (Err(unsent), Err(_)) => Err(unsent),
+            (Ok(()), Err(unread)) => Err(unread),
+        }
     }
 
     /// Posts a JSON `body` to `/v1/commands` as `default`, without reading

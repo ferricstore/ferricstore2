@@ -5,10 +5,10 @@ do the http and console"); no independent review is claimed. It replaces
 the HTTP design proposed on 9 Oct 2026 (`docs/transports/http.md`), which
 predates the node's shape (ADR-011) and was never built.
 
-Built in four steps. Landed so far: the shared command runner and the
-opcode table (no change in behaviour), the listener, and the console's
-pages. To come: the console's actions. `docs/transports/http.md`
-describes the listener and the console as built.
+Built in four steps, all landed: the shared command runner and the
+opcode table (no change in behaviour), the listener, the console's pages,
+and the console's actions. `docs/transports/http.md` describes the
+listener and the console as built.
 
 ## Context
 
@@ -246,10 +246,47 @@ stored state and no second API.
 - **Typed commands go by the node's table.** `/console/operations.json`
   is every typed command's opcode, written from `wf_wire::operation`; the
   page carries no table of its own to fall behind.
-- **Actions** (the fourth step), each a command the user could send by
-  hand: retry, cancel, rewind, fork, signal, approve and reject, and
-  pause and resume a schedule. Each asks before it runs. Until then the
-  console only reads.
+- **Actions**, each one command the user could send by hand: signal and
+  cancel a Flow, retry one that failed or was cancelled, rewind a Flow to
+  an event of its history, fork it from one, pause and resume a schedule,
+  approve and reject an approval. Each asks first: the question says what
+  will happen and shows the command as it will be sent, and nothing goes
+  to the node before the answer is yes. The node's answer is then shown
+  over the page read again.
+- **An action names what the page saw.** A cancel carries the Flow's
+  fence and, for a Flow a worker holds, that worker's lease, as the node
+  asks of whoever cancels; a rewind carries `EXPECT_STATE` and a signal
+  that moves the Flow carries `IF_STATE`. A command made from a page that
+  is out of date is refused by the node and applied to nothing. The
+  console does not read the Flow again behind the person's back and send
+  the fresher fence: what was confirmed is what was shown.
+- **Retry is a rewind.** `FLOW.RETRY` is a worker's command and needs
+  the lease of the Flow it retries. An operator's retry of a Flow that
+  ended is `FLOW.REWIND` to the newest event at which the Flow waited (a
+  state that is neither `running` nor an end); the question names that
+  event. The console offers a rewind and a fork only where the node takes
+  them (`rewind.rs`, `fork.rs`): not to a claim, not for a Flow a worker
+  holds or one with a parent or children, and no fork of a fork.
+- **Who approved is who is signed in.** An approval is decided with
+  `approver` set to the signed-in user's name and no field to type
+  another, so the name the node keeps is one the node checked.
+- **A change that got no answer is not called undone.** When the request
+  left and no answer came, or the one that came does not say (the node's
+  `internal_error`, a server error that is not the node's refusal, as a
+  proxy's 502, an answer that cannot be read, or `ERR flow store
+  unavailable` for the command), the question says the change may have
+  been made. A second yes must then not do the thing twice. A cancel, a
+  decision and a pause are their own guard (the fence or the status no
+  longer match). So is a rewind by its expected state, except one to an
+  event of the state the Flow is already in, where a second restores the
+  same event again. A fork makes only the runs that are missing. A
+  signal has no such guard, so the console sends it with `IDEMPOTENCY`,
+  a random key the question keeps for what was typed: the same answer
+  confirmed again is the same command, which the node takes once. The
+  key is the node's existing option and is kept on the Flow as any
+  client's is.
+- **A refusal is shown in the node's words**, with a note to read the
+  page again when the words are those of a stale fence, lease or state.
 - **Headers.** Every file carries `Content-Security-Policy: default-src
   'none'; script-src 'self'; style-src 'self'; connect-src 'self';
   img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors
@@ -295,6 +332,13 @@ stored state and no second API.
   answered, so a client that pipelines is held back by its socket and the
   node buffers nothing behind a request in progress (the failure Cowboy
   had as EEF-CVE-2026-115701; a test holds it).
+- A request refused before all of it arrived (a head past the parser's
+  limits, a body whose declared length is past the limit) is answered and
+  its connection closed with the rest unread. The answer goes out first,
+  and a client that reads after its write failed gets it (a test holds it
+  on both systems). The listener does not wait for a client to stop
+  sending, so one that gives up at the failed write sees only the closed
+  connection; waiting on such a client is left for a measured need.
 - An answer is built whole in memory before it is sent. It is bounded for
   each request by the response limit and across requests by
   `FERRICSTORE_HTTP_MAX_IN_FLIGHT_REQUESTS`; the listener has no node-wide
@@ -324,6 +368,18 @@ a query paged and a query refused, a Flow that completed and one that
 failed, and sign-out. The page stored only its watch list, set no cookie,
 asked nothing of any other origin and raised no policy complaint.
 
+The console's actions were walked the same way, the same day: a signal
+and a signal that moves the Flow, a cancel of a waiting Flow and of one a
+worker held (with its lease), a retry of a cancelled and of a failed
+Flow, a rewind to an event, a fork of two runs opened from the notice and
+listed, a fork the node refused, a cancel from a page made out of date by
+a claim behind it (refused: `ERR stale flow lease`), a schedule paused
+and one resumed, an approval approved and one rejected. After each the
+node was asked beside the browser and held what the page said; Escape
+and "Never mind" sent nothing.
+
 Not decided here: HTTP/2, a metrics route, the invocation routes, a
 leader redirect or forwarding for clusters, a command that lists Flow
-types, and console sign-in other than an ACL user's password.
+types, console sign-in other than an ACL user's password, and actions on
+many Flows at once, on budgets, limits and circuits, and on a fork group
+(`FLOW.FORK.CANCEL`).

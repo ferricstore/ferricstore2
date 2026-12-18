@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 
 import { governance } from '../../src/console/assets/views/governance.mjs';
-import { install } from './fake-dom.mjs';
-import { bare, kit, map, ok, refused, scripted } from './view-kit.mjs';
+import { install, settle } from './fake-dom.mjs';
+import { bare, kit, map, ok, refused, scripted, sent, told } from './view-kit.mjs';
 
 const overview = ok(
   map({
@@ -45,8 +45,10 @@ test('governance is read in one command and shown as counts and four tables', as
   const tables = root.tags('table');
   const heads = (table) => table.tags('th').map((head) => head.textContent);
   const rows = (table) => table.tags('tbody')[0].children.map((row) => row.tags('td').map((cell) => cell.textContent));
-  assert.deepEqual(heads(tables[0]), ['id', 'status', 'scope', 'flow id', 'reason', 'requested by', 'requested at', 'expires at', 'decided by', 'decided at']);
-  assert.deepEqual(rows(tables[0])[0], ['ap-2', 'pending', 'refunds', 'o-2', '—', 'dana', '2026-12-18 09:17:53.518Z', '—', '—', '—']);
+  // The approvals end in what can be done to each; the other kinds are only read.
+  assert.deepEqual(heads(tables[0]), ['id', 'status', 'scope', 'flow id', 'reason', 'requested by', 'requested at', 'expires at', 'decided by', 'decided at', '']);
+  assert.deepEqual(rows(tables[0])[0], ['ap-2', 'pending', 'refunds', 'o-2', '—', 'dana', '2026-12-18 09:17:53.518Z', '—', '—', '—', 'Approve…Reject…']);
+  assert.equal(rows(tables[0])[1].at(-1), '', 'an approval that was decided stays decided');
   assert.deepEqual(heads(tables[1]), ['scope', 'used', 'limit', 'remaining', 'over budget', 'window', 'window start', 'reservations count']);
   assert.deepEqual(rows(tables[1])[0], ['llm-tokens', '1200', '10000', '8800', 'false', '1 h', '2026-12-18 09:17:50.000Z', '1']);
   assert.deepEqual(heads(tables[2]), ['scope', 'limit', 'free', 'leases', 'epoch', 'config version']);
@@ -76,4 +78,33 @@ test('governance the user may not read is said', async () => {
   const { app, root } = kit(scripted([refused("NOPERM this user has no permissions to run the 'flow.governance.overview' command", 'noperm')]));
   await governance(app, root, {});
   assert.match(root.classed('failure')[0].textContent, /flow\.governance\.overview/);
+});
+
+test('an approval that waits can be approved or rejected, under the name of who is signed in', async () => {
+  const client = scripted([overview], [ok(map({ id: 'ap-2', status: 'rejected', decided_by: 'default' }))]);
+  const { app, root, went } = kit(client);
+  await governance(app, root, {});
+  const card = root.classed('card')[0];
+  card.labelled('button', 'Reject…').dispatch('click');
+  const form = card.tags('form')[0];
+  assert.equal(form.tags('h3')[0].textContent, 'Reject ap-2');
+  // Who decides is who is signed in, and a decision is not taken back.
+  assert.match(form.textContent, /as default/);
+  assert.match(form.textContent, /final/);
+  assert.equal(form.labelled('button', 'Reject').getAttribute('class'), 'danger');
+  form.tags('input')[0].value = 'too much';
+  form.dispatch('submit');
+  await settle();
+  assert.deepEqual(client.batches[1], [sent('FLOW.APPROVAL.REJECT', { id: 'ap-2', approver: 'default', reason: 'too much' })]);
+  assert.equal(told(went[0][1]), 'Approval ap-2 was rejected.');
+
+  const approving = kit(scripted([overview], [ok(map({ id: 'ap-2', status: 'approved' }))]));
+  await governance(approving.app, approving.root, {});
+  approving.root.labelled('button', 'Approve…').dispatch('click');
+  const approve = approving.root.tags('form')[0];
+  assert.equal(approve.labelled('button', 'Approve').getAttribute('class'), null);
+  approve.dispatch('submit');
+  await settle();
+  assert.deepEqual(approving.app.client.batches[1], [sent('FLOW.APPROVAL.APPROVE', { id: 'ap-2', approver: 'default' })]);
+  assert.equal(told(approving.went[0][1]), 'Approval ap-2 was approved.');
 });
