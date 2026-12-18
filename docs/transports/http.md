@@ -1,14 +1,330 @@
-# HTTP workflow API design
+# HTTP API
+
+Status: built (ADR-038, 18 Dec 2026). The node serves the FerricStore HTTP
+protocol: the one the Elixir server's HTTP app serves (`ferricstore-http`
+below, read at server v0.12.18) and every SDK's HTTP transport speaks. An
+SDK pointed at `http://` or `https://` needs no change. The design proposed
+on 9 Oct 2026 was never built; it is kept at the end of this file as the
+record of the earlier decision.
+
+## Turning it on
+
+```sh
+FERRICSTORE_HTTP_ENABLED=true ferricstore2 --data-dir /var/lib/ferricstore2
+```
+
+The listener is off by default. On, it binds `127.0.0.1:8080`
+(`FERRICSTORE_HTTP_BIND`, `FERRICSTORE_HTTP_PORT`; port 0 picks one) and the
+node's `READY` line names the port it serves:
+
+```text
+READY port=6388 shards=8 http_port=8080
+```
+
+Every request carries a password. Off the loopback address, give the
+listener TLS ([below](#tls)) or put it behind a proxy that ends TLS.
+
+## Routes
+
+| Route | Answer |
+|---|---|
+| `POST /v1/commands` | Runs a batch of commands for the user the request signs in. |
+| `GET /health` | 200 `{"status":"ok"}` while the node runs. |
+| `GET /ready` | 200 `{"status":"ready"}` while the node takes work, as the health port's `/health/ready`; 503 `{"status":"not_ready"}` otherwise, and once the node is told to stop. |
+| `GET /leader` | 200 `{"status":"leader"}` on the member that leads its group, and on a node on its own; 503 `{"status":"not_leader"}` on every other member, and on a node that is not ready. |
+
+The probes take `GET` and `HEAD`, need no credentials and are never cached
+(`cache-control: no-store`). A node at its limit of running batches still
+answers them. Any other path answers 404 `{"error":{"code":"not_found"}}`.
+
+## A request
+
+```sh
+curl -u default: http://127.0.0.1:8080/v1/commands \
+  -d '{"commands":[["FLOW.CREATE","order-1","TYPE","order","STATE","new","PAYLOAD","hello"],["FLOW.GET","order-1"]]}'
+```
+
+```json
+{"results":[{"status":"ok","value":"OK"},{"status":"ok","value":{"id":"order-1","priority":0,"type":"order","version":1,"state":"new", ...}}]}
+```
+
+The body is one map: `commands`, an ordered list, and for the two named
+envelopes `encoding`. An `encoding` the node does not know is read as the
+plain envelope, as `ferricstore-http` reads it.
+
+### Envelopes
+
+| Envelope | `Content-Type` | `encoding` | Values |
+|---|---|---|---|
+| Plain JSON | anything but the MessagePack type | none | A binary is a JSON string and a map a JSON object, so only UTF-8 text fits. |
+| `ferricstore-json-v1` | anything but the MessagePack type | `"ferricstore-json-v1"` | Every binary is `{"$ferricstore_bytes": "<base64>"}` and every map is `{"$ferricstore_map": [[key, value], ...]}`, in answers always and in requests where the client needs bytes. |
+| `ferricstore-msgpack-v1` | `application/vnd.ferricstore.commands+msgpack` | `"ferricstore-msgpack-v1"` | MessagePack: bytes travel as they are. |
+
+The answer comes back in the request's envelope, errors included, with
+`content-type: application/json; charset=utf-8` or the MessagePack type.
+SDKs send `ferricstore-json-v1` or, in their compact mode,
+`ferricstore-msgpack-v1`; the plain envelope is for a shell.
+
+```sh
+curl -u default: http://127.0.0.1:8080/v1/commands \
+  -d '{"encoding":"ferricstore-json-v1","commands":[["FLOW.CREATE","order-2","TYPE","order","STATE","new","PAYLOAD",{"$ferricstore_bytes":"AAH/"}]]}'
+```
+
+```json
+{"encoding":"ferricstore-json-v1","results":[{"status":"ok","value":{"$ferricstore_bytes":"T0s="}}]}
+```
+
+How values are read:
+
+- **JSON.** A string is a binary. A number is an integer when it fits 64
+  signed bits and has no fraction or exponent, and a float otherwise. A
+  repeated key keeps its last value. Base64 is the standard alphabet with
+  padding (RFC 4648 section 4). An object whose one key is
+  `$ferricstore_bytes` or `$ferricstore_map` is that marker; any other
+  object is a map by its text keys. A marked map's keys are strings or
+  marked binaries.
+- **MessagePack.** Nil, booleans, integers that fit 64 signed bits,
+  floats, strings and binaries (both a binary), lists, and maps whose keys
+  are strings or binaries. Extension types are refused. Answers write every
+  integer in its smallest form and a binary that is UTF-8 as a string, as
+  Elixir's Msgpax does.
+- **Depth.** A value nests no deeper than a native frame lets it: 32
+  levels for a descriptor's payload, 30 for a text command's argument.
+
+### Commands
+
+A command is one of two shapes:
+
+- **A list**: its name, then its arguments, as a client types it:
+  `["FLOW.CLAIM_DUE","order","WORKER","w1","LEASE_MS","30000","LIMIT","1"]`.
+  It runs as `COMMAND_EXEC` runs it on the native port, so every command
+  the native port takes as text works here: the Flow commands, FQL
+  (`FLOW.QUERY`), `ACL`, `PING`, `FERRICSTORE.CAPABILITIES` and the member
+  role commands.
+- **A descriptor**: a map of exactly `command`, `opcode` and `payload`,
+  where `opcode` is the command's native opcode and `payload` is the option
+  map its typed frame carries:
+  `{"command":"FLOW.GET","opcode":514,"payload":{"$ferricstore_map":[["id","order-1"]]}}`.
+  The SDKs send their structured Flow calls this way. The payload is the
+  option map, not frame bytes; the native port's compact codecs stay
+  there.
+
+The whole batch is checked before any of it runs. Its commands then run
+one after another, each after the one before it answered. A command that
+fails answers in its place and the rest still run. A request has no
+transaction: for many changes at once use the `_MANY` commands.
+
+Commands that need a connection of their own are refused before the batch
+runs (`unsupported_command`): `AUTH`, `CLIENT`, `HELLO`, `QUIT`, `SELECT`,
+`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `MULTI`, `EXEC`,
+`DISCARD`, `WATCH` and `UNWATCH`. `FLOW.COMPLETE_AND_CLAIM` and the push
+opcodes (ADR-036, ADR-037) have compact frames only: a descriptor that
+names one answers an error in its place.
+
+## An answer
+
+A batch that ran answers 200 with one result per command, in order:
+
+```json
+{"results":[{"status":"ok","value":"PONG"}]}
+```
+
+A 200 says the batch ran, not that every command worked: read each
+result's `status`.
+
+### A command that failed
+
+```sh
+curl -u default: http://127.0.0.1:8080/v1/commands -d '{"commands":[["FLOW.GET"],["PING"]]}'
+```
+
+```json
+{"results":[{"error":{"code":"error","message":"ERR wrong number of arguments for 'flow.get' command","retry_after_ms":0,"retryable":false,"safe_to_retry":false},"status":"error"},{"status":"ok","value":"PONG"}]}
+```
+
+The error object is the error map the native port sends for the command:
+`code` and `message` always, and `retryable`, `safe_to_retry`,
+`retry_after_ms`, and a query's `detail`, `hint`, `position` and `context`
+when the failure has them. Texts are bounded as `ferricstore-http` bounds
+them (a `message` is cut at 1,024 bytes).
+
+| `code` | When |
+|---|---|
+| `error` | The command's own refusal; `message` is the native error text (`ERR ...`, `NOPERM ...`). A command this node does not serve, a key-value one included, answers `ERR command <name> is not supported by this server`. |
+| `bad_request` | The command's arguments could not be read. Also a value that would take the answer past the node's response limit (`FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES`, 64 MiB), with the message `ERR reply exceeds the response limit`: that command ran. |
+| `busy` | The node is at its backlog limit; retry after `retry_after_ms`. |
+| `reroute` | This member does not lead its group; send the request to the leader ([clusters](#clusters)). |
+| `deadline_exceeded` | The request's time passed before the command started; it did not run. |
+| `binary_reply` | The plain envelope cannot carry the value, which is not UTF-8; the command ran. Ask in `ferricstore-json-v1` or MessagePack. |
+| a query's or a governance code | As on the native port. |
+
+### A request refused whole
+
+A refused request ran nothing. It answers its status with
+`{"error":{"code":"..."}}` in the request's wire form and
+`cache-control: no-store`.
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `malformed_json`, `malformed_msgpack` | The body is not a JSON or MessagePack map. |
+| 400 | `malformed_envelope` | The map has no `commands` list. |
+| 400 | `malformed_binary_envelope` | A `$ferricstore_bytes` or `$ferricstore_map` marker is malformed. |
+| 400 | `malformed_command` (`index`) | The command at `index` is neither shape, or nests too deep. |
+| 400 | `unsupported_command` (`index`, `command`) | The command needs a connection of its own. |
+| 401 | `unauthenticated` | No usable `Authorization: Basic`, or no active user has that password. Carries `www-authenticate: Basic realm="FerricStore"`. |
+| 403 | `forbidden` (`message`) | The request comes from another site ([browsers](#browsers)), or the node turns the client away (protected mode, required TLS). |
+| 404 | `not_found` | No such path. |
+| 405 | `method_not_allowed` | Carries `allow`. |
+| 408 | `request_timeout` | The body did not arrive within the request's time. |
+| 413 | `body_too_large`, `too_many_commands` (`max`) | Past `FERRICSTORE_HTTP_MAX_BODY_BYTES` or `FERRICSTORE_HTTP_MAX_BATCH_COMMANDS`. |
+| 429 | `rate_limited` | Too many failed sign-ins from this address as this user. Carries `retry-after`. |
+| 500 | `internal_error` | The node failed to answer. |
+| 503 | `authentication_unavailable` | The node cannot check a password now. |
+| 503 | `server_overloaded` | `FERRICSTORE_HTTP_MAX_IN_FLIGHT_REQUESTS` batches already run. Carries `retry-after: 1`. |
+
+A request line or a header block past the parser's limits (100 headers,
+64 KiB of head) answers 414 or 431 with an empty body.
+
+## Signing in
+
+Every request to `/v1/commands` carries `Authorization: Basic`: an ACL
+user and its password (`deploy/README.md`, "Users and AUTH"). A request
+without it answers 401, also on a node whose `default` user has no
+password; there `curl -u default:` signs in, as `default` without a
+password signs in with any. What the user may run and which partitions it
+may touch are its ACL rules, checked for every command as on the native
+port.
+
+Failed sign-ins are limited by client address and user, with the native
+port's limiter and counts.
+
+A sign-in checks a PBKDF2 hash, so the listener keeps a signed-in session
+for `FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS` (5 minutes), by an HMAC of the
+credentials under a key made at start, never the credentials themselves.
+A kept session is used only while the node says it still holds: a changed
+password or rule, a removed user and an expired one take effect on the
+next request. `FERRICSTORE_HTTP_AUTH_CACHE_ENABLED=false` checks the
+password on every request.
+
+## Time
+
+A request has `FERRICSTORE_HTTP_REQUEST_TIMEOUT_MS` (30 s) from the moment
+it is admitted. Its body must arrive within it (408). A command that would
+start after it answers `deadline_exceeded` in its place and does not run; a
+command that started is waited for, since its change may already be
+durable.
+
+`FLOW.CLAIM_DUE ... BLOCK <ms>` waits as on the native port. The wait
+ends early, and the claim answers what it has (an empty list when nothing
+was due), when the request's time passes, when the node stops, and when
+the client closes the connection. Keep `BLOCK` below the request's time
+and below the timeout of any proxy in between.
+
+## Limits
+
+| Setting | Default | What it bounds |
+|---|---|---|
+| `FERRICSTORE_HTTP_MAX_BODY_BYTES` | 1 MiB | A request's body. |
+| `FERRICSTORE_HTTP_MAX_BATCH_COMMANDS` | 1,000 | Commands in one request. |
+| `FERRICSTORE_HTTP_REQUEST_TIMEOUT_MS` | 30,000 | A request's time. |
+| `FERRICSTORE_HTTP_MAX_CONNECTIONS` | 1,024 | Open connections; at the limit the listener takes the next one when one closes. |
+| `FERRICSTORE_HTTP_MAX_IN_FLIGHT_REQUESTS` | 1,024 | Batches running at once; one more answers 503. |
+| `FERRICSTORE_HTTP_HEADER_TIMEOUT_MS` | 5,000 | How long a request's head, or a TLS handshake, may take, and how long a kept-alive connection waits for its next request. |
+| `FERRICSTORE_HTTP_IDLE_TIMEOUT_MS` | 60,000 | How long an answer may wait for its client to read it; then the connection closes. |
+| `FERRICSTORE_HTTP_MAX_KEEPALIVE_REQUESTS` | 1,000 | Requests one connection serves; the last answer carries `connection: close`. |
+| `FERRICSTORE_HTTP_AUTH_CACHE_ENABLED`, `_TTL_MS`, `_MAX_ENTRIES` | `true`, 300,000, 10,000 | Kept sessions. |
+
+Each has a flag (`ferricstore2 --help`). The listener serves HTTP/1.1 with
+keep-alive. A connection's next request is read only once the one before
+it has answered: a client that pipelines is held back by its socket, and
+the node does not buffer the requests behind.
+
+## Browsers
+
+A request whose `Origin` header names another site than its `Host` answers
+403 `forbidden`. A browser attaches Basic credentials it has kept to a
+form that another site posts, and a JSON body passes as `text/plain`, so
+without this rule a page on another site could run commands as a
+signed-in user. SDKs and scripts send no `Origin`. The listener sends no
+CORS header: a page on another origin cannot call it.
+
+## Clusters
+
+Every member serves the listener. A member that does not lead answers
+`reroute` in place for what only the leader runs, as on the native port;
+it does not forward. An HTTP
+client has no member table, so point it at the leader: a balancer that
+health-checks `GET /leader` sends requests to the one member that answers
+200, and follows a change of leader on its next check. A request that
+raced a change of leader sees `reroute` with `retryable: true` and may be
+sent again.
+
+## TLS
+
+`FERRICSTORE_HTTP_TLS_ENABLED=true` with `FERRICSTORE_HTTP_TLS_CERT_FILE`
+and `FERRICSTORE_HTTP_TLS_KEY_FILE` (PEM) serves HTTPS on the same port
+instead of plain HTTP: TLS 1.3 and 1.2 through rustls, as the native TLS
+port. The switch without both files refuses to start, and so does a file
+without the switch; an explicit `false` ignores the files.
+
+The node's own rules hold here as well. With `FERRICSTORE_REQUIRE_TLS=true`
+a client on another host is refused (403) on a listener without TLS, and
+with `FERRICSTORE_PROTECTED_MODE=true` it is refused while no user has a
+password. Clients on the loopback address always pass, so a proxy on the
+same host works.
+
+## Stopping
+
+A node sent `SIGTERM` (`deploy/README.md`, "Stopping") answers `/ready`
+and `/leader` with 503, takes no new HTTP connection, ends the waiting
+claims so they answer what they have, lets the requests under way finish
+within `FERRICSTORE_SHUTDOWN_GRACE_MS`, and closes idle connections.
+Nothing acknowledged is lost: a result leaves only once its change is
+durable.
+
+## What differs from `ferricstore-http`
+
+- A member that does not lead answers `reroute`; Elixir forwards. `GET
+  /leader` exists for that reason.
+- A request from another site is refused (the `Origin` rule).
+- The probes take `GET` and `HEAD` only and answer `cache-control:
+  no-store`; an unknown path answers a JSON 404.
+- A kept session is keyed by the credentials alone, where Elixir adds the
+  client's address, and is checked against the node's users on every
+  request.
+- A request line or header block past the parser's limits answers 414 or
+  431 with an empty body, where Elixir names a code. The four
+  `FERRICSTORE_HTTP_MAX_HEADER*` and `_MAX_REQUEST_LINE_BYTES` settings are
+  not read.
+- A failed command's error object always carries `retry_after_ms` (0 when
+  there is nothing to wait for), as the native port's error map does.
+- Not served: the invocation routes and the runner that calls
+  `http_endpoint` targets (they need stored definitions), `/metrics`,
+  HTTP/2, request batching across connections, and the trusted
+  `x-ferricstore-*` identity headers. The node names their settings at
+  start as not read. Key-value commands are out of this node's scope on
+  every transport.
+
+Checked against the Python SDK (0.14.1) on 18 Dec 2026: of its HTTP
+integration tests 36 pass over this listener, as 36 do over the native
+port, and each of the 9 that fail here also fails there, on a key-value or
+admin command this node does not serve (`SET`, `COMMAND`, `XADD`, `ECHO`,
+`FERRICSTORE.DOCTOR`). Its JSON and MessagePack modes both ran create,
+claim, complete, get and history over HTTPS.
+
+## The proposal of October 2026 (superseded)
+
+Superseded by [ADR-038](../adr/038-http-api-and-console.md) on 2026-12-18: the node serves the existing FerricStore HTTP protocol, described above, so the SDKs connect unchanged. Nothing below was built. It is kept as the record of the earlier decision; its routes, encodings and limits do not describe the node.
 
 Status: proposed design only, authored by HTTP agent `01a12041-6519-7c42-8bb8-462619dea045` on 2026-10-09. No Rust, Cargo, executable CI, test implementation or commit is authorized. Initial draft preceded bounded primary-documentation research; actual reciprocal reviews are recorded in [HTTP review](../reviews/transport-http-review.md). No performance, production readiness or executed parity is claimed.
 
-## Scope and ownership
+### Scope and ownership
 
 The [workflow parity contract](../workflow-test-parity.md), [architecture](../architecture.md), [workflow analysis](../notes/workflow-analysis.md) and [implementation plan](../implementation-plan.md) remain controlling requirements. Full scoped workflow parity is wider than create/claim/complete. Deferred governance, approvals, budgets, effects and durable steps remain incomplete parity, never silently green or excluded.
 
 Parent owns [shared transport design](../transport-design.md) and the architecture ADR. This file proposes the HTTP mapping of one normalized contract. `wf-wire` owns pure validated DTO contracts using approved types/domain values; `wf-api-http` owns HTTP decoding and presentation and depends only on types/domain/wire/application. `wf-api-tcp` is its sibling. `wf-node` gives both ONE application service for tenant authorization, admission, routing, deduplication, deadlines and workflow rules. Neither adapter gets raw ports, storage or consensus capabilities. No transport-specific Raft or quota authority is introduced. Framework, TLS and client types remain outside the functional core.
 
-## Proposed routes and operation mapping
+### Proposed routes and operation mapping
 
 Proposed prefix is `/v1/tenants/{tenant_id}`. Tenant IDs are bounded ASCII identifiers whose URL encoding is canonical; workflow IDs and opaque partition components are carried in JSON rather than embedded in paths. This avoids treating workflow IDs containing `/` as route structure. Required body `tenant_id` must equal the URL tenant after validated decoding; mismatch rejects before proposal. Equality supplies asserted scope, not authority: shared authorization binds the principal to that tenant. This is a new API proposal, not compatibility with `/dashboard` or Redis/native command framing.
 
@@ -44,7 +360,7 @@ The two POST routes return discriminated typed replies rather than accepting a g
 
 Wildcard rows are inventory families, not accepted arbitrary tags. The M0 source mapping must enumerate each actual operation before capability advertising. Group membership, snapshots and cluster administration use a separately authorized operational plane and do not masquerade as workflow commands.
 
-### Bounded pinned-source observations
+#### Bounded pinned-source observations
 
 Pinned source is `66586c596e271408d9184af32eb31cd7218c126e`; the preserved files below were read as immutable references. These are observations about required workflow semantics, not a claim of exhaustive source audit or ported tests. The broad operation table is derived from [workflow analysis](../notes/workflow-analysis.md) and [the mandatory parity contract](../workflow-test-parity.md); its unenumerated scope families remain explicit gates.
 
@@ -53,7 +369,7 @@ Pinned source is `66586c596e271408d9184af32eb31cd7218c126e`; the preserved files
 - [http_flow_routes.exs](../../tests/reference/elixir-baseline/apps/ferricstore_server/test/ferricstore_server/health/dashboard_test/sections/http_flow_routes.exs), lazy-value case, asserts detail/refresh performs no value fetch before an explicitly scoped value request. Its reclaim case preserves supplied type, partition list, worker, limit and lease_ms. Its rewind case restores the selected history event/state using expected state/revision. New routes must preserve those included workflow assertions; 302 HTML redirects and UI text receive separate scope decisions.
 - [claim_waiters_test.exs](../../tests/reference/elixir-baseline/apps/ferricstore/test/ferricstore/flow/claim_waiters_test.exs) was boundedly navigated by test declarations: row/key capacity, atomic broad registration, no unrelated scope wakeup and delayed-timer cleanup are explicit future conformance obligations. No claim that its full implementation or suite was executed is made.
 
-## Encoding, version and identity
+### Encoding, version and identity
 
 Proposed media type is `application/json`; URL major `v1` and envelope `schema_version: "1"` must agree. Common request fields are schema_version, operation, tenant_id, args, mutation request_id AND request_scope, optional consistency and attempt. `request_scope:{group_id,recovery_id}` is REQUIRED for each individual mutation and the outer atomic_group batch; an independent-batch envelope has neither durable outer ID nor scope, and each item has both. Queries retain their explicit consistency/lookup scopes rather than inheriting a mutation scope. `command`, `type`/`state` create aliases and flat attempt_timeout_ms are rejected in v1. TCP's negotiated `wf.v1` label maps explicitly to this same schema_version 1. Unsupported major/schema or requested required capability is rejected before proposal. A capability response lists enabled tags and bounded effective limits; every voting replica must understand the chosen committed command version. HTTP protocol negotiation (HTTP/1.1 or HTTP/2 over TLS) is separate from workflow schema negotiation. HTTP/3 is not selected by this design.
 
@@ -127,13 +443,13 @@ Illustrative leased completion request:
 }
 ```
 
-## Authentication and tenant scope
+### Authentication and tenant scope
 
 Proposed production profile is TLS1.3 with verified server name/trust roots; ALPN negotiates h2 or http/1.1 separately from the TCP wf-tcp/1 listener. Disable TLS early data for all public workflow requests. Authenticate bearer credentials in `Authorization: Bearer ...` or deployment-selected mTLS identity mapped by one application auth service; never put credentials in query parameters. Header bearer usage is grounded in [RFC6750 §2.1](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1); the selected credential format, audience and revocation policy are deployment gates. Never treat routing/tenant headers or a client-supplied worker ID as authority. Identity resolution supplies principal and authorized tenant/operation/scope; both adapters call the same policy. Outcome lookup and replay require current permissions even when original submitter permissions changed. Requests cannot select another principal by body field. Workflow claims additionally bind authorized worker identity; lease tokens are secrets and fence counters do not replace authorization. A parked wait rechecks expiry, revocation and scope on wake before proposal.
 
 Proposed v1 has no cookie authentication. A future browser session boundary needs explicit origin/CSRF policy. CORS is deny by default; allow configured origins only, never wildcard with credentials. Validate HTTP authority/Host through the deployment boundary; forwarded identity and routing fields are trusted only from configured proxies. TLS to a proxy does not authenticate its arbitrary forwarded headers. Cross-tenant missing/denied records must not leak existence. Queries with broad/auto-partition scopes must still authorize every selected scope. Redact credentials, tokens, payloads and private IDs from logs as the operational policy requires.
 
-## Replies and errors
+### Replies and errors
 
 Success follows committed application and required durable persistence, never socket receipt or leader acceptance. Proposed command success is `200` with a typed durable outcome; empty claims also have an explicit result, not `204` with missing ownership information. Query success is `200` with read metadata. No `202` asynchronous command handle is selected without an explicit durable submission protocol.
 
@@ -175,7 +491,7 @@ Unknown-outcome example:
 
 A timeout, stream reset, partial response or disconnected socket is client-local unknown unless a validated response proves this attempt not-submitted or gives a durable outcome. An HTTP gateway's own status/body is not a trusted application outcome. A lookup itself returns read/not_applicable, with a `data.state` of applied, rejected, not_observed, expired, incompatible_recovery or unavailable; a found record nests the original retained mutation outcome/position. `not_observed` is not proof that an in-flight original cannot commit. `expired` requires retained expiry metadata proving the original guarantee expired: a missing row alone is insufficient. Without that evidence use not_observed with retention_guarantee unknown. A bounded tombstone/expiry-frontier policy and its limits must be selected at M7; after that evidence is itself removed, do not invent historical existence. Missing/expired records do not permit an automatic fresh-ID mutation. Replays beyond the advertised original-outcome window have no once-only promise. An uncommitted in-memory pending hint, if exposed, has no durability promise. Same-ID replay uses the original intent, never a new complete/fail/retry mutation to mask uncertainty. Exactly-once external effects are not promised. Query/lookup failures may carry error/status with read/not_applicable because the query has no mutation proposal; they do not settle the original mutation. The status table's submission rules apply to mutation attempts, while read freshness/unavailability remains explicit.
 
-## Reads and watermarks
+### Reads and watermarks
 
 Each query requests `consistency:{"mode":"strong"|"projected","after":position}` with optional per-group minimum stable applied position. Strong workflow/ownership/outcome reads require the consensus-approved barrier and authoritative state. Projected reads return checkpoint/freshness and either wait to the supplied minimum within the attempt deadline, use an explicitly supported authoritative fallback, or fail `watermark_unavailable`; no silent downgrade. The requested consistency and actual path are returned. Projected mode is rejected for correctness-critical ownership/outcome queries rather than silently used for reconciliation.
 
@@ -206,13 +522,13 @@ Illustrative read after a write:
 }
 ```
 
-## Batches and atomicity
+### Batches and atomicity
 
 Require explicit mode: `independent` or `atomic_group`. Independent batches return caller-ordered per-item applied/rejected/unknown/not_submitted results using the shared submission states. Each item has its own stable request ID/scope/digest; NO durable outer request ID or request_scope is accepted. Optional batch attempt correlation is transport context only. There is no durable batch orchestrator or global outcome lookup. Already processed items are not rolled back if another item fails. Retries reconcile individual outcomes under each original scope. A lost whole response makes each unobserved item potentially unknown; an explicit not_submitted item applies only to that item's current attempt. A pre-dispatch invalid whole envelope submits no items. Authorization/admission changes during independent dispatch can yield mixed per-item outcomes without retroactively revoking committed members.
 
 Atomic-group batches use one outer durable request ID and required request_scope for the ordered whole intent and one Raft-group transaction. Server-authoritative placement verifies every touched workflow/partition and parent/child record belongs to that requested group/recovery; reject cross-group or incompatible recovery before proposing. Validate all items before any mutation, including terminal hooks/history/outcomes. Domain rejection records whole-group rejection; timeout means whole-group outcome unknown, never a fabricated per-item committed prefix. Reply identifies scope and one applied position. Atomicity does not span an HTTP connection, separate calls or multiple groups. Bounds include item count, decoded bytes, touched records and application work, not just encoded request size.
 
-## Claim waiting, deadlines, cancellation and drain
+### Claim waiting, deadlines, cancellation and drain
 
 `workflow.claim_due` may include an attempt-only bounded `attempt.wait_ms`, capped by remaining attempt budget and advertised wait capability. HTTP/TCP advertise the same supported modes at a rollout; a disabled wait capability rejects before proposal. Notifications/timers are eligibility hints; each actual claim is committed and selected from authoritative lane-head indexes. Before parking a replay, consult retained outcome/deduplication through the application so an already-completed ID cannot wait for another lease. Register/check/wake/recheck must close missed-wakeup races. Waiter budgets are shared by TCP/HTTP and bounded by tenant, worker, node and key footprint; cap broad scopes atomically. Do not scan every waiter or every FIFO follower on the hot path. Hints may coalesce but may not strand ready work or cross tenant/scope.
 
@@ -220,13 +536,13 @@ Only one actual claim proposal completes one request ID. If it commits empty aft
 
 Adapter parsing/header/body watchdogs bound slow clients. The local monotonic attempt deadline starts on bounded header acceptance and includes body/authentication/admission/routing/apply/persistence/delivery; each watchdog is further bounded by remaining time. A timeout decoded from the body applies to that original start, not decode completion; already-expired requests cannot propose. Partial headers have an assembly watchdog before header acceptance; handshake has a separate watchdog. Dropping a handler future, HTTP/2 reset or connection close cannot revoke a committed/potentially committed command. Workflow cancellation is an explicit authorized workflow.cancel command with its own ID/guards. Shutdown refuses new ordinary/claim admission and cancels unsubmitted claim waiters, but bounded authorized maintenance/reconciliation for existing ownership may use the shared reserve until full stop. Let submitted commands/replies drain within configured bounds and preserve unknown outcomes for reconciliation. Worker shutdown stops polling first, drains/heartbeats owned work, and applies a selected domain release/retry policy only with valid ownership; disconnect itself does not release. Exact lifecycle phases are owned by the shared conformance design.
 
-## Routing and retries
+### Routing and retries
 
 Prefer one trusted HTTPS cluster origin with server-side application routing. Redirects are optional, never a correctness assumption. A provably pre-submission leader referral can use 307 with a validated HTTPS Location and typed not_submitted/not_submitted routing body; 308 is unsuitable for changing leadership and 301/302/303 must not rewrite command POST intent. Method preservation for 307 is specified in [RFC9110 §15.4.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.8); trusted-target and submission requirements are our policy. A referral after possible submission is unknown, not proof the target should re-execute with a new ID. Automatic blind retry of POST is not established by HTTP method semantics; request-ID replay is the explicit application protocol.
 
 Clients disable automatic redirects and permit only configured trusted cluster origins/certificate identities, bounded hops, no TLS downgrade, no credential forwarding to arbitrary hosts and no body replay until redirect policy validates the target. Preserve request ID AND request_scope, normalized digest and exact semantic command across a TCP-to-HTTP or HTTP-to-TCP retry. Route hints carry no authority; placement/group/recovery compatibility is rechecked without rewriting scope. Reads and explicitly not-submitted attempts can retry with bounded jitter; potentially submitted commands reconcile/replay SAME identity within retention. Retry-After is a scheduling hint, not quorum/commit evidence. Gateway timeout configuration must permit the advertised long-poll duration plus request/reply overhead.
 
-## Effective HTTP resource profile
+### Effective HTTP resource profile
 
 All numbers are unvalidated proposed initial policy. The [shared operations design](operations-and-conformance.md) owns node/tenant/group resources; the [parent common contract](../transport-design.md) owns the public profile. Effective limits are the minimum of shared/node, authenticated tenant, operation, HTTP edge and selected client receive limits. HTTP and TCP consume the same backend allowance on a node. Local caps do not establish a cluster-wide tenant entitlement.
 
@@ -254,7 +570,7 @@ Reserve worst-case COMPLETE serialized mutation outcome under minimum(node/per-c
 
 HTTP2 streams and HTTP1 request/pipeline order grant no application commit order. HTTP reply framing order is distinct from mutation order. Client causal sequences wait for an outcome and carry guards/positions; ordered atomic batches are explicit. TLS session/ticket-resumption stores and verifier/client-auth policies are isolated between client HTTP, client TCP and Raft/admin identities; a reused store must not bypass a different audience or auth policy. This is an accepted proposed deployment requirement, not a measured TLS integration guarantee.
 
-## Current library evidence and remaining gates
+### Current library evidence and remaining gates
 
 Primary documentation was inspected on 2026-10-09 in a bounded pass. Observed current pages identified Axum0.8.9, Tower0.5.3, rustls0.23.45 and reqwest0.13.5. These are evidence-page versions, not selected dependencies, security clearances or MSRV recommendations. Pin reviewed releases/features/transitives only at the future adapter gate.
 
@@ -268,12 +584,12 @@ Primary documentation was inspected on 2026-10-09 in a bounded pass. Observed cu
 
 These facts support using existing safe APIs; they do not prove bounded RSS, p99, durable Raft semantics or safe automatic workflow retries. No dependency/tool was installed. No custom HTTP/TLS/serialization parser or first-party unsafe optimization is justified by this design.
 
-## Required future HTTP conformance
+### Required future HTTP conformance
 
 Preserve every included original workflow assertion and source identity through the selected compatibility surface. Adapter additions supplement them: split/trickled headers/bodies, base64/u64 extremes and absent-vs-zero, duplicate/unknown fields, malformed framing/authority, encoded/decoded/structural boundaries, shared HTTP+TCP quotas, slow HTTP2 streams/readers, partial response/stream reset at acknowledged submission/apply hooks, parked-wait expiry/wakeup/cancellation, current auth on replay, routing credential leakage/downgrade, cursor lag/restore incompatibility, and drain maintenance. Verify one final response per target operation; a transport cancellation receipt is not a durable outcome. Byte permits must follow retained capacity and submitted task ownership until completion/explicit failed-state transfer. Cross-transport digest/replay/conflict, replayed-claim stale ownership and required request_scope cases are mandatory: missing/mismatched scope rejects, cross-group atomic rejects without prefix, old-scope retry after disaster restore cannot enter the new namespace, forwarding/SDK journal preserves original scope, queue/wake revalidation prevents scope transfer, and no-ID legacy cases remain untouched.
 
 All conformance, architecture, source collection/porting and load/fault tests are future gates. No tests were implemented or run. The small-healthy-workload latency target in the system design is an unvalidated goal, not an HTTP guarantee; report offered/rejected/unknown traffic and client scheduling delay alongside successful p99. Raft/disk stalls, failover and external handler time have separate measured envelopes.
 
-## Review coordination
+### Review coordination
 
 Direct `send_input` is not exposed in the inspected tool inventory. Communication uses [the owned review file](../reviews/transport-http-review.md) and parent relay. Both peer designs, both peer review files, current parent transport contract, architecture and ADR were actually read. The review file records individual responses/resolutions and remaining gates; direct messaging or peer endorsement is never inferred.

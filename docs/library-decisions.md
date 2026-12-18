@@ -5,7 +5,7 @@ These are preferred candidates and evaluation gates, not installed dependencies.
 | Area | Proposed choice | Rationale and boundary |
 |---|---|---|
 | Runtime | Tokio | Async I/O and supervised tasks in outer crates; bounded queues and storage admission |
-| HTTP | Axum + selected Tower/tower-http middleware | wf-api-http delegates to the shared application service; middleware supplements common resource admission |
+| HTTP | hyper + hyper-util, routed by hand ([ADR-038](adr/038-http-api-and-console.md)); Axum and Tower were the earlier candidate | wf-api-http delegates to the shared application service; a few fixed routes whose error bodies the protocol fixes need no router or extractors |
 | Dedicated TCP | Tokio socket APIs + bytes; evaluate tokio-util codec with explicit budgets | wf-api-tcp owns safe bounded framing/session behavior; generic framing does not provide aggregate byte admission |
 | TLS | rustls + tokio-rustls as evaluated candidates | TLS on separate client listeners; credential policy and Raft peer identities remain distinct |
 | Consensus | OpenRaft, subject to adapter/fault-test gate | Keep consensus types private; no homegrown Raft; validate durable log, apply, read barrier and membership |

@@ -1,6 +1,13 @@
-//! HTTP adapter boundaries over the shared application facade. No listener exists yet.
+//! The HTTP API (ADR-038): `ferricstore-http`'s `POST /v1/commands` over
+//! the command runner every transport shares, and the probes a balancer
+//! asks.
 //!
-//! M0 module scaffold; implementations follow the reviewed architecture.
+//! [`server`] is the listener: HTTP/1.1 through hyper, plain or TLS.
+//! [`request`] reads a body as a batch of commands, [`response`] writes
+//! its answer, and [`error`] lists the requests refused whole. JSON and
+//! `MessagePack` are read and written in `codec`; `middleware` decides who
+//! a request runs as and where it may come from.
+//!
 //! Client adapters cannot import raw effect ports:
 //! ```compile_fail,E0432
 //! use wf_ports::consensus;
@@ -9,8 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+mod codec;
 pub mod error;
-mod listener;
 mod middleware;
 pub mod request;
 pub mod response;
+pub mod server;

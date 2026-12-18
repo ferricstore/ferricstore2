@@ -71,7 +71,7 @@ fn three_real_generations_preserve_old_by_id_until_ack_and_reuse_retired_slots()
                 .snapshot_by_id(old_id, &mut absent, SnapshotLimits::default())?
                 .is_none()
         );
-        assert_eq!(absent, []);
+        assert_eq!(absent, [0_u8; 0]);
         assert_eq!(state.snapshot_transition(SnapshotLimits::default())?, None);
         drop((log, state));
         assert_eq!(fixtures::cohort(&dir)?, expected);
@@ -130,7 +130,7 @@ fn pending_old_and_new_log_anchors_resume_without_exposing_or_discarding_data() 
             state.snapshot_transition(SnapshotLimits::default())?,
             Some(transition)
         );
-        assert_ne!(fixtures::by_id(&mut state, old_id)?, []);
+        assert_ne!(fixtures::by_id(&mut state, old_id)?, [0_u8; 0]);
         assert_eq!(fixtures::by_id(&mut state, id)?, wire);
         if published {
             log.purge_through(f::at(1), id)?;
@@ -218,7 +218,7 @@ fn state_only_pins_with_no_log_purge_preserve_same_or_distinct_initial_slots() -
                     .snapshot_by_id(old, &mut bytes, SnapshotLimits::default())?
                     .is_none()
             );
-            assert_eq!(bytes, []);
+            assert_eq!(bytes, [0_u8; 0]);
         }
         drop((log, state));
         assert_eq!(fixtures::cohort(&dir)?, expected);
@@ -301,7 +301,7 @@ fn applied_orphan_pending() -> TestResult {
             .snapshot_by_id(old_id, &mut retired, SnapshotLimits::default())?
             .is_none()
     );
-    assert_eq!(retired, []);
+    assert_eq!(retired, [0_u8; 0]);
     drop((log, state));
     assert_eq!(fixtures::cohort(&dir)?, expected);
     assert_eq!(f::log_meta(&dir)?, expected_meta);

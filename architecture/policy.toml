@@ -94,7 +94,28 @@ modules = { dto = true, scalar = true, operation = true, error = true, capabilit
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-wire", "wf-application"]
 dev = ["wf-test-support"]
-modules = { request = true, response = true, error = true, middleware = false, listener = false }
+modules = { request = true, response = true, error = true, server = true, codec = false, middleware = false }
+external_normal = [
+  # ADR-038: HTTP/1.1 through hyper; hyper-util gives it Tokio's sockets and
+  # timers and a clean stop.
+  { name = "hyper", version = "=1.13.0", features = ["http1", "server"], default_features = false },
+  { name = "hyper-util", version = "=0.1.21", features = ["http1", "server-graceful", "tokio"], default_features = false },
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  # ADR-038: request JSON, floats read back exactly.
+  { name = "serde_json", version = "=1.0.157", features = ["float_roundtrip", "std"], default_features = false },
+  # ADR-038: the key signed-in sessions are kept by.
+  { name = "ring", version = "=0.17.14", features = ["alloc"], default_features = false },
+  # ADR-038: HTTPS, as the native port's TLS (ADR-028).
+  { name = "rustls", version = "=0.23.46", features = ["ring", "std", "tls12"], default_features = false },
+  { name = "rustls-pki-types", version = "=1.16.0", features = ["std"], default_features = false },
+  { name = "tokio-rustls", version = "=0.26.6", features = ["ring", "tls12"], default_features = false },
+  # ADR-031: refused requests and sign-ins go to the node's log.
+  { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
+]
+external_dev = [
+  # The write-stall guard is tested on a paused clock.
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "test-util"], default_features = false },
+]
 
 [packages.wf-api-tcp]
 kind = "runtime"

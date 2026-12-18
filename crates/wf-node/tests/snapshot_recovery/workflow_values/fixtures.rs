@@ -266,7 +266,7 @@ pub(super) fn accepted(
     if mode == 5 {
         assert_eq!(outcome.response(), [0]);
     } else {
-        assert_ne!(outcome.response(), []);
+        assert_ne!(outcome.response(), [0_u8; 0]);
     }
     Ok(())
 }

@@ -34,6 +34,12 @@
 //! | `--cluster-role` | `FERRICSTORE_CLUSTER_ROLE` | `voter`; `replica` takes every entry and answers reads but never votes (ADR-020) |
 //! | `--dns-name`, `--cluster-size` | `FERRICSTORE_DNS_NAME`, `FERRICSTORE_CLUSTER_SIZE` | for `dns` |
 //! | `--snapshot-every`, `--keep-logs` | `FERRICSTORE_SNAPSHOT_EVERY`, `FERRICSTORE_KEEP_LOGS` | `100000`, `1000` |
+//! | `--http-enabled`, `--http-bind`, `--http-port` | `FERRICSTORE_HTTP_ENABLED`, `FERRICSTORE_HTTP_BIND`, `FERRICSTORE_HTTP_PORT` | `false`, `127.0.0.1`, `8080` (0 picks one): the HTTP API (ADR-038) |
+//! | `--http-max-body-bytes`, `--http-max-batch-commands`, `--http-request-timeout-ms` | `FERRICSTORE_HTTP_MAX_BODY_BYTES`, `FERRICSTORE_HTTP_MAX_BATCH_COMMANDS`, `FERRICSTORE_HTTP_REQUEST_TIMEOUT_MS` | 1 MiB, `1000`, `30000` |
+//! | `--http-max-connections`, `--http-max-in-flight`, `--http-max-keepalive-requests` | `FERRICSTORE_HTTP_MAX_CONNECTIONS`, `FERRICSTORE_HTTP_MAX_IN_FLIGHT_REQUESTS`, `FERRICSTORE_HTTP_MAX_KEEPALIVE_REQUESTS` | `1024`, `1024`, `1000` |
+//! | `--http-idle-timeout-ms`, `--http-header-timeout-ms` | `FERRICSTORE_HTTP_IDLE_TIMEOUT_MS`, `FERRICSTORE_HTTP_HEADER_TIMEOUT_MS` | `60000`, `5000` |
+//! | `--http-auth-cache-enabled`, `--http-auth-cache-ttl-ms`, `--http-auth-cache-max-entries` | `FERRICSTORE_HTTP_AUTH_CACHE_ENABLED`, `FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS`, `FERRICSTORE_HTTP_AUTH_CACHE_MAX_ENTRIES` | `true`, `300000`, `10000` |
+//! | `--http-tls-enabled`, `--http-tls-cert-file`, `--http-tls-key-file` | `FERRICSTORE_HTTP_TLS_ENABLED`, `FERRICSTORE_HTTP_TLS_CERT_FILE`, `FERRICSTORE_HTTP_TLS_KEY_FILE` | `false`; switched on, it needs both files |
 //!
 //! Elixir's names for the same settings are read too:
 //! `FERRICSTORE_SHARD_COUNT`, `FERRICSTORE_MAXCLIENTS` and
@@ -47,77 +53,6 @@ use std::time::Duration;
 use wf_api_tcp::session::{Connections, InFlight};
 
 use crate::supervision::log::Level;
-
-/// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 43] = [
-    ("--data-dir", "FERRICSTORE_DATA_DIR"),
-    ("--host", "FERRICSTORE_BIND_HOST"),
-    ("--port", "FERRICSTORE_NATIVE_PORT"),
-    ("--advertise-host", "FERRICSTORE_ADVERTISE_HOST"),
-    ("--advertise-port", "FERRICSTORE_NATIVE_ADVERTISE_PORT"),
-    ("--peer-port", "FERRICSTORE_PEER_PORT"),
-    ("--health-port", "FERRICSTORE_HEALTH_PORT"),
-    ("--shards", "FERRICSTORE_SHARDS"),
-    ("--threads", "FERRICSTORE_THREADS"),
-    ("--retention-ms", "FERRICSTORE_RETENTION_MS"),
-    ("--client-clock", "FERRICSTORE_CLIENT_CLOCK"),
-    ("--stop-with-stdin", "FERRICSTORE_STOP_WITH_STDIN"),
-    ("--shutdown-grace-ms", "FERRICSTORE_SHUTDOWN_GRACE_MS"),
-    ("--max-new-backlog", "FERRICSTORE_MAX_NEW_BACKLOG"),
-    ("--max-backlog", "FERRICSTORE_MAX_BACKLOG"),
-    ("--max-connections", "FERRICSTORE_MAX_CONNECTIONS"),
-    ("--discovery", "FERRICSTORE_DISCOVERY"),
-    ("--cluster-nodes", "FERRICSTORE_CLUSTER_NODES"),
-    ("--node-id", "FERRICSTORE_NODE_ID"),
-    ("--cluster-role", "FERRICSTORE_CLUSTER_ROLE"),
-    ("--dns-name", "FERRICSTORE_DNS_NAME"),
-    ("--cluster-size", "FERRICSTORE_CLUSTER_SIZE"),
-    ("--snapshot-every", "FERRICSTORE_SNAPSHOT_EVERY"),
-    ("--keep-logs", "FERRICSTORE_KEEP_LOGS"),
-    ("--node-name", "FERRICSTORE_NODE_NAME"),
-    (
-        "--frame-timeout-ms",
-        "FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS",
-    ),
-    ("--idle-timeout-ms", "FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS"),
-    ("--send-timeout-ms", "FERRICSTORE_NATIVE_SEND_TIMEOUT_MS"),
-    (
-        "--max-response-bytes",
-        "FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES",
-    ),
-    (
-        "--max-outbound-bytes",
-        "FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION",
-    ),
-    (
-        "--max-node-inbound-bytes",
-        "FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES",
-    ),
-    (
-        "--max-node-outbound-bytes",
-        "FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES",
-    ),
-    (
-        "--max-in-flight",
-        "FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION",
-    ),
-    (
-        "--max-in-flight-bytes",
-        "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
-    ),
-    ("--tls-port", "FERRICSTORE_NATIVE_TLS_PORT"),
-    ("--tls-cert-file", "FERRICSTORE_NATIVE_TLS_CERT_FILE"),
-    ("--tls-key-file", "FERRICSTORE_NATIVE_TLS_KEY_FILE"),
-    ("--tls-ca-cert-file", "FERRICSTORE_NATIVE_TLS_CA_CERT_FILE"),
-    (
-        "--advertise-tls-port",
-        "FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT",
-    ),
-    ("--require-tls", "FERRICSTORE_REQUIRE_TLS"),
-    ("--protected-mode", "FERRICSTORE_PROTECTED_MODE"),
-    ("--acl-auto-save", "FERRICSTORE_ACL_AUTO_SAVE"),
-    ("--log-level", "FERRICSTORE_LOG_LEVEL"),
-];
 
 /// Elixir's names for settings the node has under its own, each with the
 /// node's name.
@@ -378,10 +313,16 @@ fn positive<T: FromStr + PartialOrd + Default>(
 }
 
 mod arguments;
+mod flags;
+mod http;
+mod options;
 mod report;
 mod tls;
 
 pub use arguments::{Asked, command_line};
+pub use flags::FLAGS;
+pub use http::{HttpSettings, http};
+pub use options::{Options, options};
 pub use report::report_ignored;
 pub use tls::{TlsSettings, tls};
 

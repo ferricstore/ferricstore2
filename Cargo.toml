@@ -69,6 +69,13 @@ ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 # (wf-test-support only; the same tracing OpenRaft emits them through).
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "registry", "std"] }
+# ADR-038: the HTTP API (HTTP/1.1 through hyper; hyper-util gives hyper
+# Tokio's sockets and timers and a clean stop).
+hyper = { version = "=1.13.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["http1", "server-graceful", "tokio"] }
+# ADR-038: the HTTP API's JSON envelopes (1.0.157 for RUSTSEC-2026-0649/0650);
+# floats read back exactly.
+serde_json = { version = "=1.0.157", default-features = false, features = ["float_roundtrip", "std"] }
 redb = { version = "=4.4.0", git = "https://github.com/cberner/redb", rev = "7061f7e60d4573311c0636e161d417b93e9fd2b1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

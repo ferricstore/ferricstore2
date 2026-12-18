@@ -16,6 +16,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod http;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -46,6 +48,25 @@ fn launch(
     stop_with_stdin: bool,
     settings: &[(&str, &str)],
 ) -> TestResult<(Child, u16)> {
+    let (mut child, line) = ready(dir, stop_with_stdin, settings)?;
+    let port = line
+        .strip_prefix("READY port=")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|port| port.parse().ok());
+    let Some(port) = port else {
+        let _killed = child.kill();
+        let _waited = child.wait();
+        return Err(format!("the node did not start: {line:?}").into());
+    };
+    Ok((child, port))
+}
+
+/// Starts the node with `settings` too, and its `READY` line.
+fn ready(
+    dir: &Path,
+    stop_with_stdin: bool,
+    settings: &[(&str, &str)],
+) -> TestResult<(Child, String)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
         .args(["--data-dir"])
         .arg(dir)
@@ -62,16 +83,12 @@ fn launch(
     let stdout = child.stdout.take().ok_or("no standard output")?;
     let mut line = String::new();
     BufReader::new(stdout).read_line(&mut line)?;
-    let port = line
-        .strip_prefix("READY port=")
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|port| port.parse().ok());
-    let Some(port) = port else {
+    if !line.starts_with("READY port=") {
         let _killed = child.kill();
         let _waited = child.wait();
         return Err(format!("the node did not start: {line:?}").into());
-    };
-    Ok((child, port))
+    }
+    Ok((child, line))
 }
 
 /// The child's exit status once it exits within `limit`.

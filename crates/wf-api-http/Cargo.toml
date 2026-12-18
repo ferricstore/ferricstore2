@@ -11,7 +11,25 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+# ADR-038: HTTP/1.1 through hyper on Tokio.
+hyper.workspace = true
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["time"] }
+# ADR-038: request JSON is read by serde_json; answers are written by hand.
+serde_json.workspace = true
+# ADR-038: the key signed-in sessions are kept by (HMAC-SHA256, random).
+ring.workspace = true
+# ADR-038: HTTPS, as the native port's TLS (ADR-028).
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+# ADR-031: refused requests and sign-ins go to the node's log.
+tracing.workspace = true
 wf-types.workspace = true
 wf-domain.workspace = true
 wf-wire.workspace = true
 wf-application.workspace = true
+
+[dev-dependencies]
+# A paused clock for the write-stall timing tests.
+tokio = { workspace = true, features = ["test-util"] }

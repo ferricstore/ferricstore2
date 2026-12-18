@@ -147,6 +147,28 @@ settings: each tells clients this node's TLS port (or
 part refuses to start. The peer port between members is plaintext: keep
 it on a private network.
 
+## HTTP API
+
+`FERRICSTORE_HTTP_ENABLED=true` serves the FerricStore HTTP protocol the
+SDKs' HTTP transports speak (`POST /v1/commands`, JSON or MessagePack) on
+`FERRICSTORE_HTTP_BIND` (`127.0.0.1`) and `FERRICSTORE_HTTP_PORT` (8080),
+for callers that cannot hold a socket open; the `READY` line then ends
+with ` http_port=<port>`. Every request signs in with `Authorization:
+Basic`, an ACL user and its password, so off the loopback address switch
+on `FERRICSTORE_HTTP_TLS_ENABLED` with `FERRICSTORE_HTTP_TLS_CERT_FILE`
+and `FERRICSTORE_HTTP_TLS_KEY_FILE`, or end TLS in a proxy.
+
+```sh
+curl -u default: http://127.0.0.1:8080/v1/commands -d '{"commands":[["PING"]]}'
+```
+
+`GET /health` and `GET /ready` answer on the same port without
+credentials. In a group, `GET /leader` is 200 only on the member that
+leads: a member that does not lead answers `reroute` rather than
+forwarding, so health-check `/leader` in the balancer in front of the
+HTTP port. [The HTTP API](../docs/transports/http.md) lists the formats,
+answers, error codes, limits and settings.
+
 ## Logs
 
 The node logs to standard error, where its supervisor collects it;
@@ -172,7 +194,9 @@ Stop the node with `SIGTERM` (or `SIGINT`). It answers `/health/ready` with
 0.3 s, no election), and the node then stops taking connections, tells each client to go (`GOAWAY`, which the
 SDKs follow by finishing what they sent and reconnecting), waits until they
 have gone or `FERRICSTORE_SHUTDOWN_GRACE_MS` (`--shutdown-grace-ms`, 2000)
-passed, and exits with status 0. Nothing acknowledged is lost either way:
+passed, and exits with status 0. The HTTP listener stops with it: it takes
+no new connection, ends the waiting claims and lets the requests under way
+finish within the same grace. Nothing acknowledged is lost either way:
 a reply leaves only once its change is durable. Give the supervisor a stop
 timeout above the grace; Kubernetes' default of 30 s is.
 
