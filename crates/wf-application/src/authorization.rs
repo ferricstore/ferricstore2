@@ -6,6 +6,7 @@
 //! Flow command checked against the partitions or ids it touches). Rules
 //! apply in order, as `ACL SETUSER` gives them.
 
+pub mod attempts;
 pub mod base64url;
 mod categories;
 mod compiled;
