@@ -8,7 +8,7 @@ Values above 64 KiB do not stay in memory. A running Flow's payload, result or e
 
 With `FERRICSTORE_HTTP_ENABLED=true` the node also serves the FerricStore HTTP protocol (`POST /v1/commands`, JSON or MessagePack, HTTP Basic sign-in as an ACL user), so the SDKs' HTTP transports and plain `curl` reach it without a socket held open ([the HTTP API](docs/transports/http.md), [ADR-038](docs/adr/038-http-api-and-console.md)). `FERRICSTORE_HTTP_CONSOLE_ENABLED=true` adds a console at `/console` on that listener: pages for looking at Flows, schedules and governance and for acting on them, each change asked about first, signed in as an ACL user ([Console](docs/transports/http.md#console)).
 
-A worker's connection that waits for its next job costs the node about 2 KB of memory, about what a bare Erlang process takes: a million idle connections measured 2.0 GB on Linux, beside the operating system's own memory for their sockets ([ADR-039](docs/adr/039-what-a-waiting-connection-holds.md), [Connections](deploy/README.md#connections)).
+A worker's connection that waits for its next job costs the node about 2 KB of memory, about what a bare Erlang process takes: a million idle connections measured 1.9 GB on Linux, beside the operating system's own memory for their sockets ([ADR-039](docs/adr/039-what-a-waiting-connection-holds.md), [Connections](deploy/README.md#connections)).
 
 ## Development
 

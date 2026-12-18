@@ -16,7 +16,7 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{Instant as TokioInstant, Sleep};
 use tokio_rustls::server::TlsStream;
-use wf_application::commands::queue::{BatchOp, ServiceError};
+use wf_application::commands::queue::BatchOp;
 
 use crate::frame::Header;
 
@@ -27,11 +27,13 @@ use super::outbox;
 use super::reader::{BodyRef, FrameBuf};
 use super::{FrameAction, Orders, ReplyTo, dispatch_frame};
 
+mod drive;
 mod out;
 mod read;
 #[cfg(test)]
 mod tests;
 
+use drive::{Drive, SignIn};
 use out::{OutResult, TlsOut};
 use read::{ReadOutcome, ReadStage};
 
@@ -71,14 +73,11 @@ impl DuplexStream for tokio::io::DuplexStream {
 /// into one `write_vectored` call or TLS record without starving backpressure.
 const MAX_BURST_DISPATCH: usize = 32;
 
-/// An `AUTH` frame's credentials and where its answer goes.
-type Asked = (Result<(Vec<u8>, Vec<u8>), ServiceError>, ReplyTo);
-
 enum Step {
     Exit,
-    /// Boxed, so a connection's task keeps no room for a sign-in while
-    /// none is under way.
-    Auth(Box<Asked>),
+    /// Boxed, so a connection keeps no room for a sign-in while none is
+    /// under way.
+    Auth(Box<SignIn>),
 }
 
 pub(super) struct DuplexConn<S> {
@@ -99,6 +98,8 @@ pub(super) struct DuplexConn<S> {
     last_session_check: TokioInstant,
     idle_waits: (Duration, Duration),
     frame_timeout: Duration,
+    /// The sign-in under way, which the connection's task goes on with.
+    sign_in: Option<Box<SignIn>>,
 }
 
 impl<S: DuplexStream> DuplexConn<S> {
@@ -134,6 +135,7 @@ impl<S: DuplexStream> DuplexConn<S> {
             last_session_check,
             idle_waits,
             frame_timeout,
+            sign_in: None,
         }
     }
 
@@ -248,7 +250,7 @@ impl<S: DuplexStream> DuplexConn<S> {
                 ReadOutcome::Progress => dispatched = dispatched.saturating_add(1),
                 ReadOutcome::Exit => return Some(Step::Exit),
                 ReadOutcome::Auth(credentials, reply) => {
-                    return Some(Step::Auth(Box::new((credentials, reply))));
+                    return Some(Step::Auth(SignIn::asked(credentials, reply)));
                 }
                 ReadOutcome::Pending => break,
             }
@@ -262,7 +264,7 @@ impl<S: DuplexStream> DuplexConn<S> {
             ReadOutcome::Progress => self.poll_buffered_burst(cx).map(Poll::Ready),
             ReadOutcome::Exit => Some(Poll::Ready(Step::Exit)),
             ReadOutcome::Auth(credentials, reply) => {
-                Some(Poll::Ready(Step::Auth(Box::new((credentials, reply)))))
+                Some(Poll::Ready(Step::Auth(SignIn::asked(credentials, reply))))
             }
             ReadOutcome::Pending if !had_wants_write && self.stream.wants_write() => None,
             ReadOutcome::Pending => Some(Poll::Pending),
@@ -319,33 +321,10 @@ impl<S: DuplexStream> DuplexConn<S> {
     }
 }
 
-/// Drives a connection to its end. An `async fn` keeps each argument
-/// twice, so the connection comes boxed: a connection that waits for a
-/// request is then held once, with a task of a few words to drive it
-/// (ADR-039). A sign-in under way is boxed too.
-async fn drive<S: DuplexStream>(mut conn: Box<DuplexConn<S>>) {
-    loop {
-        match std::future::poll_fn(|cx| conn.poll_step(cx)).await {
-            Step::Exit => break,
-            Step::Auth(asked) => {
-                if !std::future::poll_fn(|cx| conn.poll_flush_pending(cx)).await {
-                    break;
-                }
-                let context = &mut conn.context;
-                Box::pin(async move {
-                    let (credentials, reply) = *asked;
-                    super::super::auth::authenticate(context, credentials, reply).await;
-                })
-                .await;
-            }
-        }
-    }
-    conn.enter_eof();
-}
-
 /// Runs any [`DuplexStream`] connection in one duplex task without
-/// splitting. The connection is made here, by the caller, and the future
-/// only drives it.
+/// splitting. The connection is made here, by the caller, boxed, and the
+/// future is the pointer to it (ADR-039): an `async fn` would keep each
+/// argument twice, and room for the waits of a sign-in.
 pub(super) fn run_stream<S: DuplexStream>(
     stream: S,
     context: Context,
@@ -361,7 +340,7 @@ pub(super) fn run_stream<S: DuplexStream>(
     if refused {
         conn.refuse(super::super::auth::PROTECTED);
     }
-    drive(conn)
+    Drive::new(conn)
 }
 
 /// Runs a plain TCP connection in one duplex task without `into_split`.

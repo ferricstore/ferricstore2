@@ -33,9 +33,11 @@ fn per_connection_structs_and_futures_stay_compact() {
     let plain_size = future_size(|(s, c, aw): PlainArgs| run_plain(s, c, aw));
     let conn_size = size_of::<DuplexConn<TcpStream>>();
     // The state is held once, boxed, within the allocator's 768-byte
-    // size class, and the task's future is a few words.
+    // size class.
     assert!(conn_size <= 768, "DuplexConn<TcpStream> = {conn_size}");
-    assert!(plain_size <= 96, "connection::run_plain = {plain_size}");
+    // The task's future is the pointer to it. Tokio keeps a task in 128
+    // bytes while its future is at most 24, and in 256 past that.
+    assert!(plain_size <= 24, "connection::run_plain = {plain_size}");
 }
 
 /// A connection looks at its server's stop through a handle of two words:

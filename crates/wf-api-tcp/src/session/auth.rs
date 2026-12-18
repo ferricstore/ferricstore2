@@ -7,8 +7,14 @@
 //! success clearing them; and frames are capped at 64 KiB until the
 //! connection authenticates.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
 
+use tokio::sync::oneshot;
+use wf_application::authorization::Session;
+use wf_application::authorization::attempts::Attempt;
 pub(super) use wf_application::authorization::attempts::{Limiter, PROTECTED, protected_refuses};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
@@ -90,17 +96,40 @@ fn parse_auth_exec(payload: &Term) -> Result<Credentials, ServiceError> {
     }
 }
 
-/// Answers an `AUTH`: the password thread checks the password, and the
-/// connection takes the user's session once it matches; a failed `AUTH`
-/// leaves the session as it was.
-pub(super) async fn authenticate(
-    context: &mut Context,
+/// What the password thread says of a password: the user's session when it
+/// matches.
+type Checked = Result<Option<Session>, ServiceError>;
+
+/// An `AUTH` the password thread is checking.
+pub(super) struct Checking {
+    user: Vec<u8>,
+    attempt: Attempt,
+    answer: oneshot::Receiver<Checked>,
+    reply: ReplyTo,
+}
+
+impl Checking {
+    /// The password thread's answer, once it has one; `None` when it went
+    /// without answering.
+    pub(super) fn poll(&mut self, cx: &mut TaskContext<'_>) -> Poll<Option<Checked>> {
+        Pin::new(&mut self.answer).poll(cx).map(Result::ok)
+    }
+}
+
+/// Starts an `AUTH`: the password thread checks the password. `None` when
+/// it was answered at once, its credentials unreadable or its client over
+/// the attempts it may make.
+pub(super) fn begin(
+    context: &Context,
     credentials: Result<Credentials, ServiceError>,
     reply: ReplyTo,
-) {
+) -> Option<Checking> {
     let (user, password) = match credentials {
         Ok(credentials) => credentials,
-        Err(error) => return generic::failed(reply, &error),
+        Err(error) => {
+            generic::failed(reply, &error);
+            return None;
+        }
     };
     let attempt = match context.limiter.permit(context.peer, &user, Instant::now()) {
         Ok(attempt) => attempt,
@@ -111,10 +140,11 @@ pub(super) async fn authenticate(
                 context.peer
             );
             let text = format!("ERR too many authentication attempts; retry after {wait} ms");
-            return generic::failed(reply, &ServiceError::NoAuth(text));
+            generic::failed(reply, &ServiceError::NoAuth(text));
+            return None;
         }
     };
-    let (sender, answer) = tokio::sync::oneshot::channel();
+    let (sender, answer) = oneshot::channel();
     context.service.authenticate(
         &user,
         password,
@@ -123,13 +153,31 @@ pub(super) async fn authenticate(
             let _sent = sender.send(checked);
         }),
     );
-    match answer.await {
-        Ok(Ok(Some(session))) => {
+    Some(Checking {
+        user,
+        attempt,
+        answer,
+        reply,
+    })
+}
+
+/// Answers an `AUTH` the password thread checked: the connection takes the
+/// user's session once the password matches; a failed `AUTH` leaves the
+/// session as it was.
+pub(super) fn finish(context: &mut Context, checking: Checking, answer: Option<Checked>) {
+    let Checking {
+        user,
+        attempt,
+        reply,
+        ..
+    } = checking;
+    match answer {
+        Some(Ok(Some(session))) => {
             context.limiter.success(attempt);
             context.session = session;
             generic::send(reply, &Term::text("OK"));
         }
-        Ok(Ok(None)) => {
+        Some(Ok(None)) => {
             tracing::debug!(
                 "sign-in as {:?} from {} failed",
                 String::from_utf8_lossy(&user),
@@ -139,11 +187,11 @@ pub(super) async fn authenticate(
         }
         // The node did not check it: it said nothing about the password,
         // so it is no attempt.
-        Ok(Err(error)) => {
+        Some(Err(error)) => {
             context.limiter.undo(attempt);
             generic::failed(reply, &error);
         }
-        Err(_) => {
+        None => {
             context.limiter.undo(attempt);
             generic::failed(reply, &ServiceError::Unavailable);
         }
