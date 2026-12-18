@@ -32,6 +32,7 @@ listener TLS ([below](#tls)) or put it behind a proxy that ends TLS.
 | `GET /health` | 200 `{"status":"ok"}` while the node runs. |
 | `GET /ready` | 200 `{"status":"ready"}` while the node takes work, as the health port's `/health/ready`; 503 `{"status":"not_ready"}` otherwise, and once the node is told to stop. |
 | `GET /leader` | 200 `{"status":"leader"}` on the member that leads its group, and on a node on its own; 503 `{"status":"not_leader"}` on every other member, and on a node that is not ready. |
+| `GET /console` | The [console](#console)'s page, and its files under `/console/`, when the console is switched on; 404 otherwise. |
 
 The probes take `GET` and `HEAD`, need no credentials and are never cached
 (`cache-control: no-store`). A node at its limit of running batches still
@@ -247,6 +248,73 @@ form that another site posts, and a JSON body passes as `text/plain`, so
 without this rule a page on another site could run commands as a
 signed-in user. SDKs and scripts send no `Origin`. The listener sends no
 CORS header: a page on another origin cannot call it.
+
+## Console
+
+```sh
+FERRICSTORE_HTTP_ENABLED=true FERRICSTORE_HTTP_CONSOLE_ENABLED=true \
+  ferricstore2 --data-dir /var/lib/ferricstore2
+```
+
+Then open `http://127.0.0.1:8080/console`. The console is off by default
+(`FERRICSTORE_HTTP_CONSOLE_ENABLED`, `--http-console-enabled`) and is
+served by the HTTP listener only. It is a page the node serves from files
+built into its binary: it loads nothing from anywhere else and needs
+nothing installed.
+
+**Signing in.** The form takes an ACL user and its password and keeps
+them in the page's memory: no cookie, nothing in the browser's storage,
+and loading the page again signs out. Every call the page makes is
+`POST /v1/commands` on the same listener as that user, so the console
+shows what that user's rules allow and no more; what the user may not
+read is said in its place and the rest is shown. Off the loopback
+address the password needs TLS, as with every request.
+
+| Page | Shows |
+|---|---|
+| Overview | Counts of the Flow types you watch (queued, running, completed, failed, cancelled, leased, and any other state you name), each count leading to its records; what governance holds; the schedules by state and the next run. |
+| Query | An FQL query with its parameters, one `name = value` a line. Records come as a table, a page at a time; a count as a number; anything else, such as a plan, as it came. A refused query shows its code, the hint and the line and column. The query is in the page's address, so it can be bookmarked or sent to someone. |
+| Flow | One Flow by its id, and its partition when it was given one: the record, its payload, result and error (JSON laid out, other bytes in hex, a value too large for a read named with its size), and its history, newest first, with what each event changed. |
+| Schedules | Every schedule in every state: when it runs next, how often, how many times it fired and what it starts; one of them in full. |
+| Governance | Approvals, budgets, limits and circuits, and counts of what needs a look. |
+
+The node keeps no list of Flow types and has no command that lists them.
+The overview counts the types you name (`FLOW.INFO`, and `FLOW.STATS` for
+a state of your own) and remembers that list in the browser, in
+`localStorage` under `ferricstore.console.watch`: the only thing the
+console stores. A count is of one partition, as `FLOW.INFO` counts: name
+the partition, or leave it empty for the Flows that were given none.
+
+The console reads; it changes nothing on the node.
+
+The bar shows whether the node is ready and whether it leads (`/ready`,
+`/leader`). On a member that does not lead, what only the leader runs
+answers `reroute`: open the console on the leader, or through the
+balancer that checks `/leader`.
+
+`GET` or `HEAD` on `/console` is the page, `/console/<file>` its scripts
+and styles, and `/console/operations.json` the opcode of each typed
+command, written from the node's own table. They take no credentials and
+hold none of the node's data. Each carries `cache-control: no-cache` and
+the headers that keep the page to its own origin:
+
+```text
+content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+x-frame-options: DENY
+x-content-type-options: nosniff
+referrer-policy: no-referrer
+cross-origin-opener-policy: same-origin
+cross-origin-resource-policy: same-origin
+```
+
+The page runs no inline script, loads nothing from another site and
+cannot be framed. It writes everything the node holds as text: an id, a
+payload or an error that contains markup is shown as its characters, and
+a link leads only to another page of the console.
+
+The console's calls are requests like any other: the [limits](#limits)
+bound them, and the `Origin` rule above passes them because they come
+from the listener's own origin.
 
 ## Clusters
 

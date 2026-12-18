@@ -169,6 +169,12 @@ forwarding, so health-check `/leader` in the balancer in front of the
 HTTP port. [The HTTP API](../docs/transports/http.md) lists the formats,
 answers, error codes, limits and settings.
 
+`FERRICSTORE_HTTP_CONSOLE_ENABLED=true` adds a console at `/console` on
+that port: pages for looking at Flows, schedules and governance, signed
+in as an ACL user and held to that user's rules. It is off by default,
+keeps the password in the page only and stores nothing on the node
+([Console](../docs/transports/http.md#console)).
+
 ## Logs
 
 The node logs to standard error, where its supervisor collects it;

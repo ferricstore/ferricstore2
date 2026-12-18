@@ -1,5 +1,6 @@
 //! ADR-010 panic lints and runtime effect ownership rules.
 
+mod embedded_files;
 mod log_events;
 mod package_constants;
 
@@ -213,6 +214,7 @@ fn policy_requires_explicit_effect_owner_lists() -> CheckResult<()> {
         "filesystem_packages",
         "durable_sync_modules",
         "thread_owner_modules",
+        "embedded_file_modules",
     ] {
         let without = text
             .lines()

@@ -81,6 +81,8 @@ pub struct Settings {
     /// Whether the node serves a health port, as `FERRICSTORE.CAPABILITIES`
     /// tells.
     pub health: bool,
+    /// Whether the console's files are served under `/console`.
+    pub console: bool,
 }
 
 impl Default for Settings {
@@ -102,6 +104,7 @@ impl Default for Settings {
             clients: ClientRules::default(),
             client_clock: false,
             health: false,
+            console: false,
         }
     }
 }

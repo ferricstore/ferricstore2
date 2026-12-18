@@ -134,6 +134,29 @@ fn a_node_asked_to_serves_http_on_the_port_its_ready_line_names() -> TestResult 
     })
 }
 
+#[test]
+fn a_node_serves_the_console_only_when_asked_to() -> TestResult {
+    with_node("http-console-off", &ON, |_node, port| {
+        assert_eq!(get(port, "/console")?.0, 404);
+        Ok(())
+    })?;
+    let on = [ON[0], ON[1], ("FERRICSTORE_HTTP_CONSOLE_ENABLED", "true")];
+    with_node("http-console-on", &on, |_node, port| {
+        let (status, page) = get(port, "/console")?;
+        assert_eq!(status, 200, "{page}");
+        assert!(
+            page.contains("<title>FerricStore console</title>"),
+            "{page}"
+        );
+        // The page's entry and the opcodes it reads are served beside it.
+        assert_eq!(get(port, "/console/main.mjs")?.0, 200);
+        let (status, operations) = get(port, "/console/operations.json")?;
+        assert_eq!(status, 200, "{operations}");
+        assert!(operations.contains("\"FLOW.GET\":514"), "{operations}");
+        Ok(())
+    })
+}
+
 /// A claim that waits for work ends when the node stops (ADR-033): its
 /// request is answered, and the node exits within its grace.
 #[test]

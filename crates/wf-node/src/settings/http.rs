@@ -123,6 +123,7 @@ fn limits(settings: &BTreeMap<String, String>) -> Result<Settings, String> {
             defaults.max_keepalive_requests,
         )?,
         sessions,
+        console: switch(settings, "FERRICSTORE_HTTP_CONSOLE_ENABLED", false)?,
         ..defaults
     })
 }

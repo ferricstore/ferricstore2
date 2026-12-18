@@ -1,7 +1,7 @@
 //! Every flag the node takes, with the setting it sets.
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 60] = [
+pub const FLAGS: [(&str, &str); 61] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -110,4 +110,5 @@ pub const FLAGS: [(&str, &str); 60] = [
     ("--http-tls-enabled", "FERRICSTORE_HTTP_TLS_ENABLED"),
     ("--http-tls-cert-file", "FERRICSTORE_HTTP_TLS_CERT_FILE"),
     ("--http-tls-key-file", "FERRICSTORE_HTTP_TLS_KEY_FILE"),
+    ("--http-console-enabled", "FERRICSTORE_HTTP_CONSOLE_ENABLED"),
 ];

@@ -25,6 +25,14 @@ separately. Install these versions using the
 before running the wrapper. This tooling runs synthetic controls; it does not
 load or execute the original FerricStore tests during infrastructure checks.
 
+The console's scripts (ADR-038) are tested without a browser by **Node.js 22
+or newer** on PATH, with nothing installed beside it: the wrapper runs
+`node --test crates/wf-api-http/tests/console/*.test.mjs`, Node's own test
+runner over the `.mjs` files the node serves. Both CI images ship Node.js 22.
+The wrapper checks the major version and fails with a setup message when
+Node.js is missing or older. Node.js is a check tool only: nothing of it is
+built into, or needed by, the `ferricstore2` binary.
+
 Install the pinned compiler components and audit tool from the repository root:
 
 ```bash
@@ -52,7 +60,7 @@ control with the workspace; checks use `--locked` and cannot resolve a new
 dependency graph.
 
 CI calls the same wrapper on both hosts. It runs formatting; Python bookkeeping
-regressions; warnings-denied,
+regressions; the console's script tests; warnings-denied,
 locked workspace check and Clippy on all targets; workspace tests; doctests;
 documentation with warnings denied; `cargo arch`; `cargo reference`; and all four
 `cargo-deny` checks (advisories, bans, licenses and sources); then it builds

@@ -68,6 +68,14 @@ directives require a new audit gate. The `archunit: ignore` directive is rejecte
 independently because the evaluated upstream release deliberately omits that
 dependency from its own graph. Tooling can use owned fixture includes and I/O.
 
+`include_str!` is approved only in the modules that `embedded_file_modules`
+names in `architecture/policy.toml`
+([ADR-038](adr/038-http-api-and-console.md): the console's files). Its one
+argument is a string literal whose parts are plain file names, so the path
+stays under the module's own directory and a build reads nothing else.
+Anywhere else, or with any other argument, it fails. Controls live in
+`src/tests/runtime_rules/embedded_files.rs`.
+
 ARCH-M2-PROTECTED-PURGE1-PRECISION2 audits three exact test helper imports:
 `wf-storage/tests/durable_log/main.rs` imports `disk_backend` from
 `../state_store/faults/backend.rs`; `wf-node/tests/snapshot_recovery/main.rs`

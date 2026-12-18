@@ -9,6 +9,8 @@ durable_sync_modules = ["wf-storage::acl_file", "wf-storage::cold", "wf-storage:
 # ADR-011: the group log writer thread.
 # ADR-018: the entry log's durability notifier.
 thread_owner_modules = ["wf-storage::log::group::writer", "wf-storage::log::entries::notifier", "wf-storage::cold::queue", "wf-node::supervision"]
+# ADR-038: the console's pages, built into the binary with `include_str!`.
+embedded_file_modules = ["wf-api-http::console::assets"]
 
 [packages.wf-types]
 kind = "runtime"
@@ -94,7 +96,7 @@ modules = { dto = true, scalar = true, operation = true, error = true, capabilit
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-wire", "wf-application"]
 dev = ["wf-test-support"]
-modules = { request = true, response = true, error = true, server = true, codec = false, middleware = false }
+modules = { request = true, response = true, error = true, server = true, codec = false, middleware = false, console = false }
 external_normal = [
   # ADR-038: HTTP/1.1 through hyper; hyper-util gives it Tokio's sockets and
   # timers and a clean stop.

@@ -18,7 +18,7 @@ impl Inspector<'_, '_> {
         self.context.classification.runtime && !self.test
     }
 
-    fn owns(&self, approved: &[String]) -> bool {
+    pub(super) fn owns(&self, approved: &[String]) -> bool {
         approved.iter().any(|entry| {
             entry.split_once("::").is_some_and(|(package, module)| {
                 package == self.context.package

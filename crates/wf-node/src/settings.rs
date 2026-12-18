@@ -40,6 +40,7 @@
 //! | `--http-idle-timeout-ms`, `--http-header-timeout-ms` | `FERRICSTORE_HTTP_IDLE_TIMEOUT_MS`, `FERRICSTORE_HTTP_HEADER_TIMEOUT_MS` | `60000`, `5000` |
 //! | `--http-auth-cache-enabled`, `--http-auth-cache-ttl-ms`, `--http-auth-cache-max-entries` | `FERRICSTORE_HTTP_AUTH_CACHE_ENABLED`, `FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS`, `FERRICSTORE_HTTP_AUTH_CACHE_MAX_ENTRIES` | `true`, `300000`, `10000` |
 //! | `--http-tls-enabled`, `--http-tls-cert-file`, `--http-tls-key-file` | `FERRICSTORE_HTTP_TLS_ENABLED`, `FERRICSTORE_HTTP_TLS_CERT_FILE`, `FERRICSTORE_HTTP_TLS_KEY_FILE` | `false`; switched on, it needs both files |
+//! | `--http-console-enabled` | `FERRICSTORE_HTTP_CONSOLE_ENABLED` | `false`; switched on, the HTTP listener serves the console under `/console` (ADR-038) |
 //!
 //! Elixir's names for the same settings are read too:
 //! `FERRICSTORE_SHARD_COUNT`, `FERRICSTORE_MAXCLIENTS` and

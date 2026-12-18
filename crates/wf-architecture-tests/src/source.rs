@@ -509,8 +509,7 @@ impl<'ast> Visit<'ast> for Inspector<'_, '_> {
         if self.context.classification.runtime
             && !self.test
             && name.as_deref().is_none_or(|name| {
-                !["vec", "format", "write", "matches", "tracing", "env"].contains(&name)
-                    || (name == "tracing" && !event)
+                !purity::APPROVED_MACROS.contains(&name) || (name == "tracing" && !event)
             })
         {
             self.report("unreviewed runtime macro/generated code requires an audit gate");

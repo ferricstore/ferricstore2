@@ -11,6 +11,7 @@ const ON: (&str, &str) = ("FERRICSTORE_HTTP_ENABLED", "true");
 const TLS: &str = "FERRICSTORE_HTTP_TLS_ENABLED";
 const CERT: &str = "FERRICSTORE_HTTP_TLS_CERT_FILE";
 const KEY: &str = "FERRICSTORE_HTTP_TLS_KEY_FILE";
+const CONSOLE: &str = "FERRICSTORE_HTTP_CONSOLE_ENABLED";
 
 fn given(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -102,6 +103,21 @@ fn the_kept_sessions_can_be_switched_off() -> Result<(), String> {
 }
 
 #[test]
+fn the_console_is_served_only_when_asked_for() -> Result<(), String> {
+    let console = |pairs: &[(&str, &str)]| {
+        http(&given(pairs)).map(|http| http.map(|http| http.limits.console))
+    };
+    assert_eq!(console(&[ON])?, Some(false));
+    assert_eq!(console(&[ON, (CONSOLE, "true")])?, Some(true));
+    assert_eq!(console(&[ON, (CONSOLE, "false")])?, Some(false));
+    // With the listener off nothing serves it: the switch is unread, as
+    // the listener's other settings are.
+    assert_eq!(console(&[(CONSOLE, "true")])?, None);
+    assert_eq!(console(&[(CONSOLE, "perhaps")])?, None);
+    Ok(())
+}
+
+#[test]
 fn tls_takes_its_switch_and_both_files() -> Result<(), String> {
     let files = [(CERT, "/etc/tls/cert.pem"), (KEY, "/etc/tls/key.pem")];
     let asked = http(&given(&[ON, (TLS, "true"), files[0], files[1]]))?;
@@ -163,6 +179,7 @@ fn a_value_that_is_not_one_names_its_setting() {
         ("FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS", "0"),
         ("FERRICSTORE_HTTP_AUTH_CACHE_MAX_ENTRIES", "none"),
         ("FERRICSTORE_HTTP_TLS_ENABLED", "tls"),
+        (CONSOLE, "perhaps"),
     ] {
         let refused = http(&given(&[ON, (name, value)]));
         assert!(
@@ -216,6 +233,7 @@ fn every_setting_has_a_flag_and_none_is_named_as_unread() {
         ("--http-tls-enabled", TLS),
         ("--http-tls-cert-file", CERT),
         ("--http-tls-key-file", KEY),
+        ("--http-console-enabled", CONSOLE),
     ];
     for (flag, name) in flags {
         assert!(FLAGS.contains(&(flag, name)), "{flag}");

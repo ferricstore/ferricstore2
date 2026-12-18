@@ -1,0 +1,619 @@
+/* The console's look (ADR-038). One file, no images, no fonts from
+   elsewhere: the page's policy loads nothing but its own files. */
+
+:root {
+  color-scheme: light dark;
+  --ground: #f7f4ef;
+  --surface: #ffffff;
+  --ink: #1f1b18;
+  --muted: #6d655d;
+  --line: #e3dcd2;
+  --accent: #b3411f;
+  --accent-ink: #ffffff;
+  --link: #9a3618;
+  --wait: #8a5a00;
+  --wait-ground: #fbefd1;
+  --run: #1d5fa8;
+  --run-ground: #dfecfb;
+  --good: #1f7040;
+  --good-ground: #dcf1e3;
+  --bad: #a8261b;
+  --bad-ground: #fbe1dd;
+  --off: #5f5a55;
+  --off-ground: #ebe7e1;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ground: #151210;
+    --surface: #1e1a17;
+    --ink: #ece5dc;
+    --muted: #a0968b;
+    --line: #322b26;
+    --accent: #d9683f;
+    --accent-ink: #1a0f0a;
+    --link: #ef946f;
+    --wait: #f0c264;
+    --wait-ground: #3a2d0c;
+    --run: #86b8f2;
+    --run-ground: #14293f;
+    --good: #7fd19c;
+    --good-ground: #12301d;
+    --bad: #f39286;
+    --bad-ground: #3d1612;
+    --off: #b3aaa0;
+    --off-ground: #2b2622;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  font: 14px/1.45 var(--sans);
+  color: var(--ink);
+  background: var(--ground);
+}
+
+body {
+  margin: 0;
+}
+
+a {
+  color: var(--link);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+h1 {
+  font-size: 1.45rem;
+}
+
+h2 {
+  font-size: 1.05rem;
+  margin-bottom: 0.7rem;
+}
+
+h3 {
+  font-size: 0.9rem;
+  margin: 1rem 0 0.35rem;
+}
+
+p {
+  margin: 0.5rem 0;
+}
+
+code,
+pre,
+textarea,
+.value-id,
+.value-bytes,
+.value-json,
+.value-time,
+.value-number,
+.value-span {
+  font-family: var(--mono);
+  font-size: 0.93em;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* The bar across the top: where one is, who one is, how the node is. */
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding: 0 1.25rem;
+  min-height: 3.1rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 1.05rem;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+  border-left: 0.3rem solid var(--accent);
+  padding-left: 0.6rem;
+}
+
+.brand:hover {
+  text-decoration: none;
+}
+
+.brand span {
+  margin-left: 0.4rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+nav {
+  display: flex;
+  gap: 0.25rem;
+  flex: 1;
+}
+
+nav a {
+  padding: 0.95rem 0.7rem 0.8rem;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+}
+
+nav a:hover {
+  color: var(--ink);
+  text-decoration: none;
+}
+
+nav a[aria-current="page"] {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+
+.session {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.node {
+  display: flex;
+  gap: 0.35rem;
+}
+
+.user {
+  font-weight: 600;
+}
+
+/* In a narrow window the bar is three rows; they need air of their own. */
+
+@media (max-width: 46rem) {
+  .bar {
+    gap: 0 1rem;
+    padding-top: 0.6rem;
+  }
+
+  .session {
+    padding-bottom: 0.6rem;
+  }
+}
+
+/* A page. */
+
+main {
+  max-width: 82rem;
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 4rem;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  padding: 1rem 1.1rem;
+  margin-bottom: 1rem;
+}
+
+.card h2 a {
+  color: inherit;
+}
+
+/* Controls. */
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+input,
+textarea {
+  font: inherit;
+  color: var(--ink);
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.55rem;
+  min-width: 0;
+}
+
+textarea {
+  width: 100%;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 0.93em;
+  line-height: 1.5;
+}
+
+input:focus,
+textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+button {
+  font: inherit;
+  font-weight: 600;
+  color: var(--accent-ink);
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 0.4rem;
+  padding: 0.4rem 0.9rem;
+  cursor: pointer;
+}
+
+button:hover {
+  filter: brightness(1.08);
+}
+
+button[disabled] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button.quiet {
+  font-weight: 500;
+  color: var(--ink);
+  background: transparent;
+  border-color: var(--line);
+  padding: 0.3rem 0.65rem;
+}
+
+button.quiet:hover {
+  border-color: var(--muted);
+  filter: none;
+}
+
+form.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem;
+}
+
+.card > form.inline {
+  margin-top: 0.9rem;
+}
+
+form.query {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+/* Tables. */
+
+.scroll {
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 0.42rem 0.7rem;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
+th {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+tbody tr:hover {
+  background: var(--ground);
+}
+
+th.number,
+td.number,
+.value-number {
+  text-align: right;
+}
+
+td.refused {
+  color: var(--bad);
+  white-space: normal;
+}
+
+.value-empty {
+  color: var(--muted);
+}
+
+/* States. */
+
+.badge,
+.chip {
+  display: inline-block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.5;
+  padding: 0 0.5rem;
+  border-radius: 1rem;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: transparent;
+  white-space: nowrap;
+}
+
+.chip + .chip {
+  margin-left: 0.3rem;
+}
+
+/* Counts. */
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  gap: 0.7rem;
+  margin-bottom: 1rem;
+}
+
+.card .tiles {
+  margin-bottom: 0.3rem;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.tile .count {
+  font-size: 1.6rem;
+  font-weight: 650;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.tile .name {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.tile[class*="tone-"] .name {
+  color: inherit;
+}
+
+/* The tones a state or a count wears. They come after what wears them:
+   a tone has the last word on colour. */
+
+.tone-wait {
+  color: var(--wait);
+  background: var(--wait-ground);
+  border-color: transparent;
+}
+
+.tone-run {
+  color: var(--run);
+  background: var(--run-ground);
+  border-color: transparent;
+}
+
+.tone-good {
+  color: var(--good);
+  background: var(--good-ground);
+  border-color: transparent;
+}
+
+.tone-bad {
+  color: var(--bad);
+  background: var(--bad-ground);
+  border-color: transparent;
+}
+
+.tone-off {
+  color: var(--off);
+  background: var(--off-ground);
+  border-color: transparent;
+}
+
+.answer-count {
+  font-size: 2.4rem;
+  font-weight: 650;
+  margin: 0.2rem 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* One record. */
+
+.fields {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.3rem 1.2rem;
+  margin: 0.8rem 0 0.4rem;
+}
+
+.fields dt {
+  color: var(--muted);
+}
+
+.fields dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  overflow: auto;
+  max-height: 28rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fields pre {
+  padding: 0.35rem 0.55rem;
+}
+
+.relations {
+  display: flex;
+  gap: 1.2rem;
+  color: var(--muted);
+}
+
+details.raw {
+  margin-top: 0.8rem;
+}
+
+details.raw summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.85rem;
+  margin-bottom: 0.4rem;
+}
+
+/* A Flow's history: a line down the side, a mark at each event. */
+
+.events {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 1.1rem;
+  border-left: 2px solid var(--line);
+}
+
+.event {
+  position: relative;
+  padding: 0 0 0.9rem;
+}
+
+.event::before {
+  content: "";
+  position: absolute;
+  left: -1.52rem;
+  top: 0.42rem;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+}
+
+.event p {
+  margin: 0;
+}
+
+.changes {
+  list-style: none;
+  margin: 0.2rem 0 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.changes li {
+  padding: 0.05rem 0;
+}
+
+/* What went wrong, and what the node said in passing. */
+
+.failure,
+.notice {
+  border-left: 0.25rem solid var(--bad);
+  background: var(--bad-ground);
+  color: var(--ink);
+  padding: 0.55rem 0.8rem;
+  border-radius: 0 0.4rem 0.4rem 0;
+  margin: 0.6rem 0;
+}
+
+.failure p {
+  margin: 0.15rem 0;
+}
+
+.failure code {
+  color: var(--bad);
+}
+
+.notice {
+  border-left-color: var(--wait);
+  background: var(--wait-ground);
+}
+
+/* Signing in. */
+
+.signin {
+  max-width: 23rem;
+  padding-top: 12vh;
+}
+
+.signin form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+  padding: 1.5rem;
+}
+
+.signin h1 {
+  border-left: 0.3rem solid var(--accent);
+  padding-left: 0.6rem;
+  margin-bottom: 0.3rem;
+}
+
+.noscript {
+  max-width: 23rem;
+  margin: 12vh auto;
+  padding: 0 1.25rem;
+}

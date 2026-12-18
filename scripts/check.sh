@@ -9,6 +9,7 @@ readonly deny_version='0.20.2'
 readonly deny_bin="$repo_root/.tools/bin/cargo-deny"
 readonly elixir_version='1.19.5'
 readonly otp_release='28'
+readonly node_major='22'
 
 if [[ $# -ne 0 ]]; then
     printf 'Usage: bash scripts/check.sh (no check may be skipped)\n' >&2
@@ -39,6 +40,16 @@ if [[ "$tooling_profile" != "$elixir_version/$otp_release" ]]; then
     exit 1
 fi
 
+if ! command -v node >/dev/null 2>&1; then
+    printf 'Missing Node.js %s or newer for the console tests. See docs/development.md.\n' "$node_major" >&2
+    exit 1
+fi
+node_observed="$(node -p 'process.versions.node')"
+if [[ ! "${node_observed%%.*}" =~ ^[0-9]+$ ]] || (( ${node_observed%%.*} < node_major )); then
+    printf 'Expected Node.js %s or newer for the console tests; observed %s. See docs/development.md.\n' "$node_major" "$node_observed" >&2
+    exit 1
+fi
+
 export RUSTUP_TOOLCHAIN="$rust_version"
 export CARGO_BUILD_WARNINGS=deny
 export CLIPPY_CONF_DIR="$repo_root"
@@ -46,10 +57,12 @@ export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings"
 # Cargo's encoded form takes precedence over RUSTDOCFLAGS; use the checked form.
 unset CARGO_ENCODED_RUSTDOCFLAGS
 
-printf 'Checking Rust %s, Elixir %s / OTP release %s, default features, all workspace targets\n' "$rust_version" "$elixir_version" "$otp_release"
+printf 'Checking Rust %s, Elixir %s / OTP release %s, Node.js %s, default features, all workspace targets\n' "$rust_version" "$elixir_version" "$otp_release" "$node_observed"
 cargo fmt --all -- --check
 python3 -B -m unittest discover -s tests/parity -p 'test_*.py'
 python3 -B -m unittest discover -s tests/lint -p 'test_*.py'
+# The console's pages (ADR-038): its scripts, run without a browser.
+node --test crates/wf-api-http/tests/console/*.test.mjs
 cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 python3 -B tests/lint/panic-ratchet.py

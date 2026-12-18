@@ -1,6 +1,7 @@
-//! The listener's routes: `/v1/commands`, and the probes `/health`,
-//! `/ready` and `/leader`, which take `GET` and `HEAD` and are never
-//! refused as overload. Any other path is not found.
+//! The listener's routes: `/v1/commands`, the probes `/health`, `/ready`
+//! and `/leader`, which take `GET` and `HEAD` and are never refused as
+//! overload, and the console's files when it is switched on. Any other
+//! path is not found.
 
 use std::net::IpAddr;
 
@@ -14,6 +15,7 @@ use crate::response::{self, Reply};
 
 use super::body::Full;
 use super::{Shared, commands};
+use crate::console;
 
 /// A probe's answer: `{"status": "<word>"}`, 200 when `up` and 503 when
 /// not.
@@ -72,7 +74,15 @@ pub(super) async fn answer(
             let leads = (shared.node.leads)();
             probe(&request, leads, if leads { "leader" } else { "not_leader" })
         }
-        _ => response::refused(commands::wire(&request), &Refusal::NotFound),
+        path => {
+            let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+            let page = shared
+                .settings
+                .console
+                .then(|| console::answer(path, reads));
+            page.flatten()
+                .unwrap_or_else(|| response::refused(commands::wire(&request), &Refusal::NotFound))
+        }
     };
     sent(reply, last)
 }

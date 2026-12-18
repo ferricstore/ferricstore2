@@ -11,6 +11,7 @@
 mod client;
 mod commands;
 mod connection;
+mod console;
 mod deadline;
 mod node;
 mod probes;

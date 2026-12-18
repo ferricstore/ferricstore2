@@ -6,9 +6,9 @@ the HTTP design proposed on 9 Oct 2026 (`docs/transports/http.md`), which
 predates the node's shape (ADR-011) and was never built.
 
 Built in four steps. Landed so far: the shared command runner and the
-opcode table (no change in behaviour), and the listener. To come: the
-console's pages, and the console's actions. `docs/transports/http.md`
-describes the listener as built.
+opcode table (no change in behaviour), the listener, and the console's
+pages. To come: the console's actions. `docs/transports/http.md`
+describes the listener and the console as built.
 
 ## Context
 
@@ -154,6 +154,14 @@ HTTP/2 is one hyper feature and an ALPN entry away, not built here.
   for a text command's argument).
 - Seven crates join the lock: hyper, hyper-util, http, http-body,
   httparse, httpdate and atomic-waker, all MIT or Apache-2.0.
+- **Tokio's `test-util`** is a feature of `wf-api-http`'s dev-dependency
+  only. The guard that gives up a write its client does not read is a
+  timer, and its unit tests run on a paused clock, where time moves only
+  when every task waits: a slow machine cannot fail them. The first gate
+  run of the listener failed on macOS on such a test with a 40 ms margin
+  on the real clock. The integration tests that must use the real clock
+  hold a read open and release it themselves, or leave a second of
+  margin.
 
 ### One command runner for both transports
 
@@ -205,28 +213,69 @@ the requests in flight finish within the grace.
 
 ### The console
 
-`FERRICSTORE_HTTP_CONSOLE_ENABLED` (off by default) serves a console at
-`/console` from the same listener: static HTML, CSS and JavaScript built
-into the binary, with no build step and no third-party script. It calls
-`POST /v1/commands` and nothing else, so it can do exactly what its
-signed-in ACL user may do and adds no stored state and no second API.
+`FERRICSTORE_HTTP_CONSOLE_ENABLED` (off by default, and like the
+listener's other settings not read while the listener is off) serves a
+console at `/console` from the same listener: static HTML, CSS and
+JavaScript built into the binary, with no build step and no third-party
+script. It calls `POST /v1/commands` and the two probes and nothing else,
+so it can do exactly what its signed-in ACL user may do and adds no
+stored state and no second API.
 
 - **Sign-in is the console's own form.** It keeps the user and password
   in the page's memory and sends them as `Authorization: Basic` with
   `credentials: "omit"`, so the browser neither stores them nor attaches
-  them to another site's request. Reloading the page signs out.
-- **Pages.** Overview (types, states, counts), a query box (FQL), one
-  Flow (record, history, values, children, fork arms), schedules, and
-  governance (approvals, budgets, limits, circuits).
-- **Actions**, each a command the user could send by hand: retry, cancel,
-  rewind, fork, signal, approve and reject, and pause and resume a
-  schedule. Each asks before it runs.
-- **Headers.** A strict `Content-Security-Policy` (`default-src 'self'`,
-  no inline script), `X-Frame-Options: DENY`,
-  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
-- **Embedding.** The files are included with `include_str!` in one
-  module, `wf_api_http::console::assets`; the architecture check allows
-  that macro there and nowhere else.
+  them to another site's request. Reloading the page signs out. A request
+  the node answers with 200 has signed in, even when the answer is that
+  this user may not run `ACL WHOAMI` (the console then shows the name as
+  typed); a 401 later, after a changed password, returns to the form.
+- **Pages.** An overview (counts of the Flow types a person watches, and
+  what governance and the schedules hold), a query box (FQL with its
+  parameters; records by the page, a count, or the answer as it came),
+  one Flow (its record, its payload, result and error, and its history
+  with what each event changed), the schedules in every state, and
+  governance (approvals, budgets, limits, circuits). What the user may
+  not read is said in its place and the rest is shown.
+- **No list of Flow types.** The node has no command that lists them and
+  this decision adds none. The overview counts the types and partitions
+  a person names and keeps that list in the browser (`localStorage`,
+  `ferricstore.console.watch`), the one thing the console stores. Counts
+  are of a type in a partition, as `FLOW.INFO` gives them.
+- **Paging is the query's own.** The next page runs the same query with a
+  `CURSOR` clause after its `LIMIT` and the cursor the last page gave; a
+  query that names its cursor keeps the name.
+- **Typed commands go by the node's table.** `/console/operations.json`
+  is every typed command's opcode, written from `wf_wire::operation`; the
+  page carries no table of its own to fall behind.
+- **Actions** (the fourth step), each a command the user could send by
+  hand: retry, cancel, rewind, fork, signal, approve and reject, and
+  pause and resume a schedule. Each asks before it runs. Until then the
+  console only reads.
+- **Headers.** Every file carries `Content-Security-Policy: default-src
+  'none'; script-src 'self'; style-src 'self'; connect-src 'self';
+  img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors
+  'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy` and
+  `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control:
+  no-cache`, so a new binary's files are fetched again.
+- **Nothing the node holds is read as markup.** The page builds every
+  element through one function that sets text and a short list of
+  attributes: no `innerHTML`, no inline handler or style, and a link
+  leads only to an address inside the console. An id, a payload or an
+  error that holds markup is shown as its characters.
+- **Embedding.** The files live beside their module
+  (`crates/wf-api-http/src/console/assets/`) and are included with
+  `include_str!` in one module, `wf_api_http::console::assets`.
+  `include_str!` is a production macro only in the modules
+  `architecture/policy.toml` lists under `embedded_file_modules`, and
+  only with a literal path under that module's own directory; the
+  architecture check refuses it anywhere else.
+- **Tests without a browser.** The scripts are ES modules (`.mjs`), so
+  Node.js runs the files the browser runs: `node --test`, Node's own
+  runner with nothing installed beside it, runs them against a small
+  hand-written document as a step of `scripts/check.sh`. Node.js 22 or
+  newer becomes a check tool, as Python is; no part of it reaches the
+  binary. The listener's tests walk every file the page names and hold
+  the headers.
 
 ## Consequences
 
@@ -269,6 +318,12 @@ modes both ran create, claim (record, payload, values), complete, get and
 history over HTTPS. The other four SDKs speak the same protocol and were
 not run.
 
+The console was walked in headless Chrome against a node on 18 Dec 2026:
+sign-in refused and taken, each page in light, dark and a narrow window,
+a query paged and a query refused, a Flow that completed and one that
+failed, and sign-out. The page stored only its watch list, set no cookie,
+asked nothing of any other origin and raised no policy complaint.
+
 Not decided here: HTTP/2, a metrics route, the invocation routes, a
-leader redirect or forwarding for clusters, and console sign-in other
-than an ACL user's password.
+leader redirect or forwarding for clusters, a command that lists Flow
+types, and console sign-in other than an ACL user's password.

@@ -10,6 +10,8 @@ pub(crate) struct Policy {
     pub(crate) filesystem_packages: Vec<String>,
     pub(crate) durable_sync_modules: Vec<String>,
     pub(crate) thread_owner_modules: Vec<String>,
+    /// ADR-038: the modules that build files beside them into the binary.
+    pub(crate) embedded_file_modules: Vec<String>,
 }
 
 pub(crate) struct Package {
@@ -83,6 +85,7 @@ impl Policy {
             filesystem_packages: strings(&document, "filesystem_packages")?,
             durable_sync_modules: strings(&document, "durable_sync_modules")?,
             thread_owner_modules: strings(&document, "thread_owner_modules")?,
+            embedded_file_modules: strings(&document, "embedded_file_modules")?,
         })
     }
 }

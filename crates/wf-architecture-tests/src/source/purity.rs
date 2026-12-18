@@ -6,6 +6,20 @@ use syn::{Expr, Lit, Meta, Token, parse::Parser, punctuated::Punctuated, visit::
 
 use super::{Inspector, MatchArguments, VectorRepeat, use_paths};
 
+/// The macros runtime code may call, each inspected where it is called:
+/// the standard list builders, `tracing`'s events (ADR-031), `env!` of a
+/// package constant, and `include_str!` in the modules that embed files
+/// (ADR-038).
+pub(super) const APPROVED_MACROS: [&str; 7] = [
+    "vec",
+    "format",
+    "write",
+    "matches",
+    "tracing",
+    "env",
+    "include_str",
+];
+
 impl Inspector<'_, '_> {
     pub(super) fn begin_metadata_scope<'ast>(
         &mut self,
@@ -258,7 +272,30 @@ impl Inspector<'_, '_> {
             Some("matches") => self.inspect_matches_macro(mac),
             Some("tracing") => self.inspect_event_macro(mac),
             Some("env") => self.inspect_env_macro(mac),
+            Some("include_str") => self.inspect_embedded_file(mac),
             _ => {}
+        }
+    }
+
+    /// ADR-038: a file is built into the binary only by a module the
+    /// policy names, from one literal path under that module's own
+    /// directory, so a build reads nothing else.
+    fn inspect_embedded_file(&mut self, mac: &syn::Macro) {
+        if !self.owns(&self.context.policy.embedded_file_modules) {
+            return self.report("unreviewed runtime macro/generated code requires an audit gate");
+        }
+        let Ok(path) = syn::parse2::<syn::LitStr>(mac.tokens.clone()) else {
+            return self.report("uninspectable approved expression macro");
+        };
+        let beside = path.value().split('/').all(|part| {
+            !part.is_empty()
+                && part.chars().any(|c| c != '.')
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        });
+        if !beside {
+            self.report("an embedded file's path stays under its module's directory");
         }
     }
 
