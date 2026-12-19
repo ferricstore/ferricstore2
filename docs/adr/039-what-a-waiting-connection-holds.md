@@ -10,7 +10,10 @@ were at 10 k did we pay in something to move to this size now": the first
 step had cost a request that came after a quiet spell about 3 µs, and the
 Decision's fifth point now gives the buffers back with no timer. A fourth
 step followed from the third's measurements: the tables of lane orders
-that a worker's connection keeps, in the Decision's last point.
+that a worker's connection keeps, in the Decision's last point. A fifth
+step, on "Why we want timer ?" and the user's "K" to the change proposed
+in answer: the timer a busy connection keeps fires about four times a
+second, where it fired every 15 ms, in the Decision's fifth point.
 
 ## Context
 
@@ -98,11 +101,24 @@ changes, all in `wf-api-tcp`'s session:
   Only a busy connection keeps its buffers between requests: one whose
   last eight requests each came within the idle delay (15 ms) of the one
   before (`BUSY_AFTER` in `reader/idle.rs`). Requests read together count
-  as one. A busy connection sets the timer as the code did before the first
-  step, for what a burst grew and for bytes set aside from the node's
-  limits, and then gives back everything 15 ms after its last byte. With
-  neither, it gives back what it kept at its first wake after 15 ms
-  without a byte.
+  as one. A busy connection sets a timer for what a burst grew and for
+  bytes set aside from the node's limits, as the code did before the first
+  step, and none for less: with neither, it gives back what it kept at its
+  first wake after 15 ms without a byte.
+
+  That timer is set sixteen delays ahead, 240 ms (`BUSY_TIMER_DELAYS`, the
+  fifth step). Set one delay ahead, it fired and was set again every 15 ms
+  for as long as the connection stayed busy. When it fires, the connection
+  is busy still if its requests came at least once a delay since the timer
+  was set, and the timer is set again. What is counted is the times bytes
+  came to the waiting connection, the request that set the timer among
+  them: a request read in pieces comes once, and so do requests read
+  together, as for `BUSY_AFTER`. If they came less often, the connection
+  gives everything back there and is busy no more. So a busy connection
+  that falls silent gives back what it holds within two periods of its
+  last byte, 480 ms, where it was two delays, 30 ms. The timer is never set
+  past the connection's idle timeout, nor past the next check of its
+  session where a timer checks that.
 - **The server wakes every connection when something they all watch
   changes** (`watchers.rs`): when it tells clients to go, and when the
   users change. A connection leaves its waker there once. Woken, it looks
@@ -124,7 +140,7 @@ changes, all in `wf-api-tcp`'s session:
 What a waiting connection still holds, by the release allocator's size
 classes: its state (768 bytes), its task (128), Tokio's registration of
 its socket (256), its byte limits (320), its idle timer (128), its reply
-queue (112), its idle state (80), its place among the watchers (about 48)
+queue (112), its idle state (64), its place among the watchers (about 48)
 and its session's flag (32): about 1.9 KB. One that has sent on a lane
 other than 0 holds the two tables too: about 2.2 KB. macOS adds about 300
 bytes: its limits take 384 there, and its mutexes are boxed when first
@@ -161,6 +177,7 @@ beside it; no dependency was added.
 | `session/connection/reader/idle.rs` (not new) | `Spare`, `Given`, `Timer` | what a writer could give back; what a connection gave back since its last request; the shrink timer as a wait finds it (the third step) |
 | `session/connection/reader/tests/quiet.rs`, `tls/tests/quiet.rs` | | the third step's tests |
 | `session/connection/tests/lanes.rs` | | the fourth step's tests |
+| `session/connection/reader/tests/timer.rs` | | the fifth step's tests |
 | `session/auth.rs` (not new) | `Checking` | an `AUTH` the password thread is checking |
 | `wf-node/tests/process/connections.rs` | | the memory test, on the binary |
 | `wf-node/tests/process/open_files.rs` | | the open-file tests, on the binary |
@@ -226,9 +243,41 @@ beside it; no dependency was added.
   behind the other, left 1.4 KB on the connection until it next woke:
   20,000 such connections rested at 89 MB against 61. Replaced by the
   busy rule, under which they rest at 58.
-- **A slower timer for what a busy connection keeps**, a second or five.
-  About 3 µs for each burst of eight requests or more. Not taken: speed
-  comes before idle memory here.
+- **A timer where a busy connection sets none**, a second or five ahead,
+  for the 2 KB it keeps where the node sets no bytes aside for it. About
+  3 µs for each burst of eight requests or more. Not taken: speed comes
+  before idle memory here.
+- **A busy connection's timer set one delay ahead** (the code before the
+  fifth step, and before the first). A firing that found a request since
+  took the connection as active then and set the timer again, so a busy
+  connection that had set bytes aside woke for its timer every 15 ms. For
+  one that sends every 8 ms that is a firing for every two requests
+  (under Checked).
+- **No timer for a busy connection.** What it holds would go at its next
+  wake only. One that grew its buffers in a burst and then fell silent
+  would keep up to 320 KB, and its share of the node's byte limits, until
+  its idle timeout: 90 s by default, and 10,000 such connections hold
+  3 GB. Refused.
+- **A period timer that keeps a connection busy while any request came in
+  the period**, the fifth step's first form. A connection that was busy
+  once and then sent every 20 to 240 ms would stay busy for good: it
+  would keep its buffers and its share of the limits, and pay a firing
+  every period where it paid nothing before. The test for it failed on
+  that form. Replaced by the count.
+- **A count of every read**, the step's second form. A request of 300 KiB
+  is read in some twenty pieces, so one such request a period kept a busy
+  connection busy, and its buffers with it. The test for it failed on that
+  form. Replaced by the count of the times bytes came to a waiting
+  connection, which is what `BUSY_AFTER` counts.
+- **A timer that backs off**, from one delay to sixteen. A burst of a
+  dozen requests would give back after two delays, as before the step,
+  for one more firing a burst; a connection that stays busy would pay four
+  more firings as it starts. Not taken: the firing is the cost the step
+  is there to take away, and the user agreed to half a second.
+- **The time of each request kept**, to tell at a firing how long the
+  connection has been quiet. A busy connection reads no clock while its
+  timer stands, and this would read one at every request. Not taken: the
+  count is an add.
 - **Lane tables given back with the buffers.** Once no request is in
   flight, a lane's two counters are equal and nothing is held back, so
   both tables could go and start again from zero. Not taken: a connection
@@ -277,8 +326,12 @@ beside it; no dependency was added.
   about 2 KB, until it next wakes: its next request, a reply, or its idle
   timeout. That is so only where the node sets no bytes aside for a
   connection: with `--max-connections` above 262,144 and the default byte
-  limits. Under it the timer gives them back 15 ms after the last byte, as
-  before.
+  limits. Under it the timer gives them back within 480 ms of the last
+  byte (the fifth step; within 30 ms before it). What a burst grew, up to
+  64 KiB to read with and 256 KiB of scratch, stays that long too, and so
+  does the connection's share of the node's byte limits: 13 KiB to read
+  and 26 KiB to write with the defaults. All the shares together are at
+  most half of each limit, as before.
 - What a push leaves in the writer of a connection that subscribes stays
   until that connection's next request, as since the first step.
 - A reply sent in its turn looks in the map of held replies only while
@@ -530,6 +583,29 @@ and the Go SDK sends Flow commands on lane 1, so a worker's connection is
 such a one: it rested at 2.7 KB, not at the 1.9 KB that holds for a
 connection that used lane 0 only. The fourth step cuts the tables.
 
+The give-back alone, in one process with time stopped (macOS arm64, a
+release build of the session's tests with the node's allocator, two
+million requests): a request to a connection that gives everything back
+and makes it anew took 288 ns, and one to a connection that keeps
+everything 200 ns. That is the 0.09 µs under Consequences.
+
+Tests, each seen to fail on the second step's code first (with the
+`Spare` type in place of the flag it replaces, a change of no effect):
+
+- `reader/tests/quiet.rs`: a request after a quiet spell leaves no buffer
+  and sets no timer (it kept 512 bytes); bytes set aside from the node's
+  limits go back at once; what a reply leaves is given back once its
+  request is answered, and on a connection that subscribes too; a
+  connection that is not busy gives back after each request; a busy one
+  keeps its buffer and sets no timer for it (a timer was set). One more
+  holds what did not change: the bytes a busy connection set aside go back
+  by the timer (in `reader/tests/timer.rs` since the fifth step, which
+  changed when that timer fires).
+- `tls/tests/quiet.rs`, on the whole connection with time stopped: after
+  each of three answered `PING`s it holds nothing (it held 1,344 bytes),
+  and it holds nothing while a shard has its request, nor after the reply
+  (it held 512).
+
 ### The fourth step
 
 On 19 Dec 2026, from the table above: the lane tables, against the third
@@ -579,27 +655,126 @@ two runs of each build:
 A claim that still waits has made the requests' table only, so the last
 row moves by the 32 bytes of that table's class and no more.
 
-The give-back alone, in one process with time stopped (macOS arm64, a
-release build of the session's tests with the node's allocator, two
-million requests): a request to a connection that gives everything back
-and makes it anew took 288 ns, and one to a connection that keeps
-everything 200 ns. That is the 0.09 µs under Consequences.
+### The fifth step
 
-Tests, each seen to fail on the second step's code first (with the
-`Spare` type in place of the flag it replaces, a change of no effect):
+On 19 Dec 2026, against the fourth step's build (`b185185d`).
 
-- `reader/tests/quiet.rs`: a request after a quiet spell leaves no buffer
-  and sets no timer (it kept 512 bytes); bytes set aside from the node's
-  limits go back at once; what a reply leaves is given back once its
-  request is answered, and on a connection that subscribes too; a
-  connection that is not busy gives back after each request; a busy one
-  keeps its buffer and sets no timer for it (a timer was set). One more
-  holds what did not change: the bytes a busy connection set aside go back
-  by the timer.
-- `tls/tests/quiet.rs`, on the whole connection with time stopped: after
-  each of three answered `PING`s it holds nothing (it held 1,344 bytes),
-  and it holds nothing while a shard has its request, nor after the reply
-  (it held 512).
+Source observation, that build's `reader/idle.rs`: `next_deadline` set a
+busy connection's timer at `last_activity + shrink_wait`, 15 ms after the
+request that set it. A firing that found a request since took that moment
+as the connection's last activity and set the timer again. So while
+requests came less than 15 ms apart the timer fired and was set again
+every 15 ms: about once for every two requests at a gap of 8 ms. Below
+262,144 connections every busy connection has that timer, for the bytes it
+set aside from the node's limits.
+
+Tests, in `reader/tests/timer.rs`. Two failed on the fourth step's code,
+with only the constant added:
+
+- A busy connection sends for two periods and stops: `its timer fired 20
+  times in two periods`. It fires twice at most now, and the bytes set
+  aside go back at the next firing.
+- A busy connection goes quiet, and its timer fires once, when its period
+  is over: `the timer fired before its period was over`. This is the
+  third step's test of the timer, with the new timing.
+
+Three hold what must not change, and passed before the change too: a
+connection that slows to a request every two delays is busy no more at the
+first firing, and from then on each request leaves nothing and sets no
+timer; a busy connection that nothing tells of a change of users checks
+its session on time; a busy connection is closed at its idle timeout.
+
+The rule had two earlier forms, both under Alternatives, and a test
+stopped each:
+
+- The period alone, a connection being busy still if any request came
+  since the timer was set. The slow-down test failed (`kept by a slower
+  connection`), and the second test above (`kept once quiet`): one
+  request in a period kept the connection busy.
+- A count of every read. A sixth test, written first, failed on it
+  (`its pieces counted as requests`): a request of 300 KiB that the
+  reader takes in some twenty pieces kept a connection busy by itself.
+
+One older test waits longer: `active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet`
+(`reader/tests.rs`) waited 25 ms for the give-back and now waits two
+periods. Its asserts are as they were.
+
+Linux (arm64, in a container on eight processors), release builds of the
+fourth step and the fifth. The two nodes ran at the same time, each with
+its own load tool, and which of the two started first alternated from
+round to round. With one build after the other, single readings moved by
+2 to 3 µs with the machine's other work that day, more than what was to
+be measured. The node's processor time for one request in µs: the mean
+and the range of the rounds, then the fourth step's reading less the
+fifth's, by round. `--max-connections 30000`:
+
+| Requests | Rounds | Fourth step | Fifth step | Fourth less fifth |
+| --- | --- | --- | --- | --- |
+| 500 connections, a `PING` each every 4 ms | 8 | 6.04 (5.76 to 6.26) | 5.75 (5.51 to 6.02) | 0.29 (0.25 to 0.36) |
+| 500 connections, a `PING` each every 8 ms | 8 | 6.88 (6.42 to 7.29) | 6.31 (5.78 to 6.72) | 0.56 (0.44 to 0.65) |
+| 500 connections, a `PING` each every 12 ms | 8 | 8.13 (7.09 to 8.66) | 7.25 (6.31 to 7.72) | 0.87 (0.76 to 0.94) |
+| 20,000 connections, twelve back to back each every 1.5 s | 4 | 25.84 (25.49 to 26.60) | 25.68 (25.29 to 26.37) | 0.16 (0.04 to 0.24) |
+| 20,000 connections, a `PING` each every 1.5 s | 12 | 8.53 (8.05 to 9.05) | 8.54 (8.03 to 8.97) | -0.01 (-0.32 to 0.38) |
+| 20,000 connections, a claim that waits 40 ms each every 1.5 s | 6 | 14.10 (13.47 to 14.80) | 14.14 (13.50 to 14.72) | -0.04 (-0.20 to 0.12) |
+| 20,000 connections, two `PING`s back to back each every 1.5 s | 12 | 26.17 (25.40 to 29.75) | 26.21 (25.46 to 30.00) | -0.04 (-0.27 to 0.19) |
+| 1,000 connections, busy at first, then a `PING` each every 100 ms | 14 | 10.26 (8.34 to 11.80) | 10.43 (8.34 to 11.90) | -0.18 (-0.60 to 0.48) |
+
+The first four rows are what the step is for, and the fifth step read
+lower in every round of them. The next three are what it must not move,
+and they are not told apart. In the last row the fifth step read higher
+in 11 rounds of 14, with readings that ran from 8.3 to 11.9 from round to
+round (Not settled, below).
+
+`--max-connections 2000000`, where a busy connection sets no bytes aside
+and has no timer in either build:
+
+| Requests | Rounds | Fourth step | Fifth step | Fourth less fifth |
+| --- | --- | --- | --- | --- |
+| 500 connections, a `PING` each every 8 ms | 6 | 6.78 (6.31 to 6.98) | 6.78 (6.34 to 6.96) | 0.00 (-0.05 to 0.05) |
+| 20,000 connections, a `PING` each every 1.5 s | 4 | 8.78 (7.97 to 9.12) | 8.85 (8.25 to 9.10) | -0.07 (-0.28 to 0.10) |
+| 20,000 connections, two `PING`s back to back each every 1.5 s | 4 | 25.70 (25.29 to 26.10) | 25.59 (25.33 to 25.81) | 0.11 (-0.04 to 0.29) |
+| 20,000 connections, twelve back to back each every 1.5 s | 4 | 24.60 (24.07 to 25.26) | 24.61 (24.06 to 25.27) | 0.00 (-0.04 to 0.02) |
+
+What the node holds at rest, Linux. One idle connection's bytes, 110,000
+connections opened in steps as in the third step's table:
+
+| After | `--max-connections` | Fourth step | Fifth step |
+| --- | --- | --- | --- |
+| A `PING` | 2,000,000 | 1,887 | 1,887 |
+| Twelve back to back | 2,000,000 | 3,775 to 3,817 | 3,775 to 3,817 |
+| A claim on lane 1 | 2,000,000 | 2,181 to 2,223 | 2,181 to 2,223 |
+| A `PING` | 200,000 | 1,887 | 1,887 |
+| Twelve back to back | 200,000 | 1,846 to 1,886 | 1,871 to 1,903 |
+
+After twelve back to back each, 20,000 connections under
+`--max-connections 30000` rested at 59.5 to 60.1 MB with the fourth step
+and at 59.2 to 61.8 with the fifth, seven runs of each. Single readings
+step by about 2 MB in either build: after two back to back they ran from
+57.8 to 60.0 for both.
+
+macOS (arm64), the two nodes side by side as on Linux,
+`--max-connections 30000`. The node's processor time is read in
+hundredths of a second there, which is 0.08 µs a request in the second
+row:
+
+| Requests | Rounds | Fourth step | Fifth step | Fourth less fifth |
+| --- | --- | --- | --- | --- |
+| 500 connections, a `PING` each every 8 ms | 4 | 22.63 (21.22 to 23.88) | 21.08 (19.64 to 22.35) | 1.55 (1.50 to 1.61) |
+| 6,000 connections, a `PING` each every 1.5 s | 6 | 14.90 (13.75 to 15.92) | 15.17 (14.50 to 16.08) | -0.26 (-0.83 to -0.08) |
+
+After each row both nodes rested at the same size: 10.6 to 10.8 MB, and
+21.6 to 21.8 MB.
+
+Not settled: the second macOS row read higher with the fifth step in all
+six rounds, by one to three hundredths of a second of processor time in a
+run and once by ten; and the Linux row of connections that slow down read
+0.18 µs higher. Both rows are requests to a connection that is not busy:
+one that slowed down is busy no more after its first firing. Such a
+request runs the same code in both builds, since the step changes when a
+busy connection's timer fires and what it finds, and counts arrivals
+where a flag was set; and on Linux it did not move in twelve rounds. So
+the step's rule is not the cause. Whether the layout of the two binaries
+is, was not looked into.
 
 Not decided here: the TLS record buffer, the HTTP port's buffers, what a
 parked claim holds in its shard (about 1.7 KB of the 4.0 KB above), and

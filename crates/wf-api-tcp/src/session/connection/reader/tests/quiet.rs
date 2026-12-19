@@ -31,7 +31,7 @@ const QUIET: Duration = Duration::from_millis(50);
 const LATER: Duration = Duration::from_millis(100);
 const IDLE: Duration = Duration::from_secs(60);
 
-struct Woken(AtomicUsize);
+pub(super) struct Woken(pub(super) AtomicUsize);
 
 impl Wake for Woken {
     fn wake(self: Arc<Self>) {
@@ -39,7 +39,7 @@ impl Wake for Woken {
     }
 }
 
-fn woken() -> (Arc<Woken>, Waker) {
+pub(super) fn woken() -> (Arc<Woken>, Waker) {
     let woken = Arc::new(Woken(AtomicUsize::new(0)));
     (Arc::clone(&woken), Waker::from(woken))
 }
@@ -53,7 +53,7 @@ async fn timer_wakes(woken: &Woken, wait: Duration) -> usize {
 }
 
 /// A reader on a server that watches its users, as a node's is.
-fn reader(server: DuplexStream) -> (watch::Sender<u64>, BufDriver<DuplexStream>) {
+pub(super) fn reader(server: DuplexStream) -> (watch::Sender<u64>, BufDriver<DuplexStream>) {
     let (users, seen) = watch::channel(0_u64);
     (users, BufDriver::new(server, Some(seen)))
 }
@@ -61,7 +61,7 @@ fn reader(server: DuplexStream) -> (watch::Sender<u64>, BufDriver<DuplexStream>)
 /// Polls the reader once as it waits for its next request, which is what
 /// a connection's task does once it answered one. `gave_back` counts the
 /// times the reader told the rest of the connection to give back too.
-fn wait_once(
+pub(super) fn wait_once(
     frames: &mut BufDriver<DuplexStream>,
     budget: &ConnBudget,
     spare: Spare,
@@ -83,7 +83,7 @@ fn wait_once(
 
 /// Writes one request and reads it, as a connection does before it
 /// answers.
-async fn request(
+pub(super) async fn request(
     client: &mut DuplexStream,
     frames: &mut BufDriver<DuplexStream>,
     budget: &ConnBudget,
@@ -306,56 +306,6 @@ fn a_busy_connection_keeps_its_buffer_and_sets_no_timer_for_it() -> TestResult {
         let waits = wait_once(&mut frames, &budget, Spare::Small, &waker, &mut gave_back);
         assert!(waits.is_pending());
         assert_eq!(frames.state.buf.capacity(), 0, "kept once quiet");
-        assert_eq!(gave_back, 1);
-        Ok(())
-    })
-}
-
-/// How often the reader's task was woken as the clock moved on by `wait`.
-async fn wakes_in(woken: &Woken, wait: Duration) -> usize {
-    let before = woken.0.load(Ordering::SeqCst);
-    tokio::time::advance(wait).await;
-    woken.0.load(Ordering::SeqCst).saturating_sub(before)
-}
-
-#[test]
-fn the_reserves_of_a_busy_connection_are_given_back_by_the_timer() -> TestResult {
-    rt(true)?.block_on(async {
-        let (mut client, server) = duplex(4096);
-        let budget = make_budget();
-        let (_users, mut frames) = reader(server);
-        let (woken, waker) = woken();
-        let mut gave_back = 0_usize;
-        let (_, shrink_wait) = FrameBuf::idle_waits(IDLE);
-        let most = shrink_wait.saturating_sub(Duration::from_millis(1));
-        busy(&mut client, &mut frames, &budget).await?;
-
-        // Two more requests close together; each leaves reserves cached.
-        request(&mut client, &mut frames, &budget, 1).await?;
-        drop(budget.try_admit(600).ok_or("no room for a request")?);
-        let waits = wait_once(&mut frames, &budget, Spare::None, &waker, &mut gave_back);
-        assert!(waits.is_pending());
-        assert!(budget.has_local_reserves(), "given back between requests");
-
-        // The second comes just before the timer fires. The timer does not
-        // make it a request after a quiet spell.
-        tokio::time::advance(most).await;
-        request(&mut client, &mut frames, &budget, 2).await?;
-        drop(budget.try_admit(600).ok_or("no room for a request")?);
-        let waits = wait_once(&mut frames, &budget, Spare::None, &waker, &mut gave_back);
-        assert!(waits.is_pending());
-        let fired = wakes_in(&woken, Duration::from_millis(1)).await;
-        assert_eq!(fired, 1, "no timer for reserves");
-        let waits = wait_once(&mut frames, &budget, Spare::None, &waker, &mut gave_back);
-        assert!(waits.is_pending());
-        assert!(budget.has_local_reserves(), "given back between requests");
-        assert_eq!(gave_back, 0);
-
-        // Quiet for the delay, the timer fires and they go back.
-        assert_eq!(wakes_in(&woken, shrink_wait).await, 1, "no timer");
-        let waits = wait_once(&mut frames, &budget, Spare::None, &waker, &mut gave_back);
-        assert!(waits.is_pending());
-        assert!(!budget.has_local_reserves(), "kept once quiet");
         assert_eq!(gave_back, 1);
         Ok(())
     })

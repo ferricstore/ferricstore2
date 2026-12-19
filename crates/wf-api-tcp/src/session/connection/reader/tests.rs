@@ -10,12 +10,14 @@ use crate::frame::{HEADER_LEN, Header};
 use super::super::super::budget::{ConnBudget, Node};
 use super::super::super::watchers::{Watchers, Watching};
 use super::super::super::{Connections, InFlight};
+use super::idle::BUSY_TIMER_DELAYS;
 use super::{
     ACTIVE_READ_BUF_BYTES, BodyRef, FillNow, FrameBuf, IDLE_READ_BUF_BYTES, MAX_READ_BUF_BYTES,
     Spare,
 };
 
 mod quiet;
+mod timer;
 mod users;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -347,6 +349,9 @@ fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> Te
         let (_tx, rx) = watch::channel(0_u64);
         let mut frames = BufDriver::new(server, Some(rx));
         quiet::busy(&mut client, &mut frames, &budget).await?;
+        // A busy connection's timer fires a period after it was set.
+        let (_, delay) = FrameBuf::idle_waits(Duration::from_secs(5));
+        let period = delay.saturating_mul(BUSY_TIMER_DELAYS);
 
         // First frame grows buffer to 4 KiB and populates local budget reserves.
         let body = vec![b'a'; 600];
@@ -358,8 +363,8 @@ fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> Te
             // Yield briefly (< 5ms IDLE_SHRINK_DELAY) so reader parks once active.
             tokio::task::yield_now().await;
             client.write_all(&f2).await?;
-            // Stay quiet past IDLE_SHRINK_DELAY so reserves and buffer shrink.
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Stay quiet past the timer's period so reserves and buffer shrink.
+            tokio::time::sleep(period.saturating_mul(2)).await;
             client.write_all(&f3).await?;
             Ok::<_, std::io::Error>(client)
         });
@@ -377,7 +382,7 @@ fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> Te
         assert!(budget.has_local_reserves());
         assert_eq!(frames.state.buf.len(), ACTIVE_READ_BUF_BYTES);
 
-        // Quiet period past IDLE_SHRINK_DELAY flushes reserves and shrinks buffer.
+        // Quiet past the timer's period flushes reserves and shrinks buffer.
         let (id3, _, _) = read_one_frame(&mut frames, &budget, Duration::from_secs(5)).await?;
         let _client = writer.await??;
         assert_eq!(id3, 3);

@@ -1,16 +1,14 @@
-//! Idle-waiting and first-byte read helpers for [`super::FrameBuf`]:
-//! reuses a single per-connection timer inside one flat `poll_fn` so active
-//! depth-1 connections avoid per-frame `Box::pin` allocations, Tokio timer
-//! wheel mutex contention, and premature buffer/budget-reserve thrashing,
-//! while keeping the connection future compact and shrinking truly idle
-//! connections after [`IDLE_SHRINK_DELAY`].
+//! Idle-waiting and first-byte read helpers for [`super::FrameBuf`]: one
+//! timer for each connection, reused inside one flat `poll_fn`, so that an
+//! active connection makes no `Box::pin` for a frame, stays off the timer
+//! wheel's lock, and does not give back buffers and reserves it needs next.
 //!
 //! A connection that is not busy gives back what a request left as soon as
-//! it has read all its client sent, and sets no timer for it: a timer and
-//! its wake cost a request about 3 µs (ADR-039). A busy one
-//! ([`BUSY_AFTER`]) keeps what it uses between requests. Its timer is set
-//! for what a burst grew and for reserves taken from the node's limits; a
-//! buffer of the first size and the like go at its next wake.
+//! it has read all its client sent, with no timer: one cost a request about
+//! 3 µs (ADR-039). A busy one ([`BUSY_AFTER`]) keeps what it uses between
+//! requests. Its timer, for what a burst grew and for reserves taken from
+//! the node's limits, fires about four times a second
+//! ([`BUSY_TIMER_DELAYS`]); the rest goes at its next wake.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -25,9 +23,9 @@ use super::super::super::budget::ConnBudget;
 use super::super::SESSION_CHECK;
 use super::IDLE_READ_BUF_BYTES;
 
-/// Grace period after the last received byte before shrinking grown read
-/// buffers and returning cached node budget reserves. Keeps active depth-1
-/// connections warm without hoarding memory across thousands of idle workers.
+/// Requests no further apart than this are close together: what makes a
+/// connection busy ([`BUSY_AFTER`]) and how long a busy one's timer waits
+/// ([`BUSY_TIMER_DELAYS`]) are both counted in it.
 #[cfg(not(test))]
 const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(15);
 #[cfg(test)]
@@ -40,6 +38,12 @@ const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(5);
 /// asks first, or a worker's result and its next claim, do not make a
 /// connection busy.
 pub(super) const BUSY_AFTER: u8 = 8;
+
+/// A busy connection's timer is set this many shrink delays ahead, so it
+/// fires about four times a second: one each delay cost a request about
+/// 0.6 µs (ADR-039). When it fires, the connection is busy still if its
+/// requests came once a delay since the timer was set.
+pub(super) const BUSY_TIMER_DELAYS: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Armed {
@@ -92,7 +96,9 @@ pub(super) struct IdleState {
     /// of a change, and a timer checks the session instead.
     users: Option<watch::Receiver<u64>>,
     last_activity: TokioInstant,
-    had_activity: bool,
+    /// The times a waiting connection got bytes since `last_activity`: a
+    /// request read in pieces, or several read together, came once.
+    arrivals: u16,
     given: Given,
     /// The requests in a row that each came within the shrink delay of the
     /// one before ([`BUSY_AFTER`]).
@@ -107,7 +113,7 @@ impl IdleState {
             armed_wait: Duration::ZERO,
             users,
             last_activity: TokioInstant::now(),
-            had_activity: false,
+            arrivals: 0,
             given: Given::All,
             close: 0,
         }
@@ -118,7 +124,6 @@ impl IdleState {
     }
 
     pub(super) const fn note_activity(&mut self) {
-        self.had_activity = true;
         self.given = Given::Nothing;
     }
 
@@ -138,8 +143,9 @@ impl IdleState {
         self.armed_wait = wait;
     }
 
-    fn poll_armed_shrink(&mut self, shrink_wait: Duration, cx: &mut Context<'_>) -> Timer {
-        if self.armed != Armed::Shrink || self.armed_wait > shrink_wait {
+    /// Looks at the shrink timer; a connection that holds nothing has none.
+    fn poll_armed_shrink(&mut self, held: bool, wait: Duration, cx: &mut Context<'_>) -> Timer {
+        if !held || self.armed != Armed::Shrink || self.armed_wait > wait {
             return Timer::Unset;
         }
         let Some(sleep) = self.sleep.as_mut() else {
@@ -154,18 +160,22 @@ impl IdleState {
     }
 
     /// Takes note, at the first wait after a request, of when it came. A
-    /// request that found the shrink timer set came within the delay of
-    /// the one before, even when the timer has fired since.
+    /// busy connection whose timer fired is busy still if requests came
+    /// once a delay since the timer was set, the one that set it counted.
     fn settle_activity(&mut self, now: TokioInstant, shrink: Timer, shrink_wait: Duration) {
-        let quiet = shrink == Timer::Unset
-            && now.saturating_duration_since(self.last_activity) >= shrink_wait;
-        self.close = if quiet {
-            0
+        let since = now.saturating_duration_since(self.last_activity);
+        let quiet = if shrink == Timer::Unset {
+            since >= shrink_wait
         } else {
-            self.close.saturating_add(1)
+            let came = u32::from(self.arrivals).saturating_add(1);
+            shrink_wait.saturating_mul(came) < since
         };
+        self.close = self.close.saturating_add(1);
+        if quiet {
+            self.close = 0;
+        }
         self.last_activity = now;
-        self.had_activity = false;
+        self.arrivals = 0;
     }
 
     /// Whether the connection keeps what it uses between requests.
@@ -234,15 +244,18 @@ fn next_deadline(
     (idle_wait, shrink_wait, last_session_check): (Duration, Duration, TokioInstant),
     timed: bool,
 ) -> TokioInstant {
-    if timed {
-        return state.last_activity.checked_add(shrink_wait).unwrap_or(now);
-    }
-    let idle_at = state.last_activity.checked_add(idle_wait).unwrap_or(now);
+    // A busy connection's timer is slow, and never past the idle timeout.
+    let wait = if timed {
+        shrink_wait.saturating_mul(BUSY_TIMER_DELAYS).min(idle_wait)
+    } else {
+        idle_wait
+    };
+    let at = state.last_activity.checked_add(wait).unwrap_or(now);
     if state.uses_polling() {
         let check_at = last_session_check.checked_add(SESSION_CHECK).unwrap_or(now);
-        check_at.min(idle_at)
+        check_at.min(at)
     } else {
-        idle_at
+        at
     }
 }
 
@@ -272,16 +285,12 @@ fn poll_timer_step(
     state.reopen_answered(budget);
     let held = state.given == Given::Nothing
         && (spare != Spare::None || holds_buffers(buf, scratch) || budget.has_local_reserves());
-    let shrink = if held {
-        state.poll_armed_shrink(shrink_wait, cx)
-    } else {
-        Timer::Unset
-    };
+    let shrink = state.poll_armed_shrink(held, shrink_wait, cx);
     if shrink == Timer::Pending {
         return Some(Poll::Pending);
     }
     let now = TokioInstant::now();
-    if state.had_activity {
+    if state.arrivals > 0 {
         state.settle_activity(now, shrink, shrink_wait);
     }
     if state.uses_polling() && !check_polling_session(now, last_session_check, holds) {
@@ -368,6 +377,7 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
                 .map(|read| read.map_or(0, |()| read_buf.filled().len()))
         };
         if let Poll::Ready(got) = read {
+            state.arrivals = state.arrivals.saturating_add(u16::from(got > 0));
             return Poll::Ready(Some(got));
         }
         if budget.is_closing() {
