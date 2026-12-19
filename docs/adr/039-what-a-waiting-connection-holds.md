@@ -8,7 +8,9 @@ correct features)": the task's size, in the Decision, and a connection
 that rests, refused under Alternatives. A third step the same day, on "We
 were at 10 k did we pay in something to move to this size now": the first
 step had cost a request that came after a quiet spell about 3 µs, and the
-Decision's fifth point now gives the buffers back with no timer.
+Decision's fifth point now gives the buffers back with no timer. A fourth
+step followed from the third's measurements: the tables of lane orders
+that a worker's connection keeps, in the Decision's last point.
 
 ## Context
 
@@ -58,7 +60,7 @@ defaults about a thousand idle clients were enough.
 ## Decision
 
 A connection that waits holds its state once, a task of a few words to
-drive it, and what the runtime keeps for its socket and its timer. Six
+drive it, and what the runtime keeps for its socket and its timer. Seven
 changes, all in `wf-api-tcp`'s session:
 
 - **Replies queue in the connection's own queue** (`connection/outbox.rs`),
@@ -106,13 +108,27 @@ changes, all in `wf-api-tcp`'s session:
   users change. A connection leaves its waker there once. Woken, it looks
   at the server's stop and at the users' generation, one atomic load each,
   whatever woke it. It used to keep three futures for this.
+- **The order of the lanes past 0 takes two tables of 160 bytes** (the
+  fourth step). A connection that has sent on a lane other than 0 keeps,
+  to its end, what each such lane sends next: for its requests
+  (`ExtraOrders` in `session/connection.rs`) and for its replies
+  (`ExtraLanes` in `connection/writer/lanes.rs`). The node's topology
+  names lane `shard + 1` for each shard's route, so a worker's connection
+  is such a one. Each table had a hash map for lanes past the sixteenth,
+  and the replies' table a map of held replies for each of its sixteen
+  lanes: 192 and 640 bytes by the allocator's classes. Now the replies
+  held back on any lane share one map, kept in the connection's state
+  where lane 0's was, and the map for lanes past the sixteenth is one
+  that takes no memory until used.
 
 What a waiting connection still holds, by the release allocator's size
 classes: its state (768 bytes), its task (128), Tokio's registration of
 its socket (256), its byte limits (320), its idle timer (128), its reply
 queue (112), its idle state (80), its place among the watchers (about 48)
-and its session's flag (32): about 1.9 KB. macOS adds about 300 bytes: its
-limits take 384 there, and its mutexes are boxed when first locked (240).
+and its session's flag (32): about 1.9 KB. One that has sent on a lane
+other than 0 holds the two tables too: about 2.2 KB. macOS adds about 300
+bytes: its limits take 384 there, and its mutexes are boxed when first
+locked (240).
 
 ### A listener that cannot take a connection
 
@@ -144,6 +160,7 @@ beside it; no dependency was added.
 | `session/connection/tls/drive.rs` | `Drive`, `SignIn` | the task's future, and a sign-in under way |
 | `session/connection/reader/idle.rs` (not new) | `Spare`, `Given`, `Timer` | what a writer could give back; what a connection gave back since its last request; the shrink timer as a wait finds it (the third step) |
 | `session/connection/reader/tests/quiet.rs`, `tls/tests/quiet.rs` | | the third step's tests |
+| `session/connection/tests/lanes.rs` | | the fourth step's tests |
 | `session/auth.rs` (not new) | `Checking` | an `AUTH` the password thread is checking |
 | `wf-node/tests/process/connections.rs` | | the memory test, on the binary |
 | `wf-node/tests/process/open_files.rs` | | the open-file tests, on the binary |
@@ -212,6 +229,15 @@ beside it; no dependency was added.
 - **A slower timer for what a busy connection keeps**, a second or five.
   About 3 µs for each burst of eight requests or more. Not taken: speed
   comes before idle memory here.
+- **Lane tables given back with the buffers.** Once no request is in
+  flight, a lane's two counters are equal and nothing is held back, so
+  both tables could go and start again from zero. Not taken: a connection
+  that is not busy would make both anew at each request, and a count that
+  started again while a reply was still on its way would hold that lane's
+  replies back for good.
+- **Lane counters of 32 bits that wrap**, for tables of 80 and 96 bytes.
+  Left: 144 bytes, against a change of every order's type and a wrap to
+  prove right.
 - **A state under 640 bytes**, the next size class down. It would save
   128 bytes of a state of 760: the three timeouts read from the server's
   settings at each use (64), the writer's copy of the stop (16), the last
@@ -255,6 +281,11 @@ beside it; no dependency was added.
   before.
 - What a push leaves in the writer of a connection that subscribes stays
   until that connection's next request, as since the first step.
+- A reply sent in its turn looks in the map of held replies only while
+  one is held back, as before. The map is now one for all lanes, so while
+  any lane holds a reply back, a reply on another lane looks in it once
+  and finds nothing. A lane past the sixteenth finds its counter in an
+  ordered map where it was a hash map.
 - A stop, or a change of users, wakes every connection once, as the watch
   channels did. The list is walked 256 tasks at a time with no lock held
   while they are woken, so a connection that opens or ends meanwhile does
@@ -496,8 +527,57 @@ in every build (`ExtraOrders` in `session/connection.rs`, 176 bytes, and
 `ExtraLanes` in `connection/writer/lanes.rs`, 560). The node's topology
 names lane `shard + 1` for each shard's route (`response/topology.rs`),
 and the Go SDK sends Flow commands on lane 1, so a worker's connection is
-such a one: it rests at 2.7 KB, not at the 1.9 KB of the Decision, which
-holds for a connection that used lane 0 only.
+such a one: it rested at 2.7 KB, not at the 1.9 KB that holds for a
+connection that used lane 0 only. The fourth step cuts the tables.
+
+### The fourth step
+
+On 19 Dec 2026, from the table above: the lane tables, against the third
+step's build (`5d9e67d3`).
+
+The size test failed first: `ExtraOrders = 176, ExtraLanes = 560`
+(`connection/tests/lanes.rs`), 192 and 640 bytes by the allocator's
+classes. Each is 152 bytes now. Two more tests hold what did not change,
+and passed before the change too: a reply held back on one lane neither
+delays another lane's replies nor goes out with them, in the table and
+past it; and each of twenty lanes counts its own replies.
+
+Linux, as in the third step. One idle connection's bytes after one
+request, 110,000 connections opened in steps:
+
+| After | Third step | Fourth step |
+| --- | --- | --- |
+| A claim on lane 1 | 2,684 to 2,727 | 2,181 to 2,223 |
+| A claim on lane 0 | 1,887 | 1,845 to 1,887 |
+| A `PING` | 1,887 to 1,888 | 1,887 |
+
+What a request on lane 1 costs did not move. The node's processor time
+for one in µs, `--max-connections 2000000`, the order of the two builds
+rotated from round to round, the mean and the range of the rounds:
+
+| Requests on lane 1 | Rounds | Third step | Fourth step |
+| --- | --- | --- | --- |
+| 20,000 connections, a claim each every 1.5 s | 10 | 8.14 (7.42 to 8.65) | 8.06 (7.40 to 8.82) |
+| 20,000 connections, a claim that waits 40 ms each every 1.5 s | 4 | 13.44 (12.97 to 13.88) | 13.31 (12.95 to 13.78) |
+| 500 connections, a claim each every 8 ms | 4 | 7.53 (6.82 to 8.20) | 7.39 (6.99 to 8.21) |
+| Claims one at a time over 50 connections | 4 | 20.10 (17.43 to 23.15) | 20.05 (18.49 to 21.33) |
+
+The median round trip of the last row ran from 25.8 to 35.8 µs with the
+third step and from 29.5 to 35.5 with the fourth. After the first row the
+20,000 connections rested at 77 MB with the third step and at 66 to 69
+with the fourth.
+
+macOS (arm64), 6,000 connections as in the tables above, bytes for each,
+two runs of each build:
+
+| Connection | Third step | Fourth step |
+| --- | --- | --- |
+| Idle after an answered claim on lane 1 | 3,206 and 3,255 | 2,758 and 2,750 |
+| Idle after a `PING` | 2,316 | 2,294 and 2,316 |
+| Waiting on its first claim, on lane 1 | 3,826 | 3,812 and 3,730 |
+
+A claim that still waits has made the requests' table only, so the last
+row moves by the 32 bytes of that table's class and no more.
 
 The give-back alone, in one process with time stopped (macOS arm64, a
 release build of the session's tests with the node's allocator, two
@@ -522,6 +602,5 @@ Tests, each seen to fail on the second step's code first (with the
   (it held 512).
 
 Not decided here: the TLS record buffer, the HTTP port's buffers, what a
-parked claim holds in its shard (about 1.7 KB of the 4.0 KB above), the
-lane tables (the third step's last table), and whether the node sets its
-own open-file limit.
+parked claim holds in its shard (about 1.7 KB of the 4.0 KB above), and
+whether the node sets its own open-file limit.

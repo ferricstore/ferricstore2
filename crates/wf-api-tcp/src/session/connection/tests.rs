@@ -24,6 +24,7 @@ use super::tls::run_stream;
 use super::writer::{Lanes, push_ordered, shrink_idle_writer_vecs};
 use super::{Orders, Outgoing, ReplyFrame, ReplyTo, outbox};
 
+mod lanes;
 mod sizes;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

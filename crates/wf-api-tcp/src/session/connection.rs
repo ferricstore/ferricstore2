@@ -15,7 +15,7 @@
 //! (`budget`); a reply over the response limit is answered with a bad
 //! request.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,10 +56,14 @@ const SESSION_CHECK: Duration = Duration::from_secs(1);
 /// Inline lane slots covering the 16 default shard lanes `1..=16`.
 const EXTRA_INLINE_LANES: usize = 16;
 
+/// The counters of lanes past 0. A connection keeps it from its first
+/// request on such a lane to its end, so it fits the allocator's 160-byte
+/// class (ADR-039): the map for lanes past the table takes three words
+/// and no memory of its own until one is used.
 #[derive(Default)]
 struct ExtraOrders {
     inline: [u64; EXTRA_INLINE_LANES],
-    other: HashMap<u32, u64>,
+    other: BTreeMap<u32, u64>,
 }
 
 /// Per-lane sequence counter: lane 0 stays inline; lanes `1..=16` use a
@@ -89,6 +93,13 @@ impl Orders {
     #[cfg(test)]
     fn has_extra(&self) -> bool {
         self.extra.is_some()
+    }
+
+    /// The bytes of the table a connection keeps from its first request
+    /// on a lane past 0.
+    #[cfg(test)]
+    const fn extra_bytes() -> usize {
+        size_of::<ExtraOrders>()
     }
 }
 
