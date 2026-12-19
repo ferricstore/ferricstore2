@@ -111,14 +111,18 @@ changes, all in `wf-api-tcp`'s session:
   for as long as the connection stayed busy. When it fires, the connection
   is busy still if its requests came at least once a delay since the timer
   was set, and the timer is set again. What is counted is the times bytes
-  came to the waiting connection, the request that set the timer among
-  them: a request read in pieces comes once, and so do requests read
-  together, as for `BUSY_AFTER`. If they came less often, the connection
-  gives everything back there and is busy no more. So a busy connection
-  that falls silent gives back what it holds within two periods of its
-  last byte, 480 ms, where it was two delays, 30 ms. The timer is never set
-  past the connection's idle timeout, nor past the next check of its
-  session where a timer checks that.
+  came to the waiting connection since the timer was set, and one more, so
+  that a connection whose requests come exactly once a delay stays busy: a
+  request read in pieces comes once, and so do requests read together, as
+  for `BUSY_AFTER`. If they came less often, the connection gives
+  everything back there and is busy no more. So a busy connection that
+  falls silent gives back what it holds within two periods of its last
+  byte, 480 ms, where it was two delays, 30 ms. The timer is never set past
+  the connection's idle timeout, nor past the next check of its session
+  where a timer checks that. A busy connection reads no clock at a
+  request, though, so the time it last heard from its client is the last
+  firing that found it busy, and its idle timeout counts from there
+  (Consequences).
 - **The server wakes every connection when something they all watch
   changes** (`watchers.rs`): when it tells clients to go, and when the
   users change. A connection leaves its waker there once. Woken, it looks
@@ -332,6 +336,13 @@ beside it; no dependency was added.
   does the connection's share of the node's byte limits: 13 KiB to read
   and 26 KiB to write with the defaults. All the shares together are at
   most half of each limit, as before.
+- A busy connection that falls silent is closed by its idle timeout up to
+  one period late, counted from its last byte: up to 240 ms after the
+  90 s default, where it was up to one delay, 15 ms, before the fifth
+  step. With an idle timeout under 240 ms the period is the timeout, so
+  such a connection may live up to twice it. Seen with a probe in the
+  session's tests (not kept): an idle timeout of 40 ms, ten requests 1 ms
+  apart on a busy connection, closed 71 ms after the last.
 - What a push leaves in the writer of a connection that subscribes stays
   until that connection's next request, as since the first step.
 - A reply sent in its turn looks in the map of held replies only while
@@ -664,9 +675,9 @@ busy connection's timer at `last_activity + shrink_wait`, 15 ms after the
 request that set it. A firing that found a request since took that moment
 as the connection's last activity and set the timer again. So while
 requests came less than 15 ms apart the timer fired and was set again
-every 15 ms: about once for every two requests at a gap of 8 ms. Below
-262,144 connections every busy connection has that timer, for the bytes it
-set aside from the node's limits.
+every 15 ms: about once for every two requests at a gap of 8 ms. With
+`--max-connections` below 262,144 every busy connection has that timer,
+for the bytes it set aside from the node's limits.
 
 Tests, in `reader/tests/timer.rs`. Two failed on the fourth step's code,
 with only the constant added:
@@ -750,7 +761,10 @@ After twelve back to back each, 20,000 connections under
 `--max-connections 30000` rested at 59.5 to 60.1 MB with the fourth step
 and at 59.2 to 61.8 with the fifth, seven runs of each. Single readings
 step by about 2 MB in either build: after two back to back they ran from
-57.8 to 60.0 for both.
+57.8 to 60.0 for both. Four of the fifth step's seven readings were on the
+upper step (61.1 to 61.8) and none of the fourth's. The reading is taken
+3 s after the load, well past the give-back, so if that is the step and
+not chance, it is what the allocator keeps, about 100 bytes a connection.
 
 macOS (arm64), the two nodes side by side as on Linux,
 `--max-connections 30000`. The node's processor time is read in
@@ -769,12 +783,19 @@ Not settled: the second macOS row read higher with the fifth step in all
 six rounds, by one to three hundredths of a second of processor time in a
 run and once by ten; and the Linux row of connections that slow down read
 0.18 µs higher. Both rows are requests to a connection that is not busy:
-one that slowed down is busy no more after its first firing. Such a
-request runs the same code in both builds, since the step changes when a
-busy connection's timer fires and what it finds, and counts arrivals
-where a flag was set; and on Linux it did not move in twelve rounds. So
-the step's rule is not the cause. Whether the layout of the two binaries
-is, was not looked into.
+one that slowed down is busy no more after its first firing. On that path
+the step adds a few instructions: a saturating add for each arrival in
+`poll_first_byte`, and `settle_activity` reordered. The readings differ by
+hundreds of nanoseconds, and on Linux the same path did not move in the
+twelve rounds of the fifth row. So chance, or the layout of the two
+binaries, is the likelier cause than the rule. Which of them was not
+looked into: a second build of the fourth step that differs from the
+first only in layout, run side by side with it, would tell.
+
+A review on 19 Dec 2026, at the user's request and in the same session
+(not independent), corrected this paragraph, which had said such a
+request runs the same code in both builds, and added the idle timeout's
+lateness under Consequences.
 
 Not decided here: the TLS record buffer, the HTTP port's buffers, what a
 parked claim holds in its shard (about 1.7 KB of the 4.0 KB above), and
