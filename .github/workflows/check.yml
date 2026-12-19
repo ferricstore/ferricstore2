@@ -46,5 +46,11 @@ jobs:
           version-type: strict
           install-hex: 'false'
           install-rebar: 'false'
+      - name: Install pinned Verus and its Rust toolchain
+        # ADR-040: the verifier for crates/wf-proofs, a crate for tests
+        # only; the script refuses an archive whose SHA-256 is not pinned.
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          bash scripts/install-verus.sh
       - name: Run local and CI checks
         run: bash scripts/check.sh

@@ -27,4 +27,6 @@ wf-ports.workspace = true
 # ADR-018: the gate runs OpenRaft's suite and groups on the real entry log.
 wf-storage.workspace = true
 wf-test-support.workspace = true
+# ADR-040: proven twins that tests hold two of its rules to.
+wf-proofs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

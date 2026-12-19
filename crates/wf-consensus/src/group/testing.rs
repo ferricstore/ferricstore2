@@ -43,6 +43,26 @@ impl Root {
     }
 }
 
+/// Calls `check` with every run of `length` items drawn from `items`: the
+/// inputs on which a test holds a rule to its proven twin (ADR-040). `run`
+/// holds the run so far; callers pass an empty one.
+pub(super) fn runs<T: Copy>(
+    items: &[T],
+    length: usize,
+    run: &mut Vec<T>,
+    check: &mut impl FnMut(&[T]),
+) {
+    if run.len() == length {
+        check(run);
+        return;
+    }
+    for &item in items {
+        run.push(item);
+        runs(items, length, run, check);
+        run.pop();
+    }
+}
+
 /// A machine whose snapshots hold `captured`.
 pub(super) struct Machine;
 

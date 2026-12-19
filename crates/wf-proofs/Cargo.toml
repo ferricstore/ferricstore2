@@ -1,0 +1,17 @@
+[package]
+name = "wf-proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Tests only: proven twins of consensus rules, checked by Verus (ADR-040)"
+
+[dependencies]
+# ADR-040: Verus's library. Outside Verus its ghost code is erased, so the
+# twins build as plain Rust for the tests that hold the real rules to them.
+vstd.workspace = true
+
+[lints]
+workspace = true

@@ -8,7 +8,8 @@ The same tests run through `scripts/check.sh` with warnings denied.
 ## Declared Cargo graph and complete coverage
 
 [`architecture/policy.toml`](../architecture/policy.toml) classifies all twelve
-production and three M0 tooling packages. The checker requests locked, offline
+production and four tooling packages (three from M0, and `wf-proofs` from
+[ADR-040](adr/040-proven-twins-of-consensus-rules.md)). The checker requests locked, offline
 `cargo metadata --no-deps --format-version=1` without a host/target/feature
 filter. It inspects each package's **declared** dependencies, including inactive
 optional, target-specific, build and dev edges. The resolved active graph alone
@@ -16,9 +17,13 @@ would miss those declarations. First-party dependency renames retain their
 original package identity and workspace path.
 
 Normal production edges follow [the architecture](architecture.md). Build
-edges currently have an empty allowlist. Only `wf-test-support` is approved as
-a production dev dependency; dev permission does not permit imports in shipped
-source. Runtime normal/build edges into any M0 tooling crate fail. Production
+edges currently have an empty allowlist. A runtime package may name a tooling
+package as a dev dependency only, and only those its policy lists:
+`wf-test-support`, and for `wf-consensus` also `wf-proofs` (ADR-040). Dev
+permission does not permit imports in shipped source: runtime source names a
+tooling crate only inside `#[test]` functions and inline `cfg(test)` modules
+(a test module in its own file is read without its declaration's `cfg`). Runtime
+normal/build edges into any tooling crate fail. Production
 external dependency allowlists start empty, including dev/build declarations.
 Tooling external dependencies have exact version, source, feature and default
 feature classifications. New packages, crate directories, features, external
@@ -143,6 +148,7 @@ forbidden imports, re-exports, aliases and qualified references, with positive
 controls and strict empty file/layer selections. Workspace layer checks cover
 all fifteen classified source scopes; Cargo/source checks supplement the
 framework's ignored unclassified endpoints and item/visibility limitations.
+The layer test reads its scopes from the policy (sixteen with `wf-proofs`).
 
 Forbidden Rust lives under `crates/wf-architecture-tests/tests/fixtures`, as
 parser/string data, outside workspace members and compiler targets. The tests
@@ -173,6 +179,16 @@ versioned tooling duplicate/license decisions and actual cargo-deny results are
 recorded in [the CI review](reviews/infrastructure-ci-review.md). Forbid applies
 to first-party Rust; transitive dependency unsafe and advisory changes still
 require the complete dependency audit.
+
+## Proven twins (ADR-040)
+
+`scripts/check.sh` runs Verus on `crates/wf-proofs` after `cargo arch`: the
+pinned release in `.tools/verus` (installed by `scripts/install-verus.sh`,
+which checks the archive's SHA-256), on Rust 1.100.1. A missing or different
+release fails the wrapper with the install commands. The twins are also built
+by the workspace toolchain with their proofs erased, under the same lints, and
+the `wf-consensus` tests hold the real rules to them. Neither Verus nor `vstd`
+enters a production build.
 
 ## Limits and next gates
 

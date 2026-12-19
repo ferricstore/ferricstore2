@@ -16,6 +16,7 @@ members = [
     "crates/wf-architecture-tests",
     "crates/wf-test-support",
     "crates/wf-parity-tests",
+    "crates/wf-proofs",
 ]
 
 [workspace.package]
@@ -42,6 +43,7 @@ wf-node = { path = "crates/wf-node" }
 wf-architecture-tests = { path = "crates/wf-architecture-tests" }
 wf-test-support = { path = "crates/wf-test-support" }
 wf-parity-tests = { path = "crates/wf-parity-tests" }
+wf-proofs = { path = "crates/wf-proofs" }
 sha2 = { version = "=0.11.0", default-features = false }
 # ADR-014 step 13: cron schedules resolve wall-clock times in IANA zones from
 # the system zoneinfo, as Elixir does with its bundled database.
@@ -76,6 +78,9 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["http1
 # ADR-038: the HTTP API's JSON envelopes (1.0.157 for RUSTSEC-2026-0649/0650);
 # floats read back exactly.
 serde_json = { version = "=1.0.157", default-features = false, features = ["float_roundtrip", "std"] }
+# ADR-040: Verus's library, for wf-proofs only (tests). Outside Verus its
+# ghost code is erased; its date must match the pinned Verus release.
+vstd = { version = "=0.0.0-2026-12-13-1030", default-features = false, features = ["std"] }
 redb = { version = "=4.4.0", git = "https://github.com/cberner/redb", rev = "7061f7e60d4573311c0636e161d417b93e9fd2b1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

@@ -119,7 +119,7 @@ fn ignore_directive_is_a_demonstrated_framework_blind_spot() -> Result<(), Box<d
 }
 
 #[test]
-fn actual_workspace_files_follow_all_fifteen_classified_layers() -> Result<(), Box<dyn Error>> {
+fn actual_workspace_files_follow_every_classified_layer() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;

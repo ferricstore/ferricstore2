@@ -10,6 +10,11 @@ readonly deny_bin="$repo_root/.tools/bin/cargo-deny"
 readonly elixir_version='1.19.5'
 readonly otp_release='28'
 readonly node_major='22'
+# ADR-040: the verifier for crates/wf-proofs (tests only) and the Rust
+# toolchain it runs on.
+readonly verus_version='0.2026.12.13.c2ee748'
+readonly verus_rust='1.100.1'
+readonly verus_dir="$repo_root/.tools/verus"
 
 if [[ $# -ne 0 ]]; then
     printf 'Usage: bash scripts/check.sh (no check may be skipped)\n' >&2
@@ -50,6 +55,16 @@ if [[ ! "${node_observed%%.*}" =~ ^[0-9]+$ ]] || (( ${node_observed%%.*} < node_
     exit 1
 fi
 
+verus_observed=''
+if [[ -f "$verus_dir/version.json" ]]; then
+    verus_observed="$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["verus"]["version"])' "$verus_dir/version.json")"
+fi
+if [[ ! -x "$verus_dir/verus" || "$verus_observed" != "$verus_version" ]]; then
+    printf 'Missing repository-local Verus %s (found: %s). Install with:\n' "$verus_version" "${verus_observed:-none}" >&2
+    printf 'rustup toolchain install %s --profile minimal\nbash scripts/install-verus.sh\n' "$verus_rust" >&2
+    exit 1
+fi
+
 export RUSTUP_TOOLCHAIN="$rust_version"
 export CARGO_BUILD_WARNINGS=deny
 export CLIPPY_CONF_DIR="$repo_root"
@@ -57,7 +72,7 @@ export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings"
 # Cargo's encoded form takes precedence over RUSTDOCFLAGS; use the checked form.
 unset CARGO_ENCODED_RUSTDOCFLAGS
 
-printf 'Checking Rust %s, Elixir %s / OTP release %s, Node.js %s, default features, all workspace targets\n' "$rust_version" "$elixir_version" "$otp_release" "$node_observed"
+printf 'Checking Rust %s, Elixir %s / OTP release %s, Node.js %s, Verus %s, default features, all workspace targets\n' "$rust_version" "$elixir_version" "$otp_release" "$node_observed" "$verus_version"
 cargo fmt --all -- --check
 python3 -B -m unittest discover -s tests/parity -p 'test_*.py'
 python3 -B -m unittest discover -s tests/lint -p 'test_*.py'
@@ -70,6 +85,9 @@ cargo test --workspace --all-targets --locked
 cargo test --workspace --doc --locked
 cargo doc --workspace --no-deps --locked
 cargo arch
+# ADR-040: Verus proves the twins the consensus tests hold two rules to.
+RUSTUP_TOOLCHAIN="$verus_rust" "$verus_dir/verus" crates/wf-proofs/src/lib.rs \
+    --crate-type=lib --crate-name wf_proofs --edition=2024
 cargo reference
 cargo progress
 "$deny_bin" --locked --workspace check --deny unmatched-skip advisories bans licenses sources

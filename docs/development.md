@@ -38,8 +38,20 @@ Install the pinned compiler components and audit tool from the repository root:
 ```bash
 rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
 cargo +1.99.0 install cargo-deny --version 0.20.2 --locked --root .tools
+rustup toolchain install 1.100.1 --profile minimal
+bash scripts/install-verus.sh
 bash scripts/check.sh
 ```
+
+The consensus tests hold two rules to proven twins in `crates/wf-proofs`
+([ADR-040](adr/040-proven-twins-of-consensus-rules.md)). The wrapper runs
+Verus `0.2026.12.13.c2ee748` from `.tools/verus` on that crate, on Rust
+1.100.1, Verus's own toolchain; the workspace stays on 1.99.0.
+`scripts/install-verus.sh` downloads that release for the host (macOS or
+Linux, arm64 or x86-64) and refuses an archive whose SHA-256 differs from the
+one it pins. The wrapper fails with these commands when Verus is missing or
+another release. Verus is a check tool only: nothing of it is built into, or
+needed by, the `ferricstore2` binary.
 
 The audit tool belongs in `.tools`, never a global installation for these checks.
 The advisory database and its lock also live under the ignored repository-local
@@ -62,7 +74,8 @@ dependency graph.
 CI calls the same wrapper on both hosts. It runs formatting; Python bookkeeping
 regressions; the console's script tests; warnings-denied,
 locked workspace check and Clippy on all targets; workspace tests; doctests;
-documentation with warnings denied; `cargo arch`; `cargo reference`; and all four
+documentation with warnings denied; `cargo arch`; Verus on `crates/wf-proofs`;
+`cargo reference`; and all four
 `cargo-deny` checks (advisories, bans, licenses and sources); then it builds
 the release `ferricstore2` binary. `CARGO_BUILD_WARNINGS`
 is set to `deny`, and rustdoc receives `-D warnings`. A failure stops the wrapper.

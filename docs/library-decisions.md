@@ -19,6 +19,7 @@ These are preferred candidates and evaluation gates, not installed dependencies.
 | Cache | Simple safe-facade backend first; evaluate Moka/quick_cache and PackedGen | Cache is disposable derived state; PackedGen conditional on safety and workload gates |
 | Properties | proptest | Domain command sequences and independent reference model |
 | Concurrent/unsafe checks | Loom and Miri where applicable | Bounded interleavings and UB detection, plus actual concurrency/fault tests |
+| Proofs (tests only) | Verus and its `vstd` ([ADR-040](adr/040-proven-twins-of-consensus-rules.md)) | Proven twins of synchronous consensus rules in the tooling crate wf-proofs; runtime crates name it as a dev dependency only |
 | Architecture | Cargo graph allowlist + visibility/compile-fail + evaluate archunit | Closest proposed arch_test-style rule library; do not assume syntax analysis catches macros/re-exports |
 | Standards | rustfmt, rustc warnings, Clippy all/pedantic with selected restrictions | Enforce baseline conventions and narrowly justified exceptions |
 | Dependency policy | cargo-deny | Reviewed advisory, license, source and transitive dependency exceptions |

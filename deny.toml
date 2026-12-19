@@ -47,6 +47,8 @@ skip = [
     { crate = "syn@2.0.119", reason = "M0 tooling: archunit 0.0.2 and thiserror-impl 1.0.69 require syn 2; reviewed current Serde/ICU/thiserror 2 derives require syn 3. Owner CI policy; re-review when any chain or lock version changes." },
     { crate = "thiserror@1.0.69", reason = "M0 archunit 0.0.2 -> cargo_metadata 0.20.0 -> cargo-util-schemas 0.2.0 requires thiserror ^1.0.56; archunit/cargo_metadata require ^2. Owner CI policy; re-review on tooling dependency updates." },
     { crate = "thiserror-impl@1.0.69", reason = "Exact derive companion required by thiserror 1.0.69 in the reviewed cargo-util-schemas tool chain; current thiserror 2.0.21 needs its own derive. Owner CI policy; re-review on tooling dependency updates." },
+    { crate = "convert_case@0.4.0", reason = "ADR-040, tests only: wf-proofs -> vstd -> verus_builtin_macros requires convert_case ^0.4; openraft's derive_more uses 0.10. Never in a production build. Re-review on Verus updates." },
+    { crate = "synstructure@0.13.2", reason = "ADR-040, tests only: wf-proofs -> vstd -> verus_builtin_macros requires synstructure ^0.13.2; the archunit tool chain's yoke-derive uses 0.14. Never in a production build. Re-review on Verus updates." },
 ]
 
 [sources]

@@ -63,7 +63,8 @@ kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports"]
 # ADR-018: the gate runs OpenRaft's storage suite and groups on the real
 # entry log; production code reaches storage only through wf-ports.
-dev = ["wf-test-support", "wf-storage"]
+# ADR-040: its tests hold two rules to their proven twins.
+dev = ["wf-test-support", "wf-storage", "wf-proofs"]
 modules = { adapter = true, apply = true, group = true, membership = true, read = true, recovery = true }
 external_normal = [
   # ADR-018: the state machine reads OpenRaft's apply stream.
@@ -205,4 +206,15 @@ external_normal = [
   { name = "serde", version = "=1.0.230", features = ["derive"], default_features = true },
   { name = "serde_json", version = "=1.0.157", features = [], default_features = true },
   { name = "sha2", version = "=0.11.0", features = [], default_features = true },
+]
+
+# ADR-040: proven twins of consensus rules, for tests only. A runtime
+# package may name it as a dev dependency only.
+[packages.wf-proofs]
+kind = "tooling"
+normal = []
+dev = []
+external_normal = [
+  # ADR-040: Verus's library; outside Verus its ghost code is erased.
+  { name = "vstd", version = "=0.0.0-2026-12-13-1030", features = ["std"], default_features = false },
 ]

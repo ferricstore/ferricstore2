@@ -8,6 +8,9 @@
 //! the position of the last entry before the gap and returns the error, and
 //! the member stops with a storage error.
 
+#[cfg(test)]
+mod tests;
+
 use std::io;
 
 use super::{Bridge, PoisonError};
