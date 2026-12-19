@@ -1,6 +1,7 @@
 //! Reusable connection read buffer, large-frame scratch storage, and idle
 //! timer state for the single-task duplex connection driver.
 
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -41,6 +42,31 @@ pub(in super::super) enum FillNow {
     Pending,
 }
 
+/// Reads a request's first bytes for a connection that holds no read
+/// buffer, and gives it one with the bytes in it. The bytes are read onto
+/// the stack, so a connection that only waits costs no buffer.
+pub(super) fn poll_first_read<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cx: &mut Context<'_>,
+) -> Poll<usize> {
+    let mut first = [MaybeUninit::<u8>::uninit(); IDLE_READ_BUF_BYTES];
+    let mut read_buf = ReadBuf::uninit(&mut first);
+    let Poll::Ready(read) = Pin::new(reader).poll_read(cx, &mut read_buf) else {
+        return Poll::Pending;
+    };
+    let filled = read_buf.filled();
+    if read.is_err() || filled.is_empty() {
+        return Poll::Ready(0);
+    }
+    let mut fresh = vec![0_u8; IDLE_READ_BUF_BYTES];
+    if let Some(start) = fresh.get_mut(..filled.len()) {
+        start.copy_from_slice(filled);
+    }
+    *buf = fresh;
+    Poll::Ready(filled.len())
+}
+
 /// Reusable read buffer + idle timer state.
 pub(in super::super) struct FrameBuf {
     pub(super) buf: Vec<u8>,
@@ -63,6 +89,12 @@ impl FrameBuf {
 
     pub(in super::super) fn available(&self) -> usize {
         self.end.saturating_sub(self.pos)
+    }
+
+    /// The bytes the reader's buffers hold.
+    #[cfg(test)]
+    pub(in super::super) fn held_bytes(&self) -> usize {
+        self.buf.capacity().saturating_add(self.scratch.capacity())
     }
 
     pub(in super::super) fn last_activity(&self) -> TokioInstant {
@@ -199,7 +231,7 @@ impl FrameBuf {
     pub(in super::super) fn poll_idle_read<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
-        (idle_wait, shrink_wait, budget, extra_idle_cap): (Duration, Duration, &ConnBudget, bool),
+        (idle_wait, shrink_wait, budget, spare): (Duration, Duration, &ConnBudget, idle::Spare),
         (last_session_check, holds, on_idle): (
             &mut TokioInstant,
             &mut impl FnMut() -> bool,
@@ -213,7 +245,7 @@ impl FrameBuf {
             reader,
             (&mut self.buf, &mut self.scratch),
             &mut self.idle,
-            (idle_wait, shrink_wait, budget, extra_idle_cap),
+            (idle_wait, shrink_wait, budget, spare),
             (last_session_check, holds, on_idle),
             cx,
         )

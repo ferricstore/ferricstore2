@@ -11,7 +11,7 @@ use wf_application::commands::queue::ServiceError;
 use crate::frame::{HEADER_LEN, Header};
 
 use super::super::super::budget::Permits;
-use super::super::reader::{BodyRef, FillNow, MAX_READ_BUF_BYTES};
+use super::super::reader::{BodyRef, FillNow, MAX_READ_BUF_BYTES, Spare};
 use super::super::{ReplyTo, session_allows};
 use super::{DuplexConn, DuplexStream};
 
@@ -128,14 +128,18 @@ impl<S: DuplexStream> DuplexConn<S> {
             };
             return ReadOutcome::Progress;
         }
-        let extra = self.batch_ops.capacity() > 0 || self.out.has_idle_cap();
+        let spare = if self.batch_ops.capacity() > 0 {
+            Spare::Grown
+        } else {
+            self.out.spare()
+        };
         let (idle_wait, shrink_wait) = self.idle_waits;
         let context = &mut self.context;
         let batch_ops = &mut self.batch_ops;
         let out = &mut self.out;
         let polled = self.frames.poll_idle_read(
             &mut self.stream,
-            (idle_wait, shrink_wait, &self.budget, extra),
+            (idle_wait, shrink_wait, &self.budget, spare),
             (
                 &mut self.last_session_check,
                 &mut || context.service.current(&mut context.session),

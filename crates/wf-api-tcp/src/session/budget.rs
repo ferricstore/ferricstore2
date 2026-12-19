@@ -98,10 +98,14 @@ impl ConnBudget {
         self.max_response
     }
 
+    /// Whether no request is in flight.
+    pub(super) fn answered(&self) -> bool {
+        self.inbound.requests.available() == self.inbound.max_requests
+    }
+
     /// Whether no request is in flight and no push subscription is active.
     pub(super) fn idle(&self) -> bool {
-        self.inbound.requests.available() == self.inbound.max_requests
-            && self.active_subscriptions.load(Ordering::Acquire) == 0
+        self.answered() && self.active_subscriptions.load(Ordering::Acquire) == 0
     }
 
     /// Marks one active push subscription on this connection.

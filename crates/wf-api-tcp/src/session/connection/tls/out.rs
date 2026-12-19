@@ -10,12 +10,19 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 
 use super::super::super::budget::{ConnBudget, Held};
 use super::super::super::stop::{self, Stop};
+use super::super::reader::Spare;
 use super::super::writer::{
     Lanes, advance_cursor, poll_vectored_once, push_ordered, release_written,
     shrink_idle_writer_vecs,
 };
 use super::super::{Outgoing, ReplyFrame, outbox};
 use super::DuplexStream;
+
+/// The batch a writer is not said to have grown: replies or permits past
+/// it came with a burst.
+const KEPT_BATCH: usize = 32;
+/// The coalescing buffer a writer is not said to have grown.
+const KEPT_COALESCE_BYTES: usize = 4096;
 
 pub(super) enum OutResult {
     Finished,
@@ -97,10 +104,29 @@ impl TlsOut {
             .saturating_add(self.coalesce.capacity())
     }
 
+    /// What the writer, with nothing to write, would give back: nothing,
+    /// what a reply or two left, or what a burst grew. A connection sets
+    /// its shrink timer for the last alone, as it did when the writer kept
+    /// the rest (ADR-039).
+    pub(super) fn spare(&self) -> Spare {
+        if !self.has_idle_cap() {
+            Spare::None
+        } else if self.coalesce.capacity() > KEPT_COALESCE_BYTES
+            || self.frames.capacity() > KEPT_BATCH
+            || self.written.capacity() > KEPT_BATCH
+        {
+            Spare::Grown
+        } else {
+            Spare::Small
+        }
+    }
+
     pub(super) fn shrink_idle(&mut self) {
         if !self.has_pending() {
             shrink_idle_writer_vecs(&mut self.frames, &mut self.coalesce, &mut self.written);
-            self.replies.shrink_idle();
+            if self.replies.has_capacity() {
+                self.replies.shrink_idle();
+            }
         }
     }
 

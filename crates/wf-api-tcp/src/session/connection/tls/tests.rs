@@ -30,6 +30,7 @@ mod admit;
 mod idle;
 mod no_reply;
 mod plain;
+mod quiet;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

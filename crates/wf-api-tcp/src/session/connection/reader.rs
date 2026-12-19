@@ -9,3 +9,4 @@ mod tests;
 use buf::ACTIVE_READ_BUF_BYTES;
 use buf::IDLE_READ_BUF_BYTES;
 pub(super) use buf::{BodyRef, FillNow, FrameBuf, MAX_READ_BUF_BYTES};
+pub(super) use idle::Spare;

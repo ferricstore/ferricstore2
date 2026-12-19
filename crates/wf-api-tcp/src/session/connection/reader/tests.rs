@@ -12,8 +12,10 @@ use super::super::super::watchers::{Watchers, Watching};
 use super::super::super::{Connections, InFlight};
 use super::{
     ACTIVE_READ_BUF_BYTES, BodyRef, FillNow, FrameBuf, IDLE_READ_BUF_BYTES, MAX_READ_BUF_BYTES,
+    Spare,
 };
 
+mod quiet;
 mod users;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -84,7 +86,7 @@ impl<R: AsyncRead + Unpin> BufDriver<R> {
                 self.watching.keep(cx.waker());
                 self.state.poll_idle_read(
                     &mut self.reader,
-                    (idle_wait, shrink_wait, budget, false),
+                    (idle_wait, shrink_wait, budget, Spare::None),
                     (&mut last, holds, &mut noop),
                     cx,
                 )
@@ -344,6 +346,7 @@ fn active_depth1_frames_keep_budget_reserves_and_buffer_warm_until_quiet() -> Te
         let budget = make_budget();
         let (_tx, rx) = watch::channel(0_u64);
         let mut frames = BufDriver::new(server, Some(rx));
+        quiet::busy(&mut client, &mut frames, &budget).await?;
 
         // First frame grows buffer to 4 KiB and populates local budget reserves.
         let body = vec![b'a'; 600];
