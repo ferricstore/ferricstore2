@@ -17,6 +17,7 @@ use super::super::ballot::Ballot;
 use super::super::machine::Bridge;
 use super::super::reads::ReadIndexCoalescer;
 use super::super::testing::{Machine, Root, TestResult, runtime};
+use super::super::transport::Tcp;
 use super::super::wire::{self, Recipient, Request, Response};
 use super::super::{Config, LogStore, codec, snapshot};
 use super::server::wanted;
@@ -166,7 +167,7 @@ async fn served(root: &Root) -> TestResult<Served> {
         voter: true,
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),
     };
-    let serving = serving(
+    let serving = serving::<Tcp, _>(
         listener,
         raft.clone(),
         answering,
@@ -233,7 +234,7 @@ fn a_member_sends_its_newest_snapshot_only_between_the_bounds() -> TestResult {
     let fetched = store(&root, "fetched")?;
     runtime()?.block_on(async {
         let served = served(&root).await?;
-        let mut link = Link::to(served.address.clone(), served.own, LIMIT);
+        let mut link = Link::to(Tcp, served.address.clone(), served.own, LIMIT);
         let mut held = super::Mirror::new();
         assert!(
             newest(&mut link, (0, 100), (&fetched, &mut held))
@@ -297,7 +298,7 @@ fn a_snapshot_for_another_member_is_refused_and_read_past() -> TestResult {
         };
         let vote = served.raft.metrics().borrow_watched().vote;
         let request = Request::Snapshot(vote, meta.clone(), length);
-        let mut link = Link::to(served.address.clone(), other, LIMIT);
+        let mut link = Link::to(Tcp, served.address.clone(), other, LIMIT);
         let body = wire::encode_request(other, &request)?;
         let answer = link.exchange(&body, Some(sending.open(7)?)).await?;
         assert!(matches!(answer, Response::Failed(_)));
@@ -317,7 +318,7 @@ fn a_leader_answers_a_read_index_request() -> TestResult {
     runtime()?.block_on(async {
         let served = served(&root).await?;
         let applied = served.snapshot().await?;
-        let mut link = Link::to(served.address.clone(), served.own, LIMIT);
+        let mut link = Link::to(Tcp, served.address.clone(), served.own, LIMIT);
         let index = read_index(&mut link, Duration::from_secs(5)).await?;
         assert!(index >= applied);
         served.stop().await
@@ -333,7 +334,7 @@ fn a_member_answers_a_transfer_request() -> TestResult {
     runtime()?.block_on(async {
         let served = served(&root).await?;
         served.snapshot().await?;
-        let mut link = Link::to(served.address.clone(), served.own, LIMIT);
+        let mut link = Link::to(Tcp, served.address.clone(), served.own, LIMIT);
         // For another member: this one only takes note.
         let from = openraft::impls::Vote::new_committed(0, 2);
         let request = TransferLeaderRequest::<Config>::new(from, 2, None);

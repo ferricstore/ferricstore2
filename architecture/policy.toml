@@ -78,7 +78,8 @@ external_normal = [
   { name = "tracing", version = "=0.1.44", features = ["std"], default_features = false },
 ]
 external_dev = [
-  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  # ADR-041: the simulation pauses the clock of its current-thread runtime.
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "test-util", "time"], default_features = false },
 ]
 
 [packages.wf-projection]

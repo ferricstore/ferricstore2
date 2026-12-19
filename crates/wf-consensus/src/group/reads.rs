@@ -31,6 +31,7 @@ pub(super) use coalesce::ReadIndexCoalescer;
 use super::Config;
 use super::machine::Bridge;
 use super::peer::{Link, read_index};
+use super::transport::Transport;
 use super::wire::{self, Recipient};
 use apply::{PendingApply, RaftApplied, release};
 use coalesce::{RoundOutcome, RoundRx};
@@ -78,17 +79,21 @@ impl Reader {
 }
 
 /// Where a member's reads ask: its Raft, shared leader `ReadIndex` coalescer,
-/// every member's Raft address, its own id and the frame limit.
-pub(super) struct Asking {
+/// every member's Raft address, its own id, the frame limit and the
+/// transport its links use.
+pub(super) struct Asking<T> {
     pub(super) raft: Raft<Config, Bridge>,
     pub(super) read_index: ReadIndexCoalescer,
     pub(super) peers: BTreeMap<u64, String>,
     pub(super) own: u64,
     pub(super) limit: u32,
+    pub(super) transport: T,
 }
 
 /// The reader and the loop to run on the group's runtime.
-pub(super) fn start(asking: Asking) -> (Reader, impl Future<Output = ()> + Send + 'static) {
+pub(super) fn start<T: Transport>(
+    asking: Asking<T>,
+) -> (Reader, impl Future<Output = ()> + Send + 'static) {
     let (reads, waiting) = mpsc::unbounded_channel();
     (Reader { reads }, run(asking, waiting))
 }
@@ -171,7 +176,7 @@ fn dispatch_apply(
     }
 }
 
-async fn run(asking: Asking, waiting: mpsc::UnboundedReceiver<Current>) {
+async fn run<T: Transport>(asking: Asking<T>, waiting: mpsc::UnboundedReceiver<Current>) {
     let apply_metrics = asking.raft.metrics();
     let (apply_tx, apply_rx) = mpsc::unbounded_channel();
     futures_util::future::join(
@@ -181,14 +186,14 @@ async fn run(asking: Asking, waiting: mpsc::UnboundedReceiver<Current>) {
     .await;
 }
 
-async fn stage1(
-    asking: Asking,
+async fn stage1<T: Transport>(
+    asking: Asking<T>,
     mut waiting: mpsc::UnboundedReceiver<Current>,
     apply_tx: mpsc::UnboundedSender<PendingApply>,
 ) {
     let group = wire::group_id(&asking.peers);
     let metrics = asking.raft.metrics();
-    let mut links: BTreeMap<u64, Link> = BTreeMap::new();
+    let mut links: BTreeMap<u64, Link<T>> = BTreeMap::new();
     let mut pending_leader: VecDeque<LeaderRound> = VecDeque::new();
     loop {
         match next_stage1_event(&mut pending_leader, &mut waiting).await {
@@ -236,10 +241,10 @@ fn enqueue_leader_batch(
     });
 }
 
-async fn ask_and_dispatch(
-    asking: &Asking,
+async fn ask_and_dispatch<T: Transport>(
+    asking: &Asking<T>,
     group: u64,
-    links: &mut BTreeMap<u64, Link>,
+    links: &mut BTreeMap<u64, Link<T>>,
     metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>,
     apply_tx: &mpsc::UnboundedSender<PendingApply>,
     batch: Vec<Current>,
@@ -252,7 +257,11 @@ async fn ask_and_dispatch(
 
 /// The leader's read index: asked again while no leader is known, or the
 /// one asked does not answer or no longer leads, for up to [`LEADER`].
-async fn read_point(asking: &Asking, group: u64, links: &mut BTreeMap<u64, Link>) -> Option<u64> {
+async fn read_point<T: Transport>(
+    asking: &Asking<T>,
+    group: u64,
+    links: &mut BTreeMap<u64, Link<T>>,
+) -> Option<u64> {
     let until = Instant::now().checked_add(LEADER)?;
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -280,8 +289,8 @@ async fn leader_changed(metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config
 
 /// Asks `link` for `leader`'s read index within `wait`, aborting early if this
 /// member learns that `leader` no longer leads.
-async fn read_index_until_moved(
-    link: &mut Link,
+async fn read_index_until_moved<T: Transport>(
+    link: &mut Link<T>,
     wait: Duration,
     metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>,
     leader: u64,
@@ -298,10 +307,10 @@ async fn read_index_until_moved(
 /// over a link kept per leader, or this member's own when it leads. A kept
 /// connection is dead once the leader's process restarted, and an exchange
 /// that fails drops it, so a failure on one is asked again over a new one.
-async fn ask(
-    asking: &Asking,
+async fn ask<T: Transport>(
+    asking: &Asking<T>,
     (group, left): (u64, Duration),
-    links: &mut BTreeMap<u64, Link>,
+    links: &mut BTreeMap<u64, Link<T>>,
 ) -> Option<u64> {
     let mut metrics = asking.raft.metrics();
     let known = metrics.borrow_watched().current_leader;
@@ -329,7 +338,12 @@ async fn ask(
             group,
             member: leader,
         };
-        Link::to(address.clone(), recipient, asking.limit)
+        Link::to(
+            asking.transport.clone(),
+            address.clone(),
+            recipient,
+            asking.limit,
+        )
     });
     let kept = link.connected();
     let wait = ASK.min(left.max(AGAIN));

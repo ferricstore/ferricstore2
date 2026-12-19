@@ -105,6 +105,20 @@ them under nextest, one process per test:
 WF_TEST_EVENTS=/tmp/wf-events cargo nextest run -p wf-node --test queue_node replica_frames
 ```
 
+Replicated groups also run in a simulation
+([ADR-041](adr/041-deterministic-simulation-of-groups.md)):
+`crates/wf-consensus/tests/simulation` runs the members of a group, the network
+between them and their disks on the test's one thread, with Tokio's clock
+paused, and draws every delay, cut, crash and wiped disk from a seed. A seed
+always runs the same history, so a failure replays exactly; a failed seed
+prints the history it ran, in group time. Twenty simulated seconds of faults
+take well under a second. It is its own test target, so its panic hook stays
+out of the `group` tests' process:
+
+```bash
+cargo test -p wf-consensus --test simulation
+```
+
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
 workflow parity. Architecture checks enforce 400 physical lines per production

@@ -1,0 +1,103 @@
+//! What every run must keep (ADR-041), checked once its group settled: no
+//! two leaders in one term and no task panicked; every member holds the same
+//! log and its machine applied the same writes; no write is applied twice,
+//! and every acknowledged write is applied, in the order acknowledged.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::world::World;
+
+/// Whether `world` kept every promise; what it broke otherwise.
+pub(crate) fn hold(world: &World) -> Result<(), String> {
+    let mut broken = world.violations.clone();
+    broken.extend(
+        World::panics()
+            .into_iter()
+            .map(|panic| format!("a task panicked: {panic}")),
+    );
+    logs_agree(world, &mut broken);
+    if let Some(applied) = applied(world, &mut broken) {
+        writes_kept(world, &applied, &mut broken);
+    }
+    if broken.is_empty() {
+        Ok(())
+    } else {
+        Err(broken.join("\n"))
+    }
+}
+
+fn logs_agree(world: &World, broken: &mut Vec<String>) {
+    let logs = world.logs();
+    let Some((first, log)) = logs.first() else {
+        broken.push("no member keeps a log".to_owned());
+        return;
+    };
+    for (id, other) in logs.iter().skip(1) {
+        if other.entries != log.entries {
+            broken.push(format!(
+                "m{id}'s log ({} entries) is not m{first}'s ({} entries)",
+                other.entries.len(),
+                log.entries.len()
+            ));
+        }
+    }
+}
+
+/// The writes every machine applied, in order; none when they differ.
+fn applied(world: &World, broken: &mut Vec<String>) -> Option<Vec<u64>> {
+    let mut machines = Vec::new();
+    for (id, proposals) in world.machines() {
+        let mut values = Vec::with_capacity(proposals.len());
+        for proposal in proposals {
+            let Ok(bytes) = <[u8; 8]>::try_from(proposal.as_slice()) else {
+                broken.push(format!("m{id} applied a proposal no client wrote"));
+                return None;
+            };
+            values.push(u64::from_be_bytes(bytes));
+        }
+        machines.push((id, values));
+    }
+    let Some((first, values)) = machines.first() else {
+        broken.push("no member runs a machine".to_owned());
+        return None;
+    };
+    let mut agree = true;
+    for (id, other) in machines.iter().skip(1) {
+        if other != values {
+            agree = false;
+            broken.push(format!(
+                "m{id} applied {} writes, m{first} {}",
+                other.len(),
+                values.len()
+            ));
+        }
+    }
+    agree.then(|| values.clone())
+}
+
+fn writes_kept(world: &World, applied: &[u64], broken: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    for value in applied {
+        if !seen.insert(*value) {
+            broken.push(format!("write {value} was applied twice"));
+        }
+    }
+    let at: BTreeMap<u64, usize> = applied
+        .iter()
+        .enumerate()
+        .map(|(position, value)| (*value, position))
+        .collect();
+    let mut last: Option<usize> = None;
+    for value in &world.acknowledged {
+        let Some(position) = at.get(value).copied() else {
+            broken.push(format!("acknowledged write {value} was lost"));
+            continue;
+        };
+        if last.is_some_and(|last| last > position) {
+            broken.push(format!(
+                "acknowledged write {value} was applied before one acknowledged earlier"
+            ));
+        }
+        last = Some(position);
+    }
+}

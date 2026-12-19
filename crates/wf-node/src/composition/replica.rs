@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{MemberRole, Reply, Route, SLOTS, ServiceError};
-use wf_consensus::group::{Member, MemberConfig, Role as GroupRole};
+use wf_consensus::group::{ELECTION_TIMEOUT, Member, MemberConfig, Role as GroupRole};
 use wf_ports::consensus::log::{ConsensusLog, SnapshotStore};
 use wf_storage::log::EntryLog;
 use wf_storage::snapshot::files::group::GroupSnapshots;
@@ -180,6 +180,7 @@ impl QueueNode {
             snapshot_every: replica.snapshot_every,
             keep_logs: replica.keep_logs,
             max_frame_bytes: replica.max_frame_bytes,
+            election_timeout: ELECTION_TIMEOUT,
         };
         let snapshots =
             GroupSnapshots::open(&directory.join("group-snapshots")).map_err(|error| {

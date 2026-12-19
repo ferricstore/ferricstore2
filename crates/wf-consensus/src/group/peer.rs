@@ -23,6 +23,7 @@ use openraft::error::Unreachable;
 use openraft::network::RaftNetworkFactory;
 
 use super::Config;
+use super::transport::{Tcp, Transport};
 use super::wire::{self, Recipient};
 
 mod ask;
@@ -51,8 +52,10 @@ fn unreachable(error: &impl std::fmt::Display) -> Unreachable<Config> {
     Unreachable::new(&AnyError::error(error.to_string()))
 }
 
-/// The members' Raft addresses: `OpenRaft`'s network factory.
-pub struct Peers {
+/// The members' Raft addresses: `OpenRaft`'s network factory, over TCP
+/// unless given another transport (ADR-041).
+pub struct Peers<T = Tcp> {
+    transport: T,
     addresses: Arc<BTreeMap<u64, String>>,
     group: u64,
     limit: u32,
@@ -69,7 +72,16 @@ impl Peers {
     /// As [`Self::new`], in frames of at most `limit` bytes.
     #[must_use]
     pub fn limited(addresses: BTreeMap<u64, String>, limit: u32) -> Self {
+        Self::over(Tcp, addresses, limit)
+    }
+}
+
+impl<T: Transport> Peers<T> {
+    /// As [`Peers::limited`], over `transport`.
+    #[must_use]
+    pub fn over(transport: T, addresses: BTreeMap<u64, String>, limit: u32) -> Self {
         Self {
+            transport,
             group: wire::group_id(&addresses),
             addresses: Arc::new(addresses),
             limit,
@@ -77,11 +89,12 @@ impl Peers {
     }
 }
 
-impl RaftNetworkFactory<Config> for Peers {
-    type Network = Link;
+impl<T: Transport> RaftNetworkFactory<Config> for Peers<T> {
+    type Network = Link<T>;
 
-    fn new_client(&mut self, target: u64, (): &()) -> impl Future<Output = Link> + Send {
+    fn new_client(&mut self, target: u64, (): &()) -> impl Future<Output = Link<T>> + Send {
         ready(Link {
+            transport: self.transport.clone(),
             address: self.addresses.get(&target).cloned(),
             recipient: Recipient {
                 group: self.group,

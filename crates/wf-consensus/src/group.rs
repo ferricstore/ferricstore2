@@ -17,6 +17,7 @@ mod roles;
 mod snapshot;
 #[cfg(test)]
 mod testing;
+mod transport;
 mod wire;
 
 use openraft::vote::RaftLeaderId;
@@ -24,13 +25,14 @@ use openraft::{OptionalSend, impls};
 
 pub use join::serve_member;
 pub use log_store::LogStore;
-pub use member::{Changed, Member, MemberConfig, MemberError};
+pub use member::{Changed, ELECTION_TIMEOUT, Member, MemberConfig, MemberError};
 pub use peer::{Link, MAX_FRAME_BYTES, Peers, serve};
 pub use proposal::Proposal;
 pub use proposer::{Committed, Proposer};
 pub use reads::{Current, Reader};
 pub use roles::Role;
 pub use snapshot::Stored;
+pub use transport::{Listening, Tcp, Transport};
 
 /// A replicated group's `OpenRaft` types, written out as
 /// `openraft::declare_raft_types!` would with these choices: node ids are

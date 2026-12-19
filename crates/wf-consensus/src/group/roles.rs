@@ -19,6 +19,7 @@ use openraft::{Raft, RaftMetrics};
 
 use super::Config;
 use super::peer::{self, Link};
+use super::transport::Transport;
 use super::wire::{self, Recipient};
 
 /// A member's role in its group.
@@ -138,8 +139,8 @@ enum Asked {
 }
 
 /// Asks `leader` of the group `peers` lists for the change.
-async fn ask_leader(
-    (peers, limit): (&std::collections::BTreeMap<u64, String>, u32),
+async fn ask_leader<T: Transport>(
+    (peers, limit, transport): (&std::collections::BTreeMap<u64, String>, u32, &T),
     leader: u64,
     (member, role): (u64, Role),
 ) -> Result<(), Asked> {
@@ -150,7 +151,7 @@ async fn ask_leader(
         group: wire::group_id(peers),
         member: leader,
     };
-    let mut link = Link::to(address.clone(), recipient, limit);
+    let mut link = Link::to(transport.clone(), address.clone(), recipient, limit);
     match peer::change(&mut link, (member, role), ASK_FOR).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(refusal)) if refusal == LEADER_CHANGED => Err(Asked::Again(refusal)),
@@ -161,9 +162,9 @@ async fn ask_leader(
     }
 }
 
-/// Where a member asks for a change: its id, every member's Raft address
-/// and its frame limit.
-pub(super) type Asker<'a> = (u64, &'a std::collections::BTreeMap<u64, String>, u32);
+/// Where a member asks for a change: its id, every member's Raft address,
+/// its frame limit and its transport.
+pub(super) type Asker<'a, T> = (u64, &'a std::collections::BTreeMap<u64, String>, u32, &'a T);
 
 /// Gives member `member` `role`: on `raft` when the asking member leads,
 /// otherwise asked of the leader it knows. While no leader is known, or
@@ -173,9 +174,9 @@ pub(super) type Asker<'a> = (u64, &'a std::collections::BTreeMap<u64, String>, u
 ///
 /// # Errors
 /// The leader's refusal, or still no leader known or answering.
-pub(super) async fn asked<SM>(
+pub(super) async fn asked<T: Transport, SM>(
     raft: &Raft<Config, SM>,
-    (own, peers, limit): Asker<'_>,
+    (own, peers, limit, transport): Asker<'_, T>,
     change_asked: (u64, Role),
 ) -> Result<(), String>
 where
@@ -194,7 +195,7 @@ where
                     outcome => outcome.map_err(Asked::Refused),
                 }
             }
-            Some(leader) => ask_leader((peers, limit), leader, change_asked).await,
+            Some(leader) => ask_leader((peers, limit, transport), leader, change_asked).await,
             None => Err(Asked::Again("ERR no leader is known; try again".to_owned())),
         };
         match outcome {

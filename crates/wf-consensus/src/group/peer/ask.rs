@@ -16,16 +16,23 @@ use wf_ports::consensus::log::SnapshotStore;
 use super::super::Config;
 use super::super::roles::Role;
 use super::super::snapshot::{self, Stored, aside};
+use super::super::transport::Transport;
 use super::super::wire::{self, Held, Recipient, Request, Response};
 use super::parted::{Mirror, PartedSink};
 use super::{CONNECT_TIMEOUT, Link, MAX_FRAME_BYTES, SNAPSHOT_TIMEOUT};
 
-impl Link {
-    /// A link to `recipient` at `address` in frames of at most `limit`
-    /// bytes; it connects on its first request and keeps the connection
-    /// while requests succeed.
-    pub(crate) const fn to(address: String, recipient: Recipient, limit: u32) -> Self {
+impl<T: Transport> Link<T> {
+    /// A link to `recipient` at `address` over `transport`, in frames of at
+    /// most `limit` bytes; it connects on its first request and keeps the
+    /// connection while requests succeed.
+    pub(crate) const fn to(
+        transport: T,
+        address: String,
+        recipient: Recipient,
+        limit: u32,
+    ) -> Self {
         Self {
+            transport,
             address: Some(address),
             recipient,
             stream: None,
@@ -38,7 +45,11 @@ impl Link {
 
 /// Asks over `link` within `deadline`; a failed or late exchange drops the
 /// link's connection.
-async fn ask(link: &mut Link, request: &Request, deadline: Duration) -> io::Result<Response> {
+async fn ask<T: Transport>(
+    link: &mut Link<T>,
+    request: &Request,
+    deadline: Duration,
+) -> io::Result<Response> {
     let body = wire::encode_request(link.recipient, request)?;
     tokio::time::timeout(deadline, link.exchange(&body, None))
         .await
@@ -54,9 +65,18 @@ fn mismatched_answer() -> io::Error {
 /// # Errors
 /// The member cannot be reached, refuses the request or answers something
 /// else.
-pub(crate) async fn status(address: &str, recipient: Recipient) -> io::Result<Held> {
+pub(crate) async fn status<T: Transport>(
+    transport: &T,
+    address: &str,
+    recipient: Recipient,
+) -> io::Result<Held> {
     // The answer is a few bytes; the frame limit only bounds what is read.
-    let mut link = Link::to(address.to_owned(), recipient, MAX_FRAME_BYTES);
+    let mut link = Link::to(
+        transport.clone(),
+        address.to_owned(),
+        recipient,
+        MAX_FRAME_BYTES,
+    );
     match ask(&mut link, &Request::Status, CONNECT_TIMEOUT).await? {
         Response::Status(held) => Ok(held),
         _ => Err(mismatched_answer()),
@@ -69,7 +89,10 @@ pub(crate) async fn status(address: &str, recipient: Recipient) -> io::Result<He
 /// # Errors
 /// The member cannot be reached within `deadline`, does not lead, or
 /// answers something else.
-pub(crate) async fn read_index(link: &mut Link, deadline: Duration) -> io::Result<u64> {
+pub(crate) async fn read_index<T: Transport>(
+    link: &mut Link<T>,
+    deadline: Duration,
+) -> io::Result<u64> {
     match ask(link, &Request::ReadIndex, deadline).await? {
         Response::ReadIndex(index) => Ok(index),
         Response::Failed(why) => Err(io::Error::other(why)),
@@ -83,8 +106,8 @@ pub(crate) async fn read_index(link: &mut Link, deadline: Duration) -> io::Resul
 /// # Errors
 /// The member cannot be reached within `deadline` or answers something
 /// else.
-pub(crate) async fn change(
-    link: &mut Link,
+pub(crate) async fn change<T: Transport>(
+    link: &mut Link<T>,
     (member, role): (u64, Role),
     deadline: Duration,
 ) -> io::Result<Result<(), String>> {
@@ -102,8 +125,8 @@ pub(crate) async fn change(
 /// # Errors
 /// The member cannot be reached, refuses the request or answers something
 /// else, or the snapshot cannot be stored.
-pub(crate) async fn newest(
-    link: &mut Link,
+pub(crate) async fn newest<T: Transport>(
+    link: &mut Link<T>,
     (after, upto): (u64, u64),
     (store, mirror): (&Arc<dyn SnapshotStore>, &mut Mirror),
 ) -> io::Result<Option<SnapshotOf<Config, Stored>>> {

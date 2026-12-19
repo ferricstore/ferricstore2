@@ -29,4 +29,5 @@ wf-storage.workspace = true
 wf-test-support.workspace = true
 # ADR-040: proven twins that tests hold two of its rules to.
 wf-proofs.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+# ADR-041: the simulation pauses the clock of its current-thread runtime.
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "test-util"] }

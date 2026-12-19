@@ -20,7 +20,7 @@ use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use super::super::super::MAX_FRAME_BYTES;
 use super::super::super::testing::{Machine, Root, TestResult, runtime};
-use super::super::{Member, MemberConfig, Proposer};
+use super::super::{ELECTION_TIMEOUT, Member, MemberConfig, Proposer};
 
 /// How long a stall lasts: longer than a leader's lease
 /// (`election_timeout_max`, a second).
@@ -141,6 +141,7 @@ fn pair(root: &Root) -> TestResult<(BTreeMap<u64, Started>, u64)> {
             snapshot_every: 0,
             keep_logs: 10,
             max_frame_bytes: MAX_FRAME_BYTES,
+            election_timeout: ELECTION_TIMEOUT,
         };
         let runtime = runtime()?;
         let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) =

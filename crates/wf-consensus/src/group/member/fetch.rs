@@ -8,6 +8,7 @@ use std::sync::Arc;
 use wf_ports::consensus::log::SnapshotStore;
 
 use super::super::machine::Taken;
+use super::super::transport::Transport;
 use super::super::{Link, peer};
 
 /// How many times the member fetched from last may answer that it has
@@ -27,9 +28,9 @@ pub(super) struct Fetching {
 impl Fetching {
     /// The first newer snapshot a member `links` reaches holds (its last
     /// index past `after` and at most `upto`), received into `store`.
-    pub(super) async fn fetch(
+    pub(super) async fn fetch<T: Transport>(
         &mut self,
-        links: &mut [Link],
+        links: &mut [Link<T>],
         (after, upto): (u64, u64),
         store: &Arc<dyn SnapshotStore>,
     ) -> Option<Taken> {

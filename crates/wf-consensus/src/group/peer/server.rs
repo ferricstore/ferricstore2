@@ -11,14 +11,15 @@ use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, Snapshot};
-use tokio::io::{AsyncRead, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::net::TcpListener;
 use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
 
 use super::super::ballot::Ballot;
 use super::super::reads::ReadIndexCoalescer;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
+use super::super::transport::{Tcp, Transport};
 use super::super::wire::{self, Held, Recipient, Request, Response};
 use super::super::{Config, snapshot::aside};
 use super::parted::InlineParted;
@@ -66,14 +67,15 @@ pub async fn serve<SM>(
         voter: true,
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),
     };
-    serving(listener, raft, answering, (MAX_FRAME_BYTES, store)).await;
+    serving::<Tcp, SM>(listener, raft, answering, (MAX_FRAME_BYTES, store)).await;
 }
 
 /// Serves Raft requests for the member `answering` names to `raft`, which
 /// votes as its ballot allows, in frames of at most the limit `serving`
-/// names, keeping the snapshots it receives in its store.
-pub(in super::super) async fn serving<SM>(
-    listener: TcpListener,
+/// names, keeping the snapshots it receives in its store; it takes the
+/// connections `listener` holds over transport `T`.
+pub(in super::super) async fn serving<T: Transport, SM>(
+    mut listener: T::Listener,
     raft: Raft<Config, SM>,
     answering: Answering,
     serving: Serving,
@@ -89,8 +91,8 @@ pub(in super::super) async fn serving<SM>(
         // is waited out: the server used to end there, with every peer's
         // connection, and the member then heard from no other until it
         // was restarted (ADR-039).
-        let stream = match listener.accept().await {
-            Ok((stream, _peer)) => stream,
+        let stream = match T::accept(&mut listener).await {
+            Ok(stream) => stream,
             Err(error) => {
                 if warned.is_none_or(|warned| warned.elapsed() >= WARN_EVERY) {
                     warned = Some(Instant::now());
@@ -101,20 +103,18 @@ pub(in super::super) async fn serving<SM>(
             }
         };
         while connections.try_join_next().is_some() {}
-        if stream.set_nodelay(true).is_err() {
-            continue;
-        }
         let with = (serving.0, Arc::clone(&serving.1));
         connections.spawn(connection(stream, raft.clone(), answering.clone(), with));
     }
 }
 
-async fn connection<SM>(
-    stream: TcpStream,
+async fn connection<S, SM>(
+    stream: S,
     raft: Raft<Config, SM>,
     answering: Answering,
     (limit, store): Serving,
 ) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     SM: RaftStateMachine<Config, SnapshotData = Stored>,
 {
     let mut stream = BufReader::with_capacity(frame::READ_BUFFER_BYTES, stream);

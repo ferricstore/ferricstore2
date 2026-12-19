@@ -23,6 +23,7 @@ use super::Config;
 use super::ballot::Ballot;
 use super::peer::{self, Answering};
 use super::reads::ReadIndexCoalescer;
+use super::transport::{Tcp, Transport};
 use super::wire::{self, Held, Recipient};
 
 /// What a member that started without a log makes of what the others hold.
@@ -84,7 +85,7 @@ pub async fn serve_member<SM>(
 {
     let read_index = ReadIndexCoalescer::for_raft(raft.clone());
     serve_member_with(
-        listener,
+        (Tcp, listener),
         raft,
         (peers, id, voter),
         (log, store, limit),
@@ -93,8 +94,8 @@ pub async fn serve_member<SM>(
     .await;
 }
 
-pub(super) async fn serve_member_with<SM>(
-    listener: TcpListener,
+pub(super) async fn serve_member_with<T: Transport, SM>(
+    (transport, listener): (T, T::Listener),
     raft: Raft<Config, SM>,
     (peers, id, voter): (BTreeMap<u64, String>, u64, bool),
     (log, store, limit): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>, u32),
@@ -110,7 +111,7 @@ pub(super) async fn serve_member_with<SM>(
     };
     let settling = async {
         if fresh {
-            join(&raft, &peers, (own, voter), &ballot).await;
+            join(&raft, &transport, &peers, (own, voter), &ballot).await;
             // `join` also returns when the member stops. A mark that is not
             // saved only makes the next start ask again.
             if ballot.votes() {
@@ -119,7 +120,7 @@ pub(super) async fn serve_member_with<SM>(
         }
     };
     futures_util::future::join(
-        peer::serving(
+        peer::serving::<T, SM>(
             listener,
             raft.clone(),
             Answering {
@@ -141,8 +142,9 @@ pub(super) async fn serve_member_with<SM>(
 /// forms it with the voters. The answers need not come together: a member's term only
 /// grows, so an earlier answer still bounds the term it knew when this
 /// member lost its log.
-async fn join<SM>(
+async fn join<T: Transport, SM>(
     raft: &Raft<Config, SM>,
+    transport: &T,
     peers: &BTreeMap<u64, String>,
     (own, voter): (Recipient, bool),
     ballot: &Ballot,
@@ -159,7 +161,7 @@ async fn join<SM>(
             };
             if *member != id
                 && !held.contains_key(member)
-                && let Ok(answer) = peer::status(address, recipient).await
+                && let Ok(answer) = peer::status(transport, address, recipient).await
             {
                 held.insert(*member, answer);
             }

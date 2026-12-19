@@ -10,7 +10,8 @@ use wf_storage::snapshot::files::group::GroupSnapshots;
 use super::super::MAX_FRAME_BYTES;
 use super::super::proposer::Proposer;
 use super::super::testing::{Machine, Root, TestResult, runtime};
-use super::{Member, MemberConfig, due, raft_config, watch};
+use super::snapshots::due;
+use super::{ELECTION_TIMEOUT, Member, MemberConfig, raft_config, watch};
 
 mod stalls;
 
@@ -33,7 +34,10 @@ fn a_snapshot_is_due_every_so_many_applied_entries() {
 /// rate the SDK benchmark reaches (ADR-018, 3 Dec).
 #[test]
 fn a_leader_sends_a_member_up_to_4096_entries_a_request() -> TestResult {
-    assert_eq!(raft_config(1_000)?.max_payload_entries, 4_096);
+    assert_eq!(
+        raft_config(1_000, ELECTION_TIMEOUT)?.max_payload_entries,
+        4_096
+    );
     Ok(())
 }
 
@@ -43,7 +47,10 @@ fn a_leader_sends_a_member_up_to_4096_entries_a_request() -> TestResult {
 /// chosen.
 #[test]
 fn reads_confirm_leadership_with_a_quorum_not_a_lease() -> TestResult {
-    assert_ne!(raft_config(1_000)?.enable_local_lease_read, Some(true));
+    assert_ne!(
+        raft_config(1_000, ELECTION_TIMEOUT)?.enable_local_lease_read,
+        Some(true)
+    );
     assert_eq!(
         format!("{:?}", super::super::reads::read_option()),
         format!(
@@ -75,6 +82,7 @@ fn a_stopped_member_s_log_and_snapshot_store_take_no_more_changes() -> TestResul
         snapshot_every: 0,
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
+        election_timeout: ELECTION_TIMEOUT,
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) =
         (Arc::clone(&log) as _, Arc::clone(&store) as _);
@@ -174,6 +182,7 @@ fn never_leading(root: &Root) -> TestResult<(tokio::runtime::Runtime, Member, Pr
         snapshot_every: 0,
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
+        election_timeout: ELECTION_TIMEOUT,
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
     let runtime = runtime()?;
@@ -264,6 +273,7 @@ fn started(
         snapshot_every: 0,
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
+        election_timeout: ELECTION_TIMEOUT,
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
     Ok(Member::start(

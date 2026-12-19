@@ -18,19 +18,21 @@ use openraft::raft::{
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
 use openraft::{OptionalSend, Snapshot};
 use tokio::io::BufReader;
-use tokio::net::TcpStream;
 use wf_ports::consensus::log::{SnapshotSink, SnapshotSource};
 
 use super::super::Config;
 use super::super::snapshot::{Stored, aside};
+use super::super::transport::{Tcp, Transport};
 use super::super::wire::{self, AppendWire, Recipient, Request, Response};
 use super::{CONNECT_TIMEOUT, SNAPSHOT_TIMEOUT, frame, unreachable};
 
-/// One client's connection to a member.
-pub struct Link {
+/// One client's connection to a member, over TCP unless given another
+/// transport (ADR-041).
+pub struct Link<T: Transport = Tcp> {
+    pub(super) transport: T,
     pub(super) address: Option<String>,
     pub(super) recipient: Recipient,
-    pub(super) stream: Option<BufReader<TcpStream>>,
+    pub(super) stream: Option<BufReader<T::Stream>>,
     pub(super) read_buf: Vec<u8>,
     pub(super) write_buf: Vec<u8>,
     /// The largest frame either side sends.
@@ -40,7 +42,7 @@ pub struct Link {
 /// What a request sends after its frame: a snapshot's bytes.
 type Follows = Option<Box<dyn SnapshotSource>>;
 
-impl Link {
+impl<T: Transport> Link<T> {
     /// The member it reaches.
     pub(crate) const fn member(&self) -> u64 {
         self.recipient.member
@@ -52,15 +54,14 @@ impl Link {
         self.stream.is_some()
     }
 
-    async fn connect(&self) -> io::Result<BufReader<TcpStream>> {
+    async fn connect(&self) -> io::Result<BufReader<T::Stream>> {
         let address = self
             .address
             .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown member"))?;
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, self.transport.connect(address))
             .await
             .map_err(io::Error::other)??;
-        stream.set_nodelay(true)?;
         Ok(BufReader::with_capacity(frame::READ_BUFFER_BYTES, stream))
     }
 
@@ -191,7 +192,7 @@ fn mismatched() -> RPCError<Config> {
     RPCError::Unreachable(unreachable(&"mismatched peer response"))
 }
 
-impl RaftNetworkV2<Config> for Link {
+impl<T: Transport> RaftNetworkV2<Config> for Link<T> {
     type SnapshotData = Stored;
 
     async fn append_entries(

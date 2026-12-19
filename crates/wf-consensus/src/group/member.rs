@@ -9,6 +9,7 @@
 //! leadership on first (ADR-034).
 
 mod fetch;
+mod snapshots;
 mod watch;
 
 /// How long [`Member::shutdown`] waits for its Raft to stop.
@@ -18,6 +19,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,11 +35,13 @@ use super::machine::Bridge;
 use super::proposer::{self, Proposer};
 use super::reads::{self, Asking, ReadIndexCoalescer, Reader};
 use super::roles::{self, Role};
+use super::transport::{Listening, Tcp, Transport};
 use super::wire::{self, Recipient};
-use super::{Config, Link, LogStore, Peers};
+use super::{Config, LogStore, Peers};
 
-/// How a member reaches the others.
-pub struct MemberConfig {
+/// How a member reaches the others: over TCP from the bound listener a
+/// node gives, or over the transport another listener readies (ADR-041).
+pub struct MemberConfig<L = std::net::TcpListener> {
     /// This member's id.
     pub id: u64,
     /// Every member's Raft address (`host:port`, resolved on each
@@ -47,7 +51,7 @@ pub struct MemberConfig {
     /// learner, which applies every entry but never votes (ADR-020).
     pub voter: bool,
     /// The bound listener for other members' Raft traffic.
-    pub listener: std::net::TcpListener,
+    pub listener: L,
     /// Entries applied since the last snapshot at which a follower takes
     /// the next, and a leader keeps a follower's newer one (phase 3); 0
     /// takes none.
@@ -59,7 +63,16 @@ pub struct MemberConfig {
     /// ([`super::MAX_FRAME_BYTES`] unless set otherwise; every member is
     /// given the same). An entry must fit one.
     pub max_frame_bytes: u32,
+    /// The milliseconds a follower waits to hear a leader before it
+    /// stands, drawn anew from this range each time it waits
+    /// ([`ELECTION_TIMEOUT`] in a node). A simulation gives each member a
+    /// range one millisecond wide, so the draw is fixed (ADR-041).
+    pub election_timeout: Range<u64>,
 }
+
+/// The range a node's members draw their election timeouts from, in
+/// milliseconds.
+pub const ELECTION_TIMEOUT: Range<u64> = 500..1_000;
 
 /// A member that could not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,15 +97,18 @@ fn failed(error: &impl fmt::Display) -> MemberError {
 const PAYLOAD_ENTRIES: u64 = 4_096;
 
 /// The group's `OpenRaft` settings, keeping `keep_logs` entries behind a
-/// snapshot.
-fn raft_config(keep_logs: u64) -> Result<openraft::Config, MemberError> {
+/// snapshot and drawing election timeouts from `election_timeout`.
+fn raft_config(
+    keep_logs: u64,
+    election_timeout: Range<u64>,
+) -> Result<openraft::Config, MemberError> {
     openraft::Config {
         heartbeat_interval: 100,
         // Replication replies prove liveness and renew the leader lease; skip
         // redundant heartbeat RPCs under sustained writes (100 + 100 < 500).
         heartbeat_min_interval: Some(100),
-        election_timeout_min: 500,
-        election_timeout_max: 1_000,
+        election_timeout_min: election_timeout.start,
+        election_timeout_max: election_timeout.end,
         // Followers take snapshots themselves (`snapshots`).
         snapshot_policy: SnapshotPolicy::Never,
         max_in_snapshot_log_to_keep: keep_logs,
@@ -117,9 +133,11 @@ fn raft_config(keep_logs: u64) -> Result<openraft::Config, MemberError> {
 /// it was refused.
 pub type Changed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
-/// A running member; [`Member::shutdown`] stops it.
-pub struct Member {
+/// A running member; [`Member::shutdown`] stops it. It reaches the others
+/// over TCP unless it started over another transport (ADR-041).
+pub struct Member<T = Tcp> {
     id: u64,
+    transport: T,
     raft: Raft<Config, Bridge>,
     runtime: Handle,
     tasks: Vec<JoinHandle<()>>,
@@ -145,80 +163,40 @@ fn epoch() -> u64 {
         })
 }
 
-/// Whether a member that applied entries up to `applied`, with its newest
-/// snapshot at `taken`, takes the next one when it takes one every `every`.
-const fn due(applied: u64, taken: u64, every: u64) -> bool {
-    applied.saturating_sub(taken) >= every
-}
-
-/// Takes snapshots on member `own` of `peers` once `every` entries were
-/// applied since its last one. A follower captures its machine; a
-/// leader's shards are ahead of the log, so a leader keeps the newer
-/// snapshot a follower took instead (one of entries it applied), and
-/// `OpenRaft` drops its log behind it as a follower's. It asks over one
-/// kept link per other member, so asking every few hundred milliseconds
-/// opens no new connections.
-async fn snapshots(
-    (raft, bridge): (Raft<Config, Bridge>, Bridge),
-    (peers, own, limit): (BTreeMap<u64, String>, Recipient, u32),
-    every: u64,
-) {
-    if every == 0 {
-        return;
-    }
-    let mut links: Vec<Link> = peers
-        .into_iter()
-        .filter(|(member, _)| *member != own.member)
-        .map(|(member, address)| Link::to(address, Recipient { member, ..own }, limit))
-        .collect();
-    let store = bridge.store();
-    // The last index fetched, so its build is not fetched again.
-    let mut fetched = 0;
-    // The member fetched from last and the copies of its parts held.
-    let mut fetching = fetch::Fetching::default();
-    loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (leads, applied, taken) = {
-            let metrics = raft.metrics();
-            let metrics = metrics.borrow_watched();
-            (
-                metrics.current_leader == Some(own.member),
-                metrics.last_applied.map_or(0, |log_id| log_id.index),
-                metrics.snapshot.map_or(0, |log_id| log_id.index),
-            )
-        };
-        if !due(applied, taken, every) {
-            continue;
-        }
-        if leads {
-            let Some(snapshot) = fetching
-                .fetch(&mut links, (taken.max(fetched), applied), &store)
-                .await
-            else {
-                continue;
-            };
-            fetched = snapshot.meta.last_log_id.map_or(0, |log_id| log_id.index);
-            bridge.offer(snapshot);
-        }
-        if raft.trigger().snapshot().await.is_err() {
-            return;
-        }
-    }
-}
-
-impl Member {
+impl<T: Transport> Member<T> {
     /// Starts the member on `runtime` over `log`, applying to `machine`;
-    /// returns it with its proposer.
+    /// returns it with its proposer. Its process epoch is the wall clock's.
     ///
     /// # Errors
     /// Refuses a listener that cannot join the runtime and a Raft that does
     /// not start.
-    pub fn start(
+    pub fn start<L>(
         runtime: &Handle,
-        config: MemberConfig,
+        config: MemberConfig<L>,
+        stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
+        machine: Arc<dyn ReplicatedMachine>,
+    ) -> Result<(Self, Proposer), MemberError>
+    where
+        L: Listening<Transport = T>,
+    {
+        runtime.block_on(Self::starting(config, stores, machine, epoch()))
+    }
+
+    /// [`Member::start`] as a future, awaited on the runtime the member
+    /// runs on, with `epoch` as its process epoch: it must differ from
+    /// every earlier start's, as a simulation's do (ADR-041).
+    ///
+    /// # Errors
+    /// As [`Member::start`].
+    pub async fn starting<L>(
+        config: MemberConfig<L>,
         (log, store): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
         machine: Arc<dyn ReplicatedMachine>,
-    ) -> Result<(Self, Proposer), MemberError> {
+        epoch: u64,
+    ) -> Result<(Self, Proposer), MemberError>
+    where
+        L: Listening<Transport = T>,
+    {
         let MemberConfig {
             id,
             peers,
@@ -227,31 +205,24 @@ impl Member {
             snapshot_every,
             keep_logs,
             max_frame_bytes,
+            election_timeout,
         } = config;
-        let raft_config = raft_config(keep_logs)?;
+        let raft_config = raft_config(keep_logs, election_timeout)?;
+        let (transport, listener) = listener.ready().map_err(|error| failed(&error))?;
         let closing = (Arc::clone(&log), Arc::clone(&store));
-        let bridge = Bridge::new(Arc::clone(&machine), (id, epoch()), Arc::clone(&store));
-        runtime
-            .block_on(bridge.restore())
-            .map_err(|error| failed(&error))?;
-        let raft = runtime
-            .block_on(Raft::new(
-                id,
-                Arc::new(raft_config),
-                Peers::limited(peers.clone(), max_frame_bytes),
-                LogStore::for_member(Arc::clone(&log), id, bridge.epoch()),
-                bridge.clone(),
-            ))
-            .map_err(|error| failed(&error))?;
+        let bridge = Bridge::new(Arc::clone(&machine), (id, epoch), Arc::clone(&store));
+        bridge.restore().await.map_err(|error| failed(&error))?;
+        let raft = Raft::new(
+            id,
+            Arc::new(raft_config),
+            Peers::over(transport.clone(), peers.clone(), max_frame_bytes),
+            LogStore::for_member(Arc::clone(&log), id, bridge.epoch()),
+            bridge.clone(),
+        )
+        .await
+        .map_err(|error| failed(&error))?;
         // Set once, before any entry can be applied with a leader to check.
         let _set = bridge.metrics.set(raft.metrics());
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| failed(&error))?;
-        let listener = {
-            let _entered = runtime.enter();
-            tokio::net::TcpListener::from_std(listener).map_err(|error| failed(&error))?
-        };
         let (proposer, proposing) = proposer::start(raft.clone(), bridge.epoch());
         let read_index = ReadIndexCoalescer::for_raft(raft.clone());
         let (reader, reading) = reads::start(Asking {
@@ -260,6 +231,7 @@ impl Member {
             peers: peers.clone(),
             own: id,
             limit: max_frame_bytes,
+            transport: transport.clone(),
         });
         let own = Recipient {
             group: wire::group_id(&peers),
@@ -268,19 +240,20 @@ impl Member {
         let listed = peers.keys().copied().collect();
         let group = (peers.clone(), max_frame_bytes, voter);
         let stepping = Arc::new(AtomicBool::new(false));
+        let runtime = Handle::current();
         let tasks = vec![
             runtime.spawn(roles::keep(
                 raft.clone(),
                 listed,
                 (id, Arc::clone(&stepping)),
             )),
-            runtime.spawn(snapshots(
+            runtime.spawn(snapshots::snapshots(
                 (raft.clone(), bridge),
                 (peers.clone(), own, max_frame_bytes),
-                snapshot_every,
+                (snapshot_every, transport.clone()),
             )),
             runtime.spawn(serve_member_with(
-                listener,
+                (transport.clone(), listener),
                 raft.clone(),
                 (peers, id, voter),
                 (log, store, max_frame_bytes),
@@ -293,8 +266,9 @@ impl Member {
         Ok((
             Self {
                 id,
+                transport,
                 raft,
-                runtime: runtime.clone(),
+                runtime,
                 tasks,
                 reader,
                 group,
@@ -354,8 +328,10 @@ impl Member {
         }
         let raft = self.raft.clone();
         let (own, peers, limit) = (self.id, peers.clone(), *limit);
+        let transport = self.transport.clone();
         self.runtime.spawn(async move {
-            done(roles::asked(&raft, (own, &peers, limit), (member, role)).await);
+            let asker = (own, &peers, limit, &transport);
+            done(roles::asked(&raft, asker, (member, role)).await);
         });
     }
 
