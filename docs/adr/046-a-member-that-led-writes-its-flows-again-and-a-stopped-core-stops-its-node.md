@@ -251,3 +251,16 @@ Then:
   the tests above make that case.
 - **Clippy and format**, after the last edits: clean (`cargo clippy` with
   `-D warnings`, 15 s; `cargo fmt --check`).
+- **The gate's first run** (50646008287) failed on Linux in a test this
+  change does not reach: `upkeep/tests/stubs.rs`,
+  `an_idle_tick_releases_the_cold_files_the_expired_stubs_were_read_from`,
+  "the reader still holds 1 deleted files". A race in the test, since 14
+  Dec: the cold queue's thread answers a settle before it seals a past
+  hour's writer (`cold/queue/round.rs`), and the store deletes a file with
+  no stub left only once it is sealed, so stubs that expire first leave
+  the file on disk until the seal, which may come after the test's one
+  idle tick. With a 200 ms sleep before the seal (not kept), the test
+  failed the same way (0.22 s). It now waits for the deletion before the
+  tick: it passes with the sleep (0.24 s) and without it, and still fails
+  without the tick's release (0.01 s), the fix it was written for. The 288
+  unit tests of `wf-node` pass.

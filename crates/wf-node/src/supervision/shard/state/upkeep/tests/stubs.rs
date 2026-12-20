@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use tracing::Level;
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -98,10 +99,27 @@ fn an_idle_tick_releases_the_cold_files_the_expired_stubs_were_read_from() -> Te
     shard.cold.reader.borrow_mut().read_with(location, |_| ())?;
     assert_eq!(shard.cold.reader.borrow().open_files(), 1);
     expire(&mut shard, &keys)?;
+    deleted(&shard, location.file)?;
     // The shard is idle: no read comes to look for the file the stubs left.
     shard.upkeep(100_000);
     let open = shard.cold.reader.borrow().open_files();
     assert_eq!(open, 0, "the reader still holds {open} deleted files");
+    Ok(())
+}
+
+/// Waits, up to 10 s, until the store deleted `file`. It deletes a file
+/// once its writer is sealed and no stub of it is left, and the cold queue's
+/// thread seals a past hour's writer only after it answered the settle: the
+/// stubs may expire before that, and the file then goes at the seal.
+fn deleted(shard: &ShardState, file: u64) -> TestResult {
+    let store = shard.cold.handles().0;
+    let start = Instant::now();
+    while store.files()?.contains(&file) {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err(format!("the store did not delete file {file}").into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(())
 }
 
