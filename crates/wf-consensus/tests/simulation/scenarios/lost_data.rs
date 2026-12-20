@@ -2,18 +2,11 @@
 //! older than a vote another member holds, staged step by step, and on the
 //! seeds a long run found it in.
 
-use std::time::Duration;
-
-use tokio::time::Instant;
-
 use super::super::TestResult;
 use super::super::checks;
 use super::super::disk::Appends;
-use super::super::world::{Outcome, pass, start, write};
-use super::{faulty, group, settle, simulate};
-
-/// How long a staged scenario waits for another member to lead.
-const ELECTED_WITHIN: Duration = Duration::from_secs(10);
+use super::super::world::{Outcome, start, write};
+use super::{faulty, group, replaced, settle, simulate};
 
 /// Seed 1859's history, staged: the leader is cut off and another member
 /// is elected with the third one's vote; the third loses its disk and
@@ -38,18 +31,7 @@ fn a_cut_off_leader_commits_nothing_with_a_member_that_lost_its_data() -> TestRe
         let [old] = old[..] else {
             return Err(format!("{old:?} lead").into());
         };
-        world.try_borrow_mut()?.isolate(old);
-        let until = Instant::now() + ELECTED_WITHIN;
-        let new = loop {
-            pass(&world, Duration::from_millis(100)).await?;
-            let leading = world.try_borrow()?.leading();
-            if let Some(new) = leading.into_iter().find(|id| *id != old) {
-                break new;
-            }
-            if Instant::now() >= until {
-                return Err("no other member was elected".into());
-            }
-        };
+        let new = replaced(&world, old).await?;
         let members = world.try_borrow()?.members();
         let third = members
             .into_iter()

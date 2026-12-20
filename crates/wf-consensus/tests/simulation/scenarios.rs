@@ -109,6 +109,26 @@ async fn group_of(seed: u64, members: (u64, u64), appends: Appends) -> TestResul
     Ok(world)
 }
 
+/// How long a staged scenario waits for another member to lead.
+const ELECTED_WITHIN: Duration = Duration::from_secs(10);
+
+/// Cuts the leader `old` off and waits, 100 ms at a time, until another
+/// member leads: that member. `old` still sees itself leading.
+async fn replaced(world: &RefCell<World>, old: u64) -> TestResult<u64> {
+    world.try_borrow_mut()?.isolate(old);
+    let until = Instant::now() + ELECTED_WITHIN;
+    loop {
+        pass(world, Duration::from_millis(100)).await?;
+        let leading = world.try_borrow()?.leading();
+        if let Some(new) = leading.into_iter().find(|id| *id != old) {
+            return Ok(new);
+        }
+        if Instant::now() >= until {
+            return Err("no other member was elected".into());
+        }
+    }
+}
+
 /// Heals the network and starts every member that is down; once the group
 /// settled, restarts every member, so each machine applies the whole log
 /// again, and lets it settle once more.
@@ -151,7 +171,8 @@ struct Pending {
 }
 
 /// Draws one fault, if any, and does it: a crash, a wiped disk (while every
-/// other member runs and may vote), or a member cut off.
+/// other member runs and may vote, and the voters left are a majority), or a
+/// member cut off.
 fn fault(world: &RefCell<World>, pending: &mut Pending) -> TestResult {
     let mut world = world.try_borrow_mut()?;
     let members = world.members();
@@ -166,7 +187,7 @@ fn fault(world: &RefCell<World>, pending: &mut Pending) -> TestResult {
             world.crash(id);
             pending.down.insert(id, until);
         }
-        4 if world.running(id) && pending.down.is_empty() && world.others_vote(id) => {
+        4 if world.running(id) && pending.down.is_empty() && world.may_wipe(id) => {
             world.wipe(id);
             pending.down.insert(id, until);
         }
@@ -177,6 +198,26 @@ fn fault(world: &RefCell<World>, pending: &mut Pending) -> TestResult {
         _ => {}
     }
     Ok(())
+}
+
+/// A voter of two never loses its disk: the voter left could elect no
+/// leader for it to catch up from (ADR-019), a loss Raft does not promise
+/// to survive. A replica may. Long runs wiped one of two voters (seeds
+/// 2142, 2915 and 2979, ADR-041 step 5).
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_voter_of_two_never_loses_its_disk() -> TestResult {
+    simulate(1, async {
+        let world = group_of(1, (2, 1), Appends::Kept).await?;
+        let world = world.try_borrow()?;
+        let history = world.history.join("\n");
+        assert!(!world.may_wipe(1) && !world.may_wipe(2), "{history}");
+        assert!(world.may_wipe(3), "{history}");
+        Ok(())
+    })
 }
 
 /// Faults for [`FAULTS_FOR`], then `done`.

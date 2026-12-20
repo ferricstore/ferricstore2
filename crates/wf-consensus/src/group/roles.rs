@@ -3,15 +3,17 @@
 //! committed entry but never vote. The voters form a group (`join`); its
 //! leader then adds every other listed member as a learner, and changes
 //! one member's role at a time when asked, which needs no joint
-//! configuration. A leader that is stopping, or that no longer votes,
-//! hands leadership to the most up-to-date voter (ADR-034).
+//! configuration; an answer that changes nothing comes only once a quorum
+//! confirmed the leader still leads (ADR-043). A leader that is stopping,
+//! or that no longer votes, hands leadership to the most up-to-date voter
+//! (ADR-034, `leading`).
+
+mod leading;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+use openraft::error::{ChangeMembershipError, ClientWriteError, LinearizableReadError, RaftError};
 use openraft::impls::ChangeMembers;
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -20,8 +22,11 @@ use tokio::time::Instant;
 
 use super::Config;
 use super::peer::{self, Link};
+use super::reads::read_option;
 use super::transport::Transport;
 use super::wire::{self, Recipient};
+
+pub(super) use leading::{handed, keep};
 
 /// A member's role in its group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,14 +68,75 @@ fn passing(error: &RaftError<Config, ClientWriteError<Config>>) -> bool {
     )
 }
 
+/// What a membership says of a change: the answer it gives without
+/// changing anything, or the edit that makes it.
+enum Needed {
+    Answer(Result<(), String>),
+    Edit(ChangeMembers<u64, ()>),
+}
+
+/// What giving member `member` `role` needs in the membership `metrics`
+/// show. A member that already holds the role changes nothing, nor does a
+/// replica not added yet (added as one, so nothing to demote); the last
+/// voter is never demoted.
+fn needed(metrics: &RaftMetrics<Config>, (member, role): (u64, Role)) -> Needed {
+    let voters = metrics.membership_config.membership().voter_ids().count();
+    match (role, held(metrics, member)) {
+        (Role::Voter, Some(Role::Voter)) | (Role::Replica, Some(Role::Replica) | None) => {
+            Needed::Answer(Ok(()))
+        }
+        (Role::Replica, Some(Role::Voter)) if voters <= 1 => {
+            Needed::Answer(Err("ERR a group needs at least one voter".to_owned()))
+        }
+        (Role::Replica, Some(Role::Voter)) => {
+            Needed::Edit(ChangeMembers::RemoveVoters(BTreeSet::from([member])))
+        }
+        (Role::Voter, _) => Needed::Edit(ChangeMembers::AddVoterIds(BTreeSet::from([member]))),
+    }
+}
+
+/// `answer`, which the membership of `raft` gave without changing anything,
+/// once it holds (ADR-043): a leader cut off from its group still sees
+/// itself leading, in a membership a newer leader may have changed since.
+/// So `raft` first confirms with a quorum that it still leads, as a read
+/// does, and then answers if the membership it holds is committed and gives
+/// the same answer; `None` while it does not (a change under way).
+///
+/// # Errors
+/// [`LEADER_CHANGED`] when `raft` no longer leads, [`NO_QUORUM`] when no
+/// quorum confirmed it does, or Raft's own error.
+async fn confirmed<SM>(
+    raft: &Raft<Config, SM>,
+    asked: (u64, Role),
+    answer: Result<(), String>,
+) -> Result<Option<Result<(), String>>, String>
+where
+    SM: RaftStateMachine<Config>,
+{
+    if let Err(error) = raft.ensure_linearizable(read_option()).await {
+        return Err(match error.api_error() {
+            Some(LinearizableReadError::ForwardToLeader(_)) => LEADER_CHANGED.to_owned(),
+            Some(LinearizableReadError::QuorumNotEnough(_)) => NO_QUORUM.to_owned(),
+            None => format!("ERR {error}"),
+        });
+    }
+    let metrics = raft.metrics();
+    let metrics = metrics.borrow_watched();
+    let committed = metrics.committed_membership_config == metrics.membership_config;
+    Ok(match needed(&metrics, asked) {
+        Needed::Answer(again) if committed && again == answer => Some(answer),
+        Needed::Answer(_) | Needed::Edit(_) => None,
+    })
+}
+
 /// Gives member `member` `role` on `raft`, which leads: a replica becomes
-/// a voter, a voter a replica (kept as a learner). A member that already
-/// holds the role changes nothing; the last voter is never demoted. A
-/// change refused for now is tried again for up to [`TRY_FOR`].
+/// a voter, a voter a replica (kept as a learner), as [`needed`]; an
+/// answer that changes nothing only once [`confirmed`]. A change refused
+/// for now is tried again for up to [`TRY_FOR`].
 ///
 /// # Errors
 /// The reply text of a refusal: the last voter, a member that does not
-/// lead, or a change still refused for now.
+/// lead or cannot reach a quorum, or a change still refused for now.
 pub(super) async fn change<SM>(
     raft: &Raft<Config, SM>,
     member: u64,
@@ -81,25 +147,23 @@ where
 {
     let started = Instant::now();
     loop {
-        let (holds, voters) = {
+        let wanted = {
             let metrics = raft.metrics();
             let metrics = metrics.borrow_watched();
-            let voters = metrics.membership_config.membership().voter_ids().count();
-            (held(&metrics, member), voters)
+            needed(&metrics, (member, role))
         };
-        let edit = match (role, holds) {
-            (Role::Voter, Some(Role::Voter)) | (Role::Replica, Some(Role::Replica)) => {
-                return Ok(());
+        let edit = match wanted {
+            Needed::Edit(edit) => edit,
+            Needed::Answer(answer) => {
+                if let Some(answer) = confirmed(raft, (member, role), answer).await? {
+                    return answer;
+                }
+                if started.elapsed() >= TRY_FOR {
+                    return Err("ERR the group's membership is changing; try again".to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
-            (Role::Replica, Some(Role::Voter)) if voters <= 1 => {
-                return Err("ERR a group needs at least one voter".to_owned());
-            }
-            (Role::Replica, Some(Role::Voter)) => {
-                ChangeMembers::RemoveVoters(BTreeSet::from([member]))
-            }
-            (Role::Voter, _) => ChangeMembers::AddVoterIds(BTreeSet::from([member])),
-            // Not added yet: added as a replica, so nothing to demote.
-            (Role::Replica, None) => return Ok(()),
         };
         match raft.change_membership(edit, true).await {
             Ok(_) => return Ok(()),
@@ -132,8 +196,18 @@ const ASK_FOR: Duration = Duration::from_secs(10);
 /// longer leads.
 const LEADER_CHANGED: &str = "ERR the group's leader changed; try again";
 
+/// A member that sees itself leading could not confirm with a quorum that
+/// it still does: one cut off from its group (ADR-043).
+const NO_QUORUM: &str = "ERR the group's leader cannot reach a quorum; try again";
+
+/// Whether the leader's `refusal` holds only until leadership settles.
+fn for_now(refusal: &str) -> bool {
+    refusal == LEADER_CHANGED || refusal == NO_QUORUM
+}
+
 /// A change's outcome where it was asked: refused for good, or for now
-/// (no leader known, the leader asked no longer leading or not answering).
+/// (no leader known, the leader asked no longer leading, cut off or not
+/// answering).
 enum Asked {
     Refused(String),
     Again(String),
@@ -155,7 +229,7 @@ async fn ask_leader<T: Transport>(
     let mut link = Link::to(transport.clone(), address.clone(), recipient, limit);
     match peer::change(&mut link, (member, role), ASK_FOR).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(refusal)) if refusal == LEADER_CHANGED => Err(Asked::Again(refusal)),
+        Ok(Err(refusal)) if for_now(&refusal) => Err(Asked::Again(refusal)),
         Ok(Err(refusal)) => Err(Asked::Refused(refusal)),
         Err(error) => Err(Asked::Again(format!(
             "ERR the leader did not answer; try again ({error})"
@@ -169,12 +243,13 @@ pub(super) type Asker<'a, T> = (u64, &'a std::collections::BTreeMap<u64, String>
 
 /// Gives member `member` `role`: on `raft` when the asking member leads,
 /// otherwise asked of the leader it knows. While no leader is known, or
-/// the one asked (this one included) no longer leads or does not answer (a
-/// leadership just changing), it asks again for up to [`TRY_FOR`]: a
-/// change already made then answers at once, as the member holds its role.
+/// the one asked (this one included) no longer leads, cannot reach a quorum
+/// or does not answer (a leadership just changing), it asks again for up
+/// to [`TRY_FOR`]: a change already made then answers once confirmed, as
+/// the member holds its role.
 ///
 /// # Errors
-/// The leader's refusal, or still no leader known or answering.
+/// The leader's refusal, or still no leader known, confirmed or answering.
 pub(super) async fn asked<T: Transport, SM>(
     raft: &Raft<Config, SM>,
     (own, peers, limit, transport): Asker<'_, T>,
@@ -192,7 +267,7 @@ where
             Some(leader) if leader == own => {
                 let (member, role) = change_asked;
                 match change(raft, member, role).await {
-                    Err(refusal) if refusal == LEADER_CHANGED => Err(Asked::Again(refusal)),
+                    Err(refusal) if for_now(&refusal) => Err(Asked::Again(refusal)),
                     outcome => outcome.map_err(Asked::Refused),
                 }
             }
@@ -206,134 +281,5 @@ where
             }
             Err(Asked::Again(refusal) | Asked::Refused(refusal)) => return Err(refusal),
         }
-    }
-}
-
-/// How often a member looks at what it owes its group as a leader. A
-/// timer rather than every change of its metrics, which change with every
-/// append.
-const LOOK_EVERY: Duration = Duration::from_millis(200);
-
-/// How often a stopping member looks, so it hands leadership on soon
-/// after its last round is committed (ADR-034).
-const LOOK_STOPPING: Duration = Duration::from_millis(20);
-
-/// How long a leader waits for a hand-off it asked for before it asks
-/// again.
-const HAND_AGAIN: Duration = Duration::from_millis(500);
-
-/// How long a leader without a vote waits, every entry committed, before it
-/// hands leadership on.
-const SETTLED: Duration = Duration::from_millis(200);
-
-/// What a leader still owes its group: the listed members missing from
-/// the membership, and the voter to hand leadership to when it leads
-/// without voting or is `stopping` (ADR-034). `OpenRaft` steps down only a leader removed from the
-/// membership; one demoted, and so kept as a learner, would lead on, so it
-/// hands leadership to the most up-to-date voter once its demotion is
-/// committed and so is every entry it appended (its machine stopped taking
-/// writes when it was demoted, so a round it decided is not lost). Nothing
-/// while member `own` does not lead.
-fn owed<SM>(
-    raft: &Raft<Config, SM>,
-    listed: &BTreeSet<u64>,
-    (own, stopping): (u64, bool),
-) -> (Vec<u64>, Option<u64>)
-where
-    SM: RaftStateMachine<Config>,
-{
-    let metrics = raft.metrics();
-    let metrics = metrics.borrow_watched();
-    if metrics.current_leader != Some(own) {
-        return (Vec::new(), None);
-    }
-    let membership = metrics.membership_config.membership();
-    let missing = listed
-        .iter()
-        .copied()
-        .filter(|member| membership.get_node(member).is_none())
-        .collect();
-    let committed = metrics.committed_membership_config == metrics.membership_config
-        && metrics.cluster_committed.map(|log_id| log_id.index) == metrics.last_log_index;
-    let hand_to = if committed && (stopping || held(&metrics, own) != Some(Role::Voter)) {
-        let matched = |voter: &u64| {
-            metrics
-                .replication
-                .as_ref()
-                .and_then(|replication| replication.get(voter).copied().flatten())
-        };
-        membership
-            .voter_ids()
-            .filter(|voter| *voter != own)
-            .max_by_key(matched)
-    } else {
-        None
-    };
-    (missing, hand_to)
-}
-
-/// While member `own` leads, adds every member of `listed` missing from
-/// the membership as a learner (one that started late, or one a leader
-/// elected before it added it left out: the voters formed the group, so a
-/// missing member is a replica), and hands leadership on when it leads
-/// without voting or once it is `stopping` ([`owed`]). Looks every
-/// [`LOOK_EVERY`], every [`LOOK_STOPPING`] once stopping; returns once
-/// `raft` stops.
-pub(super) async fn keep<SM>(
-    raft: Raft<Config, SM>,
-    listed: BTreeSet<u64>,
-    (own, stopping): (u64, Arc<AtomicBool>),
-) where
-    SM: RaftStateMachine<Config>,
-{
-    // Since when every entry was committed while this member led without
-    // voting: a round its shards decided before they stopped taking writes
-    // may still be on its way to the log, so it hands leadership on only
-    // once nothing was appended for [`SETTLED`].
-    let mut settled: Option<Instant> = None;
-    // When this member last handed leadership on, so the hand-off is not
-    // asked again on every look while it is under way.
-    let mut handed: Option<Instant> = None;
-    loop {
-        let stops = stopping.load(Ordering::Acquire);
-        tokio::time::sleep(if stops { LOOK_STOPPING } else { LOOK_EVERY }).await;
-        if raft.metrics().borrow_watched().running_state.is_err() {
-            return;
-        }
-        let (missing, hand_to) = owed(&raft, &listed, (own, stops));
-        for member in missing {
-            // Refused while a change is still being committed, or before
-            // this leader committed an entry of its own term: looked at
-            // again.
-            let _added = raft.add_learner(member, (), false).await;
-        }
-        settled = hand_to.and(settled.or_else(|| Some(Instant::now())));
-        let due = settled.is_some_and(|at| at.elapsed() >= SETTLED)
-            && handed.is_none_or(|at| at.elapsed() >= HAND_AGAIN);
-        if let Some(to) = hand_to.filter(|_| due) {
-            handed = Some(Instant::now());
-            if raft.trigger().transfer_leader(to).await.is_err() {
-                return;
-            }
-        }
-    }
-}
-
-/// The member that leads once one other than `own` does, within `wait` of
-/// the runtime's clock; `None` when none did.
-pub(super) async fn handed<SM>(raft: &Raft<Config, SM>, own: u64, wait: Duration) -> Option<u64>
-where
-    SM: RaftStateMachine<Config>,
-{
-    let until = Instant::now().checked_add(wait)?;
-    loop {
-        let leader = raft.metrics().borrow_watched().current_leader;
-        if leader.is_some_and(|leader| leader != own) {
-            return leader;
-        }
-        if Instant::now() >= until {
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

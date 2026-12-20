@@ -3,7 +3,8 @@
 Status: accepted (2026-11-28). Solo decision at the user's request ("we have
 more nodes in cluster but we don't want all to vote", then "do 1 and 2":
 roles at start, then changing them while the group runs); no independent
-review is claimed.
+review is claimed. Amended by ADR-043 (20 Dec 2026): a leader answers a
+change that changes nothing only once a quorum confirmed it leads.
 
 ## Context
 
@@ -60,7 +61,10 @@ every member next to the voter sets).
   answers `OK`, since the member holds its role (found under load by
   `demoted_voters_stop_voting_and_the_last_voter_stays`, 8 Dec). Promoting a voter or demoting a replica changes
   nothing and answers `OK`. Demoting the last voter is refused, since a
-  group without one can never elect a leader. A change while another is
+  group without one can never elect a leader. The leader gives such an
+  answer from its membership only once a quorum confirmed it still leads,
+  as a read does, and that membership is committed; a leader cut off
+  refuses for now instead (ADR-043, 20 Dec). A change while another is
   still being committed, before a new leader committed an entry of its own
   term, or of a replica the leader has not added yet, is tried again for up
   to five seconds, then refused with a reason to try again. The SDKs send

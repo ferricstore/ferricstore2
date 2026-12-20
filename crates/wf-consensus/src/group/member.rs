@@ -17,7 +17,7 @@ const STOP_WAIT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -316,6 +316,18 @@ impl<T: Transport> Member<T> {
             Role::Replica
         };
         roles::held(&self.raft.metrics().borrow_watched(), self.id).unwrap_or(joins)
+    }
+
+    /// The voter sets of its group's membership as this member knows it:
+    /// one, or two in a joint configuration.
+    #[must_use]
+    pub fn voters(&self) -> Vec<BTreeSet<u64>> {
+        let metrics = self.raft.metrics();
+        let seen = metrics.borrow_watched();
+        seen.membership_config
+            .membership()
+            .get_joint_config()
+            .clone()
     }
 
     /// Gives member `member` `role`, asking the leader when this member

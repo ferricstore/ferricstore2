@@ -14,7 +14,10 @@ followed on the same day ([Step 3](#step-3-roles-and-reads)), and step 4
 (long runs) after it ([Step 4](#step-4-long-runs)); step 4 corrects step
 1's check of who leads and found a fault in production code that it does
 not fix. ADR-042 fixes it, and step 5 records what that changed here and
-what the next long run found ([Step 5](#step-5-after-the-fix)).
+what the next long run found ([Step 5](#step-5-after-the-fix)). ADR-043
+fixes the fault in production code that long run found, and step 6 the
+scenario's role changes and the wipe's condition
+([Step 6](#step-6-role-changes-and-wipes)).
 
 ## Context
 
@@ -1251,3 +1254,111 @@ gate.
   1771's test tested.
 - `bash scripts/simulate.sh`: 21 passed, 1 ignored (the long run), 7.7 s.
 - The long run above, and its seeds 2142, 2915 and 2979 run alone.
+
+## Step 6: role changes and wipes
+
+ADR-043 fixes the fault in production code that step 5's long run found
+in seed 2915. This step fixes what the same seeds and 2142 and 2979 found
+in the scenario, on the same day and under the same answer.
+
+### Source observations (step 6)
+
+- **The swap demoted whatever the promotion's answer.** The scenario's
+  swap (`scenarios/reads_and_roles.rs`) asked that a replica be made a
+  voter and then that a voter be made a replica. A promotion refused
+  (2979), not answered within 30 s (2142) or answered made by a leader cut
+  off (2915) left a voter fewer, and the three voters two.
+- **The world wiped one of two voters.** It wiped a member while every
+  other member ran and held its mark (`World::others_vote`), which a group
+  of two voters passes too. The voter left is then no majority: no leader
+  is elected for the wiped one to catch up from (ADR-019). Raft keeps a
+  group through the loss of a minority of its voters, not one of two.
+- **A member's role as it knows it may be stale**: a member cut off keeps
+  the membership it last knew. So the voters cannot be counted from the
+  roles members report. The membership each member knows holds its voter
+  sets: one, or two in a joint configuration (`OpenRaft` 0.10.1 skips the
+  joint configuration when every majority before a change meets every
+  majority after it, as when one member changes at a time, ADR-020).
+
+### Decision (step 6)
+
+1. **A swap demotes a voter only once its promotion was answered made**
+   (`swapped`), as an operator swapping roles would. Since ADR-043, an
+   answer that a change was made is true.
+2. **A member is wiped only while, in every voter set a running member
+   knows, the voters other than it are a majority** (`World::may_wipe`,
+   which replaces `World::others_vote`), besides every other member
+   running and holding its mark. A stale voter set only makes the world
+   skip a wipe. `Member::voters` reads the sets (ADR-043's table).
+3. **Each cause has a staged test on seed 1**, and the seeds one test, as
+   step 5 decided:
+   - `a_leader_cut_off_answers_no_role_change_from_a_membership_changed_since`
+     (ADR-043).
+   - `a_swap_whose_promotion_was_refused_demotes_no_voter`: a member cut
+     off asks for a swap; its promotion is refused, and it asks for no
+     demotion.
+   - `a_voter_of_two_never_loses_its_disk`: in a group of two voters and
+     a replica, the world may wipe the replica, not either voter.
+   - `the_seeds_a_long_run_found_two_voters_in_settle_every_member`:
+     seeds 2142, 2915 and 2979 of the scenario with reads and role
+     changes.
+
+   `replaced` (`scenarios.rs`), which cuts the leader off and waits for
+   another member to lead, is shared with `lost_data.rs`.
+
+### What the long run after step 6 found
+
+Seeds 1000 to 2999 of both scenarios, 4,000 runs on 16 threads, 162 s: 13
+broke, each the same way on its second run, all `OpenRaft`'s
+`stream_state.rs:116` assertion, on the same 13 seeds as after step 5.
+None settled with members behind. That stall, in a release build, is open,
+and keeps long runs out of the gate.
+
+### New files and types (step 6)
+
+- `scenarios.rs`: `replaced` and `ELECTED_WITHIN`, moved from
+  `lost_data.rs`; `a_voter_of_two_never_loses_its_disk`.
+- `scenarios/reads_and_roles.rs`: `swapped`, which `swap` calls; three
+  tests.
+- `world.rs`: `World::may_wipe` replaces `World::others_vote`.
+- ADR-043's production files.
+
+### Design review, step 6 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *The guard* reads the voter sets of every running member, so it wipes
+  no more than before, and less only where a voter set it sees would be
+  left without a majority.
+- *The swap* still asks both changes of a member the seed draws, and
+  still asks for promotions a leader cut off cannot make; only the
+  demotion waits. The gate's tally of answered changes and hand-overs
+  still holds.
+- *Seed tests*: the seeds' test failed with this step's fixes reverted,
+  and a staged test holds each cause however a later change moves the
+  seeds.
+
+### Checked (step 6)
+
+On 20 Dec 2026, macOS (Apple M4 Max). Linux results are those of the CI
+gate.
+
+- Step 5 passed the CI gate on both hosts (run 50594281407) before it was
+  pushed to main as `7817bc84`. Its replica stress run, a concurrent pair
+  with main `c615ed0f` (eight copies of each, ten rounds): main failed one
+  assert and 269 waits, step 5 two asserts and 297 waits. Both asserts are
+  kinds seen before ADR-042: a follower read refused (`Err(Reroute)`,
+  `replica_reads.rs:109`), and `no vote after catching up`
+  (`peer.rs:327`, also on 14 Dec). Every other failure was a wait that ran
+  out (`no leader`, `no member serves`, `write not committed`). No read saw
+  an older state and no acknowledged write was lost.
+- The swap's test failed before its fix: the cut-off member's promotion
+  was refused at 8,208 ms (`the leader did not answer`), and it then asked
+  that m3 be a replica. The guard's test failed before its fix: the world
+  would have wiped either voter of two.
+- The seeds' test failed with this step's fixes reverted (production code
+  and both scenario changes): seed 2142 left m3 and m4 at 0 writes
+  applied and m1 at 53, as in step 5's long run.
+- With the fixes: `bash scripts/simulate.sh`, 25 passed and 1 ignored (the
+  long run); the long run above; seeded clippy; `bash scripts/check.sh`
+  (ADR-043).

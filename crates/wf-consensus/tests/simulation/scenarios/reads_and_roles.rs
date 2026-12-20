@@ -12,7 +12,7 @@ use super::super::TestResult;
 use super::super::checks;
 use super::super::disk::Appends;
 use super::super::world::{Outcome, Seen, World, change, handing_over, pass, read, start, write};
-use super::{SEEDS, client, faults, group, group_of, settle, simulate};
+use super::{SEEDS, client, faults, group, group_of, replaced, settle, simulate};
 
 /// How long a leader that stops waits for another to lead (the node's
 /// shutdown grace).
@@ -169,9 +169,46 @@ async fn swap(world: &RefCell<World>) -> TestResult {
             voters.get(picks.2).copied().ok_or("no voter")?,
         )
     };
-    change(world, asker, (replica, Role::Voter)).await?;
-    change(world, asker, (voter, Role::Replica)).await?;
+    swapped(world, (asker, replica, voter)).await
+}
+
+/// Member `asker` asked to make `replica` a voter, then, once that was
+/// answered made, `voter` a replica (ADR-041, step 6).
+async fn swapped(world: &RefCell<World>, (asker, replica, voter): (u64, u64, u64)) -> TestResult {
+    if change(world, asker, (replica, Role::Voter)).await? == Some(Ok(())) {
+        change(world, asker, (voter, Role::Replica)).await?;
+    }
     Ok(())
+}
+
+/// A swap whose promotion was not made demotes no voter, as an operator
+/// swapping roles would not: a member cut off is refused the promotion and
+/// asks for no demotion. Demoting anyway made groups of two voters (seeds
+/// 2142 and 2979, ADR-041 step 5).
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_swap_whose_promotion_was_refused_demotes_no_voter() -> TestResult {
+    simulate(1, async {
+        let world = group_of(1, (3, 1), Appends::Kept).await?;
+        let leader = leading_after_a_write(&world).await?;
+        let cut = follower(&*world.try_borrow()?)?;
+        let voter = [1, 2, 3]
+            .into_iter()
+            .find(|id| *id != leader && *id != cut)
+            .ok_or("no third voter")?;
+        world.try_borrow_mut()?.isolate(cut);
+        timeout(GIVE_UP, swapped(&world, (cut, 4, voter))).await??;
+        let history = world.try_borrow()?.history.join("\n");
+        assert!(
+            history.contains(&format!("m{cut} asked that m4 be a Voter: Some(Err(")),
+            "{history}"
+        );
+        assert!(!history.contains("be a Replica"), "{history}");
+        Ok(())
+    })
 }
 
 /// The leader, while one member leads, stops as a node stops (ADR-034):
@@ -357,6 +394,45 @@ fn a_client_gives_up_on_a_role_change_a_leader_cut_off_cannot_commit() -> TestRe
     Ok(())
 }
 
+/// A leader cut off answers no role change from a membership another
+/// leader changed since (ADR-043). Another member is elected and makes the
+/// replica, m4, a voter; asked to make m4 a replica, the old leader, which
+/// still sees itself leading and m4 a replica, must not answer that m4
+/// already is one: no quorum confirms it leads, so it refuses for now. A
+/// long run found it (seed 2915, ADR-041 step 5); staged here.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_leader_cut_off_answers_no_role_change_from_a_membership_changed_since() -> TestResult {
+    let world = simulate(1, async {
+        let world = group_of(1, (3, 1), Appends::Kept).await?;
+        let old = leading_after_a_write(&world).await?;
+        let new = replaced(&world, old).await?;
+        let promoted = change(&world, new, (4, Role::Voter)).await?;
+        if promoted != Some(Ok(())) {
+            let history = world.try_borrow()?.history.join("\n");
+            return Err(format!("m{new} did not make m4 a voter: {promoted:?}\n{history}").into());
+        }
+        let answer = timeout(GIVE_UP, change(&world, old, (4, Role::Replica))).await;
+        let history = world.try_borrow()?.history.join("\n");
+        assert!(
+            matches!(
+                &answer,
+                Ok(Ok(Some(Err(refusal))))
+                    if refusal == "ERR the group's leader cannot reach a quorum; try again"
+            ),
+            "{answer:?}\n{history}"
+        );
+        settle(&world).await?;
+        Ok(world.into_inner())
+    })?;
+    let history = world.history.join("\n");
+    checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
@@ -372,5 +448,24 @@ fn the_same_seed_runs_the_same_history_with_reads_and_role_changes() -> TestResu
         first.history.join("\n")
     );
     assert_eq!(first.history, again.history);
+    Ok(())
+}
+
+/// The seeds a long run found groups of two voters in (ADR-041, step 5):
+/// a swap demoted a voter after a promotion that was not made (2142 and
+/// 2979) or that a leader cut off answered made (2915), and the faults
+/// then wiped one of the two voters, so the members that missed the last
+/// writes never caught up.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn the_seeds_a_long_run_found_two_voters_in_settle_every_member() -> TestResult {
+    for seed in [2142, 2915, 2979] {
+        let world = simulate(seed, served(seed))?;
+        let history = world.history.join("\n");
+        checks::hold(&world).map_err(|broken| format!("seed {seed}: {broken}\n{history}"))?;
+    }
     Ok(())
 }

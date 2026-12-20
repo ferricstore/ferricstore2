@@ -363,13 +363,26 @@ impl World {
         self.note("the network heals");
     }
 
-    /// Whether every member but `id` runs and may vote: then `id` may lose
-    /// its disk without the group losing a committed entry.
-    pub(crate) fn others_vote(&self, id: u64) -> bool {
-        self.slots
+    /// Whether member `id` may lose its disk: every other member runs and
+    /// may vote, so the group loses no committed entry, and in each voter
+    /// set a running member knows, the voters but `id` are a majority, so
+    /// they can elect a leader for `id` to catch up from (ADR-041, step 6).
+    pub(crate) fn may_wipe(&self, id: u64) -> bool {
+        let others_vote = self
+            .slots
             .iter()
             .filter(|(other, _)| **other != id)
-            .all(|(_, slot)| slot.running.is_some() && slot.disk.seen().voter)
+            .all(|(_, slot)| slot.running.is_some() && slot.disk.seen().voter);
+        let kept = |voters: &BTreeSet<u64>| {
+            let left = voters.iter().filter(|voter| **voter != id).count();
+            left.saturating_mul(2) > voters.len()
+        };
+        others_vote
+            && self
+                .slots
+                .values()
+                .filter_map(|slot| slot.running.as_ref())
+                .all(|running| running.member.voters().iter().all(kept))
     }
 
     /// Notes who leads, once for each term and member: `OpenRaft`'s leader
