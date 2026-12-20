@@ -164,14 +164,18 @@ WF_HISTORY_SECONDS=600 WF_HISTORY_RUNS=5 bash scripts/histories.sh
 ```
 
 With Docker, the members can run in containers, where a fault can also cut a
-member off from its peers while its clients still reach it (ADR-045, step 2).
-The script first checks that a cut holds both ways, and that a fault on a
-member that stopped by itself just before notes its stop, then runs histories
-of 30 seconds (`WF_HISTORY_SECONDS` and `WF_HISTORY_RUNS` as above). On Linux it
+member off from its peers while its clients still reach it (ADR-045, step 2),
+or shift the wall clock its node reads, with libfaketime, hours either way at
+most (step 4). The script first checks that a cut holds both ways, that a
+fault on a member that stopped by itself just before notes its stop, and that
+a shifted clock moves the leases its member gives, then runs histories of 30
+seconds (`WF_HISTORY_SECONDS` and `WF_HISTORY_RUNS` as above). On Linux it
 uses the node cargo builds; elsewhere it first builds a Linux one into
-`target/linux/`, in a container capped at 12 GB. CI runs it on Linux after
-`scripts/check.sh`; GitHub's macOS runners have no Docker. `WF_HISTORY_KEEP=1`
-keeps a run's directory and `history.txt` even when it passed.
+`target/linux/`, in a container capped at 12 GB. The members' image, Ubuntu
+24.04 with its libfaketime package, is built on first use, which needs the
+Ubuntu archive. CI runs it on Linux after `scripts/check.sh`; GitHub's macOS
+runners have no Docker. `WF_HISTORY_KEEP=1` keeps a run's directory and
+`history.txt` even when it passed. A member's log shows its shifted clock.
 
 ```bash
 bash scripts/histories-containers.sh

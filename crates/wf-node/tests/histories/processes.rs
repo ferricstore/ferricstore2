@@ -109,6 +109,18 @@ impl Runtime for Processes {
         false
     }
 
+    fn shift(&self, member: &Member, _offset: i64) -> TestResult {
+        Err(format!(
+            "m{} is a process on the host: its clock is the host's",
+            member.id
+        )
+        .into())
+    }
+
+    fn clocks(&self) -> bool {
+        false
+    }
+
     fn reaches(&self, _from: &Member, to: &Member) -> TestResult<bool> {
         let (_, peer) = self.ports(to)?;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, peer));

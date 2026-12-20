@@ -21,6 +21,7 @@
 //! a node stops by itself at the latest `lifetime` after it started.
 
 use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +29,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::TestResult;
+use crate::clocks;
 use crate::group::{Member, Runtime};
 
 /// The image members run in: Ubuntu 24.04, whose C library is the one CI's
@@ -95,6 +97,7 @@ impl Containers {
         docker(&["version", "--format", "{{.Server.Version}}"])
             .map_err(|error| format!("these runs need Docker: {error}"))?;
         pull()?;
+        built()?;
         sweep()?;
         let pid = std::process::id();
         let tag = format!("wfh-{pid}-{}", MADE.fetch_add(1, Ordering::Relaxed));
@@ -119,6 +122,7 @@ impl Containers {
         let nodes = nodes.join(",");
         let user = format!("{}:{}", id("-u")?, id("-g")?);
         for (member, address) in members.iter().zip(containers.addresses.clone()) {
+            clocks::prepare(member)?;
             let name = format!("{tag}-m{}", member.id);
             containers.names.push(name.clone());
             create(&Spec {
@@ -234,6 +238,14 @@ impl Runtime for Containers {
         true
     }
 
+    fn shift(&self, member: &Member, offset: i64) -> TestResult {
+        clocks::set(member, offset)
+    }
+
+    fn clocks(&self) -> bool {
+        true
+    }
+
     fn reaches(&self, from: &Member, to: &Member) -> TestResult<bool> {
         let connect = format!("exec 3<>/dev/tcp/{}/{PEER}", self.address(to)?);
         let status = Command::new("docker")
@@ -318,16 +330,16 @@ fn create(spec: &Spec<'_>) -> TestResult {
         ),
         "--mount".to_owned(),
         format!("type=bind,source={},target=/data", member.dir.display()),
-        IMAGE.to_owned(),
+        "--mount".to_owned(),
+        clocks::mount(member),
+        clocks::image(IMAGE),
     ]);
     let lifetime = format!("{}s", spec.lifetime.as_secs());
     let (native, peer, id) = (NATIVE.to_string(), PEER.to_string(), member.id.to_string());
+    args.extend(["timeout", "--kill-after", "10s", &lifetime].map(String::from));
+    args.extend(clocks::preload());
     args.extend(
         [
-            "timeout",
-            "--kill-after",
-            "10s",
-            &lifetime,
             "/usr/local/bin/ferricstore2",
             "--data-dir",
             "/data",
@@ -399,6 +411,25 @@ fn pull() -> TestResult {
     Err(format!("could not pull {IMAGE}: {why}").into())
 }
 
+/// Builds the clock image from the members' image unless Docker has it,
+/// three tries at most: `apt-get` may find the archive busy.
+fn built() -> TestResult {
+    let image = clocks::image(IMAGE);
+    if docker(&["image", "inspect", "--format", "{{.Id}}", &image]).is_ok() {
+        return Ok(());
+    }
+    let recipe = clocks::recipe(IMAGE);
+    let mut why = String::new();
+    for _try in 0..3 {
+        match fed(&["build", "--quiet", "--tag", &image, "-"], &recipe) {
+            Ok(_) => return Ok(()),
+            Err(error) => why = error.to_string(),
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+    Err(format!("could not build {image}: {why}").into())
+}
+
 /// Removes the containers and networks of test processes that no longer
 /// run.
 fn sweep() -> TestResult {
@@ -454,6 +485,34 @@ fn id(which: &str) -> TestResult<String> {
         return Err(format!("id {which}: {}", output.status).into());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Runs `docker` with `args`, `input` on its standard input: what it
+/// printed, or why it failed.
+fn fed(args: &[&str], input: &str) -> TestResult<String> {
+    let mut child = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Dropped once written, which ends the input.
+    child
+        .stdin
+        .take()
+        .ok_or("no input")?
+        .write_all(input.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    }
+    Err(format!(
+        "docker {}: {}: {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
+    .into())
 }
 
 /// Runs `docker` with `args`: what it printed, or why it failed.

@@ -3,7 +3,8 @@
 //! runtime: as child processes of the test, or in containers whose network
 //! to their peers a fault can cut. Members are killed, paused, resumed,
 //! wiped, cut off and joined again as the faults ask, and started again, as
-//! a service manager starts one, when one stopped by itself.
+//! a service manager starts one, when one stopped by itself. In containers,
+//! a member's wall clock can be shifted too.
 
 use std::fs;
 use std::io;
@@ -70,6 +71,13 @@ pub(crate) trait Runtime {
 
     /// Whether `isolate` can cut a member off.
     fn partitions(&self) -> bool;
+
+    /// Sets `member`'s wall clock, as its node reads it, `offset` seconds
+    /// from the host's; its monotonic clock stays the host's.
+    fn shift(&self, member: &Member, offset: i64) -> TestResult;
+
+    /// Whether `shift` can set a member's clock.
+    fn clocks(&self) -> bool;
 
     /// Whether `from` opens a connection to `to`'s peer port.
     fn reaches(&self, from: &Member, to: &Member) -> TestResult<bool>;
@@ -138,6 +146,11 @@ impl Group {
     /// Whether a member can be cut off from its peers.
     pub(crate) fn partitions(&self) -> bool {
         self.runtime.partitions()
+    }
+
+    /// Whether a member's clock can be shifted.
+    pub(crate) fn clocks(&self) -> bool {
+        self.runtime.clocks()
     }
 
     fn parts(&mut self, index: usize) -> TestResult<(&dyn Runtime, &mut Member)> {
@@ -227,6 +240,12 @@ impl Group {
         Ok(())
     }
 
+    /// Sets the member's wall clock `offset` seconds from the host's.
+    pub(crate) fn shift(&mut self, index: usize, offset: i64) -> TestResult {
+        let (runtime, member) = self.parts(index)?;
+        runtime.shift(member, offset)
+    }
+
     /// The member's status once it stopped by itself, which it then keeps
     /// until it is started again.
     pub(crate) fn exited(&mut self, index: usize) -> TestResult<Option<ExitStatus>> {
@@ -284,13 +303,16 @@ impl Group {
         Ok((&member.dir, &member.log))
     }
 
-    /// Joins every cut-off member, resumes every paused one and starts
-    /// every one that does not run: those that stopped by themselves, with
-    /// their status.
+    /// Joins every cut-off member, resumes every paused one, sets every
+    /// clock on the host's again and starts every one that does not run:
+    /// those that stopped by themselves, with their status.
     pub(crate) fn heal(&mut self) -> TestResult<Vec<(usize, ExitStatus)>> {
         for index in 0..MEMBERS {
             self.rejoin(index)?;
             self.resume(index)?;
+            if self.clocks() {
+                self.shift(index, 0)?;
+            }
         }
         let stopped = self.restart_stopped()?;
         for index in 0..MEMBERS {

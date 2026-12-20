@@ -4,7 +4,10 @@
 //! killed, its data directory emptied, and started again within two and a
 //! half seconds; or, when its members run in containers, cut off from its
 //! peers for up to five seconds while its clients still reach it, and
-//! joined again. Half the time the member is the one that says it leads.
+//! joined again; or, in containers too, its wall clock shifted (step 4):
+//! set on the host's again, or ahead or behind by seconds, minutes or one to
+//! two hours, until its next shift or the end of the faults. Half the time
+//! the member is the one that says it leads.
 //! A wiped member is faulty until it votes again, which it does once it
 //! caught up (ADR-019, ADR-042), so the next fault waits until it answers a
 //! read: two members that lost their data at once leave the group without
@@ -22,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::TestResult;
+use crate::clocks;
 use crate::commands;
 use crate::draws::Draws;
 use crate::group::{Group, MEMBERS, POISONED};
@@ -38,6 +42,7 @@ const KILLED: &str = "killed";
 const PAUSED: &str = "paused";
 const WIPED: &str = "wiped";
 const CUT: &str = "cut off";
+const SHIFTED: &str = "clock shifted";
 
 /// What the faults did, and what members did by themselves.
 #[derive(Default)]
@@ -73,7 +78,10 @@ impl Notes {
     pub(crate) fn faults(&self) -> String {
         let all: usize = self.struck.values().sum();
         let mut text = format!("{all} faults (");
-        for (count, fault) in [KILLED, PAUSED, WIPED, CUT].into_iter().enumerate() {
+        for (count, fault) in [KILLED, PAUSED, WIPED, CUT, SHIFTED]
+            .into_iter()
+            .enumerate()
+        {
             let struck = self.struck.get(fault).copied().unwrap_or_default();
             let comma = if count == 0 { "" } else { ", " };
             let _written = write!(text, "{comma}{struck} {fault}");
@@ -96,8 +104,12 @@ pub(crate) fn inject(
     notes: &mut Notes,
 ) -> TestResult {
     let mut draws = Draws::new(seed);
-    // Without partitions the faults are drawn as before them.
-    let kinds = if group.partitions() { 8 } else { 5 };
+    // Without partitions and clocks the faults are drawn as before them.
+    let kinds = match (group.partitions(), group.clocks()) {
+        (_, true) => 10,
+        (true, false) => 8,
+        (false, false) => 5,
+    };
     while shared.now() < until {
         thread::sleep(draws.millis(500, 2_500));
         notes.stopped(shared.now(), group.restart_stopped()?);
@@ -116,11 +128,22 @@ pub(crate) fn inject(
         } else {
             "follower"
         };
+        // Drawn only for a shift, so faults without one draw as before.
+        let offset = if kind >= SHIFTS {
+            clocks::drawn(&mut draws)
+        } else {
+            0
+        };
         let at = shared.now();
-        let fault = strike(group, member, kind, hold)?;
+        let fault = strike(group, member, kind, (hold, offset))?;
         let id = member.saturating_add(1);
+        let to = if fault == SHIFTED {
+            format!(" to {offset:+} s")
+        } else {
+            String::new()
+        };
         notes.events.push(format!(
-            "{at:?}: m{id} ({role}) {fault}, back at {:?}",
+            "{at:?}: m{id} ({role}) {fault}{to}, back at {:?}",
             shared.now()
         ));
         let struck = notes.struck.entry(fault).or_default();
@@ -132,8 +155,17 @@ pub(crate) fn inject(
     Ok(())
 }
 
-/// Strikes `member` with fault `kind` for up to `hold`: what it did.
-fn strike(group: &mut Group, member: usize, kind: u64, hold: Duration) -> TestResult<&'static str> {
+/// The first fault kind that shifts a member's clock.
+const SHIFTS: u64 = 8;
+
+/// Strikes `member` with fault `kind` for up to `hold`, or shifts its clock
+/// to `offset` seconds from the host's: what it did.
+fn strike(
+    group: &mut Group,
+    member: usize,
+    kind: u64,
+    (hold, offset): (Duration, i64),
+) -> TestResult<&'static str> {
     match kind {
         0 | 1 => {
             group.kill(member)?;
@@ -153,11 +185,15 @@ fn strike(group: &mut Group, member: usize, kind: u64, hold: Duration) -> TestRe
             group.restart(member)?;
             Ok(WIPED)
         }
-        _ => {
+        5..SHIFTS => {
             group.isolate(member)?;
             thread::sleep(hold);
             group.rejoin(member)?;
             Ok(CUT)
+        }
+        _ => {
+            group.shift(member, offset)?;
+            Ok(SHIFTED)
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Histories of real groups under faults (ADR-045): three members of the
 //! node binary, as child processes or in containers; clients that create,
 //! claim, complete and read Flows over HTTP while members are killed,
-//! paused and wiped, and, in containers, cut off from their peers; and a
+//! paused and wiped, and, in containers, cut off from their peers and their
+//! wall clocks shifted; and a
 //! checker that holds every operation's outcome to a small model of a
 //! Flow's leases and fences.
 //!
@@ -18,6 +19,8 @@ mod checker;
 mod checker_tests;
 mod client;
 mod client_tests;
+mod clocks;
+mod clocks_tests;
 mod commands;
 mod commands_tests;
 mod containers;
@@ -96,7 +99,7 @@ fn histories_hold_over_long_runs() -> TestResult {
 
 #[test]
 #[ignore = "needs Docker, for scripts/histories-containers.sh"]
-fn a_group_in_containers_whose_members_are_also_cut_off_keeps_every_flow_s_leases_and_fences()
+fn a_group_in_containers_cut_off_and_with_shifted_clocks_keeps_every_flow_s_leases_and_fences()
 -> TestResult {
     runs(&Kind::Containers(containers::node_binary()?), 30)
 }

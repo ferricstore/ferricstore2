@@ -658,3 +658,209 @@ except the last two entries, on GitHub's runners.
   5,113, 30 (7); 36,287 on 6,461, 30 (13); 7 to 10 stops after a lost round
   each. In every run of both kinds each wiped member answered reads within
   1.7 s. The two jobs took 28 minutes of runner time.
+
+## Step 4: members' wall clocks shifted
+
+Decided on 20 Dec 2026, on the user's "Go continue with adr", given in
+answer to "Should I go on to ADR-045's next step (faults on the clock, then
+faults that hit a majority of members at once), or stop here?"; solo, no
+independent review claimed.
+
+### Source observations (step 4)
+
+At `5c4ac063`, where the node reads the wall clock (`SystemTime::now`):
+
+- **A shard's rounds.** A round's time is "the wall clock, never earlier
+  than the previous round" (`supervision/shard/driver.rs`,
+  `committed_now`); a lease's deadline, a Flow's next run and the sweeps of
+  timeouts and finished Flows go by it. Followers apply what the leader
+  decided. Each shard keeps the time its own rounds reached, not the
+  group's, so a new leader whose clock is behind decides by its own.
+- **A process's epoch**, its wall clock in nanoseconds when it starts
+  (`wf-consensus`, `group/member.rs`, `epoch`). A member's proposals carry
+  it, and a member skips applying an entry only when the entry is of its own
+  node and of this epoch (`group/machine.rs`, `take_entry`; `log_store.rs`,
+  `for_member`). Only an equal epoch counts: a restart on a clock that went
+  back takes no earlier process's entries for its own.
+- **Elsewhere**: a claim that reclaims by a ratio looks for expired leases
+  (`composition/claim/phased.rs`); the cold writer seals the files of hours
+  past (`wf-storage`, `cold/queue/round.rs`, `wall_hour`); value ids are
+  seeded with it (`composition/flow.rs`, `entropy`); and schedules,
+  sign-ins and query indexes, which the histories do not use, read it.
+- **Not the wall clock**: a read is answered once the leader confirmed with
+  a quorum that it still leads (`ReadPolicy::ReadIndex`, `group/reads.rs`),
+  not on a lease of time, and OpenRaft's elections and heartbeats run on
+  Tokio's monotonic clock.
+- A finished Flow is kept for seven days (`retention_ttl_ms`, 604,800,000,
+  in a claim's answer).
+- **Docker gives a container no clock of its own**: a clock set in one
+  (with `CAP_SYS_TIME`) is the host's, and Linux's time namespaces move the
+  monotonic and boot clocks only. libfaketime, preloaded into a process,
+  changes the time it gets from the C library, which the node reads the
+  clock through (Rust's `std` calls `clock_gettime`). Ubuntu 24.04 packages
+  version 0.9.10-2.1 (universe); it can read its offset from a file, again
+  once its cache runs out.
+
+Observed on 20 Dec 2026, in the members' Ubuntu 24.04 image with that
+package, on this Mac:
+
+- **A probe** printed `Instant`'s elapsed time and `SystemTime` each second
+  while its offset went from +0 to +3600 at 3.5 seconds: the wall clock
+  jumped an hour, and the elapsed time went on 3.0, 4.0, 5.0 seconds, with
+  `FAKETIME_DONT_FAKE_MONOTONIC=1` and without it.
+- **One node** (the node code of `5c4ac063`), its clock an hour ahead: its
+  claims gave leases ending an hour and two seconds after the host's clock.
+  Moved from there to two hours behind, its rounds kept the time they had
+  reached and stood still at it: two Flows created and claimed two seconds
+  apart got the same time, and leases ending two seconds after it.
+
+### Decision (step 4)
+
+1. **A fault shifts a member's wall clock**, when members run in containers:
+   the clock its node reads becomes the host's plus an offset. A quarter of
+   the shifts set it on the host's again; the others move it ahead or behind,
+   half each, by 1 to 10 seconds (a lease is two), by 1 to 10 minutes, or by
+   1 to 2 hours, which takes it into another of the hours the cold files are
+   sealed by and stays far short of the seven days a finished Flow is kept.
+   A shift lasts until the member's next one or the end of the faults, which
+   sets every clock on the host's again. It outlives a kill or a wipe, so a
+   member started again takes its epoch from its shifted clock. Of ten
+   faults in containers two are shifts, then two kills, two pauses, a wipe
+   and three cuts; the member is the leader half the time, as for the
+   others. An offset is drawn only for a shift, so a group of processes
+   draws its faults as before.
+2. **How**: the members' image becomes Ubuntu 24.04's, still pinned by
+   digest, with libfaketime 0.9.10-2.1 installed and linked at a fixed path,
+   built on first use (`docker build`, three tries; the tag names the base's
+   digest and the package's version). Each node runs under `env
+   LD_PRELOAD=… FAKETIME_TIMESTAMP_FILE=/clock/offset
+   FAKETIME_CACHE_DURATION=1 FAKETIME_DONT_FAKE_MONOTONIC=1`, after
+   `timeout`, which is not preloaded. `/clock` is a directory of the
+   member's beside its data directory, mounted read-only; the harness writes
+   the new offset beside the file and renames it into place.
+3. **The checker is unchanged**: its rules rest on fences, versions and the
+   test's own monotonic clock, none on a member's clock; a lease's deadline
+   in time stays unchecked (step 1's design review).
+4. **Processes keep the host's clock**: a group of processes runs on both
+   hosts, which would each need libfaketime installed, macOS another port of
+   it; the containers, on Linux, reach every clock a shift moves.
+
+### What the runs found (step 4)
+
+Nothing broke: in every run with shifts no rule broke, and no member
+stopped but by a lost round. The shifts did what the source says they do.
+A member's log shows the clock its node read: in one run m1's went from
+19:15 to 21:14, 17:32 and 20:53 as it was shifted, and back to 19:16 once
+the faults ended. Completes refused for stale leases, 715 to 1,286 a run in
+the day's block, were about as many as on the same seeds without shifts in
+step 3 (972 to 1,461).
+
+### Alternatives (step 4)
+
+- **A clock seam in the node**, an offset it reads from a setting: every
+  kind of member on both hosts, with no library preloaded, but a hook for
+  tests in the binary production runs, where the histories run the binary
+  as built (step 1's design review).
+- **Setting the clock in a container** (`date -s` with `CAP_SYS_TIME`): it
+  sets the host's clock, so every member and the test move at once.
+- **Time namespaces**: Linux's move only the monotonic and boot clocks, and
+  Docker makes none.
+- **A monotonic clock that runs fast or slow** (libfaketime's speed): only a
+  lease read would rest on its rate, and reads take a quorum's word; Raft's
+  safety rests on no timing. Lease reads are held; their step would bring
+  it.
+- **libfaketime for processes on Linux**: a second way to set clocks, which
+  reaches nothing the containers do not.
+- **The offset in the environment, fixed at start**: a node would change its
+  clock only when started again; the file moves a running node's.
+
+### Consequences (step 4)
+
+- The members' image is built once on each machine, from Ubuntu's archive.
+  On a GitHub runner the Linux step of the gate and the daily job build it
+  each run.
+- A member's log shows the time its node read: a shifted member's lines can
+  be hours from its peers'.
+- The containers' runs in the gate and in the daily job include shifts; a
+  run's summary counts them as "clock shifted", and its events give each
+  offset.
+
+### New files (step 4)
+
+- `crates/wf-node/tests/histories/clocks.rs`: the members' clocks: the
+  offsets a shift draws, the image's name and recipe, and each member's
+  clock directory, mount and preload.
+- `clocks_tests.rs`: the offsets drawn, and a shifted leader's leases and
+  role in containers.
+
+### Design review, step 4 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran*: no production code changes. The binary is the
+  one built; only what the C library answers it for the wall clock moves.
+- *What a shift can break*: by reading, nothing safe rests on the wall
+  clock. Fences refuse stale leases, a follower applies what the leader
+  decided, and a process's epoch need only differ from the last. A shift can
+  end leases early (a leader ahead) or late (a leader behind, or one whose
+  rounds stand still after its clock went back), and keep Flows from coming
+  due: availability, which the rules do not judge. The runs check what the
+  reading says.
+- *A shift ahead outlasts itself* on the member that made it: its shards
+  keep the time they reached until the host's clock passes it, two hours at
+  most.
+- *The monotonic clock*: OpenRaft's timers, Tokio's, the reads' waits and the
+  test's own run on it, and libfaketime leaves it alone (the probe above).
+  The second half of the test in containers, a leader that still leads
+  three seconds after its peers' clocks moved two hours apart, shows that
+  elections and heartbeats do not go by the members' wall clocks; it would
+  not tell a monotonic clock that moved, which the probe rules out.
+- *Supply*: the package comes from Ubuntu's signed archive, at a version
+  pinned in the recipe that the release's archive keeps, so a newer one
+  cannot slip in. It runs only in the members' containers, in tests; it is
+  not shipped.
+- *Equal epochs*, a note and not a fault drawn: a member started again on a
+  clock that gives, to the nanosecond, the time its last process started on
+  would take that process's entries for its own and skip them. Clocks that
+  tick do not; a clock that stood still across restarts could. No change
+  here.
+
+### Checked (step 4)
+
+On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
+the containers ran in Docker Desktop's Linux machine, on arm64.
+
+- **Step 3's record, gated.** Run 50659855184 passed on both hosts; pushed
+  to main as `5c4ac063`.
+- **Tests first.** The test of the offsets, against a stub that drew nought,
+  failed (`none of 1 x 1 to 10 s in [0, 0, …]`); with the draw it passed.
+  The test in containers, with the offset's file written and no library
+  preloaded, failed: `a lease of 2000 ms on a clock an hour ahead ends 1998
+  ms after the host's clock, not about 3600000` (5.15 s). With the image and
+  the preload it passed (13.05 s, the image's first build included).
+- **What its second half tells.** With `FAKETIME_DONT_FAKE_MONOTONIC` set
+  to 0, and then left out, the test in containers still passed; the probe
+  above shows why, as the monotonic clock did not move either way. The
+  setting stays, as intent.
+- **The image** built from the pinned digest here, on arm64; for amd64,
+  GitHub's runners', the image's archive has the same version
+  (`apt-cache policy` in it as amd64: 0.9.10-2.1, noble/universe).
+- **The target's tests**: 26 passed and 6 ignored, in 35.4 s, the
+  processes' run of 30 seconds among them; a group of processes draws its
+  faults as before, since an offset is drawn only for a shift.
+- **The script, three times**: its 5 tests passed each time. Its runs of 30
+  seconds: seed 1733583054, 18,605 operations on 3,996 Flows, 9 faults, 2 of
+  them shifts; seed 2002937965, 13,531 on 2,701, 10 faults, 4 of them
+  shifts: m1, leading, to −219 s; m3, leading, to +121 s, then +0, then to
+  −6,545 s and killed, so it started again on a clock an hour and 49
+  minutes behind, as its log shows (19:06, then 17:17); seed 1280317819,
+  8,843 on 1,611, 9 faults, no shift. The last took 67 seconds, exit 0.
+- **The day's block, as the daily job runs the containers** (seeds 104,035
+  to 104,039, 120 seconds each): all five passed, the script's tests in 12
+  minutes 48 seconds: 43,495 operations on 8,630 Flows, 32 faults, 5 of them
+  shifts; 48,181 on 9,655, 40 (10); 46,935 on 9,606, 38 (10); 45,448 on
+  8,384, 38 (9); 49,151 on 10,630, 31 (5). Offsets from −6,200 to +7,150
+  seconds; 3 to 10 stops after a lost round each. The script then failed on
+  a syntax error, since bash read on in its file, which had been edited
+  while it ran; it ran clean after (above).
+
