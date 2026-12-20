@@ -602,8 +602,8 @@ Done by the implementer; no independent review is claimed.
 
 ### Checked (step 3)
 
-On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2.
-The job itself first runs on GitHub once it is on main.
+On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2,
+except the last two entries, on GitHub's runners.
 
 - **Step 2's gate, and ADR-046's.** The first run (50646008287) failed on
   Linux in an upkeep test's race (ADR-046's Checked); with that test fixed,
@@ -640,3 +640,21 @@ The job itself first runs on GitHub once it is on main.
   operations on 7,254 Flows, 34 faults; 40,988 on 6,948, 36; 36,653 on
   6,827, 31; 34,301 on 5,631, 30; 39,787 on 7,250, 30; 5 to 12 stops after a
   lost round each.
+- **Step 3's gate.** Run 50656077551 passed on both hosts, macOS in 17 min
+  19 s and Linux in 18 min 31 s; its containers' step took 95 seconds.
+  Pushed to main as `7b39b3b3`.
+- **The job's first run on GitHub** (50658122315), started by hand on main
+  at `7b39b3b3` at 17:40 UTC on 20 Dec, with no seed, so for each kind the
+  day's block, 104,035 to 104,039, on `ubuntu-24.04`. Both jobs passed, and
+  neither kept an artifact. The processes took 14 min 36 s: a release build
+  of 3 min 23 s, then the runs, 651 s: 104,035, 56,926 operations on 9,195
+  Flows, 39 faults; 104,036, 58,492 on 9,705, 39; 104,037, 52,724 on 8,892,
+  36; 104,038, 56,092 on 9,787, 35; 104,039, 52,467 on 8,938, 34; 2 to 7
+  stops after a lost round each. The same seeds gave fewer than half as many
+  operations on this Mac (above). The containers took 13 min 27 s: a debug
+  build of 40 s, then the cut's test, decision 5's two tests in containers
+  and the runs, 749 s: 38,427 operations on 6,323 Flows, 32 faults (13 cut
+  off); 36,550 on 6,045, 36 (13); 34,829 on 6,023, 31 (11); 30,628 on
+  5,113, 30 (7); 36,287 on 6,461, 30 (13); 7 to 10 stops after a lost round
+  each. In every run of both kinds each wiped member answered reads within
+  1.7 s. The two jobs took 28 minutes of runner time.
