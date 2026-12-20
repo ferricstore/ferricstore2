@@ -1,11 +1,13 @@
 //! A member that lost its data (ADR-042): it takes no entries from a leader
 //! older than a vote another member holds, staged step by step, and on the
-//! seeds a long run found it in.
+//! seeds a long run found it in; and its leader sends it no entries read
+//! for a plan it dropped (ADR-044), on the seeds a long run found that in.
 
 use super::super::TestResult;
 use super::super::checks;
 use super::super::disk::Appends;
 use super::super::world::{Outcome, start, write};
+use super::reads_and_roles::served;
 use super::{faulty, group, replaced, settle, simulate};
 
 /// Seed 1859's history, staged: the leader is cut off and another member
@@ -71,6 +73,34 @@ fn the_seeds_a_long_run_found_it_in_keep_every_write() -> TestResult {
         let history = world.history.join("\n");
         checks::hold(&world).map_err(|broken| format!("seed {seed}: {broken}\n{history}"))?;
         assert!(history.contains("wiped"), "seed {seed}:\n{history}");
+    }
+    Ok(())
+}
+
+/// The seeds a long run found a stale read of the leader's log in (ADR-041,
+/// step 7; ADR-044). A member's log went back once it had lost its data, and
+/// the leader dropped the plan that replicated to it; a stream of that plan,
+/// with entries left to send, read on from a log a purge had cut meanwhile,
+/// and its request skipped entries (seed 1029 of Served: `prev_log_id
+/// (T1-N1.25)` before an entry at index 28), which `OpenRaft` 0.10.1 asserts
+/// never happens.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn the_seeds_a_long_run_found_a_stale_read_of_the_log_in_hold() -> TestResult {
+    for seed in [1449, 1657, 1811, 2165, 2321, 2351, 2722, 2756] {
+        let world = simulate(seed, faulty(seed, Appends::Kept))?;
+        let history = world.history.join("\n");
+        checks::hold(&world)
+            .map_err(|broken| format!("Faults, seed {seed}: {broken}\n{history}"))?;
+    }
+    for seed in [1029, 1335, 2291, 2444, 2971] {
+        let world = simulate(seed, served(seed))?;
+        let history = world.history.join("\n");
+        checks::hold(&world)
+            .map_err(|broken| format!("Served, seed {seed}: {broken}\n{history}"))?;
     }
     Ok(())
 }

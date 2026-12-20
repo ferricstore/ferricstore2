@@ -17,7 +17,10 @@ not fix. ADR-042 fixes it, and step 5 records what that changed here and
 what the next long run found ([Step 5](#step-5-after-the-fix)). ADR-043
 fixes the fault in production code that long run found, and step 6 the
 scenario's role changes and the wipe's condition
-([Step 6](#step-6-role-changes-and-wipes)).
+([Step 6](#step-6-role-changes-and-wipes)). ADR-044 fixes the fault the
+next long run found, in `OpenRaft`, by taking its release 0.10.2, and step
+7 records its seeds and the long runs after it, which pass
+([Step 7](#step-7-openraft-0102)).
 
 ## Context
 
@@ -1362,3 +1365,99 @@ gate.
 - With the fixes: `bash scripts/simulate.sh`, 25 passed and 1 ignored (the
   long run); the long run above; seeded clippy; `bash scripts/check.sh`
   (ADR-043).
+
+## Step 7: OpenRaft 0.10.2
+
+ADR-044 fixes the fault that the long run after step 6 found, which lies
+in `OpenRaft`, by taking its release 0.10.2. This step records its seeds
+and what the long runs after it found, on the same day and under the same
+answer.
+
+### Source observations (step 7)
+
+- **The 13 seeds** of the long run after step 6 broke on `OpenRaft`
+  0.10.1's assertion that a request's entries follow its `prev_log_id`
+  (ADR-044).
+- **0.10.2 moves histories.** Its replication stream checks its plan
+  before every request and reads the log under a lock, so a member's tasks
+  interleave differently on the same seed. Seed 1043, which elected m1 and
+  then m3 in term 4, now elects one member a term (m1 in terms 1 to 3, m3
+  in term 4, m2 after it), and every check still holds on it.
+- **Two members leading one term cannot be staged.** It takes a member
+  that won a pre-vote and a vote to be followed, in the same term, by one
+  winning both before the first one's first entry reaches the member that
+  voted for both. The world sets crashes, wipes and cuts, not the order of
+  deliveries drawn 0.1 to 2 ms apart (`network.rs`).
+- **A role test hung** in step 6's stress run
+  (`replica_roles::a_leader_demoted_under_writes_loses_no_round`): it
+  asserted the demotion's answer between starting a writer and setting the
+  flag that stops it, so a refusal left the writer running and the test
+  waiting for it.
+
+### Decision (step 7)
+
+1. **The 13 seeds are one test**
+   (`the_seeds_a_long_run_found_a_stale_read_of_the_log_in_hold`, ADR-044).
+2. **Seed 1043's test holds seeds that still show what it tests.** Step 5
+   decided that a test whose seed moved becomes a staged one; this one
+   cannot be staged (above). It runs seeds 1063 and 1200, which under 0.10.2
+   elect m1 and then m2, and m1 and then m3, in term 2. Every check must
+   hold on each, and one of them at least must elect two members in one
+   term, so the move of one seed does not fail it. A run of seeds 1000 to
+   1299 found the two; a change that moves both needs another such run.
+3. **The role test checks the demotion's answer without a panic**, so a
+   refusal stops the writer and fails the test with the refusal's text
+   (`replica_roles.rs`, in a commit of its own).
+
+### What the long runs after step 7 found
+
+Seeds 1000 to 2999 of both scenarios, 4,000 runs on 16 threads, 160 s:
+none broke. Seeds 3000 to 5999, 6,000 runs, 233 s: none broke. Long runs
+now pass, which step 4's decision 6 waited for before a daily job.
+
+### New files and types (step 7)
+
+- `scenarios/lost_data.rs`: the seeds' test.
+- `scenarios.rs`: `two_members_may_lead_one_term_and_the_group_keeps_its_writes`
+  on seeds 1063 and 1200.
+- `wf-node`, `tests/queue_node/replica_roles.rs`: the demotion's answer
+  checked without a panic.
+- ADR-044's version change.
+
+### Design review, step 7 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *The seeds' test* failed on 0.10.1 and passes on 0.10.2; it fails again
+  if any of the 13 breaks.
+- *The two-leader test* still fails unless a run elects two members in one
+  term and every check holds on each seed it runs; it accepts either of
+  two such seeds, never neither.
+- *The role test* still fails on a refused demotion, now with the
+  refusal's text instead of a hang.
+
+### Checked (step 7)
+
+On 20 Dec 2026, macOS (Apple M4 Max). Linux results are those of the CI
+gate.
+
+- Step 6 passed the CI gate on both hosts (run 50598126345) before it was
+  pushed to main as `212df258`. Its replica stress run, a concurrent pair
+  with main `7817bc84` (eight copies of each, ten rounds, with the role,
+  hand-over and stop tests this time): main failed three asserts, 230
+  waits and two harness runs; step 6 one assert, 205 waits and one harness
+  run, and one test hung. Main's asserts: a read refused (`Err(Reroute)`,
+  `replica_reads.rs:109` and `replica_roles.rs:99`) and `member 2 did not
+  take the log through 21` (`peer.rs`, the settle test). Step 6's:
+  `answers_votes_within` five seconds (`peer.rs:551`), a vote window of a
+  kind seen before. The test that hung waited 47 minutes on a demotion
+  refused with `ERR the leader did not answer; try again (deadline has
+  elapsed)`, a refusal under load of a kind these role tests met before
+  (`the group's membership is changing` on 20 Dec, `the group's leader
+  changed` on 8 Dec); step 6 did not change how a leader makes a
+  demotion. That copy of step 6 ran two of its ten rounds: nextest ends a
+  copy once one of its tests is killed. No read saw an older state and no
+  acknowledged write was lost.
+- The seeds' test and the long runs: ADR-044.
+- The role test, made to see a refusal, fails in 0.24 s with `the
+  demotion was refused: Unavailable`; the role tests pass (5).

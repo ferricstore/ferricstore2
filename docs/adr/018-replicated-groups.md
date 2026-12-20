@@ -5,6 +5,8 @@ architecture plan the user approved ("Do all of it as you recommended");
 no independent review is claimed. It follows the reviewed library decision
 (`docs/library-decisions.md`: OpenRaft behind `wf-consensus`, no homegrown
 Raft, subject to an adapter and fault-test gate). Phases land one at a time.
+Amended by ADR-044 (20 Dec 2026): groups run OpenRaft 0.10.2, of the same
+line, whose replication sends no entries read for a plan it dropped.
 
 ## Context
 
@@ -45,13 +47,14 @@ one shard's round), so it stays a setting rather than following each
 machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
 (up to 16), and a member to 16 unless `--shards` sets it.
 
-- **Consensus:** OpenRaft 0.10.1 (the released line; MIT or Apache-2.0) in
-  `wf-consensus`, its types private there. Storage adapters: the log store
-  is the group log with each entry's log id (term, index) and vote kept
-  durably, follower suffix truncation and purge before a snapshot (a purge
-  removes the segments before its oldest kept entry, so opening replays
-  from the highest purge: an older purge's mark can outlive the entries
-  after it); the state machine is the group's shards.
+- **Consensus:** OpenRaft 0.10.1 (the released line; MIT or Apache-2.0;
+  0.10.2 since ADR-044) in `wf-consensus`, its types private there.
+  Storage adapters: the log store is the group log with each entry's log
+  id (term, index) and vote kept durably, follower suffix truncation and
+  purge before a snapshot (a purge removes the segments before its oldest
+  kept entry, so opening replays from the highest purge: an older purge's
+  mark can outlive the entries after it); the state machine is the group's
+  shards.
 - **Commit, not sync, releases replies.** The completer waits for the
   entry's commit (a majority holds it durably) instead of the local sync.
   The leader applied its own entries when it decided them, so applying a

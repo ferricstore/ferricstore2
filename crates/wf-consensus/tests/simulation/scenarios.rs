@@ -365,20 +365,33 @@ fn acknowledged_writes_outlive_cuts_crashes_and_a_wiped_member() -> TestResult {
 
 /// `OpenRaft`'s leader id is a term and a member (`leader_id_adv`, its
 /// default, which the group takes): a member may lead a term after another
-/// led it, and the group still keeps every write. Seed 1043 elects m1 and
-/// then m3 in term 4 (a long run found it, ADR-041 step 4).
+/// led it, and the group still keeps every write. Seeds 1063 and 1200 elect
+/// m1 and then another member in term 2. A long run found it in seed 1043
+/// (ADR-041, step 4), whose history `OpenRaft` 0.10.2 moved (ADR-044). It
+/// takes a second member winning a vote of the same term before the first
+/// one's entries reach anyone, an order of deliveries the world cannot
+/// stage, so the test holds seeds that show it: every check holds on each,
+/// and one of them at least elects two members in one term.
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
     ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
 )]
 fn two_members_may_lead_one_term_and_the_group_keeps_its_writes() -> TestResult {
-    let world = simulate(1043, faulty(1043, Appends::Kept))?;
-    let history = world.history.join("\n");
-    checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
+    let mut elected = Vec::new();
+    for (seed, first, second) in [(1063, "m1", "m2"), (1200, "m1", "m3")] {
+        let world = simulate(seed, faulty(seed, Appends::Kept))?;
+        let history = world.history.join("\n");
+        checks::hold(&world).map_err(|broken| format!("seed {seed}: {broken}\n{history}"))?;
+        let both = [first, second].iter().all(|member| {
+            let led = format!("{member} leads term 2");
+            world.history.iter().any(|line| line.ends_with(&led))
+        });
+        elected.push((seed, both));
+    }
     assert!(
-        history.contains("m1 leads term 4") && history.contains("m3 leads term 4"),
-        "{history}"
+        elected.iter().any(|(_, both)| *both),
+        "no seed elected two members in term 2: {elected:?}"
     );
     Ok(())
 }

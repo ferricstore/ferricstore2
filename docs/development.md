@@ -133,8 +133,8 @@ time on each of the host's CPUs (`WF_SIMULATION_THREADS` sets how many); 2,000
 seeds take about three minutes on 16 cores. A run that breaks prints its seed,
 what broke, whether a second run of the seed ran the same history, and the
 command that runs that seed alone, which prints the history of each of its
-runs. No job runs long runs yet: they still break on seeds with wiped disks,
-on an assertion of `OpenRaft`'s (ADR-041, step 6).
+runs. No job runs long runs yet; since `OpenRaft` 0.10.2 they pass (ADR-041,
+step 7).
 
 ```bash
 bash scripts/simulate-seeds.sh 1000..3000
