@@ -1,6 +1,7 @@
 //! A member's watcher (ADR-018): it demotes the machine once the member
 //! stops leading, and logs each leader and term the member learns of
-//! (ADR-031).
+//! (ADR-031). And why the member's Raft core stopped by itself, once it did
+//! (ADR-046).
 
 use std::sync::Arc;
 
@@ -11,6 +12,21 @@ use wf_ports::consensus::log::ReplicatedMachine;
 
 use super::super::Config;
 use super::super::roles::{self, Role};
+use super::super::transport::Transport;
+use super::Member;
+
+impl<T: Transport> Member<T> {
+    /// Why this member's Raft core stopped by itself, once it did: `OpenRaft`
+    /// stops it on a fatal error, a storage failure or a snapshot it failed
+    /// to build (ADR-046), and the member then takes no part in its group.
+    /// `None` while it runs.
+    #[must_use]
+    pub fn failed(&self) -> Option<String> {
+        let metrics = self.raft.metrics();
+        let seen = metrics.borrow_watched();
+        seen.running_state.as_ref().err().map(ToString::to_string)
+    }
+}
 
 /// Demotes the machine on every change of what this member knows while it
 /// does not lead, or leads without voting (the machine's demote does

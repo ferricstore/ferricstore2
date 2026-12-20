@@ -7,6 +7,8 @@ no independent review is claimed. It follows the reviewed library decision
 Raft, subject to an adapter and fault-test gate). Phases land one at a time.
 Amended by ADR-044 (20 Dec 2026): groups run OpenRaft 0.10.2, of the same
 line, whose replication sends no entries read for a plan it dropped.
+Amended by ADR-046 (20 Dec 2026): a node whose Raft core stopped by itself
+stops too, with status 1.
 
 ## Context
 

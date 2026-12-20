@@ -14,6 +14,7 @@ use super::snapshots::due;
 use super::{ELECTION_TIMEOUT, Member, MemberConfig, raft_config, watch};
 
 mod stalls;
+mod stopped;
 
 /// A member takes its next snapshot once it applied `every` entries past
 /// its newest, not before.

@@ -16,6 +16,7 @@ use wf_test_support::ports::loopback;
 use super::{TestResult, call, claim_request, completion, directory, flow as new_flow};
 
 mod lost;
+mod stopped;
 
 pub(super) const MEMBERS: [u64; 3] = [1, 2, 3];
 

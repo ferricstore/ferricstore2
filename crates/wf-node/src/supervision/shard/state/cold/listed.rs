@@ -19,6 +19,22 @@ use super::{HOUR_MS, Stub};
 /// A stub handed to an in-flight capture before its snapshot is written.
 type PendingStub = (Key, u64, Location);
 
+/// Whether a shard leads, as its stubs see it (ADR-022, ADR-046). Its
+/// member adopts its copy of a follower's snapshot while it leads, which
+/// names none of the shard's parts, so its store may no longer keep them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Lead {
+    /// It follows, and has not led since its last export.
+    #[default]
+    Follows,
+    /// It leads: it prunes `gone` as stubs expire, as it exports nothing to
+    /// drain it, and each export it makes writes every finished Flow.
+    Leads,
+    /// It follows again and has not exported since it led: its next export
+    /// writes every finished Flow.
+    Led,
+}
+
 /// One shard's stubs between snapshots.
 #[derive(Default)]
 pub(in super::super) struct Listed {
@@ -42,9 +58,8 @@ pub(in super::super) struct Listed {
     /// last pruning left, and never less than [`GONE_FLOOR`] (0 until the
     /// first pruning).
     pub(super) gone_limit: usize,
-    /// Whether the shard leads (ADR-022): only a leader prunes `gone` as
-    /// stubs expire, as it exports nothing to drain it.
-    pub(super) leading: bool,
+    /// Whether the shard leads, or led since its last export.
+    pub(super) lead: Lead,
     /// One past the highest removal of a stub that left and was dropped from
     /// `gone` by an export or by a leader's expiry (ADR-022; a capture drops
     /// by file, ADR-021). A part may still hold such a stub, and a restore
@@ -160,19 +175,24 @@ impl ShardState {
     }
 
     /// The shard leads (ADR-022): it counts no new stubs, and the first
-    /// capture after it follows again looks for every stub not listed.
+    /// capture after it follows again looks for every stub not listed. Its
+    /// exports while it leads, and its first once it follows, write every
+    /// finished Flow again (ADR-046).
     pub(crate) fn lead(&mut self) {
         let listed = &mut self.cold.listed;
         if listed.listing {
             listed.fresh = Vec::new();
             listed.lost = true;
-            listed.leading = true;
+            listed.lead = Lead::Leads;
         }
     }
 
     /// The shard follows again: its exports drain what left.
     pub(crate) fn follow(&mut self) {
-        self.cold.listed.leading = false;
+        let listed = &mut self.cold.listed;
+        if listed.lead == Lead::Leads {
+            listed.lead = Lead::Led;
+        }
     }
 
     /// The stubs made since the last capture, or every stub not listed yet
@@ -206,7 +226,7 @@ impl ShardState {
     /// export, see `pruned_below`).
     pub(in super::super) fn prune_gone(&mut self, now: u64) {
         let listed = &self.cold.listed;
-        if !listed.leading || listed.gone.len() < listed.gone_limit.max(GONE_FLOOR) {
+        if listed.lead != Lead::Leads || listed.gone.len() < listed.gone_limit.max(GONE_FLOOR) {
             return;
         }
         let low = self

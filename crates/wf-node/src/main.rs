@@ -6,9 +6,10 @@
 //! it; `wf_node::settings` lists them (ADR-019).
 //!
 //! A replicated member exits with status 75 once a lost round stops it, for
-//! its supervisor to restart it (ADR-018). Once listening it prints `READY
-//! port=<port> shards=<n>`, then ` tls_port=<port>` when it serves TLS and
-//! ` http_port=<port>` when it serves HTTP. Its log goes to standard error
+//! its supervisor to restart it (ADR-018), and with status 1 once its
+//! group's Raft core stopped by itself (ADR-046). Once listening it prints
+//! `READY port=<port> shards=<n>`, then ` tls_port=<port>` when it serves TLS
+//! and ` http_port=<port>` when it serves HTTP. Its log goes to standard error
 //! (ADR-031). Started with `--stop-with-stdin true`, as an application
 //! starts it as its child, it stops once its standard input closes. Sent
 //! `SIGTERM` or `SIGINT`, it stops taking connections, tells its clients
@@ -167,14 +168,18 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
         lifeline::watch_stdin(&requests);
     }
     lifeline::watch_signals(&requests)?;
-    let lost = || {
-        node.poisoned().then(|| {
-            node.lost()
-                .unwrap_or_else(|| "no reason was kept".to_owned())
-        })
+    let itself = || {
+        if node.poisoned() {
+            let reason = node.lost();
+            return Some(Stop::Lost(
+                reason.unwrap_or_else(|| "no reason was kept".to_owned()),
+            ));
+        }
+        node.failed().map(Stop::Failed)
     };
-    match lifeline::stopped(lost, requests).await {
+    match lifeline::stopped(itself, requests).await {
         Stop::Lost(reason) => Err(format!("{LOST} ({reason}); restart the node")),
+        Stop::Failed(reason) => Err(format!("{FAILED} ({reason}); restart the node")),
         Stop::InputClosed => Ok(()),
         Stop::Signaled(_) => {
             serving.store(false, Ordering::Release);
@@ -246,6 +251,11 @@ const POISONED: u8 = 75;
 /// The start of the failure of a node a lost round stopped; the reason and
 /// what to do follow.
 const LOST: &str = "a replicated round was lost";
+
+/// The start of the failure of a node whose group's Raft core stopped by
+/// itself (ADR-046), which exits with status 1: unlike a lost round's stop,
+/// a fault to look into, though starting the node again recovers it.
+const FAILED: &str = "the group's consensus core stopped";
 
 /// Answers `--version` and `--help`, or runs the node as told.
 fn start(arguments: &[String]) -> Result<(), String> {

@@ -22,14 +22,14 @@ mod suite {
     use super::super::{export, install};
     use crate::composition::{QueueNode, QueueNodeConfig};
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> TestResult<Self> {
+        pub(super) fn new(tag: &str) -> TestResult<Self> {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
@@ -59,7 +59,11 @@ mod suite {
         Ok(rx.recv_timeout(Duration::from_secs(20))?)
     }
 
-    fn get_flow(node: &QueueNode, id: &str, partition: Option<&[u8]>) -> TestResult<Term> {
+    pub(super) fn get_flow(
+        node: &QueueNode,
+        id: &str,
+        partition: Option<&[u8]>,
+    ) -> TestResult<Term> {
         let mut fields = vec![
             (b"id".to_vec(), Term::text(id)),
             (b"full".to_vec(), Term::Bool(true)),
@@ -71,7 +75,7 @@ mod suite {
         Ok(call(|reply| node.execute(command, reply))??)
     }
 
-    fn finish_flows(
+    pub(super) fn finish_flows(
         node: &QueueNode,
         prefix: &str,
         partition: Option<&[u8]>,
@@ -195,7 +199,7 @@ mod suite {
         Ok(count)
     }
 
-    fn part_count(dir: &std::path::Path) -> TestResult<usize> {
+    pub(super) fn part_count(dir: &std::path::Path) -> TestResult<usize> {
         let Ok(entries) = std::fs::read_dir(dir.join("parts")) else {
             return Ok(0);
         };
@@ -368,3 +372,5 @@ mod suite {
         Ok(())
     }
 }
+
+mod led;

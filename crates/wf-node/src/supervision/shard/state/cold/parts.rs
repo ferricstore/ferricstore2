@@ -11,7 +11,7 @@ use wf_storage::cold::Location;
 use super::super::super::image;
 use super::super::{Key, ShardState};
 use super::HOUR_MS;
-use super::listed::stub_mut;
+use super::listed::{Lead, stub_mut};
 
 /// One finished Flow stub scheduled for snapshot export, carrying its removal
 /// deadline and cold file location so parts are grouped and read in ascending
@@ -31,10 +31,21 @@ impl ShardState {
     /// Takes the finished Flows made since the last export (now listed),
     /// sorted per removal hour by `(file, offset, length)` for sequential
     /// gap-bridged reads, and drops the parts and gone Flows the earliest
-    /// scheduled removal passed. When that removal lies below one already
-    /// dropped from `gone`, it forgets the parts first
-    /// ([`Self::forget_parts`]).
+    /// scheduled removal passed. When the shard led since its last export
+    /// following, or when that removal lies below one already dropped from
+    /// `gone`, it forgets the parts first ([`Self::forget_parts`]).
     pub(in super::super) fn export_stubs(&mut self) -> Option<Exporting> {
+        // Its member may have adopted a follower's snapshot while it led
+        // (ADR-046), and may still while it leads: what an export writes then
+        // is written again once it follows.
+        match self.cold.listed.lead {
+            Lead::Follows => {}
+            Lead::Leads => self.forget_parts(),
+            Lead::Led => {
+                self.forget_parts();
+                self.cold.listed.lead = Lead::Follows;
+            }
+        }
         let low = if let Some(((removal, _), _)) = self.expiries.first_key_value() {
             let low = *removal;
             if low < self.cold.listed.pruned_below {

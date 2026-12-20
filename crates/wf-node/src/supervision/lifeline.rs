@@ -20,6 +20,9 @@ use tokio::sync::Notify;
 pub enum Stop {
     /// A lost round stopped it (fail-stop, ADR-018), for this reason.
     Lost(String),
+    /// Its group's Raft core stopped by itself, for this reason (ADR-046):
+    /// it takes no more part in its group.
+    Failed(String),
     /// Its standard input closed, as it was told to stop then.
     InputClosed,
     /// It was sent this signal: `SIGTERM` or `SIGINT`.
@@ -99,14 +102,14 @@ async fn keep(mut signals: Signal, name: &'static str, requests: Arc<Requests>) 
     }
 }
 
-/// Waits for the node to stop: `lost` says why once a lost round stopped
-/// it, checked every 200 ms as nothing wakes the wait for it; `requests`
-/// once a signal came or standard input closed, which ends the wait at
-/// once.
-pub async fn stopped(lost: impl Fn() -> Option<String>, requests: Arc<Requests>) -> Stop {
+/// Waits for the node to stop: `itself` says why once it stopped by itself
+/// (a lost round, a Raft core that stopped), checked every 200 ms as nothing
+/// wakes the wait for it; `requests` once a signal came or standard input
+/// closed, which ends the wait at once.
+pub async fn stopped(itself: impl Fn() -> Option<Stop>, requests: Arc<Requests>) -> Stop {
     loop {
-        if let Some(reason) = lost() {
-            return Stop::Lost(reason);
+        if let Some(stop) = itself() {
+            return stop;
         }
         if requests.input_closed.load(Ordering::Acquire) {
             return Stop::InputClosed;
@@ -114,12 +117,12 @@ pub async fn stopped(lost: impl Fn() -> Option<String>, requests: Arc<Requests>)
         if let Some(name) = requests.signal.get() {
             return Stop::Signaled(name);
         }
-        let _woken = tokio::time::timeout(LOST_CHECK, requests.wake.notified()).await;
+        let _woken = tokio::time::timeout(ITSELF_CHECK, requests.wake.notified()).await;
     }
 }
 
-/// How often the wait for a stop checks for a lost round.
-const LOST_CHECK: Duration = Duration::from_millis(200);
+/// How often the wait for a stop checks whether the node stopped by itself.
+const ITSELF_CHECK: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 mod tests;

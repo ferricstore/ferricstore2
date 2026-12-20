@@ -205,23 +205,41 @@ impl Group {
         Ok(())
     }
 
+    /// The member's status once it stopped by itself, which it then keeps
+    /// until it is started again.
+    pub(crate) fn exited(&mut self, index: usize) -> TestResult<Option<ExitStatus>> {
+        let (_, member) = self.parts(index)?;
+        let exited = match &mut member.child {
+            Some(child) => child.try_wait()?,
+            None => None,
+        };
+        if exited.is_some() {
+            member.child = None;
+            member.paused = false;
+        }
+        Ok(exited)
+    }
+
     /// Starts again each member that stopped by itself: its id and status.
     pub(crate) fn restart_stopped(&mut self) -> TestResult<Vec<(usize, ExitStatus)>> {
         let mut stopped = Vec::new();
         for index in 0..MEMBERS {
-            let (_, member) = self.parts(index)?;
-            let exited = match &mut member.child {
-                Some(child) => child.try_wait()?,
-                None => None,
-            };
-            if let Some(status) = exited {
-                member.child = None;
-                member.paused = false;
+            if let Some(status) = self.exited(index)? {
+                let (_, member) = self.parts(index)?;
                 stopped.push((member.id, status));
                 self.restart(index)?;
             }
         }
         Ok(stopped)
+    }
+
+    /// The member's data directory and the log its node's output goes to.
+    pub(crate) fn files(&self, index: usize) -> TestResult<(&Path, &Path)> {
+        let member = self
+            .members
+            .get(index)
+            .ok_or_else(|| format!("no member {index}"))?;
+        Ok((&member.dir, &member.log))
     }
 
     /// Joins every cut-off member, resumes every paused one and starts

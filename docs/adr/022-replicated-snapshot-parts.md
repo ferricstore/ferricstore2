@@ -2,7 +2,11 @@
 
 Status: accepted (2026-11-29). Solo decision after the user agreed to take
 replicated members' snapshots next ("yea why not", after ADR-021); no
-independent review is claimed.
+independent review is claimed. Amended by ADR-046 (20 Dec 2026): a shard
+writes every finished Flow again while it leads and at its first export
+once it follows, as its member may have adopted a follower's snapshot,
+which names none of its parts; a capture that fails all the same stops the
+member's node.
 
 ## Context
 

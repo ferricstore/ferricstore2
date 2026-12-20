@@ -28,6 +28,7 @@ mod group;
 mod history;
 mod processes;
 mod run;
+mod stops_tests;
 mod workload;
 
 use group::Kind;

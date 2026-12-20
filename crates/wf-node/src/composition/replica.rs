@@ -240,11 +240,13 @@ impl QueueNode {
     }
 
     /// Whether the node is ready for clients (ADR-019): not stopped by a
-    /// lost round, and, in a group, knowing its leader (a follower then
-    /// reroutes clients there).
+    /// lost round, and, in a group, with its Raft core running (ADR-046)
+    /// and knowing its leader (a follower then reroutes clients there).
     #[must_use]
     pub fn ready(&self) -> bool {
-        !self.poisoned() && (self.group.is_none() || self.leader().is_some())
+        !self.poisoned()
+            && self.failed().is_none()
+            && (self.group.is_none() || self.leader().is_some())
     }
 
     /// Whether a lost round stopped this node: it serves nothing more and
@@ -262,5 +264,13 @@ impl QueueNode {
         self.group
             .as_ref()
             .and_then(|group| group.lost.get().cloned())
+    }
+
+    /// Why this node's member stopped taking part in its group, once its
+    /// Raft core stopped by itself (ADR-046): the node must be started
+    /// again. `None` for a node that is not replicated or whose core runs.
+    #[must_use]
+    pub fn failed(&self) -> Option<String> {
+        self.group.as_ref()?.member.as_ref()?.failed()
     }
 }

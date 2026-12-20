@@ -459,3 +459,6 @@ Linux results are those of the CI gate.
 - **The script, end to end**, before ADR-046: the cut's test passed, and
   the run (seed 1992019667) failed: "m3 did not answer its last reads
   within 120s" (ADR-046).
+- **After ADR-046**, the script passed end to end, and so did that seed's
+  run of 30 seconds and three runs of 120 seconds from it (ADR-046's
+  Checked).

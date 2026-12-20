@@ -11,7 +11,11 @@ mod suite {
 
     /// `count` listed stubs `<prefix>-nnnn` removed at `first`, `first + 1`,
     /// and so on, as the keys of their Flows.
-    fn list(state: &mut ShardState, prefix: &str, (count, first): (u64, u64)) -> Vec<Parts> {
+    pub(super) fn list(
+        state: &mut ShardState,
+        prefix: &str,
+        (count, first): (u64, u64),
+    ) -> Vec<Parts> {
         let mut keys = Vec::new();
         for n in 0..count {
             let mut image = stub_image(1, n.saturating_mul(100));
@@ -26,7 +30,7 @@ mod suite {
     /// Takes the Flows out of their slots to change them, as a rewind or a
     /// replacement does: their images are not on disk, so nothing loads, and
     /// the stubs are forgotten all the same.
-    fn forget(state: &mut ShardState, keys: &[Parts]) {
+    pub(super) fn forget(state: &mut ShardState, keys: &[Parts]) {
         for (partition, id) in keys {
             let key = flow_key(partition.clone(), id.clone());
             assert!(state.take_slot_with_id(&key).is_none());
@@ -212,115 +216,6 @@ mod suite {
         Ok(())
     }
 
-    /// A leader that pruned, the stubs it exported before held by part 7 (hour
-    /// 0), and one more stub scheduled at `behind` after.
-    fn pruned_after_export(behind: u64) -> Result<ShardState, Box<dyn std::error::Error>> {
-        let mut state = shard()?;
-        state.list_stubs();
-        let early = list(&mut state, "early", (300, 1_000_000));
-        state.exported_part(0, Some(7), &[]);
-        forget(&mut state, &early);
-        list(&mut state, "later", (1, 5_000_000));
-        list(&mut state, "due", (1, 200));
-        state.lead();
-        assert!(state.sweep(2_000_000, 10).is_some());
-        assert_eq!(state.gone_count(), 0, "the stubs that left are pruned");
-        list(&mut state, "behind", (1, behind));
-        Ok(state)
-    }
-
-    /// A Flow scheduled behind what an expiry pruned (a clock that went
-    /// back, a client's time) may leave a stub that left unnamed though a
-    /// part still holds it: the next export writes every finished Flow
-    /// again, and names no part written before.
-    #[test]
-    fn an_export_below_what_an_expiry_pruned_writes_every_finished_flow_again()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = pruned_after_export(1_000_102)?;
-        let (_, named, hours) = state.export_stubs().ok_or("an export")?;
-        assert!(named.is_empty(), "part 7 holds the stubs that were pruned");
-        let written: usize = hours.iter().map(|(_, stubs)| stubs.len()).sum();
-        assert_eq!(written, 2, "the two finished Flows are written again");
-        Ok(())
-    }
-
-    /// An export above what an expiry pruned names the parts it did before.
-    #[test]
-    fn an_export_above_what_an_expiry_pruned_names_its_parts_again()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = pruned_after_export(3_000_000)?;
-        let (_, named, hours) = state.export_stubs().ok_or("an export")?;
-        assert_eq!(named, vec![7]);
-        assert!(
-            hours.is_empty(),
-            "both finished Flows are in parts or listed"
-        );
-        Ok(())
-    }
-
-    /// An export prunes by the earliest scheduled removal too: a Flow
-    /// scheduled below it later leaves the stubs it pruned unnamed though a
-    /// part holds them, on a follower as well as a leader.
-    #[test]
-    fn an_export_below_what_an_earlier_export_pruned_writes_every_finished_flow_again()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = shard()?;
-        state.list_stubs();
-        let early = list(&mut state, "early", (3, 4_000_000));
-        // Hour 1 holds them, in part 7.
-        state.exported_part(1, Some(7), &[]);
-        forget(&mut state, &early);
-        list(&mut state, "later", (1, 6_000_000));
-        let (_, named, _) = state.export_stubs().ok_or("an export")?;
-        assert_eq!(named, vec![7], "the part is named, its stubs pruned");
-        list(&mut state, "behind", (1, 3_999_000));
-        let (_, named, hours) = state.export_stubs().ok_or("an export")?;
-        assert!(named.is_empty(), "part 7 holds the stubs that were pruned");
-        let written: usize = hours.iter().map(|(_, stubs)| stubs.len()).sum();
-        assert_eq!(written, 2, "the two finished Flows are written again");
-        Ok(())
-    }
-
-    /// The fallback is exact: an export at the first removal after the
-    /// highest one pruned names its parts, one at it does not.
-    #[test]
-    fn the_fallback_fires_at_the_highest_removal_pruned_and_not_after()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // The stubs pruned left with removals 200 and 1_000_000..=1_000_299.
-        let mut after = pruned_after_export(1_000_300)?;
-        let (_, named, _) = after.export_stubs().ok_or("an export")?;
-        assert_eq!(named, vec![7], "nothing pruned is at or after 1_000_300");
-        let mut at = pruned_after_export(1_000_299)?;
-        let (_, named, _) = at.export_stubs().ok_or("an export")?;
-        assert!(named.is_empty(), "a stub pruned has removal 1_000_299");
-        Ok(())
-    }
-
-    /// An export on a shard that does not lead any more (production exports
-    /// only there) still rewrites.
-    #[test]
-    fn an_export_on_a_shard_that_stopped_leading_still_rewrites()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = pruned_after_export(1_000_102)?;
-        state.go_quiet();
-        let (_, named, _) = state.export_stubs().ok_or("an export")?;
-        assert_eq!(named, Vec::<u64>::new());
-        Ok(())
-    }
-
-    /// The rewrite happens once: what it wrote is named by the next export.
-    #[test]
-    fn the_export_after_a_rewrite_names_the_parts_the_rewrite_wrote()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = pruned_after_export(1_000_102)?;
-        let (_, named, _) = state.export_stubs().ok_or("an export")?;
-        assert_eq!(named, Vec::<u64>::new());
-        state.exported_part(0, Some(8), &[]);
-        let (_, named, _) = state.export_stubs().ok_or("an export")?;
-        assert_eq!(named, vec![8]);
-        Ok(())
-    }
-
     /// A stub handed to a failed capture that expires before the next capture
     /// must not leave a phantom entry in `gone`.
     #[test]
@@ -380,3 +275,5 @@ mod suite {
         Ok(())
     }
 }
+
+mod fallback;
