@@ -307,3 +307,155 @@ as ADR-041 did with its steps.
   none failed, and 24 ignored (its long run among them); Verus verified
   22. The wait changed only this target, whose tests, clippy and rustfmt
   pass with it.
+
+## Step 2: members in containers, cut off from their peers
+
+Decided on 20 Dec 2026, under the same answer; solo, no independent review
+claimed.
+
+### Source observations (step 2)
+
+From Docker Desktop 29.7.2 (aarch64, 16 CPUs, 32 GB), checked by hand
+before the code:
+
+- `docker start --attach --interactive` returns the container's exit
+  status (75 for 75), after a restart too. Closing that client's standard
+  input closes the container's, which stops a node run with
+  `--stop-with-stdin`; killing the client with `SIGKILL` does not stop the
+  container (it still ran 12 seconds later).
+- A container on two networks, one of them `--internal`, that leaves the
+  internal one reaches no member on it, and no member reaches it: a
+  connection either way hangs until its timeout (`/dev/tcp` under
+  `timeout`: status 124), while the host still reaches the container
+  through the port it publishes on the other network. Joining the internal
+  network again with `--ip` gives it its address back, and both ways
+  connect again.
+- A stopped container's published port refuses connections (refused, in
+  the model's terms); a paused one's takes them and answers nothing
+  (unknown). `docker kill` and `docker rm --force` work on a paused
+  container.
+- The node's Linux build needs only `libgcc_s`, `libm` and `libc`, all in
+  Ubuntu 24.04's base image, whose C library (2.39) is the one CI's Linux
+  host builds against. Built in a `rust:1.99.0-slim-bookworm` container it
+  runs there (`ferricstore2 0.2.8`).
+- No member's address may change: `--cluster-nodes` names each by address,
+  and the group's id hashes that list (`group/wire/recipient.rs`, above).
+  Hence an address of its own per member, fixed for the run.
+
+### Decision (step 2)
+
+1. **Members can run in containers.** `Group` drives a `Runtime`:
+   `Processes`, step 1's child processes (`processes.rs`), or `Containers`
+   (`containers.rs`). Each container runs the host's node binary,
+   bind-mounted read-only, in Ubuntu 24.04 pinned by digest, as the host's
+   user, with its data directory mounted from the host and 1 GB of memory,
+   swap included. It is on two networks: its peers' network, internal, on
+   which it has the address the members' list names (`10.x.y.11` to `.13`,
+   in a /24 between `10.200` and `10.249` that no other network holds), and
+   its clients' network, on which its HTTP port is published on a loopback
+   port of the host. The test attaches to it (`docker start --attach
+   --interactive`), so the client ends with the node's exit status and the
+   node stops once the test process ends. A node also stops by itself at
+   the latest ten minutes after the run's faults end (`timeout`), the
+   group's containers and networks go when it is dropped, and the next
+   group removes those of a test process that no longer runs (a label
+   names the process).
+2. **A new fault: cut off.** In containers, a fault may cut a member (the
+   leader half of the time) off from its peers for up to five seconds: it
+   leaves its peers' network and joins it again with its address. Its
+   clients still reach it. Faults are drawn as before, with cuts added:
+   two in eight kill, two pause, one wipes, three cut off; child processes
+   draw as in step 1 (they cannot be cut off: one loopback carries every
+   connection).
+3. **A test that the cut holds** (ignored, run with the others in
+   containers): a member cut off reaches no peer and none reaches it while
+   its clients still do, another member leads, and joined again every pair
+   connects again.
+4. **Where it runs.** Containers need Docker, which CI has on Linux only:
+   the Linux job runs `scripts/histories-containers.sh` after its checks
+   (the cut's test and one run of 30 seconds). On macOS the script builds
+   the node for Linux in a container (12 GB of memory at most; a cache
+   volume keeps the build) unless `WF_HISTORY_NODE_BIN` names one.
+5. **A run kept on request**: with `WF_HISTORY_KEEP=1` a run that passed
+   keeps its directory, history included, as a failed one always does.
+
+### What the runs found
+
+A run's member stopped for good with its process running: its Raft core
+stopped on a snapshot that named a part its store had deleted while it led,
+and nothing stopped the node. ADR-046 fixes both. A run now fails at once
+on such a member (status 1) rather than after two minutes of reads.
+
+### New files and types (step 2)
+
+- `crates/wf-node/tests/histories/group.rs`: `Member`, `Runtime`, `Kind`
+  (processes or containers), `Group` over a runtime.
+- `processes.rs`: `Processes`, step 1's runtime, moved out of `group.rs`.
+- `containers.rs`: `Containers`, the containers runtime, its networks and
+  their cleanup; `containers_tests.rs`, its tests.
+- `faults.rs`: the cut; `Notes` counts each kind of fault.
+- `scripts/histories-containers.sh`; a step of `.github/workflows/check.yml`.
+
+### Alternatives (step 2)
+
+- **A firewall in each container** (`iptables`): needs `NET_ADMIN` and a
+  firewall in the image, and rules per peer; leaving a network cuts every
+  peer at once, with nothing in the image.
+- **Members by container name** through Docker's DNS: a name that does not
+  resolve refuses a connection at once, where a cut network makes it hang,
+  and the members' list would name what the test does not control.
+- **Containers on macOS in CI**: GitHub's macOS runners have no Docker.
+- **A probe at every cut**: two seconds a pair at every fault; the cut's
+  test checks the mechanism once instead.
+- **A registry mirror**: Docker Hub serves the pinned image; the pull tries
+  three times. Its limits for GitHub's runners were not confirmed.
+
+### Design review, step 2 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *Cleanup*: a group's containers and networks carry the test process's id
+  and go when the group is dropped; the next group removes those of
+  processes that no longer run; a node stops by itself in the end.
+- *Resources*: three containers of 1 GB, the build container 12 GB at most
+  (the machine's rule for containers).
+- *What a cut tests*: a member that leads on without its quorum, and
+  rounds in flight across the cut; one that heals hands leadership on or
+  takes it back (ADR-018's lost rounds, which the history notes).
+- *What it does not*: one-way cuts and cuts between two members while a
+  third reaches both; a later step.
+
+### Checked (step 2)
+
+On 20 Dec 2026. macOS: Apple M4 Max, Rust 1.99.0, Docker Desktop 29.7.2.
+Linux results are those of the CI gate.
+
+- **Step 1's gate**: run 50631576093 at `79fb2f18` passed on both hosts;
+  the histories target took 34.5 seconds on macOS and 40.4 on Linux.
+- **Tests first.** The test of which containers and networks are a dead
+  process's failed against a stub that named none (`[]` for `["c1",
+  "c4"]`); then passed. The cut's test, with a cut and a join that did
+  nothing, failed: "m1 and m2 reached each other across the cut" (1.28 s);
+  with them, it passes (10.32 s).
+- **The harness's first runs** (debug build, in containers). A run of 30
+  seconds passed (seed 1118326681): 11,080 operations on 1,977 Flows, 8
+  faults (1 killed, 3 paused, 2 wiped, 2 cut off), 1 member stopped by a
+  lost round. The first runs of 120 seconds failed: "m3 did not stop
+  within 30s of its kill". `docker start --attach` returns before the
+  container runs, and a kill sent then finds nothing to stop, after which
+  the container runs. A container is now started only once Docker says it
+  runs (or its client ended). The same three seeds then passed, in 415
+  seconds in all, none broken: 1346373632, 36,341 operations on 6,244
+  Flows, 31 faults (7 killed, 4 paused, 5 wiped, 15 cut off, 13 of them
+  the leader), 10 members stopped by a lost round; 1346373633, 38,016 on
+  7,454, 29 faults (5, 8, 4 and 12; 7 leaders cut off), 11 stopped;
+  1346373634, 39,334 on 6,545, 31 faults (5, 6, 6 and 14; 9 leaders cut
+  off), 6 stopped. Reads sent to a leader cut off mostly came back "ERR
+  flow store unavailable" (unknown), and leaders cut off stopped with
+  status 75 once the cut healed.
+- **Step 1's runs after the move to `processes.rs`**: the target's tests
+  passed (22, 3 ignored); a run of 30 seconds (seed 1848322744): 7,739
+  operations on 1,058 Flows, 10 faults (6 killed, 1 paused, 3 wiped).
+- **The script, end to end**, before ADR-046: the cut's test passed, and
+  the run (seed 1992019667) failed: "m3 did not answer its last reads
+  within 120s" (ADR-046).

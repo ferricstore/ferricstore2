@@ -163,6 +163,20 @@ bash scripts/histories.sh
 WF_HISTORY_SECONDS=600 WF_HISTORY_RUNS=5 bash scripts/histories.sh
 ```
 
+With Docker, the members can run in containers, where a fault can also cut a
+member off from its peers while its clients still reach it (ADR-045, step 2).
+The script first checks that a cut holds both ways, then runs histories of 30
+seconds (`WF_HISTORY_SECONDS` and `WF_HISTORY_RUNS` as above). On Linux it
+uses the node cargo builds; elsewhere it first builds a Linux one into
+`target/linux/`, in a container capped at 12 GB. CI runs it on Linux after
+`scripts/check.sh`; GitHub's macOS runners have no Docker. `WF_HISTORY_KEEP=1`
+keeps a run's directory and `history.txt` even when it passed.
+
+```bash
+bash scripts/histories-containers.sh
+WF_HISTORY_SECONDS=300 WF_HISTORY_RUNS=3 bash scripts/histories-containers.sh
+```
+
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
 workflow parity. Architecture checks enforce 400 physical lines per production

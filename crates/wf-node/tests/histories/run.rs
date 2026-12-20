@@ -3,8 +3,9 @@
 //! checked. A run fails on a broken rule, on a done answer the model cannot
 //! read, on a member that stopped other than by a lost round, on fewer
 //! than ten completes done, and on last reads unanswered within two
-//! minutes. A failed run keeps its directory: each member's log and
-//! `history.txt`, one operation a line.
+//! minutes. A failed run keeps its directory, as every run does with
+//! `WF_HISTORY_KEEP` set: each member's log and `history.txt`, one
+//! operation a line.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,7 +20,7 @@ use crate::checker::{self, Broken};
 use crate::client;
 use crate::commands;
 use crate::faults::{self, Notes};
-use crate::group::Group;
+use crate::group::{Group, Kind};
 use crate::history::{Act, History, Op, Outcome, Seen};
 use crate::workload::{self, READERS, Shared, WORKERS};
 
@@ -36,22 +37,34 @@ const BATCH: usize = 500;
 /// working for its history to tell much.
 const FLOOR: usize = 10;
 
-/// A run's seed and how long its faults last.
+/// How long a container's node may outlive its run's faults: more than the
+/// waits for a leader and the last reads take.
+const SPARE: Duration = Duration::from_secs(600);
+
+/// A run's seed, how long its faults last, and where its members run.
 pub(crate) struct Plan {
     pub(crate) seed: u64,
     pub(crate) faults_for: Duration,
+    pub(crate) kind: Kind,
 }
 
 /// Runs `plan`: its summary, or why it failed and where its directory is.
+/// With `WF_HISTORY_KEEP` set, a run that passed keeps its directory too.
 pub(crate) fn run(plan: &Plan) -> TestResult<String> {
     let root = root(plan.seed)?;
     match attempt(plan, &root) {
+        Ok(summary) if keep() => Ok(format!("{summary}\nkept in {}", root.display())),
         Ok(summary) => {
             std::fs::remove_dir_all(&root)?;
             Ok(summary)
         }
         Err(error) => Err(format!("{error}\nkept in {}", root.display()).into()),
     }
+}
+
+/// Whether a run that passed keeps its directory and history file.
+fn keep() -> bool {
+    std::env::var_os("WF_HISTORY_KEEP").is_some()
 }
 
 /// A new directory for a run.
@@ -75,7 +88,8 @@ fn mix(seed: u64, client: usize) -> u64 {
 
 /// The run; its group stops when this returns.
 fn attempt(plan: &Plan, root: &Path) -> TestResult<String> {
-    let mut group = Group::start(root)?;
+    let lifetime = plan.faults_for.saturating_add(SPARE);
+    let mut group = Group::start(root, &plan.kind, lifetime)?;
     group.await_leader(LEADER).ok_or("no member led")?;
     let shared = Shared::new(group.http_ports());
     let mut notes = Notes::default();
@@ -114,10 +128,13 @@ fn attempt(plan: &Plan, root: &Path) -> TestResult<String> {
     };
     let summary = report.summary();
     let failures = report.failures();
-    if failures.is_empty() {
+    if failures.is_empty() && !keep() {
         return Ok(summary);
     }
     std::fs::write(root.join("history.txt"), report.text())?;
+    if failures.is_empty() {
+        return Ok(summary);
+    }
     Err(format!("{summary}\n{}", failures.join("\n")).into())
 }
 
@@ -299,14 +316,13 @@ impl Report<'_> {
         let tally = self.tally();
         let flows = self.history.last.first().map_or(0, BTreeMap::len);
         let mut text = format!(
-            "seed {}: {} operations on {flows} Flows in {:?}; {} faults, {} wipes (each member \
-             answered reads within {:?}); {} members stopped by a lost round",
+            "seed {} ({}): {} operations on {flows} Flows in {:?}; {}; {} stops after a lost \
+             round",
             self.plan.seed,
+            self.plan.kind.name(),
             self.history.ops.len(),
             self.ended,
-            self.notes.faults,
-            self.notes.wipes,
-            self.notes.slowest_catch_up,
+            self.notes.faults(),
             self.notes.poisoned,
         );
         for kind in ["create", "claim", "extend", "complete", "read"] {

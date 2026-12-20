@@ -1,17 +1,20 @@
-//! Three members of the node binary as child processes (ADR-045), each on
-//! loopback ports of its own with its data directory and log; killed,
-//! paused, resumed and wiped as the faults ask, and started again, as a
-//! service manager starts it, when it stopped by itself. A member stops
-//! once its standard input closes, so none outlives the test process.
+//! A group's three members (ADR-045), each with its data directory, its log
+//! and the loopback port its clients reach its HTTP API on, run by a
+//! runtime: as child processes of the test, or in containers whose network
+//! to their peers a fault can cut. Members are killed, paused, resumed,
+//! wiped, cut off and joined again as the faults ask, and started again, as
+//! a service manager starts one, when one stopped by itself.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 use crate::TestResult;
 use crate::client;
+use crate::containers::Containers;
+use crate::processes::Processes;
 
 /// The members of a group.
 pub(crate) const MEMBERS: usize = 3;
@@ -20,29 +23,78 @@ pub(crate) const MEMBERS: usize = 3;
 /// `POISONED`), for its supervisor to start it again.
 pub(crate) const POISONED: i32 = 75;
 
-/// One member.
-struct Member {
+/// One member, as every runtime sees it.
+pub(crate) struct Member {
     /// Its node id, from 1.
-    id: usize,
-    dir: PathBuf,
-    log: PathBuf,
-    native: u16,
-    peer: u16,
-    http: u16,
+    pub(crate) id: usize,
+    pub(crate) dir: PathBuf,
+    pub(crate) log: PathBuf,
+    /// The loopback port its clients reach its HTTP API on.
+    pub(crate) http: u16,
+    /// The child that ends when its node stops, with the node's status.
     child: Option<Child>,
     paused: bool,
+    isolated: bool,
+}
+
+/// How a group's members run.
+pub(crate) trait Runtime {
+    /// Starts `member`'s node, its output appended to its log: a child that
+    /// ends when the node stops, with the node's exit status. The node
+    /// stops once the child's standard input closes.
+    fn spawn(&self, member: &Member) -> TestResult<Child>;
+
+    /// Stops `member`'s node at once, as `SIGKILL` does, and reaps `child`.
+    fn kill(&self, member: &Member, child: &mut Child) -> TestResult;
+
+    /// Pauses `member`'s node, as `SIGSTOP` does.
+    fn pause(&self, member: &Member, child: &Child) -> TestResult;
+
+    /// Resumes `member`'s paused node.
+    fn resume(&self, member: &Member, child: &Child) -> TestResult;
+
+    /// Cuts `member` off from its peers; its clients still reach it.
+    fn isolate(&self, member: &Member) -> TestResult;
+
+    /// Joins a cut-off `member` to its peers again.
+    fn rejoin(&self, member: &Member) -> TestResult;
+
+    /// Whether `isolate` can cut a member off.
+    fn partitions(&self) -> bool;
+
+    /// Whether `from` opens a connection to `to`'s peer port.
+    fn reaches(&self, from: &Member, to: &Member) -> TestResult<bool>;
+}
+
+/// Where a group's members run.
+#[derive(Clone)]
+pub(crate) enum Kind {
+    /// As child processes of the test.
+    Processes,
+    /// In containers, each running this Linux build of the node.
+    Containers(PathBuf),
+}
+
+impl Kind {
+    /// What a run's summary calls it.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Processes => "processes",
+            Self::Containers(_) => "containers",
+        }
+    }
 }
 
 /// A group's members.
 pub(crate) struct Group {
-    /// `--cluster-nodes`, the same for every member.
-    nodes: String,
+    runtime: Box<dyn Runtime>,
     members: Vec<Member>,
 }
 
 impl Group {
-    /// Starts three members, each with a directory under `root`.
-    pub(crate) fn start(root: &Path) -> TestResult<Self> {
+    /// Starts three members of `kind`, each with a directory under `root`.
+    /// A container's node stops by itself `lifetime` after it started.
+    pub(crate) fn start(root: &Path, kind: &Kind, lifetime: Duration) -> TestResult<Self> {
         let mut members = Vec::new();
         for id in 1..=MEMBERS {
             let dir = root.join(format!("m{id}"));
@@ -51,21 +103,17 @@ impl Group {
                 id,
                 dir,
                 log: root.join(format!("m{id}.log")),
-                native: port()?,
-                peer: port()?,
                 http: port()?,
                 child: None,
                 paused: false,
+                isolated: false,
             });
         }
-        let nodes: Vec<String> = members
-            .iter()
-            .map(|member| format!("127.0.0.1:{}:{}", member.native, member.peer))
-            .collect();
-        let mut group = Self {
-            nodes: nodes.join(","),
-            members,
+        let runtime: Box<dyn Runtime> = match kind {
+            Kind::Processes => Box::new(Processes::new(&members)?),
+            Kind::Containers(binary) => Box::new(Containers::new(&members, binary, lifetime)?),
         };
+        let mut group = Self { runtime, members };
         for index in 0..MEMBERS {
             group.restart(index)?;
         }
@@ -77,39 +125,44 @@ impl Group {
         self.members.iter().map(|member| member.http).collect()
     }
 
-    fn member(&mut self, index: usize) -> TestResult<&mut Member> {
-        self.members
-            .get_mut(index)
-            .ok_or_else(|| format!("no member {index}").into())
+    /// Whether a member can be cut off from its peers.
+    pub(crate) fn partitions(&self) -> bool {
+        self.runtime.partitions()
     }
 
-    /// Kills the member with `SIGKILL`.
+    fn parts(&mut self, index: usize) -> TestResult<(&dyn Runtime, &mut Member)> {
+        let member = self
+            .members
+            .get_mut(index)
+            .ok_or_else(|| format!("no member {index}"))?;
+        Ok((self.runtime.as_ref(), member))
+    }
+
+    /// Stops the member at once, as `SIGKILL` does.
     pub(crate) fn kill(&mut self, index: usize) -> TestResult {
-        let member = self.member(index)?;
+        let (runtime, member) = self.parts(index)?;
         if let Some(mut child) = member.child.take() {
-            // An exited child has nothing left to kill; the wait reaps it.
-            let _killed = child.kill();
-            child.wait()?;
+            runtime.kill(member, &mut child)?;
         }
         member.paused = false;
         Ok(())
     }
 
-    /// Pauses the member with `SIGSTOP`.
+    /// Pauses the member, as `SIGSTOP` does.
     pub(crate) fn pause(&mut self, index: usize) -> TestResult {
-        let member = self.member(index)?;
+        let (runtime, member) = self.parts(index)?;
         if let Some(child) = &member.child {
-            signal(child, "STOP")?;
+            runtime.pause(member, child)?;
             member.paused = true;
         }
         Ok(())
     }
 
-    /// Resumes a paused member with `SIGCONT`.
+    /// Resumes a paused member.
     pub(crate) fn resume(&mut self, index: usize) -> TestResult {
-        let member = self.member(index)?;
+        let (runtime, member) = self.parts(index)?;
         if let (Some(child), true) = (&member.child, member.paused) {
-            signal(child, "CONT")?;
+            runtime.resume(member, child)?;
         }
         member.paused = false;
         Ok(())
@@ -118,18 +171,36 @@ impl Group {
     /// Kills the member and empties its data directory.
     pub(crate) fn wipe(&mut self, index: usize) -> TestResult {
         self.kill(index)?;
-        let member = self.member(index)?;
-        fs::remove_dir_all(&member.dir)?;
-        fs::create_dir(&member.dir)?;
+        let (_, member) = self.parts(index)?;
+        empty(&member.dir)?;
         Ok(())
     }
 
     /// Starts the member unless it runs.
     pub(crate) fn restart(&mut self, index: usize) -> TestResult {
-        let nodes = self.nodes.clone();
-        let member = self.member(index)?;
+        let (runtime, member) = self.parts(index)?;
         if member.child.is_none() {
-            member.child = Some(spawn(member, &nodes)?);
+            member.child = Some(runtime.spawn(member)?);
+        }
+        Ok(())
+    }
+
+    /// Cuts the member off from its peers; its clients still reach it.
+    pub(crate) fn isolate(&mut self, index: usize) -> TestResult {
+        let (runtime, member) = self.parts(index)?;
+        if !member.isolated {
+            runtime.isolate(member)?;
+            member.isolated = true;
+        }
+        Ok(())
+    }
+
+    /// Joins a cut-off member to its peers again.
+    pub(crate) fn rejoin(&mut self, index: usize) -> TestResult {
+        let (runtime, member) = self.parts(index)?;
+        if member.isolated {
+            runtime.rejoin(member)?;
+            member.isolated = false;
         }
         Ok(())
     }
@@ -138,7 +209,7 @@ impl Group {
     pub(crate) fn restart_stopped(&mut self) -> TestResult<Vec<(usize, ExitStatus)>> {
         let mut stopped = Vec::new();
         for index in 0..MEMBERS {
-            let member = self.member(index)?;
+            let (_, member) = self.parts(index)?;
             let exited = match &mut member.child {
                 Some(child) => child.try_wait()?,
                 None => None,
@@ -153,10 +224,12 @@ impl Group {
         Ok(stopped)
     }
 
-    /// Resumes every paused member and starts every member that does not
-    /// run: those that stopped by themselves, with their status.
+    /// Joins every cut-off member, resumes every paused one and starts
+    /// every one that does not run: those that stopped by themselves, with
+    /// their status.
     pub(crate) fn heal(&mut self) -> TestResult<Vec<(usize, ExitStatus)>> {
         for index in 0..MEMBERS {
+            self.rejoin(index)?;
             self.resume(index)?;
         }
         let stopped = self.restart_stopped()?;
@@ -166,11 +239,16 @@ impl Group {
         Ok(stopped)
     }
 
-    /// The member that says it leads, if one does.
+    /// Whether the member says it leads.
+    pub(crate) fn leads(&self, index: usize) -> bool {
+        self.members.get(index).is_some_and(|member| {
+            !member.paused && client::probe(member.http, "/leader") == Some(200)
+        })
+    }
+
+    /// The first member that says it leads, if one does.
     pub(crate) fn leader(&self) -> Option<usize> {
-        self.members
-            .iter()
-            .position(|member| !member.paused && client::probe(member.http, "/leader") == Some(200))
+        (0..MEMBERS).find(|&index| self.leads(index))
     }
 
     /// Waits up to `limit` for a member that says it leads.
@@ -184,59 +262,39 @@ impl Group {
         }
         None
     }
+
+    /// Whether member `from` opens a connection to member `to`'s peer port.
+    pub(crate) fn reaches(&self, from: usize, to: usize) -> TestResult<bool> {
+        match (self.members.get(from), self.members.get(to)) {
+            (Some(source), Some(target)) => self.runtime.reaches(source, target),
+            _ => Err(format!("no members {from} and {to}").into()),
+        }
+    }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        for member in &mut self.members {
-            if let Some(mut child) = member.child.take() {
-                let _killed = child.kill();
-                let _waited = child.wait();
-            }
+        for index in 0..MEMBERS {
+            let _resumed = self.resume(index);
+            let _killed = self.kill(index);
         }
     }
 }
 
 /// A loopback port no other test holds.
-fn port() -> io::Result<u16> {
+pub(crate) fn port() -> io::Result<u16> {
     wf_test_support::ports::loopback().map(|address| address.port())
 }
 
-/// Sends `signal` to `child`; safe Rust has no call for it, `kill` does.
-fn signal(child: &Child, signal: &str) -> TestResult {
-    let status = Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(child.id().to_string())
-        .status()?;
-    if !status.success() {
-        return Err(format!("kill -{signal} failed: {status}").into());
+/// Removes everything in `dir` and keeps `dir`, which a container mounts.
+fn empty(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
     }
     Ok(())
-}
-
-/// Starts `member`, its output appended to its log. It snapshots every
-/// 300 entries and keeps 100 behind a snapshot, so a member behind or
-/// wiped installs snapshots.
-fn spawn(member: &Member, nodes: &str) -> io::Result<Child> {
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&member.log)?;
-    let errors = log.try_clone()?;
-    Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
-        .arg("--data-dir")
-        .arg(&member.dir)
-        .args(["--port", &member.native.to_string()])
-        .args(["--peer-port", &member.peer.to_string()])
-        .args(["--shards", "2", "--discovery", "static"])
-        .args(["--cluster-nodes", nodes])
-        .args(["--node-id", &member.id.to_string()])
-        .args(["--snapshot-every", "300", "--keep-logs", "100"])
-        .env("FERRICSTORE_HTTP_ENABLED", "true")
-        .env("FERRICSTORE_HTTP_PORT", member.http.to_string())
-        .env("FERRICSTORE_STOP_WITH_STDIN", "true")
-        .stdin(Stdio::piped())
-        .stdout(log)
-        .stderr(errors)
-        .spawn()
 }

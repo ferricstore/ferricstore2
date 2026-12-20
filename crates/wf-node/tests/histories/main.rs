@@ -1,6 +1,7 @@
 //! Histories of real groups under faults (ADR-045): three members of the
-//! node binary as child processes, clients that create, claim, complete and
-//! read Flows over HTTP while members are killed, paused and wiped, and a
+//! node binary, as child processes or in containers; clients that create,
+//! claim, complete and read Flows over HTTP while members are killed,
+//! paused and wiped, and, in containers, cut off from their peers; and a
 //! checker that holds every operation's outcome to a small model of a
 //! Flow's leases and fences.
 //!
@@ -19,12 +20,17 @@ mod client;
 mod client_tests;
 mod commands;
 mod commands_tests;
+mod containers;
+mod containers_tests;
 mod draws;
 mod faults;
 mod group;
 mod history;
+mod processes;
 mod run;
 mod workload;
+
+use group::Kind;
 
 /// A test's result: any error fails it.
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -45,6 +51,28 @@ fn seed() -> u64 {
     setting("WF_HISTORY_SEED", clock)
 }
 
+/// Runs `WF_HISTORY_RUNS` runs (default one) of `kind`, each with faults
+/// for `WF_HISTORY_SECONDS` (default `seconds`), on seeds from the first.
+fn runs(kind: &Kind, seconds: u64) -> TestResult {
+    let seconds = setting("WF_HISTORY_SECONDS", seconds);
+    let runs = setting("WF_HISTORY_RUNS", 1);
+    let first = seed();
+    for run in 0..runs {
+        let seed = first.wrapping_add(run);
+        println!(
+            "histories ({}): run {run}, seed {seed}, faults for {seconds} s",
+            kind.name()
+        );
+        let plan = run::Plan {
+            seed,
+            faults_for: Duration::from_secs(seconds),
+            kind: kind.clone(),
+        };
+        println!("{}", run::run(&plan)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_group_under_kills_pauses_and_wipes_keeps_every_flow_s_leases_and_fences() -> TestResult {
     let seed = seed();
@@ -52,6 +80,7 @@ fn a_group_under_kills_pauses_and_wipes_keeps_every_flow_s_leases_and_fences() -
     let plan = run::Plan {
         seed,
         faults_for: Duration::from_secs(30),
+        kind: Kind::Processes,
     };
     println!("{}", run::run(&plan)?);
     Ok(())
@@ -60,17 +89,12 @@ fn a_group_under_kills_pauses_and_wipes_keeps_every_flow_s_leases_and_fences() -
 #[test]
 #[ignore = "long runs, for scripts/histories.sh"]
 fn histories_hold_over_long_runs() -> TestResult {
-    let seconds = setting("WF_HISTORY_SECONDS", 300);
-    let runs = setting("WF_HISTORY_RUNS", 1);
-    let first = seed();
-    for run in 0..runs {
-        let seed = first.wrapping_add(run);
-        println!("histories: run {run}, seed {seed}, faults for {seconds} s");
-        let plan = run::Plan {
-            seed,
-            faults_for: Duration::from_secs(seconds),
-        };
-        println!("{}", run::run(&plan)?);
-    }
-    Ok(())
+    runs(&Kind::Processes, 300)
+}
+
+#[test]
+#[ignore = "needs Docker, for scripts/histories-containers.sh"]
+fn a_group_in_containers_whose_members_are_also_cut_off_keeps_every_flow_s_leases_and_fences()
+-> TestResult {
+    runs(&Kind::Containers(containers::node_binary()?), 30)
 }

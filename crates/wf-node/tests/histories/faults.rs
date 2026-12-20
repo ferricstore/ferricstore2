@@ -1,8 +1,10 @@
 //! The faults of a run (ADR-045), one member at a time, every half second
 //! to two and a half: killed (`SIGKILL`) and started again within two and
-//! a half seconds; paused (`SIGSTOP`) for up to five and resumed; or wiped:
+//! a half seconds; paused (`SIGSTOP`) for up to five and resumed; wiped:
 //! killed, its data directory emptied, and started again within two and a
-//! half seconds. Half the time the member is the one that says it leads.
+//! half seconds; or, when its members run in containers, cut off from its
+//! peers for up to five seconds while its clients still reach it, and
+//! joined again. Half the time the member is the one that says it leads.
 //! A wiped member is faulty until it votes again, which it does once it
 //! caught up (ADR-019, ADR-042), so the next fault waits until it answers a
 //! read: two members that lost their data at once leave the group without
@@ -10,6 +12,8 @@
 //! itself is started again, as its service manager would start it: a lost
 //! round stops a member with status 75, and any other stop fails the run.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,22 +30,24 @@ const CATCH_UP: Duration = Duration::from_secs(60);
 /// A Flow no client creates, read to learn whether a member answers reads.
 const PROBE: &str = "p0-probe";
 
-/// What a wipe is called in the run's notes.
+/// What each fault is called in the run's notes.
+const KILLED: &str = "killed";
+const PAUSED: &str = "paused";
 const WIPED: &str = "wiped";
+const CUT: &str = "cut off";
 
 /// What the faults did, and what members did by themselves.
 #[derive(Default)]
 pub(crate) struct Notes {
     /// Each fault and each stop, with its time on the run's clock.
     pub(crate) events: Vec<String>,
-    pub(crate) faults: usize,
+    /// Faults, by what they did.
+    pub(crate) struck: BTreeMap<&'static str, usize>,
     /// Members a lost round stopped.
     pub(crate) poisoned: usize,
     /// Members that stopped otherwise, and wiped members that did not
     /// catch up.
     pub(crate) failed: Vec<String>,
-    /// Members wiped.
-    pub(crate) wipes: usize,
     /// The longest a wiped member took to answer a read once started again.
     pub(crate) slowest_catch_up: Duration,
 }
@@ -59,6 +65,23 @@ impl Notes {
             self.events.push(event);
         }
     }
+
+    /// The faults, for the run's summary.
+    pub(crate) fn faults(&self) -> String {
+        let all: usize = self.struck.values().sum();
+        let mut text = format!("{all} faults (");
+        for (count, fault) in [KILLED, PAUSED, WIPED, CUT].into_iter().enumerate() {
+            let struck = self.struck.get(fault).copied().unwrap_or_default();
+            let comma = if count == 0 { "" } else { ", " };
+            let _written = write!(text, "{comma}{struck} {fault}");
+        }
+        let _written = write!(
+            text,
+            "; each wiped member answered reads within {:?})",
+            self.slowest_catch_up
+        );
+        text
+    }
 }
 
 /// Injects faults until `until` on the run's clock.
@@ -70,13 +93,15 @@ pub(crate) fn inject(
     notes: &mut Notes,
 ) -> TestResult {
     let mut draws = Draws::new(seed);
+    // Without partitions the faults are drawn as before them.
+    let kinds = if group.partitions() { 8 } else { 5 };
     while shared.now() < until {
         thread::sleep(draws.millis(500, 2_500));
         notes.stopped(shared.now(), group.restart_stopped()?);
         let leader = group.leader();
         let chase = draws.below(2) == 0;
         let other = draws.index(MEMBERS);
-        let kind = draws.below(5);
+        let kind = draws.below(kinds);
         let hold = draws.millis(0, 5_000);
         let member = if chase {
             leader.unwrap_or(other)
@@ -95,9 +120,9 @@ pub(crate) fn inject(
             "{at:?}: m{id} ({role}) {fault}, back at {:?}",
             shared.now()
         ));
-        notes.faults = notes.faults.saturating_add(1);
+        let struck = notes.struck.entry(fault).or_default();
+        *struck = struck.saturating_add(1);
         if fault == WIPED {
-            notes.wipes = notes.wipes.saturating_add(1);
             caught_up(group, member, shared, notes)?;
         }
     }
@@ -111,19 +136,25 @@ fn strike(group: &mut Group, member: usize, kind: u64, hold: Duration) -> TestRe
             group.kill(member)?;
             thread::sleep(hold / 2);
             group.restart(member)?;
-            Ok("killed")
+            Ok(KILLED)
         }
         2 | 3 => {
             group.pause(member)?;
             thread::sleep(hold);
             group.resume(member)?;
-            Ok("paused")
+            Ok(PAUSED)
         }
-        _ => {
+        4 => {
             group.wipe(member)?;
             thread::sleep(hold / 2);
             group.restart(member)?;
             Ok(WIPED)
+        }
+        _ => {
+            group.isolate(member)?;
+            thread::sleep(hold);
+            group.rejoin(member)?;
+            Ok(CUT)
         }
     }
 }

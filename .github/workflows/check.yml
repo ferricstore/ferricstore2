@@ -54,3 +54,9 @@ jobs:
           bash scripts/install-verus.sh
       - name: Run local and CI checks
         run: bash scripts/check.sh
+      - name: Histories in containers, with members cut off (Linux)
+        # ADR-045, step 2: the members run in Docker containers, so a fault
+        # can cut one off from its peers. GitHub's macOS runners have no
+        # Docker; the macOS host runs these by hand.
+        if: runner.os == 'Linux'
+        run: bash scripts/histories-containers.sh
