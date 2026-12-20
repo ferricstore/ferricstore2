@@ -2,7 +2,7 @@
 //! node binary, as child processes or in containers; clients that create,
 //! claim, complete and read Flows over HTTP while members are killed,
 //! paused and wiped, and, in containers, cut off from their peers and their
-//! wall clocks shifted; and a
+//! wall clocks shifted, one member at a time or a majority together; and a
 //! checker that holds every operation's outcome to a small model of a
 //! Flow's leases and fences.
 //!
@@ -27,6 +27,7 @@ mod containers;
 mod containers_tests;
 mod draws;
 mod faults;
+mod faults_tests;
 mod group;
 mod group_tests;
 mod history;

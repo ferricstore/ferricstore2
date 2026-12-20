@@ -148,7 +148,8 @@ Groups of real processes run histories
 ([ADR-045](adr/045-histories-of-real-groups.md)):
 `crates/wf-node/tests/histories` starts three members of the node binary with
 HTTP on, and runs four workers that create, claim, extend and complete Flows,
-and two readers, while members are killed, paused and wiped one at a time.
+and two readers, while members are killed, paused and wiped: one at a time,
+two together but never two wiped, or all three killed together (step 5).
 Each operation is recorded with when it was sent, when its answer came and
 whether it ran (done), did not (refused) or may have (unknown). Once the faults
 end, every member reads every Flow, and a checker holds the history to a small
@@ -164,9 +165,9 @@ WF_HISTORY_SECONDS=600 WF_HISTORY_RUNS=5 bash scripts/histories.sh
 ```
 
 With Docker, the members can run in containers, where a fault can also cut a
-member off from its peers while its clients still reach it (ADR-045, step 2),
-or shift the wall clock its node reads, with libfaketime, hours either way at
-most (step 4). The script first checks that a cut holds both ways, that a
+member off from its peers, or two together, while their clients still reach
+them (ADR-045, steps 2 and 5), or shift the wall clock its node reads, with
+libfaketime, hours either way at most (step 4). The script first checks that a cut holds both ways, that a
 fault on a member that stopped by itself just before notes its stop, and that
 a shifted clock moves the leases its member gives, then runs histories of 30
 seconds (`WF_HISTORY_SECONDS` and `WF_HISTORY_RUNS` as above). On Linux it

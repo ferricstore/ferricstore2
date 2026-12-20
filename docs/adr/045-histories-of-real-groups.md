@@ -864,3 +864,201 @@ the containers ran in Docker Desktop's Linux machine, on arm64.
   a syntax error, since bash read on in its file, which had been edited
   while it ran; it ran clean after (above).
 
+
+## Step 5: faults on a majority
+
+Decided on 20 Dec 2026, on the same "Go continue with adr" as step 4; solo,
+no independent review claimed.
+
+### Source observations (step 5)
+
+At `d15f107f`, whose node code is `5c4ac063`'s:
+
+- **A round commits once two of the three members hold it**: a member
+  acknowledges an append once its entry log synced it (`group/log_store.rs`
+  reports `OpenRaft`'s flush; `wf-storage`, `log/group/storage.rs`,
+  `sync_data`). A shard decides a round, and applies it, before the round
+  commits, and a node whose decided round is lost stops with status 75
+  (ADR-018).
+- **A leader without a quorum holds its rounds**: `OpenRaft` refuses a
+  leader's writes once no quorum acknowledged it within its lease, the
+  election timeout's top of one second, so a round waits until a quorum
+  acknowledged the leader within half a second, up to 30 seconds, and a
+  batch refused for the lease alone is offered again once the quorum is
+  heard (`group/proposer.rs`, `FRESH`, `HOLD`). Its client meanwhile gets no
+  answer within its five seconds: unknown.
+- **One member alone neither stands nor reads**: a member that heard no
+  leader asks the others before it stands (`enable_pre_vote`,
+  `group/member.rs`), and alone it gets no majority's yes; a read takes a
+  quorum's word (step 4).
+- **A member votes when it starts if its log has the mark** that it votes,
+  which a wiped member saves once it caught up; one without asks the others
+  first and catches up again (`group/ballot.rs`, `group/join.rs`). Two
+  members that lost their data at once leave the group without a leader for
+  good, by design (step 1).
+- **A kill keeps what was written**: what a process wrote before `SIGKILL`
+  stays in the operating system's cache, synced or not, so killing every
+  member checks a group started again from what it wrote, not from what it
+  synced.
+- Step 1 left faults on more than one member at once to a later step: a
+  group without a quorum stops, and the rules do not judge availability.
+
+### Decision (step 5)
+
+1. **Faults on a majority**, drawn among the others: *two killed*, two
+   members killed one right after the other (a kill waits until its member
+   stopped) and started again within two and a half seconds; *two paused*,
+   two paused for up to five seconds and resumed; in containers, *two cut
+   off*, two leaving the peers' network for up to five seconds, so that no
+   two members reach each other, and joining it again; and *all killed*, the
+   three killed, one right after another, and started again within two and
+   a half seconds. A fault's members come back one right after another once
+   its hold is over. Never two wiped, which leaves the group without a
+   leader for good; a shift stays a fault on one member, as shifts last
+   until the next and so already overlap.
+2. **Who**: a fault on two strikes the leader and another member half the
+   time, both followers the other half, and while none leads all but a
+   member drawn. A fault on one strikes the leader half the time, as before.
+3. **How often**: of eight faults in a group of processes three strike a
+   majority, one of each kind, beside two kills, two pauses and a wipe; in
+   containers four of fourteen, beside two kills, two pauses, a wipe, three
+   cuts and two shifts. Each fault draws what it drew before, in the same
+   order: the wait before it, whether it chases the leader, a member, which
+   fault, how long it holds and a shift's offset; the longer lists change
+   which fault a seed's draws pick.
+4. **The checker is unchanged**: a majority's absence stops the group for a
+   while, which the rules do not judge, and what was done stays done; a run
+   fails as before.
+5. **A run's notes** count each fault on a majority by its kind and name
+   every member it struck, with its role: `m1 (leader) and m3 (follower)
+   two killed`.
+
+### What the runs found (step 5)
+
+Nothing broke: in the day's block of both kinds no rule broke, and no member
+stopped but by a lost round. The faults on a majority took the quorum away
+and gave it back:
+
+- Among processes, across 66 such faults, no operation that started more
+  than 58 ms after one struck was done before its members were all back.
+  The 58 ms were a kill's: in that run the second member killed answered
+  reads, and acknowledged a claim, until the first had stopped; the leader's
+  reads and writes after that waited for the members' return.
+- In containers each Docker command takes a fraction of a second, so a
+  fault's members are struck, and brought back, that far apart or more.
+  With a second's margin at each end, none of the 33 faults on a majority
+  long enough to check had an operation done in between.
+- Once the members were back, the first write sent after them was done
+  within 0.22 s after all three had been killed (23 faults among processes)
+  and within 2.4 s after two were killed or paused; in containers, within
+  1.6 s after all were killed and 2.7 s after two were cut off. A member
+  started again stood at once: in one run's log m1 led again 15 ms after its
+  start.
+- Stops after a lost round: 1 to 9 a run among processes, 0 to 11 in
+  containers. Each wiped member answered reads within 2.0 s.
+- Operations: among processes about as many as on the same seeds in step 3
+  (124,346 in all, against 116,867); in containers a sixth fewer than in
+  step 4 (194,016, against 233,210).
+
+### Alternatives (step 5)
+
+- **Two wiped at once**: the group has no leader for good, by design (step
+  1).
+- **Any pair at random**, which holds the leader two times in three: the
+  rule above draws the two cases that differ, with the leader and without
+  it, half each.
+- **Partial cuts**, a member that reaches both others while they do not
+  reach each other, or traffic cut one way: they meet pre-vote and the
+  leader's lease differently, and need a cut of their own in the
+  containers; a later step.
+- **A power cut**: dropping what each member wrote but did not sync, in a
+  file system that keeps unsynced writes apart or a virtual machine's disk
+  cache, would test the syncs, which no kill reaches; a later step, with
+  tools of its own.
+- **Kills sent to every member before any is reaped**, so that they die
+  within microseconds: a kill split in two on both kinds of members, where
+  among processes they already go within tens of milliseconds of each
+  other, and in containers an election between them makes one more history.
+- **A rule on how soon a group serves again**: the rules check what a
+  history may hold; how long a group took is in the numbers above.
+
+### Consequences (step 5)
+
+- While a majority is away, writes wait or end unknown and reads are
+  refused or wait; the rules allow unknown outcomes either way.
+- The same seed draws other faults than in step 4: a day's block runs other
+  histories than before.
+- The gate's runs of 30 seconds, of both kinds, and the daily job's include
+  faults on a majority.
+
+### New files and types (step 5)
+
+- `crates/wf-node/tests/histories/faults_tests.rs`: the members a fault
+  strikes, and what each kind of group draws from.
+- `faults::Fault`, the faults as named cases, replaces step 4's numbered
+  kinds; `faults::table` and `faults::struck` are what the tests call.
+
+### Design review, step 5 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran*: no production code changes.
+- *What a majority's absence can break*, by reading: a commit needs a
+  majority, not a majority up, so the risk is in rounds a node decided but
+  could not commit. A leader holds them while it hears no quorum; if another
+  member leads once the majority is back, they are lost and the node stops
+  with status 75, which the harness starts again as a service manager
+  would. The runs' stops after a lost round are those.
+- *Holds against the clients' wait*: a fault holds up to five seconds, the
+  clients' timeout, so a write held across it ends unknown, which the rules
+  allow done or not; no round waits the proposer's 30 seconds.
+- *Struck one after another*: a kill waits until its member stopped. Among
+  processes the second member went within 58 ms in these runs, by the
+  operations it still answered, well within an election timeout; in
+  containers an election may fall between, which makes a history like any
+  other. Either way the leader may commit with a member not yet struck.
+- *A wipe, then a fault on a majority*: the next fault waits until the wiped
+  member answers a read, by which time it may vote, and it saves the mark
+  that it votes once it may. If a kill of all comes before the mark is
+  saved, the member asks again when it starts and catches up from a leader
+  the other two elect.
+- *A kill is not a power cut*: unsynced writes survive a kill, so a kill of
+  all checks what the logs hold, not their syncs (Alternatives).
+- *The draws*: every fault draws the same values in the same order as in
+  step 4; only the lists it picks from grew, so a group of processes, which
+  shifts no clock, still draws no offset.
+
+### Checked (step 5)
+
+On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
+the containers ran in Docker Desktop's Linux machine, on arm64.
+
+- **Step 4's gate.** Run 50669304997 passed on both hosts, macOS in 15 min
+  41 s and Linux in 16 min 53 s. Its containers' step took 112 seconds, the
+  members' image built with libfaketime for amd64 included: the shifted
+  clock's test passed there, and so did a run (seed 1200733695) of 14,078
+  operations on 2,874 Flows, 11 faults (3 killed, 1 paused, 2 wiped, 3 cut
+  off, 2 clock shifted) and no stop after a lost round. Pushed to main as
+  `d15f107f`.
+- **Tests first.** Against stubs, lists without faults on a majority and a
+  `struck` that gave the member drawn, the three tests of `faults_tests.rs`
+  failed: `left: [2] right: [1]` for a chase, `left: [0] right: [0, 1]` for
+  two, and the processes' list lacked faults on two. With faults on two
+  they passed. The kill of all, added next, failed first (`left: [1, 2]
+  right: [0, 1, 2]`, and the processes' list lacked it); with it all three
+  pass.
+- **The target's tests**: 29 passed and 6 ignored, in 38.2 s, the processes'
+  run of 30 seconds among them (seed 1249667754: 5,668 operations on 839
+  Flows, 9 faults, 2 two paused and 1 all killed among them).
+- **The day's block, both kinds, as the daily job runs them** (seeds 104,035
+  to 104,039, 120 seconds each). The processes passed in 10 min 31 s, their
+  runs 622 s: 25,753 operations on 3,318 Flows, 39 faults, 15 of them on a
+  majority; 26,174 on 3,169, 40 (16); 24,578 on 3,420, 38 (12); 19,056 on
+  2,495, 33 (7); 28,785 on 3,435, 37 (16); of the 66 on a majority, 23 all
+  killed, 23 two killed and 20 two paused. The containers' four tests and
+  five runs passed in 12 min 20 s: 34,502 operations on 6,580 Flows, 28
+  faults (6); 33,433 on 6,123, 29 (9); 40,439 on 7,122, 38 (13); 42,815 on
+  7,610, 36 (16); 42,827 on 8,162, 36 (10); of the 54 on a majority, 13 all
+  killed, 12 two killed, 14 two paused and 15 two cut off.
+- **The windows above** were measured from each kept run's `history.txt`
+  by a script outside the repository: a check of the faults, not a rule.

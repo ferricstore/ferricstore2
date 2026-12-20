@@ -1,23 +1,24 @@
-//! The faults of a run (ADR-045), one member at a time, every half second
-//! to two and a half: killed (`SIGKILL`) and started again within two and
-//! a half seconds; paused (`SIGSTOP`) for up to five and resumed; wiped:
-//! killed, its data directory emptied, and started again within two and a
-//! half seconds; or, when its members run in containers, cut off from its
-//! peers for up to five seconds while its clients still reach it, and
-//! joined again; or, in containers too, its wall clock shifted (step 4):
-//! set on the host's again, or ahead or behind by seconds, minutes or one to
-//! two hours, until its next shift or the end of the faults. Half the time
-//! the member is the one that says it leads.
-//! A wiped member is faulty until it votes again, which it does once it
-//! caught up (ADR-019, ADR-042), so the next fault waits until it answers a
-//! read: two members that lost their data at once leave the group without
-//! a leader for good, by design. Between faults, a member that stopped by
-//! itself is started again, as its service manager would start it: a lost
-//! round stops a member with status 75, and any other stop fails the run.
-//! A member may stop just before a fault strikes it: a kill or a wipe then
-//! notes its stop as its own, and a pause passes over it, for the next
-//! check between faults to note.
-
+//! The faults of a run (ADR-045), every half second to two and a half, each on
+//! one member, on two together or on all three (step 5): a member killed
+//! (`SIGKILL`) and started again within two and a half seconds; paused
+//! (`SIGSTOP`) for up to five and resumed; wiped: killed, its data directory
+//! emptied, and started again within two and a half seconds; or, when members
+//! run in containers, cut off from its peers for up to five seconds while its
+//! clients still reach it, and joined again, or its wall clock shifted (step
+//! 4): set on the host's again, or ahead or behind by seconds, minutes or one
+//! to two hours, until its next shift or the end of the faults. Two members are
+//! killed, paused or cut off together, one right after the other, never wiped,
+//! and all three are killed together and started again: a fault on one strikes
+//! the leader half the time, and one on two strikes the leader and another half
+//! the time, both followers the other half. A wiped member is faulty until it
+//! votes again, which it does once it caught up (ADR-019, ADR-042), so the next
+//! fault waits until it answers a read: two members that lost their data at
+//! once leave the group without a leader for good, by design. Between faults, a
+//! member that stopped by itself is started again, as its service manager would
+//! start it: a lost round stops a member with status 75, and any other stop
+//! fails the run. A member may stop just before a fault strikes it: a kill or a
+//! wipe then notes its stop as its own, and a pause passes over it, for the
+//! next check between faults to note.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::ExitStatus;
@@ -37,12 +38,103 @@ const CATCH_UP: Duration = Duration::from_secs(60);
 /// A Flow no client creates, read to learn whether a member answers reads.
 const PROBE: &str = "p0-probe";
 
-/// What each fault is called in the run's notes.
-const KILLED: &str = "killed";
-const PAUSED: &str = "paused";
-const WIPED: &str = "wiped";
-const CUT: &str = "cut off";
-const SHIFTED: &str = "clock shifted";
+/// A fault, as drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    /// A member killed and started again.
+    Kill,
+    /// A member paused and resumed.
+    Pause,
+    /// A member killed, its data directory emptied, and started again.
+    Wipe,
+    /// A member cut off from its peers and joined again.
+    Cut,
+    /// A member's wall clock shifted.
+    Shift,
+    /// Two members killed, one right after the other, and started again.
+    KillTwo,
+    /// Two members paused, one right after the other, and resumed.
+    PauseTwo,
+    /// Two members cut off, one right after the other, and joined again.
+    CutTwo,
+    /// Every member killed, one right after another, and started again.
+    KillAll,
+}
+
+use Fault::{Cut, CutTwo, Kill, KillAll, KillTwo, Pause, PauseTwo, Shift, Wipe};
+
+/// Every fault, in the order a run's summary counts them.
+const ALL: [Fault; 9] = [
+    Kill, Pause, Wipe, Cut, Shift, KillTwo, PauseTwo, CutTwo, KillAll,
+];
+
+impl Fault {
+    /// What a run's notes call it.
+    const fn name(self) -> &'static str {
+        match self {
+            Kill => "killed",
+            Pause => "paused",
+            Wipe => "wiped",
+            Cut => "cut off",
+            Shift => "clock shifted",
+            KillTwo => "two killed",
+            PauseTwo => "two paused",
+            CutTwo => "two cut off",
+            KillAll => "all killed",
+        }
+    }
+
+    /// Whether it strikes a majority: two members, or all three.
+    pub(crate) const fn majority(self) -> bool {
+        matches!(self, KillTwo | PauseTwo | CutTwo | KillAll)
+    }
+}
+
+/// The faults a group draws from, each as often as it is listed: members in
+/// containers can also be cut off and their clocks shifted.
+pub(crate) fn table(contained: bool) -> &'static [Fault] {
+    if contained {
+        &[
+            Kill, Kill, Pause, Pause, Wipe, Cut, Cut, Cut, Shift, Shift, KillTwo, PauseTwo, CutTwo,
+            KillAll,
+        ]
+    } else {
+        &[Kill, Kill, Pause, Pause, Wipe, KillTwo, PauseTwo, KillAll]
+    }
+}
+
+/// The members `fault` strikes, by index: the leader when `chase` and one
+/// leads, else `other`; or, for a fault on a majority, all but one: the
+/// leader and another (`other`, or the next member when that is the
+/// leader) when `chase`, all but the leader otherwise, and all but `other`
+/// while none leads; or, for a kill of all, every member.
+pub(crate) fn struck(fault: Fault, leader: Option<usize>, chase: bool, other: usize) -> Vec<usize> {
+    if !fault.majority() {
+        return vec![if chase {
+            leader.unwrap_or(other)
+        } else {
+            other
+        }];
+    }
+    if fault == KillAll {
+        return (0..MEMBERS).collect();
+    }
+    let spared = match leader {
+        Some(leader) if chase => {
+            let another = if other == leader {
+                leader.saturating_add(1) % MEMBERS
+            } else {
+                other
+            };
+            (0..MEMBERS).find(|&member| member != leader && member != another)
+        }
+        Some(leader) => Some(leader),
+        None => Some(other),
+    };
+    (0..MEMBERS)
+        .filter(|&member| Some(member) != spared)
+        .collect()
+}
 
 /// What the faults did, and what members did by themselves.
 #[derive(Default)]
@@ -78,13 +170,11 @@ impl Notes {
     pub(crate) fn faults(&self) -> String {
         let all: usize = self.struck.values().sum();
         let mut text = format!("{all} faults (");
-        for (count, fault) in [KILLED, PAUSED, WIPED, CUT, SHIFTED]
-            .into_iter()
-            .enumerate()
-        {
-            let struck = self.struck.get(fault).copied().unwrap_or_default();
+        for (count, fault) in ALL.into_iter().enumerate() {
+            let name = fault.name();
+            let struck = self.struck.get(name).copied().unwrap_or_default();
             let comma = if count == 0 { "" } else { ", " };
-            let _written = write!(text, "{comma}{struck} {fault}");
+            let _written = write!(text, "{comma}{struck} {name}");
         }
         let _written = write!(
             text,
@@ -104,98 +194,112 @@ pub(crate) fn inject(
     notes: &mut Notes,
 ) -> TestResult {
     let mut draws = Draws::new(seed);
-    // Without partitions and clocks the faults are drawn as before them.
-    let kinds = match (group.partitions(), group.clocks()) {
-        (_, true) => 10,
-        (true, false) => 8,
-        (false, false) => 5,
-    };
+    let faults = table(group.partitions() && group.clocks());
     while shared.now() < until {
         thread::sleep(draws.millis(500, 2_500));
         notes.stopped(shared.now(), group.restart_stopped()?);
         let leader = group.leader();
         let chase = draws.below(2) == 0;
         let other = draws.index(MEMBERS);
-        let kind = draws.below(kinds);
+        let fault = faults
+            .get(draws.index(faults.len()))
+            .copied()
+            .unwrap_or(Kill);
         let hold = draws.millis(0, 5_000);
-        let member = if chase {
-            leader.unwrap_or(other)
-        } else {
-            other
-        };
-        let role = if leader == Some(member) {
-            "leader"
-        } else {
-            "follower"
-        };
-        // Drawn only for a shift, so faults without one draw as before.
-        let offset = if kind >= SHIFTS {
+        // Drawn only for a shift, so other faults draw as without shifts.
+        let offset = if fault == Shift {
             clocks::drawn(&mut draws)
         } else {
             0
         };
+        let members = struck(fault, leader, chase, other);
         let at = shared.now();
-        let fault = strike(group, member, kind, (hold, offset))?;
-        let id = member.saturating_add(1);
-        let to = if fault == SHIFTED {
+        strike(group, &members, fault, (hold, offset))?;
+        let to = if fault == Shift {
             format!(" to {offset:+} s")
         } else {
             String::new()
         };
         notes.events.push(format!(
-            "{at:?}: m{id} ({role}) {fault}{to}, back at {:?}",
+            "{at:?}: {} {}{to}, back at {:?}",
+            who(&members, leader),
+            fault.name(),
             shared.now()
         ));
-        let struck = notes.struck.entry(fault).or_default();
-        *struck = struck.saturating_add(1);
-        if fault == WIPED {
+        let count = notes.struck.entry(fault.name()).or_default();
+        *count = count.saturating_add(1);
+        if let (Wipe, Some(&member)) = (fault, members.first()) {
             caught_up(group, member, shared, notes)?;
         }
     }
     Ok(())
 }
 
-/// The first fault kind that shifts a member's clock.
-const SHIFTS: u64 = 8;
+/// `members`, each with its role: `m1 (leader) and m3 (follower)`.
+fn who(members: &[usize], leader: Option<usize>) -> String {
+    let named: Vec<String> = members
+        .iter()
+        .map(|&member| {
+            let role = if leader == Some(member) {
+                "leader"
+            } else {
+                "follower"
+            };
+            format!("m{} ({role})", member.saturating_add(1))
+        })
+        .collect();
+    named.join(" and ")
+}
 
-/// Strikes `member` with fault `kind` for up to `hold`, or shifts its clock
-/// to `offset` seconds from the host's: what it did.
+/// Strikes `members` with `fault` for up to `hold`, or shifts a clock to
+/// `offset` seconds from the host's. Members are struck one right after
+/// another, a kill once the member before stopped, and come back one right
+/// after another once the hold is over.
 fn strike(
     group: &mut Group,
-    member: usize,
-    kind: u64,
+    members: &[usize],
+    fault: Fault,
     (hold, offset): (Duration, i64),
-) -> TestResult<&'static str> {
-    match kind {
-        0 | 1 => {
-            group.kill(member)?;
+) -> TestResult {
+    match fault {
+        Kill | KillTwo | KillAll | Wipe => {
+            for &member in members {
+                if fault == Wipe {
+                    group.wipe(member)?;
+                } else {
+                    group.kill(member)?;
+                }
+            }
             thread::sleep(hold / 2);
-            group.restart(member)?;
-            Ok(KILLED)
+            for &member in members {
+                group.restart(member)?;
+            }
         }
-        2 | 3 => {
-            group.pause(member)?;
+        Pause | PauseTwo => {
+            for &member in members {
+                group.pause(member)?;
+            }
             thread::sleep(hold);
-            group.resume(member)?;
-            Ok(PAUSED)
+            for &member in members {
+                group.resume(member)?;
+            }
         }
-        4 => {
-            group.wipe(member)?;
-            thread::sleep(hold / 2);
-            group.restart(member)?;
-            Ok(WIPED)
-        }
-        5..SHIFTS => {
-            group.isolate(member)?;
+        Cut | CutTwo => {
+            for &member in members {
+                group.isolate(member)?;
+            }
             thread::sleep(hold);
-            group.rejoin(member)?;
-            Ok(CUT)
+            for &member in members {
+                group.rejoin(member)?;
+            }
         }
-        _ => {
-            group.shift(member, offset)?;
-            Ok(SHIFTED)
+        Shift => {
+            for &member in members {
+                group.shift(member, offset)?;
+            }
         }
     }
+    Ok(())
 }
 
 /// Waits until the wiped `member` answers a read. A read on any member waits

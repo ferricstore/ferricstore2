@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Histories of real groups whose members run in containers (ADR-045, step
-# 2), where a fault can also cut a member off from its peers while its
-# clients still reach it, or shift the wall clock its node reads (step 4).
+# 2), where a fault can also cut a member off from its peers, or two together
+# (step 5), while their clients still reach them, or shift the wall clock
+# its node reads (step 4).
 # First tests that a cut holds both ways while clients still get through,
 # that a fault on a member that stopped by itself just before notes its stop
 # (step 3), and that a shifted clock moves the leases its member gives; then
