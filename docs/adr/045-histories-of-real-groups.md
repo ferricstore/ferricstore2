@@ -1432,3 +1432,9 @@ ran on GitHub's runners.
   script outside the repository: a check of the workload, not a rule.
 - Clippy (`wf-node`, `wf-consensus`, all targets), the panic ratchet and
   the architecture tests pass.
+- **Step 7's gate.** Run 50688901300 passed on both hosts, macOS in 18 min
+  6 s and Linux in 16 min 27 s. Its containers' step took 106 seconds, its
+  run (seed 2132240278) 7,232 operations on 1,318 Flows, 9 faults (1
+  killed, 1 paused, 1 wiped, 1 cut off, 1 clock shifted, 1 two killed, 1 two
+  paused, 2 two cut off) and 2 stops after a lost round. Pushed to main as
+  `c763b94d`.
