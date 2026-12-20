@@ -26,6 +26,8 @@ use super::router::{Router, WakeMask, first_round_shares, peek_shares};
 
 mod packed;
 mod phased;
+#[cfg(test)]
+mod phased_tests;
 mod round;
 mod single;
 #[cfg(test)]

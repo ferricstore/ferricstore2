@@ -3,7 +3,9 @@
 //! of the limit, then due Flows for the rest, then expired leases for what
 //! is still left. Splitting the limit over shards first would let each
 //! shard apply the ratio to its own small share, where a share of one takes
-//! due work and reclaims nothing.
+//! due work and reclaims nothing. Each pass is a round of its own, so a
+//! later pass can be refused after earlier ones took Flows: the claim then
+//! answers what they took ([`failed_pass`]).
 
 use std::sync::Arc;
 
@@ -100,7 +102,10 @@ fn run(phases: Box<Phases>, (limit, expired): (usize, bool), next: Next) {
 fn after(mut phases: Box<Phases>, result: Result<Vec<ClaimedFlow>, ServiceError>, next: Next) {
     match result {
         Ok(taken) => phases.taken.extend(taken),
-        Err(error) => return (phases.reply)(Err(error)),
+        Err(error) => {
+            let Phases { reply, taken, .. } = *phases;
+            return reply(failed_pass(taken, error));
+        }
     }
     let left = phases.request.limit.saturating_sub(phases.taken.len());
     match next {
@@ -110,5 +115,23 @@ fn after(mut phases: Box<Phases>, result: Result<Vec<ClaimedFlow>, ServiceError>
             let Phases { reply, taken, .. } = *phases;
             reply(Ok(taken));
         }
+    }
+}
+
+/// What a claim answers when a pass fails with `error` after the passes
+/// before it took `taken` (ADR-045 step 6). A refusal ran nothing, so the
+/// Flows taken stand and are answered, as a claim over several shards
+/// answers them (`finish`): failing the claim would tell its client that
+/// nothing ran while those Flows are leased. A node that could not make a
+/// pass durable cannot say what that pass claimed, so the claim's outcome
+/// is unknown however much was taken.
+pub(super) fn failed_pass(
+    taken: Vec<ClaimedFlow>,
+    error: ServiceError,
+) -> Result<Vec<ClaimedFlow>, ServiceError> {
+    match error {
+        ServiceError::Unavailable => Err(error),
+        _ if taken.is_empty() => Err(error),
+        _ => Ok(taken),
     }
 }
