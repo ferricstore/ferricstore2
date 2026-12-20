@@ -305,6 +305,16 @@ pub trait SnapshotSource: std::io::Read + Send {
 
 /// Durable snapshots of a group's machine, written and read as streams.
 pub trait SnapshotStore: Send + Sync {
+    /// Whether this store's calls, and the reads and writes of its
+    /// snapshots, may block the thread on I/O, as a file store's do. A
+    /// member runs its snapshot work for such a store on a blocking thread;
+    /// one in memory answers false, and the member then runs that work on
+    /// the task that asks, as a simulation running on one thread needs
+    /// (ADR-041).
+    fn blocks(&self) -> bool {
+        true
+    }
+
     /// Starts writing snapshot `id` (its last log index).
     ///
     /// # Errors

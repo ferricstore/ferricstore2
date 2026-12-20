@@ -1,12 +1,17 @@
 //! What the group's in-crate tests share: a runtime, a fresh path for a
-//! test's stores, and a machine whose snapshots hold `captured`.
+//! test's stores, a machine whose snapshots hold `captured`, and a snapshot
+//! store in memory that never blocks.
 
+use std::collections::BTreeMap;
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use wf_ports::consensus::log::{
     Applied, Capture, Captured, CommittedProposal, ConsensusLogError, ReplicatedMachine,
-    SnapshotSource, SnapshotWrite,
+    SnapshotSink, SnapshotSource, SnapshotStore, SnapshotWrite,
 };
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -94,4 +99,145 @@ impl ReplicatedMachine for Machine {
     fn install(&self, _snapshot: Box<dyn SnapshotSource>, done: Applied) {
         done(Ok(()));
     }
+}
+
+/// Snapshots by id: their bytes and whether adopted.
+type Files = Arc<Mutex<BTreeMap<u64, (Arc<Vec<u8>>, bool)>>>;
+
+/// A snapshot store in memory that never blocks (ADR-041). A member does
+/// its snapshot work for such a store on the task that asks, so this one
+/// refuses a call, or a read or write of its snapshots, made on another
+/// thread than the one that made it: one a blocking thread would make.
+#[derive(Clone)]
+pub(super) struct Nonblocking {
+    thread: ThreadId,
+    files: Files,
+}
+
+impl Nonblocking {
+    /// A store whose work must be done on this thread.
+    pub(super) fn new() -> Self {
+        Self {
+            thread: std::thread::current().id(),
+            files: Files::default(),
+        }
+    }
+}
+
+/// Refuses work on any thread but `thread`.
+fn on(thread: ThreadId) -> Result<(), ConsensusLogError> {
+    if std::thread::current().id() == thread {
+        Ok(())
+    } else {
+        Err(ConsensusLogError::new(
+            "work for a store that never blocks ran on another thread".to_owned(),
+        ))
+    }
+}
+
+fn missing() -> ConsensusLogError {
+    ConsensusLogError::new("no such test snapshot".to_owned())
+}
+
+struct Sink {
+    thread: ThreadId,
+    id: u64,
+    bytes: Vec<u8>,
+    files: Files,
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        on(self.thread).map_err(io::Error::other)?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Keeps no parts: they are written in place.
+impl SnapshotWrite for Sink {}
+
+impl SnapshotSink for Sink {
+    fn finish(self: Box<Self>) -> Result<u64, ConsensusLogError> {
+        on(self.thread)?;
+        let length = u64::try_from(self.bytes.len())
+            .map_err(|error| ConsensusLogError::new(error.to_string()))?;
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.id, (Arc::new(self.bytes), false));
+        Ok(length)
+    }
+}
+
+struct Source {
+    thread: ThreadId,
+    bytes: Cursor<Vec<u8>>,
+    length: u64,
+}
+
+impl Read for Source {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        on(self.thread).map_err(io::Error::other)?;
+        self.bytes.read(buffer)
+    }
+}
+
+impl SnapshotSource for Source {
+    fn length(&self) -> u64 {
+        self.length
+    }
+}
+
+impl SnapshotStore for Nonblocking {
+    fn blocks(&self) -> bool {
+        false
+    }
+
+    fn create(&self, id: u64) -> Result<Box<dyn SnapshotSink>, ConsensusLogError> {
+        on(self.thread)?;
+        Ok(Box::new(Sink {
+            thread: self.thread,
+            id,
+            bytes: Vec::new(),
+            files: Arc::clone(&self.files),
+        }))
+    }
+
+    fn adopt(&self, id: u64) -> Result<(), ConsensusLogError> {
+        on(self.thread)?;
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.get_mut(&id).ok_or_else(missing)?.1 = true;
+        files.retain(|other, (_, adopted)| *other == id || (!*adopted && *other > id));
+        Ok(())
+    }
+
+    fn newest(&self) -> Result<Option<u64>, ConsensusLogError> {
+        on(self.thread)?;
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(files
+            .iter()
+            .filter(|(_, (_, adopted))| *adopted)
+            .map(|(id, _)| *id)
+            .next_back())
+    }
+
+    fn open(&self, id: u64) -> Result<Box<dyn SnapshotSource>, ConsensusLogError> {
+        on(self.thread)?;
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = files.get(&id).ok_or_else(missing)?.0.as_ref().clone();
+        let length = u64::try_from(bytes.len())
+            .map_err(|error| ConsensusLogError::new(error.to_string()))?;
+        Ok(Box::new(Source {
+            thread: self.thread,
+            bytes: Cursor::new(bytes),
+            length,
+        }))
+    }
+
+    fn close(&self) {}
 }

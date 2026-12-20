@@ -161,7 +161,7 @@ async fn connection<S, SM>(
         }
         if let Some(follows) = follows {
             // A snapshot not sent whole leaves the connection out of step.
-            if frame::send_source(&mut stream, follows, limit)
+            if frame::send_source(&mut stream, follows, limit, store.blocks())
                 .await
                 .is_err()
             {
@@ -187,8 +187,12 @@ async fn receive<R: AsyncRead + Unpin>(
 ) -> std::io::Result<Stored> {
     let id = snapshot::id_of(meta);
     let opening = Arc::clone(store);
-    let sink = aside(move || opening.create(id).map_err(std::io::Error::other)).await?;
-    let length = frame::receive_into(stream, sink, length, limit).await?;
+    let blocks = store.blocks();
+    let sink = aside(blocks, move || {
+        opening.create(id).map_err(std::io::Error::other)
+    })
+    .await?;
+    let length = frame::receive_into(stream, sink, length, limit, blocks).await?;
     Ok(Stored::new(Arc::clone(store), id, length))
 }
 
@@ -311,7 +315,8 @@ where
     let Some(Snapshot { meta, snapshot }) = snapshot else {
         return (Response::Newest(None), None);
     };
-    match aside(move || open_parted(&snapshot, &held)).await {
+    let blocks = snapshot.store().blocks();
+    match aside(blocks, move || open_parted(&snapshot, &held)).await {
         Ok(source) => (
             Response::Newest(Some((meta, source.length()))),
             Some(source),

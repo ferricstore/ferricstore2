@@ -1,11 +1,14 @@
 //! The simulated world (ADR-041): a group's members over the simulated
 //! network and disks, on the runtime the test runs on; what the scenarios do
-//! to it, and the history of what happened, in group time.
+//! to it, and the history of what happened, in group time. A write goes to
+//! a member whose machine serves, which takes it as decided before it is
+//! proposed; a start whose write the group then loses stops, as a node
+//! does (ADR-018), and starts again.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -13,15 +16,22 @@ use wf_consensus::group::{MAX_FRAME_BYTES, Member, MemberConfig, Proposer};
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
 
 use super::TestResult;
-use super::disk::{Appends, Disk, Image, Shelf};
+use super::disk::{Appends, Disk, Image};
 use super::draws::Draws;
 use super::machine::Recorder;
 use super::network::{Bound, Endpoint, Network, Start};
+use super::shelf::Shelf;
 
 /// How long a write may wait for its outcome.
 const WRITE_WAIT: Duration = Duration::from_secs(3);
 /// How often the world looks at who leads.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
+/// How often a node looks for a lost round, in milliseconds (its lifeline).
+const LOST_CHECK: u64 = 200;
+/// Entries applied between a member's snapshots, and the entries its log
+/// keeps behind one: few, so members install snapshots often.
+const SNAPSHOT_EVERY: u64 = 10;
+const KEEP_LOGS: u64 = 5;
 
 /// What a write came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +52,19 @@ struct Running {
 struct Slot {
     address: String,
     disk: Disk,
+    shelf: Shelf,
     starts: u64,
     /// The millisecond this start waits to hear a leader before it stands.
     patience: u64,
     running: Option<Running>,
+}
+
+/// A member whose machine serves: its start, proposer and machine.
+struct Serving {
+    id: u64,
+    start: Start,
+    proposer: Proposer,
+    machine: Arc<Recorder>,
 }
 
 /// What a start is given.
@@ -66,10 +85,13 @@ pub(crate) struct World {
     pub(crate) history: Vec<String>,
     /// The member seen leading each term.
     leaders: BTreeMap<u64, u64>,
-    shown: Option<(u64, u64)>,
     pub(crate) violations: Vec<String>,
     /// The writes acknowledged, in the order they were.
     pub(crate) acknowledged: Vec<u64>,
+    /// The starts whose writes were lost, as their proposals report.
+    lost: Arc<Mutex<Vec<Start>>>,
+    /// When each start that lost a write stops.
+    stopping: BTreeMap<Start, Instant>,
 }
 
 thread_local! {
@@ -113,6 +135,7 @@ impl World {
                 let slot = Slot {
                     address: address.clone(),
                     disk: Disk::new(draws.next(), appends),
+                    shelf: Shelf::default(),
                     starts: 0,
                     patience: 0,
                     running: None,
@@ -129,9 +152,10 @@ impl World {
             epochs: 0,
             history: Vec::new(),
             leaders: BTreeMap::new(),
-            shown: None,
             violations: Vec::new(),
             acknowledged: Vec::new(),
+            lost: Arc::default(),
+            stopping: BTreeMap::new(),
         }
     }
 
@@ -174,13 +198,13 @@ impl World {
             peers: self.peers.clone(),
             voter: true,
             listener: self.network.listen(start, &slot.address),
-            snapshot_every: 0,
-            keep_logs: 1_000,
+            snapshot_every: SNAPSHOT_EVERY,
+            keep_logs: KEEP_LOGS,
             max_frame_bytes: MAX_FRAME_BYTES,
             election_timeout: patience..patience.saturating_add(1),
         };
         let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) =
-            (Arc::new(slot.disk.open()), Arc::new(Shelf));
+            (Arc::new(slot.disk.open()), Arc::new(slot.shelf.open()));
         let what = format!("m{id} starts ({}), waits {patience} ms", slot.starts);
         self.note(&what);
         Ok((
@@ -203,35 +227,85 @@ impl World {
     }
 
     /// Stops member `id` at once, as a crash would: its connections reset,
-    /// its disk keeps what was durable and a drawn part of what was not.
+    /// its disk keeps what was durable and a drawn part of what was not,
+    /// and its adopted snapshot.
     pub(crate) fn crash(&mut self, id: u64) {
-        self.stop(id, false);
+        if self.stop(id, false) {
+            self.note(&format!("m{id} crashed"));
+        }
     }
 
     /// Crashes member `id` and loses its disk.
     pub(crate) fn wipe(&mut self, id: u64) {
-        self.stop(id, true);
+        if self.stop(id, true) {
+            self.note(&format!("m{id} wiped"));
+        }
     }
 
-    fn stop(&mut self, id: u64, wiped: bool) {
+    /// Stops member `id` if it runs; whether it did.
+    fn stop(&mut self, id: u64, wiped: bool) -> bool {
         let Some(slot) = self.slots.get_mut(&id) else {
-            return;
+            return false;
         };
         let Some(running) = slot.running.take() else {
-            return;
+            return false;
         };
         self.network.crash(running.start);
         if wiped {
             slot.disk.wipe();
+            slot.shelf.wipe();
         } else {
             slot.disk.crash();
+            slot.shelf.crash();
         }
         // Its tasks, `OpenRaft`'s included, are fenced off and wind down.
         drop(running);
-        self.note(&format!(
-            "m{id} {}",
-            if wiped { "wiped" } else { "crashed" }
-        ));
+        true
+    }
+
+    /// Whether `start` is its member's running start.
+    fn runs(&self, start: Start) -> bool {
+        self.slots
+            .get(&start.member)
+            .and_then(|slot| slot.running.as_ref())
+            .is_some_and(|running| running.start == start)
+    }
+
+    /// Looks at who leads, and stops each start that lost a write once its
+    /// node would have seen the loss: a node looks every [`LOST_CHECK`]
+    /// milliseconds, so the seed draws when within them. Returns the
+    /// members stopped, to start again.
+    fn look(&mut self) -> Vec<u64> {
+        self.observe();
+        let reported =
+            std::mem::take(&mut *self.lost.lock().unwrap_or_else(PoisonError::into_inner));
+        let now = Instant::now();
+        for start in reported {
+            if self.runs(start) && !self.stopping.contains_key(&start) {
+                let wait = self.draws.within(0..LOST_CHECK);
+                let at = now.checked_add(Duration::from_millis(wait)).unwrap_or(now);
+                self.stopping.insert(start, at);
+                self.note(&format!(
+                    "m{} lost a write; stops in {wait} ms",
+                    start.member
+                ));
+            }
+        }
+        let due: Vec<Start> = self
+            .stopping
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(start, _)| *start)
+            .collect();
+        let mut stopped = Vec::new();
+        for start in due {
+            self.stopping.remove(&start);
+            if self.runs(start) && self.stop(start.member, false) {
+                self.note(&format!("m{} stops for its lost write", start.member));
+                stopped.push(start.member);
+            }
+        }
+        stopped
     }
 
     pub(crate) fn isolate(&mut self, id: u64) {
@@ -266,6 +340,7 @@ impl World {
             match self.leaders.entry(term) {
                 Entry::Vacant(vacant) => {
                     vacant.insert(id);
+                    self.note(&format!("m{id} leads term {term}"));
                 }
                 Entry::Occupied(occupied) if *occupied.get() != id => {
                     let other = *occupied.get();
@@ -274,21 +349,31 @@ impl World {
                 }
                 Entry::Occupied(_) => {}
             }
-            if self.shown != Some((term, id)) {
-                self.shown = Some((term, id));
-                self.note(&format!("m{id} leads term {term}"));
-            }
         }
     }
 
-    fn leader(&self) -> Option<(u64, Proposer)> {
-        self.slots.iter().find_map(|(id, slot)| {
-            let running = slot.running.as_ref()?;
-            running
-                .member
-                .leads()
-                .then(|| (*id, running.proposer.clone()))
-        })
+    /// A member whose machine serves, to write through, drawn by the seed
+    /// when several do: one may serve still after it lost the lead.
+    fn serving(&mut self) -> Option<Serving> {
+        let mut serving: Vec<Serving> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                let running = slot.running.as_ref()?;
+                running.machine.serves().then(|| Serving {
+                    id: *id,
+                    start: running.start,
+                    proposer: running.proposer.clone(),
+                    machine: Arc::clone(&running.machine),
+                })
+            })
+            .collect();
+        let index = if serving.len() > 1 {
+            self.draws.index(serving.len())
+        } else {
+            0
+        };
+        (index < serving.len()).then(|| serving.swap_remove(index))
     }
 
     /// Every member's log as its readers see it.
@@ -308,6 +393,14 @@ impl World {
                 Some((*id, running.machine.applied()))
             })
             .collect()
+    }
+
+    /// The snapshots member `id`'s machine installed since it started.
+    pub(crate) fn installs(&self, id: u64) -> usize {
+        self.slots
+            .get(&id)
+            .and_then(|slot| slot.running.as_ref())
+            .map_or(0, |running| running.machine.installs())
     }
 
     /// The panics this thread's tasks met.
@@ -336,22 +429,40 @@ pub(crate) async fn start(world: &RefCell<World>, id: u64) -> TestResult {
     world.try_borrow_mut()?.started(id, running)
 }
 
-/// Writes `value` through the member that leads, if one does, and waits for
-/// its outcome.
+/// Writes `value` through a member whose machine serves, if one does: the
+/// machine takes it as decided, then the member proposes it. Waits for its
+/// outcome; a write the group loses stops the start that decided it.
 pub(crate) async fn write(world: &RefCell<World>, value: u64) -> TestResult<Outcome> {
-    let leader = world.try_borrow()?.leader();
-    let Some((id, proposer)) = leader else {
+    let (serving, lost) = {
+        let mut world = world.try_borrow_mut()?;
+        (world.serving(), Arc::clone(&world.lost))
+    };
+    let Some(Serving {
+        id,
+        start,
+        proposer,
+        machine,
+    }) = serving
+    else {
         world
             .try_borrow_mut()?
             .note(&format!("write {value}: no leader"));
         return Ok(Outcome::NoLeader);
     };
-    let (sent, answer) = tokio::sync::oneshot::channel();
     let body = value.to_be_bytes().to_vec();
+    if !machine.decide(body.clone()) {
+        return Err(format!("m{id}'s machine served and refused write {value}").into());
+    }
+    let (sent, answer) = tokio::sync::oneshot::channel();
     proposer.propose(
         0,
         Some(body),
-        Box::new(move |outcome| {
+        Box::new(move |outcome: Result<(), String>| {
+            if outcome.is_err() {
+                lost.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(start);
+            }
             let _told = sent.send(outcome);
         }),
     );
@@ -368,12 +479,16 @@ pub(crate) async fn write(world: &RefCell<World>, value: u64) -> TestResult<Outc
     Ok(outcome)
 }
 
-/// Lets `length` of group time pass, looking at who leads as it does.
+/// Lets `length` of group time pass, looking at who leads as it does and
+/// starting again each member that stopped for a lost write.
 pub(crate) async fn pass(world: &RefCell<World>, length: Duration) -> TestResult {
     let now = Instant::now();
     let until = now.checked_add(length).unwrap_or(now);
     loop {
-        world.try_borrow_mut()?.observe();
+        let stopped = world.try_borrow_mut()?.look();
+        for id in stopped {
+            start(world, id).await?;
+        }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(());

@@ -223,7 +223,7 @@ impl<T: Transport> Member<T> {
         .map_err(|error| failed(&error))?;
         // Set once, before any entry can be applied with a leader to check.
         let _set = bridge.metrics.set(raft.metrics());
-        let (proposer, proposing) = proposer::start(raft.clone(), bridge.epoch());
+        let (proposer, proposing) = proposer::start(raft.clone(), bridge.epoch(), bridge.handed());
         let read_index = ReadIndexCoalescer::for_raft(raft.clone());
         let (reader, reading) = reads::start(Asking {
             raft: raft.clone(),

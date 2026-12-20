@@ -5,16 +5,16 @@
 //! keeps what was durable and a prefix, drawn by the seed, of what was not,
 //! which may cut an append short; a wipe keeps nothing. Each start of the
 //! member changes the log through its own handle, and a crash fences the old
-//! one: it changes nothing more. A disk that loses its appends breaks the
-//! contract on purpose, for a test of the checks.
+//! one: it changes and reads nothing more, as its process is gone though its
+//! tasks wind down. A disk that loses its appends breaks the contract on
+//! purpose, for a test of the checks.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use wf_ports::consensus::log::{
-    ConsensusLog, ConsensusLogError, Durable, Entry, EntryId, ReadFailed, SnapshotSink,
-    SnapshotSource, SnapshotStore,
+    ConsensusLog, ConsensusLogError, Durable, Entry, EntryId, ReadFailed,
 };
 
 use super::draws::Draws;
@@ -317,10 +317,16 @@ impl ConsensusLog for Log {
     }
 
     fn entries(&self, range: std::ops::Range<u64>) -> Result<Vec<Entry>, ReadFailed> {
+        let state = self.disk.lock();
+        if state.start != self.start {
+            return Err(ReadFailed {
+                prefix: Vec::new(),
+                error: fenced(),
+            });
+        }
         if range.start >= range.end {
             return Ok(Vec::new());
         }
-        let state = self.disk.lock();
         Ok(state
             .seen
             .entries
@@ -373,29 +379,14 @@ impl ConsensusLog for Log {
     }
 }
 
-/// A snapshot store that holds none: step 1 runs without snapshots.
-pub(crate) struct Shelf;
-
-fn no_snapshots() -> ConsensusLogError {
-    ConsensusLogError::new("the simulation takes no snapshots yet".to_owned())
-}
-
-impl SnapshotStore for Shelf {
-    fn create(&self, _id: u64) -> Result<Box<dyn SnapshotSink>, ConsensusLogError> {
-        Err(no_snapshots())
-    }
-
-    fn adopt(&self, _id: u64) -> Result<(), ConsensusLogError> {
-        Err(no_snapshots())
-    }
-
-    fn newest(&self) -> Result<Option<u64>, ConsensusLogError> {
-        Ok(None)
-    }
-
-    fn open(&self, _id: u64) -> Result<Box<dyn SnapshotSource>, ConsensusLogError> {
-        Err(no_snapshots())
-    }
-
-    fn close(&self) {}
+/// The simulation runs a crashed start's tasks on until they wind down, but
+/// a crashed process reads nothing: its handle's reads fail, so it never
+/// acts on what a later start wrote.
+#[test]
+fn a_crashed_start_reads_nothing() {
+    let disk = Disk::new(1, Appends::Kept);
+    let crashed = disk.open();
+    disk.crash();
+    assert!(crashed.entries(0..10).is_err());
+    assert!(disk.open().entries(0..10).is_ok());
 }

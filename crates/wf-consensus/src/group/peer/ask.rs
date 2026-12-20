@@ -146,9 +146,10 @@ pub(crate) async fn newest<T: Transport>(
         };
         let id = snapshot::id_of(&meta);
         let opening = Arc::clone(store);
-        let sink = aside(move || opening.create(id).map_err(io::Error::other)).await?;
+        let blocks = store.blocks();
+        let sink = aside(blocks, move || opening.create(id).map_err(io::Error::other)).await?;
         let sink = Box::new(PartedSink::new(sink, held, naming));
-        let length = link.receive_into(sink, length).await?;
+        let length = link.receive_into(sink, length, blocks).await?;
         Ok(Some(Snapshot {
             meta,
             snapshot: Stored::new(Arc::clone(store), id, length),

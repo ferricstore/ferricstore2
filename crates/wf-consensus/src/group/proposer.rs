@@ -25,6 +25,7 @@ mod tests;
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use openraft::errors::ClientWriteError;
@@ -100,6 +101,52 @@ fn why(error: &ClientWriteError<Config>) -> String {
 /// Called once the round's entry committed, or with why it did not.
 pub type Committed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
+/// How many lanes count their rounds apart; a lane past them shares a
+/// count.
+const COUNTED_LANES: usize = 64;
+
+/// One lane's count, on a cache line of its own: the shards that hand
+/// rounds on at once each count on their own line.
+#[derive(Default)]
+#[repr(align(128))]
+struct Lane(AtomicU64);
+
+/// The rounds with changes this start's proposer was handed (ADR-041). A
+/// leader's shards apply a round as they decide it, then hand it on, so its
+/// machine holds every round counted here; until the bridge applied as
+/// many of this start's own entries, it holds one past the applied
+/// position.
+pub(super) struct Handed {
+    lanes: [Lane; COUNTED_LANES],
+}
+
+impl Default for Handed {
+    fn default() -> Self {
+        Self {
+            lanes: std::array::from_fn(|_| Lane::default()),
+        }
+    }
+}
+
+impl Handed {
+    /// Counts a round with changes handed on on `lane`.
+    pub(super) fn add(&self, lane: u16) {
+        if let Some(counted) = usize::from(lane)
+            .checked_rem(COUNTED_LANES)
+            .and_then(|index| self.lanes.get(index))
+        {
+            counted.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The rounds counted on every lane.
+    pub(super) fn total(&self) -> u64 {
+        self.lanes.iter().fold(0, |total, counted| {
+            total.wrapping_add(counted.0.load(Ordering::Acquire))
+        })
+    }
+}
+
 struct Round {
     lane: u16,
     proposal: Option<Proposal>,
@@ -111,6 +158,7 @@ struct Round {
 pub struct Proposer {
     epoch: u64,
     rounds: mpsc::UnboundedSender<Round>,
+    handed: Arc<Handed>,
 }
 
 impl Proposer {
@@ -142,6 +190,10 @@ impl Proposer {
     /// Proposes an already-prepared [`Proposal`] (none for a round without
     /// changes) on `lane`.
     pub fn propose_prepared(&self, lane: u16, proposal: Option<Proposal>, done: Committed) {
+        // Counted before it goes: the round is the machine's already.
+        if proposal.is_some() {
+            self.handed.add(lane);
+        }
         if let Err(returned) = self.rounds.send(Round {
             lane,
             proposal,
@@ -156,9 +208,17 @@ impl Proposer {
 pub(super) fn start(
     raft: Raft<Config, Bridge>,
     epoch: u64,
+    handed: Arc<Handed>,
 ) -> (Proposer, impl Future<Output = ()> + Send + 'static) {
     let (rounds, queue) = mpsc::unbounded_channel();
-    (Proposer { epoch, rounds }, run(raft, queue))
+    (
+        Proposer {
+            epoch,
+            rounds,
+            handed,
+        },
+        run(raft, queue),
+    )
 }
 
 /// The leader this member is, in the term it leads, if it leads.

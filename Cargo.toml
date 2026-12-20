@@ -89,6 +89,9 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
 missing_docs = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
+# ADR-041: the simulation of replicated groups seeds Tokio, which takes a
+# seed only when built with this flag; `scripts/simulate.sh` builds it so.
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(tokio_unstable)"] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

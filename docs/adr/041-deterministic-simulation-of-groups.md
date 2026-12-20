@@ -7,6 +7,9 @@ disk, crashes and wiped disks injected, running the real code. No
 independent review is claimed. It is idea 9 of the 18 Dec idea notes, its
 second layer only (a simulated group); its first layer (one shard's
 invariants) and third (histories of real processes) are not decided here.
+Step 2 (snapshots) was decided on the same day under the same answer; it
+corrects one claim of step 1 and fixes a fault the simulation found in
+production code ([Step 2](#step-2-snapshots)).
 
 ## Context
 
@@ -61,7 +64,9 @@ Source observations, from `crates/wf-consensus/src` at `b7cd63d6`:
    simulated network and disks, and the scenario run as tasks on one
    current-thread runtime started paused. Time moves only when every task
    waits, straight to the next timer, so a run is a function of its seed
-   and seconds of group time take milliseconds.
+   and seconds of group time take milliseconds. (Step 2 found that one
+   thread is not enough: Tokio draws at random too, and the simulation
+   seeds it, [Step 2](#step-2-snapshots), Decision 2.)
 3. **Seams in production code, each free at run time:**
    - *Transport.* The peer network is a type parameter: `Transport`
      (dial an address, accept on a listener, the stream type) and
@@ -203,9 +208,9 @@ keeps):
   history it ran.
 - Limits: one thread finds no data races; the simulated TCP has no
   buffers or back-pressure; the simulated disk follows the port, not
-  `wf-storage`'s files (their own crash tests cover those); snapshots,
-  roles, reads and the blocking `shutdown`/`hand_over` wait for steps 2
-  and 3.
+  `wf-storage`'s files (their own crash tests cover those); roles, reads
+  and the blocking `shutdown`/`hand_over` wait for step 3 (snapshots came
+  in step 2).
 
 ## Design review (solo)
 
@@ -238,6 +243,11 @@ Done by the implementer; no independent review is claimed.
   warning) are not reached in step 1: no role changes, no reads, no
   failing accepts. The test that runs seed 7 twice holds this, and fails
   when the ranges are the node's (Checked).
+  *Corrected in step 2:* the first claim is wrong. The order of wake-ups
+  is itself drawn: a Tokio watch channel parks its waiters in slots Tokio
+  picks at random, and `OpenRaft`'s replication streams all wait on one.
+  Step 1's two runs of seed 7 matched, but with snapshots two runs of one
+  seed parted; the simulation now seeds Tokio ([Step 2](#step-2-snapshots)).
 
 ## Checked
 
@@ -307,3 +317,335 @@ Then, on macOS:
   to run (from 7 to 78 in the four runs before these); on the first run
   most came in round 1, where the replica tests also failed twice as often
   as on main (65 against 31).
+
+## Step 2: snapshots
+
+Decided on 20 Dec 2026, under the same answer; solo, no independent review
+claimed.
+
+### Source observations (step 2)
+
+From `crates/wf-consensus/src` at `81d4b7a0`, Tokio 1.54.1 and OpenRaft
+0.10.1:
+
+- **Blocking threads.** Snapshot work runs on Tokio's blocking threads:
+  the store's calls (`snapshot::aside`), the machine's install
+  (`Bridge::install`), and the file's reads and writes as its frames go
+  out or come in (`frame::send_source`, `frame::receive_into`). A paused
+  clock holds while such a task runs (`tokio` `runtime/blocking/schedule.rs`),
+  but the thread runs beside the runtime's: when its work ends, against the
+  tasks the runtime polls meanwhile, is the operating system's choice.
+- **Tokio's own draws.** A watch channel parks each task that waits on it
+  in one of eight `Notify` slots drawn from the runtime's generator, and a
+  send wakes the slots in turn (`tokio` `sync/watch.rs:422`). `OpenRaft`'s
+  replication streams all wait on one watch of the committed position
+  (`openraft` `core/raft_core.rs:1276`, `replication/mod.rs:549`), so when
+  it moves they wake, and draw their sends' delays from the seed, in an
+  order Tokio drew. Tokio seeds its generator from the standard library's
+  `RandomState`, anew in each process (`tokio` `loom/std/mod.rs`), unless
+  the runtime is given a seed with `Builder::rng_seed`, which exists only
+  when Tokio is built with `--cfg tokio_unstable`.
+- **A leader's machine runs ahead of its log.** A leader's shards apply a
+  round as they decide it and hand it to the proposer at the end of the
+  step (`Proposer::propose_prepared`). A node's machine refuses a snapshot
+  only while it serves (`wf-node` `composition/replica/machine.rs`,
+  `Replicas::snapshot`); once demoted, its export holds whatever its
+  shards hold. `GroupResponder::on_commit` answers a round when its entry
+  commits, before it is applied. `OpenRaft` keeps a demoted leader's
+  responders, and fails a round whose entry is truncated or superseded by
+  an installed snapshot (`LogEntryDiscarded`: `run_truncate_log`,
+  `discard_client_responders_upto`), which stops the node (ADR-018); a
+  round whose entry is neither, before a crash, is never reported lost.
+
+### Decision (step 2)
+
+1. **Snapshot work where the store says.** `SnapshotStore::blocks()`
+   (`wf-ports`), true unless a store says otherwise: a store whose calls
+   may block on I/O, as the file store's do, has its work run on a blocking
+   thread, as before. A store that never blocks answers false, and the
+   member then runs that work on the task that asks for it: `aside` runs it
+   in place, `hand_over` has the machine install in place, and a snapshot's
+   frames are read and written a chunk at a time on the task that moves
+   them (`send_here`, `receive_here`). The node's store is the file store,
+   which keeps the default.
+2. **Tokio seeded, in a build of its own.** The simulation's runtime takes
+   its scenario's seed (`rng_seed`). `scripts/simulate.sh` builds the
+   simulation's target with `--cfg tokio_unstable`, in `target/simulation`,
+   and `scripts/check.sh` runs it after the workspace's tests. Built
+   without the flag, the five scenarios are ignored, with a note to run the
+   script. The script names itself in `WF_SIMULATION_SCRIPT`, and a test
+   fails when the script's build was not seeded (`CARGO_ENCODED_RUSTFLAGS`
+   overrides `RUSTFLAGS`; the script unsets it), so a flag lost on the way
+   cannot turn the scenarios into ignored passes. The workspace's
+   `unexpected_cfgs` lint names the cfg as expected. No other build sees
+   the flag.
+3. **The simulated snapshot store** (`Shelf`, `tests/simulation/shelf.rs`)
+   keeps a member's snapshots to the port's contract as the file store
+   keeps them: written and finished, then adopted, which drops the older
+   ones. A crash keeps the adopted snapshot (the file store's synced
+   rename) and drops the finished ones (the file store removes them as it
+   opens); a wipe keeps nothing. Each start works through its own handle,
+   which a crash fences, its reads included. Members take a snapshot every
+   10 applied entries and keep 5 entries behind it (`SNAPSHOT_EVERY`,
+   `KEEP_LOGS`), so a member that falls behind installs one, and restarts
+   restore them.
+4. **The simulated machine is a node's.** The `Recorder` takes a write as
+   the world's leader decides it, before it is proposed, and refuses a
+   snapshot while it serves; demoted, its snapshot holds every write it
+   holds, as a node's export does.
+5. **What step 2 checks**, beyond step 1: two members' logs hold the same
+   entry at every index both still hold (each drops its log behind its
+   snapshots); every machine holds the same writes, and a mismatch names
+   the first place they part; a member that fell behind installs a
+   snapshot and then holds what the others hold (a scenario of its own).
+   A crashed start's tasks run on until they wind down, but read nothing
+   from its disk or its snapshots: a crashed process acts on nothing a
+   later start wrote.
+6. **A snapshot holds no round past its position.** A demoted leader's
+   could, the simulation found (below). Two checks in the bridge:
+   - *At capture.* The proposer counts the rounds with changes it is
+     handed, before each is sent (`Handed`); the bridge counts this
+     start's own entries as it applies them. The machine is captured only
+     while the two are equal, that is while every round this start decided
+     is in the applied position. Otherwise the member builds from a
+     snapshot offered, if newer than its own, or builds none: the builder
+     is refused, which `OpenRaft` takes as a refusal, not a fault.
+   - *While written.* A shard step that began while the machine served
+     can hand a round on after the capture began, and the export may hold
+     it. The capture keeps the count it began at (`Unchanged`); a write
+     that ends with another count is dropped before it is finished, and
+     its parts are forgotten (ADR-022). The build then returns the
+     snapshot already held; with none held it fails, which stops the
+     member's Raft. That takes a round handed to a member that no longer
+     leads; `OpenRaft` refuses it as not the leader's, so the round is
+     lost and the node stops anyway (ADR-018).
+
+### The fault the simulation found
+
+With snapshots and a seeded Tokio, seeds 2 and 34 failed the checks; with
+the two checks above, every seed passes.
+
+- *Seed 34.* m1, leading term 1, was cut off at 7,970 ms. At 7,987 ms its
+  shards decided write 34 (its quorum still looked fresh) and handed it on;
+  the entry never reached a quorum, and at 10,987 ms the client gave up on
+  the write (unknown). m1 was demoted at 10,424 ms, and at 11,410 ms built
+  a snapshot whose machine held write 34, at a position below it. m1's
+  later starts restored that snapshot, and m2 installed it from m1 at
+  22,510 ms; m3 never held 34. The checks: `m2 applied 82 writes, m1 81;
+  they part at the 34th: Some(34) and Some(35)`.
+- *Seed 2.* m3 decided write 190 at 22,121 ms, was demoted at 25,169 ms,
+  and at 26,006 ms snapshotted a machine holding 190. The world stopped it
+  for the lost write 62 ms later, as a node stops, but its restart restored
+  190: `m3 applied 166 writes, m1 165; they part at the 166th: Some(190)
+  and None`.
+
+A node does the same: its machine refuses a snapshot only while it
+serves, and its export holds what its shards hold. An unknown outcome lets
+a write either hold or not, but not hold on some members only; a snapshot
+installed on a follower, or restored after a restart, made it so. The
+times above are from a trace kept for the diagnosis and then removed.
+
+### New files and types (step 2)
+
+Production, `wf-ports`: `SnapshotStore::blocks`, a provided method.
+
+Production, `wf-consensus`:
+
+- `src/group/machine/snapshots.rs`: the bridge's snapshot methods
+  (`restore`, `install`, `offer`, `newer`, `capture`), moved out of
+  `machine.rs`, which would have passed 400 lines, and `hand_over`, the
+  machine's install on a blocking thread or in place.
+- `src/group/proposer.rs`: `Handed`, the count of rounds handed on, per
+  lane; its private `Lane`, one count on a 128-byte line of its own;
+  `COUNTED_LANES` (64). `Proposer` holds the count and `start` takes it.
+- `src/group/machine.rs`: the bridge's `handed` and `own_applied` counts,
+  and `Bridge::handed`, which gives the proposer its count.
+- `src/group/snapshot.rs`: `aside` takes whether the store blocks;
+  `Unchanged`, the count a capture began at; `Capturing`, the channel the
+  machine's capture comes on; `Capture::written` and `Capture::held`.
+- `src/group/peer/frame.rs`: `send_here`, `receive_here`, and
+  `left_after`, the length check that `forward` and `skip` repeated.
+- `src/group/peer/link.rs`: `Follows` carries whether the store blocks.
+
+Tests in `wf-consensus`'s `src`: `group/testing.rs` gains `Nonblocking`, a
+store in memory that refuses any work on another thread than its own
+(private: `Files`, `Sink`, `Source`, `on`, `missing`);
+`group/machine/tests/inline.rs` and `group/peer/tests/inline.rs` (snapshot
+work done in place); `group/machine/tests/decided.rs` (the two checks); a
+counting test in `group/proposer/tests.rs`.
+
+The harness: `shelf.rs` (`Shelf`, a member's snapshots across its starts;
+`Snapshots`, one start's `SnapshotStore`; private `State`, `Sink`,
+`Source`); in `machine.rs` the `Recorder` gains its decided writes and
+snapshots (private `Held`, `Copy`); in `world.rs` private `Serving`, the
+member a write goes to. `disk.rs` loses the step-1 `Shelf`.
+
+Tooling: `scripts/simulate.sh`; `unexpected_cfgs` in the workspace's
+`Cargo.toml`.
+
+### Alternatives (step 2)
+
+- **Tokio left unseeded.** A failing seed would not replay, and the test
+  that runs one seed twice fails. No stable Tokio API seeds the generator.
+- **Snapshot work on blocking threads in the simulation too.** Their
+  completions interleave with the runtime's tasks as the operating system
+  schedules them.
+- **The check in the node's machine.** `Replicas` could refuse a snapshot
+  while a shard holds a round not yet applied, but it does not know which
+  rounds have been applied in the log's order; the bridge sees both counts,
+  and covers every machine.
+- **Stopping a demoted leader with rounds outstanding.** Its rounds may
+  still commit under the next leader; every change of leader under load
+  would restart a node. The checks refuse only the snapshot.
+- **One shared count.** Every shard thread would add to one cache line;
+  a line per lane keeps each shard on its own.
+
+### Design review, step 2 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran.* The file store keeps `blocks()` true, so every
+  snapshot path takes its blocking thread as before; the choice is one
+  branch per snapshot call or stream, not per chunk. `left_after` is the
+  check `forward` and `skip` made inline, unchanged.
+- *Cost on the request path.* Per round with changes, one `fetch_add`
+  (release) on the shard's own line before the round is sent; per own
+  entry applied, one `fetch_add` on the bridge's count, from `OpenRaft`'s
+  one state machine task. Per snapshot built, 64 loads. Memory: 8 KiB per
+  member start (64 lines of 128 bytes). Measured below.
+- *Why equal counts mean nothing undecided is held.* Every round counted
+  is one entry: the proposer writes each proposal as an entry of its own
+  (`write_many`), and a batch refused for the lease is refused before it
+  is appended (`openraft` `RaftCore::write_entries`), so offering it again
+  writes each entry once. The bridge counts only this start's own entries,
+  and each is applied once. So the applied count never passes the handed
+  one, and meets it once every round's entry is applied. An own entry
+  never applied is one `OpenRaft` discarded, and that fails its round and
+  stops the node; so a start that goes on is one whose counts meet again,
+  and its snapshots resume.
+- *Ordering.* The proposer adds before it sends; the bridge adds as it
+  takes the entry; `capture` reads both before it asks the machine. A
+  round handed in a step that began while the machine served but ended
+  after `capture` read the count is the one race, and *While written*
+  covers it: a shard handles the export in a later step, after that
+  step's round was counted.
+- *Ownership.* The count belongs to the proposer, which is handed the
+  rounds, and is read by the bridge, which captures the machine; both
+  live in `group`. `Nonblocking` is test code in `src/group/testing.rs`,
+  compiled for tests only.
+- *The unstable flag.* It reaches only the simulation's build, in its own
+  target directory. Of the 188 packages the workspace takes from
+  crates.io, only Tokio reads it; it adds no package (the dependencies
+  Tokio adds under it are optional, behind features nothing enables:
+  `io-uring`, `taskdump`, `tracing`), and Tokio's current-thread scheduler
+  gains poll hooks that
+  stay empty unless set (`runtime/scheduler/current_thread/mod.rs`). The
+  simulation sets only the seed.
+
+Open, not fixed here:
+
+- A rare race of re-promotion with an install: a member that installs a
+  snapshot while its own rounds are outstanding, and leads again before
+  `OpenRaft` discards them, could apply a later own entry the install took
+  out of its machine. Not seen in the simulation; step 3's roles and
+  reads may reach it.
+- `take_group_round` returning none (an encoding failure not seen in
+  practice) fails its shard (`wf-node` `supervision/shard/driver.rs`): from
+  then on the rounds it decides are answered unavailable, and neither
+  proposed nor counted, so a demoted machine's snapshot could still hold
+  them.
+- The lifeline (`wf-node` `supervision/lifeline.rs`) watches lost rounds,
+  signals and its input, not a Raft that stopped; a failed build leaves
+  the node up without its group member. This predates the change; the
+  build fails only when the node stops for a lost round anyway.
+
+### Checked (step 2)
+
+On 20 Dec 2026. macOS: Apple M4 Max, Rust 1.99.0. Linux results are those
+of the CI gate.
+
+Tests first:
+
+- The tests of snapshot work done in place (`machine/tests/inline.rs`,
+  `peer/tests/inline.rs`) did not build before the seam: `error[E0407]:
+  method blocks is not a member of trait SnapshotStore`, and
+  `error[E0061]` for `send_source` and `receive_into`, which took one
+  argument fewer. With `blocks` in place but the work still on blocking
+  threads, both failed: `work for a store that never blocks ran on another
+  thread`.
+- With step 1's store, which holds no snapshot, the scenario of a member
+  that fell behind failed: `m3 installed no snapshot`.
+- Unseeded, with snapshots, the test that runs seed 7 twice failed. Three
+  processes ran three histories, which parted at write 147 (19,640 ms in
+  one of them), and three traces of every send, which first differ at
+  10,653 ms, in the order of two sends on one connection. Seeded, the
+  three processes ran one history and one trace, byte for byte.
+- Seeded, seeds 2 and 34 failed the checks as told above, three runs in
+  a row, the same way each time.
+- The tests of the two checks (`machine/tests/decided.rs`) did not build
+  before the count existed (`error[E0599]: no method named handed`, eight
+  times). With the count but not the checks, three of the four failed;
+  the fourth, which sums the lanes, passed. With the checks, all four
+  pass, and so do seeds 2 and 34.
+- The test that the proposer counts what it is handed was written after
+  the line that counts, not before it. Without that line it fails (`left:
+  0, right: 2`); it is not claimed as test-first.
+- The guard of the script: with `CARGO_ENCODED_RUSTFLAGS` set, the script's
+  build lost the flag, the five scenarios were ignored, and the guard
+  failed (`scripts/simulate.sh built the simulation without --cfg
+  tokio_unstable, so every scenario was ignored`). With the script
+  unsetting it: eight passed, none ignored.
+
+Then, on macOS:
+
+- `bash scripts/simulate.sh`: the eight tests pass in 4.3 s. A cold build
+  of the seeded target takes 12 s on this machine.
+- `cargo fmt --check`; Clippy on all targets with warnings denied, in the
+  normal build and in the seeded one; the panic ratchet; `cargo arch`;
+  rustdoc with warnings denied; `cargo-deny` (advisories, bans, licenses,
+  sources); doc tests; `cargo reference`; `cargo progress`; the parity and
+  lint tests.
+- `cargo test --workspace --all-targets`: 3,754 passed, 0 failed, 5
+  ignored (the scenarios, built without the flag; the guard came after
+  this run, and passes without the flag too).
+- Cost, the target case and one check against regressions: the replica
+  A/B (`ab_replica.py`: three members on fresh data, the SDK queue
+  benchmark's four clients sending 200,000 flows to the leader), main
+  (`81d4b7a0`) against the change, release builds, alternating, six runs
+  each, in two sets of three. Medians:
+
+  | | Flows/s | Leader CPU, ms per 1k flows | Followers' CPU, ms per 1k flows |
+  |---|---|---|---|
+  | main | 241,897 | 3.05 | 1.8 |
+  | change | 242,516 | 3.05 | 1.8 |
+
+  Runs moved from 233,900 to 260,653 flows/s within an arm, with the
+  machine's load at 2.4 to 8.7.
+- The replica stress run, as in step 1, in three pairs of the change and
+  main (`81d4b7a0`). No look failure in any of the six runs; in the
+  snapshot tests (`replica_parts`) every failure was a member that took no
+  snapshot within 60 s, its node still up.
+
+  | Pair | Copies | `replica_parts` failures, change | main |
+  |---|---|---|---|
+  | Every replica test, main run after the change | 16 each | 192 | 108 |
+  | `replica_parts` only, main run after the change | 16 each | 224 | 152 |
+  | `replica_parts` only, both at once | 8 each | 68 | 58 |
+
+  Run one after the other, the change failed more often, by 78% and 47%
+  (479 against 347 over every replica test in the first pair). Main's own
+  code moves as much from run to run: the same code at `8f2cd699` (step 1
+  before its ADR's checks were written) and `81d4b7a0` gave 184, 237 and
+  108 `replica_parts` failures in three runs of every replica test. Run at
+  once, under one load, the two came within 10. Of the four tests, one has
+  a member capture its machine after it led
+  (`a_member_that_led_writes_every_finished_flow_once_it_follows`), where
+  the checks can refuse: 14 against 11. In
+  `a_leader_fetches_only_the_parts_it_does_not_hold` the leader's machine
+  serves, and refuses a capture with the checks or without them: 22
+  against 23. The rest of the gap, 32 against 24, is member 2's, in the two
+  tests where it never leads, so both its counts stay 0 and neither check
+  can refuse it. Traced in the second pair, the bridge's refusals were one
+  round apart, while a member led, and none repeated, where a refusal that
+  held would come again every 200 ms. The stress run is taken as showing
+  no change.

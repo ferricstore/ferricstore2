@@ -82,6 +82,8 @@ cargo check --workspace --all-targets --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 python3 -B tests/lint/panic-ratchet.py
 cargo test --workspace --all-targets --locked
+# ADR-041: the simulation's scenarios, on a Tokio seeded so a seed replays.
+bash scripts/simulate.sh
 cargo test --workspace --doc --locked
 cargo doc --workspace --no-deps --locked
 cargo arch

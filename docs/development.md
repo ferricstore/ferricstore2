@@ -108,15 +108,22 @@ WF_TEST_EVENTS=/tmp/wf-events cargo nextest run -p wf-node --test queue_node rep
 Replicated groups also run in a simulation
 ([ADR-041](adr/041-deterministic-simulation-of-groups.md)):
 `crates/wf-consensus/tests/simulation` runs the members of a group, the network
-between them and their disks on the test's one thread, with Tokio's clock
-paused, and draws every delay, cut, crash and wiped disk from a seed. A seed
-always runs the same history, so a failure replays exactly; a failed seed
-prints the history it ran, in group time. Twenty simulated seconds of faults
-take well under a second. It is its own test target, so its panic hook stays
-out of the `group` tests' process:
+between them, their disks and their snapshot stores on the test's one thread,
+with Tokio's clock paused, and draws every delay, cut, crash and wiped disk from
+a seed. A seed always runs the same history, so a failure replays exactly; a
+failed seed prints the history it ran, in group time. Twenty simulated seconds
+of faults take well under a second. It is its own test target, so its panic hook
+stays out of the `group` tests' process.
+
+Tokio also draws at random (the order a watch channel wakes its waiters in),
+and takes a seed only when built with `--cfg tokio_unstable`. The script below
+builds the simulation so, in `target/simulation`, leaving every other build
+alone; `scripts/check.sh` runs it. A plain `cargo test` ignores the scenarios.
+Arguments filter the tests:
 
 ```bash
-cargo test -p wf-consensus --test simulation
+bash scripts/simulate.sh
+bash scripts/simulate.sh the_same_seed
 ```
 
 The wrapper also runs `cargo progress`, which validates source/runtime identity

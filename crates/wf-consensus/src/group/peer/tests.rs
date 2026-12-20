@@ -23,6 +23,8 @@ use super::super::{Config, LogStore, codec, snapshot};
 use super::server::wanted;
 use super::{Answering, Link, Peers, frame, newest, read_index, serving};
 
+mod inline;
+
 /// Frames of at most this many bytes, so a test snapshot spans several.
 const LIMIT: u32 = 64 * 1024;
 
@@ -101,7 +103,7 @@ fn received_snapshot_bytes_land_in_the_store_as_sent() -> TestResult {
     let store = store(&root, "received")?;
     runtime()?.block_on(async {
         let mut receiving = sent(&[&[1; 4], &[2; 6]]).await?;
-        let length = frame::receive_into(&mut receiving, store.create(1)?, 10, LIMIT).await?;
+        let length = frame::receive_into(&mut receiving, store.create(1)?, 10, LIMIT, true).await?;
         assert_eq!(length, 10);
         assert_eq!(frame::read_frame(&mut receiving, LIMIT).await?, b"next");
         let mut body = Vec::new();
@@ -111,7 +113,7 @@ fn received_snapshot_bytes_land_in_the_store_as_sent() -> TestResult {
             let mut receiving = sent(frames).await?;
             let sink = store.create(id)?;
             assert!(
-                frame::receive_into(&mut receiving, sink, 10, LIMIT)
+                frame::receive_into(&mut receiving, sink, 10, LIMIT, true)
                     .await
                     .is_err()
             );
@@ -300,7 +302,7 @@ fn a_snapshot_for_another_member_is_refused_and_read_past() -> TestResult {
         let request = Request::Snapshot(vote, meta.clone(), length);
         let mut link = Link::to(Tcp, served.address.clone(), other, LIMIT);
         let body = wire::encode_request(other, &request)?;
-        let answer = link.exchange(&body, Some(sending.open(7)?)).await?;
+        let answer = link.exchange(&body, Some((sending.open(7)?, true))).await?;
         assert!(matches!(answer, Response::Failed(_)));
         assert!(served.store.open(snapshot::id_of(&meta)).is_err());
         let status = wire::encode_request(served.own, &Request::Status)?;

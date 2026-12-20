@@ -3,7 +3,9 @@
 //! fetch's answer) as frames of at most [`SNAPSHOT_CHUNK`] bytes, streamed
 //! between the snapshot's file and the connection: a blocking thread reads
 //! or writes the file a few chunks ahead of the connection, so neither end
-//! holds more of a snapshot than those chunks.
+//! holds more of a snapshot than those chunks. A store that never blocks
+//! (ADR-041) has its snapshot read or written a chunk at a time on the
+//! task that moves it instead.
 
 use std::io::{self, IoSlice, Read, Write as _};
 
@@ -161,15 +163,20 @@ fn read_chunks(
     }
 }
 
-/// Writes `source`'s bytes as frames that fit frame limit `limit`. A read
-/// that fails (the file's check included) ends the stream short, so the
-/// receiver refuses it.
+/// Writes `source`'s bytes as frames that fit frame limit `limit`, read on
+/// a blocking thread unless its store never `blocks`. A read that fails
+/// (the file's check included) ends the stream short, so the receiver
+/// refuses it.
 pub(super) async fn send_source<W: AsyncWrite + Unpin>(
     stream: &mut W,
     source: Box<dyn SnapshotSource>,
     limit: u32,
+    blocks: bool,
 ) -> io::Result<()> {
     let size = chunk(limit);
+    if !blocks {
+        return send_here(stream, source, size).await;
+    }
     let (chunks, mut arriving) = mpsc::channel::<io::Result<Vec<u8>>>(IN_FLIGHT);
     let reader = tokio::task::spawn_blocking(move || read_chunks(source, size, &chunks));
     while let Some(chunk) = arriving.recv().await {
@@ -178,15 +185,37 @@ pub(super) async fn send_source<W: AsyncWrite + Unpin>(
     reader.await.map_err(io::Error::other)
 }
 
+/// Writes `source`'s bytes as frames of `size` bytes, each read on this
+/// task as the one before it is sent.
+async fn send_here<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    mut source: Box<dyn SnapshotSource>,
+    size: usize,
+) -> io::Result<()> {
+    let mut buffer = vec![0; size];
+    loop {
+        let read = fill(&mut source, &mut buffer)?;
+        match buffer.get(..read) {
+            Some(chunk) if !chunk.is_empty() => write_frame(stream, chunk).await?,
+            _ => return Ok(()),
+        }
+    }
+}
+
 /// Reads the `length` snapshot bytes that follow on `stream`, sent as
-/// frames of at most `limit` bytes, into `sink`, and finishes it; a stream
-/// cut short drops it. Returns its length.
+/// frames of at most `limit` bytes, into `sink`, and finishes it, written
+/// on a blocking thread unless its store never `blocks`; a stream cut
+/// short drops it. Returns its length.
 pub(super) async fn receive_into<R: AsyncRead + Unpin>(
     stream: &mut R,
     sink: Box<dyn SnapshotSink>,
     length: u64,
     limit: u32,
+    blocks: bool,
 ) -> io::Result<u64> {
+    if !blocks {
+        return receive_here(stream, sink, (length, limit)).await;
+    }
     let (chunks, mut arriving) = mpsc::channel::<Vec<u8>>(IN_FLIGHT);
     let writer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
         let mut sink = sink;
@@ -208,6 +237,33 @@ pub(super) async fn receive_into<R: AsyncRead + Unpin>(
     finished
 }
 
+/// Reads the `length` snapshot bytes that follow on `stream` into `sink` on
+/// this task, a frame at a time, and finishes it; a stream cut short drops
+/// it. Returns its length.
+async fn receive_here<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    mut sink: Box<dyn SnapshotSink>,
+    (length, limit): (u64, u32),
+) -> io::Result<u64> {
+    let mut left = length;
+    while left > 0 {
+        let part = read_frame(stream, limit).await?;
+        left = left_after(left, &part)?;
+        sink.write_all(&part)?;
+    }
+    sink.finish().map_err(io::Error::other)
+}
+
+/// The snapshot bytes still to come once `part` came with `left` to come;
+/// an empty part, or one past them, does not fit the snapshot.
+fn left_after(left: u64, part: &[u8]) -> io::Result<u64> {
+    let size = u64::try_from(part.len()).map_err(io::Error::other)?;
+    if size == 0 || size > left {
+        return Err(invalid("snapshot chunk does not fit the snapshot"));
+    }
+    Ok(left.saturating_sub(size))
+}
+
 /// Reads the `length` snapshot bytes that follow on `stream` and passes
 /// them on as they arrive.
 async fn forward<R: AsyncRead + Unpin>(
@@ -218,11 +274,7 @@ async fn forward<R: AsyncRead + Unpin>(
     let mut left = length;
     while left > 0 {
         let part = read_frame(stream, limit).await?;
-        let size = u64::try_from(part.len()).map_err(io::Error::other)?;
-        if size == 0 || size > left {
-            return Err(invalid("snapshot chunk does not fit the snapshot"));
-        }
-        left = left.saturating_sub(size);
+        left = left_after(left, &part)?;
         chunks
             .send(part)
             .await
@@ -242,11 +294,7 @@ pub(super) async fn skip<R: AsyncRead + Unpin>(
     let mut scratch = Vec::new();
     while left > 0 {
         read_frame_into(stream, limit, &mut scratch).await?;
-        let size = u64::try_from(scratch.len()).map_err(io::Error::other)?;
-        if size == 0 || size > left {
-            return Err(invalid("snapshot chunk does not fit the snapshot"));
-        }
-        left = left.saturating_sub(size);
+        left = left_after(left, &scratch)?;
     }
     Ok(())
 }

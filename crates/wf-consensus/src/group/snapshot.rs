@@ -20,6 +20,7 @@ use wf_ports::consensus::log::{
     Capture as MachineCapture, ConsensusLogError, EntryId, SnapshotSource, SnapshotStore,
 };
 
+use super::proposer::Handed;
 use super::{Config, codec};
 
 fn invalid() -> io::Error {
@@ -154,28 +155,54 @@ fn other(error: impl std::fmt::Display) -> io::Error {
 }
 
 /// Runs blocking snapshot work (file reads and writes) off the runtime
-/// that sends the member's heartbeats and votes.
+/// that sends the member's heartbeats and votes; work for a store that
+/// never `blocks` (ADR-041) runs here, on the task that asks.
 pub(super) async fn aside<T: Send + 'static>(
+    blocks: bool,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(other)?
+    if blocks {
+        tokio::task::spawn_blocking(work).await.map_err(other)?
+    } else {
+        work()
+    }
+}
+
+/// The rounds handed on when a machine was captured (ADR-041): one handed
+/// on since may be in what the machine writes, past the position it was
+/// captured at.
+pub(super) struct Unchanged {
+    pub(super) handed: Arc<Handed>,
+    pub(super) at: u64,
+}
+
+impl Unchanged {
+    fn holds(&self) -> bool {
+        self.handed.total() == self.at
+    }
 }
 
 /// Writes `capture` as snapshot `meta` into `store`, finished but not yet
-/// adopted.
+/// adopted; none when a round was handed on while the machine wrote, its
+/// sink and capture then dropped unfinished, so the capture's parts are
+/// forgotten (ADR-022).
 fn store_capture(
     store: &Arc<dyn SnapshotStore>,
     meta: &SnapshotMetaOf<Config>,
     mut capture: Box<dyn MachineCapture>,
-) -> io::Result<Stored> {
+    unchanged: &Unchanged,
+) -> io::Result<Option<Stored>> {
     let id = id_of(meta);
     let mut sink = store.create(id).map_err(other)?;
     write_head(&mut sink, meta)?;
     // The sink itself, so its parts reach the store (ADR-022).
     capture.write_to(&mut *sink).map_err(other)?;
+    if !unchanged.holds() {
+        return Ok(None);
+    }
     let length = sink.finish().map_err(other)?;
     capture.committed();
-    Ok(Stored::new(Arc::clone(store), id, length))
+    Ok(Some(Stored::new(Arc::clone(store), id, length)))
 }
 
 /// A snapshot as the bridge holds it: its metadata and its file.
@@ -211,17 +238,25 @@ impl Current {
         }
         if adopt {
             let adopted = held.1.clone();
-            aside(move || adopted.store.adopt(adopted.id).map_err(other)).await?;
+            let blocks = adopted.store.blocks();
+            aside(blocks, move || {
+                adopted.store.adopt(adopted.id).map_err(other)
+            })
+            .await?;
         }
         *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(held.clone());
         Ok(held)
     }
 }
 
+/// Brings the machine's capture, or why it failed.
+type Capturing = oneshot::Receiver<Result<Box<dyn MachineCapture>, ConsensusLogError>>;
+
 /// Where a snapshot being built comes from.
 pub(super) enum Source {
-    /// The machine, captured at the applied position `meta` names.
-    Machine(oneshot::Receiver<Result<Box<dyn MachineCapture>, ConsensusLogError>>),
+    /// The machine, captured at the applied position `meta` names, with the
+    /// rounds handed on then.
+    Machine(Capturing, Unchanged),
     /// A snapshot another member took, already stored here.
     Offered(Stored),
 }
@@ -234,23 +269,52 @@ pub(crate) struct Capture {
     pub(super) current: Current,
 }
 
+impl Capture {
+    /// Writes the machine's capture, once `receiver` brings it, into the
+    /// store; none when a round was handed on while the machine wrote.
+    async fn written(
+        &self,
+        receiver: Capturing,
+        unchanged: Unchanged,
+    ) -> io::Result<Option<Stored>> {
+        let capture = receiver.await.map_err(other)?.map_err(other)?;
+        let store = Arc::clone(&self.store);
+        let meta = self.meta.clone();
+        aside(store.blocks(), move || {
+            store_capture(&store, &meta, capture, &unchanged)
+        })
+        .await
+    }
+
+    /// The snapshot held, as built again: `OpenRaft` takes it for no newer
+    /// one. A build with none held fails.
+    fn held(&self) -> io::Result<SnapshotOf<Config, Stored>> {
+        let (meta, snapshot) = self
+            .current
+            .get()
+            .ok_or_else(|| other("a round was decided while the machine was written"))?;
+        Ok(Snapshot { meta, snapshot })
+    }
+}
+
 impl RaftSnapshotBuilder<Config> for Capture {
     type SnapshotData = Stored;
 
     /// The snapshot built, adopted and held; or, when a newer one was
-    /// installed while it was built, that one.
+    /// installed while it was built, that one. A machine that took a round
+    /// while it wrote builds nothing, and the snapshot held stays.
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<Config, Stored>, io::Error> {
-        let meta = self.meta.clone();
         let stored = match self.source.take().ok_or_else(invalid)? {
-            Source::Machine(receiver) => {
-                let capture = receiver.await.map_err(other)?.map_err(other)?;
-                let store = Arc::clone(&self.store);
-                let meta = meta.clone();
-                aside(move || store_capture(&store, &meta, capture)).await?
+            Source::Machine(receiver, unchanged) => {
+                let Some(stored) = self.written(receiver, unchanged).await? else {
+                    return self.held();
+                };
+                stored
             }
             Source::Offered(stored) => stored,
         };
-        let (meta, snapshot) = self.current.keep((meta, stored), true).await?;
+        let held = (self.meta.clone(), stored);
+        let (meta, snapshot) = self.current.keep(held, true).await?;
         Ok(Snapshot { meta, snapshot })
     }
 }

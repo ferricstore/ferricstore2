@@ -39,8 +39,9 @@ pub struct Link<T: Transport = Tcp> {
     pub(super) limit: u32,
 }
 
-/// What a request sends after its frame: a snapshot's bytes.
-type Follows = Option<Box<dyn SnapshotSource>>;
+/// What a request sends after its frame: a snapshot's bytes, and whether
+/// its store blocks (ADR-041).
+type Follows = Option<(Box<dyn SnapshotSource>, bool)>;
 
 impl<T: Transport> Link<T> {
     /// The member it reaches.
@@ -74,26 +75,28 @@ impl<T: Transport> Link<T> {
             self.connect().await?
         };
         frame::write_frame(&mut stream, body).await?;
-        if let Some(source) = follows {
-            frame::send_source(&mut stream, source, self.limit).await?;
+        if let Some((source, blocks)) = follows {
+            frame::send_source(&mut stream, source, self.limit, blocks).await?;
         }
         frame::read_frame_into(&mut stream, self.limit, &mut self.read_buf).await?;
         self.stream = Some(stream);
         wire::decode_response(&self.read_buf)
     }
 
-    /// Reads the `length` snapshot bytes an answer announced into `sink`
-    /// and finishes it; a failure drops the connection.
+    /// Reads the `length` snapshot bytes an answer announced into `sink`,
+    /// of a store that `blocks` or not, and finishes it; a failure drops
+    /// the connection.
     pub(super) async fn receive_into(
         &mut self,
         sink: Box<dyn SnapshotSink>,
         length: u64,
+        blocks: bool,
     ) -> io::Result<u64> {
         let mut stream = self
             .stream
             .take()
             .ok_or_else(|| io::Error::other("no connection to read a snapshot from"))?;
-        let length = frame::receive_into(&mut stream, sink, length, self.limit).await?;
+        let length = frame::receive_into(&mut stream, sink, length, self.limit, blocks).await?;
         self.stream = Some(stream);
         Ok(length)
     }
@@ -284,7 +287,8 @@ impl<T: Transport> RaftNetworkV2<Config> for Link<T> {
             error => StreamingError::Unreachable(unreachable(&error)),
         };
         let Snapshot { meta, snapshot } = snapshot;
-        let source = aside(move || snapshot.open())
+        let blocks = snapshot.store().blocks();
+        let source = aside(blocks, move || snapshot.open())
             .await
             .map_err(|error| StreamingError::Unreachable(unreachable(&error)))?;
         // The length of the file as opened: a later write of the same
@@ -292,7 +296,7 @@ impl<T: Transport> RaftNetworkV2<Config> for Link<T> {
         let body = self
             .encode(&Request::Snapshot(vote, meta, source.length()))
             .map_err(streaming)?;
-        match self.call(&body, Some(source), deadline).await {
+        match self.call(&body, Some((source, blocks)), deadline).await {
             Ok(Response::Snapshot(taken)) => Ok(taken),
             Ok(_) => Err(streaming(mismatched())),
             Err(error) => Err(streaming(error)),

@@ -1,4 +1,6 @@
 mod apply;
+mod decided;
+mod inline;
 
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::async_runtime::watch::WatchSender;
@@ -94,7 +96,7 @@ fn bridge(leads: bool) -> TestResult<(Bridge, Arc<Machine>)> {
 fn captured(bridge: &Bridge) -> Option<(Option<u64>, bool)> {
     let capture = bridge.capture()?;
     let index = capture.meta.last_log_id.map(|log_id| log_id.index);
-    let machine = matches!(capture.source, Some(Source::Machine(_)));
+    let machine = matches!(capture.source, Some(Source::Machine(..)));
     Some((index, machine))
 }
 

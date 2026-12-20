@@ -172,3 +172,38 @@ fn group_responder_on_complete_classifies_errors_and_poisons_lane() {
     assert!(results.get(1).is_some_and(|(l, r)| *l == 0 && r.is_err()));
     assert!(results.get(2).is_some_and(|(l, r)| *l == 1 && r.is_err()));
 }
+
+/// A round with changes is counted as it is handed on, the machine holding
+/// it already; a round without changes changed nothing and is not
+/// (ADR-041). A round the proposer can no longer take is counted still:
+/// the machine holds it.
+#[test]
+fn rounds_with_changes_are_counted_as_they_are_handed_on() {
+    let handed = Arc::new(super::Handed::default());
+    let (rounds, queue) = tokio::sync::mpsc::unbounded_channel();
+    let proposer = super::Proposer {
+        epoch: 7,
+        rounds,
+        handed: Arc::clone(&handed),
+    };
+    proposer.propose(2, Some(b"round".to_vec()), Box::new(drop));
+    proposer.propose(2, None, Box::new(drop));
+    proposer.propose_prepared(3, Some(proposer.prepare(&[b"other"])), Box::new(drop));
+    assert_eq!(handed.total(), 2);
+    drop(queue);
+    let refused = Arc::new(Mutex::new(None));
+    let told = Arc::clone(&refused);
+    proposer.propose(
+        2,
+        Some(b"late".to_vec()),
+        Box::new(move |outcome| {
+            *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+        }),
+    );
+    assert_eq!(handed.total(), 3);
+    let outcome = refused
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}

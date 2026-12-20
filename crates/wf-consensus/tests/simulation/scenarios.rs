@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
+use tokio::runtime::Builder;
 use tokio::time::Instant;
 
 use super::TestResult;
@@ -22,13 +23,49 @@ const FAULTS_FOR: Duration = Duration::from_secs(20);
 /// The seeds every run of the gate tries.
 const SEEDS: [u64; 12] = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233];
 
-/// Runs `scenario` on a current-thread runtime whose clock is paused.
-fn simulate<T>(scenario: impl Future<Output = TestResult<T>>) -> TestResult<T> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()?
-        .block_on(scenario)
+/// Runs `scenario` on a current-thread runtime whose clock is paused and
+/// whose own random choices `seed` draws.
+fn simulate<T>(seed: u64, scenario: impl Future<Output = TestResult<T>>) -> TestResult<T> {
+    let mut runtime = Builder::new_current_thread();
+    runtime.enable_time().start_paused(true);
+    seed_tokio(&mut runtime, seed);
+    runtime.build()?.block_on(scenario)
+}
+
+/// Draws Tokio's own random choices from `seed`. A watch channel parks
+/// each task that waits on it in one of eight slots Tokio picks at random,
+/// and wakes the slots in turn; `OpenRaft`'s replication streams all wait
+/// on one, so an unseeded runtime wakes them, and so sends what they send,
+/// in an order no seed repeats. Tokio takes a seed only when built with
+/// `--cfg tokio_unstable`, which `scripts/simulate.sh` builds the
+/// simulation with, on its own; elsewhere the scenarios are ignored.
+#[cfg(tokio_unstable)]
+fn seed_tokio(runtime: &mut Builder, seed: u64) {
+    runtime.rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_le_bytes()));
+}
+
+/// Tokio built without `--cfg tokio_unstable` takes no seed.
+#[cfg(not(tokio_unstable))]
+const fn seed_tokio(_: &mut Builder, _: u64) {}
+
+/// Whether Tokio takes a seed in this build.
+#[cfg(tokio_unstable)]
+const SEEDED: bool = true;
+/// Whether Tokio takes a seed in this build.
+#[cfg(not(tokio_unstable))]
+const SEEDED: bool = false;
+
+/// `scripts/simulate.sh` names itself in `WF_SIMULATION_SCRIPT`. A build it
+/// started without the flag (`CARGO_ENCODED_RUSTFLAGS` overrides
+/// `RUSTFLAGS`) would ignore every scenario and pass; it fails here.
+#[test]
+fn a_run_of_the_simulation_script_seeds_tokio() {
+    let scripted = std::env::var_os("WF_SIMULATION_SCRIPT").is_some();
+    assert!(
+        SEEDED || !scripted,
+        "scripts/simulate.sh built the simulation without --cfg tokio_unstable, \
+         so every scenario was ignored"
+    );
 }
 
 /// Starts every member of a fresh group of three on disks that keep
@@ -156,8 +193,12 @@ async fn faulty(seed: u64, appends: Appends) -> TestResult<World> {
 }
 
 #[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
 fn a_group_elects_a_leader_and_every_member_applies_its_writes() -> TestResult {
-    let world = simulate(async {
+    let world = simulate(1, async {
         let world = group(1, Appends::Kept).await?;
         for value in 1..=20 {
             let outcome = write(&world, value).await?;
@@ -171,11 +212,45 @@ fn a_group_elects_a_leader_and_every_member_applies_its_writes() -> TestResult {
     Ok(())
 }
 
+/// A member down while the others take snapshots and drop their logs
+/// behind them comes back to a log that no longer reaches its own: it
+/// installs a snapshot, and its machine then holds what the others hold.
 #[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_member_that_fell_behind_installs_a_snapshot_and_holds_what_the_others_hold() -> TestResult {
+    let world = simulate(1, async {
+        let world = group(1, Appends::Kept).await?;
+        world.try_borrow_mut()?.crash(3);
+        for value in 1..=50 {
+            let outcome = write(&world, value).await?;
+            assert_eq!(outcome, Outcome::Acknowledged, "write {value}");
+        }
+        pass(&world, Duration::from_secs(2)).await?;
+        start(&world, 3).await?;
+        pass(&world, Duration::from_secs(5)).await?;
+        let installed = world.try_borrow()?.installs(3);
+        let history = world.try_borrow()?.history.join("\n");
+        assert!(installed > 0, "m3 installed no snapshot\n{history}");
+        settle(&world).await?;
+        Ok(world.into_inner())
+    })?;
+    checks::hold(&world).map_err(|broken| format!("{broken}\n{}", world.history.join("\n")))?;
+    assert_eq!(world.acknowledged, (1..=50).collect::<Vec<u64>>());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
 fn the_same_seed_runs_the_same_history() -> TestResult {
-    let first = simulate(faulty(7, Appends::Kept))?;
-    let again = simulate(faulty(7, Appends::Kept))?;
-    let other = simulate(faulty(9, Appends::Kept))?;
+    let first = simulate(7, faulty(7, Appends::Kept))?;
+    let again = simulate(7, faulty(7, Appends::Kept))?;
+    let other = simulate(9, faulty(9, Appends::Kept))?;
     assert!(first.history.len() > 100, "{}", first.history.join("\n"));
     assert_eq!(first.history, again.history);
     assert_ne!(first.history, other.history);
@@ -183,10 +258,14 @@ fn the_same_seed_runs_the_same_history() -> TestResult {
 }
 
 #[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
 fn acknowledged_writes_outlive_cuts_crashes_and_a_wiped_member() -> TestResult {
     let mut failed = Vec::new();
     for seed in SEEDS {
-        let world = simulate(faulty(seed, Appends::Kept))?;
+        let world = simulate(seed, faulty(seed, Appends::Kept))?;
         let faults = world
             .history
             .iter()
@@ -215,8 +294,12 @@ fn acknowledged_writes_outlive_cuts_crashes_and_a_wiped_member() -> TestResult {
 }
 
 #[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
 fn the_checks_catch_disks_that_lose_what_they_acknowledged() -> TestResult {
-    let world = simulate(faulty(1, Appends::Lost))?;
+    let world = simulate(1, faulty(1, Appends::Lost))?;
     let Err(broken) = checks::hold(&world) else {
         let history = world.history.join("\n");
         return Err(format!("the checks found nothing wrong\n{history}").into());

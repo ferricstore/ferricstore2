@@ -1,7 +1,9 @@
 //! What every run must keep (ADR-041), checked once its group settled: no
-//! two leaders in one term and no task panicked; every member holds the same
-//! log and its machine applied the same writes; no write is applied twice,
-//! and every acknowledged write is applied, in the order acknowledged.
+//! two leaders in one term and no task panicked; two members' logs hold
+//! the same entry at every index both hold (each drops its log behind its
+//! snapshots), and every machine holds the same writes; no write is applied
+//! twice, and every acknowledged write is applied, in the order
+//! acknowledged.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,17 +30,26 @@ pub(crate) fn hold(world: &World) -> Result<(), String> {
 
 fn logs_agree(world: &World, broken: &mut Vec<String>) {
     let logs = world.logs();
-    let Some((first, log)) = logs.first() else {
+    if logs.is_empty() {
         broken.push("no member keeps a log".to_owned());
-        return;
-    };
-    for (id, other) in logs.iter().skip(1) {
-        if other.entries != log.entries {
-            broken.push(format!(
-                "m{id}'s log ({} entries) is not m{first}'s ({} entries)",
-                other.entries.len(),
-                log.entries.len()
-            ));
+    }
+    for (place, (id, log)) in logs.iter().enumerate() {
+        for (other, theirs) in logs.iter().skip(place.saturating_add(1)) {
+            let differ = log
+                .entries
+                .iter()
+                .filter(|(index, entry)| {
+                    theirs
+                        .entries
+                        .get(index)
+                        .is_some_and(|their| their != *entry)
+                })
+                .count();
+            if differ > 0 {
+                broken.push(format!(
+                    "m{id}'s log and m{other}'s hold different entries at {differ} indexes"
+                ));
+            }
         }
     }
 }
@@ -65,10 +76,18 @@ fn applied(world: &World, broken: &mut Vec<String>) -> Option<Vec<u64>> {
     for (id, other) in machines.iter().skip(1) {
         if other != values {
             agree = false;
+            let at = other
+                .iter()
+                .zip(values)
+                .position(|(theirs, ours)| theirs != ours)
+                .unwrap_or_else(|| other.len().min(values.len()));
             broken.push(format!(
-                "m{id} applied {} writes, m{first} {}",
+                "m{id} applied {} writes, m{first} {}; they part at the {}th: {:?} and {:?}",
                 other.len(),
-                values.len()
+                values.len(),
+                at.saturating_add(1),
+                other.get(at),
+                values.get(at)
             ));
         }
     }
