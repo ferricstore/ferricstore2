@@ -1,0 +1,59 @@
+name: Daily simulation
+
+# ADR-041, step 8: the per-push checks run the simulation of replicated
+# groups over twelve seeds a scenario and the seeds earlier runs found.
+# This runs both scenarios on main each morning over SEEDS_A_DAY seeds
+# more, a new block each day (the day's number since 1970 times
+# SEEDS_A_DAY, onward), so a rare failure shows up with its seed: the log
+# names it and the command that runs it alone
+# (`bash scripts/simulate-seeds.sh SEED`).
+on:
+  schedule:
+    - cron: '47 4 * * *'
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: 'Seeds, as FIRST..END or SEED (empty: the day''s)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# One run at a time; a run by hand waits for the morning's, never cancels it.
+concurrency:
+  group: simulation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  simulation:
+    name: simulation long run / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: 1.99.0
+      SEEDS_A_DAY: 2000
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Run the seeds
+        env:
+          ASKED: ${{ inputs.seeds }}
+        run: |
+          seeds="$ASKED"
+          if [[ -z "$seeds" ]]; then
+            day=$(( $(date -u +%s) / 86400 ))
+            first=$(( day * SEEDS_A_DAY ))
+            seeds="$first..$(( first + SEEDS_A_DAY ))"
+          fi
+          echo "seeds $seeds"
+          bash scripts/simulate-seeds.sh "$seeds"

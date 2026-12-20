@@ -20,7 +20,8 @@ scenario's role changes and the wipe's condition
 ([Step 6](#step-6-role-changes-and-wipes)). ADR-044 fixes the fault the
 next long run found, in `OpenRaft`, by taking its release 0.10.2, and step
 7 records its seeds and the long runs after it, which pass
-([Step 7](#step-7-openraft-0102)).
+([Step 7](#step-7-openraft-0102)). Step 8 adds the daily long run that
+step 4 waited for ([Step 8](#step-8-a-daily-long-run)).
 
 ## Context
 
@@ -1461,3 +1462,103 @@ gate.
 - The seeds' test and the long runs: ADR-044.
 - The role test, made to see a refusal, fails in 0.24 s with `the
   demotion was refused: Unavailable`; the role tests pass (5).
+
+## Step 8: a daily long run
+
+Long runs pass since step 7 (none of 10,000 broke), which step 4's
+decision 6 waited for before a daily job. This step adds that job, on the
+same day and under the same answer.
+
+### Decision (step 8)
+
+1. **A job runs a long run on main each morning**
+   (`.github/workflows/simulation.yml`, at 04:47 UTC, or by hand with the
+   seeds to run): both scenarios on 2,000 seeds, a new block each day, the
+   day's number since 1970 times 2,000 onward (41,614,000 to 41,615,999 on
+   20 Dec 2026). A seed that breaks fails the job, whose log names it, says
+   whether a second run of the seed ran the same history and broke the
+   same way, and gives the command that runs it alone
+   (`bash scripts/simulate-seeds.sh SEED`), as every long run does
+   (step 4).
+2. **On Linux only**, as the advisory audit. The gate's two-leader test
+   rests on what two seeds' histories hold and passes on both hosts, as
+   seed 1043's did before it (steps 4 to 6), so a seed's history has not
+   differed between them where a test looked. A seed the job finds broken
+   is run again by hand, on the job (its `seeds`) or on a Mac. A block is
+   not run on both.
+3. **The gate is unchanged**: each push still runs the twelve seeds and the
+   seeds' tests, on both hosts.
+
+### Alternatives (step 8)
+
+- **Long runs in the per-push gate**: 4,000 runs take 160 s on 16 of
+  this Mac's threads and 526 s on four (below), on each host, for every
+  push.
+- **The same seeds each day**: they would only check what changed since
+  the day before; a new block each day also tries histories no run has
+  tried.
+- **Both hosts each day**: twice the runners for the same seeds
+  (decision 2).
+- **More seeds a day**: the job's time grows with them on a runner of four
+  cores; 2,000 a day keep it inside its hour (below).
+
+### Consequences (step 8)
+
+- A failed morning run is reported by GitHub as the advisory audit's is,
+  and fails nothing else.
+- GitHub turns off a schedule after 60 days with no activity in a public
+  repository; the advisory audit has the same limit.
+
+### New files and types (step 8)
+
+- `.github/workflows/simulation.yml`: the job, beside the daily advisory
+  audit (`advisories.yml`), whose form it follows: pinned actions, read
+  permission only, one run at a time.
+
+### Design review, step 8 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *Inputs*: the seeds given by hand reach the script through an
+  environment variable, never the shell's text, and the script refuses
+  anything but `FIRST..END` or `SEED`. A scheduled run has no input and
+  runs the day's block.
+- *Permissions*: read only; the checkout keeps no credentials; the
+  checkout action is pinned to the commit the gate pins.
+- *Blocks*: the day comes from the runner's clock in UTC, so two days'
+  blocks never overlap, and none meets the gate's seeds (1 to 233) or the
+  long runs' so far (1000 to 5999). A second run on one day, by hand
+  without seeds, repeats that day's block.
+- *One run at a time*: a run by hand waits for the morning's instead of
+  cancelling it, so a block is not cut short (`advisories.yml` cancels;
+  its run takes minutes).
+- *A run that hangs* is ended by the long run's own bound (no run ended
+  for five minutes, step 4), and the job's hour bounds the rest.
+- *Cost*: one Linux runner a day; the repository is public.
+
+### Checked (step 8)
+
+On 20 Dec 2026, macOS (Apple M4 Max). The job itself first runs on
+GitHub once it is on main.
+
+- Step 7 passed the CI gate on both hosts (run 50606222641) before it was
+  pushed to main as `31ed2e2e`. Its replica stress run, a concurrent pair
+  with main `212df258` (eight copies of each, ten rounds, the tests of
+  step 6's run): main failed four asserts and 188 waits, and one test
+  hung; step 7 three asserts and 197 waits; no harness run failed on
+  either. Step 7's: two hand-overs in which no member took over within
+  the wait (`replica_handover.rs`), each after its check that no round it
+  decided was refused, a kind main showed in this run and before it on
+  20 Dec; and a demotion refused with `ERR the leader did not answer; try
+  again (deadline has elapsed)`, which now fails the role test with that
+  text, where main's copy hung on the same refusal until it was ended.
+  Main's other asserts: a follower's read refused (`Err(Reroute)`,
+  `replica_reads.rs:109`, twice) and a promotion refused because `the
+  group's membership is changing` (`replica_roles.rs:151`), kinds seen
+  before. No check of what a read saw or of acknowledged writes failed.
+- `actionlint` passes on the job (and on `advisories.yml`).
+- The day's block (41,614,000 to 41,615,999), both scenarios, run as the
+  job runs it, on four threads as the runner has: 4,000 runs in 526 s,
+  none broke. The runner builds first, on slower cores.
+- `bash scripts/check.sh` passes: 3,875 tests passed, none failed, 23
+  ignored; Verus 22 verified.

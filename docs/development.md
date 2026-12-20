@@ -133,8 +133,11 @@ time on each of the host's CPUs (`WF_SIMULATION_THREADS` sets how many); 2,000
 seeds take about three minutes on 16 cores. A run that breaks prints its seed,
 what broke, whether a second run of the seed ran the same history, and the
 command that runs that seed alone, which prints the history of each of its
-runs. No job runs long runs yet; since `OpenRaft` 0.10.2 they pass (ADR-041,
-step 7).
+runs. Long runs pass since `OpenRaft` 0.10.2 (ADR-041, step 7), and
+`.github/workflows/simulation.yml` runs one on main every morning (04:47 UTC,
+or by hand with the seeds to run): 2,000 seeds, a new block each day, the
+day's number since 1970 times 2,000 onward (ADR-041, step 8). A seed it finds
+broken fails the job; its log names the seed and the command that runs it alone.
 
 ```bash
 bash scripts/simulate-seeds.sh 1000..3000
