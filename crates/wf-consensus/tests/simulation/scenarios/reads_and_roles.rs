@@ -286,42 +286,74 @@ fn reads_see_every_acknowledged_write_through_role_changes_and_hand_overs() -> T
     Ok(())
 }
 
-/// A client gives up on a read as on a write: a read on a leader cut off
-/// until the faults end, whose barrier round commits only once the network
-/// heals, goes unanswered instead of holding the faults' end back for good
-/// (seed 1149; a long run found it, ADR-041 step 4).
+/// The leader of a fresh group, once a write committed in its term.
+async fn leading_after_a_write(world: &RefCell<World>) -> TestResult<u64> {
+    if write(world, 1).await? != Outcome::Acknowledged {
+        return Err("the group took no write".into());
+    }
+    let leading = world.try_borrow()?.leading();
+    let [leader] = leading[..] else {
+        return Err(format!("{leading:?} lead").into());
+    };
+    Ok(leader)
+}
+
+/// A client gives up on a read as on a write. A read on a leader with a
+/// write of its under way waits, once current, for a round after that
+/// write; a leader cut off between the two commits that round only once the
+/// network heals, so the client gives up after its wait, and the read is
+/// noted unanswered instead of holding the scenario back for good. A long
+/// run found it (seed 1149, ADR-041 step 4), its cut a few milliseconds
+/// after the read was current; that cut is staged here, so the test holds
+/// however production code moves a seed's history (step 5).
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
     ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
 )]
-fn a_client_gives_up_on_a_read_a_leader_cut_off_cannot_answer() -> TestResult {
-    let world = simulate(1149, served(1149))?;
+fn a_client_gives_up_on_a_read_whose_round_cannot_commit() -> TestResult {
+    let world = simulate(1, async {
+        let world = group(1, Appends::Kept).await?;
+        let leader = leading_after_a_write(&world).await?;
+        world.try_borrow_mut()?.cut_once_current = Some((leader, 2));
+        let seen = timeout(GIVE_UP, read(&world, leader)).await;
+        let history = world.try_borrow()?.history.join("\n");
+        assert!(
+            matches!(seen, Ok(Ok(Seen::Unanswered))),
+            "{seen:?}\n{history}"
+        );
+        assert!(history.contains(&format!("m{leader} cut off")), "{history}");
+        settle(&world).await?;
+        Ok(world.into_inner())
+    })?;
     let history = world.history.join("\n");
     checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
-    assert!(
-        world
-            .reads
-            .iter()
-            .any(|read| matches!(read.seen, Seen::Unanswered)),
-        "{history}"
-    );
     Ok(())
 }
 
 /// A client gives up on a role change too: one asked of a leader cut off
-/// waits for a commit the leader cannot make until the network heals
-/// (seed 1771; a long run found it, ADR-041 step 4).
+/// waits for a commit the leader cannot make until the network heals. A
+/// long run found it (seed 1771, ADR-041 step 4); staged here.
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
     ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
 )]
 fn a_client_gives_up_on_a_role_change_a_leader_cut_off_cannot_commit() -> TestResult {
-    let world = simulate(1771, served(1771))?;
+    let world = simulate(1, async {
+        let world = group(1, Appends::Kept).await?;
+        let leader = leading_after_a_write(&world).await?;
+        let other = follower(&*world.try_borrow()?)?;
+        world.try_borrow_mut()?.isolate(leader);
+        let answer = timeout(GIVE_UP, change(&world, leader, (other, Role::Replica))).await;
+        let history = world.try_borrow()?.history.join("\n");
+        assert!(matches!(answer, Ok(Ok(None))), "{answer:?}\n{history}");
+        assert!(history.contains(": unanswered after"), "{history}");
+        settle(&world).await?;
+        Ok(world.into_inner())
+    })?;
     let history = world.history.join("\n");
     checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
-    assert!(history.contains(": unanswered after"), "{history}");
     Ok(())
 }
 

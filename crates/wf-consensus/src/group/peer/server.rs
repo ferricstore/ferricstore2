@@ -21,7 +21,7 @@ use super::super::reads::ReadIndexCoalescer;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
 use super::super::transport::{Tcp, Transport};
-use super::super::wire::{self, Held, Recipient, Request, Response};
+use super::super::wire::{self, Held, Leader, Recipient, Request, Response};
 use super::super::{Config, snapshot::aside};
 use super::parted::InlineParted;
 use super::{MAX_FRAME_BYTES, frame};
@@ -41,6 +41,10 @@ pub(in super::super) struct Answering {
 
 /// The answer to a vote request while this member may not vote.
 const NOT_VOTING: &str = "member catching up: no vote";
+
+/// The answer to an append or a snapshot from a leader this member may not
+/// take while it catches up (ADR-042): the leader counts it unreachable.
+const NOT_TAKING: &str = "member catching up: not from this leader";
 
 /// How long the server waits after a connection it could not take before
 /// it tries again, and the least time between two warnings of it.
@@ -136,6 +140,14 @@ async fn connection<S, SM>(
             wire::decode_request(&body)
         };
         let (response, follows) = match decoded {
+            Ok((recipient, Request::Snapshot(vote, _, length)))
+                if recipient == own && !answering.ballot.admits(&vote) =>
+            {
+                if frame::skip(&mut stream, length, limit).await.is_err() {
+                    return;
+                }
+                (Response::Failed(NOT_TAKING.to_owned()), None)
+            }
             Ok((recipient, Request::Snapshot(vote, meta, length))) if recipient == own => {
                 let Ok(stored) = receive(&mut stream, (&store, &meta, length), limit).await else {
                     return;
@@ -231,12 +243,13 @@ where
     let ballot = &answering.ballot;
     let failed = |error: &dyn std::fmt::Display| Response::Failed(error.to_string());
     let response = match request {
-        Request::Append(append) => {
-            ballot.hear(&append);
-            raft.append_entries(append)
-                .await
-                .map_or_else(|error| failed(&error), Response::Append)
-        }
+        // A member that may have lost its log acknowledges no leader older
+        // than a vote it may have lost, nor any before it knows (ADR-042).
+        Request::Append(append) if !ballot.take(&append) => Response::Failed(NOT_TAKING.to_owned()),
+        Request::Append(append) => raft
+            .append_entries(append)
+            .await
+            .map_or_else(|error| failed(&error), Response::Append),
         // A member that may have lost its log gives no vote (ADR-019): the
         // candidate counts it as unreachable. Nor does it take over
         // leadership, which needs its own vote (ADR-034).
@@ -260,7 +273,7 @@ where
             let metrics = metrics.borrow_watched();
             Response::Status(Held {
                 last_log: metrics.last_log_index,
-                term: metrics.current_term,
+                vote: Leader::of(&metrics.vote),
                 voter: answering.voter,
             })
         }

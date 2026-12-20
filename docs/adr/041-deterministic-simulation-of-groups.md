@@ -13,7 +13,8 @@ production code ([Step 2](#step-2-snapshots)). Step 3 (roles and reads)
 followed on the same day ([Step 3](#step-3-roles-and-reads)), and step 4
 (long runs) after it ([Step 4](#step-4-long-runs)); step 4 corrects step
 1's check of who leads and found a fault in production code that it does
-not fix.
+not fix. ADR-042 fixes it, and step 5 records what that changed here and
+what the next long run found ([Step 5](#step-5-after-the-fix)).
 
 ## Context
 
@@ -997,7 +998,8 @@ entry other than the one it committed. Seed 2991 fails the same
 assertion. Not fixed here: the ballot has to hold back what such a member
 acknowledges, not only its vote, and under `leader_id_adv` it has to
 compare leader ids where it compares terms, which `Status` answers do not
-carry. A following step fixes it, with these seeds as its tests.
+carry. A following step fixes it, with these seeds as its tests (ADR-042,
+and [step 5](#step-5-after-the-fix)).
 
 **A replication stream to a member whose log went back** (the 22 runs of
 the first kind). Seed 1074, step 1's scenario: m1 led term 1 throughout;
@@ -1016,7 +1018,8 @@ fix changes what a member that lost its data takes.
 **Members behind once settled** (the 3 runs of the third kind): not looked
 into yet. Whether a member that lost its data was left with no leader it
 could catch up from, or the fault above caused them, is open; the next
-long run after the fix tells.
+long run after the fix tells (step 5: a group of two voters that lost one
+voter's data).
 
 ### New files and types (step 4)
 
@@ -1071,7 +1074,9 @@ Done by the implementer; no independent review is claimed.
   on whichever thread took them.
 - *The client's waits* are the simulation's, not the node's: a node's own
   waits are unchanged. Each is longer than the member's own refusal, so a
-  read or change the member would refuse is still seen refused.
+  read or change the member would refuse is still seen refused. (Step 5
+  corrects this for reads: a read that came while the member looked for a
+  leader for another may wait for both looks.)
 - *Cost.* The gate runs six more tests, all of them quick (Checked).
 
 Open, not fixed here:
@@ -1122,3 +1127,127 @@ Then, on macOS:
   reference`; `cargo progress`; `cargo-deny`; the release build. Clippy
   passes on the seeded build too.
 - No stress run: no production code changed.
+
+## Step 5: after the fix
+
+ADR-042 fixes the fault of seeds 1859 and 2991 in production code. This
+step records what that changed in the simulation, and what the long run
+after it found, on the same day and under the same answer.
+
+### Source observations (step 5)
+
+- **The fix moved seeds' histories.** A seed's history follows every
+  message the members send, and a member that lost its data now refuses
+  appends. Seed 1149 then gave up on no read, and its test failed. A test
+  of a seed holds only until production code moves the seed.
+- **A round without changes is no entry.** The proposer completes it once
+  the earlier rounds of its lane completed, at once if none is under way
+  (`proposer.rs`, `run`). So a read waits for a round that cannot commit
+  only when a write of its start is under way on a leader cut off after
+  the read was current. Cut off before, the leader cannot confirm its read
+  index, and refuses the read after its 5 s look for a leader (ADR-018):
+  staged so, the read was refused after 6.4 s.
+- **Reads that come during a look wait for it.** A member asks for one read
+  index at a time, and reads that arrive while it asks share the next ask
+  (`reads.rs`, ADR-018). With no leader answering, a read can wait for the
+  look under way and then its own, about twice the 5 s. Seeds 1095 and
+  1106 of step 3's scenario gave up on such reads, on a replica that found
+  no leader for 10 s. Step 4's review said each client wait is longer than
+  the member's own refusal; for a read the refusal may take twice as long.
+  The checks pass over a read given up on as over a refused one, so
+  nothing they check is lost.
+
+### Decision (step 5)
+
+1. **Where a long run found a seed, a staged test holds what it found.**
+   The tests of seeds 1149 and 1771 are replaced by scenarios on seed 1
+   that stage the same thing, so a change that moves a seed's history does
+   not move them:
+   - `a_client_gives_up_on_a_read_whose_round_cannot_commit`: once a read
+     on a leader is current, the leader proposes a write no client waits
+     for and is cut off; the read waits for a round after that write, and
+     its client gives up after 10 s.
+   - `a_client_gives_up_on_a_role_change_a_leader_cut_off_cannot_commit`:
+     a leader is cut off, then asked to make another member a replica; the
+     change waits for a commit the leader cannot make, and its client gives
+     up after 30 s.
+   Seed 1043's test stays: its history still has two leaders of term 4.
+   ADR-042's own tests are one staged scenario and one of seeds 1859 and
+   2991 (`scenarios/lost_data.rs`).
+2. **The world stages that cut** (`World::cut_once_current`, a member and
+   a value): a cut any earlier refuses the read, and any later the round
+   commits. Nothing changes unless a test sets it; it is taken once.
+3. **A write's proposal is a function of its own** (`World::proposed`),
+   which a client's write and the staged cut share.
+
+### What the long run after the fix found
+
+Seeds 1000 to 2999 of both scenarios, 4,000 runs on 16 threads, 169 s: 16
+broke, each the same way on its second run, where 27 broke before the fix.
+
+- None failed the fault's assertion (`log_state_reader.rs:25`).
+- 13 failed `OpenRaft`'s assertion that a replication request's entries
+  follow its previous log id (`stream_state.rs:116`): S 1029, 1335, 2291,
+  2444, 2971; F 1449, 1657, 1811, 2165, 2321, 2351, 2722, 2756. The fix
+  moved histories, so some seeds left this kind and others came. A stall
+  in a release build, as step 4 found; open.
+- 3 settled with members behind: S 2142, 2915, 2979. In each, a group of
+  two voters lost one voter's data. No majority can form then (ADR-019),
+  so no member leads, and the members that learn the commit point from a
+  leader apply nothing. The scenario's role changes made the group of
+  two: each makes a replica a voter and then a voter a replica, and it
+  demoted after a promotion that did not happen.
+  - 2979: the promotion was refused (`no leader is known; try again`).
+  - 2142: it was not answered within 30 s.
+  - 2915: m1 answered it OK while cut off. m1 still saw itself leading
+    term 1, with m3 a voter in the membership it knew; m4 led term 3, in
+    which m3 was a replica. A leader answers OK to a change its membership
+    already holds without confirming that it still leads (`roles::change`,
+    ADR-020): a wrong answer, from production code.
+
+  And the world wipes a member when every other member runs and votes,
+  not only when the voters without it are a majority.
+
+Open, for the steps that follow: the answer of a leader that no longer
+leads (production code, ADR-020), then the scenario's role changes and the
+wipe's condition, and the stall above.
+
+### New files and types (step 5)
+
+- `world.rs`: `World::cut_once_current`; `World::proposed`, which `write`
+  uses.
+- `world/reads.rs`: `World::stage_cut`, which a read calls once current.
+- `scenarios/reads_and_roles.rs`: the two staged tests replace the tests
+  of seeds 1149 and 1771; `leading_after_a_write`.
+- `scenarios/lost_data.rs` and `mod lost_data`: ADR-042's.
+
+### Design review, step 5 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what ADR-042 decides*; the rest is the simulation's.
+- *The staged cut* proposes its write as a client's write is proposed,
+  and the world counts it under way, so the read waits for it as for any
+  write of its start. The write has no client: whether it committed is
+  not checked, as for a write whose client gave up.
+- *Seed tests*: seed 1043's stays, since its history still shows what it
+  tests; a test whose seed moved becomes a staged one.
+
+### Checked (step 5)
+
+On 20 Dec 2026, macOS (Apple M4 Max). Linux results are those of the CI
+gate.
+
+- Step 4 passed the CI gate on both hosts (run 50588935473) before it was
+  pushed to main as `c615ed0f`.
+- The staged read test did not build before the world could stage the
+  cut (`error[E0609]: no field cut_once_current`). With a write counted
+  under way but none proposed, the read was answered at once
+  (`Values([1])`): a round without changes waits only for real ones. With
+  the write proposed it passes: write 2 proposed at 3,010 ms, m1 cut off,
+  the read given up on at 13,008 ms, and once the network healed m1 lost
+  write 2, stopped and started again, and every check holds.
+- The staged role-change test passed as written: it tests what seed
+  1771's test tested.
+- `bash scripts/simulate.sh`: 21 passed, 1 ignored (the long run), 7.7 s.
+- The long run above, and its seeds 2142, 2915 and 2979 run alone.

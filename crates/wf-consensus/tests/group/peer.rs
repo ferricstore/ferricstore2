@@ -333,8 +333,10 @@ fn a_member_that_lost_its_log_answers_votes_only_once_it_caught_up() -> TestResu
 }
 
 /// The members a member that lost its log asks need not answer together:
-/// here the other follower is down while the leader catches it up, and the
-/// leader is down once that follower is back.
+/// here the leader answers while the other follower is down, and that
+/// follower once it is back. Until every member answered, the member takes
+/// none of the leader's entries, since it cannot yet know how new a leader
+/// must be (ADR-042); then it catches up and votes.
 #[test]
 fn a_member_that_lost_its_log_settles_from_answers_given_at_different_times() -> TestResult {
     runtime()?.block_on(async {
@@ -354,8 +356,17 @@ fn a_member_that_lost_its_log_settles_from_answers_given_at_different_times() ->
             Machine::default(),
         )
         .await?;
-        converge(&members, last).await?;
-        stop(&mut members, first).await?;
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            let member = members.get(&wiped).ok_or("member missing")?;
+            let taken = member.raft.metrics().borrow_watched().last_log_index;
+            assert_eq!(taken, None, "took entries before every member answered");
+            assert!(
+                !answers_votes(&addresses, wiped).await?,
+                "voted before every member answered"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         restart(
             &root,
             &mut members,
@@ -364,6 +375,7 @@ fn a_member_that_lost_its_log_settles_from_answers_given_at_different_times() ->
             Machine::default(),
         )
         .await?;
+        holds(&members, wiped, last).await?;
         assert!(
             answers_votes_within(&addresses, wiped, Duration::from_secs(5)).await?,
             "no vote once every member had answered"

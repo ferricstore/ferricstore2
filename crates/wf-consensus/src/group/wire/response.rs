@@ -6,7 +6,9 @@ use openraft::raft::{AppendError, SnapshotResponse, VoteResponse};
 
 use super::reader::Reader;
 use super::transfer;
-use super::{Held, Response, invalid, put_bytes, put_log_id, put_snapshot, put_u64, put_vote};
+use super::{
+    Held, Leader, Response, invalid, put_bytes, put_log_id, put_snapshot, put_u64, put_vote,
+};
 
 /// A response as bytes.
 ///
@@ -61,7 +63,8 @@ pub(crate) fn encode_response_into(response: &Response, out: &mut Vec<u8>) -> io
                     put_u64(out, index);
                 }
             }
-            put_u64(out, held.term);
+            put_u64(out, held.vote.term);
+            put_u64(out, held.vote.member);
             out.push(u8::from(held.voter));
         }
         Response::Newest(newest) => {
@@ -110,7 +113,10 @@ pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
                 1 => Some(reader.u64()?),
                 _ => return Err(invalid()),
             };
-            let term = reader.u64()?;
+            let vote = Leader {
+                term: reader.u64()?,
+                member: reader.u64()?,
+            };
             let voter = match reader.u8()? {
                 0 => false,
                 1 => true,
@@ -118,7 +124,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
             };
             Response::Status(Held {
                 last_log,
-                term,
+                vote,
                 voter,
             })
         }

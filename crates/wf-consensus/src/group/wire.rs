@@ -12,7 +12,8 @@
 //! `3` a vote response, `4` a failure with its text, `5` a snapshot taken,
 //! with the receiver's vote). Kind `6` asks what a member holds (ADR-019);
 //! its answer is `6`, its last log index as a presence byte and the index,
-//! the term it knows, and whether it joins as a voter (ADR-020). Kind `7`
+//! the vote it holds as its term and member (ADR-042), and whether it joins
+//! as a voter (ADR-020). Kind `7`
 //! asks for the member's newest snapshot if its last index is past one
 //! index and at most another (a leader trimming its log, ADR-018 phase 3);
 //! its answer is `7`, a presence byte, then the snapshot's metadata and
@@ -89,16 +90,39 @@ pub(crate) enum Request {
     TransferLeader(TransferLeaderRequest<Config>),
 }
 
-/// What a member holds: its last log index and the term it knows, and the
+/// What a member holds: its last log index, the vote it holds, and the
 /// role it joins with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
     /// Its last log index, if it holds any log.
     pub(crate) last_log: Option<u64>,
-    /// The highest term it knows.
-    pub(crate) term: u64,
+    /// The vote it holds: the newest leader it knows, or the candidate it
+    /// voted for (ADR-042).
+    pub(crate) vote: Leader,
     /// Whether it joins as a voter; a replica joins as a learner (ADR-020).
     pub(crate) voter: bool,
+}
+
+/// A leader id as the group's `OpenRaft` leader ids (`leader_id_adv`) hold
+/// it: a term and the member that leads it, or that a vote in it went to.
+/// Ordered by term and then by member, as `OpenRaft` orders them, so a term
+/// may have more than one leader, one after another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Leader {
+    /// The term.
+    pub(crate) term: u64,
+    /// The member.
+    pub(crate) member: u64,
+}
+
+impl Leader {
+    /// The leader id `vote` went to.
+    pub(crate) const fn of(vote: &VoteOf<Config>) -> Self {
+        Self {
+            term: vote.leader_id.term,
+            member: vote.leader_id.node_id,
+        }
+    }
 }
 
 /// The answer to a [`Request`].

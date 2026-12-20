@@ -4,6 +4,7 @@
 //! which the checks must catch. Step 3's are a child's.
 
 mod long_runs;
+mod lost_data;
 mod reads_and_roles;
 
 use std::cell::{Cell, RefCell};

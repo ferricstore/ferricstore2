@@ -13,7 +13,7 @@ use wf_ports::consensus::log::EntryId;
 use super::super::roles::Role;
 use super::super::{Proposal, codec};
 use super::{
-    AppendWire, Held, Recipient, Request, Response, decode_request, decode_request_owned,
+    AppendWire, Held, Leader, Recipient, Request, Response, decode_request, decode_request_owned,
     decode_response, encode_append, encode_append_wire, encode_request, encode_response, group_id,
     is_nonempty_append,
 };
@@ -170,17 +170,20 @@ fn responses_read_back_as_sent() {
         Response::Failed("stopped".to_owned()),
         Response::Status(Held {
             last_log: Some(7),
-            term: 5,
+            vote: Leader { term: 5, member: 3 },
             voter: true,
         }),
         Response::Status(Held {
             last_log: Some(0),
-            term: 0,
+            vote: Leader::default(),
             voter: true,
         }),
         Response::Status(Held {
             last_log: None,
-            term: 2,
+            vote: Leader {
+                term: 2,
+                member: u64::MAX,
+            },
             voter: false,
         }),
         Response::Newest(Some((taken().meta, 5))),

@@ -24,6 +24,7 @@ use super::server::wanted;
 use super::{Answering, Link, Peers, frame, newest, read_index, serving};
 
 mod inline;
+mod lost;
 
 /// Frames of at most this many bytes, so a test snapshot spans several.
 const LIMIT: u32 = 64 * 1024;
@@ -133,6 +134,12 @@ struct Served {
 }
 
 async fn served(root: &Root) -> TestResult<Served> {
+    served_with(root, Arc::new(Ballot::new(false))).await
+}
+
+/// A one-member group that leads, served over loopback by a server whose
+/// ballot is `ballot`.
+async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
     // The store makes the root; the log makes only its own directory.
     let store = store(root, "served")?;
     let log: Arc<dyn ConsensusLog> = Arc::new(EntryLog::open(
@@ -164,7 +171,7 @@ async fn served(root: &Root) -> TestResult<Served> {
         member: 1,
     };
     let answering = Answering {
-        ballot: Arc::new(Ballot::new(false)),
+        ballot,
         own,
         voter: true,
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),

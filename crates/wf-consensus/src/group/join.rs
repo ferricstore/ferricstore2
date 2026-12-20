@@ -24,7 +24,7 @@ use super::ballot::Ballot;
 use super::peer::{self, Answering};
 use super::reads::ReadIndexCoalescer;
 use super::transport::{Tcp, Transport};
-use super::wire::{self, Held, Recipient};
+use super::wire::{self, Held, Leader, Recipient};
 
 /// What a member that started without a log makes of what the others hold.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,8 +33,9 @@ pub(super) enum Settled {
     /// lowest of them and no other member holds any log.
     New { forms: Option<BTreeSet<u64>> },
     /// Another member holds a log past a forming group's first entry, so
-    /// this member lost its own; `term` is the highest the others know.
-    Lost { term: u64 },
+    /// this member lost its own; `newest` is the newest vote the others
+    /// hold (ADR-042).
+    Lost { newest: Leader },
 }
 
 /// Settles member `id` of `peers`, which has no log and joins as a voter
@@ -49,7 +50,11 @@ pub(super) fn settle(
         .any(|held| held.last_log.is_some_and(|index| index > 0))
     {
         return Settled::Lost {
-            term: held.values().map(|held| held.term).max().unwrap_or(0),
+            newest: held
+                .values()
+                .map(|held| held.vote)
+                .max()
+                .unwrap_or_default(),
         };
     }
     let voters: BTreeSet<u64> = peers
@@ -138,10 +143,12 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
 
 /// Asks every other member what it holds, again every half second until
 /// each has answered once, then settles this member: one that lost its log
-/// votes once it caught up; in a new group it votes, and the lowest voter
-/// forms it with the voters. The answers need not come together: a member's term only
-/// grows, so an earlier answer still bounds the term it knew when this
-/// member lost its log.
+/// takes entries from leaders as new as every vote and votes once it caught
+/// up; in a new group it votes, and the lowest voter forms it with the
+/// voters. The answers need not come together: a member's vote only grows,
+/// so an earlier answer still bounds the vote it held when this member lost
+/// its log, and so the vote this member lost, which went to a member that
+/// then held it too (ADR-042).
 async fn join<T: Transport, SM>(
     raft: &Raft<Config, SM>,
     transport: &T,
@@ -175,8 +182,8 @@ async fn join<T: Transport, SM>(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     match settle(&held, (id, voter), peers) {
-        Settled::Lost { term } => {
-            ballot.catch_up(term);
+        Settled::Lost { newest } => {
+            ballot.catch_up(newest);
             caught_up(raft, ballot).await;
         }
         Settled::New { forms } => {

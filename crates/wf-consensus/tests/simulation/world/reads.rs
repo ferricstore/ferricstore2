@@ -20,7 +20,7 @@ use wf_consensus::group::{Proposer, Reader};
 use super::super::TestResult;
 use super::super::machine::Recorder;
 use super::super::network::Start;
-use super::{LOOK_EVERY, World};
+use super::{LOOK_EVERY, Serving, World};
 
 /// What a read saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,8 +38,10 @@ pub(crate) enum Seen {
 
 /// How long a client waits for a read's answer before it gives up, as it
 /// does for a write: longer than a node takes to refuse a read it cannot
-/// answer (its 5 s wait for a leader, ADR-018), so a read given up on is
-/// one whose barrier round cannot commit, on a leader cut off.
+/// answer (its 5 s look for a leader, ADR-018). A read that came while the
+/// member looked for another waits for that look too, up to about twice
+/// as long; most reads given up on wait for a round that cannot commit, on
+/// a leader cut off after they were current (ADR-041, step 5).
 const READ_WAIT: Duration = Duration::from_secs(10);
 
 /// A read, for the checks.
@@ -70,6 +72,34 @@ impl World {
             proposer: running.proposer.clone(),
             machine: Arc::clone(&running.machine),
         })
+    }
+
+    /// Has `start`'s member propose a write no client waits for, then cuts
+    /// it off, if a test staged that for a read on it now current
+    /// (`cut_once_current`).
+    fn stage_cut(
+        &mut self,
+        start: Start,
+        (proposer, machine): (&Proposer, &Arc<Recorder>),
+    ) -> TestResult {
+        let Some((member, value)) = self
+            .cut_once_current
+            .take_if(|(member, _)| *member == start.member)
+        else {
+            return Ok(());
+        };
+        let serving = Serving {
+            id: member,
+            start,
+            proposer: proposer.clone(),
+            machine: Arc::clone(machine),
+        };
+        drop(self.proposed(&serving, value)?);
+        self.note(&format!(
+            "write {value} via m{member}: proposed, no client waits"
+        ));
+        self.isolate(member);
+        Ok(())
     }
 
     /// Whether `start` proposed a write that is not committed.
@@ -148,6 +178,9 @@ async fn answered(world: &RefCell<World>, reaching: Reaching) -> TestResult<Seen
     if !current.unwrap_or(false) {
         return Ok(Seen::Refused);
     }
+    world
+        .try_borrow_mut()?
+        .stage_cut(start, (&proposer, &machine))?;
     let held = values(&machine.applied())?;
     if world.try_borrow()?.behind(start) {
         let (sent, finished) = oneshot::channel();

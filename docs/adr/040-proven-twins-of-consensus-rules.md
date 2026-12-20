@@ -5,6 +5,8 @@ Status: accepted (2026-12-19). Solo decision on the user's request
 the leaders no?", "only use it for testing ofcourse"), and their "yes start
 the pilot but it's dependency for test only no ?" to the pilot proposed in
 answer; no independent review is claimed. This is the pilot: two rules.
+ADR-042 (20 Dec 2026) changed the ballot and its twin
+([Since ADR-042](#since-adr-042)).
 
 ## Context
 
@@ -210,3 +212,29 @@ proofs). With the proofs written: `20 verified, 0 errors`.
 Then: the nine ballot and contiguity tests of `wf-consensus` pass
 (0.37 s); Clippy on all targets, `cargo arch` and the panic ratchet pass;
 `cargo-deny` passes bans, licenses and sources with the two skips.
+
+## Since ADR-042
+
+On 20 Dec 2026 ADR-042 changed the ballot: a member that may have lost its
+log takes entries only from a leader at least as new as every vote the
+other members hold, and none before they all answered; leaders are
+compared by term and then member (`OpenRaft`'s `leader_id_adv`), where
+terms were. The twin changed with it:
+
+- Leaders are pairs of a term and a member, compared by `at_least` and
+  `newer`. `Standing::CatchingUp` holds the newest vote, `Call::CatchUp`
+  takes it, and `Call::Take` (in place of the heartbeat) takes the leader
+  and its own commit point. `Ballot::admits` and `Ballot::take` are the
+  real ones' twins; `take` refuses a leader `admitted` refuses, and keeps a
+  point only from one it takes.
+- One more proof, `a_member_that_does_not_vote_takes_only_a_leader_as_new_as_every_vote`:
+  while a member asks it admits no leader; while it catches up it admits
+  exactly the leaders at least as new as the newest vote; and a refused
+  take changes neither its standing nor its point.
+- The comparison in `group/ballot/tests.rs` runs every run of four calls,
+  from both kinds of start, over 22 calls: `open`, `applied` at none, 8
+  and 9, and for each of the leaders (4, 2), (4, 3) and (5, 2), `catch_up`
+  at it, `admits` it, and heartbeats from it without a commit point, with
+  its own at 8 or 9, or with one at 9 that another member wrote. That is
+  468,512 runs.
+- Verus: `22 verified, 0 errors`.

@@ -2,7 +2,9 @@
 
 Status: accepted (2026-11-21). Solo decision at the user's request ("make it
 easy to setup cluster of nodes with discovery support like kubernetes need
-or other tools"); no independent review is claimed.
+or other tools"); no independent review is claimed. Amended by ADR-042
+(20 Dec 2026): what a member that lost its data takes, and `Status`'s
+answer.
 
 ## Context
 
@@ -47,14 +49,19 @@ and answers `GET /health/live` and `GET /health/ready` on
 - **A member that lost its data does not vote until it caught up:** Raft's
   safety rests on a voter keeping its log and its vote, so a member that
   may have lost its data (see below) gives no vote until every other member has answered
-  it once (`Status` answers the last log index and the term; the answers
-  need not come together, since a term only grows). If none holds a log
-  past a forming group's first entry, the group is new. Otherwise it waits
-  to apply a commit point that a leader at or above every term it heard
-  set in its own term (the first such point it heard, from the newest such
-  leader, kept from its start): that leader holds every committed entry,
-  so this member then holds every entry its lost log had taken. Without this, its vote could elect a member lacking entries that
-  only it and a stopped member held (25 Nov). It may stand for election
+  it once (`Status` answers the last log index and, since ADR-042, the
+  vote; the answers need not come together, since a vote only grows). If
+  none holds a log past a forming group's first entry, the group is new.
+  Otherwise it waits to apply a commit point that a leader at least as new
+  as every vote it heard (term, then member; ADR-042) set in its own term
+  (the first such point it heard, from the newest such leader): that
+  leader holds every committed entry, so this member then holds every
+  entry its lost log had taken. Without this, its vote could elect a member lacking entries that
+  only it and a stopped member held (25 Nov). Until it votes it takes
+  entries and snapshots only from such a leader, and none before every
+  other member answered (ADR-042, 20 Dec): its acknowledgments count
+  toward a commit as its vote would, and with its log it lost the vote
+  that kept it from an older leader's entries. It may stand for election
   meanwhile, since each voter checks a candidate's log against its own. A
   group with one member down and another that lost its data has no
   majority until one of them is back.
@@ -73,8 +80,9 @@ and answers `GET /health/live` and `GET /health/ready` on
   the follower's log goes back (a panic in debug builds; in release builds
   it stops replicating to that follower). Members allow log reversion, so
   the leader starts that follower's progress over. OpenRaft warns that such
-  a member may vote unsafely; the rule above keeps it from voting, and the
-  leader never lowers its commit point.
+  a member may vote unsafely; the rule above keeps it from voting and
+  from taking an older leader's entries (ADR-042), and the leader never
+  lowers its commit point.
 - **A member takes only its own group's traffic** (26 Nov): every peer
   request names its group, the first eight bytes of the SHA-256 of the
   member list (each id and Raft address, `host:peer_port` with defaults

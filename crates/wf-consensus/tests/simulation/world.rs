@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use wf_consensus::group::{MAX_FRAME_BYTES, Member, MemberConfig, Proposer};
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
@@ -108,6 +109,11 @@ pub(crate) struct World {
     uncommitted: Arc<Mutex<BTreeMap<Start, u64>>>,
     /// The reads made, in the order they ended.
     pub(crate) reads: Vec<Read>,
+    /// A member and a value: once a read on the member is current, the
+    /// member proposes a write of the value, which no client waits for, and
+    /// is cut off, so the read waits for a round after a write that cannot
+    /// commit (ADR-041, step 5).
+    pub(crate) cut_once_current: Option<(u64, u64)>,
     /// Events counted, to order reads against one another.
     events: u64,
 }
@@ -181,6 +187,7 @@ impl World {
             stopping: BTreeMap::new(),
             uncommitted: Arc::default(),
             reads: Vec::new(),
+            cut_once_current: None,
             events: 0,
         }
     }
@@ -481,43 +488,14 @@ pub(crate) async fn start(world: &RefCell<World>, id: u64) -> TestResult {
 /// machine takes it as decided, then the member proposes it. Waits for its
 /// outcome; a write the group loses stops the start that decided it.
 pub(crate) async fn write(world: &RefCell<World>, value: u64) -> TestResult<Outcome> {
-    let (serving, lost, uncommitted) = {
+    let (id, answer) = {
         let mut world = world.try_borrow_mut()?;
-        let shared = (Arc::clone(&world.lost), Arc::clone(&world.uncommitted));
-        (world.serving(), shared.0, shared.1)
+        let Some(serving) = world.serving() else {
+            world.note(&format!("write {value}: no leader"));
+            return Ok(Outcome::NoLeader);
+        };
+        (serving.id, world.proposed(&serving, value)?)
     };
-    let Some(Serving {
-        id,
-        start,
-        proposer,
-        machine,
-    }) = serving
-    else {
-        world
-            .try_borrow_mut()?
-            .note(&format!("write {value}: no leader"));
-        return Ok(Outcome::NoLeader);
-    };
-    let body = value.to_be_bytes().to_vec();
-    if !machine.decide(body.clone()) {
-        return Err(format!("m{id}'s machine served and refused write {value}").into());
-    }
-    count(&uncommitted, start, true);
-    let (sent, answer) = tokio::sync::oneshot::channel();
-    proposer.propose(
-        0,
-        Some(body),
-        Box::new(move |outcome: Result<(), String>| {
-            if outcome.is_ok() {
-                count(&uncommitted, start, false);
-            } else {
-                lost.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(start);
-            }
-            let _told = sent.send(outcome);
-        }),
-    );
     let (outcome, why) = match tokio::time::timeout(WRITE_WAIT, answer).await {
         Ok(Ok(Ok(()))) => (Outcome::Acknowledged, String::new()),
         Ok(Ok(Err(why))) => (Outcome::Refused, why),
@@ -529,6 +507,42 @@ pub(crate) async fn write(world: &RefCell<World>, value: u64) -> TestResult<Outc
     }
     world.note(&format!("write {value} via m{id}: {outcome:?} {why}"));
     Ok(outcome)
+}
+
+impl World {
+    /// Has `serving`'s machine take `value` as decided and its member
+    /// propose it, counted not committed until it is; the answer is how its
+    /// round ended. A start whose write the group loses stops.
+    fn proposed(
+        &self,
+        serving: &Serving,
+        value: u64,
+    ) -> TestResult<oneshot::Receiver<Result<(), String>>> {
+        let body = value.to_be_bytes().to_vec();
+        if !serving.machine.decide(body.clone()) {
+            let id = serving.id;
+            return Err(format!("m{id}'s machine served and refused write {value}").into());
+        }
+        let (lost, uncommitted) = (Arc::clone(&self.lost), Arc::clone(&self.uncommitted));
+        let start = serving.start;
+        count(&uncommitted, start, true);
+        let (sent, answer) = oneshot::channel();
+        serving.proposer.propose(
+            0,
+            Some(body),
+            Box::new(move |outcome: Result<(), String>| {
+                if outcome.is_ok() {
+                    count(&uncommitted, start, false);
+                } else {
+                    lost.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(start);
+                }
+                let _told = sent.send(outcome);
+            }),
+        );
+        Ok(answer)
+    }
 }
 
 /// Counts one more write of `start` not committed, or one fewer.

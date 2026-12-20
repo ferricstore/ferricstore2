@@ -1,15 +1,25 @@
-//! Whether this member may vote and stand for election (ADR-019).
+//! Whether this member may vote and stand for election, and which leaders'
+//! entries it may take (ADR-019, ADR-042).
 //!
 //! Raft's safety rests on a voter keeping its log and its vote. A member
 //! whose log lacks the mark that it votes (saved once it may) may have lost
 //! its storage, or stopped while catching up after losing it, and its vote
 //! could then elect a member that lacks entries only it and a stopped
 //! member held: those entries would be lost. So such a member first asks
-//! every other member what it holds. If none holds a log beyond a forming group's first
-//! entry, the group is new and it votes. Otherwise it votes once it applied
-//! a commit point that a leader at or above every other member's term set
-//! in its own term: such a leader holds every entry committed before it, so
-//! the member then holds every entry its lost log had taken.
+//! every other member what it holds. If none holds a log beyond a forming
+//! group's first entry, the group is new and it votes. Otherwise it votes
+//! once it applied a commit point that a leader at least as new as every
+//! other member's vote set in its own term: such a leader holds every entry
+//! committed before it, so the member then holds every entry its lost log
+//! had taken.
+//!
+//! Its acknowledgments count toward a commit as its vote counts toward an
+//! election, and with its log it lost its vote, which kept it from taking
+//! an older leader's entries. So until it votes it takes no entries before
+//! every other member answered, and then only from a leader at least as new
+//! as the newest vote they hold, which its lost vote was no newer than
+//! (ADR-042). Leaders are compared as `OpenRaft`'s `leader_id_adv` compares
+//! them, by term and then by member.
 
 #[cfg(test)]
 mod tests;
@@ -17,9 +27,10 @@ mod tests;
 use std::sync::{Mutex, PoisonError};
 
 use openraft::raft::AppendEntriesRequest;
-use openraft::vote::RaftLeaderId;
+use openraft::type_config::alias::VoteOf;
 
 use super::Config;
+use super::wire::Leader;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Standing {
@@ -28,19 +39,18 @@ enum Standing {
     /// It started without the mark and has not heard from every other
     /// member.
     Asking,
-    /// The group exists and this member lost its log: it waits to apply a
-    /// commit point set by a leader at `term` or above.
-    CatchingUp { term: u64 },
+    /// The group exists and this member lost its log: it takes entries from
+    /// leaders at least as new as `newest`, the newest vote another member
+    /// holds, and waits to apply a commit point one of them set.
+    CatchingUp { newest: Leader },
 }
 
 #[derive(Debug)]
 struct State {
     standing: Standing,
-    /// The first commit point heard from the newest leader that committed
-    /// an entry of its own term: (that term, the point's index). Kept from
-    /// the start, since the leader may catch this member up before every
-    /// other member has answered.
-    point: Option<(u64, u64)>,
+    /// The first commit point taken from the newest leader that committed
+    /// an entry of its own term: (that leader, the point's index).
+    point: Option<(Leader, u64)>,
 }
 
 /// This member's standing, shared by its peer server and its join task.
@@ -76,39 +86,57 @@ impl Ballot {
         self.state().standing = Standing::Votes;
     }
 
-    /// Another member holds a log, so this member lost its own; `term` is
-    /// the highest term the other members know.
-    pub(super) fn catch_up(&self, term: u64) {
-        self.state().standing = Standing::CatchingUp { term };
+    /// Another member holds a log, so this member lost its own; `newest` is
+    /// the newest vote the other members hold.
+    pub(super) fn catch_up(&self, newest: Leader) {
+        self.state().standing = Standing::CatchingUp { newest };
     }
 
-    /// Notes the commit point of an append from a leader that committed an
-    /// entry of its own term. A later leader's point replaces an earlier
-    /// one; within one term the first stays, so writes do not move it.
-    pub(super) fn hear(&self, append: &AppendEntriesRequest<Config>) {
+    /// Whether this member takes entries or a snapshot from the leader of
+    /// `vote`. One that votes takes any: its Raft decides, on its own vote.
+    pub(super) fn admits(&self, vote: &VoteOf<Config>) -> bool {
+        admitted(self.state().standing, Leader::of(vote))
+    }
+
+    /// Whether this member takes `append`; if it does, notes the commit
+    /// point of a leader that committed an entry of its own term. A later
+    /// leader's point replaces an earlier one; under one leader the first
+    /// stays, so writes do not move it.
+    pub(super) fn take(&self, append: &AppendEntriesRequest<Config>) -> bool {
         let mut state = self.state();
-        if state.standing == Standing::Votes {
-            return;
+        let leader = Leader::of(&append.vote);
+        if !admitted(state.standing, leader) {
+            return false;
         }
-        let leader = append.vote.leader_id();
-        if let Some(commit) = &append.leader_commit
-            && commit.committed_leader_id() == leader
-            && state.point.is_none_or(|(term, _)| leader.term() > term)
+        if state.standing != Standing::Votes
+            && let Some(commit) = &append.leader_commit
+            && commit.committed_leader_id() == &append.vote.leader_id
+            && state.point.is_none_or(|(earlier, _)| leader > earlier)
         {
-            state.point = Some((leader.term(), commit.index));
+            state.point = Some((leader, commit.index));
         }
+        true
     }
 
     /// Whether this member votes, now that it applied up to `applied`.
     pub(super) fn applied(&self, applied: Option<u64>) -> bool {
         let mut state = self.state();
-        if let Standing::CatchingUp { term } = state.standing
+        if let Standing::CatchingUp { newest } = state.standing
             && let Some((leader, point)) = state.point
-            && leader >= term
+            && leader >= newest
             && applied.is_some_and(|applied| applied >= point)
         {
             state.standing = Standing::Votes;
         }
         state.standing == Standing::Votes
+    }
+}
+
+/// Whether a member at `standing` takes entries from `leader`.
+fn admitted(standing: Standing, leader: Leader) -> bool {
+    match standing {
+        Standing::Votes => true,
+        Standing::Asking => false,
+        Standing::CatchingUp { newest } => leader >= newest,
     }
 }
