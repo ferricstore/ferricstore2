@@ -1562,3 +1562,9 @@ GitHub once it is on main.
   none broke. The runner builds first, on slower cores.
 - `bash scripts/check.sh` passes: 3,875 tests passed, none failed, 23
   ignored; Verus 22 verified.
+- Step 8 passed the CI gate on both hosts (run 50610550874) before it was
+  pushed to main as `d3e3f81c`. The job's first run on GitHub, started by
+  hand that day (run 50612340047), passed in 21 minutes: the build took
+  29 s and the long run 1,209 s on the runner's four threads, about 2.3
+  times as long as on four of the Mac's; it ran the day's block,
+  41,614,000 to 41,615,999, as the job computes it.
