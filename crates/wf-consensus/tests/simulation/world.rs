@@ -10,8 +10,7 @@ mod reads;
 mod roles;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
@@ -94,9 +93,9 @@ pub(crate) struct World {
     slots: BTreeMap<u64, Slot>,
     epochs: u64,
     pub(crate) history: Vec<String>,
-    /// The member seen leading each term.
-    leaders: BTreeMap<u64, u64>,
-    pub(crate) violations: Vec<String>,
+    /// Each term and member seen leading it: `OpenRaft`'s leader id, under
+    /// which a term may have more than one leader, one after another.
+    leaders: BTreeSet<(u64, u64)>,
     /// The writes acknowledged, in the order they were.
     pub(crate) acknowledged: Vec<u64>,
     /// The starts whose writes were lost, as their proposals report.
@@ -115,6 +114,9 @@ pub(crate) struct World {
 
 thread_local! {
     static PANICS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The history of this thread's world, kept also here: a scenario that
+    /// stops drops its world, and a long run still prints what it ran.
+    static NOTES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 static HOOK: Once = Once::new();
@@ -145,6 +147,7 @@ impl World {
     /// that join as replicas, none started, on disks that keep `appends` so.
     pub(crate) fn new(seed: u64, (voters, replicas): (u64, u64), appends: Appends) -> Self {
         record_panics();
+        drop(Self::notes());
         let mut draws = Draws::new(seed);
         let size = voters.saturating_add(replicas);
         let peers: BTreeMap<u64, String> = (1..=size).map(|id| (id, format!("m{id}"))).collect();
@@ -172,8 +175,7 @@ impl World {
             slots,
             epochs: 0,
             history: Vec::new(),
-            leaders: BTreeMap::new(),
-            violations: Vec::new(),
+            leaders: BTreeSet::new(),
             acknowledged: Vec::new(),
             lost: Arc::default(),
             stopping: BTreeMap::new(),
@@ -195,7 +197,13 @@ impl World {
 
     pub(crate) fn note(&mut self, what: &str) {
         let at = self.origin.elapsed().as_millis();
-        self.history.push(format!("{at:>7} ms  {what}"));
+        let line = format!("{at:>7} ms  {what}");
+        NOTES.with(|notes| {
+            if let Ok(mut notes) = notes.try_borrow_mut() {
+                notes.push(line.clone());
+            }
+        });
+        self.history.push(line);
     }
 
     /// A patience no other member has, from the seed.
@@ -357,7 +365,10 @@ impl World {
             .all(|(_, slot)| slot.running.is_some() && slot.disk.seen().voter)
     }
 
-    /// Looks at who leads: two members leading in one term break Raft.
+    /// Notes who leads, once for each term and member: `OpenRaft`'s leader
+    /// id (`leader_id_adv`) lets a member lead a term another led, so two
+    /// leaders of one term break nothing by themselves; the log and machine
+    /// checks hold what they could break (ADR-041, step 4).
     fn observe(&mut self) {
         let leading: Vec<(u64, u64)> = self
             .slots
@@ -367,17 +378,8 @@ impl World {
             .map(|(id, running)| (running.member.term(), id))
             .collect();
         for (term, id) in leading {
-            match self.leaders.entry(term) {
-                Entry::Vacant(vacant) => {
-                    vacant.insert(id);
-                    self.note(&format!("m{id} leads term {term}"));
-                }
-                Entry::Occupied(occupied) if *occupied.get() != id => {
-                    let other = *occupied.get();
-                    let what = format!("m{id} and m{other} both lead term {term}");
-                    self.violations.push(what);
-                }
-                Entry::Occupied(_) => {}
+            if self.leaders.insert((term, id)) {
+                self.note(&format!("m{id} leads term {term}"));
             }
         }
     }
@@ -431,6 +433,18 @@ impl World {
             .get(&id)
             .and_then(|slot| slot.running.as_ref())
             .map_or(0, |running| running.machine.installs())
+    }
+
+    /// The history of the world this thread made last, taken: the whole
+    /// of it, though the world stopped and was dropped.
+    pub(crate) fn notes() -> Vec<String> {
+        NOTES
+            .with(|notes| {
+                notes
+                    .try_borrow_mut()
+                    .map(|mut notes| std::mem::take(&mut *notes))
+            })
+            .unwrap_or_default()
     }
 
     /// The panics this thread's tasks met.

@@ -213,7 +213,7 @@ async fn roles(world: &RefCell<World>, done: &Cell<bool>) -> TestResult {
 /// Three voters and a replica under the faults `seed` draws, while a
 /// client writes, two read, and members change roles and hand over;
 /// settled.
-async fn served(seed: u64) -> TestResult<World> {
+pub(super) async fn served(seed: u64) -> TestResult<World> {
     let world = group_of(seed, (3, 1), Appends::Kept).await?;
     let done = Cell::new(false);
     // Each boxed: together they would make one future of 20 KiB.
@@ -283,6 +283,45 @@ fn reads_see_every_acknowledged_write_through_role_changes_and_hand_overs() -> T
         changes >= SEEDS.len() && handed >= SEEDS.len(),
         "too few roles changed ({changes}) or leaders handed over ({handed}); {answered} reads"
     );
+    Ok(())
+}
+
+/// A client gives up on a read as on a write: a read on a leader cut off
+/// until the faults end, whose barrier round commits only once the network
+/// heals, goes unanswered instead of holding the faults' end back for good
+/// (seed 1149; a long run found it, ADR-041 step 4).
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_client_gives_up_on_a_read_a_leader_cut_off_cannot_answer() -> TestResult {
+    let world = simulate(1149, served(1149))?;
+    let history = world.history.join("\n");
+    checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
+    assert!(
+        world
+            .reads
+            .iter()
+            .any(|read| matches!(read.seen, Seen::Unanswered)),
+        "{history}"
+    );
+    Ok(())
+}
+
+/// A client gives up on a role change too: one asked of a leader cut off
+/// waits for a commit the leader cannot make until the network heals
+/// (seed 1771; a long run found it, ADR-041 step 4).
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_client_gives_up_on_a_role_change_a_leader_cut_off_cannot_commit() -> TestResult {
+    let world = simulate(1771, served(1771))?;
+    let history = world.history.join("\n");
+    checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
+    assert!(history.contains(": unanswered after"), "{history}");
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 use wf_consensus::group::Role;
 
 use super::super::TestResult;
@@ -60,8 +61,16 @@ impl World {
     }
 }
 
+/// How long a client waits for a role change's answer before it gives up:
+/// twice what a member takes to give up asking the leader (10 s for an
+/// answer, then 5 s of asking again, `roles.rs`). A change asked of the
+/// leader itself waits for its commit, which a leader cut off makes only
+/// once the network heals.
+const CHANGE_WAIT: Duration = Duration::from_secs(30);
+
 /// Asks member `asker` to give member `member` `role`: its answer, or none
-/// when `asker` is down or stops before it answers.
+/// when `asker` is down, stops before it answers, or does not answer
+/// within [`CHANGE_WAIT`].
 pub(crate) async fn change(
     world: &RefCell<World>,
     asker: u64,
@@ -85,12 +94,16 @@ pub(crate) async fn change(
         );
         running.start
     };
-    let outcome = unless_stopped(world, start, answer)
-        .await
-        .and_then(Result::ok);
-    world.try_borrow_mut()?.note(&format!(
-        "m{asker} asked that m{member} be a {role:?}: {outcome:?}"
-    ));
+    let request = format!("m{asker} asked that m{member} be a {role:?}");
+    let Ok(outcome) = timeout(CHANGE_WAIT, unless_stopped(world, start, answer)).await else {
+        let what = format!("{request}: unanswered after {CHANGE_WAIT:?}");
+        world.try_borrow_mut()?.note(&what);
+        return Ok(None);
+    };
+    let outcome = outcome.and_then(Result::ok);
+    world
+        .try_borrow_mut()?
+        .note(&format!("{request}: {outcome:?}"));
     Ok(outcome)
 }
 

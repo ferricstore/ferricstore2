@@ -1,11 +1,12 @@
 //! What every run must keep (ADR-041), checked once its group settled: no
-//! two leaders in one term and no task panicked; two members' logs hold
-//! the same entry at every index both hold (each drops its log behind its
-//! snapshots), and every machine holds the same writes; no write is applied
-//! twice, and every acknowledged write is applied, in the order
-//! acknowledged. A read (step 3) answers only with writes the group took,
-//! in the order it took them; with every write acknowledged before it
-//! began; and with no fewer writes than a read that ended before it began.
+//! task panicked; two members' logs hold the same entry at every index both
+//! hold (each drops its log behind its snapshots), and every machine holds
+//! the same writes; no write is applied twice, and every acknowledged write
+//! is applied, in the order acknowledged. A read (step 3) answers only with
+//! writes the group took, in the order it took them; with every write
+//! acknowledged before it began; and with no fewer writes than a read that
+//! ended before it began. Two members may lead one term (`OpenRaft`'s
+//! `leader_id_adv`), so who leads is noted, not checked (step 4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,12 +14,10 @@ use super::world::{Read, Seen, World};
 
 /// Whether `world` kept every promise; what it broke otherwise.
 pub(crate) fn hold(world: &World) -> Result<(), String> {
-    let mut broken = world.violations.clone();
-    broken.extend(
-        World::panics()
-            .into_iter()
-            .map(|panic| format!("a task panicked: {panic}")),
-    );
+    let mut broken: Vec<String> = World::panics()
+        .into_iter()
+        .map(|panic| format!("a task panicked: {panic}"))
+        .collect();
     logs_agree(world, &mut broken);
     if let Some(applied) = applied(world, &mut broken) {
         writes_kept(world, &applied, &mut broken);
@@ -138,7 +137,7 @@ fn reads_kept(world: &World, applied: &[u64], broken: &mut Vec<String>) {
         .iter()
         .filter_map(|read| match &read.seen {
             Seen::Values(values) => Some((read, values.as_slice())),
-            Seen::Refused | Seen::Down => None,
+            Seen::Refused | Seen::Down | Seen::Unanswered => None,
         })
         .collect();
     for (read, values) in &answered {

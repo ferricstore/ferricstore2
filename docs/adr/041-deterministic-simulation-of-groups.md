@@ -10,7 +10,10 @@ invariants) and third (histories of real processes) are not decided here.
 Step 2 (snapshots) was decided on the same day under the same answer; it
 corrects one claim of step 1 and fixes a fault the simulation found in
 production code ([Step 2](#step-2-snapshots)). Step 3 (roles and reads)
-followed on the same day ([Step 3](#step-3-roles-and-reads)).
+followed on the same day ([Step 3](#step-3-roles-and-reads)), and step 4
+(long runs) after it ([Step 4](#step-4-long-runs)); step 4 corrects step
+1's check of who leads and found a fault in production code that it does
+not fix.
 
 ## Context
 
@@ -108,6 +111,9 @@ Source observations, from `crates/wf-consensus/src` at `b7cd63d6`:
    - The same seed runs the same history.
    - No two members lead in the same term, and no task panicked (a panic
      hook keeps each thread's panics, which the runtime would swallow).
+     (Step 4 found the first wrong: the group's leader id lets two
+     members lead one term, one after the other; who leads is now noted,
+     not checked, [Step 4](#step-4-long-runs), Decision 3.)
    - After the faults stop, every member restarts and the group settles:
      every member's log is the same; every acknowledged write is in it
      once, in the order acknowledged; no write is in it twice; and every
@@ -864,3 +870,255 @@ Then, on macOS:
   tests run no code this step changed: in a test process where no clock
   was ever paused, Tokio's `Instant::now()` is the standard library's
   (`tokio` 1.54.1, `time/clock.rs`), and they never hand over.
+
+## Step 4: long runs
+
+Decided on 20 Dec 2026, under the same answer; solo, no independent review
+claimed.
+
+### Source observations (step 4)
+
+From the harness and `crates/wf-consensus/src` at `28b2beb3`:
+
+- **A run had no bound.** `simulate` blocked on its scenario. With the
+  clock paused, a scenario whose tasks all wait on each other, and on no
+  timer, parks the runtime for good: Tokio has no timer to move time to. A
+  long run would stop at that seed and print nothing.
+- **Seeds can run on threads of one process.** Each run builds its own
+  runtime on its own thread, and the panic hook keeps each thread's panics
+  apart. `wf-consensus` keeps no state for the whole process on the
+  simulation's path (its one `static` numbers the in-crate tests' paths,
+  under `#[cfg(test)]`), and `OpenRaft` draws at random only for an
+  election timeout, from the member's one-millisecond range. libtest
+  already runs the gate's scenarios on threads of one process.
+- **Leader ids.** The group's `LeaderId` is `OpenRaft`'s `leader_id_adv`
+  (`group.rs`), its default, which no ADR chose. A vote is a term and a
+  member, ordered by both, so after one member led a term a voter may
+  still vote for a higher member in the same term: two members may lead
+  one term, one after the other. Step 1's check that no two do holds only
+  under `leader_id_std`. ADR-019's ballot compares terms (`ballot.rs`),
+  and `Member::term`'s doc says the term changes whenever leadership does.
+- **What a member that lost its data answers.** ADR-019's ballot holds
+  back its vote: the peer server refuses votes, pre-votes and leadership
+  transfers while the ballot does not vote, but answers appends and
+  snapshots whatever it says (`peer/server.rs`, `handle`). A member that
+  lost its log lost its vote with it, so it takes any leader's entries,
+  an old term's included.
+- **A client's waits.** In the simulation, a read or a role change waited
+  for its answer as long as its member took. A read on a leader cut off
+  waits for its round without changes (step 3), which commits only once
+  the network heals; a role change asked of the leader itself waits for
+  `OpenRaft` to commit it (`roles::change` sets no bound). A node's client
+  gives up on either.
+
+### Decision (step 4)
+
+1. **A long run, in the simulation's test binary**
+   (`scenarios/long_runs.rs`). It runs step 1's and step 3's scenarios on
+   each seed of a range, a seed at a time on each of a number of threads
+   (the host's CPUs unless `WF_SIMULATION_THREADS` says), and checks each
+   run as the gate does. A run that broke is told as soon as it ends: its
+   seed, what broke, whether a second run of the seed ran the same history
+   and broke the same way, and the command that runs the seed alone. A long
+   run of one seed prints the history of each of its runs, broken or not.
+   Its test is ignored unless asked for, and refuses to run on an unseeded
+   Tokio, where seeds do not replay. `bash scripts/simulate-seeds.sh
+   FIRST..END` (or `SEED`) runs one through `scripts/simulate.sh`'s seeded
+   build.
+2. **A bound on each run, and on the long run.** `simulate` fails a
+   scenario still running after 600 s of group time (`HUNG`, ten times step
+   3's scenario), naming its seed. A scenario that stopped, on an error, a
+   panic or the bound, is a run that broke, told with its tasks' panics and
+   its history (a world keeps its history in a thread-local as well, since
+   the world goes with the scenario); the long run goes on. A task that
+   never yields stops group time too, and nothing on the runtime can end
+   it: if no run ended for five minutes of the host's clock (`STUCK`), the
+   long run fails and names the runs still going.
+3. **Who leads is noted, not checked.** The world notes each member seen
+   leading each term, once (`m3 leads term 4`). Two leaders of one term
+   break nothing by themselves under `leader_id_adv`; the log, machine and
+   read checks hold what they could break.
+4. **Clients give up.** A read waits 10 s for its answer (`READ_WAIT`,
+   past the 5 s a member takes to refuse one it cannot answer) and a role
+   change 30 s (`CHANGE_WAIT`, twice what a member asking the leader takes
+   to give up); then its client gives up, as a node's does, and the history
+   says so. A read given up on saw nothing, and the checks pass over it.
+5. **A seed fixed is tested by the gate.** A seed a long run found broken
+   gets a test that holds what it found, once fixed: 1043 (two leaders of
+   term 4, every check held), 1149 (a read given up on) and 1771 (a role
+   change given up on). The gate's twelve seeds stay as they are.
+6. **No daily job yet.** Long runs still break on seeds with a wiped disk
+   (below), so a job each morning would fail each morning. A daily job,
+   trying a new block of seeds each day, comes once long runs pass.
+
+### What the long runs found
+
+Seeds 1000 to 2999 of both scenarios: 4,000 runs on 16 threads. Every run
+that broke broke the same way on its second run.
+
+- First, 72 runs broke. 45 were the harness's: 30 saw two leaders of one
+  term (Decision 3) and 15 hung (Decision 4).
+- With those fixed, 27 broke, in three ways (seeds of step 1's scenario,
+  F, and of step 3's, S):
+  - 22 failed `OpenRaft`'s debug assertion that a replication request's
+    entries follow its previous log id (`replication/stream_state.rs:116`):
+    S 1029, 1410, 1426, 1623, 1711, 1988, 2008, 2040, 2109, 2444, 2556,
+    2971; F 1074, 1233, 1731, 1811, 2165, 2243, 2321, 2722, 2756, 2833.
+  - 2 failed `OpenRaft`'s debug assertion that an entry at or below a
+    member's commit point is the one it committed
+    (`raft_state/log_state_reader.rs:25`), and the machines parted: F 1859,
+    2991.
+  - 3 settled with a member or two that had applied fewer writes than the
+    others: S 1766, 2142, 2915 (in 2142, m3, wiped while it led, and the
+    replica m4 applied none; m1 applied 53).
+- All three kinds need a wiped disk, as far as these seeds tell: with
+  wipes taken out of the schedule (a change made for that run, not kept),
+  the same seeds broke only in the harness's two ways (49 runs).
+
+**A fault in production code: a member that lost its data takes an old
+leader's entries** (seeds 1859 and 2991). ADR-019 keeps such a member's
+vote back until it caught up, so that "a group with one member down and
+another that lost its data has no majority until one of them is back".
+It does not keep back the member's acknowledgments, and an acknowledgment
+counts toward a commit as a vote counts toward an election. Seed 1859,
+step 1's scenario: m1 led term 2 and was cut off at 12,708 ms. m3 was
+elected in term 3 at 14,629 ms with m2's vote, so a majority had voted in
+term 3 and no leader of term 2 could commit again. m2's disk was wiped at
+15,070 ms. At 16,343 ms the network healed and m3 crashed. m1, which never
+heard of term 3, replicated to m2, which had lost its vote with its log
+and took term 2's entries; with m2's acknowledgments m1 committed writes
+146 to 161, and its client was told so. m3's log, whose last entry is of
+term 3, wins an election against m1's, whose last is of term 2: m3 led
+term 5 from 24,298 ms. A leader's log replaces a follower's where they
+differ, so in a release build, where the assertion is not compiled, the
+group's log would lose those sixteen acknowledged writes; in the
+simulation's debug build the assertion fails first, on a member sent an
+entry other than the one it committed. Seed 2991 fails the same
+assertion. Not fixed here: the ballot has to hold back what such a member
+acknowledges, not only its vote, and under `leader_id_adv` it has to
+compare leader ids where it compares terms, which `Status` answers do not
+carry. A following step fixes it, with these seeds as its tests.
+
+**A replication stream to a member whose log went back** (the 22 runs of
+the first kind). Seed 1074, step 1's scenario: m1 led term 1 throughout;
+m3's disk was wiped at 3,000 ms, and m3 started again at 4,991 ms. m1's
+stream to m3 asked for the entries after index 25 and got them from index
+27. A log's read starts after a purged prefix (the node's log and the
+simulated disk read the entries they keep, as `OpenRaft`'s reader allows),
+so the leader seems to have purged index 26 while its stream to m3, set
+back when m3's log went back (members allow log reversion, ADR-019), read
+from there. In a release build the assertion is not compiled, and the
+member's log refuses an append that leaves a gap (`EntryLogError::Gap`):
+that member stops on a storage error until it starts again, a stall, not
+a loss. Open: looked at again once the fault above is fixed, since that
+fix changes what a member that lost its data takes.
+
+**Members behind once settled** (the 3 runs of the third kind): not looked
+into yet. Whether a member that lost its data was left with no leader it
+could catch up from, or the fault above caused them, is open; the next
+long run after the fix tells.
+
+### New files and types (step 4)
+
+No production code changes.
+
+- `tests/simulation/scenarios/long_runs.rs`: `Scenario` (`Faults`,
+  `Served`, and `Lossy`, which must break, to test the long run), `Ran`,
+  `Broke`, `News`, `Heard`; `long_run` and its helpers; `STUCK` and
+  `PROGRESS_EVERY`; the long run's test, ignored, and the test of the long
+  run itself.
+- `scripts/simulate-seeds.sh`.
+- `scenarios.rs`: `HUNG` and `simulate`'s bound; tests of the bound, of a
+  stopped run's history, and of seed 1043. `reads_and_roles.rs`: `served`
+  is its parent's to use; tests of seeds 1149 and 1771.
+- `world.rs`: `World::notes` and the thread-local `NOTES`; who leads is a
+  set of terms and members, and `World::violations` is gone.
+- `world/reads.rs`: `Seen::Unanswered` and `READ_WAIT`. `world/roles.rs`:
+  `CHANGE_WAIT`.
+
+### Alternatives (step 4)
+
+- **More seeds in the gate.** Each adds its time to every push; the gate
+  keeps twelve, and the long runs go wide.
+- **A binary of its own** (a `[[bin]]` or an example): the simulation's
+  modules and its seeded build live in the test binary; a second target
+  would build them twice.
+- **A process for each seed**, so an abort (a panic while a panic unwinds,
+  a stack overflow) ends one run, not the long run: a process for each
+  costs more than most runs. The watchdog covers a hang; an abort has not
+  been seen.
+- **`leader_id_std`**, one leader a term, so step 1's check would hold:
+  it changes the log ids every member stores, a decision of its own, not
+  the harness's.
+- **A daily job now:** it would fail every day until the wiped-disk seeds
+  pass (Decision 6).
+- **Shrinking a failed run** (as `proptest` does): a new dependency, and a
+  seed's history is not a value that shrinks; the history a seed prints
+  is what replays it.
+
+### Design review, step 4 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran.* No production code changed.
+- *Runs on threads.* What a run shares with its thread outlives it only
+  in the thread-locals: its panics, which the checks or the report take,
+  and its history, which the next world clears. The scenario is run under
+  `catch_unwind` with `AssertUnwindSafe`: the runtime and the world unwind
+  with it, and nothing else holds their state. That a seed replays on any
+  thread is what each report checks: all 222 runs that broke over the
+  five long runs of seeds 1000 to 2999 broke the same way a second time,
+  on whichever thread took them.
+- *The client's waits* are the simulation's, not the node's: a node's own
+  waits are unchanged. Each is longer than the member's own refusal, so a
+  read or change the member would refuse is still seen refused.
+- *Cost.* The gate runs six more tests, all of them quick (Checked).
+
+Open, not fixed here:
+
+- The fault of seeds 1859 and 2991, and the two other kinds above.
+- A role change asked of the leader itself waits for its commit with no
+  bound, while one asked of another member ends within about 15 s
+  (`ASK_FOR`, then `TRY_FOR`): a leader cut off holds its caller until the
+  network heals. A client of a node gives up; no task is left behind,
+  since the wait ends with the partition.
+- An abort ends a long run without naming its seed.
+
+### Checked (step 4)
+
+On 20 Dec 2026. macOS: Apple M4 Max (16 cores), Rust 1.99.0. Linux
+results are those of the CI gate.
+
+Tests first:
+
+- The bound's test was written before the bound: the scenario that never
+  ends ran until an alarm stopped it after 30 s of the host's clock (exit
+  142). With `HUNG` it passes at once.
+- The long run's own test was written before the long run, and did not
+  build: `error[E0433]: cannot find type Scenario` and `error[E0425]:
+  cannot find function long_run`. With them it passes in 1.26 s.
+- Seed 1043's test failed on step 1's check: `m3 and m1 both lead term
+  4`. With who leads noted, it passes and every check holds. The stopped
+  run's test did not build before `World::notes` (`error[E0599]`).
+- Seed 1149 hung in a long run (`the scenario stopped: seed 1149 still ran
+  after 600s of group time`); its test did not build before
+  `Seen::Unanswered` (`error[E0599]`), and passes with `READ_WAIT`.
+- Seed 1771's test, with reads bounded and role changes not, failed:
+  `seed 1771 still ran after 600s of group time`. It passes with
+  `CHANGE_WAIT`.
+
+Then, on macOS:
+
+- Long runs. Seeds 1000 to 1049 on one thread: 53 s, about half a second
+  a run. Seeds 1000 to 2999 on 16 threads: 169 to 187 s for each of five
+  long runs, in which 72, 42, 32 and then 27 runs broke as the harness
+  was fixed, and 49 with wipes out of the schedule.
+- `bash scripts/check.sh` passes: `cargo fmt --check`; the parity, lint
+  and console tests; Clippy on all targets with warnings denied; the panic
+  ratchet; `cargo test --workspace --all-targets`, 3,758 passed, 0
+  failed, 15 ignored (the scenarios, built without the flag);
+  `scripts/simulate.sh`, 19 passed and 1 ignored (the long run) in 7.2 s;
+  89 doc tests; rustdoc with warnings denied; `cargo arch`; Verus; `cargo
+  reference`; `cargo progress`; `cargo-deny`; the release build. Clippy
+  passes on the seeded build too.
+- No stress run: no production code changed.

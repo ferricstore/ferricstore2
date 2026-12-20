@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use futures_util::future::{Either, select};
 use tokio::sync::oneshot;
@@ -31,7 +32,15 @@ pub(crate) enum Seen {
     Refused,
     /// The member was down, or stopped before it answered.
     Down,
+    /// No answer within a client's wait, [`READ_WAIT`].
+    Unanswered,
 }
+
+/// How long a client waits for a read's answer before it gives up, as it
+/// does for a write: longer than a node takes to refuse a read it cannot
+/// answer (its 5 s wait for a leader, ADR-018), so a read given up on is
+/// one whose barrier round cannot commit, on a leader cut off.
+const READ_WAIT: Duration = Duration::from_secs(10);
 
 /// A read, for the checks.
 pub(crate) struct Read {
@@ -99,7 +108,10 @@ pub(crate) async fn read(world: &RefCell<World>, id: u64) -> TestResult<Seen> {
         (world.tick(), world.acknowledged.len(), world.reaching(id))
     };
     let seen = match reaching {
-        Some(reaching) => answered(world, reaching).await?,
+        Some(reaching) => match tokio::time::timeout(READ_WAIT, answered(world, reaching)).await {
+            Ok(seen) => seen?,
+            Err(_) => Seen::Unanswered,
+        },
         None => Seen::Down,
     };
     let mut world = world.try_borrow_mut()?;
@@ -175,5 +187,6 @@ fn shown(seen: &Seen) -> String {
         Seen::Values(values) => format!("{} writes, the last {:?}", values.len(), values.last()),
         Seen::Refused => "refused".to_owned(),
         Seen::Down => "down".to_owned(),
+        Seen::Unanswered => "unanswered".to_owned(),
     }
 }

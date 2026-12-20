@@ -128,6 +128,19 @@ bash scripts/simulate.sh
 bash scripts/simulate.sh the_same_seed
 ```
 
+A long run tries both scenarios on many more seeds than the gate, a seed at a
+time on each of the host's CPUs (`WF_SIMULATION_THREADS` sets how many); 2,000
+seeds take about three minutes on 16 cores. A run that breaks prints its seed,
+what broke, whether a second run of the seed ran the same history, and the
+command that runs that seed alone, which prints the history of each of its
+runs. No job runs long runs yet: they still break on seeds with wiped disks
+(ADR-041, step 4).
+
+```bash
+bash scripts/simulate-seeds.sh 1000..3000
+bash scripts/simulate-seeds.sh 1859
+```
+
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
 workflow parity. Architecture checks enforce 400 physical lines per production

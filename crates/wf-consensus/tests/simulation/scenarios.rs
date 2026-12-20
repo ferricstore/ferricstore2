@@ -3,6 +3,7 @@
 //! a time while a client writes; and disks that lose what they acknowledged,
 //! which the checks must catch. Step 3's are a child's.
 
+mod long_runs;
 mod reads_and_roles;
 
 use std::cell::{Cell, RefCell};
@@ -24,14 +25,23 @@ const SETTLE: Duration = Duration::from_secs(10);
 const FAULTS_FOR: Duration = Duration::from_secs(20);
 /// The seeds every run of the gate tries.
 const SEEDS: [u64; 12] = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233];
+/// The group time after which a scenario still running has hung: ten times
+/// the longest one's.
+const HUNG: Duration = Duration::from_secs(600);
 
 /// Runs `scenario` on a current-thread runtime whose clock is paused and
-/// whose own random choices `seed` draws.
+/// whose own random choices `seed` draws; fails it with its seed if it
+/// runs for [`HUNG`].
 fn simulate<T>(seed: u64, scenario: impl Future<Output = TestResult<T>>) -> TestResult<T> {
     let mut runtime = Builder::new_current_thread();
     runtime.enable_time().start_paused(true);
     seed_tokio(&mut runtime, seed);
-    runtime.build()?.block_on(scenario)
+    runtime.build()?.block_on(async {
+        match tokio::time::timeout(HUNG, scenario).await {
+            Ok(ran) => ran,
+            Err(_) => Err(format!("seed {seed} still ran after {HUNG:?} of group time").into()),
+        }
+    })
 }
 
 /// Draws Tokio's own random choices from `seed`. A watch channel parks
@@ -56,6 +66,17 @@ const SEEDED: bool = true;
 /// Whether Tokio takes a seed in this build.
 #[cfg(not(tokio_unstable))]
 const SEEDED: bool = false;
+
+/// A scenario that never ends fails with its seed once it ran for [`HUNG`]
+/// of group time, so a long run goes on to its next seed.
+#[test]
+fn a_scenario_that_never_ends_fails_with_its_seed() -> TestResult {
+    let Err(hung) = simulate(5, std::future::pending::<TestResult>()) else {
+        return Err("a scenario that never ends ended".into());
+    };
+    assert!(hung.to_string().starts_with("seed 5 "), "{hung}");
+    Ok(())
+}
 
 /// `scripts/simulate.sh` names itself in `WF_SIMULATION_SCRIPT`. A build it
 /// started without the flag (`CARGO_ENCODED_RUSTFLAGS` overrides
@@ -298,6 +319,42 @@ fn acknowledged_writes_outlive_cuts_crashes_and_a_wiped_member() -> TestResult {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     Ok(())
+}
+
+/// `OpenRaft`'s leader id is a term and a member (`leader_id_adv`, its
+/// default, which the group takes): a member may lead a term after another
+/// led it, and the group still keeps every write. Seed 1043 elects m1 and
+/// then m3 in term 4 (a long run found it, ADR-041 step 4).
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn two_members_may_lead_one_term_and_the_group_keeps_its_writes() -> TestResult {
+    let world = simulate(1043, faulty(1043, Appends::Kept))?;
+    let history = world.history.join("\n");
+    checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
+    assert!(
+        history.contains("m1 leads term 4") && history.contains("m3 leads term 4"),
+        "{history}"
+    );
+    Ok(())
+}
+
+/// A scenario that stops before its world can be checked keeps the history
+/// it ran, which a long run prints.
+#[test]
+fn a_scenario_that_stops_keeps_its_history() {
+    let stopped = simulate(5, async {
+        let _world = group(5, Appends::Kept).await?;
+        Err::<(), _>("stopped on purpose".into())
+    });
+    assert!(stopped.is_err());
+    let notes = World::notes();
+    assert!(
+        notes.iter().any(|note| note.contains("m1 starts")),
+        "{notes:?}"
+    );
 }
 
 #[test]
