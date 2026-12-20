@@ -22,7 +22,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -191,13 +191,14 @@ impl Runtime for Containers {
         Err(format!("m{} did not start within {STOP:?}", member.id).into())
     }
 
-    fn kill(&self, member: &Member, child: &mut Child) -> TestResult {
-        // A container that stopped by itself has nothing left to kill.
-        let _killed = docker(&["kill", self.name(member)?]);
+    fn kill(&self, member: &Member, child: &mut Child) -> TestResult<Option<ExitStatus>> {
+        // A container that stopped by itself has nothing left to kill: its
+        // status is its node's own.
+        let killed = docker(&["kill", self.name(member)?]).is_ok();
         let deadline = Instant::now().checked_add(STOP).ok_or("no deadline")?;
         while Instant::now() < deadline {
-            if child.try_wait()?.is_some() {
-                return Ok(());
+            if let Some(status) = child.try_wait()? {
+                return Ok((!killed).then_some(status));
             }
             thread::sleep(Duration::from_millis(20));
         }

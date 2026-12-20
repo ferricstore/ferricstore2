@@ -462,3 +462,181 @@ Linux results are those of the CI gate.
 - **After ADR-046**, the script passed end to end, and so did that seed's
   run of 30 seconds and three runs of 120 seconds from it (ADR-046's
   Checked).
+
+## Step 3: a daily long run of both kinds
+
+Decided on 20 Dec 2026, on the user's "yes" to "Step 3 would be a daily job
+with long runs of both kinds (processes and containers), like the
+simulation's daily run. Should I build it, and is about 40 minutes of Linux
+runner time a day acceptable?"; solo, no independent review claimed.
+
+### Source observations (step 3)
+
+- Each push runs one history of 30 seconds of each kind: the processes' in
+  `cargo test` on both hosts, the containers' in `check.yml`'s Linux step
+  after `scripts/check.sh` (step 2). Longer runs, which found ADR-046's
+  faults, ran only by hand.
+- A run does not replay from its seed (`main.rs`): what its clients choose
+  also follows what the members answered, and when. A failed run's
+  evidence is its directory, each member's log and `history.txt`, which
+  the run keeps in the temporary directory (`run.rs`; `std::env::temp_dir`
+  is `TMPDIR` when it is set). On a GitHub runner it goes with the runner.
+  `wf_test_support` keeps its test ports' locks there too (`wf-test-ports`).
+- The gate's run for step 2 and ADR-046 (below), on Linux: a release build
+  of the workspace took 3 min 14 s (in `scripts/check.sh`), and the
+  containers' step 92 seconds, its build included (the cut's test and one
+  30-second run took 61). On this Mac a run of 120 seconds took about 140
+  (step 2, ADR-046).
+- `simulation.yml` (ADR-041, step 8) gives the form: a schedule and a start
+  by hand, a new block of seeds each day, read permission only, actions
+  pinned to commits, one run at a time.
+
+### Decision (step 3)
+
+1. **A job runs long histories of both kinds on main each morning**
+   (`.github/workflows/histories.yml`, at 05:37 UTC, or by hand from a
+   given first seed): for each kind, five runs with faults for 120 seconds
+   each, as the scripts run them, each kind on a Linux runner of its own at
+   the same time. The processes run a release build (`scripts/histories.sh`)
+   and the containers a debug one (`scripts/histories-containers.sh`, which
+   first runs the cut's test), so a day tries a release build's timing,
+   which no push does.
+2. **Seeds**: a new block each day, the day's number since 1970 times five
+   onward (104,035 to 104,039 on 20 Dec 2026), the same for both kinds. A
+   seed given by hand reaches the step through an environment variable, and
+   the step refuses anything but a number of at most 18 digits.
+3. **A failed run's directory is kept**: the step sets `TMPDIR` to a
+   directory of the runner's, where the run keeps it, and a step that runs
+   once the run step failed or was cancelled uploads that directory as the
+   job's artifact, kept for 14 days (`actions/upload-artifact` v7.0.2,
+   pinned to the commit its tag names). The run step stops after 30
+   minutes, about twice what it takes, so that a run that hangs still
+   leaves time for the upload; the job stops after 40.
+4. **The gate is unchanged**: each push still runs one history of 30
+   seconds of each kind.
+5. **A fault that finds its member stopped by itself notes the stop as the
+   member's own** (below). A kill, and so a wipe, reports the node's status
+   when it had stopped by itself, which it tells by that status: a kill
+   ends a process with `SIGKILL`, and a container's only when `docker kill`
+   succeeded (`Runtime::kill`); the group notes it at its next check
+   between faults. A pause that fails on a node that stopped by itself
+   passes over the member, and that check notes it (`Group::pause`).
+
+### What the runs found (step 3)
+
+The day's block, run as the job runs it on this Mac, failed in its third
+run of containers (seed 104,037): `docker pause wfh-23240-2-m3: … container
+… is not running`. A lost round had stopped m3 with status 75 between the
+check for stopped members and the next fault, a pause, which Docker refuses
+for a stopped container; the harness then failed the run. The `kill`
+command still signals a process that exited until it is reaped, so a group
+of processes passed over such a stop. The same window held a second fault
+of the harness: a kill reaped a node that had stopped by itself and dropped
+its status, so the stop went unnoted, and one with status 1 would not have
+failed the run. A stopped container leaves its peers' network and joins it
+again (checked by hand), so a cut in that window does no harm. Decision 5
+fixes both; neither is the node's.
+
+### Alternatives (step 3)
+
+- **Long runs in the per-push gate**: ten runs of 120 seconds would add
+  about 25 minutes to every push.
+- **One job for both kinds**: the same runner time and twice the wall
+  time; with one debug build for both, no release build's timing.
+- **A directory setting of the harness's own** instead of `TMPDIR`: one
+  more setting where the platform's variable already places the run.
+- **The failed run's files in the job's log**: a history holds tens of
+  thousands of lines, and the members' data directories are files; the
+  artifact keeps them whole.
+- **macOS runners**: GitHub's have no Docker, and the processes' runs pass
+  on this Mac by hand.
+- **More runs a day**: each adds about two and a half minutes on a runner;
+  five a kind keep the job within what was agreed.
+- **A check that the member runs right before each fault**: a lost round
+  can still stop it between that check and the fault; the fault's own
+  outcome tells.
+
+### Consequences (step 3)
+
+- A failed morning run is reported by GitHub as the simulation's is, and
+  fails nothing else; its artifact holds the failed run's directory.
+- GitHub turns off a schedule after 60 days with no activity in a public
+  repository, as it would the simulation's.
+- About 35 minutes of Linux runner time a day: two runners for about 17
+  minutes each.
+
+### New files (step 3)
+
+- `.github/workflows/histories.yml`: the job, in `simulation.yml`'s form.
+- `crates/wf-node/tests/histories/group_tests.rs`: four tests of decision 5,
+  two of them in containers; `Group::stop_unnoted` stops a member's node as
+  it stops by itself, for them.
+
+### Design review, step 3 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *Inputs*: a seed given by hand reaches the step through an environment
+  variable, never the shell's text, and the step refuses anything but a
+  number of at most 18 digits. A scheduled run has no input and runs the
+  day's block.
+- *Permissions*: read only, and the checkout keeps no credentials. The
+  upload uses the runner's own token for artifacts, not the repository's.
+  Both actions are pinned to commits checked against their tags upstream.
+- *What an artifact holds*: the failed run's directory, the members' logs
+  and data directories and `history.txt`, all made by the test (11 MB for
+  step 2's failed run of 30 seconds), and the test ports' locks. The
+  repository is public, and so are its artifacts.
+- *Blocks*: the day comes from the runner's clock in UTC, so two days'
+  blocks never overlap. A second run on one day, by hand without a seed,
+  draws that day's faults again, in histories of their own.
+- *One run at a time*: a run by hand waits for the morning's.
+- *A run that hangs*: each run's waits are bounded (a leader within two
+  minutes, the last reads within two, a container's node the faults' time
+  and ten minutes more), and the step's 30 minutes and the job's 40 bound
+  the rest.
+- *Cost*: two Linux runners a day; the repository is public.
+- *The harness's faults*: a kill tells a node's own stop by its status, so
+  a node the system killed with `SIGKILL` in that window (out of memory)
+  still passes for the kill's, as it did before.
+
+### Checked (step 3)
+
+On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2.
+The job itself first runs on GitHub once it is on main.
+
+- **Step 2's gate, and ADR-046's.** The first run (50646008287) failed on
+  Linux in an upkeep test's race (ADR-046's Checked); with that test fixed,
+  run 50647547162 passed on both hosts, macOS in 21 minutes and Linux in
+  18. Its containers' step took 92 seconds: the cut's test, and a run
+  (seed 1664565078) of 8,782 operations on 1,732 Flows, 8 faults (2
+  killed, 3 paused, 3 cut off) and 3 stops after a lost round. Pushed to
+  main as `82d7c37f`.
+- `actionlint`, with `shellcheck`, passes on the job, and on
+  `simulation.yml` and `check.yml`.
+- **The step's seed logic, run alone**: no seed gives the day's block,
+  104,035 to 104,039 on 20 Dec; 123 gives 123 to 127; `12a`, `$(id)` and a
+  number of 19 digits are refused.
+- **`TMPDIR`**: a run with it set and `WF_HISTORY_KEEP` (seed 2064541949)
+  kept its directory there, beside the test ports' locks.
+- **Tests first** (decision 5). With a member's node stopped as it stops
+  once its standard input closes (status 0), and the stop unnoted, a kill
+  left nothing noted (`[]` where `[(1, Some(0))]` was due), in a group of
+  processes and in containers alike, and a pause failed the test: `kill
+  -STOP failed: exit status: 1` for a process, and for a container the
+  run's `docker pause … is not running` (1.12 s and 3.14 s). With decision
+  5 all four pass (0.99 s and 3.32 s), and so do the target's other tests
+  (25 passed, 5 ignored, 33.9 s).
+- **The day's block, both kinds, as the job runs them**, on this Mac, the
+  containers in Docker Desktop's Linux machine. Before decision 5 the five
+  runs of processes passed, and the containers failed at their third
+  (above). With it both passed. The processes took 10 min 24 s, their
+  release build included, and their runs 617 s: 104,035, 23,707 operations
+  on 3,604 Flows, 37 faults; 104,036, 24,817 on 3,449, 38; 104,037, 21,867
+  on 3,181, 36; 104,038, 22,682 on 3,171, 33; 104,039, 23,794 on 3,324, 34;
+  2 to 8 stops after a lost round each. Four of the seeds drew the same
+  faults as in the run before, and one a kill fewer. The containers took
+  11 min 53 s with their four tests first, and their runs 707 s: 43,853
+  operations on 7,254 Flows, 34 faults; 40,988 on 6,948, 36; 36,653 on
+  6,827, 31; 34,301 on 5,631, 30; 39,787 on 7,250, 30; 5 to 12 stops after a
+  lost round each.

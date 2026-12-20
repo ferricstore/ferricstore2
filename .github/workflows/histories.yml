@@ -1,0 +1,87 @@
+name: Daily histories
+
+# ADR-045, step 3: each push runs one history of 30 seconds of each kind,
+# its members as processes and, on Linux, in containers. This runs longer
+# ones on main each morning: WF_HISTORY_RUNS runs of each kind with faults
+# for WF_HISTORY_SECONDS each, on seeds from a new block each day (the
+# day's number since 1970 times WF_HISTORY_RUNS, onward). A run does not
+# replay from its seed, so a failed run's directory (each member's log and
+# history.txt) is kept as the job's artifact.
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'The first seed (empty: the day''s)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+# One run at a time; a run by hand waits for the morning's, never cancels it.
+concurrency:
+  group: histories-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  histories:
+    name: histories long runs / ${{ matrix.kind }} / ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [processes, containers]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: 1.99.0
+      WF_HISTORY_RUNS: 5
+      WF_HISTORY_SECONDS: 120
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Run the histories
+        # Twice what the runs take, so a run that hangs still leaves time
+        # to keep its directory.
+        timeout-minutes: 30
+        env:
+          ASKED: ${{ inputs.seed }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          seed="$ASKED"
+          if [[ -z "$seed" ]]; then
+            day=$(( $(date -u +%s) / 86400 ))
+            seed=$(( day * WF_HISTORY_RUNS ))
+          elif [[ ! "$seed" =~ ^[0-9]{1,18}$ ]]; then
+            echo "the seed must be a number of at most 18 digits" >&2
+            exit 1
+          fi
+          # A failed run keeps its directory in the temporary directory,
+          # which the next step keeps.
+          export WF_HISTORY_SEED="$seed" TMPDIR="$RUNNER_TEMP/histories"
+          mkdir -p "$TMPDIR"
+          echo "$KIND: seeds $seed to $(( seed + WF_HISTORY_RUNS - 1 )), faults for ${WF_HISTORY_SECONDS} s each"
+          if [[ "$KIND" == processes ]]; then
+            bash scripts/histories.sh
+          else
+            bash scripts/histories-containers.sh
+          fi
+      - name: Keep the failed run's directory
+        if: failure() || cancelled()
+        # actions/upload-artifact v7.0.2; verified against upstream refs/tags/v7.0.2.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: histories-${{ matrix.kind }}
+          path: ${{ runner.temp }}/histories
+          if-no-files-found: ignore
+          retention-days: 14

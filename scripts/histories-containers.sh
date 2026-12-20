@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Histories of real groups whose members run in containers (ADR-045, step
 # 2), where a fault can also cut a member off from its peers while its
-# clients still reach it. First a test that a cut holds both ways while
-# clients still get through; then WF_HISTORY_RUNS runs (1 unless set), each
-# with faults for WF_HISTORY_SECONDS (30 unless set), from WF_HISTORY_SEED
-# (the clock unless set).
+# clients still reach it. First tests that a cut holds both ways while
+# clients still get through, and that a fault on a member that stopped by
+# itself just before notes its stop (step 3); then WF_HISTORY_RUNS runs (1
+# unless set), each with faults for WF_HISTORY_SECONDS (30 unless set), from
+# WF_HISTORY_SEED (the clock unless set).
 #
 # It needs Docker. On Linux the containers run the node that cargo builds
 # for the tests. Elsewhere this script first builds a Linux one into

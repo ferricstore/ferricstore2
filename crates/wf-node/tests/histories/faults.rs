@@ -11,6 +11,9 @@
 //! a leader for good, by design. Between faults, a member that stopped by
 //! itself is started again, as its service manager would start it: a lost
 //! round stops a member with status 75, and any other stop fails the run.
+//! A member may stop just before a fault strikes it: a kill or a wipe then
+//! notes its stop as its own, and a pause passes over it, for the next
+//! check between faults to note.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

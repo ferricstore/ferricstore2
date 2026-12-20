@@ -23,6 +23,10 @@ pub(crate) const MEMBERS: usize = 3;
 /// `POISONED`), for its supervisor to start it again.
 pub(crate) const POISONED: i32 = 75;
 
+/// How long a node may take to stop by itself once told to, or once it
+/// stopped, for the child that runs it to end.
+const STOPS: Duration = Duration::from_secs(30);
+
 /// One member, as every runtime sees it.
 pub(crate) struct Member {
     /// Its node id, from 1.
@@ -33,6 +37,9 @@ pub(crate) struct Member {
     pub(crate) http: u16,
     /// The child that ends when its node stops, with the node's status.
     child: Option<Child>,
+    /// How its node stopped by itself, when a kill found it stopped, for
+    /// `restart_stopped` to note.
+    stopped: Option<ExitStatus>,
     paused: bool,
     isolated: bool,
 }
@@ -44,8 +51,10 @@ pub(crate) trait Runtime {
     /// stops once the child's standard input closes.
     fn spawn(&self, member: &Member) -> TestResult<Child>;
 
-    /// Stops `member`'s node at once, as `SIGKILL` does, and reaps `child`.
-    fn kill(&self, member: &Member, child: &mut Child) -> TestResult;
+    /// Stops `member`'s node at once, as `SIGKILL` does, and reaps `child`:
+    /// the node's status when it had stopped by itself, which the kill then
+    /// found stopped.
+    fn kill(&self, member: &Member, child: &mut Child) -> TestResult<Option<ExitStatus>>;
 
     /// Pauses `member`'s node, as `SIGSTOP` does.
     fn pause(&self, member: &Member, child: &Child) -> TestResult;
@@ -105,6 +114,7 @@ impl Group {
                 log: root.join(format!("m{id}.log")),
                 http: port()?,
                 child: None,
+                stopped: None,
                 paused: false,
                 isolated: false,
             });
@@ -142,7 +152,10 @@ impl Group {
     pub(crate) fn kill(&mut self, index: usize) -> TestResult {
         let (runtime, member) = self.parts(index)?;
         if let Some(mut child) = member.child.take() {
-            runtime.kill(member, &mut child)?;
+            // A node that stopped by itself just before is noted as such.
+            if let Some(status) = runtime.kill(member, &mut child)? {
+                member.stopped = Some(status);
+            }
         }
         member.paused = false;
         Ok(())
@@ -151,9 +164,18 @@ impl Group {
     /// Pauses the member, as `SIGSTOP` does.
     pub(crate) fn pause(&mut self, index: usize) -> TestResult {
         let (runtime, member) = self.parts(index)?;
-        if let Some(child) = &member.child {
-            runtime.pause(member, child)?;
-            member.paused = true;
+        let Some(child) = &member.child else {
+            return Ok(());
+        };
+        match runtime.pause(member, child) {
+            Ok(()) => member.paused = true,
+            // A node that stopped by itself just before has nothing to
+            // pause: `restart_stopped` notes it next.
+            Err(error) => {
+                if !ended(member.child.as_mut())? {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -220,10 +242,30 @@ impl Group {
         Ok(exited)
     }
 
-    /// Starts again each member that stopped by itself: its id and status.
+    /// Closes the member's standard input and waits until its node stopped,
+    /// as a node then does, without noting the stop: the member is then as a
+    /// fault finds one that stopped by itself just before.
+    pub(crate) fn stop_unnoted(&mut self, index: usize) -> TestResult {
+        let (_, member) = self.parts(index)?;
+        let id = member.id;
+        let child = member.child.as_mut().ok_or("the member does not run")?;
+        drop(child.stdin.take());
+        if ended(Some(child))? {
+            Ok(())
+        } else {
+            Err(format!("m{id} did not stop within {STOPS:?}").into())
+        }
+    }
+
+    /// Starts again each member that stopped by itself, and notes those a
+    /// kill found stopped: their ids and statuses.
     pub(crate) fn restart_stopped(&mut self) -> TestResult<Vec<(usize, ExitStatus)>> {
         let mut stopped = Vec::new();
         for index in 0..MEMBERS {
+            let (_, member) = self.parts(index)?;
+            if let Some(status) = member.stopped.take() {
+                stopped.push((member.id, status));
+            }
             if let Some(status) = self.exited(index)? {
                 let (_, member) = self.parts(index)?;
                 stopped.push((member.id, status));
@@ -302,6 +344,21 @@ impl Drop for Group {
 /// A loopback port no other test holds.
 pub(crate) fn port() -> io::Result<u16> {
     wf_test_support::ports::loopback().map(|address| address.port())
+}
+
+/// Whether `child` ends within [`STOPS`], or there is none.
+fn ended(child: Option<&mut Child>) -> TestResult<bool> {
+    let Some(child) = child else {
+        return Ok(true);
+    };
+    let deadline = Instant::now().checked_add(STOPS).ok_or("no deadline")?;
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(false)
 }
 
 /// Removes everything in `dir` and keeps `dir`, which a container mounts.

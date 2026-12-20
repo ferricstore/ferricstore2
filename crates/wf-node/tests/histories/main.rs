@@ -25,6 +25,7 @@ mod containers_tests;
 mod draws;
 mod faults;
 mod group;
+mod group_tests;
 mod history;
 mod processes;
 mod run;

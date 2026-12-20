@@ -6,7 +6,8 @@
 use std::fs::OpenOptions;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::TestResult;
@@ -76,11 +77,12 @@ impl Runtime for Processes {
             .spawn()?)
     }
 
-    fn kill(&self, _member: &Member, child: &mut Child) -> TestResult {
-        // An exited child has nothing left to kill; the wait reaps it.
+    fn kill(&self, _member: &Member, child: &mut Child) -> TestResult<Option<ExitStatus>> {
+        // An exited child has nothing left to kill; the wait reaps it. The
+        // kill ends a node with `SIGKILL`, so any other end was its own.
         let _killed = child.kill();
-        child.wait()?;
-        Ok(())
+        let status = child.wait()?;
+        Ok((status.signal() != Some(SIGKILL)).then_some(status))
     }
 
     fn pause(&self, _member: &Member, child: &Child) -> TestResult {
@@ -113,6 +115,9 @@ impl Runtime for Processes {
         Ok(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
     }
 }
+
+/// The signal a kill sends.
+const SIGKILL: i32 = 9;
 
 /// Sends `signal` to `child`; safe Rust has no call for it, `kill` does.
 fn signal(child: &Child, signal: &str) -> TestResult {

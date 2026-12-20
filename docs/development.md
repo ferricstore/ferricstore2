@@ -165,8 +165,9 @@ WF_HISTORY_SECONDS=600 WF_HISTORY_RUNS=5 bash scripts/histories.sh
 
 With Docker, the members can run in containers, where a fault can also cut a
 member off from its peers while its clients still reach it (ADR-045, step 2).
-The script first checks that a cut holds both ways, then runs histories of 30
-seconds (`WF_HISTORY_SECONDS` and `WF_HISTORY_RUNS` as above). On Linux it
+The script first checks that a cut holds both ways, and that a fault on a
+member that stopped by itself just before notes its stop, then runs histories
+of 30 seconds (`WF_HISTORY_SECONDS` and `WF_HISTORY_RUNS` as above). On Linux it
 uses the node cargo builds; elsewhere it first builds a Linux one into
 `target/linux/`, in a container capped at 12 GB. CI runs it on Linux after
 `scripts/check.sh`; GitHub's macOS runners have no Docker. `WF_HISTORY_KEEP=1`
@@ -176,6 +177,14 @@ keeps a run's directory and `history.txt` even when it passed.
 bash scripts/histories-containers.sh
 WF_HISTORY_SECONDS=300 WF_HISTORY_RUNS=3 bash scripts/histories-containers.sh
 ```
+
+`.github/workflows/histories.yml` runs longer ones of both kinds on main every
+morning (05:37 UTC, or by hand from a given first seed): five runs of 120
+seconds of each kind, each kind on a Linux runner of its own, the processes on
+a release build and the containers on a debug one, from a new block of seeds
+each day, the day's number since 1970 times five onward (ADR-045, step 3). A
+failed run fails the job, whose artifact keeps that run's directory for 14
+days.
 
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
