@@ -1031,7 +1031,8 @@ Done by the implementer; no independent review is claimed.
 ### Checked (step 5)
 
 On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
-the containers ran in Docker Desktop's Linux machine, on arm64.
+the containers ran in Docker Desktop's Linux machine, on arm64. The gates
+ran on GitHub's runners.
 
 - **Step 4's gate.** Run 50669304997 passed on both hosts, macOS in 15 min
   41 s and Linux in 16 min 53 s. Its containers' step took 112 seconds, the
@@ -1062,3 +1063,9 @@ the containers ran in Docker Desktop's Linux machine, on arm64.
   killed, 12 two killed, 14 two paused and 15 two cut off.
 - **The windows above** were measured from each kept run's `history.txt`
   by a script outside the repository: a check of the faults, not a rule.
+- **Step 5's gate.** Run 50673358698 passed on both hosts, macOS in 17 min
+  55 s and Linux in 13 min 33 s. Its containers' step took 95 seconds, its
+  run (seed 1627494565) 12,411 operations on 2,144 Flows, 9 faults (1
+  killed, 1 wiped, 1 cut off, 2 clock shifted, 1 two killed, 2 two cut off,
+  1 all killed) and 1 stop after a lost round. Pushed to main as
+  `fa935def`.
