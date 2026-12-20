@@ -144,6 +144,25 @@ bash scripts/simulate-seeds.sh 1000..3000
 bash scripts/simulate-seeds.sh 1029
 ```
 
+Groups of real processes run histories
+([ADR-045](adr/045-histories-of-real-groups.md)):
+`crates/wf-node/tests/histories` starts three members of the node binary with
+HTTP on, and runs four workers that create, claim, extend and complete Flows,
+and two readers, while members are killed, paused and wiped one at a time.
+Each operation is recorded with when it was sent, when its answer came and
+whether it ran (done), did not (refused) or may have (unknown). Once the faults
+end, every member reads every Flow, and a checker holds the history to a small
+model of a Flow's leases and fences. `cargo test` runs one of 30 seconds,
+about 40 in all; `WF_HISTORY_SEED` sets its seed, which fixes the faults'
+draws but does not replay the run. A failed run names its directory, which
+keeps each member's log and `history.txt`, one operation a line. Longer runs
+use a release build:
+
+```bash
+bash scripts/histories.sh
+WF_HISTORY_SECONDS=600 WF_HISTORY_RUNS=5 bash scripts/histories.sh
+```
+
 The wrapper also runs `cargo progress`, which validates source/runtime identity
 accounting and actual assertion links without certifying execution or full
 workflow parity. Architecture checks enforce 400 physical lines per production

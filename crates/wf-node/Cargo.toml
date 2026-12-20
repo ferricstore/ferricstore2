@@ -41,4 +41,6 @@ wf-worker.workspace = true
 # A paused clock for the stop-wait tests.
 tokio = { workspace = true, features = ["test-util"] }
 redb.workspace = true
+# ADR-045: the histories' clients read the HTTP API's answers.
+serde_json.workspace = true
 wf-test-support.workspace = true
