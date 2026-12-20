@@ -1,13 +1,16 @@
 //! The clients of a run (ADR-045), each operation recorded with when it was
 //! sent, when its answer came and what the answer said. Four workers create
 //! Flows, each in one of four partitions, and claim up to four due Flows of
-//! a partition with a two-second lease: they complete most, some after
-//! extending the lease, abandon some for another claim to take once the
-//! lease runs out, and complete some late, when another claim may have
-//! taken the Flow. A worker sends to one member until an answer is not
-//! done, then to the next: followers refuse writes (`reroute`), and a
-//! member may be down. Two readers read a Flow, a recent one half the time,
-//! on any member.
+//! a partition with a two-second lease. A worker completes six leases in
+//! ten and fails, retries (a Flow's second retry fails it), moves to another
+//! state or cancels one each: it acts on seven in ten at once, some after
+//! extending the lease, abandons one for another claim to take once the
+//! lease runs out, and acts on two late, when another claim may have taken
+//! the Flow. Once in eight rounds it reads a recent Flow and, if the Flow
+//! waits for a claim, cancels it at the fence it read, with no lease. A
+//! worker sends to one member until an answer is not done, then to the
+//! next: followers refuse writes (`reroute`), and a member may be down. Two
+//! readers read a Flow, a recent one half the time, on any member.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -17,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::commands::{self, Answer};
 use crate::draws::Draws;
 use crate::group::MEMBERS;
-use crate::history::{Act, Lease, Op, Outcome, Span};
+use crate::history::{Act, Change, Lease, Op, Outcome, Phase, Seen, Span};
 
 /// The workers of a run, clients 0 to 3.
 pub(crate) const WORKERS: usize = 4;
@@ -28,8 +31,12 @@ pub(crate) const READERS: usize = 2;
 /// The partitions Flows are created in.
 const PARTITIONS: u64 = 4;
 
-/// How many tries a complete gets while its answers are not done.
+/// How many tries a change gets while its answers are not done.
 const TRIES: usize = 3;
+
+/// One round in this many, a worker reads a recent Flow, to cancel it if
+/// it waits for a claim.
+const CANCELS: u64 = 8;
 
 /// How long a worker waits after an answer that is not done: while no
 /// member leads, every member refuses at once.
@@ -181,8 +188,8 @@ struct Worker<'s> {
     draws: Draws,
     /// The member it sends to.
     member: usize,
-    /// Leases to complete late, each with when.
-    late: Vec<(Duration, Lease)>,
+    /// Leases to act on late, each with when and the change to send.
+    late: Vec<(Duration, Change, Lease)>,
     /// The Flows it created.
     made: u64,
 }
@@ -194,7 +201,10 @@ impl Worker<'_> {
         for lease in self.claim(&partition) {
             self.handle(lease);
         }
-        self.complete_late();
+        self.act_late();
+        if self.draws.below(CANCELS) == 0 {
+            self.cancel_waiting();
+        }
         thread::sleep(self.draws.millis(0, 10));
     }
 
@@ -234,70 +244,112 @@ impl Worker<'_> {
         outcome.done().cloned().unwrap_or_default()
     }
 
-    /// Completes seven leases in ten, three in ten of those after
-    /// extending them; abandons one; and completes one late.
+    /// Acts on the lease: completes it six times in ten, and fails,
+    /// retries, moves or cancels it once each; at once seven times in ten,
+    /// three in ten of those after extending it; never once, leaving the
+    /// lease to run out; and late twice.
     fn handle(&mut self, lease: Lease) {
-        let choice = self.draws.below(10);
+        let timing = self.draws.below(10);
+        let change = match self.draws.below(10) {
+            0..=5 => Change::Complete,
+            6 => Change::Fail,
+            7 => Change::Retry,
+            8 => Change::Transition,
+            _ => Change::Cancel,
+        };
         let extend = self.draws.below(10) < 3;
         let late = self.draws.millis(2_500, 4_000);
-        match choice {
+        match timing {
             0..=6 => {
                 if extend {
-                    self.extend(&lease);
+                    self.act(Change::Extend, &lease, 1);
                 }
-                self.complete(&lease);
+                self.act(change, &lease, TRIES);
             }
             7 => {}
             _ => {
                 let due = self.shared.now().saturating_add(late);
-                self.late.push((due, lease));
+                self.late.push((due, change, lease));
             }
         }
     }
 
-    fn extend(&mut self, lease: &Lease) {
-        let outcome = self.shared.record(
+    fn act_late(&mut self) {
+        let now = self.shared.now();
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late)
+            .into_iter()
+            .partition(|(at, _, _)| *at <= now);
+        self.late = waiting;
+        for (_, change, lease) in due {
+            self.act(change, &lease, TRIES);
+        }
+    }
+
+    /// Sends `change` under the lease.
+    fn act(&mut self, change: Change, lease: &Lease, tries: usize) {
+        let command = |port| commands::change(port, change, lease);
+        self.change(change, &lease.flow, lease.fence, tries, command);
+    }
+
+    /// Reads one of the twenty Flows created last and, if it waits for a
+    /// claim, cancels it at the fence read, with no lease: a claim in
+    /// between makes the cancel stale.
+    fn cancel_waiting(&mut self) {
+        let back = self.draws.index(20);
+        let flow = {
+            let flows = lock(&self.shared.flows);
+            let index = flows.len().checked_sub(back.saturating_add(1));
+            index.and_then(|index| flows.get(index).cloned())
+        };
+        let Some(flow) = flow else {
+            return;
+        };
+        let member = self.member;
+        let read = self.shared.record(
             self.client,
-            self.member,
-            |port| commands::extend(port, lease),
-            |outcome| Act::Extend {
-                flow: lease.flow.clone(),
-                fence: lease.fence,
+            member,
+            |port| commands::read(port, &flow),
+            |outcome| Act::Read {
+                flow: flow.clone(),
+                member,
                 outcome,
             },
         );
-        self.follow(&outcome);
+        self.follow(&read);
+        if let Outcome::Done(Seen::Present {
+            phase: Phase::Waiting,
+            fence,
+            ..
+        }) = read
+        {
+            let command = |port| commands::cancel(port, &flow, fence, None);
+            self.change(Change::Cancel, &flow, fence, TRIES, command);
+        }
     }
 
-    /// Completes the lease, trying the next member while an answer is not
-    /// done.
-    fn complete(&mut self, lease: &Lease) {
-        for _ in 0..TRIES {
-            let outcome = self.shared.record(
-                self.client,
-                self.member,
-                |port| commands::complete(port, lease),
-                |outcome| Act::Complete {
-                    flow: lease.flow.clone(),
-                    fence: lease.fence,
+    /// Sends `change` to `flow` at `fence` as `command` does, trying the
+    /// next member while an answer is not done, `tries` times at most.
+    fn change(
+        &mut self,
+        change: Change,
+        flow: &str,
+        fence: u64,
+        tries: usize,
+        command: impl Fn(u16) -> Answer<()>,
+    ) {
+        for _ in 0..tries {
+            let outcome = self
+                .shared
+                .record(self.client, self.member, &command, |outcome| Act::Change {
+                    change,
+                    flow: flow.to_owned(),
+                    fence,
                     outcome,
-                },
-            );
+                });
             self.follow(&outcome);
             if outcome.done().is_some() || self.shared.stopped() {
                 return;
             }
-        }
-    }
-
-    fn complete_late(&mut self) {
-        let now = self.shared.now();
-        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late)
-            .into_iter()
-            .partition(|(at, _)| *at <= now);
-        self.late = waiting;
-        for (_, lease) in due {
-            self.complete(&lease);
         }
     }
 }

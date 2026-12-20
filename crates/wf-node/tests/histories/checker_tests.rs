@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::checker::{AGREE, CURRENT, FENCES, FINAL, KEPT, REFUSED, STALE, check};
-use crate::history::{Act, History, Lease, Op, Outcome, Phase, Seen, Span};
+use crate::history::{Act, Change, History, Lease, Op, Outcome, Phase, Seen, Span};
 
 fn at(start: u64, end: u64) -> Span {
     Span {
@@ -56,10 +56,11 @@ fn claim(span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
     op(span, Act::Claim { outcome })
 }
 
-fn complete(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+fn change(change: Change, flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
     op(
         span,
-        Act::Complete {
+        Act::Change {
+            change,
             flow: flow.to_owned(),
             fence,
             outcome,
@@ -67,15 +68,12 @@ fn complete(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
     )
 }
 
+fn complete(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+    change(Change::Complete, flow, fence, span, outcome)
+}
+
 fn extend(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
-    op(
-        span,
-        Act::Extend {
-            flow: flow.to_owned(),
-            fence,
-            outcome,
-        },
-    )
+    change(Change::Extend, flow, fence, span, outcome)
 }
 
 fn read(flow: &str, span: Span, seen: Seen) -> Op {
@@ -91,8 +89,33 @@ fn read(flow: &str, span: Span, seen: Seen) -> Op {
 
 const fn queued(version: u64) -> Seen {
     Seen::Present {
-        phase: Phase::Queued,
+        phase: Phase::Waiting,
         fence: 0,
+        version,
+    }
+}
+
+fn fail(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+    change(Change::Fail, flow, fence, span, outcome)
+}
+
+fn retry(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+    change(Change::Retry, flow, fence, span, outcome)
+}
+
+fn transition(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+    change(Change::Transition, flow, fence, span, outcome)
+}
+
+fn cancel(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+    change(Change::Cancel, flow, fence, span, outcome)
+}
+
+/// A Flow at `fence` in `phase`, at `version`.
+const fn at_fence(phase: Phase, fence: u64, version: u64) -> Seen {
+    Seen::Present {
+        phase,
+        fence,
         version,
     }
 }
@@ -325,4 +348,182 @@ fn members_whose_last_reads_differ_break_agree() {
         member.insert("a".to_owned(), running(1, 3));
     }
     assert!(broken(ops, last).contains(&AGREE));
+}
+
+#[test]
+fn a_history_with_every_change_that_keeps_every_rule_breaks_none() {
+    let ops = vec![
+        create("a", at(0, 10), done(())),
+        create("b", at(0, 12), done(())),
+        create("c", at(0, 14), done(())),
+        create("d", at(0, 16), done(())),
+        create("e", at(0, 18), done(())),
+        claim(
+            at(20, 30),
+            done(vec![
+                lease("a", 1),
+                lease("b", 1),
+                lease("c", 1),
+                lease("d", 1),
+            ]),
+        ),
+        // A cancel of a Flow that waits needs no lease.
+        cancel("e", 0, at(22, 25), done(())),
+        read("e", at(26, 28), at_fence(Phase::Cancelled, 0, 2)),
+        fail("a", 1, at(35, 40), done(())),
+        // A second fail of the same lease answers OK and changes nothing.
+        fail("a", 1, at(41, 45), done(())),
+        retry("b", 1, at(35, 40), done(())),
+        read("b", at(42, 45), at_fence(Phase::Waiting, 1, 3)),
+        transition("c", 1, at(35, 40), done(())),
+        read("c", at(41, 44), at_fence(Phase::Waiting, 1, 3)),
+        cancel("d", 1, at(35, 40), done(())),
+        read("d", at(41, 44), at_fence(Phase::Cancelled, 1, 3)),
+        // b and c come due again; b's retries run out at its next.
+        claim(at(50, 60), done(vec![lease("b", 2), lease("c", 2)])),
+        retry("b", 2, at(61, 65), done(())),
+        complete("c", 2, at(62, 66), done(())),
+    ];
+    let last = agreed(&[
+        ("a", at_fence(Phase::Failed, 1, 3)),
+        ("b", at_fence(Phase::Failed, 2, 5)),
+        ("c", completed(2, 5)),
+        ("d", at_fence(Phase::Cancelled, 1, 3)),
+        ("e", at_fence(Phase::Cancelled, 0, 2)),
+    ]);
+    assert_eq!(broken(ops, last), Vec::<&str>::new());
+}
+
+#[test]
+fn an_ending_done_that_the_last_reads_do_not_show_breaks_kept() {
+    for ending in [
+        fail("a", 1, at(40, 50), done(())),
+        cancel("a", 1, at(40, 50), done(())),
+    ] {
+        let mut ops = claimed_a();
+        ops.push(ending);
+        assert!(broken(ops, agreed(&[("a", running(1, 2))])).contains(&KEPT));
+    }
+}
+
+#[test]
+fn a_release_done_that_the_last_reads_are_behind_breaks_kept() {
+    for release in [
+        retry("a", 1, at(40, 50), done(())),
+        transition("a", 1, at(40, 50), done(())),
+    ] {
+        let mut ops = claimed_a();
+        ops.push(release);
+        assert!(broken(ops, agreed(&[("a", running(1, 2))])).contains(&KEPT));
+    }
+}
+
+#[test]
+fn an_ending_or_release_only_a_refused_change_could_make_breaks_refused() {
+    let mut failed = claimed_a();
+    failed.push(fail("a", 1, at(40, 50), refused()));
+    let last = agreed(&[("a", at_fence(Phase::Failed, 1, 3))]);
+    assert!(broken(failed, last).contains(&REFUSED));
+    let mut released = claimed_a();
+    released.push(retry("a", 1, at(40, 50), refused()));
+    let last = agreed(&[("a", at_fence(Phase::Waiting, 1, 3))]);
+    assert!(broken(released, last).contains(&REFUSED));
+    let cancelled = vec![
+        create("a", at(0, 10), done(())),
+        cancel("a", 0, at(20, 30), refused()),
+    ];
+    let last = agreed(&[("a", at_fence(Phase::Cancelled, 0, 2))]);
+    assert!(broken(cancelled, last).contains(&REFUSED));
+    // A retry whose retries ran out fails its Flow, and a transition whose
+    // outcome is unknown may have let it go.
+    let mut retried = claimed_a();
+    retried.push(retry("a", 1, at(40, 50), done(())));
+    let last = agreed(&[("a", at_fence(Phase::Failed, 1, 3))]);
+    assert!(!broken(retried, last).contains(&REFUSED));
+    let mut moved = claimed_a();
+    moved.push(transition("a", 1, at(40, 50), unknown()));
+    let last = agreed(&[("a", at_fence(Phase::Waiting, 1, 3))]);
+    assert!(!broken(moved, last).contains(&REFUSED));
+}
+
+#[test]
+fn a_stale_lease_that_ends_or_lets_go_breaks_stale() {
+    for kind in [
+        Change::Fail,
+        Change::Retry,
+        Change::Transition,
+        Change::Cancel,
+    ] {
+        let mut ops = claimed_a();
+        ops.push(claim(at(40, 50), done(vec![lease("a", 2)])));
+        ops.push(change(kind, "a", 1, at(60, 70), done(())));
+        assert!(
+            broken(ops, agreed(&[("a", running(2, 3))])).contains(&STALE),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_claim_after_an_ending_or_two_endings_break_final() {
+    let reclaimed = vec![
+        create("a", at(0, 10), done(())),
+        cancel("a", 0, at(20, 30), done(())),
+        claim(at(40, 50), done(vec![lease("a", 1)])),
+    ];
+    let last = agreed(&[("a", at_fence(Phase::Cancelled, 0, 2))]);
+    assert!(broken(reclaimed, last).contains(&FINAL));
+    let mut two = claimed_a();
+    two.push(complete("a", 1, at(40, 50), done(())));
+    two.push(fail("a", 1, at(55, 60), done(())));
+    assert!(broken(two, agreed(&[("a", completed(1, 3))])).contains(&FINAL));
+    // A retry's answer does not say whether it failed the Flow; a read does.
+    let mut seen_failed = claimed_a();
+    seen_failed.push(retry("a", 1, at(32, 38), done(())));
+    seen_failed.push(read("a", at(40, 45), at_fence(Phase::Failed, 1, 3)));
+    seen_failed.push(claim(at(50, 60), done(vec![lease("a", 2)])));
+    let last = agreed(&[("a", at_fence(Phase::Failed, 1, 3))]);
+    assert!(broken(seen_failed, last).contains(&FINAL));
+    let mut read_again = claimed_a();
+    read_again.push(fail("a", 1, at(32, 38), done(())));
+    read_again.push(read("a", at(40, 45), at_fence(Phase::Failed, 1, 3)));
+    read_again.push(read("a", at(50, 55), at_fence(Phase::Failed, 1, 4)));
+    let last = agreed(&[("a", at_fence(Phase::Failed, 1, 3))]);
+    assert!(broken(read_again, last).contains(&FINAL));
+}
+
+#[test]
+fn a_read_behind_a_release_or_ending_done_before_it_breaks_current() {
+    for change_done in [
+        retry("a", 1, at(40, 50), done(())),
+        transition("a", 1, at(40, 50), done(())),
+        cancel("a", 1, at(40, 50), done(())),
+    ] {
+        let mut ops = claimed_a();
+        ops.push(change_done);
+        ops.push(read("a", at(60, 70), running(1, 2)));
+        let last = agreed(&[("a", at_fence(Phase::Cancelled, 1, 3))]);
+        assert!(broken(ops, last).contains(&CURRENT));
+    }
+}
+
+#[test]
+fn a_read_ahead_of_a_release_or_ending_breaks_current() {
+    let mut early_release = claimed_a();
+    early_release.push(read("a", at(35, 38), at_fence(Phase::Waiting, 1, 3)));
+    early_release.push(retry("a", 1, at(40, 50), done(())));
+    let last = agreed(&[("a", at_fence(Phase::Waiting, 1, 3))]);
+    assert!(broken(early_release, last).contains(&CURRENT));
+    let mut early_fail = claimed_a();
+    early_fail.push(read("a", at(35, 38), at_fence(Phase::Failed, 1, 3)));
+    early_fail.push(fail("a", 1, at(40, 50), done(())));
+    let last = agreed(&[("a", at_fence(Phase::Failed, 1, 3))]);
+    assert!(broken(early_fail, last).contains(&CURRENT));
+    let early_cancel = vec![
+        create("a", at(0, 10), done(())),
+        read("a", at(12, 15), at_fence(Phase::Cancelled, 0, 2)),
+        cancel("a", 0, at(20, 30), done(())),
+    ];
+    let last = agreed(&[("a", at_fence(Phase::Cancelled, 0, 2))]);
+    assert!(broken(early_cancel, last).contains(&CURRENT));
 }

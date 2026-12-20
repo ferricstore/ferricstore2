@@ -1069,3 +1069,246 @@ ran on GitHub's runners.
   killed, 1 wiped, 1 cut off, 2 clock shifted, 1 two killed, 2 two cut off,
   1 all killed) and 1 stop after a lost round. Pushed to main as
   `fa935def`.
+
+
+## Step 6: more Flow commands
+
+Decided on 20 Dec 2026, on the user's "yes" to the remaining items, more
+Flow commands and then a claim's partition (step 7); solo, no independent
+review claimed.
+
+### Source observations (step 6)
+
+At `fce69fc6`, in `crates/wf-domain/src/workflow` unless named:
+
+- **Each change needs the Flow's fence** (`validation.rs`, `require_fence`);
+  a stale fence or another token is `ERR stale flow lease`, which the
+  harness takes as refused (`client.rs`). Each answers `OK` when done.
+  - A **fail**, like a complete, needs the running lease
+    (`require_running_lease`) and ends the Flow failed at its fence; sent
+    again at that fence once the Flow failed, it changes nothing and answers
+    `OK`, without looking at the token (`lifecycle.rs`, `terminal_check`).
+  - A **retry** needs the running lease and lets the Flow go: back to the
+    state it was claimed from, `queued` unless another (`retry_run_state`),
+    due after a backoff, its lease released and its fence kept, one more
+    attempt counted. The default backoff starts at a second and doubles, up
+    to 30 seconds, with a fifth of jitter (a probe saw 0.9, 1.8 and 4.1 s).
+    Once the attempts pass the retry limit, three by default or the
+    command's `MAX_RETRIES`, it fails the Flow instead (`exhausted_to`),
+    still answering `OK` (`retry_transition.rs`; `wf-domain/src/policy.rs`).
+    Sent again after it ran, it changes nothing and answers `OK`
+    (`duplicate_retry`).
+  - A **transition** moves the Flow from the state it names to another that
+    is not `running` or an ending, due at once unless it names a time. It
+    needs the fence and the lease's token while the Flow is leased, none
+    otherwise (`require_transition_lease`); it releases the lease and keeps
+    the fence (`lifecycle.rs`, `transition_record`). Sent again, it changes
+    nothing and answers `OK`.
+  - A **cancel** ends any Flow not ended, cancelled at its fence, with the
+    lease's token while leased and none otherwise; a second one is refused,
+    `ERR flow is terminal; use FLOW.REWIND` (`cancel_record`).
+- **A claim takes due Flows in any state** unless it names states, and
+  gives the Flow the next fence; a Flow let go at a fence waits at that
+  fence. An expired lease stays `running` until a claim reclaims it. A claim
+  that names no ratio reclaims expired leases at 25 % of its limit
+  (`wf-application/src/commands/flow/claim.rs`), and while some lease has
+  expired it runs in three passes, each a round of its own: expired leases
+  up to the ratio, due Flows, then expired leases for the rest
+  (`wf-node/src/composition/claim/phased.rs`, audit gap G24).
+- **The text forms** (`wf-application/src/commands/flow/text.rs`,
+  `text/specs.rs`): `FLOW.FAIL id token FENCING f PARTITION p`, `FLOW.RETRY
+  id token FENCING f [MAX_RETRIES n] PARTITION p`, `FLOW.TRANSITION id from
+  to FENCING f [LEASE_TOKEN t] PARTITION p` and `FLOW.CANCEL id FENCING f
+  [LEASE_TOKEN t] PARTITION p`.
+- Steps 1 to 5 completed and extended only: the model knew one ending,
+  completed, and no lease let go but by its expiry.
+
+### Decision (step 6)
+
+1. **What a worker does with a lease**: it completes six in ten, and fails,
+   retries, moves (`running` to `again`) or cancels one each; as before it
+   acts at once on seven in ten, three in ten of those after extending the
+   lease, abandons one and acts on two late. A change not done is sent
+   again to the next member, three times at most, as a complete was.
+2. **A retry allows one** (`MAX_RETRIES 1`): a Flow's second retry fails it,
+   so runs see retries run out, which the default of three would leave to
+   about one Flow in several thousand.
+3. **A cancel of a Flow that waits**: once in eight rounds a worker reads
+   one of the twenty Flows created last, on the member it sends to, and if
+   the Flow waits for a claim, cancels it at the fence it read, with no
+   lease; a claim in between makes the cancel stale. The read joins the
+   history as a reader's does.
+4. **The model**: a Flow is absent, waiting (queued or moved, for a claim to
+   take), running under the lease of a fence, or ended, completed, failed or
+   cancelled, at a fence. A change names the phases it may leave its Flow in
+   at its fence: a complete completed, a fail failed, a cancel cancelled, a
+   transition waiting, a retry waiting or failed, an extension none (still
+   running). States go by fence, then running, waiting once that fence's
+   lease was let go, and ended.
+5. **The rules**, the same seven, now hold every change:
+   - *kept*: every member's last read shows an ending done, as it ended, and
+     is at least where any other change done left the Flow;
+   - *refused means not run*: an ending, or a Flow waiting at a fence above
+     nought, read anywhere needs a change at that fence that may have run
+     and makes it;
+   - *stale leases refused*: no change under a fence is done after a claim
+     that gave a newer fence ended before it started;
+   - *done is final*: no claim is done after an ending done, no two endings
+     done differ, and after a read that shows an ending no claim is done
+     and no read shows anything else;
+   - *reads are current*: a read shows every change done before it started,
+     and nothing that no change started before it ended could make.
+6. **A run fails** also when no fail, retry, transition or cancel was done,
+   besides fewer than ten completes; its summary counts each command.
+
+### What the runs found (step 6)
+
+- **A claim in passes hid Flows it had taken (fixed).** The target's first
+  run, seed 1895974882, broke *refused means not run* and *reads are
+  current* on two Flows of partition p2: reads showed fence 1 of
+  `p2-c1-102` and fence 6 of `p2-c2-22`, which no claim done had given and
+  no claim was unknown. Only those two Flows skipped a fence among the
+  run's claims, so one claim gave both, and the only claim that could have
+  was worker 1's, sent to m2 17.172 s into the run and answered `REROUTE`
+  893 ms later; every other claim refused then was refused at once. By the
+  members' logs m2 led term 4, lost the lead within that term 15 ms after
+  the claim was sent, just after m3 started again, and led term 5 from
+  45 ms before the answer. The claim ran in passes, as a lease had expired:
+  by their order the first reclaimed `p2-c2-22`, whose lease had run out,
+  and the second took `p2-c1-102`, created just before; the timing fits
+  the second's round committing only once m2 led term 5. The third found
+  the shard not serving yet and was refused, and that refusal became the
+  claim's answer (`phased::after`), which says nothing ran. A claim over
+  several shards answers the Flows it took when a later round fails
+  (`claim::finish`, "durable claims are never hidden"); the passes did not.
+  Now a pass refused after earlier ones took Flows answers those Flows,
+  and one its node could not make durable (`Unavailable`) leaves the
+  claim's outcome unknown, since a lost round may have claimed Flows it
+  cannot name (`phased::failed_pass`).
+- **Nothing else broke**: in the day's block of both kinds no rule broke,
+  and no member stopped but by a lost round.
+- **The new commands ran under faults**: among processes the workers' done
+  changes were 8,317 completes, 1,440 fails, 1,316 retries, 1,372
+  transitions and 1,757 cancels. 339 of the cancels were of a Flow that
+  waited, 92 of them above fence nought, besides 90 such cancels a claim
+  made stale first; 105 Flows failed at a retry that ran out. The members'
+  last reads showed 8,346 Flows completed, 1,545 failed, 1,762 cancelled,
+  143 running and 36 waiting. In containers: 24,203 completes, 4,021
+  fails, 3,994 retries, 4,023 transitions and 4,907 cancels, 971 of a Flow
+  that waited (299 above fence nought) and 89 made stale; 368 Flows failed
+  at a retry that ran out.
+- **As much work as before**: 126,927 operations among processes on the
+  same seeds, against 124,346 in step 5, and 215,071 in containers,
+  against 194,016. A run's faults draw apart from its clients, so the same
+  seeds struck the same faults, but for one more in a container run that
+  fitted in its two minutes. Stops after a lost round: 1 to 10 a run among
+  processes, 2 to 6 in containers. Each wiped member answered reads within
+  1.6 s.
+
+### Alternatives (step 6)
+
+- **The default retry limit**: retries would almost never run out (above).
+- **Claims that name states** (`STATE again`): a claim takes due Flows in
+  any state without one; a filter on claims, not a Flow command, and a
+  later step.
+- **Cancels at random, without a read**: most would be stale; the read
+  first gives the race with a claim that matters.
+- **Rewind, fork, signal, values**: more commands, whose models need a
+  Flow's events, children or payloads; later steps.
+- **The same rule for a claim over several shards** (`claim::finish`),
+  which answers what it took after `Unavailable` too: a lost round there
+  stops its node, which then answers nothing, and the runs never take that
+  path, since every claim names one partition. A later step, with claims
+  that name none.
+
+### Consequences (step 6)
+
+- A run completes fewer Flows, about six in ten of the leases it acts on,
+  and ends more of them otherwise; the floor of ten completes holds easily.
+- A claim in passes that is refused part way answers the Flows its earlier
+  passes took, where it was refused before; a client gets leases it would
+  otherwise have seen only expire.
+- The gate's runs of 30 seconds, of both kinds, and the daily job's send
+  every new command.
+
+### New files and types (step 6)
+
+- `crates/wf-node/src/composition/claim/phased_tests.rs`: what a claim in
+  passes answers when a pass fails.
+- `history::Change`, the changes a worker sends under a fence, each with the
+  phases it may make, and `Act::Change`, which replaces `Act::Complete` and
+  `Act::Extend`; `history::Phase` gains `Failed` and `Cancelled` and calls
+  queued `Waiting`; `history::rank` orders states.
+- `phased::failed_pass`.
+
+### Design review, step 6 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *Answers sent again*: a fail, a retry or a transition sent again after it
+  ran changes nothing and answers `OK`, which the checker takes as done; the
+  first one ran, so the state the model asks for holds either way. A second
+  cancel is refused, rightly: it ran nothing.
+- *One change a lease*: a worker sends at most one of the five under a
+  lease, after an extension at most, so no command's no-op answers `OK` for
+  a state another made, such as a fail at the fence where a retry that ran
+  out failed the Flow, which `terminal_check` answers without the token.
+- *A retry's two ends*: a retry done may leave its Flow waiting or failed;
+  the model does not count attempts, so it allows a failure at a first retry
+  too. The limit is a policy, not a rule of leases and fences.
+- *A cancel without a lease* takes only a Flow that waits: one running
+  refuses it (`require_transition_lease`), so the read-then-cancel races a
+  claim, whose newer fence makes it stale, and nothing else.
+- *Waiting at a fence above nought* comes only from a retry or a
+  transition: an expired lease stays running until reclaimed, which gives a
+  new fence. So *refused means not run* may ask for such a change.
+- *The fix*: `failed_pass` keeps to the outcomes a client reads. A refusal
+  (`REROUTE`, `BUSY`, a malformed or refused command) ran nothing, so the
+  Flows taken stand; `Unavailable` may have run, so the claim's outcome is
+  unknown. The rule is the one a claim over several shards keeps, and
+  `FLOW.FIRE_DUE`'s (G51).
+- *Production code*: one function in the claim's composition; no stored
+  state, consensus or storage change, so `stress-replica.sh` is not due.
+
+### Checked (step 6)
+
+On 20 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
+the containers ran in Docker Desktop's Linux machine, on arm64. The gates
+ran on GitHub's runners.
+
+- **Step 5's record.** Run 50675651675 passed on both hosts, macOS in 18 min
+  24 s and Linux in 19 min 27 s; its containers' step took 113 seconds, its
+  run (seed 1892312120) 7,684 operations on 1,298 Flows, 9 faults and 2
+  stops after a lost round. Pushed to main as `fce69fc6`.
+- **Tests first, the checker.** The model's types and the checker's code
+  were first changed without changing what it judged (the target's tests
+  passed: 29, and 5 ignored). Eight new tests then failed against it: the
+  endings and releases a
+  last read does not show (*kept*, two), one only a refused change could
+  make (*refused*), stale leases that end or let go (*stale*), a claim after
+  an ending or two endings (*final*), reads behind or ahead of them
+  (*current*, two), and a read of `failed`, `cancelled` and `again`
+  (`left`/`right`). A history with every change that keeps every rule broke
+  none, then and after. With the new model all 25 tests of the checker and
+  the commands pass.
+- **Tests first, the fix.** With `failed_pass` answering the error as
+  before, its three tests ran: a refusal after Flows were taken failed
+  (`left: Err(Reroute)`), a refusal with none taken and `Unavailable` after
+  some passed. With the fix all three pass, and so do the 14 reclaim tests
+  of `queue_node`.
+- **The target's tests**: 37 passed and 5 ignored, in 35.3 s, the
+  processes' run of 30 seconds among them (seed 1799878633: 8,437
+  operations on 1,000 Flows, 8 faults, 2 all killed among them). The
+  node's 291 unit tests pass.
+- **The day's block, both kinds, as the daily job runs them** (seeds 104,035
+  to 104,039, 120 seconds each). A first start of the processes' block was
+  stopped in its first run, to add `MAX_RETRIES`. The processes then passed,
+  their runs 616 s: 27,683 operations on 3,115 Flows, 39 faults; 25,616 on
+  2,799, 40; 23,125 on 2,764, 38; 21,053 on 2,278, 33; 29,450 on 3,059, 37.
+  The containers' four tests and five runs passed in 11 min 52 s: 37,630
+  operations on 6,355 Flows, 28 faults; 38,308 on 6,094, 30; 48,391 on
+  8,454, 38; 44,269 on 6,750, 36; 46,473 on 7,676, 36.
+- **The counts above** were taken from each kept run's `history.txt` by a
+  script outside the repository: a check of the workload, not a rule.
+- Clippy (`wf-node`, `wf-consensus`, all targets), the panic ratchet and
+  the architecture tests pass.

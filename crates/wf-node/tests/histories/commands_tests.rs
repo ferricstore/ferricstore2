@@ -36,7 +36,7 @@ fn a_read_shows_a_flow_s_phase_fence_and_version() {
             version,
         })
     };
-    assert_eq!(seen(&value(QUEUED)), present(Phase::Queued, 0, 1));
+    assert_eq!(seen(&value(QUEUED)), present(Phase::Waiting, 0, 1));
     assert_eq!(
         seen(&record("running", 3, 7)),
         present(Phase::Running, 3, 7)
@@ -45,6 +45,14 @@ fn a_read_shows_a_flow_s_phase_fence_and_version() {
         seen(&record("completed", 1, 4)),
         present(Phase::Completed, 1, 4)
     );
+    assert_eq!(seen(&record("failed", 2, 5)), present(Phase::Failed, 2, 5));
+    assert_eq!(
+        seen(&record("cancelled", 0, 2)),
+        present(Phase::Cancelled, 0, 2)
+    );
+    // Queued again after a retry, or moved to `again`, a Flow waits.
+    assert_eq!(seen(&record("queued", 2, 4)), present(Phase::Waiting, 2, 4));
+    assert_eq!(seen(&record("again", 1, 3)), present(Phase::Waiting, 1, 3));
     assert_eq!(seen(&Value::Null), Some(Seen::Absent));
     assert_eq!(
         seen(&record("paused", 1, 4)),

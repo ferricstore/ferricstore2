@@ -1,12 +1,13 @@
 //! The rules a run's history must keep (ADR-045): a small model of a Flow,
-//! absent, queued, leased with a fence and completed with its fence, held
-//! against what each client saw and what each member read last. A rule
-//! compares two operations in time only where one ended before the other
-//! started, and an unknown outcome breaks no rule by itself.
+//! absent, waiting for a claim, running under a lease with a fence, or ended
+//! (completed, failed or cancelled) at a fence, held against what each
+//! client saw and what each member read last. A rule compares two
+//! operations in time only where one ended before the other started, and an
+//! unknown outcome breaks no rule by itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::history::{Act, History, Outcome, Phase, Seen, Span};
+use crate::history::{Act, Change, History, Outcome, Phase, Seen, Span, rank};
 
 /// A change done leaves the Flow in every member's last read.
 pub(crate) const KEPT: &str = "kept";
@@ -16,7 +17,7 @@ pub(crate) const REFUSED: &str = "refused means not run";
 pub(crate) const FENCES: &str = "fences rise";
 /// A lease that a newer claim replaced changes nothing.
 pub(crate) const STALE: &str = "stale leases refused";
-/// A completed Flow is never claimed again or completed with another fence.
+/// An ended Flow is never claimed again, ended otherwise or read otherwise.
 pub(crate) const FINAL: &str = "done is final";
 /// A read shows every change done before it, and none from its future.
 pub(crate) const CURRENT: &str = "reads are current";
@@ -31,8 +32,36 @@ pub(crate) struct Broken {
     pub(crate) detail: String,
 }
 
-/// A change to a Flow with a fence: a complete or an extension.
-type Fenced<'h> = (Span, u64, &'h Outcome<()>);
+/// A change sent under a Flow's fence, when it ran and what it answered.
+#[derive(Clone, Copy)]
+struct Fenced<'h> {
+    change: Change,
+    span: Span,
+    fence: u64,
+    outcome: &'h Outcome<()>,
+}
+
+impl Fenced<'_> {
+    fn done(&self) -> bool {
+        self.outcome.done().is_some()
+    }
+
+    /// The least far on it leaves its Flow when done: none for an
+    /// extension.
+    fn floor(&self) -> Option<(u64, u8)> {
+        let ranks = self.change.makes().iter();
+        ranks.map(|phase| rank(self.fence, *phase)).min()
+    }
+
+    /// The phase it surely ends its Flow in when done: a complete, a fail
+    /// or a cancel. A retry may fail its Flow or let it go.
+    fn ending(&self) -> Option<Phase> {
+        match self.change.makes() {
+            [phase] if phase.ended() => Some(*phase),
+            _ => None,
+        }
+    }
+}
 
 /// What a history holds of one Flow.
 #[derive(Default)]
@@ -40,10 +69,44 @@ struct Flow<'h> {
     creates: Vec<(Span, &'h Outcome<()>)>,
     /// Claims done that returned it, with the fence each gave.
     claims: Vec<(Span, u64)>,
-    completes: Vec<Fenced<'h>>,
-    extends: Vec<Fenced<'h>>,
+    changes: Vec<Fenced<'h>>,
     /// Reads done.
     reads: Vec<(Span, Seen)>,
+}
+
+impl Flow<'_> {
+    /// The changes done that ended it, each with the phase it ended in.
+    fn endings(&self) -> Vec<(Span, u64, Phase)> {
+        self.changes
+            .iter()
+            .filter(|change| change.done())
+            .filter_map(|change| Some((change.span, change.fence, change.ending()?)))
+            .collect()
+    }
+
+    /// Whether a change that may have run, at `fence`, and started as
+    /// `started` tells, could leave it in `phase`.
+    fn could_make(&self, phase: Phase, fence: u64, started: impl Fn(&Span) -> bool) -> bool {
+        self.changes.iter().any(|change| {
+            change.fence == fence
+                && change.change.makes().contains(&phase)
+                && change.outcome.may_have_run()
+                && started(&change.span)
+        })
+    }
+
+    /// The first claim done that started after `span` ended, with its fence.
+    fn claim_after(&self, span: Span) -> Option<u64> {
+        let after = self.claims.iter().find(|(claim, _)| span.before(*claim));
+        after.map(|(_, fence)| *fence)
+    }
+}
+
+/// Whether a Flow seen at `fence` in `phase` got there by a change: an
+/// ending, or a release of the lease at that fence. One waiting at fence 0
+/// was only created.
+fn changed(phase: Phase, fence: u64) -> bool {
+    phase.ended() || (phase == Phase::Waiting && fence > 0)
 }
 
 /// Every rule `history` breaks.
@@ -92,22 +155,17 @@ fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, Vec<Span>) {
                 Outcome::Unknown(_) => unknown.push(op.span),
                 Outcome::Refused(_) => {}
             },
-            Act::Complete {
+            Act::Change {
+                change,
                 flow,
                 fence,
                 outcome,
-            } => {
-                let completes = &mut flows.entry(flow).or_default().completes;
-                completes.push((op.span, *fence, outcome));
-            }
-            Act::Extend {
-                flow,
-                fence,
+            } => flows.entry(flow).or_default().changes.push(Fenced {
+                change: *change,
+                span: op.span,
+                fence: *fence,
                 outcome,
-            } => {
-                let extends = &mut flows.entry(flow).or_default().extends;
-                extends.push((op.span, *fence, outcome));
-            }
+            }),
             Act::Read { flow, outcome, .. } => {
                 let reads = &mut flows.entry(flow).or_default().reads;
                 if let Outcome::Done(seen) = outcome {
@@ -156,12 +214,27 @@ impl Judge<'_, '_> {
             .collect()
     }
 
-    /// The fence of a complete done, if one was.
-    fn completed_with(&self) -> Option<u64> {
-        self.flow
-            .completes
-            .iter()
-            .find_map(|(_, fence, outcome)| outcome.done().map(|()| *fence))
+    /// A change done before, as `done_before` tells, that the Flow seen as
+    /// `seen` does not show: one that ended it otherwise, or left it further
+    /// on.
+    fn behind_changes(&self, seen: Seen, done_before: impl Fn(&Span) -> bool) -> Option<String> {
+        let changes = self.flow.changes.iter().filter(|change| change.done());
+        for change in changes.filter(|change| done_before(&change.span)) {
+            let name = change.change.name();
+            let fence = change.fence;
+            if let Some(phase) = change.ending()
+                && seen.state() != Some((fence, phase))
+            {
+                return Some(format!("a {name} with fence {fence} ended it"));
+            }
+            if change
+                .floor()
+                .is_some_and(|floor| seen.rank() < Some(floor))
+            {
+                return Some(format!("a {name} with fence {fence} was done"));
+            }
+        }
+        None
     }
 
     fn kept(&mut self) {
@@ -170,7 +243,6 @@ impl Judge<'_, '_> {
             .creates
             .iter()
             .any(|(_, outcome)| outcome.done().is_some());
-        let completed = self.completed_with();
         for (member, seen) in self.last_reads() {
             if created && seen == Seen::Absent {
                 self.broke(
@@ -178,13 +250,8 @@ impl Judge<'_, '_> {
                     format!("a create was done; m{member} has no such Flow"),
                 );
             }
-            if let Some(fence) = completed
-                && seen.rank() != Some((fence, Phase::Completed))
-            {
-                self.broke(
-                    KEPT,
-                    format!("a complete with fence {fence} was done; m{member} read {seen:?}"),
-                );
+            if let Some(why) = self.behind_changes(seen, |_| true) {
+                self.broke(KEPT, format!("{why}; m{member} read {seen:?}"));
             }
         }
     }
@@ -208,11 +275,8 @@ impl Judge<'_, '_> {
                 "every create was refused, yet the Flow was read or claimed".to_owned(),
             );
         }
-        let fences: BTreeSet<u64> = shown
-            .iter()
-            .filter_map(|seen| seen.rank())
-            .map(|(fence, _)| fence)
-            .collect();
+        let states: BTreeSet<(u64, Phase)> = shown.iter().filter_map(|seen| seen.state()).collect();
+        let fences: BTreeSet<u64> = states.iter().map(|(fence, _)| *fence).collect();
         for fence in fences.into_iter().filter(|fence| *fence > 0) {
             let given = self.flow.claims.iter().any(|(_, given)| *given == fence);
             if !given && self.unknown.is_empty() {
@@ -222,22 +286,13 @@ impl Judge<'_, '_> {
                 );
             }
         }
-        let completions: BTreeSet<u64> = shown
-            .iter()
-            .filter_map(|seen| seen.rank())
-            .filter(|(_, phase)| *phase == Phase::Completed)
-            .map(|(fence, _)| fence)
-            .collect();
-        for fence in completions {
-            let made = self
-                .flow
-                .completes
-                .iter()
-                .any(|(_, made, outcome)| *made == fence && outcome.may_have_run());
-            if !made {
+        for (fence, phase) in states {
+            if changed(phase, fence) && !self.flow.could_make(phase, fence, |_| true) {
                 self.broke(
                     REFUSED,
-                    format!("completed with fence {fence}; no complete done or unknown had it"),
+                    format!(
+                        "{phase:?} at fence {fence} was read; no change done or unknown made it"
+                    ),
                 );
             }
         }
@@ -272,53 +327,68 @@ impl Judge<'_, '_> {
 
     fn stale(&mut self) {
         let claims = &self.flow.claims;
-        let broken: Vec<String> = [
-            ("complete", &self.flow.completes),
-            ("extension", &self.flow.extends),
-        ]
-        .into_iter()
-        .flat_map(|(kind, changes)| changes.iter().map(move |change| (kind, change)))
-        .filter(|(_, (_, _, outcome))| outcome.done().is_some())
-        .filter_map(|(kind, (span, fence, _))| {
-            let newer = claims
-                .iter()
-                .find(|(claim, given)| given > fence && claim.before(*span));
-            newer.map(|(_, given)| {
-                format!("a {kind} with fence {fence} was done after a claim gave fence {given}")
+        let broken: Vec<String> = self
+            .flow
+            .changes
+            .iter()
+            .filter(|change| change.done())
+            .filter_map(|change| {
+                let newer = claims
+                    .iter()
+                    .find(|(claim, given)| *given > change.fence && claim.before(change.span));
+                newer.map(|(_, given)| {
+                    format!(
+                        "a {} with fence {} was done after a claim gave fence {given}",
+                        change.change.name(),
+                        change.fence
+                    )
+                })
             })
-        })
-        .collect();
+            .collect();
         for detail in broken {
             self.broke(STALE, detail);
         }
     }
 
     fn done_is_final(&mut self) {
-        let done: Vec<(Span, u64)> = self
-            .flow
-            .completes
-            .iter()
-            .filter(|(_, _, outcome)| outcome.done().is_some())
-            .map(|(span, fence, _)| (*span, *fence))
-            .collect();
-        for (span, fence) in &done {
-            let after = self
-                .flow
-                .claims
-                .iter()
-                .find(|(claim, _)| span.before(*claim));
-            if let Some((_, given)) = after {
+        let endings = self.flow.endings();
+        for (span, fence, phase) in &endings {
+            if let Some(given) = self.flow.claim_after(*span) {
                 self.broke(
                     FINAL,
-                    format!(
-                        "claimed with fence {given} after a complete with fence {fence} was done"
-                    ),
+                    format!("claimed with fence {given} after it ended {phase:?} at fence {fence}"),
                 );
             }
         }
-        let fences: BTreeSet<u64> = done.iter().map(|(_, fence)| *fence).collect();
-        if fences.len() > 1 {
-            self.broke(FINAL, format!("completes were done with fences {fences:?}"));
+        let ended: BTreeSet<(u64, Phase)> = endings
+            .iter()
+            .map(|(_, fence, phase)| (*fence, *phase))
+            .collect();
+        if ended.len() > 1 {
+            self.broke(FINAL, format!("endings were done as {ended:?}"));
+        }
+        let reads = &self.flow.reads;
+        let ended_reads = reads
+            .iter()
+            .filter(|(_, seen)| seen.state().is_some_and(|(_, phase)| phase.ended()));
+        let mut broken = Vec::new();
+        for (read, seen) in ended_reads {
+            if let Some(given) = self.flow.claim_after(*read) {
+                broken.push(format!(
+                    "claimed with fence {given} after a read showed {seen:?} at {read:?}"
+                ));
+            }
+            let later = reads
+                .iter()
+                .find(|(other, other_seen)| read.before(*other) && other_seen != seen);
+            if let Some((other, other_seen)) = later {
+                broken.push(format!(
+                    "read {other_seen:?} at {other:?} after {seen:?} at {read:?}"
+                ));
+            }
+        }
+        for detail in broken {
+            self.broke(FINAL, detail);
         }
     }
 
@@ -347,7 +417,6 @@ impl Judge<'_, '_> {
 
     /// The read shows every change done before it started.
     fn behind(&mut self, read: Span, seen: Seen) {
-        let rank = seen.rank();
         let created = self
             .flow
             .creates
@@ -367,30 +436,20 @@ impl Judge<'_, '_> {
             .map(|(_, fence)| *fence)
             .max();
         if let Some(fence) = claimed
-            && rank < Some((fence, Phase::Running))
+            && seen.rank() < Some(rank(fence, Phase::Running))
         {
             self.broke(
                 CURRENT,
                 format!("read {seen:?} at {read:?} after a claim gave fence {fence}"),
             );
         }
-        let completed = self
-            .flow
-            .completes
-            .iter()
-            .find(|(span, _, outcome)| outcome.done().is_some() && span.before(read));
-        if let Some((_, fence, _)) = completed
-            && rank != Some((*fence, Phase::Completed))
-        {
-            self.broke(
-                CURRENT,
-                format!("read {seen:?} at {read:?} after a complete with fence {fence} was done"),
-            );
+        if let Some(why) = self.behind_changes(seen, |span| span.before(read)) {
+            self.broke(CURRENT, format!("read {seen:?} at {read:?} after {why}"));
         }
     }
 
-    /// The read shows nothing the changes started before it ended could not
-    /// have made.
+    /// The read shows nothing the operations started before it ended could
+    /// not have made.
     fn ahead(&mut self, read: Span, seen: Seen) {
         let Seen::Present { phase, fence, .. } = seen else {
             return;
@@ -419,14 +478,10 @@ impl Judge<'_, '_> {
                 format!("read fence {fence} at {read:?} before a claim that gave it started"),
             );
         }
-        let made =
-            self.flow.completes.iter().any(|(span, made, outcome)| {
-                *made == fence && outcome.may_have_run() && started(span)
-            });
-        if phase == Phase::Completed && !made {
+        if changed(phase, fence) && !self.flow.could_make(phase, fence, started) {
             self.broke(
                 CURRENT,
-                format!("read {seen:?} at {read:?} before a complete with its fence started"),
+                format!("read {seen:?} at {read:?} before a change that made it started"),
             );
         }
     }

@@ -2,8 +2,8 @@
 //! every member healed, every Flow read on every member, and the history
 //! checked. A run fails on a broken rule, on a done answer the model cannot
 //! read, on a member that stopped other than by a lost round, on fewer
-//! than ten completes done, and on last reads unanswered within two
-//! minutes. A failed run keeps its directory, as every run does with
+//! than ten completes done or no fail, retry, transition or cancel done,
+//! and on last reads unanswered within two minutes. A failed run keeps its directory, as every run does with
 //! `WF_HISTORY_KEEP` set: each member's log and `history.txt`, one
 //! operation a line.
 
@@ -36,6 +36,10 @@ const BATCH: usize = 500;
 /// The completes done a run needs: fewer, and its faults left too little
 /// working for its history to tell much.
 const FLOOR: usize = 10;
+
+/// The changes besides completes a run needs one of done each: with none,
+/// its history checked nothing of that command.
+const EACH: [&str; 4] = ["fail", "retry", "transition", "cancel"];
 
 /// How long a container's node may outlive its run's faults: more than the
 /// waits for a leader and the last reads take.
@@ -275,8 +279,9 @@ fn kind(act: &Act) -> (&'static str, &'static str, Option<&str>) {
     let (name, (class, why)) = match act {
         Act::Create { outcome, .. } => ("create", class(outcome)),
         Act::Claim { outcome } => ("claim", class(outcome)),
-        Act::Complete { outcome, .. } => ("complete", class(outcome)),
-        Act::Extend { outcome, .. } => ("extend", class(outcome)),
+        Act::Change {
+            change, outcome, ..
+        } => (change.name(), class(outcome)),
         Act::Read { outcome, .. } => ("read", class(outcome)),
     };
     (name, class, why)
@@ -325,7 +330,8 @@ impl Report<'_> {
             self.notes.faults(),
             self.notes.poisoned,
         );
-        for kind in ["create", "claim", "extend", "complete", "read"] {
+        let kinds = ["create", "claim", "extend", "complete", "fail", "retry"];
+        for kind in kinds.into_iter().chain(["transition", "cancel", "read"]) {
             let count = |class| tally.get(&(kind, class)).copied().unwrap_or_default();
             let _written = write!(
                 text,
@@ -364,15 +370,16 @@ impl Report<'_> {
         );
         failures.extend(self.notes.failed.iter().cloned());
         failures.extend(self.unanswered.iter().cloned());
-        let completed = self
-            .tally()
-            .get(&("complete", "done"))
-            .copied()
-            .unwrap_or_default();
+        let tally = self.tally();
+        let done = |kind| tally.get(&(kind, "done")).copied().unwrap_or_default();
+        let completed = done("complete");
         if completed < FLOOR {
             failures.push(format!(
                 "only {completed} completes were done; the run needs {FLOOR}"
             ));
+        }
+        for kind in EACH.into_iter().filter(|kind| done(kind) == 0) {
+            failures.push(format!("no {kind} was done; the run needs one"));
         }
         failures
     }

@@ -1,10 +1,10 @@
 //! Histories of real groups under faults (ADR-045): three members of the
 //! node binary, as child processes or in containers; clients that create,
-//! claim, complete and read Flows over HTTP while members are killed,
-//! paused and wiped, and, in containers, cut off from their peers and their
-//! wall clocks shifted, one member at a time or a majority together; and a
-//! checker that holds every operation's outcome to a small model of a
-//! Flow's leases and fences.
+//! claim, extend, complete, fail, retry, move, cancel and read Flows over
+//! HTTP while members are killed, paused and wiped, and, in containers, cut
+//! off from their peers and their wall clocks shifted, one member at a time
+//! or a majority together; and a checker that holds every operation's
+//! outcome to a small model of a Flow's leases, fences and endings.
 //!
 //! A run's seed (`WF_HISTORY_SEED`, else the clock) picks its faults, the
 //! members they hit and its clients' choices. What the clients choose also

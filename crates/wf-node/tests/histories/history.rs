@@ -53,12 +53,34 @@ pub(crate) struct Lease {
     pub(crate) token: String,
 }
 
-/// How far on a Flow is, in the order its states come in.
+/// How far on a Flow is: waiting for a claim, running under a lease, or
+/// ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Phase {
-    Queued,
+    /// Queued, or moved to another state, until a claim takes it.
+    Waiting,
     Running,
     Completed,
+    Failed,
+    Cancelled,
+}
+
+impl Phase {
+    /// Whether the Flow ended.
+    pub(crate) const fn ended(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Where a Flow at `fence` in `phase` stands in the order its states come
+/// in: by fence, then running, waiting once its lease let it go, and ended.
+pub(crate) const fn rank(fence: u64, phase: Phase) -> (u64, u8) {
+    let order = match phase {
+        Phase::Running => 0,
+        Phase::Waiting => 1,
+        Phase::Completed | Phase::Failed | Phase::Cancelled => 2,
+    };
+    (fence, order)
 }
 
 /// A Flow as a read showed it.
@@ -73,9 +95,17 @@ pub(crate) enum Seen {
 }
 
 impl Seen {
-    /// Where it stands in the order a Flow's states come in: by fence, then
-    /// by phase; absent before every other.
-    pub(crate) const fn rank(self) -> Option<(u64, Phase)> {
+    /// Where it stands in the order a Flow's states come in ([`rank`]);
+    /// absent before every other.
+    pub(crate) const fn rank(self) -> Option<(u64, u8)> {
+        match self {
+            Self::Absent => None,
+            Self::Present { phase, fence, .. } => Some(rank(fence, phase)),
+        }
+    }
+
+    /// Its fence and phase; none while absent.
+    pub(crate) const fn state(self) -> Option<(u64, Phase)> {
         match self {
             Self::Absent => None,
             Self::Present { phase, fence, .. } => Some((fence, phase)),
@@ -91,6 +121,52 @@ impl Seen {
     }
 }
 
+/// A command a worker sends under a Flow's fence, with its lease, or
+/// without one for a Flow that waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Ends it completed.
+    Complete,
+    /// Moves its lease's deadline.
+    Extend,
+    /// Ends it failed.
+    Fail,
+    /// Lets it go, for a claim after a backoff; once its retries ran out, it
+    /// ends it failed.
+    Retry,
+    /// Lets it go in another state, for a claim at once.
+    Transition,
+    /// Ends it cancelled.
+    Cancel,
+}
+
+impl Change {
+    /// What a run's summary calls it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Extend => "extend",
+            Self::Fail => "fail",
+            Self::Retry => "retry",
+            Self::Transition => "transition",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    /// The phases it may leave its Flow in, at its fence, when it runs;
+    /// none for an extension, which leaves it running.
+    pub(crate) const fn makes(self) -> &'static [Phase] {
+        match self {
+            Self::Complete => &[Phase::Completed],
+            Self::Extend => &[],
+            Self::Fail => &[Phase::Failed],
+            Self::Retry => &[Phase::Waiting, Phase::Failed],
+            Self::Transition => &[Phase::Waiting],
+            Self::Cancel => &[Phase::Cancelled],
+        }
+    }
+}
+
 /// What one operation did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Act {
@@ -101,12 +177,9 @@ pub(crate) enum Act {
     Claim {
         outcome: Outcome<Vec<Lease>>,
     },
-    Complete {
-        flow: String,
-        fence: u64,
-        outcome: Outcome<()>,
-    },
-    Extend {
+    /// A change under the Flow's fence.
+    Change {
+        change: Change,
         flow: String,
         fence: u64,
         outcome: Outcome<()>,

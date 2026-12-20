@@ -7,10 +7,18 @@
 use serde_json::Value;
 
 use crate::client;
-use crate::history::{Lease, Outcome, Phase, Seen};
+use crate::history::{Change, Lease, Outcome, Phase, Seen};
 
 /// The type of every Flow of a run.
 const TYPE: &str = "h";
+
+/// The state a transition moves a Flow to, to wait for a claim again.
+const AGAIN: &str = "again";
+
+/// The retries a retry allows its Flow: its second retry fails it, so runs
+/// see retries run out, which the default of three leaves to about one Flow
+/// in several thousand.
+const MAX_RETRIES: &str = "1";
 
 /// The lease a claim or an extension asks for.
 pub(crate) const LEASE_MS: u64 = 2_000;
@@ -61,23 +69,43 @@ pub(crate) fn claim(port: u16, worker: &str, partition: &str) -> Answer<Vec<Leas
     take(client::send(port, &command), leases)
 }
 
-/// Completes the leased Flow.
-pub(crate) fn complete(port: u16, lease: &Lease) -> Answer<()> {
+/// Sends `change` under the lease. A retry lets its Flow wait for a claim
+/// after a backoff, or fails it once its retries ran out, answering `OK`
+/// either way; a transition moves it from running to `again`, due at once.
+pub(crate) fn change(port: u16, change: Change, lease: &Lease) -> Answer<()> {
+    match change {
+        Change::Complete => leased(port, "FLOW.COMPLETE", lease, &[]),
+        Change::Extend => extend(port, lease),
+        Change::Fail => leased(port, "FLOW.FAIL", lease, &[]),
+        Change::Retry => leased(port, "FLOW.RETRY", lease, &["MAX_RETRIES", MAX_RETRIES]),
+        Change::Transition => transition(port, lease),
+        Change::Cancel => cancel(port, &lease.flow, lease.fence, Some(&lease.token)),
+    }
+}
+
+/// Cancels `flow` at `fence`, under a lease's token if it has one.
+pub(crate) fn cancel(port: u16, flow: &str, fence: u64, token: Option<&str>) -> Answer<()> {
+    let fence = fence.to_string();
+    let mut command = words(&["FLOW.CANCEL", flow, "FENCING", &fence]);
+    if let Some(token) = token {
+        command.extend(words(&["LEASE_TOKEN", token]));
+    }
+    command.extend(words(&["PARTITION", partition(flow)]));
+    take(client::send(port, &command), ok)
+}
+
+/// `verb` for the leased Flow, under its lease's token and fence, with
+/// `options`.
+fn leased(port: u16, verb: &str, lease: &Lease, options: &[&str]) -> Answer<()> {
     let fence = lease.fence.to_string();
-    let command = words(&[
-        "FLOW.COMPLETE",
-        &lease.flow,
-        &lease.token,
-        "FENCING",
-        &fence,
-        "PARTITION",
-        partition(&lease.flow),
-    ]);
+    let mut command = words(&[verb, &lease.flow, &lease.token, "FENCING", &fence]);
+    command.extend(words(options));
+    command.extend(words(&["PARTITION", partition(&lease.flow)]));
     take(client::send(port, &command), ok)
 }
 
 /// Extends the lease; the answer is the Flow's record.
-pub(crate) fn extend(port: u16, lease: &Lease) -> Answer<()> {
+fn extend(port: u16, lease: &Lease) -> Answer<()> {
     let fence = lease.fence.to_string();
     let ms = LEASE_MS.to_string();
     let command = words(&[
@@ -93,6 +121,24 @@ pub(crate) fn extend(port: u16, lease: &Lease) -> Answer<()> {
     ]);
     let record = |value: &Value| seen(value).filter(|seen| *seen != Seen::Absent).map(|_| ());
     take(client::send(port, &command), record)
+}
+
+/// Moves the leased Flow from running to `again`.
+fn transition(port: u16, lease: &Lease) -> Answer<()> {
+    let fence = lease.fence.to_string();
+    let command = words(&[
+        "FLOW.TRANSITION",
+        &lease.flow,
+        "running",
+        AGAIN,
+        "FENCING",
+        &fence,
+        "LEASE_TOKEN",
+        &lease.token,
+        "PARTITION",
+        partition(&lease.flow),
+    ]);
+    take(client::send(port, &command), ok)
 }
 
 /// Reads `flow` on the member whose HTTP port is `port`.
@@ -111,9 +157,11 @@ pub(crate) fn seen(value: &Value) -> Option<Seen> {
         return Some(Seen::Absent);
     }
     let phase = match value.get("state")?.as_str()? {
-        "queued" => Phase::Queued,
+        "queued" | AGAIN => Phase::Waiting,
         "running" => Phase::Running,
         "completed" => Phase::Completed,
+        "failed" => Phase::Failed,
+        "cancelled" => Phase::Cancelled,
         _ => return None,
     };
     Some(Seen::Present {
@@ -135,7 +183,7 @@ pub(crate) fn leases(value: &Value) -> Option<Vec<Lease>> {
     value.as_array()?.iter().map(lease).collect()
 }
 
-/// `()` for the `OK` a create and a complete answer.
+/// `()` for the `OK` a create and every change but an extension answer.
 fn ok(value: &Value) -> Option<()> {
     (value.as_str() == Some("OK")).then_some(())
 }
