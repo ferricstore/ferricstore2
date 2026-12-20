@@ -238,7 +238,10 @@ impl Worker<'_> {
             self.client,
             self.member,
             |port| commands::claim(port, &self.name, partition),
-            |outcome| Act::Claim { outcome },
+            |outcome| Act::Claim {
+                partition: partition.to_owned(),
+                outcome,
+            },
         );
         self.follow(&outcome);
         outcome.done().cloned().unwrap_or_default()

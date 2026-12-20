@@ -175,6 +175,8 @@ pub(crate) enum Act {
         outcome: Outcome<()>,
     },
     Claim {
+        /// The partition it claims from.
+        partition: String,
         outcome: Outcome<Vec<Lease>>,
     },
     /// A change under the Flow's fence.

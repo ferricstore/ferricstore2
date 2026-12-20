@@ -278,7 +278,7 @@ fn kind(act: &Act) -> (&'static str, &'static str, Option<&str>) {
     }
     let (name, (class, why)) = match act {
         Act::Create { outcome, .. } => ("create", class(outcome)),
-        Act::Claim { outcome } => ("claim", class(outcome)),
+        Act::Claim { outcome, .. } => ("claim", class(outcome)),
         Act::Change {
             change, outcome, ..
         } => (change.name(), class(outcome)),

@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use crate::commands::{leases, partition, seen};
+use crate::commands::{claimed, leases, partition, seen};
 use crate::history::{Lease, Phase, Seen};
 
 /// A `FLOW.GET` answer's value, as a node gave it.
@@ -79,6 +79,14 @@ fn a_claim_answers_each_flow_s_lease() {
         "no lease token"
     );
     assert_eq!(leases(&Value::Null), None);
+}
+
+#[test]
+fn a_claim_s_answer_with_a_flow_of_another_partition_is_not_read() {
+    let answer = value(CLAIMED);
+    assert_eq!(claimed(&answer, "p1"), leases(&answer));
+    assert_eq!(claimed(&answer, "p2"), None, "p1-c0-1 is in p1");
+    assert_eq!(claimed(&value("[]"), "p2"), Some(Vec::new()));
 }
 
 #[test]

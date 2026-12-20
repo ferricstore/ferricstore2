@@ -3,10 +3,12 @@
 //! (completed, failed or cancelled) at a fence, held against what each
 //! client saw and what each member read last. A rule compares two
 //! operations in time only where one ended before the other started, and an
-//! unknown outcome breaks no rule by itself.
+//! unknown outcome breaks no rule by itself: a claim of unknown outcome may
+//! have given a fence to any Flow of its partition, which a Flow's id names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::commands::partition;
 use crate::history::{Act, Change, History, Outcome, Phase, Seen, Span, rank};
 
 /// A change done leaves the Flow in every member's last read.
@@ -117,7 +119,7 @@ pub(crate) fn check(history: &History) -> Vec<Broken> {
         let mut judge = Judge {
             name,
             flow,
-            unknown: &unknown,
+            unknown: unknown.get(partition(name)).map_or(&[], Vec::as_slice),
             last: &history.last,
             out: &mut out,
         };
@@ -132,10 +134,11 @@ pub(crate) fn check(history: &History) -> Vec<Broken> {
     out
 }
 
-/// Each Flow's operations, and when claims of unknown outcome ran.
-fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, Vec<Span>) {
+/// Each Flow's operations, and when claims of unknown outcome ran, by the
+/// partition they claimed from.
+fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, BTreeMap<&str, Vec<Span>>) {
     let mut flows: BTreeMap<&str, Flow<'_>> = BTreeMap::new();
-    let mut unknown = Vec::new();
+    let mut unknown: BTreeMap<&str, Vec<Span>> = BTreeMap::new();
     for op in &history.ops {
         match &op.act {
             Act::Create { flow, outcome } => {
@@ -145,14 +148,14 @@ fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, Vec<Span>) {
                     .creates
                     .push((op.span, outcome));
             }
-            Act::Claim { outcome } => match outcome {
+            Act::Claim { partition, outcome } => match outcome {
                 Outcome::Done(leases) => {
                     for lease in leases {
                         let claims = &mut flows.entry(&lease.flow).or_default().claims;
                         claims.push((op.span, lease.fence));
                     }
                 }
-                Outcome::Unknown(_) => unknown.push(op.span),
+                Outcome::Unknown(_) => unknown.entry(partition).or_default().push(op.span),
                 Outcome::Refused(_) => {}
             },
             Act::Change {
@@ -186,6 +189,7 @@ fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, Vec<Span>) {
 struct Judge<'a, 'h> {
     name: &'a str,
     flow: &'a Flow<'h>,
+    /// When claims of unknown outcome from the Flow's partition ran.
     unknown: &'a [Span],
     last: &'a [BTreeMap<String, Seen>],
     out: &'a mut Vec<Broken>,
@@ -282,7 +286,10 @@ impl Judge<'_, '_> {
             if !given && self.unknown.is_empty() {
                 self.broke(
                     REFUSED,
-                    format!("fence {fence} was read; no claim done or unknown gave it"),
+                    format!(
+                        "fence {fence} was read; no claim done, or unknown from its partition, \
+                         gave it"
+                    ),
                 );
             }
         }

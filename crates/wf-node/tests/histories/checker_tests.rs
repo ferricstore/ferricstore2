@@ -52,8 +52,20 @@ fn lease(flow: &str, fence: u64) -> Lease {
     }
 }
 
+/// A claim from partition `a`, which holds Flow `a` alone: a Flow's id
+/// names its partition, and the checker reads only an unknown claim's.
 fn claim(span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
-    op(span, Act::Claim { outcome })
+    claim_from("a", span, outcome)
+}
+
+fn claim_from(partition: &str, span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
+    op(
+        span,
+        Act::Claim {
+            partition: partition.to_owned(),
+            outcome,
+        },
+    )
 }
 
 fn change(change: Change, flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
@@ -237,6 +249,27 @@ fn a_fence_only_a_refused_claim_could_give_breaks_refused() {
     ];
     assert_eq!(
         broken(unknown_claim, agreed(&[("a", running(1, 2))])),
+        Vec::<&str>::new()
+    );
+}
+
+#[test]
+fn a_fence_only_an_unknown_claim_of_another_partition_could_give_breaks_refused() {
+    let elsewhere = vec![
+        create("a", at(0, 10), done(())),
+        claim_from("b", at(20, 30), unknown()),
+        read("a", at(40, 50), running(1, 2)),
+    ];
+    let rules = broken(elsewhere, agreed(&[("a", running(1, 2))]));
+    assert!(rules.contains(&REFUSED), "{rules:?}");
+    assert!(rules.contains(&CURRENT), "{rules:?}");
+    let here = vec![
+        create("a", at(0, 10), done(())),
+        claim_from("a", at(20, 30), unknown()),
+        read("a", at(40, 50), running(1, 2)),
+    ];
+    assert_eq!(
+        broken(here, agreed(&[("a", running(1, 2))])),
         Vec::<&str>::new()
     );
 }

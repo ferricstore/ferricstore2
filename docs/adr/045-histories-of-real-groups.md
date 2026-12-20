@@ -1312,3 +1312,123 @@ ran on GitHub's runners.
   script outside the repository: a check of the workload, not a rule.
 - Clippy (`wf-node`, `wf-consensus`, all targets), the panic ratchet and
   the architecture tests pass.
+
+
+## Step 7: a claim's partition
+
+Decided on 20 Dec 2026, on the same "yes" as step 6; solo, no independent
+review claimed.
+
+### Source observations (step 7)
+
+At `f9fc4b05`:
+
+- **A claim takes Flows of the partitions it names only**: one that names a
+  single partition goes to the shard that partition routes to
+  (`wf-node/src/composition/router/holders.rs`, `single_owner_shard`), and
+  the shard picks its candidates within the partitions named
+  (`supervision/shard/state/claim.rs`). Every claim of a run names one.
+- **A Flow's id names its partition** (`p2-c1-7` is in `p2`), which every
+  command of a run sends (`commands.rs`, step 1).
+- **The history kept no claim's partition**: a worker drew it, sent it and
+  dropped it. So step 1's design review noted that *unknown claims* weaken
+  two checks, a fence a read shows passing with any claim of unknown
+  outcome in the run (*refused means not run*) or any started before the
+  read ended (*reads are current*): "A claim's partition would narrow that;
+  a later step may add it."
+
+### Decision (step 7)
+
+1. **Each claim records the partition it claims from** (`Act::Claim`'s
+   `partition`), which `history.txt` shows.
+2. **A claim of unknown outcome explains a fence only of a Flow in its
+   partition**, as the Flow's id names it, in both rules.
+3. **A claim's answer that names a Flow of another partition is strange**:
+   the model cannot read it, so its outcome is unknown and the run fails, as
+   for any such answer.
+
+### What the runs found (step 7)
+
+- **Nothing broke** in the day's block of either kind, so no fence a read
+  showed needed a claim from another partition.
+- **Claims of unknown outcome were few, but in every run**: 108 in the
+  processes' five runs and 42 in the containers' (1 to 21 a run). A read
+  showed a fence no claim done gave 34 times in the processes' runs and
+  once in the containers'; each was of a Flow whose partition had such a
+  claim.
+- **The narrowing bites where they are few**: in the containers' first run
+  the only one was from `p1`, which before this step excused a gap in any
+  Flow's fences; now the Flows of `p0`, `p2` and `p3` are held to the
+  claims done. In three of the containers' five runs, 6 partitions of 20
+  had no claim of unknown outcome.
+
+### Alternatives (step 7)
+
+- **A Flow's partition from its create**, recorded in `Act::Create`: the id
+  names it already, by the rule every command keeps.
+- **A rule of its own for a claim that takes a Flow of another partition**:
+  a strange answer already fails the run and names the answer.
+- **Narrower still**, by what the claim could have taken (Flows due when it
+  ran, four at most): the model would need each Flow's due time in the
+  group's clock, which the clients cannot see (step 1).
+
+### Consequences (step 7)
+
+- A claim whose outcome is unknown now covers the Flows of one partition of
+  four, not all of them, so the two rules hold the other three to what the
+  claims done gave.
+- `history.txt` shows each claim's partition, which a script reading a
+  history must allow for.
+
+### New files and types (step 7)
+
+None: `Act::Claim` gains `partition`, and `commands::claimed` reads a
+claim's answer for the partition it claimed from.
+
+### Design review, step 7 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *Narrowed, not dropped*: an unknown claim may still have given any Flow of
+  its partition the next fence, at any time from its start; the model knows
+  neither its limit nor which Flows were due.
+- *The id as the source*: the checker reads a Flow's partition from its id
+  through `commands::partition`, the same function that names the partition
+  in every command, so the two cannot disagree.
+- *A claim done with no Flow of its partition*, an empty answer, explains
+  nothing and needs nothing; the change bears only on unknown ones.
+- *No production code changes.*
+
+### Checked (step 7)
+
+On 21 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
+the containers ran in Docker Desktop's Linux machine, on arm64. The gates
+ran on GitHub's runners.
+
+- **Step 6's gate.** Run 50685220153 passed on both hosts, macOS in 17 min
+  55 s and Linux in 16 min 13 s. Its containers' step took 102 seconds, its
+  run (seed 2093442684) 6,840 operations on 1,020 Flows, 8 faults (3 killed,
+  2 paused, 2 two killed, 1 two cut off) and 2 stops after a lost round.
+  Pushed to main as `f9fc4b05`, the fix as `c6e6bb6d` before it.
+- **Tests first.** With the partition recorded but not read, the two new
+  tests failed: a history whose only claim of unknown outcome was from
+  partition `b` broke no rule where a read of Flow `a` at fence 1 should
+  break *refused means not run* and *reads are current* (`[]`), and a
+  claim's answer naming `p1-c0-1` was read for partition `p2` (`left:
+  Some([Lease { flow: "p1-c0-1", .. }]) right: None`). The same history
+  with the claim from `a` broke none, then and after. With the change all
+  27 tests of the checker and the commands pass.
+- **The target's tests**: 39 passed and 5 ignored, in 37.6 s, the
+  processes' run of 30 seconds among them (seed 1997806264: 6,277
+  operations on 739 Flows, 10 faults).
+- **The day's block, both kinds, as the daily job runs them** (seeds 104,035
+  to 104,039, 120 seconds each). The processes passed, their runs 618 s:
+  27,599 operations on 3,047 Flows, 39 faults; 25,878 on 2,697, 40; 23,526
+  on 2,736, 38; 18,475 on 2,119, 33; 28,638 on 3,043, 37. The containers'
+  four tests and five runs passed in 12 min 4 s: 38,121 operations on 6,391
+  Flows, 28 faults; 37,800 on 6,000, 31; 43,945 on 7,512, 38; 41,827 on
+  6,513, 36; 43,007 on 6,774, 36.
+- **The counts above** were taken from each kept run's `history.txt` by a
+  script outside the repository: a check of the workload, not a rule.
+- Clippy (`wf-node`, `wf-consensus`, all targets), the panic ratchet and
+  the architecture tests pass.

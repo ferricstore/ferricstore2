@@ -66,7 +66,9 @@ pub(crate) fn claim(port: u16, worker: &str, partition: &str) -> Answer<Vec<Leas
         "PARTITION",
         partition,
     ]);
-    take(client::send(port, &command), leases)
+    take(client::send(port, &command), |value| {
+        claimed(value, partition)
+    })
 }
 
 /// Sends `change` under the lease. A retry lets its Flow wait for a claim
@@ -169,6 +171,14 @@ pub(crate) fn seen(value: &Value) -> Option<Seen> {
         fence: value.get("fencing_token")?.as_u64()?,
         version: value.get("version")?.as_u64()?,
     })
+}
+
+/// Each Flow's lease in the answer of a claim from partition `from`; none
+/// when the answer names a Flow of another, which the claim cannot take.
+pub(crate) fn claimed(value: &Value, from: &str) -> Option<Vec<Lease>> {
+    let leases = leases(value)?;
+    let all_from = leases.iter().all(|lease| partition(&lease.flow) == from);
+    all_from.then_some(leases)
 }
 
 /// Each Flow's lease in a `FLOW.CLAIM_DUE` answer.
