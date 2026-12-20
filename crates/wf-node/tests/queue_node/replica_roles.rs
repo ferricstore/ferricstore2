@@ -295,7 +295,11 @@ fn a_leader_demoted_under_writes_loses_no_round() -> TestResult {
         let writer = scope.spawn(|| write_to_leaders(&nodes, &stop, &acknowledged));
         let demoted = (|| -> TestResult<u64> {
             acknowledged_by(&acknowledged, |id| id == first, 3)?;
-            assert_eq!(change(&nodes, asker, (first, MemberRole::Replica))?, Ok(()));
+            // Not an assert: a panic here would skip `stop`, and the test
+            // would wait for ever on a writer that never stops.
+            if let Err(refusal) = change(&nodes, asker, (first, MemberRole::Replica))? {
+                return Err(format!("the demotion was refused: {refusal:?}").into());
+            }
             let led = serving_other(&nodes, first, "probe-after")?;
             acknowledged_by(&acknowledged, |id| id == led, 3)?;
             Ok(led)
