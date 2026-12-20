@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
@@ -13,6 +13,7 @@ use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, Snapshot};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
 
 use super::super::ballot::Ballot;

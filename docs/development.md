@@ -112,8 +112,10 @@ between them, their disks and their snapshot stores on the test's one thread,
 with Tokio's clock paused, and draws every delay, cut, crash and wiped disk from
 a seed. A seed always runs the same history, so a failure replays exactly; a
 failed seed prints the history it ran, in group time. Twenty simulated seconds
-of faults take well under a second. It is its own test target, so its panic hook
-stays out of the `group` tests' process.
+of faults take well under a second. Its clients write, read on any member,
+change members' roles and stop leaders that hand over; the checks hold what
+every member applied and what every read saw. It is its own test target, so
+its panic hook stays out of the `group` tests' process.
 
 Tokio also draws at random (the order a watch channel wakes its waiters in),
 and takes a seed only when built with `--cfg tokio_unstable`. The script below

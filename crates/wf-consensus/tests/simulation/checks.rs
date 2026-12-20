@@ -3,11 +3,13 @@
 //! the same entry at every index both hold (each drops its log behind its
 //! snapshots), and every machine holds the same writes; no write is applied
 //! twice, and every acknowledged write is applied, in the order
-//! acknowledged.
+//! acknowledged. A read (step 3) answers only with writes the group took,
+//! in the order it took them; with every write acknowledged before it
+//! began; and with no fewer writes than a read that ended before it began.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::world::World;
+use super::world::{Read, Seen, World};
 
 /// Whether `world` kept every promise; what it broke otherwise.
 pub(crate) fn hold(world: &World) -> Result<(), String> {
@@ -20,6 +22,7 @@ pub(crate) fn hold(world: &World) -> Result<(), String> {
     logs_agree(world, &mut broken);
     if let Some(applied) = applied(world, &mut broken) {
         writes_kept(world, &applied, &mut broken);
+        reads_kept(world, &applied, &mut broken);
     }
     if broken.is_empty() {
         Ok(())
@@ -118,5 +121,61 @@ fn writes_kept(world: &World, applied: &[u64], broken: &mut Vec<String>) {
             ));
         }
         last = Some(position);
+    }
+}
+
+/// Each read that answered: it saw a prefix of what every machine applied,
+/// holding each write acknowledged before it began; and no read saw fewer
+/// writes than one that ended before it began.
+fn reads_kept(world: &World, applied: &[u64], broken: &mut Vec<String>) {
+    let at: BTreeMap<u64, usize> = applied
+        .iter()
+        .enumerate()
+        .map(|(position, value)| (*value, position))
+        .collect();
+    let answered: Vec<(&Read, &[u64])> = world
+        .reads
+        .iter()
+        .filter_map(|read| match &read.seen {
+            Seen::Values(values) => Some((read, values.as_slice())),
+            Seen::Refused | Seen::Down => None,
+        })
+        .collect();
+    for (read, values) in &answered {
+        let (member, began) = (read.member, read.began);
+        if applied.get(..values.len()) != Some(*values) {
+            broken.push(format!(
+                "a read on m{member} (event {began}) saw {} writes, the last {:?}, \
+                 which are not the first the group took",
+                values.len(),
+                values.last()
+            ));
+        }
+        let missed = world.acknowledged.iter().take(read.after).find(|value| {
+            at.get(value)
+                .is_none_or(|position| *position >= values.len())
+        });
+        if let Some(value) = missed {
+            broken.push(format!(
+                "a read on m{member} (event {began}) missed write {value}, acknowledged before it began"
+            ));
+        }
+    }
+    for (earlier, seen) in &answered {
+        let fewer = answered
+            .iter()
+            .find(|(later, values)| later.began > earlier.ended && values.len() < seen.len());
+        if let Some((later, values)) = fewer {
+            broken.push(format!(
+                "a read on m{} (event {}) saw {} writes, fewer than the {} a read on m{} \
+                 saw before it began (event {})",
+                later.member,
+                later.began,
+                values.len(),
+                seen.len(),
+                earlier.member,
+                earlier.ended
+            ));
+        }
     }
 }

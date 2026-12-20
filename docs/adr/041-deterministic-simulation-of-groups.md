@@ -9,7 +9,8 @@ second layer only (a simulated group); its first layer (one shard's
 invariants) and third (histories of real processes) are not decided here.
 Step 2 (snapshots) was decided on the same day under the same answer; it
 corrects one claim of step 1 and fixes a fault the simulation found in
-production code ([Step 2](#step-2-snapshots)).
+production code ([Step 2](#step-2-snapshots)). Step 3 (roles and reads)
+followed on the same day ([Step 3](#step-3-roles-and-reads)).
 
 ## Context
 
@@ -208,9 +209,9 @@ keeps):
   history it ran.
 - Limits: one thread finds no data races; the simulated TCP has no
   buffers or back-pressure; the simulated disk follows the port, not
-  `wf-storage`'s files (their own crash tests cover those); roles, reads
-  and the blocking `shutdown`/`hand_over` wait for step 3 (snapshots came
-  in step 2).
+  `wf-storage`'s files (their own crash tests cover those); a member that
+  stops after it handed over stops as a crash does, without `OpenRaft`'s
+  own shutdown (step 3).
 
 ## Design review (solo)
 
@@ -649,3 +650,217 @@ Then, on macOS:
   round apart, while a member led, and none repeated, where a refusal that
   held would come again every 200 ms. The stress run is taken as showing
   no change.
+
+## Step 3: roles and reads
+
+Decided on 20 Dec 2026, under the same answer; solo, no independent review
+claimed.
+
+### Source observations (step 3)
+
+From `crates/wf-consensus/src` at `ca98d9ba`, and `crates/wf-node/src`:
+
+- **Waits on the standard clock.** `roles::change` and `roles::asked` try
+  a change refused for now again for up to `TRY_FOR` (5 s), and
+  `roles::keep` hands leadership on once every entry was committed for
+  `SETTLED` (200 ms) and asks again after `HAND_AGAIN` (500 ms), all
+  measured with `std::time::Instant`; so are `reads::read_point`'s `LEADER`
+  (5 s) and the peer server's warning. Their sleeps are Tokio's. On a
+  paused clock the sleeps move group time and the standard clock hardly
+  moves, so a wait meant for 5 s lasts until the process itself has spent
+  5 s: a read on a member cut off had no answer after 60 s of group time
+  (Checked).
+- **Hand-over blocks its thread.** `Member::hand_over` waits for another
+  leader with `std::thread::sleep` (`roles::handed`). The binary calls it
+  on a blocking thread of its own runtime (`wf-node` `main.rs`), not the
+  member's; tests call it on their own threads.
+- **What a node's read waits for.** A read is answered once its member
+  applied what the leader had committed when it arrived
+  (`Reader::when_current`). The shard then answers it in a round without
+  changes: at once while every round the shard proposed has finished its
+  commit and the node is not poisoned (`wf-node` `release_group`,
+  `group_read_caught_up`), otherwise behind those rounds on their lane,
+  which fails it once one of them was lost (`proposer/responder.rs`,
+  `LaneQueue::lost`).
+- **`Member::leads`** is read by no code in a node, only by tests and the
+  simulation's look at who leads. A leader demoted to a replica leads on
+  until it has handed over (ADR-034), so a replica that leads is, for a
+  while, expected.
+
+### Decision (step 3)
+
+1. **Tokio's clock for the member's waits.** `roles` and `reads` measure
+   with `tokio::time::Instant`, as does the peer server's warning. In a
+   node it reads the standard clock: the feature that lets a test pause it
+   (`test-util`) is a dev-dependency feature only, in four crates. In a
+   simulation it is the group's paused clock, as `OpenRaft`'s, the
+   proposer's and the read coalescer's are already.
+2. **Hand-over as a future.** `Member::handing_over(wait)` sets the
+   stopping flag and waits on the runtime's clock for another member to
+   lead (`roles::handed`, now async). `Member::hand_over` blocks on it on
+   the member's runtime (`Handle::block_on`), so a node runs the same
+   wait. It is called from a thread no runtime polls tasks on, as the
+   binary's blocking thread and the tests' threads are.
+3. **Roles, hand-overs and reads in the simulation.**
+   - *Replicas and role changes.* A world may start members that join as
+     replicas. A change is asked of any member (`Member::change`), which
+     asks the leader it knows.
+   - *Hand-over.* A member stops as a node does: its machine takes no
+     more writes (`Recorder::stop_serving`, as `Replicas::stop_serving`),
+     it hands over (`Member::handing_over`), then it stops as a crash
+     does: the node's shutdown closes its log and its snapshot store, which
+     the fences do. `OpenRaft`'s own shutdown is not run.
+   - *Reads,* as a node answers them: `when_current`, then the writes the
+     machine holds, then, unless every write the start proposed is
+     committed, a round without changes on their lane
+     (`Proposer::propose` with no body), which fails once one was lost. A
+     read whose start stops gets no answer, at once, as a client of a
+     stopped node sees its connection drop; so does a role change.
+   - *The scenario.* Three voters and a replica; step 1's faults; a client
+     writing; two clients reading on members the seed draws; every second
+     or two a replica made a voter and then a voter made a replica, each
+     asked of a member the seed draws, or the leader stopping with a
+     hand-over and starting again. Over the gate's twelve seeds, settled as
+     before.
+4. **What step 3 checks**, beyond steps 1 and 2: a read answers only with
+   writes the group took, in the order it took them; it holds every write
+   acknowledged before it began; and no read saw fewer writes than one that
+   ended before it began. Three waits end in group time: a read on a member
+   cut off is refused after 5 s, a role change asked of one after its one
+   ask (10 s), and a leader that stops hands over within 2 s. One seed of
+   the scenario runs one history.
+
+### What the checks found
+
+Nothing in production code. They first failed on seeds 1 and 13 because
+the simulation's reads did not follow the node's rule: a read was answered
+at once once every write of its start had been answered, a lost one
+counted, so a read on a member whose write had just been lost saw it (seed
+13: m4's write 110 was refused at 10,492 ms, and a read on m4 in the same
+millisecond saw 110). A shard answers at once only while every round it
+proposed finished its commit, which a lost one never does; with that rule
+every seed passes. The runs also showed a stopped start's reader answering
+up to 10 s after its member stopped; the simulation now ends such a read
+at once.
+
+### New files and types (step 3)
+
+Production, `wf-consensus`: `Member::handing_over`; `roles::handed` is
+async. No new type.
+
+The harness:
+
+- `tests/simulation/world/reads.rs`: `Seen`, what a read saw; `Read`, one
+  read, for the checks; `read`, `values`, and `unless_stopped`, the wait a
+  client of a stopped member gives up; private `Reaching`.
+- `tests/simulation/world/roles.rs`: `change`, `handing_over`, and the
+  world's `leading`, `roles`, `start_of` and `retire`.
+- `tests/simulation/scenarios/reads_and_roles.rs`: step 3's tests and their
+  tasks (`reader`, `swap`, `hand_over_and_stop`, `roles`, `served`).
+- In `world.rs`, `World::new` takes voters and replicas, a slot keeps
+  whether it joins as a voter, a start's writes not committed are counted,
+  reads are kept, and starting a member that runs is a fault of the
+  scenario; `Recorder::stop_serving` in `machine.rs`; `reads_kept` in
+  `checks.rs`.
+
+Tests in `wf-node`: `replica_handover.rs` gains
+`a_leader_asked_from_another_runtime_s_blocking_thread_hands_over`.
+
+### Alternatives (step 3)
+
+- **A clock passed in**, a trait the member's waits read and the
+  simulation stands in. Its other waits are Tokio's already; one clock is
+  simpler, and Tokio's is the standard one in a node.
+- **`hand_over`'s own loop beside an async one.** Two copies of one wait,
+  and the simulation would run the copy.
+- **An async `shutdown`.** `Member::shutdown` waits on a channel for
+  `OpenRaft`'s shutdown on the member's runtime, which one thread cannot
+  do. The fences do what its first step does (the log and the store
+  closed); `OpenRaft`'s shutdown is left out.
+- **`leads` checked against roles,** as step 1 proposed: a leader demoted
+  to a replica leads on by design until it has handed over, and no node
+  code reads `leads`. The checks look at what clients see instead.
+- **Linearizability searched over the whole history** (as Knossos does):
+  for writes of single values and reads of the whole state, the three read
+  checks cover what such a search would find, at a cost linear in the
+  writes and quadratic in the reads.
+
+### Design review, step 3 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran.* Each wait is as long as before. Tokio's
+  `Instant` without `test-util` reads the standard clock (`tokio`
+  `time/clock.rs`). `hand_over` now waits on the member's runtime rather
+  than sleeping its own thread: the same 10 ms looks, on a runtime with
+  threads to run them. `Handle::block_on` panics on a thread that polls a
+  runtime's tasks; a blocking thread of another runtime is not one
+  (`tokio` `runtime/context/runtime.rs`, `enter_runtime`), and the new
+  `wf-node` test calls it from one, as the binary does.
+- *Cost.* No wait on a request's path changed its work: `read_point` runs
+  once per batch of reads that asks the leader and reads its clock once
+  per ask, the same clock as before in a node.
+- *Ownership.* Roles and reads stay `group`'s; the reads' model, role
+  changes and hand-overs are the simulation's, in `world`'s children.
+- *The read model is the node's rule,* not a stricter one: a read that is
+  answered at once in a node is answered at once in the simulation, and
+  one that waits behind its lane waits there.
+
+Open, not fixed here:
+
+- `Member::shutdown`'s wait for `OpenRaft` is not simulated (above).
+- Step 2's re-promotion race was not seen in step 3's runs either.
+- Step 2's lifeline gap stands.
+
+### Checked (step 3)
+
+On 20 Dec 2026. macOS: Apple M4 Max, Rust 1.99.0. Linux results are those
+of the CI gate.
+
+Tests first:
+
+- The hand-over test did not build before the future existed:
+  `error[E0599]: no method named handing_over found for struct
+  Rc<Member<Endpoint>>`. With `handing_over` and `roles::handed` on Tokio's
+  clock, but `keep`, `change`, `asked` and `read_point` still on the
+  standard one, the three tests failed: `m1 handed over to None after 5s`,
+  and `Err(Elapsed(())) after 60s` for the read and for the role change,
+  in group time. With the clocks moved, all three pass.
+- The read checks were written before the scenario first ran; their first
+  failures were the model's, as told above.
+- The `wf-node` test of the binary's call was written after `hand_over`
+  changed, and passes; it is not claimed as test-first.
+
+Then, on macOS:
+
+- `bash scripts/simulate.sh`: the thirteen tests pass in 6.8 s, four runs
+  in a row. In the step-3 scenario each of the twelve seeds acknowledged 74
+  to 262 writes and answered 62 to 196 reads (0 to 4 refused, 18 to 83 on
+  a member down), through 9 to 16 crashes, 2 to 7 cuts and up to two wiped
+  disks; in all, 26 role changes were made and 22 leaders handed over. Six
+  hand-overs found no other leader within 5 s, each while its leader, or
+  every other voter, was crashed, wiped or cut off. Seed 7 of the scenario
+  ran one history (586 lines) in two processes, byte for byte.
+- `cargo fmt --check`; Clippy on all targets with warnings denied, in the
+  normal build and in the seeded one; the panic ratchet; `cargo arch`;
+  rustdoc with warnings denied; `cargo-deny`; doc tests; `cargo
+  reference`; `cargo progress`; the parity and lint tests.
+- `cargo test --workspace --all-targets`: 3,756 passed, 0 failed, 10
+  ignored (the scenarios, built without the flag).
+- Cost: no A/B. No code on a request's path does more work: `read_point`
+  reads, as often, the clock it read before (Tokio's `Instant` is the
+  standard one in a node), and the hand-over runs once, as a node stops.
+- The replica stress run as a concurrent pair with main `ca98d9ba`: eight
+  copies of each, ten rounds, both started at once, over the `replica`
+  tests and those of `_trim`, `_frames`, `_lease`, `_reads`, `_parts`,
+  `_roles`, `_handover` and `_stop`. The change failed 284 times, main
+  258, every failure a wait that ran out or a refusal after one. Six
+  asserts failed against main's three, all refusals: reads answered
+  `Err(Reroute)` (two against three in `replica_reads`, two in
+  `replica_roles`); a role change was still refused as under way after its
+  5 s (`replica_roles`); and the new hand-over test once saw no other
+  leader within its 10 s (main's own hand-over test ran out once too). No
+  read saw an older state and no acknowledged write was lost. The roles
+  tests run no code this step changed: in a test process where no clock
+  was ever paused, Tokio's `Instant::now()` is the standard library's
+  (`tokio` 1.54.1, `time/clock.rs`), and they never hand over.

@@ -9,13 +9,14 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
 use openraft::impls::ChangeMembers;
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Raft, RaftMetrics};
+use tokio::time::Instant;
 
 use super::Config;
 use super::peer::{self, Link};
@@ -318,9 +319,9 @@ pub(super) async fn keep<SM>(
     }
 }
 
-/// The member that leads once one other than `own` does, within `wait`;
-/// `None` when none did.
-pub(super) fn handed<SM>(raft: &Raft<Config, SM>, own: u64, wait: Duration) -> Option<u64>
+/// The member that leads once one other than `own` does, within `wait` of
+/// the runtime's clock; `None` when none did.
+pub(super) async fn handed<SM>(raft: &Raft<Config, SM>, own: u64, wait: Duration) -> Option<u64>
 where
     SM: RaftStateMachine<Config>,
 {
@@ -333,6 +334,6 @@ where
         if Instant::now() >= until {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

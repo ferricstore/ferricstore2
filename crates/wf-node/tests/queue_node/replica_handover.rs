@@ -121,3 +121,27 @@ fn a_follower_or_a_lone_node_hands_nothing_on() -> TestResult {
     assert_eq!(lone.hand_over(WAIT), None);
     Ok(())
 }
+
+/// The binary asks from a blocking thread of its own runtime (`main.rs`),
+/// not of the member's: the hand-over waits on the member's runtime from
+/// there (ADR-041, step 3).
+#[test]
+fn a_leader_asked_from_another_runtime_s_blocking_thread_hands_over() -> TestResult {
+    let path = directory("handover-blocking")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let first = serving(&nodes, "probe")?;
+    let leader = std::sync::Arc::new(nodes.remove(&first).ok_or("leader missing")?);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()?;
+    let stepping = std::sync::Arc::clone(&leader);
+    let handed = runtime.block_on(runtime.spawn_blocking(move || stepping.hand_over(WAIT)))?;
+    let second = handed.ok_or("no member took over")?;
+    assert_ne!(second, first);
+    assert_eq!(leader.leader(), Some(second));
+    Ok(())
+}

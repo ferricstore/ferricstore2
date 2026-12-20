@@ -1,7 +1,9 @@
 //! The scenarios (ADR-041): a group without faults; one seed run twice;
 //! seeds whose schedules cut members off, crash them and wipe one's disk at
 //! a time while a client writes; and disks that lose what they acknowledged,
-//! which the checks must catch.
+//! which the checks must catch. Step 3's are a child's.
+
+mod reads_and_roles;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -71,7 +73,12 @@ fn a_run_of_the_simulation_script_seeds_tokio() {
 /// Starts every member of a fresh group of three on disks that keep
 /// `appends` so.
 async fn group(seed: u64, appends: Appends) -> TestResult<RefCell<World>> {
-    let world = RefCell::new(World::new(seed, 3, appends));
+    group_of(seed, (3, 0), appends).await
+}
+
+/// Starts every member of a fresh group of `voters` and then `replicas`.
+async fn group_of(seed: u64, members: (u64, u64), appends: Appends) -> TestResult<RefCell<World>> {
+    let world = RefCell::new(World::new(seed, members, appends));
     let members = world.try_borrow()?.members();
     for id in members {
         start(&world, id).await?;

@@ -338,12 +338,20 @@ impl<T: Transport> Member<T> {
     /// Tells the member it stops (ADR-034): as a leader, once every entry
     /// it appended is committed, it hands leadership to the most
     /// up-to-date voter. The member that leads then, once one other than
-    /// this one does within `wait`; blocks until then. The node stops
-    /// taking writes before it calls this, so no round is refused.
+    /// this one does within `wait`; blocks until then, so it is called
+    /// from a thread no runtime polls tasks on (Tokio's `Handle::block_on`
+    /// panics on one). The node stops taking writes before it calls this,
+    /// so no round is refused.
     #[must_use]
     pub fn hand_over(&self, wait: Duration) -> Option<u64> {
+        self.runtime.block_on(self.handing_over(wait))
+    }
+
+    /// [`Member::hand_over`] as a future, awaited on the runtime the member
+    /// runs on, whose clock `wait` is measured by (ADR-041).
+    pub async fn handing_over(&self, wait: Duration) -> Option<u64> {
         self.stepping.store(true, Ordering::Release);
-        roles::handed(&self.raft, self.id, wait)
+        roles::handed(&self.raft, self.id, wait).await
     }
 
     /// Stops the member: its Raft, listener, proposer and watcher. Its log

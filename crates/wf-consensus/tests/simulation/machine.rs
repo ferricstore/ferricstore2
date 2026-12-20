@@ -4,7 +4,8 @@
 //! write is proposed, and takes no snapshot; the bridge then hands it only
 //! the writes of other starts and members. A snapshot holds every write
 //! it holds when asked, as a node's export holds whatever its shards hold,
-//! and installing one replaces them.
+//! and installing one replaces them. A machine told to stop serving, as a
+//! node's is before it hands leadership on, takes no more writes.
 
 use std::io::Read;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -18,6 +19,8 @@ use wf_ports::consensus::log::{
 struct Held {
     writes: Vec<Vec<u8>>,
     serving: bool,
+    /// Told to stop serving: it takes no more writes, leader or not.
+    stopped: bool,
     installs: usize,
 }
 
@@ -41,19 +44,28 @@ impl Recorder {
         self.lock().installs
     }
 
-    /// Whether it serves as the leader's.
+    /// Whether it takes writes: it serves as the leader's and was not
+    /// told to stop.
     pub(crate) fn serves(&self) -> bool {
-        self.lock().serving
+        let held = self.lock();
+        held.serving && !held.stopped
+    }
+
+    /// Takes no more writes, as a node's machine before it hands
+    /// leadership on (`wf-node` `Replicas::stop_serving`).
+    pub(crate) fn stop_serving(&self) {
+        self.lock().stopped = true;
     }
 
     /// Takes `write` as a leader's shard takes a round it decided, before
-    /// the round is proposed; refuses it, false, unless it serves.
+    /// the round is proposed; refuses it, false, unless it takes writes.
     pub(crate) fn decide(&self, write: Vec<u8>) -> bool {
         let mut held = self.lock();
-        if held.serving {
+        let takes = held.serving && !held.stopped;
+        if takes {
             held.writes.push(write);
         }
-        held.serving
+        takes
     }
 }
 

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::future::{Either, select};
 use openraft::type_config::alias::WatchReceiverOf;
@@ -262,13 +262,13 @@ async fn read_point<T: Transport>(
     group: u64,
     links: &mut BTreeMap<u64, Link<T>>,
 ) -> Option<u64> {
-    let until = Instant::now().checked_add(LEADER)?;
+    let until = TokioInstant::now().checked_add(LEADER)?;
     loop {
-        let left = until.saturating_duration_since(Instant::now());
+        let left = until.saturating_duration_since(TokioInstant::now());
         if let Some(index) = ask(asking, (group, left), links).await {
             return Some(index);
         }
-        if Instant::now() >= until {
+        if TokioInstant::now() >= until {
             return None;
         }
         tokio::time::sleep(AGAIN).await;
