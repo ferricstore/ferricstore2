@@ -1611,3 +1611,8 @@ ran on GitHub's runners.
   histories were removed before the script read them.
 - Clippy (`wf-node`, `wf-consensus`, all targets), the panic ratchet,
   `cargo doc` with warnings denied and the architecture tests pass.
+- **Step 8's gate.** Run 50755049605 passed on both hosts, macOS in 19 min
+  3 s and Linux in 18 min 38 s. Its containers' step took 114 seconds, its
+  run (seed 1095944669) 13,182 operations on 2,566 Flows, 12 faults (3
+  killed, 2 paused, 2 cut off, 5 clock shifted) and 1 stop after a lost
+  round. Pushed to main as `601411ea`, the fix as `6ca50a60` before it.
