@@ -51,10 +51,11 @@ pub(crate) fn create(port: u16, flow: &str) -> Answer<()> {
     take(client::send(port, &command), ok)
 }
 
-/// Claims up to four of the Flows due in `partition` for `worker`.
-pub(crate) fn claim(port: u16, worker: &str, partition: &str) -> Answer<Vec<Lease>> {
+/// Claims up to four of the Flows due in `partitions` for `worker`: one is
+/// named by `PARTITION`, more by `PARTITIONS` and their count.
+pub(crate) fn claim(port: u16, worker: &str, partitions: &[String]) -> Answer<Vec<Lease>> {
     let lease = LEASE_MS.to_string();
-    let command = words(&[
+    let mut command = words(&[
         "FLOW.CLAIM_DUE",
         TYPE,
         "WORKER",
@@ -63,11 +64,15 @@ pub(crate) fn claim(port: u16, worker: &str, partition: &str) -> Answer<Vec<Leas
         &lease,
         "LIMIT",
         LIMIT,
-        "PARTITION",
-        partition,
     ]);
+    if let [one] = partitions {
+        command.extend(words(&["PARTITION", one]));
+    } else {
+        command.extend(words(&["PARTITIONS", &partitions.len().to_string()]));
+        command.extend(partitions.iter().cloned());
+    }
     take(client::send(port, &command), |value| {
-        claimed(value, partition)
+        claimed(value, partitions)
     })
 }
 
@@ -173,11 +178,13 @@ pub(crate) fn seen(value: &Value) -> Option<Seen> {
     })
 }
 
-/// Each Flow's lease in the answer of a claim from partition `from`; none
-/// when the answer names a Flow of another, which the claim cannot take.
-pub(crate) fn claimed(value: &Value, from: &str) -> Option<Vec<Lease>> {
+/// Each Flow's lease in the answer of a claim from the partitions `from`;
+/// none when the answer names a Flow of another, which the claim cannot
+/// take.
+pub(crate) fn claimed(value: &Value, from: &[String]) -> Option<Vec<Lease>> {
     let leases = leases(value)?;
-    let all_from = leases.iter().all(|lease| partition(&lease.flow) == from);
+    let named = |lease: &Lease| from.iter().any(|name| name == partition(&lease.flow));
+    let all_from = leases.iter().all(named);
     all_from.then_some(leases)
 }
 

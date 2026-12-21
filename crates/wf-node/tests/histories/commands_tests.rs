@@ -81,12 +81,28 @@ fn a_claim_answers_each_flow_s_lease() {
     assert_eq!(leases(&Value::Null), None);
 }
 
+fn names(partitions: &[&str]) -> Vec<String> {
+    partitions.iter().map(|name| (*name).to_owned()).collect()
+}
+
 #[test]
 fn a_claim_s_answer_with_a_flow_of_another_partition_is_not_read() {
     let answer = value(CLAIMED);
-    assert_eq!(claimed(&answer, "p1"), leases(&answer));
-    assert_eq!(claimed(&answer, "p2"), None, "p1-c0-1 is in p1");
-    assert_eq!(claimed(&value("[]"), "p2"), Some(Vec::new()));
+    assert_eq!(claimed(&answer, &names(&["p1"])), leases(&answer));
+    assert_eq!(claimed(&answer, &names(&["p2"])), None, "p1-c0-1 is in p1");
+    assert_eq!(claimed(&value("[]"), &names(&["p2"])), Some(Vec::new()));
+}
+
+#[test]
+fn a_claim_of_two_partitions_reads_flows_of_either() {
+    let answer = value(CLAIMED);
+    assert_eq!(claimed(&answer, &names(&["p0", "p1"])), leases(&answer));
+    assert_eq!(claimed(&answer, &names(&["p1", "p0"])), leases(&answer));
+    assert_eq!(
+        claimed(&answer, &names(&["p0", "p2"])),
+        None,
+        "p1-c0-1 is in p1"
+    );
 }
 
 #[test]

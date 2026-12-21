@@ -1,7 +1,8 @@
 //! The clients of a run (ADR-045), each operation recorded with when it was
 //! sent, when its answer came and what the answer said. Four workers create
 //! Flows, each in one of four partitions, and claim up to four due Flows of
-//! a partition with a two-second lease. A worker completes six leases in
+//! a partition, or one claim in four of two, with a two-second lease. A
+//! worker completes six leases in
 //! ten and fails, retries (a Flow's second retry fails it), moves to another
 //! state or cancels one each: it acts on seven in ten at once, some after
 //! extending the lease, abandons one for another claim to take once the
@@ -30,6 +31,11 @@ pub(crate) const READERS: usize = 2;
 
 /// The partitions Flows are created in.
 const PARTITIONS: u64 = 4;
+
+/// One claim in this many names two partitions, `p0` and another: a node
+/// of two shards keeps `p0` on one and the others on the other, so the
+/// claim asks both shards, each in a round of its own (step 8).
+const PAIRS: u64 = 4;
 
 /// How many tries a change gets while its answers are not done.
 const TRIES: usize = 3;
@@ -197,8 +203,8 @@ struct Worker<'s> {
 impl Worker<'_> {
     fn cycle(&mut self) {
         self.create();
-        let partition = format!("p{}", self.draws.below(PARTITIONS));
-        for lease in self.claim(&partition) {
+        let partitions = self.partitions();
+        for lease in self.claim(&partitions) {
             self.handle(lease);
         }
         self.act_late();
@@ -233,13 +239,22 @@ impl Worker<'_> {
         self.follow(&outcome);
     }
 
-    fn claim(&mut self, partition: &str) -> Vec<Lease> {
+    /// The partitions a claim names: one, or `p0` and another.
+    fn partitions(&mut self) -> Vec<String> {
+        if self.draws.below(PAIRS) == 0 {
+            let other = self.draws.below(PARTITIONS.saturating_sub(1));
+            return vec!["p0".to_owned(), format!("p{}", other.saturating_add(1))];
+        }
+        vec![format!("p{}", self.draws.below(PARTITIONS))]
+    }
+
+    fn claim(&mut self, partitions: &[String]) -> Vec<Lease> {
         let outcome = self.shared.record(
             self.client,
             self.member,
-            |port| commands::claim(port, &self.name, partition),
+            |port| commands::claim(port, &self.name, partitions),
             |outcome| Act::Claim {
-                partition: partition.to_owned(),
+                partitions: partitions.to_vec(),
                 outcome,
             },
         );

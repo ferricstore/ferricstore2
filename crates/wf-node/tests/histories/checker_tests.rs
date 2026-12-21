@@ -59,10 +59,14 @@ fn claim(span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
 }
 
 fn claim_from(partition: &str, span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
+    claim_over(&[partition], span, outcome)
+}
+
+fn claim_over(partitions: &[&str], span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
     op(
         span,
         Act::Claim {
-            partition: partition.to_owned(),
+            partitions: partitions.iter().map(|name| (*name).to_owned()).collect(),
             outcome,
         },
     )
@@ -272,6 +276,30 @@ fn a_fence_only_an_unknown_claim_of_another_partition_could_give_breaks_refused(
         broken(here, agreed(&[("a", running(1, 2))])),
         Vec::<&str>::new()
     );
+}
+
+#[test]
+fn an_unknown_claim_of_two_partitions_may_have_given_a_fence_in_either() {
+    for partitions in [["a", "b"], ["b", "a"]] {
+        let either = vec![
+            create("a", at(0, 10), done(())),
+            claim_over(&partitions, at(20, 30), unknown()),
+            read("a", at(40, 50), running(1, 2)),
+        ];
+        assert_eq!(
+            broken(either, agreed(&[("a", running(1, 2))])),
+            Vec::<&str>::new(),
+            "{partitions:?}"
+        );
+    }
+    let neither = vec![
+        create("a", at(0, 10), done(())),
+        claim_over(&["b", "c"], at(20, 30), unknown()),
+        read("a", at(40, 50), running(1, 2)),
+    ];
+    let rules = broken(neither, agreed(&[("a", running(1, 2))]));
+    assert!(rules.contains(&REFUSED), "{rules:?}");
+    assert!(rules.contains(&CURRENT), "{rules:?}");
 }
 
 #[test]

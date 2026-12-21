@@ -4,7 +4,8 @@
 //! client saw and what each member read last. A rule compares two
 //! operations in time only where one ended before the other started, and an
 //! unknown outcome breaks no rule by itself: a claim of unknown outcome may
-//! have given a fence to any Flow of its partition, which a Flow's id names.
+//! have given a fence to any Flow of the partitions it named, which a
+//! Flow's id names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -134,7 +135,7 @@ pub(crate) fn check(history: &History) -> Vec<Broken> {
     out
 }
 
-/// Each Flow's operations, and when claims of unknown outcome ran, by the
+/// Each Flow's operations, and when claims of unknown outcome ran, by each
 /// partition they claimed from.
 fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, BTreeMap<&str, Vec<Span>>) {
     let mut flows: BTreeMap<&str, Flow<'_>> = BTreeMap::new();
@@ -148,14 +149,21 @@ fn gather(history: &History) -> (BTreeMap<&str, Flow<'_>>, BTreeMap<&str, Vec<Sp
                     .creates
                     .push((op.span, outcome));
             }
-            Act::Claim { partition, outcome } => match outcome {
+            Act::Claim {
+                partitions,
+                outcome,
+            } => match outcome {
                 Outcome::Done(leases) => {
                     for lease in leases {
                         let claims = &mut flows.entry(&lease.flow).or_default().claims;
                         claims.push((op.span, lease.fence));
                     }
                 }
-                Outcome::Unknown(_) => unknown.entry(partition).or_default().push(op.span),
+                Outcome::Unknown(_) => {
+                    for partition in partitions {
+                        unknown.entry(partition.as_str()).or_default().push(op.span);
+                    }
+                }
                 Outcome::Refused(_) => {}
             },
             Act::Change {

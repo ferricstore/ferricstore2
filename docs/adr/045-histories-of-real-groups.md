@@ -1438,3 +1438,176 @@ ran on GitHub's runners.
   killed, 1 paused, 1 wiped, 1 cut off, 1 clock shifted, 1 two killed, 1 two
   paused, 2 two cut off) and 2 stops after a lost round. Pushed to main as
   `c763b94d`.
+
+
+## Step 8: a claim over several shards
+
+Decided on 21 Dec 2026, on the user's "yea go" to fixing the gap step 6's
+alternatives noted (test-first, with claims in the runs that span
+partitions); solo, no independent review claimed.
+
+### Source observations (step 8)
+
+At `c8340c36`:
+
+- **A claim over several shards answered what it took after a round that
+  may have run.** Its rounds go to shards of their own and are gathered
+  (`claim.rs`); a failed round set `failure`, and `finish` answered the
+  Flows taken whenever there were any, as "durable claims are never
+  hidden". That holds for a refusal, which ran nothing. A shard that could
+  not make its round durable answers `Unavailable`, and that round may have
+  leased Flows that no answer names: the claim then answered `OK` with the
+  other shards' Flows, telling its client that it knew what it took.
+- **The packed claim** (`claim/packed.rs`, the SDK's binary claims and the
+  rest of a fused `FLOW.COMPLETE_AND_CLAIM`) **kept the same rule** in its
+  own `finish`, and both coordinators **went on to further rounds** after
+  such a round, leasing more Flows to answer.
+- **A claim that starts on one shard** and goes on to others when that
+  shard is short (`claim/single.rs`, `claim/packed/entry.rs`) carried a
+  first round's `Unavailable` on into those rounds as a plain failure.
+- **The claim in passes** answers `Unavailable` after Flows were taken
+  (step 6, `phased::failed_pass`); each pass is itself a claim, over
+  several shards when it names no single one.
+- **A claim names several partitions with `PARTITIONS <count> <name>...`**
+  (`wf-application` `flow/text/options.rs`); partitions on one shard take
+  the one-shard path (`router/holders.rs`, `single_owner_shard`). In a node
+  of two shards, as every run's member is, `p0` routes to shard 1 and `p1`,
+  `p2` and `p3` to shard 0 (`router::shard_index`, checked in a unit test
+  run once). Every claim of a run named one partition, so no run took the
+  path.
+
+### Decision (step 8)
+
+1. **One rule answers every claim that gathers rounds**
+   (`claim/round.rs`, `answer`): after a round its shard could not make
+   durable (`Unavailable`) the claim answers `Unavailable` however many
+   Flows the other rounds took; otherwise a failure fails it only when
+   nothing was taken. Both coordinators keep whether such a round came
+   (`unknown`), since a refusal answered later in the same gathered round
+   may replace the failure; a node stopping after every round answered
+   still answers what they took. `phased::failed_pass` uses the same rule.
+2. **Such a round ends the claim**: no further round is sent, so no more
+   Flows are leased only to wait out their leases unseen. A claim that
+   started on one shard answers that shard's `Unavailable` at once.
+3. **One claim in four of a run names two partitions**, `p0` and one of
+   the other three, so that it asks both shards of its member, each in a
+   round of its own; `history.txt` shows a claim's partitions.
+4. **A claim of unknown outcome explains a fence of a Flow in any partition
+   it named**, and a claim's answer that names a Flow of a partition it did
+   not name is strange, as in step 7.
+5. **A run fails also when no claim of two partitions was done**; its
+   summary counts them apart (`pair claim`).
+
+### What the runs found (step 8)
+
+- **Nothing broke** in the day's block of either kind, and no member
+  stopped but by a lost round.
+- **A claim of two partitions asked both shards**: among processes 2,925
+  were done, 518 refused and 39 unknown; 2,499 of those done took Flows,
+  1,088 of them Flows of both partitions, so both shards gave Flows to one
+  claim. In containers 8,502 were done, 141 refused and 10 unknown.
+- **`Unavailable` came back**: 8 of the processes' 39 unknown claims of two
+  partitions answered `ERR flow store unavailable`, and 15 claims of one;
+  the others lost their answer to a fault. A history cannot tell whether
+  any of the 8 had other rounds' Flows, which it would have answered as
+  `OK` before this step.
+- **Unknown claims still explain every gap**: among processes a read showed
+  a fence no claim done gave 42 times, each of a Flow whose partition an
+  unknown claim had named.
+- **As much work as before**: 116,168 operations among processes on the
+  same seeds, against 124,116 in step 7, and 211,495 in containers,
+  against 204,700. Stops after a lost round: 1 to 9 a run among processes,
+  1 to 7 in containers. Each wiped member answered reads within 1.7 s.
+
+### Alternatives (step 8)
+
+- **Answer the Flows taken and mark the claim partial**: the reply has no
+  such field in any protocol, and a client that reads `OK` takes the list
+  as whole.
+- **Go on to further rounds after `Unavailable`**: their Flows would be
+  answered by nobody; a node whose round is lost stops (ADR-018), so they
+  would mostly be refused anyway.
+- **Claims that name no partition** (`PARTITION ANY`): they too take the
+  path, but an unknown one would excuse a fence of every Flow, undoing step
+  7's narrowing; `p0` and another keeps it to two partitions of four.
+- **Two partitions drawn at random**: half the pairs would sit on one
+  shard. The pair is tied to how a node of two shards routes them, which
+  the source observation states.
+
+### Consequences (step 8)
+
+- A claim over several shards, unpacked or packed, answers `Unavailable`
+  after a round its shard could not make durable, where it answered the
+  other shards' Flows; those Flows wait out their leases, as after any
+  claim whose answer was lost. A governed claim keeps the credits those
+  Flows drew until they leave `running`, as for any lease no worker acts
+  on; the credits no Flow drew are released as before.
+- Such a claim sends no further round.
+- The runs ask two shards in one claim about a quarter of the time, and an
+  unknown claim of two partitions excuses gaps in both.
+
+### New files and types (step 8)
+
+- `crates/wf-node/src/composition/claim/round_tests.rs`: what a claim that
+  gathers rounds answers.
+- `round::answer`; `ClaimRun` and `PackedRun` gain `unknown`.
+- `Act::Claim`'s `partition` becomes `partitions`.
+
+### Design review, step 8 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *Which errors are unknown*: only `Unavailable`. `Reroute`, `Busy`,
+  admission and governance refusals are answered before a shard decides
+  anything, so the rounds that took Flows stand (step 1's source
+  observations).
+- *The stopping node*: a router gone between rounds fails the claim with
+  `Unavailable` as before, but each round had answered, so the claim's
+  Flows are known and are answered (`unknown` stays false).
+- *The fused claim*: `FLOW.COMPLETE_AND_CLAIM`'s first round runs with the
+  completes on one shard and goes on through `continue_packed_short`, so it
+  takes the packed rule; its answer for the completes is unchanged.
+- *What the harness checks*: the checker cannot see a claim answer `OK`
+  that should have been unknown unless a hidden Flow's fence then shows; the
+  runs take the path, and the unit tests hold the rule.
+- *Production code*: the claim's composition only; no stored state,
+  consensus or storage change, so `stress-replica.sh` is not due.
+
+### Checked (step 8)
+
+On 21 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
+the containers ran in Docker Desktop's Linux machine, on arm64. The gates
+ran on GitHub's runners.
+
+- **Step 7's record.** Run 50690973807 passed on both hosts, macOS in 17
+  min 27 s and Linux in 16 min 36 s; its containers' run (seed 1372967527)
+  8,827 operations on 1,762 Flows, 6 faults and 1 stop after a lost round.
+  Pushed to main as `c8340c36`.
+- **Tests first, the fix.** With `answer` drawn out of the two `finish`
+  functions and answering as they did, its four tests ran: `Unavailable`
+  after other rounds took Flows failed (`left: Ok([..two Flows..])`,
+  `right: Err(Unavailable)`); a refusal after Flows were taken, a failure
+  with none taken and a node stopping after every round answered passed.
+  With the fix all four pass, and so do the three of `phased_tests`, now
+  through `answer`, and the 14 reclaim tests of `queue_node`. The node's
+  295 unit tests pass.
+- **Tests first, the harness.** With both partitions recorded but only the
+  first read, the two new tests failed: an unknown claim of `b` and `a`
+  left a read of Flow `a` at fence 1 breaking *refused means not run* and
+  *reads are current*, and an answer naming `p1-c0-1` was not read for a
+  claim of `p0` and `p1` (`left: None`). Reading every partition, all 29
+  tests of the checker and the commands pass.
+- **The target's tests**: 41 passed and 6 ignored, in 35.9 s.
+- **The day's block, both kinds, as the daily job runs them** (seeds 104,035
+  to 104,039, 120 seconds each). The processes passed, their runs 618 s:
+  25,798 operations on 2,922 Flows, 39 faults; 24,492 on 2,616, 40; 20,741
+  on 2,626, 38; 18,496 on 2,282, 33; 26,641 on 2,910, 36. The containers'
+  four tests and five runs passed in 11 min 54 s: 36,009 operations on
+  6,185 Flows, 28 faults; 39,165 on 6,359, 31; 43,005 on 7,144, 38; 47,571
+  on 7,608, 36; 45,745 on 7,194, 36.
+- **The counts above** were taken from the processes' kept `history.txt`
+  files by a script outside the repository, a check of the workload and not
+  a rule; the containers' come from each run's summary, as their kept
+  histories were removed before the script read them.
+- Clippy (`wf-node`, `wf-consensus`, all targets), the panic ratchet,
+  `cargo doc` with warnings denied and the architecture tests pass.

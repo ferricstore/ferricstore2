@@ -148,7 +148,8 @@ Groups of real processes run histories
 ([ADR-045](adr/045-histories-of-real-groups.md)):
 `crates/wf-node/tests/histories` starts three members of the node binary with
 HTTP on, and runs four workers that create, claim and extend Flows, and
-complete, fail, retry, move or cancel them (step 6), and two readers, while
+complete, fail, retry, move or cancel them (step 6), a claim in four over two
+partitions on different shards (step 8), and two readers, while
 members are killed, paused and wiped: one at a time,
 two together but never two wiped, or all three killed together (step 5).
 Each operation is recorded with when it was sent, when its answer came and

@@ -38,8 +38,9 @@ const BATCH: usize = 500;
 const FLOOR: usize = 10;
 
 /// The changes besides completes a run needs one of done each: with none,
-/// its history checked nothing of that command.
-const EACH: [&str; 4] = ["fail", "retry", "transition", "cancel"];
+/// its history checked nothing of that command. A claim of two partitions
+/// too, for the claims that ask two shards.
+const EACH: [&str; 5] = ["fail", "retry", "transition", "cancel", "pair claim"];
 
 /// How long a container's node may outlive its run's faults: more than the
 /// waits for a leader and the last reads take.
@@ -278,6 +279,10 @@ fn kind(act: &Act) -> (&'static str, &'static str, Option<&str>) {
     }
     let (name, (class, why)) = match act {
         Act::Create { outcome, .. } => ("create", class(outcome)),
+        Act::Claim {
+            partitions,
+            outcome,
+        } if partitions.len() > 1 => ("pair claim", class(outcome)),
         Act::Claim { outcome, .. } => ("claim", class(outcome)),
         Act::Change {
             change, outcome, ..
@@ -330,8 +335,18 @@ impl Report<'_> {
             self.notes.faults(),
             self.notes.poisoned,
         );
-        let kinds = ["create", "claim", "extend", "complete", "fail", "retry"];
-        for kind in kinds.into_iter().chain(["transition", "cancel", "read"]) {
+        let kinds = [
+            "create",
+            "claim",
+            "pair claim",
+            "extend",
+            "complete",
+            "fail",
+        ];
+        for kind in kinds
+            .into_iter()
+            .chain(["retry", "transition", "cancel", "read"])
+        {
             let count = |class| tally.get(&(kind, class)).copied().unwrap_or_default();
             let _written = write!(
                 text,
