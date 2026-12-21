@@ -22,7 +22,7 @@ use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::waiters::{Parked, Wake};
 
 use super::super::router::{Router, WakeMask, first_round_shares, peek_shares};
-use super::round::{Exhausted, Gather, arrive, gather};
+use super::round::{Exhausted, Gather, answer, arrive, gather};
 use super::{Blocking, MAX_ROUNDS, prefers_due, top_counts};
 
 fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut WakeMask>) {
@@ -42,6 +42,8 @@ struct PackedRun {
     reply: Reply<PackedClaimedFlows>,
     claimed: PackedClaimedFlows,
     failure: Option<ServiceError>,
+    /// Whether a round may have claimed Flows it could not name.
+    unknown: bool,
     epoch: u64,
     rounds: u8,
     exhausted: Exhausted,
@@ -166,6 +168,7 @@ fn merge_part(
             short
         }
         Err(error) => {
+            run.unknown |= error == ServiceError::Unavailable;
             run.failure = Some(error);
             true
         }
@@ -177,7 +180,8 @@ fn merge_part(
 
 fn after_claim_round(mut run: Box<PackedRun>) {
     run.rounds = run.rounds.saturating_add(1);
-    if run.claimed.len() >= run.request.limit {
+    // An unknown round settles the answer (as in `super`).
+    if run.unknown || run.claimed.len() >= run.request.limit {
         return finish(*run);
     }
     match run.router.upgrade() {
@@ -329,9 +333,8 @@ fn fail(mut run: PackedRun, error: ServiceError) {
     finish(run);
 }
 
+/// Replies once the rounds are over, as [`answer`] says.
 fn finish(run: PackedRun) {
-    match run.failure {
-        Some(error) if run.claimed.is_empty() => (run.reply)(Err(error)),
-        _ => (run.reply)(Ok(run.claimed)),
-    }
+    let taken = !run.claimed.is_empty();
+    (run.reply)(answer(run.claimed, taken, run.failure, run.unknown));
 }

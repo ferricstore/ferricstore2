@@ -12,6 +12,7 @@ use std::sync::Arc;
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Reply, ServiceError};
 
 use super::super::router::Router;
+use super::round::answer;
 use super::start;
 use crate::supervision::shard::state::credit::CreditPool;
 
@@ -119,19 +120,17 @@ fn after(mut phases: Box<Phases>, result: Result<Vec<ClaimedFlow>, ServiceError>
 }
 
 /// What a claim answers when a pass fails with `error` after the passes
-/// before it took `taken` (ADR-045 step 6). A refusal ran nothing, so the
-/// Flows taken stand and are answered, as a claim over several shards
-/// answers them (`finish`): failing the claim would tell its client that
-/// nothing ran while those Flows are leased. A node that could not make a
-/// pass durable cannot say what that pass claimed, so the claim's outcome
-/// is unknown however much was taken.
+/// before it took `taken` (ADR-045 step 6): what a claim over several
+/// shards answers when a round fails ([`answer`]). A refusal ran nothing,
+/// so the Flows taken stand and are answered: failing the claim would tell
+/// its client that nothing ran while those Flows are leased. A node that
+/// could not make a pass durable cannot say what that pass claimed, so the
+/// claim's outcome is unknown however much was taken.
 pub(super) fn failed_pass(
     taken: Vec<ClaimedFlow>,
     error: ServiceError,
 ) -> Result<Vec<ClaimedFlow>, ServiceError> {
-    match error {
-        ServiceError::Unavailable => Err(error),
-        _ if taken.is_empty() => Err(error),
-        _ => Ok(taken),
-    }
+    let unknown = error == ServiceError::Unavailable;
+    let any = !taken.is_empty();
+    answer(taken, any, Some(error), unknown)
 }

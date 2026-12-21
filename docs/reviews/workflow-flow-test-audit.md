@@ -110,7 +110,11 @@ Gaps found so far:
   of its own: a pass refused after earlier passes took Flows answered the
   refusal and hid them, which a history of a real group found (ADR-045
   step 6); the claim now answers them, and stays unknown after a pass its
-  node could not make durable (`phased::failed_pass`, `phased_tests`).
+  node could not make durable (`phased::failed_pass`, `phased_tests`). A
+  claim over several shards, unpacked or packed, answered what its other
+  rounds took after such a round too; one rule now serves both, and that
+  claim stops at such a round (`round::answer`, `round_tests`; ADR-045
+  step 8).
 - G25 (closed): a claim's limit was split over shards by their ready
   counts and the rest given in shard order, so priority held only within a
   shard (a limit-1 claim took a priority-0 Flow while a priority-2 one

@@ -29,6 +29,8 @@ mod phased;
 #[cfg(test)]
 mod phased_tests;
 mod round;
+#[cfg(test)]
+mod round_tests;
 mod single;
 #[cfg(test)]
 mod single_tests;
@@ -36,7 +38,7 @@ mod single_tests;
 pub(crate) use packed::{
     ClaimPlan, continue_packed_short, start_packed, start_packed_routed, start_packed_with_credits,
 };
-use round::{Exhausted, Gather, arrive, gather, top_counts};
+use round::{Exhausted, Gather, answer, arrive, gather, top_counts};
 pub(crate) use round::{blocking_from_ms, prefers_due};
 
 pub(crate) fn phased_applies(router: &Router, request: &ClaimFlows) -> bool {
@@ -61,6 +63,8 @@ struct ClaimRun {
     reply: Reply<Vec<ClaimedFlow>>,
     claimed: Vec<ClaimedFlow>,
     failure: Option<ServiceError>,
+    /// Whether a round may have claimed Flows it could not name.
+    unknown: bool,
     epoch: u64,
     rounds: u8,
     /// Shards known to have nothing more for this attempt.
@@ -109,6 +113,7 @@ pub(crate) fn start(
         reply,
         claimed: Vec::new(),
         failure: None,
+        unknown: false,
         epoch: 0,
         rounds: 0,
         exhausted: Exhausted::default(),
@@ -212,6 +217,7 @@ fn merge_part(
             short
         }
         Err(error) => {
+            run.unknown |= error == ServiceError::Unavailable;
             run.failure = Some(error);
             true
         }
@@ -223,7 +229,9 @@ fn merge_part(
 
 fn after_claim_round(mut run: Box<ClaimRun>) {
     run.rounds = run.rounds.saturating_add(1);
-    if run.claimed.len() >= run.request.limit {
+    // An unknown round settles the answer: more rounds would lease Flows
+    // only for them to wait out their leases unseen.
+    if run.unknown || run.claimed.len() >= run.request.limit {
         return finish(*run);
     }
     match run.router.upgrade() {
@@ -382,17 +390,8 @@ fn fail(mut run: ClaimRun, error: ServiceError) {
     finish(run);
 }
 
-/// A failure fails the reply only when nothing was claimed, so durable
-/// claims are never hidden.
+/// Replies once the rounds are over, as [`answer`] says.
 fn finish(run: ClaimRun) {
-    let ClaimRun {
-        reply,
-        claimed,
-        failure,
-        ..
-    } = run;
-    match failure {
-        Some(error) if claimed.is_empty() => reply(Err(error)),
-        _ => reply(Ok(claimed)),
-    }
+    let taken = !run.claimed.is_empty();
+    (run.reply)(answer(run.claimed, taken, run.failure, run.unknown));
 }

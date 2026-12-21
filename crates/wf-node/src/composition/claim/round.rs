@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::ClaimFlows;
+use wf_application::commands::queue::{ClaimFlows, ServiceError};
 
 use crate::supervision::shard::state::Peeked;
 
@@ -88,6 +88,26 @@ pub(super) fn arrive<R, T>(round: &Gather<R, T>, part: Part<T>) -> Option<(Box<R
     }
     let run = round.run.take()?;
     Some((run, std::mem::take(&mut round.parts)))
+}
+
+/// What a claim answers once its rounds are over, `claimed` (any `taken`)
+/// after `failure`, if a round failed, and `unknown` if one may have
+/// claimed Flows it could not name (ADR-013; ADR-045 step 8). A refusal
+/// ran nothing, so the failure fails the claim only when nothing was
+/// taken: durable claims are never hidden. A round its shard could not
+/// make durable (`Unavailable`) may have claimed Flows that no answer
+/// names, so the claim's outcome is unknown however many others took.
+pub(super) fn answer<T>(
+    claimed: T,
+    taken: bool,
+    failure: Option<ServiceError>,
+    unknown: bool,
+) -> Result<T, ServiceError> {
+    match failure {
+        _ if unknown => Err(ServiceError::Unavailable),
+        Some(error) if !taken => Err(error),
+        _ => Ok(claimed),
+    }
 }
 
 /// Whether a claim takes due Flows, highest priority first, before

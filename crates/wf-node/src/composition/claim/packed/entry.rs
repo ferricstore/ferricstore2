@@ -114,6 +114,7 @@ fn continue_packed_short_with(
         reply,
         claimed,
         failure,
+        unknown: false,
         epoch,
         rounds: 1,
         exhausted,
@@ -168,7 +169,10 @@ fn start_packed_single_shard(
         {
             return reply(result);
         }
-        if single_possible && result.is_err() {
+        // Other shards may follow a refusal, but not a round that may have
+        // claimed Flows it could not name (`round::answer`).
+        if (single_possible && result.is_err()) || matches!(result, Err(ServiceError::Unavailable))
+        {
             return reply(result);
         }
         let Some(router) = weak_router.upgrade() else {
@@ -266,6 +270,7 @@ fn start_packed_inner(
         reply,
         claimed: PackedClaimedFlows::new(),
         failure: None,
+        unknown: false,
         epoch,
         rounds: 0,
         exhausted,
