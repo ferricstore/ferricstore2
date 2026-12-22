@@ -44,62 +44,96 @@ impl Cut {
     }
 }
 
-/// Applies every logged change the snapshot does not hold; returns the
-/// highest snapshot id named by a marker, or 0.
-pub(crate) fn replay(
-    states: &mut [ShardState],
-    records: &[Vec<u8>],
+/// Rebuilds the shards' states from the log, a segment at a time (ADR-049).
+pub(crate) struct Replay<'a> {
+    states: &'a mut [ShardState],
     shards: u16,
-    mut cut: Option<&mut Cut>,
-) -> Result<u64, NodeError> {
-    let mut newest_marker = 0;
-    for (position, record) in records.iter().enumerate() {
-        let failed = || NodeError::Replay { record: position };
-        let logged = Logged::decode(record).ok_or_else(failed)?;
+    cut: Option<&'a mut Cut>,
+    /// Records replayed so far.
+    position: usize,
+    newest_marker: u64,
+}
+
+impl<'a> Replay<'a> {
+    pub(crate) fn new(states: &'a mut [ShardState], shards: u16, cut: Option<&'a mut Cut>) -> Self {
+        Self {
+            states,
+            shards,
+            cut,
+            position: 0,
+            newest_marker: 0,
+        }
+    }
+
+    /// Applies the changes of `records`, the log's next ones, that the
+    /// snapshot does not hold.
+    pub(crate) fn apply(&mut self, records: &[Vec<u8>]) -> Result<(), NodeError> {
+        for record in records {
+            let failed = NodeError::Replay {
+                record: self.position,
+            };
+            if self.record(record).is_none() {
+                return Err(failed);
+            }
+            self.position = self.position.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Applies one record; `None` when it does not decode or apply.
+    fn record(&mut self, record: &[u8]) -> Option<()> {
+        let logged = Logged::decode(record)?;
         if let Logged::Marker { snapshot, shard } = logged {
-            newest_marker = newest_marker.max(snapshot);
-            if let Some(cut) = cut.as_deref_mut()
+            self.newest_marker = self.newest_marker.max(snapshot);
+            if let Some(cut) = self.cut.as_deref_mut()
                 && cut.id == snapshot
             {
-                *cut.seen.get_mut(usize::from(shard)).ok_or_else(failed)? = true;
+                *cut.seen.get_mut(usize::from(shard))? = true;
             }
-            continue;
+            return Some(());
         }
-        let logged = match cut.as_deref() {
+        let logged = match self.cut.as_deref() {
             Some(cut) => unheld(logged, cut),
             None => Some(logged),
         };
         let Some(logged) = logged else {
-            continue;
+            return Some(());
         };
-        for (index, change) in by_shard(logged, shards).ok_or_else(failed)? {
-            let state = states.get_mut(index).ok_or_else(failed)?;
+        for (index, change) in by_shard(logged, self.shards)? {
+            let state = self.states.get_mut(index)?;
             if state.apply(&change) != Ok(Outcome::Changed) {
-                return Err(failed());
+                return None;
             }
         }
+        Some(())
     }
-    if let Some(cut) = cut
-        && let Some(shard) = cut.seen.iter().position(|seen| !seen)
-    {
-        return Err(NodeError::MissingMarker {
-            shard: u16::try_from(shard).unwrap_or(u16::MAX),
-        });
-    }
-    // Replay is done: every shard holds shard 0's policies, and later
-    // changes are live.
-    let policies: Vec<_> = states
-        .first()
-        .map(|owner| owner.policies().cloned().collect())
-        .unwrap_or_default();
-    for state in states.iter_mut() {
-        for installed in &policies {
-            state.install_policy(Arc::clone(installed));
+
+    /// Ends the replay: every shard of the snapshot must have logged its
+    /// marker. Returns the highest snapshot id named by a marker, or 0.
+    pub(crate) fn finish(self) -> Result<u64, NodeError> {
+        if let Some(cut) = self.cut
+            && let Some(shard) = cut.seen.iter().position(|seen| !seen)
+        {
+            return Err(NodeError::MissingMarker {
+                shard: u16::try_from(shard).unwrap_or(u16::MAX),
+            });
         }
-        state.pack_indexes();
-        state.go_live();
+        // Replay is done: every shard holds shard 0's policies, and later
+        // changes are live.
+        let policies: Vec<_> = self
+            .states
+            .first()
+            .map(|owner| owner.policies().cloned().collect())
+            .unwrap_or_default();
+        for state in self.states.iter_mut() {
+            for installed in &policies {
+                state.install_policy(Arc::clone(installed));
+            }
+            state.pack_indexes();
+            state.go_live();
+        }
+        Ok(self.newest_marker)
     }
-    Ok(newest_marker)
 }
 
 /// The part of a change the snapshot does not hold, if any.

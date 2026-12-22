@@ -48,6 +48,15 @@ pub trait SegmentStorage: Send + Sync + 'static {
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
     }
 
+    /// The length of `segment` in bytes (ADR-049).
+    ///
+    /// # Errors
+    /// Returns the storage's I/O error, `NotFound` for a segment that is not
+    /// there.
+    fn length(&self, segment: u64) -> io::Result<u64> {
+        u64::try_from(self.read(segment)?.len()).map_err(|_| too_long())
+    }
+
     /// Creates an empty segment, durably, and opens it for appending.
     ///
     /// # Errors
@@ -298,6 +307,10 @@ impl SegmentStorage for DirectoryStorage {
         let mut bytes = vec![0; length];
         file.read_exact_at(&mut bytes, offset)?;
         Ok(bytes)
+    }
+
+    fn length(&self, segment: u64) -> io::Result<u64> {
+        fs::metadata(self.segment_path(segment)).map(|metadata| metadata.len())
     }
 
     fn create(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {

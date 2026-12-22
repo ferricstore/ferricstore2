@@ -24,21 +24,23 @@
 
 mod block;
 mod error;
+mod open;
 mod positions;
+mod reads;
 mod record;
 mod recovery;
 mod storage;
 mod writer;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 pub use error::GroupLogError;
+pub use open::{Recovered, Replayed};
 pub(super) use record::PREFIX_BYTES;
-use record::{Batch, RawBatch};
+use record::RawBatch;
 pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
-use writer::{Item, Shared, Writer};
+use writer::{Item, Shared};
 
 /// Size limits for records, blocks and segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,24 +80,6 @@ pub struct Position {
     pub index: u32,
 }
 
-/// What recovery found when the log was opened.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Recovered {
-    /// Every record of every complete block, in append order.
-    pub records: Vec<Vec<u8>>,
-    /// Where each record is, by position in `records`.
-    pub positions: Vec<Position>,
-    /// Bytes cut from the end of the last segment: a torn tail, and the
-    /// space set aside after the appends when the log did not close
-    /// cleanly (ADR-027).
-    pub truncated_bytes: u64,
-    /// The segments present, oldest first.
-    pub segments: Vec<u64>,
-    /// Where each segment's records start in `records`, by position in
-    /// `segments`.
-    pub starts: Vec<usize>,
-}
-
 /// The open log. Dropping it writes and syncs every queued batch, then stops
 /// the writer; a closed log's writer stops on its own (`close`).
 pub struct GroupLog {
@@ -107,77 +91,6 @@ pub struct GroupLog {
 }
 
 impl GroupLog {
-    /// Opens or creates the log in `directory`, recovers it and starts the
-    /// writer.
-    ///
-    /// # Errors
-    /// As [`Self::open_with`], and [`GroupLogError::Unavailable`] when the
-    /// directory cannot be created.
-    pub fn open(
-        directory: &Path,
-        limits: GroupLogLimits,
-    ) -> Result<(Self, Recovered), GroupLogError> {
-        let storage = DirectoryStorage::open(directory).map_err(|_| GroupLogError::Unavailable)?;
-        Self::open_with(Arc::new(storage), limits)
-    }
-
-    /// Opens the log kept in `storage`, recovers it and starts the writer.
-    ///
-    /// # Errors
-    /// Refuses unusable limits, unreadable storage, damaged or missing
-    /// segments, and a failed truncation or segment creation.
-    pub fn open_with(
-        storage: Arc<dyn SegmentStorage>,
-        limits: GroupLogLimits,
-    ) -> Result<(Self, Recovered), GroupLogError> {
-        let usable = limits.max_record_bytes > 0
-            && limits.max_segment_bytes > 0
-            && Batch::single_fits(limits.max_record_bytes, limits.max_block_bytes) == Some(true);
-        if !usable {
-            return Err(GroupLogError::TooLarge);
-        }
-        // Held by the writer thread, so a closed log's writer finishes its
-        // write in hand before this log reads or writes the segments.
-        let held = storage
-            .exclusive()
-            .map_err(|_| GroupLogError::Unavailable)?;
-        let opened = recovery::recover(storage.as_ref(), limits.max_block_bytes)?;
-        let (Some(&oldest), Some(&segment)) = (opened.segments.first(), opened.segments.last())
-        else {
-            return Err(GroupLogError::Unavailable);
-        };
-        let writer = Writer {
-            storage: Arc::clone(&storage),
-            current: opened.current,
-            segment,
-            length: opened.current_length,
-            oldest,
-            max_block_bytes: limits.max_block_bytes,
-            max_segment_bytes: limits.max_segment_bytes,
-            _held: held,
-            inbox: Vec::new(),
-            pending: Vec::new(),
-            sequences: Vec::new(),
-            scratch: block::Scratch::default(),
-        };
-        let shared = Arc::new(Shared::new(segment, limits.max_queued_bytes));
-        let handle = writer::spawn(Arc::clone(&shared), writer)?;
-        let log = Self {
-            shared,
-            storage,
-            limits,
-            writer: Some(handle),
-        };
-        let recovered = Recovered {
-            records: opened.records,
-            positions: opened.positions,
-            truncated_bytes: opened.truncated_bytes,
-            segments: opened.segments,
-            starts: opened.starts,
-        };
-        Ok((log, recovered))
-    }
-
     /// Queues one record and returns its sequence for [`Self::wait_durable`].
     ///
     /// # Errors
@@ -315,25 +228,6 @@ impl GroupLog {
     /// owner will not ask for them.
     pub fn forget_positions_before(&self, sequence: u64) {
         self.shared.positions.forget_before(sequence);
-    }
-
-    /// The records of the block at `offset` of `segment`.
-    ///
-    /// # Errors
-    /// [`GroupLogError::Unavailable`] when it cannot be read, and
-    /// [`GroupLogError::Corrupt`] when it is not a whole valid block.
-    pub fn read_block(&self, segment: u64, offset: u64) -> Result<Vec<Vec<u8>>, GroupLogError> {
-        let corrupt = GroupLogError::Corrupt { segment, offset };
-        let header = self
-            .storage
-            .read_at(segment, offset, block::BLOCK_HEADER_BYTES)
-            .map_err(|_| GroupLogError::Unavailable)?;
-        let size = block::block_size(&header).ok_or(corrupt)?;
-        let bytes = self
-            .storage
-            .read_at(segment, offset, size)
-            .map_err(|_| GroupLogError::Unavailable)?;
-        block::read(&bytes, self.limits.max_block_bytes).ok_or(corrupt)
     }
 
     /// Syncs performed since open; fewer syncs than waited appends shows that

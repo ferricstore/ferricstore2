@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use wf_application::commands::queue::{Partition, SLOTS};
 use wf_domain::retention::ResolvedRetention;
-use wf_storage::log::{GroupLog, GroupLogLimits, SegmentStorage};
+use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, SegmentStorage};
 use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
 
@@ -50,7 +50,7 @@ use crate::supervision::waiters::Waiters;
 use crate::supervision::{self, completer, scheduler, snapshots};
 pub use admission::Admission;
 pub use error::NodeError;
-use replay::replay;
+use replay::Replay;
 pub use replica::Replica;
 use router::Router;
 use snapshot::Snapshots;
@@ -230,16 +230,22 @@ impl QueueNode {
         };
         let named = cold.held();
         // The snapshot files above created the data directory.
-        let (log, recovered) = match log {
-            Some(storage) => GroupLog::open_with(storage, config.log)?,
-            None => GroupLog::open(&directory.join("log"), config.log)?,
+        let storage = match log {
+            Some(storage) => storage,
+            None => Arc::new(
+                DirectoryStorage::open(&directory.join("log"))
+                    .map_err(|_| GroupLogError::Unavailable)?,
+            ),
         };
+        let mut replay = Replay::new(&mut states, config.shards, cut.as_mut());
+        let (log, replayed) =
+            GroupLog::open_replaying(storage, config.log, |records| replay.apply(&records))?;
+        let newest_marker = replay.finish()?;
         let log = Arc::new(log);
-        let newest_marker = replay(&mut states, &recovered.records, config.shards, cut.as_mut())?;
         tracing::info!(
             "opened from snapshot {:?} and {} logged records in {} ms",
             cut.as_ref().map(|cut| cut.id),
-            recovered.records.len(),
+            replayed.records,
             opening.elapsed().as_millis()
         );
         cold::tidy(&cold, &mut states, &named)?;
@@ -247,7 +253,7 @@ impl QueueNode {
             Some(cut) => (cut.id.max(newest_marker), cut.base),
             None => (
                 newest_marker,
-                recovered.segments.first().copied().unwrap_or(0),
+                replayed.segments.first().copied().unwrap_or(0),
             ),
         };
         let snapshots = Arc::new(Snapshots::new(

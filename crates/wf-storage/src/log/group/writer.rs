@@ -64,6 +64,7 @@ impl Writer {
         self.segment = next;
         self.length = 0;
         shared.segment.store(next, Ordering::Relaxed);
+        shared.reached(next, 0);
         Ok(next)
     }
 
@@ -95,6 +96,7 @@ impl Writer {
             .length
             .checked_add(added)
             .ok_or(GroupLogError::Uncertain)?;
+        shared.reached(self.segment, self.length);
         shared.syncs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

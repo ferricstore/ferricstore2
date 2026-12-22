@@ -63,6 +63,8 @@ pub(in super::super) struct Shared {
     pub(super) syncs: AtomicU64,
     /// The segment appends go to.
     pub(super) segment: AtomicU64,
+    /// The current segment and the length of its synced blocks (ADR-049).
+    end: Mutex<(u64, u64)>,
     /// Closed for good: the writer touches the segments no more.
     closed: AtomicBool,
     /// Where batches went, for an owner that asks (ADR-024).
@@ -76,7 +78,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(in super::super) fn new(segment: u64, max_queued_bytes: usize) -> Self {
+    pub(in super::super) fn new(end: (u64, u64), max_queued_bytes: usize) -> Self {
         Self {
             queue: Mutex::new(Queue {
                 items: Vec::new(),
@@ -99,7 +101,8 @@ impl Shared {
             durable_through: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             syncs: AtomicU64::new(0),
-            segment: AtomicU64::new(segment),
+            segment: AtomicU64::new(end.0),
+            end: Mutex::new(end),
             closed: AtomicBool::new(false),
             positions: Positions::default(),
         }
@@ -220,6 +223,15 @@ impl Shared {
 
     pub(in super::super) fn segment(&self) -> u64 {
         self.segment.load(Ordering::Relaxed)
+    }
+
+    pub(in super::super) fn end(&self) -> (u64, u64) {
+        *lock(&self.end)
+    }
+
+    /// Notes that `segment` is durable up to `length`.
+    pub(super) fn reached(&self, segment: u64, length: u64) {
+        *lock(&self.end) = (segment, length);
     }
 
     /// Waits for queued items, swapping them into `into`; returns whether

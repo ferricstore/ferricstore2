@@ -9,15 +9,19 @@
 use super::storage::{SegmentStorage, SegmentWriter};
 use super::{GroupLogError, Position, block};
 
-/// The recovered log and the writer's starting point.
-pub(super) struct Opened {
+/// One segment as it was read.
+pub(super) struct Segment {
+    pub(super) segment: u64,
     pub(super) records: Vec<Vec<u8>>,
-    /// Where each record is.
-    pub(super) positions: Vec<Position>,
+    /// Where each record is in the segment.
+    pub(super) placed: Vec<block::Placed>,
+}
+
+/// The writer's starting point, and what was read.
+pub(super) struct Opened {
+    pub(super) records: usize,
     pub(super) truncated_bytes: u64,
     pub(super) segments: Vec<u64>,
-    /// Where each segment's records start in `records`.
-    pub(super) starts: Vec<usize>,
     pub(super) current: Box<dyn SegmentWriter>,
     pub(super) current_length: u64,
 }
@@ -26,10 +30,8 @@ fn length(bytes: usize) -> Result<u64, GroupLogError> {
     u64::try_from(bytes).map_err(|_| GroupLogError::Unavailable)
 }
 
-pub(super) fn recover(
-    storage: &dyn SegmentStorage,
-    max_block_bytes: usize,
-) -> Result<Opened, GroupLogError> {
+/// The segments present, oldest first, with none missing between them.
+fn contiguous(storage: &dyn SegmentStorage) -> Result<Vec<u64>, GroupLogError> {
     let mut segments = storage.segments().map_err(|_| GroupLogError::Unavailable)?;
     segments.sort_unstable();
     for pair in segments.windows(2) {
@@ -40,45 +42,64 @@ pub(super) fn recover(
             }
         }
     }
+    Ok(segments)
+}
+
+/// Reads `segment`; what it holds, its length on disk and the length of its
+/// whole blocks.
+fn read(
+    storage: &dyn SegmentStorage,
+    segment: u64,
+    max_block_bytes: usize,
+) -> Result<(Segment, usize, usize), GroupLogError> {
+    let bytes = storage
+        .read(segment)
+        .map_err(|_| GroupLogError::Unavailable)?;
+    let (records, placed, good) = scan(&bytes, segment, max_block_bytes)?;
+    let found = Segment {
+        segment,
+        records,
+        placed,
+    };
+    Ok((found, bytes.len(), good))
+}
+
+/// Reads every segment, handing each to `found`, oldest first, and cuts the
+/// last one's torn tail before it is handed over.
+pub(super) fn recover<E: From<GroupLogError>>(
+    storage: &dyn SegmentStorage,
+    max_block_bytes: usize,
+    mut found: impl FnMut(Segment) -> Result<(), E>,
+) -> Result<Opened, E> {
+    let segments = contiguous(storage)?;
     let Some((&last, earlier)) = segments.split_last() else {
         let current = storage.create(0).map_err(|_| GroupLogError::Uncertain)?;
-        return Ok(Opened {
+        found(Segment {
+            segment: 0,
             records: Vec::new(),
-            positions: Vec::new(),
+            placed: Vec::new(),
+        })?;
+        return Ok(Opened {
+            records: 0,
             truncated_bytes: 0,
             segments: vec![0],
-            starts: vec![0],
             current,
             current_length: 0,
         });
     };
-    let mut records = Vec::new();
-    let mut positions = Vec::new();
-    let mut starts = Vec::with_capacity(segments.len());
+    let mut records = 0_usize;
     for &segment in earlier {
-        starts.push(records.len());
-        let bytes = storage
-            .read(segment)
-            .map_err(|_| GroupLogError::Unavailable)?;
-        let (segment_records, placed, good) = scan(&bytes, segment, max_block_bytes)?;
-        if good != bytes.len() {
+        let (read, whole, good) = read(storage, segment, max_block_bytes)?;
+        if good != whole {
             let offset = length(good)?;
-            return Err(GroupLogError::Corrupt { segment, offset });
+            return Err(GroupLogError::Corrupt { segment, offset }.into());
         }
-        records.extend(segment_records);
-        positions.extend(at(segment, &placed)?);
+        records = records.saturating_add(read.records.len());
+        found(read)?;
     }
-    let bytes = storage.read(last).map_err(|_| GroupLogError::Unavailable)?;
-    let (last_records, placed, good) = scan(&bytes, last, max_block_bytes)?;
-    starts.push(records.len());
-    records.extend(last_records);
-    positions.extend(at(last, &placed)?);
+    let (read, whole, good) = read(storage, last, max_block_bytes)?;
     let current_length = length(good)?;
-    let cut = bytes
-        .len()
-        .checked_sub(good)
-        .ok_or(GroupLogError::Unavailable)?;
-    let truncated_bytes = length(cut)?;
+    let truncated_bytes = length(whole.saturating_sub(good))?;
     if truncated_bytes > 0 {
         storage
             .truncate(last, current_length)
@@ -87,19 +108,22 @@ pub(super) fn recover(
     let current = storage
         .reopen(last)
         .map_err(|_| GroupLogError::Unavailable)?;
+    records = records.saturating_add(read.records.len());
+    found(read)?;
     Ok(Opened {
         records,
-        positions,
         truncated_bytes,
         segments,
-        starts,
         current,
         current_length,
     })
 }
 
 /// The positions of records `placed` in `segment`.
-fn at(segment: u64, placed: &[block::Placed]) -> Result<Vec<Position>, GroupLogError> {
+pub(super) fn positions(
+    segment: u64,
+    placed: &[block::Placed],
+) -> Result<Vec<Position>, GroupLogError> {
     placed
         .iter()
         .map(|(offset, index)| {

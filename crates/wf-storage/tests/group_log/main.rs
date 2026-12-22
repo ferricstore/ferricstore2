@@ -16,6 +16,7 @@ mod backlog;
 mod close;
 mod concurrency;
 mod crash;
+mod durable_end;
 mod entries;
 mod entries_cold_failure;
 mod entries_on_disk;

@@ -14,7 +14,7 @@ mod write;
 
 pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, ReadFailed};
 pub use group::{
-    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, Recovered, SegmentStorage,
+    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, Recovered, Replayed, SegmentStorage,
     SegmentWriter,
 };
 pub use store::RedbLogStore;
