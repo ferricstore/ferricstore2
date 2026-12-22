@@ -216,3 +216,7 @@ on the same machine.
   with the node, on single nodes (seeds 31 to 34 and 51 to 54) and on groups
   (41, 42, 61 and 62); in the second half of them 128 retries ran out. It was
   written for the review and is not kept.
+- At `6a6f7cae`, 3,872 workspace tests passed on macOS, 31 skipped, and the
+  replica tests under load, four copies of four rounds, had no failure. On
+  GitHub's runners `scripts/check.sh` passed on Ubuntu 24.04 and on macOS 15,
+  each on its own.

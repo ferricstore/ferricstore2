@@ -292,3 +292,5 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
   next leader; an emptied member joined; 0.2.10 stopped on the raised data.
 - The histories' upgrade starts from 0.2.10 now, and checks that `FINALIZE` is
   refused by name before the last member is replaced.
+- The checks of the whole change, on Linux and macOS, are under "After the
+  review" in ADR-048.
