@@ -49,8 +49,9 @@ fn backup_child() -> TestResult {
     }
 }
 
-/// Runs a node until it acknowledged `batches`, and kills it; adds each
-/// batch's Flows and when they were acknowledged.
+/// Runs a node until it acknowledged `batches`, and in the first round until it
+/// backed something up, and kills it; adds each batch's Flows and when they were
+/// acknowledged.
 fn killed_after(
     batches: usize,
     (root, round): (&Path, usize),
@@ -77,13 +78,16 @@ fn killed_after(
         let at = at.parse()?;
         acknowledged.extend(ids.split(' ').map(|id| (id.to_owned(), at)));
         seen += 1;
-        if seen == batches {
+        // From the first base on there is always one, whenever it is killed.
+        let waits =
+            round == 0 && !backup(&root.join("backups")).is_ok_and(|b| b.moment(None).is_ok());
+        if seen >= batches && !waits {
             break;
         }
     }
     process.kill()?;
     process.wait()?;
-    assert_eq!(seen, batches, "the child stopped early");
+    assert!(seen >= batches, "the child stopped early");
     Ok(())
 }
 
@@ -103,7 +107,9 @@ fn a_node_killed_at_any_point_leaves_a_backup_that_restores() -> TestResult {
             );
             ids.push(base.id.clone());
         }
-        let moment = held.moment(None)?;
+        let moment = held
+            .moment(None)
+            .map_err(|error| format!("round {round}: {error}"))?;
         let target = root.join(format!("restored-{round}"));
         held.restore(&moment, &target, busy().log)?;
         let node = open_with(&target, busy())?;

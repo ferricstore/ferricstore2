@@ -54,11 +54,7 @@ impl BackupLog {
         while let Some(segment) = segments.pop() {
             let path = self.path(segment, SEGMENT);
             let names = self.path(segment, LINES);
-            let found = if names.exists() {
-                lines(&self.directory, segment)?
-            } else {
-                (Vec::new(), 0)
-            };
+            let found = lines(&self.directory, segment)?;
             let (Some(last), whole) = (found.0.last(), found.1) else {
                 remove(&path)?;
                 remove(&names)?;
@@ -84,9 +80,6 @@ impl BackupLog {
     pub fn unbroken_from(&self, last: u64) -> Result<u64, BackupError> {
         let mut first = last;
         while let Some(before) = first.checked_sub(1) {
-            if !self.path(before, LINES).exists() {
-                break;
-            }
             let (written, _) = lines(&self.directory, before)?;
             if !written.last().is_some_and(|line| line.closed) {
                 break;

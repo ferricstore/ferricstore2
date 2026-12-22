@@ -236,3 +236,45 @@ fn with_several_nodes_backed_up_the_one_meant_is_named() -> TestResult {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn a_backup_is_read_while_its_node_deletes_the_oldest_of_it() -> TestResult {
+    let root = fresh("live")?;
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    let mut add = |segment: u64| -> TestResult {
+        log.append(segment, 0, b"log")?;
+        log.synced(segment, 3, segment, false)?;
+        log.synced(segment, 3, segment, true)?;
+        backup.finish(&base(segment, segment, segment, (segment, 3)))?;
+        Ok(())
+    };
+    for segment in 1..20 {
+        add(segment)?;
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| -> TestResult {
+        let reader = scope.spawn(|| {
+            let mut read = 0_u32;
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let held = Backups::open(&root).and_then(|backups| backups.only(None));
+                match held.and_then(|backup| backup.moment(None)) {
+                    Ok(_) => read += 1,
+                    Err(error) => return Err(format!("after {read} reads: {error}")),
+                }
+            }
+            Ok(read)
+        });
+        let written = (20..60).try_for_each(|segment| {
+            add(segment)?;
+            backup.prune(segment - 10)?;
+            Ok(())
+        });
+        done.store(true, std::sync::atomic::Ordering::Release);
+        let read = reader.join().map_err(|_| "the reader panicked")??;
+        assert!(read > 0);
+        written
+    })?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

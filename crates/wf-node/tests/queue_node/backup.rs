@@ -62,9 +62,10 @@ fn segments(data: &Path) -> TestResult<Vec<u64>> {
         .collect())
 }
 
-/// What `look` finds, asked again until it finds something.
+/// What `look` finds, asked again until it finds something: for longer than the
+/// minute a node waits at most before it tries its backup again.
 fn soon<T>(what: &str, mut look: impl FnMut() -> TestResult<Option<T>>) -> TestResult<T> {
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(90);
     loop {
         if let Ok(Some(found)) = look() {
             return Ok(found);
@@ -162,9 +163,12 @@ fn every_moment_opens_as_the_node_was_then() -> TestResult {
         let moment = reached(&node, &backups)?;
         moments.push((moment.time, all.clone(), records(&node, &all)?));
     }
-    // The log of the first moments is long gone from the node.
-    let oldest = segments(&data)?.into_iter().min().ok_or("no segment")?;
-    assert!(oldest > 2, "{oldest}");
+    let first = backup(&backups)?.bases().first().ok_or("no base")?.segment;
+    soon("the log of the first moments goes from the node", || {
+        node.snapshot()?;
+        let oldest = segments(&data)?.into_iter().min().ok_or("no segment")?;
+        Ok((oldest > first + 1).then_some(()))
+    })?;
     drop(node);
 
     for (index, (time, ids, before)) in moments.iter().enumerate() {

@@ -38,27 +38,40 @@ pub(super) fn remove(path: &Path) -> Result<(), BackupError> {
     }
 }
 
+/// The file at `path` in a backup; `None` for one its node deleted since it was
+/// listed, as it was needed no more.
+fn listed(path: &Path) -> Result<Option<Vec<u8>>, BackupError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(at(path)(error)),
+    }
+}
+
 /// Every base in `directory`, oldest first.
 pub(super) fn bases(directory: &Path) -> Result<Vec<Base>, BackupError> {
     let directory = directory.join("bases");
-    numbers(&directory, BASE)?
-        .into_iter()
-        .map(|snapshot| {
-            let path = numbered(&directory, snapshot, BASE);
-            let bytes = fs::read(&path).map_err(at(&path))?;
-            std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(Base::parse)
-                .filter(|base| base.snapshot == snapshot)
-                .ok_or_else(|| damaged(&path, "not a list this release reads"))
-        })
-        .collect()
+    let mut found = Vec::new();
+    for snapshot in numbers(&directory, BASE)? {
+        let path = numbered(&directory, snapshot, BASE);
+        let Some(bytes) = listed(&path)? else {
+            continue;
+        };
+        let base = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(Base::parse)
+            .filter(|base| base.snapshot == snapshot)
+            .ok_or_else(|| damaged(&path, "not a list this release reads"))?;
+        found.push(base);
+    }
+    Ok(found)
 }
 
-/// The lines of `segment` in `directory`, and the bytes they take.
+/// The lines of `segment` in `directory`, and the bytes they take: none for a
+/// segment without lines.
 pub(super) fn lines(directory: &Path, segment: u64) -> Result<(Vec<Synced>, usize), BackupError> {
     let path = numbered(&directory.join("log"), segment, LINES);
-    let bytes = fs::read(&path).map_err(at(&path))?;
+    let bytes = listed(&path)?.unwrap_or_default();
     Synced::parse_all(&bytes).map_err(|error| damaged(&path, &error.to_string()))
 }
 

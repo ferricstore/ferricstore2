@@ -217,10 +217,15 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
   the commands. What they caught: a copy that ran on held changes made after the
   moment it named (above), and an `identity` file that is not text was tried
   again for ever, not replaced.
+- **Read while its node runs.** `list` and `verify` failed with "No such file"
+  when the node deleted the oldest base or log between their listing and their
+  reading; a test did it three times in three. A file gone since it was listed
+  is now skipped, as the backup needs it no more.
 - **Killed at any point.** `backup::killed` kills a node five times while it
   copies its log every 2 ms and takes one base after another. Each time the
   backup restores to a node with every Flow acknowledged by the moment it names,
-  and the next node goes on with the same backup.
+  and the next node goes on with the same backup. 72 runs of it, 24 at a time,
+  passed: 360 kills.
 - **Every moment**, for four moments of a node that deleted its log, stub files
   and cold files since: each opens again with every record as it was read then.
 - **The binary** is killed, its data directory deleted, and `list`, `verify`,

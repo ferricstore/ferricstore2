@@ -43,6 +43,11 @@ fn told(error: &BackupError) -> String {
     }
 }
 
+/// `count` of a thing named `one`, or `many` of them.
+fn counted(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
 /// The backup meant and the moment of it asked for.
 fn found(from: &Path, at: Option<At>, node: Option<&str>) -> Result<(Backup, Moment), BackupError> {
     let backup = Backups::open(from)?.only(node)?;
@@ -88,15 +93,11 @@ fn list(from: &Path) -> Result<String, String> {
     let backups = Backups::open(from).map_err(|error| told(&error))?;
     let ids = backups.ids();
     let mut said = String::new();
-    let directories = if ids.len() == 1 {
-        "directory"
-    } else {
-        "directories"
-    };
+    let count = u64::try_from(ids.len()).unwrap_or(u64::MAX);
     let _written = write!(
         said,
-        "{} data {directories} backed up in {}",
-        ids.len(),
+        "{} backed up in {}",
+        counted(count, "data directory", "data directories"),
         from.display()
     );
     said.push('\n');
@@ -127,13 +128,14 @@ fn bases(backup: &Backup, said: &mut String) {
             .files
             .iter()
             .fold(0_u64, |total, file| total.saturating_add(file.length));
+        let files = u64::try_from(base.files.len()).unwrap_or(u64::MAX);
+        let files = counted(files, "file", "files");
         let _written = write!(
             said,
-            "  any moment from {} to {}: snapshot {}, {} files, {bytes} bytes, by ferricstore2 {}",
+            "  any moment from {} to {}: snapshot {}, {files}, {bytes} bytes, by ferricstore2 {}",
             At(first),
             At(last),
             base.snapshot,
-            base.files.len(),
             base.release
         );
         said.push('\n');
@@ -172,9 +174,9 @@ fn verify(
         )
     })?;
     cleared?;
-    let flows = if waiting == 1 { "Flow" } else { "Flows" };
+    let waiting = counted(waiting, "Flow", "Flows");
     Ok(format!(
-        "The backup is good: {} opens, with {waiting} {flows} waiting and {leased} leased.\n",
+        "The backup is good: {} opens, with {waiting} waiting and {leased} leased.\n",
         named(&moment, at)
     ))
 }
