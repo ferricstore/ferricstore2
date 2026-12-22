@@ -203,6 +203,27 @@ fn a_failed_command_answers_in_its_place_and_the_rest_run() -> TestResult {
 }
 
 #[test]
+fn a_query_s_parameters_may_be_numbers_or_their_text() -> TestResult {
+    let running = Running::start(Settings::default())?;
+    let mut client = running.client()?;
+    // The Go and Java SDKs send a query as a list, its whole numbers as
+    // JSON numbers.
+    let ask = |from: &str| {
+        format!(
+            r#"["FLOW.QUERY","FQL1","FROM runs WHERE partition_key = @p AND type = @t AND updated_at_ms BETWEEN @from AND @until ORDER BY updated_at_ms DESC LIMIT 10 RETURN RECORDS","p","a","t","order","from",{from},"until",9000000000000]"#
+        )
+    };
+    let batch = format!(r#"{{"commands":[{},{}]}}"#, ask("0"), ask(r#""0""#));
+    let answer = client.post(&batch)?;
+    assert_eq!(answer.status, 200, "{}", answer.text());
+    assert_eq!(
+        answer.text(),
+        r#"{"results":[{"status":"ok","value":"OK"},{"status":"ok","value":"OK"}]}"#
+    );
+    Ok(())
+}
+
+#[test]
 fn a_batch_s_commands_run_one_after_another() -> TestResult {
     let running = Running::start(Settings::default())?;
     let mut client = running.client()?;

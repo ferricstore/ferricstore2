@@ -192,8 +192,10 @@ pub fn parse_with_clock(
     client_clock: bool,
 ) -> Result<Parsed, FlowError> {
     let name = String::from_utf8_lossy(name).to_ascii_uppercase();
+    // Every command reads the same words, as Elixir makes each argument
+    // text before it reads any.
+    let args: Vec<Term> = args.iter().map(word).collect();
     if batch::is_batch(&name) {
-        let args: Vec<Term> = args.iter().map(word).collect();
         let mut map = batch::parse(&name, &args)?;
         if !client_clock {
             super::strip_client_time(&mut map);
@@ -201,11 +203,10 @@ pub fn parse_with_clock(
         return super::parse(&name, &map).map(Parsed::Command);
     }
     if name == "FLOW.QUERY" {
-        return super::query::parse_text(args)
+        return super::query::parse_text(&args)
             .map(|query| Parsed::Command(FlowCommand::Query(Box::new(query))));
     }
     if name == "FLOW.QUERY.INDEXES" {
-        let args: Vec<Term> = args.iter().map(word).collect();
         return super::query::indexes::parse(&args)
             .map(|request| Parsed::Command(FlowCommand::QueryIndexes(request)));
     }
@@ -216,7 +217,6 @@ pub fn parse_with_clock(
             name.to_ascii_lowercase()
         )));
     };
-    let args: Vec<Term> = args.iter().map(word).collect();
     let (positional, rest) = args
         .split_at_checked(form.positional.len())
         .ok_or_else(|| arity(&name))?;

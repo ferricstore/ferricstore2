@@ -101,7 +101,8 @@ A command is one of two shapes:
   It runs as `COMMAND_EXEC` runs it on the native port, so every command
   the native port takes as text works here: the Flow commands, FQL
   (`FLOW.QUERY`), `ACL`, `PING`, `FERRICSTORE.CAPABILITIES` and the member
-  role commands.
+  role commands. A Flow command's argument may be a JSON number or boolean:
+  it reads as its text, so `30000` and `"30000"` say the same.
 - **A descriptor**: a map of exactly `command`, `opcode` and `payload`,
   where `opcode` is the command's native opcode and `payload` is the option
   map its typed frame carries:

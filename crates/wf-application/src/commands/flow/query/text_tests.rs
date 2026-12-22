@@ -76,6 +76,35 @@ fn decodes_each_value_by_the_type_its_field_declares() {
 }
 
 #[test]
+fn a_parameter_sent_as_a_number_reads_as_its_text() {
+    // Elixir's `NativeAstParser.parse` makes every argument text before
+    // it reads a command, so a number and its digits ask the same query.
+    // An SDK over HTTP sends the number.
+    let ask = |from: Term, until: Term, group: Term| {
+        let mut args = words(&["FQL1", WINDOW, "tenant", "tenant-a", "from"]);
+        args.extend([from, Term::text("until"), until]);
+        args.extend([Term::text("group"), group]);
+        parse(b"FLOW.QUERY", &args)
+    };
+    let as_text = ask(Term::text("-5"), Term::text("120000"), Term::text("42"));
+    assert!(as_text.is_ok(), "{as_text:?}");
+    let as_numbers = ask(Term::Int(-5), Term::Int(120_000), Term::Int(42));
+    assert_eq!(as_numbers, as_text);
+    // A number the field cannot hold is refused as its text is.
+    let reason = match ask(Term::Float(1.5), Term::Int(10), Term::Int(42)) {
+        Err(FlowError::Query(failure)) => Some(failure.reason),
+        _ => None,
+    };
+    assert_eq!(reason, Some(Reason::InvalidParameterType));
+    // What has no text form is still no parameter.
+    let nothing = ask(Term::Nil, Term::Int(10), Term::Int(42));
+    assert_eq!(
+        nothing.err().map(|error| error.to_string()),
+        Some("ERR FLOW.QUERY parameters must be name/value pairs".to_owned())
+    );
+}
+
+#[test]
 fn a_missing_parameter_is_named_in_the_context() -> Result<(), String> {
     // Elixir: "diagnostic binding names missing parameters without
     // exposing values".
