@@ -3,10 +3,11 @@
 //! outlives the test process. Members that share the host's loopback cannot
 //! be cut off from each other: a group of processes has no partitions.
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -86,6 +87,23 @@ impl Runtime for Processes {
         Ok((status.signal() != Some(SIGKILL)).then_some(status))
     }
 
+    fn power_off(&self, member: &Member, _child: &mut Child) -> TestResult<Option<ExitStatus>> {
+        Err(format!(
+            "m{} is a process on the host: its power is the host's",
+            member.id
+        )
+        .into())
+    }
+
+    fn wipe(&self, member: &Member) -> TestResult {
+        Ok(empty(&member.dir)?)
+    }
+
+    fn keep(&self, _member: &Member) -> TestResult {
+        // Its data directory is there.
+        Ok(())
+    }
+
     fn pause(&self, _member: &Member, child: &Child) -> TestResult {
         signal(child, "STOP")
     }
@@ -114,10 +132,6 @@ impl Runtime for Processes {
         Ok(())
     }
 
-    fn partitions(&self) -> bool {
-        false
-    }
-
     fn shift(&self, member: &Member, _offset: i64) -> TestResult {
         Err(format!(
             "m{} is a process on the host: its clock is the host's",
@@ -126,8 +140,12 @@ impl Runtime for Processes {
         .into())
     }
 
-    fn clocks(&self) -> bool {
+    fn contained(&self) -> bool {
         false
+    }
+
+    fn shell(&self, member: &Member, _script: &str) -> TestResult<String> {
+        Err(format!("m{} is a process on the host: it has no shell", member.id).into())
     }
 
     fn reaches(&self, _from: &Member, to: &Member) -> TestResult<bool> {
@@ -152,6 +170,19 @@ fn signal(child: &Child, signal: &str) -> TestResult {
         .status()?;
     if !status.success() {
         return Err(format!("kill -{signal} failed: {status}").into());
+    }
+    Ok(())
+}
+
+/// Removes everything in `dir` and keeps `dir`.
+fn empty(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
     }
     Ok(())
 }

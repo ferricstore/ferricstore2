@@ -169,18 +169,24 @@ WF_HISTORY_SECONDS=600 WF_HISTORY_RUNS=5 bash scripts/histories.sh
 With Docker, the members can run in containers, where a fault can also cut a
 member off from its peers, or two together, while their clients still reach
 them (ADR-045, steps 2 and 5), cut two members off from each other while the
-third reaches both, or one member one way only (step 9), or shift the wall
-clock its node reads, with libfaketime, hours either way at most (step 4).
-The script first checks that a cut holds both ways, that a partial one drops
-what it names and no more, that a fault on a member that stopped by itself
-just before notes its stop, and that a shifted clock moves the leases its
-member gives, then runs histories of 30 seconds (`WF_HISTORY_SECONDS` and
-`WF_HISTORY_RUNS` as above). On Linux it uses the node cargo builds;
-elsewhere it first builds a Linux one into `target/linux/`, in a container
-capped at 12 GB. The members' image, Ubuntu 24.04 with its libfaketime and
-nftables packages, is built on first use, which needs the Ubuntu archive. CI runs it on Linux after `scripts/check.sh`; GitHub's macOS
-runners have no Docker. `WF_HISTORY_KEEP=1` keeps a run's directory and
-`history.txt` even when it passed. A member's log shows its shifted clock.
+third reaches both, or one member one way only (step 9), shift the wall clock
+its node reads, with libfaketime, hours either way at most (step 4), or cut a
+member's power, or all three members', which loses what they had written and
+not synced (step 10): each member's data directory is an ext4 file system of
+its own, on a loop device. The script first checks that a cut holds both ways,
+that a partial one drops what it names and no more, that a fault on a member
+that stopped by itself just before notes its stop, that a shifted clock moves
+the leases its member gives, and that a power cut loses what was not synced
+and no more, then runs histories of 30 seconds (`WF_HISTORY_SECONDS` and
+`WF_HISTORY_RUNS` as above). A failed run leaves each member's disk in its
+directory, as `m1/disk.tar.gz`: the disk image, which `mount -o loop` opens on
+Linux. On Linux the script uses the node cargo builds; elsewhere it first
+builds a Linux one into `target/linux/`, in a container capped at 12 GB. The
+members' image, Ubuntu 24.04 with its libfaketime and nftables packages, is
+built on first use, which needs the Ubuntu archive. CI runs it on Linux after
+`scripts/check.sh`; GitHub's macOS runners have no Docker. `WF_HISTORY_KEEP=1`
+keeps a run's directory and `history.txt` even when it passed. A member's log
+shows its shifted clock.
 
 ```bash
 bash scripts/histories-containers.sh

@@ -2,14 +2,16 @@
 //! and the loopback port its clients reach its HTTP API on, run by a
 //! runtime: as child processes of the test, or in containers whose network
 //! to their peers a fault can cut, in full or in part. Members are killed,
-//! paused, resumed, wiped, cut off and joined again as the faults ask, and started again, as
-//! a service manager starts one, when one stopped by itself. In containers,
-//! a member's wall clock can be shifted too.
+//! paused, resumed, wiped, cut off and joined again as the faults ask, and
+//! started again, as a service manager starts one, when one stopped by
+//! itself. In containers, a member's wall clock can be shifted and its
+//! power cut too.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::TestResult;
@@ -48,8 +50,26 @@ pub(crate) struct Member {
     dropping: bool,
 }
 
+impl Member {
+    /// Stops the member as `how` does, which says its node's status when the
+    /// node had stopped by itself just before: that is noted.
+    fn stop(
+        &mut self,
+        how: impl FnOnce(&Self, &mut Child) -> TestResult<Option<ExitStatus>>,
+    ) -> TestResult {
+        if let Some(mut child) = self.child.take()
+            && let Some(status) = how(self, &mut child)?
+        {
+            self.stopped = Some(status);
+        }
+        self.paused = false;
+        self.dropping = false;
+        Ok(())
+    }
+}
+
 /// How a group's members run.
-pub(crate) trait Runtime {
+pub(crate) trait Runtime: Sync {
     /// Starts `member`'s node, its output appended to its log: a child that
     /// ends when the node stops, with the node's exit status. The node
     /// stops once the child's standard input closes.
@@ -59,6 +79,18 @@ pub(crate) trait Runtime {
     /// the node's status when it had stopped by itself, which the kill then
     /// found stopped.
     fn kill(&self, member: &Member, child: &mut Child) -> TestResult<Option<ExitStatus>>;
+
+    /// Cuts the power of `member`'s machine: its node stops at once, and
+    /// what it wrote and did not sync is lost. As for a kill, the node's
+    /// status when it had stopped by itself.
+    fn power_off(&self, member: &Member, child: &mut Child) -> TestResult<Option<ExitStatus>>;
+
+    /// Empties the data directory of `member`, whose node does not run.
+    fn wipe(&self, member: &Member) -> TestResult;
+
+    /// Leaves what `member`'s node stored in its directory, for whoever
+    /// looks into a failed run; the node does not run.
+    fn keep(&self, member: &Member) -> TestResult;
 
     /// Pauses `member`'s node, as `SIGSTOP` does.
     fn pause(&self, member: &Member, child: &Child) -> TestResult;
@@ -78,15 +110,16 @@ pub(crate) trait Runtime {
     /// Has `member` drop nothing again.
     fn pass_traffic(&self, member: &Member) -> TestResult;
 
-    /// Whether `isolate` and `drop_traffic` can cut a member off.
-    fn partitions(&self) -> bool;
-
     /// Sets `member`'s wall clock, as its node reads it, `offset` seconds
     /// from the host's; its monotonic clock stays the host's.
     fn shift(&self, member: &Member, offset: i64) -> TestResult;
 
-    /// Whether `shift` can set a member's clock.
-    fn clocks(&self) -> bool;
+    /// Whether each member has a network, a clock and a disk of its own, so
+    /// that faults can cut it off, shift its clock and cut its power.
+    fn contained(&self) -> bool;
+
+    /// What `script` prints, run by a shell where `member`'s node runs.
+    fn shell(&self, member: &Member, script: &str) -> TestResult<String>;
 
     /// Whether `from` opens a connection to `to`'s peer port.
     fn reaches(&self, from: &Member, to: &Member) -> TestResult<bool>;
@@ -157,14 +190,10 @@ impl Group {
         self.members.iter().map(|member| member.http).collect()
     }
 
-    /// Whether a member can be cut off from its peers.
-    pub(crate) fn partitions(&self) -> bool {
-        self.runtime.partitions()
-    }
-
-    /// Whether a member's clock can be shifted.
-    pub(crate) fn clocks(&self) -> bool {
-        self.runtime.clocks()
+    /// Whether faults can cut a member off, shift its clock and cut its
+    /// power.
+    pub(crate) fn contained(&self) -> bool {
+        self.runtime.contained()
     }
 
     fn parts(&mut self, index: usize) -> TestResult<(&dyn Runtime, &mut Member)> {
@@ -178,15 +207,29 @@ impl Group {
     /// Stops the member at once, as `SIGKILL` does.
     pub(crate) fn kill(&mut self, index: usize) -> TestResult {
         let (runtime, member) = self.parts(index)?;
-        if let Some(mut child) = member.child.take() {
-            // A node that stopped by itself just before is noted as such.
-            if let Some(status) = runtime.kill(member, &mut child)? {
-                member.stopped = Some(status);
+        member.stop(|member, child| runtime.kill(member, child))
+    }
+
+    /// Cuts the power of the members `struck`, by index, all at once, as an
+    /// outage does: each loses what it had not synced by then.
+    pub(crate) fn power_off(&mut self, struck: &[usize]) -> TestResult {
+        let runtime = self.runtime.as_ref();
+        let cut = |member: &mut Member| {
+            member
+                .stop(|member, child| runtime.power_off(member, child))
+                .map_err(|error| error.to_string())
+        };
+        let members = self.members.iter_mut().enumerate();
+        let members = members.filter(|(index, _)| struck.contains(index));
+        thread::scope(|scope| {
+            let cuts: Vec<_> = members
+                .map(|(_, member)| scope.spawn(move || cut(member)))
+                .collect();
+            for cut in cuts {
+                cut.join().map_err(|_| "a power cut's thread panicked")??;
             }
-        }
-        member.paused = false;
-        member.dropping = false;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Pauses the member, as `SIGSTOP` does.
@@ -221,9 +264,8 @@ impl Group {
     /// Kills the member and empties its data directory.
     pub(crate) fn wipe(&mut self, index: usize) -> TestResult {
         self.kill(index)?;
-        let (_, member) = self.parts(index)?;
-        empty(&member.dir)?;
-        Ok(())
+        let (runtime, member) = self.parts(index)?;
+        runtime.wipe(member)
     }
 
     /// Starts the member unless it runs.
@@ -340,6 +382,16 @@ impl Group {
         Ok(stopped)
     }
 
+    /// Kills every member and leaves what each stored in its directory.
+    pub(crate) fn keep(&mut self) -> TestResult {
+        for index in 0..MEMBERS {
+            self.kill(index)?;
+            let (runtime, member) = self.parts(index)?;
+            runtime.keep(member)?;
+        }
+        Ok(())
+    }
+
     /// The member's data directory and the log its node's output goes to.
     pub(crate) fn files(&self, index: usize) -> TestResult<(&Path, &Path)> {
         let member = self
@@ -357,7 +409,7 @@ impl Group {
             self.rejoin(index)?;
             self.pass_traffic(index)?;
             self.resume(index)?;
-            if self.clocks() {
+            if self.contained() {
                 self.shift(index, 0)?;
             }
         }
@@ -387,9 +439,18 @@ impl Group {
             if let Some(leader) = self.leader() {
                 return Some(leader);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
         None
+    }
+
+    /// What `script` prints, run by a shell where the member's node runs.
+    pub(crate) fn shell(&self, index: usize, script: &str) -> TestResult<String> {
+        let member = self
+            .members
+            .get(index)
+            .ok_or_else(|| format!("no member {index}"))?;
+        self.runtime.shell(member, script)
     }
 
     /// Whether member `from` opens a connection to member `to`'s peer port.
@@ -433,20 +494,7 @@ fn ended(child: Option<&mut Child>) -> TestResult<bool> {
         if child.try_wait()?.is_some() {
             return Ok(true);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     Ok(false)
-}
-
-/// Removes everything in `dir` and keeps `dir`, which a container mounts.
-fn empty(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
 }

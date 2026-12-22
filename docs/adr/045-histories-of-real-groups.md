@@ -1792,3 +1792,183 @@ ran on GitHub's runners.
 - **Clippy** (`-D warnings`, `wf-node` and `wf-consensus`, all targets),
   the panic ratchet and the architecture tests pass. Step 10 records this
   step's gate.
+
+
+## Step 10: power cuts
+
+Decided on 22 Dec 2026, on the same "continue?" as step 9; solo, no
+independent review claimed.
+
+### Source observations (step 10)
+
+At `808cbc21`:
+
+- **No fault of a real group lost a write.** A killed process leaves what it
+  wrote with the kernel, which still stores it, so a node that answered
+  before it synced would have passed every run of steps 1 to 9. The
+  simulation (ADR-041) loses appends no one was told are kept, but at the
+  log's port: the files and their syncs are not in it.
+- **A round is answered once a majority synced it** (`log/group`): each
+  append is written, then `sync_data`; a new segment's file has its
+  directory synced as it is made; a snapshot is written beside its place,
+  synced and renamed there.
+- **The kernel can lose a file system's unsynced writes on request.** ext4
+  has an ioctl that shuts a mounted file system down
+  (`FS_IOC_SHUTDOWN`, made for such tests); with `NOLOGFLUSH` it does not
+  even write its journal out. Tried in a container on a loop device: after
+  the next mount a synced file is whole, while an unsynced file and a
+  rename that nothing synced are gone; after a plain kill all are there.
+- **ext4 hides some missing syncs.** By default it writes a file early when
+  it is renamed over another or cut to nothing (`auto_da_alloc`), and
+  commits its journal every five seconds.
+- **The members' data was on the test's host** through a bind mount: on a
+  Mac, a share of the Docker machine's, whose syncs say nothing of a disk.
+
+### Decision (step 10)
+
+1. **Two power cuts, in containers**: one member loses its power, or all
+   three do at once, as in an outage. The members start again after as long
+   as after a kill. What a member had written and not synced is gone; what
+   it had synced is not.
+2. **Each member has a disk of its own** (`disks.rs`): an ext4 file system
+   on an image file in a volume of its container, mounted on a loop device
+   without `auto_da_alloc` and with a commit a minute. The container's first
+   process is root's: it makes the file system, mounts it, and becomes the
+   node's first process as the host's user, without a right left.
+3. **A power cut is one command in the container**, with every right for
+   itself alone: it stops the node (`SIGSTOP`), shuts the file system down,
+   and kills the node, which so never sees a write fail. A loss of power
+   gives it no last word either.
+4. **A wipe gives a member a new disk**: the number of its disk is in a
+   file the host writes, and the next start makes a disk of that number.
+5. **A failed run keeps the disks**, `m1/disk.tar.gz` and so on, beside its
+   history, as it kept the data directories before.
+6. **How often**: of 21 faults in containers two cut one member's power and
+   two cut all three's. Six of the 21 strike a majority, under a third.
+   Processes have none: their power is the host's.
+
+### What the runs found (step 10)
+
+**No rule broke on the real node**, in either kind of group. In containers
+one member lost its power 8 times and all three at once 13 times; every Flow a
+client was told of was there after, as it was told, and each group led again
+once its members were back.
+
+**Whether the cuts find what they are for** was tried with broken nodes,
+built from a copy outside the repository, whose log alone differs:
+
+| The log's sync | Seeds | Found |
+|---|---|---|
+| Never | 104,035 | The group lost everything at the first cut of all three. The members knew their data was gone and none led again; the run failed for it. The containers' test failed too: a Flow whose create was done read as absent. |
+| One round in sixteen | 104,035, 104,036, 104,038, 104,039 | Every run: 69, 10, 46 and 118 broken rules. Flows whose create was done were gone, a claim gave a fence given before, and Flows that had ended were claimed again. |
+| Begun once the round was answered | 104,035 to 104,037 | Nothing (limits, below). |
+
+The second also found a fault of the node itself. A member whose log was
+shorter than what it had acknowledged panicked in its Raft core, and its
+node neither stopped nor served: ADR-046 stops a node whose core reports
+why it stopped, and a core that panics reports nothing. The node now stops
+for that too (ADR-046, amendment of 22 Dec).
+
+### Alternatives (step 10)
+
+- **A file system in user space that forgets** (LazyFS, over FUSE): it also
+  tears writes and reorders them, but it is another program to build into
+  the image and to trust.
+- **The device mapper's `dm-flakey` or `dm-log-writes`**: the kernel of
+  Docker Desktop's machine has neither.
+- **A virtual machine for each member, killed whole**: the truest, and too
+  slow and too large for a run on every push.
+- **A preloaded library that holds writes back**, as libfaketime holds the
+  clock: the node's own calls would then be what is simulated.
+
+### Consequences (step 10)
+
+- A sync now costs what it does on a journalling file system, so a run in
+  containers does fewer operations than in step 9: 112,596 in the day's
+  block against 207,155. The node that syncs one round in sixteen (above) did
+  29 to 51 percent more than the real one on the same seeds.
+- The containers start with the right to mount and with the host's loop
+  devices, and without AppArmor's profile. The node has none of it.
+- The host needs loop devices and ext4 in its kernel, as Docker Desktop's
+  machine and GitHub's Linux runners have.
+- The gate's containers' step has one more test, of about 10 seconds.
+
+### Limits (step 10)
+
+- **All or nothing.** Everything since the last sync is lost, or, where the
+  kernel wrote it early, kept. A write torn in the middle, or a later one
+  kept and an earlier one lost, is rare here; recovery from a torn tail has
+  its own tests in `wf-storage`.
+- **A sync commits the whole journal.** The next append's sync makes an
+  earlier rename or a new file's name durable too, so a missing directory
+  sync shows only when the power goes in between.
+- **A node that syncs a moment too late is hardly found.** To show,
+  the power must go between an answer and its sync on two members at once.
+  The node that began its sync only once it had answered passed three runs.
+  That a round is not answered before its sync rests on the log's own tests,
+  whose storage holds a sync back (`tests/group_log/gated.rs`), not on
+  these runs.
+- **The disk itself never lies.** A drive that says it synced what is still
+  in its own cache is not tested; nor is a file system other than ext4.
+
+### New files and types (step 10)
+
+- `crates/wf-node/tests/histories/disks.rs`: the members' disks, the power
+  cut, a new disk and a kept one; `disks_tests.rs`, its test in containers.
+- `Fault::Power` and `PowerAll`; `Runtime::power_off`, `wipe`, `keep` and
+  `shell`; `Runtime::contained` in place of `partitions` and `clocks`, which
+  always agreed.
+
+### Design review, step 10 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran*: this step changes no production code (ADR-046's
+  amendment, which it led to, does), and the node starts as the same user
+  with the same words, from a first process that has given up every right for
+  good (`--bounding-set=-all`, `--no-new-privs`).
+- *Whether the cut really loses writes* is tested by itself, not taken from
+  the histories: a file synced is there after it and one written after it is
+  not, while a kill keeps both.
+- *A second mount of one image would ruin it.* The kernel unmounts a stopped
+  container's file system a moment after it stopped, so a start waits until
+  no loop device holds the image, and fails after ten seconds.
+- *A member that stopped by itself just before* ran no command to cut its
+  power, so its own status is noted, as for a kill (step 3). What the
+  command printed tells the two apart, as the container may end before the
+  command does.
+- *All at once*: a thread for each member runs its cut. One after another,
+  as a kill of all is, they would be some tenths of a second apart, in which
+  the members still up sync what the first one lost, and an outage does not
+  wait for that.
+- *No wait after a power cut*: a member that kept what it synced kept every
+  promise, so it is not faulty as a wiped one is, and the next fault may
+  strike at once. If that were wrong the histories would say so.
+
+### Checked (step 10)
+
+On 22 Dec 2026, on the machine of step 9.
+
+- **Step 9's gate.** Run 51007661318 passed on both hosts: Linux in 19 min
+  44 s, the containers' step 2 min 11 s of it (its run, seed 1,833,220,599,
+  made 8,138 operations on 1,273 Flows under 8 faults), and macOS in 18 min
+  51 s, once GitHub had a machine for it. Pushed to main as `808cbc21`.
+- **Tests first, the disks.** With `power_off` a plain kill the containers'
+  test failed: `of cut's files m1 holds ["cut", "cut-late"], not ["cut"]`.
+  With the real one it passes, each of six times, in 8 to 10 seconds (22
+  beside the processes' block).
+- **Tests first, the faults.** With the names alone, two tests failed: whom
+  a cut of all strikes (`left: [1] right: [0, 1, 2]`) and the containers'
+  list (`no Power in [Kill, …]`).
+- **The target's tests**: 48 passed and 8 ignored, in 36.8 s.
+- **The day's block, both kinds** (seeds 104,035 to 104,039, 120 seconds
+  each), two test processes at once: passed in full, on the final code.
+  Containers, 112,596 operations on 15,817 Flows and 144 faults, with 21
+  stops after a lost round and every wiped member reading again within
+  1.4 s; processes, 88,037 operations on 10,186 Flows and 184 faults, with
+  26 such stops and 1.9 s.
+- **The first container block** cut the members' power one after another and
+  ran the node without ADR-046's amendment; it passed too (120,119
+  operations).
+- **Clippy** (`-D warnings`, `wf-node` and `wf-consensus`, all targets), the
+  panic ratchet and the architecture tests pass.

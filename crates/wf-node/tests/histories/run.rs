@@ -91,14 +91,23 @@ fn mix(seed: u64, client: usize) -> u64 {
     seed ^ client.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// The run; its group stops when this returns.
+/// The run; its group stops when this returns. A run that failed leaves
+/// what its members stored under `root`.
 fn attempt(plan: &Plan, root: &Path) -> TestResult<String> {
     let lifetime = plan.faults_for.saturating_add(SPARE);
     let mut group = Group::start(root, &plan.kind, lifetime)?;
+    checked(plan, root, &mut group).map_err(|error| match group.keep() {
+        Ok(()) => error,
+        Err(lost) => format!("{error}\nthe members' data is lost: {lost}").into(),
+    })
+}
+
+/// The run's faults, its last reads and what the checker says of both.
+fn checked(plan: &Plan, root: &Path, group: &mut Group) -> TestResult<String> {
     group.await_leader(LEADER).ok_or("no member led")?;
     let shared = Shared::new(group.http_ports());
     let mut notes = Notes::default();
-    let injected = clients_and_faults(plan, &mut group, &shared, &mut notes);
+    let injected = clients_and_faults(plan, group, &shared, &mut notes);
     notes.stopped(shared.now(), group.heal()?);
     injected?;
     let led = group.await_leader(LEADER).is_some();
@@ -107,7 +116,7 @@ fn attempt(plan: &Plan, root: &Path) -> TestResult<String> {
     let ended = shared.now();
     let done = shared.done();
     let mut last = if led {
-        last_reads(&mut group, &mut notes, &shared, &done.flows)?
+        last_reads(group, &mut notes, &shared, &done.flows)?
     } else {
         Last {
             unanswered: vec![format!(

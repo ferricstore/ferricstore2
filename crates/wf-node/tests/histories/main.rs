@@ -2,9 +2,10 @@
 //! node binary, as child processes or in containers; clients that create,
 //! claim, extend, complete, fail, retry, move, cancel and read Flows over
 //! HTTP while members are killed, paused and wiped, and, in containers, cut
-//! off from their peers, in full or in part, and their wall clocks shifted,
-//! one member at a time or a majority together; and a checker that holds every operation's
-//! outcome to a small model of a Flow's leases, fences and endings.
+//! off from their peers, in full or in part, have their wall clocks shifted
+//! and lose their power with all they had not synced, one member at a time or
+//! a majority together; and a checker that holds every operation's outcome to
+//! a small model of a Flow's leases, fences and endings.
 //!
 //! A run's seed (`WF_HISTORY_SEED`, else the clock) picks its faults, the
 //! members they hit and its clients' choices. What the clients choose also
@@ -27,6 +28,8 @@ mod containers;
 mod containers_tests;
 mod cuts;
 mod cuts_tests;
+mod disks;
+mod disks_tests;
 mod draws;
 mod faults;
 mod faults_tests;
@@ -104,7 +107,7 @@ fn histories_hold_over_long_runs() -> TestResult {
 
 #[test]
 #[ignore = "needs Docker, for scripts/histories-containers.sh"]
-fn a_group_in_containers_cut_off_and_with_shifted_clocks_keeps_every_flow_s_leases_and_fences()
+fn a_group_in_containers_cut_off_shifted_and_without_power_keeps_every_flow_s_leases_and_fences()
 -> TestResult {
     runs(&Kind::Containers(containers::node_binary()?), 30)
 }

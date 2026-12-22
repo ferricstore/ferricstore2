@@ -1,27 +1,35 @@
 //! The faults of a run (ADR-045), every half second to two and a half, each on
 //! one member, on two together or on all three (step 5): a member killed
 //! (`SIGKILL`) and started again within two and a half seconds; paused
-//! (`SIGSTOP`) for up to five and resumed; wiped: killed, its data directory
-//! emptied, and started again within two and a half seconds; or, when members
-//! run in containers, cut off from its peers for up to five seconds while its
-//! clients still reach it, and joined again, or its wall clock shifted (step
-//! 4): set on the host's again, or ahead or behind by seconds, minutes or one
-//! to two hours, until its next shift or the end of the faults. A cut may also
-//! be partial (step 9, `cuts`): two members parted from each other while the
-//! third reaches both, a member deafened, which its peers hear but which hears
-//! neither, or one muted, which hears them but which neither hears. Two members
-//! are killed, paused or cut off together, one right after the other, never
-//! wiped, and all three are killed together and started again: a fault on one
-//! strikes the leader half the time, and one on two strikes the leader and
-//! another half the time, both followers the other half. A wiped member is faulty until it
-//! votes again, which it does once it caught up (ADR-019, ADR-042), so the next
-//! fault waits until it answers a read: two members that lost their data at
-//! once leave the group without a leader for good, by design. Between faults, a
-//! member that stopped by itself is started again, as its service manager would
-//! start it: a lost round stops a member with status 75, and any other stop
-//! fails the run. A member may stop just before a fault strikes it: a kill or a
-//! wipe then notes its stop as its own, and a pause passes over it, for the
-//! next check between faults to note.
+//! (`SIGSTOP`) for up to five and resumed; or wiped: killed, its data directory
+//! emptied, and started again within two and a half seconds.
+//!
+//! When members run in containers, one may also be cut off from its peers for
+//! up to five seconds while its clients still reach it, and joined again; have
+//! its wall clock shifted (step 4): set on the host's again, or ahead or behind
+//! by seconds, minutes or one to two hours, until its next shift or the end of
+//! the faults; or lose its power (step 10, `disks`): stopped as by a kill, but
+//! without what it had written and not synced, and started again as after one.
+//! A cut may also be partial (step 9, `cuts`): two members parted from each
+//! other while the third reaches both, a member deafened, which its peers hear
+//! but which hears neither, or one muted, which hears them but which neither
+//! hears.
+//!
+//! Two members are killed, paused or cut off together, one right after the
+//! other, never wiped, and all three are killed so, or lose their power all at
+//! once, and are started again: a fault on one strikes the leader half the
+//! time, and one on two strikes the leader and another half the time, both
+//! followers the other half. A wiped member is faulty until it votes again, which it does
+//! once it caught up (ADR-019, ADR-042), so the next fault waits until it
+//! answers a read: two members that lost their data at once leave the group
+//! without a leader for good, by design. A member that lost its power lost
+//! nothing it promised, so no fault waits for it.
+//!
+//! Between faults, a member that stopped by itself is started again, as its
+//! service manager would start it: a lost round stops a member with status 75,
+//! and any other stop fails the run. A member may stop just before a fault
+//! strikes it: a kill, a wipe or a power cut then notes its stop as its own,
+//! and a pause passes over it, for the next check between faults to note.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::process::ExitStatus;
@@ -70,15 +78,22 @@ pub(crate) enum Fault {
     CutTwo,
     /// Every member killed, one right after another, and started again.
     KillAll,
+    /// A member whose power is cut, which loses what it had not synced, and
+    /// started again.
+    Power,
+    /// Every member's power cut, all at once, and all started again.
+    PowerAll,
 }
 
 use Fault::{
-    Cut, CutTwo, Deafen, Kill, KillAll, KillTwo, Mute, Part, Pause, PauseTwo, Shift, Wipe,
+    Cut, CutTwo, Deafen, Kill, KillAll, KillTwo, Mute, Part, Pause, PauseTwo, Power, PowerAll,
+    Shift, Wipe,
 };
 
 /// Every fault, in the order a run's summary counts them.
-const ALL: [Fault; 12] = [
-    Kill, Pause, Wipe, Cut, Part, Deafen, Mute, Shift, KillTwo, PauseTwo, CutTwo, KillAll,
+const ALL: [Fault; 14] = [
+    Kill, Pause, Wipe, Cut, Part, Deafen, Mute, Shift, KillTwo, PauseTwo, CutTwo, KillAll, Power,
+    PowerAll,
 ];
 
 impl Fault {
@@ -97,12 +112,14 @@ impl Fault {
             PauseTwo => "two paused",
             CutTwo => "two cut off",
             KillAll => "all killed",
+            Power => "lost power",
+            PowerAll => "all lost power",
         }
     }
 
     /// Whether it strikes a majority: two members, or all three.
     pub(crate) const fn majority(self) -> bool {
-        matches!(self, KillTwo | PauseTwo | CutTwo | KillAll)
+        matches!(self, KillTwo | PauseTwo | CutTwo | KillAll | PowerAll)
     }
 
     /// Whether it strikes two members.
@@ -112,12 +129,13 @@ impl Fault {
 }
 
 /// The faults a group draws from, each as often as it is listed: members in
-/// containers can also be cut off, in full or in part, and their clocks shifted.
+/// containers can also be cut off, in full or in part, their clocks shifted
+/// and their power cut.
 pub(crate) fn table(contained: bool) -> &'static [Fault] {
     if contained {
         &[
             Kill, Kill, Pause, Pause, Wipe, Cut, Cut, Part, Part, Deafen, Mute, Shift, Shift,
-            KillTwo, PauseTwo, CutTwo, KillAll,
+            KillTwo, PauseTwo, CutTwo, KillAll, Power, Power, PowerAll, PowerAll,
         ]
     } else {
         &[Kill, Kill, Pause, Pause, Wipe, KillTwo, PauseTwo, KillAll]
@@ -128,9 +146,9 @@ pub(crate) fn table(contained: bool) -> &'static [Fault] {
 /// leads, else `other`; or, for a fault on two, all but one: the
 /// leader and another (`other`, or the next member when that is the
 /// leader) when `chase`, all but the leader otherwise, and all but `other`
-/// while none leads; or, for a kill of all, every member.
+/// while none leads; or, for a kill or a power cut of all, every member.
 pub(crate) fn struck(fault: Fault, leader: Option<usize>, chase: bool, other: usize) -> Vec<usize> {
-    if fault == KillAll {
+    if matches!(fault, KillAll | PowerAll) {
         return (0..MEMBERS).collect();
     }
     if !fault.pair() {
@@ -215,7 +233,7 @@ pub(crate) fn inject(
     notes: &mut Notes,
 ) -> TestResult {
     let mut draws = Draws::new(seed);
-    let faults = table(group.partitions() && group.clocks());
+    let faults = table(group.contained());
     while shared.now() < until {
         thread::sleep(draws.millis(500, 2_500));
         notes.stopped(shared.now(), group.restart_stopped()?);
@@ -274,8 +292,8 @@ fn who(members: &[usize], leader: Option<usize>) -> String {
 
 /// Strikes `members` with `fault` for up to `hold`, or shifts a clock to
 /// `offset` seconds from the host's. Members are struck one right after
-/// another, a kill once the member before stopped, and come back one right
-/// after another once the hold is over.
+/// another, a kill once the member before stopped, but lose their power all at
+/// once; they come back one right after another once the hold is over.
 fn strike(
     group: &mut Group,
     members: &[usize],
@@ -283,13 +301,11 @@ fn strike(
     (hold, offset): (Duration, i64),
 ) -> TestResult {
     match fault {
-        Kill | KillTwo | KillAll | Wipe => {
-            for &member in members {
-                if fault == Wipe {
-                    group.wipe(member)?;
-                } else {
-                    group.kill(member)?;
-                }
+        Kill | KillTwo | KillAll | Wipe | Power | PowerAll => {
+            match fault {
+                Power | PowerAll => group.power_off(members)?,
+                Wipe => members.iter().try_for_each(|&member| group.wipe(member))?,
+                _ => members.iter().try_for_each(|&member| group.kill(member))?,
             }
             thread::sleep(hold / 2);
             for &member in members {

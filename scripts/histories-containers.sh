@@ -2,22 +2,25 @@
 # Histories of real groups whose members run in containers (ADR-045, step
 # 2), where a fault can also cut a member off from its peers, or two together
 # (step 5), while their clients still reach them, cut two members off from
-# each other only or a member one way (step 9), or shift the wall clock its
-# node reads (step 4).
+# each other only or a member one way (step 9), shift the wall clock its
+# node reads (step 4), or cut its power, which loses what it had written and
+# not synced (step 10).
 # First tests that a cut holds both ways while clients still get through,
-# that a partial one drops what it names and no more (step 9),
-# that a fault on a member that stopped by itself just before notes its stop
-# (step 3), and that a shifted clock moves the leases its member gives; then
-# WF_HISTORY_RUNS runs (1 unless set), each with faults for
-# WF_HISTORY_SECONDS (30 unless set), from WF_HISTORY_SEED (the clock unless
-# set). The members' image, with libfaketime and nftables, is built on
-# first use.
+# that a partial one drops what it names and no more, that a fault on a
+# member that stopped by itself just before notes its stop (step 3), that a
+# shifted clock moves the leases its member gives, and that a power cut loses
+# what was not synced and no more; then WF_HISTORY_RUNS runs (1 unless set),
+# each with faults for WF_HISTORY_SECONDS (30 unless set), from
+# WF_HISTORY_SEED (the clock unless set). The members' image, with
+# libfaketime and nftables, is built on first use.
 #
-# It needs Docker. On Linux the containers run the node that cargo builds
+# It needs Docker, and loop devices and ext4 in its kernel for the members'
+# disks. On Linux the containers run the node that cargo builds
 # for the tests. Elsewhere this script first builds a Linux one into
 # target/linux/, in a container capped at 12 GB; WF_HISTORY_NODE_BIN names
 # another build instead. A failed run keeps its directory, which the
-# failure names, and WF_HISTORY_KEEP keeps every run's. Arguments go to the
+# failure names, with each member's disk in m<id>/disk.tar.gz;
+# WF_HISTORY_KEEP keeps every run's, without the disks. Arguments go to the
 # test binary.
 set -euo pipefail
 

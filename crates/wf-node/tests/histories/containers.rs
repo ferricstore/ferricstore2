@@ -12,8 +12,8 @@
 //! that network and its container drops some of the traffic (`cuts`).
 //!
 //! A container runs the host's node binary, read-only, in an Ubuntu 24.04
-//! image (`image`), as the host's user, with its data directory
-//! mounted from the host and a gigabyte of memory, swap included. The test
+//! image (`image`), as the host's user, with its data directory on a disk of
+//! its own (`disks`) and a gigabyte of memory, swap included. The test
 //! attaches to it with `docker start --attach --interactive`: that client
 //! ends when the container does, with its exit status, and the node stops
 //! once the client's standard input closes, as it does when the test
@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use crate::TestResult;
 use crate::clocks;
 use crate::cuts::{self, Dropped};
+use crate::disks;
 use crate::group::{Member, Runtime};
 use crate::image;
 
@@ -122,6 +123,7 @@ impl Containers {
         let user = format!("{}:{}", id("-u")?, id("-g")?);
         for (member, address) in members.iter().zip(containers.addresses.clone()) {
             clocks::prepare(member)?;
+            disks::replace(member)?;
             let name = format!("{tag}-m{}", member.id);
             containers.names.push(name.clone());
             create(&Spec {
@@ -219,14 +221,34 @@ impl Runtime for Containers {
         // A container that stopped by itself has nothing left to kill: its
         // status is its node's own.
         let killed = docker(&["kill", self.name(member)?]).is_ok();
-        let deadline = Instant::now().checked_add(STOP).ok_or("no deadline")?;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
-                return Ok((!killed).then_some(status));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Err(format!("m{} did not stop within {STOP:?} of its kill", member.id).into())
+        let status = ended(member, child)?;
+        Ok((!killed).then_some(status))
+    }
+
+    fn power_off(&self, member: &Member, child: &mut Child) -> TestResult<Option<ExitStatus>> {
+        let root = ["exec", "--privileged", "--user", "0", self.name(member)?];
+        let cut = Command::new("docker")
+            .args(root)
+            .args(["perl", "-e", disks::CUT])
+            .stdin(Stdio::null())
+            .output()?;
+        // The container may stop before the command in it ends, so what it
+        // printed counts, not its status. A container that stopped by
+        // itself ran no command: its status is its node's own.
+        let off = String::from_utf8_lossy(&cut.stdout).trim() == disks::OFF;
+        let status = ended(member, child).map_err(|error| {
+            let why = String::from_utf8_lossy(&cut.stderr);
+            format!("{error} (power cut: {})", why.trim())
+        })?;
+        Ok((!off).then_some(status))
+    }
+
+    fn wipe(&self, member: &Member) -> TestResult {
+        disks::replace(member)
+    }
+
+    fn keep(&self, member: &Member) -> TestResult {
+        disks::keep(member, self.name(member)?)
     }
 
     fn pause(&self, member: &Member, _child: &Child) -> TestResult {
@@ -269,16 +291,16 @@ impl Runtime for Containers {
         self.filter(member, cuts::NONE)
     }
 
-    fn partitions(&self) -> bool {
-        true
-    }
-
     fn shift(&self, member: &Member, offset: i64) -> TestResult {
         clocks::set(member, offset)
     }
 
-    fn clocks(&self) -> bool {
+    fn contained(&self) -> bool {
         true
+    }
+
+    fn shell(&self, member: &Member, script: &str) -> TestResult<String> {
+        docker(&["exec", self.name(member)?, "bash", "-c", script])
     }
 
     fn reaches(&self, from: &Member, to: &Member) -> TestResult<bool> {
@@ -314,6 +336,18 @@ impl Runtime for Containers {
     }
 }
 
+/// Waits until `child` ended, as its container stops: its status.
+fn ended(member: &Member, child: &mut Child) -> TestResult<ExitStatus> {
+    let deadline = Instant::now().checked_add(STOP).ok_or("no deadline")?;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err(format!("m{} did not stop within {STOP:?} of its kill", member.id).into())
+}
+
 impl Drop for Containers {
     fn drop(&mut self) {
         if !self.names.is_empty() {
@@ -330,7 +364,7 @@ struct Spec<'s> {
     name: &'s str,
     member: &'s Member,
     binary: &'s Path,
-    /// `uid:gid`, so the files the node writes are the host user's.
+    /// `uid:gid`, the host user's, whom the node runs as.
     user: &'s str,
     label: &'s str,
     clients: &'s str,
@@ -355,11 +389,10 @@ fn create(spec: &Spec<'_>) -> TestResult {
         MEMORY,
         "--memory-swap",
         MEMORY,
-        "--user",
-        spec.user,
     ]
     .map(String::from)
     .to_vec();
+    args.extend(disks::options(member));
     let settings = [
         "FERRICSTORE_HTTP_ENABLED=true".to_owned(),
         "FERRICSTORE_HTTP_BIND=0.0.0.0".to_owned(),
@@ -378,13 +411,12 @@ fn create(spec: &Spec<'_>) -> TestResult {
             spec.binary.display()
         ),
         "--mount".to_owned(),
-        format!("type=bind,source={},target=/data", member.dir.display()),
-        "--mount".to_owned(),
         clocks::mount(member),
         image::name(),
     ]);
     let lifetime = format!("{}s", spec.lifetime.as_secs());
     let (native, peer, id) = (NATIVE.to_string(), PEER.to_string(), member.id.to_string());
+    args.extend(disks::boot(spec.user));
     args.extend(["timeout", "--kill-after", "10s", &lifetime].map(String::from));
     args.extend(clocks::preload());
     args.extend(

@@ -55,7 +55,17 @@ fn two_members_parted_are_the_leader_and_another_or_both_followers_and_leave_a_m
 }
 
 #[test]
-fn a_group_of_processes_is_never_cut_off_or_shifted_and_both_kinds_strike_majorities() {
+fn a_power_cut_strikes_one_member_as_a_kill_does_or_all_three() {
+    assert_eq!(struck(Fault::Power, Some(1), true, 2), [1]);
+    assert_eq!(struck(Fault::Power, Some(1), false, 2), [2]);
+    assert!(!Fault::Power.majority());
+    assert_eq!(struck(Fault::PowerAll, Some(1), true, 2), [0, 1, 2]);
+    assert_eq!(struck(Fault::PowerAll, None, false, 0), [0, 1, 2]);
+    assert!(Fault::PowerAll.majority());
+}
+
+#[test]
+fn a_group_of_processes_is_only_killed_paused_or_wiped_and_both_kinds_strike_majorities() {
     let processes = table(false);
     for fault in processes {
         assert!(
@@ -67,6 +77,8 @@ fn a_group_of_processes_is_never_cut_off_or_shifted_and_both_kinds_strike_majori
                     | Fault::Mute
                     | Fault::Shift
                     | Fault::CutTwo
+                    | Fault::Power
+                    | Fault::PowerAll
             ),
             "{processes:?}"
         );
@@ -95,6 +107,8 @@ fn a_group_of_processes_is_never_cut_off_or_shifted_and_both_kinds_strike_majori
         Fault::PauseTwo,
         Fault::CutTwo,
         Fault::KillAll,
+        Fault::Power,
+        Fault::PowerAll,
     ] {
         assert!(
             containers.contains(&fault),
