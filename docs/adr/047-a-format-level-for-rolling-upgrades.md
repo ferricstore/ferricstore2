@@ -227,3 +227,16 @@ written after the code they check: they are evidence, not test-driven.
   broken, no member stopped but the refused ones, and every member read every
   Flow alike at the end. The second refusal was added after the first seed.
 - `scripts/histories-containers.sh` runs it, so CI does on Linux (x64).
+
+### The whole
+
+On 22 Dec 2026, at `af44f05d`.
+
+- macOS (Apple M4 Max): 3,835 workspace tests passed, 31 skipped; the
+  simulation, benches, doc tests, Clippy and the architecture checks pass, and
+  so does `scripts/histories-containers.sh` in full.
+- CI, `scripts/check.sh` on Ubuntu 24.04 (x64) and macOS 15 (arm64), and the
+  container histories on Ubuntu: passed (run 51095326639).
+- The replica tests under load, four copies of four rounds beside the same of
+  `e0d9d8e8`: 3 failures against 2, every one a wait that ran out on the
+  loaded machine.
