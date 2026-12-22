@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Histories of real groups whose members run in containers (ADR-045, step
 # 2), where a fault can also cut a member off from its peers, or two together
-# (step 5), while their clients still reach them, or shift the wall clock
-# its node reads (step 4).
+# (step 5), while their clients still reach them, cut two members off from
+# each other only or a member one way (step 9), or shift the wall clock its
+# node reads (step 4).
 # First tests that a cut holds both ways while clients still get through,
+# that a partial one drops what it names and no more (step 9),
 # that a fault on a member that stopped by itself just before notes its stop
 # (step 3), and that a shifted clock moves the leases its member gives; then
 # WF_HISTORY_RUNS runs (1 unless set), each with faults for
 # WF_HISTORY_SECONDS (30 unless set), from WF_HISTORY_SEED (the clock unless
-# set). The members' image, with libfaketime, is built on first use.
+# set). The members' image, with libfaketime and nftables, is built on
+# first use.
 #
 # It needs Docker. On Linux the containers run the node that cargo builds
 # for the tests. Elsewhere this script first builds a Linux one into

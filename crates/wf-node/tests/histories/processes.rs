@@ -11,6 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::TestResult;
+use crate::cuts::Dropped;
 use crate::group::{Member, Runtime, port};
 
 /// The members' native and peer ports.
@@ -105,6 +106,14 @@ impl Runtime for Processes {
         Ok(())
     }
 
+    fn drop_traffic(&self, member: &Member, _dropped: &Dropped) -> TestResult {
+        self.isolate(member)
+    }
+
+    fn pass_traffic(&self, _member: &Member) -> TestResult {
+        Ok(())
+    }
+
     fn partitions(&self) -> bool {
         false
     }
@@ -125,6 +134,10 @@ impl Runtime for Processes {
         let (_, peer) = self.ports(to)?;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, peer));
         Ok(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
+    }
+
+    fn hears(&self, member: &Member, peer: &Member) -> TestResult<bool> {
+        self.reaches(peer, member)
     }
 }
 

@@ -8,10 +8,11 @@
 //! then its clients' network's gateway, and Docker drops traffic between
 //! networks, so neither side reaches the other. Their connections hang, as
 //! they do when a network drops packets, instead of being refused. Joining
-//! it again gives it its address back.
+//! it again gives it its address back. For a partial cut a member stays on
+//! that network and its container drops some of the traffic (`cuts`).
 //!
 //! A container runs the host's node binary, read-only, in an Ubuntu 24.04
-//! image pinned by digest, as the host's user, with its data directory
+//! image (`image`), as the host's user, with its data directory
 //! mounted from the host and a gigabyte of memory, swap included. The test
 //! attaches to it with `docker start --attach --interactive`: that client
 //! ends when the container does, with its exit status, and the node stops
@@ -21,7 +22,6 @@
 //! a node stops by itself at the latest `lifetime` after it started.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,12 +30,9 @@ use std::time::{Duration, Instant};
 
 use crate::TestResult;
 use crate::clocks;
+use crate::cuts::{self, Dropped};
 use crate::group::{Member, Runtime};
-
-/// The image members run in: Ubuntu 24.04, whose C library is the one CI's
-/// Linux host builds the node against.
-const IMAGE: &str =
-    "ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18";
+use crate::image;
 
 /// The label on every container and network these tests make; its value
 /// is the id of the test process that made it.
@@ -52,6 +49,9 @@ const PEER: u16 = 7388;
 
 /// The node's HTTP port inside its container.
 const HTTP: u16 = 8080;
+
+/// A port nothing listens on: the discard service's.
+const CLOSED: u16 = 9;
 
 /// How long a container has to start, and a killed one to stop.
 const STOP: Duration = Duration::from_secs(30);
@@ -96,8 +96,7 @@ impl Containers {
     pub(crate) fn new(members: &[Member], binary: &Path, lifetime: Duration) -> TestResult<Self> {
         docker(&["version", "--format", "{{.Server.Version}}"])
             .map_err(|error| format!("these runs need Docker: {error}"))?;
-        pull()?;
-        built()?;
+        image::ready()?;
         sweep()?;
         let pid = std::process::id();
         let tag = format!("wfh-{pid}-{}", MADE.fetch_add(1, Ordering::Relaxed));
@@ -153,6 +152,27 @@ impl Containers {
 
     fn address(&self, member: &Member) -> TestResult<&str> {
         by_member(&self.addresses, member)
+    }
+
+    /// Gives `member`'s packet filter `rules`, as its container's root with
+    /// every capability, which only this command has.
+    fn filter(&self, member: &Member, rules: &str) -> TestResult {
+        let name = self.name(member)?;
+        let root = ["exec", "--privileged", "--user", "0", name];
+        docker(&[&root[..], &["nft", rules]].concat()).map(drop)
+    }
+
+    /// How many datagrams came to `member` for a port nothing listens on.
+    fn strays(&self, member: &Member) -> TestResult<u64> {
+        let counts = docker(&["exec", self.name(member)?, "cat", "/proc/net/snmp"])?;
+        // Two lines name the counts and give them, `NoPorts` second.
+        counts
+            .lines()
+            .filter_map(|line| line.strip_prefix("Udp: "))
+            .nth(1)
+            .and_then(|counts| counts.split(' ').nth(1))
+            .and_then(|count| count.parse().ok())
+            .ok_or_else(|| format!("m{} counts no datagrams: {counts}", member.id).into())
     }
 }
 
@@ -234,6 +254,21 @@ impl Runtime for Containers {
         .map(drop)
     }
 
+    fn drop_traffic(&self, member: &Member, dropped: &Dropped) -> TestResult {
+        let addresses = |peers: &[usize]| -> Vec<&str> {
+            peers
+                .iter()
+                .filter_map(|&peer| self.addresses.get(peer).map(String::as_str))
+                .collect()
+        };
+        let rules = cuts::rules(&addresses(&dropped.from), &addresses(&dropped.to));
+        self.filter(member, &rules)
+    }
+
+    fn pass_traffic(&self, member: &Member) -> TestResult {
+        self.filter(member, cuts::NONE)
+    }
+
     fn partitions(&self) -> bool {
         true
     }
@@ -262,6 +297,20 @@ impl Runtime for Containers {
             Some(1 | 124) => Ok(false),
             _ => Err(format!("probe from m{} to m{}: {status}", from.id, to.id).into()),
         }
+    }
+
+    /// Sends `member` datagrams from `peer`, to a port nothing listens on:
+    /// its kernel counts those that come in.
+    fn hears(&self, member: &Member, peer: &Member) -> TestResult<bool> {
+        let before = self.strays(member)?;
+        let send = format!(
+            "for _ in 1 2 3; do echo > /dev/udp/{}/{CLOSED}; done",
+            self.address(member)?
+        );
+        // A port nothing listens on answers so, which fails the next send.
+        let _sent = docker(&["exec", self.name(peer)?, "bash", "-c", &send]);
+        thread::sleep(Duration::from_millis(200));
+        Ok(self.strays(member)? > before)
     }
 }
 
@@ -332,7 +381,7 @@ fn create(spec: &Spec<'_>) -> TestResult {
         format!("type=bind,source={},target=/data", member.dir.display()),
         "--mount".to_owned(),
         clocks::mount(member),
-        clocks::image(IMAGE),
+        image::name(),
     ]);
     let lifetime = format!("{}s", spec.lifetime.as_secs());
     let (native, peer, id) = (NATIVE.to_string(), PEER.to_string(), member.id.to_string());
@@ -395,41 +444,6 @@ fn peers_network(name: &str, label: &str, pid: u32) -> TestResult<String> {
     Err(format!("no subnet for {name}: {why}").into())
 }
 
-/// Pulls the image unless Docker has it, three tries at most.
-fn pull() -> TestResult {
-    if docker(&["image", "inspect", "--format", "{{.Id}}", IMAGE]).is_ok() {
-        return Ok(());
-    }
-    let mut why = String::new();
-    for _try in 0..3 {
-        match docker(&["pull", "--quiet", IMAGE]) {
-            Ok(_) => return Ok(()),
-            Err(error) => why = error.to_string(),
-        }
-        thread::sleep(Duration::from_secs(5));
-    }
-    Err(format!("could not pull {IMAGE}: {why}").into())
-}
-
-/// Builds the clock image from the members' image unless Docker has it,
-/// three tries at most: `apt-get` may find the archive busy.
-fn built() -> TestResult {
-    let image = clocks::image(IMAGE);
-    if docker(&["image", "inspect", "--format", "{{.Id}}", &image]).is_ok() {
-        return Ok(());
-    }
-    let recipe = clocks::recipe(IMAGE);
-    let mut why = String::new();
-    for _try in 0..3 {
-        match fed(&["build", "--quiet", "--tag", &image, "-"], &recipe) {
-            Ok(_) => return Ok(()),
-            Err(error) => why = error.to_string(),
-        }
-        thread::sleep(Duration::from_secs(5));
-    }
-    Err(format!("could not build {image}: {why}").into())
-}
-
 /// Removes the containers and networks of test processes that no longer
 /// run.
 fn sweep() -> TestResult {
@@ -487,36 +501,8 @@ fn id(which: &str) -> TestResult<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Runs `docker` with `args`, `input` on its standard input: what it
-/// printed, or why it failed.
-fn fed(args: &[&str], input: &str) -> TestResult<String> {
-    let mut child = Command::new("docker")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Dropped once written, which ends the input.
-    child
-        .stdin
-        .take()
-        .ok_or("no input")?
-        .write_all(input.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-    }
-    Err(format!(
-        "docker {}: {}: {}",
-        args.join(" "),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
-    .into())
-}
-
 /// Runs `docker` with `args`: what it printed, or why it failed.
-fn docker<T: AsRef<str>>(args: &[T]) -> TestResult<String> {
+pub(crate) fn docker<T: AsRef<str>>(args: &[T]) -> TestResult<String> {
     let output = Command::new("docker")
         .args(args.iter().map(AsRef::as_ref))
         .stdin(Stdio::null())

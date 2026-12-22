@@ -1,8 +1,8 @@
 //! A group's three members (ADR-045), each with its data directory, its log
 //! and the loopback port its clients reach its HTTP API on, run by a
 //! runtime: as child processes of the test, or in containers whose network
-//! to their peers a fault can cut. Members are killed, paused, resumed,
-//! wiped, cut off and joined again as the faults ask, and started again, as
+//! to their peers a fault can cut, in full or in part. Members are killed,
+//! paused, resumed, wiped, cut off and joined again as the faults ask, and started again, as
 //! a service manager starts one, when one stopped by itself. In containers,
 //! a member's wall clock can be shifted too.
 
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::TestResult;
 use crate::client;
 use crate::containers::Containers;
+use crate::cuts::Dropped;
 use crate::processes::Processes;
 
 /// The members of a group.
@@ -43,6 +44,8 @@ pub(crate) struct Member {
     stopped: Option<ExitStatus>,
     paused: bool,
     isolated: bool,
+    /// Whether it drops traffic for a partial cut.
+    dropping: bool,
 }
 
 /// How a group's members run.
@@ -69,7 +72,13 @@ pub(crate) trait Runtime {
     /// Joins a cut-off `member` to its peers again.
     fn rejoin(&self, member: &Member) -> TestResult;
 
-    /// Whether `isolate` can cut a member off.
+    /// Has `member` drop what `dropped` names, without a word to either end.
+    fn drop_traffic(&self, member: &Member, dropped: &Dropped) -> TestResult;
+
+    /// Has `member` drop nothing again.
+    fn pass_traffic(&self, member: &Member) -> TestResult;
+
+    /// Whether `isolate` and `drop_traffic` can cut a member off.
     fn partitions(&self) -> bool;
 
     /// Sets `member`'s wall clock, as its node reads it, `offset` seconds
@@ -81,6 +90,10 @@ pub(crate) trait Runtime {
 
     /// Whether `from` opens a connection to `to`'s peer port.
     fn reaches(&self, from: &Member, to: &Member) -> TestResult<bool>;
+
+    /// Whether `member` gets what `peer` sends it, which one way is enough
+    /// for.
+    fn hears(&self, member: &Member, peer: &Member) -> TestResult<bool>;
 }
 
 /// Where a group's members run.
@@ -125,6 +138,7 @@ impl Group {
                 stopped: None,
                 paused: false,
                 isolated: false,
+                dropping: false,
             });
         }
         let runtime: Box<dyn Runtime> = match kind {
@@ -171,6 +185,7 @@ impl Group {
             }
         }
         member.paused = false;
+        member.dropping = false;
         Ok(())
     }
 
@@ -240,6 +255,36 @@ impl Group {
         Ok(())
     }
 
+    /// Has the member `dropped` names drop what it names, for a partial cut.
+    pub(crate) fn drop_traffic(&mut self, dropped: &Dropped) -> TestResult {
+        let (runtime, member) = self.parts(dropped.at)?;
+        match runtime.drop_traffic(member, dropped) {
+            Ok(()) => member.dropping = true,
+            // As for a pause: a node that stopped by itself just before.
+            Err(error) => {
+                if !ended(member.child.as_mut())? {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Has the member drop nothing again.
+    pub(crate) fn pass_traffic(&mut self, index: usize) -> TestResult {
+        let (runtime, member) = self.parts(index)?;
+        if member.dropping {
+            // A node that stopped by itself took its rules with it.
+            if let Err(error) = runtime.pass_traffic(member)
+                && !ended(member.child.as_mut())?
+            {
+                return Err(error);
+            }
+            member.dropping = false;
+        }
+        Ok(())
+    }
+
     /// Sets the member's wall clock `offset` seconds from the host's.
     pub(crate) fn shift(&mut self, index: usize, offset: i64) -> TestResult {
         let (runtime, member) = self.parts(index)?;
@@ -257,6 +302,7 @@ impl Group {
         if exited.is_some() {
             member.child = None;
             member.paused = false;
+            member.dropping = false;
         }
         Ok(exited)
     }
@@ -309,6 +355,7 @@ impl Group {
     pub(crate) fn heal(&mut self) -> TestResult<Vec<(usize, ExitStatus)>> {
         for index in 0..MEMBERS {
             self.rejoin(index)?;
+            self.pass_traffic(index)?;
             self.resume(index)?;
             if self.clocks() {
                 self.shift(index, 0)?;
@@ -350,6 +397,14 @@ impl Group {
         match (self.members.get(from), self.members.get(to)) {
             (Some(source), Some(target)) => self.runtime.reaches(source, target),
             _ => Err(format!("no members {from} and {to}").into()),
+        }
+    }
+
+    /// Whether member `index` gets what member `peer` sends it.
+    pub(crate) fn hears(&self, index: usize, peer: usize) -> TestResult<bool> {
+        match (self.members.get(index), self.members.get(peer)) {
+            (Some(member), Some(peer)) => self.runtime.hears(member, peer),
+            _ => Err(format!("no members {index} and {peer}").into()),
         }
     }
 }

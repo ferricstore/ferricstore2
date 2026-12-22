@@ -11,13 +11,15 @@
 //! waits for a claim, cancels it at the fence it read, with no lease. A
 //! worker sends to one member until an answer is not done, then to the
 //! next: followers refuse writes (`reroute`), and a member may be down. Two
-//! readers read a Flow, a recent one half the time, on any member.
+//! readers read a Flow, a recent one half the time, on any member. Each
+//! client waits for an answer for a time of its own, half a second to five.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::client::{To, WAIT};
 use crate::commands::{self, Answer};
 use crate::draws::Draws;
 use crate::group::MEMBERS;
@@ -28,6 +30,19 @@ pub(crate) const WORKERS: usize = 4;
 
 /// The readers of a run, the clients after the workers.
 pub(crate) const READERS: usize = 2;
+
+/// How long each client waits for an answer, workers first. A member that
+/// led and is cut off or paused answers nothing for up to five seconds:
+/// some clients leave it for the one that leads next, which then takes
+/// writes and reads while the first still holds the others' (step 9).
+const PATIENCE: [Duration; WORKERS + READERS] = [
+    WAIT,
+    Duration::from_secs(2),
+    Duration::from_secs(1),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_millis(500),
+];
 
 /// The partitions Flows are created in.
 const PARTITIONS: u64 = 4;
@@ -113,12 +128,15 @@ impl Shared {
         &self,
         client: usize,
         member: usize,
-        command: impl FnOnce(u16) -> Answer<T>,
+        command: impl FnOnce(To) -> Answer<T>,
         act: impl FnOnce(Outcome<T>) -> Act,
     ) -> Outcome<T> {
-        let port = self.ports.get(member).copied().unwrap_or_default();
+        let to = To {
+            port: self.ports.get(member).copied().unwrap_or_default(),
+            wait: PATIENCE.get(client).copied().unwrap_or(WAIT),
+        };
         let start = self.now();
-        let Answer { outcome, strange } = command(port);
+        let Answer { outcome, strange } = command(to);
         let span = Span {
             start,
             end: self.now(),
@@ -174,7 +192,7 @@ pub(crate) fn read(shared: &Shared, client: usize, seed: u64) {
             shared.record(
                 client,
                 member,
-                |port| commands::read(port, &flow),
+                |to| commands::read(to, &flow),
                 |outcome| Act::Read {
                     flow: flow.clone(),
                     member,
@@ -230,7 +248,7 @@ impl Worker<'_> {
         let outcome = self.shared.record(
             self.client,
             self.member,
-            |port| commands::create(port, &flow),
+            |to| commands::create(to, &flow),
             |outcome| Act::Create {
                 flow: flow.clone(),
                 outcome,
@@ -252,7 +270,7 @@ impl Worker<'_> {
         let outcome = self.shared.record(
             self.client,
             self.member,
-            |port| commands::claim(port, &self.name, partitions),
+            |to| commands::claim(to, &self.name, partitions),
             |outcome| Act::Claim {
                 partitions: partitions.to_vec(),
                 outcome,
@@ -305,7 +323,7 @@ impl Worker<'_> {
 
     /// Sends `change` under the lease.
     fn act(&mut self, change: Change, lease: &Lease, tries: usize) {
-        let command = |port| commands::change(port, change, lease);
+        let command = |to| commands::change(to, change, lease);
         self.change(change, &lease.flow, lease.fence, tries, command);
     }
 
@@ -326,7 +344,7 @@ impl Worker<'_> {
         let read = self.shared.record(
             self.client,
             member,
-            |port| commands::read(port, &flow),
+            |to| commands::read(to, &flow),
             |outcome| Act::Read {
                 flow: flow.clone(),
                 member,
@@ -340,7 +358,7 @@ impl Worker<'_> {
             ..
         }) = read
         {
-            let command = |port| commands::cancel(port, &flow, fence, None);
+            let command = |to| commands::cancel(to, &flow, fence, None);
             self.change(Change::Cancel, &flow, fence, TRIES, command);
         }
     }
@@ -353,7 +371,7 @@ impl Worker<'_> {
         flow: &str,
         fence: u64,
         tries: usize,
-        command: impl Fn(u16) -> Answer<()>,
+        command: impl Fn(To) -> Answer<()>,
     ) {
         for _ in 0..tries {
             let outcome = self

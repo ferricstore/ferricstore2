@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use crate::history::Outcome;
 
-/// How long a client waits for an answer before its outcome is unknown.
+/// How long a client waits for an answer, unless it says otherwise, before
+/// its outcome is unknown.
 pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
 /// How long a client waits to connect; nothing is sent until it has.
@@ -27,10 +28,25 @@ const UNAVAILABLE: &str = "ERR flow store unavailable";
 /// node's response limit.
 const TOO_LARGE: &str = "ERR reply exceeds the response limit";
 
-/// Sends `command` to the member whose HTTP port is `port`.
-pub(crate) fn send(port: u16, command: &[String]) -> Outcome<Value> {
+/// Where a client sends a command: the member with this HTTP port, whose
+/// answer it waits for this long.
+#[derive(Clone, Copy)]
+pub(crate) struct To {
+    pub(crate) port: u16,
+    pub(crate) wait: Duration,
+}
+
+impl From<u16> for To {
+    fn from(port: u16) -> Self {
+        Self { port, wait: WAIT }
+    }
+}
+
+/// Sends `command` to a member.
+pub(crate) fn send(to: impl Into<To>, command: &[String]) -> Outcome<Value> {
+    let To { port, wait } = to.into();
     let body = serde_json::json!({ "commands": [command] }).to_string();
-    match exchange(port, "POST /v1/commands", &body, WAIT) {
+    match exchange(port, "POST /v1/commands", &body, wait) {
         Exchange::NotSent(why) => Outcome::Refused(why),
         Exchange::Lost(why) => Outcome::Unknown(why),
         Exchange::Answered(status, answer) => first(status, &answer),

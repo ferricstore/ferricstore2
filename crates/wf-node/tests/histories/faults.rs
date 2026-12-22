@@ -6,11 +6,14 @@
 //! run in containers, cut off from its peers for up to five seconds while its
 //! clients still reach it, and joined again, or its wall clock shifted (step
 //! 4): set on the host's again, or ahead or behind by seconds, minutes or one
-//! to two hours, until its next shift or the end of the faults. Two members are
-//! killed, paused or cut off together, one right after the other, never wiped,
-//! and all three are killed together and started again: a fault on one strikes
-//! the leader half the time, and one on two strikes the leader and another half
-//! the time, both followers the other half. A wiped member is faulty until it
+//! to two hours, until its next shift or the end of the faults. A cut may also
+//! be partial (step 9, `cuts`): two members parted from each other while the
+//! third reaches both, a member deafened, which its peers hear but which hears
+//! neither, or one muted, which hears them but which neither hears. Two members
+//! are killed, paused or cut off together, one right after the other, never
+//! wiped, and all three are killed together and started again: a fault on one
+//! strikes the leader half the time, and one on two strikes the leader and
+//! another half the time, both followers the other half. A wiped member is faulty until it
 //! votes again, which it does once it caught up (ADR-019, ADR-042), so the next
 //! fault waits until it answers a read: two members that lost their data at
 //! once leave the group without a leader for good, by design. Between faults, a
@@ -28,6 +31,7 @@ use std::time::{Duration, Instant};
 use crate::TestResult;
 use crate::clocks;
 use crate::commands;
+use crate::cuts;
 use crate::draws::Draws;
 use crate::group::{Group, MEMBERS, POISONED};
 use crate::workload::Shared;
@@ -49,6 +53,13 @@ pub(crate) enum Fault {
     Wipe,
     /// A member cut off from its peers and joined again.
     Cut,
+    /// Two members that do not reach each other while the third reaches
+    /// both, and do again.
+    Part,
+    /// A member that hears neither peer while both hear it, and does again.
+    Deafen,
+    /// A member that neither peer hears while it hears both, and do again.
+    Mute,
     /// A member's wall clock shifted.
     Shift,
     /// Two members killed, one right after the other, and started again.
@@ -61,11 +72,13 @@ pub(crate) enum Fault {
     KillAll,
 }
 
-use Fault::{Cut, CutTwo, Kill, KillAll, KillTwo, Pause, PauseTwo, Shift, Wipe};
+use Fault::{
+    Cut, CutTwo, Deafen, Kill, KillAll, KillTwo, Mute, Part, Pause, PauseTwo, Shift, Wipe,
+};
 
 /// Every fault, in the order a run's summary counts them.
-const ALL: [Fault; 9] = [
-    Kill, Pause, Wipe, Cut, Shift, KillTwo, PauseTwo, CutTwo, KillAll,
+const ALL: [Fault; 12] = [
+    Kill, Pause, Wipe, Cut, Part, Deafen, Mute, Shift, KillTwo, PauseTwo, CutTwo, KillAll,
 ];
 
 impl Fault {
@@ -76,6 +89,9 @@ impl Fault {
             Pause => "paused",
             Wipe => "wiped",
             Cut => "cut off",
+            Part => "two parted",
+            Deafen => "deafened",
+            Mute => "muted",
             Shift => "clock shifted",
             KillTwo => "two killed",
             PauseTwo => "two paused",
@@ -88,15 +104,20 @@ impl Fault {
     pub(crate) const fn majority(self) -> bool {
         matches!(self, KillTwo | PauseTwo | CutTwo | KillAll)
     }
+
+    /// Whether it strikes two members.
+    const fn pair(self) -> bool {
+        matches!(self, KillTwo | PauseTwo | CutTwo | Part)
+    }
 }
 
 /// The faults a group draws from, each as often as it is listed: members in
-/// containers can also be cut off and their clocks shifted.
+/// containers can also be cut off, in full or in part, and their clocks shifted.
 pub(crate) fn table(contained: bool) -> &'static [Fault] {
     if contained {
         &[
-            Kill, Kill, Pause, Pause, Wipe, Cut, Cut, Cut, Shift, Shift, KillTwo, PauseTwo, CutTwo,
-            KillAll,
+            Kill, Kill, Pause, Pause, Wipe, Cut, Cut, Part, Part, Deafen, Mute, Shift, Shift,
+            KillTwo, PauseTwo, CutTwo, KillAll,
         ]
     } else {
         &[Kill, Kill, Pause, Pause, Wipe, KillTwo, PauseTwo, KillAll]
@@ -104,20 +125,20 @@ pub(crate) fn table(contained: bool) -> &'static [Fault] {
 }
 
 /// The members `fault` strikes, by index: the leader when `chase` and one
-/// leads, else `other`; or, for a fault on a majority, all but one: the
+/// leads, else `other`; or, for a fault on two, all but one: the
 /// leader and another (`other`, or the next member when that is the
 /// leader) when `chase`, all but the leader otherwise, and all but `other`
 /// while none leads; or, for a kill of all, every member.
 pub(crate) fn struck(fault: Fault, leader: Option<usize>, chase: bool, other: usize) -> Vec<usize> {
-    if !fault.majority() {
+    if fault == KillAll {
+        return (0..MEMBERS).collect();
+    }
+    if !fault.pair() {
         return vec![if chase {
             leader.unwrap_or(other)
         } else {
             other
         }];
-    }
-    if fault == KillAll {
-        return (0..MEMBERS).collect();
     }
     let spared = match leader {
         Some(leader) if chase => {
@@ -291,6 +312,13 @@ fn strike(
             thread::sleep(hold);
             for &member in members {
                 group.rejoin(member)?;
+            }
+        }
+        Part | Deafen | Mute => {
+            if let Some(dropped) = cuts::dropped(fault, members) {
+                group.drop_traffic(&dropped)?;
+                thread::sleep(hold);
+                group.pass_traffic(dropped.at)?;
             }
         }
         Shift => {

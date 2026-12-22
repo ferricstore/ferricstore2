@@ -8,8 +8,7 @@
 //! reads half of one; the file outlives the node, so a member started again
 //! keeps its clock.
 //!
-//! The members run in an image made from theirs with Ubuntu's libfaketime
-//! package, at a pinned version, built once on each machine.
+//! The members' image has libfaketime (`image`).
 
 use std::fs;
 use std::path::PathBuf;
@@ -22,11 +21,8 @@ use crate::group::Member;
 /// seven days a finished Flow is kept for.
 pub(crate) const MOST: u64 = 7_200;
 
-/// The version of Ubuntu 24.04's libfaketime package the image installs.
-const VERSION: &str = "0.9.10-2.1";
-
 /// libfaketime, where the image links it for the nodes to preload.
-const LIBRARY: &str = "/usr/local/lib/libfaketime.so.1";
+pub(crate) const LIBRARY: &str = "/usr/local/lib/libfaketime.so.1";
 
 /// Where a member's container mounts its clock's directory.
 const MOUNTED: &str = "/clock";
@@ -45,26 +41,6 @@ pub(crate) fn drawn(draws: &mut Draws) -> i64 {
     let span = high.saturating_sub(low).saturating_add(1);
     let size = i64::try_from(low.saturating_add(draws.below(span))).unwrap_or(0);
     if draws.below(2) == 0 { size } else { -size }
-}
-
-/// The clock image's name, which names `base`, the members' image, and the
-/// package: a new one of either is a new image.
-pub(crate) fn image(base: &str) -> String {
-    let digest = base.rsplit(':').next().unwrap_or(base);
-    let short: String = digest.chars().take(12).collect();
-    format!("wf-histories-clock:{short}-libfaketime-{VERSION}")
-}
-
-/// What the clock image is built from: `base` and libfaketime, linked
-/// where the nodes preload it.
-pub(crate) fn recipe(base: &str) -> String {
-    format!(
-        "FROM {base}\n\
-         RUN apt-get update \\\n\
-         && apt-get install --yes --no-install-recommends libfaketime={VERSION} \\\n\
-         && rm -rf /var/lib/apt/lists/* \\\n\
-         && ln -s \"$(dpkg -L libfaketime | grep '/libfaketime.so.1$')\" {LIBRARY}\n"
-    )
 }
 
 /// The mount of `member`'s clock's directory in its container.

@@ -1616,3 +1616,179 @@ ran on GitHub's runners.
   run (seed 1095944669) 13,182 operations on 2,566 Flows, 12 faults (3
   killed, 2 paused, 2 cut off, 5 clock shifted) and 1 stop after a lost
   round. Pushed to main as `601411ea`, the fix as `6ca50a60` before it.
+
+
+## Step 9: partial cuts, and clients that do not all wait
+
+Decided on 22 Dec 2026, on the user's "continue?" to the two ideas steps 2
+and 5 left, partial cuts and then a power cut (step 10); solo, no independent
+review claimed.
+
+### Source observations (step 9)
+
+At `ed66a028`:
+
+- **A cut takes a member off its peers' network whole** (step 2), so no run
+  had two members that do not reach each other while a third reaches both,
+  nor traffic lost one way.
+- **A member asks before it stands** (`enable_pre_vote`), and one that
+  heard the leader within its lease says no, so a follower parted from the
+  leader alone should not depose it. A request and its answer share a
+  connection (`group/peer/link.rs`), so an append may arrive and be kept
+  while its answer is lost.
+- **A command run in a container with `docker exec --privileged --user 0`**
+  may set the packet filter of the container's own network, though the
+  container and its node have no such right. Tried on both sides of a
+  bridge: a rule on what comes in drops one way only, by the kernel's count
+  of datagrams, a connection across it hangs, a rule comes and goes in
+  about 30 ms, and a container that stops loses its rules.
+- **Every client waited five seconds for an answer, and no cut or pause
+  holds longer.** The workers send to the leader, so once it was cut off or
+  paused all four waited on it until it was back: the member that led next
+  got no write. In the first two runs of this step, with partial cuts and
+  the old waits, ten cuts of the leader held 32 s in all, and no write was
+  done for almost all of each one. So steps 2 to 8 checked that a
+  deposed leader does no harm once it is back, and hardly ever while
+  another leads.
+
+### Decision (step 9)
+
+1. **Three partial cuts, in containers**, for up to five seconds: *two
+   parted*, two members that do not reach each other while the third reaches
+   both; *deafened*, a member that hears neither peer while both hear it;
+   and *muted*, one neither peer hears while it hears both. Two members
+   parted are drawn as for any fault on two (step 5), the leader and another
+   half the time; one is drawn as for any fault on one.
+2. **One member's packet filter drops the traffic** (`cuts.rs`): what the
+   named peers send it as it comes in, what it sends them as it goes out,
+   by rules in a table of their own that one command sets and one removes.
+   Clients reach a member at another address, so they still do.
+3. **The members' image has nftables** beside libfaketime, both at pinned
+   versions, in a module of its own (`image.rs`).
+4. **How often**: of seventeen faults in containers two part two members,
+   one deafens and one mutes; full cuts of one go from three to two.
+   Processes on one host have none.
+5. **Each client waits for a time of its own**: the workers 5 s, 2 s, 1 s
+   and 0.5 s, the readers 1 s and 0.5 s. Some leave a member
+   that hangs for the one that leads next while others still wait on the
+   first. Both kinds of group run so.
+
+### What the runs found (step 9)
+
+Containers, seeds 104,035 to 104,039, 120 seconds each. A write counts here
+when it was sent and done within the fault; *quiet* is the median, over the
+faults of a row, of the longest stretch without a write done.
+
+| Fault | Struck | Faults | Held | Writes done a second | Quiet |
+|---|---|---|---|---|---|
+| Two parted | leader and another | 12 | 27.0 s | 313 | 0.2 s |
+| Two parted | both followers | 9 | 25.9 s | 264 | 0.2 s |
+| Deafened | leader | 3 | 7.7 s | 39 | 2.0 s |
+| Deafened | follower | 1 | 1.4 s | 576 | 0.0 s |
+| Muted | leader | 7 | 16.3 s | 21 | 1.9 s |
+| Muted | follower | 7 | 13.9 s | 254 | 0.1 s |
+| Cut off | leader | 12 | 30.3 s | 27 | 2.0 s |
+| Cut off | follower | 7 | 21.6 s | 228 | 0.9 s |
+
+- **No rule broke**, in either kind of group.
+- **A leader parted from one follower keeps the lead** and serves as if
+  nothing were cut: it has a majority with the other, and the parted one
+  asks before it stands and is told no.
+- **A leader that hears nobody or that nobody hears is replaced** about two
+  seconds in, as one cut off whole is. The members beside it elect another,
+  which gets writes for the rest of the cut.
+- **The new leader now gets work while the old one is still up.** With five
+  seconds' wait for all, the group did 1.4 writes a second while its leader
+  was cut off (two runs, ten cuts); with waits of their own, 27 (five runs,
+  twelve cuts). Processes have pauses only: 17 a second over 41 pauses of
+  the leader.
+- **So the runs of steps 2 to 8 say less than their records do.** They hold
+  for what they did: a deposed leader's late answers, and its return.
+  Two leaders with work at once is tested from this step on.
+
+### Alternatives (step 9)
+
+- **A network for each pair of members**: a member has one address in the
+  list every member is given, which the group's id is made of (step 1).
+- **Leaving the rules to `iptables`**: the same filter, a command for each
+  rule, so a cut would come in parts.
+- **`NET_ADMIN` for the containers**: every process of theirs, the node
+  among them, would hold it for the whole run.
+- **Partial cuts that last longer than a client waits, or overlap other
+  faults**: a fault still ends before the next is drawn, as the notes need;
+  a shift alone lasts (step 4).
+- **One short wait for every client**: none would then wait on a deposed
+  leader, whose late answers are what a history must also hold.
+
+### Consequences (step 9)
+
+- More outcomes are unknown: a client that leaves a member learns nothing
+  of its last command. The rules allow either, and an unknown claim still
+  explains a fence only in the partitions it named (steps 7 and 8).
+- The same seed draws other faults in containers than before.
+- The gate's containers' step has one more test, of about 20 seconds.
+
+### New files and types (step 9)
+
+- `crates/wf-node/tests/histories/cuts.rs`: what a partial cut drops, and
+  the rules that do; `cuts_tests.rs`, its tests, one of them in containers.
+- `crates/wf-node/tests/histories/image.rs`: the members' image, from
+  `clocks.rs` and `containers.rs`.
+- `crates/wf-node/tests/histories/workload_tests.rs`: the clients' waits.
+- `Fault::Part`, `Deafen` and `Mute`; `client::To`, a member's port and how
+  long to wait for it.
+
+### Design review, step 9 (solo)
+
+Done by the implementer; no independent review is claimed.
+
+- *A node runs what it ran*: no production code changes, and only the
+  harness's own command has the right to set the filter.
+- *Both ways at one member*: two parted members have the rules at the first
+  alone, in and out, so the cut is whole at once and needs no second
+  command.
+- *A member that stops during a cut* loses its rules with its network, and
+  starts again reaching all; the command that would remove them then fails,
+  which is taken as done only when the node has ended.
+- *How one-way loss shows*: a datagram for a port nothing listens on is
+  counted by the kernel that gets it, so the test sees each direction by
+  itself, where a connection needs both.
+- *Over TCP a one-way cut soon stops both ways*, as no new connection
+  opens; what differs from a full cut is the exchange under way, whose
+  request arrives and whose answer is lost, or the reverse.
+- *Unknown outcomes*: leaving a member early makes no done answer unknown;
+  a command may still run after its client left, as before after five
+  seconds.
+
+### Checked (step 9)
+
+On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0, Docker Desktop 29.7.2;
+the containers ran in Docker Desktop's Linux machine, on arm64. The gates
+ran on GitHub's runners.
+
+- **Step 8's record.** Run 50798773658 passed on both hosts; pushed to main
+  as `ed66a028`. The first scheduled daily jobs passed too, the simulation
+  (run 50799752214, on `601411ea`) and the histories (run 50811057097, on
+  `ed66a028`).
+- **Tests first, the cuts.** Against stubs, five tests failed: what two
+  parted, a deafened and a muted member drop (`left: None`), whom a part
+  strikes (`left: [1] right: [0, 1]`), the containers' list, which lacked
+  it, and the rules (`left: ""`). With whom and what in place but no rules
+  the containers' test failed: `Part of [0, 1]: member 0 hears 1: true`.
+  With the rules all pass.
+- **Tests first, the waits.** With every client waiting five seconds, three
+  members of which two hang left the test with `no worker left a hanging
+  member`. With waits of their own two workers create Flows at the third
+  while the first still waits.
+- **The target's tests**: 47 passed and 7 ignored, in 36.5 s.
+- **The day's block, both kinds** (seeds 104,035 to 104,039, 120 seconds
+  each), two test processes at once: passed in full. Containers, 207,155
+  operations on 34,124 Flows and 167 faults, 39 of them partial cuts, with
+  23 stops after a lost round and every wiped member reading again within
+  1.3 s; processes, 113,768 operations on 12,770 Flows and 186 faults, with
+  25 such stops and 1.7 s.
+- **The counts above** were taken from the kept `history.txt` files by a
+  script outside the repository: a check of the workload, not a rule.
+- **Clippy** (`-D warnings`, `wf-node` and `wf-consensus`, all targets),
+  the panic ratchet and the architecture tests pass. Step 10 records this
+  step's gate.

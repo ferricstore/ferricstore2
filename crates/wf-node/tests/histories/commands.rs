@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::client;
+use crate::client::{self, To};
 use crate::history::{Change, Lease, Outcome, Phase, Seen};
 
 /// The type of every Flow of a run.
@@ -39,7 +39,7 @@ pub(crate) fn partition(flow: &str) -> &str {
 }
 
 /// Creates `flow`, queued.
-pub(crate) fn create(port: u16, flow: &str) -> Answer<()> {
+pub(crate) fn create(to: impl Into<To>, flow: &str) -> Answer<()> {
     let command = words(&[
         "FLOW.CREATE",
         flow,
@@ -48,12 +48,12 @@ pub(crate) fn create(port: u16, flow: &str) -> Answer<()> {
         "PARTITION",
         partition(flow),
     ]);
-    take(client::send(port, &command), ok)
+    take(client::send(to, &command), ok)
 }
 
 /// Claims up to four of the Flows due in `partitions` for `worker`: one is
 /// named by `PARTITION`, more by `PARTITIONS` and their count.
-pub(crate) fn claim(port: u16, worker: &str, partitions: &[String]) -> Answer<Vec<Lease>> {
+pub(crate) fn claim(to: impl Into<To>, worker: &str, partitions: &[String]) -> Answer<Vec<Lease>> {
     let lease = LEASE_MS.to_string();
     let mut command = words(&[
         "FLOW.CLAIM_DUE",
@@ -71,7 +71,7 @@ pub(crate) fn claim(port: u16, worker: &str, partitions: &[String]) -> Answer<Ve
         command.extend(words(&["PARTITIONS", &partitions.len().to_string()]));
         command.extend(partitions.iter().cloned());
     }
-    take(client::send(port, &command), |value| {
+    take(client::send(to, &command), |value| {
         claimed(value, partitions)
     })
 }
@@ -79,40 +79,41 @@ pub(crate) fn claim(port: u16, worker: &str, partitions: &[String]) -> Answer<Ve
 /// Sends `change` under the lease. A retry lets its Flow wait for a claim
 /// after a backoff, or fails it once its retries ran out, answering `OK`
 /// either way; a transition moves it from running to `again`, due at once.
-pub(crate) fn change(port: u16, change: Change, lease: &Lease) -> Answer<()> {
+pub(crate) fn change(to: impl Into<To>, change: Change, lease: &Lease) -> Answer<()> {
+    let to = to.into();
     match change {
-        Change::Complete => leased(port, "FLOW.COMPLETE", lease, &[]),
-        Change::Extend => extend(port, lease),
-        Change::Fail => leased(port, "FLOW.FAIL", lease, &[]),
-        Change::Retry => leased(port, "FLOW.RETRY", lease, &["MAX_RETRIES", MAX_RETRIES]),
-        Change::Transition => transition(port, lease),
-        Change::Cancel => cancel(port, &lease.flow, lease.fence, Some(&lease.token)),
+        Change::Complete => leased(to, "FLOW.COMPLETE", lease, &[]),
+        Change::Extend => extend(to, lease),
+        Change::Fail => leased(to, "FLOW.FAIL", lease, &[]),
+        Change::Retry => leased(to, "FLOW.RETRY", lease, &["MAX_RETRIES", MAX_RETRIES]),
+        Change::Transition => transition(to, lease),
+        Change::Cancel => cancel(to, &lease.flow, lease.fence, Some(&lease.token)),
     }
 }
 
 /// Cancels `flow` at `fence`, under a lease's token if it has one.
-pub(crate) fn cancel(port: u16, flow: &str, fence: u64, token: Option<&str>) -> Answer<()> {
+pub(crate) fn cancel(to: impl Into<To>, flow: &str, fence: u64, token: Option<&str>) -> Answer<()> {
     let fence = fence.to_string();
     let mut command = words(&["FLOW.CANCEL", flow, "FENCING", &fence]);
     if let Some(token) = token {
         command.extend(words(&["LEASE_TOKEN", token]));
     }
     command.extend(words(&["PARTITION", partition(flow)]));
-    take(client::send(port, &command), ok)
+    take(client::send(to, &command), ok)
 }
 
 /// `verb` for the leased Flow, under its lease's token and fence, with
 /// `options`.
-fn leased(port: u16, verb: &str, lease: &Lease, options: &[&str]) -> Answer<()> {
+fn leased(to: To, verb: &str, lease: &Lease, options: &[&str]) -> Answer<()> {
     let fence = lease.fence.to_string();
     let mut command = words(&[verb, &lease.flow, &lease.token, "FENCING", &fence]);
     command.extend(words(options));
     command.extend(words(&["PARTITION", partition(&lease.flow)]));
-    take(client::send(port, &command), ok)
+    take(client::send(to, &command), ok)
 }
 
 /// Extends the lease; the answer is the Flow's record.
-fn extend(port: u16, lease: &Lease) -> Answer<()> {
+fn extend(to: To, lease: &Lease) -> Answer<()> {
     let fence = lease.fence.to_string();
     let ms = LEASE_MS.to_string();
     let command = words(&[
@@ -127,11 +128,11 @@ fn extend(port: u16, lease: &Lease) -> Answer<()> {
         partition(&lease.flow),
     ]);
     let record = |value: &Value| seen(value).filter(|seen| *seen != Seen::Absent).map(|_| ());
-    take(client::send(port, &command), record)
+    take(client::send(to, &command), record)
 }
 
 /// Moves the leased Flow from running to `again`.
-fn transition(port: u16, lease: &Lease) -> Answer<()> {
+fn transition(to: To, lease: &Lease) -> Answer<()> {
     let fence = lease.fence.to_string();
     let command = words(&[
         "FLOW.TRANSITION",
@@ -145,12 +146,12 @@ fn transition(port: u16, lease: &Lease) -> Answer<()> {
         "PARTITION",
         partition(&lease.flow),
     ]);
-    take(client::send(port, &command), ok)
+    take(client::send(to, &command), ok)
 }
 
 /// Reads `flow` on the member whose HTTP port is `port`.
-pub(crate) fn read(port: u16, flow: &str) -> Answer<Seen> {
-    take(client::send(port, &get(flow)), seen)
+pub(crate) fn read(to: impl Into<To>, flow: &str) -> Answer<Seen> {
+    take(client::send(to, &get(flow)), seen)
 }
 
 /// The command that reads `flow`.

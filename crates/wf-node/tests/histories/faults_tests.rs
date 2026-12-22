@@ -42,11 +42,32 @@ fn a_fault_on_a_majority_strikes_the_leader_and_another_or_both_followers() {
 }
 
 #[test]
+fn two_members_parted_are_the_leader_and_another_or_both_followers_and_leave_a_majority() {
+    assert_eq!(struck(Fault::Part, Some(1), true, 0), [0, 1]);
+    assert_eq!(struck(Fault::Part, Some(1), true, 1), [1, 2]);
+    assert_eq!(struck(Fault::Part, Some(1), false, 1), [0, 2]);
+    assert_eq!(struck(Fault::Part, None, false, 2), [0, 1]);
+    assert_eq!(struck(Fault::Deafen, Some(1), true, 2), [1]);
+    assert_eq!(struck(Fault::Mute, Some(1), false, 2), [2]);
+    for partial in [Fault::Part, Fault::Deafen, Fault::Mute] {
+        assert!(!partial.majority(), "{partial:?}");
+    }
+}
+
+#[test]
 fn a_group_of_processes_is_never_cut_off_or_shifted_and_both_kinds_strike_majorities() {
     let processes = table(false);
     for fault in processes {
         assert!(
-            !matches!(fault, Fault::Cut | Fault::Shift | Fault::CutTwo),
+            !matches!(
+                fault,
+                Fault::Cut
+                    | Fault::Part
+                    | Fault::Deafen
+                    | Fault::Mute
+                    | Fault::Shift
+                    | Fault::CutTwo
+            ),
             "{processes:?}"
         );
     }
@@ -66,6 +87,9 @@ fn a_group_of_processes_is_never_cut_off_or_shifted_and_both_kinds_strike_majori
         Fault::Pause,
         Fault::Wipe,
         Fault::Cut,
+        Fault::Part,
+        Fault::Deafen,
+        Fault::Mute,
         Fault::Shift,
         Fault::KillTwo,
         Fault::PauseTwo,

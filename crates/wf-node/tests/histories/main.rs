@@ -2,8 +2,8 @@
 //! node binary, as child processes or in containers; clients that create,
 //! claim, extend, complete, fail, retry, move, cancel and read Flows over
 //! HTTP while members are killed, paused and wiped, and, in containers, cut
-//! off from their peers and their wall clocks shifted, one member at a time
-//! or a majority together; and a checker that holds every operation's
+//! off from their peers, in full or in part, and their wall clocks shifted,
+//! one member at a time or a majority together; and a checker that holds every operation's
 //! outcome to a small model of a Flow's leases, fences and endings.
 //!
 //! A run's seed (`WF_HISTORY_SEED`, else the clock) picks its faults, the
@@ -25,16 +25,20 @@ mod commands;
 mod commands_tests;
 mod containers;
 mod containers_tests;
+mod cuts;
+mod cuts_tests;
 mod draws;
 mod faults;
 mod faults_tests;
 mod group;
 mod group_tests;
 mod history;
+mod image;
 mod processes;
 mod run;
 mod stops_tests;
 mod workload;
+mod workload_tests;
 
 use group::Kind;
 
