@@ -37,6 +37,8 @@ pub(crate) struct Member {
     pub(crate) id: usize,
     pub(crate) dir: PathBuf,
     pub(crate) log: PathBuf,
+    /// The node binary its container runs.
+    pub(crate) node: PathBuf,
     /// The loopback port its clients reach its HTTP API on.
     pub(crate) http: u16,
     /// The child that ends when its node stops, with the node's status.
@@ -136,6 +138,14 @@ pub(crate) enum Kind {
     Processes,
     /// In containers, each running this Linux build of the node.
     Containers(PathBuf),
+    /// In containers, started on the last release's Linux build and upgraded
+    /// to this one (`upgrade`, ADR-047).
+    Upgraded {
+        /// The last release's node.
+        old: PathBuf,
+        /// This one's.
+        new: PathBuf,
+    },
 }
 
 impl Kind {
@@ -144,6 +154,21 @@ impl Kind {
         match self {
             Self::Processes => "processes",
             Self::Containers(_) => "containers",
+            Self::Upgraded { .. } => "containers, upgraded",
+        }
+    }
+
+    /// The node binary of the member whose directory is `dir`. A member to
+    /// upgrade has a copy of its own, beside its directory.
+    fn node(&self, dir: &Path) -> TestResult<PathBuf> {
+        match self {
+            Self::Processes => Ok(PathBuf::from(env!("CARGO_BIN_EXE_ferricstore2"))),
+            Self::Containers(binary) => Ok(binary.clone()),
+            Self::Upgraded { old, .. } => {
+                let own = dir.with_extension("node");
+                fs::copy(old, &own)?;
+                Ok(own)
+            }
         }
     }
 }
@@ -162,11 +187,13 @@ impl Group {
         for id in 1..=MEMBERS {
             let dir = root.join(format!("m{id}"));
             fs::create_dir_all(&dir)?;
+            let node = kind.node(&dir)?;
             members.push(Member {
                 id,
                 dir,
                 log: root.join(format!("m{id}.log")),
                 http: port()?,
+                node,
                 child: None,
                 stopped: None,
                 paused: false,
@@ -176,7 +203,9 @@ impl Group {
         }
         let runtime: Box<dyn Runtime> = match kind {
             Kind::Processes => Box::new(Processes::new(&members)?),
-            Kind::Containers(binary) => Box::new(Containers::new(&members, binary, lifetime)?),
+            Kind::Containers(_) | Kind::Upgraded { .. } => {
+                Box::new(Containers::new(&members, lifetime)?)
+            }
         };
         let mut group = Self { runtime, members };
         for index in 0..MEMBERS {
@@ -274,6 +303,14 @@ impl Group {
         if member.child.is_none() {
             member.child = Some(runtime.spawn(member)?);
         }
+        Ok(())
+    }
+
+    /// Puts `binary` in place of the node of a member to upgrade, which does
+    /// not run: its next start runs it.
+    pub(crate) fn install(&mut self, index: usize, binary: &Path) -> TestResult {
+        let (_, member) = self.parts(index)?;
+        fs::copy(binary, &member.node)?;
         Ok(())
     }
 

@@ -40,6 +40,7 @@ mod image;
 mod processes;
 mod run;
 mod stops_tests;
+mod upgrade;
 mod workload;
 mod workload_tests;
 
@@ -110,4 +111,21 @@ fn histories_hold_over_long_runs() -> TestResult {
 fn a_group_in_containers_cut_off_shifted_and_without_power_keeps_every_flow_s_leases_and_fences()
 -> TestResult {
     runs(&Kind::Containers(containers::node_binary()?), 30)
+}
+
+#[test]
+#[ignore = "needs Docker and the last release, for scripts/histories-containers.sh"]
+fn a_group_in_containers_is_upgraded_one_member_at_a_time_and_keeps_every_flow() -> TestResult {
+    let seed = seed();
+    println!("histories: seed {seed}, a rolling upgrade");
+    let plan = run::Plan {
+        seed,
+        faults_for: Duration::from_secs(600),
+        kind: Kind::Upgraded {
+            old: containers::last_release()?,
+            new: containers::node_binary()?,
+        },
+    };
+    println!("{}", run::run(&plan)?);
+    Ok(())
 }

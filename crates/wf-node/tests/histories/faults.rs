@@ -351,7 +351,12 @@ fn strike(
 /// came (ADR-018), so the member then applied a commit point the leader set
 /// in its own term, and votes again (ADR-042); its ballot looks again every
 /// tenth of a second.
-fn caught_up(group: &mut Group, member: usize, shared: &Shared, notes: &mut Notes) -> TestResult {
+pub(crate) fn caught_up(
+    group: &mut Group,
+    member: usize,
+    shared: &Shared,
+    notes: &mut Notes,
+) -> TestResult {
     let port = group.http_ports().get(member).copied().unwrap_or_default();
     let id = member.saturating_add(1);
     let started = Instant::now();

@@ -22,6 +22,7 @@ use crate::commands;
 use crate::faults::{self, Notes};
 use crate::group::{Group, Kind};
 use crate::history::{Act, History, Op, Outcome, Seen};
+use crate::upgrade::{self, Releases};
 use crate::workload::{self, READERS, Shared, WORKERS};
 
 /// How long a run waits for a leader, at its start and after its faults.
@@ -169,7 +170,14 @@ fn clients_and_faults(
                 scope.spawn(move || workload::read(shared, client, client_seed));
             }
         }
-        let injected = faults::inject(group, shared, seed, plan.faults_for, notes);
+        let injected = match &plan.kind {
+            Kind::Upgraded { old, new } => {
+                upgrade::roll(group, shared, &Releases { old, new }, notes)
+            }
+            Kind::Processes | Kind::Containers(_) => {
+                faults::inject(group, shared, seed, plan.faults_for, notes)
+            }
+        };
         shared.stop();
         injected
     })

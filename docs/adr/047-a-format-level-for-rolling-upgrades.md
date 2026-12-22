@@ -131,7 +131,9 @@ member stopped; that holds only for a gate that writes its level at once.
   takes `role`, `voters` and `change` from `member.rs` (line limit).
 - `wf-node`, step 3: `QueueNode::raise_new_group` in `composition/upgrade.rs`,
   and the process test `tests/process/upgrade.rs`.
-- Later steps name theirs here before they are written.
+- Tests, step 4: `tests/histories/upgrade.rs`, and `Kind::Upgraded` in
+  `tests/histories/group.rs`; `scripts/histories-containers.sh` downloads
+  0.2.9's Linux node, its SHA-256 pinned.
 
 ## Design review (solo)
 
@@ -205,3 +207,23 @@ On 22 Dec 2026, on the same machine.
 - `wf-node`, `wf-consensus`, `wf-application`, `wf-api-tcp` and
   `wf-api-http`: 1,916 tests passed, none failed, 30 skipped. Clippy and the
   architecture checks pass.
+
+### Step 4: mixed releases
+
+On 22 Dec 2026, containers on the macOS host's Docker (arm64). The tests were
+written after the code they check: they are evidence, not test-driven.
+
+- A run of the histories (ADR-045) whose members start as 0.2.9's release
+  binary. Under load: the first member is replaced by this release, goes back
+  to 0.2.9 and is replaced again; the second is replaced; the third, still
+  0.2.9, is emptied and takes what it lost from a leader of this release; it
+  is replaced; the group is raised; a member is killed and one is emptied.
+  Members to replace are stopped with `SIGTERM`, as an operator stops them.
+- 0.2.9 started on a raised group's data stops with status 1, both when the
+  level is still in its log ("the group's consensus core stopped") and when
+  its snapshot carries it ("the snapshot does not match this node's shards").
+  This release then starts on the same data and keeps up.
+- Four seeds, 22,897 to 24,596 operations each: no rule of the checker
+  broken, no member stopped but the refused ones, and every member read every
+  Flow alike at the end. The second refusal was added after the first seed.
+- `scripts/histories-containers.sh` runs it, so CI does on Linux (x64).

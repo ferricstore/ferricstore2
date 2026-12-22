@@ -22,7 +22,7 @@
 //! a node stops by itself at the latest `lifetime` after it started.
 
 use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -79,6 +79,15 @@ pub(crate) fn node_binary() -> TestResult<PathBuf> {
     )
 }
 
+/// The last release's Linux build of the node: `WF_HISTORY_OLD_NODE_BIN`.
+pub(crate) fn last_release() -> TestResult<PathBuf> {
+    let path = std::env::var_os("WF_HISTORY_OLD_NODE_BIN").ok_or(
+        "an upgrade starts from the last release: set WF_HISTORY_OLD_NODE_BIN to its Linux \
+         node, as scripts/histories-containers.sh does",
+    )?;
+    Ok(fs::canonicalize(path)?)
+}
+
 /// A group's containers and its two networks.
 pub(crate) struct Containers {
     /// Container names, by member index.
@@ -93,8 +102,8 @@ pub(crate) struct Containers {
 
 impl Containers {
     /// Makes a container for each of `members`, not yet started, running
-    /// `binary` for at most `lifetime`.
-    pub(crate) fn new(members: &[Member], binary: &Path, lifetime: Duration) -> TestResult<Self> {
+    /// its node for at most `lifetime`.
+    pub(crate) fn new(members: &[Member], lifetime: Duration) -> TestResult<Self> {
         docker(&["version", "--format", "{{.Server.Version}}"])
             .map_err(|error| format!("these runs need Docker: {error}"))?;
         image::ready()?;
@@ -129,7 +138,6 @@ impl Containers {
             create(&Spec {
                 name: &name,
                 member,
-                binary,
                 user: &user,
                 label: &label,
                 clients: &containers.clients,
@@ -363,7 +371,6 @@ impl Drop for Containers {
 struct Spec<'s> {
     name: &'s str,
     member: &'s Member,
-    binary: &'s Path,
     /// `uid:gid`, the host user's, whom the node runs as.
     user: &'s str,
     label: &'s str,
@@ -408,7 +415,7 @@ fn create(spec: &Spec<'_>) -> TestResult {
         "--mount".to_owned(),
         format!(
             "type=bind,source={},target=/usr/local/bin/ferricstore2,readonly",
-            spec.binary.display()
+            member.node.display()
         ),
         "--mount".to_owned(),
         clocks::mount(member),

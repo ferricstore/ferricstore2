@@ -12,7 +12,11 @@
 # what was not synced and no more; then WF_HISTORY_RUNS runs (1 unless set),
 # each with faults for WF_HISTORY_SECONDS (30 unless set), from
 # WF_HISTORY_SEED (the clock unless set). The members' image, with
-# libfaketime and nftables, is built on first use.
+# libfaketime and nftables, is built on first use. One more run upgrades a
+# group of the last release's members to this one, one at a time (ADR-047):
+# the script downloads that release's node into target/releases/ and refuses
+# an archive whose SHA-256 is not pinned here; WF_HISTORY_OLD_NODE_BIN names
+# another build instead.
 #
 # It needs Docker, and loop devices and ext4 in its kernel for the members'
 # disks. On Linux the containers run the node that cargo builds
@@ -43,6 +47,47 @@ if [[ "$(uname -s)" != Linux && -z "${WF_HISTORY_NODE_BIN:-}" ]]; then
         sh -c 'cargo build --locked -p wf-node --bin ferricstore2 &&
             cp /target/debug/ferricstore2 /out/ferricstore2'
     export WF_HISTORY_NODE_BIN="$repo_root/target/linux/ferricstore2"
+fi
+
+if [[ -z "${WF_HISTORY_OLD_NODE_BIN:-}" ]]; then
+    # The newest release that knows no format level. Its containers are of
+    # the host's architecture, as this release's are.
+    old=0.2.9
+    case "$(uname -m)" in
+        arm64 | aarch64)
+            platform=linux-arm64
+            digest=066c3356f29a5bd41dc85cc3a5572f2757e52ea9d63dec01e08395c924dc79c5
+            ;;
+        x86_64)
+            platform=linux-x64
+            digest=64b5914ac47ff983332d5ef93a4771d6a66424574247c11124dc44417730cf59
+            ;;
+        *)
+            printf 'No release of the node for %s\n' "$(uname -m)" >&2
+            exit 1
+            ;;
+    esac
+    name="ferricstore2-v$old-$platform"
+    releases="$repo_root/target/releases"
+    if [[ ! -x "$releases/$name/ferricstore2" ]]; then
+        mkdir -p "$releases"
+        work="$(mktemp -d)"
+        trap 'rm -rf -- "$work"' EXIT
+        curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 \
+            --output "$work/node.tar.gz" \
+            "https://github.com/ferricstore/ferricstore2/releases/download/v$old/$name.tar.gz"
+        if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$work/node.tar.gz" | cut -d ' ' -f 1)"
+        else
+            actual="$(shasum -a 256 "$work/node.tar.gz" | cut -d ' ' -f 1)"
+        fi
+        if [[ "$actual" != "$digest" ]]; then
+            printf '%s has SHA-256 %s, not the pinned %s\n' "$name" "$actual" "$digest" >&2
+            exit 1
+        fi
+        tar -xzf "$work/node.tar.gz" -C "$releases"
+    fi
+    export WF_HISTORY_OLD_NODE_BIN="$releases/$name/ferricstore2"
 fi
 
 cargo test --locked -p wf-node --test histories -- \
