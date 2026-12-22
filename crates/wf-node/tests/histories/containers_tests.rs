@@ -35,11 +35,13 @@ fn a_member_cut_off_reaches_no_peer_and_none_reaches_it_while_its_clients_still_
     checked.map_err(|error| format!("{error}\nkept in {}", root.display()).into())
 }
 
-/// Starts a group in containers under `root`, cuts its leader off and
-/// joins it again, checking who reaches whom at each step.
+/// Starts a group in containers under `root`, cuts its leader off once
+/// every member joined and joins it again, checking who reaches whom at each
+/// step.
 fn cut_off(root: &std::path::Path) -> TestResult {
     let kind = Kind::Containers(containers::node_binary()?);
     let mut group = Group::start(root, &kind, Duration::from_secs(600))?;
+    joined(&mut group)?;
     let cut = group.await_leader(WAIT).ok_or("no member led")?;
     let others: Vec<usize> = (0..MEMBERS).filter(|&other| other != cut).collect();
     for &other in &others {
@@ -80,7 +82,27 @@ fn cut_off(root: &std::path::Path) -> TestResult {
             .into());
         }
     }
-    within(WAIT, "the joined member to answer a read", || {
+    reads(&mut group, cut)
+}
+
+/// Waits until every member of a new group may vote. One that started
+/// without data votes only once every other member told it what it holds
+/// (ADR-019): with the leader cut off before that, none leads until it is
+/// back. A member takes no entry before then, so it answers no read, and it
+/// votes within a tenth of a second of the entry the read waited for.
+fn joined(group: &mut Group) -> TestResult {
+    for member in 0..MEMBERS {
+        reads(group, member)?;
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+/// Waits until `member` answers a read; a member that a lost round stopped
+/// meanwhile is started again.
+fn reads(group: &mut Group, member: usize) -> TestResult {
+    let port = group.http_ports().get(member).copied().ok_or("no port")?;
+    within(WAIT, &format!("m{} to answer a read", member + 1), || {
         for (member, status) in group.restart_stopped()? {
             if status.code() != Some(crate::group::POISONED) {
                 return Err(format!("m{member} stopped by itself: {status}").into());
