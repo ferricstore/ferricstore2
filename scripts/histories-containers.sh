@@ -37,14 +37,21 @@ builder=rust@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1
 
 if [[ "$(uname -s)" != Linux && -z "${WF_HISTORY_NODE_BIN:-}" ]]; then
     mkdir -p target/linux
+    # Every checkout builds as /src in one volume, and cargo tells a changed
+    # file by its time: another checkout's older file would pass for built.
+    # So the workspace's own crates are built anew when the checkout changes.
     docker run --rm --memory 12g --memory-swap 12g \
         --volume "$repo_root:/src:ro" \
         --volume "$repo_root/target/linux:/out" \
         --volume wf-histories-cargo:/usr/local/cargo/registry \
         --volume wf-histories-target:/target \
         --workdir /src --env CARGO_TARGET_DIR=/target --env RUSTUP_TOOLCHAIN=1.99.0 \
-        "$builder" \
-        sh -c 'cargo build --locked -p wf-node --bin ferricstore2 &&
+        --env "CHECKOUT=$repo_root" "$builder" \
+        sh -c 'if [ "$(cat /target/checkout 2>/dev/null)" != "$CHECKOUT" ]; then
+                rm -rf /target/debug/.fingerprint/wf-* &&
+                    printf %s "$CHECKOUT" >/target/checkout
+            fi &&
+            cargo build --locked -p wf-node --bin ferricstore2 &&
             cp /target/debug/ferricstore2 /out/ferricstore2'
     export WF_HISTORY_NODE_BIN="$repo_root/target/linux/ferricstore2"
 fi
