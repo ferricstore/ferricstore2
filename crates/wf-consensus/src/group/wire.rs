@@ -21,7 +21,9 @@
 //! for its read index; its answer is `8` and the index. Kind `9` asks the
 //! leader to give a member a role (ADR-020): the member's id and `1` for
 //! voter or `0` for replica; its answer is `9`. Kind `10` asks a member to
-//! take over leadership (ADR-034, `transfer`). A vote is its term, node
+//! take over leadership (ADR-034, `transfer`). Kind `11` asks for the newest
+//! format level a member reads (ADR-047); its answer is `11` and the level as
+//! a `u16`. A vote is its term, node
 //! and committed byte; an optional log id is a presence byte and the id's
 //! term, node and index; an entry is its id, its payload length and payload
 //! (`codec::encode`). Conflict hints are not sent; they are optional.
@@ -88,6 +90,8 @@ pub(crate) enum Request {
     Change(u64, Role),
     /// Asks a member to take over leadership (ADR-034).
     TransferLeader(TransferLeaderRequest<Config>),
+    /// The newest format level the member reads (ADR-047).
+    Level,
 }
 
 /// What a member holds: its last log index, the vote it holds, and the
@@ -146,6 +150,8 @@ pub(crate) enum Response {
     Changed,
     /// To a hand-over of leadership.
     Transferred(TransferLeaderResponse<Config>),
+    /// To a request for the newest format level the member reads.
+    Level(u16),
 }
 
 fn invalid() -> io::Error {
@@ -216,6 +222,7 @@ pub(crate) fn encode_request(recipient: Recipient, request: &Request) -> io::Res
         }
         Request::Status => out.push(6),
         Request::ReadIndex => out.push(8),
+        Request::Level => out.push(11),
         Request::Change(member, role) => {
             out.push(9);
             put_u64(&mut out, *member);
@@ -284,6 +291,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
         }
         6 => Request::Status,
         8 => Request::ReadIndex,
+        11 => Request::Level,
         9 => {
             let member = reader.u64()?;
             match reader.u8()? {

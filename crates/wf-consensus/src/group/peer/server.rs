@@ -17,6 +17,7 @@ use tokio::time::Instant;
 use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
 
 use super::super::ballot::Ballot;
+use super::super::level::NEWEST;
 use super::super::reads::ReadIndexCoalescer;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
@@ -277,6 +278,7 @@ where
                 voter: answering.voter,
             })
         }
+        Request::Level => Response::Level(NEWEST),
         // Read with its bytes by `connection`.
         Request::Snapshot(..) => failed(&"snapshot without its bytes"),
         Request::Newest { after, upto, held } => {

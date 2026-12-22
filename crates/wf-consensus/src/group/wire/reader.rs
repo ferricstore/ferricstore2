@@ -26,6 +26,12 @@ impl<'a> Reader<'a> {
         self.take(1)?.first().copied().ok_or_else(invalid)
     }
 
+    pub(super) fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_be_bytes(
+            self.take(2)?.try_into().map_err(|_| invalid())?,
+        ))
+    }
+
     pub(super) fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_be_bytes(
             self.take(4)?.try_into().map_err(|_| invalid())?,

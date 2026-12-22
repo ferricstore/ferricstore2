@@ -9,8 +9,11 @@
 //! leadership on first (ADR-034).
 
 mod fetch;
+mod levels;
 mod snapshots;
 mod watch;
+
+pub use levels::Levels;
 
 /// How long [`Member::shutdown`] waits for its Raft to stop.
 const STOP_WAIT: Duration = Duration::from_secs(10);

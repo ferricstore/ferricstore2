@@ -13,6 +13,7 @@ use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::snapshots::due;
 use super::{ELECTION_TIMEOUT, Member, MemberConfig, raft_config, watch};
 
+mod levels;
 mod stalls;
 mod stopped;
 

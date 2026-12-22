@@ -6,6 +6,7 @@
 mod ballot;
 mod codec;
 mod join;
+mod level;
 mod log_store;
 mod machine;
 mod member;
@@ -24,8 +25,9 @@ use openraft::vote::RaftLeaderId;
 use openraft::{OptionalSend, impls};
 
 pub use join::serve_member;
+pub use level::{NEWEST, OLDEST, Reads};
 pub use log_store::LogStore;
-pub use member::{Changed, ELECTION_TIMEOUT, Member, MemberConfig, MemberError};
+pub use member::{Changed, ELECTION_TIMEOUT, Levels, Member, MemberConfig, MemberError};
 pub use peer::{Link, MAX_FRAME_BYTES, Peers, serve};
 pub use proposal::Proposal;
 pub use proposer::{Committed, Proposer};

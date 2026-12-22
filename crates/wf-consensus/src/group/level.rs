@@ -1,0 +1,20 @@
+//! The format level (ADR-047): one number for every form a member must read
+//! to stay in its group, which are the kinds of its log records, the form of
+//! the group's snapshots and the requests between members. A release reads
+//! every level up to its newest.
+
+/// The level every release reads: what 0.2.8 to 0.2.10 write.
+pub const OLDEST: u16 = 1;
+
+/// The newest level this release reads.
+pub const NEWEST: u16 = 1;
+
+/// What a member answered when asked for the newest level it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// Every level up to this one. A member that refused the question runs a
+    /// release from before the gate, which reads the [`OLDEST`] alone.
+    Upto(u16),
+    /// It did not answer, so nothing is known of it.
+    Unknown,
+}

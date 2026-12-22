@@ -83,6 +83,10 @@ pub(crate) fn encode_response_into(response: &Response, out: &mut Vec<u8>) -> io
             out.push(10);
             transfer::put_response(out, transferred);
         }
+        Response::Level(level) => {
+            out.push(11);
+            out.extend_from_slice(&level.to_be_bytes());
+        }
     }
     Ok(())
 }
@@ -136,6 +140,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
         8 => Response::ReadIndex(reader.u64()?),
         9 => Response::Changed,
         10 => Response::Transferred(transfer::read_response(&mut reader)?),
+        11 => Response::Level(reader.u16()?),
         _ => return Err(invalid()),
     };
     reader.done(response)

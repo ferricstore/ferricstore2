@@ -1,0 +1,133 @@
+# ADR-047: A group writes new formats only once every member reads them
+
+Status: accepted (2026-12-22). The user's "k lets do it", given in answer to
+"should the version gate, then release, be next?", which said that both add
+stored data. Design and review are solo; no independent review is claimed.
+Built in steps, each recorded here with its tests before it reaches main.
+
+## Context
+
+Source observations, at `a6c895f1`:
+
+- A log record starts with its kind, 1 to 28 (`supervision/shard/command.rs`).
+  A member that meets a kind it does not know fails the apply: "a committed
+  round does not decode" (`composition/replica/machine.rs`). Its Raft core
+  stops, and since ADR-046 so does its node, with status 1.
+- A node writes every kind it knows as soon as it runs. Nothing in a group
+  tells what the other members read.
+- A group's snapshot starts with its shard count, a `u16`. An installing
+  member refuses a count other than its own (`machine/transfer.rs`), and a
+  node has at least one shard (`NodeError::InvalidShards`).
+- A peer request of an unknown kind is answered `Failed` ("malformed peer
+  message"), and its connection stays in step (`peer/server.rs`). So a
+  member can be asked a question its release does not know.
+- `Status` (kind 6) cannot carry more: its decoder refuses an answer with
+  bytes left over (`Reader::done`), so changing it in place holds back a
+  member that lost its data (ADR-042, Versions).
+- Shard 0 already decides node-wide state for a group: a policy is logged as
+  one record, and the other shards take it once that is durable
+  (`state/policy.rs`).
+- 0.2.9 writes what 0.2.8 writes; its release notes allow a rolling upgrade.
+
+## Decision
+
+1. **A format level**, a `u16`, names every form a member must read to stay
+   in its group: record kinds, the group snapshot's form and peer requests.
+   Level 1 is what 0.2.8 to 0.2.10 write. A release declares the newest level
+   it reads; it reads every level below it.
+2. **The active level is replicated.** A group starts at level 1. A `LEVEL`
+   record (kind 29, the level) raises it, decided by shard 0 as a policy is.
+   The node takes the level when that round is durable, so every form of a
+   level comes after its record in the log. It never goes down.
+3. **A snapshot carries it.** At level 1 a group's snapshot is as before.
+   Above it, the snapshot starts with a zero count, the level, then the count:
+   a release without the gate reads a count of zero and refuses it whole.
+4. **Members are asked**, by a new request (kind 11), for the newest level
+   they read. A `Failed` answer means level 1. A member that does not answer
+   is unknown, never level 1 and never ready.
+5. **An operator raises it.** `CLUSTER.UPGRADE STATUS` names the active level
+   and each member's newest. `CLUSTER.UPGRADE FINALIZE` raises it to the
+   newest level every listed member reads, replicas included, and refuses,
+   naming the member, while one does not answer.
+6. **A command whose record needs a higher level is refused** before anything
+   is decided, with a text that names `CLUSTER.UPGRADE FINALIZE`.
+7. **A node without a group has no gate**: no other member reads its log, so
+   it writes its newest forms, as today.
+8. **Every form has a level.** The record kinds sit in one table with the
+   level that introduced each, and a test fails for a kind it does not name.
+
+### Why the release that adds the gate can itself be rolled out
+
+Nothing new is written at level 1, and the new question is one old members
+refuse without harm. The idea note of 18 Dec said this release needed every
+member stopped; that holds only for a gate that writes its level at once.
+
+## Consequences
+
+- Before `FINALIZE` a group may go back to the older release, one member at a
+  time. After it, an older release stops on the `LEVEL` record or refuses the
+  snapshot. The documentation must say so.
+- A member set back to an older release between its answer and the `LEVEL`
+  record stops as above. It fails closed; no other member is harmed.
+- The level is read once where a command that needs it is decided. No record
+  written today gains a check.
+- Forgetting `FINALIZE` leaves new commands refused, with the text of
+  decision 6, and harms nothing else.
+
+## Alternatives
+
+- **Raising it by itself once every member can**: it ends the time in which
+  an operator may go back, without asking them.
+- **A longer `Status` answer**: see the context.
+- **The level as a Flow type policy with a reserved name**: older members
+  would take it as a policy, so nothing would stop them reading on.
+- **A level per kind of form**: more states to test, for no upgrade that one
+  number does not allow.
+
+## Steps
+
+1. The question (decision 4): wire form, answer, and what a refusal means.
+2. The record, the node's active level and the snapshot (1 to 3, 7, 8).
+3. `CLUSTER.UPGRADE` (5, 6), its access rule and documentation.
+4. Mixed releases in containers: members of the last release upgraded one at
+   a time under load, then raised, then an old binary refused.
+
+Open, for step 3: a new group also starts at level 1, so it needs one
+`FINALIZE`. Whether its first leader may raise it alone, before any Flow
+exists, is decided there.
+
+## New files and types
+
+- `wf-consensus`: `Request::Level`, `Response::Level` (`group/wire.rs`),
+  `peer::ask::level`, `group/level.rs` with `OLDEST`, `NEWEST` and `Reads`
+  (what a member answered: a level, or none), and `member/levels.rs` with
+  `Member::levels`, which asks every member at once.
+- Later steps name theirs here before they are written.
+
+## Design review (solo)
+
+- *Safety*: the level rises only when every listed member said it reads it,
+  and silence is not consent. Lost leadership loses the round, not the rule:
+  the level is taken from the durable record alone.
+- *Liveness*: a member down for good blocks `FINALIZE` until it is back. The
+  group runs on at its level meanwhile.
+- *Scope*: workflow-only; no dependency; the stored state is the record and
+  the snapshot's first bytes, both approved above.
+
+## Checked
+
+### Step 1: the question
+
+On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux results are those
+of the CI gate, recorded with the next step.
+
+- **Test first.** With the wire form in place and nobody asked,
+  `each_member_says_the_newest_level_it_reads` failed: every member unknown.
+  With the question asked it passes, 40 times of 40 in 1.5 s: this release's
+  newest, 7 from a member that says 7, the oldest from one that refuses, and
+  unknown from an address nothing listens at. The fake members serve each
+  connection in a task of its own: one at a time, a link kept open for votes
+  would have held the question up.
+- The wire tests cover the new kind both ways.
+- `wf-consensus`: 101 tests passed, 22 skipped. Clippy and the architecture
+  checks pass.

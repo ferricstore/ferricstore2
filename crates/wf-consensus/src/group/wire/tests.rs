@@ -123,6 +123,12 @@ fn requests_read_back_as_sent() {
             Request::Status
         ))
     ));
+    let level = encode_request(RECIPIENT, &Request::Level).unwrap_or_default();
+    assert_eq!(level.get(16..), Some([11].as_slice()));
+    assert!(matches!(
+        decode_request(&level),
+        Ok((RECIPIENT, Request::Level))
+    ));
 }
 
 const RECIPIENT: Recipient = Recipient {
@@ -190,6 +196,7 @@ fn responses_read_back_as_sent() {
         Response::Newest(None),
         Response::ReadIndex(41),
         Response::Changed,
+        Response::Level(0x0102),
     ];
     for response in responses {
         let bytes = encode_response(&response).unwrap_or_default();
@@ -203,6 +210,7 @@ fn responses_read_back_as_sent() {
             (Response::Newest(None), Some(Response::Newest(None)))
             | (Response::Changed, Some(Response::Changed)) => true,
             (Response::ReadIndex(sent), Some(Response::ReadIndex(read))) => sent == read,
+            (Response::Level(sent), Some(Response::Level(read))) => sent == read,
             _ => false,
         };
         assert!(same, "{bytes:?}");

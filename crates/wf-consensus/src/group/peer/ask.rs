@@ -3,7 +3,8 @@
 //! leader that trims its log asks over a link it keeps (ADR-018 phase 3);
 //! the leader's read index, which a follower asks before it answers
 //! reads (ADR-018); and a role change, which a member that does not lead
-//! asks of the leader (ADR-020).
+//! asks of the leader (ADR-020); and the newest format level a member reads
+//! (ADR-047).
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,6 +15,7 @@ use openraft::type_config::alias::SnapshotOf;
 use wf_ports::consensus::log::SnapshotStore;
 
 use super::super::Config;
+use super::super::level::{OLDEST, Reads};
 use super::super::roles::Role;
 use super::super::snapshot::{self, Stored, aside};
 use super::super::transport::Transport;
@@ -80,6 +82,27 @@ pub(crate) async fn status<T: Transport>(
     match ask(&mut link, &Request::Status, CONNECT_TIMEOUT).await? {
         Response::Status(held) => Ok(held),
         _ => Err(mismatched_answer()),
+    }
+}
+
+/// The format levels `recipient`, at `address`, reads (ADR-047). A member
+/// that refuses the question runs a release that does not know it; one that
+/// cannot be reached, or answers something else, is unknown.
+pub(crate) async fn level<T: Transport>(
+    transport: &T,
+    address: &str,
+    recipient: Recipient,
+) -> Reads {
+    let mut link = Link::to(
+        transport.clone(),
+        address.to_owned(),
+        recipient,
+        MAX_FRAME_BYTES,
+    );
+    match ask(&mut link, &Request::Level, CONNECT_TIMEOUT).await {
+        Ok(Response::Level(newest)) => Reads::Upto(newest),
+        Ok(Response::Failed(_)) => Reads::Upto(OLDEST),
+        Ok(_) | Err(_) => Reads::Unknown,
     }
 }
 
