@@ -1,7 +1,7 @@
 //! Histories of real groups under faults (ADR-045): three members of the
 //! node binary, as child processes or in containers; clients that create,
-//! claim, extend, complete, fail, retry, move, cancel and read Flows over
-//! HTTP while members are killed, paused and wiped, and, in containers, cut
+//! claim, extend, complete, fail, retry, release, move, cancel and read Flows
+//! over HTTP while members are killed, paused and wiped, and, in containers, cut
 //! off from their peers, in full or in part, have their wall clocks shifted
 //! and lose their power with all they had not synced, one member at a time or
 //! a majority together; and a checker that holds every operation's outcome to
@@ -38,6 +38,7 @@ mod group_tests;
 mod history;
 mod image;
 mod processes;
+mod release_tests;
 mod run;
 mod stops_tests;
 mod upgrade;

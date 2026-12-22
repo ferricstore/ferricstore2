@@ -26,6 +26,7 @@ mod opts;
 pub mod policy;
 pub mod query;
 pub mod record;
+mod release;
 pub mod rewind;
 pub mod schedule;
 pub mod signal;

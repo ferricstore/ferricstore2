@@ -31,6 +31,19 @@ impl ShardState {
         Some(Logged::Level(level))
     }
 
+    /// Refuses `what`, whose record an older member could not read, while the
+    /// group writes a level below `level`.
+    pub(super) fn require_level(&self, level: u16, what: &str) -> Result<(), ServiceError> {
+        let active = self.level.active.get();
+        if active >= level {
+            return Ok(());
+        }
+        Err(ServiceError::rejected(format!(
+            "ERR {what} needs format level {level} and this group writes level {active}; once \
+             every member runs this release, send CLUSTER.UPGRADE FINALIZE"
+        )))
+    }
+
     /// Takes a level a committed record or an installed snapshot carries; one
     /// this release does not read stops the node.
     pub(crate) fn take_level(&mut self, level: u16) -> Result<Outcome, ServiceError> {

@@ -12,11 +12,9 @@ use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::{Term, term};
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::lease::{ExtendLease, LeaseGuard, LeaseToken};
+use wf_domain::policy::RetryOverride;
 use wf_domain::retry::{JitterSample, PolicyRetry};
-use wf_domain::workflow::{
-    self, Cancel, CommittedCommand, Operation, Outcome, StepContinue, Terminal, Transition,
-};
-use wf_types::identity::RecordId;
+use wf_domain::workflow::{Cancel, Operation, StepContinue, Terminal, Transition};
 use wf_types::version::{Fence, TimestampMillis};
 
 use super::super::command::RoundLog;
@@ -27,6 +25,7 @@ use super::{Key, ShardState, flow_key};
 mod direct;
 mod meta;
 mod packed;
+mod release;
 
 pub(crate) use packed::PackedMutationSpec;
 
@@ -50,8 +49,9 @@ fn at(ms: Option<u64>) -> Option<TimestampMillis> {
     ms.map(TimestampMillis::new)
 }
 
-/// The domain operation of a mutation.
-fn operation(mutation: &Mutation) -> Result<Operation, ServiceError> {
+/// The domain operation of a mutation; a release comes here once the Flow was
+/// released `max_releases` times, and is a retry (ADR-048).
+fn operation(mutation: &Mutation, max_releases: u64) -> Result<Operation, ServiceError> {
     Ok(match &mutation.change {
         Change::Transition {
             from,
@@ -96,6 +96,14 @@ fn operation(mutation: &Mutation) -> Result<Operation, ServiceError> {
             jitter: JitterSample::new(0),
             payload: payload.clone(),
             error: error.clone(),
+        }),
+        Change::Release { run_at_ms, .. } => Operation::RetryWithPolicy(PolicyRetry {
+            guard: guard(mutation)?,
+            run_at: at(*run_at_ms),
+            policy_override: RetryOverride::default(),
+            jitter: JitterSample::new(0),
+            payload: None,
+            error: Some(release::past_limit(max_releases)?),
         }),
         Change::Complete {
             payload, result, ..
@@ -190,28 +198,12 @@ impl ShardState {
         let entry = self
             .hot(&key)
             .ok_or_else(|| ServiceError::rejected("ERR flow not found".to_owned()))?;
-        let command = CommittedCommand {
-            id: RecordId::new(mutation.id.clone()).map_err(|_| ServiceError::InvalidId)?,
-            now: TimestampMillis::new(now),
-            operation: operation(mutation)?,
-        };
-        let (outcome, write, history) = workflow::reduce_public(
-            Some(&entry.record),
-            &command,
-            self.policy(entry.record.workflow_type())
-                .map(|installed| &installed.retry),
-        )
-        .map_err(ServiceError::Domain)?
-        .into_parts();
-        let logged = match (outcome, write) {
-            (Outcome::Changed, Some(write)) => {
+        let logged = match self.decide_mutation(entry, mutation, now)? {
+            None => None,
+            Some(decided) => {
                 let current = entry.meta.as_deref().unwrap_or(&defaults);
-                let meta = updated_meta(
-                    (mutation, &key.0),
-                    current,
-                    (&entry.record, &write.record),
-                    wall,
-                )?;
+                let meta =
+                    updated_meta((mutation, &key.0), current, (&entry.record, &decided), wall)?;
                 let priority = match &mutation.change {
                     Change::Transition {
                         priority: Some(priority),
@@ -229,20 +221,22 @@ impl ShardState {
                 };
                 if matches!(
                     mutation.change,
-                    Change::Transition { .. } | Change::StepContinue { .. } | Change::Retry { .. }
+                    Change::Transition { .. }
+                        | Change::StepContinue { .. }
+                        | Change::Retry { .. }
+                        | Change::Release { .. }
                 ) {
-                    self.fifo_entry(&write.record, priority, explicit)?;
+                    self.fifo_entry(&decided.record, priority, explicit)?;
                 }
-                let mut event = HistoryEvent::of(&write.record, priority, &meta, &key.0);
-                event.retry = history.and_then(|entry| entry.retry);
+                let mut event = HistoryEvent::of(&decided.record, priority, &meta, &key.0);
+                let record = decided.describe(mutation, &mut event);
                 self.put(
                     key.clone(),
-                    (write.record, priority, Some(Box::new(meta))),
+                    (record, priority, Some(Box::new(meta))),
                     Some(&event),
                 );
                 Some(self.after_image(&key)?)
             }
-            _ => None,
         };
         Ok((self.mutation_reply(&key, mutation), logged))
     }

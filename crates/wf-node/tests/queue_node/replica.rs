@@ -17,6 +17,7 @@ use super::{TestResult, call, claim_request, completion, directory, flow as new_
 
 mod level;
 mod lost;
+mod release;
 mod stopped;
 
 pub(super) const MEMBERS: [u64; 3] = [1, 2, 3];

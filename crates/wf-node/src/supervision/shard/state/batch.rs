@@ -217,7 +217,7 @@ fn mutation_preserves_payload(mutation: &Mutation) -> bool {
         | Change::Retry { payload, .. }
         | Change::Complete { payload, .. }
         | Change::Fail { payload, .. } => payload.is_none(),
-        Change::Cancel { .. } | Change::ExtendLease { .. } => true,
+        Change::Release { .. } | Change::Cancel { .. } | Change::ExtendLease { .. } => true,
     }
 }
 

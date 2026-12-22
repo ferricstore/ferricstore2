@@ -26,7 +26,7 @@ fn every_flow_and_cluster_name_goes_back_to_its_code() {
             members += 1;
         }
     }
-    assert_eq!((flows, members), (65, 3));
+    assert_eq!((flows, members), (67, 3));
     assert_eq!(flow_code("FLOW.NOPE"), 0);
     assert_eq!(cluster_code("CLUSTER.NOPE"), 0);
     assert_eq!(flow_name(0), None);
@@ -54,11 +54,13 @@ fn a_stateless_command_has_one_code_and_a_connection_opcode_has_no_name() {
         ("FLOW.QUERY", 0x0231),
         ("FLOW.CREATE", 0x0201),
         ("CLUSTER.ROLE", 0x030B),
+        ("FLOW.RELEASE", 0x0261),
+        ("FLOW.RELEASE_MANY", 0x0262),
     ];
     for (name, code) in fixed {
         assert_eq!(codes.get(name), Some(&code), "{name}");
     }
-    assert_eq!(codes.len(), 65 + 3 + 10);
+    assert_eq!(codes.len(), 67 + 3 + 10);
     // The handshake, AUTH, SHARDS, QUIT, OPTIONS, STARTUP and PIPELINE.
     for code in [0x0001, 0x0002, 0x0007, 0x0009, 0x000B, 0x000C, 0x000E] {
         assert_eq!(command_name(code), None, "{code:#06x}");

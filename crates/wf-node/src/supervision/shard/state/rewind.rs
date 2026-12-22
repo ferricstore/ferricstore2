@@ -293,6 +293,7 @@ impl ShardState {
         meta.value_refs = event_refs(&target);
         (meta.attributes, meta.state_meta) = fields(&target)?;
         meta.rewound_to = Some(request.to_event.clone());
+        meta.releases = 0;
         let fence = Fence::new(record.fence().get().saturating_add(1));
         let data = WorkflowRecordData {
             id: record.id().clone(),

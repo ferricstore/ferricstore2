@@ -85,6 +85,8 @@ pub fn access(command: &str) -> Access {
         | "FLOW.TRANSITION_MANY"
         | "FLOW.RETRY"
         | "FLOW.RETRY_MANY"
+        | "FLOW.RELEASE"
+        | "FLOW.RELEASE_MANY"
         | "FLOW.FAIL"
         | "FLOW.FAIL_MANY"
         | "FLOW.CANCEL"

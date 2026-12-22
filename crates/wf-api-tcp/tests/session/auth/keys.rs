@@ -21,6 +21,7 @@ const GET: u16 = 0x0202;
 const CLAIM_DUE: u16 = 0x0203;
 const COMPLETE: u16 = 0x0204;
 const TRANSITION: u16 = 0x0205;
+const RELEASE: u16 = 0x0261;
 const RETRY: u16 = 0x0206;
 const FAIL: u16 = 0x0207;
 const CANCEL: u16 = 0x0208;
@@ -267,6 +268,8 @@ fn fast_typed_mutations_value_put_and_claim_are_checked_in_a_burst() -> TestResu
         mut_frame(TRANSITION, "f1", "r:1", &tr_extra)?,
         mut_frame(RETRY, "f1", "p:1", &[])?,
         mut_frame(RETRY, "f1", "q:1", &[])?,
+        mut_frame(RELEASE, "f1", "p:1", &[])?,
+        mut_frame(RELEASE, "f1", "q:1", &[])?,
         mut_frame(FAIL, "f1", "p:1", &[])?,
         mut_frame(FAIL, "f1", "r:1", &[])?,
         mut_frame(CANCEL, "f1", "p:1", &[])?,
@@ -281,6 +284,8 @@ fn fast_typed_mutations_value_put_and_claim_are_checked_in_a_burst() -> TestResu
     assert_eq!(
         statuses,
         [
+            0,
+            STATUS_NOPERM,
             0,
             STATUS_NOPERM,
             0,

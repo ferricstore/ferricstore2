@@ -5,6 +5,7 @@
 //! back to the full after-image path.
 
 use wf_application::commands::flow::history::{self, HistoryEvent, HistoryKind};
+use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::flow::signal::Signal;
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::{Partition, ServiceError};
@@ -92,6 +93,17 @@ fn is_plain_signal(signal: &Signal) -> bool {
         && signal.idempotency_key.is_none()
 }
 
+/// Whether a signal on a Flow with `meta` logs its after-image: what it
+/// changes there, or the indexes over it, has no compact form. A signal that
+/// `moves` a Flow sets its count of releases back (ADR-048).
+fn needs_after_image(meta: &FlowMeta, moves: bool) -> bool {
+    meta.governance.is_some()
+        || meta.max_active_ms.is_some()
+        || !meta.attributes.is_empty()
+        || !meta.indexed_attributes.is_empty()
+        || (moves && meta.releases > 0)
+}
+
 impl ShardState {
     /// `FLOW.SIGNAL` directly into `log`, taking the zero-clone in-place +
     /// compact delta WAL path when no values, idempotency keys, policies, or
@@ -156,12 +168,10 @@ impl ShardState {
                     .get(entry.record.workflow_type())
                     .is_some_and(|installed| installed.flags.blocks_direct_transition())
                 || args.transition_to == Some(b"running")
-                || entry.meta.as_deref().is_some_and(|meta| {
-                    meta.governance.is_some()
-                        || meta.max_active_ms.is_some()
-                        || !meta.attributes.is_empty()
-                        || !meta.indexed_attributes.is_empty()
-                })
+                || entry
+                    .meta
+                    .as_deref()
+                    .is_some_and(|meta| needs_after_image(meta, args.transition_to.is_some()))
             {
                 return Ok(DirectAttempt::Fallback);
             }
@@ -323,6 +333,7 @@ impl ShardState {
         // not checked (Elixir also refuses one on a claimed FIFO Flow).
         if signal.transition_to.is_some() {
             self.fifo_entry(&record, priority, Some(signal.partition_key.is_some()))?;
+            meta.releases = 0;
         }
         write_values(&mut meta, &signal.values, &signal.override_values)?;
         super::value::drop_values(&mut meta, &signal.drop_values);
@@ -343,15 +354,15 @@ impl ShardState {
 }
 
 struct FlowMetaDefaults {
-    meta: wf_application::commands::flow::record::FlowMeta,
+    meta: FlowMeta,
 }
 
 impl FlowMetaDefaults {
     fn new(retention_ms: u64) -> Self {
         Self {
-            meta: wf_application::commands::flow::record::FlowMeta {
+            meta: FlowMeta {
                 retention_ttl_ms: retention_ms,
-                ..wf_application::commands::flow::record::FlowMeta::default()
+                ..FlowMeta::default()
             },
         }
     }

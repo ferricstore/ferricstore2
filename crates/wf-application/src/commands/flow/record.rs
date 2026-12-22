@@ -114,6 +114,8 @@ pub struct FlowMeta {
     /// A stored value given as the payload (`payload_ref`, audit gap G16);
     /// it replaces the record's own payload until a command sets one.
     pub payload_ref: Option<Vec<u8>>,
+    /// How often the Flow was released since it last moved on (ADR-048).
+    pub releases: u64,
     /// The holds of the current values on disk (ADR-029); images name the
     /// places, which the record keeps.
     pub placed: Placed,
@@ -148,6 +150,7 @@ impl Default for FlowMeta {
             retained_unlogged: Vec::new(),
             value_refs: BTreeMap::new(),
             payload_ref: None,
+            releases: 0,
             placed: Placed::default(),
         }
     }
@@ -180,6 +183,7 @@ impl FlowMeta {
             && self.retained_unlogged.is_empty()
             && self.value_refs.is_empty()
             && self.payload_ref.is_none()
+            && self.releases == 0
             && self.placed.is_empty()
             && self.governance.as_deref().is_none_or(|governance| {
                 governance.effects.is_empty() && governance.ledger.is_empty()

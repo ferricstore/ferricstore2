@@ -271,6 +271,27 @@ fn fifo_lanes_take_one_head_per_partition_and_keep_order_across_a_restart() -> T
     Ok(())
 }
 
+/// A released Flow (ADR-048) keeps its place at the head of its lane.
+#[test]
+fn a_released_head_stays_the_head() -> TestResult {
+    let node = open(&directory("flow-fifo-release")?, 2)?;
+    fifo_policy(&node, "tr")?;
+    for (id, at) in [("r1", 1_001), ("r2", 1_002)] {
+        create(&node, ("tr", id, "pr"), Some(at), at)??;
+    }
+    let claimed = claim(&node, "tr", &["pr"], Some(1_010))?;
+    assert_eq!(ids(&claimed), vec![b"r1".as_slice()]);
+    finish(&node, "FLOW.RELEASE", find(&claimed, b"r1")?, Some(1_011))?;
+    let again = claim(&node, "tr", &["pr"], Some(1_012))?;
+    assert_eq!(ids(&again), vec![b"r1".as_slice()]);
+    finish(&node, "FLOW.COMPLETE", find(&again, b"r1")?, Some(1_013))?;
+    assert_eq!(
+        ids(&claim(&node, "tr", &["pr"], Some(1_014))?),
+        vec![b"r2".as_slice()]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_finished_head_wakes_a_parked_claim_for_its_lane() -> TestResult {
     let path = directory("flow-fifo-wake")?;

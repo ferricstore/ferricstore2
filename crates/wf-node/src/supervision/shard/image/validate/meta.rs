@@ -142,6 +142,16 @@ pub(super) fn validate(reader: &mut Reader<'_>) -> Result<(), Malformed> {
         reader.take(8)?;
         reader.bin()?;
     }
-    optional_bin_slice(reader)?;
+    // The payload reference, then the count of releases (ADR-048).
+    let tail = reader.u8()?;
+    if tail > 3 {
+        return Err(Malformed);
+    }
+    if tail & 1 == 1 {
+        reader.bin()?;
+    }
+    if tail & 2 == 2 {
+        reader.take(8)?;
+    }
     Ok(())
 }

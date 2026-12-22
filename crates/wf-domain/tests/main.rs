@@ -94,6 +94,8 @@ mod public_mutation;
 mod record_policy_projection;
 #[path = "rejected_requests.rs"]
 mod rejected_requests;
+#[path = "release.rs"]
+mod release;
 #[path = "request_dispatch.rs"]
 mod request_dispatch;
 #[path = "request_gate/main.rs"]

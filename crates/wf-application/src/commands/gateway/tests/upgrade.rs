@@ -85,12 +85,12 @@ fn finalize_answers_the_level_and_names_the_leader_when_another_leads() {
     );
 }
 
-/// A user kept before this release denies `CLUSTER.PROMOTE`, never a name
-/// that release did not know, so that permission decides.
+/// The users' rules decide it by the permission of a role change
+/// (`authorization/compiled.rs`).
 #[test]
-fn it_needs_the_permission_a_role_change_does() {
+fn a_user_without_its_permission_runs_neither_form() {
     let mut scene = Scene::over(Recorder {
-        denied: Some("CLUSTER.PROMOTE"),
+        denied: Some("CLUSTER.UPGRADE"),
         ..Recorder::default()
     });
     scene.grouped = true;
@@ -101,7 +101,7 @@ fn it_needs_the_permission_a_role_change_does() {
         ));
     }
     let seen = scene.node.seen();
-    assert_eq!(seen.checked, ["CLUSTER.PROMOTE", "CLUSTER.PROMOTE"]);
+    assert_eq!(seen.checked, ["CLUSTER.UPGRADE", "CLUSTER.UPGRADE"]);
     assert_eq!(seen.raised, 0);
 }
 

@@ -86,6 +86,7 @@ pub(crate) fn change(to: impl Into<To>, change: Change, lease: &Lease) -> Answer
         Change::Extend => extend(to, lease),
         Change::Fail => leased(to, "FLOW.FAIL", lease, &[]),
         Change::Retry => leased(to, "FLOW.RETRY", lease, &["MAX_RETRIES", MAX_RETRIES]),
+        Change::Release => leased(to, "FLOW.RELEASE", lease, &[]),
         Change::Transition => transition(to, lease),
         Change::Cancel => cancel(to, &lease.flow, lease.fence, Some(&lease.token)),
     }

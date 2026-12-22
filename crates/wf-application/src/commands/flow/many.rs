@@ -44,6 +44,7 @@ pub fn single(name: &str) -> Option<&'static str> {
         "FLOW.COMPLETE_MANY" => "FLOW.COMPLETE",
         "FLOW.TRANSITION_MANY" => "FLOW.TRANSITION",
         "FLOW.RETRY_MANY" => "FLOW.RETRY",
+        "FLOW.RELEASE_MANY" => "FLOW.RELEASE",
         "FLOW.FAIL_MANY" => "FLOW.FAIL",
         "FLOW.CANCEL_MANY" => "FLOW.CANCEL",
         _ => return None,

@@ -156,6 +156,7 @@ impl ShardState {
                 .cloned()
                 .unwrap_or_else(|| self.defaults());
             meta.child_groups.insert(group_id, group);
+            meta.releases = 0;
             let priority = entry.priority;
             let record = parent_next(&entry.record, state, now, None, EventKind::ChildrenSpawned)
                 .ok_or(ServiceError::Unavailable)?;
@@ -188,6 +189,7 @@ impl ShardState {
         .map_err(|_| ServiceError::Unavailable)?;
         let meta = entry.meta.get_or_insert_with(|| Box::new(defaults));
         meta.child_groups.insert(group_id, group);
+        meta.releases = 0;
         let cap = meta.history_max_events;
         let mut event = HistoryEvent::of(&entry.record, priority, meta, &key.0);
         event.kind = HistoryKind::Event(EventKind::ChildrenSpawned);

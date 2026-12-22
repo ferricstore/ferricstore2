@@ -4,6 +4,7 @@
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
     Cancellation, ClaimFlows, ClaimedFlow, CreateFlows, QueueService, ServiceError,
 };
@@ -60,6 +61,36 @@ fn a_blocking_claim_wakes_for_a_create() -> TestResult {
     let (result, at) = waiting.recv_timeout(PATIENCE)?;
     assert_eq!(ids(&result?), vec![b"late".as_slice()]);
     assert!(at.duration_since(started) < Duration::from_secs(3));
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn a_blocking_claim_wakes_for_a_release() -> TestResult {
+    let directory = directory("block-release")?;
+    let node = open(&directory, 4)?;
+    assert!(create(&node, &["back"])?.iter().all(Result::is_ok));
+    let held = claim(&node, 1)?;
+    let held = held.first().ok_or("nothing is due")?;
+    let waiting = start(&node, blocking(1, 10_000));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(waiting.try_recv().is_err(), "took a leased Flow");
+    let options = [
+        ("id", Term::Bin(held.id.clone())),
+        ("partition_key", Term::Bin(held.partition.clone())),
+        ("lease_token", Term::Bin(held.lease_token.clone())),
+        ("fencing_token", Term::int(held.fence)),
+    ];
+    let options = options.map(|(key, value)| (key.as_bytes().to_vec(), value));
+    let release = flow::parse("FLOW.RELEASE", &Term::Map(options.into()))?;
+    let released = Instant::now();
+    call(|reply| node.execute(release, reply))??;
+    let (result, at) = waiting.recv_timeout(PATIENCE)?;
+    let jobs = result?;
+    assert_eq!(ids(&jobs), vec![b"back".as_slice()]);
+    assert_eq!(jobs.first().map(|job| job.fence), Some(held.fence + 2));
+    assert!(at.duration_since(released) < Duration::from_secs(3));
     drop(node);
     std::fs::remove_dir_all(directory)?;
     Ok(())

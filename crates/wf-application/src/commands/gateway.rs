@@ -82,17 +82,6 @@ pub fn refused(refusal: Refusal) -> ServiceError {
     }
 }
 
-/// The command whose permission decides whether `command` may run. A
-/// command added since a release that members may still run has no name of
-/// its own in the users' rules: a user kept before it does not deny it, and
-/// that release refuses a user whose rules name it (ADR-047).
-fn permitted_as(command: &str) -> &str {
-    match command {
-        "CLUSTER.UPGRADE" => "CLUSTER.PROMOTE",
-        _ => command,
-    }
-}
-
 impl Caller<'_> {
     /// Whether the caller's user may run `command` (ADR-030).
     ///
@@ -100,9 +89,7 @@ impl Caller<'_> {
     /// `NOAUTH` before authentication when the caller had to authenticate;
     /// `NOPERM` for a command outside the user's rules.
     pub fn check(&self, command: &str) -> Result<(), ServiceError> {
-        self.service
-            .check(self.session, permitted_as(command))
-            .map_err(refused)
+        self.service.check(self.session, command).map_err(refused)
     }
 
     /// Whether the caller's user may touch the keys `command` visits

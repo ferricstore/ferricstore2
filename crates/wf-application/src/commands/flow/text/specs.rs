@@ -124,6 +124,14 @@ pub(super) const RETRY: Spec = &[
     ("PARTITION", "partition_key", Partition),
 ];
 
+pub(super) const RELEASE: Spec = &[
+    ("FENCING", "fencing_token", NonNegative),
+    ("RUN_AT", "run_at_ms", NonNegative),
+    ("REASON", "reason", Binary),
+    ("NOW", "now_ms", NonNegative),
+    ("PARTITION", "partition_key", Partition),
+];
+
 pub(super) const FAIL: Spec = &[
     ("FENCING", "fencing_token", NonNegative),
     ("ERROR", "error", Binary),
@@ -242,6 +250,14 @@ pub(super) const MANY_RETRY: Spec = &[
     ("RUN_AT", "run_at_ms", NonNegative),
     ("MAX_RETRIES", "max_retries", NonNegative),
     ("EXHAUSTED_TO", "exhausted_to", Binary),
+    ("NOW", "now_ms", NonNegative),
+    ("PARTITION", "partition_key", Partition),
+    ("INDEPENDENT", "independent", Boolean),
+];
+
+pub(super) const MANY_RELEASE: Spec = &[
+    ("RUN_AT", "run_at_ms", NonNegative),
+    ("REASON", "reason", Binary),
     ("NOW", "now_ms", NonNegative),
     ("PARTITION", "partition_key", Partition),
     ("INDEPENDENT", "independent", Boolean),

@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::checker::{AGREE, CURRENT, FENCES, FINAL, KEPT, REFUSED, STALE, check};
 use crate::history::{Act, Change, History, Lease, Op, Outcome, Phase, Seen, Span};
 
-fn at(start: u64, end: u64) -> Span {
+pub(crate) fn at(start: u64, end: u64) -> Span {
     Span {
         start: Duration::from_millis(start),
         end: Duration::from_millis(end),
@@ -22,19 +22,19 @@ fn op(span: Span, act: Act) -> Op {
     }
 }
 
-fn done<T>(value: T) -> Outcome<T> {
+pub(crate) fn done<T>(value: T) -> Outcome<T> {
     Outcome::Done(value)
 }
 
-fn refused<T>() -> Outcome<T> {
+pub(crate) fn refused<T>() -> Outcome<T> {
     Outcome::Refused("REROUTE".to_owned())
 }
 
-fn unknown<T>() -> Outcome<T> {
+pub(crate) fn unknown<T>() -> Outcome<T> {
     Outcome::Unknown("no answer".to_owned())
 }
 
-fn create(flow: &str, span: Span, outcome: Outcome<()>) -> Op {
+pub(crate) fn create(flow: &str, span: Span, outcome: Outcome<()>) -> Op {
     op(
         span,
         Act::Create {
@@ -44,7 +44,7 @@ fn create(flow: &str, span: Span, outcome: Outcome<()>) -> Op {
     )
 }
 
-fn lease(flow: &str, fence: u64) -> Lease {
+pub(crate) fn lease(flow: &str, fence: u64) -> Lease {
     Lease {
         flow: flow.to_owned(),
         fence,
@@ -54,7 +54,7 @@ fn lease(flow: &str, fence: u64) -> Lease {
 
 /// A claim from partition `a`, which holds Flow `a` alone: a Flow's id
 /// names its partition, and the checker reads only an unknown claim's.
-fn claim(span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
+pub(crate) fn claim(span: Span, outcome: Outcome<Vec<Lease>>) -> Op {
     claim_from("a", span, outcome)
 }
 
@@ -72,7 +72,13 @@ fn claim_over(partitions: &[&str], span: Span, outcome: Outcome<Vec<Lease>>) -> 
     )
 }
 
-fn change(change: Change, flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+pub(crate) fn change(
+    change: Change,
+    flow: &str,
+    fence: u64,
+    span: Span,
+    outcome: Outcome<()>,
+) -> Op {
     op(
         span,
         Act::Change {
@@ -84,7 +90,7 @@ fn change(change: Change, flow: &str, fence: u64, span: Span, outcome: Outcome<(
     )
 }
 
-fn complete(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
+pub(crate) fn complete(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
     change(Change::Complete, flow, fence, span, outcome)
 }
 
@@ -92,7 +98,7 @@ fn extend(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
     change(Change::Extend, flow, fence, span, outcome)
 }
 
-fn read(flow: &str, span: Span, seen: Seen) -> Op {
+pub(crate) fn read(flow: &str, span: Span, seen: Seen) -> Op {
     op(
         span,
         Act::Read {
@@ -128,7 +134,7 @@ fn cancel(flow: &str, fence: u64, span: Span, outcome: Outcome<()>) -> Op {
 }
 
 /// A Flow at `fence` in `phase`, at `version`.
-const fn at_fence(phase: Phase, fence: u64, version: u64) -> Seen {
+pub(crate) const fn at_fence(phase: Phase, fence: u64, version: u64) -> Seen {
     Seen::Present {
         phase,
         fence,
@@ -136,7 +142,7 @@ const fn at_fence(phase: Phase, fence: u64, version: u64) -> Seen {
     }
 }
 
-const fn running(fence: u64, version: u64) -> Seen {
+pub(crate) const fn running(fence: u64, version: u64) -> Seen {
     Seen::Present {
         phase: Phase::Running,
         fence,
@@ -144,7 +150,7 @@ const fn running(fence: u64, version: u64) -> Seen {
     }
 }
 
-const fn completed(fence: u64, version: u64) -> Seen {
+pub(crate) const fn completed(fence: u64, version: u64) -> Seen {
     Seen::Present {
         phase: Phase::Completed,
         fence,
@@ -153,7 +159,7 @@ const fn completed(fence: u64, version: u64) -> Seen {
 }
 
 /// Three members whose last reads are `flows`.
-fn agreed(flows: &[(&str, Seen)]) -> Vec<BTreeMap<String, Seen>> {
+pub(crate) fn agreed(flows: &[(&str, Seen)]) -> Vec<BTreeMap<String, Seen>> {
     let read: BTreeMap<String, Seen> = flows
         .iter()
         .map(|(flow, seen)| ((*flow).to_owned(), *seen))
@@ -162,7 +168,7 @@ fn agreed(flows: &[(&str, Seen)]) -> Vec<BTreeMap<String, Seen>> {
 }
 
 /// The rules `ops` and `last` break, each once.
-fn broken(ops: Vec<Op>, last: Vec<BTreeMap<String, Seen>>) -> Vec<&'static str> {
+pub(crate) fn broken(ops: Vec<Op>, last: Vec<BTreeMap<String, Seen>>) -> Vec<&'static str> {
     let mut rules: Vec<&'static str> = check(&History { ops, last })
         .iter()
         .map(|broken| broken.rule)
@@ -173,7 +179,7 @@ fn broken(ops: Vec<Op>, last: Vec<BTreeMap<String, Seen>>) -> Vec<&'static str> 
 }
 
 /// One Flow, `a`, created and claimed with fence 1.
-fn claimed_a() -> Vec<Op> {
+pub(crate) fn claimed_a() -> Vec<Op> {
     vec![
         create("a", at(0, 10), done(())),
         claim(at(20, 30), done(vec![lease("a", 1)])),

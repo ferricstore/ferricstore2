@@ -86,6 +86,7 @@ fn option(name: &Term, value: &Term) -> Result<(Scope, &'static str, Term), Flow
             (Scope::Policy, "max_active_ms", Term::text("infinity"))
         }
         "MAX_ACTIVE_MS" => (Scope::Policy, "max_active_ms", positive(value)?),
+        "MAX_RELEASES" => (Scope::Policy, "max_releases", non_negative(value)?),
         "EXPECTED_GENERATION" => (Scope::Policy, "expected_generation", non_negative(value)?),
         "REPLACE" => (
             Scope::Policy,
@@ -131,10 +132,11 @@ fn option(name: &Term, value: &Term) -> Result<(Scope, &'static str, Term), Flow
 }
 
 /// Options that only a type has, refused inside a `STATE` section.
-const TYPE_ONLY: [&str; 5] = [
+const TYPE_ONLY: [&str; 6] = [
     "indexed_state_meta",
     "indexed_attributes",
     "max_active_ms",
+    "max_releases",
     "expected_generation",
     "replace",
 ];

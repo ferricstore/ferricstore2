@@ -10,6 +10,8 @@ use wf_application::commands::flow::record::{
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::workflow::{WorkflowRecord, WorkflowStatus};
 
+use super::release::Decided;
+
 /// The state whose metadata a mutation updates.
 fn meta_state<'a>(mutation: &'a Mutation, record: &'a WorkflowRecord) -> &'a [u8] {
     match &mutation.change {
@@ -17,9 +19,17 @@ fn meta_state<'a>(mutation: &'a Mutation, record: &'a WorkflowRecord) -> &'a [u8
         Change::Complete { .. } => b"completed",
         Change::Fail { .. } => b"failed",
         Change::Cancel { .. } => b"cancelled",
-        Change::Retry { .. } | Change::ExtendLease { .. } => {
+        Change::Retry { .. } | Change::Release { .. } | Change::ExtendLease { .. } => {
             record.run_state().unwrap_or(record.state())
         }
+    }
+}
+
+/// How often the Flow was released since it last moved on (ADR-048).
+fn releases(mutation: &Mutation, current: &FlowMeta, decided: &Decided) -> u64 {
+    match &mutation.change {
+        Change::Transition { .. } | Change::StepContinue { .. } => 0,
+        _ => current.releases.saturating_add(u64::from(decided.released)),
     }
 }
 
@@ -27,10 +37,12 @@ fn meta_state<'a>(mutation: &'a Mutation, record: &'a WorkflowRecord) -> &'a [u8
 pub(super) fn updated_meta(
     (mutation, partition): (&Mutation, &Partition),
     current: &FlowMeta,
-    (previous, record): (&WorkflowRecord, &WorkflowRecord),
+    (previous, decided): (&WorkflowRecord, &Decided),
     wall: u64,
 ) -> Result<FlowMeta, ServiceError> {
+    let record = &decided.record;
     let mut next = current.clone();
+    next.releases = releases(mutation, current, decided);
     let version = record.version();
     next.attributes = meta::update_attributes(
         &current.attributes,
@@ -54,6 +66,8 @@ pub(super) fn updated_meta(
             (payload.is_some(), false, false, None)
         }
         Change::Retry { payload, error, .. } => (payload.is_some(), false, error.is_some(), None),
+        // Past its limit it is a retry, whose error names the limit.
+        Change::Release { .. } => (false, false, !decided.released, None),
         Change::Complete {
             payload,
             result,

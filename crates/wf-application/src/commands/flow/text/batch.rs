@@ -31,6 +31,7 @@ fn layout(name: &str) -> Option<Layout> {
         "FLOW.CREATE_MANY" => (&["partition_key"], specs::CREATE_MANY, Items::Create),
         "FLOW.COMPLETE_MANY" => (&["partition_key"], specs::MANY_TERMINAL, Items::Terminal),
         "FLOW.RETRY_MANY" => (&["partition_key"], specs::MANY_RETRY, Items::Terminal),
+        "FLOW.RELEASE_MANY" => (&["partition_key"], specs::MANY_RELEASE, Items::Terminal),
         "FLOW.FAIL_MANY" => (&["partition_key"], specs::MANY_FAIL, Items::Terminal),
         "FLOW.CANCEL_MANY" => (&["partition_key"], specs::MANY_CANCEL, Items::Cancel),
         "FLOW.TRANSITION_MANY" => (

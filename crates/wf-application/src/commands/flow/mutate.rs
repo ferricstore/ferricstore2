@@ -10,6 +10,7 @@ use super::meta::{self, Attributes};
 use wf_domain::policy::RetryOverride;
 
 use super::opts::Opts;
+use super::release;
 use super::term::Term;
 
 const COMMON: &[&str] = &[
@@ -75,6 +76,13 @@ pub enum Change {
         error: Option<Vec<u8>>,
         /// This command's retry fields, over the type's and state's.
         policy: RetryOverride,
+    },
+    /// Hand the Flow back without an attempt (ADR-048).
+    Release {
+        /// Due time; the command time when absent.
+        run_at_ms: Option<u64>,
+        /// Why, for the history.
+        reason: Option<Vec<u8>>,
     },
     /// Finish successfully.
     Complete {
@@ -255,6 +263,7 @@ fn extra(name: &str) -> Option<&'static [&'static str]> {
             "return",
         ],
         "FLOW.RETRY" => &["run_at_ms", "payload", "payload_ref", "error", "retry"],
+        "FLOW.RELEASE" => &["run_at_ms", "reason"],
         "FLOW.COMPLETE" => &["payload", "result", "ttl_ms", "return"],
         "FLOW.FAIL" => &["payload", "error", "ttl_ms"],
         "FLOW.CANCEL" => &["expected_version", "expect_state", "reason", "ttl_ms"],
@@ -304,6 +313,7 @@ fn change(name: &str, opts: &Opts<'_>) -> Result<Change, FlowError> {
                 .flatten()
                 .unwrap_or_default(),
         },
+        "FLOW.RELEASE" => release::change(opts)?,
         "FLOW.COMPLETE" => Change::Complete {
             payload: binary(opts, "payload")?,
             result: binary(opts, "result")?,

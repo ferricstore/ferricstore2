@@ -139,6 +139,8 @@ pub const fn flow_name(code: u16) -> Option<&'static str> {
         0x0259 => "FLOW.FORK",
         0x025A => "FLOW.FORK.GET",
         0x025B => "FLOW.FORK.CANCEL",
+        0x0261 => "FLOW.RELEASE",
+        0x0262 => "FLOW.RELEASE_MANY",
         _ => return None,
     })
 }
@@ -213,6 +215,8 @@ pub fn flow_code(name: &str) -> u16 {
         "FLOW.FORK" => 0x0259,
         "FLOW.FORK.GET" => 0x025A,
         "FLOW.FORK.CANCEL" => 0x025B,
+        "FLOW.RELEASE" => 0x0261,
+        "FLOW.RELEASE_MANY" => 0x0262,
         _ => 0,
     }
 }

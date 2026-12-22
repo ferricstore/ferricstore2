@@ -155,6 +155,19 @@ fn build_hot_mask(user: &User) -> u128 {
     mask
 }
 
+/// The command whose permission decides whether `command` may run, for a
+/// command added since a release that members may still run. It has no name of
+/// its own in the users' rules: a user kept before it does not deny it, and
+/// that release refuses a user whose rules name it (ADR-047).
+fn permitted_as(command: &str) -> &str {
+    match command {
+        "CLUSTER.UPGRADE" => "CLUSTER.PROMOTE",
+        "FLOW.RELEASE" => "FLOW.RETRY",
+        "FLOW.RELEASE_MANY" => "FLOW.RETRY_MANY",
+        _ => command,
+    }
+}
+
 /// Precompiled immutable authorization view of one catalog user entry.
 #[derive(Debug)]
 pub(super) struct CompiledUser {
@@ -233,7 +246,7 @@ impl CompiledUser {
         if let Some(bit) = hot_command_bit(command) {
             return (self.hot_allowed & (1_u128 << bit)) != 0;
         }
-        self.user.allows(command)
+        self.user.allows(permitted_as(command))
     }
 
     pub(super) const fn user(&self) -> &User {
@@ -293,6 +306,32 @@ mod tests {
         for pair in HOT_COMMANDS.windows(2) {
             assert!(pair[0] < pair[1], "unsorted: {pair:?}");
         }
+    }
+
+    /// Users kept by an earlier release never name these (ADR-047), so the
+    /// command they stand beside decides, for every transport.
+    #[test]
+    fn a_command_an_earlier_release_did_not_know_needs_a_permission_it_did() -> Result<(), String> {
+        for (command, permission) in [
+            ("CLUSTER.UPGRADE", "cluster.promote"),
+            ("FLOW.RELEASE", "flow.retry"),
+            ("FLOW.RELEASE_MANY", "flow.retry_many"),
+        ] {
+            for (rules, allowed) in [
+                (["-@all".to_owned(), format!("+{permission}")], true),
+                (["+@all".to_owned(), format!("-{permission}")], false),
+            ] {
+                let mut user = User::new();
+                let rules = rules
+                    .iter()
+                    .map(|rule| parse_rule(rule.as_bytes()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                user.apply(&rules)?;
+                let compiled = CompiledUser::new(1, 1, user);
+                assert_eq!(compiled.allows(command), allowed, "{command} {permission}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

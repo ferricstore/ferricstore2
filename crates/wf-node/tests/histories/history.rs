@@ -74,6 +74,7 @@ impl Phase {
 
 /// Where a Flow at `fence` in `phase` stands in the order its states come
 /// in: by fence, then running, waiting once its lease let it go, and ended.
+/// None runs at a fence a release gave.
 pub(crate) const fn rank(fence: u64, phase: Phase) -> (u64, u8) {
     let order = match phase {
         Phase::Running => 0,
@@ -134,6 +135,8 @@ pub(crate) enum Change {
     /// Lets it go, for a claim after a backoff; once its retries ran out, it
     /// ends it failed.
     Retry,
+    /// Hands it back, for a claim at once, at a fence of its own.
+    Release,
     /// Lets it go in another state, for a claim at once.
     Transition,
     /// Ends it cancelled.
@@ -148,20 +151,30 @@ impl Change {
             Self::Extend => "extend",
             Self::Fail => "fail",
             Self::Retry => "retry",
+            Self::Release => "release",
             Self::Transition => "transition",
             Self::Cancel => "cancel",
         }
     }
 
-    /// The phases it may leave its Flow in, at its fence, when it runs;
-    /// none for an extension, which leaves it running.
+    /// The fence it leaves its Flow at when it runs at `fence`: a release
+    /// raises it, so that its lease does nothing more.
+    pub(crate) const fn leaves(self, fence: u64) -> u64 {
+        match self {
+            Self::Release => fence.saturating_add(1),
+            _ => fence,
+        }
+    }
+
+    /// The phases it may leave its Flow in, at the fence it leaves, when it
+    /// runs; none for an extension, which leaves it running.
     pub(crate) const fn makes(self) -> &'static [Phase] {
         match self {
             Self::Complete => &[Phase::Completed],
             Self::Extend => &[],
             Self::Fail => &[Phase::Failed],
             Self::Retry => &[Phase::Waiting, Phase::Failed],
-            Self::Transition => &[Phase::Waiting],
+            Self::Release | Self::Transition => &[Phase::Waiting],
             Self::Cancel => &[Phase::Cancelled],
         }
     }

@@ -10,7 +10,11 @@
 //! kind, the rewind target, the policy-indexed attribute names (count,
 //! then names) and state metadata key, the effects and governance
 //! ledger as an optional binary of their own encoding, the attached
-//! references, the kept value versions and the payload reference.
+//! references, the kept value versions, the payload reference and the count of
+//! releases.
+
+#[cfg(test)]
+mod tests;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -204,9 +208,44 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
     // Kept value versions (ADR-016 phase C): kind, name, version, term
     // flag and bytes each.
     encode_retained(out, meta, kept)?;
-    // A stored value as the payload (audit gap G16).
-    optional_bin(out, meta.payload_ref.as_deref())?;
+    encode_tail(out, meta)
+}
+
+/// A stored value as the payload (audit gap G16), and how often the Flow was
+/// released (ADR-048). A Flow that was not is written as before that count: 0
+/// or 1, then the reference. 2 and 3 are the same with the count after them.
+fn encode_tail(out: &mut Vec<u8>, meta: &FlowMeta) -> Option<()> {
+    let counted = meta.releases > 0;
+    let flag = u8::from(meta.payload_ref.is_some());
+    out.push(if counted {
+        flag.saturating_add(2)
+    } else {
+        flag
+    });
+    if let Some(reference) = &meta.payload_ref {
+        bin(out, reference)?;
+    }
+    if counted {
+        out.extend_from_slice(&meta.releases.to_be_bytes());
+    }
     Some(())
+}
+
+/// What [`encode_tail`] wrote.
+fn decode_tail(reader: &mut Reader<'_>) -> Result<(Option<Vec<u8>>, u64), Malformed> {
+    let (referenced, counted) = match reader.u8()? {
+        0 => (false, false),
+        1 => (true, false),
+        2 => (false, true),
+        3 => (true, true),
+        _ => return Err(Malformed),
+    };
+    let reference = if referenced {
+        Some(reader.bin()?.to_vec())
+    } else {
+        None
+    };
+    Ok((reference, if counted { reader.u64()? } else { 0 }))
 }
 
 fn read_term(reader: &mut Reader<'_>) -> Result<Term, Malformed> {
@@ -252,7 +291,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         let bytes = reader.bin()?.to_vec();
         values.insert(name, NamedValue::new(version, bytes));
     }
-    Ok(FlowMeta {
+    let mut meta = FlowMeta {
         parent_flow_id,
         parent_partition_key,
         root_flow_id,
@@ -311,10 +350,13 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         },
         retained: decode_retained(reader)?,
         retained_unlogged: Vec::new(),
-        payload_ref: reader.optional_bin()?,
+        payload_ref: None,
+        releases: 0,
         // The shard holds the files of the values the record has on disk.
         placed: Placed::default(),
-    })
+    };
+    (meta.payload_ref, meta.releases) = decode_tail(reader)?;
+    Ok(meta)
 }
 
 /// Kept value versions (ADR-016 phase C).

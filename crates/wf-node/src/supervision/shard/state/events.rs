@@ -146,6 +146,7 @@ pub(crate) const fn kind_code(kind: HistoryKind) -> u8 {
         HistoryKind::ValuePut => 14,
         HistoryKind::Signaled => 15,
         HistoryKind::Rewound => 16,
+        HistoryKind::Released => 17,
     }
 }
 
@@ -154,6 +155,7 @@ pub(crate) fn kind_of(code: u8) -> Option<HistoryKind> {
         14 => Some(HistoryKind::ValuePut),
         15 => Some(HistoryKind::Signaled),
         16 => Some(HistoryKind::Rewound),
+        17 => Some(HistoryKind::Released),
         code => KINDS
             .get(usize::from(code))
             .copied()

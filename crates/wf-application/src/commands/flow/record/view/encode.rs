@@ -345,6 +345,9 @@ impl View<'_> {
         if let Some(event) = &meta.rewound_to {
             w.bin(b"rewound_to_event_id", event)?;
         }
+        if meta.releases > 0 {
+            w.u64(b"releases", meta.releases)?;
+        }
         if !meta.indexed_attributes.is_empty() {
             w.key(b"indexed_attributes")?;
             w.out.push(5);

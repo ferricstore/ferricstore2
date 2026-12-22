@@ -123,6 +123,11 @@ const FORMS: &[Form] = &[
     ),
     form("FLOW.RETRY", &["id", "lease_token"], Grammar::Retry),
     form(
+        "FLOW.RELEASE",
+        &["id", "lease_token"],
+        Grammar::General(specs::RELEASE),
+    ),
+    form(
         "FLOW.FAIL",
         &["id", "lease_token"],
         Grammar::General(specs::FAIL),

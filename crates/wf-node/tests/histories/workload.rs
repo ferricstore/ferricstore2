@@ -3,8 +3,9 @@
 //! Flows, each in one of four partitions, and claim up to four due Flows of
 //! a partition, or one claim in four of two, with a two-second lease. A
 //! worker completes six leases in
-//! ten and fails, retries (a Flow's second retry fails it), moves to another
-//! state or cancels one each: it acts on seven in ten at once, some after
+//! eleven and fails, retries (a Flow's second retry fails it), releases,
+//! moves to another state or cancels one each; after half the releases done
+//! it completes the Flow too, which the release's fence must refuse. It acts on seven in ten at once, some after
 //! extending the lease, abandons one for another claim to take once the
 //! lease runs out, and acts on two late, when another claim may have taken
 //! the Flow. Once in eight rounds it reads a recent Flow and, if the Flow
@@ -280,17 +281,18 @@ impl Worker<'_> {
         outcome.done().cloned().unwrap_or_default()
     }
 
-    /// Acts on the lease: completes it six times in ten, and fails,
-    /// retries, moves or cancels it once each; at once seven times in ten,
+    /// Acts on the lease: completes it six times in eleven, and fails,
+    /// retries, releases, moves or cancels it once each; at once seven times in ten,
     /// three in ten of those after extending it; never once, leaving the
     /// lease to run out; and late twice.
     fn handle(&mut self, lease: Lease) {
         let timing = self.draws.below(10);
-        let change = match self.draws.below(10) {
+        let change = match self.draws.below(11) {
             0..=5 => Change::Complete,
             6 => Change::Fail,
             7 => Change::Retry,
-            8 => Change::Transition,
+            8 => Change::Release,
+            9 => Change::Transition,
             _ => Change::Cancel,
         };
         let extend = self.draws.below(10) < 3;
@@ -324,7 +326,11 @@ impl Worker<'_> {
     /// Sends `change` under the lease.
     fn act(&mut self, change: Change, lease: &Lease, tries: usize) {
         let command = |to| commands::change(to, change, lease);
-        self.change(change, &lease.flow, lease.fence, tries, command);
+        let done = self.change(change, &lease.flow, lease.fence, tries, command);
+        // A worker that goes on after it gave its Flow back.
+        if done && change == Change::Release && self.draws.below(2) == 0 {
+            self.act(Change::Complete, lease, 1);
+        }
     }
 
     /// Reads one of the twenty Flows created last and, if it waits for a
@@ -359,12 +365,13 @@ impl Worker<'_> {
         }) = read
         {
             let command = |to| commands::cancel(to, &flow, fence, None);
-            self.change(Change::Cancel, &flow, fence, TRIES, command);
+            let _done = self.change(Change::Cancel, &flow, fence, TRIES, command);
         }
     }
 
     /// Sends `change` to `flow` at `fence` as `command` does, trying the
-    /// next member while an answer is not done, `tries` times at most.
+    /// next member while an answer is not done, `tries` times at most:
+    /// whether it was done.
     fn change(
         &mut self,
         change: Change,
@@ -372,7 +379,7 @@ impl Worker<'_> {
         fence: u64,
         tries: usize,
         command: impl Fn(To) -> Answer<()>,
-    ) {
+    ) -> bool {
         for _ in 0..tries {
             let outcome = self
                 .shared
@@ -383,9 +390,13 @@ impl Worker<'_> {
                     outcome,
                 });
             self.follow(&outcome);
-            if outcome.done().is_some() || self.shared.stopped() {
-                return;
+            if outcome.done().is_some() {
+                return true;
+            }
+            if self.shared.stopped() {
+                return false;
             }
         }
+        false
     }
 }

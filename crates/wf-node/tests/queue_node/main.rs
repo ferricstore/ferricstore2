@@ -45,6 +45,7 @@ mod flow_policy_governance;
 mod flow_query;
 mod flow_query_order;
 mod flow_record;
+mod flow_release;
 mod flow_rewind;
 mod flow_schedule;
 mod flow_signal;

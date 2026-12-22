@@ -169,6 +169,30 @@ fn claims_take_credits_spent_ahead_and_releases_return_each() -> TestResult {
     Ok(())
 }
 
+/// A released Flow (ADR-048) gives its credit back as a finished one does.
+#[test]
+fn a_released_flow_frees_its_credit() -> TestResult {
+    let node = open(&directory("flow-governed-release")?, 4)?;
+    lease(&node, "g5", 1)?;
+    create(&node, "a", "te", 1_000)?;
+    let held = first(claim(&node, "te", 1_001, Some("g5"))?)?;
+    assert_eq!(credits(&node, "g5", "0")?, (Term::Int(0), Term::Int(1)));
+    run(
+        &node,
+        "FLOW.RELEASE",
+        vec![
+            ("id", Term::Bin(held.id.clone())),
+            ("partition_key", text("p")),
+            ("lease_token", Term::Bin(held.lease_token.clone())),
+            ("fencing_token", Term::Int(i64::try_from(held.fence)?)),
+            ("now_ms", Term::Int(1_002)),
+        ],
+    )??;
+    assert_eq!(credits(&node, "g5", "0")?, (Term::Int(1), Term::Int(0)));
+    assert_eq!(first(claim(&node, "te", 1_003, Some("g5"))?)?.id, b"a");
+    Ok(())
+}
+
 #[test]
 fn an_empty_claim_spends_nothing() -> TestResult {
     let node = open(&directory("flow-governed-empty")?, 4)?;

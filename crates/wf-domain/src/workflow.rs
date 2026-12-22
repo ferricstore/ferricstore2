@@ -20,6 +20,7 @@ mod flow_value;
 mod in_place;
 mod lifecycle;
 mod plan;
+mod release;
 mod retry_transition;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,7 @@ pub use direct_orch::{
 pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
 pub use plan::{Outcome, RecordWrite, TransitionPlan};
+pub use release::{Release, release};
 
 use create_claim::{claim_record, create_record, start_and_claim_record};
 use lifecycle::{

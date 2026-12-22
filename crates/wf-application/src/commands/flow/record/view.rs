@@ -288,6 +288,9 @@ impl View<'_> {
         if let Some(event) = &meta.rewound_to {
             entries.push(("rewound_to_event_id", Term::Bin(event.clone())));
         }
+        if meta.releases > 0 {
+            entries.push(("releases", Term::int(meta.releases)));
+        }
         if !meta.indexed_attributes.is_empty() {
             let names = meta.indexed_attributes.iter().map(|name| Term::text(name));
             entries.push(("indexed_attributes", Term::List(names.collect())));

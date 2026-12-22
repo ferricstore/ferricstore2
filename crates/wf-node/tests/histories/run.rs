@@ -41,7 +41,14 @@ const FLOOR: usize = 10;
 /// The changes besides completes a run needs one of done each: with none,
 /// its history checked nothing of that command. A claim of two partitions
 /// too, for the claims that ask two shards.
-const EACH: [&str; 5] = ["fail", "retry", "transition", "cancel", "pair claim"];
+const EACH: [&str; 6] = [
+    "fail",
+    "retry",
+    "release",
+    "transition",
+    "cancel",
+    "pair claim",
+];
 
 /// How long a container's node may outlive its run's faults: more than the
 /// waits for a leader and the last reads take.
@@ -362,7 +369,7 @@ impl Report<'_> {
         ];
         for kind in kinds
             .into_iter()
-            .chain(["retry", "transition", "cancel", "read"])
+            .chain(["retry", "release", "transition", "cancel", "read"])
         {
             let count = |class| tally.get(&(kind, class)).copied().unwrap_or_default();
             let _written = write!(

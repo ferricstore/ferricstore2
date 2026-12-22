@@ -158,7 +158,7 @@ fn rich_meta(with_group: bool) -> FlowMeta {
 
 fn rich_events() -> Vec<HistoryEvent> {
     vec![HistoryEvent {
-        kind: HistoryKind::Event(EventKind::Retry),
+        kind: HistoryKind::Released,
         at: 2_000,
         version: 2,
         state: b"queued".to_vec(),
@@ -202,10 +202,19 @@ fn build_full_image() -> Result<Vec<u8>, String> {
     let r1 = valid_record(false)?;
     let r2 = valid_record(true)?;
     let m1 = rich_meta(false);
-    let m2 = rich_meta(true);
+    // One counts releases beside its payload reference, one without any
+    // (ADR-048).
+    let m2 = FlowMeta {
+        releases: 3,
+        ..rich_meta(true)
+    };
+    let m3 = FlowMeta {
+        releases: 0x0102_0304,
+        ..FlowMeta::default()
+    };
     let ev = rich_events();
 
-    out.extend_from_slice(&3_u64.to_be_bytes());
+    out.extend_from_slice(&4_u64.to_be_bytes());
     encode_record(
         &mut out,
         &p_auto,
@@ -233,6 +242,15 @@ fn build_full_image() -> Result<Vec<u8>, String> {
         Kept::Resident,
     )
     .ok_or("encode r3")?;
+    encode_record(
+        &mut out,
+        &p_auto,
+        b"f4",
+        0,
+        (&r1, Some(&m3), None),
+        Kept::Resident,
+    )
+    .ok_or("encode r4")?;
 
     encode_shared(&mut out, &[(&p_auto, b"ref:s", b"bytes", Some(9_999))]).ok_or("shared")?;
     encode_policies(&mut out, &[(b"order", 1, b"pol".to_vec())]).ok_or("policies")?;

@@ -34,6 +34,8 @@ pub enum HistoryKind {
     Signaled,
     /// A `FLOW.REWIND`.
     Rewound,
+    /// A `FLOW.RELEASE` (ADR-048).
+    Released,
 }
 
 impl HistoryKind {
@@ -45,6 +47,7 @@ impl HistoryKind {
             Self::ValuePut => "value_put",
             Self::Signaled => "signaled",
             Self::Rewound => "rewound",
+            Self::Released => "released",
         }
     }
 }

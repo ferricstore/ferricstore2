@@ -16,11 +16,13 @@ use super::FlowError;
 use super::opts::MAX_EXACT;
 use super::term::Term;
 
+mod flags;
 mod merge;
 mod normalize;
 mod request;
 mod resolve;
 
+pub use flags::PolicyFlags;
 pub use merge::merge;
 pub use normalize::normalize;
 pub(crate) use normalize::retry_override;
@@ -30,24 +32,30 @@ pub use resolve::{Lifecycle, lifecycle, reply};
 /// Largest serialized policy, as Elixir's 256 KiB snapshot bound.
 const MAX_SNAPSHOT_BYTES: usize = 262_144;
 /// The keys of a set that belong to the policy itself.
-const POLICY_KEYS: [&str; 5] = [
+const POLICY_KEYS: [&str; 6] = [
     "retry",
     "states",
     "max_active_ms",
+    "max_releases",
     "indexed_attributes",
     "indexed_state_meta",
 ];
 
 /// The policy keys a text set may also carry.
-const TEXT_POLICY_KEYS: [&str; 7] = [
+const TEXT_POLICY_KEYS: [&str; 8] = [
     "retry",
     "states",
     "max_active_ms",
+    "max_releases",
     "indexed_attributes",
     "indexed_state_meta",
     "retention",
     "mode",
 ];
+
+/// How often a Flow may be released in one place when its type's policy does
+/// not say (ADR-048).
+pub const DEFAULT_MAX_RELEASES: u64 = 100;
 
 /// How Flows in one state are claimed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +115,8 @@ impl StatePolicy {
 pub struct FlowPolicy {
     /// Type-wide active-time limit.
     pub max_active_ms: Option<u64>,
+    /// How often a Flow may be released before it moves on (ADR-048).
+    pub max_releases: Option<u64>,
     /// Type-wide retention, set only through the text form.
     pub retention: Option<Retention>,
     /// Type-wide retry override.
@@ -135,6 +145,9 @@ impl FlowPolicy {
         let mut entries = Vec::new();
         if let Some(max) = self.max_active_ms {
             entries.push((b"max_active_ms".to_vec(), Term::int(max)));
+        }
+        if let Some(max) = self.max_releases {
+            entries.push((b"max_releases".to_vec(), Term::int(max)));
         }
         if let Some(retry) = &self.retry {
             entries.push((b"retry".to_vec(), override_term(retry)));
@@ -215,92 +228,6 @@ fn override_term(retry: &RetryOverride) -> Term {
         entries.push((b"exhausted_to".to_vec(), Term::Bin(target.clone())));
     }
     Term::Map(entries)
-}
-
-/// Precomputed capability bitmask on an [`Installed`] policy so shard hot paths
-/// check O(1) flags instead of re-scanning states or falling back on unrelated
-/// policies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PolicyFlags(u8);
-
-impl PolicyFlags {
-    const FIFO: u8 = 1 << 0;
-    const INDEXED_ATTRS: u8 = 1 << 1;
-    const RETRY_OVERRIDE: u8 = 1 << 2;
-    const LIFECYCLE_OVERRIDE: u8 = 1 << 3;
-    const STATE_GOVERNANCE: u8 = 1 << 4;
-
-    #[must_use]
-    fn from_policy(policy: &FlowPolicy) -> Self {
-        let mut bits = 0_u8;
-        if policy
-            .states
-            .values()
-            .any(|state| state.mode == Some(Mode::Fifo))
-        {
-            bits |= Self::FIFO;
-        }
-        if policy
-            .indexed_attributes
-            .as_ref()
-            .is_some_and(|names| !names.is_empty())
-            || policy.indexed_state_meta.is_some()
-        {
-            bits |= Self::INDEXED_ATTRS;
-        }
-        if policy.retry.is_some() || policy.states.values().any(|state| state.retry.is_some()) {
-            bits |= Self::RETRY_OVERRIDE;
-        }
-        if policy.max_active_ms.is_some()
-            || policy.retention.is_some()
-            || policy
-                .states
-                .values()
-                .any(|state| state.retention.is_some())
-        {
-            bits |= Self::LIFECYCLE_OVERRIDE;
-        }
-        if policy
-            .states
-            .values()
-            .any(|state| state.governance.is_some())
-        {
-            bits |= Self::STATE_GOVERNANCE;
-        }
-        Self(bits)
-    }
-
-    /// Whether any state configures `Mode::Fifo`.
-    #[must_use]
-    pub const fn has_fifo(self) -> bool {
-        self.0 & Self::FIFO != 0
-    }
-
-    /// Whether the policy indexes attributes or `state_meta`.
-    #[must_use]
-    pub const fn has_indexed_attrs(self) -> bool {
-        self.0 & Self::INDEXED_ATTRS != 0
-    }
-
-    /// Whether this policy forces terminal direct paths (`FAIL`/`CANCEL`) to fall back.
-    #[must_use]
-    pub const fn blocks_direct_terminal(self) -> bool {
-        self.0 & (Self::FIFO | Self::INDEXED_ATTRS | Self::LIFECYCLE_OVERRIDE) != 0
-    }
-
-    /// Whether this policy forces state-changing direct paths to fall back.
-    #[must_use]
-    pub const fn blocks_direct_transition(self) -> bool {
-        self.0
-            & (Self::FIFO | Self::INDEXED_ATTRS | Self::LIFECYCLE_OVERRIDE | Self::STATE_GOVERNANCE)
-            != 0
-    }
-
-    /// Whether this policy forces `RETRY` direct path to fall back.
-    #[must_use]
-    pub const fn blocks_direct_retry(self) -> bool {
-        (self.0 & Self::RETRY_OVERRIDE != 0) || self.blocks_direct_transition()
-    }
 }
 
 /// The policy a shard holds for one type.

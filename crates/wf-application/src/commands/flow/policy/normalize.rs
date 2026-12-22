@@ -14,6 +14,7 @@ const MAX_RETRIES: i64 = 1_000;
 const MAX_DELAY_MS: i64 = 2_592_000_000;
 const MAX_RETENTION_TTL_MS: i64 = 31_536_000_000;
 const MAX_ACTIVE_MS: i64 = 31_536_000_000;
+const MAX_RELEASES: i64 = 1_000_000;
 const MAX_HISTORY_MAX_EVENTS: i64 = 1_000_000;
 const MAX_INDEXED_ATTRIBUTES: usize = 3;
 
@@ -181,6 +182,17 @@ fn max_active_ms(value: &Term) -> Result<Option<u64>, FlowError> {
     }
 }
 
+fn max_releases(value: &Term) -> Result<Option<u64>, FlowError> {
+    if matches!(value, Term::Nil) {
+        return Ok(None);
+    }
+    int_in(value, 0, MAX_RELEASES).map(Some).ok_or_else(|| {
+        rejected(&format!(
+            "ERR flow max_releases must be between 0 and {MAX_RELEASES}"
+        ))
+    })
+}
+
 /// `Attributes.normalize_indexed_names/1`.
 fn indexed_attributes(value: &Term) -> Result<Vec<String>, FlowError> {
     let items = match value {
@@ -238,6 +250,9 @@ fn indexed_state_meta(value: &Term) -> Result<Option<String>, FlowError> {
 fn state_policy(entries: &Entries) -> Result<StatePolicy, FlowError> {
     if get(entries, "max_active_ms").is_some() {
         return Err(rejected("ERR flow max_active_ms is type-level only"));
+    }
+    if get(entries, "max_releases").is_some() {
+        return Err(rejected("ERR flow max_releases is type-level only"));
     }
     let mode = match get(entries, "mode") {
         None => None,
@@ -323,6 +338,10 @@ pub fn normalize(attrs: &Entries) -> Result<FlowPolicy, FlowError> {
         .map(max_active_ms)
         .transpose()?
         .flatten();
+    let max_releases = get(attrs, "max_releases")
+        .map(max_releases)
+        .transpose()?
+        .flatten();
     let retry = get(attrs, "retry")
         .map(retry_override)
         .transpose()?
@@ -341,6 +360,7 @@ pub fn normalize(attrs: &Entries) -> Result<FlowPolicy, FlowError> {
     let states = states(get(attrs, "states"))?;
     let policy = FlowPolicy {
         max_active_ms,
+        max_releases,
         retention,
         retry,
         states,

@@ -75,9 +75,25 @@ fn retention_term(policy: Option<&FlowPolicy>, state: Option<&[u8]>, defaults: L
     ])
 }
 
-/// The reply for `flow_type`'s policy, for one state or with every state.
+/// The reply for `flow_type`'s policy, for one state or with every state, and
+/// its limit of releases when it sets one (ADR-048).
 #[must_use]
 pub fn reply(
+    flow_type: &[u8],
+    installed: Option<&Installed>,
+    state: Option<&[u8]>,
+    defaults: Lifecycle,
+) -> Term {
+    let mut reply = fields(flow_type, installed, state, defaults);
+    let limit = installed.and_then(|installed| installed.policy.max_releases);
+    if let (Term::Map(entries), Some(limit)) = (&mut reply, limit) {
+        entries.push((b"max_releases".to_vec(), Term::int(limit)));
+    }
+    reply
+}
+
+/// The fields every policy reply has.
+fn fields(
     flow_type: &[u8],
     installed: Option<&Installed>,
     state: Option<&[u8]>,

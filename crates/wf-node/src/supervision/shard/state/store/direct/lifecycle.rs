@@ -41,6 +41,7 @@ pub(super) fn is_plain_meta(meta: &FlowMeta, shard_retention_ms: u64) -> bool {
         && meta.values.is_empty()
         && meta.value_refs.is_empty()
         && meta.payload_ref.is_none()
+        && meta.releases == 0
         && meta.placed.is_empty()
         && meta.history_max_events == history::default_cap()
 }

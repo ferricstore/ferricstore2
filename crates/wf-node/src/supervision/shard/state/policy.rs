@@ -12,6 +12,7 @@ use std::sync::Arc;
 use wf_application::commands::flow::policy::{self, Installed, Lifecycle, PolicyGet, PolicySet};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::ServiceError;
+use wf_consensus::group::RELEASES;
 
 use super::super::command::Logged;
 use super::ShardState;
@@ -111,6 +112,9 @@ impl ShardState {
         )?;
         let attrs = policy::merge(stored.map(|stored| &stored.policy), &set.patch, set.replace);
         let normalized = policy::normalize(&attrs)?;
+        if normalized.max_releases.is_some() {
+            self.require_level(RELEASES, "max_releases")?;
+        }
         let mut encoded = Vec::new();
         normalized
             .term()
