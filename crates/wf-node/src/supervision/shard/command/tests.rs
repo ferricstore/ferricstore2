@@ -86,7 +86,36 @@ fn changes() -> Vec<Logged> {
             name: b"name".to_vec(),
             value: Some(big()),
         },
+        Logged::Level(2),
     ]
+}
+
+/// Every kind of record has the format level that brought it (ADR-047), so
+/// none goes in a group's log unseen by the gate: the kinds 0.2.8 to 0.2.10
+/// write are level 1, and any kind added since needs a newer one. Kinds that
+/// were withdrawn, and any other byte, have none.
+#[test]
+fn every_kind_of_record_has_the_level_that_brought_it() -> Result<(), String> {
+    for kind in 0..=u8::MAX {
+        let expected = match kind {
+            1..=12 | 16..=28 => Some(1),
+            29 => Some(2),
+            _ => None,
+        };
+        let level = super::kind::level(kind);
+        if level != expected {
+            return Err(format!("kind {kind}: level {level:?}, not {expected:?}"));
+        }
+        if level.is_some_and(|level| level > wf_consensus::group::NEWEST) {
+            return Err(format!("kind {kind} is past the newest level"));
+        }
+    }
+    for change in changes() {
+        let encoded = change.encode().ok_or("not encoded")?;
+        let kind = encoded.first().copied().ok_or("empty")?;
+        super::kind::level(kind).ok_or_else(|| format!("kind {kind} has no level"))?;
+    }
+    Ok(())
 }
 
 #[test]

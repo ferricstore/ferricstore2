@@ -13,13 +13,14 @@ mod driver;
 mod handle;
 pub(crate) mod image;
 pub(crate) mod inbox;
+pub(crate) mod level;
 mod request;
 pub(crate) mod role;
 pub(crate) mod sink;
 pub(crate) mod state;
 
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::effect::Credit;
@@ -269,6 +270,8 @@ pub(crate) enum Request {
         command: state::PolicyCommand,
         done: Done<state::PolicyReply>,
     },
+    /// Raises the group's format level to this one, on shard 0 (ADR-047).
+    Raise { level: u16, done: Done<()> },
     /// A change to the users on shard 0 (ADR-030).
     User {
         change: state::UserChange,
@@ -335,12 +338,16 @@ pub(crate) enum Request {
     Export {
         blocks: SyncSender<state::Exported>,
         gate: Receiver<()>,
+        /// Told the format level the shard holds, before its blocks.
+        level: Sender<u16>,
         done: Done<()>,
     },
     /// Replace this shard with the one an installed snapshot's blocks
     /// carry, as they are read, once they end in a commit.
     Install {
         blocks: Receiver<Part>,
+        /// The format level the snapshot carries.
+        level: u16,
         done: Done<()>,
     },
     /// Forgets tracked snapshot parts after a group snapshot failed before

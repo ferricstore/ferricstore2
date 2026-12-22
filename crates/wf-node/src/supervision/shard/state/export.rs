@@ -306,6 +306,7 @@ impl ShardState {
         if let Some(users) = self.users.take() {
             fresh.keep_users(users);
         }
+        fresh.level = self.level.clone();
         *self = fresh;
         Some(())
     }

@@ -221,6 +221,10 @@ fn handle_extended(
             log.extend(change);
             Finish::boxed(move |durable| done(durable.and(result)))
         }
+        Request::Raise { level, done } => {
+            log.extend(state.raise_level(level));
+            Finish::boxed(done)
+        }
         Request::RunSteps { spec, items, done } => {
             let (outcomes, changes) = state.run_steps(now, &spec, items);
             log.extend(changes);
@@ -370,6 +374,7 @@ pub(super) fn handle(
         }
         request @ (Request::Flow { .. }
         | Request::Policy { .. }
+        | Request::Raise { .. }
         | Request::RunSteps { .. }
         | Request::ValueRead { .. }
         | Request::CreateBatch { .. }

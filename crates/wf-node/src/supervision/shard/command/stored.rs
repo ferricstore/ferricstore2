@@ -5,8 +5,8 @@ use wf_application::commands::queue::Partition;
 
 use super::raw::raw_is_create;
 use super::{
-    GOVERNANCE, GROUP, Logged, Malformed, Out, POLICY, PUT, RUN, Reader, SHARED, bin, decode,
-    optional_bin, optional_u64, shared,
+    GOVERNANCE, GROUP, LEVEL, Logged, Malformed, Out, POLICY, PUT, RUN, Reader, SHARED, bin,
+    decode, optional_bin, optional_u64, shared,
 };
 
 /// Whether `change` creates or puts a Flow; a group does when one of its
@@ -52,6 +52,7 @@ pub(super) fn decode_stored(tag: u8, reader: &mut Reader<'_>) -> Result<Option<L
             generation: reader.u64()?,
             policy: reader.bin()?.to_vec(),
         },
+        LEVEL => Logged::Level(u16::from_be_bytes(reader.array()?)),
         GOVERNANCE => Logged::Governance {
             partition: Partition::parse(reader.bin()?),
             kind: reader.u8()?,
@@ -105,6 +106,10 @@ pub(super) fn encode(logged: &Logged, out: &mut impl Out) -> Option<()> {
             bin(out, flow_type)?;
             out.put(&generation.to_be_bytes());
             bin(out, policy)?;
+        }
+        Logged::Level(level) => {
+            out.byte(LEVEL);
+            out.put(&level.to_be_bytes());
         }
         Logged::Governance {
             partition,

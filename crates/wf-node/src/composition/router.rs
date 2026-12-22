@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use wf_application::commands::queue::{Partition, ServiceError, shard_for_slot};
 use wf_consensus::group::Reader;
 
+use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
@@ -78,6 +79,8 @@ pub(crate) struct Router {
     pub(crate) admission: super::Admission,
     /// Whether the shards serve client requests (ADR-018).
     pub(crate) role: Role,
+    /// The format level the shards may write (ADR-047).
+    pub(crate) level: Active,
     /// Set once a replicated round was lost: the node serves nothing more
     /// until it reopens (ADR-018).
     pub(crate) poisoned: Arc<AtomicBool>,

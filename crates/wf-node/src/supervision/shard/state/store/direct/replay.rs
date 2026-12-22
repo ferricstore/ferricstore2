@@ -263,9 +263,8 @@ impl ShardState {
         }
     }
 
-    /// Applies a change that stores state as logged instead of deciding it:
-    /// a sweep, a marker, a shared value or an after-image. `None` for a
-    /// change the reducer decides.
+    /// Applies a change that stores state as logged, such as a sweep, a shared
+    /// value or an after-image; `None` for a change the reducer decides.
     fn apply_stored(&mut self, logged: &Logged) -> Option<Result<Outcome, ServiceError>> {
         Some(match logged {
             // The logged `now` bounds no pruning: a cleanup logs the
@@ -310,6 +309,7 @@ impl ShardState {
             Logged::Governance {
                 kind, name, value, ..
             } => self.restore_governance(*kind, name, value.clone()),
+            Logged::Level(level) => self.take_level(*level),
             Logged::Marker { .. } => Ok(Outcome::NotEligible),
             Logged::Group(changes) => changes
                 .iter()

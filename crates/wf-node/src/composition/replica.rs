@@ -23,6 +23,7 @@ use wf_storage::log::EntryLog;
 use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use crate::supervision;
+use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 
@@ -55,7 +56,7 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The group member and the runtime it runs on.
 pub(crate) struct Group {
-    member: Option<Member>,
+    pub(super) member: Option<Member>,
     runtime: Option<tokio::runtime::Runtime>,
     /// Why the first lost round was lost.
     lost: Arc<OnceLock<String>>,
@@ -163,7 +164,12 @@ impl QueueNode {
             completions,
             committed_seqs,
         };
-        let started = Started::new(states, (&config, directory), sink, role.clone())?;
+        let started = Started::new(
+            states,
+            (&config, directory),
+            sink,
+            (role.clone(), Active::grouped()),
+        )?;
         let machine = Arc::new(machine::Replicas {
             router: Arc::downgrade(&started.router),
             role,

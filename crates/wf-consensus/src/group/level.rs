@@ -6,8 +6,9 @@
 /// The level every release reads: what 0.2.8 to 0.2.10 write.
 pub const OLDEST: u16 = 1;
 
-/// The newest level this release reads.
-pub const NEWEST: u16 = 1;
+/// The newest level this release reads. Level 2 adds the record that raises a
+/// group's level, and the snapshot that carries it.
+pub const NEWEST: u16 = 2;
 
 /// What a member answered when asked for the newest level it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

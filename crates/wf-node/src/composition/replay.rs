@@ -126,11 +126,12 @@ fn unheld(logged: Logged, cut: &Cut) -> Option<Logged> {
     }
 }
 
-/// The shard a change is applied on: policies and users are shard 0's,
+/// The shard a change is applied on: policies, the format level (ADR-047)
+/// and users are shard 0's,
 /// whichever log holds them (ADR-030); any other change its partition's.
 fn owner(change: &Logged, shards: u16) -> Option<usize> {
     let users = wf_application::commands::flow::governance::Kind::User.tag();
-    if matches!(change, Logged::Policy { .. })
+    if matches!(change, Logged::Policy { .. } | Logged::Level(_))
         || matches!(change, Logged::Governance { kind, .. } if *kind == users)
     {
         return Some(0);

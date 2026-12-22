@@ -49,7 +49,7 @@ mod suite {
         }
     }
 
-    fn call<T: Send + 'static>(
+    pub(super) fn call<T: Send + 'static>(
         start: impl FnOnce(Reply<T>),
     ) -> TestResult<Result<T, ServiceError>> {
         let (tx, rx) = mpsc::channel();
@@ -374,3 +374,4 @@ mod suite {
 }
 
 mod led;
+mod level;

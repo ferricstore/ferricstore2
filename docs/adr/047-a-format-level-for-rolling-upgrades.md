@@ -102,6 +102,11 @@ exists, is decided there.
   `peer::ask::level`, `group/level.rs` with `OLDEST`, `NEWEST` and `Reads`
   (what a member answered: a level, or none), and `member/levels.rs` with
   `Member::levels`, which asks every member at once.
+- `wf-node`, step 2: `command/kind.rs` (every record kind and, for the test,
+  the level that brought it) and `Logged::Level`; `shard/level.rs` with
+  `Active` (the level the shards share) and `Level` (it and the one shard 0
+  decided); `state/level.rs`; `Request::Raise`; `composition/upgrade.rs` with
+  `Levels`, `QueueNode::format_levels` and `QueueNode::finalize_upgrade`.
 - Later steps name theirs here before they are written.
 
 ## Design review (solo)
@@ -131,3 +136,32 @@ of the CI gate, recorded with the next step.
 - The wire tests cover the new kind both ways.
 - `wf-consensus`: 101 tests passed, 22 skipped. Clippy and the architecture
   checks pass.
+
+### Step 2: the record, the level and the snapshot
+
+On 22 Dec 2026, on the same machine. This release reads level 2, which is
+the `LEVEL` record and the snapshot that carries a level.
+
+- **Tests first.** With the record, the raise and its replay in place, and a
+  snapshot written and read as before, three tests failed:
+  - a snapshot taken at level 2 began `[0, 4]` (its shard count), not the
+    zero, the level and the count;
+  - a snapshot of level 3 was refused as "the snapshot does not match this
+    node's shards", with no word of its level. That is also what a release
+    from before the gate says of any snapshot past level 1;
+  - a group of three, raised, its log cut behind snapshots and every member
+    started again, was back at level 1.
+- **Why shard 0 tells the level.** A member that takes a snapshot drops the
+  log that raised the level. A level read from the node, not from shard 0 as
+  it reaches the export, may lag behind the changes the snapshot covers, and
+  the raise would then be in neither. The export asks shard 0 in the order of
+  its changes.
+- With the snapshot carrying it, all pass; the group's test in 0.9 s. It also
+  holds a raise back while a member is down, by its number, and refuses one
+  asked of a member that does not lead.
+- **Kinds.** A test names the level of each of the 256 kinds: 1 for those
+  0.2.8 to 0.2.10 write, 2 for `LEVEL`, none for the withdrawn 13 to 15.
+- `wf-node` and `wf-consensus`: 1,287 tests passed, none failed, 30 skipped
+  (195 s). Clippy and the architecture checks pass. They refused a macro that
+  first declared the kinds; the table is plain constants since, and the
+  tests of records and levels passed again on it (29).

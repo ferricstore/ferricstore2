@@ -7,9 +7,9 @@ use wf_ports::consensus::log::CommittedProposal;
 
 use super::super::ReplayItem;
 use super::{
-    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, LIMIT_LEASE,
-    LIMIT_RELEASE, LIMIT_SPEND, POLICY, PUT, RECLAIM, RECLAIM_CREDITED, RETRY, Reader, SHARED,
-    SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
+    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, LEVEL,
+    LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, POLICY, PUT, RECLAIM, RECLAIM_CREDITED, RETRY, Reader,
+    SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
 };
 
 /// Result of peeking a raw log record's owning shard without decoding fields.
@@ -59,7 +59,7 @@ pub(crate) fn peek_owner(record: &[u8], route_bytes: &impl Fn(&[u8]) -> usize) -
             };
             PeekOwner::Shard(route_bytes(part_bytes))
         }
-        POLICY => PeekOwner::Shard(0),
+        POLICY | LEVEL => PeekOwner::Shard(0),
         GOVERNANCE => {
             let Ok(part_bytes) = reader.bin() else {
                 return PeekOwner::Decode;

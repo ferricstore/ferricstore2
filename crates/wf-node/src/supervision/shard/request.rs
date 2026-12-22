@@ -93,7 +93,10 @@ impl Request {
             Self::GovernanceList { done, .. } => done(Err(error)),
             Self::Schedule { done, .. } => done(Err(error)),
             Self::Peek { done, .. } => done(Peeked::default()),
-            Self::Replay { done, .. } | Self::Live { done, .. } | Self::Quiet { done } => {
+            Self::Replay { done, .. }
+            | Self::Live { done, .. }
+            | Self::Raise { done, .. }
+            | Self::Quiet { done } => {
                 done(Err(error));
             }
             Self::Policies { done } => done(Err(error)),

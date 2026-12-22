@@ -32,6 +32,7 @@ mod hash_tests;
 mod index;
 mod kept;
 mod key;
+mod level;
 mod mutate;
 mod ordered;
 mod placed;
@@ -158,6 +159,8 @@ pub(crate) struct ShardState {
     closing: Vec<Key>,
     /// Flow type policies by type (ADR-014 step 9).
     policies: Map<Vec<u8>, Arc<Installed>>,
+    /// The format level (ADR-047).
+    level: super::level::Level,
     /// Whether any installed policy configures a FIFO state (`Mode::Fifo`).
     has_fifo_policy: bool,
     /// FIFO lanes and round-staged arrivals (step 9b, Wave 10B).
@@ -221,6 +224,7 @@ impl ShardState {
             child_events: Vec::new(),
             closing: Vec::new(),
             policies: Map::default(),
+            level: super::level::Level::of(super::level::Active::alone()),
             has_fifo_policy: false,
             lanes: Map::default(),
             freed: freed::FreedLog::default(),

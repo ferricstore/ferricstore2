@@ -6,35 +6,13 @@
 
 use wf_application::commands::queue::Partition;
 
-const CREATE: u8 = 1;
-const CLAIM: u8 = 2;
-const COMPLETE: u8 = 3;
-const RECLAIM: u8 = 4;
-const EXPIRE: u8 = 5;
-const MARKER: u8 = 6;
-const PUT: u8 = 7;
-const SHARED: u8 = 8;
-const GROUP: u8 = 9;
-const POLICY: u8 = 10;
-const GOVERNANCE: u8 = 11;
-/// After-images sharing one payload, logged with it once (perf note P1).
-const RUN: u8 = 12;
-// 13..=15 were v0.2.0's withdrawn KEY_SET/KEY_REMOVE/KEY_EXPIRY (still
-// published); their data dirs must fail to replay, never replay as lifecycle:
-// never reuse 13..=15.
-const EXTEND_LEASE: u8 = 16;
-const TRANSITION: u8 = 17;
-const FAIL: u8 = 18;
-const RETRY: u8 = 19;
-const CANCEL: u8 = 20;
-const STEP_CONTINUE: u8 = 21;
-const SIGNAL: u8 = 22;
-const CLAIM_CREDITED: u8 = 23;
-const RECLAIM_CREDITED: u8 = 24;
-const LIMIT_SPEND: u8 = 25;
-const LIMIT_LEASE: u8 = 26;
-const LIMIT_RELEASE: u8 = 27;
-const START_AND_CLAIM: u8 = 28;
+mod kind;
+
+use kind::{
+    CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXPIRE, EXTEND_LEASE, FAIL, GOVERNANCE, GROUP,
+    LEVEL, LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, MARKER, POLICY, PUT, RECLAIM, RECLAIM_CREDITED,
+    RETRY, RUN, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
+};
 
 pub(crate) mod borrowed;
 mod delta;
@@ -131,6 +109,8 @@ pub(crate) enum Logged {
         name: Vec<u8>,
         value: Option<Vec<u8>>,
     },
+    /// The group's format level, raised to this one (ADR-047).
+    Level(u16),
     /// Already-encoded log record bytes from fast-path Create/Claim/Complete,
     /// avoiding per-item `Logged` field clones and drop churn.
     Raw(Vec<u8>),
@@ -150,7 +130,11 @@ impl Logged {
             | Self::Governance { partition, .. } => Some(partition),
             Self::Group(changes) => changes.first().and_then(Self::partition),
             Self::Delta(delta) => Some(delta.partition()),
-            Self::Expire { .. } | Self::Marker { .. } | Self::Policy { .. } | Self::Raw(_) => None,
+            Self::Expire { .. }
+            | Self::Marker { .. }
+            | Self::Policy { .. }
+            | Self::Level(_)
+            | Self::Raw(_) => None,
         }
     }
 
@@ -232,6 +216,7 @@ impl Logged {
             | Self::Group(_)
             | Self::Shared { .. }
             | Self::Policy { .. }
+            | Self::Level(_)
             | Self::Governance { .. } => {
                 stored::encode(self, out)?;
             }

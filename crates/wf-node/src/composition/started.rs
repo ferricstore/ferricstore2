@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
 use crate::supervision;
+use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 use crate::supervision::shard::state::ShardState;
@@ -30,8 +31,11 @@ impl Started {
         mut states: Vec<ShardState>,
         (config, directory): (&QueueNodeConfig, &Path),
         sink: Sink,
-        role: Role,
+        (role, level): (Role, Active),
     ) -> Result<Self, NodeError> {
+        for state in &mut states {
+            state.share_level(level.clone());
+        }
         let (waiter_sender, waiter_receiver) = mpsc::channel();
         let waiters = Waiters::new(waiter_sender, states.len());
         let inboxes: Vec<Arc<ShardInbox>> = (0..states.len()).map(|_| ShardInbox::new()).collect();
@@ -82,6 +86,7 @@ impl Started {
             running,
             admission: config.admission,
             role,
+            level,
             poisoned,
             claim_turn: std::sync::atomic::AtomicUsize::new(0),
             reader: OnceLock::new(),

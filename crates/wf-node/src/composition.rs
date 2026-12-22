@@ -30,6 +30,7 @@ mod router;
 mod schedule;
 mod snapshot;
 mod started;
+mod upgrade;
 
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -42,6 +43,7 @@ use wf_storage::log::{GroupLog, GroupLogLimits, SegmentStorage};
 use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
 
+use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 use crate::supervision::waiters::Waiters;
@@ -53,6 +55,7 @@ pub use replica::Replica;
 use router::Router;
 use snapshot::Snapshots;
 use started::Started;
+pub use upgrade::Levels;
 
 /// How long the schedule thread waits idle before polling, as Elixir's
 /// scheduler sleeps between empty polls.
@@ -273,7 +276,12 @@ impl QueueNode {
                 .unwrap_or(0)
                 .min(config.log.max_record_bytes),
         };
-        let started = Started::new(states, (&config, directory), sink, Role::single())?;
+        let started = Started::new(
+            states,
+            (&config, directory),
+            sink,
+            (Role::single(), Active::alone()),
+        )?;
         let router = Arc::clone(&started.router);
         let (snapshot_stop, snapshotter) = start_snapshots(&snapshots, &router)?;
         let (schedule_jobs, scheduling) = start_schedules(&router, config.schedule_poll)?;

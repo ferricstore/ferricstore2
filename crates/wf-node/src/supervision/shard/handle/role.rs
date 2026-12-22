@@ -55,7 +55,14 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             done(Ok(()));
         }
         Request::Policies { done } => done(Ok(state.policies().cloned().collect())),
-        Request::Export { blocks, gate, done } => {
+        Request::Export {
+            blocks,
+            gate,
+            level,
+            done,
+        } => {
+            // The snapshot writer may have stopped waiting.
+            let _told = level.send(state.level());
             let sent = if gate.recv().is_ok() {
                 state.export_to(now, &mut |item| blocks.send(item).is_ok())
             } else {
@@ -65,9 +72,15 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             drop(blocks);
             done(sent.ok_or(ServiceError::Unavailable));
         }
-        Request::Install { blocks, done } => {
-            let installed = state.install_from(&mut || blocks.recv().ok());
-            done(installed.ok_or(ServiceError::Unavailable));
+        Request::Install {
+            blocks,
+            level,
+            done,
+        } => {
+            let installed = state
+                .install_from(&mut || blocks.recv().ok())
+                .and_then(|()| state.take_level(level).ok());
+            done(installed.map(drop).ok_or(ServiceError::Unavailable));
         }
         Request::ForgetParts => state.forget_parts(),
         other => other.fail(ServiceError::Unavailable),

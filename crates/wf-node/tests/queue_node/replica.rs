@@ -15,6 +15,7 @@ use wf_test_support::ports::loopback;
 
 use super::{TestResult, call, claim_request, completion, directory, flow as new_flow};
 
+mod level;
 mod lost;
 mod stopped;
 

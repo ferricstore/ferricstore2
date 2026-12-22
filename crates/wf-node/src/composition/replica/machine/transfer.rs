@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Weak};
 
 use wf_application::commands::queue::ServiceError;
+use wf_consensus::group::{NEWEST, OLDEST};
 use wf_ports::consensus::log::{Capture, ConsensusLogError, SnapshotSource, SnapshotWrite};
 
 use crate::supervision::shard::state::Exported as Item;
@@ -24,12 +25,18 @@ const EXPORT_BLOCKS_AHEAD: usize = 4;
 /// the next shard pipelined.
 const EXPORT_AHEAD: usize = 2;
 
+/// What starts a snapshot that carries its format level: a shard count no
+/// node has, so a release from before the gate refuses it whole (ADR-047).
+const LEVELLED: u16 = 0;
+
 /// A shard's export: its shard index, its start gate (released `EXPORT_AHEAD`
 /// shards ahead), its blocks and parts as they come, then its outcome.
 struct ExportPart {
     index: usize,
     go: Option<Sender<()>>,
     arriving: Receiver<Item>,
+    /// The format level the shard holds, told before its blocks.
+    level: Receiver<u16>,
     answered: Receiver<Result<(), ServiceError>>,
 }
 
@@ -79,11 +86,18 @@ pub(super) fn export(router: &Arc<Router>) -> Exported {
             let (blocks, arriving) = mpsc::sync_channel(EXPORT_BLOCKS_AHEAD);
             let (go, gate) = mpsc::channel();
             let (outcome, answered) = mpsc::channel();
+            let (tell, level) = mpsc::channel();
             let done = Box::new(move |result| {
                 // The writer may have stopped waiting.
                 drop(outcome.send(result));
             });
-            router.send(index, Request::Export { blocks, gate, done });
+            let export = Request::Export {
+                blocks,
+                gate,
+                level: tell,
+                done,
+            };
+            router.send(index, export);
             let go = if index < EXPORT_AHEAD {
                 let _sent = go.send(());
                 None
@@ -94,6 +108,7 @@ pub(super) fn export(router: &Arc<Router>) -> Exported {
                 index,
                 go,
                 arriving,
+                level,
                 answered,
             }
         })
@@ -126,13 +141,27 @@ fn written(error: &std::io::Error) -> ConsensusLogError {
     machine_error(&format!("the snapshot could not be written: {error}"))
 }
 
-/// A snapshot's machine bytes: the shard count (`u16`), then each shard's
+/// A snapshot's machine bytes: past the oldest format level, [`LEVELLED`] and
+/// the level (ADR-047); the shard count (`u16`), then each shard's
 /// blocks in shard order, each a `u32` length and its bytes; a shard's
 /// finished Flows go in parts (ADR-022), whose bytes are such blocks.
 impl Capture for Exported {
     fn write_to(&mut self, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {
         let count = u16::try_from(self.parts.len())
             .map_err(|_| machine_error("too many shards for a snapshot"))?;
+        // Shard 0 holds the group's level as of the changes the snapshot
+        // covers: a level read elsewhere may lag behind them, and the log
+        // that raised it goes once this snapshot is adopted.
+        let level = self
+            .parts
+            .first()
+            .and_then(|owner| owner.level.recv().ok())
+            .ok_or_else(|| machine_error("shard 0 did not tell the format level"))?;
+        if level > OLDEST {
+            out.write_all(&LEVELLED.to_be_bytes())
+                .and_then(|()| out.write_all(&level.to_be_bytes()))
+                .map_err(|error| written(&error))?;
+        }
         out.write_all(&count.to_be_bytes())
             .map_err(|error| written(&error))?;
         let mut parts = std::mem::take(&mut self.parts).into_iter();
@@ -230,6 +259,30 @@ fn feed(source: &mut dyn Read, shard: &SyncSender<Fed>) -> std::io::Result<()> {
     shard.send(Fed::Block(trailer)).map_err(stopped)
 }
 
+fn read_u16(source: &mut dyn Read) -> Result<u16, ConsensusLogError> {
+    let mut number = [0; 2];
+    source
+        .read_exact(&mut number)
+        .map_err(|error| written(&error))?;
+    Ok(u16::from_be_bytes(number))
+}
+
+/// The format level a snapshot carries, and its shard count. One this
+/// release does not read is refused before any shard is asked.
+fn read_start(source: &mut dyn Read) -> Result<(u16, u16), ConsensusLogError> {
+    let first = read_u16(source)?;
+    if first != LEVELLED {
+        return Ok((OLDEST, first));
+    }
+    let level = read_u16(source)?;
+    if level > NEWEST {
+        return Err(machine_error(&format!(
+            "the snapshot has format level {level} and this release reads up to {NEWEST}: run a newer release"
+        )));
+    }
+    Ok((level, read_u16(source)?))
+}
+
 /// Installs `source` into every shard, reading it once: each shard builds
 /// its new state from its blocks as they are read, and takes it once the
 /// whole snapshot was read and its check held (a read that fails, the
@@ -238,11 +291,8 @@ pub(super) fn install(
     router: &Router,
     mut source: Box<dyn SnapshotSource>,
 ) -> Result<(), ConsensusLogError> {
-    let mut count = [0; 2];
-    source
-        .read_exact(&mut count)
-        .map_err(|error| written(&error))?;
-    if usize::from(u16::from_be_bytes(count)) != router.shards.len() {
+    let (level, count) = read_start(&mut *source)?;
+    if usize::from(count) != router.shards.len() {
         return Err(machine_error(
             "the snapshot does not match this node's shards",
         ));
@@ -259,6 +309,7 @@ pub(super) fn install(
             index,
             Request::Install {
                 blocks: arriving,
+                level,
                 done,
             },
         );
