@@ -1852,7 +1852,8 @@ At `808cbc21`:
 **No rule broke on the real node**, in either kind of group. In containers
 one member lost its power 8 times and all three at once 13 times; every Flow a
 client was told of was there after, as it was told, and each group led again
-once its members were back.
+once its members were back: after a cut of all three the first write was done
+0.3 s (median) after the last member was started, and 1.5 s at worst.
 
 **Whether the cuts find what they are for** was tried with broken nodes,
 built from a copy outside the repository, whose log alone differs:
@@ -1972,3 +1973,9 @@ On 22 Dec 2026, on the machine of step 9.
   operations).
 - **Clippy** (`-D warnings`, `wf-node` and `wf-consensus`, all targets), the
   panic ratchet and the architecture tests pass.
+- **This step's gate**, with ADR-046's amendment and the parts test's fix:
+  run 51017074812 passed on both hosts, Linux in 16 min 56 s and macOS in 15
+  min 5 s. The containers' step took 2 min 18 s: the power cut's test passed
+  on GitHub's runner too, whose kernel has the loop devices and ext4 it
+  needs; the 30-second run (seed 1,500,179,740: 5,064 operations, 7 faults)
+  drew no power cut. Pushed to main as `9dfa4dd6`.
