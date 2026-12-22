@@ -203,3 +203,34 @@ no list does not exist, and the log goes on from its last whole line.
   refuses by name.
 - *What a held node still does:* snapshots and backups, which change nothing a
   client can see.
+- *A copy that takes long.* It goes only to where the log was durable when it
+  took its time. Marked with the time it began and copied to wherever the log had
+  got to, it would hold changes made after the moment it names.
+- *File systems without hard links* cannot hold a base's files; each base then
+  fails, with the reason in the log.
+
+## Checked
+
+On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
+
+- **Tests first**, for the storage side, the node, the hold, the settings and
+  the commands. What they caught: a copy that ran on held changes made after the
+  moment it named (above), and an `identity` file that is not text was tried
+  again for ever, not replaced.
+- **Killed at any point.** `backup::killed` kills a node five times while it
+  copies its log every 2 ms and takes one base after another. Each time the
+  backup restores to a node with every Flow acknowledged by the moment it names,
+  and the next node goes on with the same backup.
+- **Every moment**, for four moments of a node that deleted its log, stub files
+  and cold files since: each opens again with every record as it was read then.
+- **The binary** is killed, its data directory deleted, and `list`, `verify`,
+  `restore`, a start on hold and one without bring the work back
+  (`tests/process/backup.rs`).
+- **What a base costs**, with the backup on the data's own disk, the worst place:
+  a base of 1.1 GB took 2.4 to 3.2 s. Eight clients that create, claim and
+  complete 10 Flows at a time took 40 to 50 ms a round at the median meanwhile
+  and 42 to 49 ms without a backup; the 99th percentile was 66 to 112 ms against
+  58 to 71 ms.
+- **Without a backup**, against `235a0cfa`: a 1.1 GB data directory opens in 432
+  to 445 ms (425 to 458 ms before), and a round takes 35 to 36 ms at the median,
+  as before.

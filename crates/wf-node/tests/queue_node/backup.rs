@@ -5,9 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::flow::get::GetFlow;
-use wf_application::commands::flow::record::Include;
-use wf_application::commands::flow::{self, FlowCommand, FlowService, Term};
+use wf_application::commands::flow::{self, FlowService, Term};
 use wf_node::composition::{BackupConfig, NodeError, QueueNode, QueueNodeConfig};
 use wf_storage::backup::{Backup, Backups, Moment, RESTORING};
 use wf_storage::log::GroupLogLimits;
@@ -211,6 +209,20 @@ fn a_big_value_on_disk_is_in_the_backup() -> TestResult {
         ..busy()
     };
     let payload = vec![b'x'; 200_000];
+    let held = |node: &QueueNode| -> TestResult {
+        let record = get(node, "big")?;
+        let reference = record.get(b"payload_ref").ok_or("no reference")?.clone();
+        let options = Term::Map(vec![
+            (b"refs".to_vec(), Term::List(vec![reference])),
+            (b"max_bytes".to_vec(), Term::Int(1_000_000)),
+        ]);
+        let command = flow::parse("FLOW.VALUE.MGET", &options)?;
+        let values = call(|reply| node.execute(command, reply))??;
+        // Not printed: it is 200,000 bytes.
+        let whole = values == Term::List(vec![Term::Bin(payload.clone())]);
+        assert!(whole, "another value came back");
+        Ok(())
+    };
     {
         let node = QueueNode::open_backed_up(&data, config, to(&backups))?;
         let options = Term::Map(vec![
@@ -223,19 +235,10 @@ fn a_big_value_on_disk_is_in_the_backup() -> TestResult {
         node.snapshot()?;
         work(&node, "after-", 60)?;
         reached(&node, &backups)?;
+        held(&node)?;
     }
     let node = restored(&backups, None, &root.join("restored"))?;
-    let request = FlowCommand::Get(GetFlow {
-        id: b"big".to_vec(),
-        partition_key: None,
-        include: Include {
-            payload: true,
-            max_bytes: u64::MAX,
-            ..Include::default()
-        },
-    });
-    let record = call(|reply| node.execute(request, reply))??;
-    assert_eq!(record.get(b"payload"), Some(&Term::Bin(payload)));
+    held(&node)?;
     drop(node);
     std::fs::remove_dir_all(root)?;
     Ok(())

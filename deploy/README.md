@@ -33,6 +33,68 @@ To rebuild an existing tag, run the workflow by hand with that tag.
 ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0
 ```
 
+## Backup and restore
+
+A node on its own backs itself up while it runs:
+
+```sh
+ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 --backup-dir /mnt/backup
+```
+
+`/mnt/backup` has to be there, so a disk that is not mounted is an error in the
+log and not a backup in its mount point. Put it on another disk, or copy it
+elsewhere with your own tool (`rsync`, `rclone`, `aws s3 sync`): the node says so
+at its start when both are on one disk. A copy taken while the node writes is
+good up to the moment it was taken.
+
+| Setting | Default | |
+|---|---|---|
+| `FERRICSTORE_BACKUP_DIR` (`--backup-dir`) | off | where to |
+| `FERRICSTORE_BACKUP_SYNC_MS` (`--backup-sync-ms`) | 5000 | what a lost machine loses, at most |
+| `FERRICSTORE_BACKUP_BASE_HOURS` (`--backup-base-hours`) | 24 | how often everything is copied again; what has not changed is not |
+| `FERRICSTORE_BACKUP_KEEP_DAYS` (`--backup-keep-days`) | 7 | how far back any moment can be restored |
+
+The backup needs room for the data directory, what the log gains in those days
+and what changed in the files since. It holds what the data directory holds,
+payloads and password hashes included, and only its owner can read it.
+
+No request waits for a backup. One that is missing, full or slow is a warning in
+the log, and the node goes on serving and tries again. It keeps up to 32 log
+segments (4 GiB) for it meanwhile; past that the next backup starts with
+everything, and the moments between cannot be restored.
+
+To see what can be restored, and to prove that it can:
+
+```sh
+ferricstore2 backup list --from /mnt/backup
+ferricstore2 backup verify --from /mnt/backup --scratch /var/tmp/verify
+```
+
+`verify` restores the newest moment into the scratch directory, checks every
+byte, opens it, says how many Flows it holds and removes it again. It exits with
+status 1 if any of that fails. Run it on a timer: a backup nobody restores is a
+hope.
+
+To restore into a new or empty directory:
+
+```sh
+ferricstore2 restore --from /mnt/backup --data-dir /var/lib/ferricstore2-new
+ferricstore2 restore --from /mnt/backup --data-dir /var/lib/ferricstore2-new --at 2026-01-31T09:30:00Z
+ferricstore2 --data-dir /var/lib/ferricstore2-new --hold true
+```
+
+Without `--at` it is the newest moment, else the last one not after that time.
+Restoring needs the release that wrote the backup or a newer one. **The world
+outside is not restored**: what was done after that moment is done again. So
+`--hold true` starts a node that hands out no work, fires no schedule, times
+nothing out and removes nothing. Look at it, cancel what must not run again, and
+start it without `--hold`.
+
+A restored directory backs itself up under an id of its own, beside the first
+one. With several in one directory, `--node <id>` says which is meant; `backup
+list` names them. A group's member does not take `--backup-dir` yet: the other
+members are its copies, but a group has no copy of an earlier moment.
+
 ## A group: how members find each other
 
 `FERRICSTORE_DISCOVERY` picks how a node learns its members:
