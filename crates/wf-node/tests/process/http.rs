@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::{TestResult, data_dir, exited_within, ready, signal};
 
 /// "default:", the user every node has, with no password.
-const DEFAULT: &str = "Basic ZGVmYXVsdDo=";
+pub(super) const DEFAULT: &str = "Basic ZGVmYXVsdDo=";
 
 /// The listener on, on a free port.
 const ON: [(&str, &str); 2] = [
@@ -20,7 +20,7 @@ const ON: [(&str, &str); 2] = [
 ];
 
 /// The `http_port` a `READY` line names.
-fn http_port(line: &str) -> Option<u16> {
+pub(super) fn http_port(line: &str) -> Option<u16> {
     line.split_whitespace()
         .find_map(|field| field.strip_prefix("http_port="))
         .and_then(|port| port.parse().ok())
@@ -68,7 +68,11 @@ fn get(port: u16, path: &str) -> TestResult<(u16, String)> {
 }
 
 /// Posts the JSON `body` to `/v1/commands` with `authorization`.
-fn post(port: u16, authorization: Option<&str>, body: &str) -> TestResult<(u16, String)> {
+pub(super) fn post(
+    port: u16,
+    authorization: Option<&str>,
+    body: &str,
+) -> TestResult<(u16, String)> {
     let credentials =
         authorization.map_or_else(String::new, |value| format!("Authorization: {value}\r\n"));
     exchange(

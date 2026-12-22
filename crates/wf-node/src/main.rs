@@ -163,6 +163,8 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
     tracing::info!("serving: {line}");
     let secured = secured.map(|(listener, tls, _port)| (listener, tls));
     let server = Server::start(listener, secured, service, info);
+    let forming = Arc::clone(&node);
+    tokio::spawn(async move { forming.raise_new_group().await });
     let requests = Arc::new(lifeline::Requests::default());
     if options.stop_with_stdin {
         lifeline::watch_stdin(&requests);

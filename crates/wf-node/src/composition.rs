@@ -55,7 +55,6 @@ pub use replica::Replica;
 use router::Router;
 use snapshot::Snapshots;
 use started::Started;
-pub use upgrade::Levels;
 
 /// How long the schedule thread waits idle before polling, as Elixir's
 /// scheduler sleeps between empty polls.

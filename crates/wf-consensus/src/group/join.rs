@@ -10,7 +10,7 @@
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use openraft::Raft;
@@ -94,17 +94,19 @@ pub async fn serve_member<SM>(
         raft,
         (peers, id, voter),
         (log, store, limit),
-        read_index,
+        (read_index, Arc::default()),
     )
     .await;
 }
 
+/// [`serve_member`] over `transport`; `formed` is set once this member
+/// knows whether it formed the group.
 pub(super) async fn serve_member_with<T: Transport, SM>(
     (transport, listener): (T, T::Listener),
     raft: Raft<Config, SM>,
     (peers, id, voter): (BTreeMap<u64, String>, u64, bool),
     (log, store, limit): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>, u32),
-    read_index: ReadIndexCoalescer,
+    (read_index, formed): (ReadIndexCoalescer, Arc<OnceLock<bool>>),
 ) where
     SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
 {
@@ -115,8 +117,9 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
         member: id,
     };
     let settling = async {
+        let forms = fresh && join(&raft, &transport, &peers, (own, voter), &ballot).await;
+        let _set = formed.set(forms);
         if fresh {
-            join(&raft, &transport, &peers, (own, voter), &ballot).await;
             // `join` also returns when the member stops. A mark that is not
             // saved only makes the next start ask again.
             if ballot.votes() {
@@ -148,14 +151,15 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
 /// voters. The answers need not come together: a member's vote only grows,
 /// so an earlier answer still bounds the vote it held when this member lost
 /// its log, and so the vote this member lost, which went to a member that
-/// then held it too (ADR-042).
+/// then held it too (ADR-042). Whether this member formed the group.
 async fn join<T: Transport, SM>(
     raft: &Raft<Config, SM>,
     transport: &T,
     peers: &BTreeMap<u64, String>,
     (own, voter): (Recipient, bool),
     ballot: &Ballot,
-) where
+) -> bool
+where
     SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
 {
     let id = own.member;
@@ -185,12 +189,14 @@ async fn join<T: Transport, SM>(
         Settled::Lost { newest } => {
             ballot.catch_up(newest);
             caught_up(raft, ballot).await;
+            false
         }
         Settled::New { forms } => {
             ballot.open();
-            if let Some(voters) = forms {
+            match forms {
                 // Another start of the same member may have formed it.
-                let _formed = raft.initialize(voters).await;
+                Some(voters) => raft.initialize(voters).await.is_ok(),
+                None => false,
             }
         }
     }

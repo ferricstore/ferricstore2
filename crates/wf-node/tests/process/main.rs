@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 mod connections;
 mod http;
 mod open_files;
+mod upgrade;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

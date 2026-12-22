@@ -8,6 +8,7 @@ mod cases {
     use std::io::Read;
     use std::time::{Duration, Instant};
 
+    use wf_application::commands::queue::QueueService;
     use wf_consensus::group::{MAX_FRAME_BYTES, NEWEST, OLDEST};
     use wf_ports::consensus::log::{Capture, SnapshotStore};
     use wf_storage::snapshot::files::group::GroupSnapshots;

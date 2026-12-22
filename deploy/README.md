@@ -81,6 +81,27 @@ exits with status 75 (fail-stop), printing why the group did not take it
 (`a replicated round was lost (...); restart the node`); restart it
 (Kubernetes and the compose file do) and it rebuilds from the group.
 
+## Upgrading a group
+
+Replace the binary one member at a time, and wait until `GET /health/ready`
+is 200 before the next one. While releases are mixed, the group keeps
+writing what the older one reads, so every member can still go back.
+
+Once every member runs the new release, send these to a member as text
+commands, over the native protocol (`COMMAND_EXEC`) or HTTP:
+
+- `CLUSTER.UPGRADE STATUS` answers `active`, the format level the group
+  writes; `next`, the one it can be raised to; `leader`; and `members`, the
+  newest level each one reads. A member that does not answer has none, and
+  then `next` has none either.
+- `CLUSTER.UPGRADE FINALIZE`, sent to the leader, raises the group to `next`
+  and answers the level then active. **After it, no member can go back to a
+  release that does not read that level**: such a member stops when it
+  starts. Commands new in a release may be refused until then.
+
+Both need the permission of `CLUSTER.PROMOTE`. A new group raises itself
+when it forms, so it needs neither; a node without a group has no level.
+
 ## Kubernetes
 
 ```sh

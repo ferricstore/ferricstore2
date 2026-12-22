@@ -9,7 +9,7 @@ use std::sync::Arc;
 use wf_application::commands::flow::fork;
 use wf_application::commands::queue::{
     BatchOp, BatchOutcomes, ClaimFlows, ClaimedFlow, CompleteAndClaimOutcome, CompleteFlow,
-    CreateFlows, ItemOutcome, MemberRole, PackedClaimedFlows, PackedCompleteFlows,
+    CreateFlows, FormatLevels, ItemOutcome, MemberRole, PackedClaimedFlows, PackedCompleteFlows,
     PackedCreateFlows, PackedCreateItem, PackedMutationBatch, Partition, QueueService, Reply,
     Route, ServiceError,
 };
@@ -359,5 +359,13 @@ impl QueueService for QueueNode {
                 "ERR this node is not in a group".to_owned(),
             ))),
         }
+    }
+
+    fn format_levels(&self, reply: Reply<FormatLevels>) {
+        self.group_levels(reply);
+    }
+
+    fn finalize_upgrade(&self, reply: Reply<u16>) {
+        self.raise_to_common(reply);
     }
 }

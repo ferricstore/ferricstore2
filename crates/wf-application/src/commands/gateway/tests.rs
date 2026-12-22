@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::authorization::{AccessService, Refusal, Session};
 use crate::commands::flow::{FlowCommand, FlowService, Term, term};
 use crate::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, MemberRole,
-    QueueService, Reply, ServiceError,
+    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, FormatLevels, ItemOutcome,
+    MemberRole, QueueService, Reply, Route, ServiceError,
 };
 
 use super::{Caller, Done, Members, NoMembers, text, typed};
 
 mod as_text;
 mod as_typed;
+mod upgrade;
 
 const NOW: i64 = 1_800_000_000_000;
 
@@ -30,6 +31,7 @@ struct Seen {
     claimed: Vec<ClaimFlows>,
     acl: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     roles: Vec<(u64, MemberRole)>,
+    raised: usize,
 }
 
 /// A node that records what it is asked and answers `OK`.
@@ -38,6 +40,10 @@ struct Recorder {
     seen: Mutex<Seen>,
     /// The command the user may not run.
     denied: Option<&'static str>,
+    /// The newest format level member 2 reads; `None` while it is silent.
+    second: Option<u16>,
+    /// Where the group is led.
+    route: Option<Route>,
 }
 
 impl Recorder {
@@ -67,6 +73,26 @@ impl QueueService for Recorder {
     fn change_role(&self, member: u64, role: MemberRole, reply: Reply<()>) {
         self.seen().roles.push((member, role));
         reply(Ok(()));
+    }
+
+    fn route(&self) -> Option<Route> {
+        self.route
+    }
+
+    fn format_levels(&self, reply: Reply<FormatLevels>) {
+        reply(Ok(FormatLevels {
+            active: 1,
+            newest: [(1, Some(3)), (2, self.second)].into(),
+        }));
+    }
+
+    fn finalize_upgrade(&self, reply: Reply<u16>) {
+        self.seen().raised += 1;
+        reply(if self.route.is_some_and(|route| route.leader == Some(1)) {
+            Ok(2)
+        } else {
+            Err(ServiceError::Reroute)
+        });
     }
 }
 

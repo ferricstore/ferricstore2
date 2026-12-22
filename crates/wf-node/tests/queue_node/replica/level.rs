@@ -5,14 +5,14 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::queue::{FormatLevels, QueueService, ServiceError};
 use wf_consensus::group::{NEWEST, OLDEST};
-use wf_node::composition::{Levels, QueueNode};
+use wf_node::composition::QueueNode;
 
 use super::super::{TestResult, call, directory};
 use super::{MEMBERS, batch, open_with, peers, serving, snapshotted};
 
-fn levels(node: &QueueNode) -> TestResult<Levels> {
+fn levels(node: &QueueNode) -> TestResult<FormatLevels> {
     Ok(call(|reply| node.format_levels(reply))??)
 }
 
@@ -99,6 +99,46 @@ fn a_group_s_level_rises_once_every_member_answers_and_outlives_its_log() -> Tes
     let _leader = serving(&nodes, "probe-3")?;
     for node in nodes.values() {
         holds(node, NEWEST)?;
+    }
+    Ok(())
+}
+
+/// A new group has no older release to go back to: the member that formed
+/// it raises it. A member started on a group that was there already never
+/// does.
+#[test]
+fn the_member_that_forms_a_group_raises_it_and_no_other_start_does() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let settle = |nodes: &BTreeMap<u64, QueueNode>| {
+        let settled = async {
+            for node in nodes.values() {
+                node.raise_new_group().await;
+            }
+        };
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(20), settled).await })
+    };
+    for raised in [true, false] {
+        let path = directory("replica-new-group")?;
+        let peers = peers()?;
+        let mut nodes = BTreeMap::new();
+        for id in MEMBERS {
+            nodes.insert(id, open_with(&path, id, &peers, (0, true))?);
+        }
+        if !raised {
+            // Nobody settles it before its members start again.
+            let _leader = serving(&nodes, "probe-1")?;
+            nodes.clear();
+            for id in MEMBERS {
+                nodes.insert(id, open_with(&path, id, &peers, (0, true))?);
+            }
+        }
+        settle(&nodes)?;
+        let _leader = serving(&nodes, "probe-2")?;
+        for node in nodes.values() {
+            holds(node, if raised { NEWEST } else { OLDEST })?;
+        }
     }
     Ok(())
 }

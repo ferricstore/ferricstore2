@@ -25,7 +25,7 @@ pub use packed::{
     PackedCreateItem, split_complete_and_claim,
 };
 pub use packed_mutate::{PackedMutationBatch, PackedMutationItem, PackedMutationKind};
-pub use route::{MemberRole, Route};
+pub use route::{FormatLevels, MemberRole, Route};
 
 /// One Flow to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +329,25 @@ pub trait QueueService: Send + Sync {
     /// (`CLUSTER.PROMOTE`, `CLUSTER.DEMOTE`, ADR-020); `reply` once the
     /// change is committed. A node without a group refuses.
     fn change_role(&self, _member: u64, _role: MemberRole, reply: Reply<()>) {
+        reply(Err(ServiceError::rejected(
+            "ERR this node is not in a group".to_owned(),
+        )));
+    }
+
+    /// The group's format level and the newest one each member reads, asked
+    /// of every member now (`CLUSTER.UPGRADE STATUS`, ADR-047). A node
+    /// without a group refuses.
+    fn format_levels(&self, reply: Reply<FormatLevels>) {
+        reply(Err(ServiceError::rejected(
+            "ERR this node is not in a group".to_owned(),
+        )));
+    }
+
+    /// Raises the group's format level to the newest one every member reads;
+    /// `reply` with the level then active (`CLUSTER.UPGRADE FINALIZE`,
+    /// ADR-047). Refused while a member does not answer, on a member that
+    /// does not lead, and without a group.
+    fn finalize_upgrade(&self, reply: Reply<u16>) {
         reply(Err(ServiceError::rejected(
             "ERR this node is not in a group".to_owned(),
         )));

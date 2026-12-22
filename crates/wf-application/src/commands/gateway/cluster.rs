@@ -2,7 +2,10 @@
 //! member holds, and `CLUSTER.PROMOTE <node>` and `CLUSTER.DEMOTE <node>`
 //! make a replica a voter and a voter a replica. `<node>` is a member's
 //! name as the slot table names it; any other name is refused before the
-//! node is asked.
+//! node is asked. `CLUSTER.UPGRADE` raises the group's format level
+//! ([`upgrade`], ADR-047).
+
+mod upgrade;
 
 use crate::commands::flow::Term;
 use crate::commands::queue::{MemberRole, ServiceError};
@@ -14,20 +17,26 @@ fn rejected(text: String) -> ServiceError {
 }
 
 /// Whether `upper`, a command name in upper case, is a member role
-/// command.
+/// command or `CLUSTER.UPGRADE`.
 pub(super) fn is_cluster(upper: &[u8]) -> bool {
     matches!(
         upper,
-        b"CLUSTER.ROLE" | b"CLUSTER.PROMOTE" | b"CLUSTER.DEMOTE"
+        b"CLUSTER.ROLE" | b"CLUSTER.PROMOTE" | b"CLUSTER.DEMOTE" | b"CLUSTER.UPGRADE"
     )
 }
 
-/// The member that `name` names, as the slot table names members.
-fn member(caller: &Caller<'_>, name: &[u8]) -> Result<u64, ServiceError> {
+/// The members' names, in id order; refused on a node without a group.
+fn named(caller: &Caller<'_>) -> Result<Vec<String>, ServiceError> {
     let names = caller.members.names();
     if names.is_empty() {
         return Err(rejected("ERR this node is not in a group".to_owned()));
     }
+    Ok(names)
+}
+
+/// The member that `name` names, as the slot table names members.
+fn member(caller: &Caller<'_>, name: &[u8]) -> Result<u64, ServiceError> {
+    let names = named(caller)?;
     caller.members.id(name).ok_or_else(|| {
         rejected(format!(
             "ERR unknown node {}; expected one of {}",
@@ -37,8 +46,12 @@ fn member(caller: &Caller<'_>, name: &[u8]) -> Result<u64, ServiceError> {
     })
 }
 
-/// Runs member role command `upper` (in upper case) with `args`.
+/// Runs command `upper` (in upper case, one [`is_cluster`] names) with
+/// `args`.
 pub(super) fn run(caller: &Caller<'_>, upper: &[u8], args: &[Term], done: Done) {
+    if upper == b"CLUSTER.UPGRADE" {
+        return upgrade::run(caller, args, done);
+    }
     let role = match upper {
         b"CLUSTER.PROMOTE" => Some(MemberRole::Voter),
         b"CLUSTER.DEMOTE" => Some(MemberRole::Replica),

@@ -1,0 +1,79 @@
+//! `CLUSTER.UPGRADE` (ADR-047), sent once every member runs a new release:
+//! `STATUS` answers the format level the group writes, the one it can be
+//! raised to, its leader and the newest level each member reads; `FINALIZE`
+//! raises it, after which no member can go back to an older release.
+
+use crate::commands::flow::{Term, term};
+use crate::commands::queue::{FormatLevels, ServiceError};
+
+use super::super::{Caller, Done};
+use super::{named, rejected};
+
+/// The members by name, in id order.
+type Names = Vec<(String, u64)>;
+
+/// The name of member `id`.
+fn name(names: &Names, id: u64) -> Option<&str> {
+    names
+        .iter()
+        .find(|(_, member)| *member == id)
+        .map(|(name, _)| name.as_str())
+}
+
+/// The `STATUS` answer: `next` is nil while a member does not answer, and
+/// so is that member's level.
+fn status(names: &Names, leader: Option<u64>, levels: &FormatLevels) -> Term {
+    let level = |level: Option<u16>| level.map_or(Term::Nil, |level| Term::Int(level.into()));
+    let members = names
+        .iter()
+        .map(|(name, id)| {
+            let newest = levels.newest.get(id).copied().flatten();
+            (name.as_str(), level(newest))
+        })
+        .collect();
+    let leader = leader
+        .and_then(|leader| name(names, leader))
+        .map_or(Term::Nil, Term::text);
+    term::map(vec![
+        ("active", level(Some(levels.active))),
+        ("next", level(levels.common().ok())),
+        ("leader", leader),
+        ("members", term::map(members)),
+    ])
+}
+
+/// Runs `CLUSTER.UPGRADE` with `args`.
+pub(super) fn run(caller: &Caller<'_>, args: &[Term], done: Done) {
+    let finalize = match args {
+        [Term::Bin(sub)] if sub.eq_ignore_ascii_case(b"STATUS") => false,
+        [Term::Bin(sub)] if sub.eq_ignore_ascii_case(b"FINALIZE") => true,
+        _ => {
+            return done(Err(rejected(
+                "ERR CLUSTER.UPGRADE takes STATUS or FINALIZE".to_owned(),
+            )));
+        }
+    };
+    let names: Names = match named(caller) {
+        Ok(names) => names
+            .into_iter()
+            .filter_map(|name| caller.members.id(name.as_bytes()).map(|id| (name, id)))
+            .collect(),
+        Err(error) => return done(Err(error)),
+    };
+    let leader = caller.service.route().and_then(|route| route.leader);
+    if !finalize {
+        return caller.service.format_levels(Box::new(move |levels| {
+            done(levels.map(|levels| status(&names, leader, &levels)));
+        }));
+    }
+    caller.service.finalize_upgrade(Box::new(move |raised| {
+        done(match (raised, leader.and_then(|id| name(&names, id))) {
+            (Ok(level), _) => Ok(Term::Int(level.into())),
+            (Err(ServiceError::Reroute), Some(leader)) => Err(rejected(format!(
+                "ERR the group's leader raises the format level; send CLUSTER.UPGRADE FINALIZE \
+                 to {leader}"
+            ))),
+            (Err(error), _) => Err(error),
+        });
+    }));
+}

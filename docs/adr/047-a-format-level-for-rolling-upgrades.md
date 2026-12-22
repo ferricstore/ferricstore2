@@ -92,9 +92,25 @@ member stopped; that holds only for a gate that writes its level at once.
 4. Mixed releases in containers: members of the last release upgraded one at
    a time under load, then raised, then an old binary refused.
 
-Open, for step 3: a new group also starts at level 1, so it needs one
-`FINALIZE`. Whether its first leader may raise it alone, before any Flow
-exists, is decided there.
+### Decided for step 3
+
+- **`CLUSTER.UPGRADE` needs the permission `CLUSTER.PROMOTE` does**, and adds
+  no name to the access categories. A kept user is its expanded list of
+  commands (`authorization/user.rs`). One kept as `+@all -@admin` before the
+  upgrade does not deny a name added since, so it would be let in; and a user
+  kept with the new name is refused whole by an older member ("Unknown
+  command"), which then stops on the record. Every command added later has the
+  same trap: it is checked by a name the last release knows, or its name is a
+  form with a level.
+- **It is sent as text** (`COMMAND_EXEC`), with no opcode of its own.
+- **`FINALIZE` on a member that does not lead is refused**, naming the leader.
+- **The first leader of a new group raises it by itself.** A new group has no
+  older release to go back to, so it owes no `FINALIZE`. The member that
+  formed the group in this run of its process raises it once it leads, trying
+  for a minute; a member that found its group there never does. If it does not
+  lead, or stops first, the group stays at level 1 until `FINALIZE`. This is
+  the server's start (`main.rs`), not the node's opening.
+- **Decision 6 is built with the first command that needs it**: none does yet.
 
 ## New files and types
 
@@ -107,6 +123,14 @@ exists, is decided there.
   `Active` (the level the shards share) and `Level` (it and the one shard 0
   decided); `state/level.rs`; `Request::Raise`; `composition/upgrade.rs` with
   `Levels`, `QueueNode::format_levels` and `QueueNode::finalize_upgrade`.
+- `wf-application`, step 3: `queue/route.rs` gains `FormatLevels`, in place
+  of the node's `Levels`; `QueueService::format_levels` and
+  `finalize_upgrade`; `gateway/cluster/upgrade.rs` runs `CLUSTER.UPGRADE`.
+- `wf-consensus`, step 3: `Member::formed`, whether this member formed its
+  group in this run, once it knows, in `member/membership.rs`, which also
+  takes `role`, `voters` and `change` from `member.rs` (line limit).
+- `wf-node`, step 3: `QueueNode::raise_new_group` in `composition/upgrade.rs`,
+  and the process test `tests/process/upgrade.rs`.
 - Later steps name theirs here before they are written.
 
 ## Design review (solo)
@@ -165,3 +189,19 @@ the `LEVEL` record and the snapshot that carries a level.
   (195 s). Clippy and the architecture checks pass. They refused a macro that
   first declared the kinds; the table is plain constants since, and the
   tests of records and levels passed again on it (29).
+
+### Step 3: `CLUSTER.UPGRADE`
+
+On 22 Dec 2026, on the same machine.
+
+- **Tests first.** With the types and an empty raise in place, seven tests
+  failed: five of the gateway ("command CLUSTER.UPGRADE is not supported"),
+  and two of a new group, in the node and through three binaries, which
+  stayed at level 1 for as long as they waited (20 s and 30 s).
+- They hold: `STATUS` with each member's name and level, nil for a silent one
+  and then no next level; `FINALIZE` on the leader, and the leader's name in
+  the refusal of another; the permission of `CLUSTER.PROMOTE`; a new group
+  raised without being asked, and a group started again that never is.
+- `wf-node`, `wf-consensus`, `wf-application`, `wf-api-tcp` and
+  `wf-api-http`: 1,916 tests passed, none failed, 30 skipped. Clippy and the
+  architecture checks pass.
