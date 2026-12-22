@@ -53,7 +53,7 @@ pub use direct_orch::{
 pub use flow_value::{FlowValue, OnDisk, ValueSlot};
 pub use in_place::{InPlaceChange, InPlaceDecision, decide_in_place};
 pub use plan::{Outcome, RecordWrite, TransitionPlan};
-pub use release::{Release, release};
+pub use release::{Release, fenced_off, release};
 
 use create_claim::{claim_record, create_record, start_and_claim_record};
 use lifecycle::{

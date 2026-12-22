@@ -8,6 +8,9 @@ use wf_node::composition::QueueNode;
 
 use super::{TestResult, call, directory, open};
 
+mod limit;
+mod snapshots;
+
 fn map(entries: &[(&str, Term)]) -> Term {
     Term::Map(
         entries
@@ -245,67 +248,6 @@ fn a_release_needs_the_lease_and_takes_a_time_and_a_short_reason() -> TestResult
     Ok(())
 }
 
-#[test]
-fn a_release_past_the_limit_is_a_retry() -> TestResult {
-    let path = directory("flow-release-limit")?;
-    let node = open(&path, 2)?;
-    limit(&node, Term::Int(1))??;
-    create(&node, &["a"])?;
-    let job = claim_one(&node, "w1", 1_001)?;
-    assert_eq!(release(&node, &job, 1_002, &[])?, Ok(text("OK")));
-    let job = claim_one(&node, "w1", 1_002)?;
-    let why = [("reason", text("preempted"))];
-    assert_eq!(release(&node, &job, 1_003, &why)?, Ok(text("OK")));
-
-    let after = get(&node, "a")?;
-    assert_eq!(field(&after, "state"), text("work"));
-    assert_eq!(field(&after, "attempts"), Term::Int(1));
-    assert_eq!(field(&after, "releases"), Term::Int(1));
-    assert!(matches!(field(&after, "next_run_at_ms"), Term::Int(at) if at > 1_003));
-    let last = events(&node, "a")?.pop().ok_or("no event")?;
-    assert_eq!(field(&last, "event"), text("retry"));
-    assert_eq!(field(&last, "reason"), text("max_releases"));
-    let Term::Bin(error) = field(&after, "error_ref") else {
-        return Err("a retry for the limit has no error".into());
-    };
-    let error = run(
-        &node,
-        "FLOW.VALUE.MGET",
-        &[("refs", Term::List(vec![Term::Bin(error)]))],
-    )??;
-    assert_eq!(
-        error,
-        Term::List(vec![map(&[
-            ("max_releases", Term::Int(1)),
-            ("reason", text("max_releases")),
-        ])])
-    );
-    // Sent again it is the same retry.
-    assert_eq!(release(&node, &job, 1_004, &[])?, Ok(text("OK")));
-    assert_eq!(get(&node, "a")?, after);
-    Ok(())
-}
-
-#[test]
-fn a_flow_that_stops_every_worker_ends_by_its_retry_policy() -> TestResult {
-    let path = directory("flow-release-exhausted")?;
-    let node = open(&path, 2)?;
-    run(
-        &node,
-        "FLOW.POLICY.SET",
-        &[
-            ("type", text("t")),
-            ("max_releases", Term::Int(0)),
-            ("retry", map(&[("max_retries", Term::Int(0))])),
-        ],
-    )??;
-    create(&node, &["a"])?;
-    let job = claim_one(&node, "w1", 1_001)?;
-    assert_eq!(release(&node, &job, 1_002, &[])?, Ok(text("OK")));
-    assert_eq!(field(&get(&node, "a")?, "state"), text("failed"));
-    Ok(())
-}
-
 /// Releases the Flow `times` times in a row, from `now` on; the time after.
 fn release_times(node: &QueueNode, times: u32, now: i64) -> TestResult<i64> {
     let mut now = now;
@@ -493,56 +435,6 @@ fn a_batch_of_releases_answers_as_a_batch_of_retries_does() -> TestResult {
         assert_eq!(field(&last, "reason"), text("drain"), "{id}");
     }
     assert_eq!(claim(&node, "w2", 1_002)?.len(), 3);
-    Ok(())
-}
-
-#[test]
-fn the_limit_is_the_type_s_and_shows_only_when_set() -> TestResult {
-    let path = directory("flow-release-policy")?;
-    let node = open(&path, 2)?;
-    let shown = |node: &QueueNode| -> TestResult<Option<Term>> {
-        let policy = run(node, "FLOW.POLICY.GET", &[("type", text("t"))])??;
-        Ok(policy.get(b"max_releases").cloned())
-    };
-    assert_eq!(shown(&node)?, None);
-    for wrong in [Term::Int(-1), Term::Int(1_000_001), text("many")] {
-        assert_eq!(
-            limit(&node, wrong)?.map_err(|error| error.to_string()),
-            Err("ERR flow max_releases must be between 0 and 1000000".to_owned())
-        );
-    }
-    let state = map(&[("work", map(&[("max_releases", Term::Int(3))]))]);
-    let refused = run(
-        &node,
-        "FLOW.POLICY.SET",
-        &[("type", text("t")), ("states", state)],
-    )?;
-    assert_eq!(
-        refused.map_err(|error| error.to_string()),
-        Err("ERR flow max_releases is type-level only".to_owned())
-    );
-    limit(&node, Term::Int(3))??;
-    // Another set keeps it, and so does a start.
-    run(
-        &node,
-        "FLOW.POLICY.SET",
-        &[("type", text("t")), ("max_active_ms", Term::Int(60_000))],
-    )??;
-    assert_eq!(shown(&node)?, Some(Term::Int(3)));
-    drop(node);
-    let node = open(&path, 2)?;
-    assert_eq!(shown(&node)?, Some(Term::Int(3)));
-    // Nil goes back to the default of 100.
-    limit(&node, Term::Nil)??;
-    assert_eq!(shown(&node)?, None);
-    create(&node, &["a"])?;
-    let now = release_times(&node, 100, 1_001)?;
-    assert_eq!(field(&get(&node, "a")?, "attempts"), Term::Int(0));
-    let job = claim_one(&node, "w1", now)?;
-    release(&node, &job, now, &[])??;
-    let after = get(&node, "a")?;
-    assert_eq!(field(&after, "attempts"), Term::Int(1));
-    assert_eq!(field(&after, "releases"), Term::Int(100));
     Ok(())
 }
 

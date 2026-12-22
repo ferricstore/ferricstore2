@@ -109,16 +109,21 @@ impl Rolling<'_> {
     }
 
     /// Waits until each of `asked`, members of this release, says that the
-    /// group writes level `active` and that its members read up to `newest`.
+    /// group writes level `active` and that its members read up to `newest`:
+    /// it can be raised to the newest once every member reads it.
     fn levels(&self, asked: &[usize], active: i64, newest: [i64; MEMBERS]) -> TestResult {
         let [one, two, three] = newest;
         let members = serde_json::json!({
             "ferricstore2-1": one, "ferricstore2-2": two, "ferricstore2-3": three,
         });
-        let next = newest.into_iter().min().unwrap_or(active).max(active);
+        let next = if newest == [one; MEMBERS] {
+            Value::from(one.max(active))
+        } else {
+            Value::Null
+        };
         let told = |status: &Value| {
             status.get("active") == Some(&active.into())
-                && status.get("next") == Some(&next.into())
+                && status.get("next") == Some(&next)
                 && status.get("members") == Some(&members)
         };
         let wanted = format!("level {active}, next {next} of {members}");
@@ -137,6 +142,16 @@ impl Rolling<'_> {
             let leader = self.group.leader().ok_or("no member leads")?;
             self.ask(leader, "FINALIZE")
         })
+    }
+
+    /// `FINALIZE` with members of the last release left: the leader, of this
+    /// one, refuses and names them, `older`.
+    fn refuses(&self, older: &str) -> TestResult {
+        let leader = self.group.leader().ok_or("no member leads")?;
+        match self.ask(leader, "FINALIZE") {
+            Err(why) if why.contains(older) => Ok(()),
+            answer => Err(format!("{older} is older, and FINALIZE answered {answer:?}").into()),
+        }
     }
 
     /// Has member `index` start the last release on a raised group's data:
@@ -187,6 +202,7 @@ pub(crate) fn roll(
     if rolling.group.leads(2) {
         return Err("an emptied member leads".into());
     }
+    rolling.refuses("ferricstore2-3")?;
     rolling.install(2, releases.new)?;
     rolling.starts(2, "runs this release")?;
     rolling.levels(&[0, 1, 2], OLD, [NEW; MEMBERS])?;

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::{FormatLevels, QueueService, ServiceError};
+use wf_application::commands::queue::{FormatLevels, HeldBack, QueueService, ServiceError};
 use wf_consensus::group::{NEWEST, OLDEST};
 use wf_node::composition::QueueNode;
 
@@ -55,9 +55,7 @@ fn a_group_s_level_rises_once_every_member_answers_and_outlives_its_log() -> Tes
     drop(nodes.remove(&away));
     let node = nodes.get(&leader).ok_or("no leader")?;
     match call(|reply| node.finalize_upgrade(reply))? {
-        Err(ServiceError::Rejected(why)) => {
-            assert!(why.contains(&format!("member {away}")), "{why}");
-        }
+        Ok(Err(held)) => assert_eq!(held, HeldBack::Silent(vec![away])),
         other => return Err(format!("raised with member {away} down: {other:?}").into()),
     }
     assert_eq!(levels(node)?.active, OLDEST);
@@ -72,10 +70,10 @@ fn a_group_s_level_rises_once_every_member_answers_and_outlives_its_log() -> Tes
         }
     }
     let node = nodes.get(&leader).ok_or("no leader")?;
-    assert_eq!(call(|reply| node.finalize_upgrade(reply))?, Ok(NEWEST));
+    assert_eq!(call(|reply| node.finalize_upgrade(reply))?, Ok(Ok(NEWEST)));
     assert_eq!(
         call(|reply| node.finalize_upgrade(reply))?,
-        Ok(NEWEST),
+        Ok(Ok(NEWEST)),
         "again"
     );
     for node in nodes.values() {

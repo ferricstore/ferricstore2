@@ -1,15 +1,13 @@
 //! Taking and loading node snapshots (ADR-013).
 //!
-//! A snapshot body is a version byte, the shard count, the base segment,
-//! the stub files it names (ADR-021: a `u64` count, then each one's removal
-//! hour and length), then each shard's image as a `u64` length and bytes.
-//! Taking one rotates the log, asks every shard to capture (each logs its
-//! marker), checks that every image and new stub decodes, appends the new
-//! stubs to their stub files and syncs them, writes the file, then removes
-//! the log segments, snapshots and stub files before it. Snapshot ids only
-//! grow: the next id is taken before any marker is logged, and on open it
-//! starts above every marker in the log, so markers of a failed attempt are
-//! never mistaken for a written snapshot.
+//! A snapshot body names its version, its shards and the stub files it needs,
+//! then holds each shard's image (`form`). Taking one rotates the log, asks
+//! every shard to capture (each logs its marker), checks that every image and
+//! new stub decodes, appends the new stubs to their stub files and syncs
+//! them, writes the file, then removes the log segments, snapshots and stub
+//! files before it. Snapshot ids only grow: the next id is taken before any
+//! marker is logged, and on open it starts above every marker in the log, so
+//! markers of a failed attempt are never mistaken for a written snapshot.
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,24 +26,13 @@ use super::NodeError;
 use super::replay::Cut;
 use super::router::{Router, shard_index};
 
+mod form;
 mod restore;
 mod schedule;
 
+use form::{Body, encode_header, parse};
 use restore::{Gone, restore_stubs};
 use schedule::Backoff;
-
-/// Version 16 images (values in the value codec's form, attached
-/// references, the references Flows hold and payload references; audit
-/// gaps G5, G9, G10, G16)
-/// carry each Flow's fields beyond its record (with the
-/// policy-indexed names it was written under, term payloads, effects, the
-/// governance ledger and kept value versions) and each shard's governance
-/// records, its history (with timeout and rewind extras), the shard's
-/// shared values, its Flow type policies (ADR-014) and the stubs of its
-/// finished Flows on disk (ADR-016); version 17 names the kept value
-/// versions on disk of running Flows (ADR-016 phase D); version 18 names
-/// stub files instead of holding every stub (ADR-021).
-const VERSION: u8 = 18;
 
 struct Progress {
     next: u64,
@@ -68,48 +55,6 @@ pub(crate) struct Snapshots {
     backoff: Mutex<Backoff>,
 }
 
-/// A snapshot body's parts.
-struct Body<'a> {
-    count: u16,
-    base: u64,
-    /// Stub files, as removal hour and length.
-    named: Vec<(u64, u64)>,
-    images: Vec<&'a [u8]>,
-}
-
-fn number(rest: &[u8]) -> Option<(u64, &[u8])> {
-    let (number, rest) = rest.split_first_chunk::<8>()?;
-    Some((u64::from_be_bytes(*number), rest))
-}
-
-fn parse(body: &[u8]) -> Option<Body<'_>> {
-    let (&version, rest) = body.split_first()?;
-    let (count, rest) = rest.split_first_chunk::<2>()?;
-    let count = u16::from_be_bytes(*count);
-    let (base, rest) = number(rest)?;
-    let (files, mut rest) = number(rest)?;
-    let mut named = Vec::new();
-    for _ in 0..files {
-        let (hour, after) = number(rest)?;
-        let (length, after) = number(after)?;
-        named.push((hour, length));
-        rest = after;
-    }
-    let mut images = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        let (length, after) = number(rest)?;
-        let (image, after) = after.split_at_checked(usize::try_from(length).ok()?)?;
-        images.push(image);
-        rest = after;
-    }
-    (version == VERSION && rest.is_empty() && count > 0).then_some(Body {
-        count,
-        base,
-        named,
-        images,
-    })
-}
-
 fn state_for<'a>(
     states: &'a mut [ShardState],
     partition: &Partition,
@@ -129,11 +74,15 @@ pub(crate) fn load(
     stubs: &mut StubFiles,
 ) -> Result<Cut, NodeError> {
     let Body {
+        level,
         count,
         base,
         named,
         images,
     } = parse(body).ok_or(NodeError::SnapshotImage)?;
+    for state in states.iter_mut() {
+        state.stored_at(level);
+    }
     let decoded = images
         .into_iter()
         .map(|bytes| image::decode(bytes).ok_or(NodeError::SnapshotImage))
@@ -288,30 +237,6 @@ impl Snapshots {
         self.files.remove_before(cut.id)?;
         Ok(())
     }
-}
-
-/// Encodes the snapshot body header and per-shard image length prefixes.
-fn encode_header(
-    base: u64,
-    named: &[(u64, u64)],
-    captured: &[Captured],
-) -> Result<(Vec<u8>, Vec<[u8; 8]>), NodeError> {
-    let count = u16::try_from(captured.len()).map_err(|_| NodeError::Capture)?;
-    let mut header = vec![VERSION];
-    header.extend_from_slice(&count.to_be_bytes());
-    header.extend_from_slice(&base.to_be_bytes());
-    let files = u64::try_from(named.len()).map_err(|_| NodeError::Capture)?;
-    header.extend_from_slice(&files.to_be_bytes());
-    for (hour, length) in named {
-        header.extend_from_slice(&hour.to_be_bytes());
-        header.extend_from_slice(&length.to_be_bytes());
-    }
-    let lengths: Vec<[u8; 8]> = captured
-        .iter()
-        .map(|part| u64::try_from(part.image.len()).map(u64::to_be_bytes))
-        .collect::<Result<_, _>>()
-        .map_err(|_| NodeError::Capture)?;
-    Ok((header, lengths))
 }
 
 /// The hour of the oldest stub file that exists (`u64::MAX` when none does):

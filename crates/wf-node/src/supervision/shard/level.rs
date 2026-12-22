@@ -40,6 +40,9 @@ pub(crate) struct Level {
     /// record that raises it is not durable.
     pub(crate) held: u16,
     pub(crate) active: Active,
+    /// The newest level whose forms the shard stored, which the snapshot of
+    /// a node without a group names; a group's names the level it writes.
+    pub(crate) stored: u16,
 }
 
 impl Level {
@@ -47,6 +50,7 @@ impl Level {
         Self {
             held: active.get(),
             active,
+            stored: OLDEST,
         }
     }
 }

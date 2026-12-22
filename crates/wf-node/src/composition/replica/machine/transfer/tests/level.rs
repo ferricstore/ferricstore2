@@ -80,7 +80,7 @@ mod cases {
         let before = start(&node, &store, 1)?;
         assert_eq!(before.first_chunk(), Some(&SHARDS.to_be_bytes()));
 
-        assert_eq!(call(|reply| node.finalize_upgrade(reply))?, Ok(NEWEST));
+        assert_eq!(call(|reply| node.finalize_upgrade(reply))?, Ok(Ok(NEWEST)));
         let mut expected = Vec::new();
         for number in [0, NEWEST, SHARDS] {
             expected.extend_from_slice(&number.to_be_bytes());

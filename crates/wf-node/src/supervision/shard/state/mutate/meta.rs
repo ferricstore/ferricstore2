@@ -8,6 +8,7 @@ use wf_application::commands::flow::record::{
     FlowMeta, RETAINED_ERROR, RETAINED_PAYLOAD, RETAINED_RESULT,
 };
 use wf_application::commands::queue::{Partition, ServiceError};
+use wf_domain::retry::RetryDecision;
 use wf_domain::workflow::{WorkflowRecord, WorkflowStatus};
 
 use super::release::Decided;
@@ -25,10 +26,25 @@ fn meta_state<'a>(mutation: &'a Mutation, record: &'a WorkflowRecord) -> &'a [u8
     }
 }
 
-/// How often the Flow was released since it last moved on (ADR-048).
+/// Whether the Flow ended.
+fn ended(record: &WorkflowRecord) -> bool {
+    matches!(
+        record.status(),
+        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+    )
+}
+
+/// How often the Flow was released since it last moved on (ADR-048): by a
+/// transition, by a step, or by a retry that ran out and left it in another
+/// state to run from. One that ended the Flow keeps the count, to be read.
 fn releases(mutation: &Mutation, current: &FlowMeta, decided: &Decided) -> u64 {
+    let ran_out = decided
+        .retry
+        .as_ref()
+        .is_some_and(|retry| retry.decision == RetryDecision::Exhausted);
     match &mutation.change {
         Change::Transition { .. } | Change::StepContinue { .. } => 0,
+        _ if ran_out && !ended(&decided.record) => 0,
         _ => current.releases.saturating_add(u64::from(decided.released)),
     }
 }
@@ -103,10 +119,7 @@ pub(super) fn updated_meta(
         }
         next.error_version = version;
     }
-    if matches!(
-        record.status(),
-        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
-    ) {
+    if ended(record) {
         next.ttl_ms = ttl;
         // Retention starts at the command's time, never before the wall
         // clock (Elixir's `flow_stamp_terminal_retention`).

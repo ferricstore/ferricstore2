@@ -59,15 +59,15 @@ fi
 if [[ -z "${WF_HISTORY_OLD_NODE_BIN:-}" ]]; then
     # The newest release that knows no format level. Its containers are of
     # the host's architecture, as this release's are.
-    old=0.2.9
+    old=0.2.10
     case "$(uname -m)" in
         arm64 | aarch64)
             platform=linux-arm64
-            digest=066c3356f29a5bd41dc85cc3a5572f2757e52ea9d63dec01e08395c924dc79c5
+            digest=3456a17b2e67d714079d22c721092e2b4c7d201a79a16ba1a72e3a7dfbc2a2fe
             ;;
         x86_64)
             platform=linux-x64
-            digest=64b5914ac47ff983332d5ef93a4771d6a66424574247c11124dc44417730cf59
+            digest=7f6e0b1f32f62495d84a64cf5336426b7aabfebac332a150a761ab1626fa7b55
             ;;
         *)
             printf 'No release of the node for %s\n' "$(uname -m)" >&2

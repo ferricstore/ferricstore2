@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::authorization::{AccessService, Refusal, Session};
 use crate::commands::flow::{FlowCommand, FlowService, Term, term};
 use crate::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, FormatLevels, ItemOutcome,
-    MemberRole, QueueService, Reply, Route, ServiceError,
+    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
+    ItemOutcome, MemberRole, QueueService, Reply, Route, ServiceError,
 };
 
 use super::{Caller, Done, Members, NoMembers, text, typed};
@@ -50,6 +50,14 @@ impl Recorder {
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Member 1 reads up to level 3, and the group writes the first.
+    fn levels(&self) -> FormatLevels {
+        FormatLevels {
+            active: 1,
+            newest: [(1, Some(3)), (2, self.second)].into(),
+        }
+    }
 }
 
 impl QueueService for Recorder {
@@ -80,16 +88,13 @@ impl QueueService for Recorder {
     }
 
     fn format_levels(&self, reply: Reply<FormatLevels>) {
-        reply(Ok(FormatLevels {
-            active: 1,
-            newest: [(1, Some(3)), (2, self.second)].into(),
-        }));
+        reply(Ok(self.levels()));
     }
 
-    fn finalize_upgrade(&self, reply: Reply<u16>) {
+    fn finalize_upgrade(&self, reply: Reply<Result<u16, HeldBack>>) {
         self.seen().raised += 1;
         reply(if self.route.is_some_and(|route| route.leader == Some(1)) {
-            Ok(2)
+            Ok(self.levels().target())
         } else {
             Err(ServiceError::Reroute)
         });

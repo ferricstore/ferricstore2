@@ -1,8 +1,9 @@
 //! The format level on the shard (ADR-047): shard 0 decides a raise, logged
 //! as one `Level` record, and replay and snapshots restore it.
 
+use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::ServiceError;
-use wf_consensus::group::NEWEST;
+use wf_consensus::group::{NEWEST, RELEASES};
 use wf_domain::workflow::Outcome;
 
 use super::super::command::Logged;
@@ -12,7 +13,28 @@ use super::ShardState;
 impl ShardState {
     /// The node's shards write at the level `active` shares.
     pub(crate) fn share_level(&mut self, active: Active) {
+        let stored = self.level.stored;
         self.level = Level::of(active);
+        self.level.stored = stored;
+    }
+
+    /// The newest level whose forms the shard stored.
+    pub(crate) const fn stored_level(&self) -> u16 {
+        self.level.stored
+    }
+
+    /// The shard stored a form of `level`, or loaded a snapshot of a node
+    /// that did.
+    pub(crate) fn stored_at(&mut self, level: u16) {
+        self.level.stored = self.level.stored.max(level);
+    }
+
+    /// Notes the level of a whole Flow's form before it is stored: one that
+    /// counts releases has the later one (ADR-048).
+    pub(super) fn stores(&mut self, meta: Option<&FlowMeta>) {
+        if meta.is_some_and(|meta| meta.releases > 0) {
+            self.stored_at(RELEASES);
+        }
     }
 
     /// The level this shard holds; shard 0's is the group's, as of the

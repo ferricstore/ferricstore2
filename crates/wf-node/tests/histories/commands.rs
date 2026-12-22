@@ -38,6 +38,25 @@ pub(crate) fn partition(flow: &str) -> &str {
     flow.split('-').next().unwrap_or(flow)
 }
 
+/// Has the type allow no release: each is then past the limit, a retry that
+/// still gives its Flow back at a fence of its own (ADR-048). The retries it
+/// spends never run out, and wait half a second at most.
+pub(crate) fn no_releases(to: impl Into<To>) -> Outcome<Value> {
+    let command = words(&[
+        "FLOW.POLICY.SET",
+        TYPE,
+        "MAX_RELEASES",
+        "0",
+        "MAX_RETRIES",
+        "1000",
+        "BASE_MS",
+        "50",
+        "MAX_MS",
+        "500",
+    ]);
+    client::send(to, &command)
+}
+
 /// Creates `flow`, queued.
 pub(crate) fn create(to: impl Into<To>, flow: &str) -> Answer<()> {
     let command = words(&[

@@ -126,6 +126,7 @@ impl ShardState {
         flow: (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         events: &[HistoryEvent],
     ) {
+        self.stores(flow.2.as_deref());
         let flow = self.stamped(flow);
         let previous = self.take_entry(&key);
         self.write(key, flow, previous, events);
@@ -139,6 +140,7 @@ impl ShardState {
         (record, priority, mut meta): (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         events: &[HistoryEvent],
     ) {
+        self.stores(meta.as_deref());
         if meta
             .as_deref()
             .is_some_and(|meta| !meta.retained.is_empty())

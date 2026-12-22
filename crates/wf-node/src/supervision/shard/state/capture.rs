@@ -8,12 +8,14 @@ use super::events::History;
 use super::{Entry, Key, ShardState, flow_key};
 
 /// A shard's share of a snapshot: its image, the chunks of stubs made since
-/// its last capture to append to stub files by removal hour (ADR-021), and
-/// the hour of its earliest scheduled removal.
+/// its last capture to append to stub files by removal hour (ADR-021), the
+/// hour of its earliest scheduled removal, and the newest format level whose
+/// forms it stored.
 pub(crate) struct Captured {
     pub(crate) image: Vec<u8>,
     pub(crate) chunks: Vec<(u64, Vec<u8>)>,
     pub(crate) low_hour: u64,
+    pub(crate) level: u16,
 }
 
 impl ShardState {
@@ -60,6 +62,7 @@ impl ShardState {
             image: out,
             chunks: stubs.chunks,
             low_hour: stubs.low_hour,
+            level: self.stored_level(),
         })
     }
 

@@ -6,7 +6,9 @@ use wf_domain::lease::{Lease, LeaseGuard, LeaseToken};
 use wf_domain::value::{Counter, DomainError};
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
-use wf_domain::workflow::{FlowValue, MAX_EXACT_MILLIS, Release, WorkflowRecord, release};
+use wf_domain::workflow::{
+    FlowValue, MAX_EXACT_MILLIS, Release, WorkflowRecord, fenced_off, release,
+};
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
@@ -129,6 +131,24 @@ fn it_refuses_what_no_client_can_name_and_counters_that_ran_out() -> TestResult 
     assert_eq!(
         release(&last, &asked(b"token", 3)?),
         Err(DomainError::CounterOverflow(Counter::Version))
+    );
+    Ok(())
+}
+
+/// Its latest event has the raised fence too: a stored record whose fence is
+/// another is refused, and with it the log that holds it.
+#[test]
+fn a_record_fenced_off_is_the_same_but_for_a_raised_fence() -> TestResult {
+    let after = fenced_off(restored(data()?)?)?;
+    let mut raised = data()?;
+    (raised.fence, raised.latest_fence) = (Fence::new(4), Fence::new(4));
+    assert_eq!(after, restored(raised)?);
+
+    let mut last = data()?;
+    (last.fence, last.latest_fence) = (Fence::new(u64::MAX), Fence::new(u64::MAX));
+    assert_eq!(
+        fenced_off(restored(last)?),
+        Err(DomainError::CounterOverflow(Counter::Fence))
     );
     Ok(())
 }

@@ -25,7 +25,7 @@ pub use packed::{
     PackedCreateItem, split_complete_and_claim,
 };
 pub use packed_mutate::{PackedMutationBatch, PackedMutationItem, PackedMutationKind};
-pub use route::{FormatLevels, MemberRole, Route};
+pub use route::{FormatLevels, HeldBack, MemberRole, Route};
 
 /// One Flow to create.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,11 +343,11 @@ pub trait QueueService: Send + Sync {
         )));
     }
 
-    /// Raises the group's format level to the newest one every member reads;
-    /// `reply` with the level then active (`CLUSTER.UPGRADE FINALIZE`,
-    /// ADR-047). Refused while a member does not answer, on a member that
-    /// does not lead, and without a group.
-    fn finalize_upgrade(&self, reply: Reply<u16>) {
+    /// Raises the group's format level to the newest one its members read;
+    /// `reply` with the level then active, or with the members that hold it
+    /// back: silent, or on an older release (`CLUSTER.UPGRADE FINALIZE`,
+    /// ADR-047). Refused on a member that does not lead, and without a group.
+    fn finalize_upgrade(&self, reply: Reply<Result<u16, HeldBack>>) {
         reply(Err(ServiceError::rejected(
             "ERR this node is not in a group".to_owned(),
         )));

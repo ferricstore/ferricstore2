@@ -44,27 +44,45 @@ pub struct FormatLevels {
     pub newest: BTreeMap<u64, Option<u16>>,
 }
 
+/// The members that keep a group at the format level it writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeldBack {
+    /// These did not answer.
+    Silent(Vec<u64>),
+    /// These run an older release than another member.
+    Older(Vec<u64>),
+}
+
 impl FormatLevels {
-    /// The level the group can be raised to: the newest every member reads,
-    /// never below the active one.
+    /// The level the group can be raised to: the newest any member reads,
+    /// once every member reads it, never below the active one.
     ///
     /// # Errors
-    /// The members that did not answer.
-    pub fn common(&self) -> Result<u16, Vec<u64>> {
-        let silent: Vec<u64> = self
-            .newest
-            .iter()
-            .filter(|(_, newest)| newest.is_none())
-            .map(|(member, _)| *member)
-            .collect();
+    /// The members that hold it back.
+    pub fn target(&self) -> Result<u16, HeldBack> {
+        let silent = self.members(|newest| newest.is_none());
         if !silent.is_empty() {
-            return Err(silent);
+            return Err(HeldBack::Silent(silent));
         }
-        Ok(self
-            .newest
-            .values()
-            .flatten()
-            .min()
-            .map_or(self.active, |common| self.active.max(*common)))
+        let newest = self.newest.values().copied().flatten().max();
+        let target = newest.unwrap_or(self.active);
+        if target <= self.active {
+            return Ok(self.active);
+        }
+        let older = self.members(|newest| newest < Some(target));
+        if older.is_empty() {
+            Ok(target)
+        } else {
+            Err(HeldBack::Older(older))
+        }
+    }
+
+    /// The members whose answer is one `of` these.
+    fn members(&self, of: impl Fn(Option<u16>) -> bool) -> Vec<u64> {
+        self.newest
+            .iter()
+            .filter(|(_, newest)| of(**newest))
+            .map(|(member, _)| *member)
+            .collect()
     }
 }

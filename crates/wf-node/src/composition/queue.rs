@@ -9,9 +9,9 @@ use std::sync::Arc;
 use wf_application::commands::flow::fork;
 use wf_application::commands::queue::{
     BatchOp, BatchOutcomes, ClaimFlows, ClaimedFlow, CompleteAndClaimOutcome, CompleteFlow,
-    CreateFlows, FormatLevels, ItemOutcome, MemberRole, PackedClaimedFlows, PackedCompleteFlows,
-    PackedCreateFlows, PackedCreateItem, PackedMutationBatch, Partition, QueueService, Reply,
-    Route, ServiceError,
+    CreateFlows, FormatLevels, HeldBack, ItemOutcome, MemberRole, PackedClaimedFlows,
+    PackedCompleteFlows, PackedCreateFlows, PackedCreateItem, PackedMutationBatch, Partition,
+    QueueService, Reply, Route, ServiceError,
 };
 
 use crate::supervision::completer::{OutcomeDone, OutcomeGather, OutcomeReply, ShardOutcomes};
@@ -365,7 +365,7 @@ impl QueueService for QueueNode {
         self.group_levels(reply);
     }
 
-    fn finalize_upgrade(&self, reply: Reply<u16>) {
-        self.raise_to_common(reply);
+    fn finalize_upgrade(&self, reply: Reply<Result<u16, HeldBack>>) {
+        self.raise_to_target(reply);
     }
 }

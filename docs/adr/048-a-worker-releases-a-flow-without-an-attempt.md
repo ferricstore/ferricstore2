@@ -39,17 +39,20 @@ Source observations, at `af44f05d`:
    event is `transitioned`, as a rewind's is its state's: no domain event kind
    is added.
 4. **Releases are counted on the Flow since it last moved on.** A transition,
-   a step, a signal that moves it, spawned children and a rewind set the
-   count back to zero; a claim, a retry in place, an extension and a passive
-   signal do not. A long loop that is preempted now and then never uses it
-   up; a Flow that stops every worker at the same state does.
+   a step, a signal that moves it, spawned children, a rewind and a retry
+   that ran out and has a state to go to (`exhausted_to`) set the count back to
+   zero; a claim, a retry in place, an extension and a passive signal do not.
+   A retry that ends the Flow keeps it, to be read. A long loop that is
+   preempted now and then never uses it up; a Flow that stops every worker at
+   the same state does.
 5. **`max_releases`**, a type-level policy key from 0 to 1,000,000, bounds the
    count; 100 when the policy names none. **A release past it is applied as a
    retry** under the Flow's retry policy, its error naming the limit. It adds
    an attempt, backs off unless `run_at_ms` is given, and can end in
-   `exhausted_to`. The reply is `OK` either way.
+   `exhausted_to`. The fence rises as for any release. The reply is `OK`
+   either way.
 6. **A release sent again is answered `OK`** and changes nothing, while the
-   release is the Flow's latest event.
+   release, or the retry it was applied as, is the Flow's latest event.
 7. **`FLOW.GET` shows `releases`** when it is above zero, and
    `FLOW.POLICY.GET` shows `max_releases` when the policy sets it.
 8. **Its forms belong to format level 2** (ADR-047), which no release has
@@ -82,7 +85,11 @@ Source observations, at `af44f05d`:
 - Policy: `max_releases` in the stored map.
 
 A node without a group writes level 2 from its start, so once it has stored a
-release, an older release refuses its data. That is ADR-047's rule 7.
+release, an older release refuses its data: the log record, or the level its
+snapshots name from then on. That is ADR-047's rule 7. A policy that names
+`max_releases` does not make it refuse: 0.2.10 starts, reads the policy
+without the limit, which it has no use for, and leaves it out of its next
+snapshot.
 
 ## Consequences
 
@@ -117,6 +124,8 @@ release, an older release refuses its data. That is ADR-047's rule 7.
   `state/level.rs`; `image/meta/tests.rs`.
 - To keep files within their limit: `commands/flow/release.rs` (what a release
   takes), `commands/flow/policy/flags.rs` (`PolicyFlags`, moved).
+- After the review: `workflow::fenced_off` in `wf-domain`; and
+  `queue_node/flow_release/limit.rs`, the cases of the limit, moved and added.
 - Tests: `wf-domain/tests/release.rs`; `queue_node/flow_release.rs`;
   `queue_node/replica/release.rs`; `histories/release_tests.rs`; and cases beside the existing ones for the
   text forms, the policy, the image and access.
@@ -129,12 +138,31 @@ release, an older release refuses its data. That is ADR-047's rule 7.
   its latest event is the release, and its fence is one above the sender's:
   answered `OK`. Once it is claimed again the same send is a stale lease,
   which tells the worker the truth: the Flow is no longer its own.
-- *The limit's reply*: the retry of a release past the limit leaves the fence,
-  so sending it again meets the retry's own duplicate rule.
+- *The limit's reply*: a release past the limit is known again as any other,
+  by the fence above its own and the reason its event gives.
 - *Replay*: the limit and the level are read when the release is decided. The
   after-image carries the outcome, so a later policy or level changes nothing.
 - *Direct paths*: they log compact records that do not carry the count. They
   fall back when it is above zero, so replay never has to guess.
+
+### Review of 22 Dec, solo, at `c67310b1`
+
+- **The count outlived the state it was counted in.** A retry that ran out and
+  moved the Flow to `exhausted_to` kept it. After 100 releases in `work`, the
+  first one in `backup` was past the limit: an attempt, and with no retries
+  there the Flow failed for good. The count now starts again (decision 4).
+- **A release past the limit left the fence.** So what the old holder still
+  sent was not all refused: a cancel, which needs no lease, passed at the old
+  fence. A release sent again after the limit was raised was called stale
+  though it had been done. Both follow decision 1 now. The first design left
+  the fence so that the retry's own duplicate rule would answer.
+- **The fault runs never came near the limit of 100.** Odd seeds now allow no
+  release, so each is past the limit, and the checker holds it to the same
+  rules (decision 11).
+- *Kept as they are*: 100 as the default, which a deploy does not come near,
+  while the documentation says to raise it for Flows that stay in one state
+  for days on machines that come and go; and reclaims, which stay uncounted
+  (decision 10).
 
 ## Checked
 
@@ -166,3 +194,25 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
 - The replica tests under load, four copies of four rounds beside the same of
   `af44f05d`: 1 failure against 4, every one a wait that ran out on the
   loaded machine.
+
+### After the review
+
+On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0; the containers are Linux
+on the same machine.
+
+- **Tests first.** The test of the count after `exhausted_to` and the test of
+  the fence past the limit failed on the old code, and pass since. On the old
+  binary a worker that had released past the limit could still cancel the
+  Flow at its old fence, and its release sent again was called stale; the new
+  one refuses the first and answers `OK` to the second.
+- **What the tests caught in the fix**: with the record's fence raised alone, a
+  node did not open again, as a record's latest event must carry its fence.
+  `workflow::fenced_off` raises both.
+- **Under faults, past the limit.** Seed 1001 breaks the checker's rules on
+  the old code. On the new, seeds 1001 to 1003 with processes pass, and seed
+  2001 in containers: 153 releases done past the limit. In its upgrade from
+  0.2.10, 52 were done once the group was raised. No rule broken.
+- **A random model** of claims, releases, retries, moves and restarts agrees
+  with the node, on single nodes (seeds 31 to 34 and 51 to 54) and on groups
+  (41, 42, 61 and 62); in the second half of them 128 retries ran out. It was
+  written for the review and is not kept.

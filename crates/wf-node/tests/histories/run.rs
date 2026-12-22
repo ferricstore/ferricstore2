@@ -28,6 +28,10 @@ use crate::workload::{self, READERS, Shared, WORKERS};
 /// How long a run waits for a leader, at its start and after its faults.
 const LEADER: Duration = Duration::from_secs(120);
 
+/// How long a new group may take to raise its format level, and with it to
+/// take a type's limit of releases.
+const RAISED: Duration = Duration::from_secs(60);
+
 /// How long the last reads may take.
 const LAST_READS: Duration = Duration::from_secs(120);
 
@@ -59,6 +63,15 @@ pub(crate) struct Plan {
     pub(crate) seed: u64,
     pub(crate) faults_for: Duration,
     pub(crate) kind: Kind,
+}
+
+impl Plan {
+    /// Whether every release of the run is past its type's limit, a retry:
+    /// for odd seeds, so that runs one after another do both. A group that
+    /// is upgraded takes no limit before its level is raised.
+    fn past_limit(&self) -> bool {
+        self.seed % 2 == 1 && !matches!(self.kind, Kind::Upgraded { .. })
+    }
 }
 
 /// Runs `plan`: its summary, or why it failed and where its directory is.
@@ -113,6 +126,9 @@ fn attempt(plan: &Plan, root: &Path) -> TestResult<String> {
 /// The run's faults, its last reads and what the checker says of both.
 fn checked(plan: &Plan, root: &Path, group: &mut Group) -> TestResult<String> {
     group.await_leader(LEADER).ok_or("no member led")?;
+    if plan.past_limit() {
+        no_releases(group)?;
+    }
     let shared = Shared::new(group.http_ports());
     let mut notes = Notes::default();
     let injected = clients_and_faults(plan, group, &shared, &mut notes);
@@ -158,6 +174,26 @@ fn checked(plan: &Plan, root: &Path, group: &mut Group) -> TestResult<String> {
         return Ok(summary);
     }
     Err(format!("{summary}\n{}", failures.join("\n")).into())
+}
+
+/// Has the group's type allow no release, once the group's format level is
+/// raised.
+fn no_releases(group: &Group) -> TestResult {
+    let deadline = Instant::now().checked_add(RAISED).ok_or("no deadline")?;
+    loop {
+        let port = group
+            .leader()
+            .and_then(|leader| group.http_ports().get(leader).copied());
+        let why = match port.map(commands::no_releases) {
+            Some(Outcome::Done(_)) => return Ok(()),
+            Some(Outcome::Refused(why) | Outcome::Unknown(why)) => why,
+            None => "no member leads".to_owned(),
+        };
+        if Instant::now() > deadline {
+            return Err(format!("the limit of releases was not set: {why}").into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Runs the clients while the faults last, then stops them.
@@ -350,10 +386,15 @@ impl Report<'_> {
         let tally = self.tally();
         let flows = self.history.last.first().map_or(0, BTreeMap::len);
         let mut text = format!(
-            "seed {} ({}): {} operations on {flows} Flows in {:?}; {}; {} stops after a lost \
-             round",
+            "seed {} ({}, releases {} the limit): {} operations on {flows} Flows in {:?}; {}; \
+             {} stops after a lost round",
             self.plan.seed,
             self.plan.kind.name(),
+            if self.plan.past_limit() {
+                "past"
+            } else {
+                "within"
+            },
             self.history.ops.len(),
             self.ended,
             self.notes.faults(),

@@ -47,12 +47,14 @@ Source observations, at `a6c895f1`:
    is unknown, never level 1 and never ready.
 5. **An operator raises it.** `CLUSTER.UPGRADE STATUS` names the active level
    and each member's newest. `CLUSTER.UPGRADE FINALIZE` raises it to the
-   newest level every listed member reads, replicas included, and refuses,
-   naming the member, while one does not answer.
+   newest level a listed member reads, replicas included, and refuses, naming
+   the members, while one reads less or does not answer.
 6. **A command whose record needs a higher level is refused** before anything
    is decided, with a text that names `CLUSTER.UPGRADE FINALIZE`.
 7. **A node without a group has no gate**: no other member reads its log, so
-   it writes its newest forms, as today.
+   it writes its newest forms, as today. Its snapshot names the newest level
+   it stored, once that is past the first, so an older release refuses the
+   data when it starts.
 8. **Every form has a level.** The record kinds sit in one table with the
    level that introduced each, and a test fails for a kind it does not name.
 
@@ -112,6 +114,30 @@ member stopped; that holds only for a gate that writes its level at once.
   the server's start (`main.rs`), not the node's opening.
 - **Decision 6 is built with the first command that needs it**: none does yet.
 
+### Decided after a review
+
+On 22 Dec 2026, solo, at `c67310b1`, before any release has either feature.
+
+- **An older member holds `FINALIZE` back as a silent one does.** It raised
+  the group to the newest level every member read, so with one member of the
+  last release left it raised nothing and answered `1`. A script that looks
+  for an error alone would have taken the upgrade for done. `next` in `STATUS`
+  is nil for as long as `FINALIZE` is refused. A new group with an older
+  member is refused too, and tries again as while one is silent.
+- **The refusal names members as `STATUS` does** (`ferricstore2-3`, not "member
+  3"). So the service answers the ids that hold the raise back, and the
+  gateway, which knows the names, words the refusal.
+- **A single node's snapshot says its level.** Rule 7 let an older release
+  start on data it could not read in full: a finished Flow is in a cold file,
+  which no start reads, and with the log cut behind a snapshot nothing else
+  showed that the Flow had a later form. 0.2.10 started, took writes, and
+  answered `ERR flow store unavailable` for that Flow. Snapshot version 19 is
+  version 18 with the level after the version. A node writes it from the first
+  later form on, for good; until then its snapshots are as before, and it can
+  go back. The shard notes the level where it stores a whole Flow, live or
+  replayed, so no record is added to the log. Writing the level always was
+  rejected: a node that never used a new command could not go back.
+
 ## New files and types
 
 - `wf-consensus`: `Request::Level`, `Response::Level` (`group/wire.rs`),
@@ -133,7 +159,12 @@ member stopped; that holds only for a gate that writes its level at once.
   and the process test `tests/process/upgrade.rs`.
 - Tests, step 4: `tests/histories/upgrade.rs`, and `Kind::Upgraded` in
   `tests/histories/group.rs`; `scripts/histories-containers.sh` downloads
-  0.2.9's Linux node, its SHA-256 pinned.
+  the last release's Linux node, its SHA-256 pinned.
+- After the review: `HeldBack` in `queue/route.rs`, and `FormatLevels::target`
+  in place of `common`; `composition/snapshot/form.rs` (the snapshot body's
+  form, moved out of `snapshot.rs` for its line limit) and its tests;
+  `Level::stored` and `Captured::level`;
+  `tests/queue_node/flow_release/snapshots.rs`.
 
 ## Design review (solo)
 
@@ -240,3 +271,24 @@ On 22 Dec 2026, at `af44f05d`.
 - The replica tests under load, four copies of four rounds beside the same of
   `e0d9d8e8`: 3 failures against 2, every one a wait that ran out on the
   loaded machine.
+
+### After the review
+
+On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
+
+- **Tests first.** With the new types in place and the old rule kept, three
+  gateway tests failed: the level a group can be raised to, `next` in
+  `STATUS`, and `FINALIZE` with an older member, which "answered Int(2)". With
+  the snapshot as it was, a node that had stored a release wrote version 18.
+  All pass since.
+- **Between releases, with 0.2.10's published macOS binary**: a released Flow
+  that finished, in a cold file and behind a snapshot, now stops 0.2.10 at its
+  start ("a snapshot does not decode"), and this release reads the Flow as
+  before afterwards. A node that never released goes back to 0.2.10 from
+  behind a snapshot and forward again, its Flow and history the same. With one
+  0.2.10 member left, `FINALIZE` names `ferricstore2-1`.
+- **The leader killed around the raise** (at `c67310b1`, twelve times, under
+  load, from 0.2.10): each of the eleven raises answered was active under the
+  next leader; an emptied member joined; 0.2.10 stopped on the raised data.
+- The histories' upgrade starts from 0.2.10 now, and checks that `FINALIZE` is
+  refused by name before the last member is replaced.

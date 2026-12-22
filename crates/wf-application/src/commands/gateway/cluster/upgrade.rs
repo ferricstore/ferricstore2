@@ -4,7 +4,7 @@
 //! raises it, after which no member can go back to an older release.
 
 use crate::commands::flow::{Term, term};
-use crate::commands::queue::{FormatLevels, ServiceError};
+use crate::commands::queue::{FormatLevels, HeldBack, ServiceError};
 
 use super::super::{Caller, Done};
 use super::{named, rejected};
@@ -36,10 +36,29 @@ fn status(names: &Names, leader: Option<u64>, levels: &FormatLevels) -> Term {
         .map_or(Term::Nil, Term::text);
     term::map(vec![
         ("active", level(Some(levels.active))),
-        ("next", level(levels.common().ok())),
+        ("next", level(levels.target().ok())),
         ("leader", leader),
         ("members", term::map(members)),
     ])
+}
+
+/// The refusal while the members of `held` keep the level where it is.
+fn held_back(names: &Names, held: &HeldBack) -> ServiceError {
+    let (members, why) = match held {
+        HeldBack::Silent(members) => (members, "every member must run; no answer from"),
+        HeldBack::Older(members) => (
+            members,
+            "every member must run the new release; an older one runs on",
+        ),
+    };
+    let members: Vec<String> = members
+        .iter()
+        .map(|id| name(names, *id).map_or_else(|| format!("member {id}"), str::to_owned))
+        .collect();
+    rejected(format!(
+        "ERR the format level is not raised: {why} {}",
+        members.join(", ")
+    ))
 }
 
 /// Runs `CLUSTER.UPGRADE` with `args`.
@@ -68,7 +87,8 @@ pub(super) fn run(caller: &Caller<'_>, args: &[Term], done: Done) {
     }
     caller.service.finalize_upgrade(Box::new(move |raised| {
         done(match (raised, leader.and_then(|id| name(&names, id))) {
-            (Ok(level), _) => Ok(Term::Int(level.into())),
+            (Ok(Ok(level)), _) => Ok(Term::Int(level.into())),
+            (Ok(Err(held)), _) => Err(held_back(&names, &held)),
             (Err(ServiceError::Reroute), Some(leader)) => Err(rejected(format!(
                 "ERR the group's leader raises the format level; send CLUSTER.UPGRADE FINALIZE \
                  to {leader}"

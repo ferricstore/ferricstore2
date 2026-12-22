@@ -15,7 +15,7 @@ mod suite {
     use wf_storage::cold::{ColdQueue, ColdStore};
     use wf_storage::snapshot::files::stubs::StubFiles;
 
-    use super::super::{VERSION, load, oldest_hour, restore_stubs, stage};
+    use super::super::{encode_header, load, oldest_hour, restore_stubs, stage};
     use crate::supervision::shard::command::Logged;
     use crate::supervision::shard::state::{Captured, ShardState};
 
@@ -187,15 +187,10 @@ mod suite {
     /// A snapshot body of one shard: the stub files it names, then the
     /// shard's image.
     fn body(named: &[(u64, u64)], captured: &Captured) -> TestResult<Vec<u8>> {
-        let mut body = vec![VERSION];
-        body.extend_from_slice(&1_u16.to_be_bytes());
-        body.extend_from_slice(&0_u64.to_be_bytes());
-        body.extend_from_slice(&u64::try_from(named.len())?.to_be_bytes());
-        for (hour, length) in named {
-            body.extend_from_slice(&hour.to_be_bytes());
-            body.extend_from_slice(&length.to_be_bytes());
+        let (mut body, lengths) = encode_header(0, named, std::slice::from_ref(captured))?;
+        for length in lengths {
+            body.extend_from_slice(&length);
         }
-        body.extend_from_slice(&u64::try_from(captured.image.len())?.to_be_bytes());
         body.extend_from_slice(&captured.image);
         Ok(body)
     }

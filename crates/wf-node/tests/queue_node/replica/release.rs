@@ -81,7 +81,7 @@ fn a_group_takes_releases_once_every_member_reads_them() -> TestResult {
     }
     assert_eq!(run(node, "FLOW.GET", &named)??, before);
 
-    assert_eq!(call(|reply| node.finalize_upgrade(reply))?, Ok(NEWEST));
+    assert_eq!(call(|reply| node.finalize_upgrade(reply))?, Ok(Ok(NEWEST)));
     run(node, "FLOW.POLICY.SET", &limit)??;
     run(node, "FLOW.RELEASE", &held)??;
     let after = run(node, "FLOW.GET", &named)??;

@@ -2,7 +2,7 @@
 //! permission it needs, and what it refuses.
 
 use crate::commands::flow::{Term, term};
-use crate::commands::queue::{FormatLevels, Route, ServiceError};
+use crate::commands::queue::{FormatLevels, HeldBack, Route, ServiceError};
 
 use super::{Recorder, Scene, refusal, words};
 
@@ -34,16 +34,24 @@ fn status(next: Term, leader: Term, second: Term) -> Term {
 }
 
 #[test]
-fn a_group_can_be_raised_to_the_newest_level_every_member_reads() {
+fn a_group_is_raised_to_the_newest_level_once_every_member_reads_it() {
     let levels = |active, newest: &[(u64, Option<u16>)]| FormatLevels {
         active,
         newest: newest.iter().copied().collect(),
     };
-    assert_eq!(levels(1, &[(1, Some(3)), (2, Some(2))]).common(), Ok(2));
-    assert_eq!(levels(3, &[(1, Some(3)), (2, Some(2))]).common(), Ok(3));
+    assert_eq!(levels(1, &[(1, Some(3)), (2, Some(3))]).target(), Ok(3));
     assert_eq!(
-        levels(1, &[(1, None), (2, Some(2)), (3, None)]).common(),
-        Err(vec![1, 3]),
+        levels(1, &[(1, Some(1)), (2, Some(3)), (3, Some(2))]).target(),
+        Err(HeldBack::Older(vec![1, 3]))
+    );
+    assert_eq!(
+        levels(3, &[(1, Some(3)), (2, Some(2))]).target(),
+        Ok(3),
+        "raised already"
+    );
+    assert_eq!(
+        levels(1, &[(1, None), (2, Some(2)), (3, None)]).target(),
+        Err(HeldBack::Silent(vec![1, 3])),
         "silence is not consent"
     );
 }
@@ -51,38 +59,64 @@ fn a_group_can_be_raised_to_the_newest_level_every_member_reads() {
 #[test]
 fn status_names_each_member_and_the_level_it_reads() {
     assert_eq!(
-        grouped(Some(1), Some(2)).text("cluster.upgrade", &words(&["status"])),
+        grouped(Some(1), Some(3)).text("cluster.upgrade", &words(&["status"])),
         Ok(status(
-            Term::Int(2),
+            Term::Int(3),
+            Term::text("ferricstore2-1"),
+            Term::Int(3)
+        ))
+    );
+    assert_eq!(
+        grouped(Some(1), Some(2)).text("CLUSTER.UPGRADE", &words(&["STATUS"])),
+        Ok(status(
+            Term::Nil,
             Term::text("ferricstore2-1"),
             Term::Int(2)
-        ))
+        )),
+        "a member on an older release leaves no next level"
     );
     assert_eq!(
         grouped(None, None).text("CLUSTER.UPGRADE", &words(&["STATUS"])),
         Ok(status(Term::Nil, Term::Nil, Term::Nil)),
-        "a silent member leaves no next level"
+        "nor does a silent one"
     );
 }
 
 #[test]
 fn finalize_answers_the_level_and_names_the_leader_when_another_leads() {
-    let scene = grouped(Some(1), Some(2));
+    let scene = grouped(Some(1), Some(3));
     assert_eq!(
         scene.text("CLUSTER.UPGRADE", &words(&["finalize"])),
-        Ok(Term::Int(2))
+        Ok(Term::Int(3))
     );
     assert_eq!(scene.node.seen().raised, 1);
     assert_eq!(
-        refusal(grouped(Some(2), Some(2)).text("CLUSTER.UPGRADE", &words(&["FINALIZE"]))),
+        refusal(grouped(Some(2), Some(3)).text("CLUSTER.UPGRADE", &words(&["FINALIZE"]))),
         "ERR the group's leader raises the format level; send CLUSTER.UPGRADE FINALIZE to \
          ferricstore2-2"
     );
     assert_eq!(
-        grouped(None, Some(2)).text("CLUSTER.UPGRADE", &words(&["FINALIZE"])),
+        grouped(None, Some(3)).text("CLUSTER.UPGRADE", &words(&["FINALIZE"])),
         Err(ServiceError::Reroute),
         "no leader is known"
     );
+}
+
+/// A script that looks for an error alone must not take the upgrade for done.
+#[test]
+fn finalize_is_refused_by_name_while_a_member_is_older_or_silent() {
+    for (second, why) in [
+        (
+            Some(2),
+            "every member must run the new release; an older one runs on ferricstore2-2",
+        ),
+        (None, "every member must run; no answer from ferricstore2-2"),
+    ] {
+        assert_eq!(
+            refusal(grouped(Some(1), second).text("CLUSTER.UPGRADE", &words(&["FINALIZE"]))),
+            format!("ERR the format level is not raised: {why}")
+        );
+    }
 }
 
 /// The users' rules decide it by the permission of a role change

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use wf_application::commands::queue::{FormatLevels, Reply, ServiceError};
+use wf_application::commands::queue::{FormatLevels, HeldBack, Reply, ServiceError};
 use wf_consensus::group::Reads;
 
 use crate::supervision::shard::Request;
@@ -21,22 +21,13 @@ const OWNER: usize = 0;
 const NEW_GROUP_PAUSE: Duration = Duration::from_millis(200);
 const NEW_GROUP_TRIES: u32 = 300;
 
-/// The refusal while the members `silent` do not answer.
-fn unanswered(silent: &[u64]) -> ServiceError {
-    let silent: Vec<String> = silent.iter().map(u64::to_string).collect();
-    ServiceError::rejected(format!(
-        "ERR no answer from member {}; every member must run to raise the format level",
-        silent.join(", ")
-    ))
-}
-
 /// Raises the level to `level` on shard 0; `reply` once it is active here.
-fn raise(router: &Arc<Router>, level: u16, reply: Reply<u16>) {
+fn raise(router: &Arc<Router>, level: u16, reply: Reply<Result<u16, HeldBack>>) {
     let active = router.level.clone();
     let done = Box::new(move |outcome: Result<(), ServiceError>| {
         reply(outcome.map(|()| {
             active.raise(level);
-            level
+            Ok(level)
         }));
     });
     router.send(OWNER, Request::Raise { level, done });
@@ -68,30 +59,29 @@ impl QueueNode {
         }));
     }
 
-    /// Raises the group's format level to the newest one every member reads
-    /// and answers the level then active. Refused while a member does not
-    /// answer, on a member that does not lead, and without a group.
-    pub(super) fn raise_to_common(&self, reply: Reply<u16>) {
+    /// Raises the group's format level to the newest one its members read and
+    /// answers the level then active, or the members that hold it back.
+    /// Refused on a member that does not lead, and without a group.
+    pub(super) fn raise_to_target(&self, reply: Reply<Result<u16, HeldBack>>) {
         let router = self.router.clone();
         self.group_levels(Box::new(move |levels| {
-            let raised =
-                levels.and_then(|levels| levels.common().map_err(|silent| unanswered(&silent)));
-            match (raised, router) {
-                (Ok(level), Some(router)) => raise(&router, level, reply),
-                (Ok(_), None) => reply(Err(ServiceError::Unavailable)),
+            match (levels.map(|levels| levels.target()), router) {
+                (Ok(Ok(level)), Some(router)) => raise(&router, level, reply),
+                (Ok(Err(held_back)), _) => reply(Ok(Err(held_back))),
+                (Ok(Ok(_)), None) => reply(Err(ServiceError::Unavailable)),
                 (Err(error), _) => reply(Err(error)),
             }
         }));
     }
 
-    /// [`QueueNode::raise_to_common`] once: the level then active, or
-    /// `None` when it is refused.
+    /// [`QueueNode::raise_to_target`] once: the level then active, or
+    /// `None` when it is refused or held back.
     async fn raised(&self) -> Option<u16> {
         let (answer, raised) = tokio::sync::oneshot::channel();
-        self.raise_to_common(Box::new(move |outcome| {
+        self.raise_to_target(Box::new(move |outcome| {
             let _waiting = answer.send(outcome);
         }));
-        raised.await.ok()?.ok()
+        raised.await.ok()?.ok()?.ok()
     }
 
     /// Raises the format level of a new group to the newest one every

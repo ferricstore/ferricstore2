@@ -373,7 +373,9 @@ more; a fork makes only the runs that are missing; and a signal sent
 twice under its key is taken as one.
 
 "Retry" is the operator's retry. `FLOW.RETRY` is the command a worker
-sends for a Flow it holds, and the console does not send it.
+sends for a Flow it holds, and the console does not send it. A worker that
+stops gives its Flows back with `FLOW.RELEASE` instead, which spends no
+attempt ([Stopping workers](../../deploy/README.md#stopping-workers-that-hold-flows)).
 
 To give someone a console that only reads, sign them in as a user whose
 rules allow the reads and not the commands above.

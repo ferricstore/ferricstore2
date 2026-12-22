@@ -38,12 +38,8 @@ pub fn release(record: &WorkflowRecord, release: &Release) -> Result<WorkflowRec
     let run_at = release.run_at.unwrap_or(release.now);
     validate_run_at(run_at)?;
     require_running_lease(record, &release.guard)?;
-    let mut next = record.clone();
+    let mut next = fenced_off(record.clone())?;
     next.version = next_version(record)?;
-    next.fence = record
-        .fence
-        .checked_next()
-        .ok_or(DomainError::CounterOverflow(Counter::Fence))?;
     next.state.set_slice(retry_run_state(record));
     next.run_state = None;
     next.updated_at = release.now;
@@ -51,4 +47,18 @@ pub fn release(record: &WorkflowRecord, release: &Release) -> Result<WorkflowRec
     next.lease = None;
     mark_event(&mut next, EventKind::Transitioned);
     Ok(next)
+}
+
+/// `record` with its fence raised, and its latest event's with it, so that
+/// nothing the holder of a lease at the fence before sends is accepted.
+///
+/// # Errors
+/// Refuses an exhausted fence.
+pub fn fenced_off(mut record: WorkflowRecord) -> Result<WorkflowRecord, DomainError> {
+    record.fence = record
+        .fence
+        .checked_next()
+        .ok_or(DomainError::CounterOverflow(Counter::Fence))?;
+    record.latest_event.fence = record.fence;
+    Ok(record)
 }

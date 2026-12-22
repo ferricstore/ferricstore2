@@ -55,13 +55,16 @@ pub(super) fn past_limit(limit: u64) -> Result<Vec<u8>, ServiceError> {
     .ok_or(ServiceError::Unavailable)
 }
 
-/// Whether `mutation` is the release that left `entry` as it is, sent again.
+/// Whether `mutation` is the release that left `entry` as it is, sent again:
+/// one that gave the Flow back, or one past the limit that was a retry.
 fn repeated(entry: &Entry, mutation: &Mutation) -> bool {
     let record = &entry.record;
     record.lease().is_none()
         && mutation.fence.checked_add(1) == Some(record.fence().get())
         && entry.history.last().is_some_and(|event| {
-            event.kind == HistoryKind::Released && event.version == record.version()
+            event.version == record.version()
+                && (event.kind == HistoryKind::Released
+                    || event.extras[4].as_deref() == Some(PAST_LIMIT))
         })
 }
 
@@ -110,8 +113,19 @@ impl ShardState {
         )
         .map_err(ServiceError::Domain)?
         .into_parts();
-        Ok(write.map(|write| Decided {
-            record: write.record,
+        let Some(write) = write else {
+            return Ok(None);
+        };
+        // Past the limit it is a retry, and still a release: its Flow waits
+        // or ends at a fence the old holder does not have.
+        let record = match &mutation.change {
+            Change::Release { .. } => {
+                workflow::fenced_off(write.record).map_err(ServiceError::Domain)?
+            }
+            _ => write.record,
+        };
+        Ok(Some(Decided {
+            record,
             retry: history.and_then(|entry| entry.retry),
             released: false,
         }))

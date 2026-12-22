@@ -92,15 +92,45 @@ commands, over the native protocol (`COMMAND_EXEC`) or HTTP:
 
 - `CLUSTER.UPGRADE STATUS` answers `active`, the format level the group
   writes; `next`, the one it can be raised to; `leader`; and `members`, the
-  newest level each one reads. A member that does not answer has none, and
-  then `next` has none either.
+  newest level each one reads. `next` is null while a member runs an older
+  release or does not answer; one that does not answer has no level either.
 - `CLUSTER.UPGRADE FINALIZE`, sent to the leader, raises the group to `next`
-  and answers the level then active. **After it, no member can go back to a
-  release that does not read that level**: such a member stops when it
-  starts. Commands new in a release may be refused until then.
+  and answers the level then active. It is refused, naming the members, while
+  one runs an older release or does not answer. **After it, no member can go
+  back to a release that does not read that level**: such a member stops when
+  it starts. Commands new in a release may be refused until then.
 
-Both need the permission of `CLUSTER.PROMOTE`. A new group raises itself
-when it forms, so it needs neither; a node without a group has no level.
+Both need the permission of `CLUSTER.PROMOTE`.
+
+A new group raises itself, if every member is up within a minute of its
+forming. If one is not, or the member that formed the group stops or does not
+lead, the group stays at the oldest level and the log says so: send
+`FINALIZE` once all members run.
+
+A node without a group has no level to raise and writes a release's new forms
+at once. It can go back to an older release until it stores the first of them:
+for 0.2.10 and before, until the first `FLOW.RELEASE`. From then on the older
+release refuses the data when it starts.
+
+## Stopping workers that hold Flows
+
+A worker that must stop, for a deploy or because its spot machine is taken
+away, gives each Flow it holds back with `FLOW.RELEASE <id> <lease token>
+FENCING <fence>`, or many at once with `FLOW.RELEASE_MANY`. The Flow goes back
+to the state it ran from, due at once or at `RUN_AT <ms>`, with no attempt
+spent, and whatever the worker still sends for it is refused. A `REASON` of up
+to 64 bytes is kept in the Flow's history. Whoever may run `FLOW.RETRY` may
+run `FLOW.RELEASE`. A group takes both once its format level is raised.
+
+A Flow may be released 100 times before it moves on to another state. Past
+that a release counts as a failed attempt under the Flow's retry policy, so a
+Flow that no worker can run ends. A Flow that stays in one state for days on
+machines that come and go needs a higher limit: `FLOW.POLICY.SET <type>
+MAX_RELEASES <0 to 1000000>`.
+
+A worker that dies without a word releases nothing: its Flows wait for their
+leases to run out, and no limit counts those claims. `MAX_ACTIVE_MS` ends a
+Flow that kills every worker that takes it.
 
 ## Kubernetes
 
