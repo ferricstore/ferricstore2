@@ -46,14 +46,21 @@ fn log_waits_for_a_backup_that_is_away_but_not_for_ever() -> TestResult {
     assert_eq!(after.base.snapshot, before.base.snapshot);
 
     std::fs::rename(&backups, &away)?;
-    soon("the node gives up on the backup", || {
-        let held = segments(&data)?.len();
-        assert!(held <= 40, "{held} segments are kept");
-        most = most.max(held);
-        work(&node, &format!("c{step}-"), 60)?;
+    // Asked right after a snapshot: the log written while one is taken stays
+    // until the next, backup or not.
+    let mut most = 0;
+    let mut held = 0;
+    while held + 8 > most {
+        work(&node, &format!("c{step}-"), 6)?;
         step += 1;
-        Ok((most > 30 && segments(&data)?.len() < 8).then_some(()))
-    })?;
+        node.snapshot()?;
+        held = segments(&data)?.len();
+        // The 32 a backup may hold back, and the one written to.
+        assert!(held <= 33, "{held} segments are kept");
+        most = most.max(held);
+        assert!(step < 400, "the node keeps its log for ever");
+    }
+    assert!(most > 24, "the node gave up at {most} segments");
     std::fs::rename(&away, &backups)?;
     let after = soon("a base after the gap", || {
         let moment = backup(&backups)?.moment(None)?;

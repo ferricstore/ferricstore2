@@ -81,14 +81,15 @@ fn backup(backups: &Path) -> TestResult<Backup> {
     Ok(Backups::open(backups)?.only(None)?)
 }
 
-/// The first moment from now on that the backup holds. A node with nothing new
-/// adds none, so this one gets a Flow of another type now and then.
+/// The first moment after this one that the backup holds: one in the same
+/// millisecond may have come before it. A node with nothing new adds none, so
+/// this one gets a Flow of another type now and then.
 fn reached(node: &QueueNode, backups: &Path) -> TestResult<Moment> {
     let time = now()?;
     let mut tick = 0;
     soon("the backup reaches the moment", || {
         let moment = backup(backups)?.moment(None)?;
-        if moment.time >= time {
+        if moment.time > time {
             return Ok(Some(moment));
         }
         if tick % 20 == 0 {

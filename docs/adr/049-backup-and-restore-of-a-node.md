@@ -194,8 +194,10 @@ no list does not exist, and the log goes on from its last whole line.
   ends, and one whose bytes differ there is not the same history.
 - *A gap.* If the node dropped a segment that was not copied whole, that segment
   is never `closed`, so no restore walks past it.
-- *The clock.* A moment is found by the node's own times. A clock set back gives
-  lines out of order: the last line not after the moment is taken.
+- *The clock.* A moment is found by the node's own times, in milliseconds: it
+  has every change answered before its millisecond, and perhaps not one answered
+  within it. A clock set back gives lines out of order: the last line not after
+  the moment is taken.
 - *Two nodes with one data directory's copy* have one id. The second finds the
   lock held and does not back up. After the first stops, its log differs: a new
   id.
@@ -244,3 +246,8 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
   rounds of `replica_parts` failed 3 times here and 18 times there, two of those
   by "holds 200 of the 200 finished Flows again". The branch's own first run hit
   that once too; it is older than this change (seen at `808cbc21`).
+- **On Linux** (Docker, 4 CPUs, six copies at a time) the storage's, node's and
+  binary's backup tests passed 48 rounds. Its quick syncs showed two tests that
+  asked for too much, and nothing wrong in the backup: a change answered in the
+  moment's own millisecond (above), and the 32 segments counted while a snapshot
+  was being taken, whose own log stays until the next.
