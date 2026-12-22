@@ -239,3 +239,8 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
 - **Without a backup**, against `235a0cfa`: a 1.1 GB data directory opens in 432
   to 445 ms (425 to 458 ms before), and a round takes 35 to 36 ms at the median,
   as before.
+- **Under load.** The backup and hold tests passed 30 rounds, six copies at a
+  time. Of the groups' tests, run beside `235a0cfa`'s at the same time, 60
+  rounds of `replica_parts` failed 3 times here and 18 times there, two of those
+  by "holds 200 of the 200 finished Flows again". The branch's own first run hit
+  that once too; it is older than this change (seen at `808cbc21`).
