@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use openraft::RaftMetrics;
+use openraft::error::Fatal;
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use wf_ports::consensus::log::ReplicatedMachine;
@@ -18,13 +20,29 @@ use super::Member;
 impl<T: Transport> Member<T> {
     /// Why this member's Raft core stopped by itself, once it did: `OpenRaft`
     /// stops it on a fatal error, a storage failure or a snapshot it failed
-    /// to build (ADR-046), and the member then takes no part in its group.
-    /// `None` while it runs.
+    /// to build (ADR-046), or it panicked, and the member then takes no part
+    /// in its group. `None` while it runs.
     #[must_use]
     pub fn failed(&self) -> Option<String> {
-        let metrics = self.raft.metrics();
-        let seen = metrics.borrow_watched();
-        seen.running_state.as_ref().err().map(ToString::to_string)
+        ended(self.raft.metrics()).map(|why| why.to_string())
+    }
+}
+
+/// Why the core behind `metrics` ended, once it did. A core that stops says
+/// why in its last metrics; one that panics leaves them as they were, and
+/// only that they end tells.
+fn ended(mut metrics: WatchReceiverOf<Config, RaftMetrics<Config>>) -> Option<Fatal<Config>> {
+    loop {
+        // Asked before the look: what metrics that ended hold is their last.
+        let changed = metrics.changed().now_or_never();
+        if let Err(why) = &metrics.borrow_watched().running_state {
+            return Some(why.clone());
+        }
+        match changed {
+            Some(Ok(())) => {}
+            Some(Err(_)) => return Some(Fatal::Panicked),
+            None => return None,
+        }
     }
 }
 

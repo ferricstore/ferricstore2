@@ -4,7 +4,8 @@ Status: accepted (2026-12-20). Solo decision under the user's "yes lets do
 it" (ADR-045, histories of real groups): it fixes the two faults that
 ADR-045's step 2 found in a run in containers. It amends ADR-022 (which
 parts an export names) and ADR-018 (what stops a member's node). No
-independent review is claimed.
+independent review is claimed. Amended on 22 Dec 2026, at the end: a core
+that panicked stops its node too.
 
 ## Context
 
@@ -264,3 +265,57 @@ Then:
   tick: it passes with the sleep (0.24 s) and without it, and still fails
   without the tick's release (0.01 s), the fix it was written for. The 288
   unit tests of `wf-node` pass.
+
+## Amendment, 22 Dec 2026: a core that panicked
+
+A solo decision within the user's "continue?" (ADR-045, step 10), as it
+completes decision 2; no independent review is claimed.
+
+- **What was missing.** `OpenRaft` 0.10.2 reports why its core stopped only
+  when the core returns. A core that panics unwinds past that report, so
+  its metrics keep the last state it was in (`raft_core.rs`; its own
+  watchers say so: "it panicked without a report"). `Member::failed()` read
+  that state alone, so the node of a panicked core served on, took no part
+  in its group and never stopped: fault B again.
+- **How it was seen.** To test whether ADR-045's power cuts find a node that
+  answers before it syncs, one was built that syncs one round in sixteen
+  (not in the repository). Its member 3 lost appends it had acknowledged and
+  its core panicked on the leader's next ones
+  (`log_state_reader.rs:37`, `assertion failed: Some(log_id.to_ref()) <=
+  self.committed().to_ref()`). The node was still up when the run ended, more
+  than two minutes later, logging a failure for every message of its peers;
+  another member was wiped meanwhile, so the group had no leader for the
+  rest of the run. No run of the real node has panicked so.
+- **Decision.** `failed()` also takes metrics that ended as the end of the
+  core: `Fatal::Panicked`, when they ended without a reason. The core alone
+  holds their sender. The rest is decision 2's: the node is not ready, and
+  the binary exits with status 1, "the group's consensus core stopped
+  (panicked); restart the node".
+- **Alternatives.** *Aborting the process on any panic*
+  (`panic = "abort"`): one line, but also for a panic a connection's task
+  can hold, and for every test. *Joining the core's task*
+  (`Raft::shutdown`): it asks the core to stop first.
+- **Design review (solo).** `failed()` now clones the metrics' receiver, as
+  it did, and asks it once more whether it changed, without waiting; it runs
+  five times a second and at each readiness probe. A report that arrives
+  while it looks is read before the end is taken for a panic. No stored
+  state, wire format or setting changes.
+- **Checked.** Test first: `a_member_whose_core_panicked_says_so`, a member
+  whose log unwinds through its core, failed with "the member did not say
+  its core stopped" (10.04 s) and passes with the change, with the 13 other
+  tests of `group::member` (1.58 s).
+- **On a process.** In another run of that broken node with the change (seed
+  104,039) a member's core panicked the same way: its log ends with "the
+  group's consensus core stopped (panicked); restart the node", it exited
+  with status 1, which fails a history as it should, and started again it
+  followed the leader 1.1 s after the panic.
+- **The stress run** of the replica tests (`stress-replica.sh`, 4 copies of
+  5 rounds, on a machine busy with other work): 700 test runs, 2 failed.
+  One is the wait for a trimmed log that runs out under load, as in many
+  earlier runs. The other had not been seen: "the follower's snapshot file
+  … holds 200 of the 200 finished Flows again" (`replica_parts.rs`). It is a
+  race in the test, which took it that the cold files are written by a
+  follower's third snapshot: with a sleep of 8 s before their sync (not
+  kept) it failed the same way. It now takes snapshots until the files are
+  written, and looks at the one after; it passes with the sleep (21.9 s) and
+  without.
