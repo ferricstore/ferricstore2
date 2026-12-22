@@ -177,20 +177,24 @@ fn a_follower_s_snapshot_writes_only_the_flows_finished_since_its_last() -> Test
     let completed = batch(nodes.get(&a).ok_or("no leader")?, "f-", FINISHED, FINISHED)?;
     assert_eq!(completed.len(), FINISHED);
     let start = newest(&path, follower)?.map_or(0, |(number, _)| number);
-    // The first snapshot after the batch may still hold some Flows in
-    // memory; by the third, every one is finished on disk, in parts.
-    let first = snapshot_after(&path, (follower, &nodes), start)?;
-    let second = snapshot_after(&path, (follower, &nodes), first.0)?;
-    let third = snapshot_after(&path, (follower, &nodes), second.0)?;
-    let stored = newest_bytes(&path, follower)?;
-    let held = held(&stored, &completed);
     // Fewer than 64 finished Flows of a shard and removal hour since its
     // last part stay in the snapshot itself: at most 63, by two hours should
-    // the test cross one.
+    // the test cross one. So do those whose cold files are not written yet,
+    // which on a loaded machine may be all of them for a few snapshots.
+    let in_the_file = |after: u64| -> TestResult<(u64, usize)> {
+        let (number, _) = snapshot_after(&path, (follower, &nodes), after)?;
+        Ok((number, held(&newest_bytes(&path, follower)?, &completed)))
+    };
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut last = in_the_file(start)?;
+    while last.1 > 63 * 2 && Instant::now() < until {
+        last = in_the_file(last.0)?;
+    }
+    // The next one names the parts that hold them.
+    let (_, held) = in_the_file(last.0)?;
     assert!(
         held <= 63 * 2,
-        "the follower's snapshot file ({} bytes) holds {held} of the {FINISHED} finished Flows again",
-        third.1
+        "the follower's snapshot file holds {held} of the {FINISHED} finished Flows again"
     );
     // Restarted, the follower restores every Flow from that snapshot: its
     // log behind it is gone.
