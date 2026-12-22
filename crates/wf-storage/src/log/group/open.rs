@@ -97,7 +97,7 @@ impl GroupLog {
     fn recovering<E: From<GroupLogError>>(
         storage: Arc<dyn SegmentStorage>,
         limits: GroupLogLimits,
-        found: impl FnMut(recovery::Segment) -> Result<(), E>,
+        found: impl FnMut(recovery::Found) -> Result<(), E>,
     ) -> Result<(Self, Replayed), E> {
         let usable = limits.max_record_bytes > 0
             && limits.max_segment_bytes > 0

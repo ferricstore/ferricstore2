@@ -42,6 +42,11 @@ use record::RawBatch;
 pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
 use writer::{Item, Shared};
 
+/// Whether `bytes`, a segment's, are whole blocks to their end (ADR-049).
+pub(crate) fn whole_blocks(bytes: &[u8], max_block_bytes: usize) -> bool {
+    block::scan(bytes, max_block_bytes).is_ok_and(|(_, _, good)| good == bytes.len())
+}
+
 /// Size limits for records, blocks and segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupLogLimits {

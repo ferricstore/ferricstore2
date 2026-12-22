@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
@@ -72,6 +73,18 @@ impl ReaderCache {
 }
 
 impl ColdStore {
+    /// The files present, for a backup to hold (ADR-049).
+    ///
+    /// # Errors
+    /// The directory cannot be listed.
+    pub fn paths(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .files()?
+            .into_iter()
+            .map(|file| self.path(file))
+            .collect())
+    }
+
     /// Number of currently cached open read-only cold file handles.
     #[must_use]
     pub fn open_reader_count(&self) -> usize {

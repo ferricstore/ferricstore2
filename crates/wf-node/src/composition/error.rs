@@ -34,6 +34,8 @@ pub enum NodeError {
     Capture,
     /// The node is stopping.
     Stopped,
+    /// A restore into the data directory did not finish (ADR-049).
+    Restoring,
     /// The cold files of finished Flows could not be opened or tidied
     /// (ADR-016).
     Cold,
@@ -57,6 +59,9 @@ impl fmt::Display for NodeError {
             Self::InvalidShards => formatter.write_str("shard count must be 1 through 1024"),
             Self::Log(error) => write!(formatter, "group log: {error}"),
             Self::Replay { record } => write!(formatter, "logged change {record} does not replay"),
+            Self::Restoring => formatter.write_str(
+                "a restore into this data directory did not finish: empty it and restore again",
+            ),
             Self::Thread => formatter.write_str("a runtime thread did not start"),
             Self::Snapshot(error) => write!(formatter, "snapshot: {error}"),
             Self::SnapshotImage => formatter.write_str("a snapshot does not decode"),

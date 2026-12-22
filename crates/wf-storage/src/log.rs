@@ -13,6 +13,7 @@ mod store;
 mod write;
 
 pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, ReadFailed};
+pub(crate) use group::whole_blocks;
 pub use group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, Recovered, Replayed, SegmentStorage,
     SegmentWriter,

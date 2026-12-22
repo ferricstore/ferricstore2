@@ -1,8 +1,10 @@
 //! Supervised runtime threads (ADR-011, ADR-013): one thread per shard, one
 //! completion thread that releases replies after the log sync, the waiter
-//! thread for blocking claims and the snapshot thread.
+//! thread for blocking claims, the snapshot thread and, when the node backs
+//! itself up (ADR-049), the backup thread.
 
 pub(crate) mod auth;
+pub(crate) mod backups;
 pub(crate) mod completer;
 pub mod health;
 pub mod lifeline;

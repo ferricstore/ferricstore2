@@ -29,6 +29,7 @@ mod freed;
 mod governance;
 #[cfg(test)]
 mod hash_tests;
+mod hold;
 mod index;
 mod kept;
 mod key;
@@ -152,6 +153,8 @@ pub(crate) struct ShardState {
     /// Whether changes are live; replay re-applies logged parent changes
     /// instead of queueing child events.
     live: bool,
+    /// Whether the node is on hold (ADR-049).
+    on_hold: bool,
     /// Child events waiting for this round to settle them.
     child_events: Vec<children::ChildEvent>,
     /// Parents that closed or that children changed this round, whose
@@ -221,6 +224,7 @@ impl ShardState {
             tags: Map::default(),
             tags_at: 0,
             live: false,
+            on_hold: false,
             child_events: Vec::new(),
             closing: Vec::new(),
             policies: Map::default(),

@@ -16,6 +16,7 @@ mod state_keys;
 mod state_values;
 
 mod acl_file;
+mod backup;
 mod cold_files;
 mod group_snapshot_parts;
 mod group_snapshots;

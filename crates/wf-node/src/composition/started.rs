@@ -35,6 +35,9 @@ impl Started {
     ) -> Result<Self, NodeError> {
         for state in &mut states {
             state.share_level(level.clone());
+            if config.held {
+                state.put_on_hold();
+            }
         }
         let (waiter_sender, waiter_receiver) = mpsc::channel();
         let waiters = Waiters::new(waiter_sender, states.len());

@@ -64,6 +64,12 @@ impl StubFiles {
         self.directory.join(format!("{hour:020}{SUFFIX}"))
     }
 
+    /// The file of `hour`, for a backup to hold (ADR-049).
+    #[must_use]
+    pub fn file(&self, hour: u64) -> PathBuf {
+        self.path(hour)
+    }
+
     fn hours(&self) -> Result<Vec<u64>, SnapshotError> {
         let mut hours = Vec::new();
         for entry in fs::read_dir(&self.directory).map_err(unavailable)? {

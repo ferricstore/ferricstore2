@@ -10,7 +10,7 @@ use super::storage::{SegmentStorage, SegmentWriter};
 use super::{GroupLogError, Position, block};
 
 /// One segment as it was read.
-pub(super) struct Segment {
+pub(super) struct Found {
     pub(super) segment: u64,
     pub(super) records: Vec<Vec<u8>>,
     /// Where each record is in the segment.
@@ -51,12 +51,12 @@ fn read(
     storage: &dyn SegmentStorage,
     segment: u64,
     max_block_bytes: usize,
-) -> Result<(Segment, usize, usize), GroupLogError> {
+) -> Result<(Found, usize, usize), GroupLogError> {
     let bytes = storage
         .read(segment)
         .map_err(|_| GroupLogError::Unavailable)?;
     let (records, placed, good) = scan(&bytes, segment, max_block_bytes)?;
-    let found = Segment {
+    let found = Found {
         segment,
         records,
         placed,
@@ -69,12 +69,12 @@ fn read(
 pub(super) fn recover<E: From<GroupLogError>>(
     storage: &dyn SegmentStorage,
     max_block_bytes: usize,
-    mut found: impl FnMut(Segment) -> Result<(), E>,
+    mut found: impl FnMut(Found) -> Result<(), E>,
 ) -> Result<Opened, E> {
     let segments = contiguous(storage)?;
     let Some((&last, earlier)) = segments.split_last() else {
         let current = storage.create(0).map_err(|_| GroupLogError::Uncertain)?;
-        found(Segment {
+        found(Found {
             segment: 0,
             records: Vec::new(),
             placed: Vec::new(),

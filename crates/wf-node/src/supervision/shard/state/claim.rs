@@ -70,6 +70,9 @@ impl ShardState {
         let wall = now;
         let now = request.now_ms.unwrap_or(wall);
         let mut taken = Taken::default();
+        if self.on_hold() {
+            return taken;
+        }
         if !request.running_only() {
             self.time_out_followers((wall, now), request, partitions, &mut taken);
         }
@@ -118,6 +121,13 @@ impl ShardState {
         limit: usize,
         partitions: Option<&[Partition]>,
     ) -> Peeked {
+        if self.on_hold() {
+            return Peeked {
+                available: 0,
+                wait_ms: None,
+                top: None,
+            };
+        }
         let now = request.now_ms.unwrap_or(now);
         let mut available = 0_usize;
         let mut next: Option<u64> = None;

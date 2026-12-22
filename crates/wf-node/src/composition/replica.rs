@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use wf_application::commands::queue::{MemberRole, Reply, Route, SLOTS, ServiceError};
+use wf_application::commands::queue::{MemberRole, Reply, Route, ServiceError};
 use wf_consensus::group::{ELECTION_TIMEOUT, Member, MemberConfig, Role as GroupRole};
 use wf_ports::consensus::log::{ConsensusLog, SnapshotStore};
 use wf_storage::log::EntryLog;
@@ -135,9 +135,7 @@ impl QueueNode {
         config: QueueNodeConfig,
         replica: Replica,
     ) -> Result<Self, NodeError> {
-        if config.shards == 0 || config.shards > SLOTS {
-            return Err(NodeError::InvalidShards);
-        }
+        config.usable(directory)?;
         // Every committed round is applied again, so no earlier cold file
         // is named.
         let (cold, mut states) = cold::shards(directory, &config)?;
@@ -214,6 +212,7 @@ impl QueueNode {
             snapshots: None,
             snapshot_stop: None,
             snapshotter: None,
+            backup: None,
             schedule_jobs: Some(schedule_jobs),
             scheduling: Some(scheduling),
             group: Some(Group {

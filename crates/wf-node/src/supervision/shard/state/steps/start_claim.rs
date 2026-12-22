@@ -91,6 +91,7 @@ impl ShardState {
         partition: Partition,
         log: &mut RoundLog,
     ) -> Result<Term, ServiceError> {
+        self.may_lease()?;
         if is_plain_start(&start.create)
             && !self.policies.contains_key(&start.create.flow_type)
             && let Some(hash) = self.absent_key_hash(&partition, &start.create.id)
@@ -159,6 +160,7 @@ impl ShardState {
         start: StartAndClaim,
         partition: Partition,
     ) -> Result<(Term, Logged), ServiceError> {
+        self.may_lease()?;
         let StartAndClaim {
             create,
             worker,

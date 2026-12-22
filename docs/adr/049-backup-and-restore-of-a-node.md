@@ -49,8 +49,9 @@ running node's data. Source observations, at `235a0cfa`:
 3. **`ferricstore2 restore --from <dir> --data-dir <new> [--at <time>]`** writes
    a normal data directory: the newest base before the moment, and the log cut
    at the last sync before it. Without `--at` it is the newest moment. It
-   refuses a data directory that exists and is not empty, checks every checksum,
-   and puts the directory in place only once it is whole.
+   refuses a data directory that is not empty and checks every checksum. Until
+   it is whole the directory holds a file `restoring`, and a node does not open
+   it. (Not a rename at the end: a container's volume cannot be renamed over.)
 4. **`ferricstore2 backup list --from <dir>`** names what can be restored.
    **`ferricstore2 backup verify --from <dir> --scratch <new>`** restores there,
    opens it held (decision 5) without a listener, says what it holds and removes
@@ -93,8 +94,12 @@ running node's data. Source observations, at `235a0cfa`:
   many bases name it.
 - `log/<segment>.wfgl`: the log's segments, byte for byte.
 - `log/<segment>.synced`: a line for each sync that copied something:
-  `<time ms> <length> open|closed <crc32>`. `closed` says the segment is whole
-  and the next one follows it. A torn last line is not read, and cut before the
+  `<time ms> <length> open|closed <crc32>`. A copy takes the time, then the
+  log's durable end, and copies to there and no further. `closed` says the
+  segment is whole and the next one follows it; `open` ends a copy. Only an
+  `open` line is a moment `--at` finds: at a `closed` one the node already held
+  more. Without `--at` a copy that did not end is restored too, so what reached
+  the backup is never lost. A torn last line is not read, and cut before the
   next.
 - `lock`: held by the node that writes there.
 
@@ -157,13 +162,19 @@ no list does not exist, and the log goes on from its last whole line.
 
 - `wf-storage`: module `backup` with `BackupError`; `backup/base.rs` (`Base`,
   `BaseFile`), `backup/synced.rs` (`Synced`, a segment's lines),
-  `backup/directory.rs` (`BackupDirectory`, the writer's side),
+  `backup/directory.rs` (`BackupDirectory`, the writer's side), `backup/log.rs`
+  (`BackupLog` and `Tail`, its log, written between a base's files),
   `backup/restore.rs` (`Backups`, the reader's side, and `Moment`),
-  `backup/links.rs` (`Links`, the files held for a base). `GroupLog::durable_end`
-  and `GroupLog::read_range`; `GroupLog::open_replaying`.
-- `wf-node`: `composition/backup.rs` with `Backup` and `BackupConfig`;
+  `backup/links.rs` (`Links`, the files held for a base), `backup/identity.rs`
+  (a data directory's id). `GroupLog::durable_end` and `GroupLog::read_range`
+  in `log/group/reads.rs`; `GroupLog::open_replaying` in `log/group/open.rs`.
+- `wf-node`: `composition/backup.rs` with `Backup`, `Parts`, `Running` and
+  `BackupConfig`; `composition/backup/session.rs` (`Session`: whose backup, and
+  where the log follows it); `composition/backup/copier.rs` (`Copier`);
   `composition/snapshot/keep.rs` with `Keep`, the log a backup still needs;
-  `supervision/backups.rs`, its thread; `settings/backup.rs`;
+  `composition/replay.rs` (`Replay`) and `composition/config.rs`, moved out of
+  `composition.rs`; `supervision/backups.rs`, its thread; the shard state's
+  `hold.rs`; `settings/backup.rs`;
   `settings/verbs.rs` (`Verb`: what `backup` and `restore` ask);
   `src/verbs.rs`, what the binary does for them; `QueueNodeConfig::held`.
 - Dependencies: `jiff` in `wf-node`, for the times the commands read and print.
@@ -188,6 +199,7 @@ no list does not exist, and the log goes on from its last whole line.
 - *Two nodes with one data directory's copy* have one id. The second finds the
   lock held and does not back up. After the first stops, its log differs: a new
   id.
-- *A restore cut short* leaves `<data dir>.restoring`, never a data directory.
+- *A restore cut short* leaves `restoring` in the directory, which a node
+  refuses by name.
 - *What a held node still does:* snapshots and backups, which change nothing a
   client can see.

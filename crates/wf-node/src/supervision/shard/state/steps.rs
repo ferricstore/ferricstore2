@@ -79,6 +79,7 @@ impl ShardState {
         partition: Partition,
         token_buf: &mut Vec<u8>,
     ) -> Result<Logged, ServiceError> {
+        self.may_lease()?;
         let now = spec.now_ms.unwrap_or(wall);
         let key: Key = flow_key(partition, id);
         if self.records.contains_key(&key) {

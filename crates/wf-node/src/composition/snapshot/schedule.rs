@@ -15,7 +15,7 @@ pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(60);
 
 /// How long failed snapshots make the next wait.
 #[derive(Debug, Default)]
-pub(super) struct Backoff {
+pub(crate) struct Backoff {
     /// Failures in a row.
     failures: u32,
     /// Not before this.
@@ -27,7 +27,7 @@ pub(super) struct Backoff {
 
 impl Backoff {
     /// Whether an attempt may be made at `now`.
-    pub(super) fn ready(&self, now: Instant) -> bool {
+    pub(crate) fn ready(&self, now: Instant) -> bool {
         self.until.is_none_or(|until| now >= until)
     }
 
@@ -39,7 +39,7 @@ impl Backoff {
     /// Notes a failure at `now`; returns the wait before the next attempt:
     /// `first`, doubled for each failure in a row since the first, and never
     /// more than [`LONGEST_WAIT`].
-    pub(super) fn failed(&mut self, now: Instant, first: Duration) -> Duration {
+    pub(crate) fn failed(&mut self, now: Instant, first: Duration) -> Duration {
         self.failures = self.failures.saturating_add(1);
         let doublings = self.failures.saturating_sub(1).min(16);
         let wait = first
@@ -60,7 +60,7 @@ impl Backoff {
     }
 
     /// Notes a snapshot taken: the next failure waits `first` again.
-    pub(super) fn succeeded(&mut self) {
+    pub(crate) fn succeeded(&mut self) {
         self.failures = 0;
         self.until = None;
         self.generation = self.generation.wrapping_add(1);

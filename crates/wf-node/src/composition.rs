@@ -9,10 +9,12 @@
 
 mod access;
 mod admission;
+mod backup;
 mod claim;
 mod cleanup;
 mod cold;
 mod complete_claim;
+mod config;
 mod credit;
 mod error;
 mod flow;
@@ -37,9 +39,8 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use wf_application::commands::queue::{Partition, SLOTS};
-use wf_domain::retention::ResolvedRetention;
-use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, SegmentStorage};
+use wf_application::commands::queue::Partition;
+use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogError, SegmentStorage};
 use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
 
@@ -49,73 +50,17 @@ use crate::supervision::shard::sink::Sink;
 use crate::supervision::waiters::Waiters;
 use crate::supervision::{self, completer, scheduler, snapshots};
 pub use admission::Admission;
+pub use backup::BackupConfig;
+pub use config::QueueNodeConfig;
 pub use error::NodeError;
 use replay::Replay;
 pub use replica::Replica;
 use router::Router;
-use snapshot::Snapshots;
+use snapshot::{Keep, Snapshots};
 use started::Started;
-
-/// How long the schedule thread waits idle before polling, as Elixir's
-/// scheduler sleeps between empty polls.
-const SCHEDULE_POLL: Duration = Duration::from_secs(1);
-
-/// Bytes of replaced value versions a running Flow keeps in memory by
-/// default (ADR-016 phase D): a dozen or so typical payloads.
-const KEPT_MEMORY_BYTES: u64 = 16 * 1024;
-/// How long a value above 64 KiB stays in memory before it goes to disk:
-/// a Flow done by then never writes it twice (ADR-029).
-const VALUE_DISK_AFTER: Duration = Duration::from_secs(2);
 
 /// How often the snapshot thread checks whether a snapshot is due.
 const SNAPSHOT_CHECK: Duration = Duration::from_millis(250);
-
-/// Node settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueueNodeConfig {
-    /// Shard threads, 1 through 1024.
-    pub shards: u16,
-    /// Group log limits; a record must hold the largest protocol body.
-    pub log: GroupLogLimits,
-    /// How long completed Flows are kept before removal (ADR-013).
-    pub retention_ms: u64,
-    /// Log segments between automatic snapshots; 0 takes none (ADR-013).
-    pub snapshot_segments: u64,
-    /// How long the schedule thread waits idle before firing due schedules
-    /// at wall time; `None` fires them only on `FLOW.SCHEDULE.FIRE_DUE`
-    /// (ADR-014 step 13).
-    pub schedule_poll: Option<Duration>,
-    /// Per-shard backlog limits for client requests (ADR-017).
-    pub admission: Admission,
-    /// Bytes of replaced value versions a running Flow keeps in memory;
-    /// beyond them its versions go to disk (ADR-016 phase D).
-    pub kept_memory_bytes: u64,
-    /// How long a running Flow's value above 64 KiB stays in memory before
-    /// it goes to disk (ADR-029).
-    pub value_disk_after: Duration,
-    /// Whether every change to the users writes `acl.conf` (Elixir's
-    /// `FERRICSTORE_ACL_AUTO_SAVE`; ADR-030).
-    pub acl_auto_save: bool,
-}
-
-impl Default for QueueNodeConfig {
-    fn default() -> Self {
-        Self {
-            shards: 16,
-            log: GroupLogLimits {
-                max_record_bytes: 32 * 1024 * 1024,
-                ..GroupLogLimits::default()
-            },
-            retention_ms: ResolvedRetention::default().ttl_ms,
-            snapshot_segments: 2,
-            schedule_poll: Some(SCHEDULE_POLL),
-            admission: Admission::default(),
-            kept_memory_bytes: KEPT_MEMORY_BYTES,
-            value_disk_after: VALUE_DISK_AFTER,
-            acl_auto_save: false,
-        }
-    }
-}
 
 /// The running queue node. Dropping it stops the shards, releases their
 /// pending replies, fails waiting claims and closes the log.
@@ -131,6 +76,8 @@ pub struct QueueNode {
     snapshots: Option<Arc<Snapshots>>,
     snapshot_stop: Option<mpsc::Sender<()>>,
     snapshotter: Option<JoinHandle<()>>,
+    /// The node's backup of itself, when it has one (ADR-049).
+    backup: Option<backup::Running>,
     /// Schedule commands for the schedule thread (ADR-014 step 13).
     schedule_jobs: Option<mpsc::Sender<scheduler::Job>>,
     scheduling: Option<JoinHandle<()>>,
@@ -185,7 +132,7 @@ impl QueueNode {
     /// or decode, a logged change that does not replay, a missing snapshot
     /// marker and a thread that does not start.
     pub fn open(directory: &Path, config: QueueNodeConfig) -> Result<Self, NodeError> {
-        Self::opened(directory, config, None)
+        Self::opened(directory, config, (None, None))
     }
 
     /// Opens the node as [`Self::open`] does, with its log kept in `log`.
@@ -197,16 +144,30 @@ impl QueueNode {
         config: QueueNodeConfig,
         log: Arc<dyn SegmentStorage>,
     ) -> Result<Self, NodeError> {
-        Self::opened(directory, config, Some(log))
+        Self::opened(directory, config, (Some(log), None))
+    }
+
+    /// Opens the node as [`Self::open`] does, backing itself up as `backup`
+    /// says (ADR-049). A backup that cannot be written does not stop it.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_backed_up(
+        directory: &Path,
+        config: QueueNodeConfig,
+        backup: BackupConfig,
+    ) -> Result<Self, NodeError> {
+        Self::opened(directory, config, (None, Some(backup)))
     }
 
     fn opened(
         directory: &Path,
         config: QueueNodeConfig,
-        log: Option<Arc<dyn SegmentStorage>>,
+        (log, backup): (Option<Arc<dyn SegmentStorage>>, Option<BackupConfig>),
     ) -> Result<Self, NodeError> {
-        if config.shards == 0 || config.shards > SLOTS {
-            return Err(NodeError::InvalidShards);
+        config.usable(directory)?;
+        if config.held {
+            tracing::warn!("the node is on hold: it hands out no work until opened without --hold");
         }
         let opening = std::time::Instant::now();
         let files = SnapshotFiles::open(&directory.join("snapshots"))?;
@@ -217,17 +178,7 @@ impl QueueNode {
         for state in &mut states {
             state.list_stubs();
         }
-        let mut cut = if let Some((id, body)) = files.newest()? {
-            Some(snapshot::load(
-                &mut states,
-                (id, &body),
-                config.shards,
-                &mut stubs,
-            )?)
-        } else {
-            stubs.adopt(&[])?;
-            None
-        };
+        let mut cut = snapshot::newest(&files, &mut states, config.shards, &mut stubs)?;
         let named = cold.held();
         // The snapshot files above created the data directory.
         let storage = match log {
@@ -256,12 +207,15 @@ impl QueueNode {
                 replayed.segments.first().copied().unwrap_or(0),
             ),
         };
+        // Until the backup says what it needs, all the log there is.
+        let oldest = replayed.segments.first().copied().unwrap_or(0);
+        let keep = backup.as_ref().map(|_| Arc::new(Keep::from(oldest)));
         let snapshots = Arc::new(Snapshots::new(
             (files, stubs),
             (Arc::clone(&log), cold),
             config.snapshot_segments,
-            next.saturating_add(1),
-            base,
+            (next.saturating_add(1), base),
+            keep.clone(),
         ));
         if let Some(cut) = &cut {
             snapshots.tidy(cut)?;
@@ -288,8 +242,16 @@ impl QueueNode {
             (Role::single(), Active::alone()),
         )?;
         let router = Arc::clone(&started.router);
+        let backup = backup
+            .zip(keep)
+            .map(|(to, keep)| {
+                let data = (directory.to_path_buf(), config.shards);
+                let parts = backup::Parts::new(data, (&log, keep), &snapshots, &router);
+                backup::Running::start(to, parts)
+            })
+            .transpose()?;
         let (snapshot_stop, snapshotter) = start_snapshots(&snapshots, &router)?;
-        let (schedule_jobs, scheduling) = start_schedules(&router, config.schedule_poll)?;
+        let (schedule_jobs, scheduling) = start_schedules(&router, config.polls())?;
         Ok(Self {
             credit_cache: credit::Cache::default(),
             router: Some(started.router),
@@ -300,6 +262,7 @@ impl QueueNode {
             snapshots: Some(snapshots),
             snapshot_stop: Some(snapshot_stop),
             snapshotter: Some(snapshotter),
+            backup,
             schedule_jobs: Some(schedule_jobs),
             scheduling: Some(scheduling),
             group: None,
@@ -351,6 +314,9 @@ impl Drop for QueueNode {
         if let Some(mut group) = self.group.take() {
             group.stop();
         }
+        if let Some(backup) = self.backup.as_ref() {
+            backup.stopping();
+        }
         self.schedule_jobs = None;
         if let Some(scheduling) = self.scheduling.take() {
             // A runtime thread only returns; a join error has nothing to report.
@@ -368,6 +334,10 @@ impl Drop for QueueNode {
         }
         for completer in self.completers.drain(..) {
             let _joined = completer.join();
+        }
+        // The shards logged their last change.
+        if let Some(backup) = self.backup.take() {
+            backup.finish();
         }
         self.waiters.stop();
         if let Some(waiter) = self.waiter.take() {

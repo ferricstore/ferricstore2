@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::commands::queue::Partition;
+use wf_storage::backup::{BackupError, Links};
 use wf_storage::cold::ColdStore;
 use wf_storage::log::GroupLog;
 use wf_storage::snapshot::files::stubs::StubFiles;
@@ -27,12 +28,14 @@ use super::replay::Cut;
 use super::router::{Router, shard_index};
 
 mod form;
+mod keep;
 mod restore;
 mod schedule;
 
 use form::{Body, encode_header, parse};
+pub(crate) use keep::Keep;
 use restore::{Gone, restore_stubs};
-use schedule::Backoff;
+pub(crate) use schedule::Backoff;
 
 struct Progress {
     next: u64,
@@ -41,6 +44,15 @@ struct Progress {
     /// handed over last time were written.
     written: Option<u64>,
     stubs: StubFiles,
+}
+
+/// A snapshot in place.
+pub(crate) struct Taken {
+    pub(crate) id: u64,
+    /// The segment its log starts at.
+    pub(crate) base: u64,
+    /// Whether its files are held for a base.
+    pub(crate) held: Result<(), BackupError>,
 }
 
 /// The node's snapshot files and when the next snapshot is due.
@@ -53,6 +65,8 @@ pub(crate) struct Snapshots {
     progress: Mutex<Progress>,
     /// How long after a failed snapshot the next is tried.
     backoff: Mutex<Backoff>,
+    /// The log a backup still needs, when there is one (ADR-049).
+    keep: Option<Arc<Keep>>,
 }
 
 fn state_for<'a>(
@@ -63,6 +77,20 @@ fn state_for<'a>(
     shard_index(partition, shards)
         .and_then(|index| states.get_mut(index))
         .ok_or(NodeError::SnapshotImage)
+}
+
+/// Loads the newest snapshot of `files`, if there is one.
+pub(super) fn newest(
+    files: &SnapshotFiles,
+    states: &mut [ShardState],
+    shards: u16,
+    stubs: &mut StubFiles,
+) -> Result<Option<Cut>, NodeError> {
+    let Some((id, body)) = files.newest()? else {
+        stubs.adopt(&[])?;
+        return Ok(None);
+    };
+    load(states, (id, &body), shards, stubs).map(Some)
 }
 
 /// Loads snapshot `id` into `states`, routing each record by partition, and
@@ -151,8 +179,8 @@ impl Snapshots {
         (files, stubs): (SnapshotFiles, StubFiles),
         (log, cold): (Arc<GroupLog>, Arc<ColdStore>),
         every: u64,
-        next: u64,
-        base: u64,
+        (next, base): (u64, u64),
+        keep: Option<Arc<Keep>>,
     ) -> Self {
         Self {
             files,
@@ -166,11 +194,17 @@ impl Snapshots {
                 stubs,
             }),
             backoff: Mutex::new(Backoff::default()),
+            keep,
         }
     }
 
     /// Takes a snapshot; returns its id.
     pub(crate) fn take(&self, router: &Router) -> Result<u64, NodeError> {
+        self.taking(router, None).map(|taken| taken.id)
+    }
+
+    /// Takes a snapshot, its files held by `links` for a base when given.
+    fn taking(&self, router: &Router, links: Option<&mut Links>) -> Result<Taken, NodeError> {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         let id = progress.next;
         progress.next = id.saturating_add(1);
@@ -219,21 +253,27 @@ impl Snapshots {
         progress.base = base;
         // However it was asked for, a snapshot in place ends the waits.
         self.reset_waits();
+        // Held before anything it replaces goes, and before the next one.
+        let held = links.map_or(Ok(()), |links| {
+            self.hold(links, id, &named, &progress.stubs)?;
+            self.keep.iter().for_each(|keep| keep.starts(base));
+            Ok(())
+        });
         // A stub file not deleted now is deleted when the node opens next.
         let _deleted = progress.stubs.written(&named);
-        self.log.remove_before(base)?;
+        self.trim(base)?;
         self.files.remove_before(id)?;
         if let Some(begun) = begun {
             // A file not deleted now is tried again after the next one.
             drop(self.cold.snapshot_written(begun));
         }
-        Ok(id)
+        Ok(Taken { id, base, held })
     }
 
     /// After open: removes what a loaded snapshot made redundant, in case a
     /// crash came between writing it and removing them.
     pub(crate) fn tidy(&self, cut: &Cut) -> Result<(), NodeError> {
-        self.log.remove_before(cut.base)?;
+        self.trim(cut.base)?;
         self.files.remove_before(cut.id)?;
         Ok(())
     }

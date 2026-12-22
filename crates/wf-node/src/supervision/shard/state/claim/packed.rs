@@ -61,6 +61,9 @@ impl ShardState {
         let wall = now;
         let now = request.now_ms.unwrap_or(wall);
         let mut claimed = PackedClaimedFlows::new();
+        if self.on_hold() {
+            return claimed;
+        }
         if !request.running_only() {
             self.time_out_followers_into((wall, now), request, partitions, log);
         }

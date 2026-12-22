@@ -139,6 +139,12 @@ impl SnapshotFiles {
         self.directory.join(format!("{id:020}{suffix}"))
     }
 
+    /// The file of snapshot `id`, for a backup to hold (ADR-049).
+    #[must_use]
+    pub fn file(&self, id: u64) -> PathBuf {
+        self.path(id, SUFFIX)
+    }
+
     /// Snapshot ids present, oldest first.
     ///
     /// # Errors

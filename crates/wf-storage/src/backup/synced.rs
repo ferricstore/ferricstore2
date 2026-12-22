@@ -1,0 +1,71 @@
+//! How far a segment was copied and when: a line for each sync that copied
+//! something, `<time ms> <length> open|closed <crc32>`. The segment holds
+//! that many bytes durably before its line is written.
+
+use super::BackupError;
+
+/// One line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Synced {
+    /// When, in milliseconds since 1970: every change durable by then is in
+    /// the bytes copied.
+    pub(super) time: u64,
+    /// The segment's length in the backup.
+    pub(super) length: u64,
+    /// Whether the segment is whole, so that the next one follows it.
+    pub(super) closed: bool,
+}
+
+impl Synced {
+    pub(super) fn encode(self) -> String {
+        let state = if self.closed { "closed" } else { "open" };
+        let line = format!("{} {} {state}", self.time, self.length);
+        let sum = crc32fast::hash(line.as_bytes());
+        format!("{line} {sum:08x}\n")
+    }
+
+    fn parse(line: &[u8]) -> Option<Self> {
+        let (body, sum) = std::str::from_utf8(line).ok()?.rsplit_once(' ')?;
+        if format!("{:08x}", crc32fast::hash(body.as_bytes())) != sum {
+            return None;
+        }
+        let mut parts = body.split(' ');
+        let time = parts.next()?.parse().ok()?;
+        let length = parts.next()?.parse().ok()?;
+        let closed = match parts.next()? {
+            "open" => false,
+            "closed" => true,
+            _ => return None,
+        };
+        parts.next().is_none().then_some(Self {
+            time,
+            length,
+            closed,
+        })
+    }
+
+    /// The whole lines of `bytes` and how many bytes they take; a last line
+    /// that was cut short is not among them.
+    ///
+    /// # Errors
+    /// [`BackupError::Damaged`] for any other line that was not written so.
+    pub(super) fn parse_all(bytes: &[u8]) -> Result<(Vec<Self>, usize), BackupError> {
+        let mut lines = Vec::new();
+        let mut good = 0_usize;
+        for written in bytes.split_inclusive(|byte| *byte == b'\n') {
+            let end = good.saturating_add(written.len());
+            match written.strip_suffix(b"\n").and_then(Self::parse) {
+                Some(line) => lines.push(line),
+                None if end == bytes.len() => break,
+                None => {
+                    return Err(BackupError::Damaged(format!(
+                        "line {} is not one a backup wrote",
+                        lines.len().saturating_add(1)
+                    )));
+                }
+            }
+            good = end;
+        }
+        Ok((lines, good))
+    }
+}
