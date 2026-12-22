@@ -28,7 +28,7 @@ pub use directory::BackupDirectory;
 pub use identity::{identify, identity, restoring, same_disk};
 pub use links::{HeldFile, Links};
 pub use log::{BackupLog, Tail};
-pub use restore::{Backup, Backups, Moment, RESTORING};
+pub use restore::{Backup, Backups, Moment, RESTORING, clear};
 
 /// Bytes copied before other work gets a turn, and read at once.
 const PIECE_BYTES: usize = 8 * 1024 * 1024;

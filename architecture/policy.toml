@@ -150,7 +150,7 @@ modules = { worker = true, handler = true, shutdown = true, client = false }
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports", "wf-application", "wf-storage", "wf-consensus", "wf-projection", "wf-wire", "wf-api-http", "wf-api-tcp", "wf-worker"]
 dev = ["wf-test-support"]
-modules = { configuration = true, composition = true, supervision = true, shutdown = true, recovery = true, settings = true }
+modules = { configuration = true, composition = true, supervision = true, shutdown = true, recovery = true, settings = true, verbs = true }
 # ADR-011: src/main.rs is the node binary.
 binaries = ["main"]
 external_normal = [
@@ -158,6 +158,8 @@ external_normal = [
   { name = "foldhash", version = "=0.2.0", features = ["std"], default_features = false },
   # ADR-030: PBKDF2 password hashes and their salts.
   { name = "ring", version = "=0.17.14", features = ["alloc"], default_features = false },
+  # ADR-049: the times the backup commands read and print.
+  { name = "jiff", version = "=0.2.28", features = ["std", "tz-system", "tzdb-zoneinfo"], default_features = false },
   # ADR-015: the binary's global allocator.
   { name = "mimalloc", version = "=0.1.52", features = [], default_features = false },
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },

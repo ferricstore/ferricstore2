@@ -3,6 +3,7 @@
 //! buckets goes to every shard, and the parts are joined into one reply.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::info::{self, Read, Scope, Tally};
@@ -10,8 +11,30 @@ use wf_application::commands::queue::{Reply, ServiceError};
 
 use crate::supervision::shard::Request;
 
+use super::QueueNode;
 use super::gather::ItemGather;
 use super::router::{Router, WakeMask};
+
+impl QueueNode {
+    /// How many Flows wait, now or for their time, and how many are leased.
+    #[must_use]
+    pub fn flows(&self) -> (u64, u64) {
+        let shards = self.router.iter().flat_map(|router| router.shards.iter());
+        shards.fold((0, 0), |(waiting, leased), shard| {
+            let summary = &shard.summary;
+            (
+                summary
+                    .ready
+                    .load(Ordering::Acquire)
+                    .saturating_add(waiting),
+                summary
+                    .leased
+                    .load(Ordering::Acquire)
+                    .saturating_add(leased),
+            )
+        })
+    }
+}
 
 /// Answers `read` from the shards it covers.
 pub(super) fn read(router: &Router, read: Read, reply: Reply<Term>) {

@@ -1,6 +1,6 @@
 //! The command line: `--version` (`-V`) and `--help` (`-h`) are answered
 //! before any setting is read, so a node that would not start still names
-//! itself; every other flag takes a value, the setting `FLAGS` names for it.
+//! itself; `restore` and `backup` work on a backup (ADR-049); every other flag takes a value, the setting `FLAGS` names for it.
 
 use std::fmt::Write as _;
 
@@ -13,12 +13,15 @@ pub enum Asked {
     Run(Vec<(&'static str, String)>),
     /// Print this and exit: the version or the usage.
     Print(String),
+    /// Do this with a backup and exit (ADR-049).
+    Do(super::Verb),
 }
 
 /// What `arguments`, the command line after the binary's name, ask.
 ///
 /// # Errors
-/// A flag with no value after it, or one the node does not know.
+/// A flag with no value after it, a flag or command the binary does not
+/// know, or a command without what it needs.
 pub fn command_line(arguments: &[String]) -> Result<Asked, String> {
     for argument in arguments {
         match argument.as_str() {
@@ -26,6 +29,9 @@ pub fn command_line(arguments: &[String]) -> Result<Asked, String> {
             "--help" | "-h" => return Ok(Asked::Print(usage())),
             _ => {}
         }
+    }
+    if let Some(verb) = super::verbs::verb(arguments)? {
+        return Ok(Asked::Do(verb));
     }
     let mut flags = Vec::with_capacity(arguments.len() / 2);
     let mut pairs = arguments.iter();
@@ -64,5 +70,7 @@ fn usage() -> String {
         "  {:width$}  print the version and exit\n  {:width$}  print this and exit\n",
         "-V, --version", "-h, --help"
     );
+    usage.push('\n');
+    usage.push_str(super::verbs::USAGE);
     usage
 }

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use wf_api_http::server::{ClientRules, Settings};
+
+use crate::composition::BackupConfig;
 
 use super::options;
 
@@ -68,4 +71,102 @@ fn the_http_listener_takes_the_node_s_answer_limit_client_rules_and_health() -> 
     let http = plain.http.as_ref().ok_or("no HTTP settings")?;
     assert_eq!(plain.http_limits(http), Settings::default());
     Ok(())
+}
+
+const HOUR: u64 = 60 * 60;
+
+fn backed_up(pairs: &[(&str, &str)]) -> Result<super::Options, String> {
+    let mut given = vec![("FERRICSTORE_DATA_DIR", "/srv/data")];
+    given.extend_from_slice(pairs);
+    options(&settings(&given), None)
+}
+
+#[test]
+fn a_node_backs_itself_up_where_it_is_told_and_only_then() -> Result<(), String> {
+    assert_eq!(backed_up(&[])?.backup, None);
+    let plain = backed_up(&[("FERRICSTORE_BACKUP_DIR", "/mnt/backup")])?;
+    let config = BackupConfig {
+        directory: "/mnt/backup".into(),
+        sync: Duration::from_secs(5),
+        base_every: Duration::from_secs(24 * HOUR),
+        keep: Duration::from_secs(7 * 24 * HOUR),
+    };
+    assert_eq!(plain.backup, Some(config.clone()));
+    let asked = backed_up(&[
+        ("FERRICSTORE_BACKUP_DIR", "/mnt/backup"),
+        ("FERRICSTORE_BACKUP_SYNC_MS", "250"),
+        ("FERRICSTORE_BACKUP_BASE_HOURS", "6"),
+        ("FERRICSTORE_BACKUP_KEEP_DAYS", "30"),
+    ])?;
+    let config = BackupConfig {
+        sync: Duration::from_millis(250),
+        base_every: Duration::from_secs(6 * HOUR),
+        keep: Duration::from_secs(30 * 24 * HOUR),
+        ..config
+    };
+    assert_eq!(asked.backup, Some(config));
+    Ok(())
+}
+
+#[test]
+fn a_backup_that_could_not_be_what_was_meant_is_refused() {
+    let to = ("FERRICSTORE_BACKUP_DIR", "/mnt/backup");
+    for (given, why) in [
+        // Asked how, but not where.
+        (vec![("FERRICSTORE_BACKUP_SYNC_MS", "250")], "BACKUP_DIR"),
+        (vec![("FERRICSTORE_BACKUP_KEEP_DAYS", "30")], "BACKUP_DIR"),
+        (vec![to, ("FERRICSTORE_BACKUP_SYNC_MS", "0")], "SYNC_MS"),
+        (
+            vec![to, ("FERRICSTORE_BACKUP_BASE_HOURS", "0")],
+            "BASE_HOURS",
+        ),
+        (
+            vec![to, ("FERRICSTORE_BACKUP_KEEP_DAYS", "week")],
+            "KEEP_DAYS",
+        ),
+        (
+            vec![to, ("FERRICSTORE_BACKUP_KEEP_DAYS", "18446744073709551615")],
+            "KEEP_DAYS",
+        ),
+        // It would go with the data, and back itself up.
+        (
+            vec![("FERRICSTORE_BACKUP_DIR", "/srv/data")],
+            "data directory",
+        ),
+        (
+            vec![("FERRICSTORE_BACKUP_DIR", "/srv/data/b")],
+            "data directory",
+        ),
+    ] {
+        let refused = backed_up(&given).err().unwrap_or_default();
+        assert!(refused.contains(why), "{given:?}: {refused:?}");
+    }
+}
+
+#[test]
+fn a_node_is_on_hold_when_told_to() -> Result<(), String> {
+    assert!(!backed_up(&[])?.config.held);
+    assert!(backed_up(&[("FERRICSTORE_HOLD", "true")])?.config.held);
+    assert!(backed_up(&[("FERRICSTORE_HOLD", "perhaps")]).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_member_takes_neither_a_backup_directory_nor_a_hold() {
+    let member = [
+        ("FERRICSTORE_DISCOVERY", "static"),
+        (
+            "FERRICSTORE_CLUSTER_NODES",
+            "a:6388:7388,b:6388:7388,c:6388:7388",
+        ),
+        ("FERRICSTORE_NODE_ID", "1"),
+    ];
+    assert!(backed_up(&member).is_ok());
+    for (name, value) in [("BACKUP_DIR", "/mnt/backup"), ("HOLD", "true")] {
+        let name = format!("FERRICSTORE_{name}");
+        let mut given = member.to_vec();
+        given.push((&name, value));
+        let refused = backed_up(&given).err().unwrap_or_default();
+        assert!(refused.contains(&name), "{refused:?}");
+    }
 }

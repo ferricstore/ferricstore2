@@ -307,3 +307,26 @@ fn prepare(target: &Path) -> Result<(), BackupError> {
     .map_err(at(&marker))?;
     sync_directory(target)
 }
+
+/// Empties `target`, a data directory restored to be looked at, and removes
+/// it where it can be: not when it is a volume of its own.
+///
+/// # Errors
+/// [`BackupError::Io`] when something in it cannot be removed.
+pub fn clear(target: &Path) -> Result<(), BackupError> {
+    for entry in fs::read_dir(target).map_err(at(target))? {
+        let entry = entry.map_err(at(target))?;
+        if entry.file_name().to_str() == Some("lost+found") {
+            continue;
+        }
+        let path = entry.path();
+        let directory = entry.file_type().map_err(at(&path))?.is_dir();
+        if directory {
+            fs::remove_dir_all(&path).map_err(at(&path))?;
+        } else {
+            fs::remove_file(&path).map_err(at(&path))?;
+        }
+    }
+    let _removed = fs::remove_dir(target);
+    Ok(())
+}

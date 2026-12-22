@@ -1637,6 +1637,7 @@ name = "wf-node"
 version = "0.2.11"
 dependencies = [
  "foldhash",
+ "jiff",
  "mimalloc",
  "redb",
  "ring",

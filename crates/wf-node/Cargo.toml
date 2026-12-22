@@ -19,6 +19,8 @@ foldhash.workspace = true
 # ADR-030: PBKDF2 password hashes and their salts.
 ring.workspace = true
 mimalloc.workspace = true
+# ADR-049: the times the backup commands read and print.
+jiff.workspace = true
 # ADR-018: the replicated group's runtime uses timers.
 tokio = { workspace = true, features = ["signal", "time"] }
 sha2.workspace = true

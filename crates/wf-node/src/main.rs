@@ -16,7 +16,7 @@
 //! to go (`GOAWAY`), lets the HTTP requests in flight finish, waits up to
 //! `--shutdown-grace-ms` and exits with status 0 (ADR-033); a group's
 //! leader first hands leadership on (ADR-034). `--version` and `--help`
-//! print and exit.
+//! print and exit; `restore` and `backup` work on a backup (ADR-049).
 
 #![forbid(unsafe_code)]
 
@@ -34,6 +34,7 @@ use wf_node::composition::{QueueNode, Replica};
 use wf_node::settings::{self, Asked, Options};
 use wf_node::supervision::health;
 use wf_node::supervision::lifeline::{self, Stop};
+use wf_node::verbs;
 
 /// The node allocates on every request; mimalloc's per-thread free lists
 /// cost far less than the system allocator (ADR-015).
@@ -223,8 +224,13 @@ fn http_node(
 /// Opens the node: a member of its cluster, or on its own.
 fn open(options: &Options) -> Result<QueueNode, String> {
     let Some(cluster) = &options.cluster else {
-        return QueueNode::open(&options.data_dir, options.config)
-            .map_err(|error| error.to_string());
+        let opened = match &options.backup {
+            Some(backup) => {
+                QueueNode::open_backed_up(&options.data_dir, options.config, backup.clone())
+            }
+            None => QueueNode::open(&options.data_dir, options.config),
+        };
+        return opened.map_err(|error| error.to_string());
     };
     let address = format!("{}:{}", options.bind_host, options.peer_port);
     let listener =
@@ -259,17 +265,22 @@ const LOST: &str = "a replicated round was lost";
 /// a fault to look into, though starting the node again recovers it.
 const FAILED: &str = "the group's consensus core stopped";
 
-/// Answers `--version` and `--help`, or runs the node as told.
+/// Prints `text`, an answer of the binary's own.
+fn print(text: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| error.to_string())
+}
+
+/// Answers `--version` and `--help`, does what is asked of a backup, or runs
+/// the node as told.
 fn start(arguments: &[String]) -> Result<(), String> {
     let flags = match settings::command_line(arguments)? {
         Asked::Run(flags) => flags,
-        Asked::Print(text) => {
-            let mut stdout = std::io::stdout();
-            return stdout
-                .write_all(text.as_bytes())
-                .and_then(|()| stdout.flush())
-                .map_err(|error| error.to_string());
-        }
+        Asked::Print(text) => return print(&text),
+        Asked::Do(verb) => return print(&verbs::perform(&verb)?),
     };
     let settings = settings(flags)?;
     settings::report_ignored(&settings);

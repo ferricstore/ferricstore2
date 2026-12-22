@@ -42,6 +42,9 @@
 //! | `--http-tls-enabled`, `--http-tls-cert-file`, `--http-tls-key-file` | `FERRICSTORE_HTTP_TLS_ENABLED`, `FERRICSTORE_HTTP_TLS_CERT_FILE`, `FERRICSTORE_HTTP_TLS_KEY_FILE` | `false`; switched on, it needs both files |
 //! | `--http-console-enabled` | `FERRICSTORE_HTTP_CONSOLE_ENABLED` | `false`; switched on, the HTTP listener serves the console under `/console` (ADR-038) |
 //! | `--http-allowed-hosts` | `FERRICSTORE_HTTP_ALLOWED_HOSTS` | none; the host names, between commas, a browser's page may reach an HTTP listener without TLS under, besides an address and `localhost` (ADR-038) |
+//! | `--backup-dir` | `FERRICSTORE_BACKUP_DIR` | off; a directory that is there, on another disk (ADR-049) |
+//! | `--backup-sync-ms`, `--backup-base-hours`, `--backup-keep-days` | `FERRICSTORE_BACKUP_SYNC_MS`, `FERRICSTORE_BACKUP_BASE_HOURS`, `FERRICSTORE_BACKUP_KEEP_DAYS` | `5000`, `24`, `7`: what a lost machine loses, how often everything is copied again, and how far back a restore reaches |
+//! | `--hold` | `FERRICSTORE_HOLD` | `false`; `true` opens a node that hands out no work and removes nothing by itself, to look at one restored (ADR-049) |
 //!
 //! Elixir's names for the same settings are read too:
 //! `FERRICSTORE_SHARD_COUNT`, `FERRICSTORE_MAXCLIENTS` and
@@ -315,18 +318,22 @@ fn positive<T: FromStr + PartialOrd + Default>(
 }
 
 mod arguments;
+mod backup;
 mod flags;
 mod http;
 mod options;
 mod report;
 mod tls;
+mod verbs;
 
 pub use arguments::{Asked, command_line};
+pub use backup::{backup, hold};
 pub use flags::FLAGS;
 pub use http::{HttpSettings, http};
 pub use options::{Options, options};
 pub use report::report_ignored;
 pub use tls::{TlsSettings, tls};
+pub use verbs::{At, Verb};
 
 #[cfg(test)]
 mod tests;

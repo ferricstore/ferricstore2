@@ -7,7 +7,7 @@ use std::time::Duration;
 use wf_api_http::server::Settings;
 use wf_api_tcp::session::{ClientRules, Connections, Endpoint, InFlight, ServerInfo};
 
-use crate::composition::{Admission, QueueNodeConfig};
+use crate::composition::{Admission, BackupConfig, QueueNodeConfig};
 use crate::configuration::{self, Cluster, Local};
 
 /// What the node runs with.
@@ -44,6 +44,8 @@ pub struct Options {
     pub access: super::AccessSettings,
     /// The shards, retention and admission the node opens with.
     pub config: QueueNodeConfig,
+    /// What the node backs itself up to, when it does (ADR-049).
+    pub backup: Option<BackupConfig>,
     /// Entries applied between a member's snapshots.
     pub snapshot_every: u64,
     /// Entries a member keeps in its log behind a snapshot.
@@ -67,7 +69,7 @@ pub fn options(
             .filter(|value| !value.is_empty())
             .cloned()
     };
-    let data_dir = text("FERRICSTORE_DATA_DIR").ok_or("--data-dir is required")?;
+    let data_dir = PathBuf::from(text("FERRICSTORE_DATA_DIR").ok_or("--data-dir is required")?);
     let bind_host = text("FERRICSTORE_BIND_HOST").unwrap_or_else(|| "127.0.0.1".into());
     let advertise_host = text("FERRICSTORE_ADVERTISE_HOST")
         .or_else(|| text("FERRICSTORE_NODE_NAME"))
@@ -104,10 +106,12 @@ pub fn options(
                 .unwrap_or(defaults.admission.other),
         },
         acl_auto_save: access.acl_auto_save,
+        held: super::hold(settings, cluster.is_some())?,
         ..defaults
     };
     Ok(Options {
-        data_dir: PathBuf::from(data_dir),
+        backup: super::backup(settings, &data_dir, cluster.is_some())?,
+        data_dir,
         bind_host,
         advertise_host,
         port,

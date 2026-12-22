@@ -16,6 +16,7 @@ use super::{TestResult, call, claim, complete, completion, create, directory, op
 
 mod faults;
 mod kept;
+mod killed;
 
 /// Small segments and a snapshot every second one, so the node deletes its
 /// log, stub files and cold files all the time.
