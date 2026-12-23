@@ -8,12 +8,14 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::queue::{MemberRole, QueueService, ServiceError};
+use wf_application::commands::queue::{
+    CreateFlows, MemberRole, NewFlow, QueueService, ServiceError,
+};
 use wf_node::composition::QueueNode;
 
 use super::replica::{MEMBERS, open_as, peers, serving};
 use super::replica_reads::{create, state};
-use super::{TestResult, call, directory};
+use super::{TestResult, call, directory, flow as new_flow};
 
 /// Waits until every node knows its leader, as a client waits for each
 /// member's readiness: a replica knows it once the leader added it.
@@ -221,29 +223,54 @@ fn demoted_voters_stop_voting_and_the_last_voter_stays() -> TestResult {
     Ok(())
 }
 
+/// Clients writing at once while a leader is demoted: enough that a shard
+/// is deciding a round when the demotion reaches the member.
+const WRITERS: usize = 16;
+/// The Flows each of their writes creates.
+const FLOWS: usize = 200;
+
 /// Creates Flows on whichever member leads until `stop` is set, noting
 /// each acknowledged one with the member that took it.
 fn write_to_leaders(
     nodes: &BTreeMap<u64, QueueNode>,
+    writer: usize,
     stop: &AtomicBool,
     acknowledged: &Mutex<Vec<(u64, String)>>,
 ) {
     let mut next = 0;
     while !stop.load(Ordering::Acquire) {
+        let before = next;
         let leaders = nodes
             .iter()
             .filter(|(id, node)| node.leader() == Some(**id));
         for (id, node) in leaders {
-            let flow = format!("w{next}");
+            let flow = format!("w{writer}-{next}");
             next += 1;
-            if matches!(create(node, &flow), Ok(Ok(_))) {
+            // Many Flows a call, so a round takes a shard a while.
+            let request = CreateFlows {
+                flow_type: b"reads".to_vec(),
+                state: b"ready".to_vec(),
+                run_at_ms: None,
+                priority: 0,
+                flows: std::iter::once(flow.clone())
+                    .chain((1..FLOWS).map(|index| format!("{flow}-{index}")))
+                    .map(|id| NewFlow {
+                        partition: Some(b"p".to_vec()),
+                        ..new_flow(&id)
+                    })
+                    .collect(),
+            };
+            if matches!(call(|reply| node.create(request, reply)), Ok(Ok(_))) {
                 acknowledged
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((*id, flow));
             }
         }
-        std::thread::sleep(Duration::from_millis(2));
+        // With no leader there is nothing to do but look again.
+        if next == before {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
@@ -292,7 +319,12 @@ fn a_leader_demoted_under_writes_loses_no_round() -> TestResult {
     let stop = AtomicBool::new(false);
     let acknowledged = Mutex::new(Vec::new());
     let led = std::thread::scope(|scope| -> TestResult<u64> {
-        let writer = scope.spawn(|| write_to_leaders(&nodes, &stop, &acknowledged));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let (nodes, stop, acknowledged) = (&nodes, &stop, &acknowledged);
+                scope.spawn(move || write_to_leaders(nodes, writer, stop, acknowledged))
+            })
+            .collect();
         let demoted = (|| -> TestResult<u64> {
             acknowledged_by(&acknowledged, |id| id == first, 3)?;
             // Not an assert: a panic here would skip `stop`, and the test
@@ -305,7 +337,9 @@ fn a_leader_demoted_under_writes_loses_no_round() -> TestResult {
             Ok(led)
         })();
         stop.store(true, Ordering::Release);
-        writer.join().map_err(|_| "the writer panicked")?;
+        for writer in writers {
+            writer.join().map_err(|_| "a writer panicked")?;
+        }
         demoted
     })?;
     let poisoned: Vec<u64> = nodes
