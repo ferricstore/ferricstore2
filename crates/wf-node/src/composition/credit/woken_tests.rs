@@ -160,6 +160,11 @@ mod suite {
 
         /// Parks a claim that only tells what it is woken with.
         fn listens(&self) -> TestResult<Receiver<Wake>> {
+            self.listens_at(1)
+        }
+
+        /// Parks a listener and waits until `expected` total claims are parked.
+        fn listens_at(&self, expected: usize) -> TestResult<Receiver<Wake>> {
             let (sender, receiver) = mpsc::channel();
             let request = waiting("jobs", None)?;
             let waiters = &self.router()?.waiters;
@@ -172,7 +177,7 @@ mod suite {
                     let _sent = sender.send(wake);
                 }),
             ));
-            self.parked(1)?;
+            self.parked(expected)?;
             Ok(receiver)
         }
 
@@ -264,6 +269,55 @@ mod suite {
             .map_err(|_| "the next heard nothing")??;
         assert_eq!(taken.len(), 1);
         assert_eq!(first.try_recv(), Err(mpsc::TryRecvError::Empty));
+        Ok(())
+    }
+
+    /// Parking on credit exhaustion (`park_exhausted` and `try_park_if_queued`)
+    /// in a mixed bucket moves the wake token out instead of cloning it, so a
+    /// subsequent cancellation does not pass a duplicate wake on to another
+    /// waiter.
+    #[test]
+    fn credit_park_does_not_duplicate_wake_token_in_mixed_bucket() -> TestResult {
+        let node = Node::open("no-dup")?;
+        let lease = [("amount", 1), ("limit", 1), ("ttl_ms", 60_000)];
+        let lease = lease.map(|(key, value)| (key, Term::Int(value)));
+        let scope = [("scope", Term::text("s")), ("shard_id", Term::Int(0))];
+        node.run("FLOW.LIMIT.LEASE", scope.into_iter().chain(lease).collect())?;
+        // Consume the single credit with another flow type.
+        node.create("other")?;
+        let held = node.claim(waiting("other", Some("s"))?)?;
+        assert_eq!(held.recv_timeout(PATIENCE)??.len(), 1);
+
+        let first_cancel = Cancellation::new();
+        let second_cancel = Cancellation::new();
+        let mut first_req = waiting("jobs", Some("s"))?;
+        first_req.cancellation = Some(first_cancel.clone());
+        let mut second_req = waiting("jobs", Some("s"))?;
+        second_req.cancellation = Some(second_cancel.clone());
+        let first_claim = node.claim(first_req)?;
+        node.parked(1)?;
+        let second_claim = node.claim(second_req)?;
+        node.parked(2)?;
+        let first_listener = node.listens_at(3)?;
+        let second_listener = node.listens_at(4)?;
+
+        // One arrival wakes first_claim -> `park_exhausted` -> passes the single
+        // token to second_claim -> `try_park_if_queued` -> passes it to first_listener.
+        node.create("jobs")?;
+        assert!(matches!(
+            first_listener.recv_timeout(PATIENCE),
+            Ok(Wake::Arrived(_))
+        ));
+
+        // Cancelling both credit-parked claims must NOT re-emit their moved wake tokens.
+        first_cancel.cancel();
+        second_cancel.cancel();
+        assert_eq!(first_claim.recv_timeout(PATIENCE)??.len(), 0);
+        assert_eq!(second_claim.recv_timeout(PATIENCE)??.len(), 0);
+        assert_eq!(
+            second_listener.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         Ok(())
     }
 }

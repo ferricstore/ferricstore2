@@ -4,7 +4,9 @@
 //! then its value coerced by the option's kind, with the same `ERR` texts.
 
 use super::super::FlowError;
+use super::super::claim::MAX_RAW_PREFER_PARTITIONS;
 use super::super::term::Term;
+use crate::commands::queue::Preference;
 
 /// How an option's value is read.
 #[derive(Clone, Copy)]
@@ -189,6 +191,12 @@ fn counted<'a>(count: &Term, words: &'a [Term]) -> Result<(Term, &'a [Term]), Fl
     let count = count.ok_or_else(|| {
         FlowError::flow("prefer_partitions", "must be a count and that many names")
     })?;
+    if count > MAX_RAW_PREFER_PARTITIONS {
+        return Err(FlowError::flow(
+            "prefer_partitions",
+            &format!("exceeds maximum {}", Preference::MAX_PARTITIONS),
+        ));
+    }
     let (names, after) = words
         .split_at_checked(count)
         .ok_or_else(|| FlowError::flow("prefer_partitions", "count mismatch"))?;

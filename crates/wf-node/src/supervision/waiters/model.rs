@@ -130,6 +130,7 @@ fn takes(request: &ClaimFlows, scope: &PartitionScope) -> u64 {
     request.reclaim.is_some().hash(&mut hash);
     request.now_ms.is_some().hash(&mut hash);
     request.governance.scope.hash(&mut hash);
+    request.governance.shard.hash(&mut hash);
     std::mem::discriminant(scope).hash(&mut hash);
     if let PartitionScope::Listed(listed) = scope {
         listed.iter().for_each(|entry| entry.name().hash(&mut hash));

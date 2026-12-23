@@ -10,8 +10,9 @@
 //! number given back and used again stays right. A pair no claim has named for
 //! a while is dropped by idle upkeep. Nothing of it is stored.
 
-use wf_application::commands::queue::ClaimFlows;
+use wf_application::commands::queue::{ClaimFlows, Preference};
 
+use super::cold::names::is_terminal_id;
 use super::ordered::OrderedMap;
 use super::upkeep::shrink_map;
 use super::{Map, QueueKey, ShardState};
@@ -21,6 +22,10 @@ mod tests;
 
 /// How long a pair no claim names keeps its index.
 const KEPT_MS: u64 = 600_000;
+/// Hard cap on simultaneously tracked `(type_id, part_id)` pairs per shard.
+const MAX_TRACKED_PAIRS: usize = 4_096;
+/// Cooldown between periodic unused-pair sweeps on busy shards.
+const PRUNE_EVERY_MS: u64 = 60_000;
 
 /// Due times and creation sequences, in order.
 pub(super) type Times = OrderedMap<(u64, u64), ()>;
@@ -39,6 +44,7 @@ struct Tracked {
 #[derive(Default)]
 pub(super) struct Preferred {
     pairs: Map<(u32, u32), Tracked>,
+    last_pruned_at: u64,
 }
 
 impl Preferred {
@@ -90,8 +96,55 @@ impl Preferred {
         true
     }
 
+    /// Evicts `count` tracked pairs with the oldest `used_at` timestamps.
+    fn evict_oldest(&mut self, count: usize) {
+        if count == 0 || self.pairs.is_empty() {
+            return;
+        }
+        if count >= self.pairs.len() {
+            self.pairs.clear();
+            return;
+        }
+        if count == 1
+            && let Some(victim) = self
+                .pairs
+                .iter()
+                .min_by_key(|(key, tracked)| (tracked.used_at, **key))
+                .map(|(&key, _)| key)
+        {
+            self.pairs.remove(&victim);
+            return;
+        }
+        let mut by_age: Vec<(u64, (u32, u32))> = self
+            .pairs
+            .iter()
+            .map(|(&key, tracked)| (tracked.used_at, key))
+            .collect();
+        if let Some(pivot) = count.checked_sub(1) {
+            by_age.select_nth_unstable(pivot);
+        }
+        for &(_, key) in by_age.get(..count).unwrap_or_default() {
+            self.pairs.remove(&key);
+        }
+    }
+
+    /// Ensures room for `needed` newly tracked pairs without exceeding
+    /// [`MAX_TRACKED_PAIRS`].
+    fn make_room(&mut self, needed: usize) {
+        let room = needed.min(MAX_TRACKED_PAIRS);
+        let overflow = self
+            .pairs
+            .len()
+            .saturating_add(room)
+            .saturating_sub(MAX_TRACKED_PAIRS);
+        if overflow > 0 {
+            self.evict_oldest(overflow);
+        }
+    }
+
     /// Drops the pairs no claim has named for [`KEPT_MS`].
     pub(super) fn forget_unused(&mut self, now: u64) {
+        self.last_pruned_at = self.last_pruned_at.max(now);
         if self.pairs.is_empty() {
             return;
         }
@@ -103,14 +156,64 @@ impl Preferred {
         shrink_map(&mut self.pairs);
     }
 
+    /// Drops unused pairs at most once per [`PRUNE_EVERY_MS`]; returns in O(1)
+    /// when nothing is tracked or the cooldown has not elapsed.
+    pub(super) fn forget_unused_if_due(&mut self, now: u64) {
+        if self.pairs.is_empty() || now < self.last_pruned_at.saturating_add(PRUNE_EVERY_MS) {
+            return;
+        }
+        self.forget_unused(now);
+    }
+
     pub(super) fn clear(&mut self) {
         self.pairs = Map::default();
+        self.last_pruned_at = 0;
     }
 }
 
 impl ShardState {
-    /// Has the index of every partition `request` prefers that has Flows here,
-    /// building what is missing in one walk of its type's queues.
+    /// Drops preferred-partition indexes that no claim has named for
+    /// [`KEPT_MS`], gated by [`PRUNE_EVERY_MS`] so busy shards that never idle
+    /// still prune stale pairs.
+    pub(crate) fn forget_unused_preferred(&mut self, now: u64) {
+        self.preferred.forget_unused_if_due(now);
+    }
+
+    /// Whether `(type_id, part_id)` holds at least one non-terminal Flow in
+    /// the catalog.
+    fn has_non_terminal(&self, type_id: u32, part_id: u32) -> bool {
+        self.catalog
+            .part_buckets(part_id)
+            .iter()
+            .any(|&(t, state_id)| {
+                t == type_id
+                    && !is_terminal_id(state_id)
+                    && self
+                        .catalog
+                        .get(&(type_id, state_id, part_id))
+                        .is_some_and(|members| !members.is_empty())
+            })
+    }
+
+    /// Whether any due or running queue for `type_id` may be non-empty.
+    fn type_may_have_queued(&self, type_id: u32) -> bool {
+        if self.ready == 0 && self.leased == 0 {
+            return false;
+        }
+        let Some(name) = self.names.name(type_id) else {
+            return false;
+        };
+        let (word, bit) = super::super::ShardSummary::type_bit(name);
+        let (ready, leased) = self.type_buckets.masks();
+        ready
+            .iter()
+            .chain(std::iter::once(&leased))
+            .any(|mask| mask.get(word).is_some_and(|bits| (bits & bit) != 0))
+    }
+
+    /// Has the index of every partition `request` prefers that has
+    /// non-terminal Flows here, building what is missing in one walk of its
+    /// type's non-empty queues.
     pub(super) fn track_preferred(&mut self, now: u64, request: &ClaimFlows) {
         let Some(prefer) = request.prefer.as_deref() else {
             return;
@@ -119,9 +222,11 @@ impl ShardState {
             return;
         };
         let mut missing: Vec<u32> = Vec::new();
-        for partition in &prefer.partitions {
+        for partition in prefer.partitions.iter().take(Preference::MAX_PARTITIONS) {
             if let Some(part_id) = self.partitions.lookup(partition)
                 && !self.preferred.used((type_id, part_id), now)
+                && !missing.contains(&part_id)
+                && self.has_non_terminal(type_id, part_id)
             {
                 missing.push(part_id);
             }
@@ -129,12 +234,19 @@ impl ShardState {
         if missing.is_empty() {
             return;
         }
+        self.preferred.make_room(missing.len());
         for &part_id in &missing {
             let tracked = self.preferred.pairs.entry((type_id, part_id)).or_default();
             tracked.used_at = now;
         }
-        let queues = self.queues.iter();
-        for (&queue, due) in queues.filter(|(queue, _)| queue.type_id == type_id) {
+        if !self.type_may_have_queued(type_id) {
+            return;
+        }
+        let queues = self
+            .queues
+            .iter()
+            .filter(|(queue, due)| queue.type_id == type_id && !due.is_empty());
+        for (&queue, due) in queues {
             let parts = (due.iter())
                 .filter_map(|(&slot, &id)| Some((slot, self.records.slot(id)?.part_id)))
                 .filter(|(_, part_id)| missing.contains(part_id));

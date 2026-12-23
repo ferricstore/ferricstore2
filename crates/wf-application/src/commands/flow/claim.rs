@@ -16,7 +16,7 @@ mod scope;
 
 use filters::states;
 pub(super) use filters::values;
-pub use prefer::preference;
+pub use prefer::{MAX_RAW_PREFER_PARTITIONS, preference};
 pub use scope::{Scope, scope, scope_owned};
 
 const ALLOWED: &[&str] = &[

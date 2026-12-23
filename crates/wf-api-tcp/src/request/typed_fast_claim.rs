@@ -4,10 +4,12 @@
 //! trees, returning `None` on fork, governance, payload/values overrides,
 //! deadlines, or malformed inputs so callers fall back to `claim::parse`.
 
-use wf_application::commands::flow::claim::{ClaimReturn, ParsedClaim, scope};
+use wf_application::commands::flow::claim::{
+    ClaimReturn, MAX_RAW_PREFER_PARTITIONS, ParsedClaim, preference, scope,
+};
 use wf_application::commands::flow::record::{DEFAULT_PAYLOAD_MAX_BYTES, Include, Values};
 use wf_application::commands::flow::{MAX_EXACT, schedule};
-use wf_application::commands::queue::{ClaimFlows, ClaimGovernance};
+use wf_application::commands::queue::{ClaimFlows, ClaimGovernance, Preference};
 
 use crate::codec::Reader;
 
@@ -119,6 +121,30 @@ fn read_partition_keys(reader: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
     Some(keys)
 }
 
+fn read_prefer_partitions(reader: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
+    match reader.u8()? {
+        0 => return Some(Vec::new()),
+        5 => {}
+        _ => return None,
+    }
+    let count = reader.count(5)?;
+    if count > MAX_RAW_PREFER_PARTITIONS {
+        return None;
+    }
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        if reader.u8()? != 4 {
+            return None;
+        }
+        let name = reader.bin()?;
+        if name.is_empty() {
+            return None;
+        }
+        names.push(name.to_vec());
+    }
+    Some(names)
+}
+
 fn read_ratio(reader: &mut Reader<'_>) -> Option<u8> {
     match reader.u8()? {
         3 => u8::try_from(reader.i64()?).ok().filter(|v| *v <= 100),
@@ -142,10 +168,28 @@ struct ClaimFields<'a> {
     reclaim_ratio: Option<u8>,
     partition_key: Option<&'a [u8]>,
     partition_keys: Option<Vec<Vec<u8>>>,
+    prefer_partitions: Vec<Vec<u8>>,
+    prefer_window_ms: Option<u64>,
     seen: u16,
 }
 
 impl<'a> ClaimFields<'a> {
+    fn decode(body: &'a [u8], client_clock: bool) -> Option<Self> {
+        let mut reader = Reader::new(body);
+        if reader.u8()? != 6 {
+            return None;
+        }
+        let count = reader.count(5)?;
+        if count > MAX_FAST_ENTRIES {
+            return None;
+        }
+        let mut fields = Self::default();
+        for _ in 0..count {
+            fields.read_entry(client_clock, &mut reader)?;
+        }
+        reader.is_empty().then_some(fields)
+    }
+
     fn read_entry(&mut self, client_clock: bool, reader: &mut Reader<'a>) -> Option<()> {
         let key = reader.bin()?;
         let bit = self
@@ -240,6 +284,17 @@ impl<'a> ClaimFields<'a> {
                 self.partition_keys = Some(read_partition_keys(reader)?);
                 BIT_PARTITION_KEYS
             }
+            b"prefer_partitions" => {
+                self.prefer_partitions = read_prefer_partitions(reader)?;
+                1 << 14
+            }
+            b"prefer_window_ms" => {
+                self.prefer_window_ms = Some(
+                    read_pos_u64_exact(reader)
+                        .filter(|value| *value <= Preference::MAX_WINDOW_MS)?,
+                );
+                1 << 15
+            }
             _ => return None,
         })
     }
@@ -253,21 +308,7 @@ pub(crate) fn fast_claim(name: &str, body: &[u8], client_clock: bool) -> Option<
         "FLOW.RECLAIM" => true,
         _ => return None,
     };
-    let mut reader = Reader::new(body);
-    if reader.u8()? != 6 {
-        return None;
-    }
-    let count = reader.count(5)?;
-    if count > MAX_FAST_ENTRIES {
-        return None;
-    }
-    let mut fields = ClaimFields::default();
-    for _ in 0..count {
-        fields.read_entry(client_clock, &mut reader)?;
-    }
-    if !reader.is_empty() {
-        return None;
-    }
+    let fields = ClaimFields::decode(body, client_clock)?;
     if !reclaim_only && (fields.seen & BIT_STATE != 0) && (fields.seen & BIT_STATES != 0) {
         return None;
     }
@@ -299,14 +340,25 @@ pub(crate) fn fast_claim(name: &str, body: &[u8], client_clock: bool) -> Option<
     } else {
         fields.states
     };
-    let (partitions, any_partition) = match fields.partition_keys {
+    let claim_scope = match fields.partition_keys {
         Some(keys) => (Some(keys), false),
         None => scope(fields.partition_key),
     };
-    let part_count = partitions.as_ref().map_or(0, Vec::len);
+    let part_count = claim_scope.0.as_ref().map_or(0, Vec::len);
     if states.len().max(1) > MAX_FOOTPRINT.checked_div(part_count.max(1)).unwrap_or(0) {
         return None;
     }
+    let prefer = if fields.prefer_partitions.is_empty() {
+        None
+    } else {
+        preference(
+            &fields.prefer_partitions,
+            fields.prefer_window_ms,
+            &claim_scope,
+        )
+        .ok()?
+    };
+    let (partitions, any_partition) = claim_scope;
     let shape = fields.shape.unwrap_or(ClaimReturn::Records);
     let reclaim_expired = fields.reclaim_expired.unwrap_or(true) && !reclaim_only;
     let ratio = fields.reclaim_ratio.unwrap_or(25);
@@ -319,7 +371,7 @@ pub(crate) fn fast_claim(name: &str, body: &[u8], client_clock: bool) -> Option<
         priority: fields.priority,
         partitions,
         any_partition,
-        prefer: None,
+        prefer,
         reclaim: reclaim_expired.then_some(ratio),
         block_ms: fields.block_ms,
         cancellation: None,

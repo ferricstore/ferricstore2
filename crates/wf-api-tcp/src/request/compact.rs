@@ -71,7 +71,7 @@ pub(super) fn parse_claim_due_body(
             ));
         }
     };
-    let (partitions, prefer) = partitions(reader).ok_or_else(invalid)?;
+    let (partitions, prefer) = partitions(reader, invalid)?;
     Ok(ClaimDue {
         flow_type,
         state,
@@ -107,22 +107,43 @@ pub fn claim_due(flags: u8, body: &[u8]) -> Result<ClaimDue, RequestError> {
     Ok(parsed)
 }
 
-fn partitions(reader: &mut Reader<'_>) -> Option<(Partitions, Option<Preferred>)> {
-    let mode = reader.u8()?;
+fn partitions(
+    reader: &mut Reader<'_>,
+    invalid: &impl Fn() -> RequestError,
+) -> Result<(Partitions, Option<Preferred>), RequestError> {
+    let mode = reader.u8().ok_or_else(invalid)?;
     let partitions = match mode & !PREFERS {
         0 => Partitions::Any,
-        1 => Partitions::One(owned(reader.bin())?),
-        2 => Partitions::Many(names(reader)?),
-        _ => return None,
+        1 => Partitions::One(owned(reader.bin()).ok_or_else(invalid)?),
+        2 => Partitions::Many(names(reader).ok_or_else(invalid)?),
+        _ => return Err(invalid()),
     };
     if mode & PREFERS == 0 {
-        return Some((partitions, None));
+        return Ok((partitions, None));
     }
     let prefer = Preferred {
-        window_ms: u64::try_from(reader.i64()?).ok(),
-        partitions: names(reader)?,
+        window_ms: u64::try_from(reader.i64().ok_or_else(invalid)?).ok(),
+        partitions: prefer_names(reader, invalid)?,
     };
-    Some((partitions, Some(prefer)))
+    Ok((partitions, Some(prefer)))
+}
+
+fn prefer_names(
+    reader: &mut Reader<'_>,
+    invalid: &impl Fn() -> RequestError,
+) -> Result<Vec<Vec<u8>>, RequestError> {
+    let count = reader.count(MIN_PARTITION_BYTES).ok_or_else(invalid)?;
+    if count > claim::MAX_RAW_PREFER_PARTITIONS {
+        return Err(RequestError::new(format!(
+            "ERR flow prefer_partitions exceeds maximum {}",
+            Preference::MAX_PARTITIONS
+        )));
+    }
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        names.push(owned(reader.bin()).ok_or_else(invalid)?);
+    }
+    Ok(names)
 }
 
 fn names(reader: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {

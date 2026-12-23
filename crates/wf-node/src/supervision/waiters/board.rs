@@ -21,6 +21,9 @@ use super::{Arrival, MAX_PARKED, Parked, Wake};
 
 /// Max waiters inspected while propagating a departing waiter's `due` timer.
 const DUE_PROPAGATE_SCAN: usize = 64;
+/// Max total waiters visited by `find_untold` (including non-matching entries)
+/// so disconnect bursts stay O(1) per departing waiter.
+const DUE_UNTOLD_VISIT_CAP: usize = DUE_PROPAGATE_SCAN.saturating_mul(4);
 
 /// Deferred waiter callback queued for invocation after board updates finish.
 pub(super) type PendingWake = (Box<dyn FnOnce(Wake) + Send>, Wake);
@@ -302,9 +305,12 @@ impl Board {
         let queues = self.by_type.get(&arrival.flow_type)?;
         let (mut broad, mut specific) = queues.heads_for(&arrival.partition);
         let mut budget = DUE_PROPAGATE_SCAN;
+        let mut visited = DUE_UNTOLD_VISIT_CAP;
         while budget > 0
+            && visited > 0
             && let Some((from_broad, id)) = self.slab.pick_next_head(broad, specific)
         {
+            visited = visited.saturating_sub(1);
             let entry = self.slab.get(id)?;
             if from_broad {
                 broad = entry.next;

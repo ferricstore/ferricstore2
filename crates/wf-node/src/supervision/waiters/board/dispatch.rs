@@ -55,19 +55,35 @@ impl Board {
         remaining: &mut usize,
         wakes: &mut Vec<PendingWake>,
     ) {
+        if *remaining == 0 {
+            return;
+        }
         let ArrivalPartition::Named(name) = &arrival.partition else {
             return;
         };
-        let mut after = None;
-        while *remaining > 0
-            && let Some(queues) = self.by_type.get(&arrival.flow_type)
-            && let Some((place, id)) = queues.preferring.next(name, after)
-        {
-            after = Some(place);
-            if let Some(entry) = self.slab.get(id) {
-                let action = entry.parked.classify(arrival, now, *remaining);
-                self.apply_arrival_action((id, action, arrival), now, remaining, wakes);
+        let Some(queues) = self.by_type.get(&arrival.flow_type) else {
+            return;
+        };
+        let mut budget = *remaining;
+        let mut actions: Vec<(usize, WaiterAction)> = Vec::new();
+        for id in queues.preferring.iter(name) {
+            if budget == 0 {
+                break;
             }
+            let Some(entry) = self.slab.get(id) else {
+                continue;
+            };
+            let action = entry.parked.classify(arrival, now, budget);
+            if action == WaiterAction::Skip {
+                continue;
+            }
+            if action == WaiterAction::WakeGuaranteed {
+                budget = budget.saturating_sub(1);
+            }
+            actions.push((id, action));
+        }
+        for (id, action) in actions {
+            self.apply_arrival_action((id, action, arrival), now, remaining, wakes);
         }
     }
 

@@ -363,3 +363,35 @@ fn random_claims_take_what_sorting_everything_would() -> TestResult {
     assert!(taken > 5_000, "only {taken} Flows were claimed");
     Ok(())
 }
+
+#[test]
+fn peek_caps_ranking_per_rank_and_aligns_reclaim_order() -> TestResult {
+    let mut shard = shard()?;
+    for (idx, state) in ["queued", "retrying", "ready"].into_iter().enumerate() {
+        let base = u64::try_from(idx)? * 10;
+        for (part, tag, due) in [("a", 0, 10), ("a", 1, 40), ("b", 0, 15), ("b", 1, 45)] {
+            let id = format!("{part}{idx}{tag}");
+            create(&mut shard, (&id, part), (state, 0, due + base))?;
+        }
+    }
+    create(&mut shard, ("future", "a"), ("queued", 0, 1_250))?;
+    let mut req = request(2, prefer(&["a"], 60_000));
+    let peeked = shard.peek(1_000, &req, 2, None);
+    assert_eq!(
+        (peeked.available, peeked.top, peeked.wait_ms),
+        (2, Some((0, 2)), Some(250))
+    );
+    let ranking = peeked.ranking.ok_or("missing ranking")?;
+    let mut flows = ranking.flows;
+    flows.sort_unstable();
+    assert_eq!((ranking.expired, ranking.priority), (false, 0));
+    assert_eq!(flows, [(10, 0), (15, u8::MAX), (20, 0), (25, u8::MAX)]);
+    assert_eq!(ids(&mut shard, 100, &any_one()), ["a00"]);
+    req.reclaim = Some(50);
+    let batch = shard.peek(2_000, &req, 2, None).ranking.ok_or("missing")?;
+    assert!(batch.expired);
+    req.reclaim = Some(0);
+    let zero = shard.peek(2_000, &req, 2, None).ranking.ok_or("missing")?;
+    assert!(!zero.expired);
+    Ok(())
+}

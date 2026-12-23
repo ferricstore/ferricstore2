@@ -175,6 +175,9 @@ pub(crate) struct ShardState {
     freed: freed::FreedLog,
     /// Up to when the claims that wait were told of leases that ended.
     lost_until: u64,
+    /// When `note_lost` last scanned ended leases (throttle clock, separate
+    /// from `lost_until`).
+    lost_checked_at: u64,
     /// Deadlines of live Flows with an active-time limit and next sweep time.
     deadlines: BTreeMap<(u64, u64), Key>,
     timeouts_due: u64,
@@ -240,6 +243,7 @@ impl ShardState {
             lanes: Map::default(),
             freed: freed::FreedLog::default(),
             lost_until: 0,
+            lost_checked_at: 0,
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
             catalog: catalog::Catalog::default(),
@@ -263,6 +267,8 @@ impl ShardState {
         self.live = false;
         self.follow();
         self.preferred.clear();
+        self.lost_until = 0;
+        self.lost_checked_at = 0;
         self.child_events.clear();
         self.closing.clear();
         self.credit_releases.clear();

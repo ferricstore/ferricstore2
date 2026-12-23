@@ -7,35 +7,46 @@
 //! many ahead of it. The index of preferred partitions gives the former
 //! without walking past other partitions' backlog.
 
-use std::cmp::Reverse;
-
 use wf_application::commands::queue::{ClaimFlows, Partition, Preference};
 
 use super::super::super::records::SlotId;
 use super::super::super::{QueueKey, ShardState};
-use super::super::{Candidate, Due, Mode};
-use super::{modes, take_due};
+use super::super::{Candidate, Due, Mode, Peeked};
+use super::{next_due, take_due};
 
 #[cfg(test)]
 mod tests;
 
 /// The rank of every partition the claim does not prefer: after all others.
 const REST: u8 = u8::MAX;
+/// Distinct rank buckets (`0..Preference::MAX_PARTITIONS` plus `REST`).
+const MAX_RANK_BUCKETS: usize = Preference::MAX_PARTITIONS.saturating_add(1);
+
+/// Where a ranked Flow's slab slot comes from: already known (FIFO lane head or
+/// unpreferred queue walk) or deferred to a lookup in `matched[index]` once the
+/// winning `limit` Flows are chosen.
+#[derive(Clone, Copy)]
+enum Source {
+    Slot(SlotId),
+    Queue(usize),
+}
 
 /// A Flow of one priority a claim may take: when it fell due and its creation
-/// sequence, its partition's rank, and its slot.
-type Ranked = ((u64, u64), u8, SlotId);
+/// sequence, its partition's rank, and where to fetch its slab slot if chosen.
+type Ranked = ((u64, u64), u8, Source);
 
 /// The Flows a shard could give a claim that prefers partitions, all of the
-/// first kind it has any of: due before expired, then by priority.
+/// first kind it has any of: due before expired (or expired first for ratio
+/// batch reclaims), then by priority.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Ranking {
     /// Whether they are leased Flows whose lease expired.
     pub(crate) expired: bool,
     pub(crate) priority: u8,
     /// When each fell due, or its lease ended, and its partition's rank, in
-    /// no order. A Flow the claim could take that is not here has as many
-    /// better ones here as the claim may take.
+    /// no order. Capped at `limit` earliest due times per rank: a Flow the
+    /// claim could take that is not here has as many better ones here as the
+    /// claim may take.
     pub(crate) flows: Vec<(u64, u8)>,
 }
 
@@ -49,11 +60,85 @@ struct Wanted<'a> {
     partitions: Option<&'a [Partition]>,
 }
 
+struct ModePeek {
+    count: usize,
+    top: Option<(u8, usize)>,
+    earliest: Option<u64>,
+    ranking: Option<Box<Ranking>>,
+}
+
+/// Index entry modes for a preferring claim, aligned with [`ShardState::claim`]:
+/// expired leases first when reclaiming by ratio for a batch (`reclaim > 0 &&
+/// limit > 1`), otherwise due Flows first.
+fn ranking_modes(request: &ClaimFlows, limit: usize) -> &'static [Mode] {
+    if request.running_only() {
+        &[Mode::Expired]
+    } else if request.reclaim.is_some_and(|ratio| ratio > 0) && limit > 1 {
+        &[Mode::Expired, Mode::Due]
+    } else if request.reclaim.is_some() {
+        &[Mode::Due, Mode::Expired]
+    } else {
+        &[Mode::Due]
+    }
+}
+
+fn resolve_slot(matched: &[(QueueKey, &Due)], slot: (u64, u64), source: Source) -> Option<SlotId> {
+    match source {
+        Source::Slot(slot_id) => Some(slot_id),
+        Source::Queue(index) => matched.get(index)?.1.get(&slot).copied(),
+    }
+}
+
+/// Caps `found` to at most `limit` earliest due times per rank (`0..16` and
+/// `REST`): since `window(from, due)` is monotonic in `due`, the
+/// `(limit + 1)`-th oldest Flow of the same rank can never enter the global
+/// top `limit` for any `from`.
+fn cap_ranking_flows(found: &[Ranked], limit: usize) -> Vec<(u64, u8)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if found.len() <= limit {
+        return found
+            .iter()
+            .map(|&((due, _), rank, _)| (due, rank))
+            .collect();
+    }
+    let mut pairs: Vec<(u8, u64)> = found
+        .iter()
+        .map(|&((due, _), rank, _)| (rank, due))
+        .collect();
+    pairs.sort_unstable();
+    let cap = pairs.len().min(limit.saturating_mul(MAX_RANK_BUCKETS));
+    let mut capped = Vec::with_capacity(cap);
+    let mut current_rank: Option<u8> = None;
+    let mut kept = 0_usize;
+    for (rank, due) in pairs {
+        if current_rank != Some(rank) {
+            current_rank = Some(rank);
+            kept = 0;
+        }
+        if kept < limit {
+            kept = kept.saturating_add(1);
+            capped.push((due, rank));
+        }
+    }
+    capped
+}
+
 impl ShardState {
-    /// The rank and number of each preferred partition of `queue`'s type that
-    /// has Flows here, each once. One the index lacks counts as the rest: its
-    /// Flows then lose their preference, never their turn.
-    fn ranks(&self, queue: QueueKey, prefer: &Preference, wanted: &Wanted<'_>) -> Vec<(u8, u32)> {
+    /// The rank and number of each preferred partition of `matched`'s type that
+    /// has Flows here, computed once across all matched states. One the index
+    /// lacks counts as the rest: its Flows then lose their preference, never
+    /// their turn.
+    fn ranks_for(
+        &self,
+        matched: &[(QueueKey, &Due)],
+        prefer: &Preference,
+        wanted: &Wanted<'_>,
+    ) -> Vec<(u8, u32)> {
+        let Some(&(queue, _)) = matched.first() else {
+            return Vec::new();
+        };
         let mut ranks: Vec<(u8, u32)> = Vec::with_capacity(prefer.partitions.len());
         let named = prefer.partitions.iter().take(Preference::MAX_PARTITIONS);
         for (partition, rank) in named.zip(0_u8..) {
@@ -71,7 +156,7 @@ impl ShardState {
     /// Adds the Flows of `queue` that may be among the first `limit`.
     fn rank_queue(
         &self,
-        (queue, due): (QueueKey, &Due),
+        (queue, due, index): (QueueKey, &Due, usize),
         ranks: &[(u8, u32)],
         wanted: &Wanted<'_>,
         out: &mut Vec<Ranked>,
@@ -93,42 +178,40 @@ impl ShardState {
         if mode == Mode::Due
             && let Some(heads) = self.lane_heads(queue, now, request, partitions)
         {
-            let ranked = |(slot, slot_id)| (slot, rank_at(slot_id), slot_id);
+            let ranked = |(slot, slot_id)| (slot, rank_at(slot_id), Source::Slot(slot_id));
             return out.extend(heads.into_iter().map(ranked));
         }
         for &(rank, part_id) in ranks {
             let times = self.preferred.times(queue, part_id).into_iter();
             let first = times.flat_map(|times| times.range(..=(now, u64::MAX)).take(limit));
-            out.extend(first.filter_map(|(slot, ())| Some((*slot, rank, *due.get(slot)?))));
+            out.extend(first.map(|(slot, ())| (*slot, rank, Source::Queue(index))));
+        }
+        if partitions.is_some_and(|listed| ranks.len() == listed.len()) {
+            return;
         }
         let first = take_due(due, &self.records, now, request, partitions, limit);
         out.extend(
             first
-                .map(|(slot, slot_id)| (slot, rank_at(slot_id), slot_id))
+                .map(|(slot, slot_id)| (slot, rank_at(slot_id), Source::Slot(slot_id)))
                 .filter(|(_, rank, _)| *rank == REST),
         );
     }
 
-    /// The Flows of each priority the claim may take, highest priority first.
-    fn ranked<'a>(
-        &'a self,
-        prefer: &'a Preference,
-        wanted: Wanted<'a>,
-    ) -> impl Iterator<Item = (u8, Vec<Ranked>)> + 'a {
-        let mut matched: Vec<(QueueKey, &Due)> =
-            self.matching(wanted.request, wanted.mode).collect();
-        matched.sort_unstable_by_key(|(queue, _)| Reverse(queue.priority));
-        (0_u8..=2).rev().filter_map(move |priority| {
-            let mut found = Vec::new();
-            for &(queue, due) in matched
-                .iter()
-                .filter(|(queue, _)| queue.priority == priority)
-            {
-                let ranks = self.ranks(queue, prefer, &wanted);
-                self.rank_queue((queue, due), &ranks, &wanted, &mut found);
+    /// Ranked candidates across all matched states of a single `priority`.
+    fn ranked_priority(
+        &self,
+        matched: &[(QueueKey, &Due)],
+        ranks: &[(u8, u32)],
+        priority: u8,
+        wanted: &Wanted<'_>,
+    ) -> Vec<Ranked> {
+        let mut found = Vec::new();
+        for (index, &(queue, due)) in matched.iter().enumerate() {
+            if queue.priority == priority {
+                self.rank_queue((queue, due, index), ranks, wanted, &mut found);
             }
-            (!found.is_empty()).then_some((priority, found))
-        })
+        }
+        found
     }
 
     /// [`Self::candidates_into`] for a claim that prefers partitions.
@@ -140,6 +223,13 @@ impl ShardState {
         partitions: Option<&[Partition]>,
         out: &mut Vec<Candidate>,
     ) {
+        if limit == 0 {
+            return;
+        }
+        let matched: Vec<(QueueKey, &Due)> = self.matching(request, mode).collect();
+        if matched.is_empty() {
+            return;
+        }
         let wanted = Wanted {
             now,
             mode,
@@ -147,10 +237,15 @@ impl ShardState {
             request,
             partitions,
         };
-        for (priority, mut found) in self.ranked(prefer, wanted) {
+        let ranks = self.ranks_for(&matched, prefer, &wanted);
+        for priority in (0_u8..=2).rev() {
             let room = limit.saturating_sub(out.len());
             if room == 0 {
                 return;
+            }
+            let mut found = self.ranked_priority(&matched, &ranks, priority, &wanted);
+            if found.is_empty() {
+                continue;
             }
             let oldest = found.iter().map(|((due, _), _, _)| *due).min();
             let start = prefer.start(oldest.unwrap_or(now));
@@ -158,24 +253,85 @@ impl ShardState {
                 (prefer.window(start, slot.0), *rank, *slot)
             });
             found.truncate(room);
-            out.extend(
-                found
-                    .into_iter()
-                    .filter_map(|(_, _, slot_id)| self.candidate_of(slot_id, priority)),
-            );
+            out.extend(found.into_iter().filter_map(|(slot, _, source)| {
+                resolve_slot(&matched, slot, source)
+                    .and_then(|slot_id| self.candidate_of(slot_id, priority))
+            }));
         }
     }
 
-    /// What this shard could give `request`, when it prefers partitions.
-    pub(in super::super) fn ranking(
+    /// Peeks one `mode` in a single pass, computing count, `top`, earliest
+    /// future due time, and capped [`Ranking`] without `due.get()` lookups.
+    fn peek_mode(&self, prefer: &Preference, wanted: Wanted<'_>, need_ranking: bool) -> ModePeek {
+        let matched: Vec<(QueueKey, &Due)> = self.matching(wanted.request, wanted.mode).collect();
+        let earliest = matched
+            .iter()
+            .filter_map(|&(_, due)| {
+                next_due(
+                    due,
+                    &self.records,
+                    wanted.now,
+                    wanted.request,
+                    wanted.partitions,
+                )
+            })
+            .min();
+        if matched.is_empty() || wanted.limit == 0 {
+            return ModePeek {
+                count: 0,
+                top: None,
+                earliest,
+                ranking: None,
+            };
+        }
+        let ranks = self.ranks_for(&matched, prefer, &wanted);
+        let mut count = 0_usize;
+        let mut top = None;
+        let mut ranking = None;
+        for priority in (0_u8..=2).rev() {
+            let found = self.ranked_priority(&matched, &ranks, priority, &wanted);
+            if found.is_empty() {
+                continue;
+            }
+            if need_ranking && ranking.is_none() {
+                ranking = Some(Box::new(Ranking {
+                    expired: wanted.mode == Mode::Expired,
+                    priority,
+                    flows: cap_ranking_flows(&found, wanted.limit),
+                }));
+            }
+            let taken = found.len().min(wanted.limit.saturating_sub(count));
+            if wanted.mode == Mode::Due && top.is_none() {
+                top = Some((priority, taken));
+            }
+            count = count.saturating_add(taken);
+            if count >= wanted.limit {
+                break;
+            }
+        }
+        ModePeek {
+            count,
+            top,
+            earliest,
+            ranking,
+        }
+    }
+
+    /// Unified [`ShardState::peek`] for a claim that prefers partitions: scans
+    /// each mode once to compute `available`, `top`, `wait_ms`, and `ranking`.
+    pub(in super::super) fn peek_preferring(
         &self,
         now: u64,
         request: &ClaimFlows,
+        prefer: &Preference,
         limit: usize,
         partitions: Option<&[Partition]>,
-    ) -> Option<Box<Ranking>> {
-        let prefer = request.prefer.as_deref()?;
-        modes(request).iter().find_map(|&mode| {
+    ) -> Peeked {
+        let mut available = 0_usize;
+        let mut next: Option<u64> = None;
+        let mut top = None;
+        let mut ranking: Option<Box<Ranking>> = None;
+        for &mode in ranking_modes(request, limit) {
             let wanted = Wanted {
                 now,
                 mode,
@@ -183,15 +339,24 @@ impl ShardState {
                 request,
                 partitions,
             };
-            let (priority, found) = self.ranked(prefer, wanted).next()?;
-            Some(Box::new(Ranking {
-                expired: mode == Mode::Expired,
-                priority,
-                flows: found
-                    .into_iter()
-                    .map(|((due, _), rank, _)| (due, rank))
-                    .collect(),
-            }))
-        })
+            let peeked = self.peek_mode(prefer, wanted, ranking.is_none());
+            available = available.saturating_add(peeked.count);
+            if mode == Mode::Due {
+                top = peeked.top;
+            }
+            if ranking.is_none() {
+                ranking = peeked.ranking;
+            }
+            next = match (next, peeked.earliest) {
+                (Some(earlier), Some(at)) => Some(earlier.min(at)),
+                (earlier, at) => earlier.or(at),
+            };
+        }
+        Peeked {
+            available: available.min(limit),
+            wait_ms: next.map(|at| at.saturating_sub(now)),
+            top,
+            ranking,
+        }
     }
 }

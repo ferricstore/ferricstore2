@@ -18,29 +18,45 @@ impl ShardState {
     /// this round, and returns whether there are any. Costs one comparison while
     /// no lease has ended.
     pub(crate) fn note_lost(&mut self, now: u64) -> bool {
-        let next = self.lost_until.saturating_add(EVERY_MS);
+        let next = self.lost_checked_at.saturating_add(EVERY_MS);
         if !self.live || self.earliest_lease() > now || now < next {
             return false;
         }
         let since = (self.lost_until.saturating_add(1), 0);
         let mut until = now;
-        let mut any = false;
         for (type_id, priority) in self.type_buckets.ended_leases(now) {
             let queue = QueueKey {
                 type_id,
                 state_id: STATE_RUNNING,
                 priority,
             };
-            let leases = self.queues.get(&queue);
-            let ended = |by| {
-                leases
-                    .into_iter()
-                    .flat_map(move |all| all.range(since..=(by, u64::MAX)))
-            };
-            let by = ended(now).nth(MOST - 1).map_or(now, |(&(at, _), _)| at);
+            let by = self
+                .queues
+                .get(&queue)
+                .and_then(|leases| {
+                    leases
+                        .range(since..=(until, u64::MAX))
+                        .nth(MOST.saturating_sub(1))
+                })
+                .map_or(until, |(&(at, _), _)| at);
             until = until.min(by);
+        }
+        let mut any = false;
+        let records = &self.records;
+        for (type_id, priority) in self.type_buckets.ended_leases(now) {
+            let queue = QueueKey {
+                type_id,
+                state_id: STATE_RUNNING,
+                priority,
+            };
             let bucket = self.names.epoch_bucket(type_id);
-            for entry in ended(by).filter_map(|(_, &slot)| self.records.slot(slot)) {
+            let ended = self
+                .queues
+                .get(&queue)
+                .into_iter()
+                .flat_map(|leases| leases.range(since..=(until, u64::MAX)))
+                .filter_map(|(_, &slot)| records.slot(slot));
+            for entry in ended {
                 any = true;
                 self.freed.push_entry(FreedEntry {
                     type_id,
@@ -52,6 +68,7 @@ impl ShardState {
             }
         }
         self.lost_until = until;
+        self.lost_checked_at = now;
         any
     }
 }
@@ -204,6 +221,50 @@ mod tests {
         assert_eq!(told(&mut shard, 2_000), []);
         shard.go_live();
         assert_eq!(told(&mut shard, 2_000), [(named("a"), 0, 1)]);
+        Ok(())
+    }
+
+    /// When one queue caps a look at `MOST`, no other queue emits leases past
+    /// the shared watermark and the next look still respects `EVERY_MS`.
+    #[test]
+    fn cap_on_one_queue_holds_later_queues_and_throttles_next_look() -> TestResult {
+        let mut shard = shard("cap-shared-watermark")?;
+        let flows = u64::try_from(MOST)? + 100;
+        for at in 0..flows {
+            leased(&mut shard, (&format!("a{at}"), "a"), 0, 1_000 + at / 2)?;
+        }
+        leased(&mut shard, ("b-early", "b"), 1, 2_000)?;
+        leased(&mut shard, ("b-late", "b"), 1, 5_000)?;
+
+        let mut first = told(&mut shard, 9_000);
+        first.sort_by_key(|&(_, priority, _)| priority);
+        assert_eq!(first, [(named("a"), 0, MOST), (named("b"), 1, 1)]);
+
+        // Still within EVERY_MS of 9_000 even though lost_until == 3_047.
+        assert_eq!(told(&mut shard, 9_050), []);
+
+        let mut second = told(&mut shard, 9_100);
+        second.sort_by_key(|&(_, priority, _)| priority);
+        assert_eq!(second, [(named("a"), 0, 100), (named("b"), 1, 1)]);
+        assert_eq!(told(&mut shard, 9_200), []);
+        Ok(())
+    }
+
+    /// Stepping down resets `lost_until` and `lost_checked_at` so leases that
+    /// expired earlier or during a follower term are reported on re-election.
+    #[test]
+    fn go_quiet_resets_lost_watermark_for_re_election() -> TestResult {
+        let mut shard = shard("re-elect")?;
+        leased(&mut shard, ("f1", "a"), 0, 1_000)?;
+        assert_eq!(told(&mut shard, 2_000), [(named("a"), 0, 1)]);
+        assert_eq!(told(&mut shard, 2_200), []);
+
+        shard.go_quiet();
+        leased(&mut shard, ("f2", "a"), 0, 1_500)?;
+        assert_eq!(told(&mut shard, 2_250), []);
+
+        shard.go_live();
+        assert_eq!(told(&mut shard, 2_250), [(named("a"), 0, 2)]);
         Ok(())
     }
 }

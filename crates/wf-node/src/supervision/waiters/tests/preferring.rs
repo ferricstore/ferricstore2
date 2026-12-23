@@ -3,8 +3,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::{Cancellation, Partition, Preference};
+use wf_application::commands::queue::{
+    Cancellation, ClaimFlows, ClaimGovernance, Partition, Preference,
+};
 
+use super::super::Woken;
 use super::super::board::Board;
 use super::super::epochs::EpochTable;
 use super::super::model::{ArrivalPartition, Parked, PartitionScope, Wake};
@@ -128,5 +131,148 @@ fn a_waiter_that_left_is_not_woken_again() -> Result<(), String> {
         "a waiter that left is still kept"
     );
     assert_eq!(fixture.woken("a", 2)?, [3]);
+    Ok(())
+}
+
+fn governed_claim(scope: Option<&[u8]>, shard: Option<i64>) -> ClaimFlows {
+    ClaimFlows {
+        flow_type: b"jobs".to_vec(),
+        states: vec![b"queued".to_vec()],
+        worker: b"w".to_vec(),
+        lease_ms: 1_000,
+        limit: 1,
+        priority: None,
+        partitions: None,
+        any_partition: true,
+        prefer: None,
+        reclaim: None,
+        block_ms: Some(0),
+        cancellation: None,
+        now_ms: None,
+        records: None,
+        governance: ClaimGovernance {
+            given: scope.is_some() || shard.is_some(),
+            scope: scope.map(<[u8]>::to_vec),
+            shard,
+        },
+    }
+}
+
+#[test]
+fn takes_distinguishes_governance_shard_with_same_scope() {
+    let make = |scope, shard| {
+        Parked::for_claim(
+            &governed_claim(scope, shard),
+            None,
+            0,
+            (None, None, None),
+            Box::new(|_| {}),
+        )
+        .takes
+    };
+    let first_shard = make(Some(b"limit"), Some(0));
+    let first_again = make(Some(b"limit"), Some(0));
+    let second_shard = make(Some(b"limit"), Some(1));
+    let no_shard = make(Some(b"limit"), None);
+    assert_eq!(first_shard, first_again);
+    assert_ne!(first_shard, second_shard);
+    assert_ne!(first_shard, no_shard);
+    assert_ne!(second_shard, no_shard);
+}
+
+#[test]
+fn find_untold_bounds_scan_across_many_non_matching_waiters() -> Result<(), String> {
+    type ScanResult = Result<(Option<Instant>, Vec<(usize, Wake)>), String>;
+    let run = |non_matching: usize| -> ScanResult {
+        let mut fixture = Fixture::new();
+        let t0 = fixture.now;
+        let due = t0 + Duration::from_secs(5);
+        let arr = arrival(b"jobs", ArrivalPartition::Named(b"a".to_vec()), 1);
+        let mut departing =
+            parked_entry(0, b"jobs", PartitionScope::Any, fixture.epoch, &fixture.log);
+        departing.deadline = Some(t0 + Duration::from_secs(1));
+        departing.due = Some(due);
+        departing.woken = Some(Woken {
+            arrival: Arc::new(arr),
+        });
+        fixture.board.park(departing, t0);
+        for id in 1..=non_matching {
+            let mut skip = parked_entry(
+                id,
+                b"jobs",
+                PartitionScope::Any,
+                fixture.epoch,
+                &fixture.log,
+            );
+            skip.states = vec![b"other".to_vec()];
+            fixture.board.park(skip, t0);
+        }
+        let target = parked_entry(
+            9_999,
+            b"jobs",
+            PartitionScope::Any,
+            fixture.epoch,
+            &fixture.log,
+        );
+        fixture.board.park(target, t0);
+        fixture.board.fire(t0 + Duration::from_secs(1));
+        let _ = take_log(&fixture.log)?;
+        let next = fixture.board.next_timer();
+        fixture.board.fire(due);
+        let woken = take_log(&fixture.log)?;
+        fixture.board.stop_all();
+        Ok((next, woken))
+    };
+
+    let (capped_timer, capped_woken) = run(300)?;
+    assert_eq!(capped_timer, None);
+    assert_eq!(capped_woken, Vec::new());
+
+    let (handed_timer, handed_woken) = run(10)?;
+    assert!(handed_timer.is_some());
+    assert_eq!(handed_woken, vec![(9_999, Wake::Retry)]);
+    Ok(())
+}
+
+#[test]
+fn wake_preferring_skips_many_non_matching_and_wakes_matching_in_order() -> Result<(), String> {
+    let mut fixture = Fixture::new();
+    let first_cancel = Cancellation::new();
+    let second_cancel = Cancellation::new();
+    for id in 0..25_usize {
+        let mut wrong_state = fixture.entry(id, PartitionScope::Any, &["a"]);
+        wrong_state.states = vec![b"retrying".to_vec()];
+        fixture.board.park(wrong_state, fixture.now);
+    }
+    let mut first_gone = fixture.entry(50, PartitionScope::Any, &["a"]);
+    first_gone.cancellation = Some(first_cancel.clone());
+    fixture.board.park(first_gone, fixture.now);
+    let mut second_gone = fixture.entry(51, PartitionScope::Any, &["b", "a"]);
+    second_gone.cancellation = Some(second_cancel.clone());
+    fixture.board.park(second_gone, fixture.now);
+    fixture.park(100, &["b", "a"]);
+    for id in 25..50_usize {
+        let mut wrong_prio = fixture.entry(id, PartitionScope::Any, &["a"]);
+        wrong_prio.priority = Some(2);
+        fixture.board.park(wrong_prio, fixture.now);
+    }
+    fixture.park(101, &["a"]);
+    fixture.park(102, &["a", "b"]);
+    first_cancel.cancel();
+    second_cancel.cancel();
+
+    let part = ArrivalPartition::from_bytes(b"a");
+    let now = fixture.now;
+    fixture.board.arrived(&[arrival(b"jobs", part, 3)], now);
+    assert_eq!(
+        take_log(&fixture.log)?,
+        vec![
+            (50, Wake::Cancelled),
+            (101, Wake::Retry),
+            (102, Wake::Retry),
+            (51, Wake::Cancelled),
+            (100, Wake::Retry),
+        ]
+    );
     Ok(())
 }

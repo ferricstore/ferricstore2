@@ -6,13 +6,12 @@
 //! bucket it is of, so only named partitions are kept.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 
 use foldhash::HashMap;
 use wf_application::commands::queue::{Partition, Preference};
 
 /// A partition's rank for the waiter, and the waiter's place among all.
-pub(super) type Place = (u8, u64);
+type Place = (u8, u64);
 
 /// The waiters of one `flow_type` by the named partitions they prefer.
 #[derive(Default)]
@@ -20,17 +19,29 @@ pub(super) struct Preferring {
     by_name: HashMap<Vec<u8>, BTreeMap<Place, usize>>,
 }
 
-/// The named partitions of `prefer` with their ranks.
+/// The distinct named partitions of `prefer` with their best (lowest) rank.
 fn named(prefer: Option<&Preference>) -> impl Iterator<Item = (&[u8], u8)> {
     let partitions = prefer.map_or(&[][..], |prefer| prefer.partitions.as_slice());
-    let ranked = partitions
+    let mut seen: [&[u8]; Preference::MAX_PARTITIONS] = [&[]; Preference::MAX_PARTITIONS];
+    let mut count = 0_usize;
+    partitions
         .iter()
         .take(Preference::MAX_PARTITIONS)
-        .zip(0_u8..);
-    ranked.filter_map(|(partition, rank)| match partition {
-        Partition::Named(name) => Some((name.as_slice(), rank)),
-        Partition::Auto(_) => None,
-    })
+        .zip(0_u8..)
+        .filter_map(move |(partition, rank)| {
+            let Partition::Named(name) = partition else {
+                return None;
+            };
+            let slice = name.as_slice();
+            if seen.get(..count).is_some_and(|prev| prev.contains(&slice)) {
+                return None;
+            }
+            if let Some(slot) = seen.get_mut(count) {
+                *slot = slice;
+                count = count.saturating_add(1);
+            }
+            Some((slice, rank))
+        })
 }
 
 impl Preferring {
@@ -59,11 +70,13 @@ impl Preferring {
         }
     }
 
-    /// The waiter to wake for partition `name` after the one at `after`.
-    pub(super) fn next(&self, name: &[u8], after: Option<Place>) -> Option<(Place, usize)> {
-        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut rest = self.by_name.get(name)?.range((from, Bound::Unbounded));
-        rest.next().map(|(place, id)| (*place, *id))
+    /// Iterates the waiters that prefer partition `name` in wake order
+    /// (best rank first, then longest parked) in a single pass.
+    pub(super) fn iter(&self, name: &[u8]) -> impl Iterator<Item = usize> {
+        self.by_name
+            .get(name)
+            .into_iter()
+            .flat_map(|waiters| waiters.values().copied())
     }
 
     #[cfg(test)]

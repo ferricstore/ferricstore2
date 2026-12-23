@@ -38,20 +38,30 @@ pub(super) fn shares(
     parts: &[(usize, usize, Peeked)],
 ) -> Option<Vec<(usize, usize)>> {
     let prefer = request.prefer.as_deref()?;
-    let ranking = |peeked: &'_ Peeked| peeked.ranking.as_deref().map(first);
+    let reclaim_first =
+        !request.running_only() && request.reclaim.is_some_and(|ratio| ratio > 0) && remaining > 1;
     let best = parts
         .iter()
-        .filter_map(|(_, _, peeked)| ranking(peeked))
+        .filter_map(|(_, _, peeked)| {
+            peeked
+                .ranking
+                .as_deref()
+                .map(|held| first(held, reclaim_first))
+        })
         .min()?;
-    let flows = |(index, _, peeked): &(usize, usize, Peeked)| {
-        let index = *index;
-        let ranking = peeked.ranking.as_deref().filter(|held| first(held) == best);
-        let flows = ranking.into_iter().flat_map(|ranking| ranking.flows.iter());
-        flows
-            .map(move |&(due, rank)| (due, rank, index))
-            .collect::<Vec<_>>()
-    };
-    let mut flows: Vec<(u64, u8, usize)> = parts.iter().flat_map(flows).collect();
+    let mut flows: Vec<(u64, u8, usize)> = parts
+        .iter()
+        .flat_map(|(index, _, peeked)| {
+            let index = *index;
+            peeked
+                .ranking
+                .as_deref()
+                .filter(|held| first(held, reclaim_first) == best)
+                .into_iter()
+                .flat_map(|ranking| ranking.flows.iter())
+                .map(move |&(due, rank)| (due, rank, index))
+        })
+        .collect();
     let from = flows.iter().map(|(due, _, _)| *due).min()?;
     flows.sort_unstable_by_key(|&(due, rank, index)| (prefer.window(from, due), rank, due, index));
     let mut shares: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
@@ -65,8 +75,9 @@ pub(super) fn shares(
     Some(shares)
 }
 
-/// What a claim takes first: due Flows before expired leases, then those of
-/// the highest priority.
-const fn first(ranking: &Ranking) -> (bool, Reverse<u8>) {
-    (ranking.expired, Reverse(ranking.priority))
+/// What a claim takes first: expired leases before due Flows when reclaiming
+/// by ratio for a batch, otherwise due Flows before expired leases; then those
+/// of the highest priority.
+const fn first(ranking: &Ranking, reclaim_first: bool) -> (bool, Reverse<u8>) {
+    (ranking.expired != reclaim_first, Reverse(ranking.priority))
 }

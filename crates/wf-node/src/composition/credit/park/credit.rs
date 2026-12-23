@@ -63,10 +63,11 @@ fn attach_companion_entry(
     gate.attach_backup(tag, &router.waiters);
 }
 
-/// What a claim that now waits for a credit was `woken` for, when claims that
-/// need none of its limit may wait too: it leaves the Flow to them meanwhile.
-fn for_others(router: &Router, woken: Option<&Woken>) -> Option<Woken> {
-    woken.filter(|woken| router.waiters.mixed(woken)).cloned()
+/// Takes what a claim that now waits for a credit was `woken` for when claims
+/// that need none of its limit may wait too, moving the token out of the
+/// parked task so it is passed on once and never duplicated later.
+fn take_for_others(router: &Router, woken: &mut Option<Woken>) -> Option<Woken> {
+    woken.take_if(|woken| router.waiters.mixed(woken))
 }
 
 /// Attempts to append a fresh single-slot blocking claim directly behind
@@ -75,7 +76,7 @@ pub(in super::super) fn try_park_if_queued(
     router: &Arc<Router>,
     (request, governed): (ClaimFlows, Governed),
     cache: &Cache,
-    (blocking, woken): (Blocking, Option<Woken>),
+    (blocking, mut woken): (Blocking, Option<Woken>),
     reply: ClaimReply,
 ) -> Option<(ClaimFlows, Governed, ClaimReply, Option<Woken>)> {
     if !has_holder_shards(router, &request) {
@@ -92,7 +93,7 @@ pub(in super::super) fn try_park_if_queued(
         blocking,
         reply,
     );
-    let others = for_others(router, woken.as_ref());
+    let others = take_for_others(router, &mut woken);
     task.woken = woken;
     match router
         .running
@@ -110,7 +111,7 @@ pub(in super::super) fn try_park_if_queued(
             else {
                 return None;
             };
-            Some((request, governed, reply, woken))
+            Some((request, governed, reply, woken.or(others)))
         }
         ParkIfQueued::Parked {
             id,
@@ -136,7 +137,7 @@ pub(in super::super) fn try_park_if_queued(
 /// [`Router::waiters`] (with a backup timer only when this waiter is head).
 pub(super) fn park_exhausted(
     router: &Arc<Router>,
-    task: ParkedGoverned,
+    mut task: ParkedGoverned,
     scope: Vec<u8>,
     shard_id: u64,
     credit_epoch: Option<(u64, u64)>,
@@ -148,7 +149,7 @@ pub(super) fn park_exhausted(
         return task.end_unseen(router);
     }
     let cancellation = task.request.cancellation.clone();
-    let others = for_others(router, task.woken.as_ref());
+    let others = take_for_others(router, &mut task.woken);
     let (id, gate, arm_timer) = match router.running.credit_waiters.park_with_id(
         &scope,
         shard_id,
@@ -156,7 +157,10 @@ pub(super) fn park_exhausted(
         cancellation.clone(),
         task,
     ) {
-        ParkOutcome::RetryNow(task) => return (*task).resume_with(&Wake::Retry, true),
+        ParkOutcome::RetryNow(mut task) => {
+            task.woken = task.woken.or(others);
+            return (*task).resume_with(&Wake::Retry, true);
+        }
         ParkOutcome::Parked {
             id,
             gate,

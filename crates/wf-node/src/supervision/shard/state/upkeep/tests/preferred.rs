@@ -7,8 +7,8 @@ use wf_application::commands::queue::{ClaimFlows, Partition, Preference};
 use super::super::super::super::command::RoundLog;
 use super::super::super::ShardState;
 use super::{
-    RETENTION_MS, SETTLE, TestResult, burst, checked, claim_request, claimed_ids, expire, queued,
-    shard,
+    RETENTION_MS, SETTLE, TestResult, checked, claim_request, claimed_ids, complete_all, expire,
+    queued, shard,
 };
 
 const MINUTE_MS: u64 = 60_000;
@@ -69,10 +69,22 @@ fn a_partition_no_claim_prefers_any_more_is_forgotten() -> TestResult {
 #[test]
 fn a_number_given_back_and_used_again_keeps_the_index_right() -> TestResult {
     let mut shard = shard(RETENTION_MS)?;
-    let gone = burst(&mut shard, ("gone", 3), true)?;
+    let mut gone = Vec::new();
     for number in 0..3 {
-        let request = preferring(1, &format!("gone-p{number}"));
-        assert_eq!(claim(&mut shard, 10, &request), Vec::<Vec<u8>>::new());
+        let name = format!("gone-p{number}");
+        let partition = Partition::parse(name.as_bytes());
+        let id = format!("gone-{number}");
+        queued(&mut shard, &partition, &id, (1, None, 0))?;
+        let taken = shard.claim_packed(
+            2,
+            &preferring(1, &name),
+            (1, None),
+            None,
+            &mut RoundLog::default(),
+        );
+        assert_eq!(claimed_ids(&taken), [id.as_bytes()]);
+        complete_all(&mut shard, &taken, (3, &partition))?;
+        gone.push((partition, id.into_bytes()));
     }
     assert_eq!(shard.preferred_pairs(), 3);
     shard.cool();

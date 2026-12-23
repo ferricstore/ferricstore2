@@ -130,6 +130,9 @@ impl ShardState {
         }
         let now = request.now_ms.unwrap_or(wall);
         self.track_preferred(wall, request);
+        if let Some(prefer) = request.prefer.as_deref() {
+            return self.peek_preferring(now, request, prefer, limit, partitions);
+        }
         let mut available = 0_usize;
         let mut next: Option<u64> = None;
         let mut top = None;
@@ -153,7 +156,7 @@ impl ShardState {
             available: available.min(limit),
             wait_ms: next.map(|at| at.saturating_sub(now)),
             top,
-            ranking: self.ranking(now, request, limit, partitions),
+            ranking: None,
         }
     }
 
