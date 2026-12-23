@@ -7,6 +7,7 @@ use std::{
     error::Error,
     fs, io,
     net::TcpListener,
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -217,5 +218,35 @@ fn a_test_port_held_is_not_handed_out_again() -> TestResult {
         assert!(ports.insert(address.port()), "{address} twice");
         drop(TcpListener::bind(address)?);
     }
+    Ok(())
+}
+
+#[test]
+fn a_port_is_left_to_no_child_started_as_it_is_picked() -> TestResult {
+    // Children that live on past the picking, as the members of another
+    // test in this process do.
+    let starters: Vec<_> = (0..4)
+        .map(|_| {
+            thread::spawn(|| {
+                (0..100)
+                    .map(|_| Command::new("sleep").arg("60").spawn())
+                    .collect::<io::Result<Vec<_>>>()
+            })
+        })
+        .collect();
+    let mut ports = Vec::new();
+    while starters.iter().any(|starter| !starter.is_finished()) && ports.len() < 2_000 {
+        ports.push(loopback()?);
+    }
+    let mut children = Vec::new();
+    for starter in starters {
+        children.extend(starter.join().map_err(|_| "a starter panicked")??);
+    }
+    ports.retain(|port| TcpListener::bind(port).is_err());
+    for child in &mut children {
+        child.kill()?;
+        child.wait()?;
+    }
+    assert_eq!(ports, [], "ports a child kept");
     Ok(())
 }

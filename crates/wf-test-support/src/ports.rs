@@ -7,10 +7,15 @@
 //! Linux (from 32768) and macOS (from 49152) hand out by default, so
 //! neither takes them, and a lock file per port keeps two tests, in one
 //! process or in several, from holding the same one.
+//!
+//! Whether another program listens on a port is asked by connecting to it,
+//! never by listening on it for a moment: macOS makes a socket close-on-exec
+//! only in a second call after opening it, so a child another test starts in
+//! between inherits the listener and keeps the port as long as it lives.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,7 +79,7 @@ fn hold(directory: &Path, port: u16) -> io::Result<Option<File>> {
         Err(TryLockError::Error(error)) => return Err(error),
     }
     // No other test holds it; another program may still listen there.
-    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .ok()
-        .map(|_listener| lock))
+    let answer = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    let free = answer.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused);
+    Ok(free.then_some(lock))
 }
