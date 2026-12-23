@@ -188,6 +188,9 @@ pub struct ClaimedFlow {
     pub run_state: Vec<u8>,
     /// Its claim priority. No reply carries it.
     pub priority: u8,
+    /// Whether it was taken from a worker whose lease ended. No reply carries
+    /// it.
+    pub reclaimed: bool,
     /// The claimed Flow's record, when the claim asked for records.
     pub record: Option<Term>,
 }

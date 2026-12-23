@@ -36,6 +36,7 @@ fn one_claimed_flow() -> Vec<ClaimedFlow> {
         fence: 1,
         run_state: b"queued".to_vec(),
         priority: 0,
+        reclaimed: false,
         record: None,
     }]
 }

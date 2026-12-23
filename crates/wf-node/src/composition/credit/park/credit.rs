@@ -6,13 +6,13 @@ use std::time::Instant;
 
 use wf_application::commands::queue::{Cancellation, ClaimFlows};
 
-use crate::supervision::waiters::{Parked, Wake};
+use crate::supervision::waiters::{Parked, Wake, Woken};
 
 use super::super::super::router::Router;
 use super::super::waiters::{CreditGate, ParkIfQueued, ParkOutcome, backup_delay_for};
 use super::super::{Cache, ClaimReply, Governed};
-use super::ParkedGoverned;
 use super::state::{Blocking, has_holder_shards, is_cancelled};
+use super::{ParkedGoverned, leave};
 
 fn attach_companion_entry(
     router: &Arc<Router>,
@@ -63,23 +63,28 @@ fn attach_companion_entry(
     gate.attach_backup(tag, &router.waiters);
 }
 
+/// What a claim that now waits for a credit was `woken` for, when claims that
+/// need none of its limit may wait too: it leaves the Flow to them meanwhile.
+fn for_others(router: &Router, woken: Option<&Woken>) -> Option<Woken> {
+    woken.filter(|woken| router.waiters.mixed(woken)).cloned()
+}
+
 /// Attempts to append a fresh single-slot blocking claim directly behind
 /// existing waiters on `(scope, shard_id)` without barging ahead.
 pub(in super::super) fn try_park_if_queued(
     router: &Arc<Router>,
-    request: ClaimFlows,
-    governed: Governed,
+    (request, governed): (ClaimFlows, Governed),
     cache: &Cache,
-    blocking: Blocking,
+    (blocking, woken): (Blocking, Option<Woken>),
     reply: ClaimReply,
-) -> Option<(ClaimFlows, Governed, ClaimReply)> {
+) -> Option<(ClaimFlows, Governed, ClaimReply, Option<Woken>)> {
     if !has_holder_shards(router, &request) {
-        return Some((request, governed, reply));
+        return Some((request, governed, reply, woken));
     }
     let scope = governed.scope.clone();
     let shard_id = governed.shard_id;
     let cancellation = request.cancellation.clone();
-    let task = ParkedGoverned::new(
+    let mut task = ParkedGoverned::new(
         Arc::downgrade(router),
         Arc::clone(cache),
         request,
@@ -87,6 +92,8 @@ pub(in super::super) fn try_park_if_queued(
         blocking,
         reply,
     );
+    let others = for_others(router, woken.as_ref());
+    task.woken = woken;
     match router
         .running
         .credit_waiters
@@ -97,12 +104,13 @@ pub(in super::super) fn try_park_if_queued(
                 request,
                 governed: Some(governed),
                 reply,
+                woken,
                 ..
             } = *task
             else {
                 return None;
             };
-            Some((request, governed, reply))
+            Some((request, governed, reply, woken))
         }
         ParkIfQueued::Parked {
             id,
@@ -117,6 +125,7 @@ pub(in super::super) fn try_park_if_queued(
                 &gate,
                 cancellation,
             );
+            leave(router, others.as_ref());
             None
         }
     }
@@ -136,9 +145,10 @@ pub(super) fn park_exhausted(
         return task.reply.fail(error);
     }
     if is_cancelled(&task.request) {
-        return task.reply.empty();
+        return task.end_unseen(router);
     }
     let cancellation = task.request.cancellation.clone();
+    let others = for_others(router, task.woken.as_ref());
     let (id, gate, arm_timer) = match router.running.credit_waiters.park_with_id(
         &scope,
         shard_id,
@@ -161,4 +171,5 @@ pub(super) fn park_exhausted(
         &gate,
         cancellation,
     );
+    leave(router, others.as_ref());
 }

@@ -167,10 +167,14 @@ On 23 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
   shard, which only a program that embeds the node could ask for.
 - **The index** equals a rebuild after each step of the shard's differential
   test, which now prefers partitions at random.
-- **No Flow waits beside a claim that can take it**: 800 rounds of claims with
-  random scopes, priorities and preferences that park, and Flows that arrive
-  together. Without its preferences the test fails on `5af11d17`, the code
-  before a wake was passed on.
+- **No Flow waits beside a claim that can take it**: 2,400 rounds, on one shard
+  and on four, without a running limit, with one never reached and with one of
+  two. Claims with random scopes, priorities and preferences park, or claims
+  that differ only in what they prefer; Flows arrive together, due now or in a
+  moment; workers are lost with theirs, and one goes away as its work arrives.
+  Each claim answers once, so nothing that comes later covers up a lost wake.
+  9,600 more rounds with other seeds passed too. This found the gaps that
+  ADR-013 lists under 23 Dec, some of them older than this feature.
 - **What it costs.** Claims without the fields, 400,000 Flows by four clients,
   5 runs before and 15 after: 2.4 to 2.5 ms of the server's CPU per 1,000 Flows
   both times, and 289,000 to 314,000 Flows a second before against 284,000 to

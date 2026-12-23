@@ -76,6 +76,20 @@ fn outcome(id: &[u8], refused: &[u8], error: DomainError) -> ItemOutcome {
     }
 }
 
+/// A queued Flow just claimed.
+fn claimed(id: &str, partition: &str, token: &str) -> ClaimedFlow {
+    ClaimedFlow {
+        id: id.into(),
+        partition: partition.into(),
+        lease_token: token.into(),
+        fence: 1,
+        run_state: b"queued".to_vec(),
+        priority: 0,
+        reclaimed: false,
+        record: None,
+    }
+}
+
 impl QueueService for Scripted {
     fn create(&self, request: CreateFlows, reply: Reply<Vec<ItemOutcome>>) {
         if request
@@ -112,18 +126,11 @@ impl QueueService for Scripted {
             return reply(Err(ServiceError::Reroute));
         }
         if request.worker == b"multi" {
-            let jobs = (0..request.limit)
-                .map(|index| ClaimedFlow {
-                    id: format!("f{index}").into_bytes(),
-                    partition: b"__flow_auto__:7".to_vec(),
-                    lease_token: format!("multi:{index}:1").into_bytes(),
-                    fence: 1,
-                    run_state: b"queued".to_vec(),
-                    priority: 0,
-                    record: None,
-                })
-                .collect();
-            return reply(Ok(jobs));
+            let jobs = (0..request.limit).map(|index| {
+                let token = format!("multi:{index}:1");
+                claimed(&format!("f{index}"), "__flow_auto__:7", &token)
+            });
+            return reply(Ok(jobs.collect()));
         }
         if request.worker == b"governed" {
             let call = GOVERNED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -134,15 +141,7 @@ impl QueueService for Scripted {
                     b"Governance credits exhausted".to_vec(),
                     Vec::new(),
                 ))))),
-                _ => reply(Ok(vec![ClaimedFlow {
-                    id: b"g1".to_vec(),
-                    partition: b"p".to_vec(),
-                    lease_token: b"governed:1:1".to_vec(),
-                    fence: 1,
-                    run_state: b"queued".to_vec(),
-                    priority: 0,
-                    record: None,
-                }])),
+                _ => reply(Ok(vec![claimed("g1", "p", "governed:1:1")])),
             };
         }
         if request.worker == b"park" {
@@ -164,6 +163,7 @@ impl QueueService for Scripted {
                 fence: 1,
                 run_state: b"queued".to_vec(),
                 priority: 0,
+                reclaimed: false,
                 record: Some(Term::Map(vec![
                     (b"fencing_token".to_vec(), Term::Int(1)),
                     (b"id".to_vec(), Term::text("f1")),
@@ -179,6 +179,7 @@ impl QueueService for Scripted {
             lease_token: request.worker.iter().chain(b":1:1").copied().collect(),
             fence: 1,
             priority: 0,
+            reclaimed: false,
             run_state: if request.worker == b"prefers" {
                 preference(request.prefer.as_deref()).into_bytes()
             } else if request.worker == b"probe" {

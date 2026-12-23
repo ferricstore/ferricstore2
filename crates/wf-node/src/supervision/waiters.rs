@@ -15,11 +15,13 @@ mod board;
 mod coalesce;
 mod epochs;
 mod extract;
+mod mixed;
 mod model;
 mod preferring;
 mod queues;
 #[cfg(test)]
 mod tests;
+mod woken;
 
 use std::sync::Arc;
 #[cfg(test)]
@@ -38,6 +40,7 @@ pub(crate) use epochs::{BucketMask, hash_flow_type};
 pub(crate) use extract::arrivals_for;
 pub(crate) use extract::{arrival_buckets, arrivals_into};
 pub(crate) use model::{Arrival, ArrivalPartition, Message, Parked, Wake};
+pub(crate) use woken::Woken;
 
 /// Most claims parked at once; one more is refused.
 const MAX_PARKED: usize = 65_536;
@@ -166,14 +169,34 @@ impl Waiters {
     }
 
     /// Wakes the next waiter for one Flow of `arrival`, which the claim it
-    /// woke left (see [`Arrival::left_by`]).
+    /// woke left (see [`Self::left`]). A claim that parks later saw that
+    /// Flow itself.
     pub(crate) fn pass_on(&self, arrival: &Arrival) {
+        if !self.epochs.has_parked(&arrival.flow_type) {
+            return;
+        }
         let one = Arrival {
             count: 1,
             ..arrival.clone()
         };
         // Only a stopped node has no waiter thread.
         let _stopped = self.sender.send(Message::Arrived(vec![one]));
+    }
+
+    /// Whether a claim `woken` for an arrival leaves it to others when it ends
+    /// with the Flows `taken` ([`Woken::left_by`]).
+    pub(crate) fn left<'a>(
+        &self,
+        woken: &Woken,
+        taken: impl IntoIterator<Item = (&'a [u8], &'a [u8], u8)>,
+    ) -> bool {
+        woken.left_by(taken, || self.mixed(woken))
+    }
+
+    /// Whether claims that may take different Flows wait for the type of the
+    /// arrival a claim was `woken` for.
+    pub(crate) fn mixed(&self, woken: &Woken) -> bool {
+        self.epochs.mixed(&woken.arrival.flow_type, Instant::now())
     }
 
     #[cfg(test)]

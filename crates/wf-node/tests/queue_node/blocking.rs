@@ -276,6 +276,57 @@ fn a_blocking_claim_wakes_when_a_scheduled_flow_falls_due() -> TestResult {
     Ok(())
 }
 
+/// A claim asks one shard for its Flow first, and the others when that has
+/// none now; it hears from each when its next one falls due.
+#[test]
+fn a_waiting_claim_knows_when_each_shard_has_a_flow_due() -> TestResult {
+    let directory = directory("block-due-shards")?;
+    let node = open(&directory, 4)?;
+    let schedule = |id: String, partition: String, at: u64| -> TestResult {
+        let request = CreateFlows {
+            flow_type: b"jobs".to_vec(),
+            state: b"queued".to_vec(),
+            run_at_ms: Some(at),
+            priority: 0,
+            flows: vec![NewFlow {
+                partition: Some(partition.into_bytes()),
+                ..flow(&id)
+            }],
+        };
+        assert_eq!(call(|reply| node.create(request, reply))??, [Ok(())]);
+        Ok(())
+    };
+    for at in 0..8 {
+        schedule(
+            format!("later-{at}"),
+            format!("p{at}"),
+            wall_ms()? + 3_600_000,
+        )?;
+    }
+    let waiting = || ClaimFlows {
+        any_partition: true,
+        ..blocking(1, 1_500)
+    };
+    let mut taken = Vec::new();
+    for at in 0..8 {
+        schedule(format!("soon-{at}"), format!("p{at}"), wall_ms()? + 50)?;
+        let jobs = if at % 2 == 0 {
+            start(&node, waiting()).recv_timeout(PATIENCE)?.0?
+        } else {
+            call(|reply| node.claim_due_packed(waiting(), reply))??.into_unpacked()
+        };
+        taken.extend(
+            jobs.into_iter()
+                .map(|job| String::from_utf8_lossy(&job.id).into_owned()),
+        );
+    }
+    let soon: Vec<String> = (0..8).map(|at| format!("soon-{at}")).collect();
+    assert_eq!(taken, soon);
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
 #[test]
 fn a_blocking_reclaim_wakes_when_a_lease_expires() -> TestResult {
     let directory = directory("block-lease")?;

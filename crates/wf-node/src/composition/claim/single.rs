@@ -9,7 +9,7 @@ use crate::supervision::shard::state::credit::CreditPool;
 
 use super::super::admission::Class;
 use super::super::router::Router;
-use super::round::{Exhausted, blocking_from_ms};
+use super::round::{ShardSet, blocking_from_ms};
 use super::{Blocking, ClaimRun, peek};
 
 pub(super) fn start_single_shard(
@@ -63,8 +63,7 @@ pub(super) fn start_single_shard(
         let Some(router) = weak_router.upgrade() else {
             return reply(Err(ServiceError::Unavailable));
         };
-        let mut exhausted = Exhausted::default();
-        exhausted.reset(router.shards.len());
+        let mut exhausted = ShardSet::none_of(router.shards.len());
         exhausted.mark(shard);
         let (claimed, failure) = match result {
             Ok(flows) => (flows, None),
@@ -82,8 +81,8 @@ pub(super) fn start_single_shard(
             epoch,
             rounds: 1,
             exhausted,
-            timed: false,
-            wait_ms: None,
+            timed: ShardSet::none_of(router.shards.len()),
+            due: None,
             credits: cb_credits,
             woken: None,
         });

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 
-use crate::supervision::waiters::{Arrival, Parked, Wake};
+use crate::supervision::waiters::{Parked, Wake, Woken};
 
 use super::super::router::Router;
 use super::claim_run::{self, RetryState};
@@ -33,7 +33,7 @@ pub(super) struct ParkedGoverned {
     pub(super) free_guard: Option<FreeProbeGuard>,
     pub(super) probe_guard: Option<HeadProbeGuard>,
     /// The arrival that woke it last.
-    pub(super) woken: Option<Arc<Arrival>>,
+    pub(super) woken: Option<Woken>,
     pub(super) reply: ClaimReply,
 }
 
@@ -60,6 +60,13 @@ impl ParkedGoverned {
         }
     }
 
+    /// Ends the claim without another look: what it was woken for goes to the
+    /// next waiter.
+    pub(super) fn end_unseen(self, router: &Router) {
+        leave(router, self.woken.as_ref());
+        self.reply.empty();
+    }
+
     fn clear_credit_probes(&mut self) {
         self.orig_id = None;
         self.free_guard = None;
@@ -75,7 +82,7 @@ impl ParkedGoverned {
     pub(super) fn resume_after_empty_park(mut self, wake: Wake) {
         self.woken = match wake {
             Wake::Retry => None,
-            Wake::Arrived(arrival) => Some(arrival),
+            Wake::Arrived(woken) => Some(woken),
             over => return self.resume_with(&over, false),
         };
         let Some(router) = self.router.upgrade() else {
@@ -85,9 +92,10 @@ impl ParkedGoverned {
             return self.reply.fail(error);
         }
         if self.blocking.is_expired(Instant::now()) || is_cancelled(&self.request) {
-            return self.reply.empty();
+            return self.end_unseen(&router);
         }
         if self.governed.is_none() && !running::is_governed(&router.running, &self.request) {
+            leave(&router, self.woken.as_ref());
             let mut request = self.request;
             request.block_ms = remaining_block_ms(self.blocking);
             return self.reply.claim_ungoverned(&router, request);
@@ -138,6 +146,7 @@ impl ParkedGoverned {
                     return reply.fail(error);
                 }
                 if blocking.is_expired(Instant::now()) || is_cancelled(&request) {
+                    leave(&router, woken.as_ref());
                     return reply.empty();
                 }
                 let resolved = match governed {
@@ -164,14 +173,28 @@ impl ParkedGoverned {
                 } else {
                     drop(free_guard);
                     drop(probe_guard);
+                    leave(&router, woken.as_ref());
                     request.block_ms = remaining_block_ms(blocking);
                     reply.claim_ungoverned(&router, request);
                 }
             }
-            Wake::Expired | Wake::Cancelled => reply.empty(),
+            Wake::Expired | Wake::Cancelled => {
+                if let Some(router) = router.upgrade() {
+                    leave(&router, woken.as_ref());
+                }
+                reply.empty();
+            }
             Wake::Stopped => reply.fail(ServiceError::Unavailable),
             Wake::Full => reply.fail(ServiceError::TooManyWaiting),
         }
+    }
+}
+
+/// Wakes the next waiter for the Flow a claim was `woken` for, if any, and did
+/// not look for (ADR-013).
+pub(super) fn leave(router: &Router, woken: Option<&Woken>) {
+    if let Some(woken) = woken {
+        router.waiters.pass_on(&woken.arrival);
     }
 }
 
@@ -189,17 +212,18 @@ pub(super) fn park_empty(
     }
     let now = Instant::now();
     if task.blocking.is_expired(now) || is_cancelled(&task.request) {
-        return task.reply.empty();
+        return task.end_unseen(router);
     }
     let deadline = task.blocking.deadline();
     let due = wait_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
     let partitions = parse_partitions(&task.request).map(Arc::<[Partition]>::from);
     let request_ref = task.request.clone();
+    let woken = task.woken.take();
     let parked = Parked::for_claim(
         &request_ref,
         partitions,
         arrival_epoch,
-        (deadline, due),
+        (deadline, due, woken),
         Box::new(move |wake| task.resume_after_empty_park(wake)),
     );
     router.waiters.park(parked);

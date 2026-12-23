@@ -110,9 +110,17 @@ fn packed_complete_flows_round_trips_and_extracts_acl_keys() {
 #[test]
 fn packed_claimed_flows_push_append_and_round_trip() {
     let mut first = PackedClaimedFlows::new();
-    assert!(first.push(b"f1", b"p1", b"t1", 1, (b"queued", 0)).is_some());
+    assert!(
+        first
+            .push(b"f1", b"p1", b"t1", 1, (b"queued", 0, false))
+            .is_some()
+    );
     let mut second = PackedClaimedFlows::with_capacity(1, 32);
-    assert!(second.push(b"f2", b"p2", b"t2", 2, (b"retry", 2)).is_some());
+    assert!(
+        second
+            .push(b"f2", b"p2", b"t2", 2, (b"retry", 2, true))
+            .is_some()
+    );
     assert!(first.append(&second).is_some());
     assert_eq!(first.len(), 2);
     let unpacked = first.into_unpacked();
@@ -126,6 +134,7 @@ fn packed_claimed_flows_push_append_and_round_trip() {
                 fence: 1,
                 run_state: b"queued".to_vec(),
                 priority: 0,
+                reclaimed: false,
                 record: None,
             },
             ClaimedFlow {
@@ -135,6 +144,7 @@ fn packed_claimed_flows_push_append_and_round_trip() {
                 fence: 2,
                 run_state: b"retry".to_vec(),
                 priority: 2,
+                reclaimed: true,
                 record: None,
             },
         ]

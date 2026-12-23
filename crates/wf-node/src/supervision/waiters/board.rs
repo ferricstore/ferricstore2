@@ -17,7 +17,7 @@ use wf_application::commands::queue::Cancellation;
 use super::epochs::EpochTable;
 use super::model::PartitionScope;
 use super::queues::{Entry, QueueSlot, Slab, TypeQueues};
-use super::{MAX_PARKED, Parked, Wake};
+use super::{Arrival, MAX_PARKED, Parked, Wake};
 
 /// Max waiters inspected while propagating a departing waiter's `due` timer.
 const DUE_PROPAGATE_SCAN: usize = 64;
@@ -67,9 +67,14 @@ impl Board {
         self.timers.first().map(|&(at, _)| at)
     }
 
-    pub(super) fn park_into(&mut self, parked: Parked, now: Instant, wakes: &mut Vec<PendingWake>) {
+    pub(super) fn park_into(
+        &mut self,
+        mut parked: Parked,
+        now: Instant,
+        wakes: &mut Vec<PendingWake>,
+    ) {
         if parked.is_cancelled() {
-            self.propagate_due_from(&parked, now);
+            self.hand_on(&mut parked);
             wakes.push((parked.resume, Wake::Cancelled));
             return;
         }
@@ -89,10 +94,14 @@ impl Board {
             return;
         }
         let bucket = EpochTable::bucket_index(&parked.flow_type);
-        let current = self.epochs.park_enter(bucket);
-        let wake = if current != parked.epoch {
-            Some(Wake::Retry)
-        } else if self.live >= MAX_PARKED {
+        let current = self.epochs.park_enter(bucket, parked.takes, now);
+        if current != parked.epoch {
+            self.epochs.park_leave(bucket, parked.takes, now);
+            let wake = parked.look_again();
+            wakes.push((parked.resume, wake));
+            return;
+        }
+        let wake = if self.live >= MAX_PARKED {
             Some(Wake::Full)
         } else if parked.deadline.is_some_and(|deadline| deadline <= now) {
             Some(Wake::Expired)
@@ -100,8 +109,8 @@ impl Board {
             None
         };
         if let Some(wake) = wake {
-            self.epochs.park_leave(bucket);
-            self.propagate_due_from(&parked, now);
+            self.epochs.park_leave(bucket, parked.takes, now);
+            self.hand_on(&mut parked);
             wakes.push((parked.resume, wake));
             return;
         }
@@ -165,13 +174,13 @@ impl Board {
         (slot, old_tail)
     }
 
-    fn unlink(&mut self, id: usize) -> Option<Entry> {
+    fn unlink(&mut self, id: usize, now: Instant) -> Option<Entry> {
         let entry = self.slab.take(id)?;
         self.live = self.live.saturating_sub(1);
         #[cfg(test)]
         self.live_gauge.store(self.live, Ordering::Relaxed);
         if let Some(bucket) = entry.bucket {
-            self.epochs.park_leave(bucket);
+            self.epochs.park_leave(bucket, entry.parked.takes, now);
         }
         if entry.parked.tag != 0 {
             self.by_tag.remove(&entry.parked.tag);
@@ -215,10 +224,10 @@ impl Board {
     }
 
     fn resume_into(&mut self, id: usize, wake: Wake, now: Instant, wakes: &mut Vec<PendingWake>) {
-        let Some(entry) = self.unlink(id) else {
+        let Some(mut entry) = self.unlink(id, now) else {
             return;
         };
-        self.propagate_due_from(&entry.parked, now);
+        self.hand_on(&mut entry.parked);
         wakes.push((entry.parked.resume, wake));
     }
 
@@ -228,8 +237,8 @@ impl Board {
         let Some(id) = self.by_tag.remove(&tag) else {
             return;
         };
-        if let Some(removed) = self.unlink(id) {
-            self.propagate_due_from(&removed.parked, now);
+        if let Some(mut removed) = self.unlink(id, now) {
+            self.hand_on(&mut removed.parked);
         }
     }
 
@@ -251,32 +260,66 @@ impl Board {
         }
     }
 
-    /// Passes an unexpired `due` timer from any departing waiter to the first
-    /// compatible waiter remaining in the same `flow_type` so future-scheduled
-    /// Flows and expiring leases never lose wakeups.
-    fn propagate_due_from(&mut self, departing: &Parked, now: Instant) {
-        if matches!(departing.scope, PartitionScope::TimerOnly) {
+    /// Hands on when the Flow that a waiter which leaves knows of falls due,
+    /// with the arrival that told of it, so that scheduled Flows and expiring
+    /// leases never lose wakeups. A waiter keeps the soonest it is told; what
+    /// that displaces goes to the next.
+    fn hand_on(&mut self, leaving: &mut Parked) {
+        if matches!(leaving.scope, PartitionScope::TimerOnly) {
             return;
         }
-        let Some(at) = departing.due.filter(|&due| due > now) else {
-            return;
-        };
-        let Some(id) = self.find_due_target(departing, at) else {
-            return;
-        };
-        let Some(entry) = self.slab.get_mut(id) else {
-            return;
-        };
-        if entry.parked.due.is_some_and(|existing| existing <= at) {
-            return;
+        let mut told = leaving.due.map(|at| (at, leaving.woken.take()));
+        while let Some((at, woken)) = told.take() {
+            let target = match &woken {
+                Some(woken) => self.find_untold(&woken.arrival, at),
+                None => self.find_due_target(leaving, at),
+            };
+            let Some(id) = target else {
+                return;
+            };
+            let Some(entry) = self.slab.get_mut(id) else {
+                return;
+            };
+            if entry.parked.due.is_some_and(|existing| existing <= at) {
+                return;
+            }
+            if let Some(old_timer) = entry.parked.timer() {
+                self.timers.remove(&(old_timer, id));
+            }
+            let later = entry.parked.due.replace(at);
+            let displaced = std::mem::replace(&mut entry.parked.woken, woken);
+            if let Some(new_timer) = entry.parked.timer() {
+                self.timers.insert((new_timer, id));
+            }
+            told = later.zip(displaced).map(|(at, woken)| (at, Some(woken)));
         }
-        if let Some(old_timer) = entry.parked.timer() {
-            self.timers.remove(&(old_timer, id));
+    }
+
+    /// The longest parked waiter that may take a Flow of `arrival` and would
+    /// not look by `at`. Those that would may take another Flow then and leave,
+    /// but not more than a few in one go.
+    fn find_untold(&self, arrival: &Arrival, at: Instant) -> Option<usize> {
+        let queues = self.by_type.get(&arrival.flow_type)?;
+        let (mut broad, mut specific) = queues.heads_for(&arrival.partition);
+        let mut budget = DUE_PROPAGATE_SCAN;
+        while budget > 0
+            && let Some((from_broad, id)) = self.slab.pick_next_head(broad, specific)
+        {
+            let entry = self.slab.get(id)?;
+            if from_broad {
+                broad = entry.next;
+            } else {
+                specific = entry.next;
+            }
+            if !entry.parked.may_take(arrival) {
+                continue;
+            }
+            if entry.parked.due.is_none_or(|due| due > at) {
+                return Some(id);
+            }
+            budget = budget.saturating_sub(1);
         }
-        entry.parked.due = Some(at);
-        if let Some(new_timer) = entry.parked.timer() {
-            self.timers.insert((new_timer, id));
-        }
+        None
     }
 
     fn find_due_target(&self, departing: &Parked, at: Instant) -> Option<usize> {
@@ -299,9 +342,10 @@ impl Board {
         self.live_gauge.store(self.live, Ordering::Relaxed);
         self.cancellable = 0;
         self.custom_clock = 0;
+        let now = Instant::now();
         for entry in self.slab.slots.drain(..).flatten() {
             if let Some(bucket) = entry.bucket {
-                self.epochs.park_leave(bucket);
+                self.epochs.park_leave(bucket, entry.parked.takes, now);
             }
             (entry.parked.resume)(Wake::Stopped);
         }

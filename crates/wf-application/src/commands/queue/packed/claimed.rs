@@ -18,6 +18,9 @@ pub struct PackedClaimedItem {
     pub run_state: ByteSpan,
     /// Its claim priority. No reply carries it.
     pub priority: u8,
+    /// Whether it was taken from a worker whose lease ended. No reply carries
+    /// it.
+    pub reclaimed: bool,
 }
 
 /// Claimed Flows packed into a single contiguous byte buffer so replying drops
@@ -78,7 +81,7 @@ impl PackedClaimedFlows {
         partition: &[u8],
         lease_token: &[u8],
         fence: u64,
-        (run_state, priority): (&[u8], u8),
+        (run_state, priority, reclaimed): (&[u8], u8, bool),
     ) -> Option<()> {
         let saved = self.data.len();
         let added = (|| {
@@ -93,6 +96,7 @@ impl PackedClaimedFlows {
                 fence,
                 run_state,
                 priority,
+                reclaimed,
             })
         })();
         if let Some(item) = added {
@@ -123,6 +127,7 @@ impl PackedClaimedFlows {
                 fence: item.fence,
                 run_state: item.run_state.shifted(base)?,
                 priority: item.priority,
+                reclaimed: item.reclaimed,
             });
         }
         Some(())
@@ -168,7 +173,7 @@ impl PackedClaimedFlows {
                 &flow.partition,
                 &flow.lease_token,
                 flow.fence,
-                (&flow.run_state, flow.priority),
+                (&flow.run_state, flow.priority, flow.reclaimed),
             );
         }
         packed
@@ -186,6 +191,7 @@ impl PackedClaimedFlows {
                 fence: item.fence,
                 run_state: self.item_run_state(item).to_vec(),
                 priority: item.priority,
+                reclaimed: item.reclaimed,
                 record: None,
             })
             .collect()

@@ -1,4 +1,4 @@
-//! Shared multi-shard gather state and zero-alloc exhausted-shard bitset for
+//! Shared multi-shard gather state and a zero-alloc set of shards for
 //! claim rounds.
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, PackedClaimedFlows, ServiceError};
 
 use crate::supervision::shard::state::Peeked;
-use crate::supervision::waiters::Arrival;
+use crate::supervision::waiters::Woken;
 
 use super::super::router::{Router, peek_shares};
 use super::{Blocking, prefer};
@@ -23,20 +23,20 @@ pub(crate) fn blocking_from_ms(block_ms: Option<u64>) -> Blocking {
     }
 }
 
-/// Shards known to have nothing more for this claim attempt: zero heap
-/// allocations for nodes with `<= 64` shards, with `Vec<bool>` overflow above.
+/// Some of a node's shards: zero heap allocations for nodes with `<= 64`
+/// shards, with `Vec<bool>` overflow above.
 #[derive(Default)]
-pub(super) struct Exhausted {
+pub(super) struct ShardSet {
     low: u64,
     high: Vec<bool>,
 }
 
-impl Exhausted {
-    pub(super) fn reset(&mut self, shards: usize) {
-        self.low = 0;
-        self.high.clear();
-        if shards > 64 {
-            self.high.resize(shards.saturating_sub(64), false);
+impl ShardSet {
+    /// None of `shards` shards.
+    pub(super) fn none_of(shards: usize) -> Self {
+        Self {
+            low: 0,
+            high: vec![false; shards.saturating_sub(64)],
         }
     }
 
@@ -48,7 +48,7 @@ impl Exhausted {
         }
     }
 
-    pub(super) fn is_exhausted(&self, index: usize) -> bool {
+    pub(super) fn has(&self, index: usize) -> bool {
         if let Some(bit) = 1_u64.checked_shl(u32::try_from(index).unwrap_or(u32::MAX)) {
             (self.low & bit) != 0
         } else {
@@ -58,6 +58,22 @@ impl Exhausted {
                 .unwrap_or(true)
         }
     }
+}
+
+/// Which of the shards that hold Flows of its type a claim asks what it could
+/// take now: those not `exhausted`. One that `waits` when it finds nothing
+/// also asks each that has not told (`timed`) when its next Flow falls due.
+pub(super) fn to_ask(
+    holders: Vec<(usize, u64)>,
+    (exhausted, timed): (&ShardSet, &ShardSet),
+    waits: bool,
+) -> Vec<usize> {
+    let asked = |index: &usize| !exhausted.has(*index) || (waits && !timed.has(*index));
+    holders
+        .into_iter()
+        .map(|(index, _)| index)
+        .filter(asked)
+        .collect()
 }
 
 /// A shard index, the share it was asked for, and its answer.
@@ -112,12 +128,17 @@ pub(super) fn answer<T>(
     }
 }
 
-/// The partition, state and priority of each claimed Flow.
+/// The partition, state and priority of each claimed Flow, for
+/// [`Woken::left_by`]. One taken over from another worker was `running`.
 pub(crate) fn named(claimed: &[ClaimedFlow]) -> impl Iterator<Item = (&[u8], &[u8], u8)> {
     claimed.iter().map(|flow| {
         (
             flow.partition.as_slice(),
-            flow.run_state.as_slice(),
+            if flow.reclaimed {
+                b"running"
+            } else {
+                flow.run_state.as_slice()
+            },
             flow.priority,
         )
     })
@@ -130,24 +151,31 @@ pub(crate) fn packed_named(
     claimed.items.iter().map(|item| {
         (
             claimed.item_partition(item),
-            claimed.item_run_state(item),
+            if item.reclaimed {
+                b"running"
+            } else {
+                claimed.item_run_state(item)
+            },
             item.priority,
         )
     })
 }
 
-/// Wakes the next waiter for the arrival that `woke` a claim, when the claim
-/// took only other Flows (ADR-013).
-pub(crate) fn pass_on<'a>(
+/// Wakes the next waiter for the arrival a claim that ends was `woken` for, when
+/// it leaves that Flow to others (ADR-013). One that `failed` with nothing
+/// does not: what refused it would refuse them all, and its worker comes back.
+pub(super) fn pass_on<'a>(
     router: &Weak<Router>,
-    woke: Option<&Arrival>,
+    woken: Option<&Woken>,
+    failed: bool,
     taken: impl Iterator<Item = (&'a [u8], &'a [u8], u8)>,
 ) {
-    if let Some(arrival) = woke
-        && arrival.left_by(taken)
+    if let Some(woken) = woken
+        && !failed
         && let Some(router) = router.upgrade()
+        && router.waiters.left(woken, taken)
     {
-        router.waiters.pass_on(arrival);
+        router.waiters.pass_on(&woken.arrival);
     }
 }
 
@@ -184,6 +212,21 @@ fn top_counts(parts: &[(usize, usize, Peeked)]) -> Option<Vec<(usize, u64)>> {
             })
             .collect(),
     )
+}
+
+/// The sooner of `due` and when the next Flow of the shards that peeked falls
+/// due. A later look asks only the shards that may have Flows now.
+pub(super) fn soonest(
+    due: Option<Instant>,
+    parts: &[(usize, usize, Peeked)],
+    now: Instant,
+) -> Option<Instant> {
+    let next = parts
+        .iter()
+        .filter_map(|(_, _, peeked)| peeked.wait_ms)
+        .min();
+    let next = next.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+    due.into_iter().chain(next).min()
 }
 
 /// What the shards that peeked can claim now, by which the rest of the claim

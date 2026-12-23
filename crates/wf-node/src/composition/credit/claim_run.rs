@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use wf_application::commands::queue::{ClaimFlows, ServiceError};
 
-use crate::supervision::waiters::Arrival;
+use crate::supervision::waiters::Woken;
 
 use super::super::router::Router;
 use super::cache::{self, Acquire};
@@ -39,7 +39,7 @@ pub(super) struct RetryState {
     pub(super) orig_id: Option<u64>,
     pub(super) free_guard: Option<FreeProbeGuard>,
     pub(super) probe_guard: Option<HeadProbeGuard>,
-    pub(super) woken: Option<Arc<Arrival>>,
+    pub(super) woken: Option<Woken>,
 }
 
 pub(super) struct GovernedRun {
@@ -58,7 +58,7 @@ pub(super) struct GovernedRun {
     probe_guard: Option<HeadProbeGuard>,
     lease_retries: u8,
     pub(super) chunk_leases: u8,
-    woken: Option<Arc<Arrival>>,
+    woken: Option<Woken>,
     reply: ClaimReply,
 }
 
@@ -152,6 +152,7 @@ pub(super) fn start_with(
     if blocking.is_expired(Instant::now()) || park::is_cancelled(&request) {
         drop(free_guard);
         drop(probe_guard);
+        park::leave(router, woken.as_ref());
         return reply.empty();
     }
     let now = request.now_ms.unwrap_or(wall);
@@ -185,8 +186,9 @@ pub(super) fn start_with(
         && !credit_retried
         && orig_id.is_none()
         && has_waiters;
-    let (request, governed, reply) = if can_queue_directly {
-        match park::try_park_if_queued(router, request, governed, cache, blocking, reply) {
+    let (request, governed, reply, woken) = if can_queue_directly {
+        match park::try_park_if_queued(router, (request, governed), cache, (blocking, woken), reply)
+        {
             None => {
                 drop(free_guard);
                 drop(probe_guard);
@@ -195,7 +197,7 @@ pub(super) fn start_with(
             Some(returned) => returned,
         }
     } else {
-        (request, governed, reply)
+        (request, governed, reply, woken)
     };
     let skip_chunk = governed.strict || credit_retried || orig_id.is_some() || has_waiters;
     let run = Box::new(GovernedRun {

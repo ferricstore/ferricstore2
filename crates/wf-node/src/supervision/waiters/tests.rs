@@ -20,8 +20,10 @@ use super::{
 };
 
 mod due;
+mod handed;
 mod preferring;
 mod scale;
+mod woken;
 
 type Log = Arc<Mutex<Vec<(usize, Wake)>>>;
 
@@ -52,6 +54,8 @@ fn parked_entry(
         epoch,
         deadline: None,
         due: None,
+        woken: None,
+        takes: 1,
         tag: 0,
         cancellation: None,
         resume: Box::new(move |wake| {
@@ -244,6 +248,8 @@ fn cross_queue_epoch_isolation_avoids_spurious_retries_and_allocations() -> Resu
         epoch: idle_epoch,
         deadline: None,
         due: None,
+        woken: None,
+        takes: 1,
         tag: 0,
         cancellation: None,
         resume: Box::new(move |wake| {
@@ -304,28 +310,6 @@ fn ten_thousand_waiters_cancel_and_wake_in_linear_time() -> Result<(), String> {
     assert!(woken.iter().all(|(_, wake)| *wake == Wake::Retry));
     assert!(started.elapsed() < Duration::from_secs(2));
     Ok(())
-}
-
-#[test]
-fn a_wake_is_passed_on_when_only_other_flows_were_taken() {
-    let named = arrival(b"jobs", ArrivalPartition::Named(b"a".to_vec()), 3);
-    let own: (&[u8], &[u8], u8) = (b"a", b"queued", 0);
-    let others: [(&[u8], &[u8], u8); 4] = [
-        (b"b", b"queued", 0),
-        (b"a", b"ready", 0),
-        (b"a", b"queued", 2),
-        (b"__flow_auto__:7", b"queued", 0),
-    ];
-    assert!(
-        !named.left_by([]),
-        "a claim that found nothing found it gone"
-    );
-    assert!(!named.left_by([own]));
-    assert!(named.left_by(others));
-    assert!(!named.left_by(others.into_iter().chain([own])));
-    let auto = arrival(b"jobs", ArrivalPartition::Auto, 1);
-    assert!(!auto.left_by([(b"__flow_auto__:7".as_slice(), b"queued".as_slice(), 0)]));
-    assert!(auto.left_by([own]));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::time::Instant;
 use wf_application::commands::queue::Cancellation;
 
 use super::super::model::{ArrivalPartition, WaiterAction};
-use super::super::{Arrival, Wake};
+use super::super::{Arrival, Wake, Woken};
 use super::{Board, PendingWake};
 
 impl Board {
@@ -110,14 +110,16 @@ impl Board {
             WaiterAction::Skip => return,
             WaiterAction::Cancel => Wake::Cancelled,
             WaiterAction::Expire => Wake::Expired,
-            WaiterAction::WakeGuaranteed | WaiterAction::WakeConservative => {
-                Wake::Arrived(Arc::clone(arrival))
-            }
+            WaiterAction::WakeGuaranteed => Wake::Arrived(Woken {
+                arrival: Arc::clone(arrival),
+            }),
+            // Woken beside the waiter whose Flow it is, not in its place.
+            WaiterAction::WakeConservative => Wake::Retry,
         };
-        let Some(removed) = self.unlink(id) else {
+        let Some(mut removed) = self.unlink(id, now) else {
             return;
         };
-        self.propagate_due_from(&removed.parked, now);
+        self.hand_on(&mut removed.parked);
         if action == WaiterAction::WakeGuaranteed {
             *remaining = remaining.saturating_sub(1);
         }
@@ -139,15 +141,19 @@ impl Board {
                 break;
             }
             self.timers.remove(&(at, id));
-            let Some(entry) = self.unlink(id) else {
+            let Some(mut entry) = self.unlink(id, now) else {
                 continue;
             };
             let expired = entry
                 .parked
                 .deadline
                 .is_some_and(|deadline| deadline <= now);
-            self.propagate_due_from(&entry.parked, now);
-            let wake = if expired { Wake::Expired } else { Wake::Retry };
+            let wake = if expired {
+                self.hand_on(&mut entry.parked);
+                Wake::Expired
+            } else {
+                entry.parked.look_again()
+            };
             wakes.push((entry.parked.resume, wake));
         }
     }

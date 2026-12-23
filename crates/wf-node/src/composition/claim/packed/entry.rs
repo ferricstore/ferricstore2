@@ -14,7 +14,7 @@ use crate::supervision::shard::state::credit::CreditPool;
 
 use super::super::super::admission::Class;
 use super::super::super::router::{Router, WakeMask};
-use super::super::round::{Exhausted, blocking_from_ms};
+use super::super::round::{ShardSet, blocking_from_ms};
 use super::super::{Blocking, phased};
 use super::{PackedRun, attempt, claim_round, peek, send_to};
 
@@ -98,8 +98,7 @@ fn continue_packed_short_with(
     result: Result<PackedClaimedFlows, ServiceError>,
     reply: Reply<PackedClaimedFlows>,
 ) {
-    let mut exhausted = Exhausted::default();
-    exhausted.reset(router.shards.len());
+    let mut exhausted = ShardSet::none_of(router.shards.len());
     exhausted.mark(first_shard);
     let (claimed, failure) = match result {
         Ok(flows) => (flows, None),
@@ -118,8 +117,8 @@ fn continue_packed_short_with(
         epoch,
         rounds: 1,
         exhausted,
-        timed: false,
-        wait_ms: None,
+        timed: ShardSet::none_of(router.shards.len()),
+        due: None,
         woken: None,
     });
     peek(router, run, None);
@@ -260,8 +259,7 @@ fn start_packed_inner(
     } else {
         router.waiters.epoch_for(&request.flow_type)
     };
-    let mut exhausted = Exhausted::default();
-    exhausted.reset(router.shards.len());
+    let exhausted = ShardSet::none_of(router.shards.len());
     let run = Box::new(PackedRun {
         router: Arc::downgrade(router),
         request: Arc::new(request),
@@ -275,8 +273,8 @@ fn start_packed_inner(
         epoch,
         rounds: 0,
         exhausted,
-        timed: false,
-        wait_ms: None,
+        timed: ShardSet::none_of(router.shards.len()),
+        due: None,
         woken: None,
     });
     if let Some(shares) = shares {

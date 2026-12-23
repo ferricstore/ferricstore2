@@ -12,14 +12,14 @@
 //! found nothing parks in the waiter thread and starts a new attempt when woken.
 
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition, Reply, ServiceError};
 
 use crate::supervision::shard::Request;
 use crate::supervision::shard::state::Peeked;
 use crate::supervision::shard::state::credit::CreditPool;
-use crate::supervision::waiters::{Arrival, Parked, Wake};
+use crate::supervision::waiters::{Parked, Wake, Woken};
 
 use super::admission::Class;
 use super::router::{Router, WakeMask, first_round_shares};
@@ -40,8 +40,10 @@ pub(crate) use packed::{
     ClaimPlan, continue_packed_short, start_packed, start_packed_routed, start_packed_with_credits,
 };
 use prefer::start_windows;
-use round::{Exhausted, Gather, answer, arrive, claimable, gather, next_shares};
-pub(crate) use round::{blocking_from_ms, named, packed_named, pass_on};
+use round::{
+    Gather, ShardSet, answer, arrive, claimable, gather, next_shares, pass_on, soonest, to_ask,
+};
+pub(crate) use round::{blocking_from_ms, named, packed_named};
 
 pub(crate) fn phased_applies(router: &Router, request: &ClaimFlows) -> bool {
     phased::applies(router, request)
@@ -70,14 +72,15 @@ struct ClaimRun {
     epoch: u64,
     rounds: u8,
     /// Shards known to have nothing more for this attempt.
-    exhausted: Exhausted,
-    /// Whether shards reported their next due times in this attempt.
-    timed: bool,
-    wait_ms: Option<u64>,
+    exhausted: ShardSet,
+    /// Shards that told when their next Flow falls due in this attempt.
+    timed: ShardSet,
+    /// When the next Flow the shards told of in this attempt falls due.
+    due: Option<Instant>,
     /// A governed claim's credits (ADR-014 step 15).
     credits: Option<Arc<CreditPool>>,
     /// The arrival that woke it last.
-    woken: Option<Arc<Arrival>>,
+    woken: Option<Woken>,
 }
 
 /// Starts a claim, stamping each Flow taken with one of `credits` when
@@ -120,9 +123,9 @@ pub(crate) fn start(
         unknown: false,
         epoch: 0,
         rounds: 0,
-        exhausted: Exhausted::default(),
-        timed: false,
-        wait_ms: None,
+        exhausted: ShardSet::default(),
+        timed: ShardSet::default(),
+        due: None,
         credits,
         woken: None,
     });
@@ -134,9 +137,9 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
         run.epoch = router.waiters.epoch_for(&run.request.flow_type);
     }
     run.rounds = 0;
-    run.timed = false;
-    run.wait_ms = None;
-    run.exhausted.reset(router.shards.len());
+    run.due = None;
+    run.exhausted = ShardSet::none_of(router.shards.len());
+    run.timed = ShardSet::none_of(router.shards.len());
     start_windows(&mut run.request, None);
     let holders =
         initial.unwrap_or_else(|| router.holders(&run.request, run.partitions.as_deref()));
@@ -250,23 +253,13 @@ fn claimed(
     after_claim_round(run);
 }
 
-/// Asks the shards that may still have Flows what they could claim now. A
-/// blocking claim with nothing yet asks every holder once, for due times.
+/// Asks shards what they could claim now, by [`to_ask`].
 fn peek(router: &Router, run: Box<ClaimRun>) {
-    let holders: Vec<usize> = router
-        .holders(&run.request, run.partitions.as_deref())
-        .into_iter()
-        .map(|(index, _)| index)
-        .collect();
-    let mut candidates: Vec<usize> = holders
-        .iter()
-        .copied()
-        .filter(|index| !run.exhausted.is_exhausted(*index))
-        .collect();
-    if candidates.is_empty() && run.blocking != Blocking::No && run.claimed.is_empty() && !run.timed
-    {
-        candidates = holders;
-    }
+    let candidates = to_ask(
+        router.holders(&run.request, run.partitions.as_deref()),
+        (&run.exhausted, &run.timed),
+        run.blocking != Blocking::No && run.claimed.is_empty(),
+    );
     if candidates.is_empty() {
         return settle(router, run);
     }
@@ -312,12 +305,9 @@ fn peek(router: &Router, run: Box<ClaimRun>) {
 }
 
 fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
-    run.timed = true;
-    run.wait_ms = parts
-        .iter()
-        .filter_map(|(_, _, peeked)| peeked.wait_ms)
-        .min();
+    run.due = soonest(run.due, parts, Instant::now());
     for (index, _, peeked) in parts {
+        run.timed.mark(*index);
         if peeked.available == 0 {
             run.exhausted.mark(*index);
         }
@@ -331,7 +321,7 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
     }
     if run.rounds >= MAX_ROUNDS {
         // Flows are claimable but other claims keep taking them first.
-        run.wait_ms = Some(0);
+        run.due = Some(Instant::now());
         return settle(&router, run);
     }
     let remaining = run.request.limit.saturating_sub(run.claimed.len());
@@ -341,7 +331,7 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
 }
 
 /// Replies, or parks a blocking claim that found nothing.
-fn settle(router: &Router, run: Box<ClaimRun>) {
+fn settle(router: &Router, mut run: Box<ClaimRun>) {
     if !run.claimed.is_empty() || run.failure.is_some() {
         return finish(*run);
     }
@@ -351,20 +341,18 @@ fn settle(router: &Router, run: Box<ClaimRun>) {
         Blocking::Until(deadline) => Some(deadline),
         Blocking::Forever => None,
     };
-    let due = run
-        .wait_ms
-        .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    let (due, woken) = (run.due, run.woken.take());
     let parked = Parked::for_claim(
         &Arc::clone(&run.request),
         run.partitions.clone(),
         run.epoch,
-        (deadline, due),
+        (deadline, due, woken),
         Box::new(move |wake| resumed(run, wake)),
     );
     router.waiters.park(parked);
 }
 
-fn retry(mut run: Box<ClaimRun>, woken: Option<Arc<Arrival>>) {
+fn retry(mut run: Box<ClaimRun>, woken: Option<Woken>) {
     run.woken = woken;
     match run.router.upgrade() {
         Some(router) => attempt(&router, run, None),
@@ -375,7 +363,7 @@ fn retry(mut run: Box<ClaimRun>, woken: Option<Arc<Arrival>>) {
 fn resumed(run: Box<ClaimRun>, wake: Wake) {
     match wake {
         Wake::Retry => retry(run, None),
-        Wake::Arrived(arrival) => retry(run, Some(arrival)),
+        Wake::Arrived(woken) => retry(run, Some(woken)),
         Wake::Expired | Wake::Cancelled => finish(*run),
         Wake::Stopped => fail(*run, ServiceError::Unavailable),
         Wake::Full => fail(*run, ServiceError::TooManyWaiting),
@@ -390,6 +378,7 @@ fn fail(mut run: ClaimRun, error: ServiceError) {
 /// Replies once the rounds are over, as [`answer`] says.
 fn finish(run: ClaimRun) {
     let taken = !run.claimed.is_empty();
-    pass_on(&run.router, run.woken.as_deref(), named(&run.claimed));
+    let failed = run.failure.is_some() && !taken;
+    pass_on(&run.router, run.woken.as_ref(), failed, named(&run.claimed));
     (run.reply)(answer(run.claimed, taken, run.failure, run.unknown));
 }

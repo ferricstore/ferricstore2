@@ -18,6 +18,7 @@ use wf_application::commands::queue::{
 
 use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::shard::{Done, LimitOp, Releases, Request};
+use crate::supervision::waiters::Woken;
 
 use super::claim;
 use super::router::{Router, WakeMask};
@@ -41,6 +42,8 @@ mod tests;
 #[cfg(test)]
 mod wait_tests;
 mod waiters;
+#[cfg(test)]
+mod woken_tests;
 
 use admit::ClaimReply;
 pub(in crate::composition) use admit::governed_claim_packed_with;
@@ -167,17 +170,17 @@ pub(super) fn spend_command(
 
 fn finish_governed_claim<T>(
     claimed: Result<T, ServiceError>,
-    is_empty: bool,
+    (is_empty, left): (bool, Option<Woken>),
     (release_pool, weak_router, scope, shard_id): (Arc<CreditPool>, Weak<Router>, Vec<u8>, u64),
     parked_orig: Option<(park::EmptyPark, ClaimFlows, Option<Governed>)>,
     repack: impl FnOnce(Reply<T>) -> ClaimReply,
     reply_box: Reply<T>,
 ) {
-    let left = release_pool.left();
-    if !left.is_empty()
+    let unused = release_pool.left();
+    if !unused.is_empty()
         && let Some(router) = weak_router.upgrade()
     {
-        release(&router, (&scope, shard_id), &left, None);
+        release(&router, (&scope, shard_id), &unused, None);
     }
     if let Some((ctx, orig_request, explicit)) = parked_orig
         && is_empty
@@ -186,7 +189,7 @@ fn finish_governed_claim<T>(
         let Some(router) = weak_router.upgrade() else {
             return reply.fail(ServiceError::Unavailable);
         };
-        let task = park::ParkedGoverned::new(
+        let mut task = park::ParkedGoverned::new(
             weak_router,
             ctx.cache,
             orig_request,
@@ -194,9 +197,28 @@ fn finish_governed_claim<T>(
             ctx.blocking,
             reply,
         );
+        task.woken = left;
         return park::park_after_empty_claim(&router, task, ctx.arrival_epoch);
     }
+    // Another claim may need the credits given back to take what is left.
+    if let Some(left) = left
+        && let Some(router) = weak_router.upgrade()
+    {
+        router.waiters.pass_on(&left.arrival);
+    }
     reply_box(claimed);
+}
+
+/// Whether a claim `woken` for an arrival leaves it to others when it ends with
+/// the Flows `taken`.
+fn left<'a>(
+    router: &Weak<Router>,
+    woken: &Woken,
+    taken: impl Iterator<Item = (&'a [u8], &'a [u8], u8)>,
+) -> bool {
+    router
+        .upgrade()
+        .is_some_and(|router| router.waiters.left(woken, taken))
 }
 
 /// Runs a governed claim with `ids` (staying packed when `reply` is
@@ -208,12 +230,12 @@ fn claim_with_credits(
     mut request: ClaimFlows,
     governed: Governed,
     ids: Vec<Vec<u8>>,
-    park_ctx: Option<park::EmptyPark>,
+    mut park_ctx: Option<park::EmptyPark>,
     reply: ClaimReply,
 ) {
     let scope = governed.scope.clone();
     let shard_id = governed.shard_id;
-    let woken = park_ctx.as_ref().and_then(|ctx| ctx.woken.clone());
+    let woken = park_ctx.as_mut().and_then(|ctx| ctx.woken.take());
     let parked_orig = park_ctx.map(|ctx| {
         let explicit = request.governance.given.then_some(governed);
         (ctx, request.clone(), explicit)
@@ -230,12 +252,12 @@ fn claim_with_credits(
                 Some(pool),
                 Box::new(move |claimed| {
                     let is_empty = matches!(&claimed, Ok(flows) if flows.is_empty());
-                    if let Ok(flows) = &claimed {
-                        claim::pass_on(&ctx.1, woken.as_deref(), claim::packed_named(flows));
-                    }
+                    let left = woken.filter(|woken| {
+                        matches!(&claimed, Ok(flows) if left(&ctx.1, woken, claim::packed_named(flows)))
+                    });
                     finish_governed_claim(
                         claimed,
-                        is_empty,
+                        (is_empty, left),
                         ctx,
                         parked_orig,
                         ClaimReply::Packed,
@@ -255,12 +277,12 @@ fn claim_with_credits(
         Some(pool),
         Box::new(move |claimed| {
             let is_empty = matches!(&claimed, Ok(flows) if flows.is_empty());
-            if let Ok(flows) = &claimed {
-                claim::pass_on(&ctx.1, woken.as_deref(), claim::named(flows));
-            }
+            let left = woken.filter(
+                |woken| matches!(&claimed, Ok(flows) if left(&ctx.1, woken, claim::named(flows))),
+            );
             finish_governed_claim(
                 claimed,
-                is_empty,
+                (is_empty, left),
                 ctx,
                 parked_orig,
                 ClaimReply::Unpacked,

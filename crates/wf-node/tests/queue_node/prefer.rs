@@ -25,7 +25,7 @@ struct Waiting {
     due: u64,
 }
 
-fn wall_ms() -> TestResult<u64> {
+pub(super) fn wall_ms() -> TestResult<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
     )?)

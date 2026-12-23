@@ -15,6 +15,7 @@ fn claimed(id: &str, fence: u64) -> ClaimedFlow {
         fence,
         run_state: b"queued".to_vec(),
         priority: 0,
+        reclaimed: false,
         record: None,
     }
 }

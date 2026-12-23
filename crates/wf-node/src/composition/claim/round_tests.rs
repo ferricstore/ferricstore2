@@ -3,9 +3,12 @@
 //! stand; a round that may have run without naming what it claimed leaves
 //! the claim's outcome unknown, however many the others took.
 
+use std::time::{Duration, Instant};
+
 use wf_application::commands::queue::{ClaimedFlow, ServiceError};
 
-use super::round::answer;
+use super::round::{answer, soonest};
+use crate::supervision::shard::state::Peeked;
 
 fn claimed(id: &str, fence: u64) -> ClaimedFlow {
     ClaimedFlow {
@@ -15,6 +18,7 @@ fn claimed(id: &str, fence: u64) -> ClaimedFlow {
         fence,
         run_state: b"queued".to_vec(),
         priority: 0,
+        reclaimed: false,
         record: None,
     }
 }
@@ -62,4 +66,24 @@ fn a_node_stopping_after_every_round_answered_answers_what_they_took() {
     let taken = vec![claimed("p1-c0-4", 1)];
     let stopping = answer(taken.clone(), true, Some(ServiceError::Unavailable), false);
     assert_eq!(stopping, Ok(taken));
+}
+
+/// A claim that looks again asks only the shards that may have Flows now; what
+/// another told of still falls due.
+#[test]
+fn a_later_look_keeps_the_time_an_earlier_one_told_of() {
+    let peeked = |wait_ms| {
+        let told = Peeked {
+            wait_ms,
+            ..Peeked::default()
+        };
+        [(0, 0, told)]
+    };
+    let now = Instant::now();
+    let at = |ms| now.checked_add(Duration::from_millis(ms));
+    let first = soonest(None, &peeked(Some(20)), now);
+    assert_eq!(first, at(20));
+    assert_eq!(soonest(first, &peeked(None), now), at(20));
+    assert_eq!(soonest(first, &peeked(Some(30)), now), at(20));
+    assert_eq!(soonest(first, &peeked(Some(5)), now), at(5));
 }

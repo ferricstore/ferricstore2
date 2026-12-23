@@ -10,6 +10,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
+
+use super::mixed::Mixed;
 
 /// Number of independent arrival-epoch buckets (must be a power of two <= 128).
 pub(super) const EPOCH_BUCKETS: usize = 128;
@@ -31,18 +34,12 @@ impl ShardEpochs {
 }
 
 /// One cache-line-padded parked count per bucket (read-only across shards when
-/// zero waiters are parked in that bucket).
+/// zero waiters are parked in that bucket), and what those claims may take.
+#[derive(Default)]
 #[repr(align(64))]
 struct ParkedBucket {
     parked: AtomicUsize,
-}
-
-impl ParkedBucket {
-    const fn new() -> Self {
-        Self {
-            parked: AtomicUsize::new(0),
-        }
-    }
+    mixed: Mixed,
 }
 
 /// Bitset of buckets in `0..EPOCH_BUCKETS`, stored inline with zero heap
@@ -107,6 +104,8 @@ fn next_bucket(words: &mut [u64; 2], word_index: &mut usize) -> Option<usize> {
 pub(super) struct EpochTable {
     shards: Arc<[ShardEpochs]>,
     parked: Arc<[ParkedBucket]>,
+    /// What [`Mixed`] counts its milliseconds from.
+    opened: Instant,
 }
 
 /// Deterministic 64-bit FNV-1a + `SplitMix64` hash for a `flow_type` name,
@@ -134,10 +133,13 @@ impl EpochTable {
     pub(super) fn with_shards(shard_count: usize) -> Self {
         let count = shard_count.max(1);
         let shards: Vec<ShardEpochs> = (0..count).map(|_| ShardEpochs::new()).collect();
-        let parked: Vec<ParkedBucket> = (0..EPOCH_BUCKETS).map(|_| ParkedBucket::new()).collect();
+        let parked: Vec<ParkedBucket> = (0..EPOCH_BUCKETS)
+            .map(|_| ParkedBucket::default())
+            .collect();
         Self {
             shards: Arc::from(shards),
             parked: Arc::from(parked),
+            opened: Instant::now(),
         }
     }
 
@@ -163,21 +165,44 @@ impl EpochTable {
         self.sum_bucket(bucket)
     }
 
+    fn ms(&self, now: Instant) -> u64 {
+        let passed = now.saturating_duration_since(self.opened).as_millis();
+        u64::try_from(passed).unwrap_or(u64::MAX)
+    }
+
     /// Dekker park step: increments `bucket`'s parked count (`SeqCst`), then
-    /// loads its summed epoch across all shards (`SeqCst`).
-    pub(super) fn park_enter(&self, bucket: usize) -> u64 {
+    /// loads its summed epoch across all shards (`SeqCst`). The claim may take
+    /// the Flows `takes` names.
+    pub(super) fn park_enter(&self, bucket: usize, takes: u64, now: Instant) -> u64 {
         let Some(slot) = self.parked.get(bucket) else {
             return 0;
         };
-        slot.parked.fetch_add(1, Ordering::SeqCst);
+        let first = slot.parked.fetch_add(1, Ordering::SeqCst) == 0;
+        slot.mixed.parks(takes, first, self.ms(now));
         self.sum_bucket(bucket)
     }
 
     /// Decrements `bucket`'s parked count (`SeqCst`) when a waiter leaves.
-    pub(super) fn park_leave(&self, bucket: usize) {
+    pub(super) fn park_leave(&self, bucket: usize, takes: u64, now: Instant) {
         if let Some(slot) = self.parked.get(bucket) {
+            slot.mixed.leaves(takes, self.ms(now));
             slot.parked.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+
+    /// Whether the claims of `flow_type` that wait or did a while ago may take
+    /// different Flows.
+    pub(super) fn mixed(&self, flow_type: &[u8], now: Instant) -> bool {
+        self.parked
+            .get(Self::bucket_index(flow_type))
+            .is_some_and(|slot| slot.mixed.is(self.ms(now)))
+    }
+
+    /// Whether a claim is parked in `flow_type`'s bucket.
+    pub(super) fn has_parked(&self, flow_type: &[u8]) -> bool {
+        self.parked
+            .get(Self::bucket_index(flow_type))
+            .is_some_and(|slot| slot.parked.load(Ordering::SeqCst) > 0)
     }
 
     /// Dekker arrival step on `shard`: bumps `shard`'s private row for each

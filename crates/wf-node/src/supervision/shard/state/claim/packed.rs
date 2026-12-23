@@ -26,7 +26,7 @@ fn push_packed_claim(
             key.0.name(),
             token,
             new_fence,
-            (run_state, priority),
+            (run_state, priority, reclaim),
         )
         .is_some()
     {
@@ -237,7 +237,7 @@ impl ShardState {
                 continue;
             }
             let Ok(Some(key)) = self.apply_claim_slot_with(args, |key, new_fence, run_state| {
-                let state = (run_state, candidate.priority);
+                let state = (run_state, candidate.priority, reclaim);
                 let _ = claimed.push(&key.1, key.0.name(), token_buf, new_fence, state);
                 key.clone()
             }) else {

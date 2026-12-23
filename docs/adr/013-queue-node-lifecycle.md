@@ -176,10 +176,36 @@ forever on that.
   alone, which finds it gone. The Flow in `a` then waited, beside parked claims
   that could take it, until another Flow arrived or their `block_ms` ran out;
   they even answered with no Flows (20 of 20 runs). The same happens with a
-  waiter that names a priority. A waiter now keeps the arrival that woke it,
-  and a claim that took Flows but none of that partition, state and priority
-  passes the wake on to the next waiter. A claim that found nothing passes
-  nothing on, so each extra wake follows a claimed Flow, and a fleet whose
-  waiters all want the same work has none. Governed claims do the same. A
-  claimed Flow carries its priority inside the node for this; no reply shows
-  it.
+  waiter that names a priority. So a waiter is told the arrival that woke it
+  (`waiters/woken.rs`), and a claim that ends without a Flow of that partition,
+  state and priority passes the wake on to the next waiter. In full (23 Dec):
+  - *Claims for the same work* pass nothing on once they took any Flow: whoever
+    was woken for that one can take this one. A bucket whose claims may take
+    different Flows, now or in the last 10 minutes, is `mixed`
+    (`waiters/mixed.rs`), and only there does a claim compare what it took. A
+    fleet whose waiters all want the same work gets no extra wakes. Nobody was
+    woken for a Flow reclaimed from a lost worker, so taking only those counts
+    as taking none.
+  - *A claim that ends with nothing* passes its wake on: its time was up, it was
+    cancelled, or its policy was removed before it looked. One that an error
+    refused does not. That error, a full shard or a running limit with no place
+    left, would refuse the next waiter too, and so on through all of them; the
+    refused worker comes back by itself.
+  - *A claim that waits for a credit* keeps its wake. When claims without its
+    limit may wait too, they are told at once.
+  - *A Flow that falls due later* wakes a waiter, which parks again until then
+    and keeps the arrival. If it leaves before that, both go to the longest
+    parked waiter that can take the Flow and would not look by then
+    (`Board::hand_on`). A waiter keeps the soonest time it is told; the one that
+    this displaces goes to the next.
+  - *A waiter woken beside another* (a listed auto bucket, a client's own clock,
+    or expired leases alone) has nothing to pass on.
+
+  A claimed Flow carries its priority, and whether it was reclaimed, inside the
+  node for this; no reply shows either.
+- A waiting claim asks every shard when its next Flow falls due (23 Dec). It
+  used to ask only the shards it had not claimed from. A claim of one Flow asks
+  one shard first; if that shard had none now, but one scheduled in a second,
+  the claim waited past it, until another Flow arrived or its `block_ms` ran
+  out. A later look at fewer shards also forgot the times an earlier one had
+  heard. Nodes with one shard, and claims of one partition, were never affected.

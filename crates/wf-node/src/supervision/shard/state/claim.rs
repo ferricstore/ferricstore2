@@ -289,6 +289,7 @@ impl ShardState {
                 fence: new_fence,
                 run_state,
                 priority: candidate.priority,
+                reclaimed: reclaim,
                 record,
             });
             taken.logged.extend(change);

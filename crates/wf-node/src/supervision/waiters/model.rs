@@ -1,18 +1,20 @@
 //! Waiter request, arrival, and partition-matching types (ADR-013).
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
 use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition, Preference};
 
+use super::woken::Woken;
+
 /// What a parked claim does next.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
     Retry,
-    /// Retry for a Flow of this arrival. One waiter is woken per Flow, so a
-    /// claim that takes others instead passes the wake on
-    /// ([`Arrival::left_by`]).
-    Arrived(Arc<Arrival>),
+    /// Retry for a Flow of an arrival; a claim that leaves it passes the wake
+    /// on ([`Woken::left_by`]).
+    Arrived(Woken),
     Expired,
     Cancelled,
     Stopped,
@@ -49,7 +51,7 @@ impl ArrivalPartition {
     }
 
     /// Whether a Flow of the partition called `name` is one of these.
-    fn matches(&self, name: &[u8]) -> bool {
+    pub(super) fn matches(&self, name: &[u8]) -> bool {
         match self {
             Self::Auto => Partition::auto_bucket(name).is_some(),
             Self::Named(own) => own.as_slice() == name,
@@ -107,10 +109,30 @@ pub(crate) struct Parked {
     pub(crate) deadline: Option<Instant>,
     /// The earliest time a matching Flow falls due, if known.
     pub(crate) due: Option<Instant>,
+    /// The arrival that told of `due`, if one did.
+    pub(crate) woken: Option<Woken>,
+    /// Which Flows it may take, as a number other than 0: claims with the same
+    /// one may take the same.
+    pub(crate) takes: u64,
     /// Non-zero tag for O(1) eviction via [`Message::Remove`]; `0` if untagged.
     pub(crate) tag: u64,
     pub(crate) cancellation: Option<Cancellation>,
     pub(crate) resume: Box<dyn FnOnce(Wake) + Send>,
+}
+
+/// A number for the Flows of its type `request` may take from `scope`.
+fn takes(request: &ClaimFlows, scope: &PartitionScope) -> u64 {
+    let mut hash = std::hash::DefaultHasher::new();
+    request.states.hash(&mut hash);
+    request.priority.hash(&mut hash);
+    request.reclaim.is_some().hash(&mut hash);
+    request.now_ms.is_some().hash(&mut hash);
+    request.governance.scope.hash(&mut hash);
+    std::mem::discriminant(scope).hash(&mut hash);
+    if let PartitionScope::Listed(listed) = scope {
+        listed.iter().for_each(|entry| entry.name().hash(&mut hash));
+    }
+    hash.finish().max(1)
 }
 
 impl Parked {
@@ -119,7 +141,7 @@ impl Parked {
         request: &ClaimFlows,
         partitions: Option<Arc<[Partition]>>,
         epoch: u64,
-        (deadline, due): (Option<Instant>, Option<Instant>),
+        (deadline, due, woken): (Option<Instant>, Option<Instant>, Option<Woken>),
         resume: Box<dyn FnOnce(Wake) + Send>,
     ) -> Self {
         let scope = match partitions {
@@ -127,6 +149,7 @@ impl Parked {
             None if request.any_partition => PartitionScope::Any,
             None => PartitionScope::Auto,
         };
+        let takes = takes(request, &scope);
         Self {
             flow_type: request.flow_type.clone(),
             states: request.states.clone(),
@@ -138,6 +161,8 @@ impl Parked {
             epoch,
             deadline,
             due,
+            woken: woken.filter(|_| due.is_some()),
+            takes,
             tag: 0,
             cancellation: request.cancellation.clone(),
             resume,
@@ -163,10 +188,17 @@ impl Parked {
             epoch: 0,
             deadline: None,
             due,
+            woken: None,
+            takes: 0,
             tag: 0,
             cancellation,
             resume,
         }
+    }
+
+    /// Looks again, now that what it knows of is due.
+    pub(super) fn look_again(&mut self) -> Wake {
+        self.woken.take().map_or(Wake::Retry, Wake::Arrived)
     }
 
     pub(super) fn timer(&self) -> Option<Instant> {
@@ -219,6 +251,12 @@ impl Parked {
                 }
             }
         }
+    }
+
+    /// Whether it may take a Flow of `arrival`.
+    pub(super) fn may_take(&self, arrival: &Arrival) -> bool {
+        self.matches_queue(arrival)
+            && self.partition_match(&arrival.partition) != PartitionMatch::None
     }
 
     pub(super) fn compatible_due(&self, other: &Self) -> bool {
@@ -281,26 +319,6 @@ pub(crate) struct Arrival {
 }
 
 impl Arrival {
-    /// Whether a claim this arrival woke took only other Flows, given the
-    /// partition, state and priority of each: the arrived one may then still
-    /// be due beside a waiter that would take it, as the waiters woken for
-    /// the Flows it took may be ones that cannot (ADR-013). A claim that took
-    /// nothing found nothing it could take, this Flow included.
-    pub(crate) fn left_by<'a>(
-        &self,
-        taken: impl IntoIterator<Item = (&'a [u8], &'a [u8], u8)>,
-    ) -> bool {
-        let mut any = false;
-        for (partition, state, priority) in taken {
-            any = true;
-            if priority == self.priority && state == self.state && self.partition.matches(partition)
-            {
-                return false;
-            }
-        }
-        any
-    }
-
     /// Merges an [`Arrival`] into `out`, coalescing identical
     /// `(flow_type, state, priority, partition)` keys by summing `count`.
     pub(crate) fn merge(out: &mut Vec<Self>, arrival: Self) {
