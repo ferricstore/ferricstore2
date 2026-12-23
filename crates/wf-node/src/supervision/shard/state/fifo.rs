@@ -169,6 +169,7 @@ impl ShardState {
                 priority: 0,
                 partition: ArrivalPartition::from_partition(&key.0),
                 count: 1,
+                lost: false,
             });
         }
         if partitions.is_empty() {

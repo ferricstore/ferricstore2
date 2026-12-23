@@ -183,9 +183,9 @@ forever on that.
     was woken for that one can take this one. A bucket whose claims may take
     different Flows, now or in the last 10 minutes, is `mixed`
     (`waiters/mixed.rs`), and only there does a claim compare what it took. A
-    fleet whose waiters all want the same work gets no extra wakes. Nobody was
-    woken for a Flow reclaimed from a lost worker, so taking only those counts
-    as taking none.
+    fleet whose waiters all want the same work gets no extra wakes. A Flow
+    reclaimed from a lost worker may have woken nobody yet, so a claim that took
+    only those compares them too.
   - *A claim that ends with nothing* passes its wake on: its time was up, it was
     cancelled, or its policy was removed before it looked. One that an error
     refused does not. That error, a full shard or a running limit with no place
@@ -198,8 +198,8 @@ forever on that.
     parked waiter that can take the Flow and would not look by then
     (`Board::hand_on`). A waiter keeps the soonest time it is told; the one that
     this displaces goes to the next.
-  - *A waiter woken beside another* (a listed auto bucket, a client's own clock,
-    or expired leases alone) has nothing to pass on.
+  - *A waiter woken beside another* (a listed auto bucket or a client's own
+    clock) has nothing to pass on.
 
   A claimed Flow carries its priority, and whether it was reclaimed, inside the
   node for this; no reply shows either.
@@ -209,3 +209,18 @@ forever on that.
   the claim waited past it, until another Flow arrived or its `block_ms` ran
   out. A later look at fewer shards also forgot the times an earlier one had
   heard. Nodes with one shard, and claims of one partition, were never affected.
+- A waiting claim hears of a lost worker (23 Dec). A claim that finds nothing is
+  told when the next lease ends, so it takes over a Flow that ran when it looked.
+  Of one claimed after that it knew nothing: a fleet of idle workers waited
+  beside the Flow of a worker that died, until other work arrived or their
+  `block_ms` ran out. Now the end of a lease is an arrival (`shard/state/lost.rs`),
+  which wakes one waiter that reclaims, whatever state the Flow ran from.
+  - *When.* A shard looks at most every 100 ms, and an idle one wakes every
+    250 ms, so the Flow is taken over within about 350 ms of the end of its
+    lease. A renewed lease has moved, and is not told of.
+  - *What it costs.* One comparison a round while no lease has ended. One look
+    tells of about 4,096 Flows of a type and priority; the rest come with the
+    next. Nothing is stored: a shard that starts or takes over tells of every
+    lease that has ended.
+  - *Not covered.* A lease that a client's own clock ends in the past, behind
+    the last look. Any claim that looks still takes it over.

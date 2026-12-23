@@ -51,6 +51,7 @@ fn parked_entry(
         prefer: None,
         custom_clock: false,
         running_only: false,
+        reclaims: true,
         epoch,
         deadline: None,
         due: None,
@@ -78,6 +79,7 @@ fn arrival(flow_type: &[u8], partition: ArrivalPartition, count: usize) -> Arriv
         priority: 0,
         partition,
         count,
+        lost: false,
     }
 }
 
@@ -245,6 +247,7 @@ fn cross_queue_epoch_isolation_avoids_spurious_retries_and_allocations() -> Resu
         prefer: None,
         custom_clock: false,
         running_only: false,
+        reclaims: true,
         epoch: idle_epoch,
         deadline: None,
         due: None,
@@ -352,6 +355,7 @@ fn round_log_extracts_bucket_mask_and_counted_arrivals() {
                 priority: 1,
                 partition: ArrivalPartition::Auto,
                 count: 2,
+                lost: false,
             },
             Arrival {
                 flow_type: b"jobs".to_vec(),
@@ -359,6 +363,7 @@ fn round_log_extracts_bucket_mask_and_counted_arrivals() {
                 priority: 1,
                 partition: ArrivalPartition::Named(b"tenant".to_vec()),
                 count: 1,
+                lost: false,
             },
         ]
     );
@@ -375,6 +380,7 @@ fn coalescer_promotes_to_indexed_for_many_named_partitions() {
                 priority: 0,
                 partition: ArrivalPartition::Named(format!("p-{i}").into_bytes()),
                 count: round + 1,
+                lost: false,
             });
         }
     }

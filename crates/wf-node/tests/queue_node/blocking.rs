@@ -351,6 +351,66 @@ fn a_blocking_reclaim_wakes_when_a_lease_expires() -> TestResult {
     Ok(())
 }
 
+/// Two workers wait; the first takes a job that comes and is lost with it. The
+/// other began to wait before the job was there, and takes it over when its
+/// lease ends.
+fn takes_over(packed: bool, governed: bool) -> TestResult {
+    let case = format!("packed {packed}, governed {governed}");
+    let directory = directory("block-lost")?;
+    let node = open(&directory, 4)?;
+    if governed {
+        limit_running(&node, 10)?;
+    }
+    let (sender, answers) = mpsc::channel();
+    for _ in 0..2 {
+        let (reclaim, lease_ms) = (Some(0), 300);
+        let request = ClaimFlows {
+            reclaim,
+            lease_ms,
+            ..blocking(1, 10_000)
+        };
+        let answers = sender.clone();
+        let reply = move |result| {
+            let _delivered = answers.send((result, Instant::now()));
+        };
+        if packed {
+            let reply = move |result: Result<PackedClaimedFlows, _>| {
+                reply(result.map(PackedClaimedFlows::into_unpacked));
+            };
+            node.claim_due_packed(request, Box::new(reply));
+        } else {
+            node.claim(request, Box::new(reply));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(create(&node, &["job"])?.iter().all(Result::is_ok));
+    let (first, taken): (Claimed, Instant) = answers.recv_timeout(PATIENCE)?;
+    let (second, over) = answers.recv_timeout(PATIENCE).map_err(|_| case.clone())?;
+    let fences: Vec<(Vec<u8>, u64)> = [first?, second?]
+        .concat()
+        .into_iter()
+        .map(|job| (job.id, job.fence))
+        .collect();
+    assert_eq!(
+        fences,
+        [(b"job".to_vec(), 1), (b"job".to_vec(), 2)],
+        "{case}"
+    );
+    let waited = over.duration_since(taken);
+    assert!(waited > Duration::from_millis(250), "{case}: {waited:?}");
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn a_waiting_claim_takes_over_a_job_lost_after_it_began_to_wait() -> TestResult {
+    for (packed, governed) in [(false, false), (true, false), (false, true), (true, true)] {
+        takes_over(packed, governed)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn block_zero_waits_until_a_flow_arrives() -> TestResult {
     let directory = directory("block-forever")?;

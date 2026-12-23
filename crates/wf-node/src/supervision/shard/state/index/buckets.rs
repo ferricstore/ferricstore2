@@ -68,6 +68,14 @@ impl TypeBucketCounts {
             .map_or(u64::MAX, |&(deadline, _, _)| deadline)
     }
 
+    /// The type and priority of each queue of running Flows in which a lease
+    /// ended by `now`.
+    pub(in super::super) fn ended_leases(&self, now: u64) -> impl Iterator<Item = (u32, u8)> {
+        self.running_heads
+            .range(..=(now, u32::MAX, u8::MAX))
+            .map(|&(_, type_id, priority)| (type_id, priority))
+    }
+
     pub(in super::super) fn update_running_head(
         &mut self,
         queue: QueueKey,

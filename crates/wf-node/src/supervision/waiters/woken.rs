@@ -16,9 +16,9 @@ impl Woken {
     /// Whether a claim that ends with the Flows `taken` leaves the arrived one
     /// to others, given the partition, state and priority of each. When the
     /// claims for its type are not `mixed`, whoever was woken for the Flow this
-    /// one took can take the arrived one. Nobody was for one reclaimed, whose
-    /// state is `running`. A claim that ends with none may not have looked, or
-    /// the Flow may not be due yet.
+    /// one took can take the arrived one. A Flow reclaimed, whose state is
+    /// `running`, may have woken nobody yet. A claim that ends with none may not
+    /// have looked, or the Flow may not be due yet.
     pub(super) fn left_by<'a>(
         &self,
         taken: impl IntoIterator<Item = (&'a [u8], &'a [u8], u8)>,
@@ -32,6 +32,6 @@ impl Woken {
                 || state != arrival.state
                 || !arrival.partition.matches(partition);
         }
-        reclaimed || (unlike && mixed())
+        unlike && (reclaimed || mixed())
     }
 }

@@ -189,6 +189,9 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
         if !failed && serving && !state.on_hold() {
             log.extend(state.sweep_timeouts(now, MAX_REMOVALS_PER_ROUND));
             log.extend(state.sweep(now, MAX_REMOVALS_PER_ROUND));
+            if state.note_lost(now) {
+                notify_waiters(links, &mut state, &RoundLog::default());
+            }
         }
         if round.is_empty() && log.is_empty() && !state.has_credit_releases() {
             if outcome == Some(RecvOutcome::ColdWake) {

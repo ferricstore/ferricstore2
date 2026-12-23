@@ -103,6 +103,8 @@ pub(crate) struct Parked {
     pub(crate) custom_clock: bool,
     /// Whether the request claims only expired leases (`state == ["running"]`).
     pub(crate) running_only: bool,
+    /// Whether it takes over Flows whose leases ended.
+    pub(crate) reclaims: bool,
     /// The bucket epoch read before the attempt that found nothing.
     pub(crate) epoch: u64,
     /// When to give up; never when absent.
@@ -158,6 +160,7 @@ impl Parked {
             prefer: request.prefer.clone(),
             custom_clock: request.now_ms.is_some(),
             running_only: request.running_only(),
+            reclaims: request.reclaim.is_some() || request.running_only(),
             epoch,
             deadline,
             due,
@@ -185,6 +188,7 @@ impl Parked {
             prefer: None,
             custom_clock: false,
             running_only: false,
+            reclaims: false,
             epoch: 0,
             deadline: None,
             due,
@@ -215,8 +219,13 @@ impl Parked {
     }
 
     pub(super) fn matches_queue(&self, arrival: &Arrival) -> bool {
+        let states = if arrival.lost {
+            self.reclaims
+        } else {
+            self.states.is_empty() || self.states.contains(&arrival.state)
+        };
         self.flow_type == arrival.flow_type
-            && (self.states.is_empty() || self.states.contains(&arrival.state))
+            && states
             && self
                 .priority
                 .is_none_or(|priority| priority == arrival.priority)
@@ -285,8 +294,8 @@ impl Parked {
         if !self.matches_queue(arrival) {
             return WaiterAction::Skip;
         }
-        let exact =
-            !self.custom_clock && !self.running_only && arrival.state.as_slice() != b"running";
+        let exact = !self.custom_clock
+            && (arrival.lost || (!self.running_only && arrival.state.as_slice() != b"running"));
         match self.partition_match(&arrival.partition) {
             PartitionMatch::None => WaiterAction::Skip,
             PartitionMatch::Guaranteed if exact => {
@@ -307,7 +316,8 @@ impl Parked {
     }
 }
 
-/// Created or freed Flows of one queue and partition scope in one shard round.
+/// Created, freed or lost Flows of one queue and partition scope in one shard
+/// round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Arrival {
     pub(crate) flow_type: Vec<u8>,
@@ -316,11 +326,14 @@ pub(crate) struct Arrival {
     pub(crate) partition: ArrivalPartition,
     /// Number of Flows represented by this arrival (at least 1).
     pub(crate) count: usize,
+    /// Whether they run and their leases ended: only a claim that reclaims may
+    /// take them.
+    pub(crate) lost: bool,
 }
 
 impl Arrival {
     /// Merges an [`Arrival`] into `out`, coalescing identical
-    /// `(flow_type, state, priority, partition)` keys by summing `count`.
+    /// `(flow_type, state, priority, partition, lost)` keys by summing `count`.
     pub(crate) fn merge(out: &mut Vec<Self>, arrival: Self) {
         let add = arrival.count.max(1);
         if let Some(existing) = out.iter_mut().find(|item| {
@@ -328,6 +341,7 @@ impl Arrival {
                 && item.state == arrival.state
                 && item.priority == arrival.priority
                 && item.partition == arrival.partition
+                && item.lost == arrival.lost
         }) {
             existing.count = existing.count.saturating_add(add);
         } else {

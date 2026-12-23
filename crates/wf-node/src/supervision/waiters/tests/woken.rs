@@ -189,3 +189,41 @@ fn a_claim_that_ends_as_its_flow_falls_due_hands_it_on() -> Result<(), String> {
     assert_eq!(fixture.fire(5)?, [(0, Wake::Expired), (1, Wake::Retry)]);
     Ok(())
 }
+
+/// One whose worker is lost goes to a claim that takes over, whatever state it
+/// ran from; the others are not woken.
+#[test]
+fn a_lost_flow_wakes_one_claim_that_takes_it_over() -> Result<(), String> {
+    let mut fixture = Fixture::new();
+    fixture.park(0, |entry| entry.reclaims = false);
+    fixture.park(1, |entry| entry.priority = Some(1));
+    fixture.park(2, |entry| entry.states = vec![b"review".to_vec()]);
+    fixture.park(3, |entry| {
+        entry.states = vec![b"running".to_vec()];
+        entry.running_only = true;
+    });
+    fixture.park(4, |_| {});
+    let lost = Arrival {
+        state: b"running".to_vec(),
+        lost: true,
+        ..in_partition("a")
+    };
+    let told = Woken {
+        arrival: Arc::new(lost.clone()),
+    };
+    for id in 2..5 {
+        fixture
+            .board
+            .arrived(std::slice::from_ref(&lost), fixture.t0);
+        let woken = take_log(&fixture.log)?;
+        assert_eq!(woken, [(id, Wake::Arrived(told.clone()))]);
+    }
+    fixture.board.arrived(&[lost], fixture.t0);
+    assert_eq!(take_log(&fixture.log)?, []);
+    // It is taken like any other.
+    let taken: (&[u8], &[u8], u8) = (b"a", b"running", 0);
+    let other: (&[u8], &[u8], u8) = (b"b", b"running", 0);
+    assert!(!told.left_by([taken], || true));
+    assert!(told.left_by([other], || false));
+    Ok(())
+}

@@ -82,6 +82,7 @@ mod suite {
                 priority: 0,
                 partition: ArrivalPartition::Auto,
                 count: 1,
+                lost: false,
             }),
         }
     }
@@ -147,11 +148,12 @@ mod suite {
         /// Returns once `count` claims wait.
         fn parked(&self, count: usize) -> TestResult {
             let until = Instant::now() + PATIENCE;
-            while self.router()?.waiters.live_count() != count {
-                if Instant::now() > until {
-                    return Err("the claim did not park".into());
-                }
+            let waiters = &self.router()?.waiters;
+            while waiters.live_count() != count && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(1));
+            }
+            if waiters.live_count() != count {
+                return Err("the claim did not park".into());
             }
             Ok(())
         }

@@ -20,6 +20,9 @@ const SEEDS: u64 = 4;
 /// Far longer than a wake takes, and shorter than any claim waits.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// A lease that does not end while the test runs.
+const HELD: u64 = 3_600_000;
+
 /// How many Flows may run at once; claims are not governed with none.
 type Limit = Option<i64>;
 
@@ -51,6 +54,9 @@ struct Waiting<'a> {
     /// Whether each Flow is completed once taken, to free its place.
     completes: bool,
     claims: BTreeMap<usize, (ClaimFlows, Cancellation)>,
+    /// The last claim heard of each Flow: a lost one is claimed again, and that
+    /// answer may come first.
+    fences: BTreeMap<Vec<u8>, u64>,
     sender: Sender<Answer>,
     answers: Receiver<Answer>,
 }
@@ -71,10 +77,13 @@ fn random_claim(rng: &mut Rng, parts: &[String], kind: Kind) -> TestResult<Claim
         2
     };
     let mut request = preferring(usize::try_from(1 + rng.below(most))?, &names, window);
-    // What a claim takes is not lost again while the test runs.
-    request.lease_ms = 3_600_000;
+    request.lease_ms = HELD;
     if names.is_empty() {
         request.prefer = None;
+    }
+    if limit.is_none() && rng.below(4) == 0 {
+        // Its worker is lost with what it takes.
+        request.lease_ms = 5 + rng.below(4) * 5;
     }
     if alike {
         request.reclaim = Some(0);
@@ -158,6 +167,25 @@ impl Waiting<'_> {
             .find_map(|(id, flow)| Some((id, &taker(flow)?.0)))
     }
 
+    /// A claim took `job` out of `flows`; it is back when its worker is `lost`.
+    fn took(&mut self, flows: &mut Flows, job: &ClaimedFlow, lost: bool) {
+        let heard = self.fences.entry(job.id.clone()).or_default();
+        if job.fence <= *heard {
+            return;
+        }
+        *heard = job.fence;
+        let id = String::from_utf8_lossy(&job.id).into_owned();
+        flows.remove(&id);
+        if lost {
+            let left = Left {
+                partition: String::from_utf8_lossy(&job.partition).into_owned(),
+                priority: job.priority,
+                lost,
+            };
+            flows.insert(id, left);
+        }
+    }
+
     /// Hears answers until `done`.
     fn hear(&mut self, flows: &mut Flows, done: impl Fn(&Self, &Flows) -> bool) -> TestResult {
         let until = Instant::now() + PATIENCE;
@@ -167,9 +195,10 @@ impl Waiting<'_> {
                 .answers
                 .recv_timeout(rest)
                 .map_err(|_| format!("{:?} of {flows:?}", self.beside(flows)))?;
-            self.claims.remove(&number);
+            let claim = self.claims.remove(&number);
+            let lost = claim.is_some_and(|(request, _)| request.lease_ms < HELD);
             for job in &taken {
-                flows.remove(String::from_utf8_lossy(&job.id).as_ref());
+                self.took(flows, job, lost);
             }
             if self.completes && !taken.is_empty() {
                 complete(self.node, taken.iter().map(completion).collect())?;
@@ -238,7 +267,7 @@ fn round(
     // What nobody could take is not left for the next round.
     while !flows.is_empty() {
         let mut rest = preferring(if kind.limit.is_some() { 1 } else { 100 }, &[], 1);
-        (rest.prefer, rest.reclaim) = (None, Some(0));
+        (rest.prefer, rest.reclaim, rest.lease_ms) = (None, Some(0), HELD);
         waiting.start(0, rest);
         waiting.hear(&mut flows, |waiting, _| waiting.claims.is_empty())?;
     }
@@ -258,6 +287,7 @@ fn no_flow_waits((seed, shards, kind): (u64, u16, Kind)) -> TestResult {
         node: &node,
         completes: kind.limit.is_some(),
         claims: BTreeMap::new(),
+        fences: BTreeMap::new(),
         sender,
         answers,
     };

@@ -34,6 +34,7 @@ mod index;
 mod kept;
 mod key;
 mod level;
+mod lost;
 mod mutate;
 mod ordered;
 mod placed;
@@ -172,6 +173,8 @@ pub(crate) struct ShardState {
     /// FIFO lanes and round-staged arrivals (step 9b, Wave 10B).
     lanes: fifo::Lanes,
     freed: freed::FreedLog,
+    /// Up to when the claims that wait were told of leases that ended.
+    lost_until: u64,
     /// Deadlines of live Flows with an active-time limit and next sweep time.
     deadlines: BTreeMap<(u64, u64), Key>,
     timeouts_due: u64,
@@ -236,6 +239,7 @@ impl ShardState {
             has_fifo_policy: false,
             lanes: Map::default(),
             freed: freed::FreedLog::default(),
+            lost_until: 0,
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
             catalog: catalog::Catalog::default(),

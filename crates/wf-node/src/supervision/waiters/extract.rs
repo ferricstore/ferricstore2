@@ -97,6 +97,7 @@ fn push_raw_arrival(arrivals: &mut ArrivalCoalescer, bytes: &[u8], parked: Bucke
         priority,
         partition: ArrivalPartition::from_bytes(part),
         count: 1,
+        lost: false,
     });
 }
 
@@ -121,6 +122,7 @@ fn push_put_arrival(
         priority,
         partition: ArrivalPartition::from_partition(partition),
         count: 1,
+        lost: false,
     });
 }
 
@@ -161,6 +163,7 @@ fn push_change_arrival(out: &mut ArrivalCoalescer, change: &Logged, parked: Buck
                 priority: *priority,
                 partition: ArrivalPartition::from_partition(partition),
                 count: 1,
+                lost: false,
             });
         }
         Logged::Raw(bytes) => push_raw_arrival(out, bytes, parked),

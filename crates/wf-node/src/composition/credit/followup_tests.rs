@@ -309,6 +309,7 @@ mod suite {
                     priority: 0,
                     partition: ArrivalPartition::Auto,
                     count: 1,
+                    lost: false,
                 }]
             });
             // Wait for the woken waiter to peek and re-park cleanly.

@@ -12,7 +12,7 @@
 use wf_application::commands::queue::Partition;
 
 use super::super::super::waiters::{Arrival, ArrivalCoalescer, ArrivalPartition, BucketMask};
-use super::cold::names::{Names, Partitions, builtin_state_bytes};
+use super::cold::names::{Names, Partitions, STATE_RUNNING, builtin_state_bytes};
 use super::{Map, ShardState};
 
 /// Sentinel partition key grouping every `Partition::Auto(_)` entry together
@@ -26,7 +26,8 @@ const ENTRY_HASH_THRESHOLD: usize = 8;
 /// Maximum retained entry-buffer capacity across rounds.
 const MAX_RETAINED_CAPACITY: usize = 4_096;
 
-/// One Flow made claimable on the direct path during the current round.
+/// One Flow made claimable on the direct path during the current round, or one
+/// that runs and whose lease ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FreedEntry {
     pub(super) type_id: u32,
@@ -198,6 +199,8 @@ fn emit_coalesced(
             priority,
             partition,
             count,
+            // A Flow comes to run only when it is claimed, which frees nothing.
+            lost: state_id == STATE_RUNNING,
         });
     }
 }

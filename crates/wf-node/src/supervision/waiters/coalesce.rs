@@ -1,5 +1,5 @@
 //! Coalescing of shard-emitted [`Arrival`]s by `(flow_type, state, priority,
-//! partition)`, switching from linear scan to a foldhash map above
+//! partition, lost)`, switching from linear scan to a foldhash map above
 //! [`COALESCE_HASH_THRESHOLD`] distinct keys.
 
 use std::collections::HashMap;
@@ -17,9 +17,10 @@ struct ArrivalKey {
     state: Vec<u8>,
     priority: u8,
     partition: ArrivalPartition,
+    lost: bool,
 }
 
-/// Coalesces [`Arrival`]s by `(flow_type, state, priority, partition)`: uses a
+/// Coalesces [`Arrival`]s by `(flow_type, state, priority, partition, lost)`: uses a
 /// linear scan for small rounds (`<= 8` keys) and promotes without cloning to
 /// an O(1) hash map for wide rounds.
 pub(crate) struct ArrivalCoalescer(CoalescerInner);
@@ -46,6 +47,7 @@ impl ArrivalCoalescer {
                         && item.state == arrival.state
                         && item.priority == arrival.priority
                         && item.partition == arrival.partition
+                        && item.lost == arrival.lost
                 }) {
                     existing.count = existing.count.saturating_add(add);
                     return;
@@ -92,6 +94,7 @@ impl ArrivalCoalescer {
                     priority: key.priority,
                     partition: key.partition,
                     count,
+                    lost: key.lost,
                 })
                 .collect(),
         }
@@ -108,6 +111,7 @@ fn insert_key(
         state: arrival.state,
         priority: arrival.priority,
         partition: arrival.partition,
+        lost: arrival.lost,
     };
     let entry = map.entry(key).or_insert(0);
     *entry = entry.saturating_add(add);
