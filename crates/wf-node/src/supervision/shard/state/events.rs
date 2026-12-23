@@ -9,6 +9,7 @@
 mod direct;
 mod inline;
 mod packed;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 

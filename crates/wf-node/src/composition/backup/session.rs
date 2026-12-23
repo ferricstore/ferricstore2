@@ -111,25 +111,22 @@ fn verify_previous(
     segment: u64,
 ) -> Result<Option<Follows>, BackupError> {
     let Some(prev) = segment.checked_sub(1) else {
-        return Ok(None);
-    };
-    if backed_up.unbroken_from(segment)? == segment {
         return Ok(Some(Follows::Later));
-    }
+    };
+    let Some(backed_len) = backed_up.closed_length(prev)? else {
+        return Ok(Some(Follows::Later));
+    };
     let Some(prev_len) = parts.log.durable_length(prev).map_err(unread)? else {
         return Ok(Some(Follows::Later));
     };
-    if prev_len == 0 {
+    if backed_len != prev_len {
+        return Ok(Some(Follows::Not));
+    }
+    if backed_len == 0 {
         return Ok(Some(Follows::Later));
     }
     match compare_segment(parts, backed_up, prev, prev_len)? {
-        Follows::From(_, _) => {
-            let mut extra = [0_u8; 1];
-            if backed_up.read_into(prev, prev_len, &mut extra).is_ok() {
-                return Ok(Some(Follows::Not));
-            }
-            Ok(None)
-        }
+        Follows::From(_, _) => Ok(None),
         other => Ok(Some(other)),
     }
 }

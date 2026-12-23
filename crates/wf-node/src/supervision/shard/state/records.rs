@@ -347,6 +347,11 @@ impl<H, S> Records<H, S> {
         self.slab.len().saturating_add(self.stubbed.len())
     }
 
+    /// Number of hot entries currently stored in memory.
+    pub(super) const fn hot_len(&self) -> usize {
+        self.slab.len()
+    }
+
     #[cfg(test)]
     pub(super) fn keys(&self) -> impl Iterator<Item = &Key> {
         self.hot.keys().chain(self.stubbed.keys())

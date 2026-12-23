@@ -275,7 +275,9 @@ fn handle_extended(
         }
         Request::Limit(op) => handle_limit(state, now, op, log),
         Request::VerifyCold { done } => {
-            let verified = state.verify_cold().map_err(|_| ServiceError::Unavailable);
+            let verified = state
+                .verify_cold()
+                .map_err(|error| ServiceError::rejected(error.to_string()));
             Finish::boxed(move |durable| done(durable.and(verified)))
         }
         other => {

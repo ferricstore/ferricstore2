@@ -75,20 +75,50 @@ fn level(version: u8, rest: &[u8]) -> Option<(u16, &[u8])> {
     }
 }
 
-/// Whether `prefix` begins a snapshot file whose body version and format
-/// level this release reads.
+/// How a snapshot file's header and body version stand to this release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixCheck {
+    /// This release reads the body version and format level.
+    Readable,
+    /// The body version or format level is newer than this release reads.
+    NewerFormat,
+    /// The file magic, header length, version, or format level is invalid.
+    Invalid,
+}
+
+fn check_level(rest: &[u8]) -> PrefixCheck {
+    let Some((bytes, _)) = rest.split_first_chunk::<2>() else {
+        return PrefixCheck::Invalid;
+    };
+    let format = u16::from_be_bytes(*bytes);
+    if format > NEWEST {
+        PrefixCheck::NewerFormat
+    } else if format <= OLDEST {
+        PrefixCheck::Invalid
+    } else {
+        PrefixCheck::Readable
+    }
+}
+
+/// Classifies `prefix` (a snapshot file header and the start of its body) as
+/// readable by this release, from a newer format, or structurally invalid.
 #[must_use]
-pub(crate) fn readable_file_prefix(prefix: &[u8]) -> bool {
+pub(crate) fn check_file_prefix(prefix: &[u8]) -> PrefixCheck {
     let Some((header, body)) = prefix.split_first_chunk::<FILE_HEADER_BYTES>() else {
-        return false;
+        return PrefixCheck::Invalid;
     };
     if !header.starts_with(FILE_MAGIC) {
-        return false;
+        return PrefixCheck::Invalid;
     }
     let Some((&version, rest)) = body.split_first() else {
-        return false;
+        return PrefixCheck::Invalid;
     };
-    level(version, rest).is_some()
+    match version {
+        VERSION => PrefixCheck::Readable,
+        LEVELLED => check_level(rest),
+        other if other > LEVELLED => PrefixCheck::NewerFormat,
+        _ => PrefixCheck::Invalid,
+    }
 }
 
 pub(super) fn parse(body: &[u8]) -> Option<Body<'_>> {

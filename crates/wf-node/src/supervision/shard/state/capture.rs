@@ -18,7 +18,50 @@ pub(crate) struct Captured {
     pub(crate) level: u16,
 }
 
+/// Encodes one Flow record with its history streamed directly into `out`,
+/// avoiding intermediate `Vec<HistoryEvent>` allocations.
+pub(super) fn encode_record_with_history(
+    out: &mut Vec<u8>,
+    key: &Key,
+    entry: &Entry,
+    kept: Kept<'_>,
+) -> Option<()> {
+    image::encode_record(
+        out,
+        &key.0,
+        &key.1,
+        entry.priority,
+        (&entry.record, entry.meta.as_deref(), None),
+        kept,
+    )?;
+    // `encode_record` ends with `0` when `events` is `None`; flip it to `1`
+    // and stream the snapshot history directly in place.
+    let flag = out.last_mut()?;
+    if *flag != 0 {
+        return None;
+    }
+    *flag = 1;
+    entry.history.encode_snapshot_into(out)
+}
+
 impl ShardState {
+    fn encode_hot_records(&self, out: &mut Vec<u8>) -> Option<()> {
+        let mut entries: Vec<(&Key, &Entry)> = Vec::with_capacity(self.records.hot_len());
+        entries.extend(self.records.in_memory());
+        entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
+        out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
+        for (key, entry) in entries {
+            encode_record_with_history(
+                out,
+                key,
+                entry,
+                // Versions on disk are named in their own section.
+                Kept::Resident,
+            )?;
+        }
+        Some(())
+    }
+
     /// Encodes every record in creation order and hands over the stubs made
     /// since the last capture, for snapshot `snapshot` after the last
     /// snapshot `written`, when the oldest stub file that exists is of hour
@@ -31,28 +74,14 @@ impl ShardState {
     ) -> Option<Captured> {
         self.records.shrink();
         self.prune_empty_indexes();
-        let mut out = Vec::new();
-        {
-            let mut entries: Vec<(&Key, &Entry)> = self.records.in_memory().collect();
-            entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
-            out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
-            for (key, entry) in entries {
-                let events = entry.history.events();
-                image::encode_record(
-                    &mut out,
-                    &key.0,
-                    &key.1,
-                    entry.priority,
-                    (
-                        &entry.record,
-                        entry.meta.as_deref(),
-                        Some(events.as_slice()),
-                    ),
-                    // Versions on disk are named in their own section.
-                    Kept::Resident,
-                )?;
-            }
-        }
+        let estimated = self
+            .records
+            .hot_len()
+            .saturating_mul(256)
+            .saturating_add(128)
+            .min(64 * 1024 * 1024);
+        let mut out = Vec::with_capacity(estimated);
+        self.encode_hot_records(&mut out)?;
         self.encode_tail(now, &mut out)?;
         let stubs = self.capture_stubs(snapshot, oldest)?;
         out.extend_from_slice(&stubs.section);

@@ -44,13 +44,13 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 --backup-dir /mnt/b
 `/mnt/backup` has to be there, so a disk that is not mounted is an error in the
 log and not a backup in its mount point. Put it on another disk, or copy it
 elsewhere with your own tool (`rsync`, `rclone`, `aws s3 sync`): the node says so
-at its start when both are on one disk. Do not rely on a single unordered live
-sync while the node writes: a concurrent `prune()` or active log sync can leave
-the remote copy with dangling references to cold files or log bytes that were
-not copied yet or were removed mid-sync. Copy from a filesystem snapshot
-(LVM, ZFS, EBS) instead, or run an ordered multi-phase copy per node directory:
-copy `files/` first, then `log/*.wfgl`, then `log/*.synced`, then `bases/`, and
-delete remote leftovers only afterward.
+at its start when both are on one disk. Do not copy a live backup directory
+directly while the node is writing, even in multiple phases: a concurrent base
+write, log sync, or `prune()` can leave the remote copy with a base manifest or
+`.synced` index referencing files or log bytes that were written after an
+earlier phase scanned them or removed mid-copy. For a consistent off-host copy,
+sync from a point-in-time filesystem snapshot (LVM, ZFS, EBS), or stop/quiesce
+the node before copying.
 
 | Setting | Default | |
 |---|---|---|

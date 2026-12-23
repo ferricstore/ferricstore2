@@ -288,27 +288,26 @@ impl Backup {
         let Session {
             directory, copier, ..
         } = session;
-        links
-            .files()
-            .iter()
-            .map(|file| {
-                let same = known
-                    .get(&(file.path.as_str(), file.length, file.modified))
-                    .filter(|digest| directory.stores(digest));
-                let digest = match same {
-                    Some(digest) => (*digest).clone(),
-                    None => {
-                        directory.store(&file.held, file.length, &mut || self.between(copier))?
-                    }
-                };
-                Ok(BaseFile {
-                    digest,
-                    length: file.length,
-                    modified: file.modified,
-                    path: file.path.clone(),
-                })
-            })
-            .collect()
+        let mut buffer = Vec::new();
+        let mut between = || self.between(copier);
+        let mut out = Vec::with_capacity(links.files().len());
+        for file in links.files() {
+            let same = known
+                .get(&(file.path.as_str(), file.length, file.modified))
+                .filter(|digest| directory.stores(digest));
+            let digest = if let Some(digest) = same {
+                (*digest).clone()
+            } else {
+                directory.store_into(&file.held, file.length, &mut buffer, &mut between)?
+            };
+            out.push(BaseFile {
+                digest,
+                length: file.length,
+                modified: file.modified,
+                path: file.path.clone(),
+            });
+        }
+        Ok(out)
     }
 
     /// Between the pieces of a long copy the log goes on, and a stopping node

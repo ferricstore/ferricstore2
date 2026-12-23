@@ -3,7 +3,9 @@
 
 use wf_consensus::group::{NEWEST, OLDEST, RELEASES};
 
-use super::{Captured, FILE_MAGIC, LEVELLED, VERSION, encode_header, parse, readable_file_prefix};
+use super::{
+    Captured, FILE_MAGIC, LEVELLED, PrefixCheck, VERSION, check_file_prefix, encode_header, parse,
+};
 
 /// The body of a snapshot whose shards stored forms of `levels`.
 fn body(levels: &[u16]) -> Option<Vec<u8>> {
@@ -80,36 +82,44 @@ fn file_prefix(magic: [u8; 8], body: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn readable_file_prefix_checks_magic_version_and_level() {
+fn check_file_prefix_classifies_readable_newer_and_invalid() {
     let v18 = file_prefix(*FILE_MAGIC, &[VERSION]);
-    assert!(readable_file_prefix(&v18));
+    assert_eq!(check_file_prefix(&v18), PrefixCheck::Readable);
 
     let [high, low] = NEWEST.to_be_bytes();
     let v19_newest = file_prefix(*FILE_MAGIC, &[LEVELLED, high, low]);
-    assert!(readable_file_prefix(&v19_newest));
+    assert_eq!(check_file_prefix(&v19_newest), PrefixCheck::Readable);
 
     let [high, low] = NEWEST.saturating_add(1).to_be_bytes();
     let v19_future = file_prefix(*FILE_MAGIC, &[LEVELLED, high, low]);
-    assert!(!readable_file_prefix(&v19_future));
+    assert_eq!(check_file_prefix(&v19_future), PrefixCheck::NewerFormat);
+
+    let future_ver = file_prefix(*FILE_MAGIC, &[LEVELLED.saturating_add(1)]);
+    assert_eq!(check_file_prefix(&future_ver), PrefixCheck::NewerFormat);
 
     let [high, low] = OLDEST.to_be_bytes();
     let v19_oldest = file_prefix(*FILE_MAGIC, &[LEVELLED, high, low]);
-    assert!(!readable_file_prefix(&v19_oldest));
+    assert_eq!(check_file_prefix(&v19_oldest), PrefixCheck::Invalid);
 
     let v19_zero = file_prefix(*FILE_MAGIC, &[LEVELLED, 0, 0]);
-    assert!(!readable_file_prefix(&v19_zero));
+    assert_eq!(check_file_prefix(&v19_zero), PrefixCheck::Invalid);
+
+    let old_ver = file_prefix(*FILE_MAGIC, &[VERSION.saturating_sub(1)]);
+    assert_eq!(check_file_prefix(&old_ver), PrefixCheck::Invalid);
+
+    let zero_ver = file_prefix(*FILE_MAGIC, &[0]);
+    assert_eq!(check_file_prefix(&zero_ver), PrefixCheck::Invalid);
 
     let bad_magic = file_prefix(*b"WFSNAP99", &[VERSION]);
-    assert!(!readable_file_prefix(&bad_magic));
+    assert_eq!(check_file_prefix(&bad_magic), PrefixCheck::Invalid);
 
-    assert!(!readable_file_prefix(b"WFSNAP01"));
-    assert!(!readable_file_prefix(&file_prefix(*FILE_MAGIC, &[])));
-    assert!(!readable_file_prefix(&file_prefix(
-        *FILE_MAGIC,
-        &[LEVELLED, 0]
-    )));
-    assert!(!readable_file_prefix(&file_prefix(
-        *FILE_MAGIC,
-        &[LEVELLED.saturating_add(1)]
-    )));
+    assert_eq!(check_file_prefix(b"WFSNAP01"), PrefixCheck::Invalid);
+    assert_eq!(
+        check_file_prefix(&file_prefix(*FILE_MAGIC, &[])),
+        PrefixCheck::Invalid
+    );
+    assert_eq!(
+        check_file_prefix(&file_prefix(*FILE_MAGIC, &[LEVELLED, 0])),
+        PrefixCheck::Invalid
+    );
 }

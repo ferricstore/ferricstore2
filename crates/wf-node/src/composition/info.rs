@@ -68,7 +68,10 @@ impl QueueNode {
             let count = receiver
                 .recv()
                 .map_err(|_| NodeError::Stopped)?
-                .map_err(|_| NodeError::Cold)?;
+                .map_err(|error| match error {
+                    ServiceError::Unavailable => NodeError::Stopped,
+                    _ => NodeError::Cold,
+                })?;
             finished = finished.saturating_add(count);
         }
         Ok(finished)

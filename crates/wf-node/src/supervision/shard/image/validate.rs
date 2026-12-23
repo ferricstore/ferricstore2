@@ -36,6 +36,36 @@ pub(crate) fn validate(bytes: &[u8]) -> bool {
     validate_inner(bytes).is_ok()
 }
 
+/// Validates a cold-file Flow image
+/// (`[u32 record_len][record][u32 count][u32 last_start][packed history]`)
+/// without heap allocation; returns `true` iff decoding its record and packed
+/// history framing would succeed.
+pub(crate) fn validate_cold_image(bytes: &[u8]) -> bool {
+    validate_cold_inner(bytes).is_ok()
+}
+
+fn validate_cold_inner(bytes: &[u8]) -> Result<(), Malformed> {
+    let (length, rest) = bytes.split_first_chunk::<4>().ok_or(Malformed)?;
+    let length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| Malformed)?;
+    let (record, rest) = rest.split_at_checked(length).ok_or(Malformed)?;
+    let (count, rest) = rest.split_first_chunk::<4>().ok_or(Malformed)?;
+    let (last, packed) = rest.split_first_chunk::<4>().ok_or(Malformed)?;
+    let count = u32::from_be_bytes(*count);
+    let last = u32::from_be_bytes(*last);
+    let fits = usize::try_from(last)
+        .is_ok_and(|start| start < packed.len() || (packed.is_empty() && start == 0));
+    if !fits || (count > 0) == packed.is_empty() {
+        return Err(Malformed);
+    }
+    let mut reader = Reader(record);
+    validate_record(&mut reader)?;
+    if reader.0.is_empty() {
+        Ok(())
+    } else {
+        Err(Malformed)
+    }
+}
+
 fn validate_inner(bytes: &[u8]) -> Result<(), Malformed> {
     let mut reader = Reader(bytes);
     let count = reader.u64()?;

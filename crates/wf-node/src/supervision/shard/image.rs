@@ -27,7 +27,7 @@ pub(crate) use one::{
     payload_split, peek_arrival, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
-pub(crate) use validate::validate;
+pub(crate) use validate::{validate, validate_cold_image};
 pub(crate) use values::Current;
 
 use wf_application::commands::flow::history::HistoryEvent;

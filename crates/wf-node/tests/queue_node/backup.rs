@@ -10,7 +10,7 @@ use wf_application::commands::flow::{self, FlowService, Term};
 use wf_node::composition::{BackupConfig, NodeError, QueueNode, QueueNodeConfig};
 use wf_node::settings::Verb;
 use wf_node::verbs;
-use wf_storage::backup::{Backup, Backups, Moment, RESTORING};
+use wf_storage::backup::{Backup, BackupDirectory, Backups, Moment, RESTORING};
 use wf_storage::log::GroupLogLimits;
 
 use super::{TestResult, call, claim, complete, completion, create, directory, open_with};
@@ -444,7 +444,7 @@ fn a_backup_of_released_flows_restores_verifies_and_rejects_future_format_level(
     bump_backup_snapshot_level(&backups)?;
     let future_target = root.join("future");
     let Err(message) = verbs::perform(&Verb::Restore {
-        from: backups,
+        from: backups.clone(),
         data_dir: future_target.clone(),
         at: None,
         node: None,
@@ -454,6 +454,82 @@ fn a_backup_of_released_flows_restores_verifies_and_rejects_future_format_level(
     assert!(message.contains("newer format"), "{message}");
     assert!(!future_target.exists());
 
+    let future_scratch = root.join("future-verify");
+    let Err(verify_msg) = verbs::perform(&Verb::Verify {
+        from: backups,
+        scratch: future_scratch.clone(),
+        at: None,
+        node: None,
+    }) else {
+        return Err("expected verify to refuse a newer format level".into());
+    };
+    assert!(verify_msg.contains("newer format"), "{verify_msg}");
+    assert!(!future_scratch.exists());
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn divergent_shorter_previous_segment_at_zero_length_tail_forks_new_backup_id() -> TestResult {
+    let (data, backups, root) = places("backup-diverge-zero-tail")?;
+    let cfg = QueueNodeConfig {
+        snapshot_segments: 0,
+        ..busy()
+    };
+    let first_id = {
+        let node = QueueNode::open_backed_up(&data, cfg, to(&backups))?;
+        let id = reached(&node, &backups)?.base.id;
+        let mut step = 0_u32;
+        while segments(&data)?.len() < 2 {
+            work(&node, &format!("d{step}-"), 30)?;
+            step = step.saturating_add(1);
+            assert!(step < 20, "log never rolled a second segment");
+        }
+        id
+    };
+
+    let mut segs = segments(&data)?;
+    segs.sort_unstable();
+    let seg = *segs.last().ok_or("missing latest segment")?;
+    let prev = seg.checked_sub(1).ok_or("missing previous segment")?;
+    let prev_bytes = std::fs::read(data.join("log").join(format!("{prev:020}.wfgl")))?;
+    let shorter = prev_bytes.len() / 2;
+    assert!(shorter > 0, "previous segment unexpectedly short");
+
+    // Replace the backup log with a shorter closed `prev` and a zero-length
+    // open `seg`, simulating a divergent backup whose tail is `(seg, 0)`.
+    let backup_log_dir = backups.join(&first_id).join("log");
+    for entry in std::fs::read_dir(&backup_log_dir)? {
+        std::fs::remove_file(entry?.path())?;
+    }
+    {
+        let dir = BackupDirectory::open(&backups, &first_id)?;
+        let mut blog = dir.log();
+        let prefix = prev_bytes.get(..shorter).ok_or("prefix slice")?;
+        let shorter_u64 = u64::try_from(shorter)?;
+        let ts = now()?;
+        blog.append(prev, 0, prefix)?;
+        blog.synced(prev, shorter_u64, ts, true)?;
+        blog.synced(seg, 0, ts.saturating_add(1), false)?;
+    }
+
+    let node = QueueNode::open_backed_up(&data, cfg, to(&backups))?;
+    let ids = soon("divergent shorter prev forks a new backup id", || {
+        let ids = Backups::open(&backups)?.ids().to_vec();
+        Ok((ids.len() == 2).then_some(ids))
+    })?;
+    let new_id = ids
+        .iter()
+        .find(|id| **id != first_id)
+        .ok_or("missing forked backup id")?;
+    soon("forked backup completes a base", || {
+        Ok(Backups::open(&backups)?
+            .only(Some(new_id))?
+            .moment(None)
+            .ok())
+    })?;
+    drop(node);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

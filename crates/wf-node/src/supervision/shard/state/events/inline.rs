@@ -15,8 +15,9 @@ pub(super) use push::try_push_inline;
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_domain::history::EventKind;
 
+use super::super::super::command::{bin, optional_u64};
 use super::direct::{write_bytes, write_varint};
-use super::{EncodedHistory, kind_of};
+use super::{EncodedHistory, kind_code, kind_of};
 
 /// Maximum fast-path events kept inline (fits Create -> Claim -> Complete).
 pub(super) const INLINE_EVENTS: usize = 3;
@@ -187,6 +188,42 @@ pub(super) fn encode_fast_event(
         0,
     ];
     out.extend_from_slice(&tail);
+}
+
+/// Encodes one inline [`FastEvent`] directly into the snapshot history format
+/// (`image::history::encode`) with zero intermediate heap allocations.
+pub(super) fn encode_fast_snapshot(
+    out: &mut Vec<u8>,
+    base_at: u64,
+    priority: u8,
+    state_buf: &[u8; INLINE_STATE_BUF],
+    worker: Option<&[u8]>,
+    event: &FastEvent,
+) -> Option<()> {
+    let at = event.at(base_at);
+    out.push(kind_of(event.kind).map_or(0, kind_code));
+    out.extend_from_slice(&at.to_be_bytes());
+    out.extend_from_slice(&u64::from(event.version).to_be_bytes());
+    bin(out, event.state_bytes(state_buf))?;
+    out.extend_from_slice(&u64::from(event.fence).to_be_bytes());
+    out.extend_from_slice(&0_u64.to_be_bytes());
+    let next_kind = event.next_kind();
+    if next_kind == NEXT_LEASE {
+        let deadline = at.saturating_add(u64::from(event.next_delta));
+        out.push(1);
+        bin(out, worker.unwrap_or_default())?;
+        out.extend_from_slice(&deadline.to_be_bytes());
+    } else {
+        out.push(0);
+    }
+    optional_u64(out, decode_next_run(at, next_kind, event.next_delta));
+    out.push(priority);
+    for flag in [REF_PAYLOAD, REF_RESULT, REF_ERROR] {
+        optional_u64(out, (event.flags & flag != 0).then_some(1));
+    }
+    // `retry: None` (1 byte) + 7 absent `extras` (7 bytes).
+    out.extend_from_slice(&[0_u8; 8]);
+    Some(())
 }
 
 /// Encodes inline events into `(bytes, count, last_start)` without modifying `self`.

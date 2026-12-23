@@ -39,7 +39,7 @@ pub(super) struct Moved {
     kept: RetainedKey,
     /// The bytes written, to find exactly the same version.
     bytes: Arc<Vec<u8>>,
-    location: Option<Location>,
+    pub(super) location: Option<Location>,
 }
 
 /// Releases a kept version's hold on its cold file.
@@ -136,6 +136,7 @@ impl ShardState {
         }
         let sender = self.cold.acks.0.clone();
         let wake = self.cold.wake.clone();
+        let store = Arc::clone(&self.cold.store);
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
         self.cold.queue.send(ColdBatch {
             images,
@@ -151,12 +152,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                // A stopped shard no longer needs its answer.
-                if sender.send(Answer::Kept(moved)).is_ok()
-                    && let Some(inbox) = wake
-                {
-                    inbox.wake_cold();
-                }
+                super::cold::settle::deliver_answer(&sender, wake, &store, Answer::Kept(moved));
             }),
         });
     }

@@ -29,6 +29,10 @@ const EXPORT_AHEAD: usize = 2;
 /// node has, so a release from before the gate refuses it whole (ADR-047).
 const LEVELLED: u16 = 0;
 
+/// Largest single block accepted from a snapshot stream, bounding allocation
+/// on corrupt or untrusted `u32` length prefixes.
+const MAX_TRANSFER_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+
 /// A shard's export: its shard index, its start gate (released `EXPORT_AHEAD`
 /// shards ahead), its blocks and parts as they come, then its outcome.
 struct ExportPart {
@@ -227,10 +231,24 @@ fn write_item(out: &mut dyn SnapshotWrite, item: Item) -> Result<bool, Consensus
     }
 }
 
-fn read_block(source: &mut dyn Read) -> std::io::Result<Vec<u8>> {
+fn block_exceeds_limit() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "snapshot block exceeds limit",
+    )
+}
+
+fn read_block(source: &mut dyn Read, remaining: &mut u64) -> std::io::Result<Vec<u8>> {
     let mut length = [0; 4];
     source.read_exact(&mut length)?;
-    let length = usize::try_from(u32::from_be_bytes(length)).map_err(std::io::Error::other)?;
+    *remaining = remaining.checked_sub(4).ok_or_else(block_exceeds_limit)?;
+    let raw = u32::from_be_bytes(length);
+    let len_u64 = u64::from(raw);
+    let length = usize::try_from(raw).map_err(|_| block_exceeds_limit())?;
+    if length > MAX_TRANSFER_BLOCK_BYTES || len_u64 > *remaining {
+        return Err(block_exceeds_limit());
+    }
+    *remaining = remaining.saturating_sub(len_u64);
     let mut block = vec![0; length];
     source.read_exact(&mut block)?;
     Ok(block)
@@ -239,15 +257,19 @@ fn read_block(source: &mut dyn Read) -> std::io::Result<Vec<u8>> {
 /// Reads one shard's blocks from `source` and passes them to it: its head
 /// and the section naming its finished Flows, its hot Flows up to an empty
 /// block, its finished Flows up to another (ADR-022), then its trailer.
-fn feed(source: &mut dyn Read, shard: &SyncSender<Fed>) -> std::io::Result<()> {
+fn feed(
+    source: &mut dyn Read,
+    remaining: &mut u64,
+    shard: &SyncSender<Fed>,
+) -> std::io::Result<()> {
     let stopped = |_| std::io::Error::other("an installing shard stopped");
     for _ in 0..2 {
-        let block = read_block(source)?;
+        let block = read_block(source, remaining)?;
         shard.send(Fed::Block(block)).map_err(stopped)?;
     }
     for _ in 0..2 {
         loop {
-            let block = read_block(source)?;
+            let block = read_block(source, remaining)?;
             let last = block.is_empty();
             shard.send(Fed::Block(block)).map_err(stopped)?;
             if last {
@@ -255,7 +277,7 @@ fn feed(source: &mut dyn Read, shard: &SyncSender<Fed>) -> std::io::Result<()> {
             }
         }
     }
-    let trailer = read_block(source)?;
+    let trailer = read_block(source, remaining)?;
     shard.send(Fed::Block(trailer)).map_err(stopped)
 }
 
@@ -267,12 +289,13 @@ fn read_u16(source: &mut dyn Read) -> Result<u16, ConsensusLogError> {
     Ok(u16::from_be_bytes(number))
 }
 
-/// The format level a snapshot carries, and its shard count. One this
-/// release does not read is refused before any shard is asked.
-fn read_start(source: &mut dyn Read) -> Result<(u16, u16), ConsensusLogError> {
+/// The format level a snapshot carries, its shard count, and the header byte
+/// count consumed. One this release does not read is refused before any shard
+/// is asked.
+fn read_start(source: &mut dyn Read) -> Result<(u16, u16, u64), ConsensusLogError> {
     let first = read_u16(source)?;
     if first != LEVELLED {
-        return Ok((OLDEST, first));
+        return Ok((OLDEST, first, 2));
     }
     let level = read_u16(source)?;
     if level > NEWEST {
@@ -285,7 +308,7 @@ fn read_start(source: &mut dyn Read) -> Result<(u16, u16), ConsensusLogError> {
             "the snapshot has invalid levelled format level {level} (must exceed {OLDEST})"
         )));
     }
-    Ok((level, read_u16(source)?))
+    Ok((level, read_u16(source)?, 6))
 }
 
 /// Installs `source` into every shard, reading it once: each shard builds
@@ -296,7 +319,9 @@ pub(super) fn install(
     router: &Router,
     mut source: Box<dyn SnapshotSource>,
 ) -> Result<(), ConsensusLogError> {
-    let (level, count) = read_start(&mut *source)?;
+    let total_length = source.length();
+    let (level, count, header_bytes) = read_start(&mut *source)?;
+    let mut remaining = total_length.saturating_sub(header_bytes);
     if usize::from(count) != router.shards.len() {
         return Err(machine_error(
             "the snapshot does not match this node's shards",
@@ -322,7 +347,7 @@ pub(super) fn install(
     }
     let read = shards
         .iter()
-        .try_for_each(|(blocks, _)| feed(&mut source, blocks))
+        .try_for_each(|(blocks, _)| feed(&mut source, &mut remaining, blocks))
         .and_then(|()| {
             let mut after = [0; 1];
             match source.read(&mut after)? {
@@ -349,3 +374,21 @@ pub(super) fn install(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod block_limit_tests {
+    use std::io::{Cursor, ErrorKind};
+
+    use super::{MAX_TRANSFER_BLOCK_BYTES, read_block};
+
+    #[test]
+    fn rejects_oversized_or_truncated_block_lengths_before_allocating() {
+        let over_cap =
+            u32::try_from(MAX_TRANSFER_BLOCK_BYTES.saturating_add(1)).unwrap_or(u32::MAX);
+        for (raw_len, mut remaining) in [(u32::MAX, u64::MAX), (over_cap, u64::MAX), (1024, 16)] {
+            let bytes = raw_len.to_be_bytes();
+            let err = read_block(&mut Cursor::new(&bytes), &mut remaining).err();
+            assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidData));
+        }
+    }
+}

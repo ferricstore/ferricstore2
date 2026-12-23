@@ -50,7 +50,7 @@ pub(super) struct Moving {
     /// The bytes written, to find exactly the same value: a checksum told
     /// other bytes of the same length and CRC32 for it.
     bytes: Arc<Vec<u8>>,
-    location: Option<Location>,
+    pub(super) location: Option<Location>,
 }
 
 /// A shard's values waiting to go to disk and those on their way.
@@ -242,6 +242,7 @@ impl ShardState {
         }
         let sender = self.cold.acks.0.clone();
         let wake = self.cold.wake.clone();
+        let store = Arc::clone(&self.cold.store);
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
         self.cold.queue.send(ColdBatch {
             images,
@@ -257,12 +258,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                // A stopped shard no longer needs its answer.
-                if sender.send(Answer::Placed(moved)).is_ok()
-                    && let Some(inbox) = wake
-                {
-                    inbox.wake_cold();
-                }
+                super::cold::settle::deliver_answer(&sender, wake, &store, Answer::Placed(moved));
             }),
         });
     }

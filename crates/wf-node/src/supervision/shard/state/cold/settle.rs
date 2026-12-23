@@ -1,6 +1,7 @@
 //! The end of a shard round for finished Flows (ADR-016): images go to the
 //! cold writer, and its answers turn Flows into stubs.
 
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
@@ -8,6 +9,7 @@ use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 
 use super::super::super::image::{self, Kept};
+use super::super::super::inbox::ShardInbox;
 use super::super::{Entry, Key, ShardState};
 use super::{Answer, HOUR_MS, Stub, values};
 
@@ -194,6 +196,7 @@ impl ShardState {
         }
         let sender = self.cold.acks.0.clone();
         let wake = self.cold.wake.clone();
+        let store = Arc::clone(&self.cold.store);
         self.cold.in_flight = self.cold.in_flight.saturating_add(1);
         self.cold.queue.send_framed(PackedColdBatch {
             bytes,
@@ -213,12 +216,7 @@ impl ShardState {
                     // Not written: the Flows stay in memory.
                     Err(_) => Vec::new(),
                 };
-                // A stopped shard no longer needs its answer.
-                if sender.send(Answer::Cold(acks)).is_ok()
-                    && let Some(inbox) = wake
-                {
-                    inbox.wake_cold();
-                }
+                deliver_answer(&sender, wake, &store, Answer::Cold(acks));
             }),
         });
     }
@@ -324,5 +322,45 @@ pub(in super::super) fn add_release(releases: &mut Vec<(u64, u64)>, file: u64) {
         *count = count.saturating_add(1);
     } else {
         releases.push((file, 1));
+    }
+}
+
+fn release_answer(store: &ColdStore, answer: Answer) {
+    let mut releases = Vec::new();
+    match answer {
+        Answer::Cold(acks) => {
+            for ack in acks {
+                add_release(&mut releases, ack.location.file);
+            }
+        }
+        Answer::Kept(moved) => {
+            for location in moved.into_iter().filter_map(|item| item.location) {
+                add_release(&mut releases, location.file);
+            }
+        }
+        Answer::Placed(moved) => {
+            for location in moved.into_iter().filter_map(|item| item.location) {
+                add_release(&mut releases, location.file);
+            }
+        }
+    }
+    if !releases.is_empty() {
+        drop(store.release_batch(&releases));
+    }
+}
+
+/// Sends a completed cold batch answer back to its shard; if the shard has
+/// stopped or swapped state and dropped its receiver, releases every cold
+/// location hold immediately so no file refcount leaks.
+pub(in super::super) fn deliver_answer(
+    sender: &mpsc::Sender<Answer>,
+    wake: Option<Arc<ShardInbox>>,
+    store: &ColdStore,
+    answer: Answer,
+) {
+    if let Err(mpsc::SendError(answer)) = sender.send(answer) {
+        release_answer(store, answer);
+    } else if let Some(inbox) = wake {
+        inbox.wake_cold();
     }
 }

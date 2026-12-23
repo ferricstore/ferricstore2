@@ -69,19 +69,7 @@ fn finished_block(
 
 impl ShardState {
     fn encode_entry(&self, out: &mut Vec<u8>, key: &Key, entry: &Entry) -> Option<()> {
-        let events = entry.history.events();
-        image::encode_record(
-            out,
-            &key.0,
-            &key.1,
-            entry.priority,
-            (
-                &entry.record,
-                entry.meta.as_deref(),
-                Some(events.as_slice()),
-            ),
-            Kept::All(self.cold_store()),
-        )
+        super::capture::encode_record_with_history(out, key, entry, Kept::All(self.cold_store()))
     }
 
     /// Packs hot Flows as `[u32_be len][record]` frames into ~256 KiB
@@ -142,7 +130,8 @@ impl ShardState {
         send(Exported::Block(section)).then_some(())?;
         self.records.shrink();
         self.prune_empty_indexes();
-        let mut hot: Vec<(&Key, &Entry)> = self.records.in_memory().collect();
+        let mut hot: Vec<(&Key, &Entry)> = Vec::with_capacity(self.records.hot_len());
+        hot.extend(self.records.in_memory());
         hot.sort_unstable_by_key(|(_, entry)| entry.sequence);
         self.export_hot_chunks(&hot, send)?;
         send(Exported::Block(Vec::new())).then_some(())?;
@@ -232,22 +221,37 @@ impl ShardState {
         Some(())
     }
 
-    /// Builds a fresh shard from the blocks `next` yields, as
-    /// [`Self::export_to`] sends them, and replaces this one with it once
-    /// they end in a commit; `None`, leaving the shard as it was, when a
-    /// block does not decode or restore, or the blocks stop first.
-    pub(crate) fn install_from(&mut self, next: &mut dyn FnMut() -> Option<Part>) -> Option<()> {
+    fn maybe_cool_install(&mut self, restored: &mut usize) {
+        *restored = restored.wrapping_add(1);
+        if restored.is_multiple_of(COOL_EVERY) {
+            self.cool();
+            self.settle_cold(COOL_WAIT);
+        }
+    }
+
+    /// Settles in-flight cold writes and releases every stub hold owned by
+    /// this shard before it is discarded. Hot `FlowValue::OnDisk` and
+    /// `Retained::Stored` holds live inside `StoredValue`s whose `Drop` impl
+    /// releases them once this shard is dropped immediately afterward.
+    fn release_all_cold(&mut self) {
+        self.settle_cold(COOL_WAIT);
+        let mut releases: Vec<(u64, u64)> = Vec::new();
+        for (_, stub) in self.records.stubs() {
+            cold::settle::add_release(&mut releases, stub.file());
+        }
+        if !releases.is_empty() {
+            drop(self.cold.store.release_batch(&releases));
+        }
+    }
+
+    fn load_install(&mut self, next: &mut dyn FnMut() -> Option<Part>) -> Option<()> {
         let mut block = || match next()? {
             Part::Block(block) => Some(block),
             Part::Commit => None,
         };
-        let mut fresh = Self::new(self.retention_ms, self.cold.handles());
-        if self.lists_stubs() {
-            fresh.list_stubs();
-        }
         let head = blocks::head(&block()?)?;
         for value in head.shared {
-            fresh.store_shared(
+            self.store_shared(
                 value.partition,
                 value.reference,
                 value.bytes,
@@ -255,28 +259,21 @@ impl ShardState {
             );
         }
         for (flow_type, generation, policy) in head.policies {
-            fresh.restore_policy(&flow_type, generation, &policy).ok()?;
+            self.restore_policy(&flow_type, generation, &policy).ok()?;
         }
         for (kind, name, value) in head.governance {
-            fresh.restore_governance(kind, &name, Some(value)).ok()?;
+            self.restore_governance(kind, &name, Some(value)).ok()?;
         }
         let kept = listed::decode_section(&block()?)?;
         let gone: HashSet<(u64, Location)> = kept.gone.into_iter().collect();
         let mut restored: usize = 0;
-        let mut counted = |fresh: &mut Self| {
-            restored = restored.wrapping_add(1);
-            if restored.is_multiple_of(COOL_EVERY) {
-                fresh.cool();
-                fresh.settle_cold(COOL_WAIT);
-            }
-        };
         loop {
             let record = block()?;
             if record.is_empty() {
                 break;
             }
-            fresh.restore(blocks::record(&record)?);
-            counted(&mut fresh);
+            self.restore(blocks::record(&record)?);
+            self.maybe_cool_install(&mut restored);
         }
         loop {
             let finished = block()?;
@@ -285,21 +282,34 @@ impl ShardState {
             }
             let (removal, location, image) = listed::decode_finished(&finished)?;
             if removal >= kept.low && !gone.contains(&(removal, location)) {
-                fresh.restore_finished(image)?;
-                counted(&mut fresh);
+                self.restore_finished(image)?;
+                self.maybe_cool_install(&mut restored);
             }
         }
         let trailer = blocks::trailer(&block()?)?;
         for stub in trailer.stubs {
-            fresh.restore_stub(stub)?;
+            self.restore_stub(stub)?;
         }
         for holding in trailer.holdings {
-            fresh.restore_holdings(holding.partition, holding.id, &holding.refs);
+            self.restore_holdings(holding.partition, holding.id, &holding.refs);
         }
         for kept in trailer.stored {
-            fresh.restore_stored(kept.partition, kept.id, (kept.kept, kept.location));
+            self.restore_stored(kept.partition, kept.id, (kept.kept, kept.location));
         }
-        if !matches!(next(), Some(Part::Commit)) {
+        matches!(next(), Some(Part::Commit)).then_some(())
+    }
+
+    /// Builds a fresh shard from the blocks `next` yields, as
+    /// [`Self::export_to`] sends them, and replaces this one with it once
+    /// they end in a commit; `None`, leaving the shard as it was, when a
+    /// block does not decode or restore, or the blocks stop first.
+    pub(crate) fn install_from(&mut self, next: &mut dyn FnMut() -> Option<Part>) -> Option<()> {
+        let mut fresh = Self::new(self.retention_ms, self.cold.handles());
+        if self.lists_stubs() {
+            fresh.list_stubs();
+        }
+        if fresh.load_install(next).is_none() {
+            fresh.release_all_cold();
             return None;
         }
         fresh.pack_indexes();
@@ -307,6 +317,9 @@ impl ShardState {
             fresh.keep_users(users);
         }
         fresh.level = self.level.clone();
+        fresh.cold.wake.clone_from(&self.cold.wake);
+        fresh.on_hold = self.on_hold;
+        self.release_all_cold();
         *self = fresh;
         Some(())
     }
@@ -314,5 +327,7 @@ impl ShardState {
 
 #[cfg(test)]
 mod gone;
+#[cfg(test)]
+mod install_cold;
 #[cfg(test)]
 mod tests;

@@ -265,10 +265,10 @@ impl Snapshots {
         // A stub file not deleted now is deleted when the node opens next.
         let _deleted = progress.stubs.written(&named);
         self.trim(base)?;
+        self.files.remove_before(id)?;
         if holding && held.is_ok() {
             self.keep.iter().for_each(|keep| keep.starts(base));
         }
-        self.files.remove_before(id)?;
         Ok(Taken { id, base, held })
     }
 

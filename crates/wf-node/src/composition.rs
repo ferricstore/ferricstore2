@@ -179,7 +179,6 @@ impl QueueNode {
         (log, backup): (Option<Arc<dyn SegmentStorage>>, Option<BackupConfig>),
     ) -> Result<Self, NodeError> {
         config.usable(directory)?;
-        Self::clear_backup_links(directory)?;
         if config.held {
             tracing::warn!("the node is on hold: it hands out no work until opened without --hold");
         }
@@ -205,6 +204,7 @@ impl QueueNode {
         let mut replay = Replay::new(&mut states, config.shards, cut.as_mut());
         let (log, replayed) =
             GroupLog::open_replaying_records(storage, config.log, |record| replay.apply(record))?;
+        Self::clear_backup_links(directory)?;
         let newest_marker = replay.finish()?;
         let log = Arc::new(log);
         tracing::info!(

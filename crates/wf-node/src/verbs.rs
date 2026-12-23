@@ -7,6 +7,7 @@ use std::path::Path;
 
 use wf_storage::backup::{Backup, BackupError, Backups, Moment, clear, restoring};
 
+use crate::composition::snapshot::form::{PrefixCheck, check_file_prefix};
 use crate::composition::{QueueNode, QueueNodeConfig};
 use crate::settings::{At, Verb};
 
@@ -70,6 +71,21 @@ fn named(moment: &Moment, at: Option<At>) -> String {
     )
 }
 
+fn check_snapshot_format(backup: &Backup, moment: &Moment, at: Option<At>) -> Result<(), String> {
+    if let Some(prefix) = backup
+        .snapshot_header(&moment.base)
+        .map_err(|error| told(&error))?
+        && check_file_prefix(&prefix) == PrefixCheck::NewerFormat
+    {
+        return Err(format!(
+            "{} uses a newer format than this release reads; restore with ferricstore2 {} or newer",
+            named(moment, at),
+            moment.base.release
+        ));
+    }
+    Ok(())
+}
+
 fn restore(
     from: &Path,
     data_dir: &Path,
@@ -77,17 +93,7 @@ fn restore(
     node: Option<&str>,
 ) -> Result<String, String> {
     let (backup, moment) = found(from, at, node).map_err(|error| told(&error))?;
-    if let Some(prefix) = backup
-        .snapshot_header(&moment.base)
-        .map_err(|error| told(&error))?
-        && !crate::composition::snapshot::form::readable_file_prefix(&prefix)
-    {
-        return Err(format!(
-            "{} uses a newer format than this release reads; restore with ferricstore2 {} or newer",
-            named(&moment, at),
-            moment.base.release
-        ));
-    }
+    check_snapshot_format(&backup, &moment, at)?;
     backup
         .restore(&moment, data_dir, QueueNodeConfig::default().log)
         .map_err(|error| told(&error))?;
@@ -163,6 +169,7 @@ fn verify(
     node: Option<&str>,
 ) -> Result<String, String> {
     let (backup, moment) = found(from, at, node).map_err(|error| told(&error))?;
+    check_snapshot_format(&backup, &moment, at)?;
     let defaults = QueueNodeConfig::default();
     if let Err(error) = backup.restore_for_verify(&moment, scratch, defaults.log) {
         // Only what this restore began: not a directory it refused.
