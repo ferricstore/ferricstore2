@@ -77,6 +77,17 @@ fn restore(
     node: Option<&str>,
 ) -> Result<String, String> {
     let (backup, moment) = found(from, at, node).map_err(|error| told(&error))?;
+    if let Some(prefix) = backup
+        .snapshot_header(&moment.base)
+        .map_err(|error| told(&error))?
+        && !crate::composition::snapshot::form::readable_file_prefix(&prefix)
+    {
+        return Err(format!(
+            "{} uses a newer format than this release reads; restore with ferricstore2 {} or newer",
+            named(&moment, at),
+            moment.base.release
+        ));
+    }
     backup
         .restore(&moment, data_dir, QueueNodeConfig::default().log)
         .map_err(|error| told(&error))?;
@@ -153,7 +164,7 @@ fn verify(
 ) -> Result<String, String> {
     let (backup, moment) = found(from, at, node).map_err(|error| told(&error))?;
     let defaults = QueueNodeConfig::default();
-    if let Err(error) = backup.restore(&moment, scratch, defaults.log) {
+    if let Err(error) = backup.restore_for_verify(&moment, scratch, defaults.log) {
         // Only what this restore began: not a directory it refused.
         if !matches!(error, BackupError::Refused(_)) && restoring(scratch) {
             let _cleared = clear(scratch);
@@ -162,12 +173,18 @@ fn verify(
     }
     let config = QueueNodeConfig {
         shards: moment.base.shards,
+        snapshot_segments: 0,
+        schedule_poll: None,
         held: true,
         ..defaults
     };
-    let opened = QueueNode::open(scratch, config).map(|node| node.flows());
+    let opened = QueueNode::open(scratch, config).and_then(|node| {
+        let (waiting, leased) = node.flows();
+        let finished = node.verify_cold()?;
+        Ok((waiting, leased, finished))
+    });
     let cleared = clear(scratch).map_err(|error| told(&error));
-    let (waiting, leased) = opened.map_err(|error| {
+    let (waiting, leased, finished) = opened.map_err(|error| {
         format!(
             "{} was restored but does not open: {error}",
             named(&moment, at)
@@ -176,7 +193,7 @@ fn verify(
     cleared?;
     let waiting = counted(waiting, "Flow", "Flows");
     Ok(format!(
-        "The backup is good: {} opens, with {waiting} waiting and {leased} leased.\n",
+        "The backup is good: {} opens, with {waiting} waiting, {leased} leased and {finished} finished.\n",
         named(&moment, at)
     ))
 }

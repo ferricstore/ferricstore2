@@ -1,0 +1,195 @@
+//! Writing a restored data directory from a backup's base and log segments,
+//! and clearing a scratch restore directory.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::Path;
+
+use crate::log::{GroupLogLimits, stream_whole_blocks};
+
+use super::super::directory::{SEGMENT, numbered};
+use super::super::{
+    BackupError, at, create_directories, create_directory_with, damaged, private, read_pieces_into,
+    sync_directory,
+};
+use super::{Backup, Moment, RESTORING};
+
+impl Backup {
+    pub(super) fn restore_with(
+        &self,
+        moment: &Moment,
+        target: &Path,
+        limits: GroupLogLimits,
+        durable: bool,
+    ) -> Result<(), BackupError> {
+        prepare(target, durable)?;
+        let mut buffer = Vec::new();
+        let mut parents = BTreeSet::new();
+        for file in &moment.base.files {
+            let source = self.directory.join("files").join(&file.digest);
+            let path = target.join(&file.path);
+            if let Some(parent) = path.parent() {
+                create_directories(parent, durable)?;
+                parents.extend((parent != target).then(|| parent.to_path_buf()));
+            }
+            let mut out = private().create_new(true).open(&path).map_err(at(&path))?;
+            let digest = read_pieces_into(&source, file.length, &mut buffer, true, |piece| {
+                out.write_all(piece).map_err(at(&path))
+            })?;
+            if digest != file.digest {
+                return Err(damaged(&source, "its bytes are not those it was named for"));
+            }
+            if durable {
+                out.sync_all().map_err(at(&path))?;
+            }
+        }
+        self.restore_log(moment, target, limits, durable)?;
+        for part in ["snapshots", "stubs", "cold", "log"] {
+            let part = target.join(part);
+            create_directories(&part, durable)?;
+            parents.insert(part);
+        }
+        if durable {
+            for parent in parents {
+                sync_directory(&parent)?;
+            }
+            sync_directory(target)?;
+        }
+        let marker = target.join(RESTORING);
+        fs::remove_file(&marker).map_err(at(&marker))?;
+        if durable {
+            sync_directory(target)?;
+        }
+        Ok(())
+    }
+
+    /// Copies the log of `moment`, its last segment cut where it was then.
+    fn restore_log(
+        &self,
+        moment: &Moment,
+        target: &Path,
+        limits: GroupLogLimits,
+        durable: bool,
+    ) -> Result<(), BackupError> {
+        let log = target.join("log");
+        create_directories(&log, durable)?;
+        let (last, cut) = moment.until;
+        for segment in moment.base.segment..=last {
+            let source = numbered(&self.directory.join("log"), segment, SEGMENT);
+            let length = if segment == last {
+                cut
+            } else {
+                self.log
+                    .get(&segment)
+                    .and_then(|lines| lines.last())
+                    .map(|line| line.length)
+                    .ok_or_else(|| damaged(&source, "its lines are missing"))?
+            };
+            let path = numbered(&log, segment, SEGMENT);
+            restore_segment(&source, &path, length, limits.max_block_bytes, durable)?;
+        }
+        Ok(())
+    }
+}
+
+/// Streams `length` bytes of `source` into `path`, checking that every block
+/// is whole.
+fn restore_segment(
+    source: &Path,
+    path: &Path,
+    length: u64,
+    max_block_bytes: usize,
+    durable: bool,
+) -> Result<(), BackupError> {
+    let mut source_file = File::open(source).map_err(at(source))?;
+    let mut out = private().create_new(true).open(path).map_err(at(path))?;
+    let mut write_error: Option<io::Error> = None;
+    let streamed = stream_whole_blocks(&mut source_file, length, max_block_bytes, &mut |piece| {
+        out.write_all(piece).map_err(|error| {
+            let kind = error.kind();
+            write_error = Some(error);
+            io::Error::from(kind)
+        })
+    });
+    let whole = match streamed {
+        Ok(whole) => whole,
+        Err(error) => {
+            if let Some(write_err) = write_error {
+                return Err(at(path)(write_err));
+            }
+            if error.kind() == ErrorKind::UnexpectedEof {
+                return Err(damaged(source, "shorter than its lines say"));
+            }
+            return Err(at(source)(error));
+        }
+    };
+    if !whole {
+        return Err(damaged(source, "its blocks are not whole"));
+    }
+    if durable {
+        out.sync_all().map_err(at(path))?;
+    }
+    Ok(())
+}
+
+/// Makes `target` and marks it as being restored.
+fn prepare(target: &Path, durable: bool) -> Result<(), BackupError> {
+    if target.exists() {
+        for entry in fs::read_dir(target).map_err(at(target))? {
+            let name = entry.map_err(at(target))?.file_name();
+            // What a new ext4 volume holds.
+            if name.to_str() != Some("lost+found") {
+                return Err(BackupError::Refused(format!(
+                    "{} is not empty: a restore needs a new data directory",
+                    target.display()
+                )));
+            }
+        }
+    } else {
+        create_directory_with(target, durable)?;
+    }
+    let marker = target.join(RESTORING);
+    let mut file = match private().create_new(true).open(&marker) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            return Err(BackupError::Refused(format!(
+                "{} is already being restored into",
+                target.display()
+            )));
+        }
+        Err(error) => return Err(at(&marker)(error)),
+    };
+    file.write_all(
+        b"A restore into this directory has not finished. Empty it and restore again.\n",
+    )
+    .map_err(at(&marker))?;
+    if durable {
+        file.sync_all().map_err(at(&marker))?;
+        sync_directory(target)?;
+    }
+    Ok(())
+}
+
+/// Empties `target`, a data directory restored to be looked at, and removes
+/// it where it can be: not when it is a volume of its own.
+///
+/// # Errors
+/// [`BackupError::Io`] when something in it cannot be removed.
+pub fn clear(target: &Path) -> Result<(), BackupError> {
+    for entry in fs::read_dir(target).map_err(at(target))? {
+        let entry = entry.map_err(at(target))?;
+        if entry.file_name().to_str() == Some("lost+found") {
+            continue;
+        }
+        let path = entry.path();
+        let directory = entry.file_type().map_err(at(&path))?.is_dir();
+        if directory {
+            fs::remove_dir_all(&path).map_err(at(&path))?;
+        } else {
+            fs::remove_file(&path).map_err(at(&path))?;
+        }
+    }
+    let _removed = fs::remove_dir(target);
+    Ok(())
+}

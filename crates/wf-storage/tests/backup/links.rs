@@ -41,3 +41,15 @@ fn links_a_stopped_node_left_go_when_the_next_are_made() -> TestResult {
     std::fs::remove_dir_all(data)?;
     Ok(())
 }
+
+#[test]
+fn clear_removes_backup_links_directory_and_tolerates_missing() -> TestResult {
+    let data = fresh("links-clear")?;
+    std::fs::create_dir(data.join("backup"))?;
+    std::fs::write(data.join("backup/0"), b"left")?;
+    Links::clear(&data)?;
+    assert!(!data.join("backup").exists());
+    Links::clear(&data)?;
+    std::fs::remove_dir_all(data)?;
+    Ok(())
+}

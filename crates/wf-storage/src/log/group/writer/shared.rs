@@ -40,6 +40,8 @@ struct Queue {
 
 pub(super) struct Durable {
     through: u64,
+    /// The current segment and the length of its synced blocks (ADR-049).
+    end: (u64, u64),
     failed: Option<GroupLogError>,
     /// Threads currently parked on `durable_changed`.
     waiters: usize,
@@ -63,8 +65,6 @@ pub(in super::super) struct Shared {
     pub(super) syncs: AtomicU64,
     /// The segment appends go to.
     pub(super) segment: AtomicU64,
-    /// The current segment and the length of its synced blocks (ADR-049).
-    end: Mutex<(u64, u64)>,
     /// Closed for good: the writer touches the segments no more.
     closed: AtomicBool,
     /// Where batches went, for an owner that asks (ADR-024).
@@ -93,6 +93,7 @@ impl Shared {
             max_queued_bytes,
             durable: Mutex::new(Durable {
                 through: 0,
+                end,
                 failed: None,
                 waiters: 0,
                 outcomes: BTreeMap::new(),
@@ -102,7 +103,6 @@ impl Shared {
             failed: AtomicBool::new(false),
             syncs: AtomicU64::new(0),
             segment: AtomicU64::new(end.0),
-            end: Mutex::new(end),
             closed: AtomicBool::new(false),
             positions: Positions::default(),
         }
@@ -226,12 +226,12 @@ impl Shared {
     }
 
     pub(in super::super) fn end(&self) -> (u64, u64) {
-        *lock(&self.end)
+        lock(&self.durable).end
     }
 
     /// Notes that `segment` is durable up to `length`.
     pub(super) fn reached(&self, segment: u64, length: u64) {
-        *lock(&self.end) = (segment, length);
+        lock(&self.durable).end = (segment, length);
     }
 
     /// Waits for queued items, swapping them into `into`; returns whether
@@ -258,9 +258,15 @@ impl Shared {
         closing
     }
 
-    pub(super) fn publish(&self, through: u64, outcome: Option<Result<u64, GroupLogError>>) {
+    pub(super) fn publish(
+        &self,
+        through: u64,
+        end: (u64, u64),
+        outcome: Option<Result<u64, GroupLogError>>,
+    ) {
         let mut durable = lock(&self.durable);
         durable.through = through;
+        durable.end = end;
         if let Some(outcome) = outcome {
             durable.outcomes.insert(through, outcome);
         }

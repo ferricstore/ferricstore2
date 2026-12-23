@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use wf_storage::backup::{BackupDirectory, BackupError, BaseFile, Tail};
+use wf_storage::backup::{BackupDirectory, BackupError, Backups, BaseFile, Tail};
 
 use super::{ID, TestResult, base, fresh, length, segments, store};
 
@@ -196,6 +196,7 @@ fn what_no_kept_base_needs_goes() -> TestResult {
         digests.push(store(&backup, &source, 3)?);
         let segment = u64::try_from(index)?;
         log.append(segment, 0, b"log")?;
+        log.synced(segment, 3, 1_000 * (segment + 1), false)?;
         log.synced(segment, 3, 1_000 * (segment + 1), true)?;
     }
     let shared = file(digests.last().ok_or("three")?, 3, "cold/shared");
@@ -261,6 +262,221 @@ fn only_the_owner_reads_a_backup() -> TestResult {
     backup.finish(&base(1, 1, 0, (0, 3)))?;
     std::fs::remove_file(source)?;
     check(&root)?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn corrupted_newline_terminated_last_line_is_damaged() -> TestResult {
+    let root = fresh("bad-last-line")?;
+    {
+        let backup = BackupDirectory::open(&root, ID)?;
+        let mut log = backup.log();
+        log.append(0, 0, b"0123456789")?;
+        log.synced(0, 5, 1_000, false)?;
+        log.synced(0, 10, 2_000, false)?;
+    }
+    let lines = root.join(ID).join("log/00000000000000000000.synced");
+    let text = std::fs::read_to_string(&lines)?;
+    // Corrupt the CRC of the final newline-terminated line.
+    std::fs::write(&lines, text.replacen("2000 10", "2000 11", 1))?;
+
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    let tail = log.tail();
+    assert!(matches!(tail, Err(BackupError::Damaged(_))), "{tail:?}");
+    let opened = Backups::open(&root)?.only(None);
+    assert!(matches!(opened, Err(BackupError::Damaged(_))), "{opened:?}");
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn damaged_closed_earlier_segment_and_invariant_violations_are_refused() -> TestResult {
+    let root = fresh("bad-earlier-line")?;
+    {
+        let backup = BackupDirectory::open(&root, ID)?;
+        let mut log = backup.log();
+        log.append(0, 0, b"0123456789")?;
+        log.synced(0, 10, 1_000, true)?;
+        log.append(1, 0, b"abc")?;
+        log.synced(1, 3, 2_000, false)?;
+    }
+    let seg0 = root.join(ID).join("log/00000000000000000000.synced");
+    let orig = std::fs::read(&seg0)?;
+    let orig_text = std::str::from_utf8(&orig)?;
+
+    // Corrupted newline-terminated last line on a closed earlier segment is damaged.
+    std::fs::write(&seg0, orig_text.replacen("1000 10", "1000 11", 1))?;
+    assert!(matches!(
+        Backups::open(&root)?.only(None),
+        Err(BackupError::Damaged(_))
+    ));
+
+    // Torn tail on an earlier (non-highest) segment is damaged.
+    let mut torn = orig.clone();
+    torn.extend_from_slice(b"1500 10");
+    std::fs::write(&seg0, torn)?;
+    assert!(matches!(
+        Backups::open(&root)?.only(None),
+        Err(BackupError::Damaged(_))
+    ));
+    {
+        let backup = BackupDirectory::open(&root, ID)?;
+        let log = backup.log();
+        assert!(matches!(log.unbroken_from(1), Err(BackupError::Damaged(_))));
+    }
+
+    // A valid line after a closed line violates ordering invariants.
+    let extra = "1500 10 open";
+    let extra_crc = crc32fast::hash(extra.as_bytes());
+    let mut after_closed = orig.clone();
+    after_closed.extend_from_slice(format!("{extra} {extra_crc:08x}\n").as_bytes());
+    std::fs::write(&seg0, after_closed)?;
+    assert!(matches!(
+        Backups::open(&root)?.only(None),
+        Err(BackupError::Damaged(_))
+    ));
+
+    // Decreasing length across lines violates ordering invariants.
+    let first = "1000 10 open";
+    let first_crc = crc32fast::hash(first.as_bytes());
+    let second = "1500 5 open";
+    let second_crc = crc32fast::hash(second.as_bytes());
+    std::fs::write(
+        seg0,
+        format!("{first} {first_crc:08x}\n{second} {second_crc:08x}\n"),
+    )?;
+    assert!(matches!(
+        Backups::open(&root)?.only(None),
+        Err(BackupError::Damaged(_))
+    ));
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn orphan_synced_is_cleaned_by_tail_and_unbroken_from_checks_segment() -> TestResult {
+    let root = fresh("orphan-synced")?;
+    let log_dir = root.join(ID).join("log");
+    {
+        let backup = BackupDirectory::open(&root, ID)?;
+        let mut log = backup.log();
+        log.append(0, 0, b"first")?;
+        log.synced(0, 5, 1_000, true)?;
+        log.append(1, 0, b"second")?;
+        log.synced(1, 6, 2_000, false)?;
+    }
+    // Simulate a missing segment with leftover .synced and a trailing orphan.
+    std::fs::remove_file(log_dir.join("00000000000000000000.wfgl"))?;
+    let orphan = log_dir.join("00000000000000000005.synced");
+    std::fs::copy(log_dir.join("00000000000000000001.synced"), &orphan)?;
+
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    assert_eq!(log.unbroken_from(1)?, 1);
+    let tail = log.tail()?;
+    assert_eq!(
+        tail,
+        Some(Tail {
+            segment: 1,
+            length: 6,
+            closed: false,
+        })
+    );
+    assert!(!log_dir.join("00000000000000000000.synced").exists());
+    assert!(!orphan.exists());
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn prune_uses_earliest_open_moment_and_never_leaves_retention_hole() -> TestResult {
+    let root = fresh("prune-hole")?;
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    // Base 1: open at 1_000, closed at 2_000.
+    log.append(0, 0, b"log0")?;
+    log.synced(0, 4, 1_000, false)?;
+    log.synced(0, 4, 2_000, true)?;
+    backup.finish(&base(1, 1_000, 0, (0, 4)))?;
+    // Base 2: taken at 1_800, but its first open moment is 2_500.
+    log.append(1, 0, b"log1")?;
+    log.synced(1, 4, 2_500, false)?;
+    log.synced(1, 4, 2_600, true)?;
+    backup.finish(&base(2, 1_800, 1, (1, 4)))?;
+    // Base 3: only a closed line (no open moment yet).
+    log.append(2, 0, b"log2")?;
+    log.synced(2, 4, 3_000, true)?;
+    backup.finish(&base(3, 2_800, 2, (2, 4)))?;
+
+    // At from = 2_000, base 2's taken (1_800) <= 2_000, yet its earliest
+    // restorable open moment is 2_500 > 2_000, so base 1 must stay.
+    backup.prune(2_000)?;
+    let kept: Vec<u64> = backup.bases()?.iter().map(|b| b.snapshot).collect();
+    assert_eq!(kept, [1, 2, 3]);
+
+    // At from = 2_500, base 2 covers from, so base 1 goes; base 3 has no
+    // restorable open moment, so base 2 must stay even at u64::MAX.
+    backup.prune(u64::MAX)?;
+    let kept: Vec<u64> = backup.bases()?.iter().map(|b| b.snapshot).collect();
+    assert_eq!(kept, [2, 3]);
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn sweep_orphans_removes_unreferenced_files_and_temp_bases() -> TestResult {
+    let root = fresh("sweep-orphans")?;
+    let backup = BackupDirectory::open(&root, ID)?;
+    let kept_src = root.join("kept");
+    let orphan_src = root.join("orphan");
+    std::fs::write(&kept_src, b"keep-me")?;
+    std::fs::write(&orphan_src, b"drop-me")?;
+    let kept_digest = store(&backup, &kept_src, 7)?;
+    let orphan_digest = store(&backup, &orphan_src, 7)?;
+    let mut taken = base(1, 1_000, 0, (0, 0));
+    taken.files = vec![file(&kept_digest, 7, "snapshots/1.snapshot")];
+    backup.finish(&taken)?;
+
+    let files_dir = root.join(ID).join("files");
+    let bases_dir = root.join(ID).join("bases");
+    std::fs::write(files_dir.join("copying"), b"half")?;
+    std::fs::write(bases_dir.join("00000000000000000002.base.tmp"), b"half")?;
+
+    backup.sweep_orphans()?;
+    assert_eq!(names(&files_dir)?, [kept_digest]);
+    assert!(!files_dir.join(orphan_digest).exists());
+    assert_eq!(names(&bases_dir)?, ["00000000000000000001.base"]);
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn read_into_and_invalid_open_id_behave_as_specified() -> TestResult {
+    let root = fresh("read-into-and-id")?;
+    for bad in ["", "../escape", "bad/id", "not hex"] {
+        let refused = BackupDirectory::open(&root, bad);
+        assert!(
+            matches!(refused, Err(BackupError::Refused(_))),
+            "{bad:?}: {refused:?}"
+        );
+    }
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    log.append(0, 0, b"abcdefghij")?;
+    log.synced(0, 10, 1_000, false)?;
+    let mut buf = [0_u8; 4];
+    log.read_into(0, 3, &mut buf)?;
+    assert_eq!(&buf, b"defg");
+    let past_eof = log.read_into(0, 8, &mut buf);
+    assert!(matches!(past_eof, Err(BackupError::Io(_))), "{past_eof:?}");
+    drop(backup);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

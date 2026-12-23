@@ -43,8 +43,71 @@ pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
 use writer::{Item, Shared};
 
 /// Whether `bytes`, a segment's, are whole blocks to their end (ADR-049).
+#[cfg(test)]
+#[must_use]
 pub(crate) fn whole_blocks(bytes: &[u8], max_block_bytes: usize) -> bool {
-    block::scan(bytes, max_block_bytes).is_ok_and(|(_, _, good)| good == bytes.len())
+    block::verify_whole(bytes, max_block_bytes)
+}
+
+fn read_exact_or_eof(source: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Read};
+
+    match source.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Streams `length` bytes from `source` one group-log block at a time into
+/// `write_piece`, validating every block with a single reusable buffer
+/// (ADR-049).
+///
+/// Returns `Ok(true)` when `source` yields exactly `length` bytes of whole
+/// valid blocks, and `Ok(false)` when `length` stops mid-block, `source` ends
+/// early, or any block header, length bound, checksum or record framing is
+/// invalid.
+///
+/// # Errors
+/// Returns any I/O error from reading `source` (other than unexpected EOF,
+/// which returns `Ok(false)`) or from `write_piece`.
+pub(crate) fn stream_whole_blocks(
+    source: &mut std::fs::File,
+    length: u64,
+    max_block_bytes: usize,
+    write_piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let mut remaining = length;
+    let header_len = u64::try_from(block::BLOCK_HEADER_BYTES).unwrap_or(u64::MAX);
+    let mut header = [0_u8; block::BLOCK_HEADER_BYTES];
+    let mut buffer = Vec::new();
+    while remaining > 0 {
+        if remaining < header_len || !read_exact_or_eof(source, &mut header)? {
+            return Ok(false);
+        }
+        let Some(size) = block::block_size(&header)
+            .filter(|&size| size >= block::BLOCK_HEADER_BYTES && size <= max_block_bytes)
+        else {
+            return Ok(false);
+        };
+        let Ok(size_u64) = u64::try_from(size) else {
+            return Ok(false);
+        };
+        if size_u64 > remaining {
+            return Ok(false);
+        }
+        buffer.resize(size, 0);
+        let Some((head, tail)) = buffer.split_at_mut_checked(block::BLOCK_HEADER_BYTES) else {
+            return Ok(false);
+        };
+        head.copy_from_slice(&header);
+        if !read_exact_or_eof(source, tail)? || !block::verify_whole(&buffer, max_block_bytes) {
+            return Ok(false);
+        }
+        write_piece(&buffer)?;
+        remaining = remaining.saturating_sub(size_u64);
+    }
+    Ok(true)
 }
 
 /// Size limits for records, blocks and segments.

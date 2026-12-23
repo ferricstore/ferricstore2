@@ -43,6 +43,7 @@ impl Request {
                 | Self::Install { .. }
                 | Self::ForgetParts
                 | Self::Capture { .. }
+                | Self::VerifyCold { .. }
         )
     }
 
@@ -57,7 +58,8 @@ impl Request {
             | Self::ValueRead { .. }
             | Self::GetEncoded { .. }
             | Self::HistoryEncoded { .. }
-            | Self::QueryEncoded { .. } => true,
+            | Self::QueryEncoded { .. }
+            | Self::VerifyCold { .. } => true,
             _ => false,
         }
     }
@@ -102,6 +104,7 @@ impl Request {
             Self::Policies { done } => done(Err(error)),
             Self::Install { done, .. } | Self::Export { done, .. } => done(Err(error)),
             Self::ForgetParts => {}
+            Self::VerifyCold { done } => done(Err(error)),
         }
     }
 }

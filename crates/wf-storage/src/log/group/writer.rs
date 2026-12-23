@@ -96,7 +96,6 @@ impl Writer {
             .length
             .checked_add(added)
             .ok_or(GroupLogError::Uncertain)?;
-        shared.reached(self.segment, self.length);
         shared.syncs.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -125,7 +124,7 @@ impl Writer {
             return Ok(());
         }
         self.write(shared)?;
-        shared.publish(last, None);
+        shared.publish(last, (self.segment, self.length), None);
         self.pending.clear();
         self.sequences.clear();
         if self.pending.capacity() > MAX_RETAINED_ITEMS {
@@ -172,7 +171,7 @@ impl Writer {
                     self.remove_before(shared, before)
                 }
             };
-            shared.publish(sequence, Some(outcome));
+            shared.publish(sequence, (self.segment, self.length), Some(outcome));
         }
         self.flush(shared, last)
     }

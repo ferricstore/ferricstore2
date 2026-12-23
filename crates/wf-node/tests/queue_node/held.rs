@@ -2,16 +2,21 @@
 //! at what was restored, cancels what the world has seen already, and opens it
 //! again without the hold.
 
+use std::collections::BTreeMap;
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use wf_application::commands::flow::{self, FlowService, Term};
-use wf_application::commands::queue::{ClaimFlows, QueueService};
-use wf_node::composition::{QueueNode, QueueNodeConfig};
+use wf_application::commands::queue::{
+    ClaimFlows, ClaimGovernance, PackedCompleteFlows, QueueService,
+};
+use wf_node::composition::{NodeError, QueueNode, QueueNodeConfig, Replica};
 
 use super::{
-    TestResult, call, claim, claim_request, complete, completion, create, directory, open_with,
+    TestResult, call, claim, claim_request, complete, completion, create, directory, log_bytes,
+    open_with,
 };
 
 const SOON: Duration = Duration::from_millis(100);
@@ -211,6 +216,176 @@ fn a_blocking_claim_on_hold_waits_out_its_time_without_spinning() -> TestResult 
     assert_eq!(answers.recv_timeout(Duration::from_secs(5))??, []);
     assert!(started.elapsed() >= Duration::from_millis(400));
     drop(node);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+/// Sets up a node with a `max_running` policy on `"gov"` and an explicit
+/// governance limit `"explicit-scope"`, then reopens it on hold.
+fn setup_governed_held(path: &Path) -> TestResult<QueueNode> {
+    {
+        let node = open_with(
+            path,
+            QueueNodeConfig {
+                schedule_poll: None,
+                snapshot_segments: 0,
+                retention_ms: 60_000,
+                ..config(false)
+            },
+        )?;
+        let running = map(&[("limit", Term::Int(2)), ("strict", Term::Bool(true))]);
+        let governance = map(&[("limits", map(&[("running", running)]))]);
+        let states = map(&[("queued", map(&[("governance", governance)]))]);
+        run(
+            &node,
+            "FLOW.POLICY.SET",
+            &[("type", text("gov")), ("states", states)],
+        )??;
+        run(
+            &node,
+            "FLOW.LIMIT.LEASE",
+            &[
+                ("scope", text("explicit-scope")),
+                ("shard_id", Term::Int(0)),
+                ("amount", Term::Int(5)),
+                ("limit", Term::Int(5)),
+                ("ttl_ms", Term::Int(600_000)),
+                ("now_ms", Term::Int(1_000)),
+            ],
+        )??;
+        run(
+            &node,
+            "FLOW.CREATE",
+            &[("id", text("g1")), ("type", text("gov"))],
+        )??;
+        assert!(create(&node, &["e1"])?.iter().all(Result::is_ok));
+    }
+    open_with(
+        path,
+        QueueNodeConfig {
+            schedule_poll: None,
+            snapshot_segments: 0,
+            ..config(true)
+        },
+    )
+}
+
+fn assert_held_claim_empty(node: &QueueNode, request: ClaimFlows) -> TestResult {
+    assert_eq!(call(|reply| node.claim(request.clone(), reply))??, []);
+    let packed = call(|reply| node.claim_due_packed(request.clone(), reply))??;
+    assert!(packed.is_empty());
+    let outcome = call(|reply| {
+        node.complete_and_claim_packed(
+            PackedCompleteFlows {
+                data: std::sync::Arc::from([]),
+                partition: None,
+                items: Vec::new(),
+            },
+            request,
+            reply,
+        );
+    })??;
+    assert!(outcome.claimed?.is_empty());
+    Ok(())
+}
+
+fn limit_owner(node: &QueueNode, scope: &str) -> TestResult<Term> {
+    Ok(run(
+        node,
+        "FLOW.LIMIT.GET",
+        &[("scope", text(scope)), ("now_ms", Term::Int(1_500))],
+    )??)
+}
+
+#[test]
+fn a_node_on_hold_skips_governance_limits_and_writes_no_wal_on_claims() -> TestResult {
+    let path = directory("held-governed")?;
+    let node = setup_governed_held(&path)?;
+    let wal_before = log_bytes(&path)?;
+    let explicit_before = limit_owner(&node, "explicit-scope")?;
+
+    let policy_claim = ClaimFlows {
+        flow_type: b"gov".to_vec(),
+        ..claim_request(5)
+    };
+    let explicit_claim = ClaimFlows {
+        governance: ClaimGovernance {
+            given: true,
+            scope: Some(b"explicit-scope".to_vec()),
+            shard: Some(0),
+        },
+        ..claim_request(5)
+    };
+    assert_held_claim_empty(&node, policy_claim)?;
+    assert_held_claim_empty(&node, explicit_claim)?;
+
+    assert_eq!(limit_owner(&node, "flow-running:gov")?, Term::Nil);
+    assert_eq!(limit_owner(&node, "explicit-scope")?, explicit_before);
+
+    drop(node);
+    assert_eq!(log_bytes(&path)?, wal_before);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+#[test]
+fn a_node_on_hold_blocks_schedule_fires_and_retention_cleanup() -> TestResult {
+    let path = directory("held-ops")?;
+    let node = held(&path)?;
+    let wal_before = log_bytes(&path)?;
+
+    let manual = run(&node, "FLOW.SCHEDULE.FIRE", &[("id", text("due"))])?;
+    assert_eq!(manual, Err("ERR the node is on hold (--hold)".to_owned()));
+
+    let due = run(
+        &node,
+        "FLOW.SCHEDULE.FIRE_DUE",
+        &[("now_ms", Term::Int(100_000)), ("worker", text("w"))],
+    )??;
+    assert_eq!(due.get(b"claimed"), Some(&Term::Int(0)));
+    assert_eq!(due.get(b"fired"), Some(&Term::Int(0)));
+    assert_eq!(state(&node, "scheduled")?, None);
+
+    let cleaned = run(
+        &node,
+        "FLOW.RETENTION_CLEANUP",
+        &[
+            ("now_ms", Term::Int(9_999_999_999_999)),
+            ("limit", Term::Int(100)),
+        ],
+    )??;
+    assert_eq!(cleaned.get(b"flows"), Some(&Term::Int(0)));
+    assert_eq!(cleaned.get(b"active_timeouts"), Some(&Term::Int(0)));
+    assert_eq!(state(&node, "done")?, Some(text("completed")));
+    assert_eq!(state(&node, "overdue")?, Some(text("queued")));
+
+    drop(node);
+    assert_eq!(log_bytes(&path)?, wal_before);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+#[test]
+fn a_replicated_member_refuses_to_open_on_hold() -> TestResult {
+    let path = directory("held-replica")?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?.to_string();
+    let replica = Replica {
+        id: 1,
+        peers: BTreeMap::from([(1, address)]),
+        voter: true,
+        listener,
+        snapshot_every: 0,
+        keep_logs: 0,
+        max_frame_bytes: wf_consensus::group::MAX_FRAME_BYTES,
+    };
+    let refused = QueueNode::open_replicated(&path, config(true), replica).err();
+    assert_eq!(
+        refused,
+        Some(NodeError::Group(
+            "a group's member cannot be opened on hold"
+        ))
+    );
     std::fs::remove_dir_all(path)?;
     Ok(())
 }

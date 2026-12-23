@@ -135,6 +135,11 @@ impl QueueNode {
         config: QueueNodeConfig,
         replica: Replica,
     ) -> Result<Self, NodeError> {
+        if config.held {
+            return Err(NodeError::Group(
+                "a group's member cannot be opened on hold",
+            ));
+        }
         config.usable(directory)?;
         // Every committed round is applied again, so no earlier cold file
         // is named.

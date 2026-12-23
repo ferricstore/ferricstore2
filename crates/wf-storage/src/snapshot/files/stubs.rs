@@ -135,25 +135,13 @@ impl StubFiles {
     /// or written.
     pub fn append(&mut self, hour: u64, chunk: &[u8]) -> Result<(), SnapshotError> {
         let length = u32::try_from(chunk.len()).map_err(|_| SnapshotError::Unavailable)?;
+        let fresh = !self.named.contains_key(&hour) && !self.staged.contains_key(&hour);
         let start = match self.staged.get(&hour) {
             Some(&staged) => staged,
             None => self.named.get(&hour).copied().unwrap_or(0),
         };
         if !self.open.contains_key(&hour) {
-            let path = self.path(hour);
-            let existed = path.exists();
-            self.created |= !existed;
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(unavailable)?;
-            if !existed && !self.named.contains_key(&hour) && !self.new_files.contains(&hour) {
-                self.new_files.push(hour);
-            }
-            // What an abandoned attempt appended goes.
-            file.set_len(start).map_err(unavailable)?;
+            let file = self.open_for_append(hour, start, fresh)?;
             self.open.insert(hour, file);
         }
         let file = self.open.get(&hour).ok_or(SnapshotError::Unavailable)?;
@@ -168,6 +156,45 @@ impl StubFiles {
             .ok_or(SnapshotError::Unavailable)?;
         self.staged.insert(hour, end);
         Ok(())
+    }
+
+    fn open_for_append(
+        &mut self,
+        hour: u64,
+        start: u64,
+        fresh: bool,
+    ) -> Result<File, SnapshotError> {
+        let path = self.path(hour);
+        if fresh {
+            // Unlink any unreferenced leftover file so a hard-linked inode held
+            // by a backup base is never truncated in place.
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(unavailable(error));
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(unavailable)?;
+            self.created = true;
+            if !self.new_files.contains(&hour) {
+                self.new_files.push(hour);
+            }
+            return Ok(file);
+        }
+        let existed = path.exists();
+        self.created |= !existed;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(unavailable)?;
+        // What an abandoned attempt appended goes.
+        file.set_len(start).map_err(unavailable)?;
+        Ok(file)
     }
 
     /// Makes this attempt's appends durable.
@@ -199,10 +226,10 @@ impl StubFiles {
     /// written, and deletes the files it does not name.
     ///
     /// # Errors
-    /// [`SnapshotError::Unavailable`] when a file cannot be deleted (the files
-    /// after it are not tried); it is no longer known, so it is deleted when
-    /// the directory is adopted at the next open, or cut when its hour is
-    /// appended to.
+    /// [`SnapshotError::Unavailable`] when any unnamed file cannot be deleted
+    /// (all remaining unnamed files are still attempted); any file left behind
+    /// is unlinked when the directory is adopted at the next open, or before a
+    /// fresh file is created when its hour is appended to again.
     pub fn written(&mut self, named: &[(u64, u64)]) -> Result<(), SnapshotError> {
         let unnamed: Vec<u64> = self
             .lengths()
@@ -213,15 +240,16 @@ impl StubFiles {
         self.staged.clear();
         self.open.clear();
         self.new_files.clear();
+        let mut outcome = Ok(());
         for hour in unnamed {
-            match fs::remove_file(self.path(hour)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(SnapshotError::Unavailable);
-                }
-                _ => {}
+            if let Err(error) = fs::remove_file(self.path(hour))
+                && error.kind() != std::io::ErrorKind::NotFound
+                && outcome.is_ok()
+            {
+                outcome = Err(SnapshotError::Unavailable);
             }
         }
-        Ok(())
+        outcome
     }
 
     /// Drops an attempt that failed before its body was written: the next

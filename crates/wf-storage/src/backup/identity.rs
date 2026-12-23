@@ -12,6 +12,14 @@ const NAME: &str = "identity";
 const TEMP: &str = "identity.tmp";
 const FIRST: &str = "ferricstore2-identity 1 ";
 
+/// Whether `id` is a valid backup id: non-empty, ASCII hex digits and `-`.
+pub(super) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
 /// The id of the data directory `data`; `None` when it has none yet.
 ///
 /// # Errors
@@ -29,12 +37,7 @@ pub fn identity(data: &Path) -> Result<Option<String>, BackupError> {
     };
     text.strip_prefix(FIRST)
         .and_then(|rest| rest.strip_suffix('\n'))
-        .filter(|id| {
-            !id.is_empty()
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        })
+        .filter(|id| valid_id(id))
         .map(|id| Some(id.to_owned()))
         .ok_or_else(|| damaged(&path, "not an id"))
 }
@@ -42,8 +45,12 @@ pub fn identity(data: &Path) -> Result<Option<String>, BackupError> {
 /// Gives the data directory `data` the id `id`, whole or not at all.
 ///
 /// # Errors
+/// [`BackupError::Refused`] when `id` is not a valid backup id, and
 /// [`BackupError::Io`] when it cannot be written.
 pub fn identify(data: &Path, id: &str) -> Result<(), BackupError> {
+    if !valid_id(id) {
+        return Err(BackupError::Refused(format!("invalid backup id: {id:?}")));
+    }
     let temp = data.join(TEMP);
     let path = data.join(NAME);
     let mut file = private()

@@ -1,6 +1,7 @@
 //! A backup directory that is missing, or gone for long: the node serves on,
 //! keeps a bounded part of its log for it, and backs up again by itself.
 
+use wf_application::commands::flow::Term;
 use wf_node::composition::QueueNode;
 
 use super::super::TestResult;
@@ -17,7 +18,7 @@ fn a_node_serves_without_its_backup_directory_and_uses_it_once_it_is_there() -> 
     reached(&node, &backups)?;
     drop(node);
     let node = restored(&backups, None, &root.join("restored"))?;
-    assert_eq!(super::records(&node, &["early-0".into()])?.len(), 1);
+    assert_ne!(get(&node, "early-0")?, Term::Nil);
     drop(node);
     std::fs::remove_dir_all(root)?;
     Ok(())
@@ -74,10 +75,7 @@ fn log_waits_for_a_backup_that_is_away_but_not_for_ever() -> TestResult {
     assert!(end < after.time);
     let last = format!("c{}-0", step - 1);
     let node = restored(&backups, None, &root.join("restored"))?;
-    assert_ne!(
-        get(&node, &last)?,
-        wf_application::commands::flow::Term::Nil
-    );
+    assert_ne!(get(&node, &last)?, Term::Nil);
     drop(node);
     std::fs::remove_dir_all(root)?;
     Ok(())

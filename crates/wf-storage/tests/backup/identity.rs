@@ -51,3 +51,25 @@ fn what_a_backup_asks_of_a_directory_is_answered_without_it() -> TestResult {
     std::fs::remove_dir_all(data)?;
     Ok(())
 }
+
+#[test]
+fn invalid_id_is_refused_by_identify() -> TestResult {
+    let data = fresh("identity-invalid")?;
+    for bad in [
+        "",
+        "../escape",
+        "bad/id",
+        "with space",
+        "line\n",
+        "not-hex-z",
+    ] {
+        let refused = identify(&data, bad);
+        assert!(
+            matches!(refused, Err(BackupError::Refused(_))),
+            "{bad:?}: {refused:?}"
+        );
+    }
+    assert_eq!(identity(&data)?, None);
+    std::fs::remove_dir_all(data)?;
+    Ok(())
+}

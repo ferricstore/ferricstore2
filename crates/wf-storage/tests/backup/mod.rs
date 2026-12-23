@@ -9,6 +9,7 @@ use wf_storage::backup::{BackupDirectory, Base};
 use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogLimits};
 
 mod directory;
+mod hardening;
 mod identity;
 mod links;
 mod restore;

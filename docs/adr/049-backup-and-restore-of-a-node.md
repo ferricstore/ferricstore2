@@ -112,10 +112,12 @@ does. `release` says which one wrote it, and a refusal names it.
 ### How a base is taken
 
 1. The backup thread takes a snapshot as the snapshot thread does, under the
-   same lock. Before anything older is deleted, the snapshot, the stub files and
-   the cold files are hard-linked into `<data dir>/backup/`, so their bytes stay
-   whatever the node deletes. A cold file whose path, length and modification
-   time are those the last base recorded is not copied again.
+   same lock. Cold files retired before the snapshot began are swept first
+   (`snapshot_written`), and before any stub files, older snapshots or log
+   segments are deleted, the snapshot, the stub files and the remaining cold
+   files are hard-linked into `<data dir>/backup/`, so their bytes stay
+   whatever the node deletes later. A cold file whose path, length and
+   modification time are those the last base recorded is not copied again.
 2. The snapshot's markers are durable then, so the log's durable end is where
    the base is whole.
 3. The files are copied, each hashed as it is read. The log keeps being copied
@@ -183,9 +185,11 @@ no list does not exist, and the log goes on from its last whole line.
 ## Design review (solo)
 
 - *Can a base name a file that is gone?* The links are made under the lock the
-  deletions take (`Snapshots::take`), after the snapshot is in place and before
-  its deletions. Cold files are deleted by `snapshot_written` alone, under the
-  same lock.
+  deletions take (`Snapshots::take`), after the snapshot is in place, after
+  `snapshot_written(begun)` sweeps only cold files already unused before capture
+  began, and before stub, log, or older-snapshot deletions. Cold files still
+  referenced by the snapshot are deleted only by a later `snapshot_written`,
+  under the same lock.
 - *A link shares its bytes with a file still written to.* Stub files and the
   newest cold file only grow, and a base takes the length it named. A stub file
   is cut back only to what a written snapshot names, never less than a base's.

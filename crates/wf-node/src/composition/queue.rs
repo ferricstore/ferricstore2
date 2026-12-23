@@ -245,6 +245,7 @@ impl QueueService for QueueNode {
             Some(router) if router.serving().is_err() => {
                 reply(router.serving().map(|()| Vec::new()));
             }
+            Some(router) if router.held => super::claim::start(router, request, None, reply),
             Some(router) => self.governed_claim(router, request, reply),
             None => reply(Err(ServiceError::Unavailable)),
         }
@@ -255,6 +256,7 @@ impl QueueService for QueueNode {
             Some(router) if router.serving().is_err() => {
                 reply(router.serving().map(|()| PackedClaimedFlows::new()));
             }
+            Some(router) if router.held => super::claim::start_packed(router, request, reply),
             Some(router) => self.governed_claim_packed(router, request, reply),
             None => reply(Err(ServiceError::Unavailable)),
         }

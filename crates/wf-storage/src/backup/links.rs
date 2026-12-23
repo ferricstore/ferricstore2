@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use super::{BackupError, at, create_directory};
+use super::{BackupError, at, create_directory, sync_directory};
 
 const NAME: &str = "backup";
 
@@ -33,14 +33,27 @@ pub struct Links {
     files: Vec<HeldFile>,
 }
 
-fn clear(directory: &Path) -> Result<(), BackupError> {
+fn remove_dir(directory: &Path) -> Result<bool, BackupError> {
     match fs::remove_dir_all(directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(at(directory)(error)),
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(at(directory)(error)),
     }
 }
 
 impl Links {
+    /// Removes `<data_dir>/backup` if it exists and syncs `data_dir`.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when the directory cannot be removed or `data_dir`
+    /// cannot be synced.
+    pub fn clear(data_dir: &Path) -> Result<(), BackupError> {
+        if remove_dir(&data_dir.join(NAME))? {
+            sync_directory(data_dir)?;
+        }
+        Ok(())
+    }
+
     /// No links yet for the data directory `data`; those a stopped node left
     /// are removed.
     ///
@@ -48,7 +61,7 @@ impl Links {
     /// [`BackupError::Io`] when the links' directory cannot be made anew.
     pub fn open(data: &Path) -> Result<Self, BackupError> {
         let directory = data.join(NAME);
-        clear(&directory)?;
+        let _removed = remove_dir(&directory)?;
         create_directory(&directory)?;
         Ok(Self {
             data: data.to_path_buf(),
@@ -101,6 +114,6 @@ impl Links {
 impl Drop for Links {
     fn drop(&mut self) {
         // What stays goes when the next links are made.
-        drop(clear(&self.directory));
+        drop(remove_dir(&self.directory));
     }
 }

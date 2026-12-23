@@ -2,17 +2,19 @@
 //! directory as it was at one of them.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use crate::log::{GroupLogLimits, whole_blocks};
+use crate::log::GroupLogLimits;
 
-use super::directory::{LINES, SEGMENT, bases, lines, numbered};
+use super::directory::{bases, read_log};
 use super::synced::Synced;
-use super::{
-    BackupError, Base, at, create_directory, damaged, numbers, private, read_pieces, sync_directory,
-};
+use super::{BackupError, Base, at, damaged};
+
+mod write;
+
+pub use write::clear;
 
 /// The file a data directory holds while it is being restored: a node does
 /// not open one that has it.
@@ -102,10 +104,7 @@ impl Backups {
 impl Backup {
     fn open(directory: PathBuf) -> Result<Self, BackupError> {
         let bases = bases(&directory)?;
-        let mut log = BTreeMap::new();
-        for segment in numbers(&directory.join("log"), LINES)? {
-            log.insert(segment, lines(&directory, segment)?.0);
-        }
+        let log = read_log(&directory)?;
         Ok(Self {
             directory,
             bases,
@@ -137,38 +136,52 @@ impl Backup {
         .filter(|(segment, line)| (*segment, line.length) >= base.ready)
     }
 
-    /// The moments that start from `base`: where a copy ended. One goes on
+    /// The open lines that start from `base`: where a copy ended. One goes on
     /// after a segment it closes, so the node held more by then.
-    fn moments<'a>(&'a self, base: &'a Base) -> impl Iterator<Item = Moment> + 'a {
-        self.lines(base)
-            .filter(|(_, line)| !line.closed)
-            .map(|(segment, line)| Moment {
-                time: line.time,
-                base: base.clone(),
-                until: (segment, line.length),
-            })
+    fn open_lines<'a>(&'a self, base: &'a Base) -> impl Iterator<Item = (u64, &'a Synced)> + 'a {
+        self.lines(base).filter(|(_, line)| !line.closed)
     }
 
-    /// All there is after `base`, a last copy that did not end included: the
-    /// node as it was some time after the last moment.
-    fn newest(&self, base: &Base) -> Option<Moment> {
-        let (segment, line) = self.lines(base).last()?;
+    /// The last open moment starting from `base` not after `time`.
+    fn at(&self, base: &Base, time: u64) -> Option<Moment> {
+        let (segment, line) = self
+            .open_lines(base)
+            .filter(|(_, line)| line.time <= time)
+            .last()?;
         Some(Moment {
-            time: self
-                .moments(base)
-                .last()
-                .map_or(line.time, |last| last.time),
+            time: line.time,
             base: base.clone(),
             until: (segment, line.length),
         })
     }
 
-    /// The first and last moment that start from `base`.
+    /// All there is after `base`, a last copy that did not end included: the
+    /// node as it was some time after the last moment.
+    fn newest(&self, base: &Base) -> Option<Moment> {
+        let mut last_line = None;
+        let mut last_open_time = None;
+        for (segment, line) in self.lines(base) {
+            last_line = Some((segment, line));
+            if !line.closed {
+                last_open_time = Some(line.time);
+            }
+        }
+        let (segment, line) = last_line?;
+        Some(Moment {
+            time: last_open_time.unwrap_or(line.time),
+            base: base.clone(),
+            until: (segment, line.length),
+        })
+    }
+
+    /// The earliest and latest moment that start from `base`.
     #[must_use]
     pub fn range(&self, base: &Base) -> Option<(u64, u64)> {
-        let mut moments = self.moments(base).map(|moment| moment.time);
-        let first = moments.next()?;
-        Some((first, moments.last().unwrap_or(first)))
+        let mut times = self.open_lines(base).map(|(_, line)| line.time);
+        let first = times.next()?;
+        Some(times.fold((first, first), |(min, max), time| {
+            (min.min(time), max.max(time))
+        }))
     }
 
     /// The last moment not after `time` (ms), or without one all there is,
@@ -179,10 +192,7 @@ impl Backup {
     /// [`BackupError::Refused`] when there is none at all.
     pub fn moment(&self, time: Option<u64>) -> Result<Moment, BackupError> {
         let found = self.bases.iter().rev().find_map(|base| match time {
-            Some(time) => self
-                .moments(base)
-                .filter(|moment| moment.time <= time)
-                .last(),
+            Some(time) => self.at(base, time),
             None => self.newest(base),
         });
         if let Some(moment) = found {
@@ -191,11 +201,39 @@ impl Backup {
         let first = self
             .bases
             .iter()
-            .find_map(|base| self.range(base).map(|(first, _)| first));
+            .filter_map(|base| self.range(base).map(|(first, _)| first))
+            .min();
         Err(first.map_or_else(
             || BackupError::Refused("the backup holds no whole base yet".to_owned()),
             |first| BackupError::Before { first },
         ))
+    }
+
+    /// Reads up to 32 bytes from the base's snapshot file so a caller can
+    /// inspect its format version/level before restoring.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] or [`BackupError::Damaged`] if the file cannot be
+    /// read.
+    pub fn snapshot_header(&self, base: &Base) -> Result<Option<Vec<u8>>, BackupError> {
+        let Some(file) = base
+            .files
+            .iter()
+            .find(|file| file.path.starts_with("snapshots/") && file.path.ends_with(".snapshot"))
+        else {
+            return Ok(None);
+        };
+        let path = self.directory.join("files").join(&file.digest);
+        let size = usize::try_from(file.length.min(32)).unwrap_or(32);
+        let mut handle = File::open(&path).map_err(at(&path))?;
+        let mut bytes = vec![0; size];
+        match handle.read_exact(&mut bytes) {
+            Ok(()) => Ok(Some(bytes)),
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                Err(damaged(&path, "shorter than its base says"))
+            }
+            Err(error) => Err(at(&path)(error)),
+        }
     }
 
     /// Writes the data directory as it was at `moment` to `target`, which is
@@ -212,121 +250,21 @@ impl Backup {
         target: &Path,
         limits: GroupLogLimits,
     ) -> Result<(), BackupError> {
-        prepare(target)?;
-        for file in &moment.base.files {
-            let source = self.directory.join("files").join(&file.digest);
-            let path = target.join(&file.path);
-            if let Some(parent) = path.parent() {
-                create_directory(parent)?;
-            }
-            let mut out = private().create_new(true).open(&path).map_err(at(&path))?;
-            let digest = read_pieces(&source, file.length, |piece| {
-                out.write_all(piece).map_err(at(&path))
-            })?;
-            if digest != file.digest {
-                return Err(damaged(&source, "its bytes are not those it was named for"));
-            }
-            out.sync_all().map_err(at(&path))?;
-        }
-        self.restore_log(moment, target, limits)?;
-        for part in ["snapshots", "stubs", "cold", "log"] {
-            let part = target.join(part);
-            create_directory(&part)?;
-            sync_directory(&part)?;
-        }
-        sync_directory(target)?;
-        let marker = target.join(RESTORING);
-        fs::remove_file(&marker).map_err(at(&marker))?;
-        sync_directory(target)
+        self.restore_with(moment, target, limits, true)
     }
 
-    /// Copies the log of `moment`, its last segment cut where it was then.
-    fn restore_log(
+    /// Writes the data directory as it was at `moment` to `target` without
+    /// fsyncing files or directories, for scratch verification that removes
+    /// `target` immediately after.
+    ///
+    /// # Errors
+    /// As [`Self::restore`].
+    pub fn restore_for_verify(
         &self,
         moment: &Moment,
         target: &Path,
         limits: GroupLogLimits,
     ) -> Result<(), BackupError> {
-        let log = target.join("log");
-        create_directory(&log)?;
-        let (last, cut) = moment.until;
-        for segment in moment.base.segment..=last {
-            let source = numbered(&self.directory.join("log"), segment, SEGMENT);
-            let length = if segment == last {
-                cut
-            } else {
-                self.log
-                    .get(&segment)
-                    .and_then(|lines| lines.last())
-                    .map_or(0, |line| line.length)
-            };
-            let mut bytes = Vec::new();
-            let _digest = read_pieces(&source, length, |piece| {
-                bytes.extend_from_slice(piece);
-                Ok(())
-            })?;
-            // A node cuts what is not whole at its log's end without a word.
-            if !whole_blocks(&bytes, limits.max_block_bytes) {
-                return Err(damaged(&source, "its blocks are not whole"));
-            }
-            let path = numbered(&log, segment, SEGMENT);
-            let mut out = private().create_new(true).open(&path).map_err(at(&path))?;
-            out.write_all(&bytes)
-                .and_then(|()| out.sync_all())
-                .map_err(at(&path))?;
-        }
-        Ok(())
+        self.restore_with(moment, target, limits, false)
     }
-}
-
-/// Makes `target` and marks it as being restored.
-fn prepare(target: &Path) -> Result<(), BackupError> {
-    if target.exists() {
-        for entry in fs::read_dir(target).map_err(at(target))? {
-            let name = entry.map_err(at(target))?.file_name();
-            // What a new ext4 volume holds.
-            if name.to_str() != Some("lost+found") {
-                return Err(BackupError::Refused(format!(
-                    "{} is not empty: a restore needs a new data directory",
-                    target.display()
-                )));
-            }
-        }
-    } else {
-        create_directory(target)?;
-    }
-    let marker = target.join(RESTORING);
-    let mut file = private()
-        .create_new(true)
-        .open(&marker)
-        .map_err(at(&marker))?;
-    file.write_all(
-        b"A restore into this directory has not finished. Empty it and restore again.\n",
-    )
-    .and_then(|()| file.sync_all())
-    .map_err(at(&marker))?;
-    sync_directory(target)
-}
-
-/// Empties `target`, a data directory restored to be looked at, and removes
-/// it where it can be: not when it is a volume of its own.
-///
-/// # Errors
-/// [`BackupError::Io`] when something in it cannot be removed.
-pub fn clear(target: &Path) -> Result<(), BackupError> {
-    for entry in fs::read_dir(target).map_err(at(target))? {
-        let entry = entry.map_err(at(target))?;
-        if entry.file_name().to_str() == Some("lost+found") {
-            continue;
-        }
-        let path = entry.path();
-        let directory = entry.file_type().map_err(at(&path))?.is_dir();
-        if directory {
-            fs::remove_dir_all(&path).map_err(at(&path))?;
-        } else {
-            fs::remove_file(&path).map_err(at(&path))?;
-        }
-    }
-    let _removed = fs::remove_dir(target);
-    Ok(())
 }

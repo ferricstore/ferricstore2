@@ -21,12 +21,20 @@ pub struct Tail {
     pub closed: bool,
 }
 
+#[derive(Debug)]
+struct OpenSegment {
+    number: u64,
+    file: File,
+    /// Whether `<number>.wfgl`'s directory entry is durable in `log/`.
+    segment_dir_synced: bool,
+}
+
 /// The log of a backup, as its node writes it.
 #[derive(Debug)]
 pub struct BackupLog {
     directory: PathBuf,
-    /// The segment written last, and whether its name is durable.
-    segment: Option<(u64, File, bool)>,
+    /// The segment written last.
+    segment: Option<OpenSegment>,
 }
 
 impl BackupLog {
@@ -50,14 +58,31 @@ impl BackupLog {
     pub fn tail(&mut self) -> Result<Option<Tail>, BackupError> {
         self.segment = None;
         let log = self.directory.join("log");
+        // Make directory entries from before a crash durable before scanning.
+        sync_directory(&log)?;
+        let mut removed_orphan = false;
+        for segment in numbers(&log, LINES)? {
+            let segment_path = self.path(segment, SEGMENT);
+            if !segment_path.try_exists().map_err(at(&segment_path))? {
+                remove(&self.path(segment, LINES))?;
+                removed_orphan = true;
+            }
+        }
+        if removed_orphan {
+            sync_directory(&log)?;
+        }
         let mut segments = numbers(&log, SEGMENT)?;
+        let highest = segments.last().copied();
         while let Some(segment) = segments.pop() {
             let path = self.path(segment, SEGMENT);
             let names = self.path(segment, LINES);
-            let found = lines(&self.directory, segment)?;
+            let allow_torn_tail = highest == Some(segment);
+            let found = lines(&self.directory, segment, allow_torn_tail)?;
             let (Some(last), whole) = (found.0.last(), found.1) else {
-                remove(&path)?;
                 remove(&names)?;
+                sync_directory(&log)?;
+                remove(&path)?;
+                sync_directory(&log)?;
                 continue;
             };
             let whole = u64::try_from(whole).unwrap_or(u64::MAX);
@@ -80,7 +105,11 @@ impl BackupLog {
     pub fn unbroken_from(&self, last: u64) -> Result<u64, BackupError> {
         let mut first = last;
         while let Some(before) = first.checked_sub(1) {
-            let (written, _) = lines(&self.directory, before)?;
+            let path = self.path(before, SEGMENT);
+            if !path.try_exists().map_err(at(&path))? {
+                break;
+            }
+            let (written, _) = lines(&self.directory, before, false)?;
             if !written.last().is_some_and(|line| line.closed) {
                 break;
             }
@@ -94,12 +123,26 @@ impl BackupLog {
     /// # Errors
     /// [`BackupError::Io`] when they cannot be read.
     pub fn read(&self, segment: u64, offset: u64, length: usize) -> Result<Vec<u8>, BackupError> {
-        let path = self.path(segment, SEGMENT);
         let mut bytes = vec![0; length];
-        File::open(&path)
-            .and_then(|file| file.read_exact_at(&mut bytes, offset))
-            .map_err(at(&path))?;
+        self.read_into(segment, offset, &mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Reads `buffer.len()` bytes of `segment` from `offset` into `buffer`,
+    /// as copied.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when they cannot be read.
+    pub fn read_into(
+        &self,
+        segment: u64,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), BackupError> {
+        let path = self.path(segment, SEGMENT);
+        File::open(&path)
+            .and_then(|file| file.read_exact_at(buffer, offset))
+            .map_err(at(&path))
     }
 
     /// Writes `bytes` of `segment` at `offset`; they count once
@@ -112,20 +155,23 @@ impl BackupLog {
         if self
             .segment
             .as_ref()
-            .is_none_or(|(open, ..)| *open != segment)
+            .is_none_or(|open| open.number != segment)
         {
-            let named = path.exists();
             let file = private()
                 .create(true)
                 .truncate(false)
                 .open(&path)
                 .map_err(at(&path))?;
-            self.segment = Some((segment, file, named));
+            self.segment = Some(OpenSegment {
+                number: segment,
+                file,
+                segment_dir_synced: false,
+            });
         }
-        let Some((_, file, _)) = self.segment.as_ref() else {
+        let Some(open) = self.segment.as_ref() else {
             return Ok(());
         };
-        file.write_all_at(bytes, offset).map_err(at(&path))
+        open.file.write_all_at(bytes, offset).map_err(at(&path))
     }
 
     /// Makes `segment` durable up to `length` and adds its line: at `time`
@@ -144,10 +190,16 @@ impl BackupLog {
         // Opens the segment, and makes one that was closed empty.
         self.append(segment, 0, &[])?;
         let path = self.path(segment, SEGMENT);
-        if let Some((_, file, _)) = self.segment.as_ref() {
-            file.sync_all().map_err(at(&path))?;
+        let log = self.directory.join("log");
+        if let Some(open) = self.segment.as_mut() {
+            open.file.sync_all().map_err(at(&path))?;
+            if !open.segment_dir_synced {
+                sync_directory(&log)?;
+                open.segment_dir_synced = true;
+            }
         }
         let names = self.path(segment, LINES);
+        let lines_existed = names.try_exists().map_err(at(&names))?;
         let line = Synced {
             time,
             length,
@@ -161,11 +213,8 @@ impl BackupLog {
         file.write_all(line.encode().as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(at(&names))?;
-        if let Some((_, _, named)) = self.segment.as_mut()
-            && (!*named || length == 0)
-        {
-            sync_directory(&self.directory.join("log"))?;
-            *named = true;
+        if !lines_existed {
+            sync_directory(&log)?;
         }
         Ok(())
     }

@@ -8,8 +8,6 @@ mod role;
 use std::sync::Arc;
 
 use wf_application::commands::flow::cleanup::Cleaned;
-use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
-use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::queue::{CompleteFlow, NewFlow, Partition, ServiceError};
 
 use super::super::completer::{Finish, ShardOutcomes};
@@ -151,24 +149,6 @@ fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog)
     }
 }
 
-/// This shard's part of a count or discovery read, once durable.
-fn tally(state: &ShardState, now: u64, read: &Read, done: Done<Tally>) -> Finish {
-    let tally = state.tally(read, now);
-    Finish::boxed(move |durable| done(durable.map(|()| tally)))
-}
-
-/// This shard's part of a governance listing, answered once the round's
-/// writes are durable, as a count read is.
-fn governance_list(
-    state: &mut ShardState,
-    now: u64,
-    command: &GovernanceCommand,
-    done: Done<Listed>,
-) -> Finish {
-    let listed = state.governance_select(command, now);
-    Finish::boxed(move |durable| done(durable.map(|()| listed)))
-}
-
 /// A snapshot's capture: the shard's image, handed over once its marker is
 /// durable, so stubs name durable images only (ADR-016).
 fn capture(
@@ -190,6 +170,27 @@ fn capture(
 
 /// Applies one non-queue Flow or batch request (`Flow`, `Policy`, `RunSteps`,
 /// `ValueRead`, `CreateBatch`, `FlowBatch`).
+fn handle_limit(state: &mut ShardState, now: u64, op: LimitOp, log: &mut RoundLog) -> Finish {
+    match op {
+        LimitOp::Spend { command, done } => {
+            let result = state.limit_spend_fast_into(now, &command, log);
+            Finish::boxed(move |durable| done(durable.and(result)))
+        }
+        LimitOp::Lease { command, done } => {
+            let result = state.limit_lease_fast_into(now, &command, log);
+            Finish::boxed(move |durable| done(durable.and(result)))
+        }
+        LimitOp::ReleaseBatch {
+            scope,
+            batches,
+            done,
+        } => {
+            let result = state.limit_release_batch_into(&scope, &batches, log);
+            Finish::boxed(move |durable| done(durable.and(result)))
+        }
+    }
+}
+
 fn handle_extended(
     state: &mut ShardState,
     now: u64,
@@ -272,24 +273,11 @@ fn handle_extended(
             let result = state.query_encoded(&query, &partition, now, compact);
             Finish::EncodedQuery(done, result)
         }
-        Request::Limit(op) => match op {
-            LimitOp::Spend { command, done } => {
-                let result = state.limit_spend_fast_into(now, &command, log);
-                Finish::boxed(move |durable| done(durable.and(result)))
-            }
-            LimitOp::Lease { command, done } => {
-                let result = state.limit_lease_fast_into(now, &command, log);
-                Finish::boxed(move |durable| done(durable.and(result)))
-            }
-            LimitOp::ReleaseBatch {
-                scope,
-                batches,
-                done,
-            } => {
-                let result = state.limit_release_batch_into(&scope, &batches, log);
-                Finish::boxed(move |durable| done(durable.and(result)))
-            }
-        },
+        Request::Limit(op) => handle_limit(state, now, op, log),
+        Request::VerifyCold { done } => {
+            let verified = state.verify_cold().map_err(|_| ServiceError::Unavailable);
+            Finish::boxed(move |durable| done(durable.and(verified)))
+        }
         other => {
             other.fail(ServiceError::Unavailable);
             return None;
@@ -358,8 +346,14 @@ pub(super) fn handle(
             done,
         } => cleanup(state, (now, now_ms), limit, log, done),
         Request::Schedule { op, done } => schedule(state, (op, now), log, done),
-        Request::Read { read, done } => tally(state, now, &read, done),
-        Request::GovernanceList { command, done } => governance_list(state, now, &command, done),
+        Request::Read { read, done } => {
+            let tally = state.tally(&read, now);
+            Finish::boxed(move |durable| done(durable.map(|()| tally)))
+        }
+        Request::GovernanceList { command, done } => {
+            let listed = state.governance_select(&command, now);
+            Finish::boxed(move |durable| done(durable.map(|()| listed)))
+        }
         Request::User { change, done } => user(state, change, log, done),
         Request::Complete { items, done } => {
             Finish::Outcomes(done, complete(state, now, items, log))
@@ -382,7 +376,8 @@ pub(super) fn handle(
         | Request::GetEncoded { .. }
         | Request::HistoryEncoded { .. }
         | Request::QueryEncoded { .. }
-        | Request::Limit(_)) => {
+        | Request::Limit(_)
+        | Request::VerifyCold { .. }) => {
             return handle_extended(state, now, request, (log, renew));
         }
         request @ (Request::Replay { .. }

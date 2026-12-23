@@ -12,6 +12,14 @@ use crate::composition::snapshot::Keep;
 /// Bytes read and written at once.
 const PIECE_BYTES: u64 = 8 * 1024 * 1024;
 
+fn kept_segment(segment: u64, length: u64, closed: bool) -> u64 {
+    if !closed && length == 0 {
+        segment.saturating_sub(1)
+    } else {
+        segment
+    }
+}
+
 /// The log on its way to the backup.
 pub(super) struct Copier {
     from: Arc<GroupLog>,
@@ -25,6 +33,8 @@ pub(super) struct Copier {
     /// Whether a copy has ended in the segment gone on from.
     ended: bool,
     last: Instant,
+    /// Reusable chunk buffer across segment copies.
+    buffer: Vec<u8>,
 }
 
 fn unread(segment: u64, error: GroupLogError) -> BackupError {
@@ -39,6 +49,7 @@ impl Copier {
         first: u64,
     ) -> Self {
         match at {
+            Some((segment, 0)) if segment > 0 => keep.needs(segment.saturating_sub(1)),
             Some((segment, _)) => keep.needs(segment),
             None => keep.nothing(),
         }
@@ -50,6 +61,7 @@ impl Copier {
             first,
             ended: at.is_some_and(|(_, offset)| offset > 0),
             last: Instant::now(),
+            buffer: Vec::new(),
         }
     }
 
@@ -98,11 +110,17 @@ impl Copier {
                 self.keep.nothing();
                 return Ok(());
             };
-            self.pieces(segment, offset, length)?;
+            if !self.pieces(segment, offset, length)? {
+                tracing::warn!("log segment {segment} went before it was backed up");
+                self.at = None;
+                self.keep.nothing();
+                return Ok(());
+            }
             if closed || !self.ended || offset < length {
                 self.to.synced(segment, length, time, closed)?;
-                // Kept until the next has a line: a restart compares it.
-                self.keep.needs(segment);
+                // Kept until the next has real bytes: a restart compares
+                // `segment - 1` while the current segment is still empty.
+                self.keep.needs(kept_segment(segment, length, closed));
             }
             self.ended = !closed;
             if !closed {
@@ -115,19 +133,28 @@ impl Copier {
         Ok(())
     }
 
-    fn pieces(&mut self, segment: u64, from: u64, to: u64) -> Result<(), BackupError> {
+    fn pieces(&mut self, segment: u64, from: u64, to: u64) -> Result<bool, BackupError> {
         let mut offset = from;
         while offset < to {
             let length = to.saturating_sub(offset).min(PIECE_BYTES);
             let size = usize::try_from(length)
                 .map_err(|_| BackupError::Io("a piece is too large".to_owned()))?;
-            let bytes = self
+            if self.buffer.len() < size {
+                self.buffer.resize(size, 0);
+            }
+            let Some(slice) = self.buffer.get_mut(..size) else {
+                return Err(BackupError::Io("a piece is too large".to_owned()));
+            };
+            let present = self
                 .from
-                .read_range(segment, offset, size)
+                .read_into(segment, offset, slice)
                 .map_err(|error| unread(segment, error))?;
-            self.to.append(segment, offset, &bytes)?;
+            if !present {
+                return Ok(false);
+            }
+            self.to.append(segment, offset, slice)?;
             offset = offset.saturating_add(length);
         }
-        Ok(())
+        Ok(true)
     }
 }

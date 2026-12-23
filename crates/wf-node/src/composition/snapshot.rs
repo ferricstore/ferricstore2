@@ -27,7 +27,7 @@ use super::NodeError;
 use super::replay::Cut;
 use super::router::{Router, shard_index};
 
-mod form;
+pub(crate) mod form;
 mod keep;
 mod restore;
 mod schedule;
@@ -253,20 +253,22 @@ impl Snapshots {
         progress.base = base;
         // However it was asked for, a snapshot in place ends the waits.
         self.reset_waits();
-        // Held before anything it replaces goes, and before the next one.
-        let held = links.map_or(Ok(()), |links| {
-            self.hold(links, id, &named, &progress.stubs)?;
-            self.keep.iter().for_each(|keep| keep.starts(base));
-            Ok(())
-        });
-        // A stub file not deleted now is deleted when the node opens next.
-        let _deleted = progress.stubs.written(&named);
-        self.trim(base)?;
-        self.files.remove_before(id)?;
         if let Some(begun) = begun {
             // A file not deleted now is tried again after the next one.
             drop(self.cold.snapshot_written(begun));
         }
+        // Held before anything it replaces goes, and before the next one.
+        let holding = links.is_some();
+        let held = links.map_or(Ok(()), |links| {
+            self.hold(links, id, &named, &progress.stubs)
+        });
+        // A stub file not deleted now is deleted when the node opens next.
+        let _deleted = progress.stubs.written(&named);
+        self.trim(base)?;
+        if holding && held.is_ok() {
+            self.keep.iter().for_each(|keep| keep.starts(base));
+        }
+        self.files.remove_before(id)?;
         Ok(Taken { id, base, held })
     }
 

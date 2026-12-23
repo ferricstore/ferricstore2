@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -86,14 +86,91 @@ fn sync_directory(directory: &Path) -> Result<(), BackupError> {
         .map_err(at(directory))
 }
 
-/// Creates `directory`, for its owner only; one already there is fine. Its
-/// parent has to be there.
-fn create_directory(directory: &Path) -> Result<(), BackupError> {
+fn directory_parent(directory: &Path) -> &Path {
+    directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn create_directory_with(directory: &Path, durable: bool) -> Result<(), BackupError> {
     match DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => directory.parent().map_or(Ok(()), sync_directory),
+        Ok(()) if durable => sync_directory(directory_parent(directory)),
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && directory.is_dir() => Ok(()),
         Err(error) => Err(at(directory)(error)),
     }
+}
+
+/// Creates `directory`, for its owner only; one already there is fine. Its
+/// parent has to be there.
+fn create_directory(directory: &Path) -> Result<(), BackupError> {
+    create_directory_with(directory, true)
+}
+
+/// Creates `directory` and any missing ancestor directories, for their owner
+/// only; ones already there are fine. When `durable` is true, syncs each
+/// newly created directory's parent.
+fn create_directories(directory: &Path, durable: bool) -> Result<(), BackupError> {
+    if directory.as_os_str().is_empty() || directory.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = directory
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        create_directories(parent, durable)?;
+    }
+    create_directory_with(directory, durable)
+}
+
+/// Whether `inner` is `outer` or lies inside `outer`, canonicalizing existing
+/// ancestors (resolving symlinks) and normalizing `.` / `..` on any missing
+/// tail.
+#[must_use]
+pub fn contains_path(outer: &Path, inner: &Path) -> bool {
+    resolve_path(inner).starts_with(resolve_path(outer))
+}
+
+fn resolve_path(path: &Path) -> PathBuf {
+    let anchored = if path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let mut prefix = anchored.clone();
+    let mut suffix = Vec::new();
+    let mut components: Vec<Component<'_>> = anchored.components().collect();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(&prefix) {
+            return apply_components(canonical, &suffix);
+        }
+        let Some(last) = components.pop() else {
+            return apply_components(PathBuf::new(), &suffix);
+        };
+        suffix.push(last);
+        prefix = components.iter().copied().collect();
+        if prefix.as_os_str().is_empty() {
+            return apply_components(PathBuf::new(), &suffix);
+        }
+    }
+}
+
+fn apply_components(mut base: PathBuf, reversed_suffix: &[Component<'_>]) -> PathBuf {
+    for component in reversed_suffix.iter().rev() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(part) => base.push(part),
+            Component::RootDir | Component::Prefix(_) => base.push(component.as_os_str()),
+        }
+    }
+    base
 }
 
 /// How a file only its owner may read is written.
@@ -132,24 +209,48 @@ fn hex(digest: &[u8]) -> String {
     text
 }
 
-/// Reads exactly `length` bytes of the file at `path` in pieces, handing each
-/// to `piece`; returns their SHA-256.
-fn read_pieces(
+/// Reads exactly `length` bytes of the file at `path` in pieces into `buffer`,
+/// handing each to `piece`; returns their SHA-256. When `short_is_damaged` is
+/// true, hitting EOF early returns [`BackupError::Damaged`].
+fn read_pieces_into(
     path: &Path,
     length: u64,
+    buffer: &mut Vec<u8>,
+    short_is_damaged: bool,
     mut piece: impl FnMut(&[u8]) -> Result<(), BackupError>,
 ) -> Result<String, BackupError> {
     let mut file = File::open(path).map_err(at(path))?;
     let mut hasher = Sha256::new();
     let mut left = length;
-    let mut buffer = Vec::new();
     while left > 0 {
         let size = usize::try_from(left).map_or(PIECE_BYTES, |left| left.min(PIECE_BYTES));
         buffer.resize(size, 0);
-        file.read_exact(&mut buffer).map_err(at(path))?;
-        hasher.update(&buffer);
+        match file.read_exact(buffer.as_mut_slice()) {
+            Ok(()) => {}
+            Err(error) if short_is_damaged && error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(damaged(path, "shorter than its base says"));
+            }
+            Err(error) => return Err(at(path)(error)),
+        }
+        hasher.update(buffer.as_slice());
         left = left.saturating_sub(u64::try_from(size).unwrap_or(u64::MAX));
-        piece(&buffer)?;
+        piece(buffer.as_slice())?;
     }
     Ok(hex(&hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::directory_parent;
+
+    #[test]
+    fn single_component_relative_directory_syncs_dot_parent() {
+        assert_eq!(directory_parent(Path::new("target")), Path::new("."));
+        assert_eq!(directory_parent(Path::new("target/")), Path::new("."));
+        assert_eq!(directory_parent(Path::new("./target")), Path::new("."));
+        assert_eq!(directory_parent(Path::new("a/b")), Path::new("a"));
+        assert_eq!(directory_parent(Path::new("/a")), Path::new("/"));
+    }
 }

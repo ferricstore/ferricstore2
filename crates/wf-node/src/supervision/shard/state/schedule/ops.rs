@@ -81,6 +81,9 @@ impl ShardState {
         limit: usize,
         (worker, lease_ms): (&[u8], u64),
     ) -> (Vec<Claimed>, Vec<Logged>) {
+        if self.on_hold() {
+            return (Vec::new(), Vec::new());
+        }
         let mut claimed = Vec::new();
         let mut logged = Vec::new();
         for key in self.due_schedules(now, limit) {

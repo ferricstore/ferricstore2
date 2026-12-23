@@ -98,3 +98,29 @@ impl Snapshots {
         self.taking(router, Some(links))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Keep, LONGEST};
+
+    #[test]
+    fn starts_after_trim_protects_new_base_when_older_hold_was_dropped() {
+        let keep = Keep::from(0);
+        let new_base = LONGEST + 5;
+        // Trimming drops the stale >32-segment hold to NONE.
+        assert_eq!(keep.removable(new_base), new_base);
+        // Protecting the new base immediately after trim keeps it across subsequent snapshots.
+        keep.starts(new_base);
+        assert_eq!(keep.removable(new_base + 1), new_base);
+        assert_eq!(keep.removable(new_base + LONGEST), new_base);
+    }
+
+    #[test]
+    fn starts_keeps_earlier_in_range_hold_intact() {
+        let keep = Keep::from(10);
+        let new_base = 20;
+        assert_eq!(keep.removable(new_base), 10);
+        keep.starts(new_base);
+        assert_eq!(keep.removable(new_base + 5), 10);
+    }
+}

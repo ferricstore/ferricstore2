@@ -170,6 +170,9 @@ impl ShardState {
     /// `FLOW.RETENTION_CLEANUP` on this shard: timeouts first, then
     /// removals, up to `limit` together.
     pub(crate) fn cleanup(&mut self, wall: u64, now: u64, limit: u64) -> (Cleaned, Vec<Logged>) {
+        if self.on_hold() {
+            return (Cleaned::default(), Vec::new());
+        }
         let max = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut logged = self.time_out(wall, now, max);
         let timeouts = logged.len();

@@ -94,26 +94,58 @@ impl GroupLog {
         Self::recovering(storage, limits, |found| replay(found.records))
     }
 
+    /// Opens the log kept in `storage` as [`Self::open_replaying`] does,
+    /// handing each record as a borrowed slice directly from the segment
+    /// buffer so no per-record heap allocations occur during recovery
+    /// (ADR-049).
+    ///
+    /// # Errors
+    /// As [`Self::open_with`], and the first error of `replay`.
+    pub fn open_replaying_records<E: From<GroupLogError>>(
+        storage: Arc<dyn SegmentStorage>,
+        limits: GroupLogLimits,
+        mut replay: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(Self, Replayed), E> {
+        let held = Self::start_open(storage.as_ref(), limits)?;
+        let opened =
+            recovery::recover_records(storage.as_ref(), limits.max_block_bytes, &mut replay)?;
+        Ok(Self::finish_open(storage, limits, held, opened)?)
+    }
+
     fn recovering<E: From<GroupLogError>>(
         storage: Arc<dyn SegmentStorage>,
         limits: GroupLogLimits,
         found: impl FnMut(recovery::Found) -> Result<(), E>,
     ) -> Result<(Self, Replayed), E> {
+        let held = Self::start_open(storage.as_ref(), limits)?;
+        let opened = recovery::recover(storage.as_ref(), limits.max_block_bytes, found)?;
+        Ok(Self::finish_open(storage, limits, held, opened)?)
+    }
+
+    fn start_open(
+        storage: &dyn SegmentStorage,
+        limits: GroupLogLimits,
+    ) -> Result<Box<dyn Send>, GroupLogError> {
         let usable = limits.max_record_bytes > 0
             && limits.max_segment_bytes > 0
             && Batch::single_fits(limits.max_record_bytes, limits.max_block_bytes) == Some(true);
         if !usable {
-            return Err(GroupLogError::TooLarge.into());
+            return Err(GroupLogError::TooLarge);
         }
         // Held by the writer thread, so a closed log's writer finishes its
         // write in hand before this log reads or writes the segments.
-        let held = storage
-            .exclusive()
-            .map_err(|_| GroupLogError::Unavailable)?;
-        let opened = recovery::recover(storage.as_ref(), limits.max_block_bytes, found)?;
+        storage.exclusive().map_err(|_| GroupLogError::Unavailable)
+    }
+
+    fn finish_open(
+        storage: Arc<dyn SegmentStorage>,
+        limits: GroupLogLimits,
+        held: Box<dyn Send>,
+        opened: recovery::Opened,
+    ) -> Result<(Self, Replayed), GroupLogError> {
         let (Some(&oldest), Some(&segment)) = (opened.segments.first(), opened.segments.last())
         else {
-            return Err(GroupLogError::Unavailable.into());
+            return Err(GroupLogError::Unavailable);
         };
         let writer = Writer {
             storage: Arc::clone(&storage),

@@ -5,8 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_node::composition::{BackupConfig, NodeError, QueueNode, QueueNodeConfig};
+use wf_node::settings::Verb;
+use wf_node::verbs;
 use wf_storage::backup::{Backup, Backups, Moment, RESTORING};
 use wf_storage::log::GroupLogLimits;
 
@@ -255,6 +258,220 @@ fn a_restore_that_did_not_finish_is_not_opened() -> TestResult {
     std::fs::write(root.join(RESTORING), b"")?;
     let refused = QueueNode::open(&root, busy()).err();
     assert_eq!(refused, Some(NodeError::Restoring));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// First `.cold` file found inside `data/cold/`.
+fn first_cold_file(data: &Path) -> TestResult<PathBuf> {
+    for entry in std::fs::read_dir(data.join("cold"))? {
+        let path = entry?.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("cold") {
+            return Ok(path);
+        }
+    }
+    Err("no cold file found".into())
+}
+
+#[test]
+fn verify_cold_checks_stubs_and_detects_corrupted_or_missing_cold_files() -> TestResult {
+    let root = directory("backup-verify-cold")?;
+    let data = root.join("data");
+    {
+        let node = open_with(&data, busy())?;
+        work(&node, "cold-", 30)?;
+    }
+    // Reopen replays the 10 finished Flows and `cold::tidy` settles them into
+    // cold stubs before returning; snapshotting locks those stubs in place.
+    {
+        let node = open_with(&data, busy())?;
+        assert_eq!(node.verify_cold()?, 10);
+        node.snapshot()?;
+    }
+
+    let cold_file = first_cold_file(&data)?;
+    let original = std::fs::read(&cold_file)?;
+
+    // Corrupted cold file fails verify_cold (CRC32 mismatch).
+    let mut corrupt = original;
+    if let Some(last) = corrupt.last_mut() {
+        *last ^= 0xff;
+    }
+    std::fs::write(&cold_file, &corrupt)?;
+    let node = open_with(&data, busy())?;
+    assert_eq!(node.verify_cold(), Err(NodeError::Cold));
+    drop(node);
+
+    // Missing cold file fails verify_cold.
+    std::fs::remove_file(&cold_file)?;
+    let node = open_with(&data, busy())?;
+    assert_eq!(node.verify_cold(), Err(NodeError::Cold));
+    drop(node);
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _written = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn first_base_manifest(backups: &Path) -> TestResult<(PathBuf, PathBuf)> {
+    let id = Backups::open(backups)?
+        .ids()
+        .first()
+        .cloned()
+        .ok_or("no backup id")?;
+    let dir = backups.join(&id);
+    let base_path = std::fs::read_dir(dir.join("bases"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("base"))
+        .ok_or("no base file")?;
+    Ok((dir, base_path))
+}
+
+fn patch_snapshot_line(dir: &Path, line: &str) -> TestResult<Option<String>> {
+    let Some(rest) = line.strip_prefix("file ") else {
+        return Ok(None);
+    };
+    if !rest.ends_with(".snapshot") {
+        return Ok(None);
+    }
+    let mut parts = rest.splitn(4, ' ');
+    let old_digest = parts.next().ok_or("missing digest")?;
+    let length = parts.next().ok_or("missing length")?;
+    let modified = parts.next().ok_or("missing modified")?;
+    let rel_path = parts.next().ok_or("missing path")?;
+    let mut bytes = std::fs::read(dir.join("files").join(old_digest))?;
+    // File header is 24 bytes ("WFSNAP01" + id + body_len), followed by
+    // version byte (19) and 2-byte big-endian format level.
+    assert_eq!(bytes.get(24), Some(&19), "expected version-19 snapshot");
+    if let Some(level_slot) = bytes.get_mut(25..27) {
+        level_slot.copy_from_slice(&[0xff, 0xff]);
+    }
+    let new_digest = hex_digest(&bytes);
+    std::fs::write(dir.join("files").join(&new_digest), &bytes)?;
+    Ok(Some(format!(
+        "file {new_digest} {length} {modified} {rel_path}"
+    )))
+}
+
+/// Rewrites the first base manifest in `backups` by patching its version-19
+/// snapshot file to carry an unreadable future format level, so
+/// `verbs::restore` refuses it before writing anything.
+fn bump_backup_snapshot_level(backups: &Path) -> TestResult {
+    use std::fmt::Write as _;
+
+    let (dir, base_path) = first_base_manifest(backups)?;
+    let text = std::fs::read_to_string(&base_path)?;
+    let (body, _) = text
+        .strip_suffix('\n')
+        .and_then(|rest| rest.rsplit_once("\nsum "))
+        .ok_or("malformed base manifest")?;
+    let mut rebuilt = String::new();
+    let mut patched = false;
+    for line in body.lines() {
+        if let Some(updated) = patch_snapshot_line(&dir, line)? {
+            let _written = writeln!(rebuilt, "{updated}");
+            patched = true;
+        } else {
+            let _written = writeln!(rebuilt, "{line}");
+        }
+    }
+    assert!(patched, "base manifest had no snapshot file");
+    let sum = hex_digest(rebuilt.as_bytes());
+    let _written = writeln!(rebuilt, "sum {sum}");
+    std::fs::write(&base_path, rebuilt)?;
+    Ok(())
+}
+
+/// Creates, claims and releases `"rel-1"` so the node raises its snapshot
+/// format level above `OLDEST` (version 19 / `LEVELLED` snapshot).
+fn create_released_flow(data: &Path) -> TestResult {
+    let node = open_with(data, busy())?;
+    assert!(create(&node, &["rel-1"])?.iter().all(Result::is_ok));
+    let jobs = claim(&node, 1)?;
+    let job = jobs.first().ok_or("no claimed Flow")?;
+    let options = Term::Map(vec![
+        (b"id".to_vec(), Term::Bin(job.id.clone())),
+        (b"lease_token".to_vec(), Term::Bin(job.lease_token.clone())),
+        (b"fencing_token".to_vec(), Term::int(job.fence)),
+    ]);
+    let release = flow::parse("FLOW.RELEASE", &options)?;
+    call(|reply| node.execute(release, reply))??;
+    Ok(())
+}
+
+#[test]
+fn a_backup_of_released_flows_restores_verifies_and_rejects_future_format_level() -> TestResult {
+    let (data, backups, root) = places("backup-released")?;
+    create_released_flow(&data)?;
+    {
+        let node = QueueNode::open_backed_up(&data, busy(), to(&backups))?;
+        reached(&node, &backups)?;
+    }
+
+    let scratch = root.join("scratch");
+    let verified = verbs::perform(&Verb::Verify {
+        from: backups.clone(),
+        scratch: scratch.clone(),
+        at: None,
+        node: None,
+    })?;
+    assert!(verified.contains("1 Flow waiting"), "{verified}");
+    assert!(!scratch.exists());
+
+    let restored_dir = root.join("restored");
+    verbs::perform(&Verb::Restore {
+        from: backups.clone(),
+        data_dir: restored_dir.clone(),
+        at: None,
+        node: None,
+    })?;
+    let node = open_with(&restored_dir, busy())?;
+    let record = get(&node, "rel-1")?;
+    assert_eq!(record.get(b"state"), Some(&Term::text("queued")));
+    assert_eq!(record.get(b"releases"), Some(&Term::Int(1)));
+    drop(node);
+
+    bump_backup_snapshot_level(&backups)?;
+    let future_target = root.join("future");
+    let Err(message) = verbs::perform(&Verb::Restore {
+        from: backups,
+        data_dir: future_target.clone(),
+        at: None,
+        node: None,
+    }) else {
+        return Err("expected restore to refuse a newer format level".into());
+    };
+    assert!(message.contains("newer format"), "{message}");
+    assert!(!future_target.exists());
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn startup_clears_leftover_backup_links_and_refuses_backup_dir_inside_data_dir() -> TestResult {
+    let (data, _backups, root) = places("backup-links-clear")?;
+    let links_dir = data.join("backup");
+    std::fs::create_dir_all(&links_dir)?;
+    std::fs::write(links_dir.join("0"), b"stale-hard-link")?;
+
+    let node = open_with(&data, busy())?;
+    assert!(!links_dir.exists(), "startup left stale backup/ links");
+    drop(node);
+
+    assert!(QueueNode::open_backed_up(&data, busy(), to(&data.join("inside"))).is_err());
+    assert!(QueueNode::open_backed_up(&data, busy(), to(&data.join("../data/inside"))).is_err());
+
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

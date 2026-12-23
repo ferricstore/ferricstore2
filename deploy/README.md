@@ -44,8 +44,13 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 --backup-dir /mnt/b
 `/mnt/backup` has to be there, so a disk that is not mounted is an error in the
 log and not a backup in its mount point. Put it on another disk, or copy it
 elsewhere with your own tool (`rsync`, `rclone`, `aws s3 sync`): the node says so
-at its start when both are on one disk. A copy taken while the node writes is
-good up to the moment it was taken.
+at its start when both are on one disk. Do not rely on a single unordered live
+sync while the node writes: a concurrent `prune()` or active log sync can leave
+the remote copy with dangling references to cold files or log bytes that were
+not copied yet or were removed mid-sync. Copy from a filesystem snapshot
+(LVM, ZFS, EBS) instead, or run an ordered multi-phase copy per node directory:
+copy `files/` first, then `log/*.wfgl`, then `log/*.synced`, then `bases/`, and
+delete remote leftovers only afterward.
 
 | Setting | Default | |
 |---|---|---|
@@ -71,9 +76,9 @@ ferricstore2 backup verify --from /mnt/backup --scratch /var/tmp/verify
 ```
 
 `verify` restores the newest moment into the scratch directory, checks every
-byte, opens it, says how many Flows it holds and removes it again. It exits with
-status 1 if any of that fails. Run it on a timer: a backup nobody restores is a
-hope.
+byte (including cold files), opens it, says how many Flows it holds and removes
+it again. It exits with status 1 if any of that fails. Run it on a timer: a
+backup nobody restores is a hope.
 
 To restore into a new or empty directory:
 

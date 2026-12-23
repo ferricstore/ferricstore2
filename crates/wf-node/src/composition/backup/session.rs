@@ -66,6 +66,74 @@ fn unread(error: GroupLogError) -> BackupError {
     BackupError::Io(format!("the node's log: {error}"))
 }
 
+/// Compares `length` bytes of `segment` between `parts.log` and `backed_up`,
+/// reusing two scratch buffers.
+fn compare_segment(
+    parts: &Parts,
+    backed_up: &BackupLog,
+    segment: u64,
+    length: u64,
+) -> Result<Follows, BackupError> {
+    let cap = usize::try_from(length.min(PIECE_BYTES))
+        .map_err(|_| BackupError::Io("a piece is too large".to_owned()))?;
+    let mut ours = vec![0_u8; cap];
+    let mut theirs = vec![0_u8; cap];
+    let mut offset = 0;
+    while offset < length {
+        let piece = length.saturating_sub(offset).min(PIECE_BYTES);
+        let size = usize::try_from(piece)
+            .map_err(|_| BackupError::Io("a piece is too large".to_owned()))?;
+        let (Some(our_buf), Some(their_buf)) = (ours.get_mut(..size), theirs.get_mut(..size))
+        else {
+            return Err(BackupError::Io("a piece is too large".to_owned()));
+        };
+        let present = parts
+            .log
+            .read_into(segment, offset, our_buf)
+            .map_err(unread)?;
+        if !present {
+            return Ok(Follows::Later);
+        }
+        backed_up.read_into(segment, offset, their_buf)?;
+        if our_buf != their_buf {
+            return Ok(Follows::Not);
+        }
+        offset = offset.saturating_add(piece);
+    }
+    Ok(Follows::From(segment, length))
+}
+
+/// When `tail.length == 0`, compares `segment - 1` byte-for-byte so continuity
+/// is never assumed without comparing real bytes.
+fn verify_previous(
+    parts: &Parts,
+    backed_up: &BackupLog,
+    segment: u64,
+) -> Result<Option<Follows>, BackupError> {
+    let Some(prev) = segment.checked_sub(1) else {
+        return Ok(None);
+    };
+    if backed_up.unbroken_from(segment)? == segment {
+        return Ok(Some(Follows::Later));
+    }
+    let Some(prev_len) = parts.log.durable_length(prev).map_err(unread)? else {
+        return Ok(Some(Follows::Later));
+    };
+    if prev_len == 0 {
+        return Ok(Some(Follows::Later));
+    }
+    match compare_segment(parts, backed_up, prev, prev_len)? {
+        Follows::From(_, _) => {
+            let mut extra = [0_u8; 1];
+            if backed_up.read_into(prev, prev_len, &mut extra).is_ok() {
+                return Ok(Some(Follows::Not));
+            }
+            Ok(None)
+        }
+        other => Ok(Some(other)),
+    }
+}
+
 /// Compares the last segment backed up with the node's.
 fn follows(parts: &Parts, backed_up: &BackupLog, tail: Tail) -> Result<Follows, BackupError> {
     let Tail {
@@ -83,19 +151,14 @@ fn follows(parts: &Parts, backed_up: &BackupLog, tail: Tail) -> Result<Follows, 
     if here < length || (closed && here != length) {
         return Ok(Follows::Not);
     }
-    let mut offset = 0;
-    while offset < length {
-        let piece = length.saturating_sub(offset).min(PIECE_BYTES);
-        let size = usize::try_from(piece)
-            .map_err(|_| BackupError::Io("a piece is too large".to_owned()))?;
-        let ours = parts
-            .log
-            .read_range(segment, offset, size)
-            .map_err(unread)?;
-        if ours != backed_up.read(segment, offset, size)? {
-            return Ok(Follows::Not);
+    if length == 0 {
+        if let Some(early) = verify_previous(parts, backed_up, segment)? {
+            return Ok(early);
         }
-        offset = offset.saturating_add(piece);
+    } else if let early @ (Follows::Later | Follows::Not) =
+        compare_segment(parts, backed_up, segment, length)?
+    {
+        return Ok(early);
     }
     Ok(match (closed, segment.checked_add(1)) {
         (true, Some(next)) => Follows::From(next, 0),
@@ -140,6 +203,7 @@ impl Session {
                 Follows::Not => return Ok(None),
             },
         };
+        let _swept = directory.sweep_orphans();
         let unbroken = at.is_some() && last.as_ref().is_some_and(|base| base.segment >= first);
         let source = (Arc::clone(&parts.log), log);
         Ok(Some(Self {

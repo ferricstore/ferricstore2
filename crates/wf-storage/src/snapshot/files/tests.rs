@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod suite {
+    use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -117,6 +118,83 @@ mod suite {
         assert!(
             root.0.join(format!("{:020}.stubs", 10)).exists(),
             "previously named stub file must stay"
+        );
+        Ok(())
+    }
+
+    /// If an unreferenced `.stubs` file was left on disk while hard-linked by a
+    /// backup base, appending to that hour creates a brand-new inode and leaves
+    /// the hard-linked backup bytes untouched.
+    #[test]
+    fn stub_files_append_unlinks_stale_file_preserving_hard_link() -> TestResult {
+        let root = Dir::new()?;
+        let backup = Dir::new()?;
+        let mut stubs = StubFiles::open(&root.0)?;
+        stubs.append(10, b"original-backup-bytes")?;
+        stubs.sync()?;
+        let lengths: Vec<(u64, u64)> = stubs.lengths().into_iter().collect();
+        stubs.written(&lengths)?;
+
+        let stub_path = stubs.file(10);
+        let backup_link = backup.0.join("00000000000000000010.stubs");
+        std::fs::hard_link(&stub_path, &backup_link)?;
+        let original_bytes = std::fs::read(&backup_link)?;
+        let original_ino = std::fs::metadata(&backup_link)?.ino();
+
+        // Snapshot drops hour 10; simulate a leftover hard-linked file left behind
+        // by a previously failed unlink.
+        stubs.written(&[])?;
+        std::fs::hard_link(&backup_link, &stub_path)?;
+
+        stubs.append(10, b"fresh-attempt-bytes")?;
+        stubs.sync()?;
+
+        assert_eq!(
+            std::fs::read(&backup_link)?,
+            original_bytes,
+            "hard-linked backup bytes must stay intact"
+        );
+        assert_ne!(
+            std::fs::metadata(&stub_path)?.ino(),
+            original_ino,
+            "fresh stub file must allocate a new inode"
+        );
+        let new_len = *stubs
+            .lengths()
+            .get(&10)
+            .ok_or("hour 10 missing from lengths")?;
+        assert_eq!(
+            stubs.read(10, new_len)?,
+            Some(vec![b"fresh-attempt-bytes".to_vec()])
+        );
+        Ok(())
+    }
+
+    /// A failed deletion in `StubFiles::written` still attempts to delete all
+    /// remaining unnamed hours instead of stopping at the first error.
+    #[test]
+    fn stub_files_written_deletes_remaining_unnamed_hours_after_error() -> TestResult {
+        let root = Dir::new()?;
+        let mut stubs = StubFiles::open(&root.0)?;
+        stubs.append(10, b"ten")?;
+        stubs.append(20, b"twenty")?;
+        stubs.append(30, b"thirty")?;
+        stubs.sync()?;
+
+        // Replace hour 20 with a directory so `fs::remove_file` fails with a
+        // non-NotFound error, while hours 10 and 30 remain removable files.
+        std::fs::remove_file(stubs.file(20))?;
+        std::fs::create_dir(stubs.file(20))?;
+
+        assert_eq!(stubs.written(&[]), Err(SnapshotError::Unavailable));
+        assert!(!stubs.file(10).exists(), "hour 10 should be deleted");
+        assert!(
+            stubs.file(20).is_dir(),
+            "failing hour 20 directory remains in place"
+        );
+        assert!(
+            !stubs.file(30).exists(),
+            "hour 30 after failing hour 20 must still be deleted"
         );
         Ok(())
     }

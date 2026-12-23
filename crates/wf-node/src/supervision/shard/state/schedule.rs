@@ -265,6 +265,7 @@ impl ShardState {
         (worker, lease_ms): (&[u8], u64),
         expect: &Expect,
     ) -> Result<(Claimed, Logged), ServiceError> {
+        self.may_lease()?;
         let stored = self.stored(key).ok_or_else(not_found)?;
         expect.check(&stored.state, stored.version)?;
         let entry = self.hot(key).ok_or_else(not_found)?;

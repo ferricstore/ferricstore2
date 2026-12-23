@@ -1,14 +1,16 @@
 //! The writer's side of a backup: one node, its bases and its log.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use super::identity::valid_id;
 use super::log::BackupLog;
 use super::synced::Synced;
 use super::{
-    BackupError, Base, at, create_directory, damaged, numbers, private, read_pieces, sync_directory,
+    BackupError, Base, at, create_directory, damaged, numbers, private, read_pieces_into,
+    sync_directory,
 };
 
 pub(super) const BASE: &str = ".base";
@@ -69,10 +71,54 @@ pub(super) fn bases(directory: &Path) -> Result<Vec<Base>, BackupError> {
 
 /// The lines of `segment` in `directory`, and the bytes they take: none for a
 /// segment without lines.
-pub(super) fn lines(directory: &Path, segment: u64) -> Result<(Vec<Synced>, usize), BackupError> {
+pub(super) fn lines(
+    directory: &Path,
+    segment: u64,
+    allow_torn_tail: bool,
+) -> Result<(Vec<Synced>, usize), BackupError> {
     let path = numbered(&directory.join("log"), segment, LINES);
     let bytes = listed(&path)?.unwrap_or_default();
-    Synced::parse_all(&bytes).map_err(|error| damaged(&path, &error.to_string()))
+    Synced::parse_all(&bytes, allow_torn_tail).map_err(|error| match error {
+        BackupError::Damaged(what) => damaged(&path, &what),
+        other => other,
+    })
+}
+
+/// Every segment's lines in `directory/log`, allowing a torn tail only on the
+/// highest segment.
+pub(super) fn read_log(directory: &Path) -> Result<BTreeMap<u64, Vec<Synced>>, BackupError> {
+    let mut log = BTreeMap::new();
+    let segments = numbers(&directory.join("log"), LINES)?;
+    let highest = segments.last().copied();
+    for segment in segments {
+        let allow_torn_tail = highest == Some(segment);
+        log.insert(segment, lines(directory, segment, allow_torn_tail)?.0);
+    }
+    Ok(log)
+}
+
+/// The earliest restorable open moment starting from `base`.
+fn earliest_moment(log: &BTreeMap<u64, Vec<Synced>>, base: &Base) -> Option<u64> {
+    let mut next = Some(base.segment);
+    let mut earliest: Option<u64> = None;
+    while let Some(segment) = next {
+        let Some(written) = log.get(&segment) else {
+            break;
+        };
+        let segment_min = written
+            .iter()
+            .filter(|line| !line.closed && (segment, line.length) >= base.ready)
+            .map(|line| line.time)
+            .min();
+        if let Some(time) = segment_min {
+            earliest = Some(earliest.map_or(time, |min| min.min(time)));
+        }
+        next = written
+            .last()
+            .filter(|last| last.closed)
+            .and_then(|_| segment.checked_add(1));
+    }
+    earliest
 }
 
 impl BackupDirectory {
@@ -81,9 +127,13 @@ impl BackupDirectory {
     /// is an error, not a new directory on the disk under it.
     ///
     /// # Errors
+    /// [`BackupError::Refused`] when `id` is not a valid backup id,
     /// [`BackupError::Io`] when it cannot be made or opened, and
     /// [`BackupError::Held`] while another node writes it.
     pub fn open(root: &Path, id: &str) -> Result<Self, BackupError> {
+        if !valid_id(id) {
+            return Err(BackupError::Refused(format!("invalid backup id: {id:?}")));
+        }
         let directory = root.join(id);
         create_directory(&directory)?;
         for part in ["bases", "files", "log"] {
@@ -146,7 +196,8 @@ impl BackupDirectory {
             .create_new(true)
             .open(&copying)
             .map_err(at(&copying))?;
-        let copied = read_pieces(source, length, |piece| {
+        let mut buffer = Vec::new();
+        let copied = read_pieces_into(source, length, &mut buffer, false, |piece| {
             target.write_all(piece).map_err(at(&copying))?;
             between()
         })
@@ -181,8 +232,9 @@ impl BackupDirectory {
         let text = base.encode().ok_or_else(|| {
             BackupError::Refused("a base names a file outside its data directory".to_owned())
         })?;
-        // The files' names first: a list never names one a crash took.
+        // The files' and log's names first: a list never names one a crash took.
         sync_directory(&self.directory.join("files"))?;
+        sync_directory(&self.directory.join("log"))?;
         let bases = self.directory.join("bases");
         let temp = numbered(&bases, base.snapshot, BASE_TEMP);
         let path = numbered(&bases, base.snapshot, BASE);
@@ -198,37 +250,18 @@ impl BackupDirectory {
         sync_directory(&bases)
     }
 
-    /// Removes the bases no moment from `from` (ms) on needs, those before
-    /// the last one taken by then, and with them the log and files no base
-    /// left needs. The newest base stays.
+    /// Removes files in `files/` and half-written lists in `bases/` that no
+    /// whole base references.
     ///
     /// # Errors
-    /// [`BackupError::Io`] when a file cannot be removed; what is left goes
-    /// next time.
-    pub fn prune(&self, from: u64) -> Result<(), BackupError> {
-        let mut kept = self.bases()?;
-        let gone = kept
-            .iter()
-            .skip(1)
-            .take_while(|next| next.taken <= from)
-            .count();
-        let bases = self.directory.join("bases");
-        for base in kept.drain(..gone) {
-            remove(&numbered(&bases, base.snapshot, BASE))?;
-        }
-        sync_directory(&bases)?;
-        let Some(oldest) = kept.first().map(|base| base.segment) else {
-            return Ok(());
-        };
-        let log = self.directory.join("log");
-        // The lines last: a segment without its lines is not read.
-        for suffix in [SEGMENT, LINES] {
-            let mut segments = numbers(&log, suffix)?;
-            segments.retain(|segment| *segment < oldest);
-            for segment in segments {
-                remove(&numbered(&log, segment, suffix))?;
-            }
-        }
+    /// [`BackupError::Io`] or [`BackupError::Damaged`] when bases cannot be
+    /// read or an unreferenced file cannot be removed.
+    pub fn sweep_orphans(&self) -> Result<(), BackupError> {
+        let kept = self.bases()?;
+        self.sweep_orphans_for(&kept)
+    }
+
+    fn sweep_orphans_for(&self, kept: &[Base]) -> Result<(), BackupError> {
         let named: HashSet<&str> = kept
             .iter()
             .flat_map(|base| base.files.iter().map(|file| file.digest.as_str()))
@@ -241,10 +274,58 @@ impl BackupDirectory {
                 remove(&entry.path())?;
             }
         }
+        let bases = self.directory.join("bases");
         // Lists a crash left half written.
         for snapshot in numbers(&bases, BASE_TEMP)? {
             remove(&numbered(&bases, snapshot, BASE_TEMP))?;
         }
         Ok(())
+    }
+
+    /// Removes the bases no moment from `from` (ms) on needs, those before
+    /// the last one whose earliest restorable open moment is at or before
+    /// `from`, and with them the log and files no base left needs. The newest
+    /// base stays.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when a file cannot be removed (what is left goes
+    /// next time), and [`BackupError::Damaged`] when a base list or log line
+    /// is damaged.
+    pub fn prune(&self, from: u64) -> Result<(), BackupError> {
+        let mut kept = self.bases()?;
+        let gone = if kept.len() > 1 {
+            let log = read_log(&self.directory)?;
+            kept.iter()
+                .skip(1)
+                .take_while(|next| earliest_moment(&log, next).is_some_and(|first| first <= from))
+                .count()
+        } else {
+            0
+        };
+        let bases = self.directory.join("bases");
+        for base in kept.drain(..gone) {
+            remove(&numbered(&bases, base.snapshot, BASE))?;
+        }
+        if gone > 0 {
+            sync_directory(&bases)?;
+        }
+        let Some(oldest) = kept.first().map(|base| base.segment) else {
+            return Ok(());
+        };
+        let log = self.directory.join("log");
+        // The lines first: a segment without its lines is not read, and a crash
+        // never leaves lines without their segment.
+        for suffix in [LINES, SEGMENT] {
+            let mut segments = numbers(&log, suffix)?;
+            segments.retain(|segment| *segment < oldest);
+            if segments.is_empty() {
+                continue;
+            }
+            for segment in segments {
+                remove(&numbered(&log, segment, suffix))?;
+            }
+            sync_directory(&log)?;
+        }
+        self.sweep_orphans_for(&kept)
     }
 }

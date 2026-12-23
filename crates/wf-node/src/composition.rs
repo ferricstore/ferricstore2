@@ -30,7 +30,7 @@ mod replay;
 mod replica;
 mod router;
 mod schedule;
-mod snapshot;
+pub(crate) mod snapshot;
 mod started;
 mod upgrade;
 
@@ -151,13 +151,26 @@ impl QueueNode {
     /// says (ADR-049). A backup that cannot be written does not stop it.
     ///
     /// # Errors
-    /// As [`Self::open`].
+    /// As [`Self::open`], and refuses a backup directory inside `directory`.
     pub fn open_backed_up(
         directory: &Path,
         config: QueueNodeConfig,
         backup: BackupConfig,
     ) -> Result<Self, NodeError> {
+        if wf_storage::backup::contains_path(directory, &backup.directory) {
+            return Err(NodeError::Store {
+                store: "backup directory",
+                why: "inside the data directory it is to outlive".to_owned(),
+            });
+        }
         Self::opened(directory, config, (None, Some(backup)))
+    }
+
+    fn clear_backup_links(directory: &Path) -> Result<(), NodeError> {
+        wf_storage::backup::Links::clear(directory).map_err(|error| NodeError::Store {
+            store: "backup links",
+            why: error.to_string(),
+        })
     }
 
     fn opened(
@@ -166,6 +179,7 @@ impl QueueNode {
         (log, backup): (Option<Arc<dyn SegmentStorage>>, Option<BackupConfig>),
     ) -> Result<Self, NodeError> {
         config.usable(directory)?;
+        Self::clear_backup_links(directory)?;
         if config.held {
             tracing::warn!("the node is on hold: it hands out no work until opened without --hold");
         }
@@ -190,7 +204,7 @@ impl QueueNode {
         };
         let mut replay = Replay::new(&mut states, config.shards, cut.as_mut());
         let (log, replayed) =
-            GroupLog::open_replaying(storage, config.log, |records| replay.apply(&records))?;
+            GroupLog::open_replaying_records(storage, config.log, |record| replay.apply(record))?;
         let newest_marker = replay.finish()?;
         let log = Arc::new(log);
         tracing::info!(

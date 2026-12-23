@@ -353,6 +353,8 @@ pub(crate) enum Request {
     /// Forgets tracked snapshot parts after a group snapshot failed before
     /// finishing so the next export rewrites finished Flows cleanly (ADR-022).
     ForgetParts,
+    /// Verifies every cold file reference held by this shard (ADR-049).
+    VerifyCold { done: Done<u64> },
 }
 
 /// What an installing shard reads: a block of its image, then the commit

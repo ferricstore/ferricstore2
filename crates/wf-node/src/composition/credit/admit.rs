@@ -93,6 +93,9 @@ pub(in crate::composition) fn governed_claim_packed_with(
     request: ClaimFlows,
     reply: Reply<PackedClaimedFlows>,
 ) {
+    if router.held {
+        return ClaimReply::Packed(reply).claim_ungoverned(router, request);
+    }
     if !request.governance.given {
         return match running::governed(&router.running, &request, router.shards.len()) {
             Some(governed) => {
@@ -118,6 +121,9 @@ fn governed_claim_with(
     request: ClaimFlows,
     reply: Reply<Vec<ClaimedFlow>>,
 ) {
+    if router.held {
+        return ClaimReply::Unpacked(reply).claim_ungoverned(router, request);
+    }
     if !request.governance.given {
         return match running::governed(&router.running, &request, router.shards.len()) {
             Some(governed) => claim_run::start(

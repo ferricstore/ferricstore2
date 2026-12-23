@@ -190,9 +190,32 @@ impl Backup {
             || segment.saturating_sub(last.segment) >= LONGEST_LOG
     }
 
+    fn prune_cutoff(&self, now: u64) -> u64 {
+        let keep = u64::try_from(self.config.keep.as_millis()).unwrap_or(u64::MAX);
+        now.saturating_sub(keep)
+    }
+
+    fn prune_expired(&self, session: &Session) {
+        if session.last.is_some() {
+            let _pruned = session.directory.prune(self.prune_cutoff(wall_ms()));
+        }
+    }
+
+    /// Takes a base: prunes expired bases first so space is freed before
+    /// writing, and sweeps orphan files if the attempt fails partway through.
+    fn base(&self, session: &mut Session) -> Result<(), BackupError> {
+        self.prune_expired(session);
+        let result = self.take_base(session);
+        if result.is_err() {
+            let _swept = session.directory.sweep_orphans();
+            self.prune_expired(session);
+        }
+        result
+    }
+
     /// Takes a base: a snapshot whose files are held while they are copied,
     /// the log going on in between.
-    fn base(&self, session: &mut Session) -> Result<(), BackupError> {
+    fn take_base(&self, session: &mut Session) -> Result<(), BackupError> {
         let Some(router) = self.parts.router.upgrade() else {
             return Err(BackupError::Stopped);
         };
@@ -207,8 +230,14 @@ impl Backup {
         taken.held?;
         // The snapshot removed the log before it, so its markers are durable.
         let ready = self.parts.log.durable_end();
+        let taken_at = wall_ms();
         session.copier.starts(taken.base);
         session.copier.copy()?;
+        if !session.copier.holds(taken.base, ready) {
+            return Err(BackupError::Io(
+                "the log after a base went before it was copied".to_owned(),
+            ));
+        }
         let files = self.store(session, &links)?;
         session.copier.copy()?;
         if !session.copier.holds(taken.base, ready) {
@@ -219,7 +248,7 @@ impl Backup {
         let base = Base {
             id: session.id.clone(),
             release: env!("CARGO_PKG_VERSION").to_owned(),
-            taken: wall_ms(),
+            taken: taken_at,
             shards: self.parts.shards,
             snapshot: taken.id,
             segment: taken.base,
@@ -237,8 +266,7 @@ impl Backup {
             base.files.len(),
             started.elapsed().as_millis()
         );
-        let keep = u64::try_from(self.config.keep.as_millis()).unwrap_or(u64::MAX);
-        let from = base.taken.saturating_sub(keep);
+        let from = self.prune_cutoff(base.taken);
         session.last = Some(base);
         session.unbroken = true;
         session.directory.prune(from)
@@ -291,6 +319,11 @@ impl Backup {
         }
         if copier.since() >= self.config.sync {
             copier.copy()?;
+            if !copier.goes_on() {
+                return Err(BackupError::Io(
+                    "the log after a base went before it was copied".to_owned(),
+                ));
+            }
         }
         Ok(())
     }

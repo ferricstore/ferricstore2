@@ -57,7 +57,7 @@ pub fn backup(
             "{DIRECTORY} is for a node on its own: a group's member does not back itself up yet"
         ));
     }
-    if directory.starts_with(data_dir) {
+    if wf_storage::backup::contains_path(data_dir, &directory) {
         return Err(format!(
             "{DIRECTORY} is inside the data directory it is to outlive"
         ));

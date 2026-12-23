@@ -87,6 +87,8 @@ pub(crate) struct Router {
     /// A group member's reader, set once the member started; none for a
     /// node on its own (ADR-018).
     pub(crate) reader: OnceLock<Reader>,
+    /// Whether the node is on hold (ADR-049).
+    pub(crate) held: bool,
 }
 
 /// Called once with whether the shards may answer a read.

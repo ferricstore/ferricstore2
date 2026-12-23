@@ -20,7 +20,7 @@ use super::record::{Batch, BatchKind};
 mod decode;
 mod pieces;
 
-pub(super) use decode::{Scanned, read, scan};
+pub(super) use decode::{Scanned, ValidPrefix, read, scan, scan_valid, verify_whole, visit_valid};
 use pieces::{BlockPlan, Builder};
 pub(super) use pieces::{Encoded, IN_PLACE_BYTES, Scratch};
 

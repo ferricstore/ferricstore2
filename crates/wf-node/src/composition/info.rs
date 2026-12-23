@@ -2,8 +2,8 @@
 //! of one partition goes to the shard that owns it; a read of the auto
 //! buckets goes to every shard, and the parts are joined into one reply.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::info::{self, Read, Scope, Tally};
@@ -11,9 +11,9 @@ use wf_application::commands::queue::{Reply, ServiceError};
 
 use crate::supervision::shard::Request;
 
-use super::QueueNode;
 use super::gather::ItemGather;
 use super::router::{Router, WakeMask};
+use super::{NodeError, QueueNode};
 
 impl QueueNode {
     /// How many Flows wait, now or for their time, and how many are leased.
@@ -33,6 +33,45 @@ impl QueueNode {
                     .saturating_add(leased),
             )
         })
+    }
+
+    /// Verifies every cold file reference held across all shards (finished
+    /// Flow stubs, placed big values and kept replaced value versions),
+    /// checking file existence, CRC32 checksums and stub image decoding.
+    /// Returns the total number of finished Flows verified on disk.
+    ///
+    /// # Errors
+    /// [`NodeError::Stopped`] when the node is stopping, or
+    /// [`NodeError::Cold`] when any referenced cold file or record is missing,
+    /// corrupt or fails to decode.
+    pub fn verify_cold(&self) -> Result<u64, NodeError> {
+        let router = self.router.as_ref().ok_or(NodeError::Stopped)?;
+        let shards = router.shards.len();
+        let (sender, receiver) = mpsc::channel();
+        let mut wakes = WakeMask::default();
+        for index in 0..shards {
+            let sender = sender.clone();
+            router.send_deferred(
+                index,
+                Request::VerifyCold {
+                    done: Box::new(move |result| {
+                        let _sent = sender.send(result);
+                    }),
+                },
+                &mut wakes,
+            );
+        }
+        router.flush_wakes(&mut wakes);
+        drop(sender);
+        let mut finished = 0_u64;
+        for _ in 0..shards {
+            let count = receiver
+                .recv()
+                .map_err(|_| NodeError::Stopped)?
+                .map_err(|_| NodeError::Cold)?;
+            finished = finished.saturating_add(count);
+        }
+        Ok(finished)
     }
 }
 

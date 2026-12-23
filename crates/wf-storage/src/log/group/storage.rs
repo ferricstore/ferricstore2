@@ -48,6 +48,21 @@ pub trait SegmentStorage: Send + Sync + 'static {
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
     }
 
+    /// Reads exact `buffer.len()` bytes of `segment` from `offset` into
+    /// `buffer` (ADR-049).
+    ///
+    /// # Errors
+    /// Returns the storage's I/O error (`NotFound` when the segment is not
+    /// there, `UnexpectedEof` when it holds fewer bytes).
+    fn read_into(&self, segment: u64, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let bytes = self.read_at(segment, offset, buffer.len())?;
+        if bytes.len() != buffer.len() {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "short read"));
+        }
+        buffer.copy_from_slice(&bytes);
+        Ok(())
+    }
+
     /// The length of `segment` in bytes (ADR-049).
     ///
     /// # Errors
@@ -309,6 +324,10 @@ impl SegmentStorage for DirectoryStorage {
         Ok(bytes)
     }
 
+    fn read_into(&self, segment: u64, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        File::open(self.segment_path(segment))?.read_exact_at(buffer, offset)
+    }
+
     fn length(&self, segment: u64) -> io::Result<u64> {
         fs::metadata(self.segment_path(segment)).map(|metadata| metadata.len())
     }
@@ -335,7 +354,7 @@ impl SegmentStorage for DirectoryStorage {
             .write(true)
             .open(self.segment_path(segment))?;
         file.set_len(length)?;
-        file.sync_data()
+        file.sync_all()
     }
 
     fn remove(&self, segment: u64) -> io::Result<()> {

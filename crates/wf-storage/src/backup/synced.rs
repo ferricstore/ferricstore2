@@ -26,7 +26,12 @@ impl Synced {
 
     fn parse(line: &[u8]) -> Option<Self> {
         let (body, sum) = std::str::from_utf8(line).ok()?.rsplit_once(' ')?;
-        if format!("{:08x}", crc32fast::hash(body.as_bytes())) != sum {
+        if sum.len() != 8
+            || !sum
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            || u32::from_str_radix(sum, 16) != Ok(crc32fast::hash(body.as_bytes()))
+        {
             return None;
         }
         let mut parts = body.split(' ');
@@ -44,26 +49,49 @@ impl Synced {
         })
     }
 
-    /// The whole lines of `bytes` and how many bytes they take; a last line
-    /// that was cut short is not among them.
+    /// The whole lines of `bytes` and how many bytes they take; when
+    /// `allow_torn_tail` is true, a trailing line without a newline is ignored.
     ///
     /// # Errors
-    /// [`BackupError::Damaged`] for any other line that was not written so.
-    pub(super) fn parse_all(bytes: &[u8]) -> Result<(Vec<Self>, usize), BackupError> {
-        let mut lines = Vec::new();
+    /// [`BackupError::Damaged`] for any line that was not written so or
+    /// breaks segment ordering invariants.
+    pub(super) fn parse_all(
+        bytes: &[u8],
+        allow_torn_tail: bool,
+    ) -> Result<(Vec<Self>, usize), BackupError> {
+        let mut lines: Vec<Self> = Vec::new();
         let mut good = 0_usize;
         for written in bytes.split_inclusive(|byte| *byte == b'\n') {
             let end = good.saturating_add(written.len());
-            match written.strip_suffix(b"\n").and_then(Self::parse) {
-                Some(line) => lines.push(line),
-                None if end == bytes.len() => break,
+            let stripped = match written.strip_suffix(b"\n") {
+                Some(stripped) => stripped,
+                None if allow_torn_tail && end == bytes.len() => break,
                 None => {
                     return Err(BackupError::Damaged(format!(
-                        "line {} is not one a backup wrote",
+                        "line {} is not whole",
                         lines.len().saturating_add(1)
                     )));
                 }
+            };
+            let Some(line) = Self::parse(stripped) else {
+                return Err(BackupError::Damaged(format!(
+                    "line {} is not one a backup wrote",
+                    lines.len().saturating_add(1)
+                )));
+            };
+            if lines.last().is_some_and(|prev| prev.closed) {
+                return Err(BackupError::Damaged(format!(
+                    "line {} follows a closed segment",
+                    lines.len().saturating_add(1)
+                )));
             }
+            if lines.last().is_some_and(|prev| line.length < prev.length) {
+                return Err(BackupError::Damaged(format!(
+                    "line {} is shorter than the one before it",
+                    lines.len().saturating_add(1)
+                )));
+            }
+            lines.push(line);
             good = end;
         }
         Ok((lines, good))

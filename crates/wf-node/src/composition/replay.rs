@@ -65,18 +65,15 @@ impl<'a> Replay<'a> {
         }
     }
 
-    /// Applies the changes of `records`, the log's next ones, that the
-    /// snapshot does not hold.
-    pub(crate) fn apply(&mut self, records: &[Vec<u8>]) -> Result<(), NodeError> {
-        for record in records {
-            let failed = NodeError::Replay {
-                record: self.position,
-            };
-            if self.record(record).is_none() {
-                return Err(failed);
-            }
-            self.position = self.position.saturating_add(1);
+    /// Applies one logged record if the snapshot does not already hold it.
+    pub(crate) fn apply(&mut self, record: &[u8]) -> Result<(), NodeError> {
+        let failed = NodeError::Replay {
+            record: self.position,
+        };
+        if self.record(record).is_none() {
+            return Err(failed);
         }
+        self.position = self.position.saturating_add(1);
         Ok(())
     }
 
