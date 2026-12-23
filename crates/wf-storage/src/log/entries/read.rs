@@ -6,9 +6,10 @@
 //! entries before it: a read is never short for any reason but that its range
 //! reaches past the log, or its byte budget ends it.
 
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_ports::consensus::log::ConsensusLogError;
 
@@ -17,62 +18,93 @@ use super::codec::{self, Record};
 use super::kept::{Disk, Kept, State};
 use super::{EntryBytes, EntryId, EntryLog, ReadFailed};
 
-/// A block read back: its segment and offset, and its records.
-type CachedBlock = ((u64, u64), Vec<Vec<u8>>);
+/// Number of decoded cold blocks retained in [`BlockCache`].
+const BLOCK_CACHE_SLOTS: usize = 8;
+
+/// Records decoded from one group log block, shared across readers.
+type CachedBlock = Vec<Vec<u8>>;
 
 /// Initial reservation cap for budgeted reads where `range` may span far more
 /// entries than `max_bytes` allows.
 const BUDGETED_RESERVE_CAP: usize = 512;
 
-/// Single-block cache for sequential cold reads, kept outside `State` so disk
-/// I/O never holds the `State` lock.
+#[derive(Default)]
+struct CacheState {
+    /// Cached blocks, oldest first (up to [`BLOCK_CACHE_SLOTS`]).
+    slots: VecDeque<((u64, u64), Arc<CachedBlock>)>,
+    /// Bumped on `clear` and `evict_before` so an in-flight miss never
+    /// reinserts a block invalidated while disk I/O was running.
+    generation: u64,
+}
+
+/// Bounded multi-slot cache for cold block reads, kept outside `State` and
+/// unlocked across disk I/O so concurrent cold readers never serialize.
 #[derive(Default)]
 pub(super) struct BlockCache {
-    last: Mutex<Option<CachedBlock>>,
+    inner: Mutex<CacheState>,
 }
 
 impl BlockCache {
-    /// Drops any cached cold block (used on truncation or log close).
+    /// Drops all cached cold blocks (used on truncation or log close).
     pub(super) fn clear(&self) {
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.slots.clear();
+        cache.generation = cache.generation.wrapping_add(1);
     }
 
-    /// Drops the cached cold block if it came from a purged segment.
+    /// Drops cached cold blocks from purged segments below `min_segment`.
     pub(super) fn evict_before(&self, min_segment: u64) {
-        let mut guard = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard
-            .as_ref()
-            .is_some_and(|((segment, _), _)| *segment < min_segment)
-        {
-            *guard = None;
-        }
+        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .slots
+            .retain(|((segment, _), _)| *segment >= min_segment);
+        cache.generation = cache.generation.wrapping_add(1);
     }
 
-    /// The bytes of entry `id` from its block at `position`.
-    fn read_entry(
+    /// Returns the decoded records of the block at `position`, performing disk
+    /// I/O without holding the cache mutex on a miss.
+    fn block(
         &self,
         id: EntryId,
         position: Position,
         log: &GroupLog,
-    ) -> Result<EntryBytes, ConsensusLogError> {
-        let mut guard = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+    ) -> Result<Arc<CachedBlock>, ConsensusLogError> {
         let key = (position.segment, position.offset);
-        if guard.as_ref().is_none_or(|(read, _)| *read != key) {
-            let records = log
-                .read_block(position.segment, position.offset)
-                .map_err(|error| unreadable(id, error))?;
-            *guard = Some((key, records));
+        let generation = {
+            let cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, records)) = cache.slots.iter().find(|(cached, _)| *cached == key) {
+                return Ok(Arc::clone(records));
+            }
+            cache.generation
+        };
+        let records = Arc::new(
+            log.read_block(position.segment, position.offset)
+                .map_err(|error| unreadable(id, error))?,
+        );
+        let mut cache = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation == generation && !cache.slots.iter().any(|(cached, _)| *cached == key) {
+            if cache.slots.len() >= BLOCK_CACHE_SLOTS {
+                drop(cache.slots.pop_front());
+            }
+            cache.slots.push_back((key, Arc::clone(&records)));
         }
-        let record = guard
-            .as_ref()
-            .zip(usize::try_from(position.index).ok())
-            .and_then(|((_, records), at)| records.get(at))
-            .ok_or_else(|| unreadable(id, "its block holds fewer records"))?;
-        match codec::decode(record) {
-            Some(Record::Entry(read, bytes)) if read == id => Ok(EntryBytes::from_vec(bytes)),
-            Some(Record::Entry(..)) => Err(unreadable(id, "its record holds another entry")),
-            _ => Err(unreadable(id, "its record is not an entry")),
-        }
+        Ok(records)
+    }
+}
+
+fn decode_entry(
+    id: EntryId,
+    index: u32,
+    records: &CachedBlock,
+) -> Result<EntryBytes, ConsensusLogError> {
+    let record = usize::try_from(index)
+        .ok()
+        .and_then(|at| records.get(at))
+        .ok_or_else(|| unreadable(id, "its block holds fewer records"))?;
+    match codec::decode(record) {
+        Some(Record::Entry(read, bytes)) if read == id => Ok(EntryBytes::from_vec(bytes)),
+        Some(Record::Entry(..)) => Err(unreadable(id, "its record holds another entry")),
+        _ => Err(unreadable(id, "its record is not an entry")),
     }
 }
 
@@ -193,6 +225,49 @@ fn push_ready(
 }
 
 impl EntryLog {
+    /// The kept entries with indexes in `range`, in order. A range past the
+    /// last entry, or reaching back before the first one kept, answers the
+    /// entries kept: that is a short answer, not a failure.
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when a kept entry in `range` cannot be read back from
+    /// its block (ADR-024), with the entries before it.
+    pub fn entries(&self, range: Range<u64>) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
+        self.read_range(range, None, None)
+    }
+
+    /// Kept entries in `range` up to `max_bytes` (taking at least one entry
+    /// when `range` is non-empty, with the last entry allowed to cross
+    /// `max_bytes`); an entry past that point is not read, so it cannot
+    /// fail the read.
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry the read takes cannot be read back,
+    /// with the entries before it.
+    pub fn entries_budgeted(
+        &self,
+        range: Range<u64>,
+        max_bytes: usize,
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
+        self.read_range(range, Some(max_bytes), None)
+    }
+
+    /// Kept entries in `range`, substituting `stub` for any entry from `node`
+    /// whose bytes begin with `stub` (without cloning stored payloads or
+    /// reading evicted entries back from disk).
+    ///
+    /// # Errors
+    /// [`ReadFailed`] when an entry that is not substituted cannot be read
+    /// back, with the entries before it.
+    pub fn entries_substituting(
+        &self,
+        range: Range<u64>,
+        node: u64,
+        stub: &EntryBytes,
+    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
+        self.read_range(range, None, Some((node, stub)))
+    }
+
     /// Reads kept entries in `range`: those in memory under one shared
     /// `State` read lock, then, with the guard dropped, those evicted to
     /// disk. An entry that cannot be read back ends the read with a
@@ -220,16 +295,18 @@ impl EntryLog {
     }
 
     /// Reads back the evicted entries of `pending` after `ready`, through
-    /// the block cache.
+    /// the block cache, keeping the last block locally so consecutive entries
+    /// from the same block skip `BlockCache`'s mutex.
     pub(super) fn resolve(
         &self,
         mut ready: Vec<(EntryId, EntryBytes)>,
         pending: Vec<Pending>,
     ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
         ready.reserve(pending.len());
+        let mut local: Option<(u64, u64, Arc<CachedBlock>)> = None;
         for item in pending {
             let id = item.id();
-            let error = match self.resolve_pending(item) {
+            let error = match self.resolve_pending(item, &mut local) {
                 Ok(entry) => {
                     ready.push(entry);
                     continue;
@@ -256,13 +333,28 @@ impl EntryLog {
         Ok(ready)
     }
 
-    fn resolve_pending(&self, item: Pending) -> Result<(EntryId, EntryBytes), ConsensusLogError> {
+    fn resolve_pending(
+        &self,
+        item: Pending,
+        local: &mut Option<(u64, u64, Arc<CachedBlock>)>,
+    ) -> Result<(EntryId, EntryBytes), ConsensusLogError> {
         match item {
             Pending::Ready(id, bytes) => Ok((id, bytes)),
             Pending::Cold(id, position) => {
                 let position =
                     position.ok_or_else(|| unreadable(id, "its block was never written"))?;
-                Ok((id, self.block.read_entry(id, position, &self.log)?))
+                let hit = matches!(
+                    local,
+                    Some((seg, off, _)) if *seg == position.segment && *off == position.offset
+                );
+                if !hit {
+                    let fetched = self.block.block(id, position, &self.log)?;
+                    *local = Some((position.segment, position.offset, fetched));
+                }
+                let Some((_, _, records)) = local.as_ref() else {
+                    return Err(unreadable(id, "block cache entry missing"));
+                };
+                Ok((id, decode_entry(id, position.index, records)?))
             }
         }
     }

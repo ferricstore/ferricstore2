@@ -279,6 +279,65 @@ mod tests {
         let (parts, directory, staged) = staged_pair()?;
         assert!(parts.commit_staged(staged, &AtomicBool::new(true)).is_err());
         assert_eq!(temps(&directory)?, 2);
+        drop(fs::remove_dir_all(&directory));
+        Ok(())
+    }
+
+    /// `gc_watermark` prevents collection from deleting a part that was pinned
+    /// when the scan began (even if released before `collect`) or a part
+    /// created and released after the scan began.
+    #[test]
+    fn gc_watermark_protects_parts_created_or_released_after_scan_begins() -> io::Result<()> {
+        use std::collections::HashSet;
+
+        let directory = std::env::temp_dir().join(format!(
+            "wf-parts-gc-watermark-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let parts = Parts::open(directory.clone())?;
+        let open_flag = AtomicBool::new(false);
+
+        let dead = parts.stage(b"dead")?;
+        let dead_id = dead.id;
+        parts.commit_staged(vec![dead], &open_flag)?;
+        parts.release(&[dead_id]);
+
+        let pinned = parts.stage(b"pinned")?;
+        let pinned_id = pinned.id;
+        parts.commit_staged(vec![pinned], &open_flag)?;
+
+        let (watermark, pinned_before) = parts.gc_watermark();
+
+        // Simulate concurrent release of `pinned` and creation + release of a
+        // new part while snapshot files are being scanned.
+        parts.release(&[pinned_id]);
+        let fresh = parts.stage(b"fresh")?;
+        let fresh_id = fresh.id;
+        parts.commit_staged(vec![fresh], &open_flag)?;
+        parts.release(&[fresh_id]);
+
+        let empty = HashSet::new();
+        parts.collect(watermark, &pinned_before, &empty)?;
+        assert_eq!(parts.length(dead_id)?, None, "unheld dead part collected");
+        assert_eq!(
+            parts.length(pinned_id)?,
+            Some(6),
+            "part pinned at scan start must survive"
+        );
+        assert_eq!(
+            parts.length(fresh_id)?,
+            Some(5),
+            "part created after watermark must survive"
+        );
+
+        // On the next cycle with neither held nor referenced, both are collected.
+        let (next_watermark, next_pinned) = parts.gc_watermark();
+        parts.collect(next_watermark, &next_pinned, &empty)?;
+        assert_eq!(parts.length(pinned_id)?, None);
+        assert_eq!(parts.length(fresh_id)?, None);
+
+        drop(fs::remove_dir_all(&directory));
         Ok(())
     }
 }

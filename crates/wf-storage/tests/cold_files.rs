@@ -480,3 +480,101 @@ fn read_each_bridges_small_gaps_and_rejects_corrupt_after_gap() -> TestResult {
     ));
     Ok(())
 }
+
+/// `delete_many` unlinks every removable file even when one fails, and keeps
+/// any failing file in `usage` so a later retry deletes it cleanly.
+#[test]
+fn delete_many_retains_failed_file_in_usage_and_deletes_others() -> TestResult {
+    let path = directory("delete-many-retry")?;
+    let store = ColdStore::open(&path)?;
+    store.keep_for_snapshots();
+    let mut ids = Vec::new();
+    for tag in 0_u8..3 {
+        let mut writer = store.writer()?;
+        let loc = writer.append(&[tag; 16])?;
+        store.hold(loc.file, 1);
+        writer.seal()?;
+        store.release(loc.file, 1)?;
+        ids.push(loc.file);
+    }
+    let [first, middle, last] = ids.as_slice() else {
+        return Err("expected 3 cold files".into());
+    };
+    let begun = store.snapshot_begins().ok_or("snapshots enabled")?;
+
+    // Replace the middle file with a directory so `remove_file` fails on it.
+    let middle_path = path.join(format!("{middle:020}.cold"));
+    std::fs::remove_file(&middle_path)?;
+    std::fs::create_dir(&middle_path)?;
+
+    assert!(store.snapshot_written(begun).is_err());
+    assert!(!path.join(format!("{first:020}.cold")).exists());
+    assert!(!path.join(format!("{last:020}.cold")).exists());
+    assert!(middle_path.is_dir(), "failing middle file stays in place");
+
+    // Restore middle as a regular file; because `usage` retained it, retry removes it.
+    std::fs::remove_dir(&middle_path)?;
+    std::fs::write(&middle_path, b"retry")?;
+    store.snapshot_written(begun)?;
+    assert!(!middle_path.exists());
+    assert_eq!(store.files()?, Vec::<u64>::new());
+    Ok(())
+}
+
+/// `ColdStore::read` (`ColdReader::read_owned`) reads header and payload
+/// directly without `drain(..8)` and round-trips empty, small, and multi-MB
+/// payloads cleanly.
+#[test]
+fn read_owned_round_trips_empty_small_and_large_payloads() -> TestResult {
+    let path = directory("read-owned")?;
+    let store = ColdStore::open(&path)?;
+    let mut writer = store.writer()?;
+    let large = vec![0x5A_u8; 2 * 1024 * 1024 + 17];
+    let empty_loc = writer.append(b"")?;
+    let small_loc = writer.append(b"hello-owned")?;
+    let large_loc = writer.append(&large)?;
+    writer.sync()?;
+    drop(writer);
+
+    assert_eq!(store.read(empty_loc)?, b"");
+    assert_eq!(store.read(small_loc)?, b"hello-owned");
+    assert_eq!(store.read(large_loc)?, large);
+    assert!(matches!(
+        store.read(Location {
+            length: large_loc.length + 1,
+            ..large_loc
+        }),
+        Err(ColdError::Corrupt)
+    ));
+    Ok(())
+}
+
+/// `ColdReader` evicts a single victim handle at `OPEN_FILES_MAX` (32) instead
+/// of wiping its entire local handle table.
+#[test]
+fn cold_reader_evicts_single_victim_at_open_files_limit() -> TestResult {
+    let path = directory("reader-single-evict")?;
+    let store = ColdStore::open(&path)?;
+    let mut locs = Vec::new();
+    for idx in 0_u8..33 {
+        let mut writer = store.writer()?;
+        let loc = writer.append(&[idx; 32])?;
+        store.hold(loc.file, 1);
+        writer.seal()?;
+        locs.push(loc);
+    }
+    let mut reader = store.reader_handle();
+    for (idx, loc) in locs.iter().take(32).enumerate() {
+        let got = reader.read_with(*loc, <[u8]>::to_vec)?;
+        assert_eq!(got, vec![u8::try_from(idx)?; 32]);
+    }
+    assert_eq!(reader.open_files(), 32);
+    let last = locs.get(32).copied().ok_or("missing 33rd location")?;
+    assert_eq!(reader.read_with(last, <[u8]>::to_vec)?, vec![32_u8; 32]);
+    assert_eq!(
+        reader.open_files(),
+        32,
+        "opening the 33rd file must evict only one victim handle"
+    );
+    Ok(())
+}

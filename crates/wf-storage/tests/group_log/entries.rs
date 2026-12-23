@@ -6,7 +6,9 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use wf_storage::log::{EntryBytes, EntryId, EntryLog, EntryLogError, GroupLogLimits};
+use wf_storage::log::{
+    EntryBytes, EntryId, EntryLog, EntryLogError, GroupLogError, GroupLogLimits,
+};
 
 use super::{TestResult, directory};
 
@@ -374,6 +376,155 @@ fn entries_substituting_replaces_own_prefix_even_after_eviction() -> TestResult 
     )?;
     durable.recv_timeout(Duration::from_secs(10))??;
     assert_eq!(port.entries(7..8)?, vec![(seventh, bytes(7))]);
+
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+/// Pre-validation in `EntryLog::append` rejects a purged index, an oversized
+/// entry in a later chunk, and an entry following `u64::MAX` atomically before
+/// writing any chunk or wiping `state.entries`.
+#[test]
+fn append_rejects_purged_index_u64_max_and_oversized_multichunk_atomically() -> TestResult {
+    let directory = directory("entries-atomic-validate")?;
+    let path = directory.join("log");
+    let limits = GroupLogLimits {
+        max_record_bytes: 512,
+        max_block_bytes: 1024,
+        ..GroupLogLimits::default()
+    };
+    {
+        let log = EntryLog::open(&path, limits)?;
+        append(&log, 1, 1..6)?;
+        log.purge(id(1, 2))?;
+
+        // Purged index must fail with Gap without wiping kept entries 3..=5.
+        let purged_err = log.append(vec![(id(1, 2), bytes(2))], Box::new(|_| {}));
+        assert_eq!(purged_err, Err(EntryLogError::Gap { index: 2 }));
+        assert_eq!(log.bounds(), (Some(id(1, 2)), Some(id(1, 5))));
+        assert_eq!(
+            kept(&log, 3..6)?,
+            vec![
+                (id(1, 3), bytes(3)),
+                (id(1, 4), bytes(4)),
+                (id(1, 5), bytes(5)),
+            ]
+        );
+
+        // Multi-chunk batch whose last entry exceeds max_record_bytes must
+        // reject the entire batch before writing chunk 1.
+        let batch = vec![
+            (id(1, 6), EntryBytes::from_vec(vec![0x11; 400])),
+            (id(1, 7), EntryBytes::from_vec(vec![0x22; 400])),
+            (id(1, 8), EntryBytes::from_vec(vec![0x33; 600])),
+        ];
+        let oversized_err = log.append(batch, Box::new(|_| {}));
+        assert_eq!(
+            oversized_err,
+            Err(EntryLogError::Log(GroupLogError::TooLarge))
+        );
+        assert_eq!(log.bounds(), (Some(id(1, 2)), Some(id(1, 5))));
+    }
+    // Reopening confirms chunk 1 of the rejected batch was never persisted.
+    {
+        let reopened = EntryLog::open(&path, limits)?;
+        assert_eq!(reopened.bounds(), (Some(id(1, 2)), Some(id(1, 5))));
+
+        // A valid multi-chunk batch (4 x 400B > 512B target chunk) commits whole.
+        let (sender, durable) = mpsc::channel();
+        let valid_multi = vec![
+            (id(1, 6), EntryBytes::from_vec(vec![0x61; 400])),
+            (id(1, 7), EntryBytes::from_vec(vec![0x62; 400])),
+            (id(1, 8), EntryBytes::from_vec(vec![0x63; 400])),
+            (id(1, 9), EntryBytes::from_vec(vec![0x64; 400])),
+        ];
+        reopened.append(
+            valid_multi,
+            Box::new(move |outcome| {
+                let _sent = sender.send(outcome);
+            }),
+        )?;
+        durable.recv_timeout(Duration::from_secs(10))??;
+        assert_eq!(reopened.bounds(), (Some(id(1, 2)), Some(id(1, 9))));
+    }
+    let final_log = EntryLog::open(&path, limits)?;
+    assert_eq!(final_log.bounds(), (Some(id(1, 2)), Some(id(1, 9))));
+
+    // An entry after `u64::MAX` overflows `next` and is rejected atomically.
+    let overflow_log = EntryLog::open(&directory.join("overflow"), limits)?;
+    let overflow_err = overflow_log.append(
+        vec![(id(1, u64::MAX), bytes(1)), (id(1, 0), bytes(2))],
+        Box::new(|_| {}),
+    );
+    assert_eq!(overflow_err, Err(EntryLogError::Gap { index: 0 }));
+    assert_eq!(overflow_log.bounds(), (None, None));
+
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+fn verify_cold_slice(log: &EntryLog, start: u64, end: u64) -> Result<(), String> {
+    let entries = log
+        .entries(start..end)
+        .map_err(|error| format!("read {start}..{end}: {error}"))?;
+    let expected_len = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+    if entries.len() != expected_len {
+        return Err(format!(
+            "range {start}..{end}: expected {expected_len}, got {}",
+            entries.len()
+        ));
+    }
+    for (offset, (entry_id, entry_bytes)) in entries.into_iter().enumerate() {
+        let index = start.saturating_add(u64::try_from(offset).unwrap_or(0));
+        let expected_byte = u8::try_from(index % 251).unwrap_or(0);
+        if entry_id != id(1, index) || entry_bytes.as_slice() != [expected_byte; 128].as_slice() {
+            return Err(format!("mismatch at entry {index}"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_cold_loop(log: &EntryLog, start: u64, end: u64) -> Result<(), String> {
+    for _ in 0..8 {
+        verify_cold_slice(log, start, end)?;
+    }
+    Ok(())
+}
+
+/// Multi-slot `BlockCache` and local block caching in `resolve` serve
+/// concurrent cold reads across more than 8 evicted blocks accurately.
+#[test]
+fn multi_slot_block_cache_handles_concurrent_cold_reads() -> TestResult {
+    use std::sync::{Arc, Barrier};
+
+    let directory = directory("entries-block-cache")?;
+    let log = Arc::new(EntryLog::open_keeping(
+        &directory.join("log"),
+        GroupLogLimits::default(),
+        256,
+    )?);
+    for index in 1_u64..=40 {
+        let byte = u8::try_from(index % 251)?;
+        append_one(&log, id(1, index), EntryBytes::from_vec(vec![byte; 128]))?;
+    }
+
+    let ranges = [(1_u64, 36_u64), (8, 38), (1, 20), (15, 37)];
+    let barrier = Arc::new(Barrier::new(ranges.len()));
+    let mut handles = Vec::new();
+    for (start, end) in ranges {
+        let log = Arc::clone(&log);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || -> Result<(), String> {
+            barrier.wait();
+            verify_cold_loop(&log, start, end)
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|_| "cold reader thread panicked")?
+            .map_err(std::io::Error::other)?;
+    }
 
     std::fs::remove_dir_all(directory)?;
     Ok(())

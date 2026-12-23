@@ -267,3 +267,80 @@ fn a_later_write_replaces_a_finished_snapshot_left_behind() -> TestResult {
     std::fs::remove_dir_all(path)?;
     Ok(())
 }
+
+fn verify_open_once(
+    store: &GroupSnapshots,
+    id: u64,
+    expected: &[u8],
+    parted: bool,
+) -> Result<(), String> {
+    let mut source = if parted {
+        store
+            .open_parted(id, &[])
+            .map_err(|error| format!("open_parted {id}: {error}"))?
+            .ok_or_else(|| format!("open_parted {id} returned None"))?
+    } else {
+        store
+            .open(id)
+            .map_err(|error| format!("open {id}: {error}"))?
+    };
+    let mut got = Vec::new();
+    source
+        .read_to_end(&mut got)
+        .map_err(|error| format!("read {id}: {error}"))?;
+    if !parted && got.as_slice() != expected {
+        return Err(format!("snapshot {id} body mismatch"));
+    }
+    if u64::try_from(got.len()).ok() != Some(source.length()) {
+        return Err(format!("snapshot {id} length mismatch"));
+    }
+    Ok(())
+}
+
+fn verify_open_loop(store: &GroupSnapshots, id: u64, expected: &[u8]) -> Result<(), String> {
+    for iter in 0..32_u32 {
+        verify_open_once(store, id, expected, iter % 2 == 1)?;
+    }
+    Ok(())
+}
+
+/// Opening a snapshot (`open` and `open_parted`) while another thread renames
+/// it from `FINISHED` to `ADOPTED` must retry `ADOPTED` instead of failing
+/// with a spurious `NotFound`.
+#[test]
+fn open_and_open_parted_survive_concurrent_finished_to_adopted_rename() -> TestResult {
+    use std::sync::{Arc, Barrier};
+
+    let path = directory("open-adopt-race")?;
+    let store = Arc::new(GroupSnapshots::open(&path)?);
+
+    for id in 1_u64..=24 {
+        let payload = format!("snapshot-body-{id:04}").into_bytes();
+        let part_bytes = vec![u8::try_from(id)?; 1024];
+        let mut sink = store.create(id)?;
+        sink.write_all(&payload)?;
+        let _part_id = sink.part(&part_bytes)?;
+        sink.finish()?;
+
+        let mut expected = payload;
+        expected.extend_from_slice(&part_bytes);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let reader_store = Arc::clone(&store);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader = std::thread::spawn(move || -> Result<(), String> {
+            reader_barrier.wait();
+            verify_open_loop(&reader_store, id, &expected)
+        });
+
+        barrier.wait();
+        store.adopt(id)?;
+        reader
+            .join()
+            .map_err(|_| "reader thread panicked")?
+            .map_err(std::io::Error::other)?;
+    }
+
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}

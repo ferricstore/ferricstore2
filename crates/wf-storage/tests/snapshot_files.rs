@@ -189,3 +189,51 @@ fn a_snapshot_that_could_not_be_written_is_not_in_place() -> TestResult {
     assert_eq!(files.ids()?, Vec::<u64>::new());
     Ok(())
 }
+
+/// Streaming single-copy `newest()` handles empty bodies, large multi-part
+/// bodies, trailing bytes, corrupt magic, and absurd declared body lengths
+/// without allocating based on an unvalidated header.
+#[test]
+fn newest_streaming_read_handles_empty_large_and_corrupt_files() -> TestResult {
+    let root = directory("streaming")?;
+    let files = SnapshotFiles::open(&root)?;
+
+    // Empty body round-trips cleanly.
+    files.write(1, &[])?;
+    assert_eq!(files.newest()?, Some((1, Vec::new())));
+
+    // Large multi-part body round-trips cleanly.
+    let head = vec![0xAA_u8; 64 * 1024];
+    let tail = vec![0xBB_u8; 32 * 1024];
+    files.write(2, &[&head, &tail])?;
+    let mut expected = head;
+    expected.extend_from_slice(&tail);
+    assert_eq!(files.newest()?, Some((2, expected)));
+
+    // Trailing garbage byte is rejected as corrupt.
+    let path = files.file(2);
+    let original = std::fs::read(&path)?;
+    let mut trailing = original.clone();
+    trailing.push(0xFF);
+    std::fs::write(&path, &trailing)?;
+    assert_eq!(files.newest(), Err(SnapshotError::Corrupt { id: 2 }));
+
+    // Corrupt magic is rejected as corrupt.
+    let mut bad_magic = original.clone();
+    if let Some(first) = bad_magic.first_mut() {
+        *first ^= 0xFF;
+    }
+    std::fs::write(&path, &bad_magic)?;
+    assert_eq!(files.newest(), Err(SnapshotError::Corrupt { id: 2 }));
+
+    // Inflated header length (u64::MAX) is rejected before allocation.
+    let mut bad_len = original;
+    if let Some(len_field) = bad_len.get_mut(16..24) {
+        len_field.copy_from_slice(&u64::MAX.to_be_bytes());
+    }
+    std::fs::write(&path, &bad_len)?;
+    assert_eq!(files.newest(), Err(SnapshotError::Corrupt { id: 2 }));
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

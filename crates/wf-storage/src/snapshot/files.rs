@@ -11,7 +11,7 @@
 //! word is deleted on the word of a snapshot known durable.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -30,6 +30,8 @@ const TEMP_SUFFIX: &str = ".snapshot.tmp";
 const DIGITS: usize = 20;
 const HEADER_BYTES: usize = 24;
 const DIGEST_BYTES: usize = 32;
+const HEADER_BYTES_U64: u64 = 24;
+const DIGEST_BYTES_U64: u64 = 32;
 
 /// A refused snapshot read, write or removal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,9 +221,8 @@ impl SnapshotFiles {
         let Some(id) = self.ids()?.last().copied() else {
             return Ok(None);
         };
-        let bytes = fs::read(self.path(id, SUFFIX)).map_err(unavailable)?;
-        let body = check(&bytes, id).ok_or(SnapshotError::Corrupt { id })?;
-        Ok(Some((id, body.to_vec())))
+        let body = read_verified(&self.path(id, SUFFIX), id)?;
+        Ok(Some((id, body)))
     }
 
     /// Removes every snapshot older than `id`, oldest first.
@@ -236,17 +237,63 @@ impl SnapshotFiles {
     }
 }
 
-/// The body of a whole, undamaged file for `id`.
-fn check(bytes: &[u8], id: u64) -> Option<&[u8]> {
-    let (signed, digest) = bytes.split_at_checked(bytes.len().checked_sub(DIGEST_BYTES)?)?;
-    if Sha256::digest(signed).as_slice() != digest {
-        return None;
+fn read_exact_or_corrupt(file: &mut File, buf: &mut [u8], id: u64) -> Result<(), SnapshotError> {
+    match file.read_exact(buf) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            Err(SnapshotError::Corrupt { id })
+        }
+        Err(_) => Err(SnapshotError::Unavailable),
     }
-    let (header, body) = signed.split_at_checked(HEADER_BYTES)?;
-    let (magic, numbers) = header.split_at_checked(MAGIC.len())?;
-    let (named, length) = numbers.split_at_checked(8)?;
-    let named = u64::from_be_bytes(named.try_into().ok()?);
-    let length = u64::from_be_bytes(length.try_into().ok()?);
-    let whole = magic == MAGIC && named == id && u64::try_from(body.len()).ok()? == length;
-    whole.then_some(body)
+}
+
+fn check_eof(file: &mut File, id: u64) -> Result<(), SnapshotError> {
+    let mut extra = [0_u8; 1];
+    loop {
+        match file.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(SnapshotError::Corrupt { id }),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(SnapshotError::Unavailable),
+        }
+    }
+}
+
+fn parse_header(header: &[u8; HEADER_BYTES], id: u64, file_len: u64) -> Option<usize> {
+    let (magic, rest) = header.split_first_chunk::<8>()?;
+    let (named, length) = rest.split_first_chunk::<8>()?;
+    let length = <[u8; 8]>::try_from(length).ok()?;
+    let body_len = u64::from_be_bytes(length);
+    let expected = HEADER_BYTES_U64
+        .checked_add(body_len)?
+        .checked_add(DIGEST_BYTES_U64)?;
+    let valid = magic == MAGIC && u64::from_be_bytes(*named) == id && expected == file_len;
+    valid.then(|| usize::try_from(body_len).ok()).flatten()
+}
+
+/// Reads and verifies snapshot `id` from `path` with a single allocation for
+/// its body.
+fn read_verified(path: &Path, id: u64) -> Result<Vec<u8>, SnapshotError> {
+    let mut file = File::open(path).map_err(unavailable)?;
+    let file_len = file.metadata().map_err(unavailable)?.len();
+    if file_len < HEADER_BYTES_U64.saturating_add(DIGEST_BYTES_U64) {
+        return Err(SnapshotError::Corrupt { id });
+    }
+    let mut header = [0_u8; HEADER_BYTES];
+    read_exact_or_corrupt(&mut file, &mut header, id)?;
+    let body_len = parse_header(&header, id, file_len).ok_or(SnapshotError::Corrupt { id })?;
+    let mut body = vec![0_u8; body_len];
+    if !body.is_empty() {
+        read_exact_or_corrupt(&mut file, &mut body, id)?;
+    }
+    let mut digest = [0_u8; DIGEST_BYTES];
+    read_exact_or_corrupt(&mut file, &mut digest, id)?;
+    check_eof(&mut file, id)?;
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    hasher.update(&body);
+    if hasher.finalize().as_slice() != digest.as_slice() {
+        return Err(SnapshotError::Corrupt { id });
+    }
+    Ok(body)
 }

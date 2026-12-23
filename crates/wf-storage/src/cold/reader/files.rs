@@ -6,10 +6,15 @@ use std::sync::Arc;
 
 use super::ColdReader;
 
-/// Files a reader keeps open at most; a read past it starts over.
+/// Files a reader keeps open at most; a read past it evicts one oldest handle.
 const OPEN_FILES_MAX: usize = 32;
 
 impl ColdReader {
+    fn clear_files(&mut self) {
+        self.files.clear();
+        self.file_order.clear();
+    }
+
     /// Drops the handles of files the store deleted since the last read.
     ///
     /// A handle keeps the blocks of a deleted file on disk until it is dropped
@@ -20,7 +25,7 @@ impl ColdReader {
     pub fn release_stale(&mut self) {
         let current = self.store.delete_epoch();
         if current != self.epoch {
-            self.files.clear();
+            self.clear_files();
             self.epoch = current;
         }
     }
@@ -33,13 +38,24 @@ impl ColdReader {
         }
         let (handle, epoch) = self.store.reader_at_epoch(file)?;
         if epoch != self.epoch {
-            self.files.clear();
+            self.clear_files();
             self.epoch = epoch;
         }
-        if self.files.len() >= OPEN_FILES_MAX {
-            self.files.clear();
+        let latest = self.store.delete_epoch();
+        if latest != self.epoch {
+            self.clear_files();
+            self.epoch = latest;
+            return Ok(handle);
+        }
+        while self.files.len() >= OPEN_FILES_MAX {
+            let Some(victim) = self.file_order.pop_front() else {
+                self.files.clear();
+                break;
+            };
+            drop(self.files.remove(&victim));
         }
         self.files.insert(file, Arc::clone(&handle));
+        self.file_order.push_back(file);
         Ok(handle)
     }
 

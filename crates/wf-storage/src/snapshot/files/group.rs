@@ -168,19 +168,26 @@ impl GroupSnapshots {
 }
 
 impl GroupSnapshots {
-    /// The file of finished snapshot `id`, adopted or not.
-    fn stored_path(&self, id: u64) -> Option<PathBuf> {
-        [ADOPTED, FINISHED]
-            .iter()
-            .map(|suffix| self.path(id, suffix))
-            .find(|path| path.exists())
+    /// Opens finished snapshot `id`, whether adopted or not, retrying
+    /// `ADOPTED` once if `FINISHED` disappears during a concurrent rename
+    /// `FINISHED -> ADOPTED`.
+    fn open_stored(&self, id: u64) -> io::Result<File> {
+        for suffix in [ADOPTED, FINISHED, ADOPTED] {
+            match File::open(self.path(id, suffix)) {
+                Ok(file) => return Ok(file),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such group snapshot",
+        ))
     }
 
     fn source(&self, id: u64) -> io::Result<Source> {
-        let path = self
-            .stored_path(id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such group snapshot"))?;
-        Source::open(File::open(path)?, id, Arc::clone(&self.parts))
+        let file = self.open_stored(id)?;
+        Source::open(file, id, Arc::clone(&self.parts))
     }
 
     fn sink(&self, id: u64) -> io::Result<Sink> {
@@ -220,19 +227,21 @@ impl GroupSnapshots {
 
     /// Deletes the parts no kept snapshot file names and nothing holds.
     fn collect(&self) -> io::Result<()> {
+        let (watermark, pinned_before) = self.parts.gc_watermark();
         let mut kept = HashSet::new();
-        for suffix in [ADOPTED, FINISHED] {
+        for suffix in [FINISHED, ADOPTED] {
             for id in self.ids(suffix)? {
-                let file = match File::open(self.path(id, suffix)) {
+                let path = self.path(id, suffix);
+                let file = match File::open(&path) {
                     Ok(file) => file,
                     // Adopted or removed meanwhile.
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(at(&self.path(id, suffix))(error)),
+                    Err(error) => return Err(at(&path)(error)),
                 };
-                kept.extend(references(&file, id).map_err(at(&self.path(id, suffix)))?);
+                kept.extend(references(&file, id).map_err(at(&path))?);
             }
         }
-        self.parts.collect(&kept)
+        self.parts.collect(watermark, &pinned_before, &kept)
     }
 
     fn adopt_now(&self, id: u64) -> io::Result<()> {
@@ -294,10 +303,7 @@ impl SnapshotStore for GroupSnapshots {
         id: u64,
         held: &[u64],
     ) -> Result<Option<Box<dyn SnapshotSource>>, ConsensusLogError> {
-        let path = self
-            .stored_path(id)
-            .ok_or_else(|| failed(&"no such group snapshot"))?;
-        let file = File::open(path).map_err(|error| failed(&error))?;
+        let file = self.open_stored(id).map_err(|error| failed(&error))?;
         let source = Source::open_parted(file, id, Arc::clone(&self.parts), held)
             .map_err(|error| failed(&error))?;
         Ok(Some(Box::new(source)))

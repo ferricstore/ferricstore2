@@ -82,3 +82,74 @@ fn a_purge_returns_before_its_sync_and_its_segments_go_once_durable() -> TestRes
     assert_eq!(reopened.vote().as_deref(), Some(&b"second"[..]));
     Ok(())
 }
+
+/// Serializing `save_vote`, `save_voter`, and `purge` under `EntryLog`'s write
+/// lock ensures a concurrent `purge` never overwrites a newer vote with a
+/// stale one or drops the voter mark across segment deletion and reopen.
+#[test]
+fn concurrent_purge_preserves_voter_and_latest_vote() -> TestResult {
+    use std::sync::Barrier;
+
+    let dir = directory("entries-purge-vote-race")?;
+    let path = dir.join("log");
+    let limits = GroupLogLimits {
+        max_segment_bytes: 4 * 1024,
+        ..GroupLogLimits::default()
+    };
+    let log = Arc::new(EntryLog::open(&path, limits)?);
+    append(&log, 1..31)?;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let voter_log = Arc::clone(&log);
+    let voter_barrier = Arc::clone(&barrier);
+    let vote_thread = std::thread::spawn(move || -> Result<(), String> {
+        voter_barrier.wait();
+        voter_log
+            .save_voter()
+            .map_err(|error| format!("save_voter: {error}"))?;
+        for round in 1_u32..=15 {
+            let vote = format!("vote-{round:04}");
+            voter_log
+                .save_vote(vote.as_bytes())
+                .map_err(|error| format!("save_vote {round}: {error}"))?;
+        }
+        Ok(())
+    });
+
+    let purge_log = Arc::clone(&log);
+    let purge_barrier = Arc::clone(&barrier);
+    let purge_thread = std::thread::spawn(move || -> Result<(), String> {
+        purge_barrier.wait();
+        for upto in (5_u64..=25).step_by(5) {
+            purge_log
+                .purge(id(upto))
+                .map_err(|error| format!("purge {upto}: {error}"))?;
+        }
+        Ok(())
+    });
+
+    vote_thread
+        .join()
+        .map_err(|_| "vote thread panicked")?
+        .map_err(std::io::Error::other)?;
+    purge_thread
+        .join()
+        .map_err(|_| "purge thread panicked")?
+        .map_err(std::io::Error::other)?;
+
+    // Flush one more entry so all earlier purge batches are durable before reopen.
+    append(&log, 31..32)?;
+    drop(log);
+
+    let reopened = EntryLog::open(&path, limits)?;
+    assert!(reopened.voter(), "voter mark must survive concurrent purge");
+    assert_eq!(
+        reopened.vote().as_deref(),
+        Some(b"vote-0015".as_slice()),
+        "latest vote must survive concurrent purge"
+    );
+    assert_eq!(reopened.bounds(), (Some(id(25)), Some(id(31))));
+    drop(reopened);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

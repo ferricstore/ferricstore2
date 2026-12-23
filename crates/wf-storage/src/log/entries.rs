@@ -25,9 +25,8 @@ mod read;
 mod tests;
 
 use std::fmt;
-use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, SegmentStorage,
@@ -82,6 +81,9 @@ pub const WINDOW_BYTES: usize = 64 * 1024 * 1024;
 /// The open entry log.
 pub struct EntryLog {
     notifier: Notifier,
+    /// Serializes mutating operations so `GroupLog` enqueue order matches
+    /// in-memory `State` updates without holding `state.write()` across I/O.
+    write_lock: Mutex<()>,
     state: RwLock<State>,
     block: BlockCache,
     log: Arc<GroupLog>,
@@ -133,10 +135,17 @@ impl EntryLog {
         let log = Arc::new(log);
         Ok(Self {
             notifier: Notifier::start(Arc::clone(&log))?,
+            write_lock: Mutex::new(()),
             state: RwLock::new(state),
             block: BlockCache::default(),
             log,
         })
+    }
+
+    fn lock_writes(&self) -> MutexGuard<'_, ()> {
+        self.write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn read_state(&self) -> RwLockReadGuard<'_, State> {
@@ -151,8 +160,7 @@ impl EntryLog {
     /// entry is kept).
     #[must_use]
     pub fn bounds(&self) -> (Option<EntryId>, Option<EntryId>) {
-        let state = self.read_state();
-        (state.purged, state.last())
+        self.read_state().bounds()
     }
 
     /// The last saved vote.
@@ -180,6 +188,7 @@ impl EntryLog {
     /// # Errors
     /// The group log's refusals.
     pub fn save_vote(&self, vote: &[u8]) -> Result<(), EntryLogError> {
+        let _guard = self.lock_writes();
         self.write_durably(vec![codec::vote(vote)])?;
         self.write_state().vote = Some(vote.to_vec());
         Ok(())
@@ -196,7 +205,8 @@ impl EntryLog {
     /// # Errors
     /// The group log's refusals.
     pub fn save_voter(&self) -> Result<(), EntryLogError> {
-        if !self.voter() {
+        let _guard = self.lock_writes();
+        if !self.read_state().voter {
             self.write_durably(vec![codec::voter()])?;
             self.write_state().voter = true;
         }
@@ -222,104 +232,72 @@ impl EntryLog {
         entries: Vec<(EntryId, EntryBytes)>,
         done: Completion,
     ) -> Result<(), EntryLogError> {
-        let mut state = self.write_state();
-        let mut next = state.last().and_then(|last| last.index.checked_add(1));
-        for (id, _) in &entries {
-            if next.is_some_and(|next| id.index > next) {
-                return Err(EntryLogError::Gap { index: id.index });
-            }
-            next = id.index.checked_add(1);
+        if entries.is_empty() {
+            done.call(Ok(()));
+            return Ok(());
         }
-        let max_bytes = self
-            .log
-            .limits()
-            .max_block_bytes
-            .checked_div(2)
-            .unwrap_or(0);
-        let mut chunk: Vec<(EntryId, EntryBytes)> = Vec::with_capacity(entries.len());
-        let mut records: Vec<([u8; PREFIX_BYTES], EntryBytes)> = Vec::with_capacity(entries.len());
+        let guard = self.lock_writes();
+        let (purged, last) = self.read_state().bounds();
+        let (total_framed, target_bytes) =
+            kept::validate_append(purged, last, &entries, self.log.limits())?;
+        let sequence = if entries.len() == 1 || total_framed <= target_bytes {
+            let records = entries
+                .iter()
+                .map(|(id, bytes)| (codec::entry_header(*id), bytes.clone()))
+                .collect();
+            self.write_chunk(entries, records)?
+        } else {
+            self.append_chunks(entries, target_bytes)?
+        };
+        drop(guard);
+        self.notifier.notify(sequence, done);
+        Ok(())
+    }
+
+    fn append_chunks(
+        &self,
+        entries: Vec<(EntryId, EntryBytes)>,
+        target_bytes: usize,
+    ) -> Result<u64, EntryLogError> {
+        let mut chunk = Vec::new();
+        let mut records = Vec::new();
         let mut chunk_bytes = 0_usize;
-        let mut sequence = None;
+        let mut sequence = 0_u64;
         for (id, bytes) in entries {
             let header = codec::entry_header(id);
-            let size = header.len().saturating_add(bytes.len()).saturating_add(4);
-            if !records.is_empty() && chunk_bytes.saturating_add(size) > max_bytes {
-                sequence = Some(self.write_chunk(&mut state, &mut chunk, &mut records)?);
+            let framed = PREFIX_BYTES
+                .saturating_add(bytes.len())
+                .saturating_add(kept::RECORD_PREFIX_BYTES);
+            if !records.is_empty() && chunk_bytes.saturating_add(framed) > target_bytes {
+                sequence = self.write_chunk(chunk.drain(..), std::mem::take(&mut records))?;
                 chunk_bytes = 0;
             }
-            chunk_bytes = chunk_bytes.saturating_add(size);
+            chunk_bytes = chunk_bytes.saturating_add(framed);
             records.push((header, bytes.clone()));
             chunk.push((id, bytes));
         }
         if !records.is_empty() {
-            sequence = Some(self.write_chunk(&mut state, &mut chunk, &mut records)?);
+            sequence = self.write_chunk(chunk, records)?;
         }
-        drop(state);
-        match sequence {
-            Some(sequence) => self.notifier.notify(sequence, done),
-            None => done.call(Ok(())),
-        }
-        Ok(())
+        Ok(sequence)
     }
 
-    /// Queues one batch and keeps its entries once the log accepted it.
+    /// Queues one batch without holding `state.write()`, then keeps its
+    /// entries once the log accepted it.
     fn write_chunk(
         &self,
-        state: &mut State,
-        chunk: &mut Vec<(EntryId, EntryBytes)>,
-        records: &mut Vec<([u8; PREFIX_BYTES], EntryBytes)>,
+        entries: impl IntoIterator<Item = (EntryId, EntryBytes)>,
+        records: Vec<([u8; PREFIX_BYTES], EntryBytes)>,
     ) -> Result<u64, EntryLogError> {
         let segment = self.log.current_segment();
-        let sequence = self.log.append_prefixed_batch(std::mem::take(records))?;
-        for (index, (id, bytes)) in chunk.drain(..).enumerate() {
+        let sequence = self.log.append_prefixed_batch(records)?;
+        let mut state = self.write_state();
+        for (index, (id, bytes)) in entries.into_iter().enumerate() {
             let index = u32::try_from(index).map_err(|_| GroupLogError::TooLarge)?;
             state.push(id, bytes, (segment, Disk::Batch(sequence, index)))?;
         }
         state.evict(&self.log);
         Ok(sequence)
-    }
-
-    /// The kept entries with indexes in `range`, in order. A range past the
-    /// last entry, or reaching back before the first one kept, answers the
-    /// entries kept: that is a short answer, not a failure.
-    ///
-    /// # Errors
-    /// [`ReadFailed`] when a kept entry in `range` cannot be read back from
-    /// its block (ADR-024), with the entries before it.
-    pub fn entries(&self, range: Range<u64>) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
-        self.read_range(range, None, None)
-    }
-
-    /// Kept entries in `range` up to `max_bytes` (taking at least one entry
-    /// when `range` is non-empty, with the last entry allowed to cross
-    /// `max_bytes`); an entry past that point is not read, so it cannot
-    /// fail the read.
-    ///
-    /// # Errors
-    /// [`ReadFailed`] when an entry the read takes cannot be read back,
-    /// with the entries before it.
-    pub fn entries_budgeted(
-        &self,
-        range: Range<u64>,
-        max_bytes: usize,
-    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
-        self.read_range(range, Some(max_bytes), None)
-    }
-
-    /// Kept entries in `range`, substituting `stub` for any entry from `node`
-    /// whose bytes begin with `stub` (without cloning stored payloads or
-    /// reading evicted entries back from disk).
-    ///
-    /// # Errors
-    /// [`ReadFailed`] when an entry that is not substituted cannot be read
-    /// back, with the entries before it.
-    pub fn entries_substituting(
-        &self,
-        range: Range<u64>,
-        node: u64,
-        stub: &EntryBytes,
-    ) -> Result<Vec<(EntryId, EntryBytes)>, ReadFailed> {
-        self.read_range(range, None, Some((node, stub)))
     }
 
     /// Drops every entry after index `after` (all with `None`); returns once
@@ -328,6 +306,7 @@ impl EntryLog {
     /// # Errors
     /// The group log's refusals.
     pub fn truncate_after(&self, after: Option<u64>) -> Result<(), EntryLogError> {
+        let _guard = self.lock_writes();
         self.write_durably(vec![codec::truncate(after)])?;
         self.write_state().truncate(after);
         self.block.clear();
@@ -346,28 +325,16 @@ impl EntryLog {
     /// # Errors
     /// The group log's refusals of the purge's record.
     pub fn purge(&self, upto: EntryId) -> Result<(), EntryLogError> {
-        let (vote, voter) = {
-            let state = self.read_state();
-            (state.vote.clone(), state.voter)
-        };
+        let guard = self.lock_writes();
+        let (vote, voter) = self.read_state().vote_and_voter();
         let mut records = vec![codec::purge(upto)];
         records.extend(vote.as_deref().map(codec::vote));
         records.extend(voter.then(codec::voter));
         // The markers land in this segment or a later one.
         let markers = self.log.current_segment();
         let sequence = self.log.append_batch(records)?;
-        let (keep_from, forget_before) = {
-            let mut state = self.write_state();
-            state.purge(upto);
-            let keep_from = state
-                .entries
-                .front()
-                .map_or(markers, |kept| kept.segment.min(markers));
-            let forget_before = state
-                .oldest_batch_sequence()
-                .unwrap_or_else(|| sequence.saturating_add(1));
-            (keep_from, forget_before)
-        };
+        let (keep_from, forget_before) = self.write_state().apply_purge(upto, markers, sequence);
+        drop(guard);
         self.block.evict_before(keep_from);
         let log = Arc::clone(&self.log);
         self.notifier.notify(

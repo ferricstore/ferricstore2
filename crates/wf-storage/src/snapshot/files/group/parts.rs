@@ -101,23 +101,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn release_locked(held: &mut Holds, ids: &[u64]) {
     for id in ids {
-        let left = held
-            .counts
-            .get(id)
-            .map_or(0, |count| count.saturating_sub(1));
-        if left == 0 {
+        let Some(count) = held.counts.get_mut(id) else {
+            continue;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
             held.counts.remove(id);
-        } else {
-            held.counts.insert(*id, left);
         }
     }
-}
-
-fn sync_files(staged: Vec<StagedPart>) -> io::Result<()> {
-    for part in staged {
-        part.file.sync_data()?;
-    }
-    Ok(())
 }
 
 /// Removes `path`; one already gone is fine.
@@ -164,7 +155,7 @@ impl Parts {
                 remove_gone_or(&path).map_err(at(&path))?;
             }
         }
-        parts.next.store(next, Ordering::Relaxed);
+        parts.next.store(next, Ordering::Release);
         Ok(parts)
     }
 
@@ -207,8 +198,13 @@ impl Parts {
     /// snapshot so all parts sync together without stalling shard exports.
     pub(super) fn stage(&self, bytes: &[u8]) -> io::Result<StagedPart> {
         self.ensure_dir()?;
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.hold(&[id]);
+        let id = {
+            let mut held = lock(&self.held);
+            let id = self.next.fetch_add(1, Ordering::AcqRel);
+            let count = held.counts.entry(id).or_default();
+            *count = count.saturating_add(1);
+            id
+        };
         match self.stage_as(id, bytes) {
             Ok(file) => Ok(StagedPart { id, file }),
             Err(error) => {
@@ -220,21 +216,18 @@ impl Parts {
     }
 
     fn stage_as(&self, id: u64, bytes: &[u8]) -> io::Result<File> {
-        let temp = self.path(id, TEMP);
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&temp)?;
+            .open(self.path(id, TEMP))?;
         let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
-        let len_bytes = len.to_be_bytes();
-        let crc_bytes = crc32fast::hash(bytes).to_be_bytes();
-        let mut header = [0_u8; 20];
-        let (h_magic, rest) = header.split_at_mut(8);
-        let (h_len, h_crc) = rest.split_at_mut(8);
-        h_magic.copy_from_slice(MAGIC);
-        h_len.copy_from_slice(&len_bytes);
-        h_crc.copy_from_slice(&crc_bytes);
+        let [l0, l1, l2, l3, l4, l5, l6, l7] = len.to_be_bytes();
+        let [c0, c1, c2, c3] = crc32fast::hash(bytes).to_be_bytes();
+        let header = [
+            MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], MAGIC[4], MAGIC[5], MAGIC[6], MAGIC[7], l0, l1,
+            l2, l3, l4, l5, l6, l7, c0, c1, c2, c3,
+        ];
         write_vectored_all(&mut file, &header, bytes)?;
         Ok(file)
     }
@@ -269,7 +262,9 @@ impl Parts {
         ids: &[u64],
         closed: &AtomicBool,
     ) -> io::Result<()> {
-        sync_files(staged)?;
+        for part in staged {
+            part.file.sync_data()?;
+        }
         if closed.load(Ordering::Acquire) {
             return Err(io::Error::other("the group's snapshot store is closed"));
         }
@@ -338,8 +333,8 @@ impl Parts {
     /// Counts one more holder of each of `ids`.
     pub(super) fn hold(&self, ids: &[u64]) {
         let mut held = lock(&self.held);
-        for id in ids {
-            let count = held.counts.entry(*id).or_default();
+        for &id in ids {
+            let count = held.counts.entry(id).or_default();
             *count = count.saturating_add(1);
         }
     }
@@ -366,18 +361,36 @@ impl Parts {
         }
     }
 
-    /// Deletes every part neither `kept` names nor anyone holds.
-    pub(super) fn collect(&self, kept: &HashSet<u64>) -> io::Result<()> {
+    /// Captures the part-id watermark and held parts before GC scans snapshots.
+    pub(super) fn gc_watermark(&self) -> (u64, HashSet<u64>) {
+        let held = lock(&self.held);
+        let watermark = self.next.load(Ordering::Acquire);
+        (watermark, held.counts.keys().copied().collect())
+    }
+
+    /// Deletes every part below `watermark` neither `kept` names nor held
+    /// before or during collection.
+    pub(super) fn collect(
+        &self,
+        watermark: u64,
+        pinned_before: &HashSet<u64>,
+        kept: &HashSet<u64>,
+    ) -> io::Result<()> {
         let listed = self.listed()?;
         let mut held = lock(&self.held);
         let Holds { counts, shared } = &mut *held;
+        let alive = |id: u64| {
+            id >= watermark
+                || pinned_before.contains(&id)
+                || kept.contains(&id)
+                || counts.contains_key(&id)
+        };
         for (id, temp) in listed {
-            if temp || kept.contains(&id) || counts.contains_key(&id) {
-                continue;
+            if !temp && !alive(id) {
+                remove_gone_or(&self.path(id, SUFFIX))?;
             }
-            remove_gone_or(&self.path(id, SUFFIX))?;
         }
-        shared.retain(|id| kept.contains(id) || counts.contains_key(id));
+        shared.retain(|&id| alive(id));
         Ok(())
     }
 }

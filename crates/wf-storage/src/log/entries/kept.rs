@@ -4,9 +4,78 @@
 
 use std::collections::VecDeque;
 
-use super::super::group::{GroupLog, Position, Recovered};
+use super::super::group::{
+    GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, Position, Recovered,
+};
 use super::codec::{self, Record};
 use super::{EntryBytes, EntryId, EntryLogError};
+
+/// Record length prefix in group log block payloads (`u32`).
+pub(super) const RECORD_PREFIX_BYTES: usize = 4;
+/// Group log block header size (matches `log::group::block::BLOCK_HEADER_BYTES`).
+const BLOCK_HEADER_BYTES: usize = 32;
+
+enum NextIndex {
+    Any,
+    AtMost(u64),
+    Overflow,
+}
+
+const fn next_after(index: u64) -> NextIndex {
+    match index.checked_add(1) {
+        Some(next) => NextIndex::AtMost(next),
+        None => NextIndex::Overflow,
+    }
+}
+
+fn entry_framed_bytes(
+    body_len: usize,
+    max_record_bytes: usize,
+    max_payload: usize,
+) -> Result<usize, EntryLogError> {
+    let record_len = PREFIX_BYTES
+        .checked_add(body_len)
+        .filter(|&len| len <= max_record_bytes && u32::try_from(len).is_ok())
+        .ok_or(GroupLogError::TooLarge)?;
+    let framed = record_len
+        .checked_add(RECORD_PREFIX_BYTES)
+        .filter(|&len| len <= max_payload)
+        .ok_or(GroupLogError::TooLarge)?;
+    Ok(framed)
+}
+
+/// Pre-validates an entire append batch against `purged`, `last`, and `limits`
+/// before any chunk is written to the group log, returning
+/// `(total_framed_bytes, target_chunk_bytes)`.
+pub(super) fn validate_append(
+    purged: Option<EntryId>,
+    last: Option<EntryId>,
+    entries: &[(EntryId, EntryBytes)],
+    limits: GroupLogLimits,
+) -> Result<(usize, usize), EntryLogError> {
+    let max_u32 = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+    let max_payload = limits
+        .max_block_bytes
+        .saturating_sub(BLOCK_HEADER_BYTES)
+        .min(max_u32);
+    let target_bytes = (limits.max_block_bytes / 2).min(max_payload);
+    let mut next = last.map_or(NextIndex::Any, |id| next_after(id.index));
+    let mut total_framed = 0_usize;
+    for (id, bytes) in entries {
+        let fits = match next {
+            NextIndex::Any => true,
+            NextIndex::AtMost(limit) => id.index <= limit,
+            NextIndex::Overflow => false,
+        };
+        if purged.is_some_and(|mark| id.index <= mark.index) || !fits {
+            return Err(EntryLogError::Gap { index: id.index });
+        }
+        next = next_after(id.index);
+        let framed = entry_framed_bytes(bytes.len(), limits.max_record_bytes, max_payload)?;
+        total_framed = total_framed.saturating_add(framed);
+    }
+    Ok((total_framed, target_bytes))
+}
 
 /// Where an entry is on disk.
 #[derive(Clone, Copy)]
@@ -135,6 +204,14 @@ fn size(kept: &Kept) -> usize {
 }
 
 impl State {
+    pub(super) fn bounds(&self) -> (Option<EntryId>, Option<EntryId>) {
+        (self.purged, self.last())
+    }
+
+    pub(super) fn vote_and_voter(&self) -> (Option<Vec<u8>>, bool) {
+        (self.vote.clone(), self.voter)
+    }
+
     pub(super) fn last(&self) -> Option<EntryId> {
         self.entries.back().map(|kept| kept.id).or(self.purged)
     }
@@ -183,6 +260,13 @@ impl State {
         bytes: EntryBytes,
         (segment, disk): (u64, Disk),
     ) -> Result<(), EntryLogError> {
+        let gap = self.is_purged(id)
+            || self
+                .last()
+                .is_some_and(|last| last.index.checked_add(1).is_none_or(|next| id.index > next));
+        if gap {
+            return Err(EntryLogError::Gap { index: id.index });
+        }
         self.truncate(id.index.checked_sub(1));
         let expected = self
             .last()
@@ -209,6 +293,18 @@ impl State {
             disk,
         });
         Ok(())
+    }
+
+    pub(super) fn apply_purge(&mut self, upto: EntryId, markers: u64, sequence: u64) -> (u64, u64) {
+        self.purge(upto);
+        let keep_from = self
+            .entries
+            .front()
+            .map_or(markers, |kept| kept.segment.min(markers));
+        let forget_before = self
+            .oldest_batch_sequence()
+            .unwrap_or_else(|| sequence.saturating_add(1));
+        (keep_from, forget_before)
     }
 
     pub(super) fn purge(&mut self, upto: EntryId) {

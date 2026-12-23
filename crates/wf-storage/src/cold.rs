@@ -303,24 +303,27 @@ impl ColdStore {
         if files.is_empty() {
             return Ok(());
         }
-        self.readers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove_many(files);
-        self.delete_epoch.fetch_add(1, Ordering::Release);
-        {
+        let mut deleted = Vec::with_capacity(files.len());
+        let mut first_error = None;
+        for &file in files {
+            match fs::remove_file(self.path(file)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    first_error.get_or_insert(error);
+                }
+                _ => deleted.push(file),
+            }
+        }
+        if !deleted.is_empty() {
+            let mut readers = self.readers.write().unwrap_or_else(PoisonError::into_inner);
+            readers.remove_many(&deleted);
+            self.delete_epoch.fetch_add(1, Ordering::Release);
+            drop(readers);
             let mut state = lock(&self.files);
-            for &file in files {
+            for file in deleted {
                 state.usage.remove(&file);
             }
         }
-        for &file in files {
-            match fs::remove_file(self.path(file)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     fn seal(&self, file: u64) -> io::Result<()> {

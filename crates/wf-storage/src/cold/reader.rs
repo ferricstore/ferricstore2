@@ -1,7 +1,7 @@
 //! Per-shard lock-free cold file reader and gap-tolerant coalesced batch reads
 //! (ADR-016).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -101,13 +101,28 @@ fn read_single_into(
 }
 
 /// Reads one record into a fresh `Vec<u8>`, used by [`ColdStore::read`].
+/// Reads the 8-byte header separately so the payload goes straight into the
+/// returned buffer with no `drain(..8)` memmove.
 pub(super) fn read_owned(reader: &File, location: Location) -> Result<Vec<u8>, ColdError> {
-    let mut buf = Vec::new();
-    let total = read_single_into(reader, location, &mut buf)?;
-    let _ = verify_slice(buf.get(..total).ok_or(ColdError::Corrupt)?, location.length)?;
-    buf.truncate(total);
-    buf.drain(..8);
-    Ok(buf)
+    let mut header = [0_u8; 8];
+    reader.read_exact_at(&mut header, location.offset)?;
+    let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
+    if u32::from_be_bytes([l0, l1, l2, l3]) != location.length {
+        return Err(ColdError::Corrupt);
+    }
+    let payload_len = usize::try_from(location.length).map_err(|_| ColdError::Corrupt)?;
+    let start = location
+        .offset
+        .checked_add(HEADER_BYTES)
+        .ok_or(ColdError::Corrupt)?;
+    let mut payload = vec![0_u8; payload_len];
+    if !payload.is_empty() {
+        reader.read_exact_at(&mut payload, start)?;
+    }
+    if crc32fast::hash(&payload) != u32::from_be_bytes([c0, c1, c2, c3]) {
+        return Err(ColdError::Corrupt);
+    }
+    Ok(payload)
 }
 
 /// Finds the maximal gap-tolerant coalesced run starting at `sorted[0]`.
@@ -138,6 +153,7 @@ fn next_batch_run(sorted: &[(usize, Location)]) -> Result<(usize, u64), ColdErro
 pub struct ColdReader {
     store: Arc<ColdStore>,
     files: HashMap<u64, Arc<File>>,
+    file_order: VecDeque<u64>,
     epoch: u64,
     scratch: Vec<u8>,
     sorted: Vec<(usize, Location)>,
@@ -151,6 +167,7 @@ impl ColdReader {
         Self {
             store,
             files: HashMap::new(),
+            file_order: VecDeque::new(),
             epoch,
             scratch: Vec::new(),
             sorted: Vec::new(),
