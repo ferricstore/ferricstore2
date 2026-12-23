@@ -282,6 +282,40 @@ fn a_member_sends_its_newest_snapshot_only_between_the_bounds() -> TestResult {
     })
 }
 
+/// A leader asks a follower for its snapshots over one kept connection,
+/// and minutes pass between two of them. A connection the follower closed
+/// meanwhile is opened again, and the leader still holds the copies of the
+/// follower's parts it named before: dropping them would send the whole
+/// machine each time (ADR-023).
+#[test]
+fn a_kept_connection_idle_for_minutes_still_asks_with_the_parts_held() -> TestResult {
+    let root = Root::new();
+    let fetched = store(&root, "fetched")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let served = served(&root).await?;
+        let index = served.snapshot().await?;
+        let mut link = Link::to(Tcp, served.address.clone(), served.own, LIMIT);
+        let mut held = super::Mirror::new();
+        newest(&mut link, (0, index), (&fetched, &mut held))
+            .await?
+            .ok_or("no snapshot")?;
+        let parts = super::Mirror::from([(5, 9)]);
+        held.clone_from(&parts);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(300)).await;
+        tokio::time::resume();
+        // What the server does about the time that passed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let newer = newest(&mut link, (index, 100), (&fetched, &mut held)).await?;
+        assert!(newer.is_none());
+        assert_eq!(held, parts);
+        served.stop().await
+    })
+}
+
 /// A snapshot sent to another member of the group is refused without being
 /// stored, its bytes are read past, and the same connection answers the
 /// next request.

@@ -4,7 +4,6 @@
 //! request is answered, and the connection stays in step.
 
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +27,9 @@ use super::super::wire::{self, Held, Leader, Recipient, Request, Response};
 use super::super::{Config, snapshot::aside};
 use super::parted::InlineParted;
 use super::{MAX_FRAME_BYTES, SNAPSHOT_TIMEOUT, frame};
+use arrival::{decode_body, next_request, timed};
+
+mod arrival;
 
 /// What a member serves with: the largest frame and its snapshot store.
 pub(in super::super) type Serving = (u32, Arc<dyn SnapshotStore>);
@@ -53,14 +55,8 @@ const NOT_TAKING: &str = "member catching up: not from this leader";
 /// it tries again, and the least time between two warnings of it.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const WARN_EVERY: Duration = Duration::from_secs(10);
-/// Idle timeout waiting for the next request frame on a peer connection.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Timeout writing a response frame to a peer before closing the connection.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-
-async fn timed<T>(limit: Duration, future: impl Future<Output = std::io::Result<T>>) -> Option<T> {
-    tokio::time::timeout(limit, future).await.ok()?.ok()
-}
 
 /// Accepts the next incoming peer stream while reaping any completed
 /// connection tasks so finished tasks do not accumulate between accepts.
@@ -145,18 +141,6 @@ pub(in super::super) async fn serving<T: Transport, SM>(
     }
 }
 
-fn decode_body(body: &mut Vec<u8>) -> std::io::Result<(Recipient, Request)> {
-    if wire::is_nonempty_append(body) {
-        let mut owned = std::mem::take(body);
-        if owned.capacity() > owned.len().saturating_add(4_096) {
-            owned.shrink_to_fit();
-        }
-        wire::decode_request_owned(&Arc::new(owned))
-    } else {
-        wire::decode_request(body)
-    }
-}
-
 async fn connection<S, SM>(
     stream: S,
     raft: Raft<Config, SM>,
@@ -169,13 +153,7 @@ async fn connection<S, SM>(
     let mut stream = BufReader::with_capacity(frame::READ_BUFFER_BYTES, stream);
     let (mut body, mut reply) = (Vec::new(), Vec::new());
     let own = answering.own;
-    while timed(
-        READ_TIMEOUT,
-        frame::read_frame_into(&mut stream, limit, &mut body),
-    )
-    .await
-    .is_some()
-    {
+    while next_request(&mut stream, limit, &mut body).await.is_some() {
         let (response, follows) = match decode_body(&mut body) {
             Ok((recipient, Request::Snapshot(vote, meta, length)))
                 if recipient == own && answering.ballot.admits(&vote) =>
