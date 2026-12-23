@@ -158,8 +158,9 @@ impl Default for FlowMeta {
 
 impl FlowMeta {
     /// Whether this metadata carries nothing beyond lineage (`parent`/`root`/
-    /// `correlation`) or a running-limit credit on top of default lifecycle
-    /// settings, allowing in-place direct completion with child/credit hooks.
+    /// `correlation`), a release count, or a running-limit credit on top of
+    /// default lifecycle settings, allowing in-place direct completion with
+    /// child/credit hooks.
     #[must_use]
     pub fn is_direct_complete_default(&self, default_retention: u64) -> bool {
         self.retention_ttl_ms == default_retention
@@ -183,7 +184,6 @@ impl FlowMeta {
             && self.retained_unlogged.is_empty()
             && self.value_refs.is_empty()
             && self.payload_ref.is_none()
-            && self.releases == 0
             && self.placed.is_empty()
             && self.governance.as_deref().is_none_or(|governance| {
                 governance.effects.is_empty() && governance.ledger.is_empty()

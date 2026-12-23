@@ -2,10 +2,11 @@
 //! Flow back at a fence of its own, and the count starts again in the state a
 //! retry that ran out moves the Flow to.
 
-use wf_application::commands::flow::Term;
+use wf_application::commands::flow::{self, Term};
+use wf_application::commands::queue::QueueService;
 use wf_node::composition::QueueNode;
 
-use super::super::{TestResult, directory, open};
+use super::super::{TestResult, call, directory, open};
 use super::{
     STALE, claim_one, create, events, field, get, held, limit, map, release, release_times, run,
     text,
@@ -241,5 +242,172 @@ fn a_release_past_the_limit_raises_the_fence_too() -> TestResult {
         drop(node);
         assert_eq!(get(&open(&path, 2)?, "a")?, after, "{state}");
     }
+    Ok(())
+}
+
+/// With `max_releases = 0`, `FLOW.RELEASE` routes through `RetryWithPolicy`,
+/// which must NOT treat an unleased Flow with a matching fence / `run_at_ms`
+/// (or prior retry) as an idempotent `OK`.
+#[test]
+fn a_past_limit_release_with_a_bogus_lease_is_refused_as_stale() -> TestResult {
+    let path = directory("flow-release-limit-stale")?;
+    let node = open(&path, 2)?;
+    limit(&node, Term::Int(0))??;
+
+    // (a) Never-claimed Flow with matching `run_at_ms`.
+    run(
+        &node,
+        "FLOW.CREATE",
+        &[
+            ("id", text("never")),
+            ("type", text("t")),
+            ("state", text("work")),
+            ("partition_key", text("p")),
+            ("run_at_ms", Term::Int(9_000)),
+            ("now_ms", Term::Int(1_000)),
+        ],
+    )??;
+    let before_never = get(&node, "never")?;
+    assert_eq!(
+        run(
+            &node,
+            "FLOW.RELEASE",
+            &[
+                ("id", text("never")),
+                ("partition_key", text("p")),
+                ("lease_token", text("bogus")),
+                ("fencing_token", Term::Int(0)),
+                ("run_at_ms", Term::Int(9_000)),
+                ("now_ms", Term::Int(1_001)),
+            ],
+        )?,
+        STALE
+    );
+    assert_eq!(get(&node, "never")?, before_never);
+
+    // (b) Transitioned Flow with matching `run_at_ms`.
+    create(&node, &["moved"])?;
+    let moved_job = claim_one(&node, "w1", 1_001)?;
+    let mut trans = held(&moved_job, 1_002)?;
+    trans.extend([
+        ("from_state", text("running")),
+        ("to_state", text("next")),
+        ("run_at_ms", Term::Int(9_000)),
+    ]);
+    run(&node, "FLOW.TRANSITION", &trans)??;
+    let before_moved = get(&node, "moved")?;
+    assert_eq!(
+        run(
+            &node,
+            "FLOW.RELEASE",
+            &[
+                ("id", text("moved")),
+                ("partition_key", text("p")),
+                ("lease_token", text("bogus")),
+                ("fencing_token", Term::Int(i64::try_from(moved_job.fence)?)),
+                ("run_at_ms", Term::Int(9_000)),
+                ("now_ms", Term::Int(1_003)),
+            ],
+        )?,
+        STALE
+    );
+    assert_eq!(get(&node, "moved")?, before_moved);
+
+    // (c) Already-retried Flow (with and without `run_at_ms`).
+    create(&node, &["retried"])?;
+    let retry_job = claim_one(&node, "w1", 1_001)?;
+    let mut retry = held(&retry_job, 1_002)?;
+    retry.push(("run_at_ms", Term::Int(9_000)));
+    run(&node, "FLOW.RETRY", &retry)??;
+    let before_retried = get(&node, "retried")?;
+    let fence = Term::Int(i64::try_from(retry_job.fence)?);
+    for extra in [None, Some(("run_at_ms", Term::Int(9_000)))] {
+        let mut req = vec![
+            ("id", text("retried")),
+            ("partition_key", text("p")),
+            ("lease_token", text("bogus")),
+            ("fencing_token", fence.clone()),
+            ("now_ms", Term::Int(1_003)),
+        ];
+        req.extend(extra);
+        assert_eq!(run(&node, "FLOW.RELEASE", &req)?, STALE);
+    }
+    assert_eq!(get(&node, "retried")?, before_retried);
+    Ok(())
+}
+
+/// A parent Flow released in its waiting state resets `releases` to 0 when
+/// child-group fan-in resolves it into a new non-terminal state, so its first
+/// release in `after_join` succeeds without spending an attempt.
+#[test]
+fn a_parent_resolved_by_child_fan_in_resets_its_release_count() -> TestResult {
+    let path = directory("flow-release-fanin")?;
+    let node = open(&path, 2)?;
+    limit(&node, Term::Int(1))??;
+    create(&node, &["a"])?;
+    let job = claim_one(&node, "w1", 1_001)?;
+    let mut spawn = held(&job, 1_001)?;
+    spawn.extend([
+        ("group_id", text("g")),
+        ("from_state", text("running")),
+        ("wait_state", text("waiting")),
+        ("wait", text("all")),
+        ("success", text("after_join")),
+        ("failure", text("failed")),
+        (
+            "children",
+            Term::List(vec![map(&[
+                ("id", text("c")),
+                ("type", text("child")),
+                ("state", text("work")),
+                ("run_at_ms", Term::Int(1_001)),
+            ])]),
+        ),
+    ]);
+    run(&node, "FLOW.SPAWN_CHILDREN", &spawn)??;
+    run(
+        &node,
+        "FLOW.SIGNAL",
+        &[
+            ("id", text("a")),
+            ("partition_key", text("p")),
+            ("signal", text("wake")),
+            ("if_state", text("waiting")),
+            ("transition_to", text("waiting")),
+            ("run_at_ms", Term::Int(1_002)),
+            ("now_ms", Term::Int(1_002)),
+        ],
+    )??;
+    let waiting = claim_one(&node, "w1", 1_002)?;
+    assert_eq!(release(&node, &waiting, 1_003, &[])?, Ok(text("OK")));
+    assert_eq!(field(&get(&node, "a")?, "releases"), Term::Int(1));
+
+    let child_claim = flow::claim::parse(
+        "FLOW.CLAIM_DUE",
+        &map(&[
+            ("type", text("child")),
+            ("worker", text("w1")),
+            ("lease_ms", Term::Int(600_000)),
+            ("now_ms", Term::Int(1_004)),
+            ("limit", Term::Int(10)),
+            ("partition_key", text("p")),
+        ]),
+    )?;
+    let mut children = call(|reply| QueueService::claim(&node, child_claim.request, reply))??;
+    let child = children.pop().ok_or("child not due")?;
+    run(&node, "FLOW.COMPLETE", &held(&child, 1_005)?)??;
+
+    let joined = get(&node, "a")?;
+    assert_eq!(field(&joined, "state"), text("after_join"));
+    assert_eq!(field(&joined, "releases"), Term::Nil);
+
+    let job = claim_one(&node, "w1", 1_005)?;
+    assert_eq!(release(&node, &job, 1_006, &[])?, Ok(text("OK")));
+    let after = get(&node, "a")?;
+    assert_eq!(field(&after, "state"), text("after_join"));
+    assert_eq!(field(&after, "attempts"), Term::Int(0));
+    assert_eq!(field(&after, "releases"), Term::Int(1));
+    drop(node);
+    assert_eq!(get(&open(&path, 2)?, "a")?, after);
     Ok(())
 }

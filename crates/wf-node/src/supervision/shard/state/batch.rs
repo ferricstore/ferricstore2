@@ -10,6 +10,7 @@ use wf_application::commands::flow::Term;
 use wf_application::commands::flow::mutate::{Change, Mutation};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
+use wf_consensus::group::RELEASES;
 use wf_domain::workflow::WorkflowRecord;
 
 use super::super::command::RoundLog;
@@ -69,20 +70,26 @@ pub(super) fn units<T>(items: Vec<T>, unit: Unit, item: fn(&T) -> &Partition) ->
     }
 }
 
-/// How many child events and credit releases the round held when a unit
-/// began.
+/// How many child events and credit releases the round held, and the stored
+/// format level, when a unit began.
 #[derive(Clone, Copy)]
-struct Marks(usize, usize);
+struct Marks(usize, usize, u16);
 
 impl ShardState {
     fn marks(&self) -> Marks {
-        Marks(self.child_events.len(), self.credit_releases.len())
+        Marks(
+            self.child_events.len(),
+            self.credit_releases.len(),
+            self.level.stored,
+        )
     }
 
-    /// Drops the child events and credit releases queued since `marks`.
-    fn drop_since(&mut self, Marks(events, credits): Marks) {
+    /// Drops the child events and credit releases queued since `marks`, and
+    /// restores the stored format level.
+    fn drop_since(&mut self, Marks(events, credits, stored): Marks) {
         self.child_events.truncate(events);
         self.credit_releases.truncate(credits);
+        self.level.stored = stored;
     }
 
     /// Decides a batch's items on this shard directly into `log` in its units.
@@ -142,7 +149,12 @@ impl ShardState {
         let mut saved: Vec<(Key, Option<Saved>)> = Vec::new();
         for (position, mutation, partition) in items {
             let key: Key = flow_key(partition.clone(), mutation.id.clone());
-            let loaded = self.warm(&key);
+            let gate = if matches!(mutation.change, Change::Release { .. }) {
+                self.require_level(RELEASES, "FLOW.RELEASE")
+            } else {
+                Ok(())
+            };
+            let loaded = gate.and_then(|()| self.warm(&key));
             if loaded.is_ok() {
                 let preserve_payload = mutation_preserves_payload(&mutation);
                 saved.push((key.clone(), self.save(&key, preserve_payload)));

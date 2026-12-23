@@ -86,8 +86,8 @@ fn materialize_fallback(
 
 impl ShardState {
     /// Applies one item from a packed independent mutation batch directly in
-    /// place into `log`, falling back to `mutate_into` only for items that hit
-    /// complex metadata, policies, cold stubs, or retry exhaustion.
+    /// place into `log`, falling back to [`Self::mutate`] only for items that
+    /// hit complex metadata, policies, cold stubs, or retry exhaustion.
     pub(crate) fn mutate_packed_into(
         &mut self,
         wall: u64,
@@ -171,8 +171,9 @@ impl ShardState {
             Ok(DirectAttempt::Applied(_)) => Ok(()),
             Ok(DirectAttempt::Fallback) => {
                 let mutation = materialize_fallback(spec, data, item, partition);
-                self.mutate_into(wall, &mutation, partition.clone(), log)
-                    .map(|_| ())
+                let (reply, logged) = self.mutate(wall, &mutation, partition.clone());
+                log.extend(logged);
+                reply.map(|_| ())
             }
             Err(ServiceError::Domain(DomainError::NotFound)) => {
                 Err(ServiceError::rejected("ERR flow not found".to_owned()))

@@ -251,6 +251,8 @@ impl ShardState {
             if is_terminal {
                 meta.terminal_until =
                     Some(event.now.max(wall).saturating_add(meta.retention_ttl_ms));
+            } else if target.is_some() {
+                meta.releases = 0;
             }
             let mut history_event = HistoryEvent::of(&record, priority, &meta, &parent.0);
             history_event.kind = HistoryKind::Event(kind);

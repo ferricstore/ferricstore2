@@ -26,9 +26,16 @@ pub struct Release {
 /// nothing the old holder sends is accepted.
 ///
 /// # Errors
-/// Refuses a time or fence beyond exact milliseconds, a caller that does not
-/// hold the running lease, and an exhausted counter.
+/// Refuses a reserved internal id, a time or fence beyond exact milliseconds,
+/// a caller that does not hold the running lease, and an exhausted counter.
 pub fn release(record: &WorkflowRecord, release: &Release) -> Result<WorkflowRecord, DomainError> {
+    if record
+        .id
+        .as_bytes()
+        .starts_with(b"__ferricstore_schedule__:")
+    {
+        return Err(DomainError::ReservedId);
+    }
     if release.now.get() > MAX_EXACT_MILLIS {
         return Err(DomainError::NowTooLarge);
     }

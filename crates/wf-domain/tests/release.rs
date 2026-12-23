@@ -152,3 +152,16 @@ fn a_record_fenced_off_is_the_same_but_for_a_raised_fence() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_release_refuses_reserved_internal_schedule_ids() -> TestResult {
+    let record = restored(WorkflowRecordData {
+        id: RecordId::new(b"__ferricstore_schedule__:sched-1".to_vec())?,
+        ..data()?
+    })?;
+    assert_eq!(
+        release(&record, &asked(b"token", 3)?),
+        Err(DomainError::ReservedId)
+    );
+    Ok(())
+}

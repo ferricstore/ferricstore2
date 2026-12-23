@@ -8,8 +8,8 @@ use wf_application::commands::flow::policy::DEFAULT_MAX_RELEASES;
 use wf_application::commands::flow::term::{self, Term};
 use wf_application::commands::flow::value_codec;
 use wf_application::commands::queue::ServiceError;
-use wf_consensus::group::RELEASES;
 use wf_domain::history::RetryHistory;
+use wf_domain::value::DomainError;
 use wf_domain::workflow::{self, CommittedCommand, Release, WorkflowRecord};
 use wf_types::identity::RecordId;
 use wf_types::version::TimestampMillis;
@@ -82,7 +82,6 @@ impl ShardState {
             .and_then(|installed| installed.policy.max_releases)
             .unwrap_or(DEFAULT_MAX_RELEASES);
         if let Change::Release { run_at_ms, .. } = &mutation.change {
-            self.require_level(RELEASES, "FLOW.RELEASE")?;
             if repeated(entry, mutation) {
                 return Ok(None);
             }
@@ -114,7 +113,11 @@ impl ShardState {
         .map_err(ServiceError::Domain)?
         .into_parts();
         let Some(write) = write else {
-            return Ok(None);
+            return if matches!(mutation.change, Change::Release { .. }) {
+                Err(ServiceError::Domain(DomainError::StaleLease))
+            } else {
+                Ok(None)
+            };
         };
         // Past the limit it is a retry, and still a release: its Flow waits
         // or ends at a fence the old holder does not have.

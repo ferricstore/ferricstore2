@@ -28,8 +28,10 @@ pub(in super::super::super) enum DirectAttempt<T> {
 
 /// Whether `meta` holds only default/error-version/retained state with no
 /// side-effecting hooks (governance, lineage, attributes, deadlines, custom
-/// retention/history caps, or placed disk values).
-pub(super) fn is_plain_meta(meta: &FlowMeta, shard_retention_ms: u64) -> bool {
+/// retention/history caps, or placed disk values). `moves` is `true` for
+/// state-moving mutations that must reset `meta.releases` to `0` via an
+/// after-image record.
+pub(super) fn is_plain_meta(meta: &FlowMeta, shard_retention_ms: u64, moves: bool) -> bool {
     meta.parent_flow_id.is_none()
         && meta.child_groups.is_empty()
         && meta.governance.is_none()
@@ -41,7 +43,7 @@ pub(super) fn is_plain_meta(meta: &FlowMeta, shard_retention_ms: u64) -> bool {
         && meta.values.is_empty()
         && meta.value_refs.is_empty()
         && meta.payload_ref.is_none()
-        && meta.releases == 0
+        && (!moves || meta.releases == 0)
         && meta.placed.is_empty()
         && meta.history_max_events == history::default_cap()
 }
@@ -266,7 +268,7 @@ impl ShardState {
             && (entry
                 .meta
                 .as_deref()
-                .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms))
+                .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms, true))
                 || self
                     .policies
                     .get(entry.record.workflow_type())

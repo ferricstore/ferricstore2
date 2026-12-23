@@ -153,7 +153,7 @@ impl ShardState {
             return Err(missing_error(args.id, args.now, Some(args.fence)));
         };
         if !args.replay
-            && !direct_eligible(entry, self.retention_ms, &self.policies, |flags| {
+            && !direct_eligible(entry, (self.retention_ms, true), &self.policies, |flags| {
                 flags.blocks_direct_transition()
             })
         {
@@ -263,7 +263,7 @@ impl ShardState {
             ));
         };
         if !args.replay
-            && !direct_eligible(entry, self.retention_ms, &self.policies, |flags| {
+            && !direct_eligible(entry, (self.retention_ms, false), &self.policies, |flags| {
                 flags.blocks_direct_retry()
             })
         {
@@ -342,7 +342,7 @@ impl ShardState {
 
 fn direct_eligible<S: std::hash::BuildHasher>(
     entry: &super::super::super::Entry,
-    retention_ms: u64,
+    (retention_ms, moves): (u64, bool),
     policies: &std::collections::HashMap<
         Vec<u8>,
         std::sync::Arc<wf_application::commands::flow::policy::Installed>,
@@ -353,7 +353,7 @@ fn direct_eligible<S: std::hash::BuildHasher>(
     entry
         .meta
         .as_deref()
-        .is_none_or(|meta| is_plain_meta(meta, retention_ms))
+        .is_none_or(|meta| is_plain_meta(meta, retention_ms, moves))
         && !policies
             .get(entry.record.workflow_type())
             .is_some_and(|installed| blocks(installed.flags))

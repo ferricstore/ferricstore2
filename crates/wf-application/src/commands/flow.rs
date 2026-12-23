@@ -187,12 +187,15 @@ pub fn strip_client_time(args: &mut Term) {
 /// Elixir's `Internal.reject_reserved_id/2`: a client may not read or
 /// change a schedule's internal Flow (its history stays readable). A batch
 /// naming one is refused whole, as Elixir builds every item first; creates
-/// refuse it while reading (`create::parse`) and single mutations in the
-/// domain (`reduce_profile`).
+/// refuse it while reading (`create::parse`), releases here, and other single
+/// mutations in the domain (`reduce_profile`).
 fn public_ids(command: FlowCommand) -> Result<FlowCommand, FlowError> {
     let prefix = schedule::FLOW_ID_PREFIX.as_bytes();
     let reserved = match &command {
         FlowCommand::Get(get) => get.id.starts_with(prefix),
+        FlowCommand::Mutate(mutate) if matches!(mutate.change, mutate::Change::Release { .. }) => {
+            mutate.id.starts_with(prefix)
+        }
         FlowCommand::Many(batch) => batch.items.iter().any(|item| item.id.starts_with(prefix)),
         FlowCommand::Rewind(rewind) => rewind.id.starts_with(prefix),
         FlowCommand::SpawnChildren(spawn) => spawn.parent_id.starts_with(prefix),

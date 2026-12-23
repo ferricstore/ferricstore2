@@ -243,10 +243,11 @@ impl CompiledUser {
         if (self.flags & FLAG_ALL_COMMANDS) != 0 {
             return true;
         }
+        let command = permitted_as(command);
         if let Some(bit) = hot_command_bit(command) {
             return (self.hot_allowed & (1_u128 << bit)) != 0;
         }
-        self.user.allows(permitted_as(command))
+        self.user.allows(command)
     }
 
     pub(super) const fn user(&self) -> &User {
@@ -331,6 +332,25 @@ mod tests {
                 assert_eq!(compiled.allows(command), allowed, "{command} {permission}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn restricted_user_with_flow_retry_allows_flow_release_via_hot_bitmask() -> Result<(), String> {
+        let mut user = User::new();
+        let rules = ["on", "-@all", "+flow.retry"]
+            .iter()
+            .map(|rule| parse_rule(rule.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+        user.apply(&rules)?;
+        let compiled = CompiledUser::new(1, 1, user);
+        assert_eq!(compiled.flags & FLAG_ALL_COMMANDS, 0);
+        for cmd in ["CLUSTER.UPGRADE", "FLOW.RELEASE", "FLOW.RELEASE_MANY"] {
+            assert!(hot_command_bit(permitted_as(cmd)).is_some(), "{cmd}");
+        }
+        assert!(compiled.allows("FLOW.RELEASE"));
+        assert!(!compiled.allows("FLOW.RELEASE_MANY"));
+        assert!(!compiled.allows("CLUSTER.UPGRADE"));
         Ok(())
     }
 

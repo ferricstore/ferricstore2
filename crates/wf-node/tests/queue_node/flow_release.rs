@@ -487,3 +487,55 @@ fn the_text_forms_read_as_the_typed_ones() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_release_refuses_reserved_schedule_ids() -> TestResult {
+    let path = directory("flow-release-reserved")?;
+    let node = open(&path, 2)?;
+    run(
+        &node,
+        "FLOW.SCHEDULE.CREATE",
+        &[
+            ("id", text("kept")),
+            ("kind", text("one_shot")),
+            ("at_ms", Term::Int(9_000)),
+            ("now_ms", Term::Int(0)),
+            (
+                "target",
+                map(&[("id", text("kept-target")), ("type", text("scheduled"))]),
+            ),
+        ],
+    )??;
+    let internal = "__ferricstore_schedule__:kept";
+    let partition = Term::Bin(flow::schedule::partition(b"kept").name().to_vec());
+    let reserved = "ERR flow id is reserved for internal use".to_owned();
+    let single = [
+        ("id", text(internal)),
+        ("partition_key", partition.clone()),
+        ("lease_token", text("tok")),
+        ("fencing_token", Term::Int(1)),
+    ];
+    assert_eq!(
+        run(&node, "FLOW.RELEASE", &single)?.map_err(|e| e.to_string()),
+        Err(reserved.clone())
+    );
+    let batch = [
+        ("partition_key", partition),
+        ("items", Term::List(vec![map(&single)])),
+    ];
+    assert_eq!(
+        run(&node, "FLOW.RELEASE_MANY", &batch)?.map_err(|e| e.to_string()),
+        Err(reserved.clone())
+    );
+    let text_args: Vec<Term> = format!("{internal} tok FENCING 1")
+        .split(' ')
+        .map(text)
+        .collect();
+    assert_eq!(
+        flow::text::parse(b"FLOW.RELEASE", &text_args).map_err(|e| e.to_string()),
+        Err(reserved)
+    );
+    let kept = run(&node, "FLOW.SCHEDULE.GET", &[("id", text("kept"))])??;
+    assert_eq!(field(&kept, "state"), text("active"));
+    Ok(())
+}

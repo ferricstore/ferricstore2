@@ -134,7 +134,7 @@ impl ShardState {
             && (entry
                 .meta
                 .as_deref()
-                .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms))
+                .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms, false))
                 || self
                     .policies
                     .get(entry.record.workflow_type())
@@ -226,7 +226,7 @@ impl ShardState {
             && (entry
                 .meta
                 .as_deref()
-                .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms))
+                .is_some_and(|meta| !is_plain_meta(meta, self.retention_ms, false))
                 || self
                     .policies
                     .get(entry.record.workflow_type())

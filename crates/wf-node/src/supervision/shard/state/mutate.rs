@@ -9,11 +9,13 @@
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::mutate::{Change, Mutation};
 use wf_application::commands::flow::record::Include;
-use wf_application::commands::flow::{Term, term};
+use wf_application::commands::flow::{Term, schedule, term};
 use wf_application::commands::queue::{Partition, ServiceError};
+use wf_consensus::group::RELEASES;
 use wf_domain::lease::{ExtendLease, LeaseGuard, LeaseToken};
 use wf_domain::policy::RetryOverride;
 use wf_domain::retry::{JitterSample, PolicyRetry};
+use wf_domain::value::DomainError;
 use wf_domain::workflow::{Cancel, Operation, StepContinue, Terminal, Transition};
 use wf_types::version::{Fence, TimestampMillis};
 
@@ -191,6 +193,12 @@ impl ShardState {
         mutation: &Mutation,
         partition: Partition,
     ) -> Result<(Term, Option<super::Logged>), ServiceError> {
+        if matches!(mutation.change, Change::Release { .. }) {
+            self.require_level(RELEASES, "FLOW.RELEASE")?;
+        }
+        if mutation.id.starts_with(schedule::FLOW_ID_PREFIX.as_bytes()) {
+            return Err(ServiceError::Domain(DomainError::ReservedId));
+        }
         let now = mutation.now_ms.unwrap_or(wall);
         let key: Key = flow_key(partition, mutation.id.clone());
         self.warm(&key)?;
@@ -255,5 +263,83 @@ impl ShardState {
             } => record(),
             _ => term::Term::text("OK"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use wf_application::commands::flow::meta::Attributes;
+    use wf_application::commands::flow::mutate::{Change, Mutation};
+    use wf_application::commands::queue::{Partition, ServiceError};
+    use wf_domain::value::DomainError;
+    use wf_storage::cold::{ColdQueue, ColdStore};
+
+    use super::super::super::level::Active;
+    use super::super::ShardState;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn fresh_shard(active: Active) -> Result<ShardState, String> {
+        let dir = std::env::temp_dir().join(format!(
+            "wf-mutate-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let store = ColdStore::open(&dir).map_err(|e| format!("{e:?}"))?;
+        let queue = Arc::new(ColdQueue::spawn(&store).map_err(|e| format!("{e:?}"))?);
+        let mut state = ShardState::new(60_000, (store, queue, (16 * 1024, Duration::ZERO)));
+        state.share_level(active);
+        Ok(state)
+    }
+
+    fn release_mutation(id: &[u8]) -> Mutation {
+        Mutation {
+            id: id.to_vec(),
+            partition_key: Some(b"p1".to_vec()),
+            now_ms: None,
+            fence: 1,
+            lease_token: Some(b"tok".to_vec()),
+            attributes_merge: Attributes::new(),
+            attributes_delete: Vec::new(),
+            state_meta: BTreeMap::new(),
+            values: BTreeMap::new(),
+            value_refs: BTreeMap::new(),
+            drop_values: Vec::new(),
+            override_values: Vec::new(),
+            payload_ref: None,
+            change: Change::Release {
+                run_at_ms: None,
+                reason: None,
+            },
+        }
+    }
+
+    #[test]
+    fn release_checks_format_level_and_reserved_id_before_flow_lookup() -> Result<(), String> {
+        let part = Partition::Named(b"p1".to_vec());
+        let mut grouped = fresh_shard(Active::grouped())?;
+        let missing = release_mutation(b"no-such-flow");
+        let err = grouped
+            .try_mutate(1_000, &missing, part.clone())
+            .err()
+            .ok_or("expected format level error")?;
+        assert!(
+            err.to_string().contains("FLOW.RELEASE needs format level"),
+            "unexpected error: {err}"
+        );
+
+        let mut alone = fresh_shard(Active::alone())?;
+        let reserved = release_mutation(b"__ferricstore_schedule__:s1");
+        let err = alone
+            .try_mutate(1_000, &reserved, part)
+            .err()
+            .ok_or("expected reserved id error")?;
+        assert_eq!(err, ServiceError::Domain(DomainError::ReservedId));
+        Ok(())
     }
 }
