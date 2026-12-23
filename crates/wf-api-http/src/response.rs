@@ -107,7 +107,11 @@ impl Results {
     /// of at most `max_bytes` of replies.
     #[must_use]
     pub fn new(wire: Wire, encoding: Encoding, count: usize, max_bytes: usize) -> Self {
-        let mut out = Vec::new();
+        let reserve = count
+            .min(4_096)
+            .saturating_mul(64)
+            .min(max_bytes.saturating_add(64));
+        let mut out = Vec::with_capacity(reserve);
         let broken = match wire {
             Wire::Json => {
                 out.push(b'{');

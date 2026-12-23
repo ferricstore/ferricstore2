@@ -39,7 +39,8 @@ impl Registry {
         Arc::new(Self::default())
     }
 
-    /// Cancels and removes every active subscription when the connection ends.
+    /// Cancels and removes every active subscription when the connection ends
+    /// or re-authenticates.
     pub(super) fn cancel_all(&self) {
         let removed: Vec<(u64, Arc<Subscription>)> = {
             let mut subs = self.subs.lock().unwrap_or_else(PoisonError::into_inner);

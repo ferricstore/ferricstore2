@@ -59,20 +59,25 @@ struct Landing {
     tag: Tag,
     peer: IpAddr,
     attempt: Attempt,
+    auth_gen_before: Option<u64>,
     landed: bool,
 }
 
 impl Landing {
     fn land(mut self, checked: Result<Option<Session>, ServiceError>) {
-        let outcome = match checked {
+        let (outcome, auth_gen) = match checked {
             Ok(Some(session)) => {
                 self.gate.limiter.success(self.attempt);
-                Ok(session)
+                let auth_gen = match (self.auth_gen_before, self.gate.service.auth_generation()) {
+                    (Some(a), Some(b)) if a == b && session.expires_at_ms().is_none() => Some(a),
+                    _ => None,
+                };
+                (Ok(session), auth_gen)
             }
-            Ok(None) => Err(Refused::Unauthenticated),
-            Err(_) => Err(self.unchecked()),
+            Ok(None) => (Err(Refused::Unauthenticated), None),
+            Err(_) => (Err(self.unchecked()), None),
         };
-        self.tell(&outcome);
+        self.tell(&outcome, auth_gen);
     }
 
     /// What a sign-in the node did not check is told. It said nothing
@@ -85,10 +90,12 @@ impl Landing {
     /// Tells everyone who joined the sign-in its `outcome`. Its address's
     /// place is given back first: a client that hears may send its next
     /// sign-in at once.
-    fn tell(&mut self, outcome: &Outcome) {
+    fn tell(&mut self, outcome: &Outcome, auth_gen: Option<u64>) {
         self.landed = true;
         self.gate.sessions.end(self.peer);
-        self.gate.sessions.land(&self.tag, outcome, Instant::now());
+        self.gate
+            .sessions
+            .land(self.peer, &self.tag, outcome, auth_gen, Instant::now());
     }
 }
 
@@ -96,7 +103,7 @@ impl Drop for Landing {
     fn drop(&mut self) {
         if !self.landed {
             let outcome = Err(self.unchecked());
-            self.tell(&outcome);
+            self.tell(&outcome, None);
         }
     }
 }
@@ -124,14 +131,15 @@ impl Gate {
         live && self.service.current(session)
     }
 
-    /// Leads the sign-in for `tag`: a place among those `peer` has under
-    /// way, one attempt by it as `user`, then the password thread's check.
-    /// An address with no place left is told to come back, which is no
-    /// attempt.
+    /// Leads the sign-in for `(peer, tag)`: a place among those `peer` has
+    /// under way, one attempt by it as `user`, then the password thread's
+    /// check. An address with no place left is told to come back, which is
+    /// no attempt.
     fn sign_in(self: &Arc<Self>, tag: Tag, peer: IpAddr, user: &[u8], password: Vec<u8>) {
         let refuse = |wait| {
             let outcome = Err(Refused::RateLimited(wait));
-            self.sessions.land(&tag, &outcome, Instant::now());
+            self.sessions
+                .land(peer, &tag, &outcome, None, Instant::now());
         };
         if !self.sessions.begin(peer, MAX_UNDER_WAY) {
             return refuse(COME_BACK_MS);
@@ -143,11 +151,13 @@ impl Gate {
                 return refuse(wait);
             }
         };
+        let auth_gen_before = self.service.auth_generation();
         let landing = Landing {
             gate: Arc::clone(self),
             tag,
             peer,
             attempt,
+            auth_gen_before,
             landed: false,
         };
         self.service.authenticate(
@@ -171,19 +181,27 @@ impl Gate {
         let Some((user, password)) = authorization.and_then(basic::credentials) else {
             return Err(Refusal::Unauthenticated);
         };
+        let now = Instant::now();
+        // What a client sent as its name is shown cut short.
+        let name = String::from_utf8_lossy(user.get(..SHOWN_NAME).unwrap_or(&user));
+        if let Some(retry_after_ms) = self.limiter.blocked_ms(peer, &user, now) {
+            tracing::debug!("HTTP sign-in as {name:?} from {peer} refused: too many attempts");
+            return Err(Refusal::RateLimited { retry_after_ms });
+        }
         let tag = self.sessions.tag(&user, &password);
-        let kept = self
-            .sessions
-            .kept(&tag, Instant::now(), |session| self.holds(session));
+        let kept = self.sessions.kept_checked(
+            &tag,
+            now,
+            || self.service.auth_generation(),
+            |session| self.holds(session),
+        );
         if let Some(session) = kept {
             return Ok(session);
         }
-        let (outcome, leads) = self.sessions.join(tag);
+        let (outcome, leads) = self.sessions.join(peer, tag);
         if leads {
             self.sign_in(tag, peer, &user, password);
         }
-        // What a client sent as its name is shown cut short.
-        let name = String::from_utf8_lossy(user.get(..SHOWN_NAME).unwrap_or(&user));
         match outcome.await {
             Ok(Ok(session)) => Ok(session),
             Ok(Err(Refused::Unauthenticated)) => {

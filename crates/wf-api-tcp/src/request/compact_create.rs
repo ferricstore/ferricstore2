@@ -10,15 +10,23 @@
 use std::sync::Arc;
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::create::{
+    MAX_PARTITION_KEY_BYTES, MAX_STATE_BYTES, MAX_TYPE_BYTES,
+};
 use wf_application::commands::flow::create_many::{CompactBatch, CompactItem};
-use wf_application::commands::queue::{PackedCreateFlows, PackedCreateItem};
+use wf_application::commands::queue::{ByteSpan, PackedCreateFlows, PackedCreateItem};
 
 use crate::codec::Reader;
 
 use super::{CreateItem, CreateMany, RequestError};
 
+#[cfg(test)]
+mod tests;
+
 /// Smallest item: an empty id and payload.
 const MIN_ITEM_BYTES: usize = 8;
+/// Most items allowed on the direct packed fast path.
+const MAX_FAST_ITEMS: usize = 100_000;
 
 /// Parses a compact `FLOW.CREATE_MANY` body.
 ///
@@ -88,6 +96,38 @@ fn read_compact_items(
     reader.is_empty().then_some(items)
 }
 
+fn to_compact_items(body: &[u8], items: Vec<PackedCreateItem>) -> Vec<CompactItem> {
+    items
+        .into_iter()
+        .map(|item| CompactItem {
+            id: item.id.slice(body).to_vec(),
+            partition_key: item.partition.map(|span| span.slice(body).to_vec()),
+            payload: item.payload.map(|span| span.slice(body).to_vec()),
+        })
+        .collect()
+}
+
+fn make_generic(
+    body: &[u8],
+    (flow_type, state, partition): (ByteSpan, ByteSpan, Option<ByteSpan>),
+    (now_ms, run_at_ms, independent, ok_on_success): (Option<i64>, i64, bool, bool),
+    items: Vec<CompactItem>,
+) -> DirectCreateMany {
+    DirectCreateMany::Generic {
+        batch: CompactBatch {
+            flow_type: flow_type.slice(body).to_vec(),
+            state: state.slice(body).to_vec(),
+            now_ms,
+            run_at_ms: Some(run_at_ms),
+            priority: 0,
+            independent,
+            ok_on_success,
+            partition_key: partition.map(|span| span.slice(body).to_vec()),
+            items,
+        },
+    }
+}
+
 /// Decodes a compact `FLOW.CREATE_MANY` body directly into its target command
 /// representation.
 pub(crate) fn compact_create_many_direct(
@@ -122,38 +162,56 @@ pub(crate) fn compact_create_many_direct(
         _ => return Err(invalid()),
     };
     let count = reader.count(MIN_ITEM_BYTES).ok_or_else(invalid)?;
-    if independent {
+    let fast_header_ok = independent
+        && !client_clock
+        && count > 0
+        && count <= MAX_FAST_ITEMS
+        && flow_type.slice(body).len() <= MAX_TYPE_BYTES
+        && state.slice(body).len() <= MAX_STATE_BYTES
+        && partition.is_none_or(|span| span.slice(body).len() <= MAX_PARTITION_KEY_BYTES);
+    if fast_header_ok {
         let items =
             read_packed_create_items(&mut reader, count, item_partitions).ok_or_else(invalid)?;
-        let run_at = u64::try_from(run_at_ms)
-            .map_err(|_| RequestError::new("ERR flow run_at_ms must not be negative"))?;
-        return Ok(DirectCreateMany::Fast {
-            request: PackedCreateFlows {
-                data: Arc::from(body),
-                flow_type,
-                state,
-                partition,
-                run_at_ms: Some(run_at),
-                priority: 0,
-                items,
-            },
-            ok_on_success,
-        });
+        let item_partitions_ok = !item_partitions
+            || items.iter().all(|item| {
+                item.partition
+                    .is_none_or(|span| span.slice(body).len() <= MAX_PARTITION_KEY_BYTES)
+            });
+        if item_partitions_ok {
+            let run_at = u64::try_from(run_at_ms)
+                .map_err(|_| RequestError::new("ERR flow run_at_ms must not be negative"))?;
+            return Ok(DirectCreateMany::Fast {
+                request: PackedCreateFlows {
+                    data: Arc::from(body),
+                    flow_type,
+                    state,
+                    partition,
+                    run_at_ms: Some(run_at),
+                    priority: 0,
+                    items,
+                },
+                ok_on_success,
+            });
+        }
+        return Ok(make_generic(
+            body,
+            (flow_type, state, partition),
+            (None, run_at_ms, independent, ok_on_success),
+            to_compact_items(body, items),
+        ));
     }
     let items = read_compact_items(&mut reader, count, item_partitions).ok_or_else(invalid)?;
-    Ok(DirectCreateMany::Generic {
-        batch: CompactBatch {
-            flow_type: flow_type.slice(body).to_vec(),
-            state: state.slice(body).to_vec(),
-            now_ms: client_clock.then_some(now_ms),
-            run_at_ms: Some(run_at_ms),
-            priority: 0,
-            independent: false,
+    Ok(make_generic(
+        body,
+        (flow_type, state, partition),
+        (
+            client_clock.then_some(now_ms),
+            run_at_ms,
+            independent,
             ok_on_success,
-            partition_key: partition.map(|span| span.slice(body).to_vec()),
-            items,
-        },
-    })
+        ),
+        items,
+    ))
 }
 
 fn read(body: &[u8]) -> Option<CreateMany> {

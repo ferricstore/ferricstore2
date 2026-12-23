@@ -238,3 +238,77 @@ fn a_sign_in_s_place_is_free_by_the_time_its_answer_is_told() -> TestResult {
     assert_eq!(session.user(), b"alice");
     Ok(())
 }
+
+/// A locked-out peer must not bypass rate limiting or use cached sessions as
+/// a password-guessing oracle when another peer has already signed in.
+#[test]
+fn a_locked_out_peer_cannot_bypass_rate_limit_via_a_cached_session() -> TestResult {
+    let node = Node::with_alice()?;
+    let gate = gate(&node, Some(KEEP))?;
+    run(async {
+        // Peer 2 legitimately caches alice's session.
+        assert_eq!(
+            admitted(&gate, peer(2), ALICE).await?,
+            Ok(b"alice".to_vec())
+        );
+        // Peer 1 exhausts its attempts on alice.
+        for _ in 0..MAX_ATTEMPTS {
+            assert_eq!(
+                admitted(&gate, peer(1), WRONG).await?,
+                Err(Refusal::Unauthenticated)
+            );
+        }
+        // Locked-out peer 1 must be rate-limited even with alice's cached password.
+        assert!(matches!(
+            admitted(&gate, peer(1), ALICE).await?,
+            Err(Refusal::RateLimited { .. })
+        ));
+        // Clean peer 2 still uses the cached session normally.
+        assert_eq!(
+            admitted(&gate, peer(2), ALICE).await?,
+            Ok(b"alice".to_vec())
+        );
+        Ok(())
+    })
+}
+
+/// A saturated or locked-out peer must never poison another peer's concurrent
+/// sign-in flight with `429`, nor ride on another peer's in-flight sign-in.
+#[test]
+fn concurrent_sign_in_flights_are_isolated_across_peers() -> TestResult {
+    let node = Node::with_alice()?;
+    let gate = gate(&node, Some(KEEP))?;
+    run(async {
+        node.hold();
+        // Peer 1 saturates its MAX_UNDER_WAY slots.
+        let flood: Vec<_> = (0..MAX_UNDER_WAY)
+            .map(|index| {
+                let gate = Arc::clone(&gate);
+                let header = basic(&format!("u-{index}"));
+                tokio::spawn(async move { gate.admit(peer(1), Some(&header)).await })
+            })
+            .collect();
+        holding(&node, MAX_UNDER_WAY).await?;
+
+        // Peer 2 starts a valid sign-in for ALICE while peer 1 is saturated.
+        let peer2_req = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.admit(peer(2), Some(ALICE)).await })
+        };
+        holding(&node, MAX_UNDER_WAY + 1).await?;
+
+        // Peer 1 tries ALICE while peer 2's flight is active: must get 429
+        // without joining peer 2's flight or affecting peer 2.
+        assert!(matches!(
+            admitted(&gate, peer(1), ALICE).await?,
+            Err(Refusal::RateLimited { .. })
+        ));
+
+        node.release();
+        assert_eq!(peer2_req.await??.user(), b"alice");
+        for req in flood {
+            assert_eq!(req.await?, Err(Refusal::Unauthenticated));
+        }
+        Ok(())
+    })
+}

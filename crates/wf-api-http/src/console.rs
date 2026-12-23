@@ -13,6 +13,7 @@ mod assets;
 mod tests;
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use wf_wire::operation;
 
@@ -42,9 +43,7 @@ fn kind(name: &str) -> Option<&'static str> {
     })
 }
 
-/// Each typed command's opcode by its name, as a descriptor names both:
-/// the page reads it rather than keeping a table of its own.
-fn operations() -> String {
+fn build_operations() -> String {
     let mut out = String::from("{");
     for code in 0..=u16::MAX {
         let Some(name) = operation::flow_name(code).or_else(|| operation::cluster_name(code))
@@ -59,6 +58,13 @@ fn operations() -> String {
     }
     out.push('}');
     out
+}
+
+/// Each typed command's opcode by its name, as a descriptor names both:
+/// the page reads it rather than keeping a table of its own.
+fn operations() -> &'static str {
+    static OPERATIONS: OnceLock<String> = OnceLock::new();
+    OPERATIONS.get_or_init(build_operations).as_str()
 }
 
 /// The file `name` as it is served.
@@ -92,7 +98,7 @@ const PAGE: &str = "console.html";
 fn file(name: &str) -> Option<Reply> {
     match name {
         PAGE => None,
-        "operations.json" => Some(served(kind(name)?, &operations())),
+        "operations.json" => Some(served(kind(name)?, operations())),
         name => Some(served(kind(name)?, assets::file(name)?)),
     }
 }

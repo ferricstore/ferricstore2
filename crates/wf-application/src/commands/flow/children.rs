@@ -247,6 +247,20 @@ fn children_list<'a>(opts: &Opts<'a>) -> Result<&'a Vec<Term>, FlowError> {
     Ok(items)
 }
 
+/// Bounds memory amplification when shared child defaults or values are cloned
+/// across many children.
+fn check_shared_expansion(opts: &Opts<'_>, child_count: usize) -> Result<(), FlowError> {
+    let shared_bytes: usize = CHILD_DEFAULTS
+        .iter()
+        .chain(["values", "now_ms"].iter())
+        .filter_map(|key| {
+            opts.get(key)
+                .map(|value| key.len().saturating_add(value.approx_bytes()))
+        })
+        .fold(0_usize, usize::saturating_add);
+    super::many::check_expanded_limit(shared_bytes, child_count)
+}
+
 /// The group's id: bounded as Elixir bounds a new one (audit gap G33), and
 /// not reserved.
 fn group_id(opts: &Opts<'_>) -> Result<Vec<u8>, FlowError> {
@@ -310,6 +324,7 @@ pub fn parse(args: &Term) -> Result<SpawnChildren, FlowError> {
         _ => return Err(FlowError::flow("id", "must be a non-empty string")),
     };
     let items = children_list(&opts)?;
+    check_shared_expansion(&opts, items.len())?;
     let partition_key = create::partition_key(&opts)?
         .ok_or_else(|| FlowError::flow("partition_key", "is required"))?;
     let group_id = group_id(&opts)?;

@@ -12,6 +12,8 @@ use wf_application::commands::flow::Term;
 
 /// Deepest nesting read.
 pub(crate) const MAX_DEPTH: usize = 64;
+/// Maximum total decoded values in one `MessagePack` document.
+pub(crate) const MAX_ITEMS: usize = 100_000;
 
 /// Appends a length or count under the tag of its smallest form: `fix`
 /// with the count in its low bits when it is below `fix_limit`, else the
@@ -191,32 +193,33 @@ impl<'a> Reader<'a> {
         self.bytes(length)
     }
 
-    fn list(&mut self, count: usize, depth: usize) -> Option<Term> {
-        // Every value takes a byte at least, so a count past what is left
-        // is refused before any of it is read.
-        if count > self.0.len() {
+    fn list(&mut self, count: usize, depth: usize, remaining: &mut usize) -> Option<Term> {
+        // Every value takes a byte at least, so a count past what is left or
+        // past the total item budget is refused before any of it is read.
+        if count > self.0.len() || count > *remaining {
             return None;
         }
         let mut items = room(count);
         for _ in 0..count {
-            items.push(self.value(depth)?);
+            items.push(self.value(depth, remaining)?);
         }
         Some(Term::List(items))
     }
 
-    fn map(&mut self, count: usize, depth: usize) -> Option<Term> {
-        if count > self.0.len() / 2 {
+    fn map(&mut self, count: usize, depth: usize, remaining: &mut usize) -> Option<Term> {
+        if count > self.0.len() / 2 || count > *remaining {
             return None;
         }
         let mut entries = room(count);
         for _ in 0..count {
             let key = self.key()?;
-            entries.push((key, self.value(depth)?));
+            entries.push((key, self.value(depth, remaining)?));
         }
         Some(Term::Map(entries))
     }
 
-    fn value(&mut self, depth: usize) -> Option<Term> {
+    fn value(&mut self, depth: usize, remaining: &mut usize) -> Option<Term> {
+        *remaining = remaining.checked_sub(1)?;
         let depth = depth.checked_sub(1)?;
         let tag = *self.take(1)?.first()?;
         Some(match tag {
@@ -248,23 +251,23 @@ impl<'a> Reader<'a> {
                 let length = self.count(4)?;
                 Term::Bin(self.bytes(length)?)
             }
-            0x90..=0x9f => self.list(usize::from(tag & 0x0f), depth)?,
+            0x90..=0x9f => self.list(usize::from(tag & 0x0f), depth, remaining)?,
             0xdc => {
                 let count = self.count(2)?;
-                self.list(count, depth)?
+                self.list(count, depth, remaining)?
             }
             0xdd => {
                 let count = self.count(4)?;
-                self.list(count, depth)?
+                self.list(count, depth, remaining)?
             }
-            0x80..=0x8f => self.map(usize::from(tag & 0x0f), depth)?,
+            0x80..=0x8f => self.map(usize::from(tag & 0x0f), depth, remaining)?,
             0xde => {
                 let count = self.count(2)?;
-                self.map(count, depth)?
+                self.map(count, depth, remaining)?
             }
             0xdf => {
                 let count = self.count(4)?;
-                self.map(count, depth)?
+                self.map(count, depth, remaining)?
             }
             // 0xc1 is unused; the rest are extension types.
             _ => return None,
@@ -273,9 +276,51 @@ impl<'a> Reader<'a> {
 }
 
 /// The one value `bytes` hold; `None` when they are not exactly one value
-/// of the kinds the envelope uses, nested no deeper than [`MAX_DEPTH`].
+/// of the kinds the envelope uses, nested no deeper than [`MAX_DEPTH`], or
+/// holding more than [`MAX_ITEMS`] values in total.
 pub(crate) fn decode(bytes: &[u8]) -> Option<Term> {
     let mut reader = Reader(bytes);
-    let value = reader.value(MAX_DEPTH)?;
+    let mut remaining = MAX_ITEMS;
+    let value = reader.value(MAX_DEPTH, &mut remaining)?;
     reader.0.is_empty().then_some(value)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::{MAX_ITEMS, decode, list_head, map_head};
+
+    #[test]
+    fn item_budget_rejects_flat_and_nested_oversized_documents() {
+        // Exact budget: 1 outer list + (MAX_ITEMS - 1) nil elements = MAX_ITEMS.
+        let mut at_limit = Vec::with_capacity(MAX_ITEMS.saturating_add(5));
+        assert!(list_head(&mut at_limit, MAX_ITEMS.saturating_sub(1)).is_some());
+        at_limit.resize(
+            at_limit.len().saturating_add(MAX_ITEMS.saturating_sub(1)),
+            0xc0,
+        );
+        assert!(decode(&at_limit).is_some());
+
+        // One over budget: 1 outer list + MAX_ITEMS nil elements.
+        let mut over_flat = Vec::with_capacity(MAX_ITEMS.saturating_add(5));
+        assert!(list_head(&mut over_flat, MAX_ITEMS).is_some());
+        over_flat.resize(over_flat.len().saturating_add(MAX_ITEMS), 0xc0);
+        assert_eq!(decode(&over_flat), None);
+
+        // Nested lists exceeding total budget: 100 * 1_000 = 100_000 + 101 > MAX_ITEMS.
+        let mut over_nested = Vec::new();
+        assert!(list_head(&mut over_nested, 100).is_some());
+        for _ in 0..100 {
+            assert!(list_head(&mut over_nested, 1_000).is_some());
+            over_nested.resize(over_nested.len().saturating_add(1_000), 0xc0);
+        }
+        assert_eq!(decode(&over_nested), None);
+
+        // Map exceeding total budget: 1 outer map + MAX_ITEMS entries.
+        let mut over_map = Vec::with_capacity(MAX_ITEMS.saturating_mul(2).saturating_add(5));
+        assert!(map_head(&mut over_map, MAX_ITEMS).is_some());
+        for _ in 0..MAX_ITEMS {
+            over_map.extend_from_slice(&[0xa0, 0xc0]);
+        }
+        assert_eq!(decode(&over_map), None);
+    }
 }

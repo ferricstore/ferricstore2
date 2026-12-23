@@ -213,6 +213,7 @@ pub(crate) fn fast_flow_command(
         "FLOW.COMPLETE" => fast_mutate(MutateKind::Complete, body, client_clock),
         "FLOW.TRANSITION" => fast_mutate(MutateKind::Transition, body, client_clock),
         "FLOW.RETRY" => fast_mutate(MutateKind::Retry, body, client_clock),
+        "FLOW.RELEASE" => fast_mutate(MutateKind::Release, body, client_clock),
         "FLOW.FAIL" => fast_mutate(MutateKind::Fail, body, client_clock),
         "FLOW.CANCEL" => fast_mutate(MutateKind::Cancel, body, client_clock),
         "FLOW.VALUE.PUT" => fast_value_put(body, client_clock),

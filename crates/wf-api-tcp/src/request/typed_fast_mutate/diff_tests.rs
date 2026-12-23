@@ -209,3 +209,106 @@ fn fast_decoders_agree_with_generic_parsers_on_random_requests() -> Result<(), S
         None => Ok(()),
     }
 }
+
+#[test]
+fn fast_release_edge_cases_match_generic_or_fall_back() -> Result<(), String> {
+    let name = "FLOW.RELEASE";
+    let magic = vec![0xF7, b'F', b'T', 1, 2];
+    for reason in [
+        Value::Nil,
+        Value::Bin(b"a".to_vec()),
+        Value::Bin(vec![b'r'; 64]),
+        Value::Bin(magic),
+    ] {
+        let entries = vec![
+            ("id", bin("id1")),
+            ("partition_key", bin("p1")),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Value::Int(3)),
+            ("run_at_ms", Value::Int(5_000)),
+            ("reason", reason),
+        ];
+        let body = encode(&entries)?;
+        for clock in [false, true] {
+            let result = compare(name, &body, clock)
+                .ok_or_else(|| format!("expected fast FLOW.RELEASE for clock={clock}"))?;
+            result?;
+        }
+    }
+
+    for bad in [
+        vec![
+            ("id", bin("__ferricstore_schedule__:s1")),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Value::Int(1)),
+        ],
+        vec![
+            ("id", bin("id1")),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Value::Int(1)),
+            ("reason", bin("")),
+        ],
+        vec![
+            ("id", bin("id1")),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Value::Int(1)),
+            ("reason", Value::Bin(vec![b'r'; 65])),
+        ],
+        vec![
+            ("id", bin("id1")),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Value::Int(1)),
+            ("payload", bin("unexpected")),
+        ],
+    ] {
+        let body = encode(&bad)?;
+        for clock in [false, true] {
+            assert!(fast_flow_command(name, &body, clock).is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fast_release_agrees_with_generic_parser_on_random_requests() -> Result<(), String> {
+    let name = "FLOW.RELEASE";
+    let mut rng = Rng(0x517C_C1B7_2722_0A95);
+    let mut accepted = BTreeMap::<&str, u64>::new();
+    let mut by_name = BTreeMap::<&str, (usize, String)>::new();
+    let mut total_failures = 0_usize;
+    for _ in 0..20_000 {
+        let mut entries = vec![
+            ("id", bin("id1")),
+            ("partition_key", bin("p1")),
+            ("lease_token", bin("tok")),
+            ("fencing_token", Value::Int(1)),
+        ];
+        mutate(&mut rng, &mut entries);
+        let body = encode(&entries)?;
+        for clock in [false, true] {
+            let result = compare(name, &body, clock);
+            record_result(
+                name,
+                clock,
+                &entries,
+                result,
+                &mut accepted,
+                &mut by_name,
+                &mut total_failures,
+            );
+        }
+    }
+    if total_failures > 0 {
+        let detail = by_name
+            .into_values()
+            .map(|(n, first)| format!("{n} failures; first:\n{first}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!("FLOW.RELEASE disagreements:\n{detail}"));
+    }
+    let count = accepted.get(name).copied().unwrap_or(0);
+    if count < 1_000 {
+        return Err(format!("FLOW.RELEASE accepted too few frames: {count}"));
+    }
+    Ok(())
+}

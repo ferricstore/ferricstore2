@@ -115,6 +115,27 @@ impl Limiter {
         self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Milliseconds `peer` must wait before trying `user` again at `now`, or
+    /// `None` when it is not currently locked out. Does not count an attempt.
+    #[must_use]
+    pub fn blocked_ms(&self, peer: IpAddr, user: &[u8], now: Instant) -> Option<u64> {
+        let key = self.keyed.hash_one(user);
+        let attempts = self.attempts();
+        let (count, since) = attempts
+            .by_peer
+            .get(&peer)
+            .and_then(|by_user| by_user.get(&key))?;
+        if *count < MAX_ATTEMPTS {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(*since);
+        if elapsed >= WINDOW {
+            return None;
+        }
+        let left = WINDOW.saturating_sub(elapsed);
+        Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
+    }
+
     /// Counts an attempt made at `now`.
     ///
     /// # Errors
@@ -184,5 +205,43 @@ impl Limiter {
         if attempts.forget(attempt.peer, attempt.user) {
             attempts.entries = attempts.entries.saturating_sub(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod blocked_tests {
+    use std::net::IpAddr;
+    use std::time::{Duration, Instant};
+
+    use super::{Limiter, MAX_ATTEMPTS, WINDOW};
+
+    #[test]
+    fn blocked_ms_reports_lockout_without_counting_attempts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let limiter = Limiter::default();
+        let start = Instant::now();
+        let peer_a: IpAddr = "10.0.0.1".parse()?;
+        let peer_b: IpAddr = "10.0.0.2".parse()?;
+
+        assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
+        for _ in 0..MAX_ATTEMPTS.saturating_sub(1) {
+            assert!(limiter.permit(peer_a, b"alice", start).is_ok());
+            assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
+        }
+        // Calling blocked_ms repeatedly must not consume the last remaining attempt.
+        for _ in 0..5 {
+            assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
+        }
+        assert!(limiter.permit(peer_a, b"alice", start).is_ok());
+
+        // Now locked out for (peer_a, alice) only.
+        assert_eq!(
+            limiter.blocked_ms(peer_a, b"alice", start + Duration::from_secs(15)),
+            Some(45_000)
+        );
+        assert_eq!(limiter.blocked_ms(peer_b, b"alice", start), None);
+        assert_eq!(limiter.blocked_ms(peer_a, b"bob", start), None);
+        assert_eq!(limiter.blocked_ms(peer_a, b"alice", start + WINDOW), None);
+        Ok(())
     }
 }

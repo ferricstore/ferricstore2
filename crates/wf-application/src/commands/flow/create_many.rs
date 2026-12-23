@@ -107,6 +107,12 @@ pub fn parse(args: &Term) -> Result<CreateMany, FlowError> {
     if items.len() > MAX_ITEMS {
         return Err(rejected("ERR flow batch item count exceeds maximum 100000"));
     }
+    let shared_bytes = super::many::shared_term_bytes(
+        entries
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_slice(), b"independent" | b"return" | b"items")),
+    );
+    super::many::check_expanded_limit(shared_bytes, items.len())?;
     let shared: Vec<(Vec<u8>, Term)> = entries
         .iter()
         .filter(|(key, _)| !matches!(key.as_slice(), b"independent" | b"return" | b"items"))

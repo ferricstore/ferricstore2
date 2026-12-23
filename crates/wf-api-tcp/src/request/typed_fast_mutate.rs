@@ -1,15 +1,15 @@
 //! Zero-`Term` fast-path typed-map decoders for single-Flow lifecycle
-//! mutations (`FLOW.COMPLETE`, `FLOW.TRANSITION`, `FLOW.RETRY`, `FLOW.FAIL`,
-//! `FLOW.CANCEL`) and `FLOW.VALUE.PUT`: reads standard FSNP typed-map frames
-//! directly without building intermediate `Term::Map` / `Opts` trees,
-//! returning `None` on any uncommon, deadline, metadata, or malformed input
-//! so callers fall back to the exact generic parser.
+//! mutations (`FLOW.COMPLETE`, `FLOW.TRANSITION`, `FLOW.RETRY`, `FLOW.RELEASE`,
+//! `FLOW.FAIL`, `FLOW.CANCEL`) and `FLOW.VALUE.PUT`: reads standard FSNP
+//! typed-map frames directly without building intermediate `Term::Map` /
+//! `Opts` trees, returning `None` on any uncommon, deadline, metadata, or
+//! malformed input so callers fall back to the exact generic parser.
 
 use std::collections::BTreeMap;
 
 use wf_application::commands::flow::meta::Attributes;
 use wf_application::commands::flow::mutate::{Change, Mutation};
-use wf_application::commands::flow::{FlowCommand, MAX_EXACT, value_codec};
+use wf_application::commands::flow::{FlowCommand, MAX_EXACT, schedule, value_codec};
 use wf_domain::policy::RetryOverride;
 
 use crate::codec::Reader;
@@ -26,12 +26,14 @@ pub(super) use value::fast_value_put;
 
 const MAX_FAST_ENTRIES: usize = 16;
 const MAX_STATE_BYTES: usize = 64;
+const MAX_REASON_BYTES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MutateKind {
     Complete,
     Transition,
     Retry,
+    Release,
     Fail,
     Cancel,
 }
@@ -181,7 +183,7 @@ impl<'a> MutateFields<'a> {
                 self.to_state = read_opt_bin(reader).ok()?;
                 1 << 6
             }
-            (MutateKind::Transition | MutateKind::Retry, b"run_at_ms") => {
+            (MutateKind::Transition | MutateKind::Retry | MutateKind::Release, b"run_at_ms") => {
                 self.run_at_ms = Some(read_u64_exact(reader)?);
                 1 << 7
             }
@@ -207,7 +209,7 @@ impl<'a> MutateFields<'a> {
                 self.error = read_opt_bin(reader).ok()?;
                 1 << 11
             }
-            (MutateKind::Cancel, b"reason") => {
+            (MutateKind::Cancel | MutateKind::Release, b"reason") => {
                 self.reason = read_opt_bin(reader).ok()?;
                 1 << 12
             }
@@ -253,6 +255,18 @@ impl<'a> MutateFields<'a> {
                 error: escape_opt(self.error),
                 policy: RetryOverride::default(),
             },
+            MutateKind::Release => {
+                if self
+                    .reason
+                    .is_some_and(|bytes| bytes.is_empty() || bytes.len() > MAX_REASON_BYTES)
+                {
+                    return None;
+                }
+                Change::Release {
+                    run_at_ms: self.run_at_ms,
+                    reason: self.reason.map(<[u8]>::to_vec),
+                }
+            }
             MutateKind::Fail => Change::Fail {
                 payload: escape_opt(self.payload),
                 error: escape_opt(self.error),
@@ -292,6 +306,9 @@ pub(super) fn fast_mutate(
         return None;
     }
     let id = fields.id.filter(|bytes| !bytes.is_empty())?;
+    if kind == MutateKind::Release && id.starts_with(schedule::FLOW_ID_PREFIX.as_bytes()) {
+        return None;
+    }
     if fields.partition_key.is_some_and(<[u8]>::is_empty) {
         return None;
     }

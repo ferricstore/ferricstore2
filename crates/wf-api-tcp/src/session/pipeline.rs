@@ -10,6 +10,8 @@
 //! the reply directly into the frame buffer without wrapper `Term` nodes.
 
 mod pending;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 
@@ -155,11 +157,14 @@ fn run_claim(
         Err(late) => return done(Err(late.error())),
     };
     match claim::parse(name, &args) {
-        Ok(parsed) => {
+        Ok(mut parsed) => {
             if let Err(refusal) =
                 context.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
             {
                 return done(Err(refusal));
+            }
+            if parsed.request.block_ms.is_some() {
+                parsed.request.cancellation = Some(context.closed.clone());
             }
             let shape = parsed.shape;
             context.service.claim(

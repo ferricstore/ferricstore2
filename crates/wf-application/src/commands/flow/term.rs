@@ -75,8 +75,31 @@ pub fn map(entries: Vec<(&str, Term)>) -> Term {
 
 /// Deepest nesting [`Term::decode`] accepts.
 const MAX_DEPTH: usize = 32;
+/// Cap on upfront per-container `Vec::with_capacity` during [`Term::decode`]
+/// so deeply nested malformed frames cannot amplify pre-allocation.
+const MAX_DECODE_PREALLOC: usize = 1_024;
 
 impl Term {
+    /// Approximate byte footprint of this value, used to bound memory
+    /// amplification when shared options are cloned across batch items.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Nil | Self::Bool(_) => 1,
+            Self::Int(_) | Self::Float(_) => 8,
+            Self::Bin(bytes) => bytes.len(),
+            Self::List(items) => items.iter().fold(8_usize, |total, item| {
+                total.saturating_add(item.approx_bytes()).saturating_add(8)
+            }),
+            Self::Map(entries) => entries.iter().fold(8_usize, |total, (key, value)| {
+                total
+                    .saturating_add(key.len())
+                    .saturating_add(value.approx_bytes())
+                    .saturating_add(8)
+            }),
+        }
+    }
+
     /// Exact byte length [`Self::encode`] appends.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
@@ -185,6 +208,9 @@ fn skip(bytes: &[u8], depth: usize) -> Option<&[u8]> {
         }
         5 => {
             let (count, mut rest) = take_u32(rest)?;
+            if count > rest.len() {
+                return None;
+            }
             for _ in 0..count {
                 rest = skip(rest, depth)?;
             }
@@ -192,6 +218,9 @@ fn skip(bytes: &[u8], depth: usize) -> Option<&[u8]> {
         }
         6 => {
             let (count, mut rest) = take_u32(rest)?;
+            if count > rest.len() / 5 {
+                return None;
+            }
             for _ in 0..count {
                 let (key_len, after_len) = take_u32(rest)?;
                 let (_, after_key) = take(after_len, key_len)?;
@@ -217,7 +246,10 @@ fn decode(bytes: &[u8], depth: usize) -> Option<(Term, &[u8])> {
         4 => take_bin(rest).map(|(value, rest)| (Term::Bin(value), rest)),
         5 => {
             let (count, mut rest) = take_u32(rest)?;
-            let mut items = Vec::new();
+            if count > rest.len() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(count.min(MAX_DECODE_PREALLOC));
             for _ in 0..count {
                 let (item, after) = decode(rest, depth)?;
                 items.push(item);
@@ -227,7 +259,10 @@ fn decode(bytes: &[u8], depth: usize) -> Option<(Term, &[u8])> {
         }
         6 => {
             let (count, mut rest) = take_u32(rest)?;
-            let mut entries = Vec::new();
+            if count > rest.len() / 5 {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(count.min(MAX_DECODE_PREALLOC));
             for _ in 0..count {
                 let (key, after) = take_bin(rest)?;
                 let (value, after) = decode(after, depth)?;
@@ -284,5 +319,18 @@ mod tests {
         }
         assert!(!Term::validate_wire(&[9]));
         assert!(!Term::validate_wire(&[]));
+        // Bogus huge counts exceeding remaining input are rejected immediately.
+        assert_eq!(Term::decode(&[5, 0xff, 0xff, 0xff, 0xff]), None);
+        assert_eq!(Term::decode(&[6, 0xff, 0xff, 0xff, 0xff]), None);
+        assert!(!Term::validate_wire(&[5, 0xff, 0xff, 0xff, 0xff]));
+        assert!(!Term::validate_wire(&[6, 0xff, 0xff, 0xff, 0xff]));
+    }
+
+    #[test]
+    fn approx_bytes_accounts_for_nested_payloads() {
+        let small = map(vec![("type", Term::text("jobs")), ("n", Term::Int(1))]);
+        assert!(small.approx_bytes() > 0 && small.approx_bytes() < 128);
+        let big = map(vec![("payload", Term::Bin(vec![b'a'; 8_192]))]);
+        assert!(big.approx_bytes() >= 8_192);
     }
 }

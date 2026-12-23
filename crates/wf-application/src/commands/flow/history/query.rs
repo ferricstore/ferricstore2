@@ -195,13 +195,137 @@ impl HistoryQuery {
     /// otherwise the newest `count` in order.
     #[must_use]
     pub fn select<'a>(&self, history: &'a [HistoryEvent]) -> Vec<&'a HistoryEvent> {
-        let matching: Vec<&HistoryEvent> =
-            history.iter().filter(|event| self.matches(event)).collect();
-        if self.rev {
-            matching.into_iter().rev().take(self.count).collect()
+        if self.count == 0 || history.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.count.min(history.len()));
+        for event in history.iter().rev() {
+            if self.past_lower_bound(event) {
+                break;
+            }
+            if !self.matches(event) {
+                continue;
+            }
+            out.push(event);
+            if out.len() == self.count {
+                break;
+            }
+        }
+        if !self.rev {
+            out.reverse();
+        }
+        out
+    }
+
+    fn past_lower_bound(&self, event: &HistoryEvent) -> bool {
+        self.from_version.is_some_and(|from| event.version < from)
+            || self
+                .from_event
+                .is_some_and(|from| (event.at, event.version) < from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{HistoryEvent, HistoryKind};
+    use super::HistoryQuery;
+
+    fn make_event(at: u64, version: u64, kind: HistoryKind, worker: Option<&[u8]>) -> HistoryEvent {
+        HistoryEvent {
+            kind,
+            at,
+            version,
+            state: b"queued".to_vec(),
+            fence: 0,
+            attempts: 0,
+            lease: worker.map(|w| (w.to_vec(), at.saturating_add(1_000))),
+            next_run_at: None,
+            priority: 0,
+            refs: [None, None, None],
+            retry: None,
+            extras: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn reference_select<'a>(
+        query: &HistoryQuery,
+        history: &'a [HistoryEvent],
+    ) -> Vec<&'a HistoryEvent> {
+        let matching: Vec<&HistoryEvent> = history
+            .iter()
+            .filter(|event| query.matches(event))
+            .collect();
+        if query.rev {
+            matching.into_iter().rev().take(query.count).collect()
         } else {
-            let skip = matching.len().saturating_sub(self.count);
+            let skip = matching.len().saturating_sub(query.count);
             matching.into_iter().skip(skip).collect()
         }
+    }
+
+    fn check_all_pages(history: &[HistoryEvent], base: &HistoryQuery) {
+        for count in [0, 1, 2, 3, 10] {
+            for rev in [false, true] {
+                let query = HistoryQuery {
+                    count,
+                    rev,
+                    ..base.clone()
+                };
+                assert_eq!(
+                    query.select(history),
+                    reference_select(&query, history),
+                    "mismatch for {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_backward_scan_matches_reference_across_filters_and_bounds() {
+        let history = vec![
+            make_event(100, 1, HistoryKind::ValuePut, None),
+            make_event(100, 2, HistoryKind::Signaled, Some(b"w1")),
+            make_event(100, 3, HistoryKind::Released, Some(b"w2")),
+            make_event(200, 4, HistoryKind::Signaled, Some(b"w1")),
+            make_event(200, 5, HistoryKind::ValuePut, Some(b"w2")),
+            make_event(300, 6, HistoryKind::Released, Some(b"w1")),
+            make_event(300, 7, HistoryKind::Rewound, None),
+            make_event(400, 8, HistoryKind::Signaled, Some(b"w1")),
+        ];
+        for from_version in [None, Some(1), Some(3), Some(5), Some(8), Some(9)] {
+            for to_version in [None, Some(4), Some(7), Some(8)] {
+                let query = HistoryQuery {
+                    from_version,
+                    to_version,
+                    ..HistoryQuery::default()
+                };
+                check_all_pages(&history, &query);
+            }
+        }
+        for from_event in [
+            None,
+            Some((100, 1)),
+            Some((100, 2)),
+            Some((200, 4)),
+            Some((300, 6)),
+            Some((400, 9)),
+        ] {
+            for to_event in [None, Some((100, 3)), Some((300, 6)), Some((400, 8))] {
+                let query = HistoryQuery {
+                    from_event,
+                    to_event,
+                    event: Some(b"signaled".to_vec()),
+                    ..HistoryQuery::default()
+                };
+                check_all_pages(&history, &query);
+                let unfiltered_kind = HistoryQuery {
+                    event: None,
+                    worker: Some(b"w1".to_vec()),
+                    ..query
+                };
+                check_all_pages(&history, &unfiltered_kind);
+            }
+        }
+        check_all_pages(&[], &HistoryQuery::default());
     }
 }

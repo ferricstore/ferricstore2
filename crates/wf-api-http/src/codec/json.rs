@@ -51,23 +51,37 @@ pub(crate) fn read(body: &[u8]) -> Option<Term> {
 /// when they are not UTF-8.
 pub(crate) fn string(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     let text = std::str::from_utf8(bytes).ok()?;
-    out.reserve(text.len().saturating_add(2));
+    let raw = text.as_bytes();
+    out.reserve(raw.len().saturating_add(2));
     out.push(b'"');
-    for byte in text.bytes() {
-        match byte {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            control @ 0x00..=0x1f => {
-                // Writing to a vector cannot fail.
-                let _written = write!(out, "\\u{control:04X}");
-            }
-            other => out.push(other),
+    let mut start = 0_usize;
+    for (index, &byte) in raw.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => Some(b"\\\"".as_slice()),
+            b'\\' => Some(b"\\\\".as_slice()),
+            b'\n' => Some(b"\\n".as_slice()),
+            b'\r' => Some(b"\\r".as_slice()),
+            b'\t' => Some(b"\\t".as_slice()),
+            0x08 => Some(b"\\b".as_slice()),
+            0x0c => Some(b"\\f".as_slice()),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if index > start
+            && let Some(clean) = raw.get(start..index)
+        {
+            out.extend_from_slice(clean);
         }
+        if let Some(seq) = escaped {
+            out.extend_from_slice(seq);
+        } else {
+            // Writing to a vector cannot fail.
+            let _written = write!(out, "\\u{byte:04X}");
+        }
+        start = index.saturating_add(1);
+    }
+    if let Some(tail) = raw.get(start..) {
+        out.extend_from_slice(tail);
     }
     out.push(b'"');
     Some(())
@@ -162,5 +176,31 @@ pub(crate) fn safe(out: &mut Vec<u8>, value: &Term) {
             }
             out.extend_from_slice(b"]}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::string;
+
+    fn encoded(bytes: &[u8]) -> Option<String> {
+        let mut out = Vec::new();
+        string(&mut out, bytes)?;
+        String::from_utf8(out).ok()
+    }
+
+    #[test]
+    fn chunked_string_handles_boundary_and_clean_runs() {
+        assert_eq!(encoded(b"").as_deref(), Some("\"\""));
+        assert_eq!(
+            encoded(b"plain-ascii-run").as_deref(),
+            Some("\"plain-ascii-run\"")
+        );
+        assert_eq!(encoded(b"\nleading").as_deref(), Some("\"\\nleading\""));
+        assert_eq!(encoded(b"trailing\"").as_deref(), Some("\"trailing\\\"\""));
+        assert_eq!(
+            encoded(b"\"\\\x00\x1f").as_deref(),
+            Some("\"\\\"\\\\\\u0000\\u001F\"")
+        );
     }
 }

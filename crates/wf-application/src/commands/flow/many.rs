@@ -51,6 +51,31 @@ pub fn single(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Ceiling on estimated expanded bytes of shared options cloned across batch
+/// items (32 MiB).
+pub(super) const MAX_EXPANDED_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Sums approximate byte sizes of shared `(key, value)` entries.
+pub(super) fn shared_term_bytes<'a>(entries: impl Iterator<Item = &'a (Vec<u8>, Term)>) -> usize {
+    entries.fold(0_usize, |total, (key, value)| {
+        total
+            .saturating_add(key.len())
+            .saturating_add(value.approx_bytes())
+    })
+}
+
+/// Refuses a batch whose shared fields cloned across `item_count` items would
+/// exceed [`MAX_EXPANDED_BATCH_BYTES`].
+pub(super) fn check_expanded_limit(
+    shared_bytes: usize,
+    item_count: usize,
+) -> Result<(), FlowError> {
+    if shared_bytes.saturating_mul(item_count) > MAX_EXPANDED_BATCH_BYTES {
+        return Err(rejected("ERR batch expanded payload exceeds limit"));
+    }
+    Ok(())
+}
+
 fn rejected(text: &str) -> FlowError {
     FlowError::rejected(text.to_owned())
 }
@@ -152,6 +177,12 @@ pub fn parse(name: &str, args: &Term) -> Result<ManyMutation, FlowError> {
     if items.len() > 100_000 {
         return Err(rejected("ERR flow batch item count exceeds maximum 100000"));
     }
+    let shared_bytes = shared_term_bytes(
+        entries
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_slice(), b"independent" | b"return" | b"items")),
+    );
+    check_expanded_limit(shared_bytes, items.len())?;
     let shared: Vec<(Vec<u8>, Term)> = entries
         .iter()
         .filter(|(key, _)| !matches!(key.as_slice(), b"independent" | b"return" | b"items"))
@@ -216,4 +247,112 @@ pub fn reply(
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::term::map;
+    use super::super::{children, create_many};
+    use super::{Term, parse};
+
+    #[test]
+    fn create_many_rejects_shared_field_amplification_before_cloning() {
+        let items: Vec<Term> = (0..1_000)
+            .map(|idx| Term::Bin(format!("f-{idx}").into_bytes()))
+            .collect();
+        let args = map(vec![
+            ("type", Term::text("jobs")),
+            ("state", Term::text("queued")),
+            ("payload", Term::Bin(vec![b'x'; 40 * 1024])),
+            ("items", Term::List(items)),
+        ]);
+        let err = create_many::parse(&args).err();
+        assert_eq!(
+            err.map(|e| e.to_string()).as_deref(),
+            Some("ERR batch expanded payload exceeds limit")
+        );
+
+        // Reasonable shared fields stay accepted.
+        let small = map(vec![
+            ("type", Term::text("jobs")),
+            ("state", Term::text("queued")),
+            ("payload", Term::Bin(vec![b'x'; 128])),
+            ("items", Term::List(vec![Term::text("f-1")])),
+        ]);
+        assert!(create_many::parse(&small).is_ok());
+    }
+
+    #[test]
+    fn many_mutation_rejects_shared_field_amplification_before_cloning() {
+        let items: Vec<Term> = (0..1_000)
+            .map(|idx| {
+                Term::List(vec![
+                    Term::Bin(format!("f-{idx}").into_bytes()),
+                    Term::text("tok"),
+                    Term::Int(1),
+                ])
+            })
+            .collect();
+        let args = map(vec![
+            ("result", Term::Bin(vec![b'r'; 40 * 1024])),
+            ("items", Term::List(items)),
+        ]);
+        let err = parse("FLOW.COMPLETE_MANY", &args).err();
+        assert_eq!(
+            err.map(|e| e.to_string()).as_deref(),
+            Some("ERR batch expanded payload exceeds limit")
+        );
+
+        let small = map(vec![
+            ("result", Term::Bin(vec![b'r'; 64])),
+            (
+                "items",
+                Term::List(vec![Term::List(vec![
+                    Term::text("f-1"),
+                    Term::text("tok"),
+                    Term::Int(1),
+                ])]),
+            ),
+        ]);
+        assert!(parse("FLOW.COMPLETE_MANY", &small).is_ok());
+    }
+
+    #[test]
+    fn spawn_children_rejects_shared_field_amplification_before_cloning() {
+        let kids: Vec<Term> = (0..1_000)
+            .map(|idx| map(vec![("id", Term::Bin(format!("c-{idx}").into_bytes()))]))
+            .collect();
+        let args = map(vec![
+            ("id", Term::text("parent")),
+            ("partition_key", Term::text("p1")),
+            ("group_id", Term::text("g1")),
+            ("fencing_token", Term::Int(1)),
+            ("type", Term::text("jobs")),
+            ("success", Term::text("done")),
+            ("failure", Term::text("failed")),
+            ("payload", Term::Bin(vec![b'p'; 40 * 1024])),
+            ("children", Term::List(kids)),
+        ]);
+        let err = children::parse(&args).err();
+        assert_eq!(
+            err.map(|e| e.to_string()).as_deref(),
+            Some("ERR batch expanded payload exceeds limit")
+        );
+
+        let small = map(vec![
+            ("id", Term::text("parent")),
+            ("partition_key", Term::text("p1")),
+            ("group_id", Term::text("g1")),
+            ("fencing_token", Term::Int(1)),
+            ("type", Term::text("jobs")),
+            ("success", Term::text("done")),
+            ("failure", Term::text("failed")),
+            ("payload", Term::Bin(vec![b'p'; 64])),
+            (
+                "children",
+                Term::List(vec![map(vec![("id", Term::text("c-1"))])]),
+            ),
+        ]);
+        assert!(children::parse(&small).is_ok());
+    }
 }

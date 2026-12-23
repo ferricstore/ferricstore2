@@ -26,7 +26,6 @@ pub(in super::super) const MAX_READ_BUF_BYTES: usize = 64 * 1024;
 const IDLE_TAIL_FILL_GROW: usize = IDLE_READ_BUF_BYTES / 2;
 const ACTIVE_TAIL_FILL_GROW: usize = ACTIVE_READ_BUF_BYTES / 2;
 const MAX_KEPT_SCRATCH_BYTES: usize = 256 * 1024;
-const SCRATCH_READ_CHUNK: usize = 16 * 1024;
 
 /// Where a read frame's body bytes live until the next read.
 #[derive(Clone, Copy)]
@@ -70,8 +69,9 @@ pub(super) fn poll_first_read<R: AsyncRead + Unpin>(
 /// Reusable read buffer + idle timer state.
 pub(in super::super) struct FrameBuf {
     pub(super) buf: Vec<u8>,
-    pub(super) pos: usize,
-    pub(super) end: usize,
+    pos: u32,
+    end: u32,
+    scratch_filled: usize,
     pub(super) scratch: Vec<u8>,
     pub(super) idle: Box<idle::IdleState>,
 }
@@ -82,13 +82,30 @@ impl FrameBuf {
             buf: Vec::new(),
             pos: 0,
             end: 0,
+            scratch_filled: 0,
             scratch: Vec::new(),
             idle: Box::new(idle::IdleState::new(auth_watch)),
         }
     }
 
+    fn pos(&self) -> usize {
+        usize::try_from(self.pos).unwrap_or(0)
+    }
+
+    fn end(&self) -> usize {
+        usize::try_from(self.end).unwrap_or(0)
+    }
+
+    fn set_pos(&mut self, value: usize) {
+        self.pos = u32::try_from(value).unwrap_or(u32::MAX);
+    }
+
+    fn set_end(&mut self, value: usize) {
+        self.end = u32::try_from(value).unwrap_or(u32::MAX);
+    }
+
     pub(in super::super) fn available(&self) -> usize {
-        self.end.saturating_sub(self.pos)
+        self.end().saturating_sub(self.pos())
     }
 
     /// The bytes the reader's buffers hold.
@@ -106,7 +123,7 @@ impl FrameBuf {
     }
 
     pub(in super::super) fn peek_complete_buffered(&self) -> Option<Result<(Header, usize), ()>> {
-        self.peek_complete_at(self.pos)
+        self.peek_complete_at(self.pos())
     }
 
     /// Peeks the complete frame immediately following an unreleased `body`
@@ -118,13 +135,13 @@ impl FrameBuf {
     ) -> Option<Result<(Header, usize), ()>> {
         let offset = match *body {
             BodyRef::Buffered { end, .. } => end,
-            BodyRef::Scratch { .. } => self.pos,
+            BodyRef::Scratch { .. } => self.pos(),
         };
         self.peek_complete_at(offset)
     }
 
     fn peek_complete_at(&self, offset: usize) -> Option<Result<(Header, usize), ()>> {
-        let avail = self.end.saturating_sub(offset);
+        let avail = self.end().saturating_sub(offset);
         if avail < HEADER_LEN {
             return None;
         }
@@ -143,16 +160,17 @@ impl FrameBuf {
     }
 
     pub(in super::super) fn take_complete_buffered(&mut self, length: usize) -> BodyRef {
-        let start = self.pos.saturating_add(HEADER_LEN);
+        let start = self.pos().saturating_add(HEADER_LEN);
         let end = start.saturating_add(length);
-        self.pos = start;
+        self.set_pos(start);
         BodyRef::Buffered { start, end }
     }
 
     pub(in super::super) fn take_header_buffered(&mut self) -> Option<Header> {
-        let header_end = self.pos.saturating_add(HEADER_LEN);
-        let bytes: [u8; HEADER_LEN] = self.buf.get(self.pos..header_end)?.try_into().ok()?;
-        self.pos = header_end;
+        let pos = self.pos();
+        let header_end = pos.saturating_add(HEADER_LEN);
+        let bytes: [u8; HEADER_LEN] = self.buf.get(pos..header_end)?.try_into().ok()?;
+        self.set_pos(header_end);
         if self.pos == self.end {
             self.pos = 0;
             self.end = 0;
@@ -170,7 +188,7 @@ impl FrameBuf {
     pub(in super::super) fn release_body(&mut self, body: BodyRef) {
         match body {
             BodyRef::Buffered { end, .. } => {
-                self.pos = end;
+                self.set_pos(end);
                 if self.pos == self.end {
                     self.pos = 0;
                     self.end = 0;
@@ -178,6 +196,7 @@ impl FrameBuf {
             }
             BodyRef::Scratch { .. } => {
                 self.scratch.clear();
+                self.scratch_filled = 0;
                 if self.scratch.capacity() > MAX_KEPT_SCRATCH_BYTES {
                     self.scratch.shrink_to(0);
                 }
@@ -186,7 +205,7 @@ impl FrameBuf {
     }
 
     pub(in super::super) fn take_buffered_body(&self, length: usize) -> BodyRef {
-        let start = self.pos;
+        let start = self.pos();
         BodyRef::Buffered {
             start,
             end: start.saturating_add(length),
@@ -195,7 +214,7 @@ impl FrameBuf {
 
     pub(in super::super) fn record_read(&mut self, got: usize) {
         if got > 0 {
-            self.end = self.end.saturating_add(got);
+            self.set_end(self.end().saturating_add(got));
             self.maybe_grow_after_fill(got);
             self.idle.note_activity();
         }
@@ -205,22 +224,25 @@ impl FrameBuf {
         if needed > self.buf.len() {
             self.grow_buf_to(needed);
         }
-        if self.buf.len().saturating_sub(self.pos) < needed {
+        if self.buf.len().saturating_sub(self.pos()) < needed {
             self.compact();
         }
     }
 
     pub(in super::super) fn prime_scratch(&mut self, length: usize) {
         self.scratch.clear();
+        self.scratch_filled = 0;
         let avail = self.available();
         let take_buf = avail.min(length);
         if take_buf > 0 {
-            let slice_end = self.pos.saturating_add(take_buf);
-            if let Some(buffered) = self.buf.get(self.pos..slice_end) {
+            let pos = self.pos();
+            let slice_end = pos.saturating_add(take_buf);
+            if let Some(buffered) = self.buf.get(pos..slice_end) {
                 self.scratch.reserve(length.min(BODY_CHUNK).max(take_buf));
                 self.scratch.extend_from_slice(buffered);
+                self.scratch_filled = buffered.len();
             }
-            self.pos = slice_end;
+            self.set_pos(slice_end);
             if self.pos == self.end {
                 self.pos = 0;
                 self.end = 0;
@@ -258,7 +280,8 @@ impl FrameBuf {
         needed: usize,
     ) -> FillNow {
         while self.available() < needed {
-            let Some(tail) = self.buf.get_mut(self.end..) else {
+            let end = self.end();
+            let Some(tail) = self.buf.get_mut(end..) else {
                 return FillNow::Eof;
             };
             let mut read_buf = ReadBuf::new(tail);
@@ -278,24 +301,34 @@ impl FrameBuf {
         &mut self,
         reader: &mut R,
         cx: &mut Context<'_>,
-        rem: usize,
-        chunk: &mut [u8; SCRATCH_READ_CHUNK],
+        length: usize,
     ) -> FillNow {
-        let want = rem.min(chunk.len());
-        let Some(dst) = chunk.get_mut(..want) else {
+        if self.scratch.len() == self.scratch_filled {
+            let rem = length.saturating_sub(self.scratch_filled);
+            let target = self.scratch_filled.saturating_add(rem.min(BODY_CHUNK));
+            self.scratch.resize(target, 0);
+        }
+        let read_end = self.scratch.len().min(length);
+        let Some(dst) = self.scratch.get_mut(self.scratch_filled..read_end) else {
             return FillNow::Eof;
         };
         let mut read_buf = ReadBuf::new(dst);
-        match Pin::new(reader).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) if read_buf.filled().is_empty() => FillNow::Eof,
+        let polled = Pin::new(reader).poll_read(cx, &mut read_buf);
+        let got = read_buf.filled().len();
+        match polled {
+            Poll::Ready(Ok(())) if got == 0 => {
+                self.scratch.truncate(self.scratch_filled);
+                FillNow::Eof
+            }
             Poll::Ready(Ok(())) => {
-                let filled = read_buf.filled();
-                self.scratch.reserve(rem.min(BODY_CHUNK).max(filled.len()));
-                self.scratch.extend_from_slice(filled);
+                self.scratch_filled = self.scratch_filled.saturating_add(got);
                 self.idle.note_activity();
                 FillNow::Done
             }
-            Poll::Ready(Err(_)) => FillNow::Eof,
+            Poll::Ready(Err(_)) => {
+                self.scratch.truncate(self.scratch_filled);
+                FillNow::Eof
+            }
             Poll::Pending => FillNow::Pending,
         }
     }
@@ -306,14 +339,13 @@ impl FrameBuf {
         cx: &mut Context<'_>,
         length: usize,
     ) -> FillNow {
-        let mut chunk = [0_u8; SCRATCH_READ_CHUNK];
-        while self.scratch.len() < length {
-            let rem = length.saturating_sub(self.scratch.len());
-            match self.poll_scratch_step(reader, cx, rem, &mut chunk) {
+        while self.scratch_filled < length {
+            match self.poll_scratch_step(reader, cx, length) {
                 FillNow::Done => {}
                 other => return other,
             }
         }
+        self.scratch.truncate(length);
         FillNow::Done
     }
 
@@ -333,7 +365,7 @@ impl FrameBuf {
         } else {
             ACTIVE_TAIL_FILL_GROW
         };
-        if self.end == self.buf.len()
+        if self.end() == self.buf.len()
             && (self.pos == 0 || got >= min_fill)
             && self.buf.len() < MAX_READ_BUF_BYTES
         {
@@ -352,9 +384,11 @@ impl FrameBuf {
         }
         let avail = self.available();
         if avail > 0 {
-            self.buf.copy_within(self.pos..self.end, 0);
+            let pos = self.pos();
+            let end = self.end();
+            self.buf.copy_within(pos..end, 0);
         }
         self.pos = 0;
-        self.end = avail;
+        self.set_end(avail);
     }
 }
