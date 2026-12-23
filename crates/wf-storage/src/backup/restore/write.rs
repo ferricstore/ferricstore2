@@ -10,12 +10,19 @@ use crate::log::{GroupLogLimits, stream_whole_blocks};
 
 use super::super::directory::{SEGMENT, numbered};
 use super::super::{
-    BackupError, PIECE_BYTES, at, create_directories, create_directory_with, damaged, private,
-    read_pieces_into, sync_directory,
+    BackupError, at, create_directories, create_directory_with, damaged, private, read_pieces_into,
+    sync_directory,
 };
 use super::{Backup, Moment, RESTORING};
 
 const MIN_SEGMENT_IO_BUFFER_BYTES: usize = 64 * 1024;
+const RESTORE_IO_BUF_BYTES: usize = 256 * 1024;
+
+fn segment_io_capacity(length: u64) -> usize {
+    usize::try_from(length)
+        .unwrap_or(RESTORE_IO_BUF_BYTES)
+        .clamp(MIN_SEGMENT_IO_BUFFER_BYTES, RESTORE_IO_BUF_BYTES)
+}
 
 impl Backup {
     pub(super) fn restore_with(
@@ -113,9 +120,7 @@ fn restore_segment(
     durable: bool,
     buffer: &mut Vec<u8>,
 ) -> Result<(), BackupError> {
-    let io_capacity = usize::try_from(length)
-        .map_or(PIECE_BYTES, |len| len.min(PIECE_BYTES))
-        .max(MIN_SEGMENT_IO_BUFFER_BYTES);
+    let io_capacity = segment_io_capacity(length);
     let mut reader = BufReader::with_capacity(io_capacity, File::open(source).map_err(at(source))?);
     let mut out = BufWriter::with_capacity(
         io_capacity,
@@ -222,4 +227,19 @@ pub fn clear(target: &Path) -> Result<(), BackupError> {
     }
     let _removed = fs::remove_dir(target);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_SEGMENT_IO_BUFFER_BYTES, RESTORE_IO_BUF_BYTES, segment_io_capacity};
+
+    #[test]
+    fn segment_io_capacity_clamps_to_bounded_range() {
+        assert_eq!(segment_io_capacity(0), MIN_SEGMENT_IO_BUFFER_BYTES);
+        assert_eq!(segment_io_capacity(1024), MIN_SEGMENT_IO_BUFFER_BYTES);
+        assert_eq!(segment_io_capacity(128 * 1024), 128 * 1024);
+        assert_eq!(segment_io_capacity(256 * 1024), RESTORE_IO_BUF_BYTES);
+        assert_eq!(segment_io_capacity(8 * 1024 * 1024), RESTORE_IO_BUF_BYTES);
+        assert_eq!(segment_io_capacity(u64::MAX), RESTORE_IO_BUF_BYTES);
+    }
 }

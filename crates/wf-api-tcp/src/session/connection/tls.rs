@@ -277,10 +277,13 @@ impl<S: DuplexStream> DuplexConn<S> {
                 return Poll::Ready(Step::Exit);
             }
             let drain_eof = matches!(self.stage, ReadStage::Eof);
-            match self
-                .out
-                .poll_drive(&mut self.stream, &self.budget, drain_eof, cx)
-            {
+            match self.out.poll_drive(
+                &mut self.stream,
+                &self.budget,
+                &mut self.orders,
+                drain_eof,
+                cx,
+            ) {
                 Poll::Ready(OutResult::Broken) => {
                     self.budget.close();
                     return Poll::Ready(Step::Exit);
@@ -306,7 +309,7 @@ impl<S: DuplexStream> DuplexConn<S> {
         }
         match self
             .out
-            .poll_drive(&mut self.stream, &self.budget, false, cx)
+            .poll_drive(&mut self.stream, &self.budget, &mut self.orders, false, cx)
         {
             Poll::Ready(OutResult::Broken) => {
                 self.budget.close();

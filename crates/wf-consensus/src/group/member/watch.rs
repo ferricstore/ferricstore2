@@ -47,17 +47,54 @@ fn ended(mut metrics: WatchReceiverOf<Config, RaftMetrics<Config>>) -> Option<Fa
     }
 }
 
-/// Clears `leader_term` to `0` when it holds a term at or before `up_to_term`
-/// (or unconditionally on shutdown / channel close), so a lagging watcher wake
-/// from an older term never clobbers a newly promoted higher term.
-fn clear_if_stale(leader_term: &AtomicU64, up_to_term: u64, force: bool) {
-    let _cleared = leader_term.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-        (current != 0 && (force || current <= up_to_term)).then_some(0)
-    });
+/// Whether member `id` is a voter in the membership `seen` reports.
+fn is_voter(seen: &RaftServerMetrics<Config>, id: u64) -> bool {
+    seen.membership_config
+        .membership()
+        .voter_ids()
+        .any(|voter| voter == id)
 }
 
-/// Demotes the machine on every server-state change while this member does not
-/// lead, or leads without voting (the machine's demote does nothing while it
+/// Highest leader term proven stale by a non-serving `seen` snapshot for
+/// member `id`, paired with whether demotion must be forced unconditionally.
+///
+/// Under `leader_id_adv`, `(term, id)` outranks `(term, other)` for any
+/// `other < id`, and a `Candidate` in `term` can still win `term`. Only a
+/// higher `node_id` vote in `term`, losing voting rights while still recorded
+/// as `current_leader`, or `ServerState::Shutdown` proves `id` cannot serve
+/// as a voting leader in `term`; otherwise only terms strictly below `term`
+/// are proven stale.
+fn demote_ceiling(seen: &RaftServerMetrics<Config>, id: u64) -> (u64, bool) {
+    if seen.state == ServerState::Shutdown {
+        return (u64::MAX, true);
+    }
+    let term = seen.vote.leader_id.term;
+    let lost_in_term = (seen.current_leader == Some(id) && !is_voter(seen, id))
+        || seen.vote.leader_id.node_id > id;
+    let up_to_term = if lost_in_term {
+        term
+    } else {
+        term.saturating_sub(1)
+    };
+    (up_to_term, false)
+}
+
+/// Clears `leader_term` to `0` when it holds a term at or before `up_to_term`
+/// (or unconditionally when `force` is set), returning whether the machine
+/// should be demoted. A lagging watcher wake from an older term or a
+/// pre-election state in the same term never clobbers or demotes a newly
+/// promoted leader.
+fn clear_if_stale(leader_term: &AtomicU64, up_to_term: u64, force: bool) -> bool {
+    leader_term
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current != 0 && (force || current <= up_to_term)).then_some(0)
+        })
+        .is_ok()
+        || force
+}
+
+/// Demotes the machine on every server-state change that proves this member
+/// no longer leads as a voter (the machine's demote does nothing while it
 /// follows). Subscribes to `server_metrics` rather than full `metrics` so high
 /// commit/apply rates on a healthy leader do not wake this task. A leader
 /// demoted to a replica stops taking writes at once but leads on until what it
@@ -71,9 +108,7 @@ pub(super) async fn watch(
 ) {
     let mut logged = None;
     loop {
-        // Whatever was seen before: a leadership too brief for this task to
-        // see may still have promoted the machine.
-        let (serves, seen_term, shutdown) = {
+        let demote = {
             let seen = metrics.borrow_watched();
             let term = seen.vote.leader_id.term;
             let leadership = (seen.current_leader, term);
@@ -81,22 +116,18 @@ pub(super) async fn watch(
                 logged = Some(leadership);
                 log_leadership(id, leadership);
             }
-            let is_voter = seen
-                .membership_config
-                .membership()
-                .voter_ids()
-                .any(|voter| voter == id);
-            let shutdown = seen.state == ServerState::Shutdown;
-            let serves = !shutdown && seen.current_leader == Some(id) && is_voter;
-            (serves, term, shutdown)
+            let serves = seen.state != ServerState::Shutdown
+                && seen.current_leader == Some(id)
+                && is_voter(&seen, id);
+            (!serves).then(|| demote_ceiling(&seen, id))
         };
-        if !serves {
-            clear_if_stale(&leader_term, seen_term, shutdown);
+        if let Some((up_to_term, force)) = demote
+            && clear_if_stale(&leader_term, up_to_term, force)
+        {
             machine.demote();
         }
         if metrics.changed().await.is_err() {
-            if serves {
-                clear_if_stale(&leader_term, seen_term, true);
+            if clear_if_stale(&leader_term, u64::MAX, true) {
                 machine.demote();
             }
             return;
@@ -123,6 +154,7 @@ mod tests {
     use openraft::impls::Vote;
     use openraft::metrics::RaftServerMetrics;
     use openraft::type_config::TypeConfigExt;
+    use openraft::type_config::alias::{VoteOf, WatchSenderOf};
     use openraft::type_config::async_runtime::watch::WatchSender;
     use openraft::{Membership, ServerState, StoredMembership};
     use tokio::sync::Notify;
@@ -130,8 +162,10 @@ mod tests {
         Applied, Captured, CommittedProposal, ReplicatedMachine, SnapshotSource,
     };
 
-    use super::{clear_if_stale, watch};
+    use super::{clear_if_stale, demote_ceiling, watch};
     use crate::group::Config;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     #[derive(Default)]
     struct CountingDemote {
@@ -158,38 +192,67 @@ mod tests {
         }
     }
 
-    fn leader_metrics(id: u64) -> Result<RaftServerMetrics<Config>, Box<dyn std::error::Error>> {
-        let voters = BTreeSet::from([id]);
+    fn server_metrics(
+        id: u64,
+        vote: VoteOf<Config>,
+        state: ServerState,
+        current_leader: Option<u64>,
+        voters: &[u64],
+    ) -> TestResult<RaftServerMetrics<Config>> {
+        let voter_set: BTreeSet<u64> = voters.iter().copied().collect();
+        let mut nodes = voter_set.clone();
+        nodes.insert(id);
         let membership = Arc::new(StoredMembership::new(
             None,
-            Membership::new(vec![voters.clone()], voters)?,
+            Membership::new(vec![voter_set], nodes)?,
         ));
         Ok(RaftServerMetrics {
             id,
-            vote: Vote::new_committed(3, id),
-            state: ServerState::Leader,
-            current_leader: Some(id),
+            vote,
+            state,
+            current_leader,
             last_leader_contact: None,
             membership_config: Arc::clone(&membership),
             committed_membership_config: membership,
         })
     }
 
+    fn leader_metrics(id: u64) -> TestResult<RaftServerMetrics<Config>> {
+        server_metrics(
+            id,
+            Vote::new_committed(3, id),
+            ServerState::Leader,
+            Some(id),
+            &[id],
+        )
+    }
+
+    type WatchHarness = (
+        Arc<CountingDemote>,
+        Arc<AtomicU64>,
+        WatchSenderOf<Config, RaftServerMetrics<Config>>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    fn spawn_watch(id: u64, term: u64, initial: RaftServerMetrics<Config>) -> WatchHarness {
+        let machine = Arc::new(CountingDemote::default());
+        let leader_term = Arc::new(AtomicU64::new(term));
+        let (tx, rx) = Config::watch_channel(initial);
+        let task = tokio::spawn(watch(
+            rx,
+            id,
+            Arc::clone(&machine) as _,
+            Arc::clone(&leader_term),
+        ));
+        (machine, leader_term, tx, task)
+    }
+
     #[test]
-    fn fatal_storage_error_or_closed_metrics_demotes_a_leader()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn fatal_storage_error_or_closed_metrics_demotes_a_leader() -> TestResult {
         let runtime = tokio::runtime::Runtime::new()?;
         runtime.block_on(async {
-            let machine = Arc::new(CountingDemote::default());
-            let leader_term = Arc::new(AtomicU64::new(3));
             let mut metrics = leader_metrics(1)?;
-            let (tx, rx) = Config::watch_channel(metrics.clone());
-            let task = tokio::spawn(watch(
-                rx,
-                1,
-                Arc::clone(&machine) as _,
-                Arc::clone(&leader_term),
-            ));
+            let (machine, leader_term, tx, task) = spawn_watch(1, 3, metrics.clone());
             let notified = machine.demoted.notified();
             metrics.state = ServerState::Shutdown;
             tx.send(metrics)?;
@@ -206,18 +269,10 @@ mod tests {
     }
 
     #[test]
-    fn dropping_metrics_channel_while_leading_demotes() -> Result<(), Box<dyn std::error::Error>> {
+    fn dropping_metrics_channel_while_leading_demotes() -> TestResult {
         let runtime = tokio::runtime::Runtime::new()?;
         runtime.block_on(async {
-            let machine = Arc::new(CountingDemote::default());
-            let leader_term = Arc::new(AtomicU64::new(3));
-            let (tx, rx) = Config::watch_channel(leader_metrics(1)?);
-            let task = tokio::spawn(watch(
-                rx,
-                1,
-                Arc::clone(&machine) as _,
-                Arc::clone(&leader_term),
-            ));
+            let (machine, leader_term, tx, task) = spawn_watch(1, 3, leader_metrics(1)?);
             drop(tx);
             task.await?;
             assert!(
@@ -232,12 +287,105 @@ mod tests {
     #[test]
     fn clear_if_stale_preserves_newer_term_unless_forced() {
         let term = AtomicU64::new(5);
-        clear_if_stale(&term, 4, false);
+        assert!(!clear_if_stale(&term, 4, false));
         assert_eq!(term.load(Ordering::Acquire), 5);
-        clear_if_stale(&term, 5, false);
+        assert!(clear_if_stale(&term, 5, false));
         assert_eq!(term.load(Ordering::Acquire), 0);
+        assert!(!clear_if_stale(&term, 5, false));
         term.store(6, Ordering::Release);
-        clear_if_stale(&term, 2, true);
+        assert!(clear_if_stale(&term, 2, true));
         assert_eq!(term.load(Ordering::Acquire), 0);
+        assert!(clear_if_stale(&term, u64::MAX, true));
+    }
+
+    async fn settle() {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    }
+
+    fn committed2(
+        term: u64,
+        leader: u64,
+        state: ServerState,
+        voters: &[u64],
+    ) -> TestResult<RaftServerMetrics<Config>> {
+        server_metrics(
+            2,
+            Vote::new_committed(term, leader),
+            state,
+            Some(leader),
+            voters,
+        )
+    }
+
+    fn check_demote(
+        seen: &RaftServerMetrics<Config>,
+        initial: u64,
+        ceiling: (u64, bool),
+        after: u64,
+    ) {
+        let (up_to_term, force) = demote_ceiling(seen, 2);
+        assert_eq!((up_to_term, force), ceiling);
+        let term = AtomicU64::new(initial);
+        assert_eq!(clear_if_stale(&term, up_to_term, force), after == 0);
+        assert_eq!(term.load(Ordering::Acquire), after);
+    }
+
+    #[test]
+    fn demote_ceiling_same_term_and_shutdown_cases() -> TestResult {
+        let all = &[1, 2, 3];
+        // Candidate in term 5: ceiling is 4, preserves leader_term = 5.
+        let s = server_metrics(2, Vote::new(5, 2), ServerState::Candidate, None, all)?;
+        check_demote(&s, 5, (4, false), 5);
+        // Follower of lower node_id in term 5: ceiling is 4, preserves leader_term = 5.
+        let s = committed2(5, 1, ServerState::Follower, all)?;
+        check_demote(&s, 5, (4, false), 5);
+        // Older-term wake (term 4) against promoted term 5 does not demote.
+        let s = committed2(4, 3, ServerState::Follower, all)?;
+        check_demote(&s, 5, (4, false), 5);
+        // Higher node_id vote in term 5 clears leader_term 5 -> 0 and demotes.
+        let s = server_metrics(2, Vote::new(5, 3), ServerState::Follower, None, all)?;
+        check_demote(&s, 5, (5, false), 0);
+        // Non-voter leader in term 5 clears leader_term 5 -> 0 and demotes.
+        let s = committed2(5, 2, ServerState::Leader, &[1, 3])?;
+        check_demote(&s, 5, (5, false), 0);
+        // Shutdown always forces demotion regardless of promoted term.
+        let s = committed2(3, 2, ServerState::Shutdown, all)?;
+        check_demote(&s, 9, (u64::MAX, true), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn watch_preserves_promoted_leader_across_stale_and_same_term_wakes() -> TestResult {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let all = &[1, 2, 3];
+            let initial = server_metrics(2, Vote::new(5, 2), ServerState::Candidate, None, all)?;
+            let (machine, leader_term, tx, task) = spawn_watch(2, 5, initial);
+            settle().await;
+            assert_eq!(leader_term.load(Ordering::Acquire), 5);
+            assert_eq!(machine.count.load(Ordering::SeqCst), 0);
+
+            // Follower of lower node_id in same term and older-term wake must not demote.
+            tx.send(committed2(5, 1, ServerState::Follower, all)?)?;
+            settle().await;
+            tx.send(committed2(4, 3, ServerState::Follower, all)?)?;
+            settle().await;
+            assert_eq!(leader_term.load(Ordering::Acquire), 5);
+            assert_eq!(machine.count.load(Ordering::SeqCst), 0);
+
+            // Higher node_id vote in term 5 clears leader_term and demotes once.
+            let notified = machine.demoted.notified();
+            let higher = server_metrics(2, Vote::new(5, 3), ServerState::Follower, None, all)?;
+            tx.send(higher)?;
+            tokio::time::timeout(Duration::from_secs(2), notified).await?;
+            assert_eq!(leader_term.load(Ordering::Acquire), 0);
+            assert_eq!(machine.count.load(Ordering::SeqCst), 1);
+            drop(tx);
+            task.await?;
+            Ok(())
+        })
     }
 }

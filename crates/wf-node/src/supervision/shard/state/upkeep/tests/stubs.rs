@@ -13,7 +13,7 @@ use wf_application::commands::queue::Partition;
 use wf_storage::cold::Location;
 
 use super::super::super::super::command::Logged;
-use super::super::super::cold::{Answer, settle::Ack};
+use super::super::super::cold::{Answer, settle};
 use super::super::super::{Map, ShardState, flow_key};
 use super::super::shrink_map;
 use super::{RETENTION_MS, SETTLE, TestResult, burst, expire, shard};
@@ -295,8 +295,8 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
     let overflow = u64::from(u32::MAX) + 1;
     let part = Partition::Named(b"ov".to_vec());
     super::finish(&mut shard, &part, "hot-1")?;
-    let acks: Vec<Ack> = (0..4_u64)
-        .map(|seq| Ack {
+    let acks: Vec<settle::Ack> = (0..4_u64)
+        .map(|seq| settle::Ack {
             key: flow_key(part.clone(), b"hot-1".to_vec()),
             version: 3,
             location: Location {
@@ -324,7 +324,8 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
         }
         shard.cold.demote.clear();
         shard.cold.in_flight = shard.cold.in_flight.saturating_add(1);
-        assert!(shard.cold.acks.0.send(Answer::Cold(acks)).is_ok());
+        let held = settle::HeldAnswer::new(Arc::clone(&shard.cold.store), Answer::Cold(acks));
+        assert!(shard.cold.acks.0.send(held).is_ok());
         shard.cool();
     });
     assert_eq!(warns.load(Ordering::Relaxed), 3);

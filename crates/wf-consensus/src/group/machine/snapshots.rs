@@ -70,10 +70,17 @@ impl Bridge {
         if adopt.is_some_and(|announced| *announced != meta) {
             return Err(failed(&"a snapshot whose head names another position"));
         }
+        let handed_before = self.handed.total();
         let machine = Arc::clone(&self.machine);
         machine_call(|done| hand_over(machine, (source, blocks), done)).await?;
         *self.position.lock().unwrap_or_else(PoisonError::into_inner) =
             (meta.last_log_id, meta.last_membership.clone());
+        // Replacing the machine wipes any uncommitted local rounds handed
+        // before `install` began; reconcile `own_applied` unless another round
+        // was handed concurrently during installation.
+        if self.handed.total() == handed_before {
+            self.own_applied.store(handed_before, Ordering::Release);
+        }
         let stored = Stored::new(Arc::clone(&self.store), id, length);
         self.current.keep((meta, stored), adopt.is_some()).await?;
         Ok(())

@@ -72,9 +72,10 @@ fn limiter_enforces_attempts_per_peer_and_user_and_prunes_on_success() -> TestRe
 
     let state = first
         .attempts
-        .lock()
+        .read()
         .unwrap_or_else(PoisonError::into_inner);
     assert_eq!(state.entries, 0);
+    assert_eq!(first.active_entries(), 0);
     assert!(state.by_peer.is_empty(), "empty peer maps must be pruned");
     Ok(())
 }
@@ -109,7 +110,7 @@ fn a_refusal_names_the_wait_and_the_window_ends() -> TestResult {
 fn kept(limiter: &Limiter) -> usize {
     limiter
         .attempts
-        .lock()
+        .read()
         .unwrap_or_else(PoisonError::into_inner)
         .entries
 }

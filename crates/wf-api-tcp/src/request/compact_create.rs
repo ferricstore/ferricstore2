@@ -128,6 +128,13 @@ fn make_generic(
     }
 }
 
+fn valid_partition_span(body: &[u8], span: Option<ByteSpan>) -> bool {
+    span.is_none_or(|span| {
+        let bytes = span.slice(body);
+        !bytes.is_empty() && bytes.len() <= MAX_PARTITION_KEY_BYTES
+    })
+}
+
 /// Decodes a compact `FLOW.CREATE_MANY` body directly into its target command
 /// representation.
 pub(crate) fn compact_create_many_direct(
@@ -162,21 +169,24 @@ pub(crate) fn compact_create_many_direct(
         _ => return Err(invalid()),
     };
     let count = reader.count(MIN_ITEM_BYTES).ok_or_else(invalid)?;
+    let flow_type_bytes = flow_type.slice(body);
+    let state_bytes = state.slice(body);
     let fast_header_ok = independent
         && !client_clock
         && count > 0
         && count <= MAX_FAST_ITEMS
-        && flow_type.slice(body).len() <= MAX_TYPE_BYTES
-        && state.slice(body).len() <= MAX_STATE_BYTES
-        && partition.is_none_or(|span| span.slice(body).len() <= MAX_PARTITION_KEY_BYTES);
+        && !flow_type_bytes.is_empty()
+        && flow_type_bytes.len() <= MAX_TYPE_BYTES
+        && !state_bytes.is_empty()
+        && state_bytes.len() <= MAX_STATE_BYTES
+        && valid_partition_span(body, partition);
     if fast_header_ok {
         let items =
             read_packed_create_items(&mut reader, count, item_partitions).ok_or_else(invalid)?;
         let item_partitions_ok = !item_partitions
-            || items.iter().all(|item| {
-                item.partition
-                    .is_none_or(|span| span.slice(body).len() <= MAX_PARTITION_KEY_BYTES)
-            });
+            || items
+                .iter()
+                .all(|item| valid_partition_span(body, item.partition));
         if item_partitions_ok {
             let run_at = u64::try_from(run_at_ms)
                 .map_err(|_| RequestError::new("ERR flow run_at_ms must not be negative"))?;

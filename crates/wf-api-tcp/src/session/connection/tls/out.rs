@@ -15,7 +15,7 @@ use super::super::writer::{
     Lanes, advance_cursor, poll_vectored_once, push_ordered, release_written,
     shrink_idle_writer_vecs,
 };
-use super::super::{Outgoing, ReplyFrame, outbox};
+use super::super::{Orders, Outgoing, ReplyFrame, outbox};
 use super::DuplexStream;
 
 /// The batch a writer is not said to have grown: replies or permits past
@@ -158,15 +158,33 @@ impl TlsOut {
         self.in_coalesce = true;
     }
 
-    fn drain_available(&mut self, first: Outgoing) -> bool {
-        push_ordered(&mut self.lanes, first, &mut self.frames, &mut self.written);
+    fn drain_available(&mut self, orders: &mut Orders, first: Outgoing) -> bool {
+        push_ordered(
+            &mut self.lanes,
+            orders,
+            first,
+            &mut self.frames,
+            &mut self.written,
+        );
         while let Ok(more) = self.replies.try_recv() {
-            push_ordered(&mut self.lanes, more, &mut self.frames, &mut self.written);
+            push_ordered(
+                &mut self.lanes,
+                orders,
+                more,
+                &mut self.frames,
+                &mut self.written,
+            );
         }
         !self.frames.is_empty()
     }
 
-    fn drain_replies(&mut self, cx: &mut Context<'_>, drain_eof: bool, vectored: bool) -> Drain {
+    fn drain_replies(
+        &mut self,
+        orders: &mut Orders,
+        cx: &mut Context<'_>,
+        drain_eof: bool,
+        vectored: bool,
+    ) -> Drain {
         if let Some(grace) = self.told.told() {
             let frame = stop::goaway(grace);
             if !frame.is_empty() {
@@ -176,7 +194,7 @@ impl TlsOut {
         while self.frames.is_empty() {
             match self.replies.poll_recv(cx) {
                 Poll::Ready(Some(first)) => {
-                    let _ready = self.drain_available(first);
+                    let _ready = self.drain_available(orders, first);
                 }
                 Poll::Ready(None) if drain_eof => return Drain::Closed,
                 Poll::Ready(None) | Poll::Pending => return Drain::Idle,
@@ -275,6 +293,7 @@ impl TlsOut {
     fn ensure_pending<S: DuplexStream>(
         &mut self,
         stream: &S,
+        orders: &mut Orders,
         drain_eof: bool,
         cx: &mut Context<'_>,
     ) -> Option<Poll<OutResult>> {
@@ -282,7 +301,7 @@ impl TlsOut {
             return None;
         }
         let vectored = stream.prefers_vectored();
-        match self.drain_replies(cx, drain_eof, vectored) {
+        match self.drain_replies(orders, cx, drain_eof, vectored) {
             Drain::Ready => None,
             Drain::Closed => Some(Poll::Ready(OutResult::Finished)),
             Drain::Idle if stream.wants_write() => {
@@ -297,11 +316,12 @@ impl TlsOut {
         &mut self,
         stream: &mut S,
         budget: &ConnBudget,
+        orders: &mut Orders,
         drain_eof: bool,
         cx: &mut Context<'_>,
     ) -> Poll<OutResult> {
         loop {
-            if let Some(done) = self.ensure_pending(stream, drain_eof, cx) {
+            if let Some(done) = self.ensure_pending(stream, orders, drain_eof, cx) {
                 self.release_quiet(budget);
                 return done;
             }

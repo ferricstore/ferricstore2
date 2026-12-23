@@ -40,7 +40,7 @@ mod parts;
 pub(super) mod settle;
 
 pub(super) use parts::{ExportStub, Exporting};
-use settle::Ack;
+use settle::{Ack, HeldAnswer};
 
 /// Where a Flow is.
 pub(super) enum Slot {
@@ -132,7 +132,7 @@ pub(super) struct Cold {
     pub(super) reader: RefCell<ColdReader>,
     pub(super) cache: RefCell<cache::ColdCache>,
     pub(super) queue: Arc<ColdQueue>,
-    pub(super) acks: (Sender<Answer>, Receiver<Answer>),
+    pub(super) acks: (Sender<HeldAnswer>, Receiver<HeldAnswer>),
     /// Batches sent and not answered yet.
     pub(super) in_flight: usize,
     /// Kept versions a running Flow keeps in memory before they go to disk.

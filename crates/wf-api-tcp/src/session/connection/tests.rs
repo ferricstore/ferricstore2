@@ -195,7 +195,14 @@ impl LaneHarness {
             frame: ReplyFrame::from_vec(tag.to_vec()),
             held,
         };
-        push_ordered(&mut self.lanes, out, &mut self.frames, &mut self.written);
+        let mut orders = Orders::default();
+        push_ordered(
+            &mut self.lanes,
+            &mut orders,
+            out,
+            &mut self.frames,
+            &mut self.written,
+        );
         Ok(())
     }
 

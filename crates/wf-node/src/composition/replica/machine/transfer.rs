@@ -29,10 +29,6 @@ const EXPORT_AHEAD: usize = 2;
 /// node has, so a release from before the gate refuses it whole (ADR-047).
 const LEVELLED: u16 = 0;
 
-/// Largest single block accepted from a snapshot stream, bounding allocation
-/// on corrupt or untrusted `u32` length prefixes.
-const MAX_TRANSFER_BLOCK_BYTES: usize = 64 * 1024 * 1024;
-
 /// A shard's export: its shard index, its start gate (released `EXPORT_AHEAD`
 /// shards ahead), its blocks and parts as they come, then its outcome.
 struct ExportPart {
@@ -245,12 +241,18 @@ fn read_block(source: &mut dyn Read, remaining: &mut u64) -> std::io::Result<Vec
     let raw = u32::from_be_bytes(length);
     let len_u64 = u64::from(raw);
     let length = usize::try_from(raw).map_err(|_| block_exceeds_limit())?;
-    if length > MAX_TRANSFER_BLOCK_BYTES || len_u64 > *remaining {
+    if len_u64 > *remaining {
         return Err(block_exceeds_limit());
     }
     *remaining = remaining.saturating_sub(len_u64);
-    let mut block = vec![0; length];
-    source.read_exact(&mut block)?;
+    let mut block = Vec::with_capacity(length.min(1024 * 1024));
+    source.take(len_u64).read_to_end(&mut block)?;
+    if block.len() != length {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "snapshot block truncated",
+        ));
+    }
     Ok(block)
 }
 
@@ -379,16 +381,19 @@ mod tests;
 mod block_limit_tests {
     use std::io::{Cursor, ErrorKind};
 
-    use super::{MAX_TRANSFER_BLOCK_BYTES, read_block};
+    use super::read_block;
 
     #[test]
-    fn rejects_oversized_or_truncated_block_lengths_before_allocating() {
-        let over_cap =
-            u32::try_from(MAX_TRANSFER_BLOCK_BYTES.saturating_add(1)).unwrap_or(u32::MAX);
-        for (raw_len, mut remaining) in [(u32::MAX, u64::MAX), (over_cap, u64::MAX), (1024, 16)] {
+    fn rejects_block_exceeding_remaining_and_truncated_stream() {
+        for (raw_len, mut remaining) in [(u32::MAX, 16), (17, 20), (1024, 16)] {
             let bytes = raw_len.to_be_bytes();
             let err = read_block(&mut Cursor::new(&bytes), &mut remaining).err();
             assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::InvalidData));
         }
+        let mut body = u32::MAX.to_be_bytes().to_vec();
+        body.extend_from_slice(b"short");
+        let mut remaining = u64::MAX;
+        let err = read_block(&mut Cursor::new(&body), &mut remaining).err();
+        assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::UnexpectedEof));
     }
 }

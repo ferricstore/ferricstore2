@@ -2,7 +2,7 @@
 //! [`super::ShardState::install_from`] commit, abort, and dropped-receiver
 //! cold callbacks.
 
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
@@ -170,7 +170,58 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
         },
         removal: 100,
     };
-    settle::deliver_answer(&tx, None, live.cold_store(), Answer::Cold(vec![ack]));
+    settle::deliver_answer(
+        &tx,
+        None,
+        Arc::clone(&live.cold.store),
+        Answer::Cold(vec![ack]),
+    );
     assert!(!live.cold_store().held().contains(&11));
+    Ok(())
+}
+
+#[test]
+fn buffered_held_answer_releases_cold_holds_when_receiver_drops_unread()
+-> Result<(), Box<dyn std::error::Error>> {
+    let live = shard()?;
+    let make_ack = |file: u64| settle::Ack {
+        key: flow_key(Partition::Auto(0), b"k".to_vec()),
+        version: 1,
+        location: Location {
+            file,
+            offset: 0,
+            length: 10,
+        },
+        removal: 100,
+    };
+
+    // Sending into a live channel whose receiver then drops unread releases holds.
+    live.cold_store().hold(21, 1);
+    let (tx, rx) = mpsc::channel();
+    settle::deliver_answer(
+        &tx,
+        None,
+        Arc::clone(&live.cold.store),
+        Answer::Cold(vec![make_ack(21)]),
+    );
+    drop(tx);
+    assert!(live.cold_store().held().contains(&21));
+    drop(rx);
+    assert!(!live.cold_store().held().contains(&21));
+
+    // Taking a received HeldAnswer disarms its Drop so the shard retains the hold.
+    live.cold_store().hold(22, 1);
+    let (tx, rx) = mpsc::channel();
+    let held = settle::HeldAnswer::new(
+        Arc::clone(&live.cold.store),
+        Answer::Cold(vec![make_ack(22)]),
+    );
+    assert!(tx.send(held).is_ok());
+    let received = rx.try_recv()?;
+    let taken = received.take();
+    assert!(taken.is_some());
+    assert!(live.cold_store().held().contains(&22));
+    drop(live.cold_store().release(22, 1));
+    assert!(!live.cold_store().held().contains(&22));
     Ok(())
 }

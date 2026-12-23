@@ -283,11 +283,11 @@ mod tests {
         Ok(())
     }
 
-    /// `gc_watermark` prevents collection from deleting a part that was pinned
+    /// `begin_gc` prevents collection from deleting a part that was pinned
     /// when the scan began (even if released before `collect`) or a part
     /// created and released after the scan began.
     #[test]
-    fn gc_watermark_protects_parts_created_or_released_after_scan_begins() -> io::Result<()> {
+    fn begin_gc_protects_parts_created_or_released_after_scan_begins() -> io::Result<()> {
         use std::collections::HashSet;
 
         let directory = std::env::temp_dir().join(format!(
@@ -307,7 +307,7 @@ mod tests {
         let pinned_id = pinned.id;
         parts.commit_staged(vec![pinned], &open_flag)?;
 
-        let (watermark, pinned_before) = parts.gc_watermark();
+        let (gc, watermark, pinned_before) = parts.begin_gc();
 
         // Simulate concurrent release of `pinned` and creation + release of a
         // new part while snapshot files are being scanned.
@@ -319,6 +319,7 @@ mod tests {
 
         let empty = HashSet::new();
         parts.collect(watermark, &pinned_before, &empty)?;
+        drop(gc);
         assert_eq!(parts.length(dead_id)?, None, "unheld dead part collected");
         assert_eq!(
             parts.length(pinned_id)?,
@@ -332,10 +333,58 @@ mod tests {
         );
 
         // On the next cycle with neither held nor referenced, both are collected.
-        let (next_watermark, next_pinned) = parts.gc_watermark();
+        let (next_gc, next_watermark, next_pinned) = parts.begin_gc();
         parts.collect(next_watermark, &next_pinned, &empty)?;
+        drop(next_gc);
         assert_eq!(parts.length(pinned_id)?, None);
         assert_eq!(parts.length(fresh_id)?, None);
+
+        drop(fs::remove_dir_all(&directory));
+        Ok(())
+    }
+
+    /// An older part (`id < watermark`) held via `Parts::hold` (e.g.
+    /// `Sink::reuse`) and released between `begin_gc` and `collect` must
+    /// survive that GC cycle and become collectible on the next cycle.
+    #[test]
+    fn begin_gc_protects_older_part_reused_and_released_during_scan() -> io::Result<()> {
+        use std::collections::HashSet;
+
+        let directory = std::env::temp_dir().join(format!(
+            "wf-parts-gc-reuse-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let parts = Parts::open(directory.clone())?;
+        let open_flag = AtomicBool::new(false);
+
+        let reused = parts.stage(b"reused")?;
+        let reused_id = reused.id;
+        parts.commit_staged(vec![reused], &open_flag)?;
+        parts.release(&[reused_id]);
+
+        let dead = parts.stage(b"dead")?;
+        let dead_id = dead.id;
+        parts.commit_staged(vec![dead], &open_flag)?;
+        parts.release(&[dead_id]);
+
+        let (gc, watermark, pinned_before) = parts.begin_gc();
+        assert!(reused_id < watermark);
+        assert!(!pinned_before.contains(&reused_id));
+
+        parts.hold(&[reused_id]);
+        parts.release(&[reused_id]);
+
+        let empty = HashSet::new();
+        parts.collect(watermark, &pinned_before, &empty)?;
+        drop(gc);
+        assert_eq!(parts.length(dead_id)?, None);
+        assert_eq!(parts.length(reused_id)?, Some(6));
+
+        let (next_gc, next_watermark, next_pinned) = parts.begin_gc();
+        parts.collect(next_watermark, &next_pinned, &empty)?;
+        drop(next_gc);
+        assert_eq!(parts.length(reused_id)?, None);
 
         drop(fs::remove_dir_all(&directory));
         Ok(())

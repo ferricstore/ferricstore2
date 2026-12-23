@@ -1,17 +1,13 @@
-//! A group's snapshot parts (ADR-022): immutable files a snapshot names in
-//! place of their bytes, so later snapshots name them again instead of
-//! writing them.
+//! A group's snapshot parts (ADR-022): immutable `parts/<id>.part` files
+//! (magic, length, CRC32, bytes) named by snapshots so later ones reuse them.
 //!
-//! A part is `parts/<id>.part`: the magic bytes, its length, the CRC32 of
-//! its bytes, then the bytes. It is written to a temp file, synced and
-//! renamed into place; the directory is synced before a snapshot naming it
-//! is finished. Ids only grow: opening starts above every part there. A
-//! part is deleted once no kept snapshot names it and no sink or reader
-//! holds it; one an unfinished snapshot wrote goes with it, unless another
-//! snapshot reused it.
+//! Each part is staged as a temp file, synced and renamed into place; the
+//! directory is synced before a snapshot naming it finishes. Ids grow
+//! monotonically. Parts are deleted once no kept snapshot names them and no
+//! sink, reader, or active GC window pins them.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, IoSlice, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -28,8 +24,7 @@ const TEMP: &str = ".part.tmp";
 pub(super) const HEADER_BYTES: u64 = 20;
 const BUFFER_BYTES: usize = 1024 * 1024;
 
-/// A staged snapshot part written to its temp file and awaiting sync + rename
-/// when its owning snapshot finishes.
+/// A staged temp part awaiting sync and rename when its snapshot finishes.
 pub(super) struct StagedPart {
     pub(super) id: u64,
     file: File,
@@ -40,9 +35,25 @@ pub(super) struct StagedPart {
 struct Holds {
     /// Parts sinks and readers hold, with how many hold each.
     counts: HashMap<u64, usize>,
-    /// Parts another snapshot has reused: that snapshot may finish and be
-    /// adopted before the writer is dropped, so only a collection removes it.
+    /// Parts another snapshot has reused: only a collection removes them.
     shared: HashSet<u64>,
+    /// Active GC cycles scanning snapshots.
+    gc_active: usize,
+    /// Parts held during an active GC cycle, kept alive until it finishes.
+    gc_pinned: HashSet<u64>,
+}
+
+/// Keeps a GC cycle active so parts held during snapshot scanning stay pinned.
+pub(super) struct GcGuard<'a>(&'a Parts);
+
+impl Drop for GcGuard<'_> {
+    fn drop(&mut self) {
+        let mut held = lock(&self.0.held);
+        held.gc_active = held.gc_active.saturating_sub(1);
+        if held.gc_active == 0 {
+            held.gc_pinned.clear();
+        }
+    }
 }
 
 /// The parts directory, the next id and the parts in use.
@@ -68,16 +79,11 @@ impl PartReader {
         self.left
     }
 
-    /// Reads into `buffer`; `Ok(0)` once the part's bytes are all read and
-    /// checked.
+    /// Reads into `buffer`; `Ok(0)` once all bytes are read and CRC-checked.
     pub(super) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.left == 0 {
             let crc = std::mem::take(&mut self.crc).finalize();
-            return if crc == self.expected {
-                Ok(0)
-            } else {
-                Err(corrupt())
-            };
+            return (crc == self.expected).then_some(0).ok_or_else(corrupt);
         }
         let read = self.input.read(buffer)?;
         if read == 0 {
@@ -134,8 +140,7 @@ fn write_vectored_all(file: &mut File, header: &[u8; 20], bytes: &[u8]) -> io::R
 }
 
 impl Parts {
-    /// The parts in `directory`, which need not exist yet; removes temp
-    /// parts a stopped process left.
+    /// Opens `directory` (creating on first write) and cleans leftover temps.
     pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
         let parts = Self {
             directory,
@@ -143,10 +148,8 @@ impl Parts {
             next: AtomicU64::new(0),
             held: Mutex::new(Holds::default()),
         };
-        // A stopping store's write may still rename its temp file (its
-        // stop waits for snapshot work only so long): one already gone is
-        // fine, and its id is not given out again, so a late rename lands
-        // on no part written here.
+        // A stopping store's write may still rename its temp file: one already
+        // gone is fine, and its id is not reused.
         let mut next = 0_u64;
         for (id, temp) in parts.listed()? {
             next = next.max(id.saturating_add(1));
@@ -193,9 +196,7 @@ impl Parts {
         Ok(())
     }
 
-    /// Writes `bytes` to a new temp part file without syncing yet, holding its
-    /// id until released; call [`Self::commit_staged`] before finishing the
-    /// snapshot so all parts sync together without stalling shard exports.
+    /// Stages `bytes` in a temp part file and holds its id until released.
     pub(super) fn stage(&self, bytes: &[u8]) -> io::Result<StagedPart> {
         self.ensure_dir()?;
         let id = {
@@ -216,26 +217,20 @@ impl Parts {
     }
 
     fn stage_as(&self, id: u64, bytes: &[u8]) -> io::Result<File> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.path(id, TEMP))?;
+        let mut file = File::create(self.path(id, TEMP))?;
         let len = u64::try_from(bytes.len()).map_err(io::Error::other)?;
+        let [m0, m1, m2, m3, m4, m5, m6, m7] = *MAGIC;
         let [l0, l1, l2, l3, l4, l5, l6, l7] = len.to_be_bytes();
         let [c0, c1, c2, c3] = crc32fast::hash(bytes).to_be_bytes();
         let header = [
-            MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], MAGIC[4], MAGIC[5], MAGIC[6], MAGIC[7], l0, l1,
-            l2, l3, l4, l5, l6, l7, c0, c1, c2, c3,
+            m0, m1, m2, m3, m4, m5, m6, m7, l0, l1, l2, l3, l4, l5, l6, l7, c0, c1, c2, c3,
         ];
         write_vectored_all(&mut file, &header, bytes)?;
         Ok(file)
     }
 
-    /// Syncs every staged part file and renames each `.part.tmp` into place
-    /// once `closed` is still false. A commit that fails removes the temp
-    /// files it did not rename, unless the store closed: those are left to
-    /// the store opened next, as [`Self::discard_staged`] leaves them.
+    /// Syncs and renames staged parts while `closed` is false, removing
+    /// unrenamed temps on failure unless closed.
     pub(super) fn commit_staged(
         &self,
         staged: Vec<StagedPart>,
@@ -248,8 +243,7 @@ impl Parts {
         let committed = self.sync_and_rename(staged, &ids, closed);
         if committed.is_err() && !closed.load(Ordering::Acquire) {
             for id in ids {
-                // One renamed already is a part now: nothing named it, so
-                // the next collection takes it.
+                // Any already-renamed part is unreferenced and collected next.
                 let _removed = remove_gone_or(&self.path(id, TEMP));
             }
         }
@@ -274,8 +268,7 @@ impl Parts {
         Ok(())
     }
 
-    /// Drops and removes staged temp files from an aborted snapshot unless the
-    /// store is already closed.
+    /// Drops and removes staged temp files unless `closed` is set.
     pub(super) fn discard_staged(&self, staged: Vec<StagedPart>, closed: &AtomicBool) {
         let keep_files = closed.load(Ordering::Acquire);
         for part in staged {
@@ -337,6 +330,9 @@ impl Parts {
             let count = held.counts.entry(id).or_default();
             *count = count.saturating_add(1);
         }
+        if held.gc_active > 0 {
+            held.gc_pinned.extend(ids.iter().copied());
+        }
     }
 
     /// Marks `id` as reused by another snapshot while that snapshot holds it.
@@ -349,8 +345,7 @@ impl Parts {
         release_locked(&mut lock(&self.held), ids);
     }
 
-    /// Releases `ids` and deletes unshared `created` parts with no remaining
-    /// holders so a failed snapshot does not leak orphan `.part` files.
+    /// Releases `ids` and deletes unshared `created` parts with no holders.
     pub(super) fn release_removing(&self, ids: &[u64], created: &[u64]) {
         let mut held = lock(&self.held);
         release_locked(&mut held, ids);
@@ -361,15 +356,16 @@ impl Parts {
         }
     }
 
-    /// Captures the part-id watermark and held parts before GC scans snapshots.
-    pub(super) fn gc_watermark(&self) -> (u64, HashSet<u64>) {
-        let held = lock(&self.held);
+    /// Begins a GC cycle, returning its guard, watermark and held parts.
+    pub(super) fn begin_gc(&self) -> (GcGuard<'_>, u64, HashSet<u64>) {
+        let mut held = lock(&self.held);
+        held.gc_active = held.gc_active.saturating_add(1);
         let watermark = self.next.load(Ordering::Acquire);
-        (watermark, held.counts.keys().copied().collect())
+        let pinned_before = held.counts.keys().copied().collect();
+        (GcGuard(self), watermark, pinned_before)
     }
 
-    /// Deletes every part below `watermark` neither `kept` names nor held
-    /// before or during collection.
+    /// Deletes parts below `watermark` not in `kept` or pinned before/during GC.
     pub(super) fn collect(
         &self,
         watermark: u64,
@@ -378,12 +374,18 @@ impl Parts {
     ) -> io::Result<()> {
         let listed = self.listed()?;
         let mut held = lock(&self.held);
-        let Holds { counts, shared } = &mut *held;
+        let Holds {
+            counts,
+            shared,
+            gc_pinned,
+            ..
+        } = &mut *held;
         let alive = |id: u64| {
             id >= watermark
                 || pinned_before.contains(&id)
                 || kept.contains(&id)
                 || counts.contains_key(&id)
+                || gc_pinned.contains(&id)
         };
         for (id, temp) in listed {
             if !temp && !alive(id) {

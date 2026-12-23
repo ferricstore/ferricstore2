@@ -150,13 +150,13 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
     let (publish, watched) =
         <super::super::Config as TypeConfigExt>::watch_channel(metrics.clone());
     let machine = Arc::new(Counted::default());
-    let leader_term = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let leader_term = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let runtime = runtime()?;
     let watching = runtime.spawn(watch::watch(
         watched,
         1,
         Arc::clone(&machine) as _,
-        leader_term,
+        Arc::clone(&leader_term),
     ));
     let demoted = |at_least: usize| -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -169,10 +169,14 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
         false
     };
     assert!(demoted(1), "a member another leads is demoted");
+    assert_eq!(leader_term.load(std::sync::atomic::Ordering::Acquire), 0);
+    // Simulate a brief unseen leadership in term 2 superseded by member 3.
+    leader_term.store(2, std::sync::atomic::Ordering::Release);
     metrics.current_leader = Some(3);
     metrics.vote = openraft::impls::Vote::new(2, 3);
     publish.send(metrics)?;
     assert!(demoted(2), "and again when it learns of a new leader");
+    assert_eq!(leader_term.load(std::sync::atomic::Ordering::Acquire), 0);
     watching.abort();
     Ok(())
 }

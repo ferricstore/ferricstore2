@@ -5,15 +5,21 @@
 //! applied position, so a snapshot of it would carry a round that may
 //! never commit, and a member restored from it would hold that round.
 
-use std::sync::PoisonError;
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock, PoisonError};
 
 use openraft::storage::RaftSnapshotBuilder;
+use openraft::type_config::TypeConfigExt;
 
-use wf_ports::consensus::log::EntryId;
+use wf_ports::consensus::log::{
+    Applied, Captured, CommittedProposal, EntryId, ReplicatedMachine, SnapshotSource,
+};
 
 use super::super::super::codec;
+use super::super::super::proposer::Handed;
 use super::super::super::snapshot::Capture;
-use super::{Bridge, TestResult, at, bridge, captured, hold};
+use super::{Bridge, TestResult, at, bridge, captured, hold, received, store};
 
 /// This start's own round at `index`, proposed by member 1 with epoch 7.
 fn own(index: u64) -> openraft::type_config::alias::EntryOf<crate::group::Config> {
@@ -90,15 +96,22 @@ fn a_round_handed_while_the_machine_was_written_returns_empty_first_build() -> T
     Ok(())
 }
 
+/// Member 1's blank entry for `term` at `index`.
+fn blank(term: u64, index: u64) -> openraft::type_config::alias::EntryOf<crate::group::Config> {
+    openraft::Entry {
+        log_id: codec::log_id(EntryId {
+            term,
+            node: 1,
+            index,
+        }),
+        payload: openraft::EntryPayload::Blank,
+    }
+}
+
 /// Promoting a member while uncommitted local rounds from an earlier term
 /// remain (`handed != own_applied`) is refused so local state cannot diverge.
 #[test]
 fn promote_refuses_when_uncommitted_local_rounds_remain() -> TestResult {
-    use openraft::type_config::TypeConfigExt;
-    use std::collections::BTreeSet;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
-
     let (bridge, _machine) = bridge(false)?;
     let mut metrics = openraft::RaftMetrics::new_initial(1);
     let voters = BTreeSet::from([1]);
@@ -111,16 +124,8 @@ fn promote_refuses_when_uncommitted_local_rounds_remain() -> TestResult {
     let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
     let _set = bridge.metrics.set(watched);
     bridge.handed().add(0);
-    let blank = openraft::Entry {
-        log_id: codec::log_id(EntryId {
-            term: 4,
-            node: 1,
-            index: 9,
-        }),
-        payload: openraft::EntryPayload::Blank,
-    };
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    let err = runtime.block_on(bridge.take(blank, &mut Vec::new()));
+    let err = runtime.block_on(bridge.take(blank(4, 9), &mut Vec::new()));
     assert!(
         err.is_err(),
         "must refuse promotion with uncommitted rounds"
@@ -133,11 +138,6 @@ fn promote_refuses_when_uncommitted_local_rounds_remain() -> TestResult {
 /// does not promote its machine when applying its blank entry.
 #[test]
 fn non_voter_leader_is_not_promoted() -> TestResult {
-    use openraft::type_config::TypeConfigExt;
-    use std::collections::BTreeSet;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
-
     let (bridge, _machine) = bridge(false)?;
     let mut metrics = openraft::RaftMetrics::new_initial(1);
     metrics.current_leader = Some(1);
@@ -148,16 +148,95 @@ fn non_voter_leader_is_not_promoted() -> TestResult {
     ));
     let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
     let _set = bridge.metrics.set(watched);
-    let blank = openraft::Entry {
-        log_id: codec::log_id(EntryId {
-            term: 5,
-            node: 1,
-            index: 10,
-        }),
-        payload: openraft::EntryPayload::Blank,
-    };
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    runtime.block_on(bridge.take(blank, &mut Vec::new()))?;
+    runtime.block_on(bridge.take(blank(5, 10), &mut Vec::new()))?;
+    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+/// Installing a snapshot replaces the machine's state and wipes uncommitted
+/// local rounds handed before installation, reconciling `own_applied` with
+/// `handed` so subsequent captures and promotions succeed.
+#[test]
+fn install_reconciles_own_applied_allowing_capture_and_promote() -> TestResult {
+    let (bridge, _machine) = bridge(false)?;
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    let voters = BTreeSet::from([1]);
+    metrics.current_leader = Some(1);
+    metrics.current_term = 6;
+    metrics.membership_config = Arc::new(openraft::StoredMembership::new(
+        None,
+        openraft::Membership::new(vec![voters.clone()], voters)?,
+    ));
+    let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
+    let _set = bridge.metrics.set(watched);
+    bridge.handed().add(0);
+    assert!(bridge.capture().is_none());
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let before_install = runtime.block_on(bridge.take(blank(6, 11), &mut Vec::new()));
+    assert!(before_install.is_err());
+    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+
+    let snap = received(&bridge.store(), 12)?;
+    runtime.block_on(bridge.install(snap.snapshot.id(), Some(&snap.meta)))?;
+    assert_eq!(captured(&bridge), Some((Some(12), true)));
+
+    runtime.block_on(bridge.take(blank(6, 13), &mut Vec::new()))?;
+    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 6);
+    Ok(())
+}
+
+/// A machine that simulates a concurrent round handed while `install` runs.
+#[derive(Default)]
+struct HandingDuringInstall {
+    handed: OnceLock<Arc<Handed>>,
+}
+
+impl ReplicatedMachine for HandingDuringInstall {
+    fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
+        done(Ok(()));
+    }
+    fn promote(&self, done: Applied) {
+        done(Ok(()));
+    }
+    fn demote(&self) {}
+    fn snapshot(&self, _done: Captured) -> bool {
+        true
+    }
+    fn install(&self, _snapshot: Box<dyn SnapshotSource>, done: Applied) {
+        if let Some(handed) = self.handed.get() {
+            handed.add(0);
+        }
+        done(Ok(()));
+    }
+}
+
+/// If a round is handed concurrently while `Bridge::install` runs,
+/// `own_applied` is not reconciled to the new `handed` count so capture and
+/// promotion remain conservatively blocked.
+#[test]
+fn install_does_not_reconcile_when_round_handed_concurrently() -> TestResult {
+    let machine = Arc::new(HandingDuringInstall::default());
+    let bridge = Bridge::new(Arc::clone(&machine) as _, (1, 7), store()?);
+    let _set = machine.handed.set(bridge.handed());
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    let voters = BTreeSet::from([1]);
+    metrics.current_leader = Some(1);
+    metrics.current_term = 7;
+    metrics.membership_config = Arc::new(openraft::StoredMembership::new(
+        None,
+        openraft::Membership::new(vec![voters.clone()], voters)?,
+    ));
+    let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
+    let _set = bridge.metrics.set(watched);
+    bridge.handed().add(0);
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let snap = received(&bridge.store(), 14)?;
+    runtime.block_on(bridge.install(snap.snapshot.id(), Some(&snap.meta)))?;
+    assert!(bridge.capture().is_none());
+    let err = runtime.block_on(bridge.take(blank(7, 15), &mut Vec::new()));
+    assert!(err.is_err());
     assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
     Ok(())
 }

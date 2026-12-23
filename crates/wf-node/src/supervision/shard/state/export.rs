@@ -230,9 +230,10 @@ impl ShardState {
     }
 
     /// Settles in-flight cold writes and releases every stub hold owned by
-    /// this shard before it is discarded. Hot `FlowValue::OnDisk` and
-    /// `Retained::Stored` holds live inside `StoredValue`s whose `Drop` impl
-    /// releases them once this shard is dropped immediately afterward.
+    /// this shard before it is discarded. Any answer buffered after timeout or
+    /// arriving after the receiver drops releases its holds via `HeldAnswer`,
+    /// and hot `FlowValue::OnDisk` / `Retained::Stored` holds release when
+    /// their `StoredValue`s drop with the old shard immediately afterward.
     fn release_all_cold(&mut self) {
         self.settle_cold(COOL_WAIT);
         let mut releases: Vec<(u64, u64)> = Vec::new();

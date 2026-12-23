@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use super::super::super::budget::Held;
-use super::super::{Outgoing, ReplyFrame, spill_lane};
+use super::super::{Orders, Outgoing, ReplyFrame};
 
 const EXTRA_INLINE_LANES: usize = 16;
 
@@ -66,9 +66,12 @@ fn emit_frame(
 }
 
 /// Adds `outgoing` to `frames` immediately when it is next on its lane,
-/// holding out-of-order replies until earlier ones arrive.
+/// holding out-of-order replies until earlier ones arrive. Reclaims spilled
+/// lane entries (`lane > 16`) from both `orders` and `lanes` once every issued
+/// order on that lane has been delivered.
 pub(in super::super) fn push_ordered(
     lanes: &mut Lanes,
+    orders: &mut Orders,
     outgoing: Outgoing,
     frames: &mut Vec<ReplyFrame>,
     written: &mut Vec<Held>,
@@ -79,45 +82,69 @@ pub(in super::super) fn push_ordered(
     }
     let lane = outgoing.lane;
     let Lanes { next0, held, extra } = lanes;
-    let (key_lane, next) = if lane == 0 {
-        (0, next0)
+    let (spilled, next) = if lane == 0 {
+        (false, next0)
     } else {
         let extra = extra.get_or_insert_with(Box::default);
         if let Some(slot) = usize::try_from(lane.saturating_sub(1))
             .ok()
             .and_then(|slot| extra.inline.get_mut(slot))
         {
-            (lane, slot)
+            (false, slot)
         } else {
-            let bucket = spill_lane(lane);
-            (bucket, extra.other.entry(bucket).or_insert(0))
+            (true, extra.other.entry(lane).or_insert(0))
         }
     };
-    if outgoing.order == *next {
-        emit_frame(outgoing.frame, outgoing.held, frames, written);
+    if outgoing.order != *next {
+        held.insert((lane, outgoing.order), (outgoing.frame, outgoing.held));
+        return;
+    }
+    emit_frame(outgoing.frame, outgoing.held, frames, written);
+    *next = next.saturating_add(1);
+    while !held.is_empty()
+        && let Some((frame, bytes)) = held.remove(&(lane, *next))
+    {
+        emit_frame(frame, bytes, frames, written);
         *next = next.saturating_add(1);
-        while !held.is_empty()
-            && let Some((frame, bytes)) = held.remove(&(key_lane, *next))
-        {
-            emit_frame(frame, bytes, frames, written);
-            *next = next.saturating_add(1);
-        }
-    } else {
-        held.insert((key_lane, outgoing.order), (outgoing.frame, outgoing.held));
+    }
+    let delivered_next = *next;
+    if spilled
+        && orders.reclaim_if_idle(lane, delivered_next)
+        && let Some(extra) = extra.as_mut()
+    {
+        extra.other.remove(&lane);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::super::super::budget::{ConnBudget, Node};
     use super::super::super::super::{Connections, InFlight};
-    use super::super::super::{MAX_SPILLED_LANES, Orders, Outgoing, ReplyFrame};
+    use super::super::super::{Orders, Outgoing, ReplyFrame};
     use super::{Lanes, push_ordered};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+    fn outgoing(
+        budget: &Arc<ConnBudget>,
+        lane: u32,
+        order: u64,
+        payload: &[u8],
+    ) -> TestResult<Outgoing> {
+        let held = budget.charge_outbound(1).ok_or("charge failed")?;
+        Ok(Outgoing {
+            lane,
+            order,
+            unsolicited: false,
+            frame: ReplyFrame::from_vec(payload.to_vec()),
+            held,
+        })
+    }
+
     #[test]
-    fn spilled_lanes_stay_bounded_and_preserve_order_across_collisions() -> TestResult {
+    fn spilled_lanes_isolate_modulo_256_peers_without_hol_blocking() -> TestResult {
         let guards = Connections::default();
         let budget = ConnBudget::new(InFlight::default(), guards, Node::new(&guards));
         let mut orders = Orders::default();
@@ -125,66 +152,95 @@ mod tests {
         let mut frames = Vec::new();
         let mut written = Vec::new();
 
-        // Flood 10,000 distinct spilled lanes (> 16); both maps stay capped.
-        let cap = usize::try_from(MAX_SPILLED_LANES)?;
-        for lane in 17_u32..10_017 {
-            let order = orders.next(lane);
-            let held = budget.charge_outbound(1).ok_or("charge failed")?;
-            let out = Outgoing {
-                lane,
-                order,
-                unsolicited: false,
-                frame: ReplyFrame::from_vec(lane.to_be_bytes().to_vec()),
-                held,
-            };
-            push_ordered(&mut lanes, out, &mut frames, &mut written);
-            frames.clear();
-            written.clear();
-        }
-        assert!(
-            orders.spilled_len() <= cap,
-            "orders={}",
-            orders.spilled_len()
-        );
-        assert!(lanes.spilled_len() <= cap, "lanes={}", lanes.spilled_len());
+        // Lanes 17 and 273 (17 + 256) keep independent per-lane orders.
+        let first_lane = 17_u32;
+        let peer_lane = first_lane.saturating_add(256);
+        let first_order_0 = orders.next(first_lane);
+        let peer_order_0 = orders.next(peer_lane);
+        assert_eq!((first_order_0, peer_order_0), (0, 0));
+        assert_eq!(orders.spilled_len(), 2);
 
-        // Colliding spilled lanes arriving out of order still drain cleanly in order.
-        let lane_a = 17_u32;
-        let lane_b = lane_a.saturating_add(MAX_SPILLED_LANES);
-        let order_a = orders.next(lane_a);
-        let order_b = orders.next(lane_b);
-        assert_eq!(order_b, order_a.saturating_add(1));
+        // Lane 273 finishes while lane 17 is still pending: emits immediately
+        // without HoL blocking and reclaims lane 273 from both maps.
+        let out_peer = outgoing(&budget, peer_lane, peer_order_0, b"lane-273")?;
+        push_ordered(&mut lanes, &mut orders, out_peer, &mut frames, &mut written);
+        let got: Vec<&[u8]> = frames.iter().map(ReplyFrame::as_slice).collect();
+        assert_eq!(got, [b"lane-273".as_slice()]);
+        assert_eq!(orders.spilled_len(), 1);
+        assert_eq!(lanes.spilled_len(), 0);
+        frames.clear();
+        written.clear();
 
-        let held_b = budget.charge_outbound(1).ok_or("charge failed")?;
+        // Second request on lane 17 arrives before the first: held until 0
+        // arrives, then both drain in order and lane 17 is reclaimed.
+        let first_order_1 = orders.next(first_lane);
+        assert_eq!(first_order_1, 1);
+        let out_second = outgoing(&budget, first_lane, first_order_1, b"a-second")?;
         push_ordered(
             &mut lanes,
-            Outgoing {
-                lane: lane_b,
-                order: order_b,
-                unsolicited: false,
-                frame: ReplyFrame::from_vec(b"second".to_vec()),
-                held: held_b,
-            },
+            &mut orders,
+            out_second,
             &mut frames,
             &mut written,
         );
         assert!(frames.is_empty());
+        assert_eq!(orders.spilled_len(), 1);
+        assert_eq!(lanes.spilled_len(), 1);
 
-        let held_a = budget.charge_outbound(1).ok_or("charge failed")?;
+        let out_first = outgoing(&budget, first_lane, first_order_0, b"a-first")?;
         push_ordered(
             &mut lanes,
-            Outgoing {
-                lane: lane_a,
-                order: order_a,
-                unsolicited: false,
-                frame: ReplyFrame::from_vec(b"first".to_vec()),
-                held: held_a,
-            },
+            &mut orders,
+            out_first,
             &mut frames,
             &mut written,
         );
         let got: Vec<&[u8]> = frames.iter().map(ReplyFrame::as_slice).collect();
-        assert_eq!(got, [b"first".as_slice(), b"second"]);
+        assert_eq!(got, [b"a-first".as_slice(), b"a-second"]);
+        assert_eq!(orders.spilled_len(), 0);
+        assert_eq!(lanes.spilled_len(), 0);
+
+        // Reusing a reclaimed spilled lane starts cleanly at order 0.
+        let reuse_order = orders.next(first_lane);
+        assert_eq!(reuse_order, 0);
+        frames.clear();
+        written.clear();
+        let out_reuse = outgoing(&budget, first_lane, reuse_order, b"a-reuse")?;
+        push_ordered(
+            &mut lanes,
+            &mut orders,
+            out_reuse,
+            &mut frames,
+            &mut written,
+        );
+        let got: Vec<&[u8]> = frames.iter().map(ReplyFrame::as_slice).collect();
+        assert_eq!(got, [b"a-reuse".as_slice()]);
+        assert_eq!(orders.spilled_len(), 0);
+        assert_eq!(lanes.spilled_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sequential_spilled_lanes_reclaim_orders_and_lanes_maps() -> TestResult {
+        let guards = Connections::default();
+        let budget = ConnBudget::new(InFlight::default(), guards, Node::new(&guards));
+        let mut orders = Orders::default();
+        let mut lanes = Lanes::default();
+        let mut frames = Vec::new();
+        let mut written = Vec::new();
+
+        for lane in 17_u32..10_017 {
+            let order = orders.next(lane);
+            assert_eq!(order, 0);
+            assert_eq!(orders.spilled_len(), 1);
+            let out = outgoing(&budget, lane, order, &lane.to_be_bytes())?;
+            push_ordered(&mut lanes, &mut orders, out, &mut frames, &mut written);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(orders.spilled_len(), 0);
+            assert_eq!(lanes.spilled_len(), 0);
+            frames.clear();
+            written.clear();
+        }
         Ok(())
     }
 }

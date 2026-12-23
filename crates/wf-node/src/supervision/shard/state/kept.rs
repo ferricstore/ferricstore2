@@ -152,7 +152,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                super::cold::settle::deliver_answer(&sender, wake, &store, Answer::Kept(moved));
+                super::cold::settle::deliver_answer(&sender, wake, store, Answer::Kept(moved));
             }),
         });
     }

@@ -165,9 +165,9 @@ impl ShardState {
     /// of running Flows over the budget (ADR-016 phase D).
     pub(crate) fn cool(&mut self) {
         self.records.unwarm();
-        while let Ok(answer) = self.cold.acks.1.try_recv() {
+        while let Ok(held) = self.cold.acks.1.try_recv() {
             self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
-            self.answered(answer);
+            self.answered(held);
         }
         self.spill();
         self.place();
@@ -216,7 +216,7 @@ impl ShardState {
                     // Not written: the Flows stay in memory.
                     Err(_) => Vec::new(),
                 };
-                deliver_answer(&sender, wake, &store, Answer::Cold(acks));
+                deliver_answer(&sender, wake, store, Answer::Cold(acks));
             }),
         });
     }
@@ -233,17 +233,18 @@ impl ShardState {
             let left = deadline.map_or(Duration::ZERO, |deadline| {
                 deadline.saturating_duration_since(std::time::Instant::now())
             });
-            match self.cold.acks.1.recv_timeout(left) {
-                Ok(answer) => {
-                    self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
-                    self.answered(answer);
-                }
-                Err(_) => break,
-            }
+            let Ok(held) = self.cold.acks.1.recv_timeout(left) else {
+                break;
+            };
+            self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
+            self.answered(held);
         }
     }
 
-    fn answered(&mut self, answer: Answer) {
+    fn answered(&mut self, held: HeldAnswer) {
+        let Some(answer) = held.take() else {
+            return;
+        };
         match answer {
             Answer::Cold(acks) => self.settle(acks),
             Answer::Kept(moved) => self.settle_kept(moved),
@@ -349,18 +350,46 @@ fn release_answer(store: &ColdStore, answer: Answer) {
     }
 }
 
-/// Sends a completed cold batch answer back to its shard; if the shard has
-/// stopped or swapped state and dropped its receiver, releases every cold
-/// location hold immediately so no file refcount leaks.
+/// An [`Answer`] that releases its cold-store holds on drop unless taken by
+/// its shard, preventing refcount leaks if the shard drops its receiver with
+/// buffered answers unread.
+pub(in super::super) struct HeldAnswer {
+    store: Arc<ColdStore>,
+    answer: Option<Answer>,
+}
+
+impl HeldAnswer {
+    pub(in super::super) fn new(store: Arc<ColdStore>, answer: Answer) -> Self {
+        Self {
+            store,
+            answer: Some(answer),
+        }
+    }
+
+    pub(in super::super) fn take(mut self) -> Option<Answer> {
+        self.answer.take()
+    }
+}
+
+impl Drop for HeldAnswer {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            release_answer(&self.store, answer);
+        }
+    }
+}
+
+/// Sends a completed cold batch answer back to its shard wrapped in a
+/// [`HeldAnswer`] so any dropped or unread answer releases its cold holds.
 pub(in super::super) fn deliver_answer(
-    sender: &mpsc::Sender<Answer>,
+    sender: &mpsc::Sender<HeldAnswer>,
     wake: Option<Arc<ShardInbox>>,
-    store: &ColdStore,
+    store: Arc<ColdStore>,
     answer: Answer,
 ) {
-    if let Err(mpsc::SendError(answer)) = sender.send(answer) {
-        release_answer(store, answer);
-    } else if let Some(inbox) = wake {
+    if sender.send(HeldAnswer::new(store, answer)).is_ok()
+        && let Some(inbox) = wake
+    {
         inbox.wake_cold();
     }
 }

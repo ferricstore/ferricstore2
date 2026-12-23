@@ -102,3 +102,40 @@ fn independent_compact_direct_falls_back_on_validation_limits_and_client_clock()
     }
     Ok(())
 }
+
+#[test]
+fn independent_compact_direct_falls_back_on_empty_type_state_or_partition_keys()
+-> Result<(), String> {
+    let one = [(b"id1".as_slice(), Some(b"p1".as_slice()), b"p".as_slice())];
+    let empty_item_pk = [(b"id1".as_slice(), Some(b"".as_slice()), b"p".as_slice())];
+    for (label, body) in [
+        (
+            "empty flow_type",
+            encode_compact(0x90, b"", b"queued", None, &one),
+        ),
+        (
+            "empty state",
+            encode_compact(0x90, b"jobs", b"", None, &one),
+        ),
+        (
+            "empty batch partition_key (0x96)",
+            encode_compact(0x96, b"jobs", b"queued", Some(b""), &one),
+        ),
+        (
+            "empty item partition_key (0x9E)",
+            encode_compact(0x9E, b"jobs", b"queued", None, &empty_item_pk),
+        ),
+    ] {
+        let DirectCreateMany::Generic { batch } =
+            compact_create_many_direct(&body, false).map_err(|e| e.to_string())?
+        else {
+            return Err(format!("expected Generic fallback for {label}"));
+        };
+        assert!(batch.independent, "{label}");
+        assert!(
+            wf_application::commands::flow::create_many::from_compact(batch).is_err(),
+            "from_compact should reject {label}"
+        );
+    }
+    Ok(())
+}

@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -98,6 +99,34 @@ impl Attempts {
         }
         forgot
     }
+
+    fn permit(&mut self, attempt: Attempt, now: Instant) -> Result<Attempt, u64> {
+        if self.entries >= MAX_ENTRIES {
+            self.prune(now);
+        }
+        let window = self
+            .by_peer
+            .get_mut(&attempt.peer)
+            .and_then(|by_user| by_user.get_mut(&attempt.user));
+        if let Some((count, since)) = window {
+            if now.saturating_duration_since(*since) >= WINDOW {
+                (*count, *since) = (0, now);
+            }
+            if *count >= MAX_ATTEMPTS {
+                let left = WINDOW.saturating_sub(now.saturating_duration_since(*since));
+                return Err(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+            }
+            *count = count.saturating_add(1);
+            return Ok(attempt);
+        }
+        if self.entries >= MAX_ENTRIES {
+            self.forget_oldest();
+        }
+        let by_user = self.by_peer.entry(attempt.peer).or_default();
+        by_user.insert(attempt.user, (1, now));
+        self.entries = self.entries.saturating_add(1);
+        Ok(attempt)
+    }
 }
 
 /// Authentication attempts by client address and user. A user is kept by
@@ -107,20 +136,30 @@ impl Attempts {
 #[derive(Debug, Default)]
 pub struct Limiter {
     keyed: RandomState,
-    attempts: Mutex<Attempts>,
+    active: AtomicUsize,
+    attempts: RwLock<Attempts>,
 }
 
 impl Limiter {
-    fn attempts(&self) -> MutexGuard<'_, Attempts> {
-        self.attempts.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read_attempts(&self) -> RwLockReadGuard<'_, Attempts> {
+        self.attempts.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_attempts(&self) -> RwLockWriteGuard<'_, Attempts> {
+        self.attempts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Milliseconds `peer` must wait before trying `user` again at `now`, or
     /// `None` when it is not currently locked out. Does not count an attempt.
     #[must_use]
     pub fn blocked_ms(&self, peer: IpAddr, user: &[u8], now: Instant) -> Option<u64> {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let key = self.keyed.hash_one(user);
-        let attempts = self.attempts();
+        let attempts = self.read_attempts();
         let (count, since) = attempts
             .by_peer
             .get(&peer)
@@ -145,46 +184,30 @@ impl Limiter {
             peer,
             user: self.keyed.hash_one(user),
         };
-        let mut attempts = self.attempts();
-        if attempts.entries >= MAX_ENTRIES {
-            attempts.prune(now);
-        }
-        let window = attempts
-            .by_peer
-            .get_mut(&peer)
-            .and_then(|by_user| by_user.get_mut(&attempt.user));
-        if let Some((count, since)) = window {
-            if now.saturating_duration_since(*since) >= WINDOW {
-                (*count, *since) = (0, now);
-            }
-            if *count >= MAX_ATTEMPTS {
-                let left = WINDOW.saturating_sub(now.saturating_duration_since(*since));
-                return Err(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
-            }
-            *count = count.saturating_add(1);
-            return Ok(attempt);
-        }
-        if attempts.entries >= MAX_ENTRIES {
-            attempts.forget_oldest();
-        }
-        let by_user = attempts.by_peer.entry(peer).or_default();
-        by_user.insert(attempt.user, (1, now));
-        attempts.entries = attempts.entries.saturating_add(1);
-        Ok(attempt)
+        let mut attempts = self.write_attempts();
+        let result = attempts.permit(attempt, now);
+        self.active.store(attempts.entries, Ordering::Release);
+        result
     }
 
     /// The bytes of what users sent that the limiter holds.
     #[cfg(test)]
     fn held_bytes(&self) -> usize {
-        self.attempts()
+        self.read_attempts()
             .entries
             .saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// The cached count of active attempt windows.
+    #[cfg(test)]
+    fn active_entries(&self) -> usize {
+        self.active.load(Ordering::Acquire)
     }
 
     /// Takes `attempt` back: the node could not check it, so it told its
     /// client nothing and is not counted.
     pub fn undo(&self, attempt: Attempt) {
-        let mut attempts = self.attempts();
+        let mut attempts = self.write_attempts();
         let window = attempts
             .by_peer
             .get_mut(&attempt.peer)
@@ -195,15 +218,17 @@ impl Limiter {
         *count = count.saturating_sub(1);
         if *count == 0 && attempts.forget(attempt.peer, attempt.user) {
             attempts.entries = attempts.entries.saturating_sub(1);
+            self.active.store(attempts.entries, Ordering::Release);
         }
     }
 
     /// Clears the attempts of the client address and user of `attempt`,
     /// which succeeded.
     pub fn success(&self, attempt: Attempt) {
-        let mut attempts = self.attempts();
+        let mut attempts = self.write_attempts();
         if attempts.forget(attempt.peer, attempt.user) {
             attempts.entries = attempts.entries.saturating_sub(1);
+            self.active.store(attempts.entries, Ordering::Release);
         }
     }
 }
@@ -213,7 +238,7 @@ mod blocked_tests {
     use std::net::IpAddr;
     use std::time::{Duration, Instant};
 
-    use super::{Limiter, MAX_ATTEMPTS, WINDOW};
+    use super::{Limiter, MAX_ATTEMPTS, MAX_ENTRIES, WINDOW};
 
     #[test]
     fn blocked_ms_reports_lockout_without_counting_attempts()
@@ -223,8 +248,13 @@ mod blocked_tests {
         let peer_a: IpAddr = "10.0.0.1".parse()?;
         let peer_b: IpAddr = "10.0.0.2".parse()?;
 
+        assert_eq!(limiter.active_entries(), 0);
         assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
-        for _ in 0..MAX_ATTEMPTS.saturating_sub(1) {
+        let first = limiter
+            .permit(peer_a, b"alice", start)
+            .map_err(|w| format!("wait {w}"))?;
+        assert_eq!(limiter.active_entries(), 1);
+        for _ in 1..MAX_ATTEMPTS.saturating_sub(1) {
             assert!(limiter.permit(peer_a, b"alice", start).is_ok());
             assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
         }
@@ -233,6 +263,7 @@ mod blocked_tests {
             assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
         }
         assert!(limiter.permit(peer_a, b"alice", start).is_ok());
+        assert_eq!(limiter.active_entries(), 1);
 
         // Now locked out for (peer_a, alice) only.
         assert_eq!(
@@ -242,6 +273,85 @@ mod blocked_tests {
         assert_eq!(limiter.blocked_ms(peer_b, b"alice", start), None);
         assert_eq!(limiter.blocked_ms(peer_a, b"bob", start), None);
         assert_eq!(limiter.blocked_ms(peer_a, b"alice", start + WINDOW), None);
+
+        // Clearing via success resets active to 0 and unblocks immediately.
+        limiter.success(first);
+        assert_eq!(limiter.active_entries(), 0);
+        assert_eq!(limiter.blocked_ms(peer_a, b"alice", start), None);
+        Ok(())
+    }
+
+    #[test]
+    fn active_tracks_record_undo_expiry_and_eviction() -> Result<(), Box<dyn std::error::Error>> {
+        let limiter = Limiter::default();
+        let start = Instant::now();
+        let peer_a: IpAddr = "10.0.0.1".parse()?;
+
+        let a1 = limiter
+            .permit(peer_a, b"alice", start)
+            .map_err(|w| format!("wait {w}"))?;
+        let a2 = limiter
+            .permit(peer_a, b"alice", start)
+            .map_err(|w| format!("wait {w}"))?;
+        assert_eq!(limiter.active_entries(), 1);
+        limiter.undo(a2);
+        assert_eq!(limiter.active_entries(), 1);
+        limiter.undo(a1);
+        assert_eq!(limiter.active_entries(), 0);
+
+        // Fill up to MAX_ENTRIES, expire, and verify pruning updates active.
+        let peer_at = |i: usize| -> Result<IpAddr, std::num::TryFromIntError> {
+            Ok(IpAddr::from(u32::try_from(i)?.to_be_bytes()))
+        };
+        for i in 0..MAX_ENTRIES {
+            assert!(limiter.permit(peer_at(i)?, b"u", start).is_ok());
+        }
+        assert_eq!(limiter.active_entries(), MAX_ENTRIES);
+        let fresh_peer: IpAddr = "192.0.2.9".parse()?;
+        let fresh = limiter
+            .permit(fresh_peer, b"v", start + WINDOW)
+            .map_err(|w| format!("wait {w}"))?;
+        assert_eq!(limiter.active_entries(), 1);
+        limiter.success(fresh);
+        assert_eq!(limiter.active_entries(), 0);
+
+        // Fill within one window so eviction (forget_oldest) runs and updates active.
+        let oldest = peer_at(0)?;
+        let newest = peer_at(MAX_ENTRIES.saturating_sub(1))?;
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(limiter.permit(oldest, b"u", start).is_ok());
+        }
+        for i in 1..MAX_ENTRIES.saturating_sub(1) {
+            let at = start + Duration::from_micros(u64::try_from(i)?);
+            assert!(limiter.permit(peer_at(i)?, b"u", at).is_ok());
+        }
+        let newest_at = start + Duration::from_secs(1);
+        let mut newest_tok = None;
+        for _ in 0..MAX_ATTEMPTS {
+            newest_tok = Some(
+                limiter
+                    .permit(newest, b"u", newest_at)
+                    .map_err(|w| format!("wait {w}"))?,
+            );
+        }
+        assert_eq!(limiter.active_entries(), MAX_ENTRIES);
+        assert!(limiter.blocked_ms(oldest, b"u", newest_at).is_some());
+        assert!(limiter.blocked_ms(newest, b"u", newest_at).is_some());
+
+        // Trigger forget_oldest within the same window.
+        let trigger = limiter
+            .permit(fresh_peer, b"w", newest_at + Duration::from_millis(1))
+            .map_err(|w| format!("wait {w}"))?;
+        let entries = limiter.read_attempts().entries;
+        assert_eq!(limiter.active_entries(), entries);
+        assert_eq!(entries, (MAX_ENTRIES / 2).saturating_add(1));
+        assert_eq!(limiter.blocked_ms(oldest, b"u", newest_at), None);
+        assert!(limiter.blocked_ms(newest, b"u", newest_at).is_some());
+
+        limiter.success(newest_tok.ok_or("missing token")?);
+        limiter.success(trigger);
+        assert_eq!(limiter.active_entries(), limiter.read_attempts().entries);
+        assert_eq!(limiter.blocked_ms(newest, b"u", newest_at), None);
         Ok(())
     }
 }

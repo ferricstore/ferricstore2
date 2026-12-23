@@ -227,7 +227,7 @@ impl GroupSnapshots {
 
     /// Deletes the parts no kept snapshot file names and nothing holds.
     fn collect(&self) -> io::Result<()> {
-        let (watermark, pinned_before) = self.parts.gc_watermark();
+        let (gc, watermark, pinned_before) = self.parts.begin_gc();
         let mut kept = HashSet::new();
         for suffix in [FINISHED, ADOPTED] {
             for id in self.ids(suffix)? {
@@ -241,7 +241,9 @@ impl GroupSnapshots {
                 kept.extend(references(&file, id).map_err(at(&path))?);
             }
         }
-        self.parts.collect(watermark, &pinned_before, &kept)
+        let collected = self.parts.collect(watermark, &pinned_before, &kept);
+        drop(gc);
+        collected
     }
 
     fn adopt_now(&self, id: u64) -> io::Result<()> {

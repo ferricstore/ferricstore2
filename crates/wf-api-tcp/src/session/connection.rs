@@ -16,6 +16,7 @@
 //! request.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,18 +56,6 @@ const SESSION_CHECK: Duration = Duration::from_secs(1);
 
 /// Inline lane slots covering the 16 default shard lanes `1..=16`.
 const EXTRA_INLINE_LANES: usize = 16;
-/// Cap on distinct spilled lane buckets (`lane > 16`, power of two) so a
-/// client sending arbitrary `lane` headers cannot grow per-connection lane
-/// maps without bound.
-const MAX_SPILLED_LANES: u32 = 256;
-
-/// Maps any spilled lane (`lane > 16`) into a bounded bucket in
-/// `17..17 + MAX_SPILLED_LANES`, preserving strict per-lane FIFO ordering
-/// while bounding both [`Orders`] and writer lane state.
-const fn spill_lane(lane: u32) -> u32 {
-    let base = 17_u32;
-    base.saturating_add(lane.saturating_sub(base) & (MAX_SPILLED_LANES - 1))
-}
 
 /// The counters of lanes past 0. A connection keeps it from its first
 /// request on such a lane to its end, so it fits the allocator's 160-byte
@@ -95,11 +84,28 @@ impl Orders {
             usize::try_from(lane.saturating_sub(1))
                 .ok()
                 .and_then(|slot| extra.inline.get_mut(slot))
-                .unwrap_or_else(|| extra.other.entry(spill_lane(lane)).or_insert(0))
+                .unwrap_or_else(|| extra.other.entry(lane).or_insert(0))
         };
         let order = *next;
         *next = next.saturating_add(1);
         order
+    }
+
+    /// Reclaims a spilled lane (`lane > 16`) once every order issued on it has
+    /// been delivered (`next == delivered_next`), returning `true` when the
+    /// lane is idle so the writer can drop its matching counter too.
+    fn reclaim_if_idle(&mut self, lane: u32, delivered_next: u64) -> bool {
+        let Some(extra) = self.extra.as_mut() else {
+            return false;
+        };
+        let Entry::Occupied(entry) = extra.other.entry(lane) else {
+            return false;
+        };
+        if *entry.get() == delivered_next {
+            entry.remove();
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
