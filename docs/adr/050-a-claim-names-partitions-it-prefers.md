@@ -176,11 +176,12 @@ On 23 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
   9,600 more rounds with other seeds passed too. This found the gaps that
   ADR-013 lists under 23 Dec, some of them older than this feature.
 - **What it costs.** Claims without the fields, 400,000 Flows by four clients,
-  5 runs before and 15 after: 2.4 to 2.5 ms of the server's CPU per 1,000 Flows
-  both times, and 289,000 to 314,000 Flows a second before against 284,000 to
-  320,000 after, but for one run whose client processes took 3 s to start. One
-  Flow claimed on a shard, at the median, with other partitions' Flows due
-  before it:
+  11 runs before and 21 after: 2.4 to 2.6 ms of the server's CPU per 1,000 Flows
+  both times, and 270,000 to 314,000 Flows a second before against 274,000 to
+  320,000 after, but for two runs of about 86,000. Those met a pause of the whole
+  machine: 394 more runs, the two builds in turn, showed one every few minutes,
+  in either build, and clients stood still before they had connected. One Flow
+  claimed on a shard, at the median, with other partitions' Flows due before it:
 
   | Queued before it | Any partition | Only its partition | Prefers its partition |
   |---|---|---|---|

@@ -217,7 +217,8 @@ forever on that.
   which wakes one waiter that reclaims, whatever state the Flow ran from.
   - *When.* A shard looks at most every 100 ms, and an idle one wakes every
     250 ms, so the Flow is taken over within about 350 ms of the end of its
-    lease. A renewed lease has moved, and is not told of.
+    lease; 40 times on an idle macOS node it took 92 to 125 ms. A renewed lease
+    has moved, and is not told of.
   - *What it costs.* One comparison a round while no lease has ended. One look
     tells of about 4,096 Flows of a type and priority; the rest come with the
     next. Nothing is stored: a shard that starts or takes over tells of every
