@@ -52,8 +52,10 @@ pub fn single(name: &str) -> Option<&'static str> {
 }
 
 /// Ceiling on estimated expanded bytes of shared options cloned across batch
-/// items (32 MiB).
-pub(super) const MAX_EXPANDED_BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// items: 64 MiB, the request bytes one connection may have in flight
+/// (ADR-017), so a batch that names once what its items share holds no more
+/// than one that repeats it.
+pub(super) const MAX_EXPANDED_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Sums approximate byte sizes of shared `(key, value)` entries.
 pub(super) fn shared_term_bytes<'a>(entries: impl Iterator<Item = &'a (Vec<u8>, Term)>) -> usize {
@@ -253,7 +255,7 @@ pub fn reply(
 mod tests {
     use super::super::term::map;
     use super::super::{children, create_many};
-    use super::{Term, parse};
+    use super::{Term, check_expanded_limit, parse};
 
     #[test]
     fn create_many_rejects_shared_field_amplification_before_cloning() {
@@ -263,7 +265,7 @@ mod tests {
         let args = map(vec![
             ("type", Term::text("jobs")),
             ("state", Term::text("queued")),
-            ("payload", Term::Bin(vec![b'x'; 40 * 1024])),
+            ("payload", Term::Bin(vec![b'x'; 70 * 1024])),
             ("items", Term::List(items)),
         ]);
         let err = create_many::parse(&args).err();
@@ -282,6 +284,15 @@ mod tests {
         assert!(create_many::parse(&small).is_ok());
     }
 
+    /// Batches that say once what every item shares: a 4 KiB payload for
+    /// 10,000 Flows, and the most items with attributes and a retry policy.
+    #[test]
+    fn a_batch_of_flows_that_share_a_modest_payload_or_options_is_taken() {
+        for (items, shared) in [(10_000, 4 * 1024), (100_000, 512)] {
+            assert_eq!(check_expanded_limit(shared, items), Ok(()), "{items}");
+        }
+    }
+
     #[test]
     fn many_mutation_rejects_shared_field_amplification_before_cloning() {
         let items: Vec<Term> = (0..1_000)
@@ -294,7 +305,7 @@ mod tests {
             })
             .collect();
         let args = map(vec![
-            ("result", Term::Bin(vec![b'r'; 40 * 1024])),
+            ("result", Term::Bin(vec![b'r'; 70 * 1024])),
             ("items", Term::List(items)),
         ]);
         let err = parse("FLOW.COMPLETE_MANY", &args).err();
@@ -330,7 +341,7 @@ mod tests {
             ("type", Term::text("jobs")),
             ("success", Term::text("done")),
             ("failure", Term::text("failed")),
-            ("payload", Term::Bin(vec![b'p'; 40 * 1024])),
+            ("payload", Term::Bin(vec![b'p'; 70 * 1024])),
             ("children", Term::List(kids)),
         ]);
         let err = children::parse(&args).err();

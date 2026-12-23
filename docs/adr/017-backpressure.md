@@ -61,6 +61,17 @@ parks thousands of claims on one connection should use more connections.
 Not decided here: limits from measured drain rates instead of fixed item
 counts, and a node-wide memory budget.
 
+## Amendment: what a batch's items share counts for each of them (23 Dec)
+
+A batch (`FLOW.CREATE_MANY`, the `_MANY` changes, `FLOW.SPAWN_CHILDREN`)
+names once the options its items share, and the node keeps them for each: a
+16 MiB frame with 100,000 items could ask for more than a terabyte. A batch
+whose shared options, times its items, pass 64 MiB is refused whole before
+any is copied, `ERR batch expanded payload exceeds limit`. That is what one
+connection may have in flight, so a batch that names them once may hold what
+batches that repeat them could: 10,000 Flows that share a payload of 6 KiB,
+or 100,000 that share 600 bytes of options.
+
 ## Amendment: Elixir's connection limits, and the node's share (4 Dec)
 
 A comparison with Elixir's native listener found the node without its
