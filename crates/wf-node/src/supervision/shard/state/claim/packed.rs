@@ -70,6 +70,7 @@ impl ShardState {
         if self.on_hold() {
             return claimed;
         }
+        self.track_preferred(wall, request);
         if !request.running_only() {
             self.time_out_followers_into((wall, now), request, partitions, log);
         }

@@ -3,12 +3,15 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::queue::{PackedCompleteFlows, PackedCompleteItem};
+use wf_application::commands::flow::claim;
+use wf_application::commands::queue::{PackedCompleteFlows, PackedCompleteItem, Preference};
 
 use crate::codec::Reader;
 use crate::frame::FLAG_CUSTOM_PAYLOAD;
 
-use super::{ClaimDue, ClaimShape, CompleteItem, CompleteMany, Partitions, RequestError};
+use super::{
+    ClaimDue, ClaimShape, CompleteItem, CompleteMany, Partitions, Preferred, RequestError,
+};
 
 pub(super) const CLAIM_DUE_TAG: u8 = 0x91;
 const COMPLETE_MANY_TAG: u8 = 0x92;
@@ -16,6 +19,9 @@ const COMPLETE_MANY_OK_TAG: u8 = 0x93;
 const COMPLETE_AND_CLAIM_TAG: u8 = 0x9F;
 /// Smallest completion item: id, partition and lease lengths plus fencing.
 const MIN_COMPLETE_ITEM_BYTES: usize = 20;
+/// Set in a partition mode when the partitions the claim prefers follow
+/// (ADR-050).
+const PREFERS: u8 = 0x80;
 /// Smallest partition name: its length.
 const MIN_PARTITION_BYTES: usize = 4;
 
@@ -65,7 +71,7 @@ pub(super) fn parse_claim_due_body(
             ));
         }
     };
-    let partitions = partitions(reader).ok_or_else(invalid)?;
+    let (partitions, prefer) = partitions(reader).ok_or_else(invalid)?;
     Ok(ClaimDue {
         flow_type,
         state,
@@ -78,6 +84,7 @@ pub(super) fn parse_claim_due_body(
         priority: (priority != i64::MIN).then_some(priority),
         shape,
         partitions,
+        prefer,
     })
 }
 
@@ -100,20 +107,52 @@ pub fn claim_due(flags: u8, body: &[u8]) -> Result<ClaimDue, RequestError> {
     Ok(parsed)
 }
 
-fn partitions(reader: &mut Reader<'_>) -> Option<Partitions> {
-    match reader.u8()? {
-        0 => Some(Partitions::Any),
-        1 => owned(reader.bin()).map(Partitions::One),
-        2 => {
-            let count = reader.count(MIN_PARTITION_BYTES)?;
-            let mut names = Vec::with_capacity(count);
-            for _ in 0..count {
-                names.push(owned(reader.bin())?);
-            }
-            Some(Partitions::Many(names))
-        }
-        _ => None,
+fn partitions(reader: &mut Reader<'_>) -> Option<(Partitions, Option<Preferred>)> {
+    let mode = reader.u8()?;
+    let partitions = match mode & !PREFERS {
+        0 => Partitions::Any,
+        1 => Partitions::One(owned(reader.bin())?),
+        2 => Partitions::Many(names(reader)?),
+        _ => return None,
+    };
+    if mode & PREFERS == 0 {
+        return Some((partitions, None));
     }
+    let prefer = Preferred {
+        window_ms: u64::try_from(reader.i64()?).ok(),
+        partitions: names(reader)?,
+    };
+    Some((partitions, Some(prefer)))
+}
+
+fn names(reader: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
+    let count = reader.count(MIN_PARTITION_BYTES)?;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        names.push(owned(reader.bin())?);
+    }
+    Some(names)
+}
+
+/// Where a claim takes Flows from, and what of that first.
+///
+/// # Errors
+/// The refusal of a preference the claim cannot have.
+pub(crate) fn claim_scope(
+    partitions: Partitions,
+    prefer: Option<&Preferred>,
+) -> Result<(claim::Scope, Option<Box<Preference>>), String> {
+    let scope = match partitions {
+        Partitions::Any => (None, false),
+        Partitions::One(partition) => claim::scope_owned(partition),
+        Partitions::Many(partitions) => (Some(partitions), false),
+    };
+    let prefer = match prefer {
+        Some(prefer) => claim::preference(&prefer.partitions, prefer.window_ms, &scope)
+            .map_err(|error| error.to_string())?,
+        None => None,
+    };
+    Ok((scope, prefer))
 }
 
 /// Parses a compact `FLOW.COMPLETE_MANY` body.

@@ -10,7 +10,7 @@ use super::{Client, TestResult, start};
 
 const HELLO: u16 = 0x0001;
 const STARTUP: u16 = 0x000C;
-const COMPLETE_AND_CLAIM: u16 = 0x025C;
+pub(super) const COMPLETE_AND_CLAIM: u16 = 0x025C;
 
 fn put_u32(value: usize, out: &mut Vec<u8>) -> TestResult {
     out.extend_from_slice(&u32::try_from(value)?.to_be_bytes());
@@ -35,7 +35,7 @@ fn put_opt_bin(bytes: Option<&[u8]>, out: &mut Vec<u8>) -> TestResult {
     }
 }
 
-fn build_request(
+pub(super) fn build_request(
     items: &[CompleteItem<'_>],
     worker: &[u8],
     limit: i64,

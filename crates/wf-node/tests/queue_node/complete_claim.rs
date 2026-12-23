@@ -15,7 +15,7 @@ use wf_node::composition::QueueNode;
 
 use super::{TestResult, call, directory, open};
 
-fn run_complete_and_claim(
+pub(super) fn run_complete_and_claim(
     node: &QueueNode,
     completions: PackedCompleteFlows,
     request: ClaimFlows,
@@ -31,9 +31,9 @@ fn run_complete_and_claim(
     Ok(rx.recv_timeout(Duration::from_secs(5))??)
 }
 
-type PackedItem<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8], u64);
+pub(super) type PackedItem<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8], u64);
 
-fn pack_completions(
+pub(super) fn pack_completions(
     partition: Option<&[u8]>,
     items: &[PackedItem<'_>],
 ) -> TestResult<PackedCompleteFlows> {
@@ -81,6 +81,7 @@ fn claim_spec(worker: &[u8], limit: usize, partition: Option<&[u8]>) -> ClaimFlo
         priority: None,
         partitions: partition.map(|p| vec![p.to_vec()]),
         any_partition: false,
+        prefer: None,
         reclaim: None,
         block_ms: None,
         cancellation: None,

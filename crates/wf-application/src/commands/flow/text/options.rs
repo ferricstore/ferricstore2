@@ -183,8 +183,21 @@ pub(super) fn general(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
     Ok(options)
 }
 
+/// The partitions a claim prefers: a count, which may be none, and the names.
+fn counted<'a>(count: &Term, words: &'a [Term]) -> Result<(Term, &'a [Term]), FlowError> {
+    let count = int(count).and_then(|count| usize::try_from(count).ok());
+    let count = count.ok_or_else(|| {
+        FlowError::flow("prefer_partitions", "must be a count and that many names")
+    })?;
+    let (names, after) = words
+        .split_at_checked(count)
+        .ok_or_else(|| FlowError::flow("prefer_partitions", "count mismatch"))?;
+    Ok((Term::List(names.to_vec()), after))
+}
+
 /// `parse_flow_read_options/3`: `FULL`, `NOPAYLOAD`, `PAYLOAD [MAXBYTES n]`,
-/// `VALUE`, `PARTITIONS n ...` and attribute filters, then spec options.
+/// `VALUE`, `PARTITIONS n ...` and attribute filters, then spec options; and
+/// `PREFER_PARTITIONS n ...` (ADR-050).
 pub(super) fn read(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
     let mut options = Options::default();
     let mut rest = args;
@@ -230,6 +243,11 @@ pub(super) fn read(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
                     FlowError::rejected("ERR flow partition_keys count mismatch".to_owned())
                 })?;
                 options.push("partition_keys", Term::List(partitions.to_vec()));
+                after
+            }
+            ("PREFER_PARTITIONS", [count, more @ ..]) => {
+                let (partitions, after) = counted(count, more)?;
+                options.push("prefer_partitions", partitions);
                 after
             }
             ("ATTRIBUTE", [key, value, more @ ..]) => {

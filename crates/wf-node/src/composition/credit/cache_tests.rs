@@ -28,6 +28,7 @@ mod suite {
             priority: None,
             partitions: None,
             any_partition: false,
+            prefer: None,
             reclaim: None,
             block_ms: Some(0),
             cancellation,

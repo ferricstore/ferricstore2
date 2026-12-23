@@ -2,7 +2,7 @@
 
 use wf_application::commands::flow::term::{Term, map};
 use wf_application::commands::flow::{FlowCommand, create};
-use wf_application::commands::queue::{ClaimFlows, Partition};
+use wf_application::commands::queue::{ClaimFlows, Partition, Preference};
 use wf_domain::workflow::Outcome;
 
 use super::super::claim_request;
@@ -130,6 +130,18 @@ impl Pair {
         request.reclaim = [None, Some(0), Some(50)][self.rng.index(3)];
         if self.rng.below(5) == 0 {
             request.states = vec![b"running".to_vec()];
+        }
+        if self.rng.below(2) == 0 {
+            let names = [&b"p2"[..], b"p1", b"u7"];
+            let from = self.rng.index(names.len());
+            request.prefer = Some(Box::new(Preference {
+                partitions: (names.iter().skip(from))
+                    .map(|name| Partition::parse(name))
+                    .collect(),
+                window_ms: [1, 700, 60_000][self.rng.index(3)],
+                from_ms: None,
+            }));
+            self.done.preferred += 1;
         }
         request
     }

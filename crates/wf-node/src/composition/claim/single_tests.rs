@@ -92,6 +92,7 @@ mod suite {
             priority: None,
             partitions,
             any_partition: false,
+            prefer: None,
             reclaim: None,
             block_ms,
             cancellation: block_ms.map(|_| Cancellation::new()),

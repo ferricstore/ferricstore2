@@ -7,9 +7,9 @@
 //! [`MAX_ROUNDS`] claim rounds. A claim without a priority filter, while
 //! Flows of more than one priority are held across multiple shards, counts
 //! first and each round goes to the shards whose Flows reach the highest
-//! priority, for as many as they hold at it (audit gap G30). A blocking claim
-//! that found nothing parks in the waiter thread and starts a new attempt when
-//! woken.
+//! priority, for as many as they hold at it (audit gap G30); one that prefers
+//! partitions counts first too ([`prefer`], ADR-050). A blocking claim that
+//! found nothing parks in the waiter thread and starts a new attempt when woken.
 
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -22,12 +22,13 @@ use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::waiters::{Arrival, Parked, Wake};
 
 use super::admission::Class;
-use super::router::{Router, WakeMask, first_round_shares, peek_shares};
+use super::router::{Router, WakeMask, first_round_shares};
 
 mod packed;
 mod phased;
 #[cfg(test)]
 mod phased_tests;
+mod prefer;
 mod round;
 #[cfg(test)]
 mod round_tests;
@@ -38,9 +39,9 @@ mod single_tests;
 pub(crate) use packed::{
     ClaimPlan, continue_packed_short, start_packed, start_packed_routed, start_packed_with_credits,
 };
-use round::{Exhausted, Gather, answer, arrive, claimable, gather};
-pub(crate) use round::{blocking_from_ms, prefers_due};
-pub(crate) use round::{named, packed_named, pass_on};
+use prefer::start_windows;
+use round::{Exhausted, Gather, answer, arrive, claimable, gather, next_shares};
+pub(crate) use round::{blocking_from_ms, named, packed_named, pass_on};
 
 pub(crate) fn phased_applies(router: &Router, request: &ClaimFlows) -> bool {
     phased::applies(router, request)
@@ -136,18 +137,13 @@ fn attempt(router: &Router, mut run: Box<ClaimRun>, initial: Option<Vec<(usize, 
     run.timed = false;
     run.wait_ms = None;
     run.exhausted.reset(router.shards.len());
+    start_windows(&mut run.request, None);
     let holders =
         initial.unwrap_or_else(|| router.holders(&run.request, run.partitions.as_deref()));
     if holders.is_empty() {
         return settle(router, run);
     }
-    // With priorities to choose between across multiple shards, the shards say
-    // what they hold first, so the claim takes its type's highest priority (G30).
-    if holders.len() > 1
-        && run.request.priority.is_none()
-        && prefers_due(&run.request)
-        && router.mixed_priorities_for(&run.request.flow_type)
-    {
+    if router.peeks_first(&run.request, holders.len()) {
         return peek(router, run);
     }
     let holders = router.due_first(&run.request, run.partitions.is_some(), holders);
@@ -340,7 +336,7 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
     }
     let remaining = run.request.limit.saturating_sub(run.claimed.len());
     let turn = router.next_claim_turn();
-    let shares = peek_shares(remaining, &counts, turn);
+    let shares = next_shares(&mut run.request, remaining, &counts, parts, turn);
     claim_round(&router, run, shares);
 }
 

@@ -15,8 +15,8 @@ use wf_api_tcp::session::{ClientRules, Connections, Endpoint, InFlight, ServerIn
 use wf_application::commands::flow::effect::denial::Denial;
 use wf_application::commands::flow::{FlowCommand, FlowService, NodeService, Term};
 use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
-    Reply, ServiceError,
+    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, Preference,
+    QueueService, Reply, ServiceError,
 };
 use wf_domain::value::DomainError;
 
@@ -37,6 +37,7 @@ mod negotiation;
 mod no_reply;
 mod options;
 mod pipeline_rules;
+mod prefer;
 mod push;
 mod queue;
 mod stop;
@@ -50,7 +51,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// lease, ids starting with `slow` reply after 150 ms from another thread,
 /// creates of ids or claims by workers starting with `busy` are refused as
 /// busy, and creates of ids starting with `reroute` as not led here.
-/// A claim by worker `probe` echoes its options as the run state; a claim by
+/// A claim by worker `probe` echoes its options as the run state, and one by
+/// worker `prefers` the partitions it prefers; a claim by
 /// worker `park` keeps its cancellation in [`PARKED`] and never replies.
 /// Worker `governed` answers as the node answers a claim under a running
 /// limit with one credit free, which it does not park: no Flows at first,
@@ -177,7 +179,9 @@ impl QueueService for Scripted {
             lease_token: request.worker.iter().chain(b":1:1").copied().collect(),
             fence: 1,
             priority: 0,
-            run_state: if request.worker == b"probe" {
+            run_state: if request.worker == b"prefers" {
+                preference(request.prefer.as_deref()).into_bytes()
+            } else if request.worker == b"probe" {
                 format!(
                     "reclaim={:?};block={:?};cancel={}",
                     request.reclaim,
@@ -207,6 +211,21 @@ impl QueueService for Scripted {
             .map(|completion| outcome(&completion.id, b"stale", DomainError::StaleLease))
             .collect()));
     }
+}
+
+/// A claim's window and the partitions it prefers.
+fn preference(prefer: Option<&Preference>) -> String {
+    prefer.map_or_else(
+        || "none".to_owned(),
+        |prefer| {
+            let names: Vec<_> = prefer
+                .partitions
+                .iter()
+                .map(|partition| String::from_utf8_lossy(partition.name()))
+                .collect();
+            format!("{}:{}", prefer.window_ms, names.join(","))
+        },
+    )
 }
 
 /// Creates of ids starting with `dup` are refused; a get answers the id and

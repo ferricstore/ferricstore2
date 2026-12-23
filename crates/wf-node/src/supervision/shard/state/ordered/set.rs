@@ -182,6 +182,16 @@ impl<K: Ord + Clone, V> OrderedMap<K, V> {
         }
     }
 
+    pub(in super::super) fn get(&self, key: &K) -> Option<&V> {
+        match self {
+            Self::Few(deque) => {
+                let at = deque.binary_search_by(|(held, _)| held.cmp(key)).ok()?;
+                deque.get(at).map(|(_, value)| value)
+            }
+            Self::Many(chunks) => chunks.get(key),
+        }
+    }
+
     pub(in super::super) fn contains_key(&self, key: &K) -> bool {
         match self {
             Self::Few(deque) => deque.binary_search_by(|(held, _)| held.cmp(key)).is_ok(),

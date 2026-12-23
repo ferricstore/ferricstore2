@@ -16,6 +16,7 @@ mod coalesce;
 mod epochs;
 mod extract;
 mod model;
+mod preferring;
 mod queues;
 #[cfg(test)]
 mod tests;

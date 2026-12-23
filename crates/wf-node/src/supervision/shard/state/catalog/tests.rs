@@ -174,6 +174,7 @@ fn compacting_a_burst_relocates_live_queue_slots_without_stale_ids() -> TestResu
         priority: None,
         partitions: None,
         any_partition: true,
+        prefer: None,
         block_ms: None,
         cancellation: None,
         now_ms: None,

@@ -38,6 +38,7 @@ mod mutate;
 mod ordered;
 mod placed;
 mod policy;
+mod preferred;
 mod query;
 mod records;
 mod retention;
@@ -53,7 +54,7 @@ mod value;
 
 pub(crate) use batch::{BatchItems, BatchReplies, Unit};
 pub(crate) use capture::Captured;
-pub(crate) use claim::Peeked;
+pub(crate) use claim::{Peeked, Ranking};
 pub(crate) use create_many::CreateItems;
 pub(crate) use export::Exported;
 pub(crate) use key::{Key, KeyHash, Map, Parts, flow_key, flow_key_hashed};
@@ -109,6 +110,8 @@ pub(crate) struct ShardState {
     records: records::Table,
     /// Due time and creation sequence to record key, per queue.
     queues: Map<QueueKey, claim::Due>,
+    /// The queued Flows of the partitions claims prefer (ADR-050).
+    preferred: preferred::Preferred,
     /// Interned type and state names shared by hot entries, stubs, queues,
     /// and catalog keys.
     names: Names,
@@ -203,6 +206,7 @@ impl ShardState {
         Self {
             records: records::Table::default(),
             queues: Map::default(),
+            preferred: preferred::Preferred::default(),
             names: Names::default(),
             partitions: Partitions::default(),
             expiries: ordered::Ordered::default(),
@@ -254,6 +258,7 @@ impl ShardState {
     pub(crate) fn go_quiet(&mut self) {
         self.live = false;
         self.follow();
+        self.preferred.clear();
         self.child_events.clear();
         self.closing.clear();
         self.credit_releases.clear();

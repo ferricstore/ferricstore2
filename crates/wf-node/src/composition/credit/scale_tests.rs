@@ -33,6 +33,7 @@ fn claim_req(
         priority: None,
         partitions: None,
         any_partition: false,
+        prefer: None,
         reclaim: None,
         block_ms,
         cancellation,

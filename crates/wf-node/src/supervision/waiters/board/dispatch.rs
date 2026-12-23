@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use wf_application::commands::queue::Cancellation;
 
-use super::super::model::WaiterAction;
+use super::super::model::{ArrivalPartition, WaiterAction};
 use super::super::{Arrival, Wake};
 use super::{Board, PendingWake};
 
@@ -39,8 +39,41 @@ impl Board {
         }
     }
 
+    /// Whether no waiter is kept by a partition it prefers.
+    #[cfg(test)]
+    pub(in super::super) fn none_prefers(&self) -> bool {
+        let mut types = self.by_type.values();
+        types.all(|queues| queues.preferring.is_empty())
+    }
+
+    /// Wakes the waiters that prefer the partition of `arrival`: the best rank
+    /// first, then the longest parked (ADR-050).
+    fn wake_preferring(
+        &mut self,
+        arrival: &Arc<Arrival>,
+        now: Instant,
+        remaining: &mut usize,
+        wakes: &mut Vec<PendingWake>,
+    ) {
+        let ArrivalPartition::Named(name) = &arrival.partition else {
+            return;
+        };
+        let mut after = None;
+        while *remaining > 0
+            && let Some(queues) = self.by_type.get(&arrival.flow_type)
+            && let Some((place, id)) = queues.preferring.next(name, after)
+        {
+            after = Some(place);
+            if let Some(entry) = self.slab.get(id) {
+                let action = entry.parked.classify(arrival, now, *remaining);
+                self.apply_arrival_action((id, action, arrival), now, remaining, wakes);
+            }
+        }
+    }
+
     fn arrived_one(&mut self, arrival: &Arc<Arrival>, now: Instant, wakes: &mut Vec<PendingWake>) {
         let mut remaining = arrival.count.max(1);
+        self.wake_preferring(arrival, now, &mut remaining, wakes);
         let Some((mut broad, mut specific)) = self
             .by_type
             .get(&arrival.flow_type)

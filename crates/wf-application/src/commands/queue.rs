@@ -9,6 +9,7 @@
 mod error;
 mod packed;
 mod packed_mutate;
+mod prefer;
 mod route;
 
 use std::sync::Arc;
@@ -25,6 +26,7 @@ pub use packed::{
     PackedCreateItem, split_complete_and_claim,
 };
 pub use packed_mutate::{PackedMutationBatch, PackedMutationItem, PackedMutationKind};
+pub use prefer::Preference;
 pub use route::{FormatLevels, HeldBack, MemberRole, Route};
 
 /// One Flow to create.
@@ -75,6 +77,8 @@ pub struct ClaimFlows {
     /// Without listed partitions, claim from every partition (Elixir's
     /// `ANY`) instead of auto partitions only.
     pub any_partition: bool,
+    /// Take Flows of these partitions of its scope before others (ADR-050).
+    pub prefer: Option<Box<Preference>>,
     /// Also take Flows whose lease expired, with Elixir's `reclaim_ratio`
     /// (0 to 100): the percentage of the limit reclaimed before due Flows.
     /// No reclaim when absent. A claim for state `running` takes only

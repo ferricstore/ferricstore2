@@ -10,7 +10,7 @@ use wf_api_tcp::response::{self, ClaimedJob, STATUS_ERROR};
 use super::typed::Typed;
 use super::{Client, TestResult, start};
 
-const CLAIM_DUE: u16 = 0x0203;
+pub(super) const CLAIM_DUE: u16 = 0x0203;
 
 fn bin(out: &mut Vec<u8>, bytes: &[u8]) -> TestResult {
     out.extend_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
@@ -23,7 +23,12 @@ fn claim_due(reclaim: u8, ratio: i64, block_ms: i64) -> TestResult<Vec<u8>> {
     claim_by(b"probe", reclaim, ratio, block_ms)
 }
 
-fn claim_by(worker: &[u8], reclaim: u8, ratio: i64, block_ms: i64) -> TestResult<Vec<u8>> {
+pub(super) fn claim_by(
+    worker: &[u8],
+    reclaim: u8,
+    ratio: i64,
+    block_ms: i64,
+) -> TestResult<Vec<u8>> {
     let mut out = vec![0x91];
     bin(&mut out, b"jobs")?;
     out.extend_from_slice(&u32::MAX.to_be_bytes());
@@ -34,7 +39,8 @@ fn claim_by(worker: &[u8], reclaim: u8, ratio: i64, block_ms: i64) -> TestResult
     out.push(reclaim);
     out.extend_from_slice(&ratio.to_be_bytes());
     out.extend_from_slice(&i64::MIN.to_be_bytes());
-    out.extend_from_slice(&[1, 0]);
+    // Jobs with their run state, where the service echoes the options.
+    out.extend_from_slice(&[2, 0]);
     Ok(out)
 }
 
@@ -46,10 +52,10 @@ fn echoed(run_state: &[u8]) -> TestResult<Vec<u8>> {
         fencing_token: 1,
         run_state,
     };
-    Ok(response::typed_claim_jobs(&[job], ClaimShape::Jobs)?)
+    Ok(response::typed_claim_jobs(&[job], ClaimShape::JobsState)?)
 }
 
-fn refusal(client: &mut Client, body: &[u8]) -> TestResult<String> {
+pub(super) fn refusal(client: &mut Client, body: &[u8]) -> TestResult<String> {
     let reply = client.call(CLAIM_DUE, 1, FLAG_CUSTOM_PAYLOAD, body)?;
     let (status, value) = super::typed::reply(&reply.body)?;
     assert_eq!(status, STATUS_ERROR);

@@ -122,6 +122,7 @@ mod suite {
                         priority: None,
                         partitions: None,
                         any_partition: true,
+                        prefer: None,
                         reclaim: None,
                         block_ms: None,
                         cancellation: None,

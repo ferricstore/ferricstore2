@@ -319,6 +319,7 @@ pub(crate) fn fast_claim(name: &str, body: &[u8], client_clock: bool) -> Option<
         priority: fields.priority,
         partitions,
         any_partition,
+        prefer: None,
         reclaim: reclaim_expired.then_some(ratio),
         block_ms: fields.block_ms,
         cancellation: None,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition};
 
+pub(crate) use select::Ranking;
 use select::{claim_token, first_reclaim, modes, next_due, top_of, worker_text};
 
 use super::super::command;
@@ -34,13 +35,15 @@ pub(crate) struct Taken {
 
 /// What a shard could claim now for a request, and how long until a
 /// matching Flow falls due or a matching lease expires.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Peeked {
     pub(crate) available: usize,
     pub(crate) wait_ms: Option<u64>,
     /// The highest priority among the due Flows it could claim, and how
     /// many of them have it (audit gap G30).
     pub(crate) top: Option<(u8, usize)>,
+    /// What it could give a claim that prefers partitions (ADR-050).
+    pub(crate) ranking: Option<Box<Ranking>>,
 }
 
 /// A Flow a claim may take: its hot slab slot, interned state id, fence, and
@@ -73,6 +76,7 @@ impl ShardState {
         if self.on_hold() {
             return taken;
         }
+        self.track_preferred(wall, request);
         if !request.running_only() {
             self.time_out_followers((wall, now), request, partitions, &mut taken);
         }
@@ -113,22 +117,19 @@ impl ShardState {
     }
 
     /// Counts what [`Self::claim`] could take now, up to `limit`, without
-    /// changing anything.
+    /// changing any Flow.
     pub(crate) fn peek(
-        &self,
-        now: u64,
+        &mut self,
+        wall: u64,
         request: &ClaimFlows,
         limit: usize,
         partitions: Option<&[Partition]>,
     ) -> Peeked {
         if self.on_hold() {
-            return Peeked {
-                available: 0,
-                wait_ms: None,
-                top: None,
-            };
+            return Peeked::default();
         }
-        let now = request.now_ms.unwrap_or(now);
+        let now = request.now_ms.unwrap_or(wall);
+        self.track_preferred(wall, request);
         let mut available = 0_usize;
         let mut next: Option<u64> = None;
         let mut top = None;
@@ -152,6 +153,7 @@ impl ShardState {
             available: available.min(limit),
             wait_ms: next.map(|at| at.saturating_sub(now)),
             top,
+            ranking: self.ranking(now, request, limit, partitions),
         }
     }
 

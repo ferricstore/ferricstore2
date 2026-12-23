@@ -7,14 +7,14 @@
 //! service does not implement are refused by name.
 
 use wf_application::authorization::keys;
-use wf_application::commands::flow::{self, FlowCommand, claim};
+use wf_application::commands::flow::{self, FlowCommand};
 use wf_application::commands::queue::{
     BatchOp, BatchOutcomes, ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome, NewFlow,
     PackedClaimedFlows, ServiceError,
 };
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header};
-use crate::request::{self, ClaimShape, DirectCompleteMany, DirectCreateMany, Partitions};
+use crate::request::{self, ClaimShape, DirectCompleteMany, DirectCreateMany};
 use crate::response;
 
 use super::connection::ReplyTo;
@@ -296,11 +296,8 @@ pub(super) fn build_claim_request(
                 .to_owned(),
         );
     };
-    let (partitions, any_partition) = match parsed.partitions {
-        Partitions::Any => (None, false),
-        Partitions::One(partition) => claim::scope_owned(partition),
-        Partitions::Many(partitions) => (Some(partitions), false),
-    };
+    let ((partitions, any_partition), prefer) =
+        request::claim_scope(parsed.partitions, parsed.prefer.as_ref())?;
     let request = ClaimFlows {
         flow_type: parsed.flow_type,
         states: parsed.state.into_iter().collect(),
@@ -310,6 +307,7 @@ pub(super) fn build_claim_request(
         priority,
         partitions,
         any_partition,
+        prefer,
         reclaim: parsed.reclaim_expired.then_some(ratio),
         block_ms,
         cancellation: block_ms.map(|_| context.closed.clone()),

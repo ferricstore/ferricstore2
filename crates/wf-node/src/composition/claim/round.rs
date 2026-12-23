@@ -9,8 +9,8 @@ use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, PackedClaimedFlow
 use crate::supervision::shard::state::Peeked;
 use crate::supervision::waiters::Arrival;
 
-use super::super::router::Router;
-use super::Blocking;
+use super::super::router::{Router, peek_shares};
+use super::{Blocking, prefer};
 
 /// Blocking deadline helper shared between unpacked, packed, and fused claims.
 pub(crate) fn blocking_from_ms(block_ms: Option<u64>) -> Blocking {
@@ -151,10 +151,17 @@ pub(crate) fn pass_on<'a>(
     }
 }
 
-/// Whether a claim takes due Flows, highest priority first, before
-/// expired leases: any claim but one of expired leases only.
-pub(crate) fn prefers_due(request: &ClaimFlows) -> bool {
-    !request.running_only()
+/// The next round of `request`: how many of the `remaining` Flows each shard
+/// that peeked is asked for, by what the claim prefers or else by `counts`.
+pub(super) fn next_shares(
+    request: &mut Arc<ClaimFlows>,
+    remaining: usize,
+    counts: &[(usize, u64)],
+    parts: &[(usize, usize, Peeked)],
+    turn: usize,
+) -> Vec<(usize, usize)> {
+    prefer::shares(request, remaining, parts)
+        .unwrap_or_else(|| peek_shares(remaining, counts, turn))
 }
 
 /// The shards whose claimable due Flows reach the highest priority any
@@ -186,7 +193,9 @@ pub(super) fn claimable(
     request: &ClaimFlows,
     parts: &[(usize, usize, Peeked)],
 ) -> Vec<(usize, u64)> {
-    let top = prefers_due(request).then(|| top_counts(parts)).flatten();
+    let top = (!request.running_only())
+        .then(|| top_counts(parts))
+        .flatten();
     top.unwrap_or_else(|| {
         parts
             .iter()

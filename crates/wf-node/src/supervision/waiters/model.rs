@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition};
+use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition, Preference};
 
 /// What a parked claim does next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +95,8 @@ pub(crate) struct Parked {
     pub(crate) priority: Option<u8>,
     /// Partition filter of this claim.
     pub(crate) scope: PartitionScope,
+    /// The partitions whose arrivals wake it before others (ADR-050).
+    pub(crate) prefer: Option<Box<Preference>>,
     /// Whether the request uses an explicit client `now_ms` clock.
     pub(crate) custom_clock: bool,
     /// Whether the request claims only expired leases (`state == ["running"]`).
@@ -130,6 +132,7 @@ impl Parked {
             states: request.states.clone(),
             priority: request.priority,
             scope,
+            prefer: request.prefer.clone(),
             custom_clock: request.now_ms.is_some(),
             running_only: request.running_only(),
             epoch,
@@ -154,6 +157,7 @@ impl Parked {
             states: Vec::new(),
             priority: None,
             scope: PartitionScope::TimerOnly,
+            prefer: None,
             custom_clock: false,
             running_only: false,
             epoch: 0,

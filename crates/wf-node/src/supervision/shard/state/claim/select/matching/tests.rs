@@ -64,6 +64,7 @@ fn claim_req(flow_type: &[u8], states: &[&[u8]], priority: Option<u8>) -> ClaimF
         cancellation: None,
         partitions: None,
         any_partition: true,
+        prefer: None,
         records: None,
         governance: wf_application::commands::queue::ClaimGovernance::default(),
     }

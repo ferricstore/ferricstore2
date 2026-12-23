@@ -10,6 +10,8 @@ With `FERRICSTORE_HTTP_ENABLED=true` the node also serves the FerricStore HTTP p
 
 A worker's connection that waits for its next job costs the node about 2 KB of memory, about what a bare Erlang process takes: a million connections that had sent nothing measured 1.9 GB on Linux, and one that has sent Flow commands 2.2 KB, beside the operating system's own memory for their sockets ([ADR-039](docs/adr/039-what-a-waiting-connection-holds.md), [Connections](deploy/README.md#connections)).
 
+A claim can say which partitions it would rather have (`prefer_partitions`, best first) and still take anything else in its scope in the same request: a GPU worker keeps taking work for the model it has loaded, and swaps only when that runs out. A Flow is never passed over for one that fell due `prefer_window_ms` (a minute unless given) or more after it, priority comes before preference, and a new Flow wakes a waiting claim that prefers its partition first ([ADR-050](docs/adr/050-a-claim-names-partitions-it-prefers.md)).
+
 A node on its own backs itself up while it runs (`--backup-dir`): its log every 5 s and everything once a day, so any moment of the last 7 days can be restored with `ferricstore2 restore --at <time>`, checked with `ferricstore2 backup verify`, and looked at on hold (`--hold true`) before any work is handed out ([Backup and restore](deploy/README.md#backup-and-restore), [ADR-049](docs/adr/049-backup-and-restore-of-a-node.md)).
 
 ## Development

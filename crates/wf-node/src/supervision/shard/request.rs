@@ -208,6 +208,7 @@ mod tests {
             priority: None,
             partitions: None,
             any_partition: false,
+            prefer: None,
             reclaim: None,
             block_ms: None,
             cancellation: None,

@@ -21,9 +21,9 @@ use crate::supervision::shard::state::Peeked;
 use crate::supervision::shard::state::credit::CreditPool;
 use crate::supervision::waiters::{Arrival, Parked, Wake};
 
-use super::super::router::{Router, WakeMask, first_round_shares, peek_shares};
-use super::round::{Exhausted, Gather, answer, arrive, claimable, gather};
-use super::{Blocking, MAX_ROUNDS, packed_named, pass_on, prefers_due};
+use super::super::router::{Router, WakeMask, first_round_shares};
+use super::round::{Exhausted, Gather, answer, arrive, claimable, gather, next_shares};
+use super::{Blocking, MAX_ROUNDS, packed_named, pass_on, start_windows};
 
 fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut WakeMask>) {
     if let Some(wakes) = wakes {
@@ -67,16 +67,13 @@ fn attempt(
     run.timed = false;
     run.wait_ms = None;
     run.exhausted.reset(router.shards.len());
+    start_windows(&mut run.request, None);
     let holders =
         initial.unwrap_or_else(|| router.holders(&run.request, run.partitions.as_deref()));
     if holders.is_empty() {
         return settle(router, run);
     }
-    if holders.len() > 1
-        && run.request.priority.is_none()
-        && prefers_due(&run.request)
-        && router.mixed_priorities_for(&run.request.flow_type)
-    {
+    if router.peeks_first(&run.request, holders.len()) {
         return peek(router, run, wakes);
     }
     let holders = router.due_first(&run.request, run.partitions.is_some(), holders);
@@ -283,7 +280,8 @@ fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
     }
     let remaining = run.request.limit.saturating_sub(run.claimed.len());
     let turn = router.next_claim_turn();
-    claim_round(&router, run, peek_shares(remaining, &counts, turn), None);
+    let shares = next_shares(&mut run.request, remaining, &counts, parts, turn);
+    claim_round(&router, run, shares, None);
 }
 
 fn settle(router: &Router, run: Box<PackedRun>) {

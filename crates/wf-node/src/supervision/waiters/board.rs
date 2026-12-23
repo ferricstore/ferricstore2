@@ -120,7 +120,7 @@ impl Board {
             self.custom_clock = self.custom_clock.saturating_add(1);
         }
         let (queue_slot, prev) = if bucket.is_some() {
-            let (slot, prev) = self.link_tail(&parked.flow_type, &parked.scope, id);
+            let (slot, prev) = self.link_tail(&parked, (id, seq));
             (Some(slot), prev)
         } else {
             (None, None)
@@ -146,16 +146,15 @@ impl Board {
 
     fn link_tail(
         &mut self,
-        flow_type: &[u8],
-        scope: &PartitionScope,
-        id: usize,
+        parked: &Parked,
+        (id, seq): (usize, u64),
     ) -> (QueueSlot, Option<usize>) {
-        let (slot, old_tail) = if let Some(queues) = self.by_type.get_mut(flow_type) {
-            queues.link_tail(scope, id)
+        let (slot, old_tail) = if let Some(queues) = self.by_type.get_mut(&parked.flow_type) {
+            queues.link_tail(parked, (id, seq))
         } else {
             let mut queues = TypeQueues::default();
-            let linked = queues.link_tail(scope, id);
-            self.by_type.insert(flow_type.to_vec(), queues);
+            let linked = queues.link_tail(parked, (id, seq));
+            self.by_type.insert(parked.flow_type.clone(), queues);
             linked
         };
         if let Some(old_tail) = old_tail
@@ -205,7 +204,7 @@ impl Board {
             next_entry.prev = entry.prev;
         }
         let empty = if let Some(queues) = self.by_type.get_mut(&entry.parked.flow_type) {
-            queues.unlink(slot, &entry.parked.scope, entry.prev, entry.next);
+            queues.unlink(slot, entry);
             queues.is_empty()
         } else {
             false

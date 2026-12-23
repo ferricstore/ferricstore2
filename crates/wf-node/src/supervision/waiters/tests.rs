@@ -20,6 +20,7 @@ use super::{
 };
 
 mod due;
+mod preferring;
 mod scale;
 
 type Log = Arc<Mutex<Vec<(usize, Wake)>>>;
@@ -45,6 +46,7 @@ fn parked_entry(
         states: vec![b"queued".to_vec()],
         priority: None,
         scope,
+        prefer: None,
         custom_clock: false,
         running_only: false,
         epoch,
@@ -236,6 +238,7 @@ fn cross_queue_epoch_isolation_avoids_spurious_retries_and_allocations() -> Resu
         states: vec![b"queued".to_vec()],
         priority: None,
         scope: PartitionScope::Auto,
+        prefer: None,
         custom_clock: false,
         running_only: false,
         epoch: idle_epoch,

@@ -245,8 +245,11 @@ may already be durable.
 `FLOW.CLAIM_DUE ... BLOCK <ms>` waits as on the native port. The wait
 ends early, and the claim answers what it has (an empty list when nothing
 was due), when the request's time passes, when the node stops, and when
-the client closes the connection. Keep `BLOCK` below the request's time
-and below the timeout of any proxy in between.
+the client closes the connection. With `PARTITION ANY PREFER_PARTITIONS 2
+model-a model-b` it takes work of those two first, in that order, and any
+other when they have none ([ADR-050](../adr/050-a-claim-names-partitions-it-prefers.md)).
+Keep `BLOCK` below the request's time and below the timeout of any proxy in
+between.
 
 ## Limits
 

@@ -313,6 +313,7 @@ impl ShardState {
                     leased: &mut self.leased,
                     leased_by_bucket: &mut self.leased_by_bucket,
                     type_buckets: &mut self.type_buckets,
+                    preferred: &mut self.preferred,
                     names: &self.names,
                 },
                 queue,

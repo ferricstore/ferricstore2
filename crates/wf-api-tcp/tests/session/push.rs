@@ -10,7 +10,7 @@ use super::{Client, Frame, TestResult, serving_connections, start};
 const HELLO: u16 = 0x0001;
 const PING: u16 = 0x0003;
 const STARTUP: u16 = 0x000C;
-const PUSH_SUBSCRIBE: u16 = 0x025D;
+pub(super) const PUSH_SUBSCRIBE: u16 = 0x025D;
 const PUSH_CREDIT: u16 = 0x025E;
 const PUSH_UNSUBSCRIBE: u16 = 0x025F;
 const PUSH_BATCH: u16 = 0x0260;
@@ -37,7 +37,7 @@ fn put_opt_bin(bytes: Option<&[u8]>, out: &mut Vec<u8>) -> TestResult {
     }
 }
 
-fn build_subscribe(
+pub(super) fn build_subscribe(
     sub_id: u64,
     initial_credits: u32,
     max_batch: u32,

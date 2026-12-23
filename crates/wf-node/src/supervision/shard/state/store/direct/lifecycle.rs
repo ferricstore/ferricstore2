@@ -129,10 +129,10 @@ impl ShardState {
         };
         queue_move_running_in(
             &mut self.queues,
-            &mut self.type_buckets,
+            (&mut self.type_buckets, &mut self.preferred),
             queue,
-            old_due.map(|due| (due, old_seq)),
-            (new_deadline, new_seq),
+            part_id,
+            (old_due.map(|due| (due, old_seq)), (new_deadline, new_seq)),
             slot_id,
         );
         catalog_remove_in(

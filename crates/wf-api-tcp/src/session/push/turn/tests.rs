@@ -99,6 +99,7 @@ fn make_subscription_with_session(
             cancellation: None,
             partitions: None,
             any_partition: true,
+            prefer: None,
             records: None,
             governance: wf_application::commands::queue::ClaimGovernance::default(),
         },

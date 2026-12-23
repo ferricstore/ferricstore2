@@ -58,6 +58,8 @@ mod held;
 mod kept_on_disk;
 mod lifecycle;
 mod log_growth;
+mod prefer;
+mod prefer_waiting;
 mod reclaim;
 mod replica;
 mod replica_big_values;
@@ -169,6 +171,7 @@ fn claim_request(limit: usize) -> ClaimFlows {
         priority: None,
         partitions: None,
         any_partition: false,
+        prefer: None,
         reclaim: None,
         block_ms: None,
         cancellation: None,

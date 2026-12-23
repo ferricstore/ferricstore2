@@ -5,19 +5,20 @@
 //! option: it takes only Flows whose lease expired.
 
 use super::FlowError;
-use super::create::partition_key;
 use super::opts::Opts;
 use super::record::{DEFAULT_PAYLOAD_MAX_BYTES, Include};
 use super::term::{Term, map};
 use crate::commands::queue::{ClaimFlows, ClaimGovernance, ClaimedFlow};
 
 mod filters;
+mod prefer;
+mod scope;
 
 use filters::states;
 pub(super) use filters::values;
+pub use prefer::preference;
+pub use scope::{Scope, scope, scope_owned};
 
-/// Most states times partitions one claim names.
-const MAX_FOOTPRINT: usize = 64;
 const ALLOWED: &[&str] = &[
     "type",
     "state",
@@ -40,6 +41,8 @@ const ALLOWED: &[&str] = &[
     "reclaim_ratio",
     "partition_key",
     "partition_keys",
+    "prefer_partitions",
+    "prefer_window_ms",
     "fork_group",
     "fork_arm",
 ];
@@ -124,69 +127,6 @@ fn fast_shape(text: &[u8]) -> Option<ClaimReturn> {
         .map(|(_, shape)| *shape)
 }
 
-/// Listed partitions, and whether every partition is allowed.
-pub type Scope = (Option<Vec<Vec<u8>>>, bool);
-
-/// The scope of a claim's single partition key, as Elixir reads it: `ANY`
-/// is every partition, `AUTO` or none the auto partitions, `GLOBAL` the
-/// unpartitioned Flows this node never has; any other name is that
-/// partition. Returns the listed partitions and whether any is allowed.
-#[must_use]
-pub fn scope(partition_key: Option<&[u8]>) -> Scope {
-    match partition_key {
-        None => (None, false),
-        Some(key) if key.eq_ignore_ascii_case(b"ANY") => (None, true),
-        Some(key) if key.eq_ignore_ascii_case(b"AUTO") => (None, false),
-        Some(key) if key.eq_ignore_ascii_case(b"GLOBAL") => (Some(Vec::new()), false),
-        Some(key) => (Some(vec![key.to_vec()]), false),
-    }
-}
-
-/// Owned version of [`scope`] for a single client-named partition key.
-#[must_use]
-pub fn scope_owned(key: Vec<u8>) -> Scope {
-    if key.eq_ignore_ascii_case(b"ANY") {
-        (None, true)
-    } else if key.eq_ignore_ascii_case(b"AUTO") {
-        (None, false)
-    } else if key.eq_ignore_ascii_case(b"GLOBAL") {
-        (Some(Vec::new()), false)
-    } else {
-        (Some(vec![key]), false)
-    }
-}
-
-fn partitions(opts: &Opts<'_>) -> Result<Scope, FlowError> {
-    let Some(keys) = opts.get("partition_keys") else {
-        return Ok(scope(partition_key(opts)?.as_deref()));
-    };
-    if opts.has("partition_key") {
-        return Err(FlowError::rejected(
-            "ERR flow partition_key and partition_keys are mutually exclusive".to_owned(),
-        ));
-    }
-    match keys {
-        Term::List(items) if !items.is_empty() => items
-            .iter()
-            .map(|item| match item {
-                Term::Bin(key) if !key.is_empty() => Ok(key.clone()),
-                _ => Err(FlowError::flow(
-                    "partition_keys",
-                    "must contain non-empty strings",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|mut keys| {
-                keys.dedup();
-                (Some(keys), false)
-            }),
-        _ => Err(FlowError::flow(
-            "partition_keys",
-            "must be a non-empty list",
-        )),
-    }
-}
-
 fn include(opts: &Opts<'_>, records: bool) -> Result<Option<Include>, FlowError> {
     let full = opts.boolean("full", records)?;
     let payload = opts.boolean("payload", full)?;
@@ -205,17 +145,6 @@ fn include(opts: &Opts<'_>, records: bool) -> Result<Option<Include>, FlowError>
         max_bytes,
         values,
     }))
-}
-
-/// Elixir's claim filter footprint (audit gap G34): the states named times
-/// the partitions named stay within 64, each counting at least one.
-fn footprint(states: usize, partitions: usize) -> Result<(), FlowError> {
-    if states.max(1) > MAX_FOOTPRINT.checked_div(partitions.max(1)).unwrap_or(0) {
-        return Err(FlowError::rejected(format!(
-            "ERR flow claim filter footprint exceeds maximum {MAX_FOOTPRINT}"
-        )));
-    }
-    Ok(())
 }
 
 /// Reads `FLOW.CLAIM_DUE` or `FLOW.RECLAIM`.
@@ -292,11 +221,13 @@ pub fn parse(name: &str, args: &Term) -> Result<ParsedClaim, FlowError> {
     };
     // A fork arm's claim takes the arm's type in its group's partition.
     let (flow_type, lane) = super::fork::claim_lane(&opts, flow_type)?;
-    let (partitions, any_partition) = match lane {
+    let scope = match lane {
         Some(partition) => (Some(vec![partition]), false),
-        None => partitions(&opts)?,
+        None => scope::named(&opts)?,
     };
-    footprint(states.len(), partitions.as_ref().map_or(0, Vec::len))?;
+    scope::footprint(states.len(), scope.0.as_ref().map_or(0, Vec::len))?;
+    let prefer = prefer::named(&opts, &scope)?;
+    let (partitions, any_partition) = scope;
     let request = ClaimFlows {
         flow_type,
         states,
@@ -306,6 +237,7 @@ pub fn parse(name: &str, args: &Term) -> Result<ParsedClaim, FlowError> {
         priority,
         partitions,
         any_partition,
+        prefer,
         reclaim: reclaim_expired.then_some(ratio),
         block_ms,
         cancellation: None,

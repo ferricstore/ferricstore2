@@ -116,6 +116,8 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
                 ("field", text("deadline_ms")),
             ]),
         ),
+        // A claim may name the partitions it prefers (ADR-050).
+        ("claim_preference", Value::Bool(true)),
         (
             "limits",
             map(vec![

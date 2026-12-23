@@ -58,6 +58,8 @@ struct Done {
     extended: u32,
     retried: u32,
     expired: usize,
+    /// Claims that preferred partitions (ADR-050).
+    preferred: usize,
 }
 
 struct Pair {
@@ -102,6 +104,7 @@ impl Pair {
         for shard in [&self.subject, &self.reference] {
             shard.check_slot_indexes()?;
             shard.check_type_bucket_invariants()?;
+            shard.check_preferred_index()?;
         }
         let counters = |shard: &ShardState| {
             (
@@ -188,6 +191,7 @@ fn run(seed: u64) -> TestResult {
         &report,
     )?;
     ensure(done.reclaimed > 5 && done.expired > 300, &report)?;
+    ensure(done.preferred > 10, &report)?;
     Ok(())
 }
 

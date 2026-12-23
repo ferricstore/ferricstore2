@@ -30,6 +30,8 @@ pub(super) struct Upkeep {
     compacted_at: Option<u64>,
     pruned_at: Option<u64>,
     stubs_shrunk_at: Option<u64>,
+    /// When it last dropped the partitions claims stopped preferring.
+    forgot_at: Option<u64>,
     /// Buckets the indexes held right after the last prune.
     pub(super) index_len: usize,
     /// Slots the slab must reserve to count as sparse.
@@ -48,6 +50,7 @@ impl Default for Upkeep {
             compacted_at: None,
             pruned_at: None,
             stubs_shrunk_at: None,
+            forgot_at: None,
             index_len: 0,
             floor: COMPACT_FLOOR_SLOTS,
             index_floor: INDEX_FLOOR,
@@ -96,11 +99,16 @@ impl ShardState {
     /// the last prune or outnumber the Flows four to one. Each at most once per
     /// cooldown, so a shard with churn never spends its time here, and each
     /// costs one walk of what it gives back, on the shard thread. It also lets
-    /// go of the open handles of cold files the store deleted, on every tick.
+    /// go of the open handles of cold files the store deleted, on every tick,
+    /// and once per cooldown of the partitions claims stopped preferring.
     pub(crate) fn upkeep(&mut self, now: u64) {
         // A deleted cold file stays on disk while a handle to it is open: let
         // go of those on every tick (one atomic load when none was deleted).
         self.release_stale_cold_files();
+        if cooled(self.upkeep.forgot_at, now) {
+            self.preferred.forget_unused(now);
+            self.upkeep.forgot_at = Some(now);
+        }
         let compact =
             self.records.slab_sparse(self.upkeep.floor) && cooled(self.upkeep.compacted_at, now);
         let prune = self.indexes_grown() && cooled(self.upkeep.pruned_at, now);

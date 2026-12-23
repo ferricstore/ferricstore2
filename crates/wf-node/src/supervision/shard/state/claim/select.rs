@@ -13,8 +13,11 @@ use super::super::{Key, ShardState};
 use super::{Candidate, Due, Mode};
 
 mod matching;
+mod preferring;
 #[cfg(test)]
 mod worker_tests;
+
+pub(crate) use preferring::Ranking;
 
 /// Entries scanned for a partition match before the earliest due time of
 /// the whole queue is reported instead.
@@ -232,7 +235,8 @@ impl ShardState {
 
     /// Populates `out` with index entries of `mode` matching the request whose
     /// time has come: higher priority first, then due time or lease deadline,
-    /// then creation order. Uses O(1) slab indexing with zero hash probes.
+    /// then creation order. Uses O(1) slab indexing with zero hash probes. A
+    /// claim that prefers partitions has an order of its own ([`preferring`]).
     pub(super) fn candidates_into(
         &self,
         now: u64,
@@ -243,6 +247,9 @@ impl ShardState {
         out: &mut Vec<Candidate>,
     ) {
         out.clear();
+        if let Some(prefer) = request.prefer.as_deref() {
+            return self.preferring_into((now, limit), (request, prefer), mode, partitions, out);
+        }
         let mut matched = self.matching(request, mode);
         let Some((first_queue, first_due)) = matched.next() else {
             return;

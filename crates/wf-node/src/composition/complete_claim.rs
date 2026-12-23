@@ -166,17 +166,9 @@ fn admit_union(
 }
 
 fn should_precompute_shares(router: &Router, claim: &ClaimFlows, holders: &[(usize, u64)]) -> bool {
-    if holders.is_empty() || claim::phased_applies(router, claim) {
-        return false;
-    }
-    if holders.len() > 1
-        && claim.priority.is_none()
-        && claim::prefers_due(claim)
-        && router.mixed_priorities_for(&claim.flow_type)
-    {
-        return false;
-    }
-    true
+    !holders.is_empty()
+        && !claim::phased_applies(router, claim)
+        && !router.peeks_first(claim, holders.len())
 }
 
 fn is_governed(router: &Router, claim: &ClaimFlows) -> bool {

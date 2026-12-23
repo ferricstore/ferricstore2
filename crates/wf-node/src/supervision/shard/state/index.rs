@@ -9,6 +9,7 @@ use super::super::TypeMask;
 use super::super::{ShardSummary, TYPE_BUCKETS};
 use super::claim::Due;
 use super::cold::names::{Names, STATE_RUNNING, is_terminal_id};
+use super::preferred::Preferred;
 use super::records::SlotId;
 use super::{Entry, Key, Map, QueueKey, ShardState};
 
@@ -21,18 +22,24 @@ pub(super) struct QueueCounters<'a> {
     pub(super) leased: &'a mut u64,
     pub(super) leased_by_bucket: &'a mut Map<(u32, u32), u64>,
     pub(super) type_buckets: &'a mut TypeBucketCounts,
+    pub(super) preferred: &'a mut Preferred,
     pub(super) names: &'a Names,
 }
 
-/// Adjusts `ready`/`ready_by_priority`/`leased`/`leased_by_bucket` and
-/// per-type 64-bucket presence counts.
+/// Adjusts `ready`/`ready_by_priority`/`leased`/`leased_by_bucket`, per-type
+/// 64-bucket presence counts, and the index of preferred partitions.
 pub(super) fn count_queue(
     counters: &mut QueueCounters<'_>,
     queue: QueueKey,
-    part_id: u32,
+    (part_id, slot): (u32, (u64, u64)),
     added: bool,
 ) {
     counters.type_buckets.record(counters.names, queue, added);
+    if added {
+        counters.preferred.added(queue, part_id, slot);
+    } else {
+        counters.preferred.removed(queue, part_id, slot);
+    }
     let step = |counter: &mut u64| {
         *counter = if added {
             counter.saturating_add(1)
@@ -68,7 +75,7 @@ pub(super) fn queue_insert_in(
     slot: (u64, u64),
     slot_id: SlotId,
 ) {
-    count_queue(counters, queue, part_id, true);
+    count_queue(counters, queue, (part_id, slot), true);
     let due_map = queues.entry(queue).or_default();
     if queue.state_id == STATE_RUNNING {
         let prev_head = due_map
@@ -113,24 +120,25 @@ pub(super) fn queue_remove_in(
             counters
                 .type_buckets
                 .update_running_head(queue, prev_head, next_head);
-            count_queue(counters, queue, part_id, false);
+            count_queue(counters, queue, (part_id, slot), false);
         }
     } else if due_map
         .remove(&slot)
         .is_some_and(|indexed| indexed == slot_id)
     {
-        count_queue(counters, queue, part_id, false);
+        count_queue(counters, queue, (part_id, slot), false);
     }
 }
 
 /// Updates a leased running Flow's deadline slot in place while keeping the
-/// incremental earliest-lease heap synchronized.
+/// incremental earliest-lease heap and the index of preferred partitions
+/// synchronized.
 pub(super) fn queue_move_running_in(
     queues: &mut Map<QueueKey, Due>,
-    type_buckets: &mut TypeBucketCounts,
+    (type_buckets, preferred): (&mut TypeBucketCounts, &mut Preferred),
     queue: QueueKey,
-    old_slot: Option<(u64, u64)>,
-    new_slot: (u64, u64),
+    part_id: u32,
+    (old_slot, new_slot): (Option<(u64, u64)>, (u64, u64)),
     slot_id: SlotId,
 ) {
     if let Some(due_map) = queues.get_mut(&queue) {
@@ -139,8 +147,10 @@ pub(super) fn queue_move_running_in(
             .map(|(&(deadline, _), _)| deadline);
         if let Some(old) = old_slot {
             let _ = due_map.remove(&old);
+            preferred.removed(queue, part_id, old);
         }
         due_map.insert(new_slot, slot_id);
+        preferred.added(queue, part_id, new_slot);
         let next_head = due_map
             .first_key_value()
             .map(|(&(deadline, _), _)| deadline);
@@ -283,6 +293,7 @@ impl ShardState {
                     leased: &mut self.leased,
                     leased_by_bucket: &mut self.leased_by_bucket,
                     type_buckets: &mut self.type_buckets,
+                    preferred: &mut self.preferred,
                     names: &self.names,
                 },
                 queue,
@@ -307,6 +318,7 @@ impl ShardState {
                     leased: &mut self.leased,
                     leased_by_bucket: &mut self.leased_by_bucket,
                     type_buckets: &mut self.type_buckets,
+                    preferred: &mut self.preferred,
                     names: &self.names,
                 },
                 queue,

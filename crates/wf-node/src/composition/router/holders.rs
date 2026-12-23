@@ -146,6 +146,20 @@ impl Router {
         })
     }
 
+    /// Whether a claim over `holders` shards has them say what they hold
+    /// before its limit is split: with priorities to choose between, so it
+    /// takes its type's highest (audit gap G30), or partitions it prefers
+    /// (ADR-050).
+    pub(crate) fn peeks_first(&self, request: &ClaimFlows, holders: usize) -> bool {
+        if holders < 2 {
+            return false;
+        }
+        request.prefer.is_some()
+            || (request.priority.is_none()
+                && !request.running_only()
+                && self.mixed_priorities_for(&request.flow_type))
+    }
+
     /// Whether due-indexed Flows of more than one priority are held in
     /// `flow_type`'s 64-bucket slice, as of the shards' last rounds. A claim
     /// without a priority filter then peeks first, so it takes the highest

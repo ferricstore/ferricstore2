@@ -3,6 +3,7 @@
 
 mod cooldown;
 mod differential;
+mod preferred;
 mod slots;
 mod stubs;
 
@@ -159,6 +160,7 @@ pub(super) fn claim_request(limit: usize) -> ClaimFlows {
         priority: None,
         partitions: None,
         any_partition: true,
+        prefer: None,
         block_ms: None,
         cancellation: None,
         now_ms: None,

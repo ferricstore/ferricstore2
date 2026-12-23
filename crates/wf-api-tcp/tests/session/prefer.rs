@@ -1,0 +1,175 @@
+//! A compact claim names the partitions it prefers (ADR-050): bit 7 of its
+//! partition mode, then the window and the names, in `FLOW.CLAIM_DUE` and in
+//! the claims inside `FLOW.COMPLETE_AND_CLAIM` and `FLOW.PUSH.SUBSCRIBE`.
+
+use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
+use wf_api_tcp::request::ClaimShape;
+use wf_api_tcp::response::{self, ClaimedJob, STATUS_ERROR};
+
+use super::complete_claim::{COMPLETE_AND_CLAIM, build_request};
+use super::options::{CLAIM_DUE, claim_by, refusal};
+use super::push::{PUSH_SUBSCRIBE, build_subscribe};
+use super::typed::{Typed, at, bin, encode, map, reply};
+use super::{Client, TestResult, start};
+
+const HELLO: u16 = 0x0001;
+
+fn name(out: &mut Vec<u8>, bytes: &[u8]) -> TestResult {
+    out.extend_from_slice(&u32::try_from(bytes.len())?.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// What a claim sends after its reply shape: the partitions with bit 7 set,
+/// the window and the preferred names.
+fn preferring(partitions: &[&str], window_ms: i64, preferred: &[&str]) -> TestResult<Vec<u8>> {
+    let mut out = Vec::new();
+    match partitions {
+        [] => out.push(0x80),
+        [one] => {
+            out.push(0x81);
+            name(&mut out, one.as_bytes())?;
+        }
+        many => {
+            out.push(0x82);
+            out.extend_from_slice(&u32::try_from(many.len())?.to_be_bytes());
+            for one in many {
+                name(&mut out, one.as_bytes())?;
+            }
+        }
+    }
+    out.extend_from_slice(&window_ms.to_be_bytes());
+    out.extend_from_slice(&u32::try_from(preferred.len())?.to_be_bytes());
+    for one in preferred {
+        name(&mut out, one.as_bytes())?;
+    }
+    Ok(out)
+}
+
+/// `body` ends with the partition mode `0`; it now ends with `preference`.
+fn ending(mut body: Vec<u8>, preference: &[u8]) -> TestResult<Vec<u8>> {
+    if body.pop() != Some(0) {
+        return Err("the claim does not end with its partition mode".into());
+    }
+    body.extend_from_slice(preference);
+    Ok(body)
+}
+
+/// Worker `prefers` answers with its preference as the run state.
+fn claim(preference: &[u8]) -> TestResult<Vec<u8>> {
+    ending(claim_by(b"prefers", 0, 25, -1)?, preference)
+}
+
+fn echoed(run_state: &str) -> TestResult<Vec<u8>> {
+    let job = ClaimedJob {
+        id: b"f1",
+        partition: b"__flow_auto__:7",
+        lease_token: b"prefers:1:1",
+        fencing_token: 1,
+        run_state: run_state.as_bytes(),
+    };
+    Ok(response::typed_claim_jobs(&[job], ClaimShape::JobsState)?)
+}
+
+#[test]
+fn a_preference_reaches_the_service() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    for (partitions, window_ms, preferred, run_state) in [
+        (&["ANY"][..], -1, &["m-b", "m-a"][..], "60000:m-b,m-a"),
+        (&["m-a", "m-b"], 250, &["m-b"], "250:m-b"),
+        (&["m-a"], 1, &["m-a", "m-a"], "1:m-a"),
+        (&[], -1, &["__flow_auto__:7"], "60000:__flow_auto__:7"),
+        (&["ANY"], -1, &[], "none"),
+    ] {
+        let body = claim(&preferring(partitions, window_ms, preferred)?)?;
+        let reply = client.call(CLAIM_DUE, 1, FLAG_CUSTOM_PAYLOAD, &body)?;
+        assert_eq!(reply.body, echoed(run_state)?, "{run_state}");
+    }
+    // A claim without bit 7 prefers nothing.
+    let plain = claim_by(b"prefers", 0, 25, -1)?;
+    let reply = client.call(CLAIM_DUE, 1, FLAG_CUSTOM_PAYLOAD, &plain)?;
+    assert_eq!(reply.body, echoed("none")?);
+    Ok(())
+}
+
+#[test]
+fn a_wrong_preference_is_refused() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(
+        refusal(&mut client, &claim(&preferring(&[], -1, &["model-a"])?)?)?,
+        "ERR flow prefer_partitions names 'model-a', which this claim does not take from; claim \
+         partition_key ANY or list it in partition_keys"
+    );
+    assert_eq!(
+        refusal(&mut client, &claim(&preferring(&["ANY"], 0, &["a"])?)?)?,
+        "ERR flow prefer_window_ms must be a positive integer"
+    );
+    let whole = preferring(&["ANY"], -1, &["a"])?;
+    let (cut, _) = whole.split_at(whole.len().saturating_sub(1));
+    let long = [whole.as_slice(), &[0]].concat();
+    for broken in [cut, &long, &[0x83], &[0x80]] {
+        assert_eq!(
+            refusal(&mut client, &claim(broken)?)?,
+            "ERR native compact FLOW.CLAIM_DUE payload is invalid"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_claims_inside_other_commands_carry_one() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    let good = preferring(&["ANY"], -1, &["m-b"])?;
+    let outside = preferring(&["m-a"], -1, &["m-b"])?;
+    let refused = "ERR flow prefer_partitions names 'm-b'";
+    for (opcode, body) in [
+        (
+            COMPLETE_AND_CLAIM,
+            build_request(&[(b"f1", None, b"w:1:1", 1)], b"prefers", 1, 2)?,
+        ),
+        (PUSH_SUBSCRIBE, build_subscribe(7, 1, 1, b"prefers", 2)?),
+    ] {
+        let sent = ending(body.clone(), &outside)?;
+        let answer = client.call(opcode, 1, FLAG_CUSTOM_PAYLOAD, &sent)?;
+        let (status, value) = reply(&answer.body)?;
+        assert_eq!(status, STATUS_ERROR);
+        let Typed::Bin(message) = at(&value, &["message"])? else {
+            return Err("no message".into());
+        };
+        let message = String::from_utf8_lossy(message);
+        assert!(message.starts_with(refused), "{message}");
+        let sent = ending(body, &good)?;
+        let id = client.send(opcode, 1, FLAG_CUSTOM_PAYLOAD, &sent)?;
+        // The subscription is acknowledged first, then its batch comes.
+        let mut answer = client.receive()?;
+        if opcode == PUSH_SUBSCRIBE {
+            assert_eq!(answer.request_id, id);
+            assert_eq!(reply(&answer.body)?, (0, bin("OK")));
+            answer = client.receive()?;
+        }
+        let echo = b"60000:m-b";
+        assert!(
+            answer.body.windows(echo.len()).any(|part| part == echo),
+            "{:?}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_handshake_says_that_claims_can_prefer() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    let hello = encode(&map(&[("compression", bin("none"))]))?;
+    let (status, value) = reply(&client.call(HELLO, 0, 0, &hello)?.body)?;
+    assert_eq!(status, 0);
+    assert_eq!(
+        at(&value, &["capabilities", "claim_preference"])?,
+        &Typed::Bool(true)
+    );
+    Ok(())
+}

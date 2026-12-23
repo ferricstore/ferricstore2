@@ -27,7 +27,8 @@ mod typed_flow;
 use std::fmt;
 
 pub(crate) use compact::{
-    DirectCompleteAndClaim, DirectCompleteMany, complete_and_claim_direct, complete_many_direct,
+    DirectCompleteAndClaim, DirectCompleteMany, claim_scope, complete_and_claim_direct,
+    complete_many_direct,
 };
 pub use compact::{claim_due, complete_many};
 pub use compact_create::compact_create_many;
@@ -187,6 +188,15 @@ pub enum Partitions {
     Many(Vec<Vec<u8>>),
 }
 
+/// The partitions a compact claim prefers (ADR-050), as sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preferred {
+    /// How far apart Flows taken out of due order may fall due, if given.
+    pub window_ms: Option<u64>,
+    /// The partitions, best first.
+    pub partitions: Vec<Vec<u8>>,
+}
+
 /// `FLOW.CLAIM_DUE` in its compact form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimDue {
@@ -212,6 +222,8 @@ pub struct ClaimDue {
     pub shape: ClaimShape,
     /// Partitions to claim from.
     pub partitions: Partitions,
+    /// Partitions of those to claim from first, if named.
+    pub prefer: Option<Preferred>,
 }
 
 /// `FLOW.COMPLETE_MANY` in its compact form.

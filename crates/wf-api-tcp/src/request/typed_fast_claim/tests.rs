@@ -151,5 +151,23 @@ fn fast_claim_falls_back_on_edge_cases() -> Result<(), String> {
         ("deadline_ms", Term::Int(100)),
     ])?;
     assert!(fast_claim("FLOW.CLAIM_DUE", &with_deadline, false).is_none());
+
+    // Preferred partitions fall back, whatever they hold (ADR-050).
+    for (key, value) in [
+        (
+            "prefer_partitions",
+            Term::List(vec![Term::Bin(b"p1".to_vec())]),
+        ),
+        ("prefer_partitions", Term::Nil),
+        ("prefer_window_ms", Term::Int(5)),
+    ] {
+        let preferring = encode_map(vec![
+            ("type", Term::Bin(b"jobs".to_vec())),
+            ("worker", Term::Bin(b"w1".to_vec())),
+            ("partition_key", Term::Bin(b"ANY".to_vec())),
+            (key, value),
+        ])?;
+        assert!(fast_claim("FLOW.CLAIM_DUE", &preferring, false).is_none());
+    }
     Ok(())
 }

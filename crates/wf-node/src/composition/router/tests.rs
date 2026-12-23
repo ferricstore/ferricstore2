@@ -122,6 +122,7 @@ fn claim_request(
         priority,
         partitions: None,
         any_partition: true,
+        prefer: None,
         reclaim,
         block_ms,
         cancellation: None,

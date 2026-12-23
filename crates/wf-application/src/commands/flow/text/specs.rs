@@ -59,6 +59,7 @@ pub(super) const CLAIM_DUE: Spec = &[
     ("NOW", "now_ms", NonNegative),
     ("BLOCK", "block_ms", NonNegative),
     ("PARTITION", "partition_key", Partition),
+    ("PREFER_WINDOW_MS", "prefer_window_ms", Positive),
     ("RETURN", "return", Binary),
     ("RECLAIM_EXPIRED", "reclaim_expired", Boolean),
     ("RECLAIM_RATIO", "reclaim_ratio", NonNegative),

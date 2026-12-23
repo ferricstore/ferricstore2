@@ -8,7 +8,8 @@
 //!
 //! Arrivals only inspect `broad` + the matching `auto` or `named[name]` queue,
 //! merge-walking their heads by monotonic `seq` to preserve strict global FIFO
-//! order in O(matched) instead of scanning every parked tenant.
+//! order in O(matched) instead of scanning every parked tenant. Waiters that
+//! prefer partitions are also in [`Preferring`], which arrivals look at first.
 
 use std::ops::ControlFlow;
 use std::time::Instant;
@@ -18,6 +19,7 @@ use wf_application::commands::queue::Partition;
 
 use super::Parked;
 use super::model::{ArrivalPartition, PartitionScope};
+use super::preferring::Preferring;
 
 /// Shrink the slab backing store once completely empty past this capacity.
 const SLAB_SHRINK_THRESHOLD: usize = 4_096;
@@ -191,6 +193,8 @@ pub(super) struct TypeQueues {
     pub(super) broad: Option<Queue>,
     pub(super) auto: Option<Queue>,
     pub(super) named: HashMap<Vec<u8>, Queue>,
+    /// Every waiter of the queues above that prefers partitions.
+    pub(super) preferring: Preferring,
 }
 
 impl TypeQueues {
@@ -208,11 +212,14 @@ impl TypeQueues {
         (broad, specific)
     }
 
+    /// Links the `seq`th waiter that parked as `id`.
     pub(super) fn link_tail(
         &mut self,
-        scope: &PartitionScope,
-        id: usize,
+        parked: &Parked,
+        (id, seq): (usize, u64),
     ) -> (QueueSlot, Option<usize>) {
+        self.preferring.link(parked.prefer.as_deref(), seq, id);
+        let scope = &parked.scope;
         let slot = QueueSlot::classify(scope);
         match slot {
             QueueSlot::Broad => (slot, link_opt_tail(&mut self.broad, id)),
@@ -235,17 +242,13 @@ impl TypeQueues {
         None
     }
 
-    pub(super) fn unlink(
-        &mut self,
-        slot: QueueSlot,
-        scope: &PartitionScope,
-        prev: Option<usize>,
-        next: Option<usize>,
-    ) {
+    pub(super) fn unlink(&mut self, slot: QueueSlot, entry: &Entry) {
+        let (parked, prev, next) = (&entry.parked, entry.prev, entry.next);
+        self.preferring.unlink(parked.prefer.as_deref(), entry.seq);
         match slot {
             QueueSlot::Broad => update_opt_queue(&mut self.broad, prev, next),
             QueueSlot::Auto => update_opt_queue(&mut self.auto, prev, next),
-            QueueSlot::Named => self.unlink_named(scope, prev, next),
+            QueueSlot::Named => self.unlink_named(&parked.scope, prev, next),
         }
     }
 
