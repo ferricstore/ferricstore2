@@ -6,7 +6,7 @@
 //! never commit, and a member restored from it would hold that round.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use openraft::storage::RaftSnapshotBuilder;
@@ -238,6 +238,62 @@ fn install_does_not_reconcile_when_round_handed_concurrently() -> TestResult {
     let err = runtime.block_on(bridge.take(blank(7, 15), &mut Vec::new()));
     assert!(err.is_err());
     assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+/// A machine during whose promotion the watcher learns that the term is
+/// over: its demotion comes before the machine serves, so it does nothing.
+#[derive(Default)]
+struct EndedWhilePromoted {
+    leader_term: OnceLock<Arc<AtomicU64>>,
+    serving: AtomicBool,
+}
+
+impl ReplicatedMachine for EndedWhilePromoted {
+    fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
+        done(Ok(()));
+    }
+    fn promote(&self, done: Applied) {
+        if let Some(leader_term) = self.leader_term.get() {
+            leader_term.store(0, Ordering::Release);
+        }
+        self.demote();
+        self.serving.store(true, Ordering::Release);
+        done(Ok(()));
+    }
+    fn demote(&self) {
+        self.serving.store(false, Ordering::Release);
+    }
+    fn snapshot(&self, _done: Captured) -> bool {
+        false
+    }
+    fn install(&self, _snapshot: Box<dyn SnapshotSource>, done: Applied) {
+        done(Ok(()));
+    }
+}
+
+/// The watcher hears of the end of a term just before the bridge's metrics
+/// say so (`OpenRaft` publishes them one after the other): a promotion that
+/// ends in between is undone, since the watcher will not demote a machine
+/// whose term it already cleared.
+#[test]
+fn a_promotion_whose_term_the_watcher_ended_meanwhile_is_undone() -> TestResult {
+    let machine = Arc::new(EndedWhilePromoted::default());
+    let bridge = Bridge::new(Arc::clone(&machine) as _, (1, 7), store()?);
+    let _set = machine.leader_term.set(bridge.leader_term());
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    let voters = BTreeSet::from([1]);
+    metrics.current_leader = Some(1);
+    metrics.current_term = 4;
+    metrics.membership_config = Arc::new(openraft::StoredMembership::new(
+        None,
+        openraft::Membership::new(vec![voters.clone()], voters)?,
+    ));
+    let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
+    let _set = bridge.metrics.set(watched);
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(bridge.take(blank(4, 9), &mut Vec::new()))?;
+    assert!(!machine.serving.load(Ordering::Acquire));
     Ok(())
 }
 

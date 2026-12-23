@@ -161,22 +161,31 @@ impl Bridge {
             .clone()
     }
 
-    /// Whether this member leads as a voter in `term` now.
-    fn leads_in(&self, term: u64) -> bool {
+    /// Whether this member leads in `term` now, voting or not.
+    fn led_in(&self, term: u64) -> bool {
         self.metrics.get().is_some_and(|metrics| {
             let metrics = metrics.borrow_watched();
             metrics.running_state.is_ok()
                 && metrics.current_leader == Some(self.id)
                 && metrics.current_term == term
-                && roles::held(&metrics, self.id) == Some(Role::Voter)
         })
+    }
+
+    /// Whether this member leads as a voter in `term` now.
+    fn leads_in(&self, term: u64) -> bool {
+        self.led_in(term)
+            && self.metrics.get().is_some_and(|metrics| {
+                roles::held(&metrics.borrow_watched(), self.id) == Some(Role::Voter)
+            })
     }
 
     /// Promotes the machine for `term`, every earlier entry applied. Refuses
     /// promotion if uncommitted local rounds remain from an earlier term so
     /// the leader cannot diverge silently. A promotion that ends after another
     /// member took over is undone: the watcher may have demoted the machine
-    /// before it ended.
+    /// before it ended, and cleared its term, so it will not demote it again.
+    /// A member that leads on without voting keeps the term: it still
+    /// proposes the rounds its shards decided.
     async fn promote(
         &self,
         term: u64,
@@ -196,10 +205,12 @@ impl Bridge {
                     .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
             return Err(error);
         }
-        if !self.leads_in(term) {
-            let _cleared =
-                self.leader_term
-                    .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
+        if self.leader_term.load(Ordering::Acquire) != term || !self.leads_in(term) {
+            if !self.led_in(term) {
+                let _cleared =
+                    self.leader_term
+                        .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
             self.machine.demote();
         }
         Ok(())
