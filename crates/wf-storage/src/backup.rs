@@ -132,8 +132,15 @@ pub fn contains_path(outer: &Path, inner: &Path) -> bool {
     resolve_path(inner).starts_with(resolve_path(outer))
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
+enum ResolveStep {
+    Done(PathBuf),
+    Follow(PathBuf),
+}
+
 fn resolve_path(path: &Path) -> PathBuf {
-    let anchored = if path.is_relative() {
+    let mut current = if path.is_relative() {
         match std::env::current_dir() {
             Ok(cwd) => cwd.join(path),
             Err(_) => path.to_path_buf(),
@@ -141,22 +148,58 @@ fn resolve_path(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     };
-    let mut prefix = anchored.clone();
-    let mut suffix = Vec::new();
+    for hop in 0..=MAX_SYMLINK_HOPS {
+        match resolve_step(&current, hop < MAX_SYMLINK_HOPS) {
+            ResolveStep::Done(resolved) => return resolved,
+            ResolveStep::Follow(next) => current = next,
+        }
+    }
+    current
+}
+
+fn resolve_step(anchored: &Path, follow_symlinks: bool) -> ResolveStep {
     let mut components: Vec<Component<'_>> = anchored.components().collect();
+    let mut prefix: PathBuf = components.iter().copied().collect();
+    let mut suffix = Vec::new();
     loop {
         if let Ok(canonical) = fs::canonicalize(&prefix) {
-            return apply_components(canonical, &suffix);
+            return ResolveStep::Done(apply_components(canonical, &suffix));
+        }
+        if follow_symlinks && let Some(next) = follow_dangling_symlink(&prefix, &suffix) {
+            return ResolveStep::Follow(next);
         }
         let Some(last) = components.pop() else {
-            return apply_components(PathBuf::new(), &suffix);
+            return ResolveStep::Done(apply_components(PathBuf::new(), &suffix));
         };
         suffix.push(last);
         prefix = components.iter().copied().collect();
         if prefix.as_os_str().is_empty() {
-            return apply_components(PathBuf::new(), &suffix);
+            return ResolveStep::Done(apply_components(PathBuf::new(), &suffix));
         }
     }
+}
+
+fn follow_dangling_symlink(prefix: &Path, reversed_suffix: &[Component<'_>]) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(prefix).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    let target = fs::read_link(prefix).ok()?;
+    let mut next = if !target.is_absolute()
+        && let Some(parent) = prefix
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(target)
+    } else {
+        target
+    };
+    for component in reversed_suffix.iter().rev() {
+        next.push(component.as_os_str());
+    }
+    Some(next)
 }
 
 fn apply_components(mut base: PathBuf, reversed_suffix: &[Component<'_>]) -> PathBuf {
@@ -224,17 +267,21 @@ fn read_pieces_into(
     let mut left = length;
     while left > 0 {
         let size = usize::try_from(left).map_or(PIECE_BYTES, |left| left.min(PIECE_BYTES));
-        buffer.resize(size, 0);
-        match file.read_exact(buffer.as_mut_slice()) {
+        if buffer.len() < size {
+            buffer.resize(size, 0);
+        }
+        let slice = buffer.get_mut(..size).unwrap_or_default();
+        match file.read_exact(slice) {
             Ok(()) => {}
             Err(error) if short_is_damaged && error.kind() == io::ErrorKind::UnexpectedEof => {
                 return Err(damaged(path, "shorter than its base says"));
             }
             Err(error) => return Err(at(path)(error)),
         }
-        hasher.update(buffer.as_slice());
+        let slice: &[u8] = slice;
+        hasher.update(slice);
         left = left.saturating_sub(u64::try_from(size).unwrap_or(u64::MAX));
-        piece(buffer.as_slice())?;
+        piece(slice)?;
     }
     Ok(hex(&hasher.finalize()))
 }

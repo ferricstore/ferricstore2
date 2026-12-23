@@ -3,17 +3,19 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
 use std::path::Path;
 
 use crate::log::{GroupLogLimits, stream_whole_blocks};
 
 use super::super::directory::{SEGMENT, numbered};
 use super::super::{
-    BackupError, at, create_directories, create_directory_with, damaged, private, read_pieces_into,
-    sync_directory,
+    BackupError, PIECE_BYTES, at, create_directories, create_directory_with, damaged, private,
+    read_pieces_into, sync_directory,
 };
 use super::{Backup, Moment, RESTORING};
+
+const MIN_SEGMENT_IO_BUFFER_BYTES: usize = 64 * 1024;
 
 impl Backup {
     pub(super) fn restore_with(
@@ -75,6 +77,7 @@ impl Backup {
         let log = target.join("log");
         create_directories(&log, durable)?;
         let (last, cut) = moment.until;
+        let mut buffer = Vec::new();
         for segment in moment.base.segment..=last {
             let source = numbered(&self.directory.join("log"), segment, SEGMENT);
             let length = if segment == last {
@@ -87,7 +90,14 @@ impl Backup {
                     .ok_or_else(|| damaged(&source, "its lines are missing"))?
             };
             let path = numbered(&log, segment, SEGMENT);
-            restore_segment(&source, &path, length, limits.max_block_bytes, durable)?;
+            restore_segment(
+                &source,
+                &path,
+                length,
+                limits.max_block_bytes,
+                durable,
+                &mut buffer,
+            )?;
         }
         Ok(())
     }
@@ -101,25 +111,30 @@ fn restore_segment(
     length: u64,
     max_block_bytes: usize,
     durable: bool,
+    buffer: &mut Vec<u8>,
 ) -> Result<(), BackupError> {
-    let mut source_file = File::open(source).map_err(at(source))?;
-    let mut out = private().create_new(true).open(path).map_err(at(path))?;
+    let io_capacity = usize::try_from(length)
+        .map_or(PIECE_BYTES, |len| len.min(PIECE_BYTES))
+        .max(MIN_SEGMENT_IO_BUFFER_BYTES);
+    let mut reader = BufReader::with_capacity(io_capacity, File::open(source).map_err(at(source))?);
+    let mut out = BufWriter::with_capacity(
+        io_capacity,
+        private().create_new(true).open(path).map_err(at(path))?,
+    );
     let mut write_error: Option<io::Error> = None;
-    let streamed = stream_whole_blocks(&mut source_file, length, max_block_bytes, &mut |piece| {
-        out.write_all(piece).map_err(|error| {
-            let kind = error.kind();
-            write_error = Some(error);
-            io::Error::from(kind)
-        })
-    });
+    let streamed =
+        stream_whole_blocks(&mut reader, length, max_block_bytes, buffer, &mut |piece| {
+            out.write_all(piece).map_err(|error| {
+                let kind = error.kind();
+                write_error = Some(error);
+                io::Error::from(kind)
+            })
+        });
     let whole = match streamed {
         Ok(whole) => whole,
         Err(error) => {
             if let Some(write_err) = write_error {
                 return Err(at(path)(write_err));
-            }
-            if error.kind() == ErrorKind::UnexpectedEof {
-                return Err(damaged(source, "shorter than its lines say"));
             }
             return Err(at(source)(error));
         }
@@ -127,8 +142,27 @@ fn restore_segment(
     if !whole {
         return Err(damaged(source, "its blocks are not whole"));
     }
+    out.flush().map_err(at(path))?;
     if durable {
-        out.sync_all().map_err(at(path))?;
+        out.get_ref().sync_all().map_err(at(path))?;
+    }
+    Ok(())
+}
+
+/// Ensures `target` contains nothing other than `lost+found` and [`RESTORING`].
+fn check_empty(target: &Path) -> Result<(), BackupError> {
+    for entry in fs::read_dir(target).map_err(at(target))? {
+        let name = entry.map_err(at(target))?.file_name();
+        // What a new ext4 volume holds, plus our own marker once acquired.
+        let allowed = name
+            .to_str()
+            .is_some_and(|name| name == "lost+found" || name == RESTORING);
+        if !allowed {
+            return Err(BackupError::Refused(format!(
+                "{} is not empty: a restore needs a new data directory",
+                target.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -136,16 +170,7 @@ fn restore_segment(
 /// Makes `target` and marks it as being restored.
 fn prepare(target: &Path, durable: bool) -> Result<(), BackupError> {
     if target.exists() {
-        for entry in fs::read_dir(target).map_err(at(target))? {
-            let name = entry.map_err(at(target))?.file_name();
-            // What a new ext4 volume holds.
-            if name.to_str() != Some("lost+found") {
-                return Err(BackupError::Refused(format!(
-                    "{} is not empty: a restore needs a new data directory",
-                    target.display()
-                )));
-            }
-        }
+        check_empty(target)?;
     } else {
         create_directory_with(target, durable)?;
     }
@@ -160,6 +185,11 @@ fn prepare(target: &Path, durable: bool) -> Result<(), BackupError> {
         }
         Err(error) => return Err(at(&marker)(error)),
     };
+    if let Err(error) = check_empty(target) {
+        drop(file);
+        drop(fs::remove_file(&marker));
+        return Err(error);
+    }
     file.write_all(
         b"A restore into this directory has not finished. Empty it and restore again.\n",
     )

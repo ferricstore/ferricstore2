@@ -1,27 +1,24 @@
-//! Where the group log keeps its numbered segments.
+//! Numbered segment files for the group log.
 //!
-//! [`DirectoryStorage`] keeps each segment as `{number:020}.wfgl` in one
-//! directory. Creating and removing a segment syncs the directory so the
-//! change survives a crash. A segment writes zeros ahead of its appends, so
-//! an append's sync changes no file length (ADR-027). Tests wrap it to
-//! inject failures.
+//! [`DirectoryStorage`] stores `{number:020}.wfgl`, syncing its directory on
+//! creation/removal and pre-zeroing ahead of appends (ADR-027).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, IoSlice, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const SUFFIX: &str = ".wfgl";
 const DIGITS: usize = 20;
-/// The file whose lock keeps one log at a time writing the directory.
 const LOCK: &str = "lock";
-/// How long an open waits for another log's writer: under stress a write
-/// and its sync took seconds.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
+const MAX_READERS: usize = 16;
 
-/// Storage for the group log's segments. Every method is called from one
-/// thread at a time: recovery first, then the writer thread.
+type ReaderCache = Mutex<(Vec<(u64, Arc<File>)>, u64)>;
+
+/// Storage for the group log's segments (recovery first, then the writer thread).
 pub trait SegmentStorage: Send + Sync + 'static {
     /// Numbers of the segments present, in any order.
     ///
@@ -48,12 +45,10 @@ pub trait SegmentStorage: Send + Sync + 'static {
             .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
     }
 
-    /// Reads exact `buffer.len()` bytes of `segment` from `offset` into
-    /// `buffer` (ADR-049).
+    /// Reads exact `buffer.len()` bytes of `segment` from `offset` (ADR-049).
     ///
     /// # Errors
-    /// Returns the storage's I/O error (`NotFound` when the segment is not
-    /// there, `UnexpectedEof` when it holds fewer bytes).
+    /// Returns `NotFound`, `UnexpectedEof`, or the storage's I/O error.
     fn read_into(&self, segment: u64, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         let bytes = self.read_at(segment, offset, buffer.len())?;
         if bytes.len() != buffer.len() {
@@ -66,8 +61,7 @@ pub trait SegmentStorage: Send + Sync + 'static {
     /// The length of `segment` in bytes (ADR-049).
     ///
     /// # Errors
-    /// Returns the storage's I/O error, `NotFound` for a segment that is not
-    /// there.
+    /// Returns `NotFound` or the storage's I/O error.
     fn length(&self, segment: u64) -> io::Result<u64> {
         u64::try_from(self.read(segment)?.len()).map_err(|_| too_long())
     }
@@ -96,14 +90,10 @@ pub trait SegmentStorage: Send + Sync + 'static {
     /// Returns the storage's I/O error.
     fn remove(&self, segment: u64) -> io::Result<()>;
 
-    /// Waits until no other log writes these segments, and keeps them this
-    /// log's until the returned value is dropped: a closed log's writer
-    /// finishes the write in hand (ADR-018), whose positioned bytes must
-    /// not land on what a newer log wrote there (ADR-027).
+    /// Waits for exclusive writer ownership until the guard is dropped (ADR-018, ADR-027).
     ///
     /// # Errors
-    /// Returns the storage's I/O error, and `WouldBlock` when another log
-    /// keeps them longer than an open waits.
+    /// Returns the storage's I/O error, or `WouldBlock` on timeout.
     fn exclusive(&self) -> io::Result<Box<dyn Send>>;
 }
 
@@ -115,13 +105,10 @@ pub trait SegmentWriter: Send {
     /// Returns the storage's I/O error; some of `bytes` may have been written.
     fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
 
-    /// Appends `pieces` one after another: one write, its big records
-    /// handed over where they are instead of copied into one buffer
-    /// (ADR-032).
+    /// Appends `pieces` in one vectored write (ADR-032).
     ///
     /// # Errors
-    /// Returns the storage's I/O error; some of the pieces may have been
-    /// written.
+    /// Returns the storage's I/O error; some pieces may have been written.
     fn append_all(&mut self, pieces: &[&[u8]]) -> io::Result<()> {
         for piece in pieces {
             self.append(piece)?;
@@ -135,9 +122,7 @@ pub trait SegmentWriter: Send {
     /// Returns the storage's I/O error.
     fn sync(&mut self) -> io::Result<()>;
 
-    /// Gives back the space set aside after the appended bytes, durably, so
-    /// the segment holds its blocks only: before the next segment is
-    /// created, and as the log closes cleanly (ADR-027).
+    /// Reclaims pre-zeroed trailing space durably (ADR-027).
     ///
     /// # Errors
     /// Returns the storage's I/O error.
@@ -148,6 +133,7 @@ pub trait SegmentWriter: Send {
 #[derive(Clone, Debug)]
 pub struct DirectoryStorage {
     directory: PathBuf,
+    readers: Arc<ReaderCache>,
 }
 
 impl DirectoryStorage {
@@ -163,6 +149,7 @@ impl DirectoryStorage {
         }
         Ok(Self {
             directory: directory.to_path_buf(),
+            readers: Arc::default(),
         })
     }
 
@@ -170,6 +157,37 @@ impl DirectoryStorage {
     #[must_use]
     pub fn segment_path(&self, segment: u64) -> PathBuf {
         self.directory.join(format!("{segment:020}{SUFFIX}"))
+    }
+
+    fn cached_reader(&self, segment: u64) -> Result<Arc<File>, u64> {
+        let mut state = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = state.0.iter().position(|(id, _)| *id == segment) else {
+            return Err(state.1);
+        };
+        let (id, file) = state.0.remove(index);
+        state.0.push((id, Arc::clone(&file)));
+        Ok(file)
+    }
+
+    fn cache_reader(&self, segment: u64, generation: u64, file: &Arc<File>) {
+        let mut state = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.1 != generation || state.0.iter().any(|(id, _)| *id == segment) {
+            return;
+        }
+        if state.0.len() >= MAX_READERS {
+            state.0.remove(0);
+        }
+        state.0.push((segment, Arc::clone(file)));
+    }
+
+    fn reader(&self, segment: u64) -> io::Result<Arc<File>> {
+        let generation = match self.cached_reader(segment) {
+            Ok(file) => return Ok(file),
+            Err(generation) => generation,
+        };
+        let file = Arc::new(File::open(self.segment_path(segment))?);
+        self.cache_reader(segment, generation, &file);
+        Ok(file)
     }
 }
 
@@ -183,18 +201,13 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
-/// The segment number of a file name, if it is a segment file.
 fn segment_number(name: &str) -> Option<u64> {
     let digits = name.strip_suffix(SUFFIX)?;
     let all_digits = digits.len() == DIGITS && digits.bytes().all(|byte| byte.is_ascii_digit());
     all_digits.then(|| digits.parse().ok()).flatten()
 }
 
-/// Zeros a segment writes ahead of its appends: as many bytes as it holds,
-/// within these bounds, so a small log stays small and a busy one changes
-/// its file's length once every 4 MiB. On Linux a sync that changes the
-/// length also commits the journal, 2 to 3 times a small append's write
-/// and sync (ADR-027).
+/// Pre-zeroed lookahead bounds (64 KiB ..= 4 MiB, ADR-027).
 const AHEAD: (u64, u64) = (64 * 1024, 4 * 1024 * 1024);
 
 static ZEROS: [u8; 256 * 1024] = [0; 256 * 1024];
@@ -203,16 +216,12 @@ fn too_long() -> io::Error {
     io::Error::other("segment length overflows")
 }
 
-/// Writes `pieces` from `at` in one vectored write: the kernel takes them
-/// as one range, as one buffer, so a piece ending mid-page does not read
-/// that page back first (ADR-032).
+/// Vectored write of `pieces` starting at `at` (ADR-032).
 fn write_pieces_at(file: &mut (impl Write + Seek), pieces: &[&[u8]], at: u64) -> io::Result<()> {
     file.seek(SeekFrom::Start(at))?;
     let mut slices: Vec<IoSlice<'_>> = pieces.iter().map(|piece| IoSlice::new(piece)).collect();
     let mut rest = slices.as_mut_slice();
     while !rest.is_empty() {
-        // Interrupted before it wrote anything, a write is tried again, as
-        // `write_all_at` does.
         match file.write_vectored(rest) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(wrote) => IoSlice::advance_slices(&mut rest, wrote),
@@ -225,9 +234,7 @@ fn write_pieces_at(file: &mut (impl Write + Seek), pieces: &[&[u8]], at: u64) ->
 
 struct FileWriter {
     file: File,
-    /// Where the next append goes.
     end: u64,
-    /// The file's length: the appended bytes and the zeros after them.
     length: u64,
 }
 
@@ -241,7 +248,6 @@ impl FileWriter {
         })
     }
 
-    /// Writes zeros from the end of the file to past the appended bytes.
     fn set_aside(&mut self) -> io::Result<()> {
         let target = self
             .end
@@ -279,9 +285,7 @@ impl SegmentWriter for FileWriter {
             })
             .ok_or_else(too_long)?;
         self.end = self.end.checked_add(added).ok_or_else(too_long)?;
-        // Space is set aside once a write, after all its pieces.
         if self.end > self.length {
-            // This write grew the file: its sync commits the length anyway.
             self.set_aside()?;
         }
         Ok(())
@@ -294,7 +298,6 @@ impl SegmentWriter for FileWriter {
     fn seal(&mut self) -> io::Result<()> {
         if self.length > self.end {
             self.file.set_len(self.end)?;
-            // The length is metadata; sealing is rare.
             self.file.sync_all()?;
             self.length = self.end;
         }
@@ -304,13 +307,12 @@ impl SegmentWriter for FileWriter {
 
 impl SegmentStorage for DirectoryStorage {
     fn segments(&self) -> io::Result<Vec<u64>> {
-        let mut segments = Vec::new();
-        for entry in fs::read_dir(&self.directory)? {
-            if let Some(segment) = entry?.file_name().to_str().and_then(segment_number) {
-                segments.push(segment);
-            }
-        }
-        Ok(segments)
+        fs::read_dir(&self.directory)?
+            .map(|entry| -> io::Result<_> {
+                Ok(entry?.file_name().to_str().and_then(segment_number))
+            })
+            .filter_map(Result::transpose)
+            .collect()
     }
 
     fn read(&self, segment: u64) -> io::Result<Vec<u8>> {
@@ -318,14 +320,13 @@ impl SegmentStorage for DirectoryStorage {
     }
 
     fn read_at(&self, segment: u64, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let file = File::open(self.segment_path(segment))?;
         let mut bytes = vec![0; length];
-        file.read_exact_at(&mut bytes, offset)?;
+        self.read_into(segment, offset, &mut bytes)?;
         Ok(bytes)
     }
 
     fn read_into(&self, segment: u64, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-        File::open(self.segment_path(segment))?.read_exact_at(buffer, offset)
+        self.reader(segment)?.read_exact_at(buffer, offset)
     }
 
     fn length(&self, segment: u64) -> io::Result<u64> {
@@ -342,7 +343,6 @@ impl SegmentStorage for DirectoryStorage {
     }
 
     fn reopen(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {
-        // Recovery cut everything after the last whole block.
         let file = OpenOptions::new()
             .write(true)
             .open(self.segment_path(segment))?;
@@ -358,7 +358,12 @@ impl SegmentStorage for DirectoryStorage {
     }
 
     fn remove(&self, segment: u64) -> io::Result<()> {
-        fs::remove_file(self.segment_path(segment))?;
+        let removed = fs::remove_file(self.segment_path(segment));
+        let mut state = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0.retain(|(id, _)| *id != segment);
+        state.1 = state.1.wrapping_add(1);
+        drop(state);
+        removed?;
         sync_directory(&self.directory)
     }
 

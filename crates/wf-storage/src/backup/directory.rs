@@ -97,28 +97,27 @@ pub(super) fn read_log(directory: &Path) -> Result<BTreeMap<u64, Vec<Synced>>, B
     Ok(log)
 }
 
-/// The earliest restorable open moment starting from `base`.
-fn earliest_moment(log: &BTreeMap<u64, Vec<Synced>>, base: &Base) -> Option<u64> {
+/// Whether any restorable open moment starting from `base` is at or before
+/// `from`.
+fn has_open_moment_at_or_before(log: &BTreeMap<u64, Vec<Synced>>, base: &Base, from: u64) -> bool {
     let mut next = Some(base.segment);
-    let mut earliest: Option<u64> = None;
     while let Some(segment) = next {
         let Some(written) = log.get(&segment) else {
             break;
         };
-        let segment_min = written
-            .iter()
-            .filter(|line| !line.closed && (segment, line.length) >= base.ready)
-            .map(|line| line.time)
-            .min();
-        if let Some(time) = segment_min {
-            earliest = Some(earliest.map_or(time, |min| min.min(time)));
+        if segment >= base.ready.0
+            && written.iter().any(|line| {
+                !line.closed && (segment, line.length) >= base.ready && line.time <= from
+            })
+        {
+            return true;
         }
         next = written
             .last()
             .filter(|last| last.closed)
             .and_then(|_| segment.checked_add(1));
     }
-    earliest
+    false
 }
 
 impl BackupDirectory {
@@ -189,6 +188,22 @@ impl BackupDirectory {
         length: u64,
         between: &mut dyn FnMut() -> Result<(), BackupError>,
     ) -> Result<String, BackupError> {
+        let mut buffer = Vec::new();
+        self.store_into(source, length, &mut buffer, between)
+    }
+
+    /// As [`Self::store`], reusing `buffer` across calls to avoid repeated
+    /// piece buffer allocations.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when a read or write fails, and `between`'s.
+    pub fn store_into(
+        &self,
+        source: &Path,
+        length: u64,
+        buffer: &mut Vec<u8>,
+        between: &mut dyn FnMut() -> Result<(), BackupError>,
+    ) -> Result<String, BackupError> {
         let files = self.directory.join("files");
         let copying = files.join(COPYING);
         remove(&copying)?;
@@ -196,8 +211,7 @@ impl BackupDirectory {
             .create_new(true)
             .open(&copying)
             .map_err(at(&copying))?;
-        let mut buffer = Vec::new();
-        let copied = read_pieces_into(source, length, &mut buffer, false, |piece| {
+        let copied = read_pieces_into(source, length, buffer, false, |piece| {
             target.write_all(piece).map_err(at(&copying))?;
             between()
         })
@@ -297,7 +311,7 @@ impl BackupDirectory {
             let log = read_log(&self.directory)?;
             kept.iter()
                 .skip(1)
-                .take_while(|next| earliest_moment(&log, next).is_some_and(|first| first <= from))
+                .take_while(|next| has_open_moment_at_or_before(&log, next, from))
                 .count()
         } else {
             0

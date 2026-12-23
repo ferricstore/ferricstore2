@@ -480,3 +480,111 @@ fn read_into_and_invalid_open_id_behave_as_specified() -> TestResult {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn trailing_garbage_after_closed_line_is_damaged() -> TestResult {
+    let root = fresh("trailing-after-closed")?;
+    {
+        let backup = BackupDirectory::open(&root, ID)?;
+        let mut log = backup.log();
+        log.append(0, 0, b"0123456789")?;
+        log.synced(0, 10, 1_000, true)?;
+    }
+    let lines = root.join(ID).join("log/00000000000000000000.synced");
+    let mut bytes = std::fs::read(&lines)?;
+    // Unterminated trailing bytes on the highest segment after a closed line.
+    bytes.extend_from_slice(b"2000 10 open");
+    std::fs::write(&lines, bytes)?;
+
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    let tail = log.tail();
+    assert!(matches!(tail, Err(BackupError::Damaged(_))), "{tail:?}");
+    let opened = Backups::open(&root)?.only(None);
+    assert!(matches!(opened, Err(BackupError::Damaged(_))), "{opened:?}");
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn closed_length_reports_open_closed_missing_and_damaged_segments() -> TestResult {
+    let root = fresh("closed-length")?;
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut log = backup.log();
+    assert_eq!(log.closed_length(99)?, None);
+
+    log.append(0, 0, b"0123456789")?;
+    log.synced(0, 10, 1_000, false)?;
+    assert_eq!(log.closed_length(0)?, None);
+
+    log.synced(0, 10, 2_000, true)?;
+    assert_eq!(log.closed_length(0)?, Some(10));
+
+    // Truncated .wfgl below the closed line's length is Damaged.
+    let seg0 = root.join(ID).join("log/00000000000000000000.wfgl");
+    std::fs::write(&seg0, b"0123")?;
+    let truncated = log.closed_length(0);
+    assert!(
+        matches!(truncated, Err(BackupError::Damaged(_))),
+        "{truncated:?}"
+    );
+
+    // Missing .wfgl for a closed .synced is also Damaged.
+    std::fs::remove_file(&seg0)?;
+    let missing = log.closed_length(0);
+    assert!(
+        matches!(missing, Err(BackupError::Damaged(_))),
+        "{missing:?}"
+    );
+
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn store_into_reuses_grow_only_buffer_across_varying_file_sizes() -> TestResult {
+    let root = fresh("store-into")?;
+    let first_large = vec![0x5A_u8; 128 * 1024];
+    let small_bytes = b"small-payload-16";
+    let second_large = vec![0xA5_u8; 128 * 1024];
+    let big_path = root.join("big");
+    let small_path = root.join("small");
+    let big2_path = root.join("big2");
+    std::fs::write(&big_path, &first_large)?;
+    std::fs::write(&small_path, small_bytes)?;
+    std::fs::write(&big2_path, &second_large)?;
+
+    let backup = BackupDirectory::open(&root, ID)?;
+    let mut buffer = Vec::new();
+    let d1 = backup.store_into(
+        &big_path,
+        length(&first_large)?,
+        &mut buffer,
+        &mut || Ok(()),
+    )?;
+    let cap = buffer.capacity();
+    let ptr = buffer.as_ptr();
+    assert!(cap >= first_large.len());
+
+    let d2 = backup.store_into(&small_path, length(small_bytes)?, &mut buffer, &mut || {
+        Ok(())
+    })?;
+    assert_eq!(buffer.capacity(), cap);
+    assert_eq!(buffer.as_ptr(), ptr);
+    assert_eq!(buffer.len(), first_large.len());
+
+    let d3 = backup.store_into(&big2_path, length(&second_large)?, &mut buffer, &mut || {
+        Ok(())
+    })?;
+    assert_eq!(buffer.as_ptr(), ptr);
+
+    let files = root.join(ID).join("files");
+    assert_eq!(std::fs::read(files.join(d1))?, first_large);
+    assert_eq!(std::fs::read(files.join(d2))?, small_bytes);
+    assert_eq!(std::fs::read(files.join(d3))?, second_large);
+    drop(backup);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

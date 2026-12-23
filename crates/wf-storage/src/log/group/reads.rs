@@ -15,7 +15,11 @@ impl GroupLog {
             .storage
             .read_at(segment, offset, block::BLOCK_HEADER_BYTES)
             .map_err(|_| GroupLogError::Unavailable)?;
-        let size = block::block_size(&header).ok_or(corrupt)?;
+        let size = block::block_size(&header)
+            .filter(|&size| {
+                size >= block::BLOCK_HEADER_BYTES && size <= self.limits.max_block_bytes
+            })
+            .ok_or(corrupt)?;
         let bytes = self
             .storage
             .read_at(segment, offset, size)
@@ -179,7 +183,7 @@ mod tests {
 
     #[test]
     fn stream_whole_blocks_streams_valid_and_rejects_bad() -> TestResult {
-        let first = encode_block(vec![b"alpha".to_vec()], 0)?;
+        let first = encode_block(vec![vec![0xAB; 512]], 0)?;
         let first_len = u64::try_from(first.len())?;
         let second = encode_block(vec![b"beta".to_vec(), b"gamma".to_vec()], first_len)?;
         let mut both = first.clone();
@@ -187,29 +191,40 @@ mod tests {
         let full_len = u64::try_from(both.len())?;
         let file = TempFile::write("valid", &both)?;
 
+        let mut buffer = Vec::new();
         let mut pieces = Vec::new();
-        let mut reader = File::open(&file.0)?;
-        assert!(stream_whole_blocks(&mut reader, 0, 65_536, &mut |p| {
-            pieces.push(p.to_vec());
-            Ok(())
-        })?);
+        let mut reader = io::BufReader::new(File::open(&file.0)?);
+        assert!(stream_whole_blocks(
+            &mut reader,
+            0,
+            65_536,
+            &mut buffer,
+            &mut |p| {
+                pieces.push(p.to_vec());
+                Ok(())
+            }
+        )?);
         assert_eq!(pieces, Vec::<Vec<u8>>::new());
         assert!(stream_whole_blocks(
             &mut reader,
             full_len,
             65_536,
+            &mut buffer,
             &mut |p| {
                 pieces.push(p.to_vec());
                 Ok(())
             }
         )?);
         assert_eq!(pieces, vec![first.clone(), second]);
+        // Grow-only buffer retained its high-water length after a smaller second block.
+        assert_eq!(buffer.len(), first.len());
 
         let mut prefix = Vec::new();
         assert!(stream_whole_blocks(
             &mut File::open(&file.0)?,
             first_len,
             65_536,
+            &mut buffer,
             &mut |p| {
                 prefix.extend_from_slice(p);
                 Ok(())
@@ -227,6 +242,7 @@ mod tests {
                 &mut File::open(&file.0)?,
                 len,
                 max_block,
+                &mut buffer,
                 &mut |_| Ok(())
             )?);
         }
@@ -240,6 +256,7 @@ mod tests {
             &mut File::open(&corrupt.0)?,
             full_len,
             65_536,
+            &mut buffer,
             &mut |_| Ok(())
         )?);
         Ok(())

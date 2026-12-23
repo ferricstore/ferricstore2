@@ -27,6 +27,14 @@ pub struct Backups {
     ids: Vec<String>,
 }
 
+/// Precomputed open-moment bounds for a segment and its closed followers.
+#[derive(Clone, Copy, Debug)]
+struct SegmentSummary {
+    chain_end: u64,
+    from_here: Option<(u64, u64)>,
+    after_here: Option<(u64, u64)>,
+}
+
 /// One data directory's backup.
 #[derive(Debug)]
 pub struct Backup {
@@ -34,6 +42,47 @@ pub struct Backup {
     bases: Vec<Base>,
     /// Each segment's lines.
     log: BTreeMap<u64, Vec<Synced>>,
+    /// Per-segment open-moment range and closed-chain end, built once at open.
+    summaries: BTreeMap<u64, SegmentSummary>,
+}
+
+fn merge_range(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    match (a, b) {
+        (Some((a_min, a_max)), Some((b_min, b_max))) => Some((a_min.min(b_min), a_max.max(b_max))),
+        (Some(range), None) | (None, Some(range)) => Some(range),
+        (None, None) => None,
+    }
+}
+
+fn open_range<'a>(lines: impl Iterator<Item = &'a Synced>) -> Option<(u64, u64)> {
+    let mut times = lines.filter(|line| !line.closed).map(|line| line.time);
+    let first = times.next()?;
+    Some(times.fold((first, first), |(min, max), time| {
+        (min.min(time), max.max(time))
+    }))
+}
+
+fn summarize_log(log: &BTreeMap<u64, Vec<Synced>>) -> BTreeMap<u64, SegmentSummary> {
+    let mut summaries: BTreeMap<u64, SegmentSummary> = BTreeMap::new();
+    for (&segment, written) in log.iter().rev() {
+        let closed = written.last().is_some_and(|last| last.closed);
+        let follower = closed
+            .then(|| segment.checked_add(1))
+            .flatten()
+            .and_then(|next| summaries.get(&next).copied());
+        let own = open_range(written.iter());
+        let (chain_end, after_here) =
+            follower.map_or((segment, None), |next| (next.chain_end, next.from_here));
+        summaries.insert(
+            segment,
+            SegmentSummary {
+                chain_end,
+                from_here: merge_range(own, after_here),
+                after_here,
+            },
+        );
+    }
+    summaries
 }
 
 /// A moment to restore: a base and how much of the log after it.
@@ -105,10 +154,12 @@ impl Backup {
     fn open(directory: PathBuf) -> Result<Self, BackupError> {
         let bases = bases(&directory)?;
         let log = read_log(&directory)?;
+        let summaries = summarize_log(&log);
         Ok(Self {
             directory,
             bases,
             log,
+            summaries,
         })
     }
 
@@ -144,6 +195,9 @@ impl Backup {
 
     /// The last open moment starting from `base` not after `time`.
     fn at(&self, base: &Base, time: u64) -> Option<Moment> {
+        if self.range(base).is_none_or(|(min, _)| min > time) {
+            return None;
+        }
         let (segment, line) = self
             .open_lines(base)
             .filter(|(_, line)| line.time <= time)
@@ -177,11 +231,18 @@ impl Backup {
     /// The earliest and latest moment that start from `base`.
     #[must_use]
     pub fn range(&self, base: &Base) -> Option<(u64, u64)> {
-        let mut times = self.open_lines(base).map(|(_, line)| line.time);
-        let first = times.next()?;
-        Some(times.fold((first, first), |(min, max), time| {
-            (min.min(time), max.max(time))
-        }))
+        let start = self.summaries.get(&base.segment)?;
+        let (ready_seg, ready_len) = base.ready;
+        if ready_seg < base.segment {
+            return start.from_here;
+        }
+        if ready_seg > start.chain_end {
+            return None;
+        }
+        let ready = self.summaries.get(&ready_seg)?;
+        let ready_lines = self.log.get(&ready_seg)?;
+        let own = open_range(ready_lines.iter().filter(|line| line.length >= ready_len));
+        merge_range(own, ready.after_here)
     }
 
     /// The last moment not after `time` (ms), or without one all there is,

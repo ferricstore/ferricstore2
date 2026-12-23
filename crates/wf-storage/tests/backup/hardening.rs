@@ -396,3 +396,92 @@ fn contains_path_handles_relative_dot_dotdot_nonexistent_and_symlinks() -> TestR
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn contains_path_resolves_dangling_symlinks_and_stops_on_loops() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let root = fresh("contains-dangling")?;
+    let missing_data = root.join("not-yet-created-data");
+
+    // Absolute dangling symlink targeting a non-existent data_dir.
+    let dangling_abs = root.join("dangling-abs");
+    symlink(missing_data.join("backup"), &dangling_abs)?;
+    assert!(contains_path(&missing_data, &dangling_abs));
+    assert!(contains_path(&missing_data, &dangling_abs.join("nested")));
+
+    // Relative dangling symlink targeting the non-existent data_dir.
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub)?;
+    let dangling_rel = sub.join("dangling-rel");
+    symlink(Path::new("../not-yet-created-data/backup"), &dangling_rel)?;
+    assert!(contains_path(&missing_data, &dangling_rel));
+    assert!(contains_path(&missing_data, &dangling_rel.join("deep")));
+
+    // Chained dangling symlinks.
+    let chained = root.join("dangling-chain");
+    symlink(&dangling_rel, &chained)?;
+    assert!(contains_path(&missing_data, &chained));
+
+    // Dangling symlink pointing outside an existing outer directory.
+    let outer = root.join("existing-data");
+    std::fs::create_dir(&outer)?;
+    let dangling_escape = outer.join("escape");
+    symlink(root.join("missing-outside/backup"), &dangling_escape)?;
+    assert!(!contains_path(&outer, &dangling_escape));
+
+    // Symlink cycle must terminate cleanly via the hop limit.
+    let loop_a = root.join("loop-a");
+    let loop_b = root.join("loop-b");
+    symlink(&loop_b, &loop_a)?;
+    symlink(&loop_a, &loop_b)?;
+    assert!(!contains_path(&outer, &loop_a));
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn range_and_moment_respect_closed_chains_gaps_and_ready_segment() -> TestResult {
+    let root = fresh("summary-range")?;
+    {
+        let backup = BackupDirectory::open(&root, ID)?;
+        let mut log = backup.log();
+        log.append(0, 0, b"0000")?;
+        log.synced(0, 4, 1_000, false)?;
+        log.synced(0, 4, 1_500, true)?;
+
+        log.append(1, 0, b"11112222")?;
+        log.synced(1, 4, 2_000, false)?;
+        log.synced(1, 8, 2_500, false)?;
+        log.synced(1, 8, 2_600, true)?;
+
+        // Segment 2 stays open (breaks chain before segment 3) with a backward timestamp.
+        log.append(2, 0, b"3333")?;
+        log.synced(2, 4, 1_800, false)?;
+
+        log.append(3, 0, b"4444")?;
+        log.synced(3, 4, 5_000, false)?;
+
+        backup.finish(&base(1, 1_000, 0, (1, 8)))?;
+        backup.finish(&base(2, 2_000, 0, (3, 4)))?;
+        backup.finish(&base(3, 5_000, 3, (3, 4)))?;
+    }
+
+    let backup = Backups::open(&root)?.only(None)?;
+    let [b1, b2, b3] = backup.bases() else {
+        return Err("three bases".into());
+    };
+    assert_eq!(backup.range(b1), Some((1_800, 2_500)));
+    assert_eq!(backup.range(b2), None);
+    assert_eq!(backup.range(b3), Some((5_000, 5_000)));
+    assert_eq!(backup.moment(Some(1_900))?.until, (2, 4));
+    assert!(matches!(
+        backup.moment(Some(1_700)),
+        Err(BackupError::Before { first: 1_800 })
+    ));
+
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

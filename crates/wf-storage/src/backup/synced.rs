@@ -50,7 +50,8 @@ impl Synced {
     }
 
     /// The whole lines of `bytes` and how many bytes they take; when
-    /// `allow_torn_tail` is true, a trailing line without a newline is ignored.
+    /// `allow_torn_tail` is true and no line has closed the segment, a
+    /// trailing line without a newline is ignored.
     ///
     /// # Errors
     /// [`BackupError::Damaged`] for any line that was not written so or
@@ -65,7 +66,12 @@ impl Synced {
             let end = good.saturating_add(written.len());
             let stripped = match written.strip_suffix(b"\n") {
                 Some(stripped) => stripped,
-                None if allow_torn_tail && end == bytes.len() => break,
+                None if allow_torn_tail
+                    && end == bytes.len()
+                    && !lines.last().is_some_and(|prev| prev.closed) =>
+                {
+                    break;
+                }
                 None => {
                     return Err(BackupError::Damaged(format!(
                         "line {} is not whole",

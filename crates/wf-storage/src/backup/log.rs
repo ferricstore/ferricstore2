@@ -1,8 +1,8 @@
 //! The log's side of a backup: segments copied as they grow, each with the
 //! lines that say how far.
 
-use std::fs::File;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,26 @@ struct OpenSegment {
     file: File,
     /// Whether `<number>.wfgl`'s directory entry is durable in `log/`.
     segment_dir_synced: bool,
+    /// Reusable append handle for `<number>.synced`.
+    lines_file: Option<File>,
+    /// Whether `<number>.synced`'s directory entry is durable in `log/`.
+    lines_dir_synced: bool,
+}
+
+impl OpenSegment {
+    fn lines_file(&mut self, path: &Path) -> Result<&mut File, BackupError> {
+        let file = self.lines_file.take().map_or_else(
+            || {
+                private()
+                    .append(true)
+                    .create(true)
+                    .open(path)
+                    .map_err(at(path))
+            },
+            Ok,
+        )?;
+        Ok(self.lines_file.insert(file))
+    }
 }
 
 /// The log of a backup, as its node writes it.
@@ -145,6 +165,52 @@ impl BackupLog {
             .map_err(at(&path))
     }
 
+    /// The durable length of a closed segment in the backup, or `None` if
+    /// the segment is not closed or absent.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] or [`BackupError::Damaged`] if the lines are
+    /// damaged or the segment file is shorter than its closed line says.
+    pub fn closed_length(&self, segment: u64) -> Result<Option<u64>, BackupError> {
+        let (written, _) = lines(&self.directory, segment, false)?;
+        let Some(last) = written.last().filter(|line| line.closed) else {
+            return Ok(None);
+        };
+        let path = self.path(segment, SEGMENT);
+        let length = match fs::metadata(&path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(damaged(&path, "missing for its closed lines"));
+            }
+            Err(error) => return Err(at(&path)(error)),
+        };
+        if length < last.length {
+            return Err(damaged(&path, "shorter than its lines say"));
+        }
+        Ok(Some(last.length))
+    }
+
+    fn ensure_open(&mut self, segment: u64) -> Result<&mut OpenSegment, BackupError> {
+        if let Some(open) = self.segment.take()
+            && open.number == segment
+        {
+            return Ok(self.segment.insert(open));
+        }
+        let path = self.path(segment, SEGMENT);
+        let file = private()
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(at(&path))?;
+        Ok(self.segment.insert(OpenSegment {
+            number: segment,
+            file,
+            segment_dir_synced: false,
+            lines_file: None,
+            lines_dir_synced: false,
+        }))
+    }
+
     /// Writes `bytes` of `segment` at `offset`; they count once
     /// [`Self::synced`] says so.
     ///
@@ -152,25 +218,7 @@ impl BackupLog {
     /// [`BackupError::Io`] when they cannot be written.
     pub fn append(&mut self, segment: u64, offset: u64, bytes: &[u8]) -> Result<(), BackupError> {
         let path = self.path(segment, SEGMENT);
-        if self
-            .segment
-            .as_ref()
-            .is_none_or(|open| open.number != segment)
-        {
-            let file = private()
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(at(&path))?;
-            self.segment = Some(OpenSegment {
-                number: segment,
-                file,
-                segment_dir_synced: false,
-            });
-        }
-        let Some(open) = self.segment.as_ref() else {
-            return Ok(());
-        };
+        let open = self.ensure_open(segment)?;
         open.file.write_all_at(bytes, offset).map_err(at(&path))
     }
 
@@ -187,34 +235,29 @@ impl BackupLog {
         time: u64,
         closed: bool,
     ) -> Result<(), BackupError> {
-        // Opens the segment, and makes one that was closed empty.
-        self.append(segment, 0, &[])?;
         let path = self.path(segment, SEGMENT);
-        let log = self.directory.join("log");
-        if let Some(open) = self.segment.as_mut() {
-            open.file.sync_all().map_err(at(&path))?;
-            if !open.segment_dir_synced {
-                sync_directory(&log)?;
-                open.segment_dir_synced = true;
-            }
-        }
         let names = self.path(segment, LINES);
-        let lines_existed = names.try_exists().map_err(at(&names))?;
+        let log = self.directory.join("log");
+        // Opens the segment, and makes one that was closed empty.
+        let open = self.ensure_open(segment)?;
+        open.file.sync_all().map_err(at(&path))?;
+        if !open.segment_dir_synced {
+            sync_directory(&log)?;
+            open.segment_dir_synced = true;
+        }
         let line = Synced {
             time,
             length,
             closed,
         };
-        let mut file = private()
-            .append(true)
-            .create(true)
-            .open(&names)
+        let lines_file = open.lines_file(&names)?;
+        lines_file
+            .write_all(line.encode().as_bytes())
+            .and_then(|()| lines_file.sync_all())
             .map_err(at(&names))?;
-        file.write_all(line.encode().as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(at(&names))?;
-        if !lines_existed {
+        if !open.lines_dir_synced {
             sync_directory(&log)?;
+            open.lines_dir_synced = true;
         }
         Ok(())
     }

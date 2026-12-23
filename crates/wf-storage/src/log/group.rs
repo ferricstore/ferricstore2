@@ -49,8 +49,8 @@ pub(crate) fn whole_blocks(bytes: &[u8], max_block_bytes: usize) -> bool {
     block::verify_whole(bytes, max_block_bytes)
 }
 
-fn read_exact_or_eof(source: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<bool> {
-    use std::io::{ErrorKind, Read};
+fn read_exact_or_eof(source: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
 
     match source.read_exact(buf) {
         Ok(()) => Ok(true),
@@ -60,7 +60,7 @@ fn read_exact_or_eof(source: &mut std::fs::File, buf: &mut [u8]) -> std::io::Res
 }
 
 /// Streams `length` bytes from `source` one group-log block at a time into
-/// `write_piece`, validating every block with a single reusable buffer
+/// `write_piece`, validating every block with a single reusable `buffer`
 /// (ADR-049).
 ///
 /// Returns `Ok(true)` when `source` yields exactly `length` bytes of whole
@@ -72,15 +72,15 @@ fn read_exact_or_eof(source: &mut std::fs::File, buf: &mut [u8]) -> std::io::Res
 /// Returns any I/O error from reading `source` (other than unexpected EOF,
 /// which returns `Ok(false)`) or from `write_piece`.
 pub(crate) fn stream_whole_blocks(
-    source: &mut std::fs::File,
+    source: &mut impl std::io::Read,
     length: u64,
     max_block_bytes: usize,
+    buffer: &mut Vec<u8>,
     write_piece: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     let mut remaining = length;
     let header_len = u64::try_from(block::BLOCK_HEADER_BYTES).unwrap_or(u64::MAX);
     let mut header = [0_u8; block::BLOCK_HEADER_BYTES];
-    let mut buffer = Vec::new();
     while remaining > 0 {
         if remaining < header_len || !read_exact_or_eof(source, &mut header)? {
             return Ok(false);
@@ -96,15 +96,24 @@ pub(crate) fn stream_whole_blocks(
         if size_u64 > remaining {
             return Ok(false);
         }
-        buffer.resize(size, 0);
-        let Some((head, tail)) = buffer.split_at_mut_checked(block::BLOCK_HEADER_BYTES) else {
+        if buffer.len() < size {
+            buffer.resize(size, 0);
+        }
+        let Some(block) = buffer.get_mut(..size) else {
+            return Ok(false);
+        };
+        let Some((head, tail)) = block.split_at_mut_checked(block::BLOCK_HEADER_BYTES) else {
             return Ok(false);
         };
         head.copy_from_slice(&header);
-        if !read_exact_or_eof(source, tail)? || !block::verify_whole(&buffer, max_block_bytes) {
+        if !read_exact_or_eof(source, tail)? {
             return Ok(false);
         }
-        write_piece(&buffer)?;
+        let block: &[u8] = block;
+        if !block::verify_whole(block, max_block_bytes) {
+            return Ok(false);
+        }
+        write_piece(block)?;
         remaining = remaining.saturating_sub(size_u64);
     }
     Ok(true)

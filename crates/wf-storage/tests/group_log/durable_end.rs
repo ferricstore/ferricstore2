@@ -2,7 +2,7 @@
 //! durable, and its bytes up to there; and an open that hands the records
 //! over a segment at a time.
 
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -359,6 +359,114 @@ fn reopen_syncs_non_empty_untruncated_last_segment_before_advertising_durable_en
     let (log, _) = GroupLog::open_with(storage, GroupLogLimits::default())?;
     assert_eq!(syncs.load(Ordering::SeqCst), 0);
     drop(log);
+
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+struct BoundedReadStorage {
+    inner: DirectoryStorage,
+    max_read: usize,
+}
+
+impl SegmentStorage for BoundedReadStorage {
+    fn segments(&self) -> io::Result<Vec<u64>> {
+        self.inner.segments()
+    }
+    fn read(&self, segment: u64) -> io::Result<Vec<u8>> {
+        self.inner.read(segment)
+    }
+    fn read_at(&self, segment: u64, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        if length > self.max_read {
+            return Err(io::Error::other("read_at exceeded max_block_bytes"));
+        }
+        self.inner.read_at(segment, offset, length)
+    }
+    fn create(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {
+        self.inner.create(segment)
+    }
+    fn reopen(&self, segment: u64) -> io::Result<Box<dyn SegmentWriter>> {
+        self.inner.reopen(segment)
+    }
+    fn truncate(&self, segment: u64, length: u64) -> io::Result<()> {
+        self.inner.truncate(segment, length)
+    }
+    fn remove(&self, segment: u64) -> io::Result<()> {
+        self.inner.remove(segment)
+    }
+    fn exclusive(&self) -> io::Result<Box<dyn Send>> {
+        self.inner.exclusive()
+    }
+}
+
+#[test]
+fn read_block_rejects_oversized_header_payload_length_without_allocating() -> TestResult {
+    let directory = directory("read-block-oversized")?;
+    let path = directory.join("log");
+    let limits = GroupLogLimits {
+        max_record_bytes: 1_024,
+        max_block_bytes: 4_096,
+        ..GroupLogLimits::default()
+    };
+    let storage: Arc<dyn SegmentStorage> = Arc::new(BoundedReadStorage {
+        inner: DirectoryStorage::open(&path)?,
+        max_read: limits.max_block_bytes,
+    });
+    let (log, _) = GroupLog::open_with(storage, limits)?;
+    append(&log, 0..1)?;
+    assert_eq!(log.read_block(0, 0)?, vec![record(0)]);
+
+    let seg0 = segment(&path, 0)?;
+    for bad_payload_len in [u32::MAX, u32::try_from(limits.max_block_bytes)?] {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&seg0)?;
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&bad_payload_len.to_be_bytes())?;
+        file.sync_all()?;
+        assert_eq!(
+            log.read_block(0, 0),
+            Err(GroupLogError::Corrupt {
+                segment: 0,
+                offset: 0,
+            })
+        );
+    }
+
+    drop(log);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn directory_storage_reader_cache_handles_eviction_and_remove() -> TestResult {
+    let directory = directory("reader-cache")?;
+    let path = directory.join("log");
+    let storage = DirectoryStorage::open(&path)?;
+
+    for seg in 0_u64..20 {
+        let mut writer = storage.create(seg)?;
+        writer.append(&seg.to_be_bytes())?;
+        writer.sync()?;
+        writer.seal()?;
+    }
+
+    // Read all 20 segments (exceeding cache capacity) twice to exercise eviction and hits.
+    let mut buf = [0_u8; 8];
+    for _ in 0..2 {
+        for seg in 0_u64..20 {
+            assert_eq!(storage.read_at(seg, 0, 8)?, seg.to_be_bytes());
+            storage.read_into(seg, 0, &mut buf)?;
+            assert_eq!(buf, seg.to_be_bytes());
+        }
+    }
+
+    // Removing a cached segment must evict its FD so subsequent reads see NotFound.
+    storage.remove(19)?;
+    let missing = storage.read_into(19, 0, &mut buf);
+    assert_eq!(
+        missing.err().as_ref().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound)
+    );
+    assert_eq!(storage.read_at(0, 0, 8)?, 0_u64.to_be_bytes());
 
     std::fs::remove_dir_all(directory)?;
     Ok(())
