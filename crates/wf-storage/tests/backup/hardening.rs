@@ -281,7 +281,7 @@ fn concurrent_prepare_and_existing_restoring_marker_are_refused() -> TestResult 
     for joined in [first, second] {
         let outcome = joined.map_err(|_| "restore thread panicked")?;
         match outcome {
-            Ok(()) => ok += 1,
+            Ok(_) => ok += 1,
             Err(BackupError::Refused(_)) => refused_count += 1,
             Err(other) => return Err(format!("unexpected error: {other:?}").into()),
         }

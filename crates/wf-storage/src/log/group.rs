@@ -121,6 +121,26 @@ pub(crate) fn stream_whole_blocks(
     Ok(true)
 }
 
+/// As [`stream_whole_blocks`], handing `each` the blocks' records one at a
+/// time (ADR-052).
+///
+/// # Errors
+/// As [`stream_whole_blocks`], with `each`'s for `write_piece`'s.
+pub(crate) fn stream_records(
+    source: &mut impl std::io::Read,
+    length: u64,
+    max_block_bytes: usize,
+    buffer: &mut Vec<u8>,
+    each: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let mut framed = true;
+    let whole = stream_whole_blocks(source, length, max_block_bytes, buffer, &mut |piece| {
+        framed = framed && block::visit_valid(piece, &mut |record: &[u8]| each(record))?;
+        Ok(())
+    })?;
+    Ok(whole && framed)
+}
+
 /// Size limits for records, blocks and segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupLogLimits {
@@ -241,6 +261,14 @@ impl GroupLog {
     #[must_use]
     pub fn durable_through(&self) -> u64 {
         self.shared.durable_through()
+    }
+
+    /// Blocks until everything queued before this call is handled.
+    ///
+    /// # Errors
+    /// As [`Self::wait_durable`].
+    pub fn settle(&self) -> Result<(), GroupLogError> {
+        self.shared.wait(self.shared.last())
     }
 
     /// Starts a new segment after every earlier append is durable, and returns

@@ -5,8 +5,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use wf_storage::backup::{Backup, BackupError, Backups, Moment, clear, restoring};
+use wf_storage::backup::{Backup, BackupError, Backups, Base, Moment, Restoring, clear, restoring};
 
+use crate::composition::replica::restored::settle;
 use crate::composition::snapshot::form::{PrefixCheck, check_file_prefix};
 use crate::composition::{QueueNode, QueueNodeConfig};
 use crate::settings::{At, Verb};
@@ -86,6 +87,21 @@ fn check_snapshot_format(backup: &Backup, moment: &Moment, at: Option<At>) -> Re
     Ok(())
 }
 
+/// Makes what is `restored` of a member's backup a lone node's directory
+/// (ADR-052); a lone node's backup restores to one.
+fn settled(restored: Option<Restoring>, backup: &Backup, moment: &Moment) -> Result<(), String> {
+    let Some(restored) = restored else {
+        return Ok(());
+    };
+    settle(restored, (backup, moment)).map_err(|error| {
+        format!(
+            "{}; the backup was written by ferricstore2 {}",
+            told(&error),
+            moment.base.release
+        )
+    })
+}
+
 fn restore(
     from: &Path,
     data_dir: &Path,
@@ -94,9 +110,10 @@ fn restore(
 ) -> Result<String, String> {
     let (backup, moment) = found(from, at, node).map_err(|error| told(&error))?;
     check_snapshot_format(&backup, &moment, at)?;
-    backup
+    let restored = backup
         .restore(&moment, data_dir, QueueNodeConfig::default().log)
         .map_err(|error| told(&error))?;
+    settled(restored, &backup, &moment)?;
     let directory = data_dir.display();
     Ok(format!(
         "Restored {} into {directory}.\n\
@@ -133,6 +150,14 @@ fn list(from: &Path) -> Result<String, String> {
     Ok(said)
 }
 
+/// What `base` starts from.
+fn start(base: &Base) -> String {
+    match base.member {
+        Some(member) => format!("member {} from entry {} on", member.id, member.entry),
+        None => format!("snapshot {}", base.snapshot),
+    }
+}
+
 /// A line for each base of `backup`.
 fn bases(backup: &Backup, said: &mut String) {
     let mut any = false;
@@ -149,10 +174,10 @@ fn bases(backup: &Backup, said: &mut String) {
         let files = counted(files, "file", "files");
         let _written = write!(
             said,
-            "  any moment from {} to {}: snapshot {}, {files}, {bytes} bytes, by ferricstore2 {}",
+            "  any moment from {} to {}: {}, {files}, {bytes} bytes, by ferricstore2 {}",
             At(first),
             At(last),
-            base.snapshot,
+            start(base),
             base.release
         );
         said.push('\n');
@@ -171,12 +196,18 @@ fn verify(
     let (backup, moment) = found(from, at, node).map_err(|error| told(&error))?;
     check_snapshot_format(&backup, &moment, at)?;
     let defaults = QueueNodeConfig::default();
-    if let Err(error) = backup.restore_for_verify(&moment, scratch, defaults.log) {
-        // Only what this restore began: not a directory it refused.
-        if !matches!(error, BackupError::Refused(_)) && restoring(scratch) {
-            let _cleared = clear(scratch);
-        }
-        return Err(told(&error));
+    let restored = backup
+        .restore_for_verify(&moment, scratch, defaults.log)
+        .map_err(|error| {
+            // Only what this restore began: not a directory it refused.
+            if !matches!(error, BackupError::Refused(_)) && restoring(scratch) {
+                let _cleared = clear(scratch);
+            }
+            told(&error)
+        })?;
+    if let Err(error) = settled(restored, &backup, &moment) {
+        let _cleared = clear(scratch);
+        return Err(error);
     }
     let config = QueueNodeConfig {
         shards: moment.base.shards,

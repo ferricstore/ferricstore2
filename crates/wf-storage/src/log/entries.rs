@@ -17,21 +17,28 @@
 //! back from their blocks (ADR-024, [`kept`]).
 
 mod codec;
+mod committed;
+mod held_back;
 mod kept;
 mod notifier;
 mod port;
 mod read;
+mod replay;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use super::group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, LogGauge, PREFIX_BYTES,
     SegmentStorage,
 };
+pub(crate) use committed::Committed;
+pub use held_back::Floor;
 use kept::{Disk, State};
 pub use notifier::Durable;
 use notifier::{Completion, Notifier};
@@ -88,6 +95,8 @@ pub struct EntryLog {
     state: RwLock<State>,
     block: BlockCache,
     log: Arc<GroupLog>,
+    /// What a backup still needs of the segments, when there is one.
+    floor: Arc<OnceLock<Floor>>,
 }
 
 impl EntryLog {
@@ -140,6 +149,7 @@ impl EntryLog {
             state: RwLock::new(state),
             block: BlockCache::default(),
             log,
+            floor: Arc::default(),
         })
     }
 
@@ -344,6 +354,7 @@ impl EntryLog {
         drop(guard);
         self.block.evict_before(keep_from);
         let log = Arc::clone(&self.log);
+        let floor = Arc::clone(&self.floor);
         self.notifier.notify(
             sequence,
             Completion::Group(Box::new(move |durable| {
@@ -352,7 +363,8 @@ impl EntryLog {
                 let _position = log.position(sequence);
                 if durable.is_ok() {
                     log.forget_positions_before(forget_before);
-                    let _removed = log.remove_before(keep_from);
+                    let before = floor.get().map_or(keep_from, |floor| floor(keep_from));
+                    let _removed = log.remove_before(before);
                 }
             })),
         );

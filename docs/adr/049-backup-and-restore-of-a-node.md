@@ -78,7 +78,8 @@ running node's data. Source observations, at `235a0cfa`:
    its mount point.
 8. **Groups come next, in their own ADR.** A member given `--backup-dir` refuses
    to start and says so. The backup's format does not stand in the way: a base
-   is a list of files, and a member's are other files.
+   is a list of files, and a member's are other files. (Superseded by
+   [ADR-052](052-backup-of-a-group.md): a member backs itself up.)
 
 ### Forms
 

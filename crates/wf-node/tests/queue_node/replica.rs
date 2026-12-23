@@ -15,6 +15,8 @@ use wf_test_support::ports::loopback;
 
 use super::{TestResult, call, claim_request, completion, directory, flow as new_flow};
 
+mod directory;
+mod founding;
 mod level;
 mod lost;
 mod release;
@@ -63,8 +65,22 @@ pub(super) fn open_with(
     peers: &BTreeMap<u64, SocketAddr>,
     (snapshot_every, voter): (u64, bool),
 ) -> TestResult<QueueNode> {
+    let replica = replica(id, peers, (snapshot_every, voter))?;
+    Ok(QueueNode::open_replicated(
+        &path.join(format!("n{id}")),
+        config(),
+        replica,
+    )?)
+}
+
+/// Member `id`'s place in the group, as [`open_with`] gives it.
+pub(super) fn replica(
+    id: u64,
+    peers: &BTreeMap<u64, SocketAddr>,
+    (snapshot_every, voter): (u64, bool),
+) -> TestResult<Replica> {
     let address = peers.get(&id).ok_or("unknown member")?;
-    let replica = Replica {
+    Ok(Replica {
         id,
         peers: peers
             .iter()
@@ -75,12 +91,7 @@ pub(super) fn open_with(
         snapshot_every,
         keep_logs: 0,
         max_frame_bytes: wf_consensus::group::MAX_FRAME_BYTES,
-    };
-    Ok(QueueNode::open_replicated(
-        &path.join(format!("n{id}")),
-        config(),
-        replica,
-    )?)
+    })
 }
 
 fn create(node: &QueueNode, ids: &[String]) -> TestResult<Result<(), ServiceError>> {

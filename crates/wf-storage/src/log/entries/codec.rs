@@ -104,6 +104,12 @@ pub(super) fn entry_id_of(record: &[u8]) -> Option<EntryId> {
     }
 }
 
+/// The bytes of an entry record; `None` for any other record.
+pub(super) fn entry_bytes(record: &[u8]) -> Option<&[u8]> {
+    entry_id_of(record)?;
+    record.get(ENTRY_HEADER..)
+}
+
 /// Wraps a verified entry record by value so its payload stays in the
 /// record's allocation behind the 25-byte header.
 pub(super) fn take_entry_bytes(record: Vec<u8>) -> EntryBytes {

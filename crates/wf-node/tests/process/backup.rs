@@ -28,7 +28,7 @@ fn run(arguments: &[&str]) -> TestResult<(bool, String)> {
 }
 
 /// Runs the binary, which succeeds.
-fn done(arguments: &[&str]) -> TestResult<String> {
+pub(super) fn done(arguments: &[&str]) -> TestResult<String> {
     let (done, said) = run(arguments)?;
     if !done {
         return Err(format!("{arguments:?}: {said}").into());
@@ -46,7 +46,7 @@ fn refused(arguments: &[&str]) -> TestResult<String> {
 }
 
 /// A node on `dir` that serves HTTP, with its port.
-fn node(dir: &Path, settings: &[(&str, &str)]) -> TestResult<(Child, u16)> {
+pub(super) fn node(dir: &Path, settings: &[(&str, &str)]) -> TestResult<(Child, u16)> {
     let mut given = vec![
         ("FERRICSTORE_HTTP_ENABLED", "true"),
         ("FERRICSTORE_HTTP_PORT", "0"),
@@ -57,14 +57,14 @@ fn node(dir: &Path, settings: &[(&str, &str)]) -> TestResult<(Child, u16)> {
 }
 
 /// One command's result over HTTP.
-fn ask(port: u16, command: &str) -> TestResult<Value> {
+pub(super) fn ask(port: u16, command: &str) -> TestResult<Value> {
     let body = format!(r#"{{"commands":[{command}]}}"#);
     let (status, answer) = post(port, Some(DEFAULT), &body)?;
     assert_eq!(status, 200, "{answer}");
     Ok(serde_json::from_str::<Value>(&answer)?["results"][0]["value"].take())
 }
 
-fn create(port: u16, id: &str) -> TestResult<Value> {
+pub(super) fn create(port: u16, id: &str) -> TestResult<Value> {
     ask(
         port,
         &format!(r#"["FLOW.CREATE","{id}","TYPE","jobs","STATE","queued"]"#),
@@ -72,13 +72,13 @@ fn create(port: u16, id: &str) -> TestResult<Value> {
 }
 
 /// The ids of the Flows a claim gets.
-fn claimed(port: u16) -> TestResult<String> {
+pub(super) fn claimed(port: u16) -> TestResult<String> {
     let claim = r#"["FLOW.CLAIM_DUE","jobs","STATE","queued","WORKER","w","LIMIT","10"]"#;
     Ok(ask(port, claim)?.to_string())
 }
 
 /// Lists the backup until a line has `text`.
-fn listed(backups: &str, text: &str) -> TestResult<String> {
+pub(super) fn listed(backups: &str, text: &str) -> TestResult<String> {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
         let (_, said) = run(&["backup", "list", "--from", backups])?;
@@ -92,15 +92,19 @@ fn listed(backups: &str, text: &str) -> TestResult<String> {
     }
 }
 
+/// How far the only backup in `backups` holds what its node wrote.
+fn moment(backups: &str) -> TestResult<(u64, u64)> {
+    Ok(Backups::open(Path::new(backups))?
+        .only(None)?
+        .moment(None)?
+        .until)
+}
+
 /// Waits until the backup's newest moment advances strictly past `before`.
 fn synced_after(backups: &str, before: (u64, u64)) -> TestResult {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        if let Ok(backups) = Backups::open(Path::new(backups))
-            && let Ok(backup) = backups.only(None)
-            && let Ok(moment) = backup.moment(None)
-            && moment.until > before
-        {
+        if moment(backups).is_ok_and(|until| until > before) {
             return Ok(());
         }
         if Instant::now() > until {
@@ -123,10 +127,7 @@ fn a_lost_node_comes_back_from_its_backup_and_is_looked_at_first() -> TestResult
     ];
     let (child, port) = node(Path::new(&data), &backed_up)?;
     listed(&backups, "any moment from ")?;
-    let initial = Backups::open(Path::new(&backups))?
-        .only(None)?
-        .moment(None)?
-        .until;
+    let initial = moment(&backups)?;
     create(port, "kept")?;
     synced_after(&backups, initial)?;
     let moments = listed(&backups, "any moment from ")?;

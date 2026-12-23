@@ -18,7 +18,10 @@
 //! an older leader's entries. So until it votes it takes no entries before
 //! every other member answered, and then only from a leader at least as new
 //! as the newest vote they hold, which its lost vote was no newer than
-//! (ADR-042). Leaders are compared as `OpenRaft`'s `leader_id_adv` compares
+//! (ADR-042). A member that starts with data in the place of its group's
+//! first entry (ADR-052) takes no entries that follow another first entry:
+//! they are of a group formed without the data, and `OpenRaft`, which holds
+//! that entry for committed, would apply them on top. Leaders are compared as `OpenRaft`'s `leader_id_adv` compares
 //! them, by term and then by member.
 
 #[cfg(test)]
@@ -27,7 +30,7 @@ mod tests;
 use std::sync::{Mutex, PoisonError};
 
 use openraft::raft::AppendEntriesRequest;
-use openraft::type_config::alias::VoteOf;
+use openraft::type_config::alias::{LogIdOf, VoteOf};
 
 use super::Config;
 use super::wire::Leader;
@@ -51,7 +54,19 @@ struct State {
     /// The first commit point taken from the newest leader that committed
     /// an entry of its own term: (that leader, the point's index).
     point: Option<(Leader, u64)>,
+    /// The first entry, when this member holds data in its place.
+    first: Option<LogIdOf<Config>>,
+    /// Whether it said that another group's leader reaches it.
+    told: bool,
 }
+
+/// The answer to an append or a snapshot from a leader this member may not
+/// take while it catches up (ADR-042): the leader counts it unreachable.
+const NOT_TAKING: &str = "member catching up: not from this leader";
+
+/// The answer to entries that follow another first entry than the data this
+/// member started with (ADR-052).
+const ANOTHER_GROUP: &str = "member holds another group's data";
 
 /// This member's standing, shared by its peer server and its join task.
 pub(super) struct Ballot(Mutex<State>);
@@ -67,6 +82,8 @@ impl Ballot {
                 Standing::Votes
             },
             point: None,
+            first: None,
+            told: false,
         }))
     }
 
@@ -92,21 +109,48 @@ impl Ballot {
         self.state().standing = Standing::CatchingUp { newest };
     }
 
-    /// Whether this member takes entries or a snapshot from the leader of
-    /// `vote`. One that votes takes any: its Raft decides, on its own vote.
-    pub(super) fn admits(&self, vote: &VoteOf<Config>) -> bool {
-        admitted(self.state().standing, Leader::of(vote))
+    /// Whether this member takes a snapshot from the leader of `vote`, or the
+    /// answer that it does not. One that votes takes any: its Raft decides, on
+    /// its own vote.
+    pub(super) fn admits(&self, vote: &VoteOf<Config>) -> Result<(), &'static str> {
+        if admitted(self.state().standing, Leader::of(vote)) {
+            Ok(())
+        } else {
+            Err(NOT_TAKING)
+        }
     }
 
-    /// Whether this member takes `append`; if it does, notes the commit
-    /// point of a leader that committed an entry of its own term. A later
-    /// leader's point replaces an earlier one; under one leader the first
-    /// stays, so writes do not move it.
-    pub(super) fn take(&self, append: &AppendEntriesRequest<Config>) -> bool {
+    /// This member holds, or is being sent, data that stands for the entries
+    /// up to `position`: where that is the first entry, only entries after
+    /// that very one follow it, from now on.
+    pub(super) fn starts(&self, position: LogIdOf<Config>) {
+        if position.index == 0 {
+            self.state().first = Some(position);
+        }
+    }
+
+    /// Whether this member takes `append`, or the answer that it does not; if
+    /// it does, notes the commit point of a leader that committed an entry of
+    /// its own term. A later leader's point replaces an earlier one; under one
+    /// leader the first stays, so writes do not move it.
+    pub(super) fn take(&self, append: &AppendEntriesRequest<Config>) -> Result<(), &'static str> {
         let mut state = self.state();
         let leader = Leader::of(&append.vote);
         if !admitted(state.standing, leader) {
-            return false;
+            return Err(NOT_TAKING);
+        }
+        if let Some(first) = &state.first
+            && follows_another(first, append)
+        {
+            if !std::mem::replace(&mut state.told, true) {
+                tracing::error!(
+                    "member {} leads a group formed without this member's data, which this member \
+                     keeps: stop the other members, empty their data directories and start them \
+                     again",
+                    leader.member
+                );
+            }
+            return Err(ANOTHER_GROUP);
         }
         if state.standing != Standing::Votes
             && let Some(commit) = &append.leader_commit
@@ -115,7 +159,7 @@ impl Ballot {
         {
             state.point = Some((leader, commit.index));
         }
-        true
+        Ok(())
     }
 
     /// Whether this member votes, now that it applied up to `applied`.
@@ -130,6 +174,16 @@ impl Ballot {
         }
         state.standing == Standing::Votes
     }
+}
+
+/// Whether the entries of `append` follow another first entry than `first`:
+/// it is named as the one before them, or is the first of them.
+fn follows_another(first: &LogIdOf<Config>, append: &AppendEntriesRequest<Config>) -> bool {
+    let named = append
+        .prev_log_id
+        .as_ref()
+        .or_else(|| append.entries.first().map(|entry| &entry.log_id));
+    named.is_some_and(|named| named.index == 0 && named != first)
 }
 
 /// Whether a member at `standing` takes entries from `leader`.

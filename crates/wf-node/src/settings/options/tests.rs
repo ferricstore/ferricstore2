@@ -152,7 +152,7 @@ fn a_node_is_on_hold_when_told_to() -> Result<(), String> {
 }
 
 #[test]
-fn a_member_takes_neither_a_backup_directory_nor_a_hold() {
+fn a_member_backs_itself_up_and_takes_no_hold() -> Result<(), String> {
     let member = [
         ("FERRICSTORE_DISCOVERY", "static"),
         (
@@ -161,12 +161,13 @@ fn a_member_takes_neither_a_backup_directory_nor_a_hold() {
         ),
         ("FERRICSTORE_NODE_ID", "1"),
     ];
-    assert!(backed_up(&member).is_ok());
-    for (name, value) in [("BACKUP_DIR", "/mnt/backup"), ("HOLD", "true")] {
-        let name = format!("FERRICSTORE_{name}");
-        let mut given = member.to_vec();
-        given.push((&name, value));
-        let refused = backed_up(&given).err().unwrap_or_default();
-        assert!(refused.contains(&name), "{refused:?}");
-    }
+    assert_eq!(backed_up(&member)?.backup, None);
+    let with = |name, value| [&member[..], &[(name, value)]].concat();
+    let asked = backed_up(&with("FERRICSTORE_BACKUP_DIR", "/mnt/backup"))?;
+    let directory = asked.backup.map(|backup| backup.directory);
+    assert_eq!(directory, Some("/mnt/backup".into()));
+    let refused = backed_up(&with("FERRICSTORE_HOLD", "true")).err();
+    let refused = refused.unwrap_or_default();
+    assert!(refused.contains("FERRICSTORE_HOLD"), "{refused:?}");
+    Ok(())
 }

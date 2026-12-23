@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::log::{GroupLogLimits, stream_whole_blocks};
 
@@ -24,6 +24,51 @@ fn segment_io_capacity(length: u64) -> usize {
         .clamp(MIN_SEGMENT_IO_BUFFER_BYTES, RESTORE_IO_BUF_BYTES)
 }
 
+/// A directory a member's backup is being restored into (ADR-052): it holds the
+/// member's snapshot and the mark that it is not whole. Dropped, it keeps both.
+#[must_use = "the directory is not a node's until this is finished"]
+#[derive(Debug)]
+pub struct Restoring {
+    data: PathBuf,
+    durable: bool,
+}
+
+impl Restoring {
+    /// The directory.
+    #[must_use]
+    pub fn data(&self) -> &Path {
+        &self.data
+    }
+
+    /// The directory is a lone node's now: removes the member's snapshot, then
+    /// the mark.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when something cannot be removed.
+    pub fn finish(self) -> Result<(), BackupError> {
+        let snapshots = self.data.join("group-snapshots");
+        match fs::remove_dir_all(&snapshots) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(at(&snapshots)(error));
+            }
+            _ => {}
+        }
+        if self.durable {
+            sync_directory(&self.data)?;
+        }
+        self.unmark()
+    }
+
+    fn unmark(&self) -> Result<(), BackupError> {
+        let marker = self.data.join(RESTORING);
+        fs::remove_file(&marker).map_err(at(&marker))?;
+        if self.durable {
+            sync_directory(&self.data)?;
+        }
+        Ok(())
+    }
+}
+
 impl Backup {
     pub(super) fn restore_with(
         &self,
@@ -31,7 +76,7 @@ impl Backup {
         target: &Path,
         limits: GroupLogLimits,
         durable: bool,
-    ) -> Result<(), BackupError> {
+    ) -> Result<Option<Restoring>, BackupError> {
         prepare(target, durable)?;
         let mut buffer = Vec::new();
         let mut parents = BTreeSet::new();
@@ -53,11 +98,13 @@ impl Backup {
                 out.sync_all().map_err(at(&path))?;
             }
         }
-        self.restore_log(moment, target, limits, durable)?;
-        for part in ["snapshots", "stubs", "cold", "log"] {
-            let part = target.join(part);
-            create_directories(&part, durable)?;
-            parents.insert(part);
+        if moment.base.member.is_none() {
+            self.restore_log(moment, target, limits, durable)?;
+            for part in ["snapshots", "stubs", "cold", "log"] {
+                let part = target.join(part);
+                create_directories(&part, durable)?;
+                parents.insert(part);
+            }
         }
         if durable {
             for parent in parents {
@@ -65,12 +112,36 @@ impl Backup {
             }
             sync_directory(target)?;
         }
-        let marker = target.join(RESTORING);
-        fs::remove_file(&marker).map_err(at(&marker))?;
-        if durable {
-            sync_directory(target)?;
+        let restoring = Restoring {
+            data: target.to_path_buf(),
+            durable,
+        };
+        if moment.base.member.is_some() {
+            return Ok(Some(restoring));
         }
-        Ok(())
+        restoring.unmark()?;
+        Ok(None)
+    }
+
+    /// The segments of `moment`'s log, each with how much of it is meant: all
+    /// that was copied, the last one cut where it was then.
+    pub(super) fn segments(
+        &self,
+        moment: &Moment,
+    ) -> Result<Vec<(u64, PathBuf, u64)>, BackupError> {
+        let (last, cut) = moment.until;
+        (moment.base.segment..=last)
+            .map(|segment| {
+                let source = numbered(&self.directory.join("log"), segment, SEGMENT);
+                let copied = self.log.get(&segment).and_then(|lines| lines.last());
+                let length = match copied {
+                    _ if segment == last => cut,
+                    Some(line) => line.length,
+                    None => return Err(damaged(&source, "its lines are missing")),
+                };
+                Ok((segment, source, length))
+            })
+            .collect()
     }
 
     /// Copies the log of `moment`, its last segment cut where it was then.
@@ -83,19 +154,8 @@ impl Backup {
     ) -> Result<(), BackupError> {
         let log = target.join("log");
         create_directories(&log, durable)?;
-        let (last, cut) = moment.until;
         let mut buffer = Vec::new();
-        for segment in moment.base.segment..=last {
-            let source = numbered(&self.directory.join("log"), segment, SEGMENT);
-            let length = if segment == last {
-                cut
-            } else {
-                self.log
-                    .get(&segment)
-                    .and_then(|lines| lines.last())
-                    .map(|line| line.length)
-                    .ok_or_else(|| damaged(&source, "its lines are missing"))?
-            };
+        for (segment, source, length) in self.segments(moment)? {
             let path = numbered(&log, segment, SEGMENT);
             restore_segment(
                 &source,

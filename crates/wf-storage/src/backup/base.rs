@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use super::hex;
 
 const FIRST: &str = "ferricstore2-base 1";
+/// A member's (ADR-052).
+const MEMBERS_FIRST: &str = "ferricstore2-base 2";
 
 /// One file of a base.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +26,15 @@ pub struct BaseFile {
     pub path: String,
 }
 
+/// What a base of a group's member holds (ADR-052).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberBase {
+    /// The member's id.
+    pub id: u64,
+    /// The last entry its snapshot holds; 0 without a snapshot.
+    pub entry: u64,
+}
+
 /// A snapshot and everything a node needs to open from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Base {
@@ -31,11 +42,14 @@ pub struct Base {
     pub id: String,
     /// The release that wrote it.
     pub release: String,
+    /// Which member wrote it; `None` for a lone node's.
+    pub member: Option<MemberBase>,
     /// When it was complete, in milliseconds since 1970.
     pub taken: u64,
     /// The node's shard count.
     pub shards: u16,
-    /// The snapshot's id.
+    /// The snapshot's id; a member's bases are counted instead, as it may
+    /// back one snapshot up twice.
     pub snapshot: u64,
     /// The segment its log starts at.
     pub segment: u64,
@@ -59,6 +73,12 @@ fn field<'a>(lines: &mut std::str::Lines<'a>, name: &str) -> Option<&'a str> {
     lines.next()?.strip_prefix(name)?.strip_prefix(' ')
 }
 
+/// Two numbers with a space between them.
+fn pair(text: &str) -> Option<(u64, u64)> {
+    let (one, other) = text.split_once(' ')?;
+    Some((one.parse().ok()?, other.parse().ok()?))
+}
+
 fn file(line: &str) -> Option<BaseFile> {
     let mut parts = line.strip_prefix("file ")?.splitn(4, ' ');
     let digest = parts.next().filter(|digest| {
@@ -79,8 +99,12 @@ impl Base {
     /// The list's text; `None` when a file's path leaves the data directory.
     pub(super) fn encode(&self) -> Option<String> {
         let (segment, length) = self.ready;
+        let (first, member) = self.member.map_or((FIRST, String::new()), |member| {
+            let line = format!("member {} {}\n", member.id, member.entry);
+            (MEMBERS_FIRST, line)
+        });
         let mut text = format!(
-            "{FIRST}\nid {}\nrelease {}\ntaken {}\nshards {}\nsnapshot {}\nsegment {}\n\
+            "{first}\nid {}\nrelease {}\n{member}taken {}\nshards {}\nsnapshot {}\nsegment {}\n\
              ready {segment} {length}\n",
             self.id, self.release, self.taken, self.shards, self.snapshot, self.segment
         );
@@ -111,24 +135,33 @@ impl Base {
             return None;
         }
         let mut lines = body.lines();
-        if lines.next()? != FIRST {
-            return None;
-        }
+        let members = match lines.next()? {
+            FIRST => false,
+            MEMBERS_FIRST => true,
+            _ => return None,
+        };
         let id = field(&mut lines, "id")?.to_owned();
         let release = field(&mut lines, "release")?.to_owned();
+        let member = if members {
+            let (id, entry) = pair(field(&mut lines, "member")?)?;
+            Some(MemberBase { id, entry })
+        } else {
+            None
+        };
         let taken = field(&mut lines, "taken")?.parse().ok()?;
         let shards = field(&mut lines, "shards")?.parse().ok()?;
         let snapshot = field(&mut lines, "snapshot")?.parse().ok()?;
         let segment = field(&mut lines, "segment")?.parse().ok()?;
-        let (ready, length) = field(&mut lines, "ready")?.split_once(' ')?;
+        let ready = pair(field(&mut lines, "ready")?)?;
         Some(Self {
             id,
             release,
+            member,
             taken,
             shards,
             snapshot,
             segment,
-            ready: (ready.parse().ok()?, length.parse().ok()?),
+            ready,
             files: lines.map(file).collect::<Option<_>>()?,
         })
     }

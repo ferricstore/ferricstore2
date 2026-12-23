@@ -21,7 +21,7 @@ mod killed;
 
 /// Small segments and a snapshot every second one, so the node deletes its
 /// log, stub files and cold files all the time.
-fn busy() -> QueueNodeConfig {
+pub(super) fn busy() -> QueueNodeConfig {
     QueueNodeConfig {
         shards: 2,
         log: GroupLogLimits {
@@ -33,7 +33,7 @@ fn busy() -> QueueNodeConfig {
     }
 }
 
-fn to(directory: &Path) -> BackupConfig {
+pub(super) fn to(directory: &Path) -> BackupConfig {
     BackupConfig {
         directory: directory.to_path_buf(),
         sync: Duration::from_millis(20),
@@ -43,14 +43,14 @@ fn to(directory: &Path) -> BackupConfig {
 }
 
 /// A data directory and a backup directory next to each other.
-fn places(tag: &str) -> TestResult<(PathBuf, PathBuf, PathBuf)> {
+pub(super) fn places(tag: &str) -> TestResult<(PathBuf, PathBuf, PathBuf)> {
     let root = directory(tag)?;
     let backups = root.join("backups");
     std::fs::create_dir(&backups)?;
     Ok((root.join("data"), backups, root))
 }
 
-fn now() -> TestResult<u64> {
+pub(super) fn now() -> TestResult<u64> {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     Ok(u64::try_from(since.as_millis())?)
 }
@@ -67,7 +67,10 @@ fn segments(data: &Path) -> TestResult<Vec<u64>> {
 
 /// What `look` finds, asked again until it finds something: for longer than the
 /// minute a node waits at most before it tries its backup again.
-fn soon<T>(what: &str, mut look: impl FnMut() -> TestResult<Option<T>>) -> TestResult<T> {
+pub(super) fn soon<T>(
+    what: &str,
+    mut look: impl FnMut() -> TestResult<Option<T>>,
+) -> TestResult<T> {
     let until = Instant::now() + Duration::from_secs(90);
     loop {
         if let Ok(Some(found)) = look() {
@@ -116,7 +119,7 @@ fn restored(backups: &Path, at: Option<u64>, target: &Path) -> TestResult<QueueN
     open_with(target, busy())
 }
 
-fn get(node: &QueueNode, id: &str) -> TestResult<Term> {
+pub(super) fn get(node: &QueueNode, id: &str) -> TestResult<Term> {
     let options = Term::Map(vec![
         (b"id".to_vec(), Term::text(id)),
         (b"full".to_vec(), Term::Bool(true)),
@@ -131,7 +134,7 @@ fn ids(prefix: &str, count: usize) -> Vec<String> {
 
 /// `count` Flows named after `prefix`: a third waiting, a third claimed and a
 /// third finished with a result; returns their ids.
-fn work(node: &QueueNode, prefix: &str, count: usize) -> TestResult<Vec<String>> {
+pub(super) fn work(node: &QueueNode, prefix: &str, count: usize) -> TestResult<Vec<String>> {
     let ids = ids(prefix, count);
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     for chunk in refs.chunks(25) {
@@ -152,7 +155,7 @@ fn work(node: &QueueNode, prefix: &str, count: usize) -> TestResult<Vec<String>>
 }
 
 /// Every Flow of `ids` as `node` reads it.
-fn records(node: &QueueNode, ids: &[String]) -> TestResult<Vec<Term>> {
+pub(super) fn records(node: &QueueNode, ids: &[String]) -> TestResult<Vec<Term>> {
     ids.iter().map(|id| get(node, id)).collect()
 }
 
@@ -392,13 +395,14 @@ fn bump_backup_snapshot_level(backups: &Path) -> TestResult {
     Ok(())
 }
 
-/// Creates, claims and releases `"rel-1"` so the node raises its snapshot
+/// Creates, claims and releases `"rel-1"` so `node` raises its snapshot
 /// format level above `OLDEST` (version 19 / `LEVELLED` snapshot).
-fn create_released_flow(data: &Path) -> TestResult {
-    let node = open_with(data, busy())?;
-    assert!(create(&node, &["rel-1"])?.iter().all(Result::is_ok));
-    let jobs = claim(&node, 1)?;
-    let job = jobs.first().ok_or("no claimed Flow")?;
+pub(super) fn create_released_flow(node: &QueueNode) -> TestResult {
+    assert!(create(node, &["rel-1"])?.iter().all(Result::is_ok));
+    // Another Flow may be due too.
+    let jobs = claim(node, 10)?;
+    let job = jobs.iter().find(|job| job.id == b"rel-1");
+    let job = job.ok_or("not claimed")?;
     let options = Term::Map(vec![
         (b"id".to_vec(), Term::Bin(job.id.clone())),
         (b"lease_token".to_vec(), Term::Bin(job.lease_token.clone())),
@@ -406,13 +410,15 @@ fn create_released_flow(data: &Path) -> TestResult {
     ]);
     let release = flow::parse("FLOW.RELEASE", &options)?;
     call(|reply| node.execute(release, reply))??;
+    let released = get(node, "rel-1")?;
+    assert_eq!(released.get(b"releases"), Some(&Term::Int(1)));
     Ok(())
 }
 
 #[test]
 fn a_backup_of_released_flows_restores_verifies_and_rejects_future_format_level() -> TestResult {
     let (data, backups, root) = places("backup-released")?;
-    create_released_flow(&data)?;
+    create_released_flow(&open_with(&data, busy())?)?;
     {
         let node = QueueNode::open_backed_up(&data, busy(), to(&backups))?;
         reached(&node, &backups)?;

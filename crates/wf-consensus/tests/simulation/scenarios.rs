@@ -3,6 +3,7 @@
 //! a time while a client writes; and disks that lose what they acknowledged,
 //! which the checks must catch. Step 3's are a child's.
 
+mod founded;
 mod long_runs;
 mod lost_data;
 mod reads_and_roles;

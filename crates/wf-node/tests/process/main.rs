@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 mod backup;
 mod connections;
+mod group;
+mod group_backup;
 mod http;
 mod metrics;
 mod open_files;

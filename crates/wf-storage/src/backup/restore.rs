@@ -12,9 +12,10 @@ use super::directory::{bases, read_log};
 use super::synced::Synced;
 use super::{BackupError, Base, at, damaged};
 
+mod entries;
 mod write;
 
-pub use write::clear;
+pub use write::{Restoring, clear};
 
 /// The file a data directory holds while it is being restored: a node does
 /// not open one that has it.
@@ -94,6 +95,8 @@ pub struct Moment {
     pub base: Base,
     /// The last segment and its length then.
     pub until: (u64, u64),
+    /// The last entry of a member's log that counts then (ADR-052).
+    pub applied: Option<u64>,
 }
 
 impl Backups {
@@ -190,7 +193,7 @@ impl Backup {
     /// The open lines that start from `base`: where a copy ended. One goes on
     /// after a segment it closes, so the node held more by then.
     fn open_lines<'a>(&'a self, base: &'a Base) -> impl Iterator<Item = (u64, &'a Synced)> + 'a {
-        self.lines(base).filter(|(_, line)| !line.closed)
+        self.lines(base).filter(|(_, line)| line.is_moment_of(base))
     }
 
     /// The last open moment starting from `base` not after `time`.
@@ -206,12 +209,17 @@ impl Backup {
             time: line.time,
             base: base.clone(),
             until: (segment, line.length),
+            applied: line.reach.map(|reach| reach.applied),
         })
     }
 
     /// All there is after `base`, a last copy that did not end included: the
-    /// node as it was some time after the last moment.
+    /// node as it was some time after the last moment. A member's copy that
+    /// did not end does not say which entries count, so it adds none.
     fn newest(&self, base: &Base) -> Option<Moment> {
+        if base.member.is_some() {
+            return self.at(base, u64::MAX);
+        }
         let mut last_line = None;
         let mut last_open_time = None;
         for (segment, line) in self.lines(base) {
@@ -225,12 +233,17 @@ impl Backup {
             time: last_open_time.unwrap_or(line.time),
             base: base.clone(),
             until: (segment, line.length),
+            applied: None,
         })
     }
 
     /// The earliest and latest moment that start from `base`.
     #[must_use]
     pub fn range(&self, base: &Base) -> Option<(u64, u64)> {
+        if base.member.is_some() {
+            // Which lines count depends on the base.
+            return open_range(self.open_lines(base).map(|(_, line)| line));
+        }
         let start = self.summaries.get(&base.segment)?;
         let (ready_seg, ready_len) = base.ready;
         if ready_seg < base.segment {
@@ -299,7 +312,10 @@ impl Backup {
 
     /// Writes the data directory as it was at `moment` to `target`, which is
     /// not there or empty, checking everything it copies. Until it is whole
-    /// it holds [`RESTORING`].
+    /// it holds [`RESTORING`]. A lone node's is whole then, and `None` is
+    /// returned; of a member's, its snapshot is there and its log is not
+    /// ([`Self::entries`]), and the caller ends what is returned once it made a
+    /// lone node's directory of it (ADR-052).
     ///
     /// # Errors
     /// [`BackupError::Refused`] for a directory in use,
@@ -310,7 +326,7 @@ impl Backup {
         moment: &Moment,
         target: &Path,
         limits: GroupLogLimits,
-    ) -> Result<(), BackupError> {
+    ) -> Result<Option<Restoring>, BackupError> {
         self.restore_with(moment, target, limits, true)
     }
 
@@ -325,7 +341,7 @@ impl Backup {
         moment: &Moment,
         target: &Path,
         limits: GroupLogLimits,
-    ) -> Result<(), BackupError> {
+    ) -> Result<Option<Restoring>, BackupError> {
         self.restore_with(moment, target, limits, false)
     }
 }

@@ -12,10 +12,11 @@ mod recovery;
 mod store;
 mod write;
 
-pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, ReadFailed};
-pub(crate) use group::stream_whole_blocks;
+pub(crate) use entries::Committed;
+pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, Floor, ReadFailed};
 pub use group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, LogGauge, LogReading, Recovered,
     Replayed, SYNC_BOUNDS_NS, SegmentStorage, SegmentWriter, SyncTimes,
 };
+pub(crate) use group::{stream_records, stream_whole_blocks};
 pub use store::RedbLogStore;

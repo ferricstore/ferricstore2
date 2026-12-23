@@ -60,7 +60,7 @@ fn a_member_that_lost_its_log_votes_once_it_applied_a_current_leader_s_commit() 
     assert!(!ballot.votes());
     // Nothing to wait for yet: no leader has said where it committed.
     assert!(!ballot.applied(Some(100)));
-    assert!(ballot.take(&heartbeat(4, 2, Some((4, 9)))));
+    assert!(ballot.take(&heartbeat(4, 2, Some((4, 9)))).is_ok());
     assert!(!ballot.applied(None));
     assert!(!ballot.applied(Some(8)));
     assert!(!ballot.votes());
@@ -76,8 +76,12 @@ fn a_member_that_lost_its_log_votes_once_it_applied_a_current_leader_s_commit() 
 fn a_member_takes_nothing_before_every_member_answered() {
     let ballot = Ballot::new(true);
     for (term, member) in [(1, 1), (4, 2), (9, 9)] {
-        assert!(!ballot.admits(&Vote::new_committed(term, member)));
-        assert!(!ballot.take(&heartbeat(term, member, Some((term, 9)))));
+        assert!(ballot.admits(&Vote::new_committed(term, member)).is_err());
+        assert!(
+            ballot
+                .take(&heartbeat(term, member, Some((term, 9))))
+                .is_err()
+        );
     }
     ballot.catch_up(leader(4, 2));
     assert!(!ballot.applied(Some(100)));
@@ -94,20 +98,28 @@ fn a_member_that_lost_its_log_takes_only_a_leader_as_new_as_every_vote() {
     // An older term, and an earlier leader of the same term (OpenRaft's
     // leader_id_adv lets a member lead a term another led).
     for (term, member) in [(4, 9), (5, 2), (1, 1)] {
-        assert!(!ballot.admits(&Vote::new_committed(term, member)));
-        assert!(!ballot.take(&heartbeat(term, member, Some((term, 9)))));
+        assert!(ballot.admits(&Vote::new_committed(term, member)).is_err());
+        assert!(
+            ballot
+                .take(&heartbeat(term, member, Some((term, 9))))
+                .is_err()
+        );
     }
     assert!(!ballot.applied(Some(100)));
     for (term, member) in [(5, 3), (5, 4), (6, 1)] {
-        assert!(ballot.admits(&Vote::new_committed(term, member)));
+        assert!(ballot.admits(&Vote::new_committed(term, member)).is_ok());
     }
-    assert!(ballot.take(&heartbeat(5, 3, Some((5, 9)))));
+    assert!(ballot.take(&heartbeat(5, 3, Some((5, 9)))).is_ok());
     assert!(ballot.applied(Some(9)));
-    assert!(ballot.admits(&Vote::new_committed(1, 1)));
-    assert!(Ballot::new(false).admits(&Vote::new_committed(1, 1)));
+    assert!(ballot.admits(&Vote::new_committed(1, 1)).is_ok());
+    assert!(
+        Ballot::new(false)
+            .admits(&Vote::new_committed(1, 1))
+            .is_ok()
+    );
     let opened = Ballot::new(true);
     opened.open();
-    assert!(opened.admits(&Vote::new_committed(1, 1)));
+    assert!(opened.admits(&Vote::new_committed(1, 1)).is_ok());
 }
 
 #[test]
@@ -122,10 +134,10 @@ fn only_an_own_term_commit_from_a_leader_at_the_asked_term_lets_it_vote() {
         heartbeat(5, 2, Some((4, 9))),
         heartbeat(5, 2, None),
     ] {
-        ballot.take(&ignored);
+        let _refused_or_not = ballot.take(&ignored);
         assert!(!ballot.applied(Some(100)));
     }
-    ballot.take(&heartbeat(4, 2, Some((4, 9))));
+    assert!(ballot.take(&heartbeat(4, 2, Some((4, 9)))).is_ok());
     assert!(ballot.applied(Some(9)));
 }
 
@@ -134,16 +146,20 @@ fn a_leader_s_first_point_holds_until_a_later_leader_s_replaces_it() {
     // Writes under one leader do not move the point.
     let ballot = Ballot::new(true);
     ballot.catch_up(leader(4, 2));
-    ballot.take(&heartbeat(4, 2, Some((4, 9))));
-    ballot.take(&heartbeat(4, 2, Some((4, 50))));
+    assert!(ballot.take(&heartbeat(4, 2, Some((4, 9)))).is_ok());
+    assert!(ballot.take(&heartbeat(4, 2, Some((4, 50)))).is_ok());
     assert!(ballot.applied(Some(9)));
     // A later leader's point replaces it: one of a later term, or a later
     // leader of the same term.
     for (term, member) in [(6, 3), (4, 3)] {
         let ballot = Ballot::new(true);
         ballot.catch_up(leader(4, 2));
-        ballot.take(&heartbeat(4, 2, Some((4, 9))));
-        ballot.take(&heartbeat(term, member, Some((term, 50))));
+        assert!(ballot.take(&heartbeat(4, 2, Some((4, 9)))).is_ok());
+        assert!(
+            ballot
+                .take(&heartbeat(term, member, Some((term, 50))))
+                .is_ok()
+        );
         assert!(!ballot.applied(Some(49)));
         assert!(ballot.applied(Some(50)));
     }
@@ -223,11 +239,13 @@ fn every_run_of_calls_leaves_it_as_its_proven_twin_leaves_itself() {
             None
         }
         Call::Admits(at) => Some((
-            real.admits(&Vote::new_committed(at.term, at.member)),
+            real.admits(&Vote::new_committed(at.term, at.member))
+                .is_ok(),
             twin.admits(pair(at)),
         )),
         Call::Take(at, commit) => Some((
-            real.take(&heartbeat_from(at.term, at.member, commit)),
+            real.take(&heartbeat_from(at.term, at.member, commit))
+                .is_ok(),
             twin.take(pair(at), own_point(at, commit)),
         )),
         Call::Applied(applied) => Some((real.applied(applied), twin.applied(applied))),
@@ -248,5 +266,44 @@ fn every_run_of_calls_leaves_it_as_its_proven_twin_leaves_itself() {
                 assert_eq!(real.votes(), twin.votes(), "fresh {fresh}, {run:?}");
             }
         });
+    }
+}
+
+/// Entries that follow another first entry than the data this member holds
+/// are another group's (ADR-052), whoever leads and however the request names
+/// that entry; those that follow the data are its group's.
+#[test]
+fn a_member_with_data_takes_only_the_entries_that_follow_it() {
+    let at = |term, node, index| codec::log_id(EntryId { term, node, index });
+    let blank = |log_id| openraft::Entry {
+        log_id,
+        payload: openraft::EntryPayload::Blank,
+    };
+    let append = |prev_log_id, entries| AppendEntriesRequest::<Config> {
+        prev_log_id,
+        entries,
+        ..heartbeat(1, 2, None)
+    };
+    let data = at(0, u64::MAX, 0);
+    let formed = at(0, 2, 0);
+    let ballot = Ballot::new(false);
+    let after = append(Some(formed), vec![blank(at(1, 2, 1))]);
+    assert!(ballot.take(&after).is_ok(), "nothing in its place");
+    ballot.starts(at(3, 1, 9));
+    assert!(ballot.take(&after).is_ok(), "data past the first entry");
+    ballot.starts(data);
+    for refused in [
+        after,
+        append(Some(formed), Vec::new()),
+        append(None, vec![blank(formed), blank(at(1, 2, 1))]),
+    ] {
+        assert!(ballot.take(&refused).is_err(), "{refused:?}");
+    }
+    for taken in [
+        append(Some(data), vec![blank(at(1, 2, 1))]),
+        append(Some(at(1, 2, 5)), vec![blank(at(1, 2, 6))]),
+        append(None, Vec::new()),
+    ] {
+        assert!(ballot.take(&taken).is_ok(), "{taken:?}");
     }
 }

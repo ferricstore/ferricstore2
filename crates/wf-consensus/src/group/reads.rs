@@ -64,6 +64,7 @@ pub type Current = Box<dyn FnOnce(bool) + Send>;
 #[derive(Clone)]
 pub struct Reader {
     reads: mpsc::UnboundedSender<Current>,
+    metrics: WatchReceiverOf<Config, RaftMetrics<Config>>,
 }
 
 impl Reader {
@@ -75,6 +76,13 @@ impl Reader {
         if let Err(returned) = self.reads.send(done) {
             (returned.0)(false);
         }
+    }
+
+    /// The last entry this member applied; 0 before the first.
+    #[must_use]
+    pub fn applied(&self) -> u64 {
+        let applied = self.metrics.borrow_watched().last_applied;
+        applied.map_or(0, |log_id| log_id.index)
     }
 }
 
@@ -95,7 +103,8 @@ pub(super) fn start<T: Transport>(
     asking: Asking<T>,
 ) -> (Reader, impl Future<Output = ()> + Send + 'static) {
     let (reads, waiting) = mpsc::unbounded_channel();
-    (Reader { reads }, run(asking, waiting))
+    let metrics = asking.raft.metrics();
+    (Reader { reads, metrics }, run(asking, waiting))
 }
 
 type LeaderWait = Pin<Box<dyn Future<Output = Option<RoundOutcome>> + Send>>;

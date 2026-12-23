@@ -1,13 +1,15 @@
-//! Copies the node's log to its backup, up to where it is durable.
+//! Copies the node's log to its backup, up to a mark: where it was durable at
+//! a moment.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wf_storage::backup::{BackupError, BackupLog};
+use wf_storage::backup::{BackupError, BackupLog, Reach};
 use wf_storage::log::{GroupLog, GroupLogError};
 
-use crate::composition::schedule::wall_ms;
 use crate::composition::snapshot::Keep;
+
+use super::source::Mark;
 
 /// Bytes read and written at once.
 const PIECE_BYTES: u64 = 8 * 1024 * 1024;
@@ -32,9 +34,19 @@ pub(super) struct Copier {
     first: u64,
     /// Whether a copy has ended in the segment gone on from.
     ended: bool,
+    /// Which entries of a member's log counted there.
+    reach: Option<Reach>,
+    /// The entry a member's log goes on from, by the lines since the last base:
+    /// after a restart it may not hold its gap any more.
+    from_entry: u64,
     last: Instant,
     /// Reusable chunk buffer across segment copies.
     buffer: Vec<u8>,
+}
+
+/// What a base that is being taken ends with when its log does.
+pub(super) fn gone() -> BackupError {
+    BackupError::Io("the log after a base went before it was copied".to_owned())
 }
 
 fn unread(segment: u64, error: GroupLogError) -> BackupError {
@@ -46,7 +58,7 @@ impl Copier {
         (from, to): (Arc<GroupLog>, BackupLog),
         keep: Arc<Keep>,
         at: Option<(u64, u64)>,
-        first: u64,
+        (first, from_entry): (u64, u64),
     ) -> Self {
         match at {
             Some((segment, 0)) if segment > 0 => keep.needs(segment.saturating_sub(1)),
@@ -60,6 +72,8 @@ impl Copier {
             at,
             first,
             ended: at.is_some_and(|(_, offset)| offset > 0),
+            reach: None,
+            from_entry,
             last: Instant::now(),
             buffer: Vec::new(),
         }
@@ -70,9 +84,20 @@ impl Copier {
         self.at.is_some()
     }
 
+    /// The entry a member's log goes on from without a gap, as far as it is
+    /// copied; 0 for a lone node's.
+    pub(super) const fn from(&self) -> u64 {
+        self.from_entry
+    }
+
     /// How long ago the log was last copied.
     pub(super) fn since(&self) -> Duration {
         self.last.elapsed()
+    }
+
+    /// A copy that was due could not be made: the next is due as if it was.
+    pub(super) fn passed(&mut self) {
+        self.last = Instant::now();
     }
 
     /// A base starts at `segment`: a copy that had ended goes on from there.
@@ -84,17 +109,25 @@ impl Copier {
         }
     }
 
-    /// Whether the log from `segment` up to `end` is copied.
-    pub(super) fn holds(&self, segment: u64, end: (u64, u64)) -> bool {
-        self.first <= segment && self.at.is_some_and(|at| at >= end)
+    /// That the log of a base that starts at `segment` is copied up to `end`.
+    pub(super) fn holds(&self, segment: u64, end: (u64, u64)) -> Result<(), BackupError> {
+        if self.first <= segment && self.at.is_some_and(|at| at >= end) {
+            return Ok(());
+        }
+        Err(gone())
     }
 
-    /// Copies everything durable now, and no more, so that the backup then
-    /// is the node as it was at this moment. A segment the node removed before
+    /// Copies everything up to `mark`, and no more, so that the backup then
+    /// is the node as it was at that moment. A segment the node removed before
     /// it was copied ends the copy, until the next base.
-    pub(super) fn copy(&mut self) -> Result<(), BackupError> {
-        let time = wall_ms();
-        let (current, end) = self.from.durable_end();
+    pub(super) fn copy(&mut self, mark: &Mark) -> Result<(), BackupError> {
+        let time = mark.time;
+        let (current, end) = mark.end;
+        let reach = mark.reach.map(|reach| Reach {
+            from: reach.from.max(self.from_entry),
+            ..reach
+        });
+        self.from_entry = reach.map_or(self.from_entry, |reach| reach.from);
         while let Some((segment, offset)) = self.at {
             let closed = segment < current;
             let length = if closed {
@@ -116,8 +149,12 @@ impl Copier {
                 self.keep.nothing();
                 return Ok(());
             }
-            if closed || !self.ended || offset < length {
-                self.to.synced(segment, length, time, closed)?;
+            if closed || !self.ended || offset < length || self.reach != reach {
+                match reach.filter(|_| !closed) {
+                    Some(reach) => self.to.reached(segment, length, time, reach)?,
+                    None => self.to.synced(segment, length, time, closed)?,
+                }
+                self.reach = reach;
                 // Kept until the next has real bytes: a restart compares
                 // `segment - 1` while the current segment is still empty.
                 self.keep.needs(kept_segment(segment, length, closed));

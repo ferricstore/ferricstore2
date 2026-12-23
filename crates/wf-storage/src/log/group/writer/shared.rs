@@ -150,6 +150,11 @@ impl Shared {
         Ok(sequence)
     }
 
+    /// The last sequence queued.
+    pub(in super::super) fn last(&self) -> u64 {
+        lock(&self.queue).last
+    }
+
     pub(in super::super) fn wait(&self, sequence: u64) -> Result<(), GroupLogError> {
         if self.durable_through.load(Ordering::Acquire) >= sequence {
             return Ok(());

@@ -4,10 +4,11 @@
 //! leader's lease). The purge is in order with what follows at once, and
 //! the segments behind it go once it is durable.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use wf_storage::log::{EntryId, EntryLog, GroupLogLimits};
+use wf_storage::log::{DirectoryStorage, EntryId, EntryLog, GroupLogLimits, SegmentStorage};
 
 use super::gated::{Gate, Release, Sync, open_gated_entries};
 use super::{TestResult, directory};
@@ -151,5 +152,75 @@ fn concurrent_purge_preserves_voter_and_latest_vote() -> TestResult {
     assert_eq!(reopened.bounds(), (Some(id(25)), Some(id(31))));
     drop(reopened);
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+/// A backup keeps the segments it has not copied (ADR-052): a purge drops its
+/// entries and removes no segment the backup needs; the next one removes them
+/// once it does not.
+#[test]
+fn a_purge_leaves_the_segments_a_backup_holds_back() -> TestResult {
+    let path = directory("entries-held-back")?.join("log");
+    let limits = GroupLogLimits {
+        max_segment_bytes: SEGMENT_BYTES,
+        ..GroupLogLimits::default()
+    };
+    let log = EntryLog::open(&path, limits)?;
+    append(&log, 1..41)?;
+    let needed = Arc::new(AtomicU64::new(1));
+    let asked = Arc::clone(&needed);
+    log.hold_back(Box::new(move |before| {
+        before.min(asked.load(Ordering::SeqCst))
+    }));
+    let of_31 = log.segment_from(31).ok_or("entry 31 is kept")?;
+    assert!(of_31 > 1, "entry 31 is in segment {of_31}");
+    log.purge(id(30))?;
+    assert_eq!(log.segment_from(30), None, "purged");
+    assert_eq!(log.segment_from(31), Some(of_31));
+    // The next entry goes to the current segment or a later one.
+    let (current, _) = log.group_log().durable_end();
+    assert_eq!(log.segment_from(41), Some(current));
+    log.settle()?;
+    let oldest = || -> TestResult<Option<u64>> {
+        let storage = DirectoryStorage::open(&path)?;
+        Ok(storage.segments()?.into_iter().min())
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while oldest()? != Some(1) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(oldest()?, Some(1), "segment 0 alone may go");
+    needed.store(u64::MAX, Ordering::SeqCst);
+    log.purge(id(31))?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while oldest()?.is_some_and(|oldest| oldest < of_31) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(oldest()? >= Some(of_31));
+    Ok(())
+}
+
+/// A log goes on from the last entry a snapshot brought that it did not have:
+/// another entry at the same index is not that one (ADR-052).
+#[test]
+fn a_log_knows_where_it_skipped_entries() -> TestResult {
+    let path = directory("entries-from")?.join("log");
+    let log = EntryLog::open(&path, GroupLogLimits::default())?;
+    append(&log, 1..6)?;
+    log.purge(id(5))?;
+    assert_eq!(log.goes_on_from(), 0, "it held them all");
+    append(&log, 6..10)?;
+    // The group committed another entry 8 than the one this member took.
+    let other = EntryId {
+        term: 2,
+        node: 2,
+        index: 8,
+    };
+    log.purge(other)?;
+    assert_eq!(log.goes_on_from(), 8);
+    log.settle()?;
+    drop(log);
+    let log = EntryLog::open(&path, GroupLogLimits::default())?;
+    assert_eq!(log.goes_on_from(), 8);
     Ok(())
 }

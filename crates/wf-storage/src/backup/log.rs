@@ -7,7 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::directory::{LINES, SEGMENT, lines, numbered, remove};
-use super::synced::Synced;
+use super::synced::{Reach, Synced};
 use super::{BackupError, at, damaged, numbers, private, sync_directory};
 
 /// Where the log in a backup ends.
@@ -138,6 +138,25 @@ impl BackupLog {
         Ok(first)
     }
 
+    /// The entry a member's log goes on from (ADR-052), as the lines from
+    /// `segment` on say; 0 when none does. The member's own log may not hold
+    /// the gap any more that one of them was written for. Read after
+    /// [`Self::tail`], which cuts a line a crash left.
+    ///
+    /// # Errors
+    /// As [`Self::tail`].
+    pub fn goes_on_from(&self, segment: u64) -> Result<u64, BackupError> {
+        let mut from = 0;
+        for at in numbers(&self.directory.join("log"), LINES)? {
+            if at >= segment {
+                let (written, _) = lines(&self.directory, at, false)?;
+                let reached = written.iter().filter_map(|line| line.reach);
+                from = reached.map(|reach| reach.from).fold(from, u64::max);
+            }
+        }
+        Ok(from)
+    }
+
     /// `length` bytes of `segment` from `offset`, as copied.
     ///
     /// # Errors
@@ -235,6 +254,38 @@ impl BackupLog {
         time: u64,
         closed: bool,
     ) -> Result<(), BackupError> {
+        let line = Synced {
+            time,
+            length,
+            closed,
+            reach: None,
+        };
+        self.add(segment, line)
+    }
+
+    /// As [`Self::synced`], where a copy of a member's log ended (ADR-052):
+    /// at `time` no change was committed that is not among the entries that
+    /// count, as `reach` says.
+    ///
+    /// # Errors
+    /// As [`Self::synced`].
+    pub fn reached(
+        &mut self,
+        segment: u64,
+        length: u64,
+        time: u64,
+        reach: Reach,
+    ) -> Result<(), BackupError> {
+        let line = Synced {
+            time,
+            length,
+            closed: false,
+            reach: Some(reach),
+        };
+        self.add(segment, line)
+    }
+
+    fn add(&mut self, segment: u64, line: Synced) -> Result<(), BackupError> {
         let path = self.path(segment, SEGMENT);
         let names = self.path(segment, LINES);
         let log = self.directory.join("log");
@@ -245,11 +296,6 @@ impl BackupLog {
             sync_directory(&log)?;
             open.segment_dir_synced = true;
         }
-        let line = Synced {
-            time,
-            length,
-            closed,
-        };
         let lines_file = open.lines_file(&names)?;
         lines_file
             .write_all(line.encode().as_bytes())

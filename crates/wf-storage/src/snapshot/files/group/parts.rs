@@ -18,7 +18,7 @@ use super::super::{at, create_durably, number, sync_directory};
 
 /// 02 since 3 Dec, with the snapshot files' 03.
 const MAGIC: &[u8; 8] = b"WFGPRT02";
-const SUFFIX: &str = ".part";
+pub(super) const SUFFIX: &str = ".part";
 const TEMP: &str = ".part.tmp";
 /// The magic bytes, the length and the CRC32.
 pub(super) const HEADER_BYTES: u64 = 20;
@@ -162,7 +162,7 @@ impl Parts {
         Ok(parts)
     }
 
-    fn path(&self, id: u64, suffix: &str) -> PathBuf {
+    pub(super) fn path(&self, id: u64, suffix: &str) -> PathBuf {
         self.directory.join(format!("{id:020}{suffix}"))
     }
 

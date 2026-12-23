@@ -31,16 +31,15 @@ fn span(
         .ok_or_else(|| format!("{name} is too long: {count}"))
 }
 
-/// The backup the settings ask for; `None` for none. `member` says the node
-/// is in a group.
+/// The backup the settings ask for, of a node on its own or of a group's
+/// member (ADR-052); `None` for none.
 ///
 /// # Errors
-/// How to back up without where, a directory inside the data directory, a
-/// group's member, or a malformed value.
+/// How to back up without where, a directory inside the data directory, or a
+/// malformed value.
 pub fn backup(
     settings: &BTreeMap<String, String>,
     data_dir: &Path,
-    member: bool,
 ) -> Result<Option<BackupConfig>, String> {
     let given = |name: &str| settings.get(name).filter(|value| !value.trim().is_empty());
     let Some(directory) = given(DIRECTORY).map(PathBuf::from) else {
@@ -52,11 +51,6 @@ pub fn backup(
             None => Ok(None),
         };
     };
-    if member {
-        return Err(format!(
-            "{DIRECTORY} is for a node on its own: a group's member does not back itself up yet"
-        ));
-    }
     if wf_storage::backup::contains_path(data_dir, &directory) {
         return Err(format!(
             "{DIRECTORY} is inside the data directory it is to outlive"

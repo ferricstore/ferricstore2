@@ -36,6 +36,8 @@ pub enum NodeError {
     Stopped,
     /// A restore into the data directory did not finish (ADR-049).
     Restoring,
+    /// The data directory is not one this node may open, and why (ADR-052).
+    Directory(String),
     /// The cold files of finished Flows could not be opened or tidied
     /// (ADR-016).
     Cold,
@@ -62,6 +64,7 @@ impl fmt::Display for NodeError {
             Self::Restoring => formatter.write_str(
                 "a restore into this data directory did not finish: empty it and restore again",
             ),
+            Self::Directory(why) => formatter.write_str(why),
             Self::Thread => formatter.write_str("a runtime thread did not start"),
             Self::Snapshot(error) => write!(formatter, "snapshot: {error}"),
             Self::SnapshotImage => formatter.write_str("a snapshot does not decode"),

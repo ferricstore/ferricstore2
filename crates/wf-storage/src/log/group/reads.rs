@@ -35,6 +35,16 @@ impl GroupLog {
         self.shared.end()
     }
 
+    /// The oldest segment there is.
+    ///
+    /// # Errors
+    /// [`GroupLogError::Unavailable`] when they cannot be listed.
+    pub fn oldest_segment(&self) -> Result<u64, GroupLogError> {
+        let segments = self.storage.segments();
+        let segments = segments.map_err(|_| GroupLogError::Unavailable)?;
+        Ok(segments.into_iter().min().unwrap_or(0))
+    }
+
     /// The length `segment` is durable up to: whole for one before the
     /// current segment, and `None` for one that is not there.
     ///

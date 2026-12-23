@@ -60,7 +60,7 @@ fn exchange(port: u16, request: &str) -> TestResult<(u16, String)> {
     Ok((status, body.to_owned()))
 }
 
-fn get(port: u16, path: &str) -> TestResult<(u16, String)> {
+pub(super) fn get(port: u16, path: &str) -> TestResult<(u16, String)> {
     exchange(
         port,
         &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),

@@ -35,7 +35,8 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0
 
 ## Backup and restore
 
-A node on its own backs itself up while it runs:
+A node backs itself up while it runs, on its own or as a member of a group
+([below](#backup-of-a-group)):
 
 ```sh
 ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 --backup-dir /mnt/backup
@@ -97,8 +98,40 @@ start it without `--hold`.
 
 A restored directory backs itself up under an id of its own, beside the first
 one. With several in one directory, `--node <id>` says which is meant; `backup
-list` names them. A group's member does not take `--backup-dir` yet: the other
-members are its copies, but a group has no copy of an earlier moment.
+list` names them.
+
+### Backup of a group
+
+The members of a group are copies of each other, mistakes included, so a group
+needs a backup for the same reason a lone node does. Give a member the same
+settings; it backs itself up, whether it leads or not. One member's backup
+restores the whole group. A second member's, on another machine, is a second
+copy. Several members may write to one directory: `backup list` says which
+backup is which member's.
+
+A moment is in the backup only once the group agreed to it, so a member that is
+cut off adds none: `ferricstore_backup_failing` turns 1 on its metrics page and
+its log says why.
+
+To bring a group back:
+
+1. Stop every member.
+2. Restore one member's backup, as above. What comes out is the data directory
+   of a node on its own, so look at it with `--hold true` as one.
+3. Give that directory to **one** member that votes, and **empty** directories to
+   the others. Keep the old ones elsewhere: a member that still holds the old
+   group's data stops this, and the log names it.
+4. Start all of them. The member with the data waits until every other one has
+   answered that it holds nothing, then founds the group with it and sends it to
+   the others. Until then it answers no client and no probe.
+
+### A lone node becomes a group
+
+The same way: start the lone node's directory as one member of the group, and
+the others on empty directories. The shard count may change with it, as long as
+every member has the same one. It cannot be undone in place, since the directory
+is then that member's: take a backup or a copy first. A node on its own refuses
+a member's directory; to go back to one, restore the backup of a member.
 
 ## A group: how members find each other
 

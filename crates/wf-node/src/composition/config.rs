@@ -77,6 +77,16 @@ impl QueueNodeConfig {
         self.schedule_poll.filter(|_| !self.held)
     }
 
+    /// Whether a node on its own with these settings opens `directory`.
+    pub(super) fn opens_alone(&self, directory: &Path) -> Result<(), NodeError> {
+        self.usable(directory)?;
+        super::directory::alone(directory)?;
+        if self.held {
+            tracing::warn!("the node is on hold: it hands out no work until opened without --hold");
+        }
+        Ok(())
+    }
+
     /// Whether a node with these settings opens `directory`.
     pub(super) fn usable(&self, directory: &Path) -> Result<(), NodeError> {
         if self.shards == 0 || self.shards > SLOTS {

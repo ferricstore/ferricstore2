@@ -20,12 +20,13 @@ use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::super::transport::Tcp;
 use super::super::wire::{self, Recipient, Request, Response};
 use super::super::{Config, LogStore, codec, snapshot};
-use super::server::wanted;
+use super::server::{handle, wanted};
 use super::{Answering, Link, Peers, frame, newest, read_index, serving};
 
 mod inline;
 mod link;
 mod lost;
+mod status;
 
 /// Frames of at most this many bytes, so a test snapshot spans several.
 const LIMIT: u32 = 64 * 1024;
@@ -138,18 +139,17 @@ async fn served(root: &Root) -> TestResult<Served> {
     served_with(root, Arc::new(Ballot::new(false))).await
 }
 
-/// A one-member group that leads, served over loopback by a server whose
-/// ballot is `ballot`.
-async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
+/// The only member of `peers`, started on what `root` holds.
+async fn started(
+    root: &Root,
+    peers: &BTreeMap<u64, String>,
+) -> TestResult<(Raft<Config, Bridge>, Arc<dyn SnapshotStore>)> {
     // The store makes the root; the log makes only its own directory.
     let store = store(root, "served")?;
     let log: Arc<dyn ConsensusLog> = Arc::new(EntryLog::open(
         &root.path().join("log"),
         GroupLogLimits::default(),
     )?);
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?.to_string();
-    let peers = BTreeMap::from([(1, address.clone())]);
     let config = openraft::Config {
         snapshot_policy: SnapshotPolicy::Never,
         ..openraft::Config::default()
@@ -165,6 +165,16 @@ async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
     )
     .await?;
     let _set = bridge.metrics.set(raft.metrics());
+    Ok((raft, store))
+}
+
+/// A one-member group that leads, served over loopback by a server whose
+/// ballot is `ballot`.
+async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let peers = BTreeMap::from([(1, address.clone())]);
+    let (raft, store) = started(root, &peers).await?;
     raft.initialize(std::collections::BTreeSet::from([1]))
         .await?;
     let own = Recipient {
@@ -229,8 +239,7 @@ impl Served {
 
     async fn stop(self) -> TestResult {
         self.server.abort();
-        self.raft.shutdown().await?;
-        Ok(())
+        Ok(self.raft.shutdown().await?)
     }
 }
 

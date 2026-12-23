@@ -19,6 +19,7 @@ use super::super::TestResult;
 use super::super::checks;
 use super::super::disk::Appends;
 use super::super::world::World;
+use super::founded::founded;
 use super::reads_and_roles::served;
 use super::{SEEDED, faulty, simulate};
 
@@ -36,10 +37,16 @@ enum Scenario {
     /// Step 3's: three voters and a replica under faults while a client
     /// writes, two read, and members change roles and hand over.
     Served,
+    /// A group founded with data (ADR-052), its members started one after
+    /// another, then as in step 1.
+    Founded,
     /// Step 1's on disks that lose what they acknowledged: it must break,
     /// so the long run can be tested.
     Lossy,
 }
+
+/// What a long run tries on each seed.
+const SCENARIOS: [Scenario; 3] = [Scenario::Faults, Scenario::Served, Scenario::Founded];
 
 /// What one run of a seed left: the history it ran and what it broke.
 #[derive(PartialEq, Eq)]
@@ -54,6 +61,7 @@ impl Scenario {
         let ran = catch_unwind(AssertUnwindSafe(|| match self {
             Self::Faults => simulate(seed, faulty(seed, Appends::Kept)),
             Self::Served => simulate(seed, served(seed)),
+            Self::Founded => simulate(seed, founded(seed)),
             Self::Lossy => simulate(seed, faulty(seed, Appends::Lost)),
         }));
         match ran {
@@ -294,7 +302,7 @@ fn asked_threads() -> Result<usize, String> {
     }
 }
 
-/// A long run: both scenarios on every seed `WF_SIMULATION_SEEDS` asks for
+/// A long run: every scenario on every seed `WF_SIMULATION_SEEDS` asks for
 /// (`scripts/simulate-seeds.sh`).
 #[test]
 #[ignore = "a long run over many seeds: run scripts/simulate-seeds.sh"]
@@ -306,9 +314,9 @@ fn the_scenarios_hold_over_every_seed_of_a_long_run() -> TestResult {
     }
     let (seeds, threads) = (asked_seeds()?, asked_threads()?);
     let began = Instant::now();
-    let broke = long_run(&seeds, threads, &[Scenario::Faults, Scenario::Served])?;
+    let broke = long_run(&seeds, threads, &SCENARIOS)?;
     println!(
-        "seeds {seeds:?}, both scenarios, on {threads} threads: {} runs broke in {:.0?}",
+        "seeds {seeds:?}, every scenario, on {threads} threads: {} runs broke in {:.0?}",
         broke.len(),
         began.elapsed()
     );

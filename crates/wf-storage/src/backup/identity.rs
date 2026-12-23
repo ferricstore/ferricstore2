@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{BackupError, RESTORING, at, damaged, private, sync_directory};
 
@@ -20,13 +20,18 @@ pub(super) fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
+/// The file that holds `data`'s id.
+pub(super) fn path(data: &Path) -> PathBuf {
+    data.join(NAME)
+}
+
 /// The id of the data directory `data`; `None` when it has none yet.
 ///
 /// # Errors
 /// [`BackupError::Io`] when it cannot be read, and [`BackupError::Damaged`]
 /// when it is not one a node wrote.
 pub fn identity(data: &Path) -> Result<Option<String>, BackupError> {
-    let path = data.join(NAME);
+    let path = path(data);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -52,7 +57,7 @@ pub fn identify(data: &Path, id: &str) -> Result<(), BackupError> {
         return Err(BackupError::Refused(format!("invalid backup id: {id:?}")));
     }
     let temp = data.join(TEMP);
-    let path = data.join(NAME);
+    let path = path(data);
     let mut file = private()
         .create(true)
         .truncate(true)

@@ -5,7 +5,9 @@
 //! for each base, `files/` the files' bytes under their SHA-256, `log/` the
 //! log's segments byte for byte, each with the lines that say how far it was
 //! copied and when. [`BackupDirectory`] writes it and [`Backups`] reads it;
-//! what is not named by a whole list or a whole line does not exist.
+//! what is not named by a whole list or a whole line does not exist. A group's
+//! member backs itself up the same way, with its own snapshot's files and its
+//! own log, whose lines also say which of its entries count (ADR-052).
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -18,17 +20,20 @@ use sha2::{Digest, Sha256};
 mod base;
 mod directory;
 mod identity;
+mod kind;
 mod links;
 mod log;
 mod restore;
 mod synced;
 
-pub use base::{Base, BaseFile};
+pub use base::{Base, BaseFile, MemberBase};
 pub use directory::BackupDirectory;
 pub use identity::{identify, identity, restoring, same_disk};
+pub use kind::{Founding, Kind, founding, kind};
 pub use links::{HeldFile, Links};
 pub use log::{BackupLog, Tail};
-pub use restore::{Backup, Backups, Moment, RESTORING, clear};
+pub use restore::{Backup, Backups, Moment, RESTORING, Restoring, clear};
+pub use synced::Reach;
 
 /// Bytes copied before other work gets a turn, and read at once.
 const PIECE_BYTES: usize = 8 * 1024 * 1024;

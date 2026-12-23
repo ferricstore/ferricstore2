@@ -11,7 +11,9 @@ use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogLimits};
 mod directory;
 mod hardening;
 mod identity;
+mod kind;
 mod links;
+mod member;
 mod restore;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -79,6 +81,7 @@ fn base(snapshot: u64, taken: u64, segment: u64, ready: (u64, u64)) -> Base {
     Base {
         id: ID.to_owned(),
         release: "0.0.0".to_owned(),
+        member: None,
         taken,
         shards: 2,
         snapshot,

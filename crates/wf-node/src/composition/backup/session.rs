@@ -9,8 +9,8 @@ use wf_storage::log::GroupLogError;
 
 use crate::composition::schedule::wall_ms;
 
-use super::Parts;
 use super::copier::Copier;
+use super::source::{Parts, Source};
 
 /// Bytes of the last segment compared at once.
 const PIECE_BYTES: u64 = 8 * 1024 * 1024;
@@ -190,6 +190,13 @@ impl Session {
         let directory = BackupDirectory::open(root, id)?;
         let mut log = directory.log();
         let last = directory.bases()?.pop();
+        let member = matches!(parts.source, Source::Member(_));
+        if last
+            .as_ref()
+            .is_some_and(|base| base.member.is_some() != member)
+        {
+            return Ok(None);
+        }
         let (at, first) = match log.tail()? {
             None => (None, 0),
             Some(tail) => match follows(parts, &log, tail)? {
@@ -201,15 +208,26 @@ impl Session {
             },
         };
         let _swept = directory.sweep_orphans();
+        let from_entry = log.goes_on_from(last.as_ref().map_or(0, |base| base.segment))?;
         let unbroken = at.is_some() && last.as_ref().is_some_and(|base| base.segment >= first);
         let source = (Arc::clone(&parts.log), log);
         Ok(Some(Self {
             id: id.to_owned(),
             directory,
-            copier: Copier::new(source, Arc::clone(&parts.keep), at, first),
+            copier: Copier::new(source, Arc::clone(&parts.keep), at, (first, from_entry)),
             last,
             unbroken,
         }))
+    }
+
+    /// The entry the last base holds, after which a member's log may skip none
+    /// for that base to lead to what is copied; the last there can be for a
+    /// lone node's log, which skips none. `None` when the log copied does not
+    /// go on from that base, or there is none.
+    pub(super) fn leads(&self) -> Option<u64> {
+        let last = self.last.as_ref();
+        let last = last.filter(|_| self.unbroken && self.copier.goes_on())?;
+        Some(last.member.map_or(u64::MAX, |member| member.entry))
     }
 }
 

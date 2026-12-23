@@ -39,7 +39,7 @@ mod parts;
 mod sink;
 mod source;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -50,6 +50,7 @@ use sha2::{Digest, Sha256};
 use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore};
 
 use super::{at, create_durably, number, sync_directory};
+use crate::backup::{BackupError, Links};
 use parts::Parts;
 use sink::Sink;
 use source::{Source, references};
@@ -188,6 +189,52 @@ impl GroupSnapshots {
     fn source(&self, id: u64) -> io::Result<Source> {
         let file = self.open_stored(id)?;
         Source::open(file, id, Arc::clone(&self.parts))
+    }
+
+    /// The newest adopted snapshot.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when they cannot be listed.
+    pub fn adopted(&self) -> Result<Option<u64>, BackupError> {
+        let ids = self.ids(ADOPTED);
+        let ids =
+            ids.map_err(|error| BackupError::Io(format!("the group's snapshots: {error}")))?;
+        Ok(ids.last().copied())
+    }
+
+    /// Holds the newest adopted snapshot and the parts it names for a backup
+    /// of the data directory `data` (ADR-052), whatever the store removes
+    /// meanwhile; `None` when there is none.
+    ///
+    /// # Errors
+    /// [`BackupError::Io`] when a file cannot be read or linked.
+    pub fn hold(&self, data: &Path) -> Result<Option<(u64, Links)>, BackupError> {
+        let mut wanted = self.adopted()?;
+        while let Some(id) = wanted {
+            let linked = self.linked(id, data);
+            // A newer one adopted meanwhile let this one's files go.
+            wanted = self.adopted()?;
+            if linked.is_ok() || wanted == Some(id) {
+                return linked.map(|links| Some((id, links)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Links to adopted snapshot `id` and each part it names.
+    fn linked(&self, id: u64, data: &Path) -> Result<Links, BackupError> {
+        let mut links = Links::open(data)?;
+        let path = self.path(id, ADOPTED);
+        links.hold(&path, None)?;
+        let named = File::open(&path).and_then(|file| references(&file, id));
+        let named: BTreeSet<u64> = named
+            .map_err(|error| BackupError::Io(format!("{}: {error}", path.display())))?
+            .into_iter()
+            .collect();
+        for part in named {
+            links.hold(&self.parts.path(part, parts::SUFFIX), None)?;
+        }
+        Ok(links)
     }
 
     fn sink(&self, id: u64) -> io::Result<Sink> {

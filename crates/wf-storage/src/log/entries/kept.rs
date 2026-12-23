@@ -4,10 +4,7 @@
 
 use std::collections::VecDeque;
 
-use super::super::group::{
-    GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, Position, Recovered,
-};
-use super::codec::{self, Record};
+use super::super::group::{GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, Position};
 use super::{EntryBytes, EntryId, EntryLogError};
 
 /// Record length prefix in group log block payloads (`u32`).
@@ -129,6 +126,8 @@ pub(super) struct State {
     pub(super) purged: Option<EntryId>,
     pub(super) vote: Option<Vec<u8>>,
     pub(super) voter: bool,
+    /// The last entry a purge named that the log did not hold (ADR-052).
+    pub(super) from: u64,
     /// Bytes of entry bytes kept in memory at most.
     pub(super) window: usize,
     /// Bytes of entry bytes in memory.
@@ -147,55 +146,6 @@ impl State {
             window,
             ..Self::default()
         }
-    }
-
-    /// Rebuilds the in-memory state by replaying recovered group log records
-    /// from the highest purge. Each record is consumed: an entry keeps the
-    /// bytes of the record it came in (behind its header), where copying them
-    /// out held the whole log twice at the peak of every restart.
-    pub(super) fn replay(
-        recovered: Recovered,
-        window: usize,
-        log: &GroupLog,
-    ) -> Result<Self, EntryLogError> {
-        let Recovered {
-            records, positions, ..
-        } = recovered;
-        let purged = records
-            .iter()
-            .filter_map(|record| codec::purge_of(record))
-            .max_by_key(|upto| upto.index);
-        let mut state = Self::new(window, purged);
-        for (position, record) in records.into_iter().enumerate() {
-            if let Some(id) = codec::entry_id_of(&record) {
-                state.replay_entry(id, record, positions.get(position).copied(), position)?;
-                continue;
-            }
-            match codec::decode(&record).ok_or(EntryLogError::Malformed { record: position })? {
-                Record::Truncate(after) => state.truncate(after),
-                Record::Vote(vote) => state.vote = Some(vote),
-                Record::Purge(upto) => state.purge(upto),
-                Record::Voter => state.voter = true,
-                Record::Entry(..) => return Err(EntryLogError::Malformed { record: position }),
-            }
-        }
-        state.evict(log);
-        Ok(state)
-    }
-
-    fn replay_entry(
-        &mut self,
-        id: EntryId,
-        record: Vec<u8>,
-        at: Option<Position>,
-        position: usize,
-    ) -> Result<(), EntryLogError> {
-        if self.is_purged(id) {
-            return Ok(());
-        }
-        let at = at.ok_or(EntryLogError::Malformed { record: position })?;
-        let bytes = codec::take_entry_bytes(record);
-        self.push(id, bytes, (at.segment, Disk::At(at)))
     }
 }
 
@@ -307,7 +257,24 @@ impl State {
         (keep_from, forget_before)
     }
 
+    /// The segment from which on every entry from `index` on is, the next one
+    /// going to `current` or a later one; `None` when it was purged.
+    pub(super) fn segment_from(&self, index: u64, current: u64) -> Option<u64> {
+        let first = self.entries.front().map(|kept| kept.id.index);
+        if self.purged.is_some_and(|purged| index <= purged.index)
+            || first.is_some_and(|first| index < first)
+        {
+            return None;
+        }
+        let at = usize::try_from(index.saturating_sub(first.unwrap_or(index)));
+        let kept = at.ok().and_then(|at| self.entries.get(at));
+        Some(kept.map_or(current, |kept| kept.segment))
+    }
+
     pub(super) fn purge(&mut self, upto: EntryId) {
+        if !self.is_purged(upto) && !self.holds(upto) {
+            self.from = upto.index;
+        }
         while self
             .entries
             .front()

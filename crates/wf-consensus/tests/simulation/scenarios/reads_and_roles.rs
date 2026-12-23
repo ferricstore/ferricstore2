@@ -288,7 +288,9 @@ fn counted(world: &World, marks: &[&str]) -> usize {
 fn reads_see_every_acknowledged_write_through_role_changes_and_hand_overs() -> TestResult {
     let mut failed = Vec::new();
     let mut tally = (0, 0, 0);
-    for seed in SEEDS {
+    // A leader hands over in few of the schedules: twice the seeds see it as
+    // often as asked for below, whichever histories a change of code draws.
+    for seed in SEEDS.into_iter().chain(300..312) {
         let world = simulate(seed, served(seed))?;
         let answered = world
             .reads

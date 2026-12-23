@@ -37,7 +37,7 @@ impl Keep {
     }
 
     /// A base starts at `segment`: a backup that needed none needs it on.
-    pub(super) fn starts(&self, segment: u64) {
+    pub(crate) fn starts(&self, segment: u64) {
         let _needed = self
             .0
             .compare_exchange(NONE, segment, Ordering::AcqRel, Ordering::Acquire);
@@ -45,7 +45,7 @@ impl Keep {
 
     /// The segment the log may be removed before, of a node that needs none
     /// before `base` itself.
-    fn removable(&self, base: u64) -> u64 {
+    pub(crate) fn removable(&self, base: u64) -> u64 {
         let needed = self.0.load(Ordering::Acquire);
         if base.saturating_sub(needed) <= LONGEST {
             return base.min(needed);

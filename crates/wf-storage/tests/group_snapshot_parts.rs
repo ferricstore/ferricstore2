@@ -491,3 +491,51 @@ fn a_failed_reuse_of_an_uncommitted_part_does_not_pin_it_on_drop() -> TestResult
     );
     Ok(())
 }
+
+/// A base of a member's backup is its newest snapshot with the parts it names,
+/// held while the store goes on (ADR-052).
+#[test]
+fn a_backup_holds_the_newest_snapshot_and_the_parts_it_names() -> TestResult {
+    let data = directory("held")?;
+    let path = data.join("group-snapshots");
+    let store = GroupSnapshots::open(&path)?;
+    assert!(store.hold(&data)?.is_none());
+    assert_eq!(store.adopted()?, None);
+    let mut sink = store.create(1)?;
+    let kept = sink.part(b"kept")?.ok_or("the store keeps parts")?;
+    let left = sink.part(b"left")?.ok_or("the store keeps parts")?;
+    sink.finish()?;
+    store.adopt(1)?;
+    let mut sink = store.create(2)?;
+    assert!(sink.reuse(kept)?);
+    assert!(sink.reuse(kept)?, "named twice");
+    sink.write_all(b"inline")?;
+    sink.finish()?;
+    store.adopt(2)?;
+    // Finished and not adopted: not the newest yet.
+    store.create(3)?.finish()?;
+    assert_eq!(store.adopted()?, Some(2));
+    let (newest, links) = store.hold(&data)?.ok_or("no snapshot")?;
+    assert_eq!(newest, 2);
+    let held: Vec<&str> = links.files().iter().map(|file| &*file.path).collect();
+    assert_eq!(
+        held,
+        [
+            format!("group-snapshots/{:020}.gsnap", 2),
+            format!("group-snapshots/parts/{kept:020}.part"),
+        ]
+    );
+    store.adopt(3)?;
+    assert_eq!(parts(&path)?, 0, "{left} went with its snapshot");
+    // What is held is a store of its own.
+    let copy = directory("held-copy")?;
+    for file in links.files() {
+        let to = copy.join(&file.path);
+        std::fs::create_dir_all(to.parent().ok_or("no parent")?)?;
+        std::fs::copy(&file.held, to)?;
+    }
+    let copied = GroupSnapshots::open(&copy.join("group-snapshots"))?;
+    assert_eq!(copied.newest()?, Some(2));
+    assert_eq!(read(&copied, 2)?, b"keptkeptinline");
+    Ok(())
+}

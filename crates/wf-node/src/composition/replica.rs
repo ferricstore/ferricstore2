@@ -9,7 +9,9 @@
 //! longer reaches installs one, and a restarted member starts from its
 //! newest.
 
+mod founding;
 mod machine;
+pub(crate) mod restored;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,7 +29,12 @@ use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 
-use super::{NodeError, QueueNode, QueueNodeConfig, Started, cold, credit, start_schedules};
+use super::directory::{self, Takes};
+use super::snapshot::Keep;
+use super::{
+    BackupConfig, NodeError, QueueNode, QueueNodeConfig, Started, backup, cold, credit,
+    start_schedules,
+};
 
 /// This node's place in its group.
 pub struct Replica {
@@ -124,16 +131,75 @@ impl Group {
     }
 }
 
+/// Opens the member's log and its snapshot files.
+fn stores(
+    directory: &Path,
+    config: &QueueNodeConfig,
+) -> Result<(Arc<EntryLog>, GroupSnapshots), NodeError> {
+    let group = directory.join("group");
+    let log = EntryLog::open(&group, config.log).map_err(|error| NodeError::Store {
+        store: "the entry log",
+        why: format!("{}: {error}", group.display()),
+    })?;
+    let snapshots = GroupSnapshots::open(&directory.join("group-snapshots")).map_err(|error| {
+        NodeError::Store {
+            store: "the group's snapshot files",
+            why: error.to_string(),
+        }
+    })?;
+    Ok((Arc::new(log), snapshots))
+}
+
+/// What keeps the member's log for its backup: all there is, until the backup
+/// says what it needs.
+fn kept_for_backup(log: &EntryLog) -> Result<Arc<Keep>, NodeError> {
+    let oldest = log.group_log().oldest_segment()?;
+    let keep = Arc::new(Keep::from(oldest));
+    let floor = Arc::clone(&keep);
+    log.hold_back(Box::new(move |before| floor.removable(before)));
+    Ok(keep)
+}
+
 impl QueueNode {
-    /// Opens member `replica.id` of a replicated group in `directory`.
+    /// Opens member `replica.id` of a replicated group in `directory`. A
+    /// voter that finds a lone node's data there founds the group with it
+    /// (ADR-052), and waits for every other member to answer first; so this
+    /// is not for a runtime's thread.
     ///
     /// # Errors
     /// Refuses an invalid shard count, cold files or an entry log that do
-    /// not open, and a member or thread that does not start.
+    /// not open, a member or thread that does not start, and a lone node's
+    /// data that may not found the group; the directory is then as it was.
     pub fn open_replicated(
         directory: &Path,
         config: QueueNodeConfig,
         replica: Replica,
+    ) -> Result<Self, NodeError> {
+        Self::joined(directory, config, replica, None)
+    }
+
+    /// Opens the member as [`Self::open_replicated`] does, backing itself up
+    /// as `backup` says (ADR-052). A backup that cannot be written does not
+    /// stop it.
+    ///
+    /// # Errors
+    /// As [`Self::open_replicated`], and refuses a backup directory inside
+    /// `directory`.
+    pub fn open_replicated_backed_up(
+        directory: &Path,
+        config: QueueNodeConfig,
+        replica: Replica,
+        backup: BackupConfig,
+    ) -> Result<Self, NodeError> {
+        backup.outlives(directory)?;
+        Self::joined(directory, config, replica, Some(backup))
+    }
+
+    fn joined(
+        directory: &Path,
+        config: QueueNodeConfig,
+        replica: Replica,
+        backup: Option<BackupConfig>,
     ) -> Result<Self, NodeError> {
         if config.held {
             return Err(NodeError::Group(
@@ -141,6 +207,12 @@ impl QueueNode {
             ));
         }
         config.usable(directory)?;
+        // Named for its member, so an event says which member emitted it.
+        let runtime =
+            supervision::runtime(&format!("wf-group-{}", replica.id)).ok_or(NodeError::Thread)?;
+        if directory::member(directory)? == Takes::Lone {
+            founding::settle(directory, config, &replica, runtime.handle())?;
+        }
         // Every committed round is applied again, so no earlier cold file
         // is named.
         let (cold, mut states) = cold::shards(directory, &config)?;
@@ -149,11 +221,9 @@ impl QueueNode {
         for state in &mut states {
             state.list_stubs();
         }
-        let group = directory.join("group");
-        let log = EntryLog::open(&group, config.log).map_err(|error| NodeError::Store {
-            store: "the entry log",
-            why: format!("{}: {error}", group.display()),
-        })?;
+        let (log, snapshots) = stores(directory, &config)?;
+        Self::clear_backup_links(directory)?;
+        let keep = backup.as_ref().map(|_| kept_for_backup(&log)).transpose()?;
         let proposer = Arc::new(OnceLock::new());
         let poisoned = Arc::new(AtomicBool::new(false));
         let lost = Arc::new(OnceLock::new());
@@ -178,9 +248,6 @@ impl QueueNode {
             role,
         });
         let replicas = Arc::clone(&machine);
-        // Named for its member, so an event says which member emitted it.
-        let runtime =
-            supervision::runtime(&format!("wf-group-{}", replica.id)).ok_or(NodeError::Thread)?;
         let member = MemberConfig {
             id: replica.id,
             peers: replica.peers,
@@ -191,22 +258,28 @@ impl QueueNode {
             max_frame_bytes: replica.max_frame_bytes,
             election_timeout: ELECTION_TIMEOUT,
         };
-        let snapshots =
-            GroupSnapshots::open(&directory.join("group-snapshots")).map_err(|error| {
-                NodeError::Store {
-                    store: "the group's snapshot files",
-                    why: error.to_string(),
-                }
-            })?;
         let gauge = log.gauge();
         let stores = (
-            Arc::new(log) as Arc<dyn ConsensusLog>,
-            Arc::new(snapshots) as Arc<dyn SnapshotStore>,
+            Arc::clone(&log) as Arc<dyn ConsensusLog>,
+            Arc::new(snapshots.clone()) as Arc<dyn SnapshotStore>,
         );
         let (member, _proposing) =
             Member::start_with_proposer(runtime.handle(), member, stores, machine, &proposer)
                 .map_err(NodeError::Member)?;
         let _set = started.router.reader.set(member.reader());
+        let backup = backup
+            .zip(keep)
+            .map(|(to, keep)| {
+                let member = backup::Member {
+                    id: replica.id,
+                    snapshots,
+                    entries: log,
+                    reader: member.reader(),
+                };
+                let data = (directory.to_path_buf(), config.shards);
+                backup::Running::start(to, backup::Parts::member(data, keep, member))
+            })
+            .transpose()?;
         let (schedule_jobs, scheduling) = start_schedules(&started.router, config.schedule_poll)?;
         Ok(Self {
             credit_cache: credit::Cache::default(),
@@ -218,7 +291,7 @@ impl QueueNode {
             snapshots: None,
             snapshot_stop: None,
             snapshotter: None,
-            backup: None,
+            backup,
             schedule_jobs: Some(schedule_jobs),
             scheduling: Some(scheduling),
             group: Some(Group {

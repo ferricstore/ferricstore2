@@ -63,6 +63,7 @@ mod prefer;
 mod prefer_waiting;
 mod reclaim;
 mod replica;
+mod replica_backup;
 mod replica_big_values;
 mod replica_frames;
 mod replica_handover;

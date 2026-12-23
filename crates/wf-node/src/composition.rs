@@ -16,6 +16,7 @@ mod cold;
 mod complete_claim;
 mod config;
 mod credit;
+mod directory;
 mod error;
 mod flow;
 mod fork;
@@ -28,7 +29,7 @@ mod policy;
 mod queue;
 mod reads;
 mod replay;
-mod replica;
+pub(crate) mod replica;
 mod router;
 mod schedule;
 pub(crate) mod snapshot;
@@ -136,6 +137,7 @@ impl QueueNode {
     /// or decode, a logged change that does not replay, a missing snapshot
     /// marker and a thread that does not start.
     pub fn open(directory: &Path, config: QueueNodeConfig) -> Result<Self, NodeError> {
+        config.opens_alone(directory)?;
         Self::opened(directory, config, (None, None))
     }
 
@@ -148,6 +150,7 @@ impl QueueNode {
         config: QueueNodeConfig,
         log: Arc<dyn SegmentStorage>,
     ) -> Result<Self, NodeError> {
+        config.opens_alone(directory)?;
         Self::opened(directory, config, (Some(log), None))
     }
 
@@ -161,12 +164,8 @@ impl QueueNode {
         config: QueueNodeConfig,
         backup: BackupConfig,
     ) -> Result<Self, NodeError> {
-        if wf_storage::backup::contains_path(directory, &backup.directory) {
-            return Err(NodeError::Store {
-                store: "backup directory",
-                why: "inside the data directory it is to outlive".to_owned(),
-            });
-        }
+        backup.outlives(directory)?;
+        config.opens_alone(directory)?;
         Self::opened(directory, config, (None, Some(backup)))
     }
 
@@ -177,15 +176,12 @@ impl QueueNode {
         })
     }
 
+    /// Opens the node in `directory`, which it may use.
     fn opened(
         directory: &Path,
         config: QueueNodeConfig,
         (log, backup): (Option<Arc<dyn SegmentStorage>>, Option<BackupConfig>),
     ) -> Result<Self, NodeError> {
-        config.usable(directory)?;
-        if config.held {
-            tracing::warn!("the node is on hold: it hands out no work until opened without --hold");
-        }
         let opening = std::time::Instant::now();
         let files = SnapshotFiles::open(&directory.join("snapshots"))?;
         let mut stubs = StubFiles::open(&directory.join("stubs"))?;
@@ -264,7 +260,7 @@ impl QueueNode {
             .zip(keep)
             .map(|(to, keep)| {
                 let data = (directory.to_path_buf(), config.shards);
-                let parts = backup::Parts::new(data, (&log, keep), &snapshots, &router);
+                let parts = backup::Parts::alone(data, (&log, keep), &snapshots, &router);
                 backup::Running::start(to, parts)
             })
             .transpose()?;
@@ -328,13 +324,17 @@ impl Drop for QueueNode {
     /// Closes the shards' channels, waits for the shards and the completion
     /// thread, then stops the waiter thread, which fails what still waits.
     fn drop(&mut self) {
-        // A replicated node stops its member first, so nothing applies to
-        // shards that are stopping.
-        if let Some(mut group) = self.group.take() {
-            group.stop();
-        }
         if let Some(backup) = self.backup.as_ref() {
             backup.stopping();
+        }
+        // A replicated node stops its member first, so nothing applies to
+        // shards that are stopping; before it, the backup that asks it what
+        // the group committed (ADR-052).
+        if let Some(mut group) = self.group.take() {
+            if let Some(backup) = self.backup.take() {
+                backup.finish();
+            }
+            group.stop();
         }
         self.schedule_jobs = None;
         if let Some(scheduling) = self.scheduling.take() {

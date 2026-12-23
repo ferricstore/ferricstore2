@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A long run of the simulation of replicated groups (ADR-041, step 4): both
+# A long run of the simulation of replicated groups (ADR-041, step 4): its
 # scenarios on many more seeds than the gate tries, a seed at a time on
 # each of the host's CPUs (WF_SIMULATION_THREADS sets how many). A run that
 # breaks prints its seed, what broke, whether a second run of the seed ran

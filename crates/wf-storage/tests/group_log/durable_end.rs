@@ -75,7 +75,9 @@ fn an_earlier_segment_is_durable_whole_and_a_removed_one_is_none() -> TestResult
         let tail = whole.get(7..).ok_or("a short segment")?;
         assert_eq!(log.read_range(earlier, 7, tail.len())?, tail);
     }
+    assert_eq!(log.oldest_segment()?, 0);
     log.remove_before(current)?;
+    assert_eq!(log.oldest_segment()?, current);
     assert_eq!(log.durable_length(0)?, None);
     assert_eq!(log.durable_length(current + 1)?, None);
     assert_eq!(

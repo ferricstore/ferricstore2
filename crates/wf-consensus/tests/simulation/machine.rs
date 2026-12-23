@@ -75,7 +75,7 @@ fn failed(error: &dyn std::fmt::Display) -> ConsensusLogError {
 
 /// A snapshot's machine bytes: the count of writes (`u64`), then each
 /// write's length (`u32`) and bytes.
-struct Copy(Vec<Vec<u8>>);
+pub(crate) struct Copy(pub(crate) Vec<Vec<u8>>);
 
 impl Capture for Copy {
     fn write_to(&mut self, out: &mut dyn SnapshotWrite) -> Result<(), ConsensusLogError> {

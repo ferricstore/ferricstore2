@@ -264,8 +264,14 @@ fn open(options: &Options) -> Result<QueueNode, String> {
         keep_logs: options.keep_logs,
         max_frame_bytes: wf_consensus::group::MAX_FRAME_BYTES,
     };
-    QueueNode::open_replicated(&options.data_dir, options.config, replica)
-        .map_err(|error| error.to_string())
+    let (data_dir, config) = (&options.data_dir, options.config);
+    let opened = match &options.backup {
+        Some(backup) => {
+            QueueNode::open_replicated_backed_up(data_dir, config, replica, backup.clone())
+        }
+        None => QueueNode::open_replicated(data_dir, config, replica),
+    };
+    opened.map_err(|error| error.to_string())
 }
 
 /// The exit status of a node a lost round stopped, for its supervisor to

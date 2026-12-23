@@ -27,6 +27,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
 
+use super::ballot::Ballot;
 use super::join::serve_member_with;
 use super::machine::Bridge;
 use super::proposer::{self, Proposer};
@@ -263,6 +264,10 @@ impl<T: Transport> Member<T> {
             limit: max_frame_bytes,
             transport: transport.clone(),
         });
+        let ballot = Arc::new(Ballot::new(!log.voter()));
+        if let Some(position) = bridge.position().0 {
+            ballot.starts(position);
+        }
         let own = Recipient {
             group: wire::group_id(&peers),
             member: id,
@@ -288,7 +293,7 @@ impl<T: Transport> Member<T> {
                 raft.clone(),
                 (peers, id, voter),
                 (log, store, max_frame_bytes),
-                (read_index, Arc::clone(&formed)),
+                (read_index, Arc::clone(&formed), ballot),
             )),
             runtime.spawn(proposing),
             runtime.spawn(reading),

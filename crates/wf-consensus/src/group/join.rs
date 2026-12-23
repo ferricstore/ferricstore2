@@ -90,29 +90,29 @@ pub async fn serve_member<SM>(
     SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
 {
     let read_index = ReadIndexCoalescer::for_raft(raft.clone());
+    let ballot = Arc::new(Ballot::new(!log.voter()));
     serve_member_with(
         (Tcp, listener),
         raft,
         (peers, id, voter),
         (log, store, limit),
-        (read_index, Arc::default()),
+        (read_index, Arc::default(), ballot),
     )
     .await;
 }
 
-/// [`serve_member`] over `transport`; `formed` is set once this member
-/// knows whether it formed the group.
+/// [`serve_member`] over `transport` with its `ballot`; `formed` is set once
+/// this member knows whether it formed the group.
 pub(super) async fn serve_member_with<T: Transport, SM>(
     (transport, listener): (T, T::Listener),
     raft: Raft<Config, SM>,
     (peers, id, voter): (BTreeMap<u64, String>, u64, bool),
     (log, store, limit): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>, u32),
-    (read_index, formed): (ReadIndexCoalescer, Arc<OnceLock<bool>>),
+    (read_index, formed, ballot): (ReadIndexCoalescer, Arc<OnceLock<bool>>, Arc<Ballot>),
 ) where
     SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
 {
-    let fresh = !log.voter();
-    let ballot = Arc::new(Ballot::new(fresh));
+    let fresh = !ballot.votes();
     let own = Recipient {
         group: wire::group_id(&peers),
         member: id,
@@ -148,6 +148,31 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
     .await;
 }
 
+/// Asks each of `peers` but this member and those `held` answers for what it
+/// holds; whether every other member's answer is there then.
+async fn ask_others<T: Transport>(
+    transport: &T,
+    peers: &BTreeMap<u64, String>,
+    own: Recipient,
+    held: &mut BTreeMap<u64, Held>,
+) -> bool {
+    for (member, address) in peers {
+        let recipient = Recipient {
+            member: *member,
+            ..own
+        };
+        if *member != own.member
+            && !held.contains_key(member)
+            && let Ok(answer) = peer::status(transport, address, recipient).await
+        {
+            held.insert(*member, answer);
+        }
+    }
+    peers
+        .keys()
+        .all(|member| *member == own.member || held.contains_key(member))
+}
+
 /// Asks every other member what it holds, again every half second until
 /// each has answered once, then settles this member: one that lost its log
 /// takes entries from leaders as new as every vote and votes once it caught
@@ -155,7 +180,9 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
 /// voters. The answers need not come together: a member's vote only grows,
 /// so an earlier answer still bounds the vote it held when this member lost
 /// its log, and so the vote this member lost, which went to a member that
-/// then held it too (ADR-042). Whether this member formed the group.
+/// then held it too (ADR-042). But a member forms a group only on answers that
+/// came together: an earlier one may be from before the other was given data
+/// to found the group with (ADR-052). Whether this member formed the group.
 async fn join<T: Transport, SM>(
     raft: &Raft<Config, SM>,
     transport: &T,
@@ -168,28 +195,19 @@ where
 {
     let id = own.member;
     let mut held = BTreeMap::new();
-    loop {
-        for (member, address) in peers {
-            let recipient = Recipient {
-                member: *member,
-                ..own
-            };
-            if *member != id
-                && !held.contains_key(member)
-                && let Ok(answer) = peer::status(transport, address, recipient).await
-            {
-                held.insert(*member, answer);
+    let settled = loop {
+        let together = held.is_empty();
+        if ask_others(transport, peers, own, &mut held).await {
+            let settled = settle(&held, (id, voter), peers);
+            if together || !matches!(settled, Settled::New { forms: Some(_) }) {
+                break settled;
             }
+            held.clear();
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        if peers
-            .keys()
-            .all(|member| *member == id || held.contains_key(member))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    match settle(&held, (id, voter), peers) {
+    };
+    match settled {
         Settled::Lost { newest } => {
             ballot.catch_up(newest);
             caught_up(raft, ballot).await;

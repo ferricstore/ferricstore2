@@ -6,6 +6,7 @@
 //! does (ADR-018), and starts again. Reads, role changes and hand-overs
 //! are the children's (step 3).
 
+mod founding;
 mod reads;
 mod roles;
 

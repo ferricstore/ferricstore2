@@ -110,7 +110,7 @@ pub fn options(
         ..defaults
     };
     Ok(Options {
-        backup: super::backup(settings, &data_dir, cluster.is_some())?,
+        backup: super::backup(settings, &data_dir)?,
         data_dir,
         bind_host,
         advertise_host,

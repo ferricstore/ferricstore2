@@ -82,6 +82,8 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             let installed = state
                 .install_from(&mut || blocks.recv().ok())
                 .and_then(|()| state.take_level(level).ok());
+            // What a node that leaves its group writes from it (ADR-052).
+            state.stored_at(level);
             done(installed.map(drop).ok_or(ServiceError::Unavailable));
         }
         Request::ForgetParts => state.forget_parts(),

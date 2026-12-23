@@ -1,8 +1,21 @@
 //! How far a segment was copied and when: a line for each sync that copied
 //! something, `<time ms> <length> open|closed <crc32>`. The segment holds
-//! that many bytes durably before its line is written.
+//! that many bytes durably before its line is written. An open line of a
+//! group's member says which entries count, `<time ms> <length> open <from>
+//! <applied> <crc32>` (ADR-052).
 
-use super::BackupError;
+use super::{BackupError, Base};
+
+/// Which entries of a member's log count at a moment (ADR-052): its log also
+/// holds entries that are not committed yet, or never were.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reach {
+    /// The entry the log goes on from without a gap: only a snapshot that holds
+    /// it leads to this moment.
+    pub from: u64,
+    /// The last entry the member had applied, so one that is committed.
+    pub applied: u64,
+}
 
 /// One line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,12 +27,31 @@ pub(super) struct Synced {
     pub(super) length: u64,
     /// Whether the segment is whole, so that the next one follows it.
     pub(super) closed: bool,
+    /// Which entries count, on an open line of a member's.
+    pub(super) reach: Option<Reach>,
 }
 
 impl Synced {
+    /// Whether this is a moment `base` leads to, so that its log up to here is
+    /// a node as it was then: where a copy ended, and for a member's base one
+    /// whose snapshot reaches the log and is no later.
+    pub(super) fn is_moment_of(&self, base: &Base) -> bool {
+        !self.closed
+            && match (base.member, self.reach) {
+                (None, None) => true,
+                (Some(member), Some(reach)) => {
+                    reach.from <= member.entry && member.entry <= reach.applied
+                }
+                _ => false,
+            }
+    }
+
     pub(super) fn encode(self) -> String {
         let state = if self.closed { "closed" } else { "open" };
-        let line = format!("{} {} {state}", self.time, self.length);
+        let reach = self.reach.map_or_else(String::new, |reach| {
+            format!(" {} {}", reach.from, reach.applied)
+        });
+        let line = format!("{} {} {state}{reach}", self.time, self.length);
         let sum = crc32fast::hash(line.as_bytes());
         format!("{line} {sum:08x}\n")
     }
@@ -42,10 +74,19 @@ impl Synced {
             "closed" => true,
             _ => return None,
         };
+        let reach = match parts.next() {
+            Some(from) if !closed => Some(Reach {
+                from: from.parse().ok()?,
+                applied: parts.next()?.parse().ok()?,
+            }),
+            Some(_) => return None,
+            None => None,
+        };
         parts.next().is_none().then_some(Self {
             time,
             length,
             closed,
+            reach,
         })
     }
 

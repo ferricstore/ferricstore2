@@ -107,7 +107,7 @@ fn has_open_moment_at_or_before(log: &BTreeMap<u64, Vec<Synced>>, base: &Base, f
         };
         if segment >= base.ready.0
             && written.iter().any(|line| {
-                !line.closed && (segment, line.length) >= base.ready && line.time <= from
+                line.is_moment_of(base) && (segment, line.length) >= base.ready && line.time <= from
             })
         {
             return true;
@@ -309,10 +309,11 @@ impl BackupDirectory {
         let mut kept = self.bases()?;
         let gone = if kept.len() > 1 {
             let log = read_log(&self.directory)?;
+            // One in between may serve no moment: a member that skipped entries
+            // right after it takes another at once (ADR-052).
             kept.iter()
-                .skip(1)
-                .take_while(|next| has_open_moment_at_or_before(&log, next, from))
-                .count()
+                .rposition(|base| has_open_moment_at_or_before(&log, base, from))
+                .unwrap_or(0)
         } else {
             0
         };

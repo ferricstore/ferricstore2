@@ -63,6 +63,13 @@ fn split(bytes: &[u8]) -> Option<(u64, &[u8])> {
     Some((u64::from_be_bytes(*epoch), body))
 }
 
+/// The epoch of the process that proposed `proposal`, and the round.
+pub(super) fn round(proposal: Proposal) -> io::Result<(u64, CommittedProposal)> {
+    let (epoch, _body) = split(proposal.bytes()).ok_or_else(|| failed(&"malformed proposal"))?;
+    let round = CommittedProposal::from_entry_bytes(proposal.into_entry(), ENTRY_BODY_OFFSET);
+    Ok((epoch, round))
+}
+
 fn failed(error: &impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -154,7 +161,7 @@ impl Bridge {
         self.epoch
     }
 
-    fn position(&self) -> Position {
+    pub(super) fn position(&self) -> Position {
         self.position
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -257,8 +264,7 @@ impl Bridge {
     ) -> io::Result<()> {
         match entry.payload {
             EntryPayload::Normal(proposal) => {
-                let (epoch, _body) =
-                    split(proposal.bytes()).ok_or_else(|| failed(&"malformed proposal"))?;
+                let (epoch, round) = round(proposal)?;
                 // Only this process's own rounds were applied as decided:
                 // members started at once can share an epoch.
                 let own = entry.log_id.leader_id.node_id == self.id && epoch == self.epoch;
@@ -267,10 +273,7 @@ impl Bridge {
                     // member, as `OpenRaft` stops on a failed apply.
                     self.own_applied.fetch_add(1, Ordering::Release);
                 } else {
-                    pending.push(CommittedProposal::from_entry_bytes(
-                        proposal.into_entry(),
-                        ENTRY_BODY_OFFSET,
-                    ));
+                    pending.push(round);
                 }
                 *last_log_id = Some(entry.log_id);
             }
