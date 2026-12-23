@@ -12,8 +12,13 @@ use wf_application::commands::flow::Term;
 
 /// Deepest nesting read.
 pub(crate) const MAX_DEPTH: usize = 64;
-/// Maximum total decoded values in one `MessagePack` document.
+/// Values any `MessagePack` document may hold in total. One whose values
+/// take [`MIN_VALUE_BYTES`] each on average may hold more: the limit is for
+/// a small body that would take many times its size once read.
 pub(crate) const MAX_ITEMS: usize = 100_000;
+/// Below what the values of a batch take: a Flow named by six characters,
+/// in a list of its own with no payload, is three values in nine bytes.
+const MIN_VALUE_BYTES: usize = 3;
 
 /// Appends a length or count under the tag of its smallest form: `fix`
 /// with the count in its low bits when it is below `fix_limit`, else the
@@ -277,10 +282,11 @@ impl<'a> Reader<'a> {
 
 /// The one value `bytes` hold; `None` when they are not exactly one value
 /// of the kinds the envelope uses, nested no deeper than [`MAX_DEPTH`], or
-/// holding more than [`MAX_ITEMS`] values in total.
+/// holding more than [`MAX_ITEMS`] values in total that take less than
+/// [`MIN_VALUE_BYTES`] each.
 pub(crate) fn decode(bytes: &[u8]) -> Option<Term> {
     let mut reader = Reader(bytes);
-    let mut remaining = MAX_ITEMS;
+    let mut remaining = MAX_ITEMS.max(bytes.len() / MIN_VALUE_BYTES);
     let value = reader.value(MAX_DEPTH, &mut remaining)?;
     reader.0.is_empty().then_some(value)
 }

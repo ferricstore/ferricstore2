@@ -234,6 +234,26 @@ amends ADR-030 where it touches the limiter both ports use:
   `authentication_unavailable`, as `ferricstore-http`'s cache does at its
   fetch timeout; the check itself still runs and counts.
 
+Before v0.2.12 (review of 23 Dec 2026), two ways a kept session or a
+check under way let an address try passwords past its attempts are closed:
+
+- **An address out of attempts is refused before its credentials are looked
+  up.** A session kept for alice, whoever signed in, answered any address
+  that sent her password, also one refused for its attempts: it could go on
+  guessing, and was told when it was right. The cost is that such an address
+  is refused for that user until its window ends (at most a minute) though
+  its own session is kept, so one client that sends a wrong password again
+  and again keeps the others behind its address out as that user.
+- **Requests share a check only with others from their address.** One could
+  join a check another address had under way and hear its answer without an
+  attempt, and an address at its limit gave the others its 429. The cost is
+  a check for each address, where one served all, when a session's time ends
+  and several addresses ask before it is kept again.
+
+A `MessagePack` body is read up to 100,000 values, and past that while they
+take three bytes each on average, as those of any batch do: 1 MiB of empty
+values took 32 MiB once read.
+
 Not changed: attempts are counted for an address and user together, so
 one address is not slowed by trying many user names. Elixir counts an
 address and a user each on its own. That is a change of policy on the

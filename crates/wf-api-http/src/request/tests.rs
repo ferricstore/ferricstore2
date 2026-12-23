@@ -318,3 +318,32 @@ fn values_nest_no_deeper_than_on_the_native_port() {
     assert!(payload(31).is_ok());
     assert_eq!(payload(32), Err(Refusal::MalformedCommand { index: 1 }));
 }
+
+/// The most Flows one batch creates, named and given as briefly as may be:
+/// a body of the default size (1 MiB) holds them.
+#[test]
+fn a_batch_of_the_most_small_flows_is_read_in_both_forms() -> Result<(), Refusal> {
+    let items: Vec<Term> = (0..100_000)
+        .map(|index| Term::List(vec![bin(&format!("o{index:05}")), Term::Nil]))
+        .collect();
+    let payload = term::map(vec![
+        ("type", bin("jobs")),
+        ("state", bin("queued")),
+        ("items", Term::List(items)),
+    ]);
+    let command = term::map(vec![
+        ("command", bin("FLOW.CREATE_MANY")),
+        ("opcode", Term::Int(0x020F)),
+        ("payload", payload),
+    ]);
+    let envelope = term::map(vec![("commands", Term::List(vec![command]))]);
+    let mut body = Vec::new();
+    msgpack::write(&mut body, &envelope).ok_or(Refusal::Internal)?;
+    assert!(body.len() < 1024 * 1024, "{} bytes", body.len());
+    let mut text = Vec::new();
+    crate::codec::json::plain(&mut text, &envelope).ok_or(Refusal::Internal)?;
+    for (wire, body) in [(Wire::Json, &text), (Wire::MsgPack, &body)] {
+        assert_eq!(read(wire, body, 1_000)?.commands.len(), 1, "{wire:?}");
+    }
+    Ok(())
+}
