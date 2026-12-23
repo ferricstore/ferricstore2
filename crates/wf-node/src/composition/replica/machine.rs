@@ -92,6 +92,11 @@ pub(super) struct Replicas {
 }
 
 impl Replicas {
+    /// Whether its shards decide client requests.
+    pub(super) fn serves(&self) -> bool {
+        self.role.serves()
+    }
+
     /// The node stops (ADR-034): its shards decide no more client requests
     /// and go quiet, as on a demotion, and are not promoted again.
     pub(super) fn stop_serving(&self) {

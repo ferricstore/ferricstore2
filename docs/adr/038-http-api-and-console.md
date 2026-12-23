@@ -92,7 +92,9 @@ across connections, and the trusted `x-ferricstore-*` identity headers.
   cannot run, as it does on the native port; Elixir forwards them. An HTTP
   client has no slot table, so `GET /leader` answers 200 on the member
   that leads (and on a node on its own) and 503 elsewhere: a balancer
-  that checks it sends requests to the leader.
+  that checks it sends requests to the leader. It does so from the moment the
+  member takes commands: one just elected first applies what was decided before
+  it, and answered 200 meanwhile until 24 Dec 2026, refusing what it was sent.
 - **A request from another site is refused** (403 `forbidden`) when its
   `Origin` names another host than its `Host`. A browser sends cached
   Basic credentials with a cross-site form post, and a JSON body passes as

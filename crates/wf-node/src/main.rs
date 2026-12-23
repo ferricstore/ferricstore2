@@ -158,7 +158,7 @@ async fn serve(
     let http = match &options.http {
         Some(settings) => {
             let (listener, port) = bind(&settings.host, settings.port).await?;
-            let behind = http_node(&node, &info, Arc::clone(&ready), &options);
+            let behind = http_node(&node, &info, Arc::clone(&ready));
             let limits = options.http_limits(settings);
             let server = web::Server::start(listener, tls.1, behind, limits)?;
             sources.serves_http(server.gauge());
@@ -220,20 +220,13 @@ async fn serve(
 }
 
 /// The node as its HTTP listener sees it (ADR-038).
-fn http_node(
-    node: &Arc<QueueNode>,
-    info: &Arc<ServerInfo>,
-    ready: health::Ready,
-    options: &Options,
-) -> web::Node {
-    let member = options.cluster.as_ref().map(|cluster| cluster.id);
+fn http_node(node: &Arc<QueueNode>, info: &Arc<ServerInfo>, ready: health::Ready) -> web::Node {
     let (leading, taking) = (Arc::clone(node), Arc::clone(&ready));
     web::Node {
         service: Arc::clone(node) as Arc<dyn NodeService>,
         members: Arc::clone(info) as Arc<dyn Members + Send + Sync>,
         ready,
-        // A node on its own leads; a member while its group says it does.
-        leads: Arc::new(move || taking() && member.is_none_or(|id| leading.leader() == Some(id))),
+        leads: Arc::new(move || taking() && leading.leads()),
     }
 }
 

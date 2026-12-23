@@ -76,6 +76,11 @@ impl Group {
         self.member.as_ref().and_then(Member::leader)
     }
 
+    /// Whether this member leads and takes commands.
+    fn leads(&self) -> bool {
+        self.machine.serves() && self.member.as_ref().is_some_and(Member::leads)
+    }
+
     /// The group's leadership as this member knows it.
     pub(crate) fn route(&self) -> Option<Route> {
         self.member.as_ref().map(|member| Route {
@@ -322,6 +327,14 @@ impl QueueNode {
     #[must_use]
     pub fn leader(&self) -> Option<u64> {
         self.group.as_ref().and_then(Group::leader)
+    }
+
+    /// Whether the node takes clients' commands: on its own always, as a
+    /// group's member while it leads and has applied what was decided before
+    /// it, a moment after [`Self::leader`] first names it.
+    #[must_use]
+    pub fn leads(&self) -> bool {
+        self.group.as_ref().is_none_or(Group::leads)
     }
 
     /// Whether the node is ready for clients (ADR-019): not stopped by a

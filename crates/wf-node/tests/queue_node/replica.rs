@@ -17,6 +17,7 @@ use super::{TestResult, call, claim_request, completion, directory, flow as new_
 
 mod directory;
 mod founding;
+mod leads;
 mod level;
 mod lost;
 mod release;

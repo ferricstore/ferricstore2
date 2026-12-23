@@ -61,7 +61,10 @@ pub(super) fn ask(port: u16, command: &str) -> TestResult<Value> {
     let body = format!(r#"{{"commands":[{command}]}}"#);
     let (status, answer) = post(port, Some(DEFAULT), &body)?;
     assert_eq!(status, 200, "{answer}");
-    Ok(serde_json::from_str::<Value>(&answer)?["results"][0]["value"].take())
+    let value = serde_json::from_str::<Value>(&answer)?["results"][0]
+        .get("value")
+        .cloned();
+    value.ok_or_else(|| format!("{command}: {answer}").into())
 }
 
 pub(super) fn create(port: u16, id: &str) -> TestResult<Value> {
