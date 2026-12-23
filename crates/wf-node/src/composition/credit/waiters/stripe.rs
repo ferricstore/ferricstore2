@@ -157,7 +157,7 @@ impl WakeBatch {
             if wake == Wake::Retry {
                 woken_by_release.fetch_add(1, Ordering::Relaxed);
             }
-            task.resume(wake);
+            task.resume(&wake);
         }
     }
 }

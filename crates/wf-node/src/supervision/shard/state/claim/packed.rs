@@ -17,11 +17,17 @@ fn push_packed_claim(
     log: &mut RoundLog,
     key: &Key,
     (now, expected_state, worker, token, lease_ms, reclaim): (u64, &[u8], &[u8], &[u8], u64, bool),
-    (new_fence, run_state): (u64, &[u8]),
+    (new_fence, run_state, priority): (u64, &[u8], u8),
     credit: Option<(&[u8], u64, &[u8])>,
 ) {
     if claimed
-        .push(&key.1, key.0.name(), token, new_fence, run_state)
+        .push(
+            &key.1,
+            key.0.name(),
+            token,
+            new_fence,
+            (run_state, priority),
+        )
         .is_some()
     {
         if let Some(credit) = credit {
@@ -226,11 +232,12 @@ impl ShardState {
                 reclaim,
             };
             if credits.is_none() {
-                self.claim_one_uncredited_packed(args, claimed, log);
+                self.claim_one_uncredited_packed(args, candidate.priority, claimed, log);
                 continue;
             }
             let Ok(Some(key)) = self.apply_claim_slot_with(args, |key, new_fence, run_state| {
-                let _ = claimed.push(&key.1, key.0.name(), token_buf, new_fence, run_state);
+                let state = (run_state, candidate.priority);
+                let _ = claimed.push(&key.1, key.0.name(), token_buf, new_fence, state);
                 key.clone()
             }) else {
                 continue;
@@ -262,6 +269,7 @@ impl ShardState {
     fn claim_one_uncredited_packed(
         &mut self,
         args: ClaimSlotArgs<'_>,
+        priority: u8,
         claimed: &mut PackedClaimedFlows,
         log: &mut RoundLog,
     ) {
@@ -274,7 +282,8 @@ impl ShardState {
             args.reclaim,
         );
         let outcome = self.apply_claim_slot_with(args, |key, new_fence, run_state| {
-            push_packed_claim(claimed, log, key, log_fields, (new_fence, run_state), None);
+            let taken = (new_fence, run_state, priority);
+            push_packed_claim(claimed, log, key, log_fields, taken, None);
         });
         drop(outcome);
     }

@@ -1,13 +1,15 @@
 //! Shared multi-shard gather state and zero-alloc exhausted-shard bitset for
 //! claim rounds.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::{ClaimFlows, ServiceError};
+use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, PackedClaimedFlows, ServiceError};
 
 use crate::supervision::shard::state::Peeked;
+use crate::supervision::waiters::Arrival;
 
+use super::super::router::Router;
 use super::Blocking;
 
 /// Blocking deadline helper shared between unpacked, packed, and fused claims.
@@ -110,6 +112,45 @@ pub(super) fn answer<T>(
     }
 }
 
+/// The partition, state and priority of each claimed Flow.
+pub(crate) fn named(claimed: &[ClaimedFlow]) -> impl Iterator<Item = (&[u8], &[u8], u8)> {
+    claimed.iter().map(|flow| {
+        (
+            flow.partition.as_slice(),
+            flow.run_state.as_slice(),
+            flow.priority,
+        )
+    })
+}
+
+/// [`named`] for a packed answer.
+pub(crate) fn packed_named(
+    claimed: &PackedClaimedFlows,
+) -> impl Iterator<Item = (&[u8], &[u8], u8)> {
+    claimed.items.iter().map(|item| {
+        (
+            claimed.item_partition(item),
+            claimed.item_run_state(item),
+            item.priority,
+        )
+    })
+}
+
+/// Wakes the next waiter for the arrival that `woke` a claim, when the claim
+/// took only other Flows (ADR-013).
+pub(crate) fn pass_on<'a>(
+    router: &Weak<Router>,
+    woke: Option<&Arrival>,
+    taken: impl Iterator<Item = (&'a [u8], &'a [u8], u8)>,
+) {
+    if let Some(arrival) = woke
+        && arrival.left_by(taken)
+        && let Some(router) = router.upgrade()
+    {
+        router.waiters.pass_on(arrival);
+    }
+}
+
 /// Whether a claim takes due Flows, highest priority first, before
 /// expired leases: any claim but one of expired leases only.
 pub(crate) fn prefers_due(request: &ClaimFlows) -> bool {
@@ -119,7 +160,7 @@ pub(crate) fn prefers_due(request: &ClaimFlows) -> bool {
 /// The shards whose claimable due Flows reach the highest priority any
 /// has, with how many each holds at it (audit gap G30); `None` when no
 /// shard has due Flows, and expired leases are shared by count.
-pub(super) fn top_counts(parts: &[(usize, usize, Peeked)]) -> Option<Vec<(usize, u64)>> {
+fn top_counts(parts: &[(usize, usize, Peeked)]) -> Option<Vec<(usize, u64)>> {
     let best = parts
         .iter()
         .filter_map(|(_, _, peeked)| peeked.top)
@@ -136,4 +177,21 @@ pub(super) fn top_counts(parts: &[(usize, usize, Peeked)]) -> Option<Vec<(usize,
             })
             .collect(),
     )
+}
+
+/// What the shards that peeked can claim now, by which the rest of the claim
+/// is split: their due Flows of the highest priority any has, or everything
+/// claimable when none has due Flows or the claim takes only expired leases.
+pub(super) fn claimable(
+    request: &ClaimFlows,
+    parts: &[(usize, usize, Peeked)],
+) -> Vec<(usize, u64)> {
+    let top = prefers_due(request).then(|| top_counts(parts)).flatten();
+    top.unwrap_or_else(|| {
+        parts
+            .iter()
+            .filter(|(_, _, peeked)| peeked.available > 0)
+            .filter_map(|(index, _, peeked)| Some((*index, u64::try_from(peeked.available).ok()?)))
+            .collect()
+    })
 }

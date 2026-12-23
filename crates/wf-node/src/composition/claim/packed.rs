@@ -19,11 +19,11 @@ use wf_application::commands::queue::{
 use crate::supervision::shard::Request;
 use crate::supervision::shard::state::Peeked;
 use crate::supervision::shard::state::credit::CreditPool;
-use crate::supervision::waiters::{Parked, Wake};
+use crate::supervision::waiters::{Arrival, Parked, Wake};
 
 use super::super::router::{Router, WakeMask, first_round_shares, peek_shares};
-use super::round::{Exhausted, Gather, answer, arrive, gather};
-use super::{Blocking, MAX_ROUNDS, prefers_due, top_counts};
+use super::round::{Exhausted, Gather, answer, arrive, claimable, gather};
+use super::{Blocking, MAX_ROUNDS, packed_named, pass_on, prefers_due};
 
 fn send_to(router: &Router, index: usize, request: Request, wakes: Option<&mut WakeMask>) {
     if let Some(wakes) = wakes {
@@ -49,6 +49,8 @@ struct PackedRun {
     exhausted: Exhausted,
     timed: bool,
     wait_ms: Option<u64>,
+    /// The arrival that woke it last.
+    woken: Option<Arc<Arrival>>,
 }
 
 fn attempt(
@@ -268,16 +270,7 @@ fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
             run.exhausted.mark(*index);
         }
     }
-    let top = prefers_due(&run.request)
-        .then(|| top_counts(parts))
-        .flatten();
-    let counts: Vec<(usize, u64)> = top.unwrap_or_else(|| {
-        parts
-            .iter()
-            .filter(|(_, _, p)| p.available > 0)
-            .filter_map(|(i, _, p)| Some((*i, u64::try_from(p.available).ok()?)))
-            .collect()
-    });
+    let counts = claimable(&run.request, parts);
     let Some(router) = run.router.upgrade() else {
         return fail(*run, ServiceError::Unavailable);
     };
@@ -316,12 +309,18 @@ fn settle(router: &Router, run: Box<PackedRun>) {
     router.waiters.park(parked);
 }
 
+fn retry(mut run: Box<PackedRun>, woken: Option<Arc<Arrival>>) {
+    run.woken = woken;
+    match run.router.upgrade() {
+        Some(router) => attempt(&router, run, None, None, None),
+        None => fail(*run, ServiceError::Unavailable),
+    }
+}
+
 fn resumed(run: Box<PackedRun>, wake: Wake) {
     match wake {
-        Wake::Retry => match run.router.upgrade() {
-            Some(router) => attempt(&router, run, None, None, None),
-            None => fail(*run, ServiceError::Unavailable),
-        },
+        Wake::Retry => retry(run, None),
+        Wake::Arrived(arrival) => retry(run, Some(arrival)),
         Wake::Expired | Wake::Cancelled => finish(*run),
         Wake::Stopped => fail(*run, ServiceError::Unavailable),
         Wake::Full => fail(*run, ServiceError::TooManyWaiting),
@@ -336,5 +335,10 @@ fn fail(mut run: PackedRun, error: ServiceError) {
 /// Replies once the rounds are over, as [`answer`] says.
 fn finish(run: PackedRun) {
     let taken = !run.claimed.is_empty();
+    pass_on(
+        &run.router,
+        run.woken.as_deref(),
+        packed_named(&run.claimed),
+    );
     (run.reply)(answer(run.claimed, taken, run.failure, run.unknown));
 }

@@ -19,6 +19,8 @@ use std::time::Instant;
 
 use wf_application::commands::queue::{ClaimFlows, ServiceError};
 
+use crate::supervision::waiters::Arrival;
+
 use super::super::router::Router;
 use super::cache::{self, Acquire};
 use super::fetch;
@@ -37,6 +39,7 @@ pub(super) struct RetryState {
     pub(super) orig_id: Option<u64>,
     pub(super) free_guard: Option<FreeProbeGuard>,
     pub(super) probe_guard: Option<HeadProbeGuard>,
+    pub(super) woken: Option<Arc<Arrival>>,
 }
 
 pub(super) struct GovernedRun {
@@ -55,6 +58,7 @@ pub(super) struct GovernedRun {
     probe_guard: Option<HeadProbeGuard>,
     lease_retries: u8,
     pub(super) chunk_leases: u8,
+    woken: Option<Arc<Arrival>>,
     reply: ClaimReply,
 }
 
@@ -92,6 +96,7 @@ impl GovernedRun {
             probe_guard: None,
             lease_retries: 0,
             chunk_leases: 0,
+            woken: None,
             reply,
         })
     }
@@ -118,6 +123,7 @@ pub(super) fn start(
             orig_id: None,
             free_guard: None,
             probe_guard: None,
+            woken: None,
         },
         wall,
         reply,
@@ -141,6 +147,7 @@ pub(super) fn start_with(
         orig_id,
         free_guard,
         probe_guard,
+        woken,
     } = retry;
     if blocking.is_expired(Instant::now()) || park::is_cancelled(&request) {
         drop(free_guard);
@@ -163,6 +170,7 @@ pub(super) fn start_with(
                 cache: Arc::clone(cache),
                 blocking,
                 arrival_epoch,
+                woken,
             });
             return claim_with_credits(router, request, governed, ids, park_ctx, reply);
         }
@@ -206,6 +214,7 @@ pub(super) fn start_with(
         probe_guard,
         lease_retries: 0,
         chunk_leases: 0,
+        woken,
         reply,
     });
     if skip_chunk {
@@ -289,6 +298,7 @@ fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: Serv
         orig_id,
         free_guard,
         probe_guard,
+        woken,
         reply,
         ..
     } = *run;
@@ -304,6 +314,7 @@ fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: Serv
         orig_id,
         free_guard,
         probe_guard,
+        woken,
         reply,
     };
     park::on_spend_refusal(
@@ -324,6 +335,7 @@ pub(super) fn claim_from_run(router: &Arc<Router>, run: GovernedRun, ids: Vec<Ve
         arrival_epoch,
         free_guard,
         probe_guard,
+        woken,
         reply,
         ..
     } = run;
@@ -333,6 +345,7 @@ pub(super) fn claim_from_run(router: &Arc<Router>, run: GovernedRun, ids: Vec<Ve
         cache,
         blocking,
         arrival_epoch,
+        woken,
     });
     claim_with_credits(router, request, governed, ids, park_ctx, reply);
 }

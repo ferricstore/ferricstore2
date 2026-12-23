@@ -14,6 +14,7 @@ fn claimed(id: &str, fence: u64) -> ClaimedFlow {
         lease_token: format!("w1:1:{fence}").into_bytes(),
         fence,
         run_state: b"queued".to_vec(),
+        priority: 0,
         record: None,
     }
 }

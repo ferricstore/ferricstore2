@@ -6,9 +6,13 @@ use std::time::Instant;
 use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition};
 
 /// What a parked claim does next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Wake {
     Retry,
+    /// Retry for a Flow of this arrival. One waiter is woken per Flow, so a
+    /// claim that takes others instead passes the wake on
+    /// ([`Arrival::left_by`]).
+    Arrived(Arc<Arrival>),
     Expired,
     Cancelled,
     Stopped,
@@ -41,6 +45,14 @@ impl ArrivalPartition {
         match partition {
             Partition::Auto(_) => Self::Auto,
             Partition::Named(name) => Self::Named(name.clone()),
+        }
+    }
+
+    /// Whether a Flow of the partition called `name` is one of these.
+    fn matches(&self, name: &[u8]) -> bool {
+        match self {
+            Self::Auto => Partition::auto_bucket(name).is_some(),
+            Self::Named(own) => own.as_slice() == name,
         }
     }
 
@@ -265,6 +277,26 @@ pub(crate) struct Arrival {
 }
 
 impl Arrival {
+    /// Whether a claim this arrival woke took only other Flows, given the
+    /// partition, state and priority of each: the arrived one may then still
+    /// be due beside a waiter that would take it, as the waiters woken for
+    /// the Flows it took may be ones that cannot (ADR-013). A claim that took
+    /// nothing found nothing it could take, this Flow included.
+    pub(crate) fn left_by<'a>(
+        &self,
+        taken: impl IntoIterator<Item = (&'a [u8], &'a [u8], u8)>,
+    ) -> bool {
+        let mut any = false;
+        for (partition, state, priority) in taken {
+            any = true;
+            if priority == self.priority && state == self.state && self.partition.matches(partition)
+            {
+                return false;
+            }
+        }
+        any
+    }
+
     /// Merges an [`Arrival`] into `out`, coalescing identical
     /// `(flow_type, state, priority, partition)` keys by summing `count`.
     pub(crate) fn merge(out: &mut Vec<Self>, arrival: Self) {

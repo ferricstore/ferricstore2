@@ -82,10 +82,10 @@ mod tests {
     fn typed_claim_job_maps_matches_generic_claim_reply_byte_for_byte() -> Result<(), String> {
         let mut packed = PackedClaimedFlows::new();
         packed
-            .push(b"f1", b"p0", b"tok-1", 4, b"queued")
+            .push(b"f1", b"p0", b"tok-1", 4, (b"queued", 0))
             .ok_or("push f1")?;
         packed
-            .push(b"f2", b"p1", b"tok-2", 9, b"step_2")
+            .push(b"f2", b"p1", b"tok-2", 9, (b"step_2", 0))
             .ok_or("push f2")?;
 
         let make_record = |id: &str, part: &str, tok: &str, fence: i64, run_state: &str| {
@@ -112,6 +112,7 @@ mod tests {
                 lease_token: b"tok-1".to_vec(),
                 fence: 4,
                 run_state: b"queued".to_vec(),
+                priority: 0,
                 record: Some(make_record("f1", "p0", "tok-1", 4, "queued")),
             },
             ClaimedFlow {
@@ -120,6 +121,7 @@ mod tests {
                 lease_token: b"tok-2".to_vec(),
                 fence: 9,
                 run_state: b"step_2".to_vec(),
+                priority: 0,
                 record: Some(make_record("f2", "p1", "tok-2", 9, "step_2")),
             },
         ];

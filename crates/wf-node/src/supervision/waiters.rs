@@ -164,6 +164,17 @@ impl Waiters {
         }
     }
 
+    /// Wakes the next waiter for one Flow of `arrival`, which the claim it
+    /// woke left (see [`Arrival::left_by`]).
+    pub(crate) fn pass_on(&self, arrival: &Arrival) {
+        let one = Arrival {
+            count: 1,
+            ..arrival.clone()
+        };
+        // Only a stopped node has no waiter thread.
+        let _stopped = self.sender.send(Message::Arrived(vec![one]));
+    }
+
     #[cfg(test)]
     pub(crate) fn arrived_buckets(
         &self,
@@ -271,10 +282,9 @@ impl PendingArrivals {
     fn flush(&mut self, board: &mut Board, now: Instant, wakes: &mut Vec<PendingWake>) {
         match std::mem::replace(self, Self::Empty) {
             Self::Empty => {}
-            Self::One(items) => board.arrived_into(&items, now, wakes),
+            Self::One(items) => board.arrived_into(items, now, wakes),
             Self::Many(coalescer) => {
-                let merged = coalescer.into_vec();
-                board.arrived_into(&merged, now, wakes);
+                board.arrived_into(coalescer.into_vec(), now, wakes);
             }
         }
     }

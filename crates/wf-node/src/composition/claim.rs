@@ -19,7 +19,7 @@ use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, Partition, Reply,
 use crate::supervision::shard::Request;
 use crate::supervision::shard::state::Peeked;
 use crate::supervision::shard::state::credit::CreditPool;
-use crate::supervision::waiters::{Parked, Wake};
+use crate::supervision::waiters::{Arrival, Parked, Wake};
 
 use super::admission::Class;
 use super::router::{Router, WakeMask, first_round_shares, peek_shares};
@@ -38,8 +38,9 @@ mod single_tests;
 pub(crate) use packed::{
     ClaimPlan, continue_packed_short, start_packed, start_packed_routed, start_packed_with_credits,
 };
-use round::{Exhausted, Gather, answer, arrive, gather, top_counts};
+use round::{Exhausted, Gather, answer, arrive, claimable, gather};
 pub(crate) use round::{blocking_from_ms, prefers_due};
+pub(crate) use round::{named, packed_named, pass_on};
 
 pub(crate) fn phased_applies(router: &Router, request: &ClaimFlows) -> bool {
     phased::applies(router, request)
@@ -74,6 +75,8 @@ struct ClaimRun {
     wait_ms: Option<u64>,
     /// A governed claim's credits (ADR-014 step 15).
     credits: Option<Arc<CreditPool>>,
+    /// The arrival that woke it last.
+    woken: Option<Arc<Arrival>>,
 }
 
 /// Starts a claim, stamping each Flow taken with one of `credits` when
@@ -120,6 +123,7 @@ pub(crate) fn start(
         timed: false,
         wait_ms: None,
         credits,
+        woken: None,
     });
     attempt(router, run, Some(holders));
 }
@@ -322,16 +326,7 @@ fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
             run.exhausted.mark(*index);
         }
     }
-    let top = prefers_due(&run.request)
-        .then(|| top_counts(parts))
-        .flatten();
-    let counts: Vec<(usize, u64)> = top.unwrap_or_else(|| {
-        parts
-            .iter()
-            .filter(|(_, _, peeked)| peeked.available > 0)
-            .filter_map(|(index, _, peeked)| Some((*index, u64::try_from(peeked.available).ok()?)))
-            .collect()
-    });
+    let counts = claimable(&run.request, parts);
     let Some(router) = run.router.upgrade() else {
         return fail(*run, ServiceError::Unavailable);
     };
@@ -373,12 +368,18 @@ fn settle(router: &Router, run: Box<ClaimRun>) {
     router.waiters.park(parked);
 }
 
+fn retry(mut run: Box<ClaimRun>, woken: Option<Arc<Arrival>>) {
+    run.woken = woken;
+    match run.router.upgrade() {
+        Some(router) => attempt(&router, run, None),
+        None => fail(*run, ServiceError::Unavailable),
+    }
+}
+
 fn resumed(run: Box<ClaimRun>, wake: Wake) {
     match wake {
-        Wake::Retry => match run.router.upgrade() {
-            Some(router) => attempt(&router, run, None),
-            None => fail(*run, ServiceError::Unavailable),
-        },
+        Wake::Retry => retry(run, None),
+        Wake::Arrived(arrival) => retry(run, Some(arrival)),
         Wake::Expired | Wake::Cancelled => finish(*run),
         Wake::Stopped => fail(*run, ServiceError::Unavailable),
         Wake::Full => fail(*run, ServiceError::TooManyWaiting),
@@ -393,5 +394,6 @@ fn fail(mut run: ClaimRun, error: ServiceError) {
 /// Replies once the rounds are over, as [`answer`] says.
 fn finish(run: ClaimRun) {
     let taken = !run.claimed.is_empty();
+    pass_on(&run.router, run.woken.as_deref(), named(&run.claimed));
     (run.reply)(answer(run.claimed, taken, run.failure, run.unknown));
 }

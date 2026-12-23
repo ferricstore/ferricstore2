@@ -40,14 +40,14 @@ fn attach_companion_entry(
                 return;
             };
             if let Some(router) = weak_router.upgrade() {
-                if wake == Wake::Retry {
+                if matches!(wake, Wake::Retry | Wake::Arrived(_)) {
                     let probe = router
                         .running
                         .credit_waiters
                         .begin_head_probe(&router, &scope, shard_id, id);
                     task.orig_id = Some(id);
                     task.probe_guard = probe;
-                    return task.resume(Wake::Retry);
+                    return task.resume(&Wake::Retry);
                 }
                 router.running.credit_waiters.remove_and_promote(
                     Some(&router.waiters),
@@ -56,7 +56,7 @@ fn attach_companion_entry(
                     id,
                 );
             }
-            task.resume(wake);
+            task.resume(&wake);
         }),
     );
     let tag = router.waiters.park_removable(parked);
@@ -146,7 +146,7 @@ pub(super) fn park_exhausted(
         cancellation.clone(),
         task,
     ) {
-        ParkOutcome::RetryNow(task) => return (*task).resume_with(Wake::Retry, true),
+        ParkOutcome::RetryNow(task) => return (*task).resume_with(&Wake::Retry, true),
         ParkOutcome::Parked {
             id,
             gate,

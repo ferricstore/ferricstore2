@@ -24,6 +24,14 @@ mod scale;
 
 type Log = Arc<Mutex<Vec<(usize, Wake)>>>;
 
+/// A wake by an arrival as the retry it is.
+fn plain(wake: Wake) -> Wake {
+    match wake {
+        Wake::Arrived(_) => Wake::Retry,
+        other => other,
+    }
+}
+
 fn parked_entry(
     id: usize,
     flow_type: &[u8],
@@ -46,7 +54,7 @@ fn parked_entry(
         cancellation: None,
         resume: Box::new(move |wake| {
             if let Ok(mut guard) = log.lock() {
-                guard.push((id, wake));
+                guard.push((id, plain(wake)));
             }
         }),
     }
@@ -249,7 +257,7 @@ fn cross_queue_epoch_isolation_avoids_spurious_retries_and_allocations() -> Resu
     let wake = wake_rx
         .recv_timeout(Duration::from_secs(2))
         .map_err(|_| "idle_q waiter did not wake".to_owned())?;
-    assert_eq!(wake, Wake::Retry);
+    assert_eq!(plain(wake), Wake::Retry);
 
     waiters.stop();
     handle
@@ -283,16 +291,38 @@ fn ten_thousand_waiters_cancel_and_wake_in_linear_time() -> Result<(), String> {
     board.cancelled(now);
     let cancelled = take_log(&log)?;
     assert_eq!(cancelled.len(), 5_000);
-    assert!(cancelled.iter().all(|&(_, wake)| wake == Wake::Cancelled));
+    assert!(cancelled.iter().all(|(_, wake)| *wake == Wake::Cancelled));
 
     for _ in 0..50 {
         board.arrived(&[arrival(b"stress", ArrivalPartition::Auto, 100)], now);
     }
     let woken = take_log(&log)?;
     assert_eq!(woken.len(), 5_000);
-    assert!(woken.iter().all(|&(_, wake)| wake == Wake::Retry));
+    assert!(woken.iter().all(|(_, wake)| *wake == Wake::Retry));
     assert!(started.elapsed() < Duration::from_secs(2));
     Ok(())
+}
+
+#[test]
+fn a_wake_is_passed_on_when_only_other_flows_were_taken() {
+    let named = arrival(b"jobs", ArrivalPartition::Named(b"a".to_vec()), 3);
+    let own: (&[u8], &[u8], u8) = (b"a", b"queued", 0);
+    let others: [(&[u8], &[u8], u8); 4] = [
+        (b"b", b"queued", 0),
+        (b"a", b"ready", 0),
+        (b"a", b"queued", 2),
+        (b"__flow_auto__:7", b"queued", 0),
+    ];
+    assert!(
+        !named.left_by([]),
+        "a claim that found nothing found it gone"
+    );
+    assert!(!named.left_by([own]));
+    assert!(named.left_by(others));
+    assert!(!named.left_by(others.into_iter().chain([own])));
+    let auto = arrival(b"jobs", ArrivalPartition::Auto, 1);
+    assert!(!auto.left_by([(b"__flow_auto__:7".as_slice(), b"queued".as_slice(), 0)]));
+    assert!(auto.left_by([own]));
 }
 
 #[test]

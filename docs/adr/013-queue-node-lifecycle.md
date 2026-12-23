@@ -169,3 +169,17 @@ forever on that.
   `QueueNode::snapshot()` is not itself waited for. The wait bounds the
   rate, not the bytes: a fault that lasts still leaves a snapshot and a
   segment per attempt until one is taken.
+- A wake is passed on (22 Dec). An arrival of N Flows wakes N waiters, which
+  is enough only while each takes the Flow it was woken for. Two Flows arrive,
+  one in partition `a` and an urgent one in `b`: the first wakes a claim of
+  every partition, which takes the urgent one; the second wakes a claim of `b`
+  alone, which finds it gone. The Flow in `a` then waited, beside parked claims
+  that could take it, until another Flow arrived or their `block_ms` ran out;
+  they even answered with no Flows (20 of 20 runs). The same happens with a
+  waiter that names a priority. A waiter now keeps the arrival that woke it,
+  and a claim that took Flows but none of that partition, state and priority
+  passes the wake on to the next waiter. A claim that found nothing passes
+  nothing on, so each extra wake follows a claimed Flow, and a fleet whose
+  waiters all want the same work has none. Governed claims do the same. A
+  claimed Flow carries its priority inside the node for this; no reply shows
+  it.

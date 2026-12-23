@@ -117,6 +117,7 @@ impl QueueService for Scripted {
                     lease_token: format!("multi:{index}:1").into_bytes(),
                     fence: 1,
                     run_state: b"queued".to_vec(),
+                    priority: 0,
                     record: None,
                 })
                 .collect();
@@ -137,6 +138,7 @@ impl QueueService for Scripted {
                     lease_token: b"governed:1:1".to_vec(),
                     fence: 1,
                     run_state: b"queued".to_vec(),
+                    priority: 0,
                     record: None,
                 }])),
             };
@@ -159,6 +161,7 @@ impl QueueService for Scripted {
                 lease_token: now.clone().into_bytes(),
                 fence: 1,
                 run_state: b"queued".to_vec(),
+                priority: 0,
                 record: Some(Term::Map(vec![
                     (b"fencing_token".to_vec(), Term::Int(1)),
                     (b"id".to_vec(), Term::text("f1")),
@@ -173,6 +176,7 @@ impl QueueService for Scripted {
             partition: b"__flow_auto__:7".to_vec(),
             lease_token: request.worker.iter().chain(b":1:1").copied().collect(),
             fence: 1,
+            priority: 0,
             run_state: if request.worker == b"probe" {
                 format!(
                     "reclaim={:?};block={:?};cancel={}",

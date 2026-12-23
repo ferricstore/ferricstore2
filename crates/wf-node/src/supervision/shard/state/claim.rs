@@ -286,6 +286,7 @@ impl ShardState {
                 lease_token,
                 fence: new_fence,
                 run_state,
+                priority: candidate.priority,
                 record,
             });
             taken.logged.extend(change);

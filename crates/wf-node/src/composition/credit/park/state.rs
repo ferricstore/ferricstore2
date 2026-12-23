@@ -1,9 +1,11 @@
 //! Blocking deadline state and helpers for governed claim parking.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{Cancellation, ClaimFlows, Partition, ServiceError};
 
+use crate::supervision::waiters::Arrival;
 #[cfg(test)]
 use crate::supervision::waiters::Waiters;
 
@@ -55,6 +57,8 @@ pub(in super::super) struct EmptyPark {
     pub(in super::super) cache: Cache,
     pub(in super::super) blocking: Blocking,
     pub(in super::super) arrival_epoch: u64,
+    /// The arrival that woke the claim.
+    pub(in super::super) woken: Option<Arc<Arrival>>,
 }
 
 pub(super) fn remaining_block_ms(blocking: Blocking) -> Option<u64> {

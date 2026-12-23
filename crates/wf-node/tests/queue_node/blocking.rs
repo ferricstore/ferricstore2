@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CreateFlows, QueueService, ServiceError,
+    Cancellation, ClaimFlows, ClaimedFlow, CreateFlows, NewFlow, PackedClaimedFlows, QueueService,
+    ServiceError,
 };
 use wf_node::composition::QueueNode;
 
@@ -46,6 +47,82 @@ fn wall_ms() -> TestResult<u64> {
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// Limits the running Flows of type `jobs`, so its claims are governed.
+fn limit_running(node: &QueueNode, limit: i64) -> TestResult {
+    let map = |key: &str, value: Term| Term::Map(vec![(key.as_bytes().to_vec(), value)]);
+    let running = map("running", map("limit", Term::Int(limit)));
+    let states = map("queued", map("governance", map("limits", running)));
+    let policy = Term::Map(vec![
+        (b"type".to_vec(), Term::text("jobs")),
+        (b"states".to_vec(), states),
+    ]);
+    let command = flow::parse("FLOW.POLICY.SET", &policy)?;
+    call(|reply| node.execute(command, reply))??;
+    Ok(())
+}
+
+/// Parks `waiting` in order, creates a Flow in `a` and an urgent one in
+/// `urgent`, and returns what every claim took.
+fn taken_by(
+    node: &QueueNode,
+    waiting: Vec<ClaimFlows>,
+    urgent: &str,
+    packed: bool,
+) -> TestResult<Vec<Vec<Vec<u8>>>> {
+    let mut claims = Vec::new();
+    for request in waiting {
+        let (sender, receiver) = mpsc::channel();
+        if packed {
+            node.claim_due_packed(
+                request,
+                Box::new(move |result| {
+                    let _delivered = sender.send(result.map(PackedClaimedFlows::into_unpacked));
+                }),
+            );
+        } else {
+            node.claim(
+                request,
+                Box::new(move |result| {
+                    let _delivered = sender.send(result);
+                }),
+            );
+        }
+        claims.push(receiver);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // Other work first, so that both wait for the shard and it takes them in
+    // one round, before a claim the first one wakes.
+    let busy: Vec<NewFlow> = (0..5_000).map(|at| flow(&format!("busy-{at}"))).collect();
+    let one = |id: &str, partition: &str| {
+        vec![NewFlow {
+            partition: Some(partition.into()),
+            ..flow(id)
+        }]
+    };
+    let creates = [
+        ("other", 0, busy),
+        ("jobs", 0, one("plain", "a")),
+        ("jobs", 2, one("urgent", urgent)),
+    ]
+    .map(|(flow_type, priority, flows)| CreateFlows {
+        flow_type: flow_type.into(),
+        state: b"queued".to_vec(),
+        run_at_ms: None,
+        priority,
+        flows,
+    });
+    for request in creates {
+        node.create(request, Box::new(|_| {}));
+    }
+    claims
+        .into_iter()
+        .map(|claim| {
+            let jobs = claim.recv_timeout(PATIENCE)??;
+            Ok(jobs.into_iter().map(|job| job.id).collect())
+        })
+        .collect()
+}
+
 #[test]
 fn a_blocking_claim_wakes_for_a_create() -> TestResult {
     let directory = directory("block-create")?;
@@ -63,6 +140,62 @@ fn a_blocking_claim_wakes_for_a_create() -> TestResult {
     assert!(at.duration_since(started) < Duration::from_secs(3));
     drop(node);
     std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+/// What a narrow claim may take: only a partition, or only a priority.
+type Narrow = (Option<&'static str>, Option<u8>);
+
+/// The plain Flow wakes the first claim, which takes the urgent one; the
+/// urgent one wakes the narrow claim, which finds it gone. The third claim
+/// can take the plain Flow and has to hear of it. (Governed claims spend a
+/// credit first, so the narrow one may still get there before the first.)
+fn passes_its_wake_on(
+    (urgent, (partition, priority)): (&str, Narrow),
+    packed: bool,
+    governed: bool,
+) -> TestResult {
+    let case = format!("urgent in {urgent}, packed {packed}, governed {governed}");
+    let directory = directory("block-pass-on")?;
+    let node = open(&directory, 1)?;
+    if governed {
+        limit_running(&node, 10)?;
+    }
+    let any = || ClaimFlows {
+        any_partition: true,
+        ..blocking(1, 2_000)
+    };
+    let narrow = ClaimFlows {
+        partitions: partition.map(|name| vec![name.into()]),
+        any_partition: partition.is_none(),
+        priority,
+        ..any()
+    };
+    let mut taken = taken_by(&node, vec![any(), narrow, any()], urgent, packed)?.concat();
+    taken.sort();
+    assert_eq!(taken, [b"plain".to_vec(), b"urgent".to_vec()], "{case}");
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn a_claim_that_takes_another_flow_than_it_woke_for_wakes_the_next() -> TestResult {
+    let narrow: [(&str, Narrow); 2] = [("b", (Some("b"), None)), ("a", (None, Some(2)))];
+    let kinds = [(false, false), (false, true), (true, false), (true, true)];
+    let cases = narrow
+        .into_iter()
+        .flat_map(|case| kinds.map(|(packed, governed)| (case, packed, governed)));
+    let running: Vec<_> = cases
+        .map(|(case, packed, governed)| {
+            std::thread::spawn(move || {
+                passes_its_wake_on(case, packed, governed).map_err(|error| error.to_string())
+            })
+        })
+        .collect();
+    for case in running {
+        case.join().map_err(|_| "a case failed")??;
+    }
     Ok(())
 }
 

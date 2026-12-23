@@ -1,5 +1,6 @@
 //! Arrival matching, timer firing, and cancellation sweeps on [`Board`].
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use wf_application::commands::queue::Cancellation;
@@ -21,7 +22,7 @@ impl Board {
     #[cfg(test)]
     pub(in super::super) fn arrived(&mut self, arrivals: &[Arrival], now: Instant) {
         let mut wakes = Vec::new();
-        self.arrived_into(arrivals, now, &mut wakes);
+        self.arrived_into(arrivals.to_vec(), now, &mut wakes);
         for (resume, wake) in wakes {
             resume(wake);
         }
@@ -29,16 +30,16 @@ impl Board {
 
     pub(in super::super) fn arrived_into(
         &mut self,
-        arrivals: &[Arrival],
+        arrivals: Vec<Arrival>,
         now: Instant,
         wakes: &mut Vec<PendingWake>,
     ) {
         for arrival in arrivals {
-            self.arrived_one(arrival, now, wakes);
+            self.arrived_one(&Arc::new(arrival), now, wakes);
         }
     }
 
-    fn arrived_one(&mut self, arrival: &Arrival, now: Instant, wakes: &mut Vec<PendingWake>) {
+    fn arrived_one(&mut self, arrival: &Arc<Arrival>, now: Instant, wakes: &mut Vec<PendingWake>) {
         let mut remaining = arrival.count.max(1);
         let Some((mut broad, mut specific)) = self
             .by_type
@@ -61,14 +62,13 @@ impl Board {
             } else {
                 specific = next;
             }
-            self.apply_arrival_action(id, action, now, &mut remaining, wakes);
+            self.apply_arrival_action((id, action, arrival), now, &mut remaining, wakes);
         }
     }
 
     fn apply_arrival_action(
         &mut self,
-        id: usize,
-        action: WaiterAction,
+        (id, action, arrival): (usize, WaiterAction, &Arc<Arrival>),
         now: Instant,
         remaining: &mut usize,
         wakes: &mut Vec<PendingWake>,
@@ -77,7 +77,9 @@ impl Board {
             WaiterAction::Skip => return,
             WaiterAction::Cancel => Wake::Cancelled,
             WaiterAction::Expire => Wake::Expired,
-            WaiterAction::WakeGuaranteed | WaiterAction::WakeConservative => Wake::Retry,
+            WaiterAction::WakeGuaranteed | WaiterAction::WakeConservative => {
+                Wake::Arrived(Arc::clone(arrival))
+            }
         };
         let Some(removed) = self.unlink(id) else {
             return;

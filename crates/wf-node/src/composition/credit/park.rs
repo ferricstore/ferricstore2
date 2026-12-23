@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{ClaimFlows, Partition, ServiceError};
 
-use crate::supervision::waiters::{Parked, Wake};
+use crate::supervision::waiters::{Arrival, Parked, Wake};
 
 use super::super::router::Router;
 use super::claim_run::{self, RetryState};
@@ -32,6 +32,8 @@ pub(super) struct ParkedGoverned {
     pub(super) orig_id: Option<u64>,
     pub(super) free_guard: Option<FreeProbeGuard>,
     pub(super) probe_guard: Option<HeadProbeGuard>,
+    /// The arrival that woke it last.
+    pub(super) woken: Option<Arc<Arrival>>,
     pub(super) reply: ClaimReply,
 }
 
@@ -53,6 +55,7 @@ impl ParkedGoverned {
             orig_id: None,
             free_guard: None,
             probe_guard: None,
+            woken: None,
             reply,
         }
     }
@@ -63,16 +66,18 @@ impl ParkedGoverned {
         self.probe_guard = None;
     }
 
-    pub(super) fn resume(self, wake: Wake) {
+    pub(super) fn resume(self, wake: &Wake) {
         self.resume_with(wake, false);
     }
 
     /// Peeks first on empty-park `Wake::Retry` (O(1) holders, then read-only
     /// `empty::check`) and spends credits only if claimable work exists.
-    pub(super) fn resume_after_empty_park(self, wake: Wake) {
-        if wake != Wake::Retry {
-            return self.resume_with(wake, false);
-        }
+    pub(super) fn resume_after_empty_park(mut self, wake: Wake) {
+        self.woken = match wake {
+            Wake::Retry => None,
+            Wake::Arrived(arrival) => Some(arrival),
+            over => return self.resume_with(&over, false),
+        };
         let Some(router) = self.router.upgrade() else {
             return self.reply.fail(ServiceError::Unavailable);
         };
@@ -105,13 +110,13 @@ impl ParkedGoverned {
                     EmptyOutcome::Empty { wait_ms } => {
                         park_empty(&router, self, next_epoch, wait_ms);
                     }
-                    EmptyOutcome::NonEmpty(_) => self.resume_with(Wake::Retry, false),
+                    EmptyOutcome::NonEmpty(_) => self.resume_with(&Wake::Retry, false),
                 }
             }),
         );
     }
 
-    pub(super) fn resume_with(self, wake: Wake, credit_retried: bool) {
+    pub(super) fn resume_with(self, wake: &Wake, credit_retried: bool) {
         let Self {
             router,
             cache,
@@ -121,10 +126,11 @@ impl ParkedGoverned {
             orig_id,
             free_guard,
             probe_guard,
+            woken,
             reply,
         } = self;
         match wake {
-            Wake::Retry => {
+            Wake::Retry | Wake::Arrived(_) => {
                 let Some(router) = router.upgrade() else {
                     return reply.fail(ServiceError::Unavailable);
                 };
@@ -150,6 +156,7 @@ impl ParkedGoverned {
                             orig_id,
                             free_guard,
                             probe_guard,
+                            woken,
                         },
                         wall_ms(),
                         reply,

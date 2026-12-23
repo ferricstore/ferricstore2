@@ -85,6 +85,7 @@ pub(super) fn start_single_shard(
             timed: false,
             wait_ms: None,
             credits: cb_credits,
+            woken: None,
         });
         peek(&router, run);
     });

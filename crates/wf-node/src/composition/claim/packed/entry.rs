@@ -120,6 +120,7 @@ fn continue_packed_short_with(
         exhausted,
         timed: false,
         wait_ms: None,
+        woken: None,
     });
     peek(router, run, None);
 }
@@ -276,6 +277,7 @@ fn start_packed_inner(
         exhausted,
         timed: false,
         wait_ms: None,
+        woken: None,
     });
     if let Some(shares) = shares {
         return claim_round(router, run, shares, wakes);

@@ -213,6 +213,7 @@ fn claim_with_credits(
 ) {
     let scope = governed.scope.clone();
     let shard_id = governed.shard_id;
+    let woken = park_ctx.as_ref().and_then(|ctx| ctx.woken.clone());
     let parked_orig = park_ctx.map(|ctx| {
         let explicit = request.governance.given.then_some(governed);
         (ctx, request.clone(), explicit)
@@ -229,6 +230,9 @@ fn claim_with_credits(
                 Some(pool),
                 Box::new(move |claimed| {
                     let is_empty = matches!(&claimed, Ok(flows) if flows.is_empty());
+                    if let Ok(flows) = &claimed {
+                        claim::pass_on(&ctx.1, woken.as_deref(), claim::packed_named(flows));
+                    }
                     finish_governed_claim(
                         claimed,
                         is_empty,
@@ -251,6 +255,9 @@ fn claim_with_credits(
         Some(pool),
         Box::new(move |claimed| {
             let is_empty = matches!(&claimed, Ok(flows) if flows.is_empty());
+            if let Ok(flows) = &claimed {
+                claim::pass_on(&ctx.1, woken.as_deref(), claim::named(flows));
+            }
             finish_governed_claim(
                 claimed,
                 is_empty,

@@ -182,6 +182,8 @@ pub struct ClaimedFlow {
     pub fence: u64,
     /// Logical state the Flow was claimed from.
     pub run_state: Vec<u8>,
+    /// Its claim priority. No reply carries it.
+    pub priority: u8,
     /// The claimed Flow's record, when the claim asked for records.
     pub record: Option<Term>,
 }

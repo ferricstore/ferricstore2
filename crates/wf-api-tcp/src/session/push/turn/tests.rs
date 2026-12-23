@@ -35,6 +35,7 @@ fn one_claimed_flow() -> Vec<ClaimedFlow> {
         lease_token: b"w:1:1".to_vec(),
         fence: 1,
         run_state: b"queued".to_vec(),
+        priority: 0,
         record: None,
     }]
 }
