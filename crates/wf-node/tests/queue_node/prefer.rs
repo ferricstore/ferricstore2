@@ -3,7 +3,8 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
@@ -31,24 +32,34 @@ pub(super) fn wall_ms() -> TestResult<u64> {
     )?)
 }
 
-fn make(node: &QueueNode, flow: &Waiting) -> TestResult {
-    let request = CreateFlows {
-        flow_type: b"jobs".to_vec(),
-        state: b"queued".to_vec(),
-        run_at_ms: Some(flow.due),
-        priority: flow.priority,
-        flows: vec![NewFlow {
-            id: flow.id.as_bytes().to_vec(),
-            partition: Some(flow.partition.as_bytes().to_vec()),
-            payload: None,
-        }],
-    };
-    let made = call(|reply| node.create(request, reply))??;
-    if made.iter().all(Result::is_ok) {
-        Ok(())
-    } else {
-        Err(format!("{made:?}").into())
+/// Creates `flows` all at once, as each waits for the disk.
+fn make(node: &QueueNode, flows: &[Waiting]) -> TestResult {
+    let (sender, made) = mpsc::channel();
+    for flow in flows {
+        let request = CreateFlows {
+            flow_type: b"jobs".to_vec(),
+            state: b"queued".to_vec(),
+            run_at_ms: Some(flow.due),
+            priority: flow.priority,
+            flows: vec![NewFlow {
+                id: flow.id.as_bytes().to_vec(),
+                partition: Some(flow.partition.as_bytes().to_vec()),
+                payload: None,
+            }],
+        };
+        let sender = sender.clone();
+        let reply = move |result| {
+            let _delivered = sender.send(result);
+        };
+        node.create(request, Box::new(reply));
     }
+    for _ in flows {
+        let made = made.recv_timeout(Duration::from_secs(20))??;
+        if !made.iter().all(Result::is_ok) {
+            return Err(format!("{made:?}").into());
+        }
+    }
+    Ok(())
 }
 
 /// A claim of every partition that prefers `names`.
@@ -171,51 +182,61 @@ fn completions(done: &PackedClaimedFlows) -> TestResult<PackedCompleteFlows> {
     pack_completions(None, &items)
 }
 
-#[test]
-fn claims_over_shards_take_what_one_queue_would_give() -> TestResult {
+fn takes_what_one_queue_would_give((seed, shards): (u64, u16)) -> TestResult {
     let parts = partitions(12);
-    for (seed, shards) in [(1, 4), (2, 3), (3, 8), (4, 1)] {
-        let node = open(&directory("prefer-model")?, shards)?;
-        let mut rng = Rng(seed);
-        let mut waiting: Vec<Waiting> = Vec::new();
-        // Due times are distinct, so the order is too.
-        let base = wall_ms()? - 60_000;
-        for number in 0..400_u64 {
-            let flow = Waiting {
-                id: format!("f{number}"),
-                partition: rng.pick(&parts)?.to_owned(),
-                priority: u8::try_from(rng.below(3) * rng.below(2))?,
-                due: base + (number * 7_919) % 50_000,
-            };
-            make(&node, &flow)?;
-            waiting.push(flow);
+    let node = open(&directory("prefer-model")?, shards)?;
+    let mut rng = Rng(seed);
+    let mut waiting: Vec<Waiting> = Vec::new();
+    // Due times are distinct, so the order is too.
+    let base = wall_ms()? - 60_000;
+    for number in 0..400_u64 {
+        waiting.push(Waiting {
+            id: format!("f{number}"),
+            partition: rng.pick(&parts)?.to_owned(),
+            priority: u8::try_from(rng.below(3) * rng.below(2))?,
+            due: base + (number * 7_919) % 50_000,
+        });
+    }
+    make(&node, &waiting)?;
+    let mut done = PackedClaimedFlows::new();
+    while !waiting.is_empty() {
+        let mut request = random_claim(&mut rng, &parts)?;
+        if waiting.len() < 100 {
+            (request.any_partition, request.partitions) = (true, None);
         }
-        let mut done = PackedClaimedFlows::new();
-        while !waiting.is_empty() {
-            let mut request = random_claim(&mut rng, &parts)?;
-            if waiting.len() < 100 {
-                (request.any_partition, request.partitions) = (true, None);
+        let wanted = expected(&waiting, &request);
+        let asked = format!("seed {seed}, {} left: {request:?}", waiting.len());
+        let claimed = match rng.below(3) {
+            // The reply of completing what an earlier claim took.
+            0 if !done.items.is_empty() => {
+                run_complete_and_claim(&node, completions(&done)?, request)?.claimed?
             }
-            let wanted = expected(&waiting, &request);
-            let asked = format!("seed {seed}, {} left: {request:?}", waiting.len());
-            let claimed = match rng.below(3) {
-                // The reply of completing what an earlier claim took.
-                0 if !done.items.is_empty() => {
-                    run_complete_and_claim(&node, completions(&done)?, request)?.claimed?
-                }
-                1 => {
-                    let flows = call(|reply| node.claim(request, reply))??;
-                    PackedClaimedFlows::from_unpacked(&flows)
-                }
-                _ => call(|reply| node.claim_due_packed(request, reply))??,
-            };
-            let got: BTreeSet<String> = ids(&claimed).into_iter().collect();
-            assert_eq!(got, wanted, "{asked}");
-            waiting.retain(|flow| !got.contains(&flow.id));
-            done = claimed;
+            1 => {
+                let flows = call(|reply| node.claim(request, reply))??;
+                PackedClaimedFlows::from_unpacked(&flows)
+            }
+            _ => call(|reply| node.claim_due_packed(request, reply))??,
+        };
+        let got: BTreeSet<String> = ids(&claimed).into_iter().collect();
+        if got != wanted {
+            return Err(format!("{asked}: got {got:?}, not {wanted:?}").into());
         }
+        waiting.retain(|flow| !got.contains(&flow.id));
+        done = claimed;
     }
     Ok(())
+}
+
+#[test]
+fn claims_over_shards_take_what_one_queue_would_give() {
+    let running = [(1, 4), (2, 3), (3, 8), (4, 1)].map(|case| {
+        std::thread::spawn(move || {
+            takes_what_one_queue_would_give(case).map_err(|error| error.to_string())
+        })
+    });
+    for case in running {
+        assert_eq!(case.join().ok(), Some(Ok(())));
+    }
 }
 
 pub(super) fn policy(node: &QueueNode, queued: Term) -> TestResult {
@@ -243,7 +264,7 @@ fn queued(node: &QueueNode, flows: &[(&str, &str)]) -> TestResult {
             priority: 0,
             due: base + number,
         };
-        make(node, &flow)?;
+        make(node, &[flow])?;
     }
     Ok(())
 }
