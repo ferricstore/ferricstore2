@@ -40,10 +40,18 @@ fn number(bytes: &[u8]) -> io::Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
+/// Largest single snapshot part accepted from a peer stream (256 MiB).
+const MAX_PART_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum upfront buffer pre-allocation for an incoming snapshot part (1 MiB)
+/// so a truncated stream cannot force a large allocation before bytes arrive.
+const MAX_PART_PREALLOC: usize = 1024 * 1024;
+
 /// Writes a parted stream into `inner` as it arrives.
 pub(super) struct PartedSink {
     inner: Box<dyn SnapshotSink>,
     at: At,
+    /// Bytes still expected from the announced stream length.
+    remaining: u64,
     /// The copies this member held when it asked.
     held: Mirror,
     /// The copies the snapshot names, for the next fetch.
@@ -55,13 +63,23 @@ impl PartedSink {
         inner: Box<dyn SnapshotSink>,
         held: Mirror,
         named: Arc<Mutex<Mirror>>,
+        remaining: u64,
     ) -> Self {
         Self {
             inner,
             at: At::Tag,
+            remaining,
             held,
             named,
         }
+    }
+
+    fn consume(&mut self, bytes: u64) -> io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid("parted stream exceeded announced length"))?;
+        Ok(())
     }
 
     fn name(&self, theirs: u64, ours: u64) {
@@ -76,6 +94,7 @@ impl PartedSink {
         match std::mem::replace(&mut self.at, At::Tag) {
             At::Tag => {
                 let tag = *bytes.first().ok_or_else(|| invalid("an empty write"))?;
+                self.consume(1)?;
                 let wanted = match tag {
                     parted::INLINE => 4,
                     parted::HELD => 8,
@@ -87,6 +106,7 @@ impl PartedSink {
             }
             At::Header(tag, mut header, wanted) => {
                 let taken = wanted.saturating_sub(header.len()).min(bytes.len());
+                self.consume(u64::try_from(taken).map_err(io::Error::other)?)?;
                 header.extend_from_slice(bytes.get(..taken).unwrap_or_default());
                 if header.len() < wanted {
                     self.at = At::Header(tag, header, wanted);
@@ -97,16 +117,20 @@ impl PartedSink {
             }
             At::Inline(left) => {
                 let taken = usize::try_from(left).unwrap_or(usize::MAX).min(bytes.len());
+                let taken_u64 = u64::try_from(taken).map_err(io::Error::other)?;
+                self.consume(taken_u64)?;
                 self.inner
                     .write_all(bytes.get(..taken).unwrap_or_default())?;
-                let left = left.saturating_sub(u64::try_from(taken).map_err(io::Error::other)?);
+                let left = left.saturating_sub(taken_u64);
                 self.at = if left == 0 { At::Tag } else { At::Inline(left) };
                 Ok(taken)
             }
             At::Part(theirs, left, mut part) => {
                 let taken = usize::try_from(left).unwrap_or(usize::MAX).min(bytes.len());
+                let taken_u64 = u64::try_from(taken).map_err(io::Error::other)?;
+                self.consume(taken_u64)?;
                 part.extend_from_slice(bytes.get(..taken).unwrap_or_default());
-                let left = left.saturating_sub(u64::try_from(taken).map_err(io::Error::other)?);
+                let left = left.saturating_sub(taken_u64);
                 if left == 0 {
                     self.write_part(theirs, &part)?;
                 } else {
@@ -123,6 +147,9 @@ impl PartedSink {
             parted::INLINE => {
                 let length = <[u8; 4]>::try_from(header).map_err(|_| invalid("a cut item"))?;
                 let length = u64::from(u32::from_be_bytes(length));
+                if length > self.remaining {
+                    return Err(invalid("inline item exceeds remaining stream length"));
+                }
                 if length > 0 {
                     self.at = At::Inline(length);
                 }
@@ -143,10 +170,15 @@ impl PartedSink {
                     .split_at_checked(8)
                     .ok_or_else(|| invalid("a cut item"))?;
                 let (theirs, length) = (number(theirs)?, number(length)?);
+                if length > self.remaining || length > MAX_PART_BYTES {
+                    return Err(invalid("part length exceeds remaining or maximum size"));
+                }
                 if length == 0 {
                     self.write_part(theirs, &[])?;
                 } else {
-                    let capacity = usize::try_from(length).map_err(io::Error::other)?;
+                    let capacity = usize::try_from(length)
+                        .map_err(io::Error::other)?
+                        .min(MAX_PART_PREALLOC);
                     self.at = At::Part(theirs, length, Vec::with_capacity(capacity));
                 }
             }
@@ -181,7 +213,7 @@ impl SnapshotWrite for PartedSink {}
 
 impl SnapshotSink for PartedSink {
     fn finish(self: Box<Self>) -> Result<u64, ConsensusLogError> {
-        if !matches!(self.at, At::Tag) {
+        if !matches!(self.at, At::Tag) || self.remaining != 0 {
             return Err(ConsensusLogError::new(
                 "a parted snapshot ended inside an item".to_owned(),
             ));

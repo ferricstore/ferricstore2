@@ -23,6 +23,7 @@ use super::Config;
 use super::ballot::Ballot;
 use super::peer::{self, Answering};
 use super::reads::ReadIndexCoalescer;
+use super::snapshot::aside;
 use super::transport::{Tcp, Transport};
 use super::wire::{self, Held, Leader, Recipient};
 
@@ -116,15 +117,18 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
         group: wire::group_id(&peers),
         member: id,
     };
+    let blocks = store.blocks();
     let settling = async {
         let forms = fresh && join(&raft, &transport, &peers, (own, voter), &ballot).await;
         let _set = formed.set(forms);
-        if fresh {
+        if fresh && ballot.votes() {
             // `join` also returns when the member stops. A mark that is not
             // saved only makes the next start ask again.
-            if ballot.votes() {
-                let _saved = log.save_voter();
-            }
+            let saving = Arc::clone(&log);
+            let _saved = aside(blocks, move || {
+                saving.save_voter().map_err(std::io::Error::other)
+            })
+            .await;
         }
     };
     futures_util::future::join(

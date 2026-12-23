@@ -88,7 +88,7 @@ fn entries_stream_for_member_substitutes_own_normal_entries_only() -> TestResult
     durable.recv_timeout(Duration::from_secs(10))??;
 
     let rt = crate::group::testing::runtime()?;
-    let mut store = LogStore::for_member(Arc::clone(&log), own_node, own_epoch);
+    let mut store = LogStore::for_member(Arc::clone(&log), own_node, own_epoch, true);
     let streamed: Vec<_> = rt.block_on(async {
         store
             .entries_stream(1..6)
@@ -161,7 +161,7 @@ fn entries_stream_for_member_fails_on_damaged_peer_cold_entry_and_substitutes_ow
     let seg0 = wf_storage::log::DirectoryStorage::open(&path)?.segment_path(0);
     std::fs::remove_file(seg0)?;
     let rt = crate::group::testing::runtime()?;
-    let mut store = LogStore::for_member(Arc::clone(&log) as Arc<dyn ConsensusLog>, 1, 42);
+    let mut store = LogStore::for_member(Arc::clone(&log) as Arc<dyn ConsensusLog>, 1, 42, true);
     let items: Vec<_> = rt.block_on(async { store.entries_stream(1..5).await.collect().await });
     assert_eq!(items.len(), 2);
     assert!(
@@ -172,5 +172,29 @@ fn entries_stream_for_member_fails_on_damaged_peer_cold_entry_and_substitutes_ow
         items[1].is_err(),
         "peer cold entry 2 must fail on missing disk"
     );
+    Ok(())
+}
+
+#[test]
+fn request_budget_is_four_mib_and_blocking_ops_complete() -> TestResult {
+    use openraft::impls::Vote;
+    use openraft::storage::RaftLogStorage;
+
+    assert_eq!(super::REQUEST_BYTES, 4 * 1024 * 1024);
+    let root = Root::new();
+    std::fs::create_dir_all(root.path())?;
+    let log: Arc<dyn ConsensusLog> = Arc::new(EntryLog::open(
+        &root.path().join("log"),
+        GroupLogLimits::default(),
+    )?);
+    let mut store = LogStore::new(log);
+    let rt = crate::group::testing::runtime()?;
+    rt.block_on(async {
+        let vote = Vote::new(3, 1);
+        store.save_vote(&vote).await?;
+        assert_eq!(store.read_vote().await?, Some(vote));
+        store.truncate_after(None).await?;
+        Ok::<_, io::Error>(())
+    })?;
     Ok(())
 }

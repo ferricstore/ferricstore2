@@ -180,16 +180,26 @@ fn group_responder_on_complete_classifies_errors_and_poisons_lane() {
 #[test]
 fn rounds_with_changes_are_counted_as_they_are_handed_on() {
     let handed = Arc::new(super::Handed::default());
-    let (rounds, queue) = tokio::sync::mpsc::unbounded_channel();
+    let leader_term = Arc::new(std::sync::atomic::AtomicU64::new(4));
+    let (rounds, mut queue) = tokio::sync::mpsc::unbounded_channel();
     let proposer = super::Proposer {
         epoch: 7,
         rounds,
         handed: Arc::clone(&handed),
+        leader_term: Arc::clone(&leader_term),
     };
     proposer.propose(2, Some(b"round".to_vec()), Box::new(drop));
     proposer.propose(2, None, Box::new(drop));
     proposer.propose_prepared(3, Some(proposer.prepare(&[b"other"])), Box::new(drop));
     assert_eq!(handed.total(), 2);
+    assert_eq!(queue.try_recv().ok().and_then(|r| r.term), Some(4));
+    assert_eq!(queue.try_recv().ok().and_then(|r| r.term), None);
+    assert_eq!(queue.try_recv().ok().and_then(|r| r.term), Some(4));
+    // Clearing leader_term stamps subsequent write rounds as unpromoted (`None`).
+    leader_term.store(0, std::sync::atomic::Ordering::Release);
+    proposer.propose(2, Some(b"demoted".to_vec()), Box::new(drop));
+    assert_eq!(queue.try_recv().ok().and_then(|r| r.term), None);
+    assert_eq!(handed.total(), 3);
     drop(queue);
     let refused = Arc::new(Mutex::new(None));
     let told = Arc::clone(&refused);
@@ -200,7 +210,7 @@ fn rounds_with_changes_are_counted_as_they_are_handed_on() {
             *told.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
         }),
     );
-    assert_eq!(handed.total(), 3);
+    assert_eq!(handed.total(), 4);
     let outcome = refused
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

@@ -40,6 +40,7 @@ use tokio::sync::oneshot;
 use wf_ports::consensus::log::{Applied, CommittedProposal, ReplicatedMachine, SnapshotStore};
 
 use super::proposer::Handed;
+use super::roles::{self, Role};
 use super::snapshot::{self, Capture, Current, Stored};
 use super::{Config, Proposal};
 
@@ -86,6 +87,9 @@ pub(crate) struct Bridge {
     /// This start's own entries applied: the rounds its machine took as
     /// decided whose entries the applied position reached.
     own_applied: Arc<AtomicU64>,
+    /// The term in which the machine is currently promoted as leader (`0` when
+    /// following or demoted), shared with the proposer and watcher.
+    leader_term: Arc<AtomicU64>,
 }
 
 /// Waits for a machine call that reports through `Applied`.
@@ -118,12 +122,27 @@ impl Bridge {
             metrics: Arc::new(OnceLock::new()),
             handed: Arc::default(),
             own_applied: Arc::default(),
+            leader_term: Arc::default(),
         }
     }
 
     /// Where this start's proposer counts the rounds it is handed.
     pub(super) fn handed(&self) -> Arc<Handed> {
         Arc::clone(&self.handed)
+    }
+
+    /// The term in which the machine is currently promoted as leader (`0` when
+    /// not leading), shared with the proposer and watcher.
+    pub(super) fn leader_term(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.leader_term)
+    }
+
+    /// Whether a follower snapshot offered while leading is still staged.
+    pub(super) fn has_offered(&self) -> bool {
+        self.offered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// The store that keeps this member's snapshots.
@@ -142,19 +161,22 @@ impl Bridge {
             .clone()
     }
 
-    /// Whether this member leads in `term` now.
+    /// Whether this member leads as a voter in `term` now.
     fn leads_in(&self, term: u64) -> bool {
         self.metrics.get().is_some_and(|metrics| {
             let metrics = metrics.borrow_watched();
             metrics.running_state.is_ok()
                 && metrics.current_leader == Some(self.id)
                 && metrics.current_term == term
+                && roles::held(&metrics, self.id) == Some(Role::Voter)
         })
     }
 
-    /// Promotes the machine for `term`, every earlier entry applied. A
-    /// promotion that ends after another member took over is undone: the
-    /// watcher may have demoted the machine before it ended.
+    /// Promotes the machine for `term`, every earlier entry applied. Refuses
+    /// promotion if uncommitted local rounds remain from an earlier term so
+    /// the leader cannot diverge silently. A promotion that ends after another
+    /// member took over is undone: the watcher may have demoted the machine
+    /// before it ended.
     async fn promote(
         &self,
         term: u64,
@@ -162,8 +184,22 @@ impl Bridge {
         last_log_id: &mut Option<LogIdOf<Config>>,
     ) -> io::Result<()> {
         self.flush_and_commit(pending, last_log_id).await?;
-        machine_call(|done| self.machine.promote(done)).await?;
+        if self.handed.total() != self.own_applied.load(Ordering::Acquire) {
+            return Err(failed(
+                &"uncommitted local rounds remain from an earlier term",
+            ));
+        }
+        self.leader_term.store(term, Ordering::Release);
+        if let Err(error) = machine_call(|done| self.machine.promote(done)).await {
+            let _cleared =
+                self.leader_term
+                    .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
+            return Err(error);
+        }
         if !self.leads_in(term) {
+            let _cleared =
+                self.leader_term
+                    .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
             self.machine.demote();
         }
         Ok(())

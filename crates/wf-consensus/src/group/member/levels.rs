@@ -18,33 +18,40 @@ pub type Levels = Box<dyn FnOnce(BTreeMap<u64, Reads>) + Send>;
 pub(super) type Flight = Arc<Mutex<Option<Vec<Levels>>>>;
 
 /// Clears the in-flight slot if the probe task exits early before finishing,
-/// so later probes are never stuck waiting on a dead flight.
+/// delivering [`Reads::Unknown`] for every group member so coalesced callers
+/// never hang on shutdown or panic.
 struct FlightGuard {
     flight: Flight,
+    peers: Vec<u64>,
     delivered: bool,
 }
 
 impl FlightGuard {
-    fn new(flight: Flight) -> Self {
+    const fn new(flight: Flight, peers: Vec<u64>) -> Self {
         Self {
             flight,
+            peers,
             delivered: false,
         }
     }
 
     fn finish(mut self, answers: BTreeMap<u64, Reads>) {
-        let mut waiters = {
+        let waiters = {
             let mut slot = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
             slot.take().unwrap_or_default()
         };
         self.delivered = true;
-        let last = waiters.pop();
-        for done in waiters {
-            done(answers.clone());
-        }
-        if let Some(done) = last {
-            done(answers);
-        }
+        deliver(waiters, answers);
+    }
+}
+
+fn deliver(mut waiters: Vec<Levels>, answers: BTreeMap<u64, Reads>) {
+    let last = waiters.pop();
+    for done in waiters {
+        done(answers.clone());
+    }
+    if let Some(done) = last {
+        done(answers);
     }
 }
 
@@ -55,9 +62,14 @@ impl Drop for FlightGuard {
         }
         let waiters = {
             let mut slot = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.take()
+            slot.take().unwrap_or_default()
         };
-        drop(waiters);
+        if waiters.is_empty() {
+            return;
+        }
+        let fallback: BTreeMap<u64, Reads> =
+            self.peers.iter().map(|&id| (id, Reads::Unknown)).collect();
+        deliver(waiters, fallback);
     }
 }
 
@@ -97,10 +109,11 @@ impl<T: Transport> Member<T> {
         if !try_start(&self.levels_flight, done) {
             return;
         }
-        let guard = FlightGuard::new(Arc::clone(&self.levels_flight));
         let (own, transport) = (self.id, self.transport.clone());
         let (peers, _, _) = &self.group;
         let peers = peers.clone();
+        let peer_ids: Vec<u64> = peers.keys().copied().collect();
+        let guard = FlightGuard::new(Arc::clone(&self.levels_flight), peer_ids);
         self.runtime.spawn(async move {
             let group = wire::group_id(&peers);
             let asked = peers.iter().map(|(member, address)| {
@@ -116,5 +129,48 @@ impl<T: Transport> Member<T> {
                 .collect();
             guard.finish(answers);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, mpsc};
+
+    use super::{Flight, FlightGuard, Reads, try_start};
+
+    #[test]
+    fn dropping_unfinished_flight_delivers_unknown_for_all_peers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let flight: Flight = Arc::default();
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        assert!(try_start(
+            &flight,
+            Box::new(move |answers| {
+                let _sent = tx1.send(answers);
+            }),
+        ));
+        assert!(!try_start(
+            &flight,
+            Box::new(move |answers| {
+                let _sent = tx2.send(answers);
+            }),
+        ));
+
+        let guard = FlightGuard::new(Arc::clone(&flight), vec![1, 2, 3]);
+        drop(guard);
+
+        let expected = BTreeMap::from([
+            (1, Reads::Unknown),
+            (2, Reads::Unknown),
+            (3, Reads::Unknown),
+        ]);
+        assert_eq!(rx1.try_recv()?, expected);
+        assert_eq!(rx2.try_recv()?, expected);
+
+        // The flight slot is cleared so a new probe can start.
+        assert!(try_start(&flight, Box::new(drop)));
+        Ok(())
     }
 }

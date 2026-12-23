@@ -140,11 +140,18 @@ pub(super) fn write_head(out: &mut dyn Write, meta: &SnapshotMetaOf<Config>) -> 
     out.write_all(&bytes)
 }
 
+/// Largest snapshot metadata header accepted when reading a snapshot head
+/// (64 MiB): metadata contains only log ids and cluster membership.
+const MAX_HEAD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Reads a snapshot's head, leaving `input` at the machine's bytes.
 pub(super) fn read_head(input: &mut dyn Read) -> io::Result<SnapshotMetaOf<Config>> {
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
     let length = usize::try_from(u32::from_be_bytes(length)).map_err(|_| invalid())?;
+    if length > MAX_HEAD_BYTES {
+        return Err(invalid());
+    }
     let mut bytes = vec![0; length];
     input.read_exact(&mut bytes)?;
     parse_meta(&bytes)
@@ -287,13 +294,16 @@ impl Capture {
     }
 
     /// The snapshot held, as built again: `OpenRaft` takes it for no newer
-    /// one. A build with none held fails.
-    fn held(&self) -> io::Result<SnapshotOf<Config, Stored>> {
-        let (meta, snapshot) = self
-            .current
-            .get()
-            .ok_or_else(|| other("a round was decided while the machine was written"))?;
-        Ok(Snapshot { meta, snapshot })
+    /// one. When none is held yet, returns an empty default snapshot so
+    /// `OpenRaft` clears `building_snapshot` instead of halting its core.
+    fn held(&self) -> SnapshotOf<Config, Stored> {
+        let (meta, snapshot) = self.current.get().unwrap_or_else(|| {
+            (
+                SnapshotMeta::default(),
+                Stored::new(Arc::clone(&self.store), 0, 0),
+            )
+        });
+        Snapshot { meta, snapshot }
     }
 }
 
@@ -307,7 +317,7 @@ impl RaftSnapshotBuilder<Config> for Capture {
         let stored = match self.source.take().ok_or_else(invalid)? {
             Source::Machine(receiver, unchanged) => {
                 let Some(stored) = self.written(receiver, unchanged).await? else {
-                    return self.held();
+                    return Ok(self.held());
                 };
                 stored
             }
@@ -316,5 +326,47 @@ impl RaftSnapshotBuilder<Config> for Capture {
         let held = (self.meta.clone(), stored);
         let (meta, snapshot) = self.current.keep(held, true).await?;
         Ok(Snapshot { meta, snapshot })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor};
+    use std::sync::Arc;
+
+    use openraft::SnapshotMeta;
+    use wf_ports::consensus::log::SnapshotStore;
+
+    use super::super::testing::Nonblocking;
+    use super::{Capture, Current, MAX_HEAD_BYTES, read_head};
+
+    #[test]
+    fn read_head_rejects_oversized_length_without_allocating() {
+        for raw in [
+            u32::try_from(MAX_HEAD_BYTES.saturating_add(1)).unwrap_or(u32::MAX),
+            u32::MAX,
+        ] {
+            let mut input = Cursor::new(raw.to_be_bytes());
+            let err = read_head(&mut input);
+            assert!(
+                matches!(err, Err(ref e) if e.kind() == io::ErrorKind::InvalidData),
+                "expected InvalidData for length {raw}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_held_returns_default_snapshot_when_current_is_none() {
+        let store: Arc<dyn SnapshotStore> = Arc::new(Nonblocking::new());
+        let capture = Capture {
+            meta: SnapshotMeta::default(),
+            source: None,
+            store,
+            current: Current::default(),
+        };
+        let snapshot = capture.held();
+        assert_eq!(snapshot.meta, SnapshotMeta::default());
+        assert_eq!(snapshot.snapshot.id(), 0);
+        assert_eq!(snapshot.snapshot.length(), 0);
     }
 }

@@ -310,6 +310,9 @@ fn release_group(
         return;
     }
     let Some(proposer) = proposer.get() else {
+        if !empty {
+            poisoned.store(true, Ordering::Release);
+        }
         return finish_all(finishes, &Err(ServiceError::Unavailable));
     };
     if empty && group_read_caught_up(poisoned, committed_seqs, shard, proposed_seq) {
@@ -317,6 +320,9 @@ fn release_group(
         return;
     }
     let Some(sender) = completer_for(completions, shard).cloned() else {
+        if !empty {
+            poisoned.store(true, Ordering::Release);
+        }
         return finish_all(finishes, &Err(ServiceError::Unavailable));
     };
     let advance = !empty;

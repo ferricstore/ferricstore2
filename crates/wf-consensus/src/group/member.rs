@@ -1,25 +1,16 @@
-//! One member of a replicated group (ADR-018), on the node's Tokio runtime:
-//! its Raft over the consensus log, the peer listener, the proposer and a
-//! watcher that demotes the machine when this member stops leading, and
-//! the snapshots that let it drop its log behind them. A
-//! member whose log lacks the mark that it votes asks the others what they
-//! hold before it votes, and a fresh group is formed by its lowest-numbered
-//! voter once every other member reports an empty log (`join`); its leader
-//! adds the replicas (`roles`, ADR-020). A leader told to stop hands
-//! leadership on first (ADR-034).
+//! One member of a replicated group (ADR-018, ADR-020, ADR-034) running on
+//! the node's Tokio runtime: Raft over the consensus log, peer server,
+//! proposer, leadership watcher, and snapshot coordination.
 
 mod fetch;
 mod levels;
 mod membership;
 mod snapshots;
+#[cfg(test)]
+mod tests;
 mod watch;
 
 pub use levels::Levels;
-
-/// How long [`Member::shutdown`] waits for its Raft to stop.
-const STOP_WAIT: Duration = Duration::from_secs(10);
-#[cfg(test)]
-mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -43,39 +34,30 @@ use super::transport::{Listening, Tcp, Transport};
 use super::wire::{self, Recipient};
 use super::{Config, LogStore, Peers};
 
-/// How a member reaches the others: over TCP from the bound listener a
-/// node gives, or over the transport another listener readies (ADR-041).
+/// How long [`Member::shutdown`] waits for its Raft to stop.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// How a member reaches the others: over TCP or another transport (ADR-041).
 pub struct MemberConfig<L = std::net::TcpListener> {
     /// This member's id.
     pub id: u64,
-    /// Every member's Raft address (`host:port`, resolved on each
-    /// connection), this one's included.
+    /// Every member's Raft address (`host:port`), this one's included.
     pub peers: BTreeMap<u64, String>,
-    /// Whether this member joins its group as a voter; a replica joins as a
-    /// learner, which applies every entry but never votes (ADR-020).
+    /// Whether this member joins as a voter (`false` joins as a learner, ADR-020).
     pub voter: bool,
     /// The bound listener for other members' Raft traffic.
     pub listener: L,
-    /// Entries applied since the last snapshot at which a follower takes
-    /// the next, and a leader keeps a follower's newer one (phase 3); 0
-    /// takes none.
+    /// Entries applied between snapshots (`0` disables periodic snapshots).
     pub snapshot_every: u64,
-    /// Entries kept in the log behind a snapshot, so a slightly late member
-    /// catches up from the log instead of a snapshot.
+    /// Entries kept in the log behind a snapshot.
     pub keep_logs: u64,
-    /// The largest frame this member sends or accepts from the others
-    /// ([`super::MAX_FRAME_BYTES`] unless set otherwise; every member is
-    /// given the same). An entry must fit one.
+    /// Largest peer frame size (default [`super::MAX_FRAME_BYTES`]).
     pub max_frame_bytes: u32,
-    /// The milliseconds a follower waits to hear a leader before it
-    /// stands, drawn anew from this range each time it waits
-    /// ([`ELECTION_TIMEOUT`] in a node). A simulation gives each member a
-    /// range one millisecond wide, so the draw is fixed (ADR-041).
+    /// Election timeout draw range in milliseconds ([`ELECTION_TIMEOUT`]).
     pub election_timeout: Range<u64>,
 }
 
-/// The range a node's members draw their election timeouts from, in
-/// milliseconds.
+/// Election timeout draw range for production nodes, in milliseconds.
 pub const ELECTION_TIMEOUT: Range<u64> = 500..1_000;
 
 /// A member that could not start.
@@ -94,10 +76,7 @@ fn failed(error: &impl fmt::Display) -> MemberError {
     MemberError(error.to_string())
 }
 
-/// The most entries a leader sends a member in one request; the log store
-/// ends a request's read at its byte budget first when rounds are large
-/// (`LogStore`). `OpenRaft`'s default, 300, held a group's commits to 300
-/// entries a round trip to a member (ADR-018, 3 Dec).
+/// Max entries per append RPC; the log store bounds bytes first (ADR-018).
 const PAYLOAD_ENTRIES: u64 = 4_096;
 
 /// The group's `OpenRaft` settings, keeping `keep_logs` entries behind a
@@ -108,23 +87,15 @@ fn raft_config(
 ) -> Result<openraft::Config, MemberError> {
     openraft::Config {
         heartbeat_interval: 100,
-        // Replication replies prove liveness and renew the leader lease; skip
-        // redundant heartbeat RPCs under sustained writes (100 + 100 < 500).
+        // Skip redundant heartbeats while replication replies renew the lease.
         heartbeat_min_interval: Some(100),
         election_timeout_min: election_timeout.start,
         election_timeout_max: election_timeout.end,
-        // Followers take snapshots themselves (`snapshots`).
         snapshot_policy: SnapshotPolicy::Never,
         max_in_snapshot_log_to_keep: keep_logs,
-        // A member that lost its data comes back with an empty log; the
-        // leader then starts its progress for it over instead of
-        // stopping. OpenRaft warns that such a member may vote unsafely:
-        // `ballot` keeps it from voting until it caught up, and the
-        // leader never lowers its commit point (ADR-019).
+        // `ballot` blocks voting until caught up after data loss (ADR-019).
         allow_log_reversion: Some(true),
-        // A member that heard no leader asks the others before it stands,
-        // so one cut off from a leader they still hear does not come back
-        // in a higher term and unseat it (ADR-018).
+        // Avoid disruptive elections from partitioned followers (ADR-018).
         enable_pre_vote: Some(true),
         max_payload_entries: PAYLOAD_ENTRIES,
         ..openraft::Config::default()
@@ -137,27 +108,18 @@ fn raft_config(
 /// it was refused.
 pub type Changed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
-/// A running member; [`Member::shutdown`] stops it. It reaches the others
-/// over TCP unless it started over another transport (ADR-041).
+/// A running member; [`Member::shutdown`] stops it (ADR-041).
 pub struct Member<T = Tcp> {
     id: u64,
     transport: T,
     raft: Raft<Config, Bridge>,
     runtime: Handle,
     tasks: Vec<JoinHandle<()>>,
-    /// Lets reads on this member wait until it is current.
     reader: Reader,
-    /// Every member's Raft address, the frame limit, and whether this
-    /// member joins as a voter (ADR-020).
     group: (BTreeMap<u64, String>, u32, bool),
-    /// Closed first as the member stops.
     stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
-    /// Set once the member is told to stop: as a leader, it hands
-    /// leadership on (ADR-034).
     stepping: Arc<AtomicBool>,
-    /// Whether this member formed its group, once it knows.
     formed: Arc<OnceLock<bool>>,
-    /// Coalesces concurrent [`Member::levels`] probes (ADR-047).
     levels_flight: levels::Flight,
 }
 
@@ -187,51 +149,109 @@ impl<T: Transport> Member<T> {
     where
         L: Listening<Transport = T>,
     {
-        runtime.block_on(Self::starting(config, stores, machine, epoch()))
+        runtime.block_on(Self::starting_into(config, stores, machine, epoch(), None))
+    }
+
+    /// Like [`Self::start`], populating `proposer_slot` before any Raft entry
+    /// can promote `machine` so shard sinks never observe an empty slot.
+    ///
+    /// # Errors
+    /// As [`Self::start`].
+    pub fn start_with_proposer<L>(
+        runtime: &Handle,
+        config: MemberConfig<L>,
+        stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
+        machine: Arc<dyn ReplicatedMachine>,
+        proposer_slot: &OnceLock<Proposer>,
+    ) -> Result<(Self, Proposer), MemberError>
+    where
+        L: Listening<Transport = T>,
+    {
+        runtime.block_on(Self::starting_into(
+            config,
+            stores,
+            machine,
+            epoch(),
+            Some(proposer_slot),
+        ))
     }
 
     /// [`Member::start`] as a future, awaited on the runtime the member
-    /// runs on, with `epoch` as its process epoch: it must differ from
-    /// every earlier start's, as a simulation's do (ADR-041).
+    /// runs on, with `epoch` as its process epoch (ADR-041).
     ///
     /// # Errors
     /// As [`Member::start`].
     pub async fn starting<L>(
         config: MemberConfig<L>,
-        (log, store): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
+        stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
         machine: Arc<dyn ReplicatedMachine>,
         epoch: u64,
     ) -> Result<(Self, Proposer), MemberError>
     where
         L: Listening<Transport = T>,
     {
-        let MemberConfig {
-            id,
-            peers,
-            voter,
-            listener,
-            snapshot_every,
-            keep_logs,
-            max_frame_bytes,
-            election_timeout,
-        } = config;
-        let raft_config = raft_config(keep_logs, election_timeout)?;
-        let (transport, listener) = listener.ready().map_err(|error| failed(&error))?;
-        let closing = (Arc::clone(&log), Arc::clone(&store));
-        let bridge = Bridge::new(Arc::clone(&machine), (id, epoch), Arc::clone(&store));
+        Self::starting_into(config, stores, machine, epoch, None).await
+    }
+
+    async fn start_raft(
+        id: u64,
+        raft_cfg: openraft::Config,
+        (transport, peers, max_frame_bytes): (T, BTreeMap<u64, String>, u32),
+        (log, store): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
+        machine: Arc<dyn ReplicatedMachine>,
+        epoch: u64,
+    ) -> Result<(Bridge, Raft<Config, Bridge>), MemberError> {
+        let bridge = Bridge::new(machine, (id, epoch), Arc::clone(&store));
         bridge.restore().await.map_err(|error| failed(&error))?;
         let raft = Raft::new(
             id,
-            Arc::new(raft_config),
-            Peers::over(transport.clone(), peers.clone(), max_frame_bytes),
-            LogStore::for_member(Arc::clone(&log), id, bridge.epoch()),
+            Arc::new(raft_cfg),
+            Peers::over(transport, peers, max_frame_bytes),
+            LogStore::for_member(log, id, bridge.epoch(), store.blocks()),
             bridge.clone(),
         )
         .await
         .map_err(|error| failed(&error))?;
-        // Set once, before any entry can be applied with a leader to check.
+        Ok((bridge, raft))
+    }
+
+    async fn starting_into<L>(
+        config: MemberConfig<L>,
+        (log, store): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
+        machine: Arc<dyn ReplicatedMachine>,
+        epoch: u64,
+        proposer_slot: Option<&OnceLock<Proposer>>,
+    ) -> Result<(Self, Proposer), MemberError>
+    where
+        L: Listening<Transport = T>,
+    {
+        let raft_cfg = raft_config(config.keep_logs, config.election_timeout)?;
+        let (transport, listener) = config.listener.ready().map_err(|error| failed(&error))?;
+        let (id, peers, voter) = (config.id, config.peers, config.voter);
+        let (max_frame_bytes, snapshot_every) = (config.max_frame_bytes, config.snapshot_every);
+        let closing = (Arc::clone(&log), Arc::clone(&store));
+        let (bridge, raft) = Self::start_raft(
+            id,
+            raft_cfg,
+            (transport.clone(), peers.clone(), max_frame_bytes),
+            (Arc::clone(&log), Arc::clone(&store)),
+            Arc::clone(&machine),
+            epoch,
+        )
+        .await?;
+        let leader_term = bridge.leader_term();
+        let (proposer, proposing) = proposer::start(
+            raft.clone(),
+            id,
+            bridge.epoch(),
+            bridge.handed(),
+            Arc::clone(&leader_term),
+        );
+        if let Some(slot) = proposer_slot {
+            let _set = slot.set(proposer.clone());
+        }
+        // Set after `proposer_slot` is populated and before any promotion runs.
         let _set = bridge.metrics.set(raft.metrics());
-        let (proposer, proposing) = proposer::start(raft.clone(), bridge.epoch(), bridge.handed());
         let read_index = ReadIndexCoalescer::for_raft(raft.clone());
         let (reader, reading) = reads::start(Asking {
             raft: raft.clone(),
@@ -270,7 +290,12 @@ impl<T: Transport> Member<T> {
             )),
             runtime.spawn(proposing),
             runtime.spawn(reading),
-            runtime.spawn(watch::watch(raft.metrics(), id, machine)),
+            runtime.spawn(watch::watch(
+                raft.server_metrics(),
+                id,
+                machine,
+                leader_term,
+            )),
         ];
         Ok((
             Self {
@@ -330,34 +355,22 @@ impl<T: Transport> Member<T> {
         seen.running_state.is_ok() && seen.current_leader == Some(self.id)
     }
 
-    /// Tells the member it stops (ADR-034): as a leader, once every entry
-    /// it appended is committed, it hands leadership to the most
-    /// up-to-date voter. The member that leads then, once one other than
-    /// this one does within `wait`; blocks until then, so it is called
-    /// from a thread no runtime polls tasks on (Tokio's `Handle::block_on`
-    /// panics on one). The node stops taking writes before it calls this,
-    /// so no round is refused.
+    /// Hands leadership to the most up-to-date voter once committed entries
+    /// settle, blocking up to `wait` (ADR-034); call outside the Tokio runtime.
     #[must_use]
     pub fn hand_over(&self, wait: Duration) -> Option<u64> {
         self.runtime.block_on(self.handing_over(wait))
     }
 
-    /// [`Member::hand_over`] as a future, awaited on the runtime the member
-    /// runs on, whose clock `wait` is measured by (ADR-041).
+    /// [`Member::hand_over`] as a future on the member's runtime (ADR-041).
     pub async fn handing_over(&self, wait: Duration) -> Option<u64> {
         self.stepping.store(true, Ordering::Release);
         roles::handed(&self.raft, self.id, wait).await
     }
 
-    /// Stops the member: its Raft, listener, proposer and watcher. Its log
-    /// and snapshot store close first, so work still running there (a vote
-    /// or a capture waiting on its disk) changes nothing more: a change
-    /// still waiting on the log is refused at once, which also frees the
-    /// runtime thread it holds.
-    ///
-    /// Its Raft stops on its own runtime, waited for here up to
-    /// ten seconds without blocking on that runtime, so it may be called
-    /// from a thread of another runtime (the binary drops its node on one).
+    /// Closes log and snapshot stores first, stops Raft (waiting up to
+    /// `STOP_WAIT` without blocking this thread on the member runtime), and
+    /// aborts background tasks.
     pub fn shutdown(self) {
         let (log, store) = &self.stores;
         log.close();

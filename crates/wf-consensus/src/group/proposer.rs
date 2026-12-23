@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use openraft::errors::ClientWriteError;
+use openraft::errors::{ClientWriteError, ForwardToLeader};
 use openraft::type_config::alias::{CommittedLeaderIdOf, WatchReceiverOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::vote::RaftLeaderId;
@@ -39,6 +39,7 @@ use super::machine::{Bridge, wrap};
 use super::{Config, Proposal};
 
 pub use responder::GroupResponder;
+pub(super) use responder::Handed;
 use responder::{BatchCommit, LaneTracker, SlotOutcome};
 
 /// How recently a quorum must have acknowledged this leader for it to
@@ -101,54 +102,9 @@ fn why(error: &ClientWriteError<Config>) -> String {
 /// Called once the round's entry committed, or with why it did not.
 pub type Committed = Box<dyn FnOnce(Result<(), String>) + Send>;
 
-/// How many lanes count their rounds apart; a lane past them shares a
-/// count.
-const COUNTED_LANES: usize = 64;
-
-/// One lane's count, on a cache line of its own: the shards that hand
-/// rounds on at once each count on their own line.
-#[derive(Default)]
-#[repr(align(128))]
-struct Lane(AtomicU64);
-
-/// The rounds with changes this start's proposer was handed (ADR-041). A
-/// leader's shards apply a round as they decide it, then hand it on, so its
-/// machine holds every round counted here; until the bridge applied as
-/// many of this start's own entries, it holds one past the applied
-/// position.
-pub(super) struct Handed {
-    lanes: [Lane; COUNTED_LANES],
-}
-
-impl Default for Handed {
-    fn default() -> Self {
-        Self {
-            lanes: std::array::from_fn(|_| Lane::default()),
-        }
-    }
-}
-
-impl Handed {
-    /// Counts a round with changes handed on on `lane`.
-    pub(super) fn add(&self, lane: u16) {
-        if let Some(counted) = usize::from(lane)
-            .checked_rem(COUNTED_LANES)
-            .and_then(|index| self.lanes.get(index))
-        {
-            counted.0.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    /// The rounds counted on every lane.
-    pub(super) fn total(&self) -> u64 {
-        self.lanes.iter().fold(0, |total, counted| {
-            total.wrapping_add(counted.0.load(Ordering::Acquire))
-        })
-    }
-}
-
 struct Round {
     lane: u16,
+    term: Option<u64>,
     proposal: Option<Proposal>,
     done: Committed,
 }
@@ -159,6 +115,9 @@ pub struct Proposer {
     epoch: u64,
     rounds: mpsc::UnboundedSender<Round>,
     handed: Arc<Handed>,
+    /// The term in which this member's state machine is currently promoted as
+    /// leader (`0` while following or demoted).
+    leader_term: Arc<AtomicU64>,
 }
 
 impl Proposer {
@@ -191,24 +150,37 @@ impl Proposer {
     /// changes) on `lane`.
     pub fn propose_prepared(&self, lane: u16, proposal: Option<Proposal>, done: Committed) {
         // Counted before it goes: the round is the machine's already.
-        if proposal.is_some() {
+        let term = if proposal.is_some() {
             self.handed.add(lane);
-        }
+            let current = self.leader_term.load(Ordering::Acquire);
+            (current != 0).then_some(current)
+        } else {
+            None
+        };
         if let Err(returned) = self.rounds.send(Round {
             lane,
+            term,
             proposal,
             done,
         }) {
             (returned.0.done)(Err("the group's proposer stopped".to_owned()));
         }
     }
+
+    /// Whether the bridge has promoted this member into a leader term.
+    #[cfg(test)]
+    pub(super) fn is_leading(&self) -> bool {
+        self.leader_term.load(Ordering::Acquire) != 0
+    }
 }
 
 /// The proposer and the loop to run on the group's runtime.
 pub(super) fn start(
     raft: Raft<Config, Bridge>,
+    id: u64,
     epoch: u64,
     handed: Arc<Handed>,
+    leader_term: Arc<AtomicU64>,
 ) -> (Proposer, impl Future<Output = ()> + Send + 'static) {
     let (rounds, queue) = mpsc::unbounded_channel();
     (
@@ -216,8 +188,9 @@ pub(super) fn start(
             epoch,
             rounds,
             handed,
+            leader_term,
         },
-        run(raft, queue),
+        run(raft, id, queue),
     )
 }
 
@@ -230,43 +203,54 @@ fn leading(
         .then(|| metrics.vote.leader_id.to_committed())
 }
 
+/// Refusal wording matching `OpenRaft`'s `NotLeader` forward error.
+fn not_leader_reason(metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>) -> String {
+    let forward = metrics
+        .borrow_watched()
+        .current_leader
+        .map_or_else(ForwardToLeader::<Config>::empty, |leader| {
+            ForwardToLeader::new(leader, ())
+        });
+    let error = ClientWriteError::ForwardToLeader(forward);
+    format!("the round's entry was not committed: {}", why(&error))
+}
+
 enum OfferOutcome {
     Submitted(Arc<BatchCommit>),
     Lost(String),
 }
 
-/// Offers `proposals` to the group as one batch, in the term this member leads
-/// when it first offers them, and waits for the group's answer; a batch
-/// refused for the lease alone is offered again once a quorum heard the
-/// leader, until `until`.
+/// Offers `proposals` to the group as one batch, pinned strictly to `(id, term)`,
+/// and waits for the group's answer; a batch refused for the lease alone is
+/// offered again once a quorum heard the leader, until `until`.
 async fn offer(
-    raft: &Raft<Config, Bridge>,
-    metrics: &mut WatchReceiverOf<Config, RaftMetrics<Config>>,
+    ctx: &mut Context,
+    term: u64,
     proposals: &[Proposal],
-    lanes: &Arc<LaneTracker>,
     until: Option<tokio::time::Instant>,
 ) -> OfferOutcome {
-    let leader = leading(metrics);
+    let expected = CommittedLeaderIdOf::<Config>::new(term, ctx.id);
     loop {
-        quorum_heard(metrics, until).await;
-        let batch = BatchCommit::new(proposals.len(), Arc::clone(lanes));
+        if leading(&ctx.metrics) != Some(expected) {
+            return OfferOutcome::Lost(not_leader_reason(&ctx.metrics));
+        }
+        quorum_heard(&mut ctx.metrics, until).await;
+        if leading(&ctx.metrics) != Some(expected) {
+            return OfferOutcome::Lost(not_leader_reason(&ctx.metrics));
+        }
+        let batch = BatchCommit::new(proposals.len(), Arc::clone(&ctx.lanes));
         let writes = proposals.iter().enumerate().map(|(index, proposal)| {
             (
                 proposal.clone(),
                 Some(GroupResponder::new(Arc::clone(&batch), index)),
             )
         });
-        let request = raft.write_many(writes);
-        let request = match leader {
-            Some(leader) => request.with_leader(leader),
-            None => request,
-        };
-        if let Err(error) = request.await {
+        if let Err(error) = ctx.raft.write_many(writes).with_leader(expected).await {
             return OfferOutcome::Lost(format!("the group refused the round: {error}"));
         }
         // The group answers in order: once it answered this, it answered
         // the batch, and a refusal reached its writes.
-        if let Err(error) = raft.with_raft_state(|_| ()).await {
+        if let Err(error) = ctx.raft.with_raft_state(|_| ()).await {
             return OfferOutcome::Lost(format!("the group refused the round: {error}"));
         }
         match batch.first_outcome() {
@@ -281,11 +265,94 @@ async fn offer(
     }
 }
 
-async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Round>) {
-    let mut metrics = raft.metrics();
-    let lanes = Arc::new(LaneTracker::default());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchKind {
+    ReadOnly,
+    Unpromoted,
+    Term(u64),
+}
+
+type SlotBuf = Vec<(u16, Committed, Option<usize>)>;
+
+struct Context {
+    raft: Raft<Config, Bridge>,
+    id: u64,
+    metrics: WatchReceiverOf<Config, RaftMetrics<Config>>,
+    lanes: Arc<LaneTracker>,
+}
+
+async fn flush_batch(
+    ctx: &mut Context,
+    kind: BatchKind,
+    proposals: &mut Vec<Proposal>,
+    slots: &mut SlotBuf,
+) {
+    if slots.is_empty() {
+        proposals.clear();
+        return;
+    }
+    match kind {
+        BatchKind::ReadOnly => ctx.lanes.attach_batch(slots.drain(..), None, None),
+        BatchKind::Unpromoted => {
+            let reason = not_leader_reason(&ctx.metrics);
+            ctx.lanes.attach_batch(slots.drain(..), None, Some(&reason));
+        }
+        BatchKind::Term(term) => {
+            let until = tokio::time::Instant::now().checked_add(HOLD);
+            match offer(ctx, term, proposals, until).await {
+                OfferOutcome::Submitted(batch) => {
+                    ctx.lanes.attach_batch(slots.drain(..), Some(&batch), None);
+                }
+                OfferOutcome::Lost(reason) => {
+                    ctx.lanes.attach_batch(slots.drain(..), None, Some(&reason));
+                }
+            }
+        }
+    }
+    proposals.clear();
+}
+
+async fn process_burst(
+    ctx: &mut Context,
+    rounds: &mut Vec<Round>,
+    proposals: &mut Vec<Proposal>,
+    slots: &mut SlotBuf,
+) {
+    let mut kind = BatchKind::ReadOnly;
+    for round in rounds.drain(..) {
+        let next = round
+            .proposal
+            .as_ref()
+            .map(|_| round.term.map_or(BatchKind::Unpromoted, BatchKind::Term));
+        if let Some(next_kind) = next
+            && kind != BatchKind::ReadOnly
+            && kind != next_kind
+        {
+            flush_batch(ctx, kind, proposals, slots).await;
+        }
+        if let Some(next_kind) = next {
+            kind = next_kind;
+        }
+        let slot = round.proposal.map(|proposal| {
+            let index = proposals.len();
+            proposals.push(proposal);
+            index
+        });
+        slots.push((round.lane, round.done, slot));
+    }
+    flush_batch(ctx, kind, proposals, slots).await;
+}
+
+async fn run(raft: Raft<Config, Bridge>, id: u64, mut queue: mpsc::UnboundedReceiver<Round>) {
+    let mut ctx = Context {
+        metrics: raft.metrics(),
+        raft,
+        id,
+        lanes: Arc::new(LaneTracker::default()),
+    };
     let mut rounds = Vec::with_capacity(64);
     let mut proposals = Vec::with_capacity(64);
+    let mut slots: SlotBuf = Vec::with_capacity(64);
     while let Some(round) = queue.recv().await {
         rounds.push(round);
         while rounds.len() < BATCH
@@ -293,26 +360,6 @@ async fn run(raft: Raft<Config, Bridge>, mut queue: mpsc::UnboundedReceiver<Roun
         {
             rounds.push(round);
         }
-        proposals.clear();
-        let mut slots: Vec<(u16, Committed, Option<usize>)> = Vec::with_capacity(rounds.len());
-        for round in rounds.drain(..) {
-            let slot = if let Some(proposal) = round.proposal {
-                let index = proposals.len();
-                proposals.push(proposal);
-                Some(index)
-            } else {
-                None
-            };
-            slots.push((round.lane, round.done, slot));
-        }
-        if proposals.is_empty() {
-            lanes.attach_batch(slots, None, None);
-            continue;
-        }
-        let until = tokio::time::Instant::now().checked_add(HOLD);
-        match offer(&raft, &mut metrics, &proposals, &lanes, until).await {
-            OfferOutcome::Submitted(batch) => lanes.attach_batch(slots, Some(&batch), None),
-            OfferOutcome::Lost(reason) => lanes.attach_batch(slots, None, Some(&reason)),
-        }
+        process_burst(&mut ctx, &mut rounds, &mut proposals, &mut slots).await;
     }
 }

@@ -53,9 +53,13 @@ async fn ask<T: Transport>(
     deadline: Duration,
 ) -> io::Result<Response> {
     let body = wire::encode_request(link.recipient, request)?;
-    tokio::time::timeout(deadline, link.exchange(&body, None))
-        .await
-        .map_err(io::Error::other)?
+    match tokio::time::timeout(deadline, link.exchange(&body, None)).await {
+        Ok(result) => result,
+        Err(elapsed) => {
+            link.close();
+            Err(io::Error::other(elapsed))
+        }
+    }
 }
 
 fn mismatched_answer() -> io::Error {
@@ -175,17 +179,29 @@ pub(crate) async fn newest<T: Transport>(
         let id = snapshot::id_of(&meta);
         let opening = Arc::clone(store);
         let blocks = store.blocks();
-        let sink = aside(blocks, move || opening.create(id).map_err(io::Error::other)).await?;
-        let sink = Box::new(PartedSink::new(sink, held, naming));
+        let sink = match aside(blocks, move || opening.create(id).map_err(io::Error::other)).await {
+            Ok(sink) => sink,
+            Err(error) => {
+                // Unconsumed snapshot bytes remain on the peer stream; drop it
+                // so the next request reconnects in step.
+                link.close();
+                return Err(error);
+            }
+        };
+        let sink = Box::new(PartedSink::new(sink, held, naming, length));
         let length = link.receive_into(sink, length, blocks).await?;
         Ok(Some(Snapshot {
             meta,
             snapshot: Stored::new(Arc::clone(store), id, length),
         }))
     };
-    let fetched = tokio::time::timeout(SNAPSHOT_TIMEOUT, fetched)
-        .await
-        .map_err(io::Error::other)?;
+    let fetched = match tokio::time::timeout(SNAPSHOT_TIMEOUT, fetched).await {
+        Ok(result) => result,
+        Err(elapsed) => {
+            link.close();
+            Err(io::Error::other(elapsed))
+        }
+    };
     // The copies this snapshot names, for the next fetch; none after a
     // failure, so the next one is whole.
     *mirror = match &fetched {

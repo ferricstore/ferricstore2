@@ -289,3 +289,40 @@ fn concurrent_level_probes_coalesce_into_one_flight() -> TestResult {
     member.shutdown();
     Ok(())
 }
+
+/// Dropping the member's runtime while a level probe is in flight wakes every
+/// coalesced waiter with `Reads::Unknown` for every member rather than hanging.
+#[test]
+fn aborting_in_flight_level_probe_delivers_unknown_for_all_peers() -> TestResult {
+    let root = Root::new();
+    let probe_rt = runtime()?;
+    let peer_rt = runtime()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let peer = gated_level_peer(&peer_rt)?;
+    let peers = BTreeMap::from([(1, listener.local_addr()?.to_string()), (2, peer.address)]);
+    let member = start_member(&root, &probe_rt, listener, peers)?;
+
+    let mut receivers = Vec::new();
+    let (tx0, rx0) = mpsc::channel();
+    member.levels(Box::new(move |levels| {
+        let _sent = tx0.send(levels);
+    }));
+    receivers.push(rx0);
+    peer.arrived.recv_timeout(Duration::from_secs(5))?;
+    for _ in 0..3 {
+        let (tx, rx) = mpsc::channel();
+        member.levels(Box::new(move |levels| {
+            let _sent = tx.send(levels);
+        }));
+        receivers.push(rx);
+    }
+
+    member.shutdown();
+    drop(probe_rt);
+
+    let expected = BTreeMap::from([(1, Reads::Unknown), (2, Reads::Unknown)]);
+    for rx in receivers {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5))?, expected);
+    }
+    Ok(())
+}

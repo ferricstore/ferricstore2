@@ -92,6 +92,7 @@ fn feed(
         Box::new(Recording(Arc::clone(&written), kept)),
         held,
         Arc::clone(&named),
+        u64::try_from(stream.len())?,
     ));
     for piece in stream.chunks(chunk) {
         sink.write_all(piece)?;
@@ -141,4 +142,38 @@ fn sent_parts_become_the_sink_s_and_held_ones_are_named_again() -> TestResult {
     // A held part the sink no longer keeps fails the fetch.
     assert!(feed(&stream, (held, Vec::new()), 100).is_err());
     Ok(())
+}
+
+#[test]
+fn parted_sink_rejects_oversized_part_and_inline_lengths_without_allocating() {
+    // PART header claiming u64::MAX bytes in a 17-byte stream must fail before allocating.
+    let mut huge_part = vec![2];
+    huge_part.extend_from_slice(&1_u64.to_be_bytes());
+    huge_part.extend_from_slice(&u64::MAX.to_be_bytes());
+    assert!(feed(&huge_part, (Mirror::new(), Vec::new()), 100).is_err());
+
+    // PART header exceeding MAX_PART_BYTES even when announced remaining is larger.
+    let written = Arc::new(Mutex::new(Written::default()));
+    let named = Arc::new(Mutex::new(Mirror::new()));
+    let over_cap = super::MAX_PART_BYTES.saturating_add(1);
+    let mut over_part = vec![2];
+    over_part.extend_from_slice(&1_u64.to_be_bytes());
+    over_part.extend_from_slice(&over_cap.to_be_bytes());
+    let mut sink = Box::new(PartedSink::new(
+        Box::new(Recording(written, Vec::new())),
+        Mirror::new(),
+        named,
+        over_cap.saturating_add(17),
+    ));
+    let err = sink.write_all(&over_part);
+    assert!(
+        matches!(err, Err(ref e) if e.kind() == io::ErrorKind::InvalidData),
+        "expected InvalidData for oversized part, got {err:?}"
+    );
+
+    // INLINE header claiming more bytes than remain in the stream.
+    let mut over_inline = vec![0];
+    over_inline.extend_from_slice(&100_u32.to_be_bytes());
+    over_inline.extend_from_slice(b"short");
+    assert!(feed(&over_inline, (Mirror::new(), Vec::new()), 100).is_err());
 }

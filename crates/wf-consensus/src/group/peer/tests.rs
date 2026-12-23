@@ -24,6 +24,7 @@ use super::server::wanted;
 use super::{Answering, Link, Peers, frame, newest, read_index, serving};
 
 mod inline;
+mod link;
 mod lost;
 
 /// Frames of at most this many bytes, so a test snapshot spans several.

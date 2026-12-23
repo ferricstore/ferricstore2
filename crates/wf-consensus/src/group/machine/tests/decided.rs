@@ -73,15 +73,92 @@ fn a_round_handed_while_the_machine_was_written_keeps_the_held_snapshot() -> Tes
     Ok(())
 }
 
-/// With no snapshot held, such a build fails instead.
+/// With no snapshot held yet, such a build returns an empty default snapshot
+/// without failing so `OpenRaft` clears `building_snapshot` instead of
+/// fatally halting its core.
 #[test]
-fn a_round_handed_while_the_machine_was_written_fails_a_first_build() -> TestResult {
+fn a_round_handed_while_the_machine_was_written_returns_empty_first_build() -> TestResult {
     let (bridge, _machine) = bridge(false)?;
     let mut capture = captured_at_8(&bridge)?;
     bridge.handed().add(0);
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    assert!(runtime.block_on(capture.build_snapshot()).is_err());
+    let built = runtime.block_on(capture.build_snapshot())?;
+    assert_eq!(built.meta, openraft::SnapshotMeta::default());
+    assert_eq!(built.snapshot.id(), 0);
+    assert_eq!(built.snapshot.length(), 0);
     assert_eq!(bridge.store().newest()?, None);
+    Ok(())
+}
+
+/// Promoting a member while uncommitted local rounds from an earlier term
+/// remain (`handed != own_applied`) is refused so local state cannot diverge.
+#[test]
+fn promote_refuses_when_uncommitted_local_rounds_remain() -> TestResult {
+    use openraft::type_config::TypeConfigExt;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let (bridge, _machine) = bridge(false)?;
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    let voters = BTreeSet::from([1]);
+    metrics.current_leader = Some(1);
+    metrics.current_term = 4;
+    metrics.membership_config = Arc::new(openraft::StoredMembership::new(
+        None,
+        openraft::Membership::new(vec![voters.clone()], voters)?,
+    ));
+    let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
+    let _set = bridge.metrics.set(watched);
+    bridge.handed().add(0);
+    let blank = openraft::Entry {
+        log_id: codec::log_id(EntryId {
+            term: 4,
+            node: 1,
+            index: 9,
+        }),
+        payload: openraft::EntryPayload::Blank,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let err = runtime.block_on(bridge.take(blank, &mut Vec::new()));
+    assert!(
+        err.is_err(),
+        "must refuse promotion with uncommitted rounds"
+    );
+    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+/// A member leading as a non-voting replica does not satisfy `leads_in` and
+/// does not promote its machine when applying its blank entry.
+#[test]
+fn non_voter_leader_is_not_promoted() -> TestResult {
+    use openraft::type_config::TypeConfigExt;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let (bridge, _machine) = bridge(false)?;
+    let mut metrics = openraft::RaftMetrics::new_initial(1);
+    metrics.current_leader = Some(1);
+    metrics.current_term = 5;
+    metrics.membership_config = Arc::new(openraft::StoredMembership::new(
+        None,
+        openraft::Membership::new(vec![BTreeSet::from([2])], BTreeSet::from([1, 2]))?,
+    ));
+    let (_publish, watched) = <crate::group::Config as TypeConfigExt>::watch_channel(metrics);
+    let _set = bridge.metrics.set(watched);
+    let blank = openraft::Entry {
+        log_id: codec::log_id(EntryId {
+            term: 5,
+            node: 1,
+            index: 10,
+        }),
+        payload: openraft::EntryPayload::Blank,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(bridge.take(blank, &mut Vec::new()))?;
+    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
     Ok(())
 }
 

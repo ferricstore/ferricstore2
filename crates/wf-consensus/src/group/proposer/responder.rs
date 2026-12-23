@@ -7,8 +7,9 @@
 //! a one-instruction no-op).
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use openraft::OptionalSend;
@@ -93,20 +94,24 @@ impl BatchCommit {
             self.lanes.complete(lane, seq, outcome.into_result());
         }
     }
+}
 
-    /// Attaches `(lane, seq)` to slot `index`, returning `Some(outcome)` if the
-    /// slot had already resolved before attachment.
-    fn attach(&self, index: usize, lane: u16, seq: u64) -> Option<Result<(), String>> {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = slots.get_mut(index)?;
-        match slot {
-            Slot::Pending => {
-                *slot = Slot::Attached { lane, seq };
-                None
-            }
-            Slot::Resolved(outcome) => Some(outcome.clone().into_result()),
-            Slot::Attached { .. } => None,
+/// Attaches `(lane, seq)` to `slots[index]`, returning `Some(outcome)` if the
+/// slot had already resolved before attachment.
+fn attach_slot(
+    slots: &mut [Slot],
+    index: usize,
+    lane: u16,
+    seq: u64,
+) -> Option<Result<(), String>> {
+    let slot = slots.get_mut(index)?;
+    match slot {
+        Slot::Pending => {
+            *slot = Slot::Attached { lane, seq };
+            None
         }
+        Slot::Resolved(outcome) => Some(outcome.clone().into_result()),
+        Slot::Attached { .. } => None,
     }
 }
 
@@ -180,6 +185,41 @@ impl<T> Drop for GroupResponder<T> {
     }
 }
 
+type Ready = (Committed, Result<(), String>);
+
+/// Stack fast-path for ready callbacks: avoids heap allocation in the common
+/// single-entry completion case before spilling to a `Vec`.
+enum ReadyBatch {
+    Empty,
+    One(Ready),
+    Many(Vec<Ready>),
+}
+
+impl ReadyBatch {
+    fn push(&mut self, item: Ready) {
+        match std::mem::replace(self, Self::Empty) {
+            Self::Empty => *self = Self::One(item),
+            Self::One(first) => *self = Self::Many(vec![first, item]),
+            Self::Many(mut items) => {
+                items.push(item);
+                *self = Self::Many(items);
+            }
+        }
+    }
+
+    fn invoke(self) {
+        match self {
+            Self::Empty => {}
+            Self::One((done, outcome)) => done(outcome),
+            Self::Many(items) => {
+                for (done, outcome) in items {
+                    done(outcome);
+                }
+            }
+        }
+    }
+}
+
 struct LaneEntry {
     seq: u64,
     done: Committed,
@@ -194,7 +234,7 @@ struct LaneQueue {
 }
 
 impl LaneQueue {
-    fn resolve_entry(&mut self, entry: LaneEntry) -> (Committed, Result<(), String>) {
+    fn resolve_entry(&mut self, entry: LaneEntry) -> Ready {
         if let Some(reason) = &self.lost {
             let err = Err(format!("an earlier round on its lane was lost: {reason}"));
             return (entry.done, err);
@@ -206,7 +246,7 @@ impl LaneQueue {
         (entry.done, outcome)
     }
 
-    fn drain_ready(&mut self, out: &mut Vec<(Committed, Result<(), String>)>) {
+    fn drain_ready(&mut self, out: &mut ReadyBatch) {
         while let Some(front) = self.pending.front() {
             if self.lost.is_none() && front.outcome.is_none() {
                 break;
@@ -219,70 +259,116 @@ impl LaneQueue {
     }
 }
 
+fn lane_mut(lanes: &mut Vec<LaneQueue>, lane: u16) -> Option<&mut LaneQueue> {
+    let index = usize::from(lane);
+    if index >= lanes.len() {
+        lanes.resize_with(index.saturating_add(1), LaneQueue::default);
+    }
+    lanes.get_mut(index)
+}
+
 /// Preserves strict per-lane FIFO completion and fail-stop propagation across
 /// both proposed and read-only rounds without spawning per-lane Tokio tasks.
 #[derive(Default)]
 pub(super) struct LaneTracker {
-    lanes: Mutex<HashMap<u16, LaneQueue>>,
+    lanes: Mutex<Vec<LaneQueue>>,
 }
 
 impl LaneTracker {
     /// Attaches an entire batch of `(lane, done, slot_index)` rounds under a
-    /// single mutex acquisition (`slot_index = None` for read-only rounds,
-    /// `Some(idx)` for proposed rounds in `batch`), then invokes every ready
-    /// callback outside the lock.
+    /// single lock acquisition for `lanes` and one for `batch.slots`
+    /// (`slot_index = None` for read-only rounds, `Some(idx)` for proposed
+    /// rounds in `batch`), then invokes every ready callback outside the locks.
     pub(super) fn attach_batch(
         &self,
         rounds: impl IntoIterator<Item = (u16, Committed, Option<usize>)>,
         batch: Option<&BatchCommit>,
         lost_reason: Option<&str>,
     ) {
-        let mut ready = Vec::new();
-        {
-            let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-            for (lane, done, slot_index) in rounds {
-                let queue = lanes.entry(lane).or_default();
-                let seq = queue.next_seq;
-                queue.next_seq = seq.saturating_add(1);
-                let outcome = match (slot_index, batch, lost_reason) {
-                    (None, _, _) => Some(Ok(())),
-                    (Some(_), _, Some(reason)) => Some(Err(reason.to_owned())),
-                    (Some(idx), Some(batch), None) => batch.attach(idx, lane, seq),
-                    (Some(_), None, None) => Some(Err("the round was not offered".to_owned())),
-                };
-                queue.pending.push_back(LaneEntry { seq, done, outcome });
-                queue.drain_ready(&mut ready);
-            }
+        let mut ready = ReadyBatch::Empty;
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut batch_slots = batch
+            .filter(|_| lost_reason.is_none())
+            .map(|batch| batch.slots.lock().unwrap_or_else(PoisonError::into_inner));
+        for (lane, done, slot_index) in rounds {
+            let Some(queue) = lane_mut(&mut lanes, lane) else {
+                continue;
+            };
+            let seq = queue.next_seq;
+            queue.next_seq = seq.saturating_add(1);
+            let outcome = match (slot_index, batch_slots.as_deref_mut(), lost_reason) {
+                (None, _, _) => Some(Ok(())),
+                (Some(_), _, Some(reason)) => Some(Err(reason.to_owned())),
+                (Some(idx), Some(slots), None) => attach_slot(slots, idx, lane, seq),
+                (Some(_), None, None) => Some(Err("the round was not offered".to_owned())),
+            };
+            queue.pending.push_back(LaneEntry { seq, done, outcome });
+            queue.drain_ready(&mut ready);
         }
-        invoke_all(ready);
+        drop(batch_slots);
+        drop(lanes);
+        ready.invoke();
     }
 
     fn complete(&self, lane: u16, seq: u64, outcome: Result<(), String>) {
-        let mut ready = Vec::new();
+        let mut ready = ReadyBatch::Empty;
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(queue) = lanes.get_mut(usize::from(lane)) else {
+            return;
+        };
+        if let Some(front_seq) = queue.pending.front().map(|entry| entry.seq)
+            && let Some(offset) = seq
+                .checked_sub(front_seq)
+                .and_then(|d| usize::try_from(d).ok())
+            && let Some(entry) = queue.pending.get_mut(offset)
+            && entry.seq == seq
         {
-            let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(queue) = lanes.get_mut(&lane) else {
-                return;
-            };
-            if let Some(front_seq) = queue.pending.front().map(|entry| entry.seq)
-                && let Some(offset) = seq
-                    .checked_sub(front_seq)
-                    .and_then(|d| usize::try_from(d).ok())
-                && let Some(entry) = queue.pending.get_mut(offset)
-                && entry.seq == seq
-            {
-                entry.outcome = Some(outcome);
-            } else if let Some(entry) = queue.pending.iter_mut().find(|entry| entry.seq == seq) {
-                entry.outcome = Some(outcome);
-            }
-            queue.drain_ready(&mut ready);
+            entry.outcome = Some(outcome);
+        } else if let Some(entry) = queue.pending.iter_mut().find(|entry| entry.seq == seq) {
+            entry.outcome = Some(outcome);
         }
-        invoke_all(ready);
+        queue.drain_ready(&mut ready);
+        drop(lanes);
+        ready.invoke();
     }
 }
 
-fn invoke_all(ready: Vec<(Committed, Result<(), String>)>) {
-    for (done, outcome) in ready {
-        done(outcome);
+/// How many lanes count their rounds apart; a lane past them shares a count.
+const COUNTED_LANES: usize = 64;
+
+/// One lane's count on its own cache line.
+#[derive(Default)]
+#[repr(align(128))]
+struct Lane(AtomicU64);
+
+/// The rounds with changes this start's proposer was handed (ADR-041).
+pub(in super::super) struct Handed {
+    lanes: [Lane; COUNTED_LANES],
+}
+
+impl Default for Handed {
+    fn default() -> Self {
+        Self {
+            lanes: std::array::from_fn(|_| Lane::default()),
+        }
+    }
+}
+
+impl Handed {
+    /// Counts a round with changes handed on on `lane`.
+    pub(in super::super) fn add(&self, lane: u16) {
+        if let Some(counted) = usize::from(lane)
+            .checked_rem(COUNTED_LANES)
+            .and_then(|index| self.lanes.get(index))
+        {
+            counted.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The rounds counted on every lane.
+    pub(in super::super) fn total(&self) -> u64 {
+        self.lanes.iter().fold(0, |total, counted| {
+            total.wrapping_add(counted.0.load(Ordering::Acquire))
+        })
     }
 }

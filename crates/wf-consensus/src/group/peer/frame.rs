@@ -96,24 +96,37 @@ pub(super) async fn write_vectored_segments<W: AsyncWrite + Unpin>(
     const MAX_IOV: usize = 64;
     let length = u32::try_from(total_body_len).map_err(io::Error::other)?;
     let frame_len = length.to_be_bytes();
-    let mut iovs: Vec<IoSlice<'_>> =
-        Vec::with_capacity(MAX_IOV.min(segments.len().saturating_mul(2).saturating_add(1)));
-    iovs.push(IoSlice::new(&frame_len));
+    let mut iovs = [IoSlice::new(&[]); MAX_IOV];
+    let mut count = 0_usize;
+    if let Some(slot) = iovs.get_mut(count) {
+        *slot = IoSlice::new(&frame_len);
+        count = count.saturating_add(1);
+    }
     for &((start, end), payload) in segments {
-        if iovs.len().saturating_add(2) > MAX_IOV {
-            write_all_vectored(stream, &mut iovs).await?;
-            iovs.clear();
+        if count.saturating_add(2) > MAX_IOV
+            && let Some(filled) = iovs.get_mut(..count)
+        {
+            write_all_vectored(stream, filled).await?;
+            count = 0;
         }
         let header = headers.get(start..end).unwrap_or_default();
-        if !header.is_empty() {
-            iovs.push(IoSlice::new(header));
+        if !header.is_empty()
+            && let Some(slot) = iovs.get_mut(count)
+        {
+            *slot = IoSlice::new(header);
+            count = count.saturating_add(1);
         }
-        if !payload.is_empty() {
-            iovs.push(IoSlice::new(payload));
+        if !payload.is_empty()
+            && let Some(slot) = iovs.get_mut(count)
+        {
+            *slot = IoSlice::new(payload);
+            count = count.saturating_add(1);
         }
     }
-    if !iovs.is_empty() {
-        write_all_vectored(stream, &mut iovs).await?;
+    if count > 0
+        && let Some(filled) = iovs.get_mut(..count)
+    {
+        write_all_vectored(stream, filled).await?;
     }
     Ok(())
 }

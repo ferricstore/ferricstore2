@@ -138,13 +138,26 @@ impl wf_ports::consensus::log::ReplicatedMachine for Counted {
 /// demoted, since the machine may have been promoted meanwhile.
 #[test]
 fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
-    let mut metrics = openraft::RaftMetrics::<super::super::Config>::new_initial(1);
-    metrics.current_leader = Some(2);
+    let mut metrics = openraft::metrics::RaftServerMetrics::<super::super::Config> {
+        id: 1,
+        vote: openraft::impls::Vote::new(1, 2),
+        state: openraft::ServerState::Follower,
+        current_leader: Some(2),
+        last_leader_contact: None,
+        membership_config: Arc::new(openraft::StoredMembership::default()),
+        committed_membership_config: Arc::new(openraft::StoredMembership::default()),
+    };
     let (publish, watched) =
         <super::super::Config as TypeConfigExt>::watch_channel(metrics.clone());
     let machine = Arc::new(Counted::default());
+    let leader_term = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let runtime = runtime()?;
-    let watching = runtime.spawn(watch::watch(watched, 1, Arc::clone(&machine) as _));
+    let watching = runtime.spawn(watch::watch(
+        watched,
+        1,
+        Arc::clone(&machine) as _,
+        leader_term,
+    ));
     let demoted = |at_least: usize| -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < until {
@@ -157,7 +170,7 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
     };
     assert!(demoted(1), "a member another leads is demoted");
     metrics.current_leader = Some(3);
-    metrics.current_term = 2;
+    metrics.vote = openraft::impls::Vote::new(2, 3);
     publish.send(metrics)?;
     assert!(demoted(2), "and again when it learns of a new leader");
     watching.abort();

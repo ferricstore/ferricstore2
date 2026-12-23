@@ -62,7 +62,7 @@ pub(super) async fn snapshots<T: Transport>(
         if !due(applied, taken, every) {
             continue;
         }
-        if leads {
+        if leads && !bridge.has_offered() {
             let Some(snapshot) = fetching
                 .fetch(&mut links, (taken.max(fetched), applied), &store)
                 .await

@@ -243,9 +243,15 @@ impl ReplicatedMachine for Slow {
 fn a_promotion_that_ends_after_leadership_moved_is_undone() -> TestResult {
     let machine = Arc::new(Slow::default());
     let bridge = Bridge::new(Arc::clone(&machine) as _, (1, 7), store()?);
+    let leader_term = bridge.leader_term();
     let mut metrics = openraft::RaftMetrics::new_initial(1);
+    let voters = std::collections::BTreeSet::from([1]);
     metrics.current_leader = Some(1);
     metrics.current_term = 3;
+    metrics.membership_config = Arc::new(StoredMembership::new(
+        None,
+        openraft::Membership::new(vec![voters.clone()], voters)?,
+    ));
     let (publish, watched) =
         <super::super::Config as TypeConfigExt>::watch_channel(metrics.clone());
     let _set = bridge.metrics.set(watched);
@@ -286,6 +292,7 @@ fn a_promotion_that_ends_after_leadership_moved_is_undone() -> TestResult {
     done(Ok(()));
     runtime.block_on(taking)??;
     assert_eq!(machine.demoted.load(Ordering::SeqCst), 1);
+    assert_eq!(leader_term.load(Ordering::Acquire), 0);
     Ok(())
 }
 

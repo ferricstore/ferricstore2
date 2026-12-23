@@ -18,10 +18,11 @@ use wf_ports::consensus::log::{ConsensusLog, ConsensusLogError, Entry, EntryByte
 
 use super::Config;
 use super::codec;
+use super::snapshot::aside;
 
 /// The entry bytes a read for one member's request takes: entries are taken
 /// until they reach it, the last one crossing it, at least one.
-const REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 fn failed(error: ConsensusLogError) -> io::Error {
     io::Error::other(error)
@@ -55,22 +56,36 @@ pub struct LogStore {
     /// process already applied locally, avoiding payload clones and evicted
     /// cold-block reads.
     own: Option<(u64, EntryBytes)>,
+    /// Whether durable log calls (`save_vote`, `truncate_after`) block on disk
+    /// I/O and should run on `spawn_blocking` (false in single-threaded
+    /// deterministic simulations, ADR-041).
+    blocks: bool,
 }
 
 impl LogStore {
     /// The log store over `log`, returning full entries on every read path.
     #[must_use]
     pub fn new(log: Arc<dyn ConsensusLog>) -> Self {
-        Self { log, own: None }
+        Self {
+            log,
+            own: None,
+            blocks: true,
+        }
     }
 
     /// The log store for running member `node` in process epoch `epoch`.
     #[must_use]
-    pub(super) fn for_member(log: Arc<dyn ConsensusLog>, node: u64, epoch: u64) -> Self {
+    pub(super) fn for_member(
+        log: Arc<dyn ConsensusLog>,
+        node: u64,
+        epoch: u64,
+        blocks: bool,
+    ) -> Self {
         let stub = codec::normal(&[&epoch.to_be_bytes()]);
         Self {
             log,
             own: Some((node, stub)),
+            blocks,
         }
     }
 }
@@ -194,7 +209,10 @@ impl RaftLogStorage<Config> for LogStore {
         &mut self,
         vote: &VoteOf<Config>,
     ) -> impl Future<Output = Result<(), io::Error>> + Send {
-        ready(self.log.save_vote(&codec::vote_bytes(vote)).map_err(failed))
+        let log = Arc::clone(&self.log);
+        let bytes = codec::vote_bytes(vote);
+        let blocks = self.blocks;
+        async move { aside(blocks, move || log.save_vote(&bytes).map_err(failed)).await }
     }
 
     fn append<I>(
@@ -212,11 +230,10 @@ impl RaftLogStorage<Config> for LogStore {
         &mut self,
         last: Option<LogIdOf<Config>>,
     ) -> impl Future<Output = Result<(), io::Error>> + Send {
-        ready(
-            self.log
-                .truncate_after(last.map(|log_id| log_id.index))
-                .map_err(failed),
-        )
+        let log = Arc::clone(&self.log);
+        let after = last.map(|log_id| log_id.index);
+        let blocks = self.blocks;
+        async move { aside(blocks, move || log.truncate_after(after).map_err(failed)).await }
     }
 
     fn purge(

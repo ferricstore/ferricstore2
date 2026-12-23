@@ -162,7 +162,9 @@ fn pair(root: &Root) -> TestResult<(BTreeMap<u64, Started>, u64)> {
     while Instant::now() < until {
         let leader = members
             .iter()
-            .find(|(id, started)| started.member.leader() == Some(**id))
+            .find(|(id, started)| {
+                started.member.leader() == Some(**id) && started.proposer.is_leading()
+            })
             .map(|(id, _)| *id);
         if let Some(id) = leader {
             return Ok((members, id));

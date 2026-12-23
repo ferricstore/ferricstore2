@@ -20,9 +20,15 @@ const ENTRY_HEAD: usize = 1 + 24 + 4;
 const BASE_HEAD: usize = 8 + 8 + 1 + 17 + 1 + 1 + 4;
 /// Body bytes of a present log id (term, node, index).
 const LOG_ID_BODY: usize = 24;
-/// Payload threshold above which single-frame `AppendEntries` streams entry
-/// payloads via vectored TCP writes instead of copying them into `Link.write_buf`.
+/// Payload threshold above which single-frame `AppendEntries` may stream entry
+/// payloads via vectored TCP writes instead of copying into `Link.write_buf`.
 const VECTORED_THRESHOLD: usize = 4_096;
+/// Maximum entry count that always fits a single vectored write regardless of
+/// average entry size.
+const VECTORED_MAX_SMALL_ENTRIES: usize = 32;
+/// Minimum average encoded entry size (bytes) required before issuing multiple
+/// vectored writes for batches with more than [`VECTORED_MAX_SMALL_ENTRIES`].
+const VECTORED_MIN_AVG_BYTES: usize = 1_024;
 
 /// Encoded form of an `AppendEntries` request ready for peer transmission.
 pub(crate) enum AppendWire<'a> {
@@ -82,8 +88,75 @@ fn write_head(
     put_log_id(out, append.leader_commit.as_ref());
 }
 
+fn encode_vectored<'a>(
+    recipient: Recipient,
+    append: &'a AppendEntriesRequest<Config>,
+    (prev_extra, commit_extra, total_len): (usize, usize, usize),
+    count: u32,
+    out: &mut Vec<u8>,
+) -> io::Result<AppendWire<'a>> {
+    let header_cap = BASE_HEAD
+        .saturating_add(prev_extra)
+        .saturating_add(commit_extra)
+        .saturating_add(append.entries.len().saturating_mul(ENTRY_HEAD));
+    out.clear();
+    out.reserve(header_cap);
+    write_head(out, recipient, append, append.prev_log_id.as_ref());
+    out.extend_from_slice(&count.to_be_bytes());
+    let mut segments = Vec::with_capacity(append.entries.len());
+    let mut hdr_start = 0_usize;
+    for entry in &append.entries {
+        put_log_id(out, Some(&entry.log_id));
+        let bytes = match &entry.payload {
+            EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
+            EntryPayload::Normal(proposal) => proposal.entry().as_slice(),
+            EntryPayload::Membership(_) => return Err(invalid()),
+        };
+        let len = u32::try_from(bytes.len()).map_err(|_| invalid())?;
+        out.extend_from_slice(&len.to_be_bytes());
+        let hdr_end = out.len();
+        segments.push(((hdr_start, hdr_end), bytes));
+        hdr_start = hdr_end;
+    }
+    Ok(AppendWire::Vectored {
+        total_len,
+        segments,
+    })
+}
+
+fn encode_buffered(
+    recipient: Recipient,
+    append: &AppendEntriesRequest<Config>,
+    total_len: usize,
+    count: u32,
+    out: &mut Vec<u8>,
+) -> io::Result<AppendWire<'static>> {
+    out.clear();
+    out.reserve(total_len);
+    write_head(out, recipient, append, append.prev_log_id.as_ref());
+    out.extend_from_slice(&count.to_be_bytes());
+    for entry in &append.entries {
+        put_log_id(out, Some(&entry.log_id));
+        let bytes = match &entry.payload {
+            EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
+            EntryPayload::Normal(proposal) => proposal.entry().as_slice(),
+            EntryPayload::Membership(_) => return Err(invalid()),
+        };
+        put_bytes(out, bytes)?;
+    }
+    Ok(AppendWire::Buffered)
+}
+
+fn should_vectorize(total_entries_bytes: usize, entry_count: usize) -> bool {
+    total_entries_bytes >= VECTORED_THRESHOLD
+        && (entry_count <= VECTORED_MAX_SMALL_ENTRIES
+            || total_entries_bytes
+                .checked_div(entry_count)
+                .is_some_and(|avg| avg >= VECTORED_MIN_AVG_BYTES))
+}
+
 /// Encodes `append` for peer transmission:
-/// - heartbeats and small single frames (`< VECTORED_THRESHOLD`) write into `out`
+/// - heartbeats and small or high-fragmentation single frames write into `out`
 ///   (`AppendWire::Buffered`);
 /// - larger single frames write only headers into `out` and borrow entry bytes
 ///   directly for vectored TCP I/O (`AppendWire::Vectored`, zero payload copy);
@@ -155,49 +228,16 @@ pub(crate) fn encode_append_wire<'a>(
             .saturating_add(prev_extra)
             .saturating_add(commit_extra)
             .saturating_add(total_entries_bytes);
-        if total_entries_bytes >= VECTORED_THRESHOLD {
-            let header_cap = BASE_HEAD
-                .saturating_add(prev_extra)
-                .saturating_add(commit_extra)
-                .saturating_add(append.entries.len().saturating_mul(ENTRY_HEAD));
-            out.clear();
-            out.reserve(header_cap);
-            write_head(out, recipient, append, append.prev_log_id.as_ref());
-            out.extend_from_slice(&count.to_be_bytes());
-            let mut segments = Vec::with_capacity(append.entries.len());
-            let mut hdr_start = 0_usize;
-            for entry in &append.entries {
-                put_log_id(out, Some(&entry.log_id));
-                let bytes = match &entry.payload {
-                    EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
-                    EntryPayload::Normal(proposal) => proposal.entry().as_slice(),
-                    EntryPayload::Membership(_) => return Err(invalid()),
-                };
-                let len = u32::try_from(bytes.len()).map_err(|_| invalid())?;
-                out.extend_from_slice(&len.to_be_bytes());
-                let hdr_end = out.len();
-                segments.push(((hdr_start, hdr_end), bytes));
-                hdr_start = hdr_end;
-            }
-            return Ok(AppendWire::Vectored {
-                total_len,
-                segments,
-            });
+        if should_vectorize(total_entries_bytes, append.entries.len()) {
+            return encode_vectored(
+                recipient,
+                append,
+                (prev_extra, commit_extra, total_len),
+                count,
+                out,
+            );
         }
-        out.clear();
-        out.reserve(total_len);
-        write_head(out, recipient, append, append.prev_log_id.as_ref());
-        out.extend_from_slice(&count.to_be_bytes());
-        for entry in &append.entries {
-            put_log_id(out, Some(&entry.log_id));
-            let bytes = match &entry.payload {
-                EntryPayload::Blank => BLANK_PAYLOAD.as_slice(),
-                EntryPayload::Normal(proposal) => proposal.entry().as_slice(),
-                EntryPayload::Membership(_) => return Err(invalid()),
-            };
-            put_bytes(out, bytes)?;
-        }
-        return Ok(AppendWire::Buffered);
+        return encode_buffered(recipient, append, total_len, count, out);
     }
     encode_append_parts(recipient, append, limit, fixed).map(AppendWire::Parts)
 }
@@ -282,5 +322,21 @@ pub(crate) fn encode_append(
             Ok(vec![flat])
         }
         AppendWire::Parts(parts) => Ok(parts),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_vectorize;
+
+    #[test]
+    fn vectored_threshold_skips_many_small_entries_and_keeps_large_ones() {
+        assert!(!should_vectorize(2_048, 4));
+        assert!(should_vectorize(8_192, 8));
+        assert!(should_vectorize(4_096, 32));
+        // 64 tiny entries (128 bytes each = 8 KiB total): buffered avoids extra writev syscalls.
+        assert!(!should_vectorize(8_192, 64));
+        // 64 large entries (2 KiB each = 128 KiB total): vectored avoids payload copies.
+        assert!(should_vectorize(131_072, 64));
     }
 }

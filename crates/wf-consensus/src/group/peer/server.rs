@@ -4,9 +4,11 @@
 //! request is answered, and the connection stays in step.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::{Either, select};
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -25,7 +27,7 @@ use super::super::transport::{Tcp, Transport};
 use super::super::wire::{self, Held, Leader, Recipient, Request, Response};
 use super::super::{Config, snapshot::aside};
 use super::parted::InlineParted;
-use super::{MAX_FRAME_BYTES, frame};
+use super::{MAX_FRAME_BYTES, SNAPSHOT_TIMEOUT, frame};
 
 /// What a member serves with: the largest frame and its snapshot store.
 pub(in super::super) type Serving = (u32, Arc<dyn SnapshotStore>);
@@ -51,6 +53,35 @@ const NOT_TAKING: &str = "member catching up: not from this leader";
 /// it tries again, and the least time between two warnings of it.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const WARN_EVERY: Duration = Duration::from_secs(10);
+/// Idle timeout waiting for the next request frame on a peer connection.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout writing a response frame to a peer before closing the connection.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn timed<T>(limit: Duration, future: impl Future<Output = std::io::Result<T>>) -> Option<T> {
+    tokio::time::timeout(limit, future).await.ok()?.ok()
+}
+
+/// Accepts the next incoming peer stream while reaping any completed
+/// connection tasks so finished tasks do not accumulate between accepts.
+async fn accept_or_reap<T: Transport>(
+    listener: &mut T::Listener,
+    connections: &mut tokio::task::JoinSet<()>,
+) -> std::io::Result<T::Stream> {
+    loop {
+        if connections.is_empty() {
+            return T::accept(listener).await;
+        }
+        if let Either::Left((accepted, _)) = select(
+            Box::pin(T::accept(listener)),
+            Box::pin(connections.join_next()),
+        )
+        .await
+        {
+            return accepted;
+        }
+    }
+}
 
 /// Serves Raft requests from other members to `raft`, member `id` of the
 /// group `peers` lists and a member that votes, keeping the snapshots it
@@ -97,7 +128,7 @@ pub(in super::super) async fn serving<T: Transport, SM>(
         // is waited out: the server used to end there, with every peer's
         // connection, and the member then heard from no other until it
         // was restarted (ADR-039).
-        let stream = match T::accept(&mut listener).await {
+        let stream = match accept_or_reap::<T>(&mut listener, &mut connections).await {
             Ok(stream) => stream,
             Err(error) => {
                 if warned.is_none_or(|warned| warned.elapsed() >= WARN_EVERY) {
@@ -114,6 +145,18 @@ pub(in super::super) async fn serving<T: Transport, SM>(
     }
 }
 
+fn decode_body(body: &mut Vec<u8>) -> std::io::Result<(Recipient, Request)> {
+    if wire::is_nonempty_append(body) {
+        let mut owned = std::mem::take(body);
+        if owned.capacity() > owned.len().saturating_add(4_096) {
+            owned.shrink_to_fit();
+        }
+        wire::decode_request_owned(&Arc::new(owned))
+    } else {
+        wire::decode_request(body)
+    }
+}
+
 async fn connection<S, SM>(
     stream: S,
     raft: Raft<Config, SM>,
@@ -124,42 +167,42 @@ async fn connection<S, SM>(
     SM: RaftStateMachine<Config, SnapshotData = Stored>,
 {
     let mut stream = BufReader::with_capacity(frame::READ_BUFFER_BYTES, stream);
-    let mut body = Vec::new();
-    let mut reply = Vec::new();
+    let (mut body, mut reply) = (Vec::new(), Vec::new());
     let own = answering.own;
-    while frame::read_frame_into(&mut stream, limit, &mut body)
-        .await
-        .is_ok()
+    while timed(
+        READ_TIMEOUT,
+        frame::read_frame_into(&mut stream, limit, &mut body),
+    )
+    .await
+    .is_some()
     {
-        let decoded = if wire::is_nonempty_append(&body) {
-            let mut owned = std::mem::take(&mut body);
-            if owned.capacity() > owned.len().saturating_add(4_096) {
-                owned.shrink_to_fit();
-            }
-            wire::decode_request_owned(&Arc::new(owned))
-        } else {
-            wire::decode_request(&body)
-        };
-        let (response, follows) = match decoded {
-            Ok((recipient, Request::Snapshot(vote, _, length)))
-                if recipient == own && !answering.ballot.admits(&vote) =>
+        let (response, follows) = match decode_body(&mut body) {
+            Ok((recipient, Request::Snapshot(vote, meta, length)))
+                if recipient == own && answering.ballot.admits(&vote) =>
             {
-                if frame::skip(&mut stream, length, limit).await.is_err() {
-                    return;
-                }
-                (Response::Failed(NOT_TAKING.to_owned()), None)
-            }
-            Ok((recipient, Request::Snapshot(vote, meta, length))) if recipient == own => {
-                let Ok(stored) = receive(&mut stream, (&store, &meta, length), limit).await else {
+                let Some(stored) = timed(
+                    SNAPSHOT_TIMEOUT,
+                    receive(&mut stream, (&store, &meta, length), limit),
+                )
+                .await
+                else {
                     return;
                 };
                 (install(&raft, vote, meta, stored).await, None)
             }
             Ok((recipient, Request::Snapshot(_, _, length))) => {
-                if frame::skip(&mut stream, length, limit).await.is_err() {
+                if timed(SNAPSHOT_TIMEOUT, frame::skip(&mut stream, length, limit))
+                    .await
+                    .is_none()
+                {
                     return;
                 }
-                (Response::Failed(misdirected(recipient, own)), None)
+                let refusal = if recipient == own {
+                    NOT_TAKING.to_owned()
+                } else {
+                    misdirected(recipient, own)
+                };
+                (Response::Failed(refusal), None)
             }
             Ok((recipient, _)) if recipient != own => {
                 (Response::Failed(misdirected(recipient, own)), None)
@@ -167,20 +210,22 @@ async fn connection<S, SM>(
             Ok((_, request)) => handle(&raft, &answering, request).await,
             Err(error) => (Response::Failed(error.to_string()), None),
         };
-        if wire::encode_response_into(&response, &mut reply).is_err() {
-            return;
-        }
-        if frame::write_frame(&mut stream, &reply).await.is_err() {
-            return;
-        }
-        if let Some(follows) = follows {
-            // A snapshot not sent whole leaves the connection out of step.
-            if frame::send_source(&mut stream, follows, limit, store.blocks())
+        if wire::encode_response_into(&response, &mut reply).is_err()
+            || timed(WRITE_TIMEOUT, frame::write_frame(&mut stream, &reply))
                 .await
-                .is_err()
-            {
-                return;
-            }
+                .is_none()
+        {
+            return;
+        }
+        if let Some(follows) = follows
+            && timed(
+                SNAPSHOT_TIMEOUT,
+                frame::send_source(&mut stream, follows, limit, store.blocks()),
+            )
+            .await
+            .is_none()
+        {
+            return;
         }
     }
 }

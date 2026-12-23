@@ -202,9 +202,9 @@ impl QueueNode {
             Arc::new(log) as Arc<dyn ConsensusLog>,
             Arc::new(snapshots) as Arc<dyn SnapshotStore>,
         );
-        let (member, proposing) =
-            Member::start(runtime.handle(), member, stores, machine).map_err(NodeError::Member)?;
-        let _set = proposer.set(proposing);
+        let (member, _proposing) =
+            Member::start_with_proposer(runtime.handle(), member, stores, machine, &proposer)
+                .map_err(NodeError::Member)?;
         let _set = started.router.reader.set(member.reader());
         let (schedule_jobs, scheduling) = start_schedules(&started.router, config.schedule_poll)?;
         Ok(Self {

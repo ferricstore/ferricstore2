@@ -78,8 +78,8 @@ fn a_read_for_a_request_stops_at_its_byte_budget() -> TestResult {
     };
     assert_eq!(
         indexes(&budgeted),
-        (1..=16).collect::<Vec<_>>(),
-        "16 MiB of 1 MiB rounds"
+        (1..=4).collect::<Vec<_>>(),
+        "4 MiB of 1 MiB rounds"
     );
     assert_eq!(indexes(&alone), [40], "the last entry alone");
     assert_eq!(indexes(&small), [3, 4], "a range under the budget whole");
