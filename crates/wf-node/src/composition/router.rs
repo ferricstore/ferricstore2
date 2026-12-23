@@ -1,6 +1,6 @@
 //! Routes requests to shard threads and splits claims over them.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{Partition, ServiceError, shard_for_slot};
@@ -8,6 +8,7 @@ use wf_consensus::group::Reader;
 
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
+use crate::supervision::shard::state::tally::Counted;
 use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
@@ -19,6 +20,8 @@ pub(crate) use split::{first_round_shares, peek_shares};
 pub(crate) struct ShardLink {
     pub(crate) requests: ShardSender,
     pub(crate) summary: Arc<ShardSummary>,
+    /// What the shard did since the node opened (ADR-051).
+    pub(crate) counted: Arc<Counted>,
 }
 
 /// Set of shards whose wakeup (`Thread::unpark`) was deferred during a
@@ -77,6 +80,8 @@ pub(crate) struct Router {
     pub(crate) running: super::credit::running::Running,
     /// Backlog limits for client requests (ADR-017).
     pub(crate) admission: super::Admission,
+    /// Requests refused as busy: those that start Flows, then others.
+    pub(crate) busy: [AtomicU64; 2],
     /// Whether the shards serve client requests (ADR-018).
     pub(crate) role: Role,
     /// The format level the shards may write (ADR-047).

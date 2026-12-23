@@ -114,3 +114,38 @@ fn a_server_with_no_clients_stops_at_once() -> TestResult {
     assert!(TcpStream::connect(running.address).is_err());
     Ok(())
 }
+
+/// What a server tells of its connections (ADR-051): its listener holds the
+/// next one's slot while it waits, and that is no connection.
+#[test]
+fn a_server_tells_the_connections_it_holds_and_took() -> TestResult {
+    let (running, server) = started()?;
+    let gauge = server.gauge();
+    // A count is read beside the listener, so it may be a moment old.
+    let holds = |open: u64| -> TestResult {
+        let until = Instant::now() + Duration::from_secs(10);
+        while gauge.open() != open {
+            if Instant::now() > until {
+                return Err(format!("{} are open, not {open}", gauge.open()).into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    holds(0)?;
+    assert_eq!(gauge.accepted(), 0);
+    let limits = info(running.address.port());
+    assert_eq!(gauge.limit(), limits.connections.max);
+    let first = served(&running)?;
+    let second = served(&running)?;
+    holds(2)?;
+    drop(first);
+    holds(1)?;
+    assert_eq!(gauge.accepted(), 2);
+    drop(second);
+    let open = running
+        .runtime
+        .block_on(server.drain(Duration::from_secs(30)));
+    assert_eq!((open, gauge.open()), (0, 0));
+    Ok(())
+}

@@ -155,10 +155,36 @@ pub(super) fn settle_cold_wake(state: &mut ShardState) {
     state.release_stale_cold_files();
 }
 
+/// Publishes what a round counted, if this member decided it (ADR-051): what
+/// a follower applied, and what was not logged, is not counted.
+fn count(links: &Links, state: &mut ShardState, decided: bool) {
+    if decided {
+        links.counted.take(&mut state.tally);
+    } else {
+        state.tally.clear();
+    }
+}
+
+/// What a round leaves to do while its log is synced.
+fn tidy(state: &mut ShardState) {
+    // Cool finished/warmed Flows in overlap with log sync / Raft commit (ADR-016).
+    if state.needs_cool() {
+        state.cool();
+    }
+    // Step bounded AttrIndex rebuild for restored cold stubs.
+    if state.needs_attr_rebuild() {
+        state.step_attr_rebuild();
+    }
+    // One atomic load so busy hot-only shards never pin deleted cold files.
+    state.release_stale_cold_files();
+}
+
 /// The shard thread's loop; returns when the router drops its sender.
 pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links) {
     inbox.bind_current_thread();
     state.bind_cold_wake(Arc::clone(inbox));
+    // The log's changes, applied again as the node opened, were counted then.
+    state.tally.clear();
     let mut now = 0;
     let mut sequence = 0;
     let mut proposed_seq = 0_u64;
@@ -250,15 +276,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
             (&mut sequence, &mut proposed_seq, &mut failed),
             finishes,
         );
-        // Cool finished/warmed Flows in overlap with log sync / Raft commit (ADR-016).
-        if state.needs_cool() {
-            state.cool();
-        }
-        // Step bounded AttrIndex rebuild for restored cold stubs.
-        if state.needs_attr_rebuild() {
-            state.step_attr_rebuild();
-        }
-        // One atomic load so busy hot-only shards never pin deleted cold files.
-        state.release_stale_cold_files();
+        count(links, &mut state, serving && !failed);
+        tidy(&mut state);
     }
 }

@@ -124,6 +124,7 @@ impl ShardState {
         hashes: &[KeyHash],
         now: Option<u64>,
     ) {
+        self.tally.expired(keys.len());
         let computed;
         let hashes = if keys.len() == hashes.len() {
             hashes

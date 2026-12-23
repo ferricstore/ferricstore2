@@ -157,6 +157,7 @@ mod tests {
     use super::super::super::image::{self, Kept};
     use super::super::cold::image_parts;
     use super::super::events::History;
+    use super::super::tally::Tally;
 
     fn sample_cold_image() -> Result<Vec<u8>, String> {
         let limits =
@@ -186,7 +187,13 @@ mod tests {
         .map_err(|e| format!("{e:?}"))?;
         let partition = Partition::Auto(1);
         let mut history = History::default();
-        history.push_record(&record, 0, None, &partition, 100);
+        history.push_record(
+            &record,
+            0,
+            None,
+            &partition,
+            Tally::default().recording(100),
+        );
         let rec_bytes = image::encode_one(
             &partition,
             b"done-1",

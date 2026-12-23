@@ -213,7 +213,7 @@ impl ShardState {
         let mut event = HistoryEvent::of(&entry.record, priority, meta_ref, &key.0);
         event.kind = HistoryKind::Signaled;
         event.extras[3] = Some(args.signal.to_vec());
-        entry.history.push(&event, cap);
+        entry.history.push(&event, self.tally.recording(cap));
 
         if let Some(log) = log {
             log.push_signal_raw(

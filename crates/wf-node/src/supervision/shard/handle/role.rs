@@ -1,5 +1,6 @@
 //! Replicated group shard requests (ADR-018): follower replay, leadership
-//! promotion/demotion, policy queries, and snapshot export/install.
+//! promotion/demotion, policy queries, and snapshot export/install. The node's
+//! own look at how long Flows wait (ADR-051) is here, too: any member answers.
 
 use std::sync::Arc;
 
@@ -55,6 +56,7 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             done(Ok(()));
         }
         Request::Policies { done } => done(Ok(state.policies().cloned().collect())),
+        Request::OldestDue { done } => done(state.oldest_due(now)),
         Request::Export {
             blocks,
             gate,

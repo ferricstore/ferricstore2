@@ -12,6 +12,7 @@ use wf_domain::workflow::{FlowValue, WorkflowRecord};
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
+use super::super::tally::Tally;
 use super::History;
 
 struct RecSpec<'a> {
@@ -76,13 +77,14 @@ fn push_both(
     cap: u64,
 ) {
     let partition = Partition::Auto(7);
-    fast.push_record(record, priority, meta, &partition, cap);
+    let mut tally = Tally::default();
+    fast.push_record(record, priority, meta, &partition, tally.recording(cap));
     let defaults = FlowMeta {
         history_max_events: cap,
         ..FlowMeta::default()
     };
     let event = HistoryEvent::of(record, priority, meta.unwrap_or(&defaults), &partition);
-    reference.push(&event, cap);
+    reference.push(&event, tally.recording(cap));
 }
 
 fn check_parity(fast: &History, reference: &History, label: &str) -> Result<(), String> {

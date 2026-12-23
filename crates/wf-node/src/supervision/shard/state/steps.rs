@@ -188,7 +188,7 @@ impl ShardState {
         };
         if let Some(stored) = self.records.slot_mut(slot_id) {
             for event in events {
-                stored.history.push(event, cap);
+                stored.history.push(event, self.tally.recording(cap));
             }
         }
         catalog_insert_in(

@@ -383,8 +383,10 @@ fn takes_over(packed: bool, governed: bool) -> TestResult {
         }
     }
     std::thread::sleep(Duration::from_millis(100));
+    // The first lease begins after this, however late its answer is read.
+    let made = Instant::now();
     assert!(create(&node, &["job"])?.iter().all(Result::is_ok));
-    let (first, taken): (Claimed, Instant) = answers.recv_timeout(PATIENCE)?;
+    let (first, _): (Claimed, Instant) = answers.recv_timeout(PATIENCE)?;
     let (second, over) = answers.recv_timeout(PATIENCE).map_err(|_| case.clone())?;
     let fences: Vec<(Vec<u8>, u64)> = [first?, second?]
         .concat()
@@ -396,8 +398,8 @@ fn takes_over(packed: bool, governed: bool) -> TestResult {
         [(b"job".to_vec(), 1), (b"job".to_vec(), 2)],
         "{case}"
     );
-    let waited = over.duration_since(taken);
-    assert!(waited > Duration::from_millis(250), "{case}: {waited:?}");
+    let waited = over.duration_since(made);
+    assert!(waited > Duration::from_millis(298), "{case}: {waited:?}");
     drop(node);
     std::fs::remove_dir_all(directory)?;
     Ok(())

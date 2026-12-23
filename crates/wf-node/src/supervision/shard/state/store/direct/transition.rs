@@ -2,7 +2,10 @@
 //! `TRANSITION` and `RETRY` (each logging compact delta WAL records and
 //! emitting coalesced waiter arrivals when live).
 
+use std::sync::Arc;
+
 use wf_application::commands::flow::history::{self, HistoryEvent};
+use wf_application::commands::flow::policy::{Installed, PolicyFlags};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::history::RetryHistory;
@@ -19,7 +22,8 @@ use super::super::super::catalog::{catalog_insert_in, catalog_remove_in};
 use super::super::super::fifo;
 use super::super::super::index::{QueueCounters, queue_insert_in, queue_remove_in};
 use super::super::super::records::SlotId;
-use super::super::super::{Key, QueueKey, ShardState, flow_key, valid_id};
+use super::super::super::tally::Recording;
+use super::super::super::{Entry, Key, Map, QueueKey, ShardState, flow_key, valid_id};
 use super::lifecycle::{DirectAttempt, is_plain_meta, record_error_meta};
 use super::missing_error;
 
@@ -212,7 +216,7 @@ impl ShardState {
             entry.priority,
             entry.meta.as_deref(),
             &key.0,
-            history::default_cap(),
+            self.tally.recording(history::default_cap()),
         );
         let (type_id, part_id, priority) = (entry.type_id, entry.part_id, entry.priority);
         self.note_arrival(type_id, new_state_id, part_id, priority);
@@ -318,7 +322,9 @@ impl ShardState {
         let (type_id, part_id, priority) = (entry.type_id, entry.part_id, entry.priority);
         let new_updated = entry.record.updated_at().get();
         let sequence = entry.sequence;
-        push_retry_history(entry, self.retention_ms, &key.0, &run_state, run_at);
+        let recording = self.tally.recording(history::default_cap());
+        let audit = (self.retention_ms, &*run_state, run_at);
+        push_retry_history(entry, &key.0, audit, recording);
         self.note_arrival(type_id, new_state_id, part_id, priority);
         let mv = NonTerminalMove {
             slot_id,
@@ -342,15 +348,11 @@ impl ShardState {
     }
 }
 
-fn direct_eligible<S: std::hash::BuildHasher>(
-    entry: &super::super::super::Entry,
+fn direct_eligible(
+    entry: &Entry,
     (retention_ms, moves): (u64, bool),
-    policies: &std::collections::HashMap<
-        Vec<u8>,
-        std::sync::Arc<wf_application::commands::flow::policy::Installed>,
-        S,
-    >,
-    blocks: impl FnOnce(wf_application::commands::flow::policy::PolicyFlags) -> bool,
+    policies: &Map<Vec<u8>, Arc<Installed>>,
+    blocks: impl FnOnce(PolicyFlags) -> bool,
 ) -> bool {
     entry
         .meta
@@ -362,11 +364,10 @@ fn direct_eligible<S: std::hash::BuildHasher>(
 }
 
 fn push_retry_history(
-    entry: &mut super::super::super::Entry,
-    retention_ms: u64,
+    entry: &mut Entry,
     partition: &Partition,
-    run_state: &[u8],
-    run_at: TimestampMillis,
+    (retention_ms, run_state, run_at): (u64, &[u8], TimestampMillis),
+    recording: Recording<'_>,
 ) {
     let defaults = FlowMeta {
         retention_ttl_ms: retention_ms,
@@ -380,7 +381,7 @@ fn push_retry_history(
         next_run_at: Some(run_at),
         policy: RetryPolicy::default(),
     });
-    entry.history.push(&event, history::default_cap());
+    entry.history.push(&event, recording);
 }
 
 fn missing_retry_error(

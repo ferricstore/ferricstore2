@@ -14,6 +14,8 @@ A claim can say which partitions it would rather have (`prefer_partitions`, best
 
 A node on its own backs itself up while it runs (`--backup-dir`): its log every 5 s and everything once a day, so any moment of the last 7 days can be restored with `ferricstore2 restore --at <time>`, checked with `ferricstore2 backup verify`, and looked at on hold (`--hold true`) before any work is handed out ([Backup and restore](deploy/README.md#backup-and-restore), [ADR-049](docs/adr/049-backup-and-restore-of-a-node.md)).
 
+`GET /metrics` on the health port tells Prometheus what a node did and how it stands: the Flows that wait and how long the oldest has, what was decided, the log's sync times, each member's lag, connections and the backup, with no Flow's name in it ([Metrics](deploy/README.md#metrics), [ADR-051](docs/adr/051-metrics-in-prometheus-text.md)).
+
 ## Development
 
 Use [the development guide](docs/development.md) for setup and local/CI checks, [architecture enforcement](docs/architecture-enforcement.md) for dependency/module rules and [test infrastructure](docs/testing-infrastructure.md) for source integrity, deterministic helpers and the incomplete workflow-parity gate.

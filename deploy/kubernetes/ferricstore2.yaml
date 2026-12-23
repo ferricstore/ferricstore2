@@ -41,6 +41,8 @@ spec:
   template:
     metadata:
       labels: {app: ferricstore2}
+      # Read by the common Prometheus scrape settings for pods.
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "6380", prometheus.io/path: /metrics}
     spec:
       terminationGracePeriodSeconds: 30
       containers:

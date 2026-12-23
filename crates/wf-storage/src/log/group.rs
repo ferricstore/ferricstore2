@@ -30,6 +30,7 @@ mod reads;
 mod record;
 mod recovery;
 mod storage;
+mod timing;
 mod writer;
 
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub use open::{Recovered, Replayed};
 pub(super) use record::PREFIX_BYTES;
 use record::RawBatch;
 pub use storage::{DirectoryStorage, SegmentStorage, SegmentWriter};
+pub use timing::{LogGauge, LogReading, SYNC_BOUNDS_NS, SyncTimes};
 use writer::{Item, Shared};
 
 /// Whether `bytes`, a segment's, are whole blocks to their end (ADR-049).
@@ -312,6 +314,12 @@ impl GroupLog {
     #[must_use]
     pub fn sync_count(&self) -> u64 {
         self.shared.syncs()
+    }
+
+    /// What tells how the log stands (ADR-051).
+    #[must_use]
+    pub fn gauge(&self) -> LogGauge {
+        LogGauge(Arc::clone(&self.shared))
     }
 }
 

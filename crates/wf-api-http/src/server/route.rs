@@ -84,5 +84,7 @@ pub(super) async fn answer(
                 .unwrap_or_else(|| response::refused(commands::wire(&request), &Refusal::NotFound))
         }
     };
-    sent(reply, last)
+    let response = sent(reply, last);
+    shared.counts.answered(response.status());
+    response
 }

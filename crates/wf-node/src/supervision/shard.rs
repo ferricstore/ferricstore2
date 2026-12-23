@@ -45,8 +45,7 @@ use super::waiters::Waiters;
 use command::Logged;
 use role::Role;
 use sink::Sink;
-use state::Peeked;
-use state::credit::CreditPool;
+use state::{Peeked, credit::CreditPool, tally::Counted};
 
 pub(crate) use driver::{ShardSummary, TYPE_BUCKETS, TypeMask, run};
 pub(crate) use inbox::{ShardInbox, ShardSender};
@@ -206,6 +205,8 @@ pub(crate) enum Request {
         partitions: Option<Arc<[Partition]>>,
         done: Box<dyn FnOnce(Peeked) + Send>,
     },
+    /// How long its longest waiting Flow has been due, in ms (ADR-051).
+    OldestDue { done: Box<dyn FnOnce(u64) + Send> },
     /// Encode this shard's records for a snapshot and log its marker; the
     /// image, with the stubs made since the last capture, is handed over
     /// once the marker is durable. `snapshot` is the snapshot's id and the
@@ -375,6 +376,8 @@ pub(crate) struct Links {
     pub(crate) role: Role,
     /// Cache-line-aligned routing/claim/admission counters published by this shard.
     pub(crate) summary: Arc<ShardSummary>,
+    /// What the shard did since the node opened (ADR-051).
+    pub(crate) counted: Arc<Counted>,
     pub(crate) waiters: Waiters,
     /// Delivers the credits of Flows that left `running` (ADR-014 step 15).
     pub(crate) release: Releases,

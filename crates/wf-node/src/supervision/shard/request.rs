@@ -44,6 +44,7 @@ impl Request {
                 | Self::ForgetParts
                 | Self::Capture { .. }
                 | Self::VerifyCold { .. }
+                | Self::OldestDue { .. }
         )
     }
 
@@ -59,7 +60,8 @@ impl Request {
             | Self::GetEncoded { .. }
             | Self::HistoryEncoded { .. }
             | Self::QueryEncoded { .. }
-            | Self::VerifyCold { .. } => true,
+            | Self::VerifyCold { .. }
+            | Self::OldestDue { .. } => true,
             _ => false,
         }
     }
@@ -103,7 +105,8 @@ impl Request {
             }
             Self::Policies { done } => done(Err(error)),
             Self::Install { done, .. } | Self::Export { done, .. } => done(Err(error)),
-            Self::ForgetParts => {}
+            // Whoever asked goes on without this shard's answer.
+            Self::ForgetParts | Self::OldestDue { .. } => {}
             Self::VerifyCold { done } => done(Err(error)),
         }
     }

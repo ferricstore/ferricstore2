@@ -27,7 +27,9 @@ use openraft::{OptionalSend, impls};
 pub use join::serve_member;
 pub use level::{NEWEST, OLDEST, RELEASES, Reads};
 pub use log_store::LogStore;
-pub use member::{Changed, ELECTION_TIMEOUT, Levels, Member, MemberConfig, MemberError};
+pub use member::{
+    Changed, ELECTION_TIMEOUT, Levels, Member, MemberConfig, MemberError, Other, Status,
+};
 pub use peer::{Link, MAX_FRAME_BYTES, Peers, serve};
 pub use proposal::Proposal;
 pub use proposer::{Committed, Proposer};

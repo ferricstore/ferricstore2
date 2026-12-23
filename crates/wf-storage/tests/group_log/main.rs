@@ -23,6 +23,7 @@ mod entries_on_disk;
 mod entries_purge;
 mod faults;
 mod gated;
+mod gauge;
 mod in_place;
 mod packed;
 mod recovery;

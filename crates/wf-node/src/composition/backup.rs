@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,18 @@ impl Parts {
     }
 }
 
+/// How a node's backup stands (ADR-051).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackupStanding {
+    /// The newest moment it holds, in milliseconds since 1970; `None` before
+    /// the first.
+    pub copied: Option<u64>,
+    /// When its newest base was taken.
+    pub base: Option<u64>,
+    /// Whether the last try failed.
+    pub failing: bool,
+}
+
 /// The backup thread's state.
 struct Backup {
     config: BackupConfig,
@@ -78,7 +90,7 @@ struct Backup {
     stopping: Arc<AtomicBool>,
     session: Option<Session>,
     backoff: Backoff,
-    failing: bool,
+    standing: Arc<Mutex<BackupStanding>>,
 }
 
 /// The running backup; its owner ends it with [`Self::finish`].
@@ -86,6 +98,7 @@ pub(super) struct Running {
     stopping: Arc<AtomicBool>,
     stop: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    standing: Arc<Mutex<BackupStanding>>,
 }
 
 impl Running {
@@ -93,6 +106,7 @@ impl Running {
         let stopping = Arc::new(AtomicBool::new(false));
         let (stop, stopped) = mpsc::channel();
         let interval = config.sync;
+        let standing = Arc::<Mutex<BackupStanding>>::default();
         if same_disk(&parts.data, &config.directory) {
             tracing::warn!(
                 "the backup directory {} is on the data directory's own disk: copy it elsewhere, \
@@ -106,7 +120,7 @@ impl Running {
             stopping: Arc::clone(&stopping),
             session: None,
             backoff: Backoff::default(),
-            failing: false,
+            standing: Arc::clone(&standing),
         };
         let thread = supervision::spawn("wf-backup".into(), move || {
             backups::run(&stopped, interval, || backup.turn());
@@ -116,7 +130,13 @@ impl Running {
             stopping,
             stop: Some(stop),
             thread: Some(thread),
+            standing,
         })
+    }
+
+    /// How the backup stands.
+    pub(super) fn standing(&self) -> BackupStanding {
+        *self.standing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The node is stopping: a base being taken is given up.
@@ -139,6 +159,10 @@ fn refused(error: &NodeError) -> BackupError {
 }
 
 impl Backup {
+    fn standing(&self) -> MutexGuard<'_, BackupStanding> {
+        self.standing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn stopped(&self) -> bool {
         self.stopping.load(Ordering::Acquire)
     }
@@ -149,17 +173,24 @@ impl Backup {
         if !self.backoff.ready(now) && !self.stopped() {
             return;
         }
+        // What is durable by now is copied once the turn ends.
+        let at = wall_ms();
         match self.work() {
             Ok(()) => {
-                if std::mem::take(&mut self.failing) {
+                let last = self.session.as_ref().and_then(|now| now.last.as_ref());
+                let base = last.map(|base| base.taken);
+                let mut standing = self.standing();
+                if std::mem::take(&mut standing.failing) {
                     tracing::info!("the backup goes on");
                 }
+                (standing.copied, standing.base) = (Some(at), base);
+                drop(standing);
                 self.backoff.succeeded();
             }
             Err(BackupError::Stopped) => {}
             Err(error) => {
                 self.session = None;
-                self.failing = true;
+                self.standing().failing = true;
                 let wait = self.backoff.failed(Instant::now(), self.config.sync);
                 tracing::warn!("{error}; the backup is tried again in {wait:?}");
             }
@@ -286,10 +317,13 @@ impl Backup {
             })
             .collect();
         let Session {
-            directory, copier, ..
+            directory,
+            copier,
+            unbroken,
+            ..
         } = session;
         let mut buffer = Vec::new();
-        let mut between = || self.between(copier);
+        let mut between = || self.between(copier, *unbroken);
         let mut out = Vec::with_capacity(links.files().len());
         for file in links.files() {
             let same = known
@@ -311,17 +345,22 @@ impl Backup {
     }
 
     /// Between the pieces of a long copy the log goes on, and a stopping node
-    /// gives the base up.
-    fn between(&self, copier: &mut Copier) -> Result<(), BackupError> {
+    /// gives the base up. The last base holds what is copied meanwhile while
+    /// the log is `unbroken` from it.
+    fn between(&self, copier: &mut Copier, unbroken: bool) -> Result<(), BackupError> {
         if self.stopped() {
             return Err(BackupError::Stopped);
         }
         if copier.since() >= self.config.sync {
+            let at = wall_ms();
             copier.copy()?;
             if !copier.goes_on() {
                 return Err(BackupError::Io(
                     "the log after a base went before it was copied".to_owned(),
                 ));
+            }
+            if unbroken {
+                self.standing().copied = Some(at);
             }
         }
         Ok(())

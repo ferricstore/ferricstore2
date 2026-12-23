@@ -17,6 +17,7 @@ use wf_application::commands::flow::NodeService;
 
 use crate::{frame, response};
 
+use super::gauge::{Gauge, Taking};
 use super::watchers::Watchers;
 use super::{ServerInfo, Shared, Tls, accept};
 
@@ -131,6 +132,7 @@ pub struct Server {
     slots: Arc<Semaphore>,
     max: u32,
     watchers: Arc<Watchers>,
+    taking: Arc<Taking>,
 }
 
 impl Server {
@@ -160,6 +162,7 @@ impl Server {
         }
         let slots = Arc::clone(&shared.slots);
         let watchers = Arc::clone(&shared.watchers);
+        let taking = Arc::clone(&shared.taking);
         listeners.push(tokio::spawn(accept(listener, None, shared)));
         Self {
             stage,
@@ -167,6 +170,17 @@ impl Server {
             slots,
             max,
             watchers,
+            taking,
+        }
+    }
+
+    /// What tells how many connections it holds (ADR-051).
+    #[must_use]
+    pub fn gauge(&self) -> Gauge {
+        Gauge {
+            slots: Arc::clone(&self.slots),
+            max: self.max,
+            taking: Arc::clone(&self.taking),
         }
     }
 

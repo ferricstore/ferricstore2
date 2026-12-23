@@ -73,11 +73,28 @@ impl Router {
                 .get(index)
                 .is_some_and(|shard| shard.summary.backlog.load(Ordering::Relaxed) >= limit)
         });
-        if full {
-            Err(ServiceError::Busy)
-        } else {
-            Ok(())
+        self.busy_when(full, class)
+    }
+
+    /// Refuses as busy when `full`, and counts it (ADR-051).
+    fn busy_when(&self, full: bool, class: Class) -> Result<(), ServiceError> {
+        if !full {
+            return Ok(());
         }
+        let [new, other] = &self.busy;
+        let refused = match class {
+            Class::New => new,
+            Class::Other => other,
+        };
+        refused.fetch_add(1, Ordering::Relaxed);
+        Err(ServiceError::Busy)
+    }
+
+    /// Requests refused as busy: those that start Flows, then others.
+    pub(super) fn refused(&self) -> [u64; 2] {
+        self.busy
+            .each_ref()
+            .map(|refused| refused.load(Ordering::Relaxed))
     }
 
     /// Refuses a single-shard request when the shard's backlog plus `pending`
@@ -103,11 +120,7 @@ impl Router {
                 .saturating_add(pending)
                 >= limit
         });
-        if full {
-            Err(ServiceError::Busy)
-        } else {
-            Ok(())
-        }
+        self.busy_when(full, class)
     }
 }
 

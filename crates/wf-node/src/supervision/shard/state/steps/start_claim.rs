@@ -284,7 +284,7 @@ impl ShardState {
                 stored.priority,
                 None,
                 &key.0,
-                history::default_cap(),
+                self.tally.recording(history::default_cap()),
             );
             if let Some(log) = log {
                 log.push_start_and_claim_raw(

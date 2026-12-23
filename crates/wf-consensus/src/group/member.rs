@@ -6,11 +6,13 @@ mod fetch;
 mod levels;
 mod membership;
 mod snapshots;
+mod status;
 #[cfg(test)]
 mod tests;
 mod watch;
 
 pub use levels::Levels;
+pub use status::{Other, Status};
 
 use std::collections::BTreeMap;
 use std::fmt;

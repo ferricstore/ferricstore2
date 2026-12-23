@@ -10,6 +10,7 @@ use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
 use wf_domain::retry::RetryDecision;
 use wf_types::version::TimestampMillis;
 
+use super::super::super::tally::Tally;
 use super::super::History;
 use super::{RecSpec, check_parity, make_record, push_both};
 
@@ -192,8 +193,9 @@ fn meta_and_generic_push_spill_triggers_match_eager_reference() -> Result<(), St
         }),
         extras: [None, None, None, Some(b"sig".to_vec()), None, None, None],
     };
-    fast.push(&retry_event, 1_000);
-    reference.push(&retry_event, 1_000);
+    let mut tally = Tally::default();
+    fast.push(&retry_event, tally.recording(1_000));
+    reference.push(&retry_event, tally.recording(1_000));
     check_parity(&fast, &reference, "generic-push-after-inline")
 }
 
@@ -245,9 +247,17 @@ fn check_sdk_inline_case(
     })?;
     let shared: Arc<[u8]> = Arc::from(worker);
     if use_arc {
-        fast.push_record_with_worker_arc(&claim, 1, None, &partition, 1_000, Some(&shared));
+        let mut tally = Tally::default();
+        fast.push_record_with_worker_arc(
+            &claim,
+            1,
+            None,
+            &partition,
+            tally.recording(1_000),
+            Some(&shared),
+        );
         let event = HistoryEvent::of(&claim, 1, &defaults, &partition);
-        reference.push(&event, 1_000);
+        reference.push(&event, tally.recording(1_000));
     } else {
         push_both(&mut fast, &mut reference, &claim, 1, None, 1_000);
     }

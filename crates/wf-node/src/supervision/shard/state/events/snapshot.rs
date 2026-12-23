@@ -220,6 +220,7 @@ mod tests {
     use wf_types::version::{Fence, TimestampMillis};
 
     use super::super::super::super::image::{self, Kept};
+    use super::super::super::tally::Tally;
     use super::History;
 
     fn sample_record(
@@ -320,11 +321,11 @@ mod tests {
 
         let mut inline = History::default();
         assert_snapshot_parity(&inline, &created)?;
-        inline.push_record(&created, 1, None, &part, 100);
+        inline.push_record(&created, 1, None, &part, Tally::default().recording(100));
         assert_snapshot_parity(&inline, &created)?;
-        inline.push_record(&claimed, 1, None, &part, 100);
+        inline.push_record(&claimed, 1, None, &part, Tally::default().recording(100));
         assert_snapshot_parity(&inline, &claimed)?;
-        inline.push_record(&done, 1, None, &part, 100);
+        inline.push_record(&done, 1, None, &part, Tally::default().recording(100));
         assert_snapshot_parity(&inline, &done)?;
 
         // Spilled EncodedHistory with retry audit, custom kinds, refs, and extras.
@@ -366,7 +367,7 @@ mod tests {
                     Some(b"1000-1".to_vec()),
                 ],
             },
-            100,
+            Tally::default().recording(100),
         );
         assert_snapshot_parity(&spilled, &done)?;
         Ok(())

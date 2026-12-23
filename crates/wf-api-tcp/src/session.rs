@@ -15,6 +15,7 @@ mod connection;
 mod deadline;
 mod dispatch;
 mod exec;
+mod gauge;
 mod generic;
 mod mutate_many;
 mod negotiated;
@@ -31,7 +32,6 @@ mod auth_watch_tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +41,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::Cancellation;
 
+pub use gauge::Gauge;
 pub use stop::Server;
 pub use tls::Tls;
 
@@ -213,13 +214,13 @@ fn spawn_auth_watcher(
 }
 
 /// What every listener shares: the connection slots, the node's byte
-/// limits and the client numbers.
+/// limits and what they count.
 struct Shared {
     service: Arc<dyn NodeService>,
     info: Arc<ServerInfo>,
     slots: Arc<Semaphore>,
     node: Arc<budget::Node>,
-    clients: AtomicU64,
+    taking: Arc<gauge::Taking>,
     limiter: Arc<auth::Limiter>,
     stop: stop::Stop,
     auth_watch: Option<watch::Receiver<u64>>,
@@ -237,7 +238,7 @@ impl Shared {
                 usize::try_from(info.connections.max.max(1)).unwrap_or(1),
             )),
             node: budget::Node::new(&info.connections),
-            clients: AtomicU64::new(0),
+            taking: Arc::default(),
             // The node's one limiter (ADR-038): an attempt on another
             // port counts here.
             limiter: service.attempts().unwrap_or_default(),
@@ -250,14 +251,10 @@ impl Shared {
     }
 
     fn context(&self, peer: std::net::IpAddr, place: OwnedSemaphorePermit) -> dispatch::Context {
-        let client_id = self
-            .clients
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
         dispatch::Context {
             service: Arc::clone(&self.service),
             info: Arc::clone(&self.info),
-            client_id,
+            client_id: self.taking.number(),
             closed: Cancellation::new(),
             node: Arc::clone(&self.node),
             session: self.service.session(),
@@ -305,7 +302,10 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         let Some(Ok(slot)) = stop::until(slots.acquire_owned(), closing.as_mut()).await else {
             return;
         };
-        let Some(taken) = stop::until(listener.accept(), closing.as_mut()).await else {
+        shared.taking.waits();
+        let taken = stop::until(listener.accept(), closing.as_mut()).await;
+        shared.taking.waited();
+        let Some(taken) = taken else {
             return;
         };
         let (stream, peer) = match taken {

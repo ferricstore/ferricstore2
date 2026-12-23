@@ -18,6 +18,7 @@ use wf_domain::workflow::{
 use super::events::History;
 use super::fifo;
 use super::placed;
+use super::tally::Tally;
 use super::{Entry, Key, ShardState};
 
 fn terminal(state: &[u8]) -> bool {
@@ -28,6 +29,7 @@ fn record_history(
     entry: &mut Entry,
     partition: &wf_application::commands::queue::Partition,
     appended: &[HistoryEvent],
+    (tally, was_running): (&mut Tally, bool),
 ) {
     let cap = entry
         .meta
@@ -39,12 +41,14 @@ fn record_history(
             entry.priority,
             entry.meta.as_deref(),
             partition,
-            cap,
+            tally.recording_of(cap, was_running),
         );
         return;
     }
     for event in appended {
-        entry.history.push(event, cap);
+        entry
+            .history
+            .push(event, tally.recording_of(cap, was_running));
     }
 }
 
@@ -326,7 +330,7 @@ impl ShardState {
             boxed.sequence = self.sequence();
         }
         if before.is_none_or(|before| boxed.record.version() > before.version) {
-            record_history(&mut boxed, &key.0, appended);
+            record_history(&mut boxed, &key.0, appended, (&mut self.tally, was_running));
         }
         if let Some(meta) = boxed.meta.as_deref()
             && (!meta.value_refs.is_empty() || meta.payload_ref.is_some())

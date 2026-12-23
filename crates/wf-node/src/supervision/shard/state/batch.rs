@@ -15,6 +15,7 @@ use wf_domain::workflow::WorkflowRecord;
 
 use super::super::command::RoundLog;
 use super::store::DirectAttempt;
+use super::tally::Tally;
 use super::{Key, Map, ShardState, flow_key};
 
 /// A batch's items on this shard: request position, mutation, partition.
@@ -70,10 +71,10 @@ pub(super) fn units<T>(items: Vec<T>, unit: Unit, item: fn(&T) -> &Partition) ->
     }
 }
 
-/// How many child events and credit releases the round held, and the stored
-/// format level, when a unit began.
+/// How many child events and credit releases the round held, the stored
+/// format level and what was counted, when a unit began.
 #[derive(Clone, Copy)]
-struct Marks(usize, usize, u16);
+struct Marks(usize, usize, u16, Tally);
 
 impl ShardState {
     fn marks(&self) -> Marks {
@@ -81,15 +82,16 @@ impl ShardState {
             self.child_events.len(),
             self.credit_releases.len(),
             self.level.stored,
+            self.tally,
         )
     }
 
-    /// Drops the child events and credit releases queued since `marks`, and
-    /// restores the stored format level.
-    fn drop_since(&mut self, Marks(events, credits, stored): Marks) {
+    /// Takes back what was queued, counted and raised since `marks`.
+    fn drop_since(&mut self, Marks(events, credits, stored, tally): Marks) {
         self.child_events.truncate(events);
         self.credit_releases.truncate(credits);
         self.level.stored = stored;
+        self.tally = tally;
     }
 
     /// Decides a batch's items on this shard directly into `log` in its units.

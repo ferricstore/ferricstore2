@@ -19,7 +19,7 @@ use std::process::Child;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{TestResult, data_dir, serving, with_descriptors};
+use super::{TestResult, data_dir, serving, started, with_descriptors};
 
 /// Open files the node may hold: its own, about twenty, and a few
 /// connections.
@@ -145,7 +145,7 @@ fn takes_again(port: u16, taken: fn(u16, Duration) -> bool) -> TestResult {
 fn filled(tag: &str, port: fn(&Ports) -> u16, taken: fn(u16, Duration) -> bool) -> TestResult {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = data_dir(tag)?;
-    let (mut node, ports) = member(&dir)?;
+    let (mut node, ports) = started(|| member(&dir))?;
     let outcome = takes_again(port(&ports), taken);
     let _killed = node.kill();
     let _waited = node.wait();

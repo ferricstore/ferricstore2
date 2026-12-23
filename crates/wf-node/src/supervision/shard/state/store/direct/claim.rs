@@ -14,6 +14,7 @@ use super::super::super::catalog::{Catalog, catalog_insert_in, catalog_remove_in
 use super::super::super::cold::names::STATE_RUNNING;
 use super::super::super::index::{QueueCounters, queue_insert_in, queue_remove_in};
 use super::super::super::records::SlotId;
+use super::super::super::tally::Tally;
 use super::super::super::{Entry, Key, Map, QueueKey, ShardState, claim::Due, flow_key, valid_id};
 use super::missing_error;
 
@@ -52,6 +53,7 @@ struct ClaimIndexes<'a> {
     counters: QueueCounters<'a>,
     catalog: &'a mut Catalog,
     attr_index: &'a mut AttrIndex,
+    tally: &'a mut Tally,
 }
 
 fn claim_entry_in_place<R>(
@@ -99,7 +101,9 @@ fn claim_entry_in_place<R>(
         entry.priority,
         entry.meta.as_deref(),
         &key.0,
-        cap,
+        indexes
+            .tally
+            .recording_of(cap, old_state_id == STATE_RUNNING),
         worker_arc,
     );
     if let Some(deadline) = entry.record.lease().map(|lease| lease.deadline.get()) {
@@ -193,6 +197,7 @@ impl ShardState {
                 },
                 catalog: &mut self.catalog,
                 attr_index: &mut self.attr_index,
+                tally: &mut self.tally,
             },
             DirectClaim {
                 id: &key.1,
@@ -254,6 +259,7 @@ impl ShardState {
                 },
                 catalog: &mut self.catalog,
                 attr_index: &mut self.attr_index,
+                tally: &mut self.tally,
             },
             DirectClaim {
                 id: args.id,

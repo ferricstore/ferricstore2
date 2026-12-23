@@ -196,9 +196,8 @@ impl ShardState {
                 .map_err(|_| ServiceError::Unavailable)?;
             let mut event = HistoryEvent::of(&entry.record, entry.priority, meta, &key.0);
             event.kind = HistoryKind::ValuePut;
-            entry
-                .history
-                .push_clamped(&mut event, meta.history_max_events);
+            let recording = self.tally.recording(meta.history_max_events);
+            entry.history.push_clamped(&mut event, recording);
             (version, meta.retained.len() > prev_retained, event)
         };
         if new_updated != old_updated {

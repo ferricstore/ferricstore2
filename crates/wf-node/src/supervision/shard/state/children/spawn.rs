@@ -193,7 +193,7 @@ impl ShardState {
         let cap = meta.history_max_events;
         let mut event = HistoryEvent::of(&entry.record, priority, meta, &key.0);
         event.kind = HistoryKind::Event(EventKind::ChildrenSpawned);
-        entry.history.push(&event, cap);
+        entry.history.push(&event, self.tally.recording(cap));
         let new_updated = entry.record.updated_at().get();
         let new_state_id = self.names.id(state).unwrap_or(u32::MAX);
         let new_sequence = if entered {
@@ -256,7 +256,7 @@ impl ShardState {
                 stored.priority,
                 stored.meta.as_deref(),
                 &key.0,
-                cap,
+                self.tally.recording(cap),
             );
             Self::queue_slot(stored)
         });

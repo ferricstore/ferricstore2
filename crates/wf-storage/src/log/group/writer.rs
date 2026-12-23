@@ -22,6 +22,7 @@ mod shared;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 pub(super) use shared::{Item, Shared};
 
@@ -82,11 +83,13 @@ impl Writer {
         }
         let encoded = block::encode_planned(&self.pending, copied, self.length, &mut self.scratch)?;
         let added = u64::try_from(encoded.len()).map_err(|_| GroupLogError::TooLarge)?;
+        let started = Instant::now();
         encoded
             .write_to(self.current.as_mut())
             .map_err(|_| GroupLogError::Uncertain)?;
         shared.open()?; // Closed meanwhile: never acknowledged, so no sync.
         self.current.sync().map_err(|_| GroupLogError::Uncertain)?;
+        shared.timing.synced(started.elapsed(), added);
         shared.positions.record(
             &self.sequences,
             &self.scratch.placed,

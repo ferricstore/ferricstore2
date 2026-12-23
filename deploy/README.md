@@ -148,6 +148,76 @@ exits with status 75 (fail-stop), printing why the group did not take it
 (`a replicated round was lost (...); restart the node`); restart it
 (Kubernetes and the compose file do) and it rebuilds from the group.
 
+## Metrics
+
+`GET /metrics` on the health port is the node's metrics page, in the text
+format Prometheus reads. It is on when `FERRICSTORE_HEALTH_PORT` is set, asks
+for no sign-in, as the probes do not, and names no Flow, type, partition or
+user. Keep the health port on a private network all the same.
+
+```yaml
+scrape_configs:
+  - job_name: ferricstore2
+    static_configs:
+      - targets: ["fs1:6380", "fs2:6380", "fs3:6380"]
+```
+
+Every member of a group holds every Flow, so take the counts of Flows from the
+one that leads: `ferricstore_flows_waiting and on(instance)
+(ferricstore_group_leads == 1)`. The counters of
+`ferricstore_flow_events_total` count what a member decided itself, so add
+them up over the members. A counter starts from zero when its node does.
+
+What is worth waking someone for:
+
+```yaml
+groups:
+  - name: ferricstore2
+    rules:
+      - alert: FerricStoreNotReady
+        expr: up{job="ferricstore2"} == 0 or ferricstore_ready == 0
+        for: 1m
+      - alert: FerricStoreNoLeader
+        expr: sum(ferricstore_group_leads) == 0
+        for: 1m
+      - alert: FerricStoreMemberSilent
+        expr: ferricstore_group_member_silence_seconds > 10
+        for: 1m
+      - alert: FerricStoreMemberBehind
+        expr: ferricstore_group_member_lag_entries > 10000
+        for: 5m
+      - alert: FerricStoreLogFailed
+        expr: ferricstore_log_failed == 1
+      - alert: FerricStoreSlowDisk
+        expr: >-
+          histogram_quantile(0.99, sum by (instance, le)
+          (rate(ferricstore_log_sync_duration_seconds_bucket[5m]))) > 0.1
+        for: 5m
+      - alert: FerricStoreQueueWaits
+        expr: >-
+          max by (instance) (ferricstore_oldest_due_age_seconds) > 60
+          unless on(instance) (ferricstore_group_leads == 0)
+        for: 5m
+      - alert: FerricStoreBusy
+        expr: rate(ferricstore_busy_refusals_total[5m]) > 0
+        for: 5m
+      - alert: FerricStoreConnectionsFull
+        expr: ferricstore_connections / ferricstore_connections_limit > 0.9
+        for: 5m
+      - alert: FerricStoreBackupStopped
+        expr: >-
+          ferricstore_backup_failing == 1
+          or time() - ferricstore_backup_timestamp_seconds > 300
+        for: 5m
+```
+
+The page says what each number is in its `HELP` line, and
+[ADR-051](../docs/adr/051-metrics-in-prometheus-text.md) lists them. Sixty
+seconds of `ferricstore_oldest_due_age_seconds` is a guess: set what your
+queues allow. It is the age of the Flow that waits longest whatever its type,
+so a type no worker claims shows there. A page looks at every file of the data
+directory, so ask every ten seconds or slower.
+
 ## Upgrading a group
 
 Replace the binary one member at a time, and wait until `GET /health/ready`

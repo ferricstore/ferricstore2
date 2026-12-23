@@ -201,7 +201,7 @@ impl ShardState {
             entry.priority,
             entry.meta.as_deref(),
             &key.0,
-            history::default_cap(),
+            self.tally.recording(history::default_cap()),
         );
         let updated = entry.record.updated_at().get();
         let (sequence, type_id, part_id) = (entry.sequence, entry.type_id, entry.part_id);

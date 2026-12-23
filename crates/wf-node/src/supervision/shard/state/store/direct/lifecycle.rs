@@ -225,9 +225,13 @@ impl ShardState {
             .meta
             .as_deref()
             .map_or_else(history::default_cap, |meta| meta.history_max_events);
-        entry
-            .history
-            .push_record(&entry.record, priority, entry.meta.as_deref(), &key.0, cap);
+        entry.history.push_record(
+            &entry.record,
+            priority,
+            entry.meta.as_deref(),
+            &key.0,
+            self.tally.recording(cap),
+        );
         self.move_running_indexes(
             (type_id, part_id, priority),
             slot_id,
@@ -328,7 +332,7 @@ impl ShardState {
             priority,
             entry.meta.as_deref(),
             &key.0,
-            history::default_cap(),
+            self.tally.recording(history::default_cap()),
         );
         self.move_running_indexes(
             (type_id, part_id, priority),

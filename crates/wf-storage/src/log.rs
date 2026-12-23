@@ -15,7 +15,7 @@ mod write;
 pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, ReadFailed};
 pub(crate) use group::stream_whole_blocks;
 pub use group::{
-    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, Recovered, Replayed, SegmentStorage,
-    SegmentWriter,
+    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, LogGauge, LogReading, Recovered,
+    Replayed, SYNC_BOUNDS_NS, SegmentStorage, SegmentWriter, SyncTimes,
 };
 pub use store::RedbLogStore;

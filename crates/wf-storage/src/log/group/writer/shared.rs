@@ -8,6 +8,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use super::super::GroupLogError;
 use super::super::positions::Positions;
 use super::super::record::Batch;
+use super::super::timing::Timing;
 
 /// One queued request, handled in sequence order.
 pub(in super::super) enum Item {
@@ -63,6 +64,8 @@ pub(in super::super) struct Shared {
     /// Lock-free mirror of `durable.failed.is_some()` for healthy `enqueue`.
     failed: AtomicBool,
     pub(super) syncs: AtomicU64,
+    /// What the writer counts for the metrics (ADR-051).
+    pub(in super::super) timing: Timing,
     /// The segment appends go to.
     pub(super) segment: AtomicU64,
     /// Closed for good: the writer touches the segments no more.
@@ -102,6 +105,7 @@ impl Shared {
             durable_through: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             syncs: AtomicU64::new(0),
+            timing: Timing::default(),
             segment: AtomicU64::new(end.0),
             closed: AtomicBool::new(false),
             positions: Positions::default(),
@@ -219,6 +223,16 @@ impl Shared {
 
     pub(in super::super) fn syncs(&self) -> u64 {
         self.syncs.load(Ordering::Relaxed)
+    }
+
+    /// Whether a failure or the close refuses every write.
+    pub(in super::super) fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Record bytes that wait for the writer.
+    pub(in super::super) fn queued_bytes(&self) -> usize {
+        lock(&self.queue).bytes
     }
 
     pub(in super::super) fn segment(&self) -> u64 {

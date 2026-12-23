@@ -388,6 +388,7 @@ pub(super) fn handle(
         | Request::Policies { .. }
         | Request::Export { .. }
         | Request::Install { .. }
+        | Request::OldestDue { .. }
         | Request::ForgetParts) => {
             role_change(state, now, request);
             return None;

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 
 use super::super::image::{KINDS, event_kind_code};
+use super::tally::Recording;
 use direct::INITIAL_HISTORY_CAP;
 use inline::{FastEvent, INLINE_EVENTS, INLINE_STATE_BUF, encode_fast_event, materialize_inline};
 use packed::EncodedHistory;
@@ -201,18 +202,22 @@ impl History {
     }
 
     /// Appends an event, then drops the oldest beyond `cap`.
-    pub(crate) fn push(&mut self, event: &HistoryEvent, cap: u64) {
+    fn append(&mut self, event: &HistoryEvent, cap: u64) {
         self.with_encoded(|encoded| encoded.push(event, cap));
+    }
+
+    /// Records an event, dropping the oldest beyond what is kept.
+    pub(super) fn push(&mut self, event: &HistoryEvent, mut recording: Recording<'_>) {
+        recording.count(event.kind);
+        self.append(event, recording.cap);
     }
 
     /// Appends `event` after clamping `event.at` to the monotonic floor so the
     /// caller retains the exact stored timestamp for WAL logging without
     /// re-decoding from the stream.
-    pub(crate) fn push_clamped(&mut self, event: &mut HistoryEvent, cap: u64) {
-        self.with_encoded(|encoded| {
-            event.at = event.at.max(encoded.last_at());
-            encoded.push(event, cap);
-        });
+    pub(super) fn push_clamped(&mut self, event: &mut HistoryEvent, recording: Recording<'_>) {
+        event.at = event.at.max(self.last_at());
+        self.push(event, recording);
     }
 
     /// Timestamp of the newest stored event, or 0 when empty.
@@ -384,7 +389,7 @@ impl History {
     pub(crate) fn of(events: &[HistoryEvent], cap: u64) -> Self {
         let mut history = Self::default();
         for event in events {
-            history.push(event, cap);
+            history.append(event, cap);
         }
         history
     }

@@ -198,6 +198,7 @@ impl QueueNode {
                     why: error.to_string(),
                 }
             })?;
+        let gauge = log.gauge();
         let stores = (
             Arc::new(log) as Arc<dyn ConsensusLog>,
             Arc::new(snapshots) as Arc<dyn SnapshotStore>,
@@ -226,6 +227,7 @@ impl QueueNode {
                 lost,
                 machine: replicas,
             }),
+            measured: super::measures::Measured::new(directory, gauge),
         })
     }
 
@@ -250,11 +252,13 @@ impl QueueNode {
     }
 
     /// Whether the node is ready for clients (ADR-019): not stopped by a
-    /// lost round, and, in a group, with its Raft core running (ADR-046)
-    /// and knowing its leader (a follower then reroutes clients there).
+    /// lost round, its log taking writes, and, in a group, with its Raft
+    /// core running (ADR-046) and knowing its leader (a follower then
+    /// reroutes clients there).
     #[must_use]
     pub fn ready(&self) -> bool {
         !self.poisoned()
+            && !self.measured.log.failed()
             && self.failed().is_none()
             && (self.group.is_none() || self.leader().is_some())
     }

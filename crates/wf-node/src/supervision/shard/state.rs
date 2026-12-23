@@ -48,6 +48,7 @@ pub(crate) mod schedule;
 mod signal;
 mod steps;
 mod store;
+pub(crate) mod tally;
 mod timeout;
 mod upkeep;
 mod users;
@@ -195,6 +196,8 @@ pub(crate) struct ShardState {
     token_scratch: Vec<u8>,
     /// What idle upkeep remembers: when it last compacted and pruned.
     upkeep: upkeep::Upkeep,
+    /// What it did and has not published (ADR-051).
+    pub(super) tally: tally::Tally,
 }
 
 fn valid_id(id: &[u8]) -> Result<(), ServiceError> {
@@ -253,6 +256,7 @@ impl ShardState {
             claim_scratch: Vec::new(),
             token_scratch: Vec::new(),
             upkeep: upkeep::Upkeep::default(),
+            tally: tally::Tally::default(),
         }
     }
 

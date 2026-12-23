@@ -4,6 +4,7 @@ use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
 use wf_domain::retry::RetryDecision;
 use wf_types::version::TimestampMillis;
 
+use super::super::super::tally::Tally;
 use super::super::History;
 
 fn rich_event(index: u64, at: u64, with_retry: bool, all_extras: bool) -> HistoryEvent {
@@ -87,7 +88,7 @@ fn encoded_history_push_drop_first_last_n_and_monotonic_floor_match_reference() 
             1_000 + i * 100
         };
         let mut ev = rich_event(i, raw_at, i.is_multiple_of(3), !i.is_multiple_of(2));
-        history.push_clamped(&mut ev, cap);
+        history.push_clamped(&mut ev, Tally::default().recording(cap));
         floor = floor.max(raw_at);
         assert_eq!(ev.at, floor);
         expected.push(ev);

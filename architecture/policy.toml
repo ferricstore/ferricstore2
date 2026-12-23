@@ -50,7 +50,7 @@ external_normal = [
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports"]
 dev = ["wf-test-support"]
-modules = { log = true, state = true, transaction = true, snapshot = true, blob = true, cold = true, acl_file = true, backup = true }
+modules = { log = true, state = true, transaction = true, snapshot = true, blob = true, cold = true, acl_file = true, backup = true, usage = true }
 external_normal = [
   # ADR-015: group log block checksums.
   { name = "crc32fast", version = "=1.5.5", features = ["std"], default_features = false },
@@ -150,7 +150,7 @@ modules = { worker = true, handler = true, shutdown = true, client = false }
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports", "wf-application", "wf-storage", "wf-consensus", "wf-projection", "wf-wire", "wf-api-http", "wf-api-tcp", "wf-worker"]
 dev = ["wf-test-support"]
-modules = { configuration = true, composition = true, supervision = true, shutdown = true, recovery = true, settings = true, verbs = true }
+modules = { configuration = true, composition = true, metrics = true, supervision = true, shutdown = true, recovery = true, settings = true, verbs = true }
 # ADR-011: src/main.rs is the node binary.
 binaries = ["main"]
 external_normal = [

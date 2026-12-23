@@ -281,3 +281,30 @@ fn pipelined_bytes_are_not_held_while_a_request_is_in_progress() -> TestResult {
     assert_eq!(running.node.parked(), (1, 0), "the claim still waits");
     Ok(())
 }
+
+/// What a listener tells of its connections and answers (ADR-051): it holds
+/// the next connection's slot while it waits, and that is no connection.
+#[test]
+fn a_listener_tells_its_connections_and_its_answers() -> TestResult {
+    let mut running = Running::start(Settings::default())?;
+    let gauge = running.server.as_ref().ok_or("stopped")?.gauge();
+    // A count is read beside the listener, so it may be a moment old.
+    eventually(|| gauge.open() == 0)?;
+    assert_eq!(gauge.accepted(), 0);
+    assert_eq!(gauge.limit(), Settings::default().max_connections);
+    assert_eq!(gauge.answers(), []);
+    let (mut first, mut second) = (running.client()?, running.client()?);
+    for _ in 0..3 {
+        assert_eq!(first.post(PING)?.status, 200);
+    }
+    assert_eq!(second.request("GET", "/nope", &[], b"")?.status, 404);
+    eventually(|| gauge.open() == 2)?;
+    assert_eq!(gauge.accepted(), 2);
+    assert_eq!(gauge.answers(), [(200, 3), (404, 1)]);
+    drop(first);
+    eventually(|| gauge.open() == 1)?;
+    drop(second);
+    assert_eq!(running.drain(Duration::from_secs(30))?, 0);
+    assert_eq!((gauge.open(), gauge.accepted()), (0, 2));
+    Ok(())
+}

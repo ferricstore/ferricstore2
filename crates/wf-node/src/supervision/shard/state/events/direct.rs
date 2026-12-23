@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::history::HistoryEvent;
+use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowRecord;
 
 use super::super::super::image::event_kind_code;
+use super::super::tally::Recording;
 use super::inline::try_push_inline;
 use super::{EncodedHistory, History};
 
@@ -111,29 +112,31 @@ impl History {
     /// Records `record`'s latest version in `self`: stays inline with zero
     /// heap allocation for short fast-path lifecycles and spills seamlessly
     /// to packed varint bytes otherwise.
-    pub(crate) fn push_record(
+    pub(in super::super) fn push_record(
         &mut self,
         record: &WorkflowRecord,
         priority: u8,
         meta: Option<&FlowMeta>,
         partition: &Partition,
-        cap: u64,
+        recording: Recording<'_>,
     ) {
-        self.push_record_with_worker_arc(record, priority, meta, partition, cap, None);
+        self.push_record_with_worker_arc(record, priority, meta, partition, recording, None);
     }
 
     /// Like [`Self::push_record`], reusing a pre-shared `worker_arc` when
     /// recording a lease claim so arbitrary-length worker names take zero
     /// heap allocations.
-    pub(crate) fn push_record_with_worker_arc(
+    pub(in super::super) fn push_record_with_worker_arc(
         &mut self,
         record: &WorkflowRecord,
         priority: u8,
         meta: Option<&FlowMeta>,
         partition: &Partition,
-        cap: u64,
+        mut recording: Recording<'_>,
         worker_arc: Option<&Arc<[u8]>>,
     ) {
+        let cap = recording.cap;
+        recording.count(HistoryKind::Event(record.latest_event_witness().0));
         if try_push_inline(self, record, priority, meta, cap, worker_arc) {
             return;
         }
@@ -147,6 +150,6 @@ impl History {
         };
         let flow_meta = meta.unwrap_or(&defaults);
         let event = HistoryEvent::of(record, priority, flow_meta, partition);
-        self.push(&event, cap);
+        self.append(&event, cap);
     }
 }

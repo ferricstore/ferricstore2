@@ -25,12 +25,14 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use wf_api_http::server as web;
 use wf_api_tcp::session::{Server, ServerInfo, Tls};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::gateway::Members;
 use wf_node::composition::{QueueNode, Replica};
+use wf_node::metrics::Sources;
 use wf_node::settings::{self, Asked, Options};
 use wf_node::supervision::health;
 use wf_node::supervision::lifeline::{self, Stop};
@@ -90,6 +92,7 @@ async fn bind(host: &str, port: u16) -> Result<(tokio::net::TcpListener, u16), S
 type Certificates = (Option<Arc<Tls>>, Option<Arc<web::Tls>>);
 
 fn run(options: Options) -> Result<(), String> {
+    let started = SystemTime::now();
     // The certificates and keys load before the node opens, so a bad file
     // stops the start at once.
     let tls = options
@@ -113,11 +116,16 @@ fn run(options: Options) -> Result<(), String> {
         .enable_time()
         .build()
         .map_err(|error| error.to_string())?;
-    runtime.block_on(serve(options, node, (tls, http_tls)))
+    runtime.block_on(serve(options, (node, started), (tls, http_tls)))
 }
 
-/// Serves `node` on its listeners until it is stopped or a round is lost.
-async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Result<(), String> {
+/// Serves `node`, whose process started at `started`, on its listeners until
+/// it is stopped or a round is lost.
+async fn serve(
+    options: Options,
+    (node, started): (Arc<QueueNode>, SystemTime),
+    tls: Certificates,
+) -> Result<(), String> {
     let (listener, port) = bind(&options.bind_host, options.port).await?;
     // Not ready once the node stops, so a balancer sends it nothing new.
     let serving = Arc::new(AtomicBool::new(true));
@@ -125,9 +133,12 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
         let (probed, serving) = (Arc::clone(&node), Arc::clone(&serving));
         Arc::new(move || serving.load(Ordering::Acquire) && probed.ready())
     };
+    let sources = Arc::new(Sources::new(Arc::clone(&node), Arc::clone(&ready), started));
     if let Some(health_port) = options.health_port {
+        let told = Arc::clone(&sources);
+        let page: health::MakePage = Arc::new(move || told.page());
         let (health, _port) = bind(&options.bind_host, health_port).await?;
-        tokio::spawn(health::serve(health, Arc::clone(&ready)));
+        tokio::spawn(health::serve(health, Arc::clone(&ready), page));
     }
     let secured = match (&options.tls, tls.0) {
         (Some(settings), Some(tls)) => {
@@ -149,7 +160,9 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
             let (listener, port) = bind(&settings.host, settings.port).await?;
             let behind = http_node(&node, &info, Arc::clone(&ready), &options);
             let limits = options.http_limits(settings);
-            Some((web::Server::start(listener, tls.1, behind, limits)?, port))
+            let server = web::Server::start(listener, tls.1, behind, limits)?;
+            sources.serves_http(server.gauge());
+            Some((server, port))
         }
         None => None,
     };
@@ -164,6 +177,7 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
     tracing::info!("serving: {line}");
     let secured = secured.map(|(listener, tls, _port)| (listener, tls));
     let server = Server::start(listener, secured, service, info);
+    sources.serves(server.gauge());
     let forming = Arc::clone(&node);
     let forming_task = tokio::spawn(async move { forming.raise_new_group().await });
     let requests = Arc::new(lifeline::Requests::default());

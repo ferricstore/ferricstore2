@@ -11,6 +11,7 @@ use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
 use crate::supervision::shard::state::ShardState;
+use crate::supervision::shard::state::tally::Counted;
 use crate::supervision::shard::{self, Links, ShardInbox, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
 
@@ -74,6 +75,7 @@ impl Started {
                     [0; 3],
                     ([[0; 4]; 3], [0; 4]),
                 )),
+                counted: Arc::default(),
                 waiters: waiters.clone(),
                 release: credit::releaser(Arc::clone(&release_router)),
                 wake: super::schedule::waker(Arc::clone(&release_router)),
@@ -88,6 +90,7 @@ impl Started {
             waiters: waiters.clone(),
             running,
             admission: config.admission,
+            busy: Default::default(),
             role,
             level,
             poisoned,
@@ -127,11 +130,13 @@ fn start_shards(
             state.ready_by_priority(),
             state.type_bucket_masks(),
         ));
+        let counted = Arc::new(Counted::default());
         let shard_links = Links {
             index: u16::try_from(index).map_err(|_| NodeError::InvalidShards)?,
             sink: shared.sink.clone(),
             role: shared.role.clone(),
             summary: Arc::clone(&summary),
+            counted: Arc::clone(&counted),
             waiters: shared.waiters.clone(),
             release: Arc::clone(&shared.release),
             wake: Arc::clone(&shared.wake),
@@ -146,6 +151,7 @@ fn start_shards(
         links.push(ShardLink {
             requests: sender,
             summary,
+            counted,
         });
     }
     Ok((links, threads))

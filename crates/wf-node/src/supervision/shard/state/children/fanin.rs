@@ -10,6 +10,7 @@ use wf_types::version::TimestampMillis;
 
 use super::super::super::command::Logged;
 use super::super::catalog::catalog_remove_in;
+use super::super::tally::Tally;
 use super::super::{Entry, Key, ShardState};
 use super::{ChildEvent, terminal};
 
@@ -79,7 +80,7 @@ fn apply_non_resolving_events(
     entry: &mut Entry,
     parent: &Key,
     events: &[ChildEvent],
-    out: &mut Vec<HistoryEvent>,
+    (tally, out): (&mut Tally, &mut Vec<HistoryEvent>),
 ) {
     let Some(meta) = entry.meta.as_deref_mut() else {
         return;
@@ -105,9 +106,8 @@ fn apply_non_resolving_events(
         }
         let mut history_event = HistoryEvent::of(&entry.record, entry.priority, meta, &parent.0);
         history_event.kind = HistoryKind::Event(kind);
-        entry
-            .history
-            .push_clamped(&mut history_event, meta.history_max_events);
+        let recording = tally.recording(meta.history_max_events);
+        entry.history.push_clamped(&mut history_event, recording);
         out.push(history_event);
     }
 }
@@ -135,7 +135,8 @@ impl ShardState {
         }
         let mut applied = Vec::with_capacity(plan.matched);
         if let Some(entry) = self.records.hot_mut_key(parent) {
-            apply_non_resolving_events(entry, parent, events, &mut applied);
+            let told = (&mut self.tally, &mut applied);
+            apply_non_resolving_events(entry, parent, events, told);
         }
         if plan.final_updated != plan.old_updated {
             self.reinsert_updated_indexes(parent);

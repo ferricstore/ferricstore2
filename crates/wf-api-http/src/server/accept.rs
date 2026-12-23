@@ -113,7 +113,10 @@ pub(super) async fn run(
         let Some(Ok(slot)) = until(free, stopped.as_mut()).await else {
             break;
         };
-        let Some(accepted) = until(listener.accept(), stopped.as_mut()).await else {
+        shared.counts.waits();
+        let accepted = until(listener.accept(), stopped.as_mut()).await;
+        shared.counts.waited();
+        let Some(accepted) = accepted else {
             break;
         };
         let Ok((stream, peer)) = accepted else {
@@ -129,6 +132,7 @@ pub(super) async fn run(
         if stream.set_nodelay(true).is_err() {
             continue;
         }
+        shared.counts.took();
         let (peer, shared, watcher) = (peer.ip(), Arc::clone(&shared), graceful.watcher());
         if let Some(tls) = tls.clone() {
             tokio::spawn(async move {

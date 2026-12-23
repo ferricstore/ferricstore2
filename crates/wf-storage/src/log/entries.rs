@@ -29,7 +29,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::group::{
-    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, PREFIX_BYTES, SegmentStorage,
+    DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, LogGauge, PREFIX_BYTES,
+    SegmentStorage,
 };
 use kept::{Disk, State};
 pub use notifier::Durable;
@@ -175,6 +176,12 @@ impl EntryLog {
         // Not an entry: nothing reads it back.
         let _position = self.log.position(sequence);
         Ok(())
+    }
+
+    /// What tells how the log stands (ADR-051).
+    #[must_use]
+    pub fn gauge(&self) -> LogGauge {
+        self.log.gauge()
     }
 
     /// Bytes of entry bytes in memory.

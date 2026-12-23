@@ -22,6 +22,7 @@ mod fork;
 mod gather;
 mod governance;
 mod info;
+mod measures;
 mod mutate_packed;
 mod policy;
 mod queue;
@@ -53,6 +54,7 @@ pub use admission::Admission;
 pub use backup::BackupConfig;
 pub use config::QueueNodeConfig;
 pub use error::NodeError;
+pub use measures::{BackupStanding, Measures, ShardMeasures};
 use replay::Replay;
 pub use replica::Replica;
 use router::Router;
@@ -83,6 +85,8 @@ pub struct QueueNode {
     scheduling: Option<JoinHandle<()>>,
     /// A replicated node's group member and its runtime (ADR-018).
     group: Option<replica::Group>,
+    /// What its metrics are read from (ADR-051).
+    measured: measures::Measured,
 }
 
 /// Starts the schedule thread; dropping the returned sender stops it.
@@ -280,6 +284,7 @@ impl QueueNode {
             schedule_jobs: Some(schedule_jobs),
             scheduling: Some(scheduling),
             group: None,
+            measured: measures::Measured::new(directory, log.gauge()),
         })
     }
 

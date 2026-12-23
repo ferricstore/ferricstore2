@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 mod backup;
 mod connections;
 mod http;
+mod metrics;
 mod open_files;
 mod upgrade;
 
@@ -105,6 +106,17 @@ fn serving(mut node: Command, dir: &Path) -> TestResult<(Child, String)> {
         return Err(format!("the node did not start: {line:?}").into());
     }
     Ok((child, line))
+}
+
+/// What `start` started, tried again when it did not: a port chosen as free
+/// may be another test's by the time the node binds it.
+fn started<T>(mut start: impl FnMut() -> TestResult<T>) -> TestResult<T> {
+    for _ in 0..4 {
+        if let Ok(started) = start() {
+            return Ok(started);
+        }
+    }
+    start()
 }
 
 /// `program` under a shell that first lets it hold `descriptors` open

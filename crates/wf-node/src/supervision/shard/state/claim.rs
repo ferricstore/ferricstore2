@@ -12,6 +12,7 @@ pub(crate) use select::Ranking;
 use select::{claim_token, first_reclaim, modes, next_due, top_of, worker_text};
 
 use super::super::command;
+use super::cold::names::STATE_RUNNING;
 use super::credit::CreditPool;
 use super::records::SlotId;
 use super::store::ClaimSlotArgs;
@@ -59,6 +60,19 @@ pub(super) struct Candidate {
 pub(super) type Due = super::ordered::OrderedMap<(u64, u64), SlotId>;
 
 impl ShardState {
+    /// How long, in milliseconds, the Flow that waits longest has been due at
+    /// `now`: 0 with none (ADR-051). It looks once at each type, state and
+    /// priority with a Flow.
+    pub(crate) fn oldest_due(&self, now: u64) -> u64 {
+        self.queues
+            .iter()
+            .filter(|(queue, _)| queue.state_id != STATE_RUNNING)
+            .filter_map(|(_, due)| due.first_key_value())
+            .map(|(&(at, _), _)| now.saturating_sub(at))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Claims up to `limit` Flows in Elixir's order; returns them and the
     /// changes to log.
     pub(crate) fn claim(
