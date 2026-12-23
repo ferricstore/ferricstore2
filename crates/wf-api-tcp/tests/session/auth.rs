@@ -41,6 +41,7 @@ const STATUS_NOPERM: u16 = 3;
 
 mod attempts;
 mod keys;
+mod push;
 
 /// alice's rules: `+@flow -flow.policy.set`, a stand-in hash.
 const ALICE: [&str; 5] = [

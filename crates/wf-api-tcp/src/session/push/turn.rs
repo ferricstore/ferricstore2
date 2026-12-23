@@ -102,7 +102,7 @@ fn check_session(sub: &Subscription) -> Result<(), ServiceError> {
     Ok(())
 }
 
-fn terminate(sub: &Arc<Subscription>, error: &ServiceError) {
+pub(super) fn terminate(sub: &Arc<Subscription>, error: &ServiceError) {
     sub.cancelled.cancel();
     if let Some(registry) = sub.registry.upgrade() {
         let _removed = registry.remove(sub.id);

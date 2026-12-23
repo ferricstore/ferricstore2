@@ -96,6 +96,12 @@ round-trips.
     iteration re-verifies session validity and command permission (ADR-030).
   - Connection close, `QUIT`, `GOAWAY` shutdown, or `UNSUBSCRIBE` immediately
     cancels all subscription claims and clears all state.
+  - A later `AUTH` on the connection as another user ends its subscriptions
+    with `kind = 0x01` and `STATUS_AUTH` (`NOAUTH the connection signed in as
+    another user`): a client grants credits with `FLAG_NO_REPLY`, so nothing
+    else would tell it that no batch comes any more. One as the same user, or
+    one that fails, leaves them as they are; each iteration still checks the
+    session they were opened under.
 - **No WAL or shard format changes:**
   - Replication, replay, and snapshots see ordinary durable claim records.
 

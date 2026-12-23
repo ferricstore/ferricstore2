@@ -9,14 +9,14 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use wf_application::authorization::{Session, keys};
 use wf_application::commands::flow::NodeService;
-use wf_application::commands::queue::{Cancellation, ClaimFlows};
+use wf_application::commands::queue::{Cancellation, ClaimFlows, ServiceError};
 
 use crate::frame::Header;
 use crate::request::{self, ClaimShape, PushCredit, PushSubscribe, PushUnsubscribe};
 
 mod turn;
 
-use turn::{AUTH_GEN_UNCHECKED, STATE_IDLE, add_credits, pump};
+use turn::{AUTH_GEN_UNCHECKED, STATE_IDLE, add_credits, pump, terminate};
 
 use super::budget::ConnBudget;
 use super::connection::{ReplyTo, outbox};
@@ -39,15 +39,23 @@ impl Registry {
         Arc::new(Self::default())
     }
 
-    /// Cancels and removes every active subscription when the connection ends
-    /// or re-authenticates.
+    fn take(&self) -> Vec<(u64, Arc<Subscription>)> {
+        std::mem::take(&mut *self.subs.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Cancels and removes every active subscription when the connection ends.
     pub(super) fn cancel_all(&self) {
-        let removed: Vec<(u64, Arc<Subscription>)> = {
-            let mut subs = self.subs.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut *subs)
-        };
-        for (_, sub) in removed {
+        for (_, sub) in self.take() {
             sub.cancelled.cancel();
+        }
+    }
+
+    /// Ends every active subscription of a connection that goes on, and
+    /// tells the client why: it grants credits without asking for a reply,
+    /// so it would wait for batches that never come.
+    pub(super) fn end_all(&self, why: &ServiceError) {
+        for (_, sub) in self.take() {
+            terminate(&sub, why);
         }
     }
 

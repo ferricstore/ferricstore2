@@ -11,11 +11,11 @@ const HELLO: u16 = 0x0001;
 const PING: u16 = 0x0003;
 const STARTUP: u16 = 0x000C;
 pub(super) const PUSH_SUBSCRIBE: u16 = 0x025D;
-const PUSH_CREDIT: u16 = 0x025E;
+pub(super) const PUSH_CREDIT: u16 = 0x025E;
 const PUSH_UNSUBSCRIBE: u16 = 0x025F;
 const PUSH_BATCH: u16 = 0x0260;
 
-type ClaimedTuple = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
+pub(super) type ClaimedTuple = (Vec<u8>, Vec<u8>, Vec<u8>, i64);
 
 fn put_u32(value: usize, out: &mut Vec<u8>) -> TestResult {
     out.extend_from_slice(&u32::try_from(value)?.to_be_bytes());
@@ -65,7 +65,7 @@ pub(super) fn build_subscribe(
     Ok(body)
 }
 
-fn build_credit(sub_id: u64, grant: u32) -> Vec<u8> {
+pub(super) fn build_credit(sub_id: u64, grant: u32) -> Vec<u8> {
     let mut body = Vec::with_capacity(13);
     body.push(0xA2);
     body.extend_from_slice(&sub_id.to_be_bytes());
@@ -119,12 +119,12 @@ impl<'a> Cursor<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum DecodedPush {
+pub(super) enum DecodedPush {
     Jobs(u64, Vec<ClaimedTuple>),
     Terminated(u64, u16, String),
 }
 
-fn decode_push_batch(frame: &Frame) -> TestResult<DecodedPush> {
+pub(super) fn decode_push_batch(frame: &Frame) -> TestResult<DecodedPush> {
     assert_eq!(
         (frame.lane, frame.opcode, frame.request_id),
         (0, PUSH_BATCH, 0)
