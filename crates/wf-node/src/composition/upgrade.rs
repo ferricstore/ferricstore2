@@ -2,7 +2,7 @@
 //! to the newest level they all read, decided on shard 0. The node writes at
 //! the new level once the record that raises it is durable.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use wf_application::commands::queue::{FormatLevels, HeldBack, Reply, ServiceError};
@@ -17,20 +17,61 @@ use super::router::Router;
 const OWNER: usize = 0;
 
 /// How long the member that formed a group waits before it tries again to
-/// raise the group's level, and how often it tries.
+/// raise the group's level, and how long it keeps trying.
 const NEW_GROUP_PAUSE: Duration = Duration::from_millis(200);
-const NEW_GROUP_TRIES: u32 = 300;
+const NEW_GROUP_WAIT: Duration = Duration::from_secs(60);
+
+/// Outcome passed to a `FINALIZE` reply callback.
+type RaiseOutcome = Result<Result<u16, HeldBack>, ServiceError>;
+
+/// Refusal when `router` does not currently serve client writes, sampling
+/// `other_leader` lazily on reroute so a stepped-down leader never points back
+/// to itself.
+fn check_serving(router: &Router, other_leader: &impl Fn() -> Option<u64>) -> Option<RaiseOutcome> {
+    match router.serving() {
+        Ok(()) => None,
+        Err(ServiceError::Reroute) => Some(Ok(Err(HeldBack::NotLeader(other_leader())))),
+        Err(error) => Some(Err(error)),
+    }
+}
 
 /// Raises the level to `level` on shard 0; `reply` once it is active here.
-fn raise(router: &Arc<Router>, level: u16, reply: Reply<Result<u16, HeldBack>>) {
+fn raise(
+    router: &Arc<Router>,
+    level: u16,
+    other_leader: impl FnOnce() -> Option<u64> + Send + 'static,
+    reply: Reply<Result<u16, HeldBack>>,
+) {
     let active = router.level.clone();
-    let done = Box::new(move |outcome: Result<(), ServiceError>| {
-        reply(outcome.map(|()| {
+    let done = Box::new(move |outcome: Result<(), ServiceError>| match outcome {
+        Ok(()) => {
             active.raise(level);
-            Ok(level)
-        }));
+            reply(Ok(Ok(level)));
+        }
+        Err(ServiceError::Reroute) => reply(Ok(Err(HeldBack::NotLeader(other_leader())))),
+        Err(error) => reply(Err(error)),
     });
     router.send(OWNER, Request::Raise { level, done });
+}
+
+/// Completes [`QueueNode::raise_to_target`] once peer format levels return.
+fn raise_after_levels(
+    router: &Weak<Router>,
+    levels: Result<FormatLevels, ServiceError>,
+    other_leader: impl Fn() -> Option<u64> + Send + 'static,
+    reply: Reply<Result<u16, HeldBack>>,
+) {
+    let Some(router) = router.upgrade() else {
+        return reply(Err(ServiceError::Unavailable));
+    };
+    if let Some(refused) = check_serving(&router, &other_leader) {
+        return reply(refused);
+    }
+    match levels.map(|levels| levels.target()) {
+        Ok(Ok(level)) => raise(&router, level, other_leader, reply),
+        Ok(Err(held_back)) => reply(Ok(Err(held_back))),
+        Err(error) => reply(Err(error)),
+    }
 }
 
 impl QueueNode {
@@ -63,14 +104,19 @@ impl QueueNode {
     /// answers the level then active, or the members that hold it back.
     /// Refused on a member that does not lead, and without a group.
     pub(super) fn raise_to_target(&self, reply: Reply<Result<u16, HeldBack>>) {
-        let router = self.router.clone();
+        let member = self.group.as_ref().and_then(|group| group.member.as_ref());
+        let (Some(member), Some(router)) = (member, self.router.as_ref()) else {
+            return reply(Err(ServiceError::rejected(
+                "ERR this node is not in a group".to_owned(),
+            )));
+        };
+        let other_leader = member.other_leader();
+        if let Some(refused) = check_serving(router, &other_leader) {
+            return reply(refused);
+        }
+        let router = Arc::downgrade(router);
         self.group_levels(Box::new(move |levels| {
-            match (levels.map(|levels| levels.target()), router) {
-                (Ok(Ok(level)), Some(router)) => raise(&router, level, reply),
-                (Ok(Err(held_back)), _) => reply(Ok(Err(held_back))),
-                (Ok(Ok(_)), None) => reply(Err(ServiceError::Unavailable)),
-                (Err(error), _) => reply(Err(error)),
-            }
+            raise_after_levels(&router, levels, other_leader, reply);
         }));
     }
 
@@ -95,14 +141,26 @@ impl QueueNode {
             return;
         };
         while member.formed().is_none() {
+            if member.failed().is_some() || self.poisoned() {
+                return;
+            }
             tokio::time::sleep(NEW_GROUP_PAUSE).await;
         }
-        if member.formed() == Some(false) {
+        if member.formed() != Some(true) {
             return;
         }
-        for _ in 0..NEW_GROUP_TRIES {
+        let Some(deadline) = tokio::time::Instant::now().checked_add(NEW_GROUP_WAIT) else {
+            return;
+        };
+        while tokio::time::Instant::now() < deadline {
+            if member.failed().is_some() || self.poisoned() {
+                return;
+            }
             let raised = if member.leads() {
-                self.raised().await
+                tokio::time::timeout_at(deadline, self.raised())
+                    .await
+                    .ok()
+                    .flatten()
             } else {
                 None
             };
@@ -110,7 +168,11 @@ impl QueueNode {
                 tracing::info!("the new group writes format level {level}");
                 return;
             }
-            tokio::time::sleep(NEW_GROUP_PAUSE).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(NEW_GROUP_PAUSE.min(remaining)).await;
         }
         tracing::warn!(
             "the new group still writes the oldest format level; \

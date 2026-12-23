@@ -28,6 +28,10 @@ const VERSION: u8 = 18;
 /// refuses the snapshot at its start, not the Flow when it is read.
 const LEVELLED: u8 = 19;
 
+/// The `SnapshotFiles` file header (`WFSNAP01`, `id: u64`, `body_len: u64`).
+const FILE_MAGIC: &[u8; 8] = b"WFSNAP01";
+const FILE_HEADER_BYTES: usize = 24;
+
 /// A snapshot body's parts.
 pub(super) struct Body<'a> {
     /// The newest format level the node stored.
@@ -59,10 +63,32 @@ fn level(version: u8, rest: &[u8]) -> Option<(u16, &[u8])> {
                 );
                 return None;
             }
+            if level <= OLDEST {
+                tracing::error!(
+                    "the snapshot has invalid levelled format level {level} (must exceed {OLDEST})"
+                );
+                return None;
+            }
             Some((level, rest))
         }
         _ => None,
     }
+}
+
+/// Whether `prefix` begins a snapshot file whose body version and format
+/// level this release reads.
+#[must_use]
+pub(crate) fn readable_file_prefix(prefix: &[u8]) -> bool {
+    let Some((header, body)) = prefix.split_first_chunk::<FILE_HEADER_BYTES>() else {
+        return false;
+    };
+    if !header.starts_with(FILE_MAGIC) {
+        return false;
+    }
+    let Some((&version, rest)) = body.split_first() else {
+        return false;
+    };
+    level(version, rest).is_some()
 }
 
 pub(super) fn parse(body: &[u8]) -> Option<Body<'_>> {

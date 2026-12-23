@@ -51,6 +51,9 @@ pub enum HeldBack {
     Silent(Vec<u64>),
     /// These run an older release than another member.
     Older(Vec<u64>),
+    /// This member does not lead; another member leads when known, never
+    /// this one.
+    NotLeader(Option<u64>),
 }
 
 impl FormatLevels {

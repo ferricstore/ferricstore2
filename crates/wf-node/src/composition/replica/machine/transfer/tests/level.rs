@@ -124,4 +124,34 @@ mod cases {
         assert_eq!(active(&node)?, OLDEST);
         Ok(())
     }
+
+    fn write_header(store: &GroupSnapshots, id: u64, words: [u16; 3]) -> TestResult {
+        let mut sink = store.create(id)?;
+        for number in words {
+            std::io::Write::write_all(&mut sink, &number.to_be_bytes())?;
+        }
+        let _length = sink.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_levelled_snapshot_with_zero_or_oldest_level_is_refused() -> TestResult {
+        let root = TempDir::new("level-invalid")?;
+        let store = GroupSnapshots::open(&root.0.join("snaps"))?;
+        let node = member(&root, "invalid")?;
+        let router = node.router.as_ref().ok_or("no router")?;
+        for (id, bad) in [(1_u64, 0_u16), (2_u64, OLDEST)] {
+            write_header(&store, id, [0, bad, SHARDS])?;
+            let refused = install(router, store.open(id)?)
+                .err()
+                .ok_or("installed")?
+                .to_string();
+            assert!(
+                refused.contains(&format!("invalid levelled format level {bad}")),
+                "{refused}"
+            );
+            assert_eq!(active(&node)?, OLDEST);
+        }
+        Ok(())
+    }
 }

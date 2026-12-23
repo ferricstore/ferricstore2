@@ -3,7 +3,7 @@
 
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::ServiceError;
-use wf_consensus::group::{NEWEST, RELEASES};
+use wf_consensus::group::{NEWEST, OLDEST, RELEASES};
 use wf_domain::workflow::Outcome;
 
 use super::super::command::Logged;
@@ -76,8 +76,65 @@ impl ShardState {
             );
             return Err(ServiceError::Unavailable);
         }
+        if level < OLDEST {
+            tracing::error!("the group carries invalid format level {level} (oldest is {OLDEST})");
+            return Err(ServiceError::Unavailable);
+        }
         self.level.held = self.level.held.max(level);
         self.level.active.raise(level);
         Ok(Outcome::Changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use wf_application::commands::queue::ServiceError;
+    use wf_consensus::group::{NEWEST, OLDEST};
+    use wf_domain::workflow::Outcome;
+    use wf_storage::cold::{ColdQueue, ColdStore};
+
+    use super::{Active, ShardState};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn shard() -> TestResult<(std::path::PathBuf, ShardState)> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let directory = std::env::temp_dir().join(format!(
+            "wf-shard-level-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let store = ColdStore::open(&directory).map_err(|error| format!("{error:?}"))?;
+        let queue = Arc::new(ColdQueue::spawn(&store).map_err(|error| format!("{error:?}"))?);
+        let mut state = ShardState::new(60_000, (store, queue, (16 * 1024, Duration::ZERO)));
+        state.share_level(Active::grouped());
+        Ok((directory, state))
+    }
+
+    #[test]
+    fn take_level_rejects_below_oldest_and_above_newest() -> TestResult {
+        let (directory, mut state) = shard()?;
+        assert_eq!(state.take_level(0), Err(ServiceError::Unavailable));
+        assert_eq!(state.level(), OLDEST);
+        assert_eq!(state.take_level(OLDEST), Ok(Outcome::Changed));
+        assert_eq!(state.level(), OLDEST);
+        assert_eq!(state.take_level(NEWEST), Ok(Outcome::Changed));
+        assert_eq!(state.level(), NEWEST);
+        assert_eq!(
+            state.take_level(NEWEST.saturating_add(1)),
+            Err(ServiceError::Unavailable)
+        );
+        assert_eq!(state.level(), NEWEST);
+        drop(state);
+        let _removed = std::fs::remove_dir_all(directory);
+        Ok(())
     }
 }

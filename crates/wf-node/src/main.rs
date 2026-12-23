@@ -165,7 +165,7 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
     let secured = secured.map(|(listener, tls, _port)| (listener, tls));
     let server = Server::start(listener, secured, service, info);
     let forming = Arc::clone(&node);
-    tokio::spawn(async move { forming.raise_new_group().await });
+    let forming_task = tokio::spawn(async move { forming.raise_new_group().await });
     let requests = Arc::new(lifeline::Requests::default());
     if options.stop_with_stdin {
         lifeline::watch_stdin(&requests);
@@ -180,7 +180,9 @@ async fn serve(options: Options, node: Arc<QueueNode>, tls: Certificates) -> Res
         }
         node.failed().map(Stop::Failed)
     };
-    match lifeline::stopped(itself, requests).await {
+    let stopped = lifeline::stopped(itself, requests).await;
+    forming_task.abort();
+    match stopped {
         Stop::Lost(reason) => Err(format!("{LOST} ({reason}); restart the node")),
         Stop::Failed(reason) => Err(format!("{FAILED} ({reason}); restart the node")),
         Stop::InputClosed => Ok(()),

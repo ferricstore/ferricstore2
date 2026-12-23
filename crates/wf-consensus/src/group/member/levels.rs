@@ -2,6 +2,7 @@
 //! (ADR-047).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::super::level::{NEWEST, Reads};
 use super::super::peer;
@@ -11,6 +12,66 @@ use super::Member;
 
 /// Called once with what each member of the group reads, by member.
 pub type Levels = Box<dyn FnOnce(BTreeMap<u64, Reads>) + Send>;
+
+/// Coalesces concurrent [`Member::levels`] probes into a single in-flight
+/// broadcast so a burst of `CLUSTER.UPGRADE` requests dials each peer once.
+pub(super) type Flight = Arc<Mutex<Option<Vec<Levels>>>>;
+
+/// Clears the in-flight slot if the probe task exits early before finishing,
+/// so later probes are never stuck waiting on a dead flight.
+struct FlightGuard {
+    flight: Flight,
+    delivered: bool,
+}
+
+impl FlightGuard {
+    fn new(flight: Flight) -> Self {
+        Self {
+            flight,
+            delivered: false,
+        }
+    }
+
+    fn finish(mut self, answers: BTreeMap<u64, Reads>) {
+        let mut waiters = {
+            let mut slot = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.take().unwrap_or_default()
+        };
+        self.delivered = true;
+        let last = waiters.pop();
+        for done in waiters {
+            done(answers.clone());
+        }
+        if let Some(done) = last {
+            done(answers);
+        }
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if self.delivered {
+            return;
+        }
+        let waiters = {
+            let mut slot = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.take()
+        };
+        drop(waiters);
+    }
+}
+
+/// Joins an in-flight probe if one is running, returning `false`; otherwise
+/// starts a new flight with `done` as its first waiter and returns `true`.
+fn try_start(flight: &Flight, done: Levels) -> bool {
+    let mut slot = flight.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(waiters) = slot.as_mut() {
+        waiters.push(done);
+        return false;
+    }
+    *slot = Some(vec![done]);
+    true
+}
 
 /// What the member `recipient` names, at `address`, reads, and its id;
 /// member `own` is this one, which needs no asking.
@@ -30,8 +91,13 @@ async fn reads<T: Transport>(
 impl<T: Transport> Member<T> {
     /// Asks every other member of the group, all at once, for the newest
     /// format level it reads; `done` with this member's and theirs once each
-    /// answered or did not in time.
+    /// answered or did not in time. Concurrent callers share one in-flight
+    /// probe.
     pub fn levels(&self, done: Levels) {
+        if !try_start(&self.levels_flight, done) {
+            return;
+        }
+        let guard = FlightGuard::new(Arc::clone(&self.levels_flight));
         let (own, transport) = (self.id, self.transport.clone());
         let (peers, _, _) = &self.group;
         let peers = peers.clone();
@@ -44,8 +110,11 @@ impl<T: Transport> Member<T> {
                 };
                 reads(&transport, own, (address, recipient))
             });
-            let answers = futures_util::future::join_all(asked).await;
-            done(answers.into_iter().collect());
+            let answers: BTreeMap<u64, Reads> = futures_util::future::join_all(asked)
+                .await
+                .into_iter()
+                .collect();
+            guard.finish(answers);
         });
     }
 }

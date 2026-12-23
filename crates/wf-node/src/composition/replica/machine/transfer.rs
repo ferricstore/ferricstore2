@@ -280,6 +280,11 @@ fn read_start(source: &mut dyn Read) -> Result<(u16, u16), ConsensusLogError> {
             "the snapshot has format level {level} and this release reads up to {NEWEST}: run a newer release"
         )));
     }
+    if level <= OLDEST {
+        return Err(machine_error(&format!(
+            "the snapshot has invalid levelled format level {level} (must exceed {OLDEST})"
+        )));
+    }
     Ok((level, read_u16(source)?))
 }
 

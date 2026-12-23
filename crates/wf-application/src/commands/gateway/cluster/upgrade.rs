@@ -42,6 +42,18 @@ fn status(names: &Names, leader: Option<u64>, levels: &FormatLevels) -> Term {
     ])
 }
 
+/// The refusal when this member does not lead: names the leader when known,
+/// or asks the client to reroute when none is.
+fn not_leader(names: &Names, leader: Option<u64>) -> ServiceError {
+    match leader.and_then(|id| name(names, id)) {
+        Some(leader) => rejected(format!(
+            "ERR the group's leader raises the format level; send CLUSTER.UPGRADE FINALIZE \
+             to {leader}"
+        )),
+        None => ServiceError::Reroute,
+    }
+}
+
 /// The refusal while the members of `held` keep the level where it is.
 fn held_back(names: &Names, held: &HeldBack) -> ServiceError {
     let (members, why) = match held {
@@ -50,6 +62,7 @@ fn held_back(names: &Names, held: &HeldBack) -> ServiceError {
             members,
             "every member must run the new release; an older one runs on",
         ),
+        HeldBack::NotLeader(leader) => return not_leader(names, *leader),
     };
     let members: Vec<String> = members
         .iter()
@@ -86,14 +99,11 @@ pub(super) fn run(caller: &Caller<'_>, args: &[Term], done: Done) {
         }));
     }
     caller.service.finalize_upgrade(Box::new(move |raised| {
-        done(match (raised, leader.and_then(|id| name(&names, id))) {
-            (Ok(Ok(level)), _) => Ok(Term::Int(level.into())),
-            (Ok(Err(held)), _) => Err(held_back(&names, &held)),
-            (Err(ServiceError::Reroute), Some(leader)) => Err(rejected(format!(
-                "ERR the group's leader raises the format level; send CLUSTER.UPGRADE FINALIZE \
-                 to {leader}"
-            ))),
-            (Err(error), _) => Err(error),
+        done(match raised {
+            Ok(Ok(level)) => Ok(Term::Int(level.into())),
+            Ok(Err(held)) => Err(held_back(&names, &held)),
+            Err(ServiceError::Reroute) => Err(not_leader(&names, leader)),
+            Err(error) => Err(error),
         });
     }));
 }

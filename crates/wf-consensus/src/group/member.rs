@@ -157,6 +157,8 @@ pub struct Member<T = Tcp> {
     stepping: Arc<AtomicBool>,
     /// Whether this member formed its group, once it knows.
     formed: Arc<OnceLock<bool>>,
+    /// Coalesces concurrent [`Member::levels`] probes (ADR-047).
+    levels_flight: levels::Flight,
 }
 
 /// A process's epoch: the wall clock in nanoseconds when it starts, so a
@@ -282,6 +284,7 @@ impl<T: Transport> Member<T> {
                 stores: closing,
                 stepping,
                 formed,
+                levels_flight: Arc::default(),
             },
             proposer,
         ))
@@ -291,6 +294,19 @@ impl<T: Transport> Member<T> {
     #[must_use]
     pub fn leader(&self) -> Option<u64> {
         self.raft.metrics().borrow_watched().current_leader
+    }
+
+    /// Reads the leading member from this member's metrics, returning `None`
+    /// when no leader is known or when this member itself is still recorded
+    /// (for example right after stepping down).
+    pub fn other_leader(&self) -> Box<dyn Fn() -> Option<u64> + Send + Sync> {
+        let (own, metrics) = (self.id, self.raft.metrics());
+        Box::new(move || {
+            metrics
+                .borrow_watched()
+                .current_leader
+                .filter(|&leader| leader != own)
+        })
     }
 
     /// The Raft term this member knows: it changes whenever leadership does.

@@ -85,9 +85,14 @@ pub(crate) async fn status<T: Transport>(
     }
 }
 
+/// The largest frame a level probe accepts: a `Response::Level` or refusal
+/// is a few dozen bytes, so it never needs the snapshot frame limit.
+const LEVEL_FRAME_BYTES: u32 = 64 * 1024;
+
 /// The format levels `recipient`, at `address`, reads (ADR-047). A member
-/// that refuses the question runs a release that does not know it; one that
-/// cannot be reached, or answers something else, is unknown.
+/// that refuses the question as malformed runs a release that does not know
+/// it; one that cannot be reached, refuses for another reason (such as a
+/// wrong group or member), or answers something else, is unknown.
 pub(crate) async fn level<T: Transport>(
     transport: &T,
     address: &str,
@@ -97,12 +102,12 @@ pub(crate) async fn level<T: Transport>(
         transport.clone(),
         address.to_owned(),
         recipient,
-        MAX_FRAME_BYTES,
+        LEVEL_FRAME_BYTES,
     );
     match ask(&mut link, &Request::Level, CONNECT_TIMEOUT).await {
-        Ok(Response::Level(newest)) => Reads::Upto(newest),
-        Ok(Response::Failed(_)) => Reads::Upto(OLDEST),
-        Ok(_) | Err(_) => Reads::Unknown,
+        Ok(Response::Level(newest)) if newest >= OLDEST => Reads::Upto(newest),
+        Ok(Response::Failed(why)) if why == "malformed peer message" => Reads::Upto(OLDEST),
+        _ => Reads::Unknown,
     }
 }
 

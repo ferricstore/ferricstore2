@@ -1,10 +1,17 @@
 //! `CLUSTER.UPGRADE` (ADR-047): members by the slot table's names, the
 //! permission it needs, and what it refuses.
 
-use crate::commands::flow::{Term, term};
-use crate::commands::queue::{FormatLevels, HeldBack, Route, ServiceError};
+use std::sync::mpsc;
 
-use super::{Recorder, Scene, refusal, words};
+use crate::authorization::{AccessService, Refusal, Session};
+use crate::commands::flow::{FlowCommand, FlowService, Term, term};
+use crate::commands::queue::{
+    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
+    ItemOutcome, QueueService, Reply, Route, ServiceError,
+};
+
+use super::super::{Caller, text};
+use super::{Pair, Recorder, Scene, now, refusal, words};
 
 /// A scene in a group led by member `leader`, whose second member reads up
 /// to `second`.
@@ -156,4 +163,95 @@ fn it_refuses_what_it_does_not_name_and_a_node_without_a_group() {
         );
     }
     assert_eq!(scene.node.seen().raised, 0);
+}
+
+/// Simulates a leader (member 1) that steps down while `FINALIZE` is in
+/// flight: `route()` still named member 1 before `finalize_upgrade` ran, while
+/// `finalize_upgrade` reports `HeldBack::NotLeader(after)` sampled at failure.
+struct StepDown {
+    after: Option<u64>,
+}
+
+impl QueueService for StepDown {
+    fn create(&self, _request: CreateFlows, reply: Reply<Vec<ItemOutcome>>) {
+        reply(Ok(Vec::new()));
+    }
+
+    fn claim(&self, _request: ClaimFlows, reply: Reply<Vec<ClaimedFlow>>) {
+        reply(Ok(Vec::new()));
+    }
+
+    fn complete(&self, _completions: Vec<CompleteFlow>, reply: Reply<Vec<ItemOutcome>>) {
+        reply(Ok(Vec::new()));
+    }
+
+    fn route(&self) -> Option<Route> {
+        Some(Route {
+            leader: Some(1),
+            term: 1,
+        })
+    }
+
+    fn finalize_upgrade(&self, reply: Reply<Result<u16, HeldBack>>) {
+        reply(Ok(Err(HeldBack::NotLeader(self.after))));
+    }
+}
+
+impl FlowService for StepDown {
+    fn execute(&self, _command: FlowCommand, reply: Reply<Term>) {
+        reply(Ok(Term::text("OK")));
+    }
+}
+
+impl AccessService for StepDown {
+    fn check(&self, _session: &Session, _command: &str) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn acl(&self, _caller: &[u8], _args: Vec<Vec<u8>>, reply: Reply<Term>) {
+        reply(Ok(Term::text("acl")));
+    }
+}
+
+fn run_stepdown(after: Option<u64>) -> Result<Term, ServiceError> {
+    let service = StepDown { after };
+    let session = Session::default();
+    let closed = Cancellation::new();
+    let caller = Caller {
+        service: &service,
+        session: &session,
+        members: &Pair,
+        health: true,
+        client_clock: false,
+        closed: &closed,
+        now_ms: now,
+    };
+    let (tx, rx) = mpsc::channel();
+    text(
+        &caller,
+        b"CLUSTER.UPGRADE",
+        &words(&["FINALIZE"]),
+        Box::new(move |outcome| {
+            let _sent = tx.send(outcome);
+        }),
+    );
+    rx.try_recv().unwrap_or(Err(ServiceError::Unavailable))
+}
+
+/// Stepping down during `FINALIZE` must never redirect the operator back to
+/// the node that just stepped down, even though `route()` named it before the
+/// call started.
+#[test]
+fn stepdown_during_finalize_never_redirects_to_self() {
+    assert_eq!(
+        run_stepdown(None),
+        Err(ServiceError::Reroute),
+        "unknown leader after stepdown returns Reroute, never self"
+    );
+    assert_eq!(
+        refusal(run_stepdown(Some(2))),
+        "ERR the group's leader raises the format level; send CLUSTER.UPGRADE FINALIZE to \
+         ferricstore2-2",
+        "known new leader after stepdown names the new leader"
+    );
 }

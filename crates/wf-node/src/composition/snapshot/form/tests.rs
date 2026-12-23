@@ -3,7 +3,7 @@
 
 use wf_consensus::group::{NEWEST, OLDEST, RELEASES};
 
-use super::{Captured, LEVELLED, VERSION, encode_header, parse};
+use super::{Captured, FILE_MAGIC, LEVELLED, VERSION, encode_header, parse, readable_file_prefix};
 
 /// The body of a snapshot whose shards stored forms of `levels`.
 fn body(levels: &[u16]) -> Option<Vec<u8>> {
@@ -54,4 +54,62 @@ fn a_body_of_a_level_or_version_this_release_does_not_read_is_refused() {
         *version = LEVELLED.saturating_add(1);
     }
     assert!(parse(&unknown).is_none());
+}
+
+#[test]
+fn a_levelled_body_at_zero_or_oldest_is_refused() {
+    for invalid in [0_u16, OLDEST] {
+        let mut bytes = body(&[RELEASES; 2]).unwrap_or_default();
+        assert_eq!(bytes.first(), Some(&LEVELLED));
+        if let Some(slot) = bytes.get_mut(1..3) {
+            slot.copy_from_slice(&invalid.to_be_bytes());
+        }
+        assert!(parse(&bytes).is_none(), "level {invalid} must be refused");
+    }
+}
+
+/// Builds a `SnapshotFiles` prefix (`magic + id + body_len + body`).
+fn file_prefix(magic: [u8; 8], body: &[u8]) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(24 + body.len());
+    prefix.extend_from_slice(&magic);
+    prefix.extend_from_slice(&1_u64.to_be_bytes());
+    let len = u64::try_from(body.len()).unwrap_or(0);
+    prefix.extend_from_slice(&len.to_be_bytes());
+    prefix.extend_from_slice(body);
+    prefix
+}
+
+#[test]
+fn readable_file_prefix_checks_magic_version_and_level() {
+    let v18 = file_prefix(*FILE_MAGIC, &[VERSION]);
+    assert!(readable_file_prefix(&v18));
+
+    let [high, low] = NEWEST.to_be_bytes();
+    let v19_newest = file_prefix(*FILE_MAGIC, &[LEVELLED, high, low]);
+    assert!(readable_file_prefix(&v19_newest));
+
+    let [high, low] = NEWEST.saturating_add(1).to_be_bytes();
+    let v19_future = file_prefix(*FILE_MAGIC, &[LEVELLED, high, low]);
+    assert!(!readable_file_prefix(&v19_future));
+
+    let [high, low] = OLDEST.to_be_bytes();
+    let v19_oldest = file_prefix(*FILE_MAGIC, &[LEVELLED, high, low]);
+    assert!(!readable_file_prefix(&v19_oldest));
+
+    let v19_zero = file_prefix(*FILE_MAGIC, &[LEVELLED, 0, 0]);
+    assert!(!readable_file_prefix(&v19_zero));
+
+    let bad_magic = file_prefix(*b"WFSNAP99", &[VERSION]);
+    assert!(!readable_file_prefix(&bad_magic));
+
+    assert!(!readable_file_prefix(b"WFSNAP01"));
+    assert!(!readable_file_prefix(&file_prefix(*FILE_MAGIC, &[])));
+    assert!(!readable_file_prefix(&file_prefix(
+        *FILE_MAGIC,
+        &[LEVELLED, 0]
+    )));
+    assert!(!readable_file_prefix(&file_prefix(
+        *FILE_MAGIC,
+        &[LEVELLED.saturating_add(1)]
+    )));
 }
