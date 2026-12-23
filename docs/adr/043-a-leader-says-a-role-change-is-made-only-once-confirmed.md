@@ -58,7 +58,8 @@ Source observations, from `crates/wf-consensus/src` at `7817bc84`:
 4. **A change that edits the membership is unchanged**: Raft commits it,
    which a cut-off leader cannot do; the client gives up on its answer
    (ADR-041, step 4) and the change commits once the network heals, or is
-   discarded.
+   discarded. (Amended by ADR-053: a leader that hears from too few voters
+   refuses the change instead of appending it.)
 
 ### Why this is enough
 

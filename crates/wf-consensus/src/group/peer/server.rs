@@ -35,13 +35,27 @@ mod arrival;
 pub(in super::super) type Serving = (u32, Arc<dyn SnapshotStore>);
 
 /// The member a server answers for: whether it may vote now, its own
-/// address, and whether it joins its group as a voter (ADR-020).
+/// address, whether it joins its group as a voter (ADR-020), and how it
+/// reaches the others, which it asks before a role change (ADR-053).
 #[derive(Clone)]
-pub(in super::super) struct Answering {
+pub(in super::super) struct Answering<T> {
     pub(in super::super) ballot: Arc<Ballot>,
     pub(in super::super) own: Recipient,
     pub(in super::super) voter: bool,
     pub(in super::super) read_index: ReadIndexCoalescer,
+    pub(in super::super) peers: Arc<BTreeMap<u64, String>>,
+    pub(in super::super) transport: T,
+}
+
+impl<T> Answering<T> {
+    /// How this member reaches the others.
+    fn reach(&self) -> roles::Reach<'_, T> {
+        roles::Reach {
+            own: self.own,
+            peers: &self.peers,
+            transport: &self.transport,
+        }
+    }
 }
 
 /// The answer to a vote request while this member may not vote.
@@ -95,6 +109,8 @@ pub async fn serve<SM>(
         own,
         voter: true,
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),
+        peers: Arc::new(peers),
+        transport: Tcp,
     };
     serving::<Tcp, SM>(listener, raft, answering, (MAX_FRAME_BYTES, store)).await;
 }
@@ -106,7 +122,7 @@ pub async fn serve<SM>(
 pub(in super::super) async fn serving<T: Transport, SM>(
     mut listener: T::Listener,
     raft: Raft<Config, SM>,
-    answering: Answering,
+    answering: Answering<T>,
     serving: Serving,
 ) where
     SM: RaftStateMachine<Config, SnapshotData = Stored>,
@@ -137,10 +153,10 @@ pub(in super::super) async fn serving<T: Transport, SM>(
     }
 }
 
-async fn connection<S, SM>(
+async fn connection<S, T: Transport, SM>(
     stream: S,
     raft: Raft<Config, SM>,
-    answering: Answering,
+    answering: Answering<T>,
     (limit, store): Serving,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -256,9 +272,9 @@ where
 
 /// The answer to `request`, and the snapshot whose bytes follow it (a
 /// fetched one).
-pub(super) async fn handle<SM>(
+pub(super) async fn handle<T: Transport, SM>(
     raft: &Raft<Config, SM>,
-    answering: &Answering,
+    answering: &Answering<T>,
     request: Request,
 ) -> (Response, Option<Box<dyn SnapshotSource>>)
 where
@@ -315,7 +331,7 @@ where
             return own_newest(raft, (after, upto), held).await;
         }
         // Asked of the leader by a member that does not lead (ADR-020).
-        Request::Change(member, role) => roles::change(raft, member, role)
+        Request::Change(member, role) => roles::change(raft, &answering.reach(), (member, role))
             .await
             .map_or_else(Response::Failed, |()| Response::Changed),
         // The leader confirms with a quorum that it still leads; a member

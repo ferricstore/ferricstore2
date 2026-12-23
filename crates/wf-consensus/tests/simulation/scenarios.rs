@@ -7,6 +7,7 @@ mod founded;
 mod long_runs;
 mod lost_data;
 mod reads_and_roles;
+mod voters;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

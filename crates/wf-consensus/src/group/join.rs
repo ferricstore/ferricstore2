@@ -140,6 +140,8 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
                 own,
                 voter,
                 read_index,
+                peers: Arc::new(peers.clone()),
+                transport: transport.clone(),
             },
             (limit, store),
         ),

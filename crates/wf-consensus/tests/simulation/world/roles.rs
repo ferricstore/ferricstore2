@@ -49,6 +49,17 @@ impl World {
         Some(running.start)
     }
 
+    /// Whether member `id` runs and, as it knows its group, `voter` votes.
+    pub(crate) fn votes(&self, id: u64, voter: u64) -> bool {
+        self.slots
+            .get(&id)
+            .and_then(|slot| slot.running.as_ref())
+            .is_some_and(|running| {
+                let sets = running.member.voters();
+                sets.iter().any(|voters| voters.contains(&voter))
+            })
+    }
+
     /// Each running member's role, as it knows it.
     pub(crate) fn roles(&self) -> Vec<(u64, Role)> {
         self.slots

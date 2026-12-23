@@ -31,8 +31,7 @@ mod status;
 /// Frames of at most this many bytes, so a test snapshot spans several.
 const LIMIT: u32 = 64 * 1024;
 
-/// A leader asks for a snapshot newer than its own and no later than what
-/// it applied: one at either bound's wrong side, or none, is declined.
+/// A leader's request for a snapshot between two bounds takes no other.
 #[test]
 fn a_snapshot_answers_a_request_only_between_its_bounds() {
     assert!(wanted(Some(5), 4, 9));
@@ -168,8 +167,7 @@ async fn started(
     Ok((raft, store))
 }
 
-/// A one-member group that leads, served over loopback by a server whose
-/// ballot is `ballot`.
+/// A one-member group that leads, served over loopback with `ballot`.
 async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?.to_string();
@@ -186,6 +184,8 @@ async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
         own,
         voter: true,
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),
+        peers: Arc::new(peers),
+        transport: Tcp,
     };
     let serving = serving::<Tcp, _>(
         listener,

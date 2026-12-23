@@ -34,7 +34,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub(super) use ask::{change, level, newest, read_index, status};
+pub(super) use ask::{change, level, newest, read_index, status, votes};
 pub use link::Link;
 pub(super) use parted::Mirror;
 pub use server::serve;

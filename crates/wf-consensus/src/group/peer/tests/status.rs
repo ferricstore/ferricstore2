@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use super::super::super::ballot::Ballot;
 use super::super::super::reads::ReadIndexCoalescer;
+use super::super::super::transport::Tcp;
 use super::super::super::wire::{Request, Response};
 use super::{Answering, Root, TestResult, handle, served, started};
 
@@ -28,6 +29,8 @@ fn a_member_that_just_started_says_what_its_log_holds() -> TestResult {
             own,
             voter: true,
             read_index: ReadIndexCoalescer::for_raft(raft.clone()),
+            peers: Arc::default(),
+            transport: Tcp,
         };
         let (answer, _) = handle(&raft, &answering, Request::Status).await;
         let Response::Status(held) = answer else {

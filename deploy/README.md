@@ -168,7 +168,9 @@ acknowledgements. The setting is the role a member joins with; once it is
 in the group, change a role from any member with the SDK's
 `cluster_promote("ferricstore2-<id>")` and `cluster_demote(...)`
 (`CLUSTER.PROMOTE`, `CLUSTER.DEMOTE`), and read one with `cluster_role()`.
-A group keeps at least one voter. A Kubernetes StatefulSet gives every pod
+A group keeps at least one voter, and a change is refused while too few of
+the voters it leaves could vote: with one of three voters down, another
+cannot be demoted, but the one that is down can. A Kubernetes StatefulSet gives every pod
 the same settings, so set a pod's role from its ordinal in its start
 command, or demote members once the group runs.
 

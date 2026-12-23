@@ -326,7 +326,7 @@ fn reads_see_every_acknowledged_write_through_role_changes_and_hand_overs() -> T
 }
 
 /// The leader of a fresh group, once a write committed in its term.
-async fn leading_after_a_write(world: &RefCell<World>) -> TestResult<u64> {
+pub(super) async fn leading_after_a_write(world: &RefCell<World>) -> TestResult<u64> {
     if write(world, 1).await? != Outcome::Acknowledged {
         return Err("the group took no write".into());
     }
@@ -370,9 +370,10 @@ fn a_client_gives_up_on_a_read_whose_round_cannot_commit() -> TestResult {
     Ok(())
 }
 
-/// A client gives up on a role change too: one asked of a leader cut off
-/// waits for a commit the leader cannot make until the network heals. A
-/// long run found it (seed 1771, ADR-041 step 4); staged here.
+/// A client gives up on a role change too: one a leader appended before it
+/// was cut off waits for a commit the leader cannot make until the network
+/// heals. A long run found it (seed 1771, ADR-041 step 4); staged here. (A
+/// leader cut off earlier refuses the change: ADR-053.)
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
@@ -383,8 +384,16 @@ fn a_client_gives_up_on_a_role_change_a_leader_cut_off_cannot_commit() -> TestRe
         let world = group(1, Appends::Kept).await?;
         let leader = leading_after_a_write(&world).await?;
         let other = follower(&*world.try_borrow()?)?;
-        world.try_borrow_mut()?.isolate(leader);
-        let answer = timeout(GIVE_UP, change(&world, leader, (other, Role::Replica))).await;
+        let cut = async {
+            while world.try_borrow()?.votes(leader, other) {
+                pass(&world, Duration::from_millis(1)).await?;
+            }
+            world.try_borrow_mut()?.isolate(leader);
+            TestResult::Ok(())
+        };
+        let asked = timeout(GIVE_UP, change(&world, leader, (other, Role::Replica)));
+        let (answer, cut) = futures_util::future::join(Box::pin(asked), Box::pin(cut)).await;
+        cut?;
         let history = world.try_borrow()?.history.join("\n");
         assert!(matches!(answer, Ok(Ok(None))), "{answer:?}\n{history}");
         assert!(history.contains(": unanswered after"), "{history}");

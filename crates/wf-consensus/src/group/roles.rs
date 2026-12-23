@@ -9,6 +9,7 @@
 //! (ADR-034, `leading`).
 
 mod leading;
+mod voting;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use super::transport::Transport;
 use super::wire::{self, Recipient};
 
 pub(super) use leading::{handed, keep};
+pub(super) use voting::Reach;
 
 /// A member's role in its group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +74,8 @@ fn passing(error: &RaftError<Config, ClientWriteError<Config>>) -> bool {
 /// changing anything, or the edit that makes it.
 enum Needed {
     Answer(Result<(), String>),
-    Edit(ChangeMembers<u64, ()>),
+    /// The edit, and the voters it leaves.
+    Edit(ChangeMembers<u64, ()>, BTreeSet<u64>),
 }
 
 /// What giving member `member` `role` needs in the membership `metrics`
@@ -80,18 +83,25 @@ enum Needed {
 /// replica not added yet (added as one, so nothing to demote); the last
 /// voter is never demoted.
 fn needed(metrics: &RaftMetrics<Config>, (member, role): (u64, Role)) -> Needed {
-    let voters = metrics.membership_config.membership().voter_ids().count();
+    let mut voters: BTreeSet<u64> = metrics.membership_config.membership().voter_ids().collect();
     match (role, held(metrics, member)) {
         (Role::Voter, Some(Role::Voter)) | (Role::Replica, Some(Role::Replica) | None) => {
             Needed::Answer(Ok(()))
         }
-        (Role::Replica, Some(Role::Voter)) if voters <= 1 => {
+        (Role::Replica, Some(Role::Voter)) if voters.len() <= 1 => {
             Needed::Answer(Err("ERR a group needs at least one voter".to_owned()))
         }
         (Role::Replica, Some(Role::Voter)) => {
-            Needed::Edit(ChangeMembers::RemoveVoters(BTreeSet::from([member])))
+            voters.remove(&member);
+            Needed::Edit(
+                ChangeMembers::RemoveVoters(BTreeSet::from([member])),
+                voters,
+            )
         }
-        (Role::Voter, _) => Needed::Edit(ChangeMembers::AddVoterIds(BTreeSet::from([member]))),
+        (Role::Voter, _) => {
+            voters.insert(member);
+            Needed::Edit(ChangeMembers::AddVoterIds(BTreeSet::from([member])), voters)
+        }
     }
 }
 
@@ -125,35 +135,47 @@ where
     let committed = metrics.committed_membership_config == metrics.membership_config;
     Ok(match needed(&metrics, asked) {
         Needed::Answer(again) if committed && again == answer => Some(answer),
-        Needed::Answer(_) | Needed::Edit(_) => None,
+        Needed::Answer(_) | Needed::Edit(..) => None,
     })
 }
 
 /// Gives member `member` `role` on `raft`, which leads: a replica becomes
 /// a voter, a voter a replica (kept as a learner), as [`needed`]; an
-/// answer that changes nothing only once [`confirmed`]. A change refused
-/// for now is tried again for up to [`TRY_FOR`].
+/// answer that changes nothing only once [`confirmed`], a change only while
+/// the voters it leaves can carry the group ([`voting`], ADR-053). A change
+/// refused for now is tried again for up to [`TRY_FOR`].
 ///
 /// # Errors
 /// The reply text of a refusal: the last voter, a member that does not
-/// lead or cannot reach a quorum, or a change still refused for now.
-pub(super) async fn change<SM>(
+/// lead or cannot reach a quorum, too few voters left that may vote, or a
+/// change still refused for now.
+pub(super) async fn change<T: Transport, SM>(
     raft: &Raft<Config, SM>,
-    member: u64,
-    role: Role,
+    reach: &Reach<'_, T>,
+    (member, role): (u64, Role),
 ) -> Result<(), String>
 where
     SM: RaftStateMachine<Config>,
 {
     let started = Instant::now();
     loop {
-        let wanted = {
-            let metrics = raft.metrics();
-            let metrics = metrics.borrow_watched();
-            needed(&metrics, (member, role))
-        };
-        let edit = match wanted {
-            Needed::Edit(edit) => edit,
+        let wanted = || needed(&raft.metrics().borrow_watched(), (member, role));
+        let edit = match wanted() {
+            Needed::Edit(edit, left) => match voting::carried(raft, reach, &left).await {
+                // Asking takes a while, in which another change may be made.
+                // The metrics show one from its append on, and Raft refuses
+                // this one until that is committed: what they show now is
+                // what this one is made on.
+                Ok(()) if matches!(wanted(), Needed::Edit(_, now) if now == left) => edit,
+                Ok(()) => continue,
+                Err(refusal) if refusal == LEADER_CHANGED || started.elapsed() >= TRY_FOR => {
+                    return Err(refusal);
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
             Needed::Answer(answer) => {
                 if let Some(answer) = confirmed(raft, (member, role), answer).await? {
                     return answer;
@@ -265,8 +287,15 @@ where
             // A leader handing leadership on still sees itself leading,
             // though its Raft refuses the change as led elsewhere.
             Some(leader) if leader == own => {
-                let (member, role) = change_asked;
-                match change(raft, member, role).await {
+                let reach = Reach {
+                    own: Recipient {
+                        group: wire::group_id(peers),
+                        member: own,
+                    },
+                    peers,
+                    transport,
+                };
+                match change(raft, &reach, change_asked).await {
                     Err(refusal) if for_now(&refusal) => Err(Asked::Again(refusal)),
                     outcome => outcome.map_err(Asked::Refused),
                 }

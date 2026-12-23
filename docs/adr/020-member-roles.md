@@ -4,7 +4,9 @@ Status: accepted (2026-11-28). Solo decision at the user's request ("we have
 more nodes in cluster but we don't want all to vote", then "do 1 and 2":
 roles at start, then changing them while the group runs); no independent
 review is claimed. Amended by ADR-043 (20 Dec 2026): a leader answers a
-change that changes nothing only once a quorum confirmed it leads.
+change that changes nothing only once a quorum confirmed it leads; and by
+ADR-053 (24 Dec 2026): it makes a change only while a majority of the voters
+it leaves may vote.
 
 ## Context
 
@@ -88,7 +90,8 @@ every member next to the voter sets).
   replica to catch up: with three voters, promoting a replica that lags
   makes four, of which three must acknowledge, and the up-to-date three
   still commit. A replica whose data was lost and is still catching up
-  does not vote once promoted until it has caught up (ADR-019).
+  does not vote once promoted until it has caught up (ADR-019). Where the
+  group would need its vote, the promotion waits for it (ADR-053).
 
 ## Consequences
 

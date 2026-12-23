@@ -2,7 +2,8 @@
 //! member holds (ADR-019), once; a follower's newest snapshot, which a
 //! leader that trims its log asks over a link it keeps (ADR-018 phase 3);
 //! the leader's read index, which a follower asks before it answers
-//! reads (ADR-018); and a role change, which a member that does not lead
+//! reads (ADR-018); whether a member may vote, which a leader asks before a
+//! role change that counts on it (ADR-053); and a role change, which a member that does not lead
 //! asks of the leader (ADR-020); and the newest format level a member reads
 //! (ADR-047).
 
@@ -11,6 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use openraft::Snapshot;
+use openraft::raft::VoteRequest;
 use openraft::type_config::alias::SnapshotOf;
 use wf_ports::consensus::log::SnapshotStore;
 
@@ -89,9 +91,9 @@ pub(crate) async fn status<T: Transport>(
     }
 }
 
-/// The largest frame a level probe accepts: a `Response::Level` or refusal
-/// is a few dozen bytes, so it never needs the snapshot frame limit.
-const LEVEL_FRAME_BYTES: u32 = 64 * 1024;
+/// The largest frame a probe accepts: a level, a vote or a refusal is a few
+/// dozen bytes, so it never needs the snapshot frame limit.
+const PROBE_FRAME_BYTES: u32 = 64 * 1024;
 
 /// The format levels `recipient`, at `address`, reads (ADR-047). A member
 /// that refuses the question as malformed runs a release that does not know
@@ -106,13 +108,35 @@ pub(crate) async fn level<T: Transport>(
         transport.clone(),
         address.to_owned(),
         recipient,
-        LEVEL_FRAME_BYTES,
+        PROBE_FRAME_BYTES,
     );
     match ask(&mut link, &Request::Level, CONNECT_TIMEOUT).await {
         Ok(Response::Level(newest)) if newest >= OLDEST => Reads::Upto(newest),
         Ok(Response::Failed(why)) if why == "malformed peer message" => Reads::Upto(OLDEST),
         _ => Reads::Unknown,
     }
+}
+
+/// Whether `recipient`, at `address`, says it may vote: it answers `probe`, a
+/// pre-vote that changes nothing there, however it would vote. One that is
+/// catching up refuses it (ADR-019); one that cannot be reached says nothing.
+pub(crate) async fn votes<T: Transport>(
+    transport: &T,
+    address: &str,
+    recipient: Recipient,
+    probe: &VoteRequest<Config>,
+) -> bool {
+    let mut link = Link::to(
+        transport.clone(),
+        address.to_owned(),
+        recipient,
+        PROBE_FRAME_BYTES,
+    );
+    let request = Request::PreVote(probe.clone());
+    matches!(
+        ask(&mut link, &request, CONNECT_TIMEOUT).await,
+        Ok(Response::Vote(_))
+    )
 }
 
 /// The index the member `link` reaches, which leads, has a follower apply
