@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
 use crate::supervision;
-use crate::supervision::pressure::{Pressure, Watch};
+use crate::supervision::pressure::Watch;
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
@@ -37,11 +37,12 @@ impl Started {
         sink: Sink,
         (role, level): (Role, Active),
     ) -> Result<Self, NodeError> {
-        let pressure = Arc::new(Pressure::new(&config.guard, config.shards));
+        let pressure = states
+            .first()
+            .map_or_else(Arc::default, ShardState::pressure);
         let watch = Watch::start(&config.guard, directory, &pressure).ok_or(NodeError::Thread)?;
         for state in &mut states {
             state.share_level(level.clone());
-            state.share_pressure(Arc::clone(&pressure));
             if config.held {
                 state.put_on_hold();
             }

@@ -12,11 +12,7 @@ use super::{
 fn body(levels: &[u16]) -> Option<Vec<u8>> {
     let captured: Vec<Captured> = levels
         .iter()
-        .map(|&level| Captured {
-            chunks: Vec::new(),
-            low_hour: 0,
-            level,
-        })
+        .map(|&level| Captured { low_hour: 0, level })
         .collect();
     encode_header(5, &[(1, 2)], &captured).ok()
 }

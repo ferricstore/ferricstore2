@@ -1,7 +1,7 @@
 //! The end of a shard round for finished Flows (ADR-016): images go to the
 //! cold writer, and its answers turn Flows into stubs.
 
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
@@ -9,9 +9,10 @@ use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 
 use super::super::super::image::{self, Kept};
-use super::super::super::inbox::ShardInbox;
 use super::super::{Entry, Key, ShardState};
-use super::{Answer, HOUR_MS, Stub, values};
+use super::answer::{Answer, HeldAnswer, add_release, deliver_answer};
+use super::listed::Mark;
+use super::{HOUR_MS, Stub, values};
 
 fn value_encoded_len(value: Option<&FlowValue>) -> usize {
     match value {
@@ -108,7 +109,8 @@ pub(super) fn stub_with_ids(
         removal,
         history: u32::try_from(history).unwrap_or(u32::MAX),
         values: u32::try_from(values).unwrap_or(u32::MAX),
-        listed: false,
+        mark: Mark::NEW,
+        restored: false,
     })
 }
 
@@ -248,6 +250,18 @@ impl ShardState {
         }
     }
 
+    /// [`Self::settle_cold`], until the big values noted by `noted_by` that
+    /// found no room on the way followed the others.
+    pub(crate) fn settle_noted_by(&mut self, noted_by: Instant, limit: Duration) {
+        loop {
+            self.settle_cold(limit);
+            if self.cold.in_flight > 0 || !self.cold.placing.waits_since(noted_by) {
+                return;
+            }
+            self.place(Some(noted_by));
+        }
+    }
+
     fn answered(&mut self, held: HeldAnswer) {
         let Some(answer) = held.take() else {
             return;
@@ -292,7 +306,6 @@ impl ShardState {
     /// since keeps memory and its image is dropped.
     fn settle(&mut self, acks: Vec<Ack>) {
         self.reserve_listed(acks.len());
-        self.records.reserve_stubs(acks.len());
         let retention_ms = self.retention_ms;
         let listing = self.tracks_fresh_stubs();
         let mut releases: Vec<(u64, u64)> = Vec::new();
@@ -322,81 +335,5 @@ impl ShardState {
             drop(self.cold.store.release_batch(&releases));
         }
         self.records.shrink_hot();
-    }
-}
-
-pub(in super::super) fn add_release(releases: &mut Vec<(u64, u64)>, file: u64) {
-    if let Some((_, count)) = releases.iter_mut().find(|(id, _)| *id == file) {
-        *count = count.saturating_add(1);
-    } else {
-        releases.push((file, 1));
-    }
-}
-
-fn release_answer(store: &ColdStore, answer: Answer) {
-    let mut releases = Vec::new();
-    match answer {
-        Answer::Cold(acks) => {
-            for ack in acks {
-                add_release(&mut releases, ack.location.file);
-            }
-        }
-        Answer::Kept(moved) => {
-            for location in moved.into_iter().filter_map(|item| item.location) {
-                add_release(&mut releases, location.file);
-            }
-        }
-        Answer::Placed(moved) => {
-            for location in moved.into_iter().filter_map(|item| item.location) {
-                add_release(&mut releases, location.file);
-            }
-        }
-    }
-    if !releases.is_empty() {
-        drop(store.release_batch(&releases));
-    }
-}
-
-/// An [`Answer`] that releases its cold-store holds on drop unless taken by
-/// its shard, preventing refcount leaks if the shard drops its receiver with
-/// buffered answers unread.
-pub(in super::super) struct HeldAnswer {
-    store: Arc<ColdStore>,
-    answer: Option<Answer>,
-}
-
-impl HeldAnswer {
-    pub(in super::super) fn new(store: Arc<ColdStore>, answer: Answer) -> Self {
-        Self {
-            store,
-            answer: Some(answer),
-        }
-    }
-
-    pub(in super::super) fn take(mut self) -> Option<Answer> {
-        self.answer.take()
-    }
-}
-
-impl Drop for HeldAnswer {
-    fn drop(&mut self) {
-        if let Some(answer) = self.answer.take() {
-            release_answer(&self.store, answer);
-        }
-    }
-}
-
-/// Sends a completed cold batch answer back to its shard wrapped in a
-/// [`HeldAnswer`] so any dropped or unread answer releases its cold holds.
-pub(in super::super) fn deliver_answer(
-    sender: &mpsc::Sender<HeldAnswer>,
-    wake: Option<Arc<ShardInbox>>,
-    store: Arc<ColdStore>,
-    answer: Answer,
-) {
-    if sender.send(HeldAnswer::new(store, answer)).is_ok()
-        && let Some(inbox) = wake
-    {
-        inbox.wake_cold();
     }
 }

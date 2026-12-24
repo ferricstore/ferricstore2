@@ -212,4 +212,4 @@ mod gone;
 #[cfg(test)]
 mod install_cold;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

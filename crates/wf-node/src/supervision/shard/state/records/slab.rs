@@ -1,7 +1,13 @@
-//! Contiguous shard-local slab for hot Flow entries (ADR-025/026): avoids
-//! per-Flow `Box<Entry>` heap allocations and frees by reusing slots in LIFO
-//! order, and compacts holes on snapshot/export, and while the shard idles
-//! (`ShardState::upkeep`), so bursts never leak memory.
+//! Shard-local slab for hot Flow entries (ADR-025/026), in blocks (ADR-054):
+//! avoids per-Flow `Box<Entry>` heap allocations and frees by reusing slots in
+//! LIFO order, and compacts holes on snapshot/export, and while the shard
+//! idles (`ShardState::upkeep`), so bursts never leak memory.
+
+mod blocks;
+#[cfg(test)]
+mod tests;
+
+use blocks::Blocks;
 
 /// Slots a slab may reserve per live entry before it counts as sparse.
 const SPARSE_RATIO: usize = 4;
@@ -17,10 +23,9 @@ impl SlotId {
     }
 }
 
-/// Contiguous storage of live hot entries with a LIFO free-list of reclaimed
-/// slot indices.
+/// Live hot entries with a LIFO free-list of reclaimed slot indices.
 pub(super) struct Slab<T> {
-    slots: Vec<Option<T>>,
+    slots: Blocks<Option<T>>,
     free: Vec<u32>,
     len: usize,
 }
@@ -28,7 +33,7 @@ pub(super) struct Slab<T> {
 impl<T> Default for Slab<T> {
     fn default() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: Blocks::default(),
             free: Vec::new(),
             len: 0,
         }
@@ -121,12 +126,12 @@ impl<T> Slab<T> {
 
     /// Whether the slab reserves more than [`SPARSE_RATIO`] slots per live
     /// entry, with at least `floor` slots reserved. It reads the capacity, not
-    /// `slots.len()`: [`Self::trim_trailing`] pops only vacant tail slots, so
-    /// a slab can stay at 8x its live entries with `slots.len()` under 4x.
-    /// From a floor of 64 slots up, [`Self::compact_with`] then always runs
-    /// (its own guard is `capacity / 4 > len.max(16)`; upkeep's floor is
-    /// 4,096) and its `shrink_to(2 * len)` is under half the old size, which
-    /// is what lets an allocator move the block and free the old one.
+    /// `slots.len()`: what a slab of one block reserves stays when
+    /// [`Self::trim_trailing`] pops its vacant tail slots. From a floor of 64
+    /// slots up, [`Self::compact_with`] then always runs (its own guard is
+    /// `capacity / 4 > len.max(16)`; upkeep's floor is 4,096): it frees the
+    /// blocks past the live entries, or shrinks the only one to under half,
+    /// which is what lets an allocator move it and free the old one.
     pub(super) fn is_sparse(&self, floor: usize) -> bool {
         let capacity = self.slots.capacity();
         capacity >= floor && capacity / SPARSE_RATIO > self.len.max(16)

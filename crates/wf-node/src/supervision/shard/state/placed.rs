@@ -6,9 +6,10 @@
 //! (ADR-054), into the files kept versions use (ADR-016 phase D): a Flow
 //! done sooner takes it to disk once, in its own image, instead of twice.
 //! At most [`Pressure::sending`] bytes a shard are on their way at once, so
-//! that a burst waits in the Flows and not in copies for the writer. Once durable, the record names where it is
-//! ([`FlowValue::OnDisk`]) and the Flow's fields hold its file
-//! ([`Placed`]); reads take the bytes from the file. A finished Flow's
+//! that a burst waits in the Flows and not in copies for the writer. Once
+//! durable, the record names where it is ([`FlowValue::OnDisk`]) and the
+//! Flow's fields hold its file ([`Placed`]); reads take the bytes from the
+//! file. A finished Flow's
 //! values go to disk inside its own image instead, and a schedule keeps
 //! its definition in memory. A snapshot names the place; a cold image and
 //! a portable image read the bytes back; a logged after-image names the
@@ -30,7 +31,7 @@ use wf_storage::cold::{ColdBatch, Location};
 
 use crate::supervision::pressure::{Pressure, Resource};
 
-use super::cold::Answer;
+use super::cold::answer::{Answer, deliver_answer};
 use super::records::Placed;
 use super::{Entry, Key, Map, ShardState, flow_key};
 
@@ -103,6 +104,13 @@ impl Placing {
             return Some(now);
         }
         now.checked_sub(self.delay)
+    }
+
+    /// Whether a Flow noted by `noted_by` waits.
+    pub(super) fn waits_since(&self, noted_by: Instant) -> bool {
+        self.waiting
+            .front()
+            .is_some_and(|(noted, _)| *noted <= noted_by)
     }
 
     /// The next Flow noted by `noted_by`, while there is room on the way.
@@ -206,7 +214,12 @@ pub(super) fn carry(entry: &mut Entry, mut from: Holds, defaults: impl FnOnce() 
 }
 
 impl ShardState {
-    /// What tells this shard that the node is short of memory.
+    /// What tells the node's shards that it is short of memory.
+    pub(crate) fn pressure(&self) -> Arc<Pressure> {
+        self.cold.placing.pressure()
+    }
+
+    /// Sets what tells this shard that the node is short of memory.
     pub(crate) fn share_pressure(&mut self, pressure: Arc<Pressure>) {
         self.cold.placing.pressure = pressure;
     }
@@ -230,7 +243,7 @@ impl ShardState {
     }
 
     /// Hands the big values noted by `noted_by` to the cold writer.
-    pub(super) fn place(&mut self, noted_by: Option<Instant>) {
+    pub(crate) fn place(&mut self, noted_by: Option<Instant>) {
         let Some(noted_by) = noted_by.filter(|_| !self.cold.placing.is_empty()) else {
             return;
         };
@@ -277,7 +290,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                super::cold::settle::deliver_answer(&sender, wake, store, Answer::Placed(moved));
+                deliver_answer(&sender, wake, store, Answer::Placed(moved));
             }),
         });
     }

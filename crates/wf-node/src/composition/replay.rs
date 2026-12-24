@@ -97,7 +97,7 @@ impl<'a> Replay<'a> {
         }
         if due.wait {
             for state in self.states.iter_mut() {
-                state.settle_cold(SETTLE);
+                state.settle_noted_by(due.noted_by, SETTLE);
             }
         }
     }

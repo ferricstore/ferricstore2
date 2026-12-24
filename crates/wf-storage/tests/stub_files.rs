@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use wf_storage::snapshot::files::SnapshotError;
 use wf_storage::snapshot::files::stubs::StubFiles;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -30,6 +31,16 @@ fn names(path: &Path) -> TestResult<Vec<String>> {
     Ok(names)
 }
 
+/// The chunks of a stub file up to `length`, when they are all there.
+fn read(files: &StubFiles, hour: u64, length: u64) -> Result<Option<Vec<Vec<u8>>>, SnapshotError> {
+    let mut chunks = Vec::new();
+    let whole = files.read(hour, length, |chunk| {
+        chunks.push(chunk.to_vec());
+        Ok::<_, SnapshotError>(())
+    })?;
+    Ok(whole.then_some(chunks))
+}
+
 fn named(files: &StubFiles) -> Vec<(u64, u64)> {
     files.lengths().into_iter().collect()
 }
@@ -53,7 +64,7 @@ fn written_chunks_read_back_and_abandoned_ones_are_dropped() -> TestResult {
     files.written(&second)?;
     let seven = second.iter().find(|(hour, _)| *hour == 7).ok_or("hour 7")?;
     assert_eq!(
-        files.read(7, seven.1)?,
+        read(&files, 7, seven.1)?,
         Some(vec![
             b"first".to_vec(),
             b"second".to_vec(),
@@ -61,7 +72,7 @@ fn written_chunks_read_back_and_abandoned_ones_are_dropped() -> TestResult {
         ])
     );
     let nine = second.iter().find(|(hour, _)| *hour == 9).ok_or("hour 9")?;
-    assert_eq!(files.read(9, nine.1)?, Some(vec![b"other hour".to_vec()]));
+    assert_eq!(read(&files, 9, nine.1)?, Some(vec![b"other hour".to_vec()]));
     Ok(())
 }
 
@@ -102,14 +113,18 @@ fn opening_keeps_only_what_the_loaded_snapshot_names() -> TestResult {
     files.adopt(&kept)?;
     assert_eq!(names(&path)?, vec![format!("{:020}.stubs", 4)]);
     let length = kept.first().ok_or("hour 4")?.1;
-    assert_eq!(files.read(4, length)?, Some(vec![b"named".to_vec()]));
+    assert_eq!(read(&files, 4, length)?, Some(vec![b"named".to_vec()]));
     let longer = extra.iter().find(|(hour, _)| *hour == 4).ok_or("hour 4")?.1;
-    assert_eq!(files.read(4, longer)?, None, "cut back to its named length");
+    assert_eq!(
+        read(&files, 4, longer)?,
+        None,
+        "cut back to its named length"
+    );
     files.append(4, b"next")?;
     files.sync()?;
     let next = named(&files);
     assert_eq!(
-        files.read(4, next.first().ok_or("hour 4")?.1)?,
+        read(&files, 4, next.first().ok_or("hour 4")?.1)?,
         Some(vec![b"named".to_vec(), b"next".to_vec()])
     );
     Ok(())
@@ -127,7 +142,7 @@ fn a_damaged_chunk_is_refused() -> TestResult {
     let last = bytes.last_mut().ok_or("empty file")?;
     *last ^= 0xff;
     std::fs::write(&file, bytes)?;
-    assert_eq!(files.read(3, length)?, None);
+    assert_eq!(read(&files, 3, length)?, None);
     Ok(())
 }
 
@@ -165,7 +180,7 @@ fn a_kept_snapshot_keeps_its_lengths_and_every_file() -> TestResult {
     files.written(&third)?;
     let seven = third.iter().find(|(hour, _)| *hour == 7).ok_or("hour 7")?;
     assert_eq!(
-        files.read(7, seven.1)?,
+        read(&files, 7, seven.1)?,
         Some(vec![
             b"first".to_vec(),
             b"second".to_vec(),

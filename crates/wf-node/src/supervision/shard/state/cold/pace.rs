@@ -5,13 +5,16 @@
 
 use std::time::Instant;
 
-/// Bytes that arrive between two moves.
-pub(crate) const COOL_EVERY: usize = 4 * 1024 * 1024;
-/// Bytes that arrive between two waits for the moves on their way.
+/// Bytes that arrive between two waits for the moves on their way, at most.
 pub(crate) const SETTLE_EVERY: usize = 16 * 1024 * 1024;
+/// Bytes that arrive between two moves, at most.
+#[cfg(test)]
+pub(crate) const COOL_EVERY: usize = SETTLE_EVERY >> 2;
 
 /// How far the next move is.
 pub(crate) struct Pace {
+    /// Bytes that arrive between two waits; a move comes four times as often.
+    settle_every: usize,
     /// Bytes since the last move, and since the last wait.
     since: (usize, usize),
     /// When the last move was.
@@ -28,8 +31,17 @@ pub(crate) struct Due {
 }
 
 impl Pace {
+    /// That of all the shards of an opening node together.
     pub(crate) fn new() -> Self {
+        Self::within(SETTLE_EVERY)
+    }
+
+    /// That of one shard, which may have `sending` bytes of big values on
+    /// their way to disk: every shard is filled at once, and each holds what
+    /// arrived since its last wait.
+    pub(crate) fn within(sending: usize) -> Self {
         Self {
+            settle_every: sending.min(SETTLE_EVERY),
             since: (0, 0),
             last: Instant::now(),
         }
@@ -40,11 +52,11 @@ impl Pace {
         let (cooled, settled) = &mut self.since;
         *cooled = cooled.saturating_add(bytes);
         *settled = settled.saturating_add(bytes);
-        if *cooled < COOL_EVERY {
+        if *cooled < self.settle_every >> 2 {
             return None;
         }
         *cooled = 0;
-        let wait = *settled >= SETTLE_EVERY;
+        let wait = *settled >= self.settle_every;
         if wait {
             *settled = 0;
         }

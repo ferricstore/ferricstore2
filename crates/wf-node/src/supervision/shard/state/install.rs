@@ -47,7 +47,7 @@ impl ShardState {
         if let Some(due) = pace.arrived(bytes) {
             self.cool_noted_by(Some(due.noted_by));
             if due.wait {
-                self.settle_cold(COOL_WAIT);
+                self.settle_noted_by(due.noted_by, COOL_WAIT);
             }
         }
     }
@@ -61,7 +61,7 @@ impl ShardState {
         self.settle_cold(COOL_WAIT);
         let mut releases: Vec<(u64, u64)> = Vec::new();
         for (_, stub) in self.records.stubs() {
-            cold::settle::add_release(&mut releases, stub.file());
+            cold::answer::add_release(&mut releases, stub.file());
         }
         if !releases.is_empty() {
             drop(self.cold.store.release_batch(&releases));
@@ -90,7 +90,7 @@ impl ShardState {
         }
         let kept = listed::decode_section(&block()?)?;
         let gone: HashSet<(u64, Location)> = kept.gone.into_iter().collect();
-        let mut pace = Pace::new();
+        let mut pace = Pace::within(self.pressure().sending());
         loop {
             let record = block()?;
             if record.is_empty() {
@@ -136,7 +136,7 @@ impl ShardState {
         empty.level = self.level.clone();
         empty.cold.wake.clone_from(&self.cold.wake);
         empty.on_hold = self.on_hold;
-        empty.share_pressure(self.cold.placing.pressure());
+        empty.share_pressure(self.pressure());
         *self = empty;
     }
 

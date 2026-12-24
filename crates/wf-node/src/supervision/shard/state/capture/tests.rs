@@ -7,6 +7,7 @@ use wf_application::commands::queue::Partition;
 use wf_storage::cold::{ColdQueue, ColdStore};
 
 use super::super::ShardState;
+use super::Piece;
 use crate::supervision::shard::command::Logged;
 use crate::supervision::shard::image::{Checker, cut::BLOCK, whole};
 
@@ -40,8 +41,10 @@ fn an_image_is_handed_over_in_blocks_of_whole_records() -> TestResult {
     let mut state = shard(&directory, 60)?;
     let mut blocks = Vec::new();
     state
-        .capture(2_000, ((1, None), u64::MAX), &mut |block| {
-            blocks.push(block);
+        .capture(2_000, ((1, None), u64::MAX), &mut |piece| {
+            if let Piece::Image(block) = piece {
+                blocks.push(block);
+            }
             true
         })
         .ok_or("no capture")?;
@@ -73,3 +76,5 @@ fn an_image_is_handed_over_in_blocks_of_whole_records() -> TestResult {
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }
+
+mod stubs;

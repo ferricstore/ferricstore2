@@ -1,11 +1,12 @@
 //! The records table (ADR-025): every Flow's slot by key, in two hash maps,
-//! one mapping hot Flows into a contiguous shard-local [`Slab`], and one
-//! holding the stubs of Flows on disk. A snapshot walks the Flows in memory
+//! one mapping hot Flows into a shard-local [`Slab`], and one
+//! holding the stubs of Flows on disk, in parts ([`Spread`], ADR-054). A snapshot walks the Flows in memory
 //! sequentially without visiting finished ones, and claims index the slab by
 //! `Copy` [`SlotId`] with zero hash probes. A Flow on disk loaded for a round
 //! keeps its record in a third, small map beside its stub (ADR-026).
 
 mod slab;
+mod spread;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,7 @@ pub(super) use table::{Placed, PlacedMut, Table};
 use super::Key;
 use super::key::{KeyLookup, KeyMap, KeyRef};
 use slab::Slab;
+use spread::Spread;
 use wf_application::commands::queue::Partition;
 
 /// A slot found by key: in memory only, loaded beside its stub for this
@@ -27,7 +29,7 @@ pub(super) enum Found<H, S> {
     Stubbed(S),
 }
 
-/// Slots in memory only (`H`, stored inline in a contiguous [`Slab`]) apart
+/// Slots in memory only (`H`, stored inline in a [`Slab`]) apart
 /// from stubs (`S`), by key, and the records of stubbed Flows loaded for this
 /// round. Uses [`KeyMap`] with [`Key`]'s precomputed randomly-seeded hash so
 /// lookups and rehashes do zero byte hashing.
@@ -35,8 +37,7 @@ pub(super) struct Records<H, S> {
     hot: KeyMap<SlotId>,
     hot_peak_cap: usize,
     slab: Slab<(Key, H)>,
-    stubbed: KeyMap<S>,
-    stubbed_peak_cap: usize,
+    stubbed: Spread<S>,
     warm: KeyMap<Box<H>>,
 }
 
@@ -46,8 +47,7 @@ impl<H, S> Default for Records<H, S> {
             hot: KeyMap::default(),
             hot_peak_cap: 0,
             slab: Slab::default(),
-            stubbed: KeyMap::default(),
-            stubbed_peak_cap: 0,
+            stubbed: Spread::default(),
             warm: KeyMap::default(),
         }
     }
@@ -120,7 +120,7 @@ impl<H, S> Records<H, S> {
     pub(super) fn contains_key<Q: KeyLookup>(&self, key: &Q) -> bool {
         let lookup: &dyn KeyLookup = key;
         self.hot.contains_key(lookup)
-            || (!self.stubbed.is_empty() && self.stubbed.contains_key(lookup))
+            || (!self.stubbed.is_empty() && self.stubbed.get(lookup).is_some())
     }
 
     /// Removes the slot under `key`, dispatching its kind without building a
@@ -246,7 +246,7 @@ impl<H, S> Records<H, S> {
     /// Whether a stub exists for `key` using its precomputed hash; fast-returns
     /// `false` when no stubs are held.
     pub(super) fn has_stub_key(&self, key: &Key) -> bool {
-        !self.stubbed.is_empty() && self.stubbed.contains_key(key)
+        !self.stubbed.is_empty() && self.stubbed.get_key(key).is_some()
     }
 
     /// Whether a stub exists for `(partition, id)`; fast-returns `false` when
@@ -256,7 +256,7 @@ impl<H, S> Records<H, S> {
             return false;
         }
         let lookup = KeyRef::new(partition, id);
-        self.stubbed.contains_key(&lookup as &dyn KeyLookup)
+        self.stubbed.get(&lookup).is_some()
     }
 
     /// Inserts a hot slot constructed in place only when `key` is absent, in a
@@ -281,12 +281,6 @@ impl<H, S> Records<H, S> {
         Some(slot)
     }
 
-    /// Pre-reserves room in `stubbed` for a batch of settled cold images.
-    pub(super) fn reserve_stubs(&mut self, additional: usize) {
-        self.stubbed.reserve(additional);
-        self.note_stub_cap();
-    }
-
     /// Demotes a hot entry to a stub in one `hot` map lookup (avoiding
     /// `get` + `remove`): calls `make_stub` with the hot value; if `Some`,
     /// frees its slab slot for reuse and stores the stub in `stubbed`.
@@ -305,7 +299,6 @@ impl<H, S> Records<H, S> {
                 let _ = self.slab.discard(slot);
                 self.unload(&stored);
                 self.stubbed.insert(stored, stub);
-                self.note_stub_cap();
                 true
             }
             MapEntry::Vacant(_) => false,
@@ -320,7 +313,6 @@ impl<H, S> Records<H, S> {
         }
         self.unload(&key);
         self.stubbed.insert(key, stub);
-        self.note_stub_cap();
     }
 
     /// Keeps the boxed record of the stub under `key`, loaded for this round.

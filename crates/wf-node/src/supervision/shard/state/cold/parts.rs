@@ -11,7 +11,7 @@ use wf_storage::cold::Location;
 use super::super::super::image;
 use super::super::{Key, ShardState};
 use super::HOUR_MS;
-use super::listed::{Lead, stub_mut};
+use super::listed::{Lead, Mark, stub_mut};
 
 /// One finished Flow stub scheduled for snapshot export, carrying its removal
 /// deadline and cold file location so parts are grouped and read in ascending
@@ -75,8 +75,9 @@ impl ShardState {
         let named = listed.parts.values().flatten().copied().collect();
         let mut hours: BTreeMap<u64, Vec<ExportStub>> = BTreeMap::new();
         for key in self.take_fresh() {
-            if let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) {
-                stub.listed = true;
+            if let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.mark.listed())
+            {
+                stub.mark = Mark::WRITTEN;
                 let item = ExportStub {
                     key,
                     removal: stub.removal,
@@ -111,8 +112,10 @@ impl ShardState {
             return;
         }
         for item in stubs {
-            if let Some(stub) = stub_mut(&mut self.records, &item.key).filter(|stub| stub.listed) {
-                stub.listed = false;
+            if let Some(stub) =
+                stub_mut(&mut self.records, &item.key).filter(|stub| stub.mark.listed())
+            {
+                stub.mark = Mark::NEW;
                 self.cold.listed.fresh.push(item.key.clone());
             }
         }
@@ -130,7 +133,7 @@ impl ShardState {
         listed.fresh = Vec::new();
         listed.lost = true;
         for stub in self.records.stubs_mut() {
-            stub.listed = false;
+            stub.mark = Mark::NEW;
         }
     }
 

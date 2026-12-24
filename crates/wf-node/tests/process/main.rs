@@ -22,6 +22,8 @@ mod connections;
 mod group;
 mod group_backup;
 mod http;
+#[cfg(target_os = "linux")]
+mod memory;
 mod metrics;
 mod open_files;
 mod upgrade;

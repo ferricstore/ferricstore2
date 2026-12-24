@@ -105,10 +105,10 @@ impl AttrIndex {
         self.disabled || self.restored_cold_types.contains(&type_id)
     }
 
-    pub(super) fn record_restored_stub(&mut self, type_id: u32, sequence: u64, key: Key) {
+    pub(super) fn record_restored_stub(&mut self, type_id: u32) {
         self.restored_cold_types.insert(type_id);
         if !self.disabled {
-            self.rebuild.push(type_id, sequence, key);
+            self.rebuild.restored();
         }
     }
 

@@ -20,6 +20,17 @@ const SHORT_LOOKS: Duration = Duration::from_millis(20);
 /// level stops and starts many times a second.
 const CALM: Duration = Duration::from_secs(10);
 
+/// More than the allocator keeps in one page with other blocks.
+const LARGE: usize = 4 * 1024 * 1024;
+
+/// Has the allocator give the system the memory that was freed. It does so a
+/// second after, but only when some thread takes or gives back a page: an
+/// idle node held all its last burst had freed, and refused new Flows with
+/// room for them. Nothing in the block is touched, so it takes no memory.
+fn give_back() {
+    drop(std::hint::black_box(Vec::<u8>::with_capacity(LARGE)));
+}
+
 /// Reads the bytes the process holds.
 pub(super) type ReadMemory = Box<dyn FnMut() -> Option<u64> + Send>;
 /// Reads the disk's space and the newest snapshot's bytes.
@@ -69,6 +80,7 @@ impl Watcher {
 
     /// Looks at what is due `now`; how long until the next look.
     pub(super) fn look(&mut self, now: Instant) -> Duration {
+        give_back();
         let memory = self.look_at_memory(now);
         let disk = match self.disk_due.map(|due| due.saturating_duration_since(now)) {
             Some(left) if !left.is_zero() => left,

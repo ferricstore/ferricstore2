@@ -2,6 +2,9 @@
 //! record is in its shard before the next is read. What does not depend on
 //! an order across shards goes where it belongs as it comes; the policies,
 //! which index the records there are, and what names stubs wait for the end.
+//! Big values go to disk as they come. A finished Flow stays, for the kept
+//! versions that come after it: those of a node are on disk but for the last
+//! round's.
 
 use std::io::Read;
 
@@ -12,7 +15,9 @@ use wf_storage::snapshot::files::{SnapshotError, SnapshotFiles};
 use crate::supervision::shard::image::read::{Items, Unread, record_limits};
 use crate::supervision::shard::image::{Holding, Policy, Stored};
 use crate::supervision::shard::state::ShardState;
+use crate::supervision::shard::state::cold::pace::Pace;
 
+use super::super::cold::SETTLE;
 use super::super::replay::Cut;
 use super::super::router::shard_index;
 use super::NodeError;
@@ -32,11 +37,30 @@ impl From<Unread> for NodeError {
 struct Shards<'a> {
     states: &'a mut [ShardState],
     count: u16,
+    /// When the big values loaded so far go to disk.
+    pace: Pace,
 }
 
 impl Shards<'_> {
     fn of(&mut self, partition: &Partition) -> Result<&mut ShardState, NodeError> {
         state_for(self.states, partition, self.count)
+    }
+
+    /// Moves the big values loaded so far to disk once enough, a record of
+    /// `bytes` more, was.
+    fn loaded(&mut self, bytes: u64) {
+        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+        let Some(due) = self.pace.arrived(bytes) else {
+            return;
+        };
+        for state in self.states.iter_mut() {
+            state.place(Some(due.noted_by));
+        }
+        if due.wait {
+            for state in self.states.iter_mut() {
+                state.settle_noted_by(due.noted_by, SETTLE);
+            }
+        }
     }
 }
 
@@ -92,6 +116,7 @@ pub(super) fn load(
     let mut into = Shards {
         states: &mut *states,
         count: shards,
+        pace: Pace::new(),
     };
     for _ in 0..head.count {
         let length = items.number()?;
@@ -116,8 +141,10 @@ fn load_image(
 ) -> Result<(), NodeError> {
     let limits = record_limits()?;
     for _ in 0..items.number()? {
+        let begun = items.position();
         let record = items.record(limits)?;
         into.of(&record.partition)?.restore(record);
+        into.loaded(items.position().saturating_sub(begun));
     }
     for _ in 0..items.number()? {
         let value = items.shared()?;
@@ -174,6 +201,11 @@ fn finish(
         (stubs, &head.named),
     )?;
     stubs.adopt(&head.named)?;
+    // Before the log adds to them: chunks left half full by an order that is
+    // not theirs took an eighth of a node full of finished Flows (ADR-054).
+    for state in states.iter_mut() {
+        state.pack_indexes();
+    }
     for holding in later.holdings {
         state_for(states, &holding.partition, shards)?.restore_holdings(
             holding.partition,

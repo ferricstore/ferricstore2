@@ -227,13 +227,22 @@ mod suite {
         let keys = list(&mut state, "ephemeral", (5, 1_000_000));
         // Unmark listed so capture_stubs treats them as fresh (as newly cooled stubs).
         state.forget_parts();
-        let first = state.capture_stubs((1, None), 0).ok_or("capture 1")?;
-        assert_ne!(first.chunks.len(), 0);
+        let mut chunks = 0;
+        let mut count = |_, _| {
+            chunks += 1;
+            true
+        };
+        state
+            .capture_stubs((1, None), 0, &mut count)
+            .ok_or("capture 1")?;
+        assert_ne!(chunks, 0);
         // Snapshot 1 failed (written stays None), and these stubs expire/leave.
         forget(&mut state, &keys);
         assert_eq!(state.gone_count(), 5);
         // Next capture knows snapshot 1 was never written and drops the phantoms.
-        let _second = state.capture_stubs((2, None), 0).ok_or("capture 2")?;
+        state
+            .capture_stubs((2, None), 0, &mut |_, _| true)
+            .ok_or("capture 2")?;
         assert_eq!(
             state.gone_count(),
             0,
@@ -261,7 +270,9 @@ mod suite {
             "empty expiries must not pin max-hour part"
         );
         assert_eq!(state.gone_count(), 0);
-        let captured = state.capture_stubs((1, None), 0).ok_or("capture")?;
+        let captured = state
+            .capture_stubs((1, None), 0, &mut |_, _| true)
+            .ok_or("capture")?;
         assert_eq!(
             captured.low_hour,
             u64::MAX,

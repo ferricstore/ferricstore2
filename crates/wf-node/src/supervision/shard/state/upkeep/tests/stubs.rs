@@ -13,7 +13,8 @@ use wf_application::commands::queue::Partition;
 use wf_storage::cold::Location;
 
 use super::super::super::super::command::Logged;
-use super::super::super::cold::{Answer, settle};
+use super::super::super::cold::answer::{self, Answer};
+use super::super::super::cold::settle;
 use super::super::super::{Map, ShardState, flow_key};
 use super::super::shrink_map;
 use super::{RETENTION_MS, SETTLE, TestResult, burst, expire, shard};
@@ -324,7 +325,7 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
         }
         shard.cold.demote.clear();
         shard.cold.in_flight = shard.cold.in_flight.saturating_add(1);
-        let held = settle::HeldAnswer::new(Arc::clone(&shard.cold.store), Answer::Cold(acks));
+        let held = answer::HeldAnswer::new(Arc::clone(&shard.cold.store), Answer::Cold(acks));
         assert!(shard.cold.acks.0.send(held).is_ok());
         shard.cool();
     });

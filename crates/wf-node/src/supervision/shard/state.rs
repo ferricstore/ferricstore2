@@ -56,7 +56,7 @@ mod users;
 mod value;
 
 pub(crate) use batch::{BatchItems, BatchReplies, Unit};
-pub(crate) use capture::Captured;
+pub(crate) use capture::{Captured, Piece};
 pub(crate) use claim::{Peeked, Ranking};
 pub(crate) use create_many::CreateItems;
 pub(crate) use export::Exported;

@@ -20,7 +20,7 @@ use wf_domain::workflow::WorkflowStatus;
 use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use super::super::image::StoredEntry;
-use super::cold::Answer;
+use super::cold::answer::{Answer, deliver_answer};
 use super::records::PlacedMut;
 use super::{Key, ShardState};
 
@@ -152,7 +152,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                super::cold::settle::deliver_answer(&sender, wake, store, Answer::Kept(moved));
+                deliver_answer(&sender, wake, store, Answer::Kept(moved));
             }),
         });
     }

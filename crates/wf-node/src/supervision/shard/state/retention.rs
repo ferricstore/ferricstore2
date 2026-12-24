@@ -8,7 +8,7 @@
 use wf_domain::workflow::{Outcome, WorkflowStatus};
 
 use super::cold::Slot;
-use super::cold::settle::add_release;
+use super::cold::answer::add_release;
 use super::key::{KeyHash, KeyRef};
 use super::records::Placed;
 use super::{Entry, Key, Logged, Parts, ShardState};

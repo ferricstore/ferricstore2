@@ -40,6 +40,7 @@ mod random {
         made: u64,
         removals: Vec<u64>,
         last: Option<Written>,
+        restarts: bool,
     }
 
     impl Run {
@@ -68,7 +69,8 @@ mod random {
                     Ok(())
                 }
                 8 => self.node.failed_snapshot(self.clock),
-                _ => self.restart(),
+                _ if self.restarts => self.restart(),
+                _ => Ok(()),
             }
         }
 
@@ -108,8 +110,8 @@ mod random {
         }
     }
 
-    /// A run of `steps` random steps.
-    fn run(seed: u64, steps: u32) -> TestResult {
+    /// A run of `calm` random steps without a restart, then `steps` with them.
+    fn run(seed: u64, (calm, steps): (u32, u32)) -> TestResult {
         let mut run = Run {
             node: Node::start()?,
             rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
@@ -117,8 +119,10 @@ mod random {
             made: 0,
             removals: Vec::new(),
             last: None,
+            restarts: false,
         };
-        for step in 0..steps {
+        for step in 0..calm.saturating_add(steps) {
+            run.restarts = step >= calm;
             run.step()
                 .map_err(|error| format!("seed {seed} step {step}: {error}"))?;
         }
@@ -132,8 +136,14 @@ mod random {
             .and_then(|seeds| seeds.parse().ok())
             .unwrap_or(12);
         for seed in 0..seeds {
-            run(seed, 40)?;
+            run(seed, (0, 40))?;
         }
         Ok(())
+    }
+
+    /// A stub has the mark of the capture that handed it over, one of 254.
+    #[test]
+    fn a_node_that_took_hundreds_of_snapshots_restores_what_the_last_captured() -> TestResult {
+        run(100, (1_000, 60))
     }
 }

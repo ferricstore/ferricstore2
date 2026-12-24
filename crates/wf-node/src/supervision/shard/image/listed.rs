@@ -80,7 +80,7 @@ fn validate_stub(reader: &mut Reader<'_>) -> Result<(), Malformed> {
 }
 
 /// Validates a stub file chunk without allocating; returns `true` iff
-/// [`decode_chunk`] would return `Some`.
+/// [`stubs`] gives no `None`.
 pub(crate) fn validate_chunk(bytes: &[u8]) -> bool {
     let mut reader = Reader(bytes);
     let Ok(count) = reader.u64() else {
@@ -94,16 +94,31 @@ pub(crate) fn validate_chunk(bytes: &[u8]) -> bool {
     reader.0.is_empty()
 }
 
-/// The stubs of one stub file chunk; `None` unless it is exactly a count
-/// and that many stubs.
-pub(crate) fn decode_chunk(bytes: &[u8]) -> Option<Vec<StubImage>> {
+/// The stubs of one stub file chunk, one after another; the last is `None`
+/// unless the chunk is exactly a count and that many stubs.
+pub(crate) fn stubs(bytes: &[u8]) -> impl Iterator<Item = Option<StubImage>> {
     let mut reader = Reader(bytes);
-    let count = reader.u64().ok()?;
-    let mut stubs = Vec::new();
-    for _ in 0..count {
-        stubs.push(decode_stub(&mut reader).ok()?);
-    }
-    reader.0.is_empty().then_some(stubs)
+    let mut left = reader.u64();
+    std::iter::from_fn(move || {
+        let stub = match left {
+            Ok(0) if reader.0.is_empty() => return None,
+            Ok(0) | Err(_) => None,
+            Ok(count) => {
+                left = Ok(count.saturating_sub(1));
+                decode_stub(&mut reader).ok()
+            }
+        };
+        if stub.is_none() {
+            (reader, left) = (Reader(&[]), Ok(0));
+        }
+        Some(stub)
+    })
+}
+
+/// All of [`stubs`], unless there is a `None`.
+#[cfg(test)]
+pub(crate) fn decode_chunk(bytes: &[u8]) -> Option<Vec<StubImage>> {
+    stubs(bytes).collect()
 }
 
 /// A section that is a whole block; `None` unless it is exactly one.

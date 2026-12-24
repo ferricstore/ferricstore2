@@ -2,9 +2,9 @@
 //!
 //! A snapshot body names its version, its shards and the stub files it needs,
 //! then holds each shard's image (`form`). Taking one rotates the log, asks
-//! every shard to capture (each logs its marker), checks that every new stub
-//! decodes, appends the new stubs to their stub files and syncs them, writes
-//! the file, checking that every image decodes, then removes the log
+//! every shard to capture (each logs its marker), appends the new stubs, each
+//! checked to decode, to their stub files and syncs them, writes the file,
+//! checking that every image decodes, then removes the log
 //! segments, snapshots and stub files before it. No image is in memory whole
 //! on the way out (`capture`) or in (`load`, ADR-054). Snapshot ids only grow: the next id is taken before any
 //! marker is logged, and on open it starts above every marker in the log, so
@@ -111,10 +111,14 @@ impl Snapshots {
         // A stub that left stays listed as gone while its file can be named.
         let oldest = oldest_hour(&progress.stubs);
         let shards = router.shards.len();
-        let mut images = self.files.gather(shards, router.pressure.room());
-        let captured = capture(router, (id, progress.written), oldest, &mut images)?;
-        let named = match stage(&mut progress.stubs, &captured) {
-            Ok(named) => named,
+        let after = (id, progress.written);
+        let within = (&self.files, &mut progress.stubs, router.pressure.room());
+        let captured = capture(router, after, oldest, within).and_then(|(captured, images)| {
+            let named = named(&mut progress.stubs, &captured)?;
+            Ok((captured, images, named))
+        });
+        let (captured, images, named) = match captured {
+            Ok(captured) => captured,
             Err(error) => {
                 progress.stubs.abandon();
                 return Err(error);
@@ -176,15 +180,10 @@ fn oldest_hour(stubs: &StubFiles) -> u64 {
     stubs.lengths().into_keys().next().unwrap_or(u64::MAX)
 }
 
-/// Appends every shard's new stubs to their stub files and syncs them;
-/// returns the stub files the snapshot names: those of every hour from
-/// the earliest removal any shard has scheduled.
-fn stage(stubs: &mut StubFiles, captured: &[Captured]) -> Result<Vec<(u64, u64)>, NodeError> {
-    for part in captured {
-        for (hour, chunk) in &part.chunks {
-            stubs.append(*hour, chunk)?;
-        }
-    }
+/// Syncs the stub files, every shard's new stubs appended; returns those the
+/// snapshot names: of every hour from the earliest removal any shard has
+/// scheduled.
+fn named(stubs: &mut StubFiles, captured: &[Captured]) -> Result<Vec<(u64, u64)>, NodeError> {
     stubs.sync()?;
     let from = captured
         .iter()

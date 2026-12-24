@@ -58,7 +58,7 @@ impl Table {
         {
             return Some(Placed::Warm(warm));
         }
-        self.stubbed.get(key).map(Placed::Cold)
+        self.stubbed.get_key(key).map(Placed::Cold)
     }
 
     pub(in super::super) fn get_mut<Q: KeyLookup>(&mut self, key: &Q) -> Option<PlacedMut<'_>> {
@@ -118,11 +118,6 @@ impl<H, S> Records<H, S> {
         self.hot_peak_cap = self.hot_peak_cap.max(self.hot.capacity());
     }
 
-    #[inline]
-    pub(super) fn note_stub_cap(&mut self) {
-        self.stubbed_peak_cap = self.stubbed_peak_cap.max(self.stubbed.capacity());
-    }
-
     /// Whether the hot slab holds more than four slots per live Flow and at
     /// least `floor` slots, so compacting it gives memory back (see
     /// `Slab::is_sparse`). Generic so the table's unit tests can ask it too.
@@ -132,11 +127,9 @@ impl<H, S> Records<H, S> {
 
     /// Whether the map of stubs holds more than four slots per stub (sixteen
     /// at least) and at least `floor` slots, so shrinking it gives memory
-    /// back: expiry removes stubs but leaves tombstones that depress
-    /// `HashMap::capacity()` even while the backing table stays large, so
-    /// we track the peak capacity since the last shrink.
+    /// back.
     pub(in super::super) fn stubs_sparse(&self, floor: usize) -> bool {
-        let capacity = self.stubbed.capacity().max(self.stubbed_peak_cap);
+        let capacity = self.stubbed.capacity();
         capacity >= floor && capacity / STUBS_SPARSE_RATIO > self.stubbed.len().max(16)
     }
 
@@ -145,11 +138,8 @@ impl<H, S> Records<H, S> {
     /// shrink moves the table to under half its size, which is what lets an
     /// allocator free the old one.
     pub(in super::super) fn shrink_stubs(&mut self) {
-        let len = self.stubbed.len();
-        let capacity = self.stubbed.capacity().max(self.stubbed_peak_cap);
-        if capacity / STUBS_SPARSE_RATIO > len.max(16) {
-            self.stubbed.shrink_to(len.saturating_mul(2));
-            self.stubbed_peak_cap = self.stubbed.capacity();
+        if self.stubbed.capacity() / STUBS_SPARSE_RATIO > self.stubbed.len().max(16) {
+            self.stubbed.shrink();
         }
     }
 

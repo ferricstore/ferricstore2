@@ -10,6 +10,7 @@ use wf_application::commands::queue::Partition;
 use wf_storage::cold::{ColdQueue, ColdStore};
 
 use super::Replay;
+use crate::supervision::pressure::{Guard, Pressure};
 use crate::supervision::shard::command::Logged;
 use crate::supervision::shard::state::ShardState;
 use crate::supervision::shard::state::cold::pace::{COOL_EVERY, SETTLE_EVERY};
@@ -72,9 +73,17 @@ fn create(number: usize, state: &[u8]) -> TestResult<Vec<u8>> {
 }
 
 /// The most value bytes the shards hold at any point of a replay of
-/// [`FLOWS`] Flows created in `state`.
-fn most_held(state: &[u8]) -> TestResult<usize> {
+/// [`FLOWS`] Flows created in `state`, on a node with `memory` bytes.
+fn most_held(state: &[u8], memory: Option<u64>) -> TestResult<usize> {
     let (mut states, _dir) = shards()?;
+    let guard = Guard {
+        memory,
+        ..Guard::default()
+    };
+    let pressure = Arc::new(Pressure::new(&guard, 2));
+    for state in &mut states {
+        state.share_pressure(Arc::clone(&pressure));
+    }
     let mut most = 0;
     let mut replay = Replay::new(&mut states, 2, None);
     for number in 0..FLOWS {
@@ -89,7 +98,7 @@ fn most_held(state: &[u8]) -> TestResult<usize> {
 
 #[test]
 fn replay_moves_finished_flows_to_disk_as_it_goes() -> TestResult {
-    let most = most_held(b"completed")?;
+    let most = most_held(b"completed", None)?;
     assert!(
         most <= COOL_EVERY + SETTLE_EVERY,
         "{most} bytes were in memory"
@@ -99,7 +108,19 @@ fn replay_moves_finished_flows_to_disk_as_it_goes() -> TestResult {
 
 #[test]
 fn replay_moves_big_values_to_disk_as_it_goes() -> TestResult {
-    let most = most_held(b"queued")?;
+    let most = most_held(b"queued", None)?;
+    assert!(
+        most <= 2 * COOL_EVERY + SETTLE_EVERY,
+        "{most} bytes were in memory"
+    );
+    Ok(())
+}
+
+/// On a small machine few bytes may be on their way to disk at once: the rest
+/// wait for those, and not in memory for the end of the log.
+#[test]
+fn replay_moves_big_values_to_disk_through_a_small_share() -> TestResult {
+    let most = most_held(b"queued", Some(64 * 1024 * 1024))?;
     assert!(
         most <= 2 * COOL_EVERY + SETTLE_EVERY,
         "{most} bytes were in memory"

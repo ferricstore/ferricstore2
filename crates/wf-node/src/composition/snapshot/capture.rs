@@ -1,67 +1,107 @@
 //! Taking the shards' images from memory to a snapshot's file (ADR-054):
 //! block by block, those past the room in memory over the disk, since what
-//! the file begins with is known once every shard has captured.
+//! the file begins with is known once every shard has captured. New stubs go
+//! to their stub files as they come. With little room the shards take turns.
 
-use std::sync::mpsc;
+use std::sync::mpsc::{self, SyncSender};
 
+use wf_storage::snapshot::files::stubs::StubFiles;
 use wf_storage::snapshot::files::{Gathered, SnapshotFiles};
 
-use crate::supervision::shard::state::Captured;
-use crate::supervision::shard::{Capture, Request, image};
+use crate::supervision::shard::image::cut::BLOCK;
+use crate::supervision::shard::state::{Captured, Piece};
+use crate::supervision::shard::{Capture, Done, Request, image};
 
 use super::super::router::Router;
 use super::NodeError;
 
-/// Blocks that wait to be gathered before the shards wait for them.
+/// Pieces that wait to be gathered before the shards wait for them.
 const AHEAD: usize = 8;
+/// What a shard that captures takes: the block in hand, one that waits, one
+/// being gathered and one that is gone but not yet given back.
+const EACH: usize = 4 * (BLOCK + BLOCK / 4);
+
+/// How many of `shards` shards capture at once with `room` bytes of memory
+/// for the snapshot, and how many bytes of their images stay in it.
+fn shares(room: usize, shards: usize) -> (usize, usize) {
+    let together = (room >> 1)
+        .checked_div(EACH)
+        .unwrap_or(0)
+        .clamp(1, shards.max(1));
+    (together, room.saturating_sub(together.saturating_mul(EACH)))
+}
 
 /// Every shard's capture for snapshot `id`, in shard order, after the last
-/// snapshot `written`, with the hour of the `oldest` stub file that exists:
-/// its image gathered in `images`, each new stub checked to decode.
+/// snapshot `written`, with the hour of the `oldest` stub file that exists,
+/// and their images, gathered in `room` bytes of memory; their new stubs are
+/// appended to `stubs`.
 pub(super) fn capture(
     router: &Router,
     snapshot: (u64, Option<u64>),
     oldest: u64,
-    images: &mut Gathered,
-) -> Result<Vec<Captured>, NodeError> {
+    (files, stubs, room): (&SnapshotFiles, &mut StubFiles, usize),
+) -> Result<(Vec<Captured>, Gathered), NodeError> {
     let shards = router.shards.len();
-    let (sender, receiver) = mpsc::channel();
-    let (blocks, taken) = mpsc::sync_channel(AHEAD);
-    for index in 0..shards {
-        let sender = sender.clone();
-        let capture = Capture {
-            snapshot,
-            oldest,
-            blocks: blocks.clone(),
-            done: Box::new(move |captured| {
+    let (together, held) = shares(room, shards);
+    let mut images = files.gather(shards, held);
+    let captured = in_turns(
+        (shards, together),
+        (&mut images, stubs),
+        |index, pieces, done| {
+            let capture = Capture {
+                snapshot,
+                oldest,
+                pieces,
+                done,
+            };
+            router.send(index, Request::Capture(Box::new(capture)));
+        },
+    )?;
+    Ok((captured, images))
+}
+
+/// Asks `shards` shards for their capture, `together` at a time: each takes
+/// memory for its blocks and answers nothing else meanwhile. Their images are
+/// gathered in `images`, and their new stubs, each checked to decode, appended
+/// to `stubs`.
+fn in_turns(
+    (shards, together): (usize, usize),
+    (images, stubs): (&mut Gathered, &mut StubFiles),
+    mut ask: impl FnMut(usize, SyncSender<(u16, Piece)>, Done<Captured>),
+) -> Result<Vec<Captured>, NodeError> {
+    let mut captured = Vec::with_capacity(shards);
+    let all: Vec<usize> = (0..shards).collect();
+    for turn in all.chunks(together.max(1)) {
+        let (pieces, taken) = mpsc::sync_channel(together.min(AHEAD));
+        let mut answers = Vec::with_capacity(turn.len());
+        for index in turn {
+            let (sender, answer) = mpsc::channel();
+            let done = Box::new(move |captured| {
                 // The snapshot may have failed and stopped listening.
-                let _gone = sender.send((index, captured));
-            }),
-        };
-        router.send(index, Request::Capture(Box::new(capture)));
-    }
-    drop((sender, blocks));
-    // Ends once every shard has sent its image, or could not.
-    for (shard, block) in taken {
-        images.push(usize::from(shard), block)?;
-    }
-    let mut parts: Vec<Option<Captured>> = (0..shards).map(|_| None).collect();
-    for _ in 0..shards {
-        let (index, captured) = receiver.recv().map_err(|_| NodeError::Capture)?;
-        let captured = captured.map_err(|_| NodeError::Capture)?;
-        let decodes = captured
-            .chunks
-            .iter()
-            .all(|(_, chunk)| image::listed::validate_chunk(chunk));
-        if !decodes {
-            return Err(NodeError::SnapshotImage);
+                let _gone = sender.send(captured);
+            });
+            ask(*index, pieces.clone(), done);
+            answers.push(answer);
         }
-        *parts.get_mut(index).ok_or(NodeError::Capture)? = Some(captured);
+        drop(pieces);
+        // Ends once every shard of the turn has sent its image, or could not.
+        for (shard, piece) in taken {
+            match piece {
+                Piece::Image(block) => images.push(usize::from(shard), block)?,
+                Piece::Stubs(hour, chunk) if image::listed::validate_chunk(&chunk) => {
+                    stubs.append(hour, &chunk)?;
+                }
+                Piece::Stubs(..) => return Err(NodeError::SnapshotImage),
+            }
+        }
+        for answer in answers {
+            let Ok(Ok(answered)) = answer.recv() else {
+                return Err(NodeError::Capture);
+            };
+            captured.push(answered);
+        }
     }
-    parts
-        .into_iter()
-        .map(|part| part.ok_or(NodeError::Capture))
-        .collect()
+    Ok(captured)
 }
 
 /// Writes snapshot `id`: `header`, then each shard's image and its length
@@ -95,3 +135,6 @@ pub(super) fn write(
     }
     Ok(writing.finish()?)
 }
+
+#[cfg(test)]
+mod tests;

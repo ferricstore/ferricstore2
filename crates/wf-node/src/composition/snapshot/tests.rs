@@ -17,9 +17,9 @@ mod suite {
 
     use super::super::load::load;
     use super::super::restore::restore_stubs;
-    use super::super::{encode_header, oldest_hour, stage};
+    use super::super::{encode_header, named, oldest_hour};
     use crate::supervision::shard::command::Logged;
-    use crate::supervision::shard::state::ShardState;
+    use crate::supervision::shard::state::{Captured, ShardState};
 
     pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -62,6 +62,19 @@ mod suite {
         let mut state = ShardState::new(RETENTION, (store, queue, (16 * 1024, Duration::ZERO)));
         state.list_stubs();
         Ok((state, cold))
+    }
+
+    /// Appends the `chunks` of new stubs to their stub files; returns the
+    /// files the snapshot of `captured` names.
+    pub(super) fn stage(
+        stubs: &mut StubFiles,
+        chunks: &[(u64, Vec<u8>)],
+        captured: &[Captured],
+    ) -> TestResult<Vec<(u64, u64)>> {
+        for (hour, chunk) in chunks {
+            stubs.append(*hour, chunk).map_err(debug)?;
+        }
+        Ok(named(stubs, captured)?)
     }
 
     /// One shard and the stub files its snapshots name, as a node keeps them.
@@ -133,11 +146,11 @@ mod suite {
             let id = self.next;
             self.next = id.saturating_add(1);
             let oldest = oldest_hour(&self.stubs);
-            let (image, captured) = self
+            let (image, chunks, captured) = self
                 .state
                 .image(now, (id, self.written), oldest)
                 .ok_or("the shard could not capture")?;
-            let named = stage(&mut self.stubs, std::slice::from_ref(&captured))?;
+            let named = stage(&mut self.stubs, &chunks, std::slice::from_ref(&captured))?;
             let mut body = encode_header(0, &named, std::slice::from_ref(&captured))?;
             body.extend_from_slice(&u64::try_from(image.len())?.to_be_bytes());
             body.extend_from_slice(&image);
@@ -152,11 +165,11 @@ mod suite {
             let id = self.next;
             self.next = id.saturating_add(1);
             let oldest = oldest_hour(&self.stubs);
-            let (_, captured) = self
+            let (_, chunks, captured) = self
                 .state
                 .image(now, (id, self.written), oldest)
                 .ok_or("the shard could not capture")?;
-            stage(&mut self.stubs, std::slice::from_ref(&captured))?;
+            stage(&mut self.stubs, &chunks, std::slice::from_ref(&captured))?;
             self.stubs.abandon();
             Ok(())
         }
@@ -364,3 +377,4 @@ mod suite {
 mod model;
 mod room;
 mod shards;
+mod values;

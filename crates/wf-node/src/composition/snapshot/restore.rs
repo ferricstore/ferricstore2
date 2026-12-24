@@ -33,12 +33,15 @@ pub(super) fn restore_stubs(
     (stubs, named): (&StubFiles, &[(u64, u64)]),
 ) -> Result<(), NodeError> {
     for &(hour, length) in named {
-        let chunks = stubs.read(hour, length)?.ok_or(NodeError::SnapshotImage)?;
-        for chunk in chunks {
-            let entries = image::listed::decode_chunk(&chunk).ok_or(NodeError::SnapshotImage)?;
-            for stub in entries {
+        let whole = stubs.read(hour, length, |chunk| {
+            for stub in image::listed::stubs(chunk) {
+                let stub = stub.ok_or(NodeError::SnapshotImage)?;
                 restore_stub(states, (count, shards), (lows, &mut *gone), stub)?;
             }
+            Ok::<_, NodeError>(())
+        })?;
+        if !whole {
+            return Err(NodeError::SnapshotImage);
         }
     }
     Ok(())

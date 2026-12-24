@@ -2,22 +2,22 @@
 //! made since its last capture, which the next capture hands over to be
 //! appended to stub files, and the stubs already written that left, which
 //! each capture names for as long as a snapshot can name the file that holds
-//! them. A shard that leads takes no capture: it prunes them as stubs expire,
+//! them ([`hand`]). A shard that leads takes no capture: it prunes them as stubs expire,
 //! once the time they were removed at has passed too, and an export that finds
 //! a removal scheduled behind what it pruned writes every finished Flow again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use wf_storage::cold::Location;
 
-use super::super::super::image::{self, StubEntry};
 use super::super::records::{PlacedMut, Table};
 use super::super::{Key, ShardState};
-use super::names::Names;
 use super::{HOUR_MS, Stub};
 
-/// A stub handed to an in-flight capture before its snapshot is written.
-type PendingStub = (Key, u64, Location);
+mod hand;
+
+use hand::Handed;
+pub(crate) use hand::Mark;
 
 /// Whether a shard leads, as its stubs see it (ADR-022, ADR-046). Its
 /// member adopts its copy of a follower's snapshot while it leads, which
@@ -68,11 +68,11 @@ pub(in super::super) struct Listed {
     /// this (a Flow scheduled behind what was pruned) writes every finished
     /// Flow again instead.
     pub(super) pruned_below: u64,
-    /// The stubs the last capture handed over, until its snapshot is known
-    /// to be written (with their removal and cold location so any stub that
-    /// left before a failed capture was retried does not leave a phantom entry
-    /// in `gone`).
-    pending: Option<(u64, Vec<PendingStub>)>,
+    /// What the last capture handed over, until its snapshot is known to be
+    /// written.
+    pending: Option<Handed>,
+    /// The mark of the last capture's stubs.
+    last: Mark,
     /// A replicated member's parts holding its finished Flows, by removal
     /// hour.
     pub(super) parts: BTreeMap<u64, Vec<u64>>,
@@ -117,15 +117,6 @@ impl Listed {
         // An hour's worth of them goes with its file: the room goes too.
         self.shrink_gone();
     }
-}
-
-/// A shard's stubs for one snapshot: its image's section, and the chunks
-/// of new stubs to append, by removal hour.
-pub(crate) struct Stubs {
-    pub(crate) section: Vec<u8>,
-    pub(crate) chunks: Vec<(u64, Vec<u8>)>,
-    /// The hour of the earliest removal the shard has scheduled.
-    pub(crate) low_hour: u64,
 }
 
 pub(super) fn stub_mut<'a>(records: &'a mut Table, key: &Key) -> Option<&'a mut Stub> {
@@ -204,15 +195,22 @@ impl ShardState {
         self.cold.listed.fresh = Vec::new();
         self.records
             .stubs()
-            .filter(|(_, stub)| !stub.listed)
+            .filter(|(_, stub)| !stub.mark.listed())
             .map(|(key, _)| key.clone())
             .collect()
     }
 
     /// Notes a stub that leaves, so snapshots no longer restore it.
     pub(in super::super) fn unlisted(&mut self, stub: &Stub) {
-        if stub.listed {
-            self.cold.listed.gone.push((stub.removal, stub.location()));
+        if !stub.mark.listed() {
+            return;
+        }
+        let listed = &mut self.cold.listed;
+        let left = (stub.removal, stub.location());
+        match &mut listed.pending {
+            // In no stub file unless that capture's snapshot is written.
+            Some(handed) if handed.mark == stub.mark => handed.left.push(left),
+            _ => listed.gone.push(left),
         }
     }
 
@@ -239,140 +237,15 @@ impl ShardState {
     /// How many stubs that left a snapshot may still name.
     #[cfg(test)]
     pub(crate) fn gone_count(&self) -> usize {
-        self.cold.listed.gone.len()
+        let listed = &self.cold.listed;
+        let handed = listed.pending.as_ref();
+        listed.gone.len() + handed.map_or(0, |handed| handed.left.len())
     }
 
     /// A stub restored from a stub file that had left before the snapshot.
     pub(crate) fn stub_gone(&mut self, removal: u64, location: Location) {
         self.cold.listed.gone.push((removal, location));
     }
-
-    /// This shard's stubs for snapshot `snapshot`, told the last snapshot
-    /// `written` and the hour of the `oldest` stub file that exists: the
-    /// stubs of a capture whose snapshot was not written are handed over
-    /// again.
-    pub(crate) fn capture_stubs(
-        &mut self,
-        (snapshot, written): (u64, Option<u64>),
-        oldest: u64,
-    ) -> Option<Stubs> {
-        if let Some((id, keys)) = self.cold.listed.pending.take()
-            && written.is_none_or(|written| written < id)
-        {
-            self.hand_again(keys);
-        }
-        let listed = &mut self.cold.listed;
-        let (low, low_hour) = self
-            .expiries
-            .first_key_value()
-            .map_or((u64::MAX, u64::MAX), |((removal, _), _)| {
-                (*removal, *removal / HOUR_MS)
-            });
-        listed.drop_gone_before(oldest);
-        // Each new stub encoded into its hour's chunk, after room for the
-        // chunk's count.
-        let mut hours: BTreeMap<u64, (u64, Vec<u8>)> = BTreeMap::new();
-        let mut handed = Vec::new();
-        let mut failed = false;
-        let fresh = self.take_fresh();
-        let (listed, names) = (&mut self.cold.listed, &self.names);
-        for key in fresh {
-            let Some(stub) = stub_mut(&mut self.records, &key).filter(|stub| !stub.listed) else {
-                continue;
-            };
-            let (count, chunk) = hours
-                .entry(stub.removal / HOUR_MS)
-                .or_insert_with(|| (0, vec![0; 8]));
-            let encoded =
-                entry(&key, stub, names).and_then(|entry| image::encode_stub(chunk, &entry));
-            if encoded.is_none() {
-                failed = true;
-                listed.fresh.push(key);
-                continue;
-            }
-            stub.listed = true;
-            *count = count.saturating_add(1);
-            handed.push((key, stub.removal, stub.location()));
-        }
-        // Written again by the next capture unless this snapshot is.
-        listed.pending = Some((snapshot, handed));
-        if failed {
-            return None;
-        }
-        let chunks = hours
-            .into_iter()
-            .map(|(hour, (count, mut chunk))| {
-                if let Some(head) = chunk.get_mut(..8) {
-                    head.copy_from_slice(&count.to_be_bytes());
-                }
-                (hour, chunk)
-            })
-            .collect();
-        // A restore skips every stub removed before `low` and lists it as
-        // gone again: only the stubs that left from `low` on are written.
-        let outliving: Vec<(u64, Location)> = self
-            .cold
-            .listed
-            .gone
-            .iter()
-            .filter(|(removal, _)| *removal >= low)
-            .copied()
-            .collect();
-        let mut section = Vec::new();
-        image::listed::encode(&mut section, low, &outliving)?;
-        Some(Stubs {
-            section,
-            chunks,
-            low_hour,
-        })
-    }
-}
-
-impl ShardState {
-    /// The stubs of a capture whose snapshot was not written, for the next.
-    /// Any stub that already expired or was replaced since the failed capture
-    /// had its `(removal, location)` pushed into `gone`; drop one matching
-    /// phantom entry per missing stub so failed captures cannot leak `gone`.
-    fn hand_again(&mut self, handed: Vec<PendingStub>) {
-        let mut abandoned: HashMap<(u64, Location), usize> = HashMap::new();
-        for (key, removal, location) in handed {
-            let matching = stub_mut(&mut self.records, &key).filter(|stub| {
-                stub.listed && stub.removal == removal && stub.location() == location
-            });
-            if let Some(stub) = matching {
-                stub.listed = false;
-                self.cold.listed.fresh.push(key);
-            } else {
-                let count = abandoned.entry((removal, location)).or_default();
-                *count = count.saturating_add(1);
-            }
-        }
-        if abandoned.is_empty() {
-            return;
-        }
-        self.cold.listed.gone.retain(|item| {
-            let Some(count) = abandoned.get_mut(item) else {
-                return true;
-            };
-            if *count == 0 {
-                return true;
-            }
-            *count = count.saturating_sub(1);
-            false
-        });
-        self.cold.listed.shrink_gone();
-    }
-}
-
-/// A stub as images encode it, with its names.
-fn entry<'a>(key: &'a Key, stub: &Stub, names: &'a Names) -> Option<StubEntry<'a>> {
-    Some((
-        (&key.0, &key.1),
-        stub.location(),
-        (&**names.name(stub.flow_type)?, &**names.name(stub.state)?),
-        (stub.updated_at, stub.priority, stub.removal),
-        (u64::from(stub.history), u64::from(stub.values)),
-    ))
 }
 
 #[cfg(test)]

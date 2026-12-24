@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use wf_storage::cold::{ColdQueue, ColdStore};
 
+use crate::supervision::pressure::Pressure;
 use crate::supervision::shard::state::ShardState;
 
 use super::{NodeError, QueueNodeConfig};
@@ -19,23 +20,27 @@ use super::{NodeError, QueueNodeConfig};
 /// disk before it goes on.
 pub(super) const SETTLE: Duration = Duration::from_secs(60);
 
-/// The cold store and one empty state per shard using it.
+/// The cold store and one empty state per shard using it, all told by one
+/// [`Pressure`] what memory the node has.
 pub(super) fn shards(
     directory: &Path,
     config: &QueueNodeConfig,
 ) -> Result<(Arc<ColdStore>, Vec<ShardState>), NodeError> {
     let cold = ColdStore::open(&directory.join("cold")).map_err(|_| NodeError::Cold)?;
     let queue = Arc::new(ColdQueue::spawn(&cold).map_err(|_| NodeError::Thread)?);
+    let pressure = Arc::new(Pressure::new(&config.guard, config.shards));
     let states = (0..config.shards)
         .map(|_| {
-            ShardState::new(
+            let mut state = ShardState::new(
                 config.retention_ms,
                 (
                     Arc::clone(&cold),
                     Arc::clone(&queue),
                     (config.kept_memory_bytes, config.value_disk_after),
                 ),
-            )
+            );
+            state.share_pressure(Arc::clone(&pressure));
+            state
         })
         .collect();
     Ok((cold, states))
@@ -60,3 +65,6 @@ pub(super) fn tidy(
     cold.remove_unreferenced(&referenced, named)
         .map_err(|_| NodeError::Cold)
 }
+
+#[cfg(test)]
+mod tests;

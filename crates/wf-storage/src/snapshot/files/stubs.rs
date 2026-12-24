@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Take};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
@@ -102,28 +103,32 @@ impl StubFiles {
         sync_directory(&self.directory).map_err(unavailable)
     }
 
-    /// The chunks of the file of `hour` up to `length`; `None` when the
-    /// file is shorter or a chunk is damaged.
+    /// Hands `each` the chunks of the file of `hour` up to `length`, one in
+    /// memory at a time; whether they were all there: false once the file is
+    /// shorter or a chunk is damaged.
     ///
     /// # Errors
-    /// [`SnapshotError::Unavailable`] when the file cannot be read.
-    pub fn read(&self, hour: u64, length: u64) -> Result<Option<Vec<Vec<u8>>>, SnapshotError> {
-        let bytes = fs::read(self.path(hour)).map_err(unavailable)?;
-        let Some(mut rest) = usize::try_from(length)
-            .ok()
-            .and_then(|length| bytes.get(..length))
-        else {
-            return Ok(None);
-        };
-        let mut chunks = Vec::new();
-        while !rest.is_empty() {
-            let Some((chunk, after)) = frame(rest) else {
-                return Ok(None);
-            };
-            chunks.push(chunk.to_vec());
-            rest = after;
+    /// [`SnapshotError::Unavailable`] when the file cannot be read, and the
+    /// first error of `each`.
+    pub fn read<E: From<SnapshotError>>(
+        &self,
+        hour: u64,
+        length: u64,
+        mut each: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let file = File::open(self.path(hour)).map_err(unavailable)?;
+        if file.metadata().map_err(unavailable)?.len() < length {
+            return Ok(false);
         }
-        Ok(Some(chunks))
+        let mut rest = BufReader::new(file).take(length);
+        let mut chunk = Vec::new();
+        while rest.limit() > 0 {
+            if !frame(&mut rest, &mut chunk).map_err(unavailable)? {
+                return Ok(false);
+            }
+            each(&chunk)?;
+        }
+        Ok(true)
     }
 
     /// Appends `chunk` to the file of `hour`, after what the last written
@@ -291,12 +296,20 @@ fn cut(path: &std::path::Path, length: u64) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-/// The first chunk of `bytes` and what follows it; `None` when the frame is
-/// cut or its checksum does not hold.
-fn frame(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (length, rest) = bytes.split_first_chunk::<4>()?;
-    let (checksum, rest) = rest.split_first_chunk::<4>()?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-    let (chunk, after) = rest.split_at_checked(length)?;
-    (crc32fast::hash(chunk) == u32::from_be_bytes(*checksum)).then_some((chunk, after))
+/// Reads the next chunk of `rest` into `chunk`; false when its frame is cut
+/// or its checksum does not hold.
+fn frame(rest: &mut Take<impl Read>, chunk: &mut Vec<u8>) -> std::io::Result<bool> {
+    let (mut length, mut checksum) = ([0; 4], [0; 4]);
+    if rest.limit() < 8 {
+        return Ok(false);
+    }
+    rest.read_exact(&mut length)?;
+    rest.read_exact(&mut checksum)?;
+    let length = u32::from_be_bytes(length);
+    if rest.limit() < u64::from(length) {
+        return Ok(false);
+    }
+    chunk.clear();
+    rest.by_ref().take(u64::from(length)).read_to_end(chunk)?;
+    Ok(crc32fast::hash(chunk) == u32::from_be_bytes(checksum))
 }

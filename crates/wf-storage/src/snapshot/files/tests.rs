@@ -181,10 +181,12 @@ mod suite {
             .lengths()
             .get(&10)
             .ok_or("hour 10 missing from lengths")?;
-        assert_eq!(
-            stubs.read(10, new_len)?,
-            Some(vec![b"fresh-attempt-bytes".to_vec()])
-        );
+        let mut chunks = Vec::new();
+        assert!(stubs.read(10, new_len, |chunk| {
+            chunks.push(chunk.to_vec());
+            Ok::<_, crate::snapshot::files::SnapshotError>(())
+        })?);
+        assert_eq!(chunks, [b"fresh-attempt-bytes".to_vec()]);
         Ok(())
     }
 

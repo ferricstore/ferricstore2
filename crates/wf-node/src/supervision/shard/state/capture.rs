@@ -5,15 +5,22 @@ use wf_application::commands::flow::history;
 use super::super::image::cut::{Blocks, Cut};
 use super::super::image::{self, Kept, Restored};
 use super::cold::Slot;
+use super::cold::listed::Mark;
 use super::events::History;
 use super::{Entry, Key, ShardState, flow_key};
 
-/// A shard's share of a snapshot beside its image: the chunks of stubs made
-/// since its last capture to append to stub files by removal hour (ADR-021),
-/// the hour of its earliest scheduled removal, and the newest format level
-/// whose forms it stored.
+/// What a shard hands over as it captures (ADR-054).
+pub(crate) enum Piece {
+    /// The next block of its image.
+    Image(Vec<u8>),
+    /// Stubs made since its last capture: a chunk to append to the stub file
+    /// of a removal hour (ADR-021).
+    Stubs(u64, Vec<u8>),
+}
+
+/// What a snapshot says of a shard beside its image: the hour of its earliest
+/// scheduled removal, and the newest format level whose forms it stored.
 pub(crate) struct Captured {
-    pub(crate) chunks: Vec<(u64, Vec<u8>)>,
     pub(crate) low_hour: u64,
     pub(crate) level: u16,
 }
@@ -64,55 +71,60 @@ impl ShardState {
     }
 
     /// Sends the shard's image, every record in creation order, a block at a
-    /// time (ADR-054) to `send`, which says whether it took it; then hands
-    /// over the stubs made since the last capture, for snapshot `snapshot`
-    /// after the last snapshot `written`, when the oldest stub file that
-    /// exists is of hour `oldest`. `None` when a record cannot be imaged or a
-    /// block was not taken.
+    /// time (ADR-054) to `send`, which says whether it took it; before it, the
+    /// stubs made since the last capture, for snapshot `snapshot` after the
+    /// last snapshot `written`, when the oldest stub file that exists is of
+    /// hour `oldest`. `None` when a record cannot be imaged or a piece was
+    /// not taken.
     pub(crate) fn capture(
         &mut self,
         now: u64,
         (snapshot, oldest): ((u64, Option<u64>), u64),
-        send: &mut dyn FnMut(Vec<u8>) -> bool,
+        send: &mut dyn FnMut(Piece) -> bool,
     ) -> Option<Captured> {
         self.records.shrink();
         self.prune_empty_indexes();
+        let stubs = self.capture_stubs(snapshot, oldest, &mut |hour, chunk| {
+            send(Piece::Stubs(hour, chunk))
+        })?;
         let estimated = self
             .records
             .hot_len()
             .saturating_mul(256)
             .saturating_add(128);
-        let mut blocks = Blocks::new(estimated, send);
+        let mut send = |block| send(Piece::Image(block));
+        let mut blocks = Blocks::new(estimated, &mut send);
         self.encode_hot_records(&mut blocks)?;
         self.encode_tail(now, &mut blocks)?;
-        let stubs = self.capture_stubs(snapshot, oldest)?;
         blocks.out().extend_from_slice(&stubs.section);
         blocks.cut()?;
         self.encode_holdings(&mut blocks)?;
         image::encode_stored(&mut blocks, &self.kept_on_disk())?;
         blocks.end()?;
         Some(Captured {
-            chunks: stubs.chunks,
             low_hour: stubs.low_hour,
             level: self.stored_level(),
         })
     }
 
-    /// The shard's image in one piece, with what [`Self::capture`] hands over
-    /// beside it.
+    /// The shard's image in one piece, with the chunks of new stubs and what
+    /// [`Self::capture`] says beside it.
     #[cfg(test)]
     pub(crate) fn image(
         &mut self,
         now: u64,
         snapshot: (u64, Option<u64>),
         oldest: u64,
-    ) -> Option<(Vec<u8>, Captured)> {
-        let mut image = Vec::new();
-        let captured = self.capture(now, (snapshot, oldest), &mut |block| {
-            image.extend_from_slice(&block);
+    ) -> Option<(Vec<u8>, Vec<(u64, Vec<u8>)>, Captured)> {
+        let (mut image, mut chunks) = (Vec::new(), Vec::new());
+        let captured = self.capture(now, (snapshot, oldest), &mut |piece| {
+            match piece {
+                Piece::Image(block) => image.extend_from_slice(&block),
+                Piece::Stubs(hour, chunk) => chunks.push((hour, chunk)),
+            }
             true
         })?;
-        Some((image, captured))
+        Some((image, chunks, captured))
     }
 
     /// The holdings section (audit gap G10), after the stubs.
@@ -174,13 +186,15 @@ impl ShardState {
             &key,
             (image.updated_at, sequence),
         );
-        self.attr_index
-            .record_restored_stub(stub.flow_type, sequence, key.clone());
+        self.attr_index.record_restored_stub(stub.flow_type);
+        stub.restored = true;
         self.expiries.insert((image.removal, sequence), key.clone());
         self.cold_store().hold(image.location.file, 1);
         // Restored from a stub file (ADR-021); a replicated member's
         // snapshots write none.
-        stub.listed = self.lists_stubs();
+        if self.lists_stubs() {
+            stub.mark = Mark::WRITTEN;
+        }
         self.records.insert(key, Slot::Cold(stub));
         Some(())
     }

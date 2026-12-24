@@ -43,7 +43,7 @@ fn restore_from_snapshot(
     cold_store: Arc<ColdStore>,
     now: u64,
 ) -> TestResult<ShardState> {
-    let (bytes, captured) = source
+    let (bytes, chunks, _) = source
         .image(now, (1, None), u64::MAX)
         .ok_or("snapshot capture returned None")?;
     let decoded = image::whole::decode(&bytes).ok_or("snapshot image decode failed")?;
@@ -56,7 +56,7 @@ fn restore_from_snapshot(
     for restored in decoded.records {
         fresh.restore(restored);
     }
-    for (_, chunk) in &captured.chunks {
+    for (_, chunk) in &chunks {
         let stubs = image::listed::decode_chunk(chunk).ok_or("stub chunk decode failed")?;
         for stub in stubs {
             if stub.removal >= decoded.listed.low

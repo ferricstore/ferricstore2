@@ -2,7 +2,9 @@
 //! stubs after [`ShardState::go_live`].
 //!
 //! Startup (`restore_stub` + `pack_indexes`) and follower snapshot installation
-//! (`export.rs`) do zero cold reads. Once a shard is live, the shard driver
+//! (`export.rs`) do zero cold reads, and list no stub: each has a mark that it
+//! was restored, and the first live step looks for those whose type has an
+//! indexed policy (ADR-054). Once a shard is live, the shard driver
 //! advances [`ShardState::step_attr_rebuild`] by at most [`REBUILD_BATCH`]
 //! stubs per round or idle turn, using coalesced
 //! [`wf_storage::cold::ColdReader::read_batch_best_effort`] +
@@ -21,6 +23,7 @@ use wf_storage::cold::Location;
 use super::super::super::image::project::scan_attributes;
 use super::super::records::Placed;
 use super::super::{Key, Map, ShardState};
+use super::Set;
 
 /// Maximum restored stubs inspected and read from cold files in one shard turn.
 pub(super) const REBUILD_BATCH: usize = 512;
@@ -28,10 +31,9 @@ pub(super) const REBUILD_BATCH: usize = 512;
 /// Per-shard incremental cold-stub rebuild queue owned by [`super::AttrIndex`].
 #[derive(Default)]
 pub(super) struct RebuildQueue {
-    /// Raw `(type_id, sequence, key)` tuples recorded by `restore_stub` before
-    /// policies are installed and the shard goes live.
-    pending: Vec<(u32, u64, Key)>,
-    /// Per-type queues for policy-indexed types, partitioned on the first live
+    /// Whether stubs were restored that no step looked for yet.
+    restored: bool,
+    /// Per-type queues for policy-indexed types, found on the first live
     /// rebuild step and drained from the back in [`REBUILD_BATCH`] slices.
     by_type: Vec<(u32, Vec<(u64, Key)>)>,
 }
@@ -43,16 +45,12 @@ struct PendingBatch {
 }
 
 impl RebuildQueue {
-    pub(super) fn push(&mut self, type_id: u32, sequence: u64, key: Key) {
-        self.pending.push((type_id, sequence, key));
+    pub(super) const fn restored(&mut self) {
+        self.restored = true;
     }
 
     pub(super) const fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.by_type.is_empty()
-    }
-
-    fn take_pending(&mut self) -> Vec<(u32, u64, Key)> {
-        std::mem::take(&mut self.pending)
+        !self.restored && self.by_type.is_empty()
     }
 
     fn push_type(&mut self, type_id: u32, items: Vec<(u64, Key)>) {
@@ -108,7 +106,7 @@ impl ShardState {
             let Some(Placed::Cold(stub)) = self.records.get(&key) else {
                 continue;
             };
-            if stub.sequence != expected_seq {
+            if stub.sequence != expected_seq || !stub.restored {
                 continue;
             }
             let Some(part_id) = self.partitions.lookup(&key.0) else {
@@ -160,15 +158,26 @@ impl ShardState {
     }
 
     fn prepare_attr_rebuild(&mut self) {
-        let pending = self.attr_index.rebuild_mut().take_pending();
-        if pending.is_empty() {
+        if !std::mem::take(&mut self.attr_index.rebuild_mut().restored) {
+            return;
+        }
+        let types = self.attr_index.restored_cold_types.iter().copied();
+        let indexed: Set<u32> = types
+            .filter(|type_id| self.has_indexed_policy_id(*type_id))
+            .collect();
+        if indexed.is_empty() {
             return;
         }
         let mut grouped: Map<u32, Vec<(u64, Key)>> = Map::default();
-        for (type_id, seq, key) in pending {
-            if self.has_indexed_policy_id(type_id) {
-                grouped.entry(type_id).or_default().push((seq, key));
+        for (key, stub) in self.records.stubs() {
+            if stub.restored && indexed.contains(&stub.flow_type) {
+                let items = grouped.entry(stub.flow_type).or_default();
+                items.push((stub.sequence, key.clone()));
             }
+        }
+        // In the order they were restored in, as they lie on disk.
+        for items in grouped.values_mut() {
+            items.sort_unstable_by_key(|(sequence, _)| *sequence);
         }
         let mut ordered: Vec<(u32, Vec<(u64, Key)>)> = grouped.into_iter().collect();
         // Sort descending so `pop`/`last_mut` processes lowest `type_id` first.

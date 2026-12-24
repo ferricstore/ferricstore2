@@ -25,7 +25,7 @@ use wf_storage::cold::{ColdQueue, ColdReader, ColdStore, Location};
 use super::super::image;
 use super::super::inbox::ShardInbox;
 use super::events::History;
-use super::kept::{Files, Moved};
+use super::kept::Files;
 use super::key::KeyLookup;
 use super::records::{Placed, PlacedMut, SlotId};
 use super::{Entry, Key, Map, ShardState};
@@ -33,15 +33,16 @@ use super::{Entry, Key, Map, ShardState};
 /// Flows removed in the same hour share files.
 const HOUR_MS: u64 = 3_600_000;
 
+pub(super) mod answer;
 pub(super) mod cache;
-mod listed;
+pub(super) mod listed;
 pub(super) mod names;
 pub(crate) mod pace;
 mod parts;
 pub(super) mod settle;
 
+use answer::HeldAnswer;
 pub(super) use parts::{ExportStub, Exporting};
-use settle::{Ack, HeldAnswer};
 
 /// Where a Flow is.
 pub(super) enum Slot {
@@ -77,7 +78,10 @@ pub(super) struct Stub {
     pub(super) history: u32,
     pub(super) values: u32,
     /// Whether a snapshot wrote it to a stub file (ADR-021).
-    pub(super) listed: bool,
+    pub(super) mark: listed::Mark,
+    /// Whether a restart or an install restored it, so that nothing indexed its
+    /// attributes yet.
+    pub(super) restored: bool,
 }
 
 impl Stub {
@@ -112,14 +116,6 @@ impl Deref for Seen<'_> {
             Self::Cached(entry) => entry,
         }
     }
-}
-
-/// What the cold writer answers a shard: finished Flows' images, or kept
-/// versions (ADR-016 phase D), now durable.
-pub(super) enum Answer {
-    Cold(Vec<Ack>),
-    Kept(Vec<Moved>),
-    Placed(Vec<super::placed::Moving>),
 }
 
 /// The cold store and writer, and the bytes of kept versions a running

@@ -7,6 +7,8 @@ use super::super::cold::Stub;
 use super::{Found, Records, SlotId, Table};
 use crate::supervision::shard::state::{Key, flow_key};
 
+mod growth;
+
 fn key(number: u32) -> Key {
     flow_key(Partition::Auto(0), number.to_be_bytes().to_vec())
 }
@@ -244,33 +246,26 @@ fn a_slab_is_sparse_by_capacity_past_the_floor_and_four_to_one() {
     );
 }
 
-/// `trim_trailing` pops only vacant tail slots, so a slab can hold 8x its
-/// live entries with `slots.len()` under 4x of them; the capacity is what
-/// stays resident, and what the predicate reads.
+/// `trim_trailing` gives back the blocks past the last live entry but keeps
+/// the first one, so a slab can hold 8x its live entries with `slots.len()`
+/// under 4x of them; the capacity is what stays resident, and what the
+/// predicate reads.
 #[test]
 fn a_slab_with_a_trimmed_tail_and_a_big_capacity_is_still_sparse() {
     let mut records = Test::default();
     for number in 0..8_192 {
         let _ = records.put_hot(key(number), number);
     }
-    // Every third Flow below 3,072 stays; the rest and the whole tail go.
+    // Every third Flow below 1,536 stays; the rest and the whole tail go.
     for number in 0..8_192 {
-        if number >= 3_072 || number % 3 != 0 {
+        if number >= 1_536 || number % 3 != 0 {
             records.put_stubbed(key(number), "cold");
         }
     }
     records.shrink();
-    assert_eq!(records.hot().count(), 1_024);
-    assert!(
-        records.slab_capacity() >= 8_192,
-        "{}",
-        records.slab_capacity()
-    );
-    assert!(
-        records.slab_free_len() > 1_900,
-        "{}",
-        records.slab_free_len()
-    );
+    assert_eq!(records.hot().count(), 512);
+    assert_eq!(records.slab_capacity(), FLOOR);
+    assert!(records.slab_free_len() > 900, "{}", records.slab_free_len());
     assert!(records.slab_sparse(FLOOR));
 }
 

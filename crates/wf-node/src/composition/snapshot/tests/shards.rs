@@ -7,12 +7,10 @@
 mod cases {
     use wf_application::commands::queue::Partition;
 
-    use super::super::suite::{HOUR, Node, TestResult, names, shard};
+    use super::super::suite::{HOUR, Node, TestResult, names, shard, stage};
     use crate::composition::router::shard_index;
     use crate::composition::snapshot::restore::{Gone, restore_stubs};
-    use crate::composition::snapshot::stage;
     use crate::supervision::shard::image;
-    use crate::supervision::shard::state::Captured;
 
     const REMOVAL: u64 = HOUR + 100_000;
 
@@ -36,34 +34,33 @@ mod cases {
         gone: &[(usize, usize)],
     ) -> TestResult<Vec<Restored>> {
         let mut nodes = Vec::new();
-        let mut captured: Vec<Option<Captured>> = Vec::new();
+        let mut captured = Vec::new();
         for (index, partition) in partitions.iter().enumerate() {
             let mut node = Node::start()?;
             node.finish_in(partition.clone(), &format!("x{index}"), REMOVAL)?;
             let image = node.state.image(HOUR + 120_000, (1, None), u64::MAX);
-            captured.push(image.map(|(_, captured)| captured));
+            captured.push(image.map(|(_, chunks, captured)| (chunks, captured)));
             nodes.push(node);
         }
-        let mut ordered = Vec::new();
+        let (mut chunks, mut ordered) = (Vec::new(), Vec::new());
         for &index in order {
             let part = captured.get_mut(index).and_then(Option::take);
-            ordered.push(part.ok_or("the shard could not capture")?);
+            let (new, part) = part.ok_or("the shard could not capture")?;
+            chunks.extend(new);
+            ordered.push(part);
         }
-        let mut places = ordered
-            .iter()
-            .flat_map(|part| &part.chunks)
-            .map(|(_, chunk)| {
-                image::listed::decode_chunk(chunk)
-                    .and_then(|stubs| stubs.into_iter().next())
-                    .map(|stub| (stub.removal, stub.location))
-            });
+        let mut places = chunks.iter().map(|(_, chunk)| {
+            image::listed::decode_chunk(chunk)
+                .and_then(|stubs| stubs.into_iter().next())
+                .map(|stub| (stub.removal, stub.location))
+        });
         let place = places.next().flatten().ok_or("no stub")?;
         for other in places {
             assert_eq!(other, Some(place), "the same removal and place");
         }
         // The directory of the stub files goes with its node.
         let stubs = &mut nodes.first_mut().ok_or("no node")?.stubs;
-        let named = stage(stubs, &ordered)?;
+        let named = stage(stubs, &chunks, &ordered)?;
         let mut states = Vec::new();
         let mut colds = Vec::new();
         for _ in 0..count {
