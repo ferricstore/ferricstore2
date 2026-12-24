@@ -374,5 +374,6 @@ mod suite {
     }
 }
 
+mod broken_off;
 mod led;
 mod level;

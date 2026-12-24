@@ -36,6 +36,7 @@ const HOUR_MS: u64 = 3_600_000;
 pub(super) mod cache;
 mod listed;
 pub(super) mod names;
+pub(crate) mod pace;
 mod parts;
 pub(super) mod settle;
 

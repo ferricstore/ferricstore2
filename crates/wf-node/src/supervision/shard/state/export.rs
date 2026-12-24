@@ -1,8 +1,7 @@
 //! A shard's portable image (ADR-018 phase 3): every Flow as a record, so
-//! another member can install it without this one's files; and its
-//! installation into a fresh shard, whose finished Flows move to its own
-//! cold files as they arrive. Both go a block at a time (`image::blocks`),
-//! so neither holds the shard's whole image.
+//! another member can install it (`super::install`) without this one's
+//! files. It goes a block at a time (`image::blocks`), so the shard never
+//! holds its whole image.
 //!
 //! The export (ADR-022): the head, the shard's earliest scheduled removal
 //! and the finished Flows that left its parts out of removal order, its hot
@@ -11,23 +10,18 @@
 //! earlier exports are named again, and the Flows finished since go in new
 //! ones, each a finished block (removal, cold location, then its cold image
 //! copied as its cold file holds it, each run of adjacent images read at
-//! once). Install skips a finished Flow that left.
+//! once).
 
-use std::collections::HashSet;
 use std::sync::mpsc;
-use std::time::Duration;
 
 use wf_storage::cold::Location;
 
+#[cfg(test)]
 use super::super::Part;
-use super::super::image::{self, Kept, blocks, listed};
+use super::super::image::{self, Kept, listed};
 use super::cold::ExportStub;
-use super::{Entry, Key, ShardState, cold, flow_key};
+use super::{Entry, Key, ShardState};
 
-/// Records an install restores between moving finished Flows to disk.
-const COOL_EVERY: usize = 1024;
-/// How long an install waits for those Flows' images to be durable.
-const COOL_WAIT: Duration = Duration::from_secs(60);
 /// Bytes of finished blocks one new part takes before the next starts.
 const PART_BYTES: usize = 16 * 1024 * 1024;
 /// Fewer new finished Flows of one removal hour than this, in fewer bytes
@@ -210,119 +204,6 @@ impl ShardState {
             })
             .ok()?;
         framed.then_some((part, end))
-    }
-
-    /// Restores the finished Flow whose cold image a part carried.
-    fn restore_finished(&mut self, image: &[u8]) -> Option<()> {
-        let (restored, history) = cold::image_parts(image)?;
-        let key = flow_key(restored.partition, restored.id);
-        let meta = restored.meta.map(Box::new);
-        self.reinstate(key, (restored.record, restored.priority, meta, history));
-        Some(())
-    }
-
-    fn maybe_cool_install(&mut self, restored: &mut usize) {
-        *restored = restored.wrapping_add(1);
-        if restored.is_multiple_of(COOL_EVERY) {
-            self.cool();
-            self.settle_cold(COOL_WAIT);
-        }
-    }
-
-    /// Settles in-flight cold writes and releases every stub hold owned by
-    /// this shard before it is discarded. Any answer buffered after timeout or
-    /// arriving after the receiver drops releases its holds via `HeldAnswer`,
-    /// and hot `FlowValue::OnDisk` / `Retained::Stored` holds release when
-    /// their `StoredValue`s drop with the old shard immediately afterward.
-    fn release_all_cold(&mut self) {
-        self.settle_cold(COOL_WAIT);
-        let mut releases: Vec<(u64, u64)> = Vec::new();
-        for (_, stub) in self.records.stubs() {
-            cold::settle::add_release(&mut releases, stub.file());
-        }
-        if !releases.is_empty() {
-            drop(self.cold.store.release_batch(&releases));
-        }
-    }
-
-    fn load_install(&mut self, next: &mut dyn FnMut() -> Option<Part>) -> Option<()> {
-        let mut block = || match next()? {
-            Part::Block(block) => Some(block),
-            Part::Commit => None,
-        };
-        let head = blocks::head(&block()?)?;
-        for value in head.shared {
-            self.store_shared(
-                value.partition,
-                value.reference,
-                value.bytes,
-                value.expires_at,
-            );
-        }
-        for (flow_type, generation, policy) in head.policies {
-            self.restore_policy(&flow_type, generation, &policy).ok()?;
-        }
-        for (kind, name, value) in head.governance {
-            self.restore_governance(kind, &name, Some(value)).ok()?;
-        }
-        let kept = listed::decode_section(&block()?)?;
-        let gone: HashSet<(u64, Location)> = kept.gone.into_iter().collect();
-        let mut restored: usize = 0;
-        loop {
-            let record = block()?;
-            if record.is_empty() {
-                break;
-            }
-            self.restore(blocks::record(&record)?);
-            self.maybe_cool_install(&mut restored);
-        }
-        loop {
-            let finished = block()?;
-            if finished.is_empty() {
-                break;
-            }
-            let (removal, location, image) = listed::decode_finished(&finished)?;
-            if removal >= kept.low && !gone.contains(&(removal, location)) {
-                self.restore_finished(image)?;
-                self.maybe_cool_install(&mut restored);
-            }
-        }
-        let trailer = blocks::trailer(&block()?)?;
-        for stub in trailer.stubs {
-            self.restore_stub(stub)?;
-        }
-        for holding in trailer.holdings {
-            self.restore_holdings(holding.partition, holding.id, &holding.refs);
-        }
-        for kept in trailer.stored {
-            self.restore_stored(kept.partition, kept.id, (kept.kept, kept.location));
-        }
-        matches!(next(), Some(Part::Commit)).then_some(())
-    }
-
-    /// Builds a fresh shard from the blocks `next` yields, as
-    /// [`Self::export_to`] sends them, and replaces this one with it once
-    /// they end in a commit; `None`, leaving the shard as it was, when a
-    /// block does not decode or restore, or the blocks stop first.
-    pub(crate) fn install_from(&mut self, next: &mut dyn FnMut() -> Option<Part>) -> Option<()> {
-        let mut fresh = Self::new(self.retention_ms, self.cold.handles());
-        if self.lists_stubs() {
-            fresh.list_stubs();
-        }
-        if fresh.load_install(next).is_none() {
-            fresh.release_all_cold();
-            return None;
-        }
-        fresh.pack_indexes();
-        if let Some(users) = self.users.take() {
-            fresh.keep_users(users);
-        }
-        fresh.level = self.level.clone();
-        fresh.cold.wake.clone_from(&self.cold.wake);
-        fresh.on_hold = self.on_hold;
-        self.release_all_cold();
-        *self = fresh;
-        Some(())
     }
 }
 

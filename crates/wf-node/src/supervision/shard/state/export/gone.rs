@@ -4,8 +4,9 @@
 
 #[cfg(test)]
 mod suite {
+    use super::super::super::flow_key;
+    use super::super::ShardState;
     use super::super::tests::suite::{shard, stub_image};
-    use super::super::{ShardState, flow_key};
     use crate::supervision::shard::command::Logged;
     use crate::supervision::shard::state::Parts;
 

@@ -129,15 +129,27 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
     let mut empty = shard()?;
     let empty_blocks = export_blocks(&mut empty).ok_or("export empty")?;
 
-    // Aborted install (no Part::Commit) releases fresh's stub hold and keeps live intact.
+    // The old Flows go before the first block of the new ones is asked for
+    // (ADR-054), and an aborted install (no Part::Commit) releases what it
+    // had loaded: the shard holds nothing and says so.
     let mut abort_blocks = empty_blocks.clone();
     if let Some(last) = abort_blocks.last_mut() {
         *last = trailer_with_stub(9).ok_or("trailer")?;
     }
     let mut abort_iter = abort_blocks.into_iter().map(Part::Block);
-    assert!(live.install_from(&mut || abort_iter.next()).is_none());
+    let store = Arc::clone(&live.cold.store);
+    let mut held_while_loading = Vec::new();
+    let aborted = live.install_from(&mut || {
+        held_while_loading.push(store.held().contains(&7));
+        abort_iter.next()
+    });
+    assert!(aborted.is_none());
+    assert!(held_while_loading.iter().all(|held| !held));
     assert!(!live.cold_store().held().contains(&9));
-    assert!(live.cold_store().held().contains(&7));
+    assert!(live.broken_off());
+    assert!(live.on_hold());
+    live.restore_stub(stub_image(7, 0)).ok_or("live stub")?;
+    restore_hot_with_cold_values(&mut live, 13, 15)?;
 
     // Committed install releases old stub, placed, and retained holds exactly once,
     // while preserving `on_hold` and `cold.wake`.
@@ -146,6 +158,7 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
     let mut commit_iter = commit_parts.into_iter();
     live.install_from(&mut || commit_iter.next())
         .ok_or("commit install")?;
+    assert!(!live.broken_off());
     assert!(!live.cold_store().held().contains(&7));
     assert!(live.cold_store().held().contains(&13));
     assert!(live.cold_store().held().contains(&15));

@@ -89,11 +89,16 @@ impl Placing {
         }
     }
 
-    /// The next Flow whose wait is over, while there is room on the way.
-    fn next_due(&mut self, now: Instant) -> Option<Key> {
+    /// The latest a Flow was noted whose wait is over by now; `None` when
+    /// none can be.
+    pub(super) fn waited(&self) -> Option<Instant> {
+        Instant::now().checked_sub(self.delay)
+    }
+
+    /// The next Flow noted by `noted_by`, while there is room on the way.
+    fn next_due(&mut self, noted_by: Instant) -> Option<Key> {
         let (noted, _) = self.waiting.front()?;
-        if self.sending >= MAX_SENDING || noted.checked_add(self.delay).is_some_and(|due| due > now)
-        {
+        if self.sending >= MAX_SENDING || *noted > noted_by {
             return None;
         }
         let (_, key) = self.waiting.pop_front()?;
@@ -209,15 +214,14 @@ impl ShardState {
         }
     }
 
-    /// Hands the big values that waited long enough to the cold writer.
-    pub(super) fn place(&mut self) {
-        if self.cold.placing.waiting.is_empty() {
+    /// Hands the big values noted by `noted_by` to the cold writer.
+    pub(super) fn place(&mut self, noted_by: Option<Instant>) {
+        let Some(noted_by) = noted_by.filter(|_| !self.cold.placing.is_empty()) else {
             return;
-        }
-        let now = Instant::now();
+        };
         let mut images = Vec::new();
         let mut moving = Vec::new();
-        while let Some(key) = self.cold.placing.next_due(now) {
+        while let Some(key) = self.cold.placing.next_due(noted_by) {
             let Some(entry) = self.records.hot_key(&key) else {
                 continue;
             };

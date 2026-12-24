@@ -13,9 +13,14 @@ use wf_domain::workflow::Outcome;
 
 use crate::supervision::shard::command::Logged;
 use crate::supervision::shard::state::ShardState;
+use crate::supervision::shard::state::cold::pace::Pace;
 
 use super::NodeError;
+use super::cold::SETTLE;
 use super::router::shard_index;
+
+#[cfg(test)]
+mod tests;
 
 /// The loaded snapshot, as replay sees it.
 pub(crate) struct Cut {
@@ -52,6 +57,8 @@ pub(crate) struct Replay<'a> {
     /// Records replayed so far.
     position: usize,
     newest_marker: u64,
+    /// When finished Flows and big values go to disk (ADR-054).
+    pace: Pace,
 }
 
 impl<'a> Replay<'a> {
@@ -62,6 +69,7 @@ impl<'a> Replay<'a> {
             cut,
             position: 0,
             newest_marker: 0,
+            pace: Pace::new(),
         }
     }
 
@@ -74,7 +82,24 @@ impl<'a> Replay<'a> {
             return Err(failed);
         }
         self.position = self.position.saturating_add(1);
+        self.cool(record.len());
         Ok(())
+    }
+
+    /// Moves the finished Flows and big values of the log applied so far to
+    /// disk once enough of it, `applied` bytes more, was.
+    fn cool(&mut self, applied: usize) {
+        let Some(due) = self.pace.arrived(applied) else {
+            return;
+        };
+        for state in self.states.iter_mut().filter(|state| state.needs_cool()) {
+            state.cool_noted_by(Some(due.noted_by));
+        }
+        if due.wait {
+            for state in self.states.iter_mut() {
+                state.settle_cold(SETTLE);
+            }
+        }
     }
 
     /// Applies one record; `None` when it does not decode or apply.

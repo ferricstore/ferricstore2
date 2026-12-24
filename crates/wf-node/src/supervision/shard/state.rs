@@ -15,7 +15,7 @@ mod capture;
 mod catalog;
 mod children;
 mod claim;
-mod cold;
+pub(crate) mod cold;
 mod create_many;
 pub(crate) mod credit;
 mod effect;
@@ -31,6 +31,7 @@ mod governance;
 mod hash_tests;
 mod hold;
 mod index;
+mod install;
 mod kept;
 mod key;
 mod level;
@@ -160,6 +161,8 @@ pub(crate) struct ShardState {
     live: bool,
     /// Whether the node is on hold (ADR-049).
     on_hold: bool,
+    /// Whether an install left the shard without its Flows (ADR-054).
+    contents: install::Contents,
     /// Child events waiting for this round to settle them.
     child_events: Vec<children::ChildEvent>,
     /// Parents that closed or that children changed this round, whose
@@ -238,6 +241,7 @@ impl ShardState {
             tags_at: 0,
             live: false,
             on_hold: false,
+            contents: install::Contents::Whole,
             child_events: Vec::new(),
             closing: Vec::new(),
             policies: Map::default(),
@@ -258,6 +262,16 @@ impl ShardState {
             upkeep: upkeep::Upkeep::default(),
             tally: tally::Tally::default(),
         }
+    }
+
+    /// Bytes of payloads in memory.
+    #[cfg(test)]
+    pub(crate) fn payloads_held(&self) -> usize {
+        let held = self.records.in_memory().filter_map(|(_, entry)| {
+            let payload = entry.record.payload()?;
+            payload.bytes().map(<[u8]>::len)
+        });
+        held.sum()
     }
 
     /// Starts live operation once replay is done.

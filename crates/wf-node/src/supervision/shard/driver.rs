@@ -244,6 +244,10 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
                 request.fail(ServiceError::Reroute);
                 continue;
             }
+            if state.broken_off() && !matches!(request, Request::Install { .. }) {
+                request.fail(ServiceError::Unavailable);
+                continue;
+            }
             if let Some(finish) = handle(
                 &mut state,
                 (links.index, now),

@@ -313,10 +313,11 @@ fn read_start(source: &mut dyn Read) -> Result<(u16, u16, u64), ConsensusLogErro
     Ok((level, read_u16(source)?, 6))
 }
 
-/// Installs `source` into every shard, reading it once: each shard builds
-/// its new state from its blocks as they are read, and takes it once the
-/// whole snapshot was read and its check held (a read that fails, the
-/// check included, leaves every shard as it was).
+/// Installs `source` into every shard, reading it once: each shard gives up
+/// its Flows, builds its new state from its blocks as they are read
+/// (ADR-054), and answers for it once the whole snapshot was read and its
+/// check held. After a read that failed, the check included, no shard has
+/// any Flow, and every one refuses what it is asked.
 pub(super) fn install(
     router: &Router,
     mut source: Box<dyn SnapshotSource>,
@@ -364,7 +365,7 @@ pub(super) fn install(
         if outcome.is_ok() && blocks.send(Fed::Commit).is_err() {
             outcome = Err(machine_error("an installing shard stopped"));
         }
-        // Dropped without a commit, a shard keeps its state.
+        // Dropped without a commit, a shard gives up what it loaded.
         drop(blocks);
         let installed = answered.recv().ok().and_then(Result::ok);
         if outcome.is_ok() && installed.is_none() {

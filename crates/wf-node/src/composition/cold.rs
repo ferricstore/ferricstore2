@@ -16,8 +16,8 @@ use crate::supervision::shard::state::ShardState;
 use super::{NodeError, QueueNodeConfig};
 
 /// How long an opening node waits for replay's finished Flows to reach
-/// disk before it tidies the cold files.
-const SETTLE: Duration = Duration::from_secs(60);
+/// disk before it goes on.
+pub(super) const SETTLE: Duration = Duration::from_secs(60);
 
 /// The cold store and one empty state per shard using it.
 pub(super) fn shards(

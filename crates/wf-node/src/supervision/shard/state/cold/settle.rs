@@ -2,7 +2,7 @@
 //! cold writer, and its answers turn Flows into stubs.
 
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
 use wf_domain::workflow::FlowValue;
@@ -162,15 +162,22 @@ impl ShardState {
     /// Ends a round: Flows loaded and left unchanged go back to their
     /// stubs, Flows whose images are durable become stubs, Flows that
     /// turned terminal go to the cold writer, and so do the kept versions
-    /// of running Flows over the budget (ADR-016 phase D).
+    /// of running Flows over the budget (ADR-016 phase D). Big values go
+    /// once they waited the node's delay (ADR-029).
     pub(crate) fn cool(&mut self) {
+        self.cool_noted_by(self.cold.placing.waited());
+    }
+
+    /// [`Self::cool`], with the big values noted by `noted_by`, however long
+    /// they waited: replay's go by how much log came after them (ADR-054).
+    pub(crate) fn cool_noted_by(&mut self, noted_by: Option<Instant>) {
         self.records.unwarm();
         while let Ok(held) = self.cold.acks.1.try_recv() {
             self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
             self.answered(held);
         }
         self.spill();
-        self.place();
+        self.place(noted_by);
         if self.cold.demote.is_empty() {
             return;
         }
@@ -228,10 +235,10 @@ impl ShardState {
         if self.cold.in_flight > 0 {
             self.cold.queue.flush();
         }
-        let deadline = std::time::Instant::now().checked_add(limit);
+        let deadline = Instant::now().checked_add(limit);
         while self.cold.in_flight > 0 {
             let left = deadline.map_or(Duration::ZERO, |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
+                deadline.saturating_duration_since(Instant::now())
             });
             let Ok(held) = self.cold.acks.1.recv_timeout(left) else {
                 break;

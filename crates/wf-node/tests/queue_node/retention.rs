@@ -33,11 +33,11 @@ fn finish(node: &QueueNode, ids: &[&str]) -> TestResult {
 }
 
 /// Creates `id` until it succeeds, which needs its old Flow removed.
-fn recreate_within(node: &QueueNode, id: &str, patience: Duration) -> TestResult<Duration> {
+fn recreate_within(node: &QueueNode, id: &str, patience: Duration) -> TestResult {
     let started = Instant::now();
     loop {
         if create(node, &[id])?.iter().all(Result::is_ok) {
-            return Ok(started.elapsed());
+            return Ok(());
         }
         if started.elapsed() > patience {
             return Err(format!("{id} was never removed").into());
@@ -50,13 +50,17 @@ fn recreate_within(node: &QueueNode, id: &str, patience: Duration) -> TestResult
 fn a_completed_flow_is_removed_after_retention() -> TestResult {
     let directory = directory("retention")?;
     let node = short_retention(&directory)?;
+    // From before it finished: a slow machine spends some of the retention
+    // between the finish and the first try.
+    let started = Instant::now();
     finish(&node, &["a"])?;
     assert!(
         create(&node, &["a"])?.iter().all(Result::is_err),
         "a completed Flow was removed before its retention"
     );
-    let waited = recreate_within(&node, "a", Duration::from_secs(5))?;
-    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+    recreate_within(&node, "a", Duration::from_secs(5))?;
+    let kept = started.elapsed();
+    assert!(kept >= Duration::from_millis(200), "{kept:?}");
     drop(node);
     std::fs::remove_dir_all(directory)?;
     Ok(())
