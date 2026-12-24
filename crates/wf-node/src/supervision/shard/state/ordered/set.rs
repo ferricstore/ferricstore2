@@ -14,7 +14,9 @@ use super::{CHUNK, Ordered};
 pub(super) enum Put<K, V> {
     Replaced(V),
     Inserted,
-    Spilled((K, V)),
+    /// The entry past the chunk's end: its last one, or with `true` the new
+    /// one, which goes after them all.
+    Spilled((K, V), bool),
 }
 
 /// Inserts `(key, value)` into a sorted chunk of at most [`CHUNK`] entries.
@@ -40,9 +42,9 @@ pub(super) fn chunk_put<K: Ord, V>(entries: &mut VecDeque<(K, V)>, key: K, value
         && let Some(last) = entries.pop_back()
     {
         entries.insert(at, (key, value));
-        Put::Spilled(last)
+        Put::Spilled(last, false)
     } else {
-        Put::Spilled((key, value))
+        Put::Spilled((key, value), true)
     }
 }
 

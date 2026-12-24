@@ -201,11 +201,6 @@ fn finish(
         (stubs, &head.named),
     )?;
     stubs.adopt(&head.named)?;
-    // Before the log adds to them: chunks left half full by an order that is
-    // not theirs took an eighth of a node full of finished Flows (ADR-054).
-    for state in states.iter_mut() {
-        state.pack_indexes();
-    }
     for holding in later.holdings {
         state_for(states, &holding.partition, shards)?.restore_holdings(
             holding.partition,

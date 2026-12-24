@@ -20,6 +20,7 @@ use super::super::records::Placed;
 use super::super::{ShardState, flow_key};
 
 mod collision;
+mod short;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -33,6 +34,11 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// A shard on cold files of its own (the store makes their directory)
 /// whose big values go to disk at the end of their round.
 fn shard() -> TestResult<ShardState> {
+    shard_waiting(Duration::ZERO)
+}
+
+/// One whose big values wait for `delay` before they do.
+fn shard_waiting(delay: Duration) -> TestResult<ShardState> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -43,10 +49,7 @@ fn shard() -> TestResult<ShardState> {
     ));
     let store = ColdStore::open(&directory).map_err(|error| format!("{error:?}"))?;
     let queue = Arc::new(ColdQueue::spawn(&store).map_err(|error| format!("{error:?}"))?);
-    Ok(ShardState::new(
-        60_000,
-        (store, queue, (16 * 1024, Duration::ZERO)),
-    ))
+    Ok(ShardState::new(60_000, (store, queue, (16 * 1024, delay))))
 }
 
 #[test]

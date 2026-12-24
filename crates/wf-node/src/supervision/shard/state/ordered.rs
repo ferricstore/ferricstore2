@@ -116,10 +116,10 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
                 self.len = self.len.saturating_add(1);
                 None
             }
-            Put::Spilled(spilled) => {
+            Put::Spilled(spilled, last) => {
                 self.len = self.len.saturating_add(1);
                 let chunk = chunk.clone();
-                self.spill(&chunk, spilled);
+                self.spill((&chunk, last), spilled);
                 None
             }
         }
@@ -134,7 +134,7 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
                 self.len = self.len.saturating_add(1);
                 None
             }
-            Put::Spilled(spilled) => {
+            Put::Spilled(spilled, _) => {
                 self.len = self.len.saturating_add(1);
                 let mut fresh = VecDeque::with_capacity(CHUNK);
                 fresh.extend(self.tail.drain(TAIL_SPLIT..));
@@ -149,8 +149,9 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
     /// Places `spilled`, past the end of the full chunk under `chunk`: at
     /// the front of the next chunk (or `tail`) when it has room, so every
     /// chunk but the last stays full as an index grows near its end; else in
-    /// a new chunk after the later half of this one.
-    fn spill(&mut self, chunk: &K, spilled: (K, V)) {
+    /// a new chunk after the later half of this one, or by itself when it is
+    /// the `last`: a run in order before others leaves full chunks (ADR-054).
+    fn spill(&mut self, (chunk, last): (&K, bool), spilled: (K, V)) {
         let next = self
             .chunks
             .range((Bound::Excluded(chunk), Bound::Unbounded))
@@ -167,7 +168,8 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
                 self.tail.push_front(spilled);
                 return;
             }
-            Some(_) | None => self
+            _ if last => VecDeque::new(),
+            _ => self
                 .chunks
                 .get_mut(chunk)
                 .map(|entries| entries.split_off(HALF))

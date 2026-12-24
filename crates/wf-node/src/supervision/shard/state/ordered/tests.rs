@@ -242,3 +242,21 @@ fn same_millisecond_out_of_order_inserts_match_btreemap_and_stay_compact() {
     assert_eq!(map.replace(&9_999, 1), None);
     assert!(map.iter().eq(expected.iter()));
 }
+
+/// A restart restores the Flows that finished last first, from the image, and
+/// then the others in order from stub files: each goes before the last chunks.
+#[test]
+fn an_ordered_run_before_later_entries_fills_its_chunks() {
+    let mut ordered = Ordered::default();
+    for key in 20_000..20_300_u64 {
+        ordered.insert(key, ());
+    }
+    for key in 0..12_800_u64 {
+        ordered.insert(key, ());
+    }
+    assert_eq!(ordered.len(), 13_100);
+    let chunks = ordered.chunk_count();
+    assert!(chunks <= 13_100 / CHUNK + 4, "{chunks} chunks");
+    let keys: Vec<u64> = ordered.into_entries().map(|(key, ())| key).collect();
+    assert!(keys.is_sorted());
+}
