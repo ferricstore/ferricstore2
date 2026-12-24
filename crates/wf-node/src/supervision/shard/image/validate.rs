@@ -1,9 +1,10 @@
-//! Zero-allocation structural validator for [`super::decode`] (ADR-013/016).
+//! Zero-allocation structural validator of what [`super::read`] reads
+//! (ADR-013/016), a block at a time (ADR-054).
 //!
 //! Enforces every structural, bounds, tag, UTF-8, nesting-depth, and domain
-//! invariant that [`super::decode`] checks via `restore_record`, `meta::decode`,
-//! and `history::decode`, without allocating `WorkflowRecord`, `FlowMeta`,
-//! `HistoryEvent`, or section `Vec`s during snapshot capture.
+//! invariant that decoding checks via `restore_record`, `meta::decode`, and
+//! `history::decode`, without allocating `WorkflowRecord`, `FlowMeta`,
+//! `HistoryEvent`, or section `Vec`s while a snapshot is written.
 
 mod meta;
 #[cfg(test)]
@@ -30,10 +31,67 @@ pub(super) fn optional_bin_slice<'a>(
     }
 }
 
-/// Validates a whole shard image without allocating; returns `true` iff
-/// [`super::decode`] would return `Some`.
-pub(crate) fn validate(bytes: &[u8]) -> bool {
-    validate_inner(bytes).is_ok()
+type Check = fn(&mut Reader<'_>) -> Result<(), Malformed>;
+
+/// The sections of an image, each a count and that many of these items.
+const SECTIONS: [Check; 7] = [
+    validate_record,
+    validate_shared,
+    validate_policy,
+    validate_governed,
+    listed::validate_gone,
+    validate_holding,
+    validate_kept,
+];
+
+/// The section before whose count is the earliest removal scheduled.
+const GONE: usize = 4;
+
+/// Checks an image as its blocks come (ADR-054), each of whole items.
+#[derive(Default)]
+pub(crate) struct Checker {
+    /// The sections begun.
+    begun: usize,
+    /// The items left of the last of them.
+    left: u64,
+}
+
+impl Checker {
+    /// Whether the image may go on with `block`, without allocating.
+    pub(crate) fn block(&mut self, block: &[u8]) -> bool {
+        let mut reader = Reader(block);
+        while !reader.0.is_empty() {
+            if self.next(&mut reader).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the blocks checked are an image: that every section is there
+    /// and has the items it counts, as [`super::read`] reads them.
+    pub(crate) const fn whole(&self) -> bool {
+        self.begun == SECTIONS.len() && self.left == 0
+    }
+
+    /// Checks an item, or a section's count.
+    fn next(&mut self, reader: &mut Reader<'_>) -> Result<(), Malformed> {
+        if let Some(left) = self.left.checked_sub(1) {
+            let last = self.begun.checked_sub(1).ok_or(Malformed)?;
+            SECTIONS.get(last).ok_or(Malformed)?(reader)?;
+            self.left = left;
+            return Ok(());
+        }
+        if self.begun >= SECTIONS.len() {
+            return Err(Malformed);
+        }
+        if self.begun == GONE {
+            reader.take(8)?;
+        }
+        self.begun = self.begun.saturating_add(1);
+        self.left = reader.u64()?;
+        Ok(())
+    }
 }
 
 /// Validates a cold-file Flow image
@@ -59,23 +117,6 @@ fn validate_cold_inner(bytes: &[u8]) -> Result<(), Malformed> {
     }
     let mut reader = Reader(record);
     validate_record(&mut reader)?;
-    if reader.0.is_empty() {
-        Ok(())
-    } else {
-        Err(Malformed)
-    }
-}
-
-fn validate_inner(bytes: &[u8]) -> Result<(), Malformed> {
-    let mut reader = Reader(bytes);
-    let count = reader.u64()?;
-    for _ in 0..count {
-        validate_record(&mut reader)?;
-    }
-    validate_head(&mut reader)?;
-    listed::validate(&mut reader)?;
-    validate_holdings(&mut reader)?;
-    validate_stored(&mut reader)?;
     if reader.0.is_empty() {
         Ok(())
     } else {
@@ -221,51 +262,40 @@ fn validate_retry(reader: &mut Reader<'_>) -> Result<(), Malformed> {
     Ok(())
 }
 
-fn validate_head(reader: &mut Reader<'_>) -> Result<(), Malformed> {
-    let shared_count = reader.u64()?;
-    for _ in 0..shared_count {
-        reader.bin()?;
-        reader.bin()?;
-        reader.bin()?;
-        reader.optional_u64()?;
-    }
-    let policy_count = reader.u64()?;
-    for _ in 0..policy_count {
-        reader.bin()?;
-        reader.take(8)?;
-        reader.bin()?;
-    }
-    let governance_count = reader.u64()?;
-    for _ in 0..governance_count {
-        reader.u8()?;
-        reader.bin()?;
+fn validate_shared(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    reader.bin()?;
+    reader.bin()?;
+    reader.bin()?;
+    reader.optional_u64().map(drop)
+}
+
+fn validate_policy(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    reader.bin()?;
+    reader.take(8)?;
+    reader.bin().map(drop)
+}
+
+fn validate_governed(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    reader.u8()?;
+    reader.bin()?;
+    reader.bin().map(drop)
+}
+
+fn validate_holding(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    reader.bin()?;
+    reader.bin()?;
+    let refs = reader.u64()?;
+    for _ in 0..refs {
         reader.bin()?;
     }
     Ok(())
 }
 
-fn validate_holdings(reader: &mut Reader<'_>) -> Result<(), Malformed> {
-    let count = reader.u64()?;
-    for _ in 0..count {
-        reader.bin()?;
-        reader.bin()?;
-        let refs = reader.u64()?;
-        for _ in 0..refs {
-            reader.bin()?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_stored(reader: &mut Reader<'_>) -> Result<(), Malformed> {
-    let count = reader.u64()?;
-    for _ in 0..count {
-        reader.bin()?;
-        reader.bin()?;
-        reader.u8()?;
-        reader.bin()?;
-        // `version` (8) + `file` (8) + `offset` (8) + `length` (4).
-        reader.take(28)?;
-    }
-    Ok(())
+fn validate_kept(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    reader.bin()?;
+    reader.bin()?;
+    reader.u8()?;
+    reader.bin()?;
+    // `version` (8) + `file` (8) + `offset` (8) + `length` (4).
+    reader.take(28).map(drop)
 }

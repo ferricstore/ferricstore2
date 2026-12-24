@@ -8,17 +8,17 @@
 
 use wf_application::commands::queue::Partition;
 
-use super::super::command::Reader;
+use super::super::command::{Malformed, Reader};
 use super::{
-    Holding, Restored, SharedValue, Stored, StubImage, decode_record, decode_stub, holdings,
-    limits, stored,
+    Governed, Holding, Policy, Restored, SharedValue, Stored, StubImage, decode_record,
+    decode_stub, holdings, limits, stored,
 };
 
 /// The sections before the records.
 pub(crate) struct Head {
     pub(crate) shared: Vec<SharedValue>,
-    pub(crate) policies: Vec<(Vec<u8>, u64, Vec<u8>)>,
-    pub(crate) governance: Vec<(u8, Vec<u8>, Vec<u8>)>,
+    pub(crate) policies: Vec<Policy>,
+    pub(crate) governance: Vec<Governed>,
 }
 
 /// The sections after the records.
@@ -28,63 +28,60 @@ pub(crate) struct Trailer {
     pub(crate) stored: Vec<Stored>,
 }
 
+/// Reads a shared value.
+pub(super) fn shared(reader: &mut Reader<'_>) -> Result<SharedValue, Malformed> {
+    Ok(SharedValue {
+        partition: Partition::parse(reader.bin()?),
+        reference: reader.bin()?.to_vec(),
+        bytes: reader.bin()?.to_vec(),
+        expires_at: reader.optional_u64()?,
+    })
+}
+
+/// Reads a Flow type's policy.
+pub(super) fn policy(reader: &mut Reader<'_>) -> Result<Policy, Malformed> {
+    Ok((
+        reader.bin()?.to_vec(),
+        reader.u64()?,
+        reader.bin()?.to_vec(),
+    ))
+}
+
+/// Reads a governance record.
+pub(super) fn governed(reader: &mut Reader<'_>) -> Result<Governed, Malformed> {
+    Ok((reader.u8()?, reader.bin()?.to_vec(), reader.bin()?.to_vec()))
+}
+
+/// Reads a section: a count and that many items.
+fn section<'a, T>(
+    reader: &mut Reader<'a>,
+    item: impl Fn(&mut Reader<'a>) -> Result<T, Malformed>,
+) -> Result<Vec<T>, Malformed> {
+    (0..reader.u64()?).map(|_| item(reader)).collect()
+}
+
 /// Reads the shared values, policies and governance records.
-pub(super) fn read_head(reader: &mut Reader<'_>) -> Option<Head> {
-    let shared_count = reader.u64().ok()?;
-    let mut shared = Vec::new();
-    for _ in 0..shared_count {
-        shared.push(SharedValue {
-            partition: Partition::parse(reader.bin().ok()?),
-            reference: reader.bin().ok()?.to_vec(),
-            bytes: reader.bin().ok()?.to_vec(),
-            expires_at: reader.optional_u64().ok()?,
-        });
-    }
-    let policy_count = reader.u64().ok()?;
-    let mut policies = Vec::new();
-    for _ in 0..policy_count {
-        policies.push((
-            reader.bin().ok()?.to_vec(),
-            reader.u64().ok()?,
-            reader.bin().ok()?.to_vec(),
-        ));
-    }
-    let governance_count = reader.u64().ok()?;
-    let mut governance = Vec::new();
-    for _ in 0..governance_count {
-        governance.push((
-            reader.u8().ok()?,
-            reader.bin().ok()?.to_vec(),
-            reader.bin().ok()?.to_vec(),
-        ));
-    }
-    Some(Head {
-        shared,
-        policies,
-        governance,
+fn read_head(reader: &mut Reader<'_>) -> Result<Head, Malformed> {
+    Ok(Head {
+        shared: section(reader, shared)?,
+        policies: section(reader, policy)?,
+        governance: section(reader, governed)?,
     })
 }
 
 /// Reads the stubs, holdings and kept versions on disk.
-pub(super) fn read_trailer(reader: &mut Reader<'_>) -> Option<Trailer> {
-    let stub_count = reader.u64().ok()?;
-    let mut stubs = Vec::new();
-    for _ in 0..stub_count {
-        stubs.push(decode_stub(reader).ok()?);
-    }
-    let holdings = holdings::decode(reader).ok()?;
-    let stored = stored::decode(reader).ok()?;
-    Some(Trailer {
-        stubs,
-        holdings,
-        stored,
+fn read_trailer(reader: &mut Reader<'_>) -> Result<Trailer, Malformed> {
+    Ok(Trailer {
+        stubs: section(reader, decode_stub)?,
+        holdings: section(reader, holdings::holding)?,
+        stored: section(reader, stored::kept)?,
     })
 }
 
 /// A head block; `None` unless it is exactly one.
 pub(crate) fn head(block: &[u8]) -> Option<Head> {
     let mut reader = Reader(block);
-    let head = read_head(&mut reader)?;
+    let head = read_head(&mut reader).ok()?;
     reader.0.is_empty().then_some(head)
 }
 
@@ -99,6 +96,6 @@ pub(crate) fn record(block: &[u8]) -> Option<Restored> {
 /// A trailer block; `None` unless it is exactly one.
 pub(crate) fn trailer(block: &[u8]) -> Option<Trailer> {
     let mut reader = Reader(block);
-    let trailer = read_trailer(&mut reader)?;
+    let trailer = read_trailer(&mut reader).ok()?;
     reader.0.is_empty().then_some(trailer)
 }

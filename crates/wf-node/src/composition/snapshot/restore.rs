@@ -10,7 +10,7 @@ use crate::supervision::shard::state::ShardState;
 
 use super::super::NodeError;
 use super::super::router::shard_index;
-use super::state_for;
+use super::load::state_for;
 
 /// The stubs a snapshot lists as gone, by the shard that listed them (its
 /// index in the snapshot), removal and cold location, and how many of each: a

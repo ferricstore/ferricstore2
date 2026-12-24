@@ -1,0 +1,192 @@
+//! Loading a snapshot into fresh shards (ADR-013), item by item (ADR-054): a
+//! record is in its shard before the next is read. What does not depend on
+//! an order across shards goes where it belongs as it comes; the policies,
+//! which index the records there are, and what names stubs wait for the end.
+
+use std::io::Read;
+
+use wf_application::commands::queue::Partition;
+use wf_storage::snapshot::files::stubs::StubFiles;
+use wf_storage::snapshot::files::{SnapshotError, SnapshotFiles};
+
+use crate::supervision::shard::image::read::{Items, Unread, record_limits};
+use crate::supervision::shard::image::{Holding, Policy, Stored};
+use crate::supervision::shard::state::ShardState;
+
+use super::super::replay::Cut;
+use super::super::router::shard_index;
+use super::NodeError;
+use super::form;
+use super::restore::{Gone, restore_stubs};
+
+impl From<Unread> for NodeError {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Unavailable => Self::Snapshot(SnapshotError::Unavailable),
+            Unread::Malformed => Self::SnapshotImage,
+        }
+    }
+}
+
+/// The states a snapshot is loaded into.
+struct Shards<'a> {
+    states: &'a mut [ShardState],
+    count: u16,
+}
+
+impl Shards<'_> {
+    fn of(&mut self, partition: &Partition) -> Result<&mut ShardState, NodeError> {
+        state_for(self.states, partition, self.count)
+    }
+}
+
+pub(super) fn state_for<'a>(
+    states: &'a mut [ShardState],
+    partition: &Partition,
+    shards: u16,
+) -> Result<&'a mut ShardState, NodeError> {
+    shard_index(partition, shards)
+        .and_then(|index| states.get_mut(index))
+        .ok_or(NodeError::SnapshotImage)
+}
+
+/// What waits until every image was read.
+#[derive(Default)]
+struct Later {
+    policies: Vec<Policy>,
+    /// The earliest removal each shard had scheduled.
+    lows: Vec<u64>,
+    gone: Gone,
+    holdings: Vec<Holding>,
+    stored: Vec<Stored>,
+}
+
+/// Loads the newest snapshot of `files`, if there is one.
+pub(in super::super) fn newest(
+    files: &SnapshotFiles,
+    states: &mut [ShardState],
+    shards: u16,
+    stubs: &mut StubFiles,
+) -> Result<Option<Cut>, NodeError> {
+    let Some((id, mut body)) = files.newest()? else {
+        stubs.adopt(&[])?;
+        return Ok(None);
+    };
+    load(states, (id, &mut body), shards, stubs).map(Some)
+}
+
+/// Loads snapshot `id` into `states`, routing each record by partition, and
+/// names its stub files in `stubs`.
+pub(super) fn load(
+    states: &mut [ShardState],
+    (id, body): (u64, &mut dyn Read),
+    shards: u16,
+    stubs: &mut StubFiles,
+) -> Result<Cut, NodeError> {
+    let mut items = Items::of(body);
+    let head = form::head(&mut items)?;
+    for state in states.iter_mut() {
+        state.stored_at(head.level);
+    }
+    let mut later = Later::default();
+    let mut into = Shards {
+        states: &mut *states,
+        count: shards,
+    };
+    for _ in 0..head.count {
+        let length = items.number()?;
+        let begun = items.position();
+        load_image(&mut items, &mut into, &mut later)?;
+        if items.position().checked_sub(begun) != Some(length) {
+            return Err(NodeError::SnapshotImage);
+        }
+    }
+    if !items.at_end()? {
+        return Err(NodeError::SnapshotImage);
+    }
+    finish(states, (&head, shards), later, stubs)?;
+    Ok(Cut::new(id, head.base, head.count))
+}
+
+/// Reads one image.
+fn load_image(
+    items: &mut Items<'_>,
+    into: &mut Shards<'_>,
+    later: &mut Later,
+) -> Result<(), NodeError> {
+    let limits = record_limits()?;
+    for _ in 0..items.number()? {
+        let record = items.record(limits)?;
+        into.of(&record.partition)?.restore(record);
+    }
+    for _ in 0..items.number()? {
+        let value = items.shared()?;
+        into.of(&value.partition)?.store_shared(
+            value.partition,
+            value.reference,
+            value.bytes,
+            value.expires_at,
+        );
+    }
+    for _ in 0..items.number()? {
+        later.policies.push(items.policy()?);
+    }
+    for _ in 0..items.number()? {
+        let (kind, name, value) = items.governed()?;
+        into.of(&Partition::parse(&name))?
+            .restore_governance(kind, &name, Some(value))
+            .map_err(|_| NodeError::SnapshotImage)?;
+    }
+    let shard = later.lows.len();
+    later.lows.push(items.number()?);
+    for _ in 0..items.number()? {
+        let (removal, location) = items.gone()?;
+        let listings = later.gone.entry((shard, removal, location)).or_insert(0);
+        *listings = listings.saturating_add(1);
+    }
+    for _ in 0..items.number()? {
+        later.holdings.push(items.holding()?);
+    }
+    for _ in 0..items.number()? {
+        later.stored.push(items.stored()?);
+    }
+    Ok(())
+}
+
+fn finish(
+    states: &mut [ShardState],
+    (head, shards): (&form::Head, u16),
+    mut later: Later,
+    stubs: &mut StubFiles,
+) -> Result<(), NodeError> {
+    // Policies belong to shard 0 whichever image held them.
+    for (flow_type, generation, policy) in later.policies {
+        states
+            .first_mut()
+            .ok_or(NodeError::SnapshotImage)?
+            .restore_policy(&flow_type, generation, &policy)
+            .map_err(|_| NodeError::SnapshotImage)?;
+    }
+    restore_stubs(
+        states,
+        (head.count, shards),
+        (&later.lows, &mut later.gone),
+        (stubs, &head.named),
+    )?;
+    stubs.adopt(&head.named)?;
+    for holding in later.holdings {
+        state_for(states, &holding.partition, shards)?.restore_holdings(
+            holding.partition,
+            holding.id,
+            &holding.refs,
+        );
+    }
+    for kept in later.stored {
+        state_for(states, &kept.partition, shards)?.restore_stored(
+            kept.partition,
+            kept.id,
+            (kept.kept, kept.location),
+        );
+    }
+    Ok(())
+}

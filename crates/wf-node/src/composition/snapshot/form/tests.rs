@@ -4,7 +4,8 @@
 use wf_consensus::group::{NEWEST, OLDEST, RELEASES};
 
 use super::{
-    Captured, FILE_MAGIC, LEVELLED, PrefixCheck, VERSION, check_file_prefix, encode_header, parse,
+    Captured, FILE_MAGIC, Items, LEVELLED, PrefixCheck, Unread, VERSION, check_file_prefix,
+    encode_header, head,
 };
 
 /// The body of a snapshot whose shards stored forms of `levels`.
@@ -12,25 +13,22 @@ fn body(levels: &[u16]) -> Option<Vec<u8>> {
     let captured: Vec<Captured> = levels
         .iter()
         .map(|&level| Captured {
-            image: vec![7; 3],
             chunks: Vec::new(),
             low_hour: 0,
             level,
         })
         .collect();
-    let (mut body, lengths) = encode_header(5, &[(1, 2)], &captured).ok()?;
-    for (length, part) in lengths.iter().zip(&captured) {
-        body.extend_from_slice(length);
-        body.extend_from_slice(&part.image);
-    }
-    Some(body)
+    encode_header(5, &[(1, 2)], &captured).ok()
 }
 
 /// The level `body` names, read back with everything else in place.
-fn level(body: &[u8]) -> Option<u16> {
-    let read = parse(body)?;
-    let whole = read.base == 5 && read.named == [(1, 2)] && read.images == [[7; 3]; 2];
-    whole.then_some(read.level)
+fn level(mut body: &[u8]) -> Result<u16, Unread> {
+    let mut items = Items::of(&mut body);
+    let read = head(&mut items)?;
+    assert_eq!((read.base, read.count), (5, 2));
+    assert_eq!(read.named, [(1, 2)]);
+    assert!(items.at_end()?, "nothing else is in it");
+    Ok(read.level)
 }
 
 #[test]
@@ -42,7 +40,7 @@ fn a_body_names_the_newest_level_a_shard_stored() {
     ] {
         let body = body(&levels).unwrap_or_default();
         assert_eq!(body.first(), Some(&version), "{levels:?}");
-        assert_eq!(level(&body), Some(newest), "{levels:?}");
+        assert_eq!(level(&body), Ok(newest), "{levels:?}");
     }
 }
 
@@ -50,12 +48,12 @@ fn a_body_names_the_newest_level_a_shard_stored() {
 fn a_body_of_a_level_or_version_this_release_does_not_read_is_refused() {
     let newer = body(&[NEWEST.saturating_add(1); 2]).unwrap_or_default();
     assert_eq!(newer.first(), Some(&LEVELLED));
-    assert!(parse(&newer).is_none());
+    assert_eq!(level(&newer), Err(Unread::Malformed));
     let mut unknown = body(&[RELEASES; 2]).unwrap_or_default();
     if let Some(version) = unknown.first_mut() {
         *version = LEVELLED.saturating_add(1);
     }
-    assert!(parse(&unknown).is_none());
+    assert_eq!(level(&unknown), Err(Unread::Malformed));
 }
 
 #[test]
@@ -66,7 +64,7 @@ fn a_levelled_body_at_zero_or_oldest_is_refused() {
         if let Some(slot) = bytes.get_mut(1..3) {
             slot.copy_from_slice(&invalid.to_be_bytes());
         }
-        assert!(parse(&bytes).is_none(), "level {invalid} must be refused");
+        assert_eq!(level(&bytes), Err(Unread::Malformed), "level {invalid}");
     }
 }
 

@@ -7,18 +7,23 @@
 //! log records: binaries are a `u32` length and bytes, options a `0`/`1` byte
 //! then the value, integers big-endian. A record ends with `0`, or `1` and
 //! its fields beyond the lifecycle record (ADR-014, [`meta`]), then `0`, or
-//! `1` and its history events ([`history`]).
+//! `1` and its history events ([`history`]). An image is written in blocks
+//! ([`cut`]) and read item by item ([`read`]), never whole (ADR-054).
 
 pub(crate) mod blocks;
+pub(crate) mod cut;
 mod history;
 mod holdings;
 pub(crate) mod listed;
 mod meta;
 mod one;
 pub(crate) mod project;
+pub(crate) mod read;
 mod stored;
 mod validate;
 mod values;
+#[cfg(test)]
+pub(crate) mod whole;
 
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
 pub(crate) use meta::{Kept, kept_bytes, value_bytes};
@@ -27,7 +32,7 @@ pub(crate) use one::{
     payload_split, peek_arrival, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
-pub(crate) use validate::{validate, validate_cold_image};
+pub(crate) use validate::{Checker, validate_cold_image};
 pub(crate) use values::Current;
 
 use wf_application::commands::flow::history::HistoryEvent;
@@ -42,6 +47,7 @@ use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
 use super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
+use cut::Cut;
 
 /// One record of an image, ready to store in a shard.
 pub(crate) struct Restored {
@@ -228,50 +234,11 @@ fn limits() -> Option<AdmissionLimits> {
     AdmissionLimits::new(MAX_INLINE_BYTES, usize::MAX, 1).ok()
 }
 
-/// Decodes a whole image; `None` when it is not exactly a count and that
-/// many records the domain accepts, then its other sections.
-pub(crate) fn decode(bytes: &[u8]) -> Option<Image> {
-    let limits = limits()?;
-    let mut reader = Reader(bytes);
-    let count = reader.u64().ok()?;
-    let mut records = Vec::new();
-    for _ in 0..count {
-        records.push(decode_record(&mut reader, limits, None).ok()?);
-    }
-    let blocks::Head {
-        shared,
-        policies,
-        governance,
-    } = blocks::read_head(&mut reader)?;
-    let listed = listed::decode(&mut reader).ok()?;
-    let holdings = holdings::decode(&mut reader).ok()?;
-    let stored = stored::decode(&mut reader).ok()?;
-    reader.0.is_empty().then_some(Image {
-        records,
-        shared,
-        policies,
-        governance,
-        listed,
-        holdings,
-        stored,
-    })
-}
+/// A Flow type's policy in an image: type, generation and encoded policy.
+pub(crate) type Policy = (Vec<u8>, u64, Vec<u8>);
 
-/// A decoded shard image: its records, its shared values, the Flow type
-/// policies it held (type, generation and encoded policy), then its
-/// governance records (kind tag, name and stored form) (ADR-014).
-pub(crate) struct Image {
-    pub(crate) records: Vec<Restored>,
-    pub(crate) shared: Vec<SharedValue>,
-    pub(crate) policies: Vec<(Vec<u8>, u64, Vec<u8>)>,
-    pub(crate) governance: Vec<(u8, Vec<u8>, Vec<u8>)>,
-    /// Finished Flows on disk, written to stub files (ADR-021).
-    pub(crate) listed: listed::Listed,
-    /// References Flows hold to values they do not own (audit gap G10).
-    pub(crate) holdings: Vec<Holding>,
-    /// Kept versions on disk (ADR-016 phase D).
-    pub(crate) stored: Vec<Stored>,
-}
+/// A governance record in an image: kind tag, name and stored form.
+pub(crate) type Governed = (u8, Vec<u8>, Vec<u8>);
 
 /// A finished Flow on disk as a shard image keeps it (ADR-016): where its
 /// image is, and what its catalog and removal entries need.
@@ -357,39 +324,52 @@ pub(crate) struct SharedValue {
 /// A shared value to image: partition, reference, bytes, deadline.
 pub(crate) type SharedEntry<'a> = (&'a Partition, &'a [u8], &'a [u8], Option<u64>);
 
+/// Writes the count a section begins with.
+pub(crate) fn count(to: &mut impl Cut, items: usize) -> Option<()> {
+    let items = u64::try_from(items).ok()?;
+    to.out().extend_from_slice(&items.to_be_bytes());
+    to.cut()
+}
+
 /// Appends the shared-value section after the records.
-pub(crate) fn encode_shared(out: &mut Vec<u8>, values: &[SharedEntry<'_>]) -> Option<()> {
-    out.extend_from_slice(&u64::try_from(values.len()).ok()?.to_be_bytes());
+pub(crate) fn encode_shared(to: &mut impl Cut, values: &[SharedEntry<'_>]) -> Option<()> {
+    count(to, values.len())?;
     for (partition, reference, bytes, expires_at) in values {
+        let out = to.out();
         bin(out, partition.name())?;
         bin(out, reference)?;
         bin(out, bytes)?;
         optional_u64(out, *expires_at);
+        to.cut()?;
     }
     Some(())
 }
 
 /// Writes the governance section: kind tag, name and stored form each.
 pub(crate) fn encode_governance<'a>(
-    out: &mut Vec<u8>,
+    to: &mut impl Cut,
     records: impl ExactSizeIterator<Item = (u8, &'a [u8], &'a [u8])>,
 ) -> Option<()> {
-    out.extend_from_slice(&u64::try_from(records.len()).ok()?.to_be_bytes());
+    count(to, records.len())?;
     for (kind, name, value) in records {
+        let out = to.out();
         out.push(kind);
         bin(out, name)?;
         bin(out, value)?;
+        to.cut()?;
     }
     Some(())
 }
 
 /// Writes the policy section: type, generation and encoded policy each.
-pub(crate) fn encode_policies(out: &mut Vec<u8>, policies: &[(&[u8], u64, Vec<u8>)]) -> Option<()> {
-    out.extend_from_slice(&u64::try_from(policies.len()).ok()?.to_be_bytes());
+pub(crate) fn encode_policies(to: &mut impl Cut, policies: &[(&[u8], u64, Vec<u8>)]) -> Option<()> {
+    count(to, policies.len())?;
     for (flow_type, generation, policy) in policies {
+        let out = to.out();
         bin(out, flow_type)?;
         out.extend_from_slice(&generation.to_be_bytes());
         bin(out, policy)?;
+        to.cut()?;
     }
     Some(())
 }

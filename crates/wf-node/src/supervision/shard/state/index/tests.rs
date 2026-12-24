@@ -240,10 +240,10 @@ fn snapshot_and_portable_install_preserve_exact_type_bucket_masks() -> TestResul
     let expected = live.type_bucket_masks();
 
     // 1. Local snapshot capture + restore.
-    let captured = live
+    let (image, _) = live
         .image(30, (1, None), u64::MAX)
         .ok_or("snapshot capture returned None")?;
-    let decoded = image::decode(&captured.image).ok_or("snapshot decode failed")?;
+    let decoded = image::whole::decode(&image).ok_or("snapshot decode failed")?;
     let mut restored = fresh_shard()?;
     for record in decoded.records {
         restored.restore(record);

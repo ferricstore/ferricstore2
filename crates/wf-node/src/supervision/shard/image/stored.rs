@@ -9,6 +9,8 @@ use wf_application::commands::queue::Partition;
 use wf_storage::cold::Location;
 
 use super::super::command::{Malformed, Reader, bin};
+use super::count;
+use super::cut::Cut;
 
 /// A kept version on disk as an image restores it.
 pub(crate) struct Stored {
@@ -23,9 +25,10 @@ pub(crate) struct Stored {
 pub(crate) type StoredEntry<'a> = ((&'a Partition, &'a [u8]), &'a RetainedKey, Location);
 
 /// Writes the section.
-pub(crate) fn encode(out: &mut Vec<u8>, entries: &[StoredEntry<'_>]) -> Option<()> {
-    out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
+pub(crate) fn encode(to: &mut impl Cut, entries: &[StoredEntry<'_>]) -> Option<()> {
+    count(to, entries.len())?;
     for ((partition, id), (kind, name, version), location) in entries {
+        let out = to.out();
         bin(out, partition.name())?;
         bin(out, id)?;
         out.push(*kind);
@@ -34,31 +37,21 @@ pub(crate) fn encode(out: &mut Vec<u8>, entries: &[StoredEntry<'_>]) -> Option<(
         out.extend_from_slice(&location.file.to_be_bytes());
         out.extend_from_slice(&location.offset.to_be_bytes());
         out.extend_from_slice(&location.length.to_be_bytes());
+        to.cut()?;
     }
     Some(())
 }
 
-/// Reads the section.
-pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Vec<Stored>, Malformed> {
-    let count = reader.u64()?;
-    let mut entries = Vec::new();
-    for _ in 0..count {
-        let partition = Partition::parse(reader.bin()?);
-        let id = reader.bin()?.to_vec();
-        let kind = reader.u8()?;
-        let name = reader.bin()?.to_vec();
-        let version = reader.u64()?;
-        let location = Location {
+/// Reads one kept version.
+pub(super) fn kept(reader: &mut Reader<'_>) -> Result<Stored, Malformed> {
+    Ok(Stored {
+        partition: Partition::parse(reader.bin()?),
+        id: reader.bin()?.to_vec(),
+        kept: (reader.u8()?, reader.bin()?.to_vec(), reader.u64()?),
+        location: Location {
             file: reader.u64()?,
             offset: reader.u64()?,
             length: u32::from_be_bytes(reader.array()?),
-        };
-        entries.push(Stored {
-            partition,
-            id,
-            kept: (kind, name, version),
-            location,
-        });
-    }
-    Ok(entries)
+        },
+    })
 }

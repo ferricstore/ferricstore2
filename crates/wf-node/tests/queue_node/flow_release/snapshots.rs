@@ -2,6 +2,7 @@
 //! (ADR-048), so an older release refuses the data as a whole: a released
 //! Flow that finished is in a cold file, which no start reads.
 
+use std::io::Read;
 use std::path::Path;
 
 use wf_application::commands::flow::{self, Term};
@@ -21,8 +22,10 @@ const LEVELLED: u8 = 19;
 /// The version of the newest snapshot under `path`, and the level it names.
 fn form(path: &Path) -> TestResult<(u8, u16)> {
     let files = SnapshotFiles::open(&path.join("snapshots"))?;
-    let (_, body) = files.newest()?.ok_or("no snapshot")?;
-    match *body.first_chunk::<3>().ok_or("no version")? {
+    let (_, mut body) = files.newest()?.ok_or("no snapshot")?;
+    let mut begins = [0; 3];
+    body.read_exact(&mut begins)?;
+    match begins {
         [LEVELLED, high, low] => Ok((LEVELLED, u16::from_be_bytes([high, low]))),
         [version, ..] => Ok((version, OLDEST)),
     }

@@ -2,17 +2,17 @@
 
 use wf_application::commands::flow::history;
 
+use super::super::image::cut::{Blocks, Cut};
 use super::super::image::{self, Kept, Restored};
 use super::cold::Slot;
 use super::events::History;
 use super::{Entry, Key, ShardState, flow_key};
 
-/// A shard's share of a snapshot: its image, the chunks of stubs made since
-/// its last capture to append to stub files by removal hour (ADR-021), the
-/// hour of its earliest scheduled removal, and the newest format level whose
-/// forms it stored.
+/// A shard's share of a snapshot beside its image: the chunks of stubs made
+/// since its last capture to append to stub files by removal hour (ADR-021),
+/// the hour of its earliest scheduled removal, and the newest format level
+/// whose forms it stored.
 pub(crate) struct Captured {
-    pub(crate) image: Vec<u8>,
     pub(crate) chunks: Vec<(u64, Vec<u8>)>,
     pub(crate) low_hour: u64,
     pub(crate) level: u16,
@@ -45,32 +45,35 @@ pub(super) fn encode_record_with_history(
 }
 
 impl ShardState {
-    fn encode_hot_records(&self, out: &mut Vec<u8>) -> Option<()> {
+    fn encode_hot_records(&self, to: &mut impl Cut) -> Option<()> {
         let mut entries: Vec<(&Key, &Entry)> = Vec::with_capacity(self.records.hot_len());
         entries.extend(self.records.in_memory());
         entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
-        out.extend_from_slice(&u64::try_from(entries.len()).ok()?.to_be_bytes());
+        image::count(to, entries.len())?;
         for (key, entry) in entries {
             encode_record_with_history(
-                out,
+                to.out(),
                 key,
                 entry,
                 // Versions on disk are named in their own section.
                 Kept::Resident,
             )?;
+            to.cut()?;
         }
         Some(())
     }
 
-    /// Encodes every record in creation order and hands over the stubs made
-    /// since the last capture, for snapshot `snapshot` after the last
-    /// snapshot `written`, when the oldest stub file that exists is of hour
-    /// `oldest`; `None` when one cannot be imaged.
-    pub(crate) fn image(
+    /// Sends the shard's image, every record in creation order, a block at a
+    /// time (ADR-054) to `send`, which says whether it took it; then hands
+    /// over the stubs made since the last capture, for snapshot `snapshot`
+    /// after the last snapshot `written`, when the oldest stub file that
+    /// exists is of hour `oldest`. `None` when a record cannot be imaged or a
+    /// block was not taken.
+    pub(crate) fn capture(
         &mut self,
         now: u64,
-        snapshot: (u64, Option<u64>),
-        oldest: u64,
+        (snapshot, oldest): ((u64, Option<u64>), u64),
+        send: &mut dyn FnMut(Vec<u8>) -> bool,
     ) -> Option<Captured> {
         self.records.shrink();
         self.prune_empty_indexes();
@@ -78,36 +81,53 @@ impl ShardState {
             .records
             .hot_len()
             .saturating_mul(256)
-            .saturating_add(128)
-            .min(64 * 1024 * 1024);
-        let mut out = Vec::with_capacity(estimated);
-        self.encode_hot_records(&mut out)?;
-        self.encode_tail(now, &mut out)?;
+            .saturating_add(128);
+        let mut blocks = Blocks::new(estimated, send);
+        self.encode_hot_records(&mut blocks)?;
+        self.encode_tail(now, &mut blocks)?;
         let stubs = self.capture_stubs(snapshot, oldest)?;
-        out.extend_from_slice(&stubs.section);
-        self.encode_holdings(&mut out)?;
-        image::encode_stored(&mut out, &self.kept_on_disk())?;
+        blocks.out().extend_from_slice(&stubs.section);
+        blocks.cut()?;
+        self.encode_holdings(&mut blocks)?;
+        image::encode_stored(&mut blocks, &self.kept_on_disk())?;
+        blocks.end()?;
         Some(Captured {
-            image: out,
             chunks: stubs.chunks,
             low_hour: stubs.low_hour,
             level: self.stored_level(),
         })
     }
 
+    /// The shard's image in one piece, with what [`Self::capture`] hands over
+    /// beside it.
+    #[cfg(test)]
+    pub(crate) fn image(
+        &mut self,
+        now: u64,
+        snapshot: (u64, Option<u64>),
+        oldest: u64,
+    ) -> Option<(Vec<u8>, Captured)> {
+        let mut image = Vec::new();
+        let captured = self.capture(now, (snapshot, oldest), &mut |block| {
+            image.extend_from_slice(&block);
+            true
+        })?;
+        Some((image, captured))
+    }
+
     /// The holdings section (audit gap G10), after the stubs.
-    pub(super) fn encode_holdings(&self, out: &mut Vec<u8>) -> Option<()> {
+    pub(super) fn encode_holdings(&self, to: &mut impl Cut) -> Option<()> {
         let holdings: Vec<image::HoldingEntry<'_>> = self
             .holdings()
             .into_iter()
             .map(|(key, refs)| ((&key.0, &*key.1), refs))
             .collect();
-        image::encode_holdings(out, &holdings)
+        image::encode_holdings(to, &holdings)
     }
 
     /// The parts of an image after its records: shared values, policies and
     /// governance records.
-    pub(super) fn encode_tail(&mut self, now: u64, out: &mut Vec<u8>) -> Option<()> {
+    pub(super) fn encode_tail(&mut self, now: u64, to: &mut impl Cut) -> Option<()> {
         self.flush_dirty_limits()?;
         let shared: Vec<image::SharedEntry<'_>> = self
             .shared_values(now)
@@ -121,7 +141,7 @@ impl ShardState {
                 )
             })
             .collect();
-        image::encode_shared(out, &shared)?;
+        image::encode_shared(to, &shared)?;
         let mut policies = Vec::new();
         for installed in self.policies() {
             let mut encoded = Vec::new();
@@ -132,9 +152,9 @@ impl ShardState {
                 encoded,
             ));
         }
-        image::encode_policies(out, &policies)?;
+        image::encode_policies(to, &policies)?;
         let records: Vec<(u8, &[u8], &[u8])> = self.governance_records().collect();
-        image::encode_governance(out, records.into_iter())?;
+        image::encode_governance(to, records.into_iter())?;
         Some(())
     }
 
@@ -195,3 +215,6 @@ impl ShardState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

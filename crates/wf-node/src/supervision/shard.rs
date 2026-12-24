@@ -48,6 +48,7 @@ use sink::Sink;
 use state::{Peeked, credit::CreditPool, tally::Counted};
 
 pub(crate) use driver::{ShardSummary, TYPE_BUCKETS, TypeMask, run};
+pub(crate) use handle::Capture;
 pub(crate) use inbox::{ShardInbox, ShardSender};
 
 /// Items carried by a [`Request::CreatePacked`] request: either per-item
@@ -207,16 +208,8 @@ pub(crate) enum Request {
     },
     /// How long its longest waiting Flow has been due, in ms (ADR-051).
     OldestDue { done: Box<dyn FnOnce(u64) + Send> },
-    /// Encode this shard's records for a snapshot and log its marker; the
-    /// image, with the stubs made since the last capture, is handed over
-    /// once the marker is durable. `snapshot` is the snapshot's id and the
-    /// last snapshot written, `oldest` the hour of the oldest stub file that
-    /// exists (ADR-021).
-    Capture {
-        snapshot: (u64, Option<u64>),
-        oldest: u64,
-        done: Done<state::Captured>,
-    },
+    /// Take part in a snapshot.
+    Capture(Box<Capture>),
     /// Complete Flows; items keep their request position.
     Complete {
         items: Vec<(usize, CompleteFlow, Partition)>,

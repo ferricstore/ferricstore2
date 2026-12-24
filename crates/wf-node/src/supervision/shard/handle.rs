@@ -2,6 +2,7 @@
 //! on the shard state, adds it to the round's log, and returns what to call
 //! once the round is durable.
 
+mod capture;
 mod packed;
 mod role;
 
@@ -11,9 +12,10 @@ use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::queue::{CompleteFlow, NewFlow, Partition, ServiceError};
 
 use super::super::completer::{Finish, ShardOutcomes};
-use super::command::{Logged, RoundLog};
-use super::state::{self, Captured, ShardState};
+use super::command::RoundLog;
+use super::state::{self, ShardState};
 use super::{Done, LimitOp, RenewFirst, Request};
+pub(crate) use capture::Capture;
 use packed::{complete_and_claim_packed, complete_packed, create_packed, mutate_packed};
 use role::role_change;
 
@@ -149,25 +151,6 @@ fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog)
     }
 }
 
-/// A snapshot's capture: the shard's image, handed over once its marker is
-/// durable, so stubs name durable images only (ADR-016).
-fn capture(
-    state: &mut ShardState,
-    (index, now): (u16, u64),
-    (snapshot, oldest): ((u64, Option<u64>), u64),
-    log: &mut RoundLog,
-    done: Done<Captured>,
-) -> Finish {
-    let image = state.image(now, snapshot, oldest);
-    log.push(Logged::Marker {
-        snapshot: snapshot.0,
-        shard: index,
-    });
-    Finish::boxed(move |durable| {
-        done(durable.and_then(|()| image.ok_or(ServiceError::Unavailable)));
-    })
-}
-
 /// Applies one non-queue Flow or batch request (`Flow`, `Policy`, `RunSteps`,
 /// `ValueRead`, `CreateBatch`, `FlowBatch`).
 fn handle_limit(state: &mut ShardState, now: u64, op: LimitOp, log: &mut RoundLog) -> Finish {
@@ -297,11 +280,7 @@ pub(super) fn handle(
     (log, renew): (&mut RoundLog, &RenewFirst),
 ) -> Option<Finish> {
     let finish: Finish = match request {
-        Request::Capture {
-            snapshot,
-            oldest,
-            done,
-        } => capture(state, (index, now), (snapshot, oldest), log, done),
+        Request::Capture(capture) => capture.of(state, (index, now), log),
         Request::Create {
             flow_type,
             state: initial,

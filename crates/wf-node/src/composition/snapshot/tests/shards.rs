@@ -40,7 +40,8 @@ mod cases {
         for (index, partition) in partitions.iter().enumerate() {
             let mut node = Node::start()?;
             node.finish_in(partition.clone(), &format!("x{index}"), REMOVAL)?;
-            captured.push(node.state.image(HOUR + 120_000, (1, None), u64::MAX));
+            let image = node.state.image(HOUR + 120_000, (1, None), u64::MAX);
+            captured.push(image.map(|(_, captured)| captured));
             nodes.push(node);
         }
         let mut ordered = Vec::new();

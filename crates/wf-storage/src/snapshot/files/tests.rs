@@ -41,16 +41,34 @@ mod suite {
         }
     }
 
+    fn write(files: &SnapshotFiles, id: u64, parts: &[&[u8]]) -> Result<(), SnapshotError> {
+        let body = parts.concat();
+        let length = u64::try_from(body.len()).map_err(|_| SnapshotError::Unavailable)?;
+        let mut writing = files.begin(id, length)?;
+        writing.add(&body)?;
+        writing.finish()
+    }
+
+    fn read_newest(files: &SnapshotFiles) -> Result<Option<(u64, Vec<u8>)>, SnapshotError> {
+        let Some((id, mut body)) = files.newest()? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut body, &mut bytes)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        Ok(Some((id, bytes)))
+    }
+
     #[test]
     fn the_newest_snapshot_is_not_read_while_its_directory_cannot_be_synced() -> TestResult {
         let root = Dir::new()?;
         let files = SnapshotFiles::open(&root.0)?;
-        files.write(1, &[b"older"])?;
-        files.write(2, &[b"newest"])?;
+        write(&files, 1, &[b"older"])?;
+        write(&files, 2, &[b"newest"])?;
         fault::arm(&root.0);
-        assert_eq!(files.newest(), Err(SnapshotError::Unavailable));
+        assert_eq!(read_newest(&files), Err(SnapshotError::Unavailable));
         // The failure was once: the next read is whole.
-        assert_eq!(files.newest()?, Some((2, b"newest".to_vec())));
+        assert_eq!(read_newest(&files)?, Some((2, b"newest".to_vec())));
         Ok(())
     }
 
@@ -61,8 +79,8 @@ mod suite {
         let root = Dir::new()?;
         let files = SnapshotFiles::open(&root.0)?;
         fault::arm(&root.0);
-        assert_eq!(files.newest(), Err(SnapshotError::Unavailable));
-        assert_eq!(files.newest()?, None);
+        assert_eq!(read_newest(&files), Err(SnapshotError::Unavailable));
+        assert_eq!(read_newest(&files)?, None);
         Ok(())
     }
 
@@ -73,10 +91,10 @@ mod suite {
         let root = Dir::new()?;
         let files = SnapshotFiles::open(&root.0)?;
         fault::arm(&root.0);
-        assert_eq!(files.write(1, &[b"body"]), Err(SnapshotError::Unsynced));
+        assert_eq!(write(&files, 1, &[b"body"]), Err(SnapshotError::Unsynced));
         fault::arm(&root.0);
-        assert_eq!(files.newest(), Err(SnapshotError::Unavailable));
-        assert_eq!(files.newest()?, Some((1, b"body".to_vec())));
+        assert_eq!(read_newest(&files), Err(SnapshotError::Unavailable));
+        assert_eq!(read_newest(&files)?, Some((1, b"body".to_vec())));
         Ok(())
     }
 

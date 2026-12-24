@@ -38,32 +38,32 @@ pub(crate) fn encode(out: &mut Vec<u8>, low: u64, gone: &[(u64, Location)]) -> O
     Some(())
 }
 
-pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Listed, Malformed> {
+/// Reads a stub that left: its removal and location.
+pub(super) fn gone(reader: &mut Reader<'_>) -> Result<(u64, Location), Malformed> {
+    let removal = reader.u64()?;
+    let location = Location {
+        file: reader.u64()?,
+        offset: reader.u64()?,
+        length: u32::try_from(reader.u64()?).map_err(|_| Malformed)?,
+    };
+    Ok((removal, location))
+}
+
+fn decode(reader: &mut Reader<'_>) -> Result<Listed, Malformed> {
     let low = reader.u64()?;
-    let count = reader.u64()?;
-    let mut gone = Vec::new();
-    for _ in 0..count {
-        let removal = reader.u64()?;
-        let location = Location {
-            file: reader.u64()?,
-            offset: reader.u64()?,
-            length: u32::try_from(reader.u64()?).map_err(|_| Malformed)?,
-        };
-        gone.push((removal, location));
-    }
+    let gone = (0..reader.u64()?)
+        .map(|_| gone(reader))
+        .collect::<Result<_, _>>()?;
     Ok(Listed { low, gone })
 }
 
-pub(super) fn validate(reader: &mut Reader<'_>) -> Result<(), Malformed> {
-    // `low`.
-    reader.take(8)?;
-    let count = reader.u64()?;
-    for _ in 0..count {
-        // `removal`, `file`, `offset`.
-        reader.take(24)?;
-        u32::try_from(reader.u64()?).map_err(|_| Malformed)?;
-    }
-    Ok(())
+/// Checks a stub that left as [`gone`] reads it.
+pub(super) fn validate_gone(reader: &mut Reader<'_>) -> Result<(), Malformed> {
+    // `removal`, `file`, `offset`.
+    reader.take(24)?;
+    u32::try_from(reader.u64()?)
+        .map(drop)
+        .map_err(|_| Malformed)
 }
 
 fn validate_stub(reader: &mut Reader<'_>) -> Result<(), Malformed> {

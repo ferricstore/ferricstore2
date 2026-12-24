@@ -5,6 +5,7 @@
 
 use wf_consensus::group::{NEWEST, OLDEST};
 
+use crate::supervision::shard::image::read::{Items, Unread};
 use crate::supervision::shard::state::Captured;
 
 use super::NodeError;
@@ -32,46 +33,39 @@ const LEVELLED: u8 = 19;
 const FILE_MAGIC: &[u8; 8] = b"WFSNAP01";
 const FILE_HEADER_BYTES: usize = 24;
 
-/// A snapshot body's parts.
-pub(super) struct Body<'a> {
+/// What a snapshot's body begins with, before the images.
+pub(super) struct Head {
     /// The newest format level the node stored.
     pub(super) level: u16,
     pub(super) count: u16,
     pub(super) base: u64,
     /// Stub files, as removal hour and length.
     pub(super) named: Vec<(u64, u64)>,
-    pub(super) images: Vec<&'a [u8]>,
 }
 
-fn number(rest: &[u8]) -> Option<(u64, &[u8])> {
-    let (number, rest) = rest.split_first_chunk::<8>()?;
-    Some((u64::from_be_bytes(*number), rest))
-}
-
-/// The format level after version `version`, and what follows it; `None` for
-/// a version or a level this release does not read.
-fn level(version: u8, rest: &[u8]) -> Option<(u16, &[u8])> {
+/// The format level after version `version`; malformed for a version or a
+/// level this release does not read.
+fn level(version: u8, items: &mut Items<'_>) -> Result<u16, Unread> {
     match version {
-        VERSION => Some((OLDEST, rest)),
+        VERSION => Ok(OLDEST),
         LEVELLED => {
-            let (level, rest) = rest.split_first_chunk::<2>()?;
-            let level = u16::from_be_bytes(*level);
+            let level = items.short()?;
             if level > NEWEST {
                 tracing::error!(
                     "the snapshot has format level {level} and this release reads up to \
                      {NEWEST}: run a newer release"
                 );
-                return None;
+                return Err(Unread::Malformed);
             }
             if level <= OLDEST {
                 tracing::error!(
                     "the snapshot has invalid levelled format level {level} (must exceed {OLDEST})"
                 );
-                return None;
+                return Err(Unread::Malformed);
             }
-            Some((level, rest))
+            Ok(level)
         }
-        _ => None,
+        _ => Err(Unread::Malformed),
     }
 }
 
@@ -121,42 +115,32 @@ pub(crate) fn check_file_prefix(prefix: &[u8]) -> PrefixCheck {
     }
 }
 
-pub(super) fn parse(body: &[u8]) -> Option<Body<'_>> {
-    let (&version, rest) = body.split_first()?;
-    let (level, rest) = level(version, rest)?;
-    let (count, rest) = rest.split_first_chunk::<2>()?;
-    let count = u16::from_be_bytes(*count);
-    let (base, rest) = number(rest)?;
-    let (files, mut rest) = number(rest)?;
-    let mut named = Vec::new();
-    for _ in 0..files {
-        let (hour, after) = number(rest)?;
-        let (length, after) = number(after)?;
-        named.push((hour, length));
-        rest = after;
+/// Reads what a body begins with; the images follow, each after its length.
+pub(super) fn head(items: &mut Items<'_>) -> Result<Head, Unread> {
+    let version = items.byte()?;
+    let level = level(version, items)?;
+    let count = items.short()?;
+    let base = items.number()?;
+    let named = (0..items.number()?)
+        .map(|_| Ok((items.number()?, items.number()?)))
+        .collect::<Result<_, _>>()?;
+    if count == 0 {
+        return Err(Unread::Malformed);
     }
-    let mut images = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        let (length, after) = number(rest)?;
-        let (image, after) = after.split_at_checked(usize::try_from(length).ok()?)?;
-        images.push(image);
-        rest = after;
-    }
-    (rest.is_empty() && count > 0).then_some(Body {
+    Ok(Head {
         level,
         count,
         base,
         named,
-        images,
     })
 }
 
-/// Encodes the snapshot body header and per-shard image length prefixes.
+/// Encodes what a body begins with.
 pub(super) fn encode_header(
     base: u64,
     named: &[(u64, u64)],
     captured: &[Captured],
-) -> Result<(Vec<u8>, Vec<[u8; 8]>), NodeError> {
+) -> Result<Vec<u8>, NodeError> {
     let count = u16::try_from(captured.len()).map_err(|_| NodeError::Capture)?;
     let level = captured.iter().map(|part| part.level).max();
     let mut header = match level {
@@ -174,12 +158,7 @@ pub(super) fn encode_header(
         header.extend_from_slice(&hour.to_be_bytes());
         header.extend_from_slice(&length.to_be_bytes());
     }
-    let lengths: Vec<[u8; 8]> = captured
-        .iter()
-        .map(|part| u64::try_from(part.image.len()).map(u64::to_be_bytes))
-        .collect::<Result<_, _>>()
-        .map_err(|_| NodeError::Capture)?;
-    Ok((header, lengths))
+    Ok(header)
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ impl Request {
                 | Self::Export { .. }
                 | Self::Install { .. }
                 | Self::ForgetParts
-                | Self::Capture { .. }
+                | Self::Capture(_)
                 | Self::VerifyCold { .. }
                 | Self::OldestDue { .. }
         )
@@ -77,7 +77,7 @@ impl Request {
             Self::MutatePacked(req) => req.done.fail(error),
             Self::Claim { done, .. } => done(Err(error)),
             Self::ClaimPacked { done, .. } => done(Err(error)),
-            Self::Capture { done, .. } => done(Err(error)),
+            Self::Capture(capture) => (capture.done)(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
             Self::Limit(op) => match op {
                 LimitOp::Spend { done, .. } => done(Err(error)),

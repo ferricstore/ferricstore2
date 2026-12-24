@@ -43,10 +43,10 @@ fn restore_from_snapshot(
     cold_store: Arc<ColdStore>,
     now: u64,
 ) -> TestResult<ShardState> {
-    let captured = source
+    let (bytes, captured) = source
         .image(now, (1, None), u64::MAX)
         .ok_or("snapshot capture returned None")?;
-    let decoded = image::decode(&captured.image).ok_or("snapshot image decode failed")?;
+    let decoded = image::whole::decode(&bytes).ok_or("snapshot image decode failed")?;
     let mut fresh = shard_with_store(RETENTION_MS, cold_store)?;
     for (flow_type, generation, policy) in decoded.policies {
         fresh

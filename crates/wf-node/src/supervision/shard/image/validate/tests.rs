@@ -24,11 +24,17 @@ use super::super::{
     self as image, Kept, encode_governance, encode_holdings, encode_policies, encode_record,
     encode_shared, encode_stored, encode_stubs, listed,
 };
-use super::validate;
+use super::Checker;
+
+/// Whether `bytes` are an image, checked as one block.
+fn validate(bytes: &[u8]) -> bool {
+    let mut checker = Checker::default();
+    checker.block(bytes) && checker.whole()
+}
 
 fn check_image_parity(bytes: &[u8], expected: bool, label: &str) -> Result<(), String> {
     let valid = validate(bytes);
-    let decoded = image::decode(bytes).is_some();
+    let decoded = image::whole::decode(bytes).is_some();
     if valid != decoded || valid != expected {
         return Err(format!(
             "{label}: expected={expected}, validate={valid}, decode={decoded}"
@@ -361,7 +367,7 @@ fn every_single_byte_change_validates_as_it_decodes() -> Result<(), String> {
             if let Some(byte) = bytes.get_mut(at) {
                 *byte = value;
             }
-            let decoded = image::decode(&bytes).is_some();
+            let decoded = image::whole::decode(&bytes).is_some();
             check_image_parity(&bytes, decoded, &format!("image {at}={value}"))?;
         }
     }

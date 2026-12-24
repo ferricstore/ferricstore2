@@ -15,9 +15,11 @@ mod suite {
     use wf_storage::cold::{ColdQueue, ColdStore};
     use wf_storage::snapshot::files::stubs::StubFiles;
 
-    use super::super::{encode_header, load, oldest_hour, restore_stubs, stage};
+    use super::super::load::load;
+    use super::super::restore::restore_stubs;
+    use super::super::{encode_header, oldest_hour, stage};
     use crate::supervision::shard::command::Logged;
-    use crate::supervision::shard::state::{Captured, ShardState};
+    use crate::supervision::shard::state::ShardState;
 
     pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -131,12 +133,14 @@ mod suite {
             let id = self.next;
             self.next = id.saturating_add(1);
             let oldest = oldest_hour(&self.stubs);
-            let captured = self
+            let (image, captured) = self
                 .state
                 .image(now, (id, self.written), oldest)
                 .ok_or("the shard could not capture")?;
             let named = stage(&mut self.stubs, std::slice::from_ref(&captured))?;
-            let body = body(&named, &captured)?;
+            let mut body = encode_header(0, &named, std::slice::from_ref(&captured))?;
+            body.extend_from_slice(&u64::try_from(image.len())?.to_be_bytes());
+            body.extend_from_slice(&image);
             self.stubs.written(&named).map_err(debug)?;
             self.written = Some(id);
             Ok((id, body))
@@ -148,7 +152,7 @@ mod suite {
             let id = self.next;
             self.next = id.saturating_add(1);
             let oldest = oldest_hour(&self.stubs);
-            let captured = self
+            let (_, captured) = self
                 .state
                 .image(now, (id, self.written), oldest)
                 .ok_or("the shard could not capture")?;
@@ -168,11 +172,11 @@ mod suite {
         }
 
         /// A node opened from snapshot `id`, `body`, with its stub files.
-        pub(super) fn restart(&self, (id, body): (u64, &[u8])) -> TestResult<Self> {
+        pub(super) fn restart(&self, (id, mut body): (u64, &[u8])) -> TestResult<Self> {
             let mut stubs = StubFiles::open(&self.directory.0).map_err(debug)?;
             let (state, cold) = shard()?;
             let mut states = vec![state];
-            load(&mut states, (id, body), 1, &mut stubs)?;
+            load(&mut states, (id, &mut body), 1, &mut stubs)?;
             Ok(Self {
                 state: states.pop().ok_or("no shard")?,
                 stubs,
@@ -182,17 +186,6 @@ mod suite {
                 next: id.saturating_add(1),
             })
         }
-    }
-
-    /// A snapshot body of one shard: the stub files it names, then the
-    /// shard's image.
-    fn body(named: &[(u64, u64)], captured: &Captured) -> TestResult<Vec<u8>> {
-        let (mut body, lengths) = encode_header(0, named, std::slice::from_ref(captured))?;
-        for length in lengths {
-            body.extend_from_slice(&length);
-        }
-        body.extend_from_slice(&captured.image);
-        Ok(body)
     }
 
     pub(super) fn names(ids: &[&str]) -> Vec<Vec<u8>> {
