@@ -7,6 +7,9 @@ SDK pointed at `http://` or `https://` needs no change. The design proposed
 on 9 Oct 2026 was never built; it is kept at the end of this file as the
 record of the earlier decision.
 
+This page is about the requests themselves. What to put in them is in
+[Commands](../commands/README.md).
+
 ## Turning it on
 
 ```sh

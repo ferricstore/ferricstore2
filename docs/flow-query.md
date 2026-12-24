@@ -7,9 +7,11 @@ errors and [the mistakes people make](#common-mistakes). A test
 (`crates/wf-application/tests/query_docs.rs`) reads every query below through
 the node's own parser, so they work as written.
 
-To read one Flow you have the id of, use `FLOW.GET`. To read what happened to
+To read one Flow you have the id of, use
+[`FLOW.GET`](commands/lifecycle.md#flowget). To read what happened to
 it, use [`FLOW.HISTORY`](#history-flowhistory-or-from-events). To take work,
-use `FLOW.CLAIM_DUE`: a query never leases anything.
+use [`FLOW.CLAIM_DUE`](commands/claiming.md#flowclaim_due): a query never leases
+anything.
 
 ## A first query
 

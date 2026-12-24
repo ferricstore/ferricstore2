@@ -6,8 +6,9 @@ over loopback TCP with the same SDK, so moving to a node of its own later change
 the address and nothing else.
 
 It serves the Flow API: queues, workflows, [queries and history](flow-query.md),
-schedules, governance and forks. It serves no key-value commands, pub/sub or
-transactions, and none of the Elixir server's `FERRICSTORE.TELEMETRY` commands.
+schedules, governance and forks ([every command](commands/README.md)). It serves
+no key-value commands, pub/sub or transactions, and none of the Elixir server's
+`FERRICSTORE.TELEMETRY` commands.
 
 ## With an SDK
 
@@ -86,9 +87,12 @@ way nothing that was answered is lost: a write is on disk before its answer.
   that with the application. Near it the node refuses new Flows as `busy`
   ([Memory and disk](../deploy/README.md#memory-and-disk)). On macOS the node
   cannot tell what it holds, and refuses none for it.
+- `--min-free-disk` is how much disk to keep free, in bytes. Below it the node
+  refuses new Flows as `busy` too, on macOS as well: a laptop whose disk is
+  nearly full gives this error. Make room, or set `0` to not look.
 - `--client-clock true` lets a caller give the time (`now_ms`). It is for tests
   that need a fixed clock; leave it off otherwise.
 - `--backup-dir` backs the node up while it runs ([Backup and
   restore](../deploy/README.md#backup-and-restore)).
 
-`ferricstore2 --help` lists the rest.
+[Settings](configuration.md) has the rest.

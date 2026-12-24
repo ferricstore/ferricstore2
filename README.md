@@ -4,12 +4,20 @@ A workflow-only FerricStore server in Rust: durable Flows with leases, fencing, 
 
 **It is incomplete, and its releases are pre-releases.** What of the Elixir server's workflow tests is ported, and what is not, is counted in [the parity ledger](docs/workflow-test-parity.md).
 
+A Flow is a piece of work that takes several steps or must not get lost: an order, a sign-up, a document pipeline, an agent. Your workers do the work, in any language; the node remembers how far each Flow has come, hands it to one worker at a time, and gives it to the next one when a worker goes away.
+
 | To | Read |
 |---|---|
-| run it | [Running ferricstore2](deploy/README.md) |
-| run it inside your application | [An embedded node](docs/embedded.md) |
+| try it in ten minutes | [Quickstart](docs/quickstart.md) |
+| understand Flows, states, leases and partitions | [The ideas](docs/concepts.md) |
+| look up a command, with its options and an example | [Commands](docs/commands/README.md) |
 | find Flows, and see why a query is refused | [Querying Flows: FQL1](docs/flow-query.md) |
+| know what an error means, and whether to send again | [Errors](docs/errors.md) |
+| run it: memory, disk, backup, a group | [Running ferricstore2](deploy/README.md), [Settings](docs/configuration.md) |
+| run it inside your application | [An embedded node](docs/embedded.md) |
 | use it with `curl` | [the HTTP API](docs/transports/http.md) |
+
+[All of the documentation](docs/README.md)
 
 The design preserves explicit durable workflow transitions, leases, fencing, retries and workflow queries. It does not port the general Redis-compatible database or replay arbitrary user code.
 

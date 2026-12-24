@@ -86,6 +86,28 @@ The full run takes about 15 minutes on GitHub's runners; on a Mac whose
 security scan holds each fresh test binary, the same checks no longer fit
 in two hours.
 
+## Examples in the documentation
+
+A fenced block marked `fs` is an example the node is asked to run: a line
+that starts with `>` is a command, and what follows is the answer it gave.
+`crates/wf-node/tests/documentation` starts a node of its own for each page,
+sends its commands in order and compares the answers. Times, lease tokens
+and generated ids may differ; everything else is as the page shows it. A
+failure prints the page, the command, the answer in the page and the node's,
+so a changed answer is corrected by copying the node's.
+
+```bash
+cargo test -p wf-node --test documentation
+```
+
+The same tests hold that every command has its section and its opcode in
+[Commands](commands/README.md), every setting its row in
+[Settings](configuration.md), every option a table names is one the node
+knows, and every link leads somewhere. A new command, option or setting is
+documented in the change that adds it.
+
+## Replica events and simulations
+
 A replica test's events are recorded only when asked (ADR-018). With
 `WF_TEST_EVENTS` set to a directory, each test process that starts a
 replicated group (a `queue_node` test's node directory, a consensus `group`

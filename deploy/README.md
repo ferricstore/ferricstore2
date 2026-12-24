@@ -2,8 +2,9 @@
 
 A node runs alone or as one member of a replicated group (three members
 survive the loss of one). Every setting is a `FERRICSTORE_*` environment
-variable, and each has a flag that overrides it (the table at the top of
-`crates/wf-node/src/settings.rs` lists them).
+variable, and each has a flag that overrides it: [Settings](../docs/configuration.md)
+says what each one is for. To try the node first, see the
+[quickstart](../docs/quickstart.md).
 
 ## Getting a binary
 

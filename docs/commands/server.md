@@ -1,0 +1,146 @@
+# Commands about the server
+
+Commands that are not about Flows: is the node there, who may use it, and which
+member of a group does what. [The overview](README.md) says how to send a
+command. For running a node, see [the operator's guide](../../deploy/README.md).
+
+| To | Use |
+|---|---|
+| see that a node answers | [`PING`](#ping) |
+| see what it can do | [`FERRICSTORE.CAPABILITIES`](#ferricstorecapabilities) |
+| manage users | [`ACL`](#acl) |
+| see and change a member's role | [`CLUSTER.ROLE`](#clusterrole), [`CLUSTER.PROMOTE`](#clusterpromote), [`CLUSTER.DEMOTE`](#clusterdemote) |
+| finish an upgrade | [`CLUSTER.UPGRADE`](#clusterupgrade) |
+
+## PING
+
+Answers `PONG`, or the word you send. For a health check of a load balancer use
+[`GET /ready`](../transports/http.md#routes), which needs no password.
+
+```fs
+> ["PING"]
+"PONG"
+> ["PING", "hello"]
+"hello"
+```
+
+## FERRICSTORE.CAPABILITIES
+
+Says which optional parts this server has. FerricStore and ferricstore2 speak
+the same protocol and do not have all the same parts; an SDK asks this in place
+of guessing.
+
+```fs
+> ["FERRICSTORE.CAPABILITIES"]
+{"acl_management": true, "flow_observability": true, "health": false,
+ "namespace_management": false, "quota_management": false, "sdk": true,
+ "telemetry": false}
+```
+
+## ACL
+
+Manages users: their passwords, the commands they may run and the partitions they
+may touch. A new node has one user, `default`, with no password, who may do
+everything. Before others can reach a node, give `default` a password or turn it
+off, and turn on [TLS](../../deploy/README.md#tls).
+
+```text
+ACL SETUSER <name> <rule> [<rule> ...]
+ACL GETUSER <name>
+ACL DELUSER <name> [<name> ...]
+ACL LIST | USERS | WHOAMI | CAT | SAVE | LOAD
+```
+
+| Command | What it does |
+|---|---|
+| `ACL SETUSER` | Makes a user, or changes one: rules are applied in order to what is there. |
+| `ACL GETUSER` | Reads one user, or `null`. Passwords are shown as hashes. |
+| `ACL DELUSER` | Removes users, and answers how many. |
+| `ACL LIST` | Every user with their rules. |
+| `ACL USERS` | Every user's name. |
+| `ACL WHOAMI` | Your name. |
+| `ACL CAT` | The categories that rules can name. |
+| `ACL SAVE`, `ACL LOAD` | Writes the users to `acl.conf` in the data directory; puts back what is in that file. Users are kept without this. It is for copying them. |
+
+| Rule | What it does |
+|---|---|
+| `on`, `off` | Lets the user sign in, or not. A new user is off. |
+| `>password`, `nopass`, `resetpass` | Sets the password; lets any do; takes it away. |
+| `+FLOW.GET`, `-FLOW.GET` | Allows or denies one command. |
+| `+@flow`, `-@flow` | Allows or denies a category. `+@all` is everything. |
+| `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none). `~*` is all. |
+| `%R~tenant-a*`, `%W~tenant-a*` | May only read, or only write, those. |
+| `resetkeys` | Takes the partitions away. |
+| `expireat:<seconds>`, `persist` | The user stops working at that time, in seconds since 1970; or never does. |
+| `reset` | Back to a new user. |
+
+A worker that may only do its work, for one tenant:
+
+```fs
+> ["ACL", "SETUSER", "mailer", "on", ">a-long-secret", "~tenant-a*",
+   "+FLOW.CLAIM_DUE", "+FLOW.COMPLETE", "+FLOW.RETRY", "+FLOW.EXTEND_LEASE"]
+"OK"
+> ["ACL", "USERS"]
+["default", "mailer"]
+> ["ACL", "GETUSER", "mailer"]
+{"enabled": true, "keys": "~tenant-a*", ...}
+> ["ACL", "WHOAMI"]
+"default"
+> ["ACL", "DELUSER", "mailer"]
+1
+```
+
+Over HTTP, sign in with `curl -u mailer:a-long-secret`. On the native port, put
+the user in the client's URL: `ferric://mailer:a-long-secret@host:6388`.
+
+## CLUSTER.ROLE
+
+Says what this member is: `voter`, which takes part in every decision and can
+lead, or `replica`, which copies everything and answers reads. A node on its own
+is a `voter`.
+
+```fs
+> ["CLUSTER.ROLE"]
+"voter"
+```
+
+## CLUSTER.PROMOTE
+
+Makes a replica a voter. Send it to any member, with the node's name:
+`["CLUSTER.PROMOTE", "ferricstore2-3"]`. **Answer:** `OK` once the group has
+taken it. On a node that is on its own it is refused:
+
+```fs
+> ["CLUSTER.PROMOTE", "ferricstore2-3"]
+{"error": {"code": "error", "message": "ERR this node is not in a group", ...}}
+```
+
+## CLUSTER.DEMOTE
+
+Makes a voter a replica: `["CLUSTER.DEMOTE", "ferricstore2-3"]`. It is refused
+when too few of the voters that are left could vote. See
+[Voters and replicas](../../deploy/README.md#voters-and-replicas).
+
+## CLUSTER.UPGRADE
+
+Finishes an upgrade of a group. While members run different releases, the group
+writes only what the older one can read, and commands that are new may be
+refused.
+
+```text
+CLUSTER.UPGRADE STATUS
+CLUSTER.UPGRADE FINALIZE
+```
+
+- `STATUS` answers `active`, the format the group writes now; `next`, the one it
+  can go to, or `null`; the `leader`; and what each of the `members` can read.
+- `FINALIZE`, sent to the leader once every member runs the new release, goes to
+  `next`. After it no member can go back to the old release.
+
+[Upgrading a group](../../deploy/README.md#upgrading-a-group) has the steps.
+
+## Signing in and connecting
+
+`AUTH`, the handshake (`HELLO`, `OPTIONS`, `STARTUP`), `SHARDS` and `PIPELINE`
+belong to a native connection. An SDK sends them for you, and over HTTP they are
+not there: each request signs in with its own `Authorization` header.
