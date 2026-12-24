@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use wf_storage::usage::Space;
 
-use super::levels::{self, Levels, MIB, lasts};
+use super::levels::{self, Levels, MIB, Owed, lasts};
 use super::watcher::Watcher;
 use super::{Guard, KeepFree, Pressure, Resource};
 
@@ -31,22 +31,93 @@ fn a_short_node_stays_short_until_it_has_room_again() {
     assert!(!levels.short(83 * GIB, true));
 }
 
+/// What is owed by a node whose snapshot takes `snapshot` bytes and whose
+/// log takes `log`.
+const fn owed(snapshot: u64, log: u64) -> Owed {
+    Owed {
+        snapshot,
+        log,
+        values: 0,
+        unused: 0,
+        held: None,
+        room: u64::MAX,
+    }
+}
+
 #[test]
-fn a_disk_keeps_what_finishing_its_flows_takes() -> Result<(), Box<dyn std::error::Error>> {
-    let kept = |keep, size, snapshot| {
+fn a_disk_keeps_what_the_node_must_still_write() -> Result<(), Box<dyn std::error::Error>> {
+    let kept = |keep, size, owed: Owed| {
         let free = size;
-        Levels::disk(keep, size, snapshot).map(|levels| levels.free_at_stop(Space { free, size }))
+        Levels::disk(keep, size, owed.bytes())
+            .map(|levels| levels.free_at_stop(Space { free, size }))
     };
     let needed = KeepFree::AsNeeded;
-    // The log until the next snapshot; the Flows once more and that snapshot.
-    assert_eq!(kept(needed, 100 * GIB, 0), Some(512 * MIB));
-    assert_eq!(kept(needed, 100 * GIB, GIB), Some(2 * GIB + 512 * MIB));
-    // A small disk does not keep most of itself.
-    let small = kept(needed, GIB, GIB).ok_or("no level")?;
-    assert_eq!(small / MIB, 307);
-    assert_eq!(kept(KeepFree::Bytes(7), 100, 50), Some(7));
-    assert_eq!(kept(KeepFree::Nothing, 100, 50), None);
+    let log = 512 * MIB;
+    assert_eq!(kept(needed, 100 * GIB, owed(0, 0)), Some(log));
+    // The next snapshot holds what the last one did and what came since: a
+    // node that filled fast had a small snapshot, and a log the next one
+    // filled the disk with.
+    assert_eq!(kept(needed, 100 * GIB, owed(GIB, 0)), Some(GIB + log));
+    assert_eq!(
+        kept(needed, 100 * GIB, owed(GIB, 3 * GIB)),
+        Some(4 * GIB + log)
+    );
+    // Values on disk are written once more as their Flows finish.
+    let values = 7 * GIB;
+    let big = Owed {
+        values,
+        ..owed(GIB, 0)
+    };
+    assert_eq!(kept(needed, 100 * GIB, big), Some(8 * GIB + log));
+    // Only the log's part is less on a small disk.
+    let small = kept(needed, GIB, owed(100 * MIB, 0)).ok_or("no level")?;
+    assert_eq!(small / MIB, 407);
+    assert_eq!(kept(KeepFree::Bytes(7), 100, owed(50, 50)), Some(7));
+    assert_eq!(kept(KeepFree::Nothing, 100, owed(50, 50)), None);
     Ok(())
+}
+
+#[test]
+fn a_snapshot_takes_no_more_than_the_process_holds() {
+    // An idle node's log holds what its Flows no longer are.
+    let idle = Owed {
+        held: Some(60 * MIB),
+        ..owed(10 * MIB, 380 * MIB)
+    };
+    assert_eq!(idle.bytes(), 60 * MIB);
+    // What there is no room for in memory is on the disk twice for a while.
+    let crowded = Owed {
+        room: 100 * MIB,
+        ..owed(GIB, 0)
+    };
+    assert_eq!(crowded.bytes(), 2 * GIB - 100 * MIB);
+}
+
+#[test]
+fn a_snapshot_is_worth_taking_when_it_replaces_more_than_it_takes() {
+    let held = |held, snapshot, log| {
+        let held = Some(held);
+        Owed {
+            held,
+            ..owed(snapshot, log)
+        }
+        .outdated()
+    };
+    assert!(!held(GIB, GIB, 10 * MIB));
+    assert!(held(100 * MIB, GIB, 10 * MIB));
+    assert!(held(100 * MIB, 0, GIB));
+    // A small disk was full of a log nothing let go.
+    assert!(held(112 * MIB, 0, 181 * MIB));
+    // Cold files no Flow is in any more go with the next one too.
+    let unused = Owed {
+        held: Some(GIB),
+        unused: 2 * GIB,
+        ..owed(GIB, 0)
+    };
+    assert!(unused.outdated());
+    // Not known, it may be; a small one is not worth it.
+    assert!(owed(GIB, 0).outdated());
+    assert!(!owed(MIB, MIB).outdated());
 }
 
 #[test]
@@ -66,8 +137,8 @@ fn big_values_on_their_way_take_a_part_of_a_small_machine() {
     assert_eq!(sending(Some(512 * MIB), 4), 8);
 }
 
-/// The bytes a process holds, and its disk's space with its snapshot's.
-type Told = (Option<u64>, Option<(Space, u64)>);
+/// The bytes a process holds, and its disk's space with what is owed.
+type Told = (Option<u64>, Option<(Space, Owed)>);
 
 /// What the watcher reads next.
 #[derive(Clone, Default)]
@@ -81,9 +152,13 @@ impl Machine {
     }
 
     fn has_free(&self, free: Option<u64>) {
+        self.owes(free, owed(0, 0));
+    }
+
+    fn owes(&self, free: Option<u64>, owed: Owed) {
         if let Ok(mut told) = self.0.lock() {
             let size = 100 * GIB;
-            told.1 = free.map(|free| (Space { free, size }, 0));
+            told.1 = free.map(|free| (Space { free, size }, owed));
         }
     }
 
@@ -151,6 +226,26 @@ fn a_disk_that_fills_up_is_marked_until_it_has_room_again() {
         watcher.look(now);
         assert_eq!(pressure.short(Resource::Disk), short, "{free} free");
         assert!(!pressure.short(Resource::Memory));
+    }
+}
+
+#[test]
+fn a_snapshot_is_asked_for_only_while_the_disk_is_short() {
+    let machine = Machine::default();
+    let mut watcher = machine.watcher();
+    let pressure = Arc::clone(&watcher.pressure);
+    let mut now = Instant::now();
+    for (free, owed, asked) in [
+        (90 * GIB, owed(GIB, GIB), false),
+        (MIB, owed(GIB, GIB), true),
+        (MIB, owed(0, MIB), false),
+        (MIB, owed(GIB, GIB), true),
+        (90 * GIB, owed(GIB, GIB), false),
+    ] {
+        machine.owes(Some(free), owed);
+        now += Duration::from_secs(2);
+        watcher.look(now);
+        assert_eq!(pressure.wants_snapshot(), asked, "{free} free, {owed:?}");
     }
 }
 

@@ -46,9 +46,13 @@ pub(super) struct Moved {
 pub(super) struct Files(pub(super) Arc<ColdStore>);
 
 impl ValueFiles for Files {
-    fn release(&self, file: u64) {
+    fn keep(&self, length: u32) {
+        self.0.value_kept(length);
+    }
+
+    fn release(&self, file: u64, length: u32) {
         // An unused file not deleted now is tried again later.
-        drop(self.0.release(file, 1));
+        drop(self.0.value_gone(file, length));
     }
 }
 

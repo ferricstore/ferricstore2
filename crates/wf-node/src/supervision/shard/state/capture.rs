@@ -18,6 +18,10 @@ pub(crate) enum Piece {
     Stubs(u64, Vec<u8>),
 }
 
+/// Chunks of new stubs, each with its removal hour.
+#[cfg(test)]
+pub(crate) type Chunks = Vec<(u64, Vec<u8>)>;
+
 /// What a snapshot says of a shard beside its image: the hour of its earliest
 /// scheduled removal, and the newest format level whose forms it stored.
 pub(crate) struct Captured {
@@ -115,7 +119,7 @@ impl ShardState {
         now: u64,
         snapshot: (u64, Option<u64>),
         oldest: u64,
-    ) -> Option<(Vec<u8>, Vec<(u64, Vec<u8>)>, Captured)> {
+    ) -> Option<(Vec<u8>, Chunks, Captured)> {
         let (mut image, mut chunks) = (Vec::new(), Vec::new());
         let captured = self.capture(now, (snapshot, oldest), &mut |piece| {
             match piece {

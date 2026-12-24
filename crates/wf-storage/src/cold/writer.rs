@@ -54,9 +54,8 @@ impl ColdWriter {
         self.buffer.reserve(additional);
     }
 
-    /// Appends one image to the writer's buffer, or from [`DIRECT_BYTES`] on
-    /// to the file itself, so that a round of big ones is not in memory
-    /// twice; readable after the next [`Self::flush`], durable after the
+    /// Appends one image to the writer's buffer, or a big one to the file
+    /// itself, so that a round of them is not in memory twice; readable after the next [`Self::flush`], durable after the
     /// next [`Self::sync`].
     ///
     /// # Errors

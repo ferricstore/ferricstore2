@@ -6,11 +6,13 @@
 //! checked to decode, to their stub files and syncs them, writes the file,
 //! checking that every image decodes, then removes the log
 //! segments, snapshots and stub files before it. No image is in memory whole
-//! on the way out (`capture`) or in (`load`, ADR-054). Snapshot ids only grow: the next id is taken before any
-//! marker is logged, and on open it starts above every marker in the log, so
-//! markers of a failed attempt are never mistaken for a written snapshot.
+//! on the way out (`capture`) or in (`load`, ADR-054). Snapshot ids only
+//! grow: the next id is taken before any marker is logged, and on open it
+//! starts above every marker in the log, so markers of a failed attempt are
+//! never mistaken for a written snapshot.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use wf_storage::backup::{BackupError, Links};
 use wf_storage::cold::ColdStore;
@@ -43,6 +45,8 @@ struct Progress {
     /// The last snapshot written, so a capture knows whether the stubs it
     /// handed over last time were written.
     written: Option<u64>,
+    /// When the last snapshot since the node opened was in place.
+    last: Option<schedule::Last>,
     stubs: StubFiles,
 }
 
@@ -88,6 +92,7 @@ impl Snapshots {
                 next,
                 base,
                 written: None,
+                last: None,
                 stubs,
             }),
             backoff: Mutex::new(Backoff::default()),
@@ -103,7 +108,7 @@ impl Snapshots {
     /// Takes a snapshot, its files held by `links` for a base when given.
     fn taking(&self, router: &Router, links: Option<&mut Links>) -> Result<Taken, NodeError> {
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let id = progress.next;
+        let (id, start) = (progress.next, Instant::now());
         progress.next = id.saturating_add(1);
         let base = self.log.rotate()?;
         // Cold files unused from here on may still be named by a capture.
@@ -159,6 +164,11 @@ impl Snapshots {
         let _deleted = progress.stubs.written(&named);
         self.trim(base)?;
         self.files.remove_before(id)?;
+        progress.last = Some(schedule::Last {
+            log: self.log.durable_end(),
+            end: Instant::now(),
+            took: start.elapsed(),
+        });
         if holding && held.is_ok() {
             self.keep.iter().for_each(|keep| keep.starts(base));
         }

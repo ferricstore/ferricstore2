@@ -27,7 +27,7 @@ use wf_application::commands::flow::record::{
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::{FlowValue, OnDisk, ValueSlot, WorkflowRecord, WorkflowStatus};
-use wf_storage::cold::{ColdBatch, Location};
+use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use crate::supervision::pressure::{Pressure, Resource};
 
@@ -217,6 +217,11 @@ impl ShardState {
     /// What tells the node's shards that it is short of memory.
     pub(crate) fn pressure(&self) -> Arc<Pressure> {
         self.cold.placing.pressure()
+    }
+
+    /// The node's cold files, which count the values its Flows have there.
+    pub(crate) fn value_files(&self) -> Arc<ColdStore> {
+        Arc::clone(&self.cold.store)
     }
 
     /// Sets what tells this shard that the node is short of memory.

@@ -159,10 +159,13 @@ impl ShardState {
         }
         listed.fresh = Vec::new();
         listed.lost = true;
-        for stub in self.records.stubs_mut() {
-            if stub.mark == handed.mark {
-                stub.mark = Mark::NEW;
-            }
+        self.mark_again(|mark| mark == handed.mark, Mark::NEW);
+    }
+
+    /// Gives the stubs with a mark that is `one` the mark `mark`.
+    fn mark_again(&mut self, one: impl Fn(Mark) -> bool, mark: Mark) {
+        for stub in self.records.stubs_mut().filter(|stub| one(stub.mark)) {
+            stub.mark = mark;
         }
     }
 
@@ -170,11 +173,7 @@ impl ShardState {
     /// last there is, those of the captures before become one.
     fn next_mark(&mut self) -> Mark {
         let next = self.cold.listed.last.next().or_else(|| {
-            for stub in self.records.stubs_mut() {
-                if stub.mark.listed() {
-                    stub.mark = Mark::WRITTEN;
-                }
-            }
+            self.mark_again(Mark::listed, Mark::WRITTEN);
             Mark::WRITTEN.next()
         });
         self.cold.listed.last = next.unwrap_or_default();

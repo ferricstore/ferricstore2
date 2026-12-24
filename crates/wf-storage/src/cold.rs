@@ -28,6 +28,7 @@ mod queue;
 mod reader;
 mod readers;
 mod runs;
+mod values;
 mod writer;
 
 pub use queue::{ColdBatch, ColdQueue, MAX_FILE_BYTES, PackedColdBatch};
@@ -103,6 +104,8 @@ pub struct ColdStore {
     readers: RwLock<readers::ReaderCache>,
     delete_epoch: AtomicU64,
     files: Mutex<Files>,
+    /// Bytes of values here that Flows in memory have (`values`).
+    values: AtomicU64,
 }
 
 /// Critical sections only move values, so a poisoned lock still holds
@@ -129,6 +132,7 @@ impl ColdStore {
             readers: RwLock::new(readers::ReaderCache::default()),
             delete_epoch: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
+            values: AtomicU64::new(0),
         };
         let files = store.files()?;
         let next = files.iter().max().map_or(0, |last| last.saturating_add(1));

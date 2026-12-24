@@ -1,11 +1,13 @@
 //! The waits between failed snapshots: each failure in a row doubles them up
-//! to the longest, and a snapshot taken starts them again.
+//! to the longest, and a snapshot taken starts them again. And the snapshots
+//! a node short of disk takes sooner (ADR-054).
 
 #[cfg(test)]
 mod suite {
     use std::time::{Duration, Instant};
 
-    use super::super::{Backoff, LONGEST_WAIT};
+    use super::super::{Backoff, LONGEST_WAIT, Last};
+    use crate::composition::{QueueNode, QueueNodeConfig};
 
     const CHECK: Duration = Duration::from_millis(250);
 
@@ -83,5 +85,56 @@ mod suite {
             None
         );
         assert!(backoff.ready(now));
+    }
+
+    #[test]
+    fn a_snapshot_taken_sooner_waits_for_news_and_a_rest() {
+        let end = Instant::now();
+        let last = |took| Last {
+            log: (3, 40),
+            end,
+            took,
+        };
+        let after = |seconds| end + Duration::from_secs(seconds);
+        let quick = last(Duration::from_millis(5));
+        assert!(!quick.over((3, 41), after(9)));
+        assert!(quick.over((3, 41), after(11)));
+        assert!(!quick.over((3, 40), after(11)), "nothing was logged since");
+        assert!(quick.over((4, 0), after(11)));
+        let long = last(Duration::from_secs(60));
+        assert!(!long.over((4, 0), after(230)));
+        assert!(long.over((4, 0), after(250)));
+    }
+
+    #[test]
+    fn a_node_that_wants_one_takes_a_snapshot_before_its_log_is_long()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("wf-snapshot-sooner-{}", std::process::id()));
+        let config = QueueNodeConfig {
+            shards: 1,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&directory, config)?;
+        let taken = || -> std::io::Result<usize> {
+            let entries = std::fs::read_dir(directory.join("snapshots"))?.flatten();
+            let ending = |path: std::path::PathBuf| path.extension().map(std::ffi::OsStr::to_owned);
+            Ok(entries
+                .filter(|entry| ending(entry.path()).is_some_and(|ending| ending == "snapshot"))
+                .count())
+        };
+        std::thread::sleep(2 * CHECK);
+        assert_eq!(taken()?, 0);
+        let router = node.router.as_ref().ok_or("no router")?;
+        router.pressure.want_snapshot(true);
+        let until = Instant::now() + Duration::from_secs(20);
+        while taken()? == 0 {
+            assert!(Instant::now() < until, "no snapshot was taken");
+            std::thread::sleep(CHECK / 10);
+        }
+        drop(node);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 }

@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wf_storage::usage::{Resident, Space, snapshot_bytes};
+use wf_storage::cold::ColdStore;
+use wf_storage::usage::{Resident, Space, log_bytes, snapshot_bytes};
 
-use super::levels::{Levels, MIB, lasts};
+use super::levels::{Levels, MIB, Owed, lasts};
 use super::{Guard, KeepFree, Pressure, Resource};
 
 /// How soon the memory is looked at again: at the least and at the most.
@@ -33,8 +34,25 @@ fn give_back() {
 
 /// Reads the bytes the process holds.
 pub(super) type ReadMemory = Box<dyn FnMut() -> Option<u64> + Send>;
-/// Reads the disk's space and the newest snapshot's bytes.
-pub(super) type ReadDisk = Box<dyn FnMut() -> Option<(Space, u64)> + Send>;
+/// Reads the disk's space and what the node still writes there.
+pub(super) type ReadDisk = Box<dyn FnMut() -> Option<(Space, Owed)> + Send>;
+
+/// Reads the disk of the node whose data is in `data` and whose cold files
+/// are `cold`.
+fn read_disk(data: &Path, cold: Arc<ColdStore>, pressure: Arc<Pressure>) -> ReadDisk {
+    let (data, resident) = (data.to_path_buf(), Resident::open());
+    Box::new(move || {
+        let owed = Owed {
+            snapshot: snapshot_bytes(&data),
+            log: log_bytes(&data),
+            values: cold.value_bytes(),
+            unused: cold.unused_bytes(),
+            held: resident.as_ref().and_then(Resident::read),
+            room: u64::try_from(pressure.room()).unwrap_or(u64::MAX),
+        };
+        Some((Space::of(&data)?, owed))
+    })
+}
 
 /// Looks at the memory and the disk, and marks what is short.
 pub(super) struct Watcher {
@@ -49,9 +67,13 @@ pub(super) struct Watcher {
 }
 
 impl Watcher {
-    /// One that keeps the node whose data is in `data` to `guard`; none when
-    /// there is nothing to look at.
-    pub(super) fn new(guard: &Guard, data: &Path, pressure: &Arc<Pressure>) -> Option<Self> {
+    /// One that keeps the node whose data is in `data` and whose cold files
+    /// are `cold` to `guard`; none when there is nothing to look at.
+    pub(super) fn new(
+        guard: &Guard,
+        (data, cold): (&Path, Arc<ColdStore>),
+        pressure: &Arc<Pressure>,
+    ) -> Option<Self> {
         let memory = guard.memory.and_then(|limit| {
             let Some(resident) = Resident::open() else {
                 tracing::warn!(
@@ -65,14 +87,10 @@ impl Watcher {
         if memory.is_none() && guard.disk == KeepFree::Nothing {
             return None;
         }
-        let data = data.to_path_buf();
         Some(Self {
             pressure: Arc::clone(pressure),
             memory,
-            disk: (
-                guard.disk,
-                Box::new(move || Some((Space::of(&data)?, snapshot_bytes(&data)))),
-            ),
+            disk: (guard.disk, read_disk(data, cold, Arc::clone(pressure))),
             disk_due: None,
             told: None,
         })
@@ -122,18 +140,19 @@ impl Watcher {
         if *keep == KeepFree::Nothing {
             return DISK_LOOKS.1;
         }
-        let Some((space, snapshot)) = read() else {
+        let Some((space, owed)) = read() else {
             return DISK_LOOKS.1;
         };
-        let Some(levels) = Levels::disk(*keep, space.size, snapshot) else {
+        let Some(levels) = Levels::disk(*keep, space.size, owed.bytes()) else {
             return DISK_LOOKS.1;
         };
         let used = space.size.saturating_sub(space.free);
-        if !levels.short(used, self.pressure.short(Resource::Disk)) {
-            self.pressure.mark(Resource::Disk, false);
+        let short = levels.short(used, self.pressure.short(Resource::Disk));
+        self.pressure.mark(Resource::Disk, short);
+        self.pressure.want_snapshot(short && owed.outdated());
+        if !short {
             return lasts(levels.room(used), DISK_LOOKS);
         }
-        self.pressure.mark(Resource::Disk, true);
         self.tell_short(now, || {
             format!(
                 "the data directory's disk has {} MiB free, and the node keeps {} MiB",

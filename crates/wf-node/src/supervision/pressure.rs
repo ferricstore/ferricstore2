@@ -11,11 +11,12 @@ mod watcher;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use wf_storage::cold::ColdStore;
 use wf_storage::usage::Resident;
 
 use levels::Levels;
@@ -61,6 +62,8 @@ impl Resource {
 /// What the node is short of now, for every thread to see.
 pub(crate) struct Pressure {
     short: AtomicU8,
+    /// Whether a snapshot would free some of the disk that is short.
+    wants_snapshot: AtomicBool,
     /// The memory the process may hold, when the node looks.
     limit: Option<u64>,
     /// The bytes of big values a shard may have on their way to disk.
@@ -80,6 +83,7 @@ impl Pressure {
     pub(crate) fn new(guard: &Guard, shards: u16) -> Self {
         Self {
             short: AtomicU8::new(0),
+            wants_snapshot: AtomicBool::new(false),
             limit: guard.memory,
             sending: levels::sending(guard.memory, shards),
         }
@@ -119,6 +123,16 @@ impl Pressure {
         self.short.load(Ordering::Relaxed) & resource.bit() != 0
     }
 
+    /// Whether the disk is short and a snapshot would free some of it.
+    pub(crate) fn wants_snapshot(&self) -> bool {
+        self.wants_snapshot.load(Ordering::Relaxed)
+    }
+
+    /// Says whether one would.
+    pub(crate) fn want_snapshot(&self, wants: bool) {
+        self.wants_snapshot.store(wants, Ordering::Relaxed);
+    }
+
     /// Marks it short of `resource`, or no longer.
     pub(crate) fn mark(&self, resource: Resource, short: bool) {
         let bit = resource.bit();
@@ -139,9 +153,14 @@ pub(crate) struct Watch {
 
 impl Watch {
     /// Looks once, so that a node opened short takes no new Flow, and then
-    /// on a thread of its own; `None` when the thread does not start.
-    pub(crate) fn start(guard: &Guard, data: &Path, pressure: &Arc<Pressure>) -> Option<Self> {
-        let Some(mut watcher) = Watcher::new(guard, data, pressure) else {
+    /// on a thread of its own; `None` when the thread does not start. `disk`
+    /// is where the node's data is, and its cold files.
+    pub(crate) fn start(
+        guard: &Guard,
+        disk: (&Path, Arc<ColdStore>),
+        pressure: &Arc<Pressure>,
+    ) -> Option<Self> {
+        let Some(mut watcher) = Watcher::new(guard, disk, pressure) else {
             return Some(Self {
                 stop: None,
                 thread: None,

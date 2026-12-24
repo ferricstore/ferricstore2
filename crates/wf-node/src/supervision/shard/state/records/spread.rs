@@ -23,11 +23,15 @@ const SHARES: [u8; PARTS] = [
 /// The part each name stands for.
 const PART_OF: [u8; NAMES] = {
     let mut parts = [0; NAMES];
-    let (mut rest, mut part, mut left) = (parts.as_mut_slice(), 0, SHARES[0]);
+    let [first, shares @ ..] = &SHARES;
+    let (mut rest, mut shares) = (parts.as_mut_slice(), shares.as_slice());
+    let (mut part, mut left) = (0, *first);
     while let Some((name, after)) = rest.split_first_mut() {
-        while left == 0 {
+        while left == 0
+            && let Some((share, others)) = shares.split_first()
+        {
             part += 1;
-            left = SHARES[part as usize];
+            (left, shares) = (*share, others);
         }
         *name = part;
         left -= 1;

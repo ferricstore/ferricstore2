@@ -228,8 +228,10 @@ fn an_unused_file_waits_for_a_snapshot_begun_after_it() -> TestResult {
     store.hold(late_file, 1);
     early.seal()?;
     late.seal()?;
+    assert_eq!(store.unused_bytes(), 0);
     store.release(early_file, 1)?;
     assert_eq!(store.read(kept)?, b"early", "kept until a snapshot");
+    assert_eq!(store.unused_bytes(), 8 + 5, "what a snapshot frees");
     let first = store.snapshot_begins().ok_or("snapshots are kept for")?;
     store.release(late_file, 1)?;
     store.snapshot_written(first)?;
@@ -237,6 +239,7 @@ fn an_unused_file_waits_for_a_snapshot_begun_after_it() -> TestResult {
     let second = store.snapshot_begins().ok_or("snapshots are kept for")?;
     store.snapshot_written(second)?;
     assert_eq!(store.files()?, Vec::<u64>::new());
+    assert_eq!(store.unused_bytes(), 0);
     Ok(())
 }
 

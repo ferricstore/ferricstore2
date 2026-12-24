@@ -12,7 +12,9 @@ use wf_application::commands::flow::record::{Retained, StoredValue, ValueFiles};
 struct Released(Mutex<Vec<u64>>);
 
 impl ValueFiles for Released {
-    fn release(&self, file: u64) {
+    fn keep(&self, _length: u32) {}
+
+    fn release(&self, file: u64, _length: u32) {
         if let Ok(mut released) = self.0.lock() {
             released.push(file);
         }

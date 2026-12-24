@@ -1,5 +1,6 @@
-//! When a snapshot is tried: once the log moved far enough, and, after a
-//! failure, no sooner than a wait that doubles with each one in a row.
+//! When a snapshot is tried: once the log moved far enough, sooner when the
+//! disk is short and one would free some (ADR-054), and, after a failure, no
+//! sooner than a wait that doubles with each one in a row.
 
 use std::sync::{PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -67,17 +68,55 @@ impl Backoff {
     }
 }
 
+/// The least a node short of disk waits after a snapshot for one it takes
+/// before the log is long.
+const REST: Duration = Duration::from_secs(10);
+/// How many times as long as the last one took it waits at the least.
+const RESTS: u32 = 4;
+
+/// When the last snapshot was in place.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Last {
+    /// Where the log ended then.
+    pub(super) log: (u64, u64),
+    pub(super) end: Instant,
+    /// How long it took.
+    pub(super) took: Duration,
+}
+
+impl Last {
+    /// Whether the log moved since, its end now at `log`, and a node short
+    /// of disk may take the next at `now`: it spends a fifth of its time on
+    /// snapshots at most.
+    fn over(&self, log: (u64, u64), now: Instant) -> bool {
+        let rest = self.took.saturating_mul(RESTS).max(REST);
+        log != self.log && now.saturating_duration_since(self.end) >= rest
+    }
+}
+
 impl Snapshots {
-    /// Whether the log moved `every` segments past the last snapshot.
-    fn due(&self) -> bool {
+    /// Whether the log moved `every` segments past the last snapshot, or
+    /// `router`'s node is short of disk and one now frees some.
+    fn due(&self, router: &Weak<Router>) -> bool {
+        if self.every == 0 {
+            return false;
+        }
         let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        self.every > 0 && self.log.current_segment() >= progress.base.saturating_add(self.every)
+        if self.log.current_segment() >= progress.base.saturating_add(self.every) {
+            return true;
+        }
+        let log = self.log.durable_end();
+        let over = |last: Last| last.over(log, Instant::now());
+        progress.last.is_none_or(over)
+            && router
+                .upgrade()
+                .is_some_and(|router| router.pressure.wants_snapshot())
     }
 
     /// Takes a snapshot when one is due, the wait after the last failures is
     /// over and the node still runs; `check` is how often this is asked.
     pub(crate) fn check(&self, router: &Weak<Router>, check: Duration) {
-        if !self.due() {
+        if !self.due(router) {
             return;
         }
         let now = Instant::now();

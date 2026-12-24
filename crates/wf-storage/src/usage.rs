@@ -89,25 +89,39 @@ fn snapshot(path: &Path, file: &Metadata) -> Option<SystemTime> {
     is_snapshot(path).then(|| file.modified().ok())?
 }
 
-/// The bytes of the largest snapshot the data directory `data` keeps: the
-/// next one takes about as many before this one goes.
+/// The paths and bytes of the files right in `stores` of `data`.
+fn files<'a>(data: &'a Path, stores: &'a [&str]) -> impl Iterator<Item = (PathBuf, u64)> + 'a {
+    let entries = stores
+        .iter()
+        .filter_map(|store| std::fs::read_dir(data.join(store)).ok());
+    entries.flatten().flatten().filter_map(|entry| {
+        let file = entry.metadata().ok()?;
+        file.is_file().then(|| (entry.path(), file.len()))
+    })
+}
+
+/// The bytes of the largest snapshot the data directory `data` keeps.
 #[must_use]
 pub fn snapshot_bytes(data: &Path) -> u64 {
-    let stores = ["snapshots", "group-snapshots"].into_iter();
-    let entries = stores.filter_map(|store| std::fs::read_dir(data.join(store)).ok());
-    let kept = entries.flatten().flatten().filter_map(|entry| {
-        let file = entry.metadata().ok()?;
-        let named = is_snapshot(&entry.path());
-        named.then_some(file.len())
-    });
-    kept.max().unwrap_or(0)
+    files(data, &["snapshots", "group-snapshots"])
+        .filter(|(path, _)| is_snapshot(path))
+        .map(|(_, bytes)| bytes)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The bytes of the log in the data directory `data`: the next snapshot
+/// holds what they made of the last one.
+#[must_use]
+pub fn log_bytes(data: &Path) -> u64 {
+    files(data, &["log", "group"]).fold(0, |all, (_, bytes)| all.saturating_add(bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::{Disk, snapshot_bytes};
+    use super::{Disk, log_bytes, snapshot_bytes};
 
     #[test]
     fn a_store_s_files_are_counted_and_only_a_kept_snapshot_is_the_newest()
@@ -151,6 +165,24 @@ mod tests {
         std::fs::create_dir_all(data.join("group-snapshots/parts"))?;
         std::fs::write(data.join("group-snapshots/7.gsnap"), [0; 40])?;
         assert_eq!(snapshot_bytes(data), 40);
+        std::fs::remove_dir_all(data)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_log_s_segments_are_counted_for_a_node_and_for_a_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!("wf-storage-log-{}", std::process::id()));
+        let data = directory.as_path();
+        assert_eq!(log_bytes(data), 0);
+        std::fs::create_dir_all(data.join("log"))?;
+        std::fs::write(data.join("log/1.log"), [0; 30])?;
+        std::fs::write(data.join("log/2.log"), [0; 20])?;
+        assert_eq!(log_bytes(data), 50);
+        std::fs::remove_dir_all(data.join("log"))?;
+        std::fs::create_dir_all(data.join("group"))?;
+        std::fs::write(data.join("group/1.log"), [0; 7])?;
+        assert_eq!(log_bytes(data), 7);
         std::fs::remove_dir_all(data)?;
         Ok(())
     }

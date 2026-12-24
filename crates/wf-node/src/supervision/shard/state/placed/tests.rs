@@ -20,6 +20,7 @@ use super::super::records::Placed;
 use super::super::{ShardState, flow_key};
 
 mod collision;
+mod counted;
 mod short;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

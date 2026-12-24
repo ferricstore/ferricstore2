@@ -34,8 +34,10 @@ pub enum Retained {
 
 /// The files kept versions on disk are in.
 pub trait ValueFiles: Send + Sync {
-    /// One kept version in `file` is gone.
-    fn release(&self, file: u64);
+    /// One kept version of `length` bytes is there.
+    fn keep(&self, length: u32);
+    /// The one of `length` bytes in `file` is gone.
+    fn release(&self, file: u64, length: u32);
 }
 
 /// Where a kept version's stored bytes are on disk. It holds its file:
@@ -55,6 +57,7 @@ impl StoredValue {
     /// `files` already counts.
     #[must_use]
     pub fn new((file, offset, length): (u64, u64, u32), files: Arc<dyn ValueFiles>) -> Self {
+        files.keep(length);
         Self {
             file,
             offset,
@@ -66,7 +69,7 @@ impl StoredValue {
 
 impl Drop for StoredValue {
     fn drop(&mut self) {
-        self.files.release(self.file);
+        self.files.release(self.file, self.length);
     }
 }
 

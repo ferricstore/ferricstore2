@@ -20,6 +20,8 @@ const LEAST_MEMORY: u64 = 160 * MIB;
 const MEMORY_BACK_PERCENT: u64 = 4;
 /// What the log takes before the next snapshot lets it go.
 const LOG_BYTES: u64 = 512 * MIB;
+/// A snapshot is not worth taking for less.
+const LEAST_FREED: u64 = 64 * MIB;
 
 /// Bytes a second a node may take of memory or disk at most.
 const FASTEST: u64 = 4 * 1024 * MIB;
@@ -43,6 +45,52 @@ fn percent(of: u64, percent: u64) -> u64 {
     of.checked_div(100).unwrap_or(0).saturating_mul(percent)
 }
 
+/// What a node still writes to its disk without a new Flow, from what it
+/// has there and in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Owed {
+    /// The bytes of its largest snapshot.
+    pub(super) snapshot: u64,
+    /// Those of its log.
+    pub(super) log: u64,
+    /// Those of the values on disk that Flows in memory have.
+    pub(super) values: u64,
+    /// Those of the cold files that go with the next snapshot.
+    pub(super) unused: u64,
+    /// The bytes the process holds, where the system tells.
+    pub(super) held: Option<u64>,
+    /// The memory a snapshot may take while it is gathered; what is past it
+    /// waits on the disk.
+    pub(super) room: u64,
+}
+
+impl Owed {
+    /// The next snapshot: what the last one holds and the log did since, and
+    /// no more than there is in memory.
+    fn next(self) -> u64 {
+        let since = self.snapshot.saturating_add(self.log);
+        self.held.map_or(since, |held| held.min(since))
+    }
+
+    /// The bytes it writes. A Flow that finishes is written to its cold file
+    /// and is not in the snapshot after, so that is the same bytes; a value
+    /// on disk is in no snapshot, and is written once more.
+    pub(super) fn bytes(self) -> u64 {
+        let next = self.next();
+        next.saturating_add(next.saturating_sub(self.room))
+            .saturating_add(self.values)
+    }
+
+    /// Whether a snapshot now frees much more than it takes: the last one,
+    /// the log and unused cold files hold Flows that finished since.
+    pub(super) fn outdated(self) -> bool {
+        let held = self.held.unwrap_or(0);
+        let worth = held.saturating_add(held >> 2).max(LEAST_FREED);
+        let goes = self.snapshot.saturating_add(self.log);
+        goes.saturating_add(self.unused) >= worth
+    }
+}
+
 /// The levels of one thing that fills up, in bytes used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Levels {
@@ -64,19 +112,16 @@ impl Levels {
     }
 
     /// The levels of a disk of `size` bytes: as much stays free as `keep`
-    /// says, or as the node needs to finish the Flows it has, whose newest
-    /// snapshot takes `snapshot` bytes. Each Flow that finishes is written
-    /// once more, and so is the next snapshot, before the last one goes.
-    pub(super) fn disk(keep: KeepFree, size: u64, snapshot: u64) -> Option<Self> {
-        let kept = match keep {
+    /// says, or as the node needs to finish the Flows it has: the `owed`
+    /// bytes and those of its log until a snapshot lets it go.
+    pub(super) fn disk(keep: KeepFree, size: u64, owed: u64) -> Option<Self> {
+        let (owed, spare) = match keep {
             KeepFree::Nothing => return None,
-            KeepFree::Bytes(bytes) => bytes,
-            KeepFree::AsNeeded => snapshot
-                .saturating_mul(2)
-                .saturating_add(LOG_BYTES)
-                .min(percent(size, MOST_PERCENT)),
+            KeepFree::Bytes(bytes) => (0, bytes),
+            KeepFree::AsNeeded => (owed, LOG_BYTES.min(percent(size, MOST_PERCENT))),
         };
-        let back = kept.saturating_add(kept >> 2);
+        let kept = owed.saturating_add(spare);
+        let back = kept.saturating_add(spare >> 2);
         Some(Self {
             stop: size.saturating_sub(kept),
             resume: size.saturating_sub(back),

@@ -37,10 +37,10 @@ impl Started {
         sink: Sink,
         (role, level): (Role, Active),
     ) -> Result<Self, NodeError> {
-        let pressure = states
-            .first()
-            .map_or_else(Arc::default, ShardState::pressure);
-        let watch = Watch::start(&config.guard, directory, &pressure).ok_or(NodeError::Thread)?;
+        let first = states.first().ok_or(NodeError::InvalidShards)?;
+        let (pressure, cold) = (first.pressure(), first.value_files());
+        let watch =
+            Watch::start(&config.guard, (directory, cold), &pressure).ok_or(NodeError::Thread)?;
         for state in &mut states {
             state.share_level(level.clone());
             if config.held {
