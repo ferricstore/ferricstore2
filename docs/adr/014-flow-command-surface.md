@@ -559,8 +559,8 @@ Each step is one commit with its tests.
   credit freed just before a snapshot and not yet delivered when the node
   stops is reclaimed when its lease expires. Governed claims run on the
   schedule thread and do not wait (`block_ms` is ignored). Elixir picks a
-  policy lease's shard id with `phash2(worker)`; this node with the
-  worker's routing slot, so that id differs. Mutations accept the two
+  policy lease's shard id with `phash2(worker)`; this node gives every
+  worker lease 0 (amended below), so that id differs. Mutations accept the two
   governance options, as Elixir does. The governed-claim scenario matches
   Elixir apart from that shard id.
 - Policy hash (after step 15): an effect's `policy_hash` names the policy
@@ -580,10 +580,35 @@ Each step is one commit with its tests.
   policy (at least 886 ns before). A reserved effect keeps the hash it
   was decided under. Decisions are unchanged: both servers refuse
   governance on `running` and at a policy's top level, so effects are
-  always decided under the default rules. The lease shard id stays the
-  routing slot: it only spreads workers over a limit's leases, both
-  hashes are stable and spread evenly, neither is secret, and a client
-  can name the shard directly.
+  always decided under the default rules.
+- Step 15d, amended 25 Dec: a policy's running limit has one lease, which
+  every worker of the type spends from. Under leases by worker (the worker's
+  routing slot, as Elixir hashes it) a Flow that ended gave its credit back to
+  its worker's lease, where it stayed until that lease ended: with a limit of
+  one, a second worker was refused for up to `lease_ms` though nothing ran, and
+  one that waited with `BLOCK` waited as long. Leases by worker divided nothing
+  worth dividing here, since the limit's owner is on one shard either way.
+  Waiting claims are now served in the order they came whatever their worker is
+  called. A lease some client named itself (`governance_shard_id`,
+  `FLOW.LIMIT.LEASE`) keeps its credits, as asked for. After an upgrade, a
+  credit of a Flow claimed before it goes back to the old lease, and is free
+  when that ends.
+  Two more ways to lose credits went with it:
+  - A lease recorded at most 65,536 reservations until none was in use, then
+    refused (`ERR flow limit reservation history is full`): a type that always
+    has a Flow running took no more until all it had running ended. At the bound the lease now starts a new
+    generation that counts only what is in use. That spend is logged as the
+    limit's whole record, since a member on an earlier version refuses to replay
+    it as a delta.
+  - Under `approximate_global`, credits kept ahead in the node's cache were
+    dropped when their time was up, though a longer Flow kept the lease they
+    came from alive: they are released now.
+  Rate, 64 workers on 8 shards, macOS, each claim and completion synced to disk:
+  the default `strict_global` is as before (1,429 and 1,365 a second against
+  1,621 and 1,324 at a limit of 64; 182 and 187 against 163 and 131 at a limit
+  of 8). `approximate_global` is as before at a limit of 64 (median 1,143
+  against 1,185) and slower at 1,000 (1,249 against 1,730, runs from 682 to
+  2,030), since one fetch at a time serves the type in place of one a lease.
 - Compact delta WAL records & workflow mutation fast paths (Stage 5 Wave 9):
   `FLOW.EXTEND_LEASE`, `FLOW.TRANSITION`, `FLOW.FAIL`, `FLOW.RETRY`,
   `FLOW.CANCEL`, and `FLOW.STEP_CONTINUE` (plus their independent compact

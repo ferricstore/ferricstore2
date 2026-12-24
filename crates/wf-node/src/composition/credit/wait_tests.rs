@@ -3,7 +3,7 @@
 //! `CreditWaiters` (Wave 8).
 
 #[cfg(test)]
-mod suite {
+pub(super) mod suite {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
@@ -11,20 +11,21 @@ mod suite {
 
     use wf_application::commands::flow::{self, FlowService, Term};
     use wf_application::commands::queue::{
-        Cancellation, ClaimFlows, ClaimGovernance, ClaimedFlow, CreateFlows, NewFlow, Partition,
-        QueueService, ServiceError,
+        Cancellation, ClaimFlows, ClaimGovernance, ClaimedFlow, CreateFlows, NewFlow, QueueService,
+        ServiceError,
     };
 
     use super::super::super::{QueueNode, QueueNodeConfig};
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    pub(in crate::composition::credit) type TestResult<T = ()> =
+        Result<T, Box<dyn std::error::Error>>;
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
-    struct TempDir(PathBuf);
+    pub(in crate::composition::credit) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> TestResult<Self> {
+        pub(in crate::composition::credit) fn new(tag: &str) -> TestResult<Self> {
             let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -44,7 +45,10 @@ mod suite {
         }
     }
 
-    fn open_node(dir: &TempDir, shards: u16) -> TestResult<QueueNode> {
+    pub(in crate::composition::credit) fn open_node(
+        dir: &TempDir,
+        shards: u16,
+    ) -> TestResult<QueueNode> {
         let config = QueueNodeConfig {
             shards,
             schedule_poll: None,
@@ -62,7 +66,7 @@ mod suite {
         )
     }
 
-    fn call_sync<T: Send + 'static>(
+    pub(in crate::composition::credit) fn call_sync<T: Send + 'static>(
         send: impl FnOnce(wf_application::commands::queue::Reply<T>),
     ) -> TestResult<Result<T, ServiceError>> {
         let (tx, rx) = mpsc::channel();
@@ -72,12 +76,16 @@ mod suite {
         Ok(rx.recv_timeout(Duration::from_secs(5))?)
     }
 
-    fn run_flow(node: &QueueNode, name: &str, entries: Vec<(&str, Term)>) -> TestResult<Term> {
+    pub(in crate::composition::credit) fn run_flow(
+        node: &QueueNode,
+        name: &str,
+        entries: Vec<(&str, Term)>,
+    ) -> TestResult<Term> {
         let command = flow::parse(name, &term_map(entries))?;
         Ok(call_sync(|reply| node.execute(command, reply))??)
     }
 
-    fn set_running_policy(
+    pub(in crate::composition::credit) fn set_running_policy(
         node: &QueueNode,
         flow_type: &str,
         limit: i64,
@@ -107,7 +115,11 @@ mod suite {
         Ok(())
     }
 
-    fn create_flows(node: &QueueNode, flow_type: &str, ids: &[&str]) -> TestResult {
+    pub(in crate::composition::credit) fn create_flows(
+        node: &QueueNode,
+        flow_type: &str,
+        ids: &[&str],
+    ) -> TestResult {
         let flows = ids
             .iter()
             .map(|id| NewFlow {
@@ -132,7 +144,10 @@ mod suite {
         Ok(())
     }
 
-    fn complete_flow(node: &QueueNode, flow: &ClaimedFlow) -> TestResult {
+    pub(in crate::composition::credit) fn complete_flow(
+        node: &QueueNode,
+        flow: &ClaimedFlow,
+    ) -> TestResult {
         let _reply = run_flow(
             node,
             "FLOW.COMPLETE",
@@ -146,7 +161,7 @@ mod suite {
         Ok(())
     }
 
-    fn blocking_claim(
+    pub(in crate::composition::credit) fn blocking_claim(
         flow_type: &str,
         worker: &str,
         limit: usize,
@@ -172,7 +187,7 @@ mod suite {
         }
     }
 
-    fn credit_waiter_count(node: &QueueNode) -> usize {
+    pub(in crate::composition::credit) fn credit_waiter_count(node: &QueueNode) -> usize {
         node.router
             .as_ref()
             .map_or(0, |router| router.running.credit_waiters.len())
@@ -319,77 +334,6 @@ mod suite {
         let cancelled = cx_rx.recv_timeout(Duration::from_secs(2))??;
         assert_eq!(cancelled.len(), 0);
         assert_eq!(credit_waiter_count(&node), 0);
-        Ok(())
-    }
-
-    /// Claims 4 per worker at once and counts the Flows taken; only the limit may refuse.
-    fn claim_burst(node: &QueueNode, workers: &[String]) -> TestResult<usize> {
-        let (tx, rx) = mpsc::channel();
-        for worker in workers {
-            let reply_tx = tx.clone();
-            QueueService::claim(
-                node,
-                blocking_claim("fair-q", worker, 4, None, None),
-                Box::new(move |result| {
-                    let _sent = reply_tx.send(result);
-                }),
-            );
-        }
-        drop(tx);
-        let mut claimed = 0_usize;
-        for _ in workers {
-            match rx.recv_timeout(Duration::from_secs(5))? {
-                Ok(flows) => claimed = claimed.saturating_add(flows.len()),
-                Err(error) if super::super::park::is_credit_exhausted(&error) => {}
-                Err(error) => return Err(format!("unexpected claim error {error:?}").into()),
-            }
-        }
-        Ok(claimed)
-    }
-
-    #[test]
-    fn cold_start_leases_each_shard_its_fair_share_and_never_over_leases() -> TestResult {
-        let dir = TempDir::new("fair-cold-start")?;
-        let node = open_node(&dir, 8)?;
-        set_running_policy(&node, "fair-q", 48, false)?;
-        let ids: Vec<String> = (0..120).map(|i| format!("fair-{i}")).collect();
-        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        create_flows(&node, "fair-q", &id_refs)?;
-
-        // One worker per lease shard (routing slot mod 8): each first lease is the fair
-        // share (48 / 8 = 6), so all 8 shards get one in any order. How a herd spreads
-        // depends on timing: it may lease again while credits are free (macOS CI, 12 Dec).
-        let mut leaders: Vec<Option<String>> = vec![None; 8];
-        let mut herd = Vec::new();
-        for name in (0..256).map(|i| format!("fw-{i}")) {
-            let shard = usize::from(Partition::parse(name.as_bytes()).slot()) % 8;
-            if let Some(slot) = leaders.get_mut(shard)
-                && slot.is_none()
-            {
-                *slot = Some(name);
-            } else if herd.len() < 88 {
-                herd.push(name);
-            }
-        }
-        let leaders: Vec<String> = leaders.into_iter().flatten().collect();
-        assert_eq!(leaders.len(), 8);
-        assert_eq!(claim_burst(&node, &leaders)?, 32);
-        let list = run_flow(&node, "FLOW.LIMIT.LIST", vec![])?;
-        let Term::List(owners) = list else {
-            return Err("expected list from FLOW.LIMIT.LIST".into());
-        };
-        let owner = owners.first().ok_or("missing running limit owner")?;
-        assert_eq!(owner.get(b"free"), Some(&Term::Int(0)));
-        let Some(Term::Map(leases)) = owner.get(b"leases") else {
-            return Err("missing leases map".into());
-        };
-        assert_eq!(leases.len(), 8, "expected one lease per shard");
-        for (_, lease) in leases {
-            let counts = (lease.get(b"in_use"), lease.get(b"available"));
-            assert_eq!(counts, (Some(&Term::Int(6)), Some(&Term::Int(0))));
-        }
-        // A herd of 88 finds the owner drained and 2 cached credits per shard too few.
-        assert_eq!(claim_burst(&node, &herd)?, 0);
         Ok(())
     }
 }

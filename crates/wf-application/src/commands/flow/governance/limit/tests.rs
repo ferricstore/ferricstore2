@@ -128,3 +128,40 @@ fn a_batched_release_releases_every_shard_when_one_is_refused() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_limit_that_is_never_idle_keeps_giving_credits() -> TestResult {
+    // One Flow runs on while others come and go: the lease never empties, so
+    // the reservations it recorded never retire on their own.
+    let mut slot = Some(Owner::new(SCOPE, 3, 1, None));
+    let amount = |amount: u64| Fields {
+        amount,
+        ttl_ms: Some(30_000),
+        now_ms: Some(1_000),
+        ..Fields::default()
+    };
+    let lease = command(Op::Lease, 0, amount(3), Configuration::default());
+    decide_in_memory(&mut slot, &lease, 1_000).0?;
+    let spend = command(Op::Spend, 0, amount(1), Configuration::default());
+    let kept = decide_spend_fast(&mut slot, &spend, 1_000).0?.ids;
+    let pair = command(Op::Spend, 0, amount(2), Configuration::default());
+    let mut last = BTreeSet::new();
+    for turn in 0..40_000 {
+        let taken = decide_spend_fast(&mut slot, &pair, 1_000).0;
+        let ids = taken.map_err(|error| format!("spend {turn}: {error}"))?.ids;
+        assert!(
+            ids.iter()
+                .all(|id| !kept.contains(id) && !last.contains(id))
+        );
+        release_many_in_memory(&mut slot, &[(0, ids.clone())]).0?;
+        last = ids.into_iter().collect();
+    }
+    let held = slot.as_ref().and_then(|owner| owner.leases.get(&0));
+    let counts = held.map(|held| (held.in_use, held.available, held.active.len()));
+    assert_eq!(counts, Some((1, 2, 1)));
+    // The Flow that ran all along still gives its credit back.
+    release_many_in_memory(&mut slot, &[(0, kept)]).0?;
+    let held = slot.as_ref().and_then(|owner| owner.leases.get(&0));
+    assert_eq!(held.map(|held| (held.in_use, held.available)), Some((0, 3)));
+    Ok(())
+}

@@ -22,6 +22,11 @@ use wf_application::commands::queue::{ClaimFlows, Partition};
 
 use super::{AutoLease, Governed};
 
+/// The one lease every worker of a type spends a policy's running limit from.
+/// Under leases by worker, a credit given back stayed with the worker's lease,
+/// and the others were refused until it ended (ADR-014, step 15d).
+const SHARED_LEASE: u64 = 0;
+
 const POLICY_STRIPES: usize = 16;
 const POLICY_STRIPE_MASK: usize = 15;
 
@@ -224,7 +229,7 @@ pub(crate) fn is_governed(running: &Running, request: &ClaimFlows) -> bool {
 /// How the type's policy governs `request`: the claimed states' rules
 /// joined (the lowest limit and lease size, strict if any rule is), or
 /// `None` when no claimed state has one.
-pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -> Option<Governed> {
+pub(crate) fn governed(running: &Running, request: &ClaimFlows) -> Option<Governed> {
     if !may_have_policy(running, &request.flow_type) {
         return None;
     }
@@ -245,16 +250,13 @@ pub(crate) fn governed(running: &Running, request: &ClaimFlows, shards: usize) -
             (policy.generation > 0).then_some(policy.generation),
         )
     };
-    let slot = usize::from(Partition::slot_of_bytes(&request.worker));
-    let shard_count = shards.max(1);
     Some(Governed {
         scope,
-        shard_id: u64::try_from(slot.checked_rem(shard_count).unwrap_or(0)).unwrap_or(0),
+        shard_id: SHARED_LEASE,
         strict,
         auto: Some(AutoLease {
             lease_size,
             limit,
-            shards: u64::try_from(shard_count).unwrap_or(1),
             config_version,
         }),
     })

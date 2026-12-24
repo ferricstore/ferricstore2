@@ -151,7 +151,7 @@ impl ParkedGoverned {
                 }
                 let resolved = match governed {
                     Some(explicit) => Some(explicit),
-                    None => running::governed(&router.running, &request, router.shards.len()),
+                    None => running::governed(&router.running, &request),
                 };
                 if let Some(governed) = resolved {
                     claim_run::start_with(

@@ -190,3 +190,55 @@ fn mutating_limit_refusal_falls_back_to_full_governance_record() -> Result<(), S
     );
     Ok(())
 }
+
+#[test]
+fn a_lease_that_starts_a_generation_while_in_use_is_logged_whole() -> Result<(), String> {
+    // A member on an earlier version refuses to replay a spend past the bound
+    // on a generation's reservations, so that spend is logged as its outcome.
+    let scope = b"flow-running:busy".to_vec();
+    let mut live = empty_shard()?;
+    let mut log = RoundLog::default();
+    let configuration = Configuration {
+        limit: Some(2_000),
+        config_version: Some(1),
+        policy_version: None,
+    };
+    let fields = |amount: u64| Fields {
+        amount,
+        ttl_ms: Some(30_000),
+        now_ms: Some(1_000),
+        ..Fields::default()
+    };
+    let lease = Fields {
+        configuration: configuration.clone(),
+        ..fields(2_000)
+    };
+    let command = |op, fields, late| limit::Command::internal(op, scope.clone(), 0, fields, late);
+    let failed = |error| format!("{error:?}");
+    let lease = command(Op::Lease, lease, Configuration::default());
+    live.limit_lease_fast_into(1_000, &lease, &mut log)
+        .map_err(failed)?;
+    let taking = |amount| command(Op::Spend, fields(amount), configuration.clone());
+    live.limit_spend_fast_into(1_000, &taking(1), &mut log)
+        .map_err(failed)?;
+    for _ in 0..70 {
+        let spent = live
+            .limit_spend_fast_into(1_000, &taking(1_000), &mut log)
+            .map_err(failed)?;
+        live.limit_release_batch_into(&scope, &[(0, spent.ids)], &mut log)
+            .map_err(failed)?;
+    }
+    let whole = |item: &&Logged| matches!(item, Logged::Governance { .. });
+    assert_eq!(log.other.iter().filter(whole).count(), 1);
+    assert_eq!(log.raw_count, 0);
+    let mut replayed = empty_shard()?;
+    for item in &log.other {
+        let raw = item.encode().ok_or("encode failed")?;
+        replayed.apply_raw_record(&raw).map_err(failed)?;
+    }
+    let live = read_owner(&mut live, &scope)?;
+    assert_eq!(live, read_owner(&mut replayed, &scope)?);
+    let held = live.leases.get(&0).ok_or("missing lease")?;
+    assert_eq!((held.in_use, held.available), (1, 1_999));
+    Ok(())
+}

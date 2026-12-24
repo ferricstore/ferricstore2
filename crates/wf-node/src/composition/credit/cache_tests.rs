@@ -1,4 +1,4 @@
-//! Deterministic unit tests for `FetchGuard`, fair-share cache refill caps,
+//! Deterministic unit tests for `FetchGuard`, the cache's refill caps,
 //! and `CreditWaiters` FIFO wakeup semantics.
 
 #[cfg(test)]
@@ -111,53 +111,45 @@ mod suite {
         Ok(())
     }
 
-    #[test]
-    fn cache_fair_share_lease_and_demand_sized_refills() -> TestResult {
-        // 16-shard node with limit = 100 -> fair_share = 100 / 16 = 6.
-        let cache = Cache::default();
-        let auto_gov = |shard_id: u64, limit: u64, shards: u64| Governed {
+    fn running_limit(limit: u64) -> Governed {
+        Governed {
             scope: b"flow-running:shared".to_vec(),
-            shard_id,
+            shard_id: 0,
             strict: false,
             auto: Some(AutoLease {
                 lease_size: 4,
                 limit,
-                shards,
                 config_version: Some(1),
             }),
-        };
+        }
+    }
 
-        let mut total_leases = 0_u64;
-        for shard_id in 0..16_u64 {
-            let (run, _rx) = unit_run(&cache, auto_gov(shard_id, 100, 16), 4);
+    #[test]
+    fn a_fetch_asks_for_what_waits_and_never_for_more_than_the_limit() -> TestResult {
+        for (limit, ahead, leased) in [(6, 6, 6), (100, 16, 28)] {
+            let cache = Cache::default();
+            let (run, _rx) = unit_run(&cache, running_limit(limit), 4);
             let Acquire::Fetch(guard, chunk) = cache::acquire(&cache, run) else {
-                return Err("expected Acquire::Fetch capped at fair share 6".into());
+                return Err("expected the first claim to fetch".into());
             };
-            assert_eq!(chunk, 6);
+            assert_eq!(chunk, ahead);
             for _ in 0..6 {
-                let (waiter, _wrx) = unit_run(&cache, auto_gov(shard_id, 100, 16), 4);
+                let (waiter, _wrx) = unit_run(&cache, running_limit(limit), 4);
                 assert!(matches!(cache::acquire(&cache, waiter), Acquire::Queued));
             }
             let leader_ref = guard.run().ok_or("missing leader")?;
-            let lease_amt = cache::lease_amount_for_fetch(&cache, leader_ref);
-            assert_eq!(lease_amt, 6);
-            total_leases = total_leases.saturating_add(lease_amt);
-            // When lease reports 24 available for 6 queued waiters (24 demand),
-            // spend_batch_after_lease and complete_fetch drain all 24 in one
-            // round-trip instead of throttling at fair_share = 6.
+            assert_eq!(cache::lease_amount_for_fetch(&cache, leader_ref), leased);
+            // With 24 available for the claims that wait, one round trip
+            // serves them all.
             assert_eq!(cache::spend_batch_after_lease(&cache, leader_ref, 24), 24);
-
             let Some((cache_ref, leader)) = guard.disarm() else {
                 return Err("disarm failed".into());
             };
-            let ids = (0..4)
-                .map(|i| format!("r-{shard_id}-{i}").into_bytes())
-                .collect();
             let fulfilled = cache::complete_fetch(
                 &cache_ref,
                 leader,
                 SpendReply {
-                    ids,
+                    ids: (0..4).map(|i| vec![i]).collect(),
                     expires: 60_000,
                     lease_available: 24,
                     owner_free: 0,
@@ -169,35 +161,21 @@ mod suite {
             };
             assert_eq!(next_batch, 24);
             let _disarmed = next_guard.disarm();
-            let _cleaned = cache::abort_fetch(&cache, b"flow-running:shared", shard_id);
         }
-        assert!(total_leases <= 100, "16 shards leased {total_leases} > 100");
         Ok(())
     }
 
     #[test]
     fn complete_fetch_coalesces_lease_when_free_and_falls_back_when_exhausted() -> TestResult {
         let cache = Cache::default();
-        let auto_gov = |shard_id: u64, limit: u64, shards: u64| Governed {
-            scope: b"flow-running:shared".to_vec(),
-            shard_id,
-            strict: false,
-            auto: Some(AutoLease {
-                lease_size: 4,
-                limit,
-                shards,
-                config_version: Some(1),
-            }),
-        };
-
         // When lease_available == 0 and owner_free > 0, complete_fetch keeps
         // single-flight armed and triggers one coalesced lease; when both are
         // 0 it falls back immediately without wasted bisection.
-        let (l1, _r1) = unit_run(&cache, auto_gov(0, 100, 16), 4);
+        let (l1, _r1) = unit_run(&cache, running_limit(100), 4);
         let Acquire::Fetch(g1, _) = cache::acquire(&cache, l1) else {
             return Err("expected fetch".into());
         };
-        let (w1, _wr1) = unit_run(&cache, auto_gov(0, 100, 16), 4);
+        let (w1, _wr1) = unit_run(&cache, running_limit(100), 4);
         assert!(matches!(cache::acquire(&cache, w1), Acquire::Queued));
         let Some((cache_ref, leader1)) = g1.disarm() else {
             return Err("disarm failed".into());
@@ -218,7 +196,7 @@ mod suite {
         let Some((cache_ref, leader2)) = lease_guard.disarm() else {
             return Err("disarm failed".into());
         };
-        let (w2, _wr2) = unit_run(&cache, auto_gov(0, 100, 16), 4);
+        let (w2, _wr2) = unit_run(&cache, running_limit(100), 4);
         assert!(matches!(cache::acquire(&cache, w2), Acquire::Queued));
         let exhausted = cache::complete_fetch(
             &cache_ref,
@@ -233,8 +211,8 @@ mod suite {
         assert!(matches!(exhausted.next, FulfilledNext::None));
         assert_eq!(exhausted.fallback.len(), 1);
 
-        // Policy auto limits stay single-flight even when fair_share == amount.
-        let (tiny, _rx) = unit_run(&cache, auto_gov(0, 4, 4), 1);
+        // Policy auto limits stay single-flight even when a claim takes the whole limit.
+        let (tiny, _rx) = unit_run(&cache, running_limit(1), 1);
         let Acquire::Fetch(tiny_guard, tiny_chunk) = cache::acquire(&cache, tiny) else {
             return Err("expected single-flight fetch for auto limit".into());
         };
@@ -242,7 +220,7 @@ mod suite {
         let _disarmed = tiny_guard.disarm();
         let _cleaned = cache::abort_fetch(&cache, b"flow-running:shared", 0);
 
-        let (large, _rx) = unit_run(&cache, auto_gov(0, 10_000, 16), 4);
+        let (large, _rx) = unit_run(&cache, running_limit(10_000), 4);
         let Acquire::Fetch(large_guard, large_chunk) = cache::acquire(&cache, large) else {
             return Err("expected full 4x prefetch for large limit".into());
         };

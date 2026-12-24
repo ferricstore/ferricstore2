@@ -1,4 +1,4 @@
-//! Single-flight chunk spend and fair-share `Op::Lease` driver for approximate
+//! Single-flight chunk spend and `Op::Lease` driver for approximate
 //! governed limits (ADR-014 step 15, ADR-037).
 
 use std::sync::Arc;
@@ -32,7 +32,7 @@ pub(super) fn spend_chunk(router: &Arc<Router>, guard: FetchGuard, chunk: u64) {
     );
 }
 
-/// Dispatches one coalesced fair-share `Op::Lease` for `(scope, shard_id)`
+/// Dispatches one coalesced `Op::Lease` for `(scope, shard_id)`
 /// while keeping queued waiters coalesced behind `guard`.
 pub(super) fn lease_for_chunk(router: &Arc<Router>, mut guard: FetchGuard) {
     let Some(run) = guard.run_mut() else {

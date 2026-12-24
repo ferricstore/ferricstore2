@@ -22,12 +22,12 @@ use wf_application::commands::queue::{ClaimFlows, ServiceError};
 use crate::supervision::waiters::Woken;
 
 use super::super::router::Router;
-use super::cache::{self, Acquire};
+use super::cache::{self, Acquire, Cached};
 use super::fetch;
 use super::park::{self, Blocking, EmptyPark, ParkedGoverned};
 use super::waiters::{FreeProbeGuard, HeadProbeGuard};
 use super::{
-    Cache, ClaimReply, Governed, SpendReply, claim_with_credits, send_spend, spend_command,
+    Cache, ClaimReply, Governed, SpendReply, claim_with_credits, release, send_spend, spend_command,
 };
 
 pub(super) use lease::{has_free_capacity, is_owner_missing};
@@ -164,16 +164,20 @@ pub(super) fn start_with(
     };
     if !governed.strict {
         let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
-        if let Some(ids) = cache::take_hit(cache, &governed.scope, governed.shard_id, wanted, now) {
-            drop(free_guard);
-            drop(probe_guard);
-            let park_ctx = (blocking != Blocking::No).then(|| EmptyPark {
-                cache: Arc::clone(cache),
-                blocking,
-                arrival_epoch,
-                woken,
-            });
-            return claim_with_credits(router, request, governed, ids, park_ctx, reply);
+        let lease = (governed.scope.as_slice(), governed.shard_id);
+        match cache::take_hit(cache, lease.0, lease.1, wanted, now) {
+            Cached::Hit(ids) => {
+                drop(free_guard);
+                drop(probe_guard);
+                let park_ctx = (blocking != Blocking::No).then(|| EmptyPark {
+                    cache: Arc::clone(cache),
+                    blocking,
+                    arrival_epoch,
+                    woken,
+                });
+                return claim_with_credits(router, request, governed, ids, park_ctx, reply);
+            }
+            Cached::Miss(lapsed) => release(router, lease, &lapsed, None),
         }
     }
     let has_waiters = router

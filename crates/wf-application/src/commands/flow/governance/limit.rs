@@ -27,7 +27,7 @@ pub use decide::{
 pub use request::{Command, Configuration, Fields, List, Op, parse, parse_list};
 pub use stored::fingerprint;
 
-/// Most reservation ids one lease generation records.
+/// Reservation ids after which a lease starts a new generation, idle or not.
 const MAX_RECORDED: u64 = 256 * 256;
 
 /// One shard's lease of a scope's credits.
@@ -278,17 +278,35 @@ impl Owner {
         if lease.in_use != 0 || lease.recorded == 0 {
             return Ok(false);
         }
+        self.start_generation(shard)?;
+        if let Some(lease) = self.leases.get_mut(&shard) {
+            lease.active.clear();
+        }
+        Ok(true)
+    }
+
+    /// Gives the shard's lease the next generation, which has recorded only
+    /// the reservations still in use.
+    fn start_generation(&mut self, shard: u64) -> Result<u64, FlowError> {
         if self.epoch >= MAX_EXACT {
             return Err(rejected("ERR flow limit lease generation is exhausted"));
         }
         self.epoch = self.epoch.saturating_add(1);
-        let epoch = self.epoch;
         if let Some(lease) = self.leases.get_mut(&shard) {
-            lease.epoch = epoch;
-            lease.recorded = 0;
-            lease.active.clear();
+            lease.epoch = self.epoch;
+            lease.recorded = lease.in_use;
         }
-        Ok(true)
+        Ok(self.epoch)
+    }
+
+    /// Whether spending `amount` starts a new generation of a lease that is
+    /// never idle: only an idle one starts anew when it retires.
+    #[must_use]
+    pub fn outgrows(&self, shard: u64, amount: u64) -> bool {
+        let over = |count: u64| count.saturating_add(amount) > MAX_RECORDED;
+        self.leases
+            .get(&shard)
+            .is_some_and(|lease| over(lease.recorded) && !over(lease.in_use))
     }
 
     /// Reservation ids for a spend of `amount` on a lease of `epoch`, in
@@ -329,9 +347,11 @@ impl Owner {
         if held.available < amount {
             return Err(self.exhausted(amount));
         }
-        if held.recorded.saturating_add(amount) > MAX_RECORDED {
-            return Err(rejected("ERR flow limit reservation history is full"));
-        }
+        let epoch = if self.outgrows(shard, amount) {
+            self.start_generation(shard)?
+        } else {
+            epoch
+        };
         let ids = self.reservation_ids(shard, epoch, amount);
         let lease = self.leases.get_mut(&shard).ok_or(FlowError::Unavailable)?;
         lease.available = lease.available.saturating_sub(amount);

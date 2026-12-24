@@ -97,7 +97,7 @@ pub(in crate::composition) fn governed_claim_packed_with(
         return ClaimReply::Packed(reply).claim_ungoverned(router, request);
     }
     if !request.governance.given {
-        return match running::governed(&router.running, &request, router.shards.len()) {
+        return match running::governed(&router.running, &request) {
             Some(governed) => {
                 claim_run::start(
                     router,
@@ -125,7 +125,7 @@ fn governed_claim_with(
         return ClaimReply::Unpacked(reply).claim_ungoverned(router, request);
     }
     if !request.governance.given {
-        return match running::governed(&router.running, &request, router.shards.len()) {
+        return match running::governed(&router.running, &request) {
             Some(governed) => claim_run::start(
                 router,
                 request,

@@ -32,6 +32,8 @@ mod empty;
 mod fetch;
 #[cfg(test)]
 mod followup_tests;
+#[cfg(test)]
+mod handover_tests;
 mod park;
 mod renew;
 pub(crate) mod running;
@@ -67,12 +69,10 @@ pub(crate) struct Governed {
     pub(crate) auto: Option<AutoLease>,
 }
 
-/// A policy running limit's lease: its size, limit, cluster shard count, and
-/// configuration.
+/// A policy running limit's lease: its size, limit and configuration.
 pub(crate) struct AutoLease {
     pub(crate) lease_size: u64,
     pub(crate) limit: u64,
-    pub(crate) shards: u64,
     pub(crate) config_version: Option<u64>,
 }
 

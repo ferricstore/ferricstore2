@@ -283,12 +283,12 @@ fn running_policy_bloom_and_add_update_remove_readd() -> TestResult {
     assert!(running::is_governed(&running, &gov_req));
     assert!(!running::is_governed(&running, &plain_req));
     assert_eq!(
-        running::governed(&running, &gov_req, 4).and_then(|g| g.auto.map(|a| a.limit)),
+        running::governed(&running, &gov_req).and_then(|g| g.auto.map(|a| a.limit)),
         Some(5)
     );
     assert!(running::install(&running, &build("gov-type", Some(20), 2)?));
     assert_eq!(
-        running::governed(&running, &gov_req, 4).and_then(|g| g.auto.map(|a| a.limit)),
+        running::governed(&running, &gov_req).and_then(|g| g.auto.map(|a| a.limit)),
         Some(20)
     );
     assert!(!running::install(&running, &build("gov-type", None, 3)?));

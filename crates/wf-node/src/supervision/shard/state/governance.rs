@@ -79,8 +79,8 @@ impl ShardState {
     }
 
     /// Encodes the cached owner for `scope` into `self.governance` and appends
-    /// a full `Logged::Governance` record (fallback for error paths that
-    /// mutated state, such as reclaim-on-refusal).
+    /// a full `Logged::Governance` record (for changes a delta does not say,
+    /// such as a refusal's reclaim marks).
     fn log_full_limit_from_cache(
         &mut self,
         scope: &[u8],
@@ -187,11 +187,14 @@ impl ShardState {
                 "ERR flow limit not found".to_owned(),
             ));
         };
+        // A member on an earlier version refuses to replay this spend, so its
+        // outcome is logged.
+        let outgrows = owner.outgrows(command.shard_id, fields.amount);
         let (reply, changed) = decide_spend_owner(owner, command, wall);
         if !changed {
             return reply;
         }
-        if reply.is_ok() {
+        if reply.is_ok() && !outgrows {
             let Ok(late) = &command.late else {
                 return Err(ServiceError::Unavailable);
             };

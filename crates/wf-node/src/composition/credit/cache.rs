@@ -99,21 +99,17 @@ pub(super) enum FailAction {
     Fallback(Box<GovernedRun>, Vec<GovernedRun>),
 }
 
-/// Per-shard fair share for policy running limits (`(limit / shards).max(1)`),
-/// bounding speculative prefetch and single-flight `Op::Lease` sizing so no
-/// single shard drains a global limit during cold start.
-fn fair_share(governed: &Governed) -> Option<u64> {
-    let auto = governed.auto.as_ref()?;
-    Some(
-        auto.limit
-            .checked_div(auto.shards.max(1))
-            .unwrap_or(1)
-            .max(1),
-    )
+/// The most a fetch asks for ahead of need: a policy's whole running limit,
+/// since the credits it leaves in the cache serve any worker of the type.
+fn most_ahead(governed: &Governed) -> u64 {
+    governed
+        .auto
+        .as_ref()
+        .map_or(MAX_CHUNK, |auto| auto.limit.clamp(1, MAX_CHUNK))
 }
 
 fn chunk_for_single(governed: &Governed, amount: u64) -> u64 {
-    let cap = fair_share(governed).map_or(MAX_CHUNK, |share| share.min(MAX_CHUNK));
+    let cap = most_ahead(governed);
     amount.saturating_mul(4).min(cap).max(amount)
 }
 
@@ -132,9 +128,9 @@ fn desired_for_waiters(leader: &GovernedRun, rest: &VecDeque<GovernedRun>) -> u6
         .max(leader.amount)
 }
 
-/// Computes a fair-share `Op::Lease` size for the active single-flight fetch,
-/// bounded by `limit / shards` unless the policy configures a larger explicit
-/// `lease_size` or the leader itself asks for more.
+/// Computes the `Op::Lease` size for the active single-flight fetch, bounded
+/// by the limit unless the policy configures a larger explicit `lease_size` or
+/// the leader itself asks for more.
 pub(super) fn lease_amount_for_fetch(cache: &Cache, leader: &GovernedRun) -> u64 {
     let total = cache.with_stripe(&leader.governed.scope, leader.governed.shard_id, |slots| {
         slots
@@ -143,13 +139,13 @@ pub(super) fn lease_amount_for_fetch(cache: &Cache, leader: &GovernedRun) -> u64
                 desired_for_waiters(leader, &slot.waiters)
             })
     });
-    let share = fair_share(&leader.governed).unwrap_or(MAX_CHUNK);
+    let most = most_ahead(&leader.governed);
     let min_lease = leader
         .governed
         .auto
         .as_ref()
         .map_or(leader.amount, |auto| leader.amount.max(auto.lease_size));
-    total.min(share).max(min_lease).clamp(1, MAX_CHUNK)
+    total.min(most).max(min_lease).clamp(1, MAX_CHUNK)
 }
 
 /// Computes the exact `Op::Spend` batch right after a single-flight `Op::Lease`
@@ -175,6 +171,14 @@ pub(super) fn spend_batch_after_lease(
     }
 }
 
+/// What the cache has for a claim.
+pub(super) enum Cached {
+    Hit(Vec<Vec<u8>>),
+    /// Too few, with the credits whose time has run out: the lease they were
+    /// spent from may live on, so the caller releases them.
+    Miss(Vec<Vec<u8>>),
+}
+
 /// Fast-path lookup avoiding `GovernedRun` allocation on a cache hit.
 pub(super) fn take_hit(
     cache: &Cache,
@@ -182,19 +186,20 @@ pub(super) fn take_hit(
     shard_id: u64,
     wanted: usize,
     now: u64,
-) -> Option<Vec<Vec<u8>>> {
+) -> Cached {
     cache.with_stripe(scope, shard_id, |slots| {
-        let slot = slots.get_mut(scope, shard_id)?;
+        let Some(slot) = slots.get_mut(scope, shard_id) else {
+            return Cached::Miss(Vec::new());
+        };
         if slot.expires <= now {
-            slot.ids.clear();
             slot.expires = 0;
-            return None;
+            return Cached::Miss(std::mem::take(&mut slot.ids));
         }
         if slot.ids.len() < wanted {
-            return None;
+            return Cached::Miss(Vec::new());
         }
         let start = slot.ids.len().saturating_sub(wanted);
-        Some(slot.ids.split_off(start))
+        Cached::Hit(slot.ids.split_off(start))
     })
 }
 
