@@ -235,8 +235,9 @@ Each SDK documents its methods with examples of their own:
 [Java](https://github.com/ferricstore/ferricstore-java),
 [Elixir](https://github.com/ferricstore/ferricstore-elixir). These are the
 client's methods; in Elixir, functions of `FerricStore.Flow`. For everyday work
-their queues and workflows are easier: they claim, extend, retry and complete for
-you.
+their queues and workflows are easier: they claim, retry and complete for you. In
+TypeScript they also [extend the lease](claiming.md#flowextend_lease) of a long
+job; in the others that is yours to do.
 
 | Command | Python | TypeScript | Go | Java | Elixir |
 |---|---|---|---|---|---|

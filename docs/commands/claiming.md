@@ -206,7 +206,9 @@ The other page is still waiting and is not in the answer.
 
 Holds a Flow for longer. Call it now and then during long work, such as every
 10 seconds with a lease of 30, so that a short lease finds a crash quickly and
-long work still finishes. The SDKs' workers do this for you.
+long work still finishes. The workers of the TypeScript SDK do this for you, every
+half lease. With Python, Go, Java and Elixir, call it from your handler, or take a
+lease longer than your longest job.
 
 ```text
 FLOW.EXTEND_LEASE <id> <lease token> FENCING <n> [LEASE_MS <ms>] [PARTITION <key>] [RETURN ok_on_success]

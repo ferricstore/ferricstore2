@@ -198,9 +198,10 @@ or says `"PARTITION", "ANY"`.
 
 ## The same from a program
 
-The SDKs do the claiming, extending, retrying and completing. You write the
-function that does the work. Each program below puts an order in a queue and works
-on it; start two of them, and they share the work.
+The SDKs do the claiming, retrying and completing. You write the function that
+does the work. Each program below puts an order in a queue and works on it; start
+two of them, and they share the work. Give a worker a lease longer than its
+longest job, or [extend it](commands/claiming.md#flowextend_lease) while it runs.
 
 **Python** (`pip install ferricstore`)
 
