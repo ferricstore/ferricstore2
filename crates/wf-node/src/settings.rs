@@ -13,6 +13,8 @@
 //! | `--peer-port` | `FERRICSTORE_PEER_PORT` | `7388` |
 //! | `--health-port` | `FERRICSTORE_HEALTH_PORT` | off |
 //! | `--shards` | `FERRICSTORE_SHARDS` | on its own, a shard a host CPU, `1..=16` (`4` if unknown); a group's member `16` (ADR-018) |
+//! | `--max-memory` | `FERRICSTORE_MAX_MEMORY` | `auto`: the least of the process's control group limits and the machine's memory; else bytes, or `0` not to look. Near it, new Flows are refused as busy (ADR-054) |
+//! | `--min-free-disk` | `FERRICSTORE_MIN_FREE_DISK` | `auto`: what finishing the Flows it has takes; else bytes, or `0` not to look. Below it, new Flows are refused as busy (ADR-054) |
 //! | `--threads` | `FERRICSTORE_THREADS` | Tokio's |
 //! | `--retention-ms` | `FERRICSTORE_RETENTION_MS` | 7 days |
 //! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |
@@ -22,7 +24,7 @@
 //! | `--max-connections` | `FERRICSTORE_MAX_CONNECTIONS` | `10000` (Elixir's `maxclients`) |
 //! | `--frame-timeout-ms`, `--idle-timeout-ms`, `--send-timeout-ms` | `FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS`, `FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS`, `FERRICSTORE_NATIVE_SEND_TIMEOUT_MS` | `15000`, `90000`, `15000` |
 //! | `--max-response-bytes`, `--max-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES`, `FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION` | 64 MiB, 128 MiB |
-//! | `--max-node-inbound-bytes`, `--max-node-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`, `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES` | 256 MiB, 512 MiB |
+//! | `--max-node-inbound-bytes`, `--max-node-outbound-bytes` | `FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES`, `FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES` | 256 MiB and 512 MiB, less on a small machine: a sixteenth of the memory, and a quarter but no less than 128 MiB (ADR-054) |
 //! | `--tls-port`, `--tls-cert-file`, `--tls-key-file` | `FERRICSTORE_NATIVE_TLS_PORT`, `FERRICSTORE_NATIVE_TLS_CERT_FILE`, `FERRICSTORE_NATIVE_TLS_KEY_FILE` | off; all three or none (ADR-028) |
 //! | `--tls-ca-cert-file`, `--advertise-tls-port`, `--require-tls` | `FERRICSTORE_NATIVE_TLS_CA_CERT_FILE`, `FERRICSTORE_NATIVE_ADVERTISE_TLS_PORT`, `FERRICSTORE_REQUIRE_TLS` | no client certificates, the TLS port bound, `false` |
 //! | `--protected-mode`, `--acl-auto-save` | `FERRICSTORE_PROTECTED_MODE`, `FERRICSTORE_ACL_AUTO_SAVE` | `false`, `false` (ADR-030) |
@@ -131,13 +133,15 @@ pub fn advertised_port(settings: &BTreeMap<String, String>, listening: u16) -> R
     })
 }
 
-/// The connection limits the settings give, under Elixir's names, with
-/// Elixir's defaults.
+/// The connection limits the settings give, under Elixir's names, over
+/// `defaults`: Elixir's, less on a small machine (`capacity`).
 ///
 /// # Errors
 /// A limit that is not a positive number.
-pub fn connections(settings: &BTreeMap<String, String>) -> Result<(Connections, InFlight), String> {
-    let defaults = Connections::default();
+pub fn connections(
+    settings: &BTreeMap<String, String>,
+    defaults: Connections,
+) -> Result<(Connections, InFlight), String> {
     let millis = |name: &str, default: Duration| {
         positive::<u64>(settings, name).map(|ms| ms.map_or(default, Duration::from_millis))
     };
@@ -319,6 +323,7 @@ fn positive<T: FromStr + PartialOrd + Default>(
 
 mod arguments;
 mod backup;
+mod capacity;
 mod flags;
 mod http;
 mod options;
@@ -328,6 +333,7 @@ mod verbs;
 
 pub use arguments::{Asked, command_line};
 pub use backup::{backup, hold};
+pub use capacity::{Machine, guard};
 pub use flags::FLAGS;
 pub use http::{HttpSettings, http};
 pub use options::{Options, options};

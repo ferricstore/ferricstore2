@@ -8,6 +8,8 @@ use wf_domain::retention::ResolvedRetention;
 use wf_storage::log::GroupLogLimits;
 
 use super::{Admission, NodeError};
+use crate::supervision::pressure::Guard;
+
 /// How long the schedule thread waits idle before polling, as Elixir's
 /// scheduler sleeps between empty polls.
 const SCHEDULE_POLL: Duration = Duration::from_secs(1);
@@ -49,6 +51,8 @@ pub struct QueueNodeConfig {
     /// that claims is refused, no schedule fires, no Flow times out and none
     /// is removed. Everything else works. Not for a group's member.
     pub held: bool,
+    /// The memory and the disk space the node stays within (ADR-054).
+    pub guard: Guard,
 }
 
 impl Default for QueueNodeConfig {
@@ -67,6 +71,7 @@ impl Default for QueueNodeConfig {
             value_disk_after: VALUE_DISK_AFTER,
             acl_auto_save: false,
             held: false,
+            guard: Guard::default(),
         }
     }
 }

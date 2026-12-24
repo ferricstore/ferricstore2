@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use wf_application::commands::queue::{Partition, ServiceError, shard_for_slot};
 use wf_consensus::group::Reader;
 
+use crate::supervision::pressure::Pressure;
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::state::tally::Counted;
@@ -82,6 +83,8 @@ pub(crate) struct Router {
     pub(crate) admission: super::Admission,
     /// Requests refused as busy: those that start Flows, then others.
     pub(crate) busy: [AtomicU64; 2],
+    /// Whether the node is short of memory or disk (ADR-054).
+    pub(crate) pressure: Arc<Pressure>,
     /// Whether the shards serve client requests (ADR-018).
     pub(crate) role: Role,
     /// The format level the shards may write (ADR-047).

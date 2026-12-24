@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 use wf_application::commands::queue::{MemberRole, Reply, Route, ServiceError};
 use wf_consensus::group::{ELECTION_TIMEOUT, Member, MemberConfig, Role as GroupRole};
 use wf_ports::consensus::log::{ConsensusLog, SnapshotStore};
-use wf_storage::log::EntryLog;
+use wf_storage::log::{ENTRY_WINDOW_BYTES, EntryLog};
 use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use crate::supervision;
@@ -142,10 +142,14 @@ fn stores(
     config: &QueueNodeConfig,
 ) -> Result<(Arc<EntryLog>, GroupSnapshots), NodeError> {
     let group = directory.join("group");
-    let log = EntryLog::open(&group, config.log).map_err(|error| NodeError::Store {
-        store: "the entry log",
-        why: format!("{}: {error}", group.display()),
-    })?;
+    // As much in memory for the members behind as may wait for the disk, which
+    // the node sets by its machine's memory (ADR-054).
+    let window = ENTRY_WINDOW_BYTES.min(config.log.max_queued_bytes);
+    let log =
+        EntryLog::open_keeping(&group, config.log, window).map_err(|error| NodeError::Store {
+            store: "the entry log",
+            why: format!("{}: {error}", group.display()),
+        })?;
     let snapshots = GroupSnapshots::open(&directory.join("group-snapshots")).map_err(|error| {
         NodeError::Store {
             store: "the group's snapshot files",
@@ -293,6 +297,7 @@ impl QueueNode {
             shards: started.shards,
             completers,
             waiter: Some(started.waiter),
+            _watch: started.watch,
             snapshots: None,
             snapshot_stop: None,
             snapshotter: None,

@@ -4,6 +4,10 @@
 //! Requests that start Flows are refused first, so the work that finishes
 //! Flows keeps draining the backlog. The node's own requests (snapshots,
 //! policy copies, schedules, sweeps) are never refused.
+//!
+//! A node short of memory or disk (ADR-054) refuses the requests that start
+//! Flows whatever the backlog, but for a running Flow's children: without
+//! them it would never end, and what it holds would never come free.
 
 use std::sync::atomic::Ordering;
 
@@ -36,6 +40,8 @@ impl Default for Admission {
 pub(crate) enum Class {
     /// Starts Flows.
     New,
+    /// Starts Flows a running Flow waits for.
+    Children,
     /// Any other client request.
     Other,
 }
@@ -46,8 +52,8 @@ impl Class {
             FlowCommand::Create(_)
             | FlowCommand::CreateMany(_)
             | FlowCommand::StartAndClaim(_)
-            | FlowCommand::RunSteps(_)
-            | FlowCommand::SpawnChildren(_) => Self::New,
+            | FlowCommand::RunSteps(_) => Self::New,
+            FlowCommand::SpawnChildren(_) => Self::Children,
             FlowCommand::Fork(command) if command.starts_flows() => Self::New,
             _ => Self::Other,
         }
@@ -64,16 +70,23 @@ impl Router {
         shards: impl IntoIterator<Item = usize>,
         class: Class,
     ) -> Result<(), ServiceError> {
-        let limit = match class {
-            Class::New => self.admission.new_work,
-            Class::Other => self.admission.other,
-        };
+        let limit = self.most_waiting(class);
         let full = shards.into_iter().any(|index| {
             self.shards
                 .get(index)
                 .is_some_and(|shard| shard.summary.backlog.load(Ordering::Relaxed) >= limit)
         });
         self.busy_when(full, class)
+    }
+
+    /// The backlog at which requests of `class` are refused: none on a node
+    /// that is short, for those that start Flows of their own.
+    fn most_waiting(&self, class: Class) -> usize {
+        match class {
+            Class::New if self.pressure.any() => 0,
+            Class::New | Class::Children => self.admission.new_work,
+            Class::Other => self.admission.other,
+        }
     }
 
     /// Refuses as busy when `full`, and counts it (ADR-051).
@@ -83,7 +96,7 @@ impl Router {
         }
         let [new, other] = &self.busy;
         let refused = match class {
-            Class::New => new,
+            Class::New | Class::Children => new,
             Class::Other => other,
         };
         refused.fetch_add(1, Ordering::Relaxed);
@@ -108,10 +121,7 @@ impl Router {
         pending: usize,
         class: Class,
     ) -> Result<(), ServiceError> {
-        let limit = match class {
-            Class::New => self.admission.new_work,
-            Class::Other => self.admission.other,
-        };
+        let limit = self.most_waiting(class);
         let full = self.shards.get(index).is_some_and(|shard| {
             shard
                 .summary

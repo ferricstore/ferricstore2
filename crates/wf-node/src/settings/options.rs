@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use wf_api_http::server::Settings;
 use wf_api_tcp::session::{ClientRules, Connections, Endpoint, InFlight, ServerInfo};
+use wf_storage::log::GroupLogLimits;
 
 use crate::composition::{Admission, BackupConfig, QueueNodeConfig};
 use crate::configuration::{self, Cluster, Local};
+
+use super::Machine;
+use super::capacity::Shares;
 
 /// What the node runs with.
 pub struct Options {
@@ -54,15 +58,11 @@ pub struct Options {
     pub cluster: Option<Cluster>,
 }
 
-/// The node's options from `settings`, on a host with `cpus` CPUs (none
-/// when it cannot tell).
+/// The node's options from `settings`, on `machine`.
 ///
 /// # Errors
 /// No data directory, or a setting that is not what its name asks for.
-pub fn options(
-    settings: &BTreeMap<String, String>,
-    cpus: Option<usize>,
-) -> Result<Options, String> {
+pub fn options(settings: &BTreeMap<String, String>, machine: Machine) -> Result<Options, String> {
     let text = |name: &str| {
         settings
             .get(name)
@@ -95,8 +95,10 @@ pub fn options(
     let lookup = |name: &str| settings.get(name).cloned();
     let cluster = configuration::cluster(&lookup, &local)?;
     let defaults = QueueNodeConfig::default();
+    let guard = super::guard(settings, machine)?;
+    let shares = Shares::of(guard.memory, defaults.log.max_queued_bytes);
     let config = QueueNodeConfig {
-        shards: super::shards(settings, cluster.is_some(), cpus)?,
+        shards: super::shards(settings, cluster.is_some(), machine.cpus)?,
         retention_ms: super::number(settings, "FERRICSTORE_RETENTION_MS")?
             .unwrap_or(defaults.retention_ms),
         admission: Admission {
@@ -107,6 +109,11 @@ pub fn options(
         },
         acl_auto_save: access.acl_auto_save,
         held: super::hold(settings, cluster.is_some())?,
+        guard,
+        log: GroupLogLimits {
+            max_queued_bytes: shares.queued,
+            ..defaults.log
+        },
         ..defaults
     };
     Ok(Options {
@@ -124,7 +131,7 @@ pub fn options(
         shutdown_grace: Duration::from_millis(
             super::number(settings, "FERRICSTORE_SHUTDOWN_GRACE_MS")?.unwrap_or(2_000),
         ),
-        limits: super::connections(settings)?,
+        limits: super::connections(settings, shares.connections())?,
         tls: super::tls(settings)?,
         http: super::http(settings)?,
         access,

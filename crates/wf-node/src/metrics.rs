@@ -85,7 +85,7 @@ impl Sources {
         .is(u8::from((self.ready)()));
         page.gauge("process_start_time_seconds", "When the process started.")
             .is(moment(self.started));
-        if let Some(bytes) = usage::resident_memory() {
+        if let Some(bytes) = usage::Resident::open().and_then(|held| held.read()) {
             page.gauge("process_resident_memory_bytes", "Memory the process holds.")
                 .is(bytes);
         }
@@ -154,6 +154,7 @@ fn node(page: &mut Page, measures: &Measures) {
         "Bytes of files, by what they hold.",
     )
     .by("store", measures.disk.stores.iter().copied());
+    limits(page, measures);
     if let Some(written) = measures.disk.snapshot {
         page.gauge(
             "ferricstore_snapshot_timestamp_seconds",
@@ -167,6 +168,37 @@ fn node(page: &mut Page, measures: &Measures) {
     if let Some(standing) = &measures.backup {
         backup(page, standing);
     }
+}
+
+/// The memory and the disk the node stays within (ADR-054).
+fn limits(page: &mut Page, measures: &Measures) {
+    if let Some(space) = measures.space {
+        page.gauge(
+            "ferricstore_disk_free_bytes",
+            "Bytes free on the disk the node's files are on.",
+        )
+        .is(space.free);
+        page.gauge(
+            "ferricstore_disk_size_bytes",
+            "All the bytes of the disk the node's files are on.",
+        )
+        .is(space.size);
+    }
+    if let Some(limit) = measures.memory_limit {
+        page.gauge(
+            "ferricstore_memory_limit_bytes",
+            "The memory the process may hold: short of it, the node refuses new Flows.",
+        )
+        .is(limit);
+    }
+    page.gauge(
+        "ferricstore_short_of",
+        "Whether the node is short of memory or disk, and refuses new Flows as busy.",
+    )
+    .by(
+        "resource",
+        measures.short.map(|(name, short)| (name, u8::from(short))),
+    );
 }
 
 /// The shards' Flows and queues.

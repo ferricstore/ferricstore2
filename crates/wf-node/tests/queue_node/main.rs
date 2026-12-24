@@ -61,6 +61,7 @@ mod log_growth;
 mod measures;
 mod prefer;
 mod prefer_waiting;
+mod pressure;
 mod reclaim;
 mod replica;
 mod replica_backup;

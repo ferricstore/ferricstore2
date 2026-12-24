@@ -31,7 +31,7 @@ mod load;
 mod restore;
 mod schedule;
 
-use capture::{ROOM, capture, write};
+use capture::{capture, write};
 use form::encode_header;
 pub(crate) use keep::Keep;
 pub(super) use load::newest;
@@ -111,7 +111,7 @@ impl Snapshots {
         // A stub that left stays listed as gone while its file can be named.
         let oldest = oldest_hour(&progress.stubs);
         let shards = router.shards.len();
-        let mut images = self.files.gather(shards, ROOM);
+        let mut images = self.files.gather(shards, router.pressure.room());
         let captured = capture(router, (id, progress.written), oldest, &mut images)?;
         let named = match stage(&mut progress.stubs, &captured) {
             Ok(named) => named,

@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
 use crate::supervision;
+use crate::supervision::pressure::{Pressure, Watch};
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
@@ -19,12 +20,14 @@ use super::router::{Router, ShardLink, auto_shard_table, new_turn_stripes};
 use super::{NodeError, QueueNodeConfig, credit};
 
 /// The threads and router both node modes start: the waiter thread, one
-/// thread per shard sending its rounds to `sink`, and the router.
+/// thread per shard sending its rounds to `sink`, the one that looks at the
+/// memory and the disk (ADR-054), and the router.
 pub(crate) struct Started {
     pub(crate) router: Arc<Router>,
     pub(crate) waiters: Waiters,
     pub(crate) waiter: JoinHandle<()>,
     pub(crate) shards: Vec<JoinHandle<()>>,
+    pub(crate) watch: Watch,
 }
 
 impl Started {
@@ -34,8 +37,11 @@ impl Started {
         sink: Sink,
         (role, level): (Role, Active),
     ) -> Result<Self, NodeError> {
+        let pressure = Arc::new(Pressure::new(&config.guard, config.shards));
+        let watch = Watch::start(&config.guard, directory, &pressure).ok_or(NodeError::Thread)?;
         for state in &mut states {
             state.share_level(level.clone());
+            state.share_pressure(Arc::clone(&pressure));
             if config.held {
                 state.put_on_hold();
             }
@@ -91,6 +97,7 @@ impl Started {
             running,
             admission: config.admission,
             busy: Default::default(),
+            pressure,
             role,
             level,
             poisoned,
@@ -108,6 +115,7 @@ impl Started {
             waiters,
             waiter,
             shards,
+            watch,
         })
     }
 }

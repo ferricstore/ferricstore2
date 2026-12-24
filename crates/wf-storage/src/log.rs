@@ -13,7 +13,10 @@ mod store;
 mod write;
 
 pub(crate) use entries::Committed;
-pub use entries::{Durable, EntryBytes, EntryId, EntryLog, EntryLogError, Floor, ReadFailed};
+pub use entries::{
+    Durable, EntryBytes, EntryId, EntryLog, EntryLogError, Floor, ReadFailed,
+    WINDOW_BYTES as ENTRY_WINDOW_BYTES,
+};
 pub use group::{
     DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits, LogGauge, LogReading, Recovered,
     Replayed, SYNC_BOUNDS_NS, SegmentStorage, SegmentWriter, SyncTimes,

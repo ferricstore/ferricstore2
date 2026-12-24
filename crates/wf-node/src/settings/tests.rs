@@ -68,13 +68,16 @@ fn settings_the_node_does_not_read_are_named() -> Result<(), String> {
     let settings = read(given(&[
         ("FERRICSTORE_SHARD_COUNT", "8"),
         ("FERRICSTORE_FLOW_LMDB_MAP_SIZE", "1073741824"),
-        ("FERRICSTORE_MAX_MEMORY", "1gb"),
+        ("FERRICSTORE_MEMORY_GUARD_INTERVAL_MS", "1gb"),
         ("FERRICSTORE_RETENTION_MS", "1000"),
         ("HOSTNAME", "node-a"),
     ]))?;
     assert_eq!(
         ignored(&settings),
-        ["FERRICSTORE_FLOW_LMDB_MAP_SIZE", "FERRICSTORE_MAX_MEMORY"]
+        [
+            "FERRICSTORE_FLOW_LMDB_MAP_SIZE",
+            "FERRICSTORE_MEMORY_GUARD_INTERVAL_MS"
+        ]
     );
     Ok(())
 }
@@ -98,30 +101,33 @@ fn clients_are_told_the_advertised_port() {
 #[test]
 fn connection_limits_are_read_under_elixir_s_names() -> Result<(), String> {
     assert_eq!(
-        connections(&given(&[]))?,
+        connections(&given(&[]), Connections::default())?,
         (Connections::default(), InFlight::default())
     );
-    let (guards, in_flight) = connections(&given(&[
-        ("FERRICSTORE_MAX_CONNECTIONS", "500"),
-        ("FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS", "1000"),
-        ("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", "2000"),
-        ("FERRICSTORE_NATIVE_SEND_TIMEOUT_MS", "3000"),
-        ("FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES", "4096"),
-        (
-            "FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION",
-            "8192",
-        ),
-        (
-            "FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES",
-            "16384",
-        ),
-        ("FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES", "32768"),
-        ("FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION", "64"),
-        (
-            "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
-            "65536",
-        ),
-    ]))?;
+    let (guards, in_flight) = connections(
+        &given(&[
+            ("FERRICSTORE_MAX_CONNECTIONS", "500"),
+            ("FERRICSTORE_NATIVE_FRAME_ASSEMBLY_TIMEOUT_MS", "1000"),
+            ("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", "2000"),
+            ("FERRICSTORE_NATIVE_SEND_TIMEOUT_MS", "3000"),
+            ("FERRICSTORE_NATIVE_MAX_RESPONSE_BYTES", "4096"),
+            (
+                "FERRICSTORE_NATIVE_MAX_OUTBOUND_BYTES_PER_CONNECTION",
+                "8192",
+            ),
+            (
+                "FERRICSTORE_NATIVE_MAX_GLOBAL_INBOUND_BUFFER_BYTES",
+                "16384",
+            ),
+            ("FERRICSTORE_NATIVE_MAX_GLOBAL_OUTBOUND_BYTES", "32768"),
+            ("FERRICSTORE_NATIVE_MAX_INFLIGHT_PER_CONNECTION", "64"),
+            (
+                "FERRICSTORE_NATIVE_MAX_QUEUED_REQUEST_BYTES_PER_CONNECTION",
+                "65536",
+            ),
+        ]),
+        Connections::default(),
+    )?;
     assert_eq!(
         guards,
         Connections {
@@ -144,7 +150,10 @@ fn connection_limits_are_read_under_elixir_s_names() -> Result<(), String> {
     );
     for refused in ["0", "-5", "ten"] {
         assert_eq!(
-            connections(&given(&[("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", refused)])),
+            connections(
+                &given(&[("FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS", refused)]),
+                Connections::default()
+            ),
             Err(format!(
                 "FERRICSTORE_NATIVE_IDLE_TIMEOUT_MS needs a positive number, not {refused:?}"
             ))

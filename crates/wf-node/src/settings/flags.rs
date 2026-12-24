@@ -1,7 +1,7 @@
 //! Every flag the node takes, with the setting it sets.
 
 /// Each flag and the setting it sets.
-pub const FLAGS: [(&str, &str); 67] = [
+pub const FLAGS: [(&str, &str); 69] = [
     ("--data-dir", "FERRICSTORE_DATA_DIR"),
     ("--host", "FERRICSTORE_BIND_HOST"),
     ("--port", "FERRICSTORE_NATIVE_PORT"),
@@ -11,6 +11,8 @@ pub const FLAGS: [(&str, &str); 67] = [
     ("--health-port", "FERRICSTORE_HEALTH_PORT"),
     ("--shards", "FERRICSTORE_SHARDS"),
     ("--threads", "FERRICSTORE_THREADS"),
+    ("--max-memory", "FERRICSTORE_MAX_MEMORY"),
+    ("--min-free-disk", "FERRICSTORE_MIN_FREE_DISK"),
     ("--retention-ms", "FERRICSTORE_RETENTION_MS"),
     ("--client-clock", "FERRICSTORE_CLIENT_CLOCK"),
     ("--stop-with-stdin", "FERRICSTORE_STOP_WITH_STDIN"),

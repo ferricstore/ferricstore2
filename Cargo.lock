@@ -1701,6 +1701,7 @@ version = "0.2.12"
 dependencies = [
  "crc32fast",
  "redb",
+ "rustix",
  "sha2 0.11.0",
  "wf-domain",
  "wf-ports",

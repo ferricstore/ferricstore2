@@ -11,7 +11,7 @@ use super::super::writer::fault::{self, Fault};
 use super::super::{ColdStore, Location};
 use super::round::{PendingHolds, append_batch, sync_round, wall_hour};
 use super::writers::Writers;
-use super::{Done, MAX_FILE_BYTES, PackedColdBatch, QueuedBatch};
+use super::{ColdBatch, Done, MAX_FILE_BYTES, PackedColdBatch, QueuedBatch};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Answers = Vec<io::Result<Vec<Location>>>;
@@ -215,5 +215,55 @@ fn every_framed_location_starts_below_the_file_cap() -> TestResult {
         assert!(!ends_past || last, "{place:?}");
     }
     assert!(places.iter().any(|place| place.offset > 0));
+    Ok(())
+}
+
+/// Values of 100 KiB each, handed over one by one, are written from the
+/// bytes the shard shares: copying a round of them for the file held twice
+/// their size again (ADR-054). Small images around them keep their order.
+#[test]
+fn big_shared_images_are_not_copied_for_the_file() -> TestResult {
+    let mut rig = Rig::new("shared-big", MAX_FILE_BYTES)?;
+    let image = |index: usize| {
+        let size = if index.is_multiple_of(4) {
+            50
+        } else {
+            100 * 1024
+        };
+        Arc::new(vec![u8::try_from(index % 251).unwrap_or_default(); size])
+    };
+    let images: Vec<(u64, Arc<Vec<u8>>)> = (0..80).map(|index| (HOUR, image(index))).collect();
+    let (sender, receiver) = mpsc::channel();
+    let batch = ColdBatch {
+        images: images.clone(),
+        done: Box::new(move |answer| drop(sender.send(answer))),
+    };
+    let mut placed = vec![append_batch(
+        &rig.store,
+        &mut rig.writers,
+        &mut rig.holds,
+        QueuedBatch::Shared(batch),
+    )];
+    let held = rig
+        .writers
+        .get_mut(HOUR)
+        .map(|writer| writer.buffer.capacity());
+    assert!(
+        held.is_some_and(|held| held <= 256 * 1024),
+        "the writer held {held:?} bytes"
+    );
+    let mut hour_cache = (wall_hour(), Instant::now());
+    sync_round(
+        &rig.store,
+        &mut rig.writers,
+        &mut rig.holds,
+        &mut placed,
+        &mut hour_cache,
+    );
+    let locations = receiver.recv()??;
+    assert_eq!(locations.len(), images.len());
+    for (location, (_, image)) in locations.into_iter().zip(&images) {
+        assert!(rig.reads(location, image));
+    }
     Ok(())
 }

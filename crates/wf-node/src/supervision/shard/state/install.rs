@@ -124,8 +124,8 @@ impl ShardState {
     }
 
     /// Gives up every Flow and all else the shard has, but for what the node
-    /// set on it: the view of its users, its format level, its hold and the
-    /// inbox its cold writes wake.
+    /// set on it: the view of its users, its format level, its hold, what
+    /// tells it that memory is short and the inbox its cold writes wake.
     fn empty(&mut self) {
         self.release_all_cold();
         let mut empty = Self::new(self.retention_ms, self.cold.handles());
@@ -136,6 +136,7 @@ impl ShardState {
         empty.level = self.level.clone();
         empty.cold.wake.clone_from(&self.cold.wake);
         empty.on_hold = self.on_hold;
+        empty.share_pressure(self.cold.placing.pressure());
         *self = empty;
     }
 

@@ -1,11 +1,18 @@
-//! What a node uses of its machine, for its metrics (ADR-051): the bytes of
-//! each of its stores' files, when its newest snapshot was written, and the
-//! memory its process holds. A file that goes while it is looked at counts
+//! What a node uses of its machine, for its metrics (ADR-051) and to stay
+//! within it (ADR-054): the bytes of each of its stores' files, when its
+//! newest snapshot was written, the memory its process holds and may hold,
+//! and how full its disk is. A file that goes while it is looked at counts
 //! nothing.
 
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+mod memory;
+mod space;
+
+pub use memory::{Resident, memory_limit};
+pub use space::Space;
 
 /// The data directory's stores: a node on its own has the first four, a
 /// group's member the last three.
@@ -70,34 +77,37 @@ impl Disk {
     }
 }
 
+/// Whether the file at `path` is a snapshot, whole.
+fn is_snapshot(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ending| ending.to_str())
+        .is_some_and(|ending| SNAPSHOTS.contains(&ending))
+}
+
 /// When `file`, at `path`, was written, if it is a snapshot.
 fn snapshot(path: &Path, file: &Metadata) -> Option<SystemTime> {
-    let ending = path.extension()?.to_str()?;
-    SNAPSHOTS.contains(&ending).then(|| file.modified().ok())?
+    is_snapshot(path).then(|| file.modified().ok())?
 }
 
-/// The memory the process holds, in bytes, where the system tells it in a
-/// file, as Linux does.
+/// The bytes of the largest snapshot the data directory `data` keeps: the
+/// next one takes about as many before this one goes.
 #[must_use]
-pub fn resident_memory() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    resident_in(&status)
-}
-
-/// The resident memory a `/proc/self/status` tells, in bytes.
-fn resident_in(status: &str) -> Option<u64> {
-    let line = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))?;
-    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-    kib.checked_mul(1_024)
+pub fn snapshot_bytes(data: &Path) -> u64 {
+    let stores = ["snapshots", "group-snapshots"].into_iter();
+    let entries = stores.filter_map(|store| std::fs::read_dir(data.join(store)).ok());
+    let kept = entries.flatten().flatten().filter_map(|entry| {
+        let file = entry.metadata().ok()?;
+        let named = is_snapshot(&entry.path());
+        named.then_some(file.len())
+    });
+    kept.max().unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use super::{Disk, resident_in};
+    use super::{Disk, snapshot_bytes};
 
     #[test]
     fn a_store_s_files_are_counted_and_only_a_kept_snapshot_is_the_newest()
@@ -127,9 +137,21 @@ mod tests {
     }
 
     #[test]
-    fn the_resident_memory_is_read_in_bytes() {
-        let status = "Name:\tferricstore2\nVmHWM:\t   9 kB\nVmRSS:\t   3 kB\n";
-        assert_eq!(resident_in(status), Some(3_072));
-        assert_eq!(resident_in("Name:\tferricstore2\n"), None);
+    fn the_largest_snapshot_kept_is_told_for_a_node_and_for_a_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("wf-storage-snapshots-{}", std::process::id()));
+        let data = directory.as_path();
+        assert_eq!(snapshot_bytes(data), 0);
+        std::fs::create_dir_all(data.join("snapshots"))?;
+        std::fs::write(data.join("snapshots/1.snapshot"), [0; 30])?;
+        std::fs::write(data.join("snapshots/2.snapshot"), [0; 20])?;
+        std::fs::write(data.join("snapshots/3.snapshot.tmp"), [0; 90])?;
+        assert_eq!(snapshot_bytes(data), 30);
+        std::fs::create_dir_all(data.join("group-snapshots/parts"))?;
+        std::fs::write(data.join("group-snapshots/7.gsnap"), [0; 40])?;
+        assert_eq!(snapshot_bytes(data), 40);
+        std::fs::remove_dir_all(data)?;
+        Ok(())
     }
 }

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use wf_consensus::group::{Member, Status};
 use wf_storage::log::{LogGauge, LogReading};
-use wf_storage::usage::Disk;
+use wf_storage::usage::{Disk, Space};
 
+use crate::supervision::pressure::{Pressure, Resource};
 use crate::supervision::shard::Request;
 
 pub use super::backup::BackupStanding;
@@ -36,6 +37,13 @@ pub struct Measures {
     pub log: LogReading,
     /// Its files.
     pub disk: Disk,
+    /// The disk they are on; `None` when it cannot be told.
+    pub space: Option<Space>,
+    /// The memory the process may hold, when the node keeps to it.
+    pub memory_limit: Option<u64>,
+    /// What it can be short of, and whether it is and refuses new Flows for
+    /// it (ADR-054).
+    pub short: [(&'static str, bool); 2],
     /// Its place in its group; `None` on its own.
     pub group: Option<Status>,
     /// Its backup of itself; `None` without one.
@@ -126,6 +134,7 @@ impl QueueNode {
         });
         let shards = shards.collect();
         let [busy_new, busy_other] = router.map_or([0; 2], Router::refused);
+        let pressure = router.map(|router| &*router.pressure);
         let member = self.group.as_ref().and_then(|group| group.member.as_ref());
         Measures {
             shards,
@@ -134,6 +143,10 @@ impl QueueNode {
             busy_other,
             log: self.measured.log.read(),
             disk: Disk::of(&self.measured.data),
+            space: Space::of(&self.measured.data),
+            memory_limit: pressure.and_then(Pressure::limit),
+            short: [("memory", Resource::Memory), ("disk", Resource::Disk)]
+                .map(|(name, of)| (name, pressure.is_some_and(|now| now.short(of)))),
             group: member.map(Member::status),
             backup: self.backup.as_ref().map(super::backup::Running::standing),
         }

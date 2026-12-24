@@ -5,7 +5,7 @@ use wf_api_http::server::{ClientRules, Settings};
 
 use crate::composition::BackupConfig;
 
-use super::options;
+use super::{Machine, options};
 
 fn settings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -17,7 +17,7 @@ fn settings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 #[test]
 fn the_listener_takes_the_connection_limit_and_health_port_given() -> Result<(), String> {
     let base = [("FERRICSTORE_DATA_DIR", "/tmp/unused")];
-    let plain = options(&settings(&base), None)?;
+    let plain = options(&settings(&base), Machine::default())?;
     let info = plain.server_info((6388, None));
     assert_eq!((info.connections.max, info.health), (10_000, false));
     let mut given = base.to_vec();
@@ -25,7 +25,7 @@ fn the_listener_takes_the_connection_limit_and_health_port_given() -> Result<(),
         ("FERRICSTORE_MAX_CONNECTIONS", "7"),
         ("FERRICSTORE_HEALTH_PORT", "6389"),
     ]);
-    let info = options(&settings(&given), None)?.server_info((6388, None));
+    let info = options(&settings(&given), Machine::default())?.server_info((6388, None));
     assert_eq!((info.connections.max, info.health), (7, true));
     Ok(())
 }
@@ -46,7 +46,7 @@ fn the_http_listener_takes_the_node_s_answer_limit_client_rules_and_health() -> 
         ("FERRICSTORE_CLIENT_CLOCK", "true"),
         ("FERRICSTORE_HEALTH_PORT", "6389"),
     ];
-    let asked = options(&settings(&given), None)?;
+    let asked = options(&settings(&given), Machine::default())?;
     let http = asked.http.as_ref().ok_or("no HTTP settings")?;
     let limits = asked.http_limits(http);
     assert_eq!(
@@ -67,7 +67,7 @@ fn the_http_listener_takes_the_node_s_answer_limit_client_rules_and_health() -> 
         ("FERRICSTORE_DATA_DIR", "/tmp/unused"),
         ("FERRICSTORE_HTTP_ENABLED", "true"),
     ];
-    let plain = options(&settings(&base), None)?;
+    let plain = options(&settings(&base), Machine::default())?;
     let http = plain.http.as_ref().ok_or("no HTTP settings")?;
     assert_eq!(plain.http_limits(http), Settings::default());
     Ok(())
@@ -78,7 +78,7 @@ const HOUR: u64 = 60 * 60;
 fn backed_up(pairs: &[(&str, &str)]) -> Result<super::Options, String> {
     let mut given = vec![("FERRICSTORE_DATA_DIR", "/srv/data")];
     given.extend_from_slice(pairs);
-    options(&settings(&given), None)
+    options(&settings(&given), Machine::default())
 }
 
 #[test]

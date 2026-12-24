@@ -2,10 +2,11 @@
 //!
 //! A running Flow's payload, result or error larger than any read returns
 //! inline goes to the cold writer once it has waited in memory for the
-//! node's delay (`value_disk_after`), into the files kept versions use
-//! (ADR-016 phase D): a Flow done sooner takes it to disk once, in its own
-//! image, instead of twice. At most [`MAX_SENDING`] bytes a shard are on
-//! their way at once; the rest wait. Once durable, the record names where it is
+//! node's delay (`value_disk_after`), or at once on a node short of memory
+//! (ADR-054), into the files kept versions use (ADR-016 phase D): a Flow
+//! done sooner takes it to disk once, in its own image, instead of twice.
+//! At most [`Pressure::sending`] bytes a shard are on their way at once, so
+//! that a burst waits in the Flows and not in copies for the writer. Once durable, the record names where it is
 //! ([`FlowValue::OnDisk`]) and the Flow's fields hold its file
 //! ([`Placed`]); reads take the bytes from the file. A finished Flow's
 //! values go to disk inside its own image instead, and a schedule keeps
@@ -27,6 +28,8 @@ use wf_application::commands::queue::Partition;
 use wf_domain::workflow::{FlowValue, OnDisk, ValueSlot, WorkflowRecord, WorkflowStatus};
 use wf_storage::cold::{ColdBatch, Location};
 
+use crate::supervision::pressure::{Pressure, Resource};
+
 use super::cold::Answer;
 use super::records::Placed;
 use super::{Entry, Key, Map, ShardState, flow_key};
@@ -37,10 +40,6 @@ mod tests;
 /// The cold writer's group for values on disk: the one kept versions use,
 /// whose files roll by size only.
 const VALUES: u64 = u64::MAX;
-
-/// Bytes of values a shard has on their way to disk at most, so a burst
-/// of them waits in the Flows instead of in copies for the writer.
-const MAX_SENDING: usize = 64 * 1024 * 1024;
 
 /// A value handed to the writer, with where it is once durable (`None`
 /// when it was not written).
@@ -56,6 +55,8 @@ pub(super) struct Moving {
 /// A shard's values waiting to go to disk and those on their way.
 pub(super) struct Placing {
     delay: Duration,
+    /// Whether the node is short of memory.
+    pressure: Arc<Pressure>,
     /// Flows with a big value in memory, each once, by when it was noted.
     waiting: VecDeque<(Instant, Key)>,
     noted: HashSet<Key, foldhash::fast::RandomState>,
@@ -68,6 +69,7 @@ impl Placing {
     pub(super) fn new(delay: Duration) -> Self {
         Self {
             delay,
+            pressure: Arc::default(),
             waiting: VecDeque::new(),
             noted: HashSet::default(),
             sent: Map::default(),
@@ -77,6 +79,10 @@ impl Placing {
 
     pub(super) const fn delay(&self) -> Duration {
         self.delay
+    }
+
+    pub(super) fn pressure(&self) -> Arc<Pressure> {
+        Arc::clone(&self.pressure)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -92,13 +98,17 @@ impl Placing {
     /// The latest a Flow was noted whose wait is over by now; `None` when
     /// none can be.
     pub(super) fn waited(&self) -> Option<Instant> {
-        Instant::now().checked_sub(self.delay)
+        let now = Instant::now();
+        if self.pressure.short(Resource::Memory) {
+            return Some(now);
+        }
+        now.checked_sub(self.delay)
     }
 
     /// The next Flow noted by `noted_by`, while there is room on the way.
     fn next_due(&mut self, noted_by: Instant) -> Option<Key> {
         let (noted, _) = self.waiting.front()?;
-        if self.sending >= MAX_SENDING || *noted > noted_by {
+        if self.sending >= self.pressure.sending() || *noted > noted_by {
             return None;
         }
         let (_, key) = self.waiting.pop_front()?;
@@ -196,6 +206,11 @@ pub(super) fn carry(entry: &mut Entry, mut from: Holds, defaults: impl FnOnce() 
 }
 
 impl ShardState {
+    /// What tells this shard that the node is short of memory.
+    pub(crate) fn share_pressure(&mut self, pressure: Arc<Pressure>) {
+        self.cold.placing.pressure = pressure;
+    }
+
     /// Before a Flow is stored: drops the holds of values it no longer has
     /// on disk, and notes it when a big value may go there.
     pub(super) fn note_values(&mut self, key: &Key, entry: &mut Entry) {

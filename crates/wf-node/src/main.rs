@@ -33,7 +33,7 @@ use wf_application::commands::flow::NodeService;
 use wf_application::commands::gateway::Members;
 use wf_node::composition::{QueueNode, Replica};
 use wf_node::metrics::Sources;
-use wf_node::settings::{self, Asked, Options};
+use wf_node::settings::{self, Asked, Machine, Options};
 use wf_node::supervision::health;
 use wf_node::supervision::lifeline::{self, Stop};
 use wf_node::verbs;
@@ -300,8 +300,7 @@ fn start(arguments: &[String]) -> Result<(), String> {
     let settings = settings(flags)?;
     settings::report_ignored(&settings);
     wf_node::supervision::log::start(settings::log_level(&settings)?)?;
-    let cpus = std::thread::available_parallelism().ok().map(usize::from);
-    run(settings::options(&settings, cpus)?)
+    run(settings::options(&settings, Machine::here())?)
 }
 
 fn main() -> ExitCode {

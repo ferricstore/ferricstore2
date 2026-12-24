@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use super::{ColdStore, Location};
 
+/// An image this large is written from the caller's bytes, not from a copy.
+const DIRECT_BYTES: usize = 64 * 1024;
+
 #[cfg(test)]
 pub(super) mod fault;
 
@@ -51,12 +54,14 @@ impl ColdWriter {
         self.buffer.reserve(additional);
     }
 
-    /// Appends one image to the writer's buffer; readable after the next
-    /// [`Self::flush`], durable after the next [`Self::sync`].
+    /// Appends one image to the writer's buffer, or from [`DIRECT_BYTES`] on
+    /// to the file itself, so that a round of big ones is not in memory
+    /// twice; readable after the next [`Self::flush`], durable after the
+    /// next [`Self::sync`].
     ///
     /// # Errors
-    /// The image is larger than a record can hold, or an earlier write or
-    /// sync failed.
+    /// The image is larger than a record can hold, a write failed, or an
+    /// earlier write or sync did.
     pub fn append(&mut self, image: &[u8]) -> io::Result<Location> {
         self.usable()?;
         let length = u32::try_from(image.len())
@@ -69,8 +74,23 @@ impl ColdWriter {
         self.buffer.extend_from_slice(&length.to_be_bytes());
         self.buffer
             .extend_from_slice(&crc32fast::hash(image).to_be_bytes());
-        self.buffer.extend_from_slice(image);
+        if image.len() >= DIRECT_BYTES {
+            self.flush()?;
+            self.write_through(image)?;
+        } else {
+            self.buffer.extend_from_slice(image);
+        }
         Ok(location)
+    }
+
+    /// Writes `bytes` to the file past the buffer, which is empty.
+    fn write_through(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let added = u64::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cold batch too large"))?;
+        self.write_out(bytes)?;
+        self.length = self.length.saturating_add(added);
+        self.dirty = true;
+        Ok(())
     }
 
     /// Appends a contiguous slice of pre-framed `[u32 len][u32 crc32][image]`
@@ -81,14 +101,9 @@ impl ColdWriter {
         if bytes.is_empty() {
             return Ok(());
         }
-        if bytes.len() >= 128 * 1024 || (self.buffer.is_empty() && bytes.len() >= 64 * 1024) {
+        if bytes.len() >= 128 * 1024 || (self.buffer.is_empty() && bytes.len() >= DIRECT_BYTES) {
             self.flush()?;
-            let added = u64::try_from(bytes.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "cold batch too large"))?;
-            self.write_out(bytes)?;
-            self.length = self.length.saturating_add(added);
-            self.dirty = true;
-            return Ok(());
+            return self.write_through(bytes);
         }
         self.buffer.extend_from_slice(bytes);
         Ok(())

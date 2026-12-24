@@ -46,6 +46,8 @@ use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogError, SegmentStorage}
 use wf_storage::snapshot::files::SnapshotFiles;
 use wf_storage::snapshot::files::stubs::StubFiles;
 
+use crate::supervision::pressure::Watch;
+pub use crate::supervision::pressure::{Guard, KeepFree};
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
@@ -88,6 +90,8 @@ pub struct QueueNode {
     group: Option<replica::Group>,
     /// What its metrics are read from (ADR-051).
     measured: measures::Measured,
+    /// Looks at its memory and disk (ADR-054).
+    _watch: Watch,
 }
 
 /// Starts the schedule thread; dropping the returned sender stops it.
@@ -281,6 +285,7 @@ impl QueueNode {
             scheduling: Some(scheduling),
             group: None,
             measured: measures::Measured::new(directory, log.gauge()),
+            _watch: started.watch,
         })
     }
 

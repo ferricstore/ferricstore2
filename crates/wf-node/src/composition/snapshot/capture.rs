@@ -12,9 +12,6 @@ use crate::supervision::shard::{Capture, Request, image};
 use super::super::router::Router;
 use super::NodeError;
 
-/// The bytes of images kept in memory until the file is written.
-pub(super) const ROOM: usize = usize::MAX;
-
 /// Blocks that wait to be gathered before the shards wait for them.
 const AHEAD: usize = 8;
 
