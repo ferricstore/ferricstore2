@@ -36,6 +36,39 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0
 To run one inside an application, as a child process of it, see
 [An embedded node](../docs/embedded.md).
 
+## Memory and disk
+
+A node keeps to the memory and the disk it has. Near the end of either it
+answers `busy` to requests that start Flows, which every SDK retries, and goes
+on with all that finish them. So a queue that grows faster than its workers
+slows the producers down; before, it stopped the node.
+
+- **Memory:** new Flows stop at 88% of the container's limit, or of the
+  machine's memory where there is none, a little sooner on a small one, and
+  start again 4% lower. `FERRICSTORE_MAX_MEMORY` sets the limit in bytes.
+- **Disk:** the node keeps free what finishing the Flows it has takes: about as
+  much as the data of those that wait or run, and 512 MiB. So a disk holds about
+  half its size in waiting work. `FERRICSTORE_MIN_FREE_DISK` sets the bytes to
+  keep free instead.
+
+`0` switches either off. The log says when new Flows are first refused and why,
+and when they are taken again; `ferricstore_short_of` on the
+[metrics page](#metrics) is 1 meanwhile.
+
+What a node needs:
+
+- **Memory** for the Flows that wait or run: their payloads and values up to
+  64 KiB, and about 650 bytes for each. Values above 64 KiB are on disk. A
+  finished Flow keeps some 280 bytes of memory until its retention ends.
+- **Disk** for twice the data of the Flows that wait or run, for that of the
+  finished ones until their retention ends, and 1 GiB.
+- **The same of both for every member of a group.** The one that leads refuses
+  for the group and looks at its own machine alone.
+- **A limit on the container**, or the node takes all of the machine's memory for
+  its own.
+
+On macOS the node cannot tell what memory it holds, so only the disk is watched.
+
 ## Backup and restore
 
 A node backs itself up while it runs, on its own or as a member of a group
@@ -239,6 +272,9 @@ groups:
       - alert: FerricStoreBusy
         expr: rate(ferricstore_busy_refusals_total[5m]) > 0
         for: 5m
+      - alert: FerricStoreFull
+        expr: max by (instance, resource) (ferricstore_short_of) == 1
+        for: 1m
       - alert: FerricStoreConnectionsFull
         expr: ferricstore_connections / ferricstore_connections_limit > 0.9
         for: 5m
@@ -248,6 +284,11 @@ groups:
           or time() - ferricstore_backup_timestamp_seconds > 300
         for: 5m
 ```
+
+A node that is `Full` refuses new Flows until some finish
+([Memory and disk](#memory-and-disk)); `process_resident_memory_bytes /
+ferricstore_memory_limit_bytes` and `ferricstore_disk_free_bytes` say how near
+it is before that.
 
 The page says what each number is in its `HELP` line, and
 [ADR-051](../docs/adr/051-metrics-in-prometheus-text.md) lists them. Sixty
@@ -354,7 +395,7 @@ A node reads Elixir's names for the settings it shares:
 (`FERRICSTORE_ADVERTISE_HOST`); both names with different values refuse to
 start. At start it names on standard error the `FERRICSTORE_*` settings it
 does not read, such as Elixir's storage and Raft tuning, which this node's
-own design replaces.
+own design replaces. `FERRICSTORE_MAX_MEMORY` means the same to both.
 
 Behind a NAT or a Kubernetes node port, `FERRICSTORE_NATIVE_ADVERTISE_PORT`
 is the client port the node tells clients (in the handshake and `SHARDS`)

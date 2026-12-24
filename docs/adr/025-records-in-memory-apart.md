@@ -2,7 +2,9 @@
 
 Status: accepted (2026-11-29). Solo decision after the user chose the
 snapshot table scan as the next step ("yea lets go"); no independent
-review is claimed.
+review is claimed. Amended by ADR-054 (24 Dec 2026): the tables grow a part at
+a time: slots in blocks of 4,096, and the stubs' map as 16 maps that double one
+after another.
 
 ## Context
 

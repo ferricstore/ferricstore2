@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-30). Solo decision after the user chose the
 larger indexes as the next step; no independent review is claimed.
+Amended by ADR-054 (24 Dec 2026): a full chunk an ordered run goes
+past the end of stays full, and the new entry starts the next.
 
 ## Context
 

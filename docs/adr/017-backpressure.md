@@ -3,6 +3,9 @@
 Status: accepted (2026-11-21). Solo decision, step 4 of the 21 Nov
 architecture plan the user approved ("Do all of it as you recommended");
 no independent review is claimed.
+Amended by ADR-054 (24 Dec 2026): a node short of memory or disk
+answers `busy` to new Flows whatever waits, and what may wait is sized by the
+machine's memory.
 
 ## Context
 

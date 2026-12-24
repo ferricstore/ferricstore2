@@ -6,7 +6,8 @@ independent review is claimed. Amended by ADR-046 (20 Dec 2026): a shard
 writes every finished Flow again while it leads and at its first export
 once it follows, as its member may have adopted a follower's snapshot,
 which names none of its parts; a capture that fails all the same stops the
-member's node.
+member's node. Amended by ADR-054 (24 Dec 2026): an install moves finished
+Flows and big values to disk as they arrive.
 
 ## Context
 

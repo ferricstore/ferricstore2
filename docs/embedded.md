@@ -79,8 +79,13 @@ way nothing that was answered is lost: a write is on disk before its answer.
   `curl` works on the same node.
 - `--shards` is how many threads serve Flows: one a CPU unless given, at most 16.
 - `--max-node-inbound-bytes` is how much of all requests together the node holds
-  in memory at once: 256 MiB unless given. The TypeScript and Elixir launchers
-  set 64 MiB.
+  in memory at once: 256 MiB unless given, or a sixteenth of the memory the node
+  may use where that is less. The TypeScript and Elixir launchers set 64 MiB.
+- `--max-memory` is how much memory the node may use, in bytes: all of the
+  machine's or the container's unless given, so give it a part when it shares
+  that with the application. Near it the node refuses new Flows as `busy`
+  ([Memory and disk](../deploy/README.md#memory-and-disk)). On macOS the node
+  cannot tell what it holds, and refuses none for it.
 - `--client-clock true` lets a caller give the time (`now_ms`). It is for tests
   that need a fixed clock; leave it off otherwise.
 - `--backup-dir` backs the node up while it runs ([Backup and

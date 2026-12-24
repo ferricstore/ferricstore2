@@ -9,6 +9,8 @@ Amended by ADR-044 (20 Dec 2026): groups run OpenRaft 0.10.2, of the same
 line, whose replication sends no entries read for a plan it dropped.
 Amended by ADR-046 (20 Dec 2026): a node whose Raft core stopped by itself
 stops too, with status 1.
+Amended by ADR-054 (24 Dec 2026): a shard gives up its Flows before
+it installs a snapshot's, and the entry log's window is sized by the machine.
 
 ## Context
 

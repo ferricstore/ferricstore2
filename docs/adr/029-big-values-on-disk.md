@@ -7,7 +7,9 @@ relevant also for not embedded") and asked to build it without hurting
 the server ("make sure you don't hit the server side"). Proposed on
 3 Dec as "at the end of their round"; built that way first, measured
 worse for Flows done within a second, and changed to the delay below. No
-independent review is claimed.
+independent review is claimed. Amended by ADR-054 (24 Dec 2026): a big value does
+not wait in memory while the node is short of it, and what is on its way to disk
+at once is sized by the machine.
 
 ## Context
 
