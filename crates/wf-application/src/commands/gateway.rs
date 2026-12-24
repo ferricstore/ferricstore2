@@ -168,6 +168,21 @@ fn acl(caller: &Caller<'_>, args: &[Term], done: Done) {
     caller.service.acl(caller.session.user(), texts, done);
 }
 
+/// What to send for the Elixir server's telemetry queries, which the SDKs'
+/// deprecated `flowQuery` and `flowHistory` still ask for.
+fn instead(name: &[u8], args: &[Term]) -> &'static str {
+    let asked = |expected: &[u8]| matches!(args.first(), Some(Term::Bin(sub)) if sub.eq_ignore_ascii_case(expected));
+    if name != b"FERRICSTORE.TELEMETRY" {
+        ""
+    } else if asked(b"FLOW_QUERY") {
+        "; use FLOW.QUERY"
+    } else if asked(b"FLOW_HISTORY") {
+        "; use FLOW.HISTORY"
+    } else {
+        ""
+    }
+}
+
 /// `PING` as text: its one argument, or `PONG`.
 fn ping(args: &[Term]) -> Result<Term, ServiceError> {
     match args {
@@ -226,8 +241,9 @@ pub fn text(caller: &Caller<'_>, name: &[u8], args: &[Term], done: Done) {
     }
     if !upper.starts_with(b"FLOW.") {
         return done(Err(rejected(format!(
-            "ERR command {} is not supported by this server",
-            String::from_utf8_lossy(name)
+            "ERR command {} is not supported by this server{}",
+            String::from_utf8_lossy(name),
+            instead(&upper, args)
         ))));
     }
     match text::parse_with_clock(name, args, caller.client_clock) {

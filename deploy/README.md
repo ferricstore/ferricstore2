@@ -33,6 +33,9 @@ To rebuild an existing tag, run the workflow by hand with that tag.
 ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0
 ```
 
+To run one inside an application, as a child process of it, see
+[An embedded node](../docs/embedded.md).
+
 ## Backup and restore
 
 A node backs itself up while it runs, on its own or as a member of a group

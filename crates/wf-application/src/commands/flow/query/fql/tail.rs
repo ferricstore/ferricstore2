@@ -4,7 +4,7 @@
 
 use super::super::field::{Field, keyword};
 use super::{
-    Direction, Failure, Kind, Mode, Parsed, Predicate, Reason, Shape, Source, Stream, Value,
+    Cause, Direction, Failure, Kind, Mode, Parsed, Predicate, Reason, Shape, Source, Stream, Value,
     ValueType, clause::parse_i64, project,
 };
 
@@ -35,7 +35,7 @@ pub(super) fn parse(
             projection: None,
         });
     }
-    Err(stream.shape(1))
+    Err(stream.shape(1, Cause::UnsupportedReturnForSource))
 }
 
 /// `canonical_point/4`: `run_id`, or `partition_key` and `run_id`.
@@ -45,26 +45,26 @@ fn point(
     projection: Option<Vec<super::Selector>>,
     error_byte: usize,
 ) -> Result<Parsed, Failure> {
-    let shape = || Failure::at(Reason::UnsupportedQueryShape, error_byte);
+    let shape = |cause: Cause| Failure::at(Reason::UnsupportedQueryShape, error_byte, cause);
     let mut partition = None;
     let mut run_id = None;
     let single = predicates.len() == 1;
     if predicates.len() > 2 {
-        return Err(shape());
+        return Err(shape(Cause::PointReadTooManyPredicates));
     }
     for predicate in predicates {
         match predicate {
-            Predicate::Eq(Field::PartitionKey, value) if !single => partition = Some(value),
+            Predicate::Eq(Field::PartitionKey, value) => partition = Some(value),
             Predicate::Eq(Field::RunId, value) => run_id = Some(value),
-            _ => return Err(shape()),
+            _ => return Err(shape(Cause::PointReadInvalidPredicate)),
         }
     }
-    let run_id = run_id.ok_or_else(shape)?;
+    let run_id = run_id.ok_or_else(|| shape(Cause::PointReadMissingRunId))?;
     let mut predicates = Vec::with_capacity(2);
     match (single, partition) {
         (true, _) => {}
         (false, Some(partition)) => predicates.push(Predicate::Eq(Field::PartitionKey, partition)),
-        (false, None) => return Err(shape()),
+        (false, None) => return Err(shape(Cause::PointReadMissingPartitionKey)),
     }
     predicates.push(Predicate::Eq(Field::RunId, run_id));
     Ok(Parsed {
@@ -81,27 +81,29 @@ fn point(
 
 fn order(stream: &Stream<'_, '_>) -> Result<(Vec<(Field, Direction)>, usize), Failure> {
     if !stream.is(0, b"ORDER") {
-        return Err(stream.shape(0));
+        return Err(stream.shape(0, Cause::ExpectedOrderBy));
     }
     if !stream.is(1, b"BY") {
-        return Err(stream.shape(1));
+        return Err(stream.shape(1, Cause::ExpectedOrderBy));
     }
     let mut offset = 2_usize;
     let mut order_by = Vec::with_capacity(2);
     loop {
         if order_by.len() >= 2 {
-            return Err(stream.shape(offset));
+            return Err(stream.shape(offset, Cause::TooManyOrderFields));
         }
-        let word = stream.word(offset).ok_or_else(|| stream.shape(offset))?;
-        let field =
-            Field::parse(word).ok_or_else(|| stream.fail(Reason::UnsupportedField, offset))?;
+        let word = stream
+            .word(offset)
+            .ok_or_else(|| stream.shape(offset, Cause::MissingField))?;
+        let field = Field::parse(word)
+            .ok_or_else(|| stream.fail(Reason::UnsupportedField, offset, Cause::UnknownField))?;
         let direction_at = offset.saturating_add(1);
         let direction = if stream.is(direction_at, b"ASC") {
             Direction::Asc
         } else if stream.is(direction_at, b"DESC") {
             Direction::Desc
         } else {
-            return Err(stream.shape(direction_at));
+            return Err(stream.shape(direction_at, Cause::MissingOrderDirection));
         };
         order_by.push((field, direction));
         offset = offset.saturating_add(2);
@@ -122,24 +124,24 @@ fn collection(
 ) -> Result<Parsed, Failure> {
     let (order_by, mut offset) = order(stream)?;
     if !stream.is(offset, b"LIMIT") {
-        return Err(stream.shape(offset));
+        return Err(stream.shape(offset, Cause::MissingLimit));
     }
     let limit_at = offset.saturating_add(1);
     let limit = match stream.kind(limit_at) {
         Some(Kind::Integer(raw)) => parse_i64(raw)
             .filter(|limit| (1..=100).contains(limit))
             .and_then(|limit| usize::try_from(limit).ok())
-            .ok_or_else(|| stream.shape(limit_at))?,
-        _ => return Err(stream.shape(limit_at)),
+            .ok_or_else(|| stream.shape(limit_at, Cause::LimitOutOfRange))?,
+        _ => return Err(stream.shape(limit_at, Cause::NonIntegerLimit)),
     };
     offset = offset.saturating_add(2);
     let cursor = if stream.is(offset, b"CURSOR") {
         if mode != Mode::Execute {
-            return Err(stream.fail(Reason::QueryCursorInvalid, offset));
+            return Err(stream.fail(Reason::QueryCursorInvalid, offset, Cause::CursorInExplain));
         }
         let name_at = offset.saturating_add(1);
         let Some(Kind::Parameter(name)) = stream.kind(name_at) else {
-            return Err(stream.shape(name_at));
+            return Err(stream.shape(name_at, Cause::CursorMustBeParameter));
         };
         offset = offset.saturating_add(2);
         Some(Value::Parameter(
@@ -150,10 +152,10 @@ fn collection(
         None
     };
     if !stream.is(offset, b"RETURN") {
-        return Err(stream.shape(offset));
+        return Err(stream.shape(offset, Cause::MissingReturnRecords));
     }
     if !stream.is(offset.saturating_add(1), b"RECORDS") {
-        return Err(stream.shape(offset.saturating_add(1)));
+        return Err(stream.shape(offset.saturating_add(1), Cause::MissingReturnRecords));
     }
     let projection = project::parse(source, stream, offset.saturating_add(2))?;
     let parsed = Parsed {
@@ -175,9 +177,9 @@ fn collection(
 /// `canonical_history/7`: `run_id` and at most one `partition_key`, ordered
 /// by `event_id` alone.
 fn history(mut parsed: Parsed, error_byte: usize) -> Result<Parsed, Failure> {
-    let shape = || Failure::at(Reason::UnsupportedQueryShape, error_byte);
+    let shape = |cause: Cause| Failure::at(Reason::UnsupportedQueryShape, error_byte, cause);
     if !matches!(parsed.order_by.as_slice(), [(Field::EventId, _)]) {
-        return Err(shape());
+        return Err(shape(Cause::HistoryInvalidOrder));
     }
     let mut partitions = 0_usize;
     let mut runs = 0_usize;
@@ -185,11 +187,11 @@ fn history(mut parsed: Parsed, error_byte: usize) -> Result<Parsed, Failure> {
         match predicate {
             Predicate::Eq(Field::PartitionKey, _) => partitions = partitions.saturating_add(1),
             Predicate::Eq(Field::RunId, _) => runs = runs.saturating_add(1),
-            _ => return Err(shape()),
+            _ => return Err(shape(Cause::HistoryInvalidPredicate)),
         }
     }
     if runs != 1 || partitions > 1 {
-        return Err(shape());
+        return Err(shape(Cause::HistoryRunScope));
     }
     parsed.shape = Shape::History;
     Ok(parsed)

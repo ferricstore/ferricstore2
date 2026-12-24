@@ -2,7 +2,7 @@
 //! quoted texts (`''` for a quote), `@name` parameters, integers and
 //! punctuation, each remembering its byte offset for diagnostics.
 
-use super::{Failure, MAX_TOKENS, Reason};
+use super::{Cause, Failure, MAX_TOKENS, Reason};
 
 /// One token's kind.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,8 +52,8 @@ const fn punctuation(byte: u8) -> Option<Kind<'static>> {
     }
 }
 
-fn syntax(start: usize) -> Failure {
-    Failure::at(Reason::InvalidSyntax, start.saturating_add(1))
+fn syntax(start: usize, cause: Cause) -> Failure {
+    Failure::at(Reason::InvalidSyntax, start.saturating_add(1), cause)
 }
 
 /// The end of the identifier starting at `offset`.
@@ -115,36 +115,36 @@ pub(super) fn tokenize(query: &[u8]) -> Result<Vec<Token<'_>>, Failure> {
             return Err(Failure::at(
                 Reason::UnsupportedQueryShape,
                 offset.saturating_add(1),
+                Cause::TooManyTokens,
             ));
         }
         let start = offset;
         let (kind, next) = if let Some(kind) = punctuation(byte) {
             (kind, offset.saturating_add(1))
         } else if byte == b'\'' {
-            let (value, next) =
-                text(query, offset.saturating_add(1)).ok_or_else(|| syntax(start))?;
+            let (value, next) = text(query, offset.saturating_add(1))
+                .ok_or_else(|| syntax(start, Cause::UnterminatedString))?;
             (Kind::Text(value), next)
         } else if byte == b'@' {
             let name_start = offset.saturating_add(1);
             let end = identifier_end(query, name_start);
             let name = query.get(name_start..end).unwrap_or_default();
             if name.is_empty() {
-                return Err(syntax(start));
+                return Err(syntax(start, Cause::EmptyParameterName));
             }
             (Kind::Parameter(name), end)
-        } else if byte.is_ascii_digit() || (byte == b'-' && offset.saturating_add(1) < query.len())
-        {
+        } else if byte.is_ascii_digit() || byte == b'-' {
             let end = integer_end(query, offset);
             let raw = query.get(offset..end).unwrap_or_default();
             if raw.is_empty() || raw == b"-" {
-                return Err(syntax(start));
+                return Err(syntax(start, Cause::BareMinus));
             }
             (Kind::Integer(raw), end)
         } else if word_start(byte) {
             let end = identifier_end(query, offset);
             (Kind::Word(query.get(offset..end).unwrap_or_default()), end)
         } else {
-            return Err(syntax(start));
+            return Err(syntax(start, Cause::UnexpectedChar));
         };
         tokens.push(Token { kind, start });
         offset = next;

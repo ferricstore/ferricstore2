@@ -1,6 +1,15 @@
 # ferricstore2
 
-Rust implementation of the reviewed workflow-only FerricStore design. The workspace, test support and quality checks are implemented, with a partial pure M1 domain core, source-derived tests, a synchronous durable log, transactional state, atomic applied membership/control, bounded committed startup replay, complete indexed state snapshots and repeatable protected snapshot advancement. Explicitly upgraded state owners support trusted received-snapshot recovery beyond the local log tail. Accepted Raft callbacks, the consensus runtime and HTTP/TCP listeners remain incomplete. Preserved Elixir tests are mandatory acceptance inputs.
+A workflow-only FerricStore server in Rust: durable Flows with leases, fencing, retries, schedules, governance, [queries and history](docs/flow-query.md), on one node or a replicated group. The FerricStore SDKs for TypeScript, Python, Go, Java and Elixir talk to it over the native TCP protocol or HTTP.
+
+**It is incomplete, and its releases are pre-releases.** What of the Elixir server's workflow tests is ported, and what is not, is counted in [the parity ledger](docs/workflow-test-parity.md).
+
+| To | Read |
+|---|---|
+| run it | [Running ferricstore2](deploy/README.md) |
+| run it inside your application | [An embedded node](docs/embedded.md) |
+| find Flows, and see why a query is refused | [Querying Flows: FQL1](docs/flow-query.md) |
+| use it with `curl` | [the HTTP API](docs/transports/http.md) |
 
 The design preserves explicit durable workflow transitions, leases, fencing, retries and workflow queries. It does not port the general Redis-compatible database or replay arbitrary user code.
 
@@ -35,7 +44,7 @@ Read [the handoff and next steps](docs/CONTINUE.md) to continue implementation f
 
 ## Status
 
-M0 infrastructure, partial M1 domain implementation and scoped M2 persistence, with reviewed architecture and transport contracts. The development guide records executable checks, source-size limits and remaining gaps. Further runtime library choices remain evaluation candidates; component tests and reference registration do not establish complete workflow parity, milestone completion, performance or production readiness.
+Released as pre-releases ([releases](https://github.com/ferricstore/ferricstore2/releases)). The node runs alone and as a replicated group, with backup, metrics, TLS, users and the HTTP API. The development guide records the checks, source-size limits and remaining gaps. Component tests and reference registration do not establish complete workflow parity, performance or production readiness.
 
 Source checkout: ferricstore/ferricstore at `66586c596e271408d9184af32eb31cd7218c126e`, plus explicitly identified working-tree observations. Local original Elixir checkouts are preserved.
 

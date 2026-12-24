@@ -100,7 +100,7 @@ A command is one of two shapes:
   `["FLOW.CLAIM_DUE","order","WORKER","w1","LEASE_MS","30000","LIMIT","1"]`.
   It runs as `COMMAND_EXEC` runs it on the native port, so every command
   the native port takes as text works here: the Flow commands, FQL
-  (`FLOW.QUERY`), `ACL`, `PING`, `FERRICSTORE.CAPABILITIES` and the member
+  ([`FLOW.QUERY`](../flow-query.md)), `ACL`, `PING`, `FERRICSTORE.CAPABILITIES` and the member
   role commands. A Flow command's argument may be a JSON number or boolean:
   it reads as its text, so `30000` and `"30000"` say the same.
 - **A descriptor**: a map of exactly `command`, `opcode` and `payload`,
@@ -158,7 +158,8 @@ them (a `message` is cut at 1,024 bytes).
 | `reroute` | This member does not lead its group; send the request to the leader ([clusters](#clusters)). |
 | `deadline_exceeded` | The request's time passed before the command started; it did not run. |
 | `binary_reply` | The plain envelope cannot carry the value, which is not UTF-8; the command ran. Ask in `ferricstore-json-v1` or MessagePack. |
-| a query's or a governance code | As on the native port. |
+| a query's code | The query is refused; `detail`, `hint` and `position` say why and where ([every code](../flow-query.md#errors)). |
+| a governance code | As on the native port. |
 
 ### A request refused whole
 

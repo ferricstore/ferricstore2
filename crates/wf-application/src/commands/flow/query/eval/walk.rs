@@ -3,7 +3,7 @@
 
 use super::super::super::term::Term;
 use super::super::cursor::{self, Key};
-use super::super::error::{Failure, Reason};
+use super::super::error::Failure;
 use super::super::fql::Mode;
 use super::super::{Query, answer, run, walk};
 use super::encode::{EncodedQuery, WireFormat, encode_page};
@@ -209,15 +209,15 @@ pub fn open_event_cursor(
     let Some(token) = &query.cursor else {
         return Ok(None);
     };
-    let bytes = cursor::open(key, query.digest(), now_ms, token).map_err(Failure::new)?;
+    let bytes = cursor::open(key, query.digest(), now_ms, token)?;
     let (at_bytes, rest) = bytes
         .split_first_chunk::<8>()
-        .ok_or_else(|| Failure::new(Reason::QueryCursorInvalid))?;
+        .ok_or_else(Failure::cursor_malformed)?;
     let (ver_bytes, tail) = rest
         .split_first_chunk::<8>()
-        .ok_or_else(|| Failure::new(Reason::QueryCursorInvalid))?;
+        .ok_or_else(Failure::cursor_malformed)?;
     if !tail.is_empty() {
-        return Err(Failure::new(Reason::QueryCursorInvalid));
+        return Err(Failure::cursor_malformed());
     }
     Ok(Some((
         u64::from_be_bytes(*at_bytes),

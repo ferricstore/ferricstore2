@@ -164,6 +164,13 @@ fn failed(failure: Failure) -> FlowError {
     FlowError::Query(Box::new(failure))
 }
 
+const fn unsupported_version() -> Failure {
+    Failure::with_cause(
+        Reason::UnsupportedQueryVersion,
+        error::Cause::UnsupportedVersion,
+    )
+}
+
 /// Reads a `FLOW.QUERY` request.
 ///
 /// # Errors
@@ -199,10 +206,10 @@ pub fn parse(args: &Term) -> Result<Query, FlowError> {
         Some(_) => return Err(bad_request("ERR native field params must be a map")),
     };
     if version.as_slice() != VERSION {
-        return Err(failed(Failure::new(Reason::UnsupportedQueryVersion)));
+        return Err(failed(unsupported_version()));
     }
     let parsed = fql::parse(text).map_err(|failure| failed(failure.diagnose(text)))?;
-    let parsed = bind::bind(parsed, params).map_err(|reason| failed(Failure::new(reason)))?;
+    let parsed = bind::bind(parsed, params).map_err(failed)?;
     Ok(finish(parsed, text))
 }
 
@@ -221,11 +228,10 @@ pub fn parse_borrowed(
         ));
     }
     if version != VERSION {
-        return Err(failed(Failure::new(Reason::UnsupportedQueryVersion)));
+        return Err(failed(unsupported_version()));
     }
     let parsed = fql::parse(text).map_err(|failure| failed(failure.diagnose(text)))?;
-    let parsed =
-        bind::bind_borrowed(parsed, params).map_err(|reason| failed(Failure::new(reason)))?;
+    let parsed = bind::bind_borrowed(parsed, params).map_err(failed)?;
     Ok(finish(parsed, text))
 }
 
@@ -266,19 +272,10 @@ pub fn parse_text(args: &[Term]) -> Result<Query, FlowError> {
         pairs.push((name.clone(), value.clone()));
     }
     if version.as_slice() != VERSION {
-        return Err(failed(Failure::new(Reason::UnsupportedQueryVersion)));
+        return Err(failed(unsupported_version()));
     }
     let parsed = fql::parse(text).map_err(|failure| failed(failure.diagnose(text)))?;
     let declared = bind::declared(&parsed);
-    let missing: Vec<String> = declared
-        .iter()
-        .filter(|(name, _)| {
-            !pairs
-                .iter()
-                .any(|(given, _)| given.as_slice() == name.as_bytes())
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
     let params: Vec<(Vec<u8>, Term)> = pairs
         .into_iter()
         .map(|(name, value)| {
@@ -298,13 +295,7 @@ pub fn parse_text(args: &[Term]) -> Result<Query, FlowError> {
             (name, term)
         })
         .collect();
-    let parsed = bind::bind(parsed, &params).map_err(|reason| {
-        let mut failure = Failure::new(reason);
-        if reason == Reason::MissingParameter {
-            failure.missing = missing;
-        }
-        failed(failure)
-    })?;
+    let parsed = bind::bind(parsed, &params).map_err(failed)?;
     Ok(finish(parsed, text))
 }
 

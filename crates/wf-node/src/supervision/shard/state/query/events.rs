@@ -3,7 +3,7 @@
 use wf_application::commands::flow::history::{self, HistoryEvent};
 use wf_application::commands::flow::query::eval::{finish_events_page, open_event_cursor};
 use wf_application::commands::flow::query::fql::Direction;
-use wf_application::commands::flow::query::{Failure, Query, Reason, run};
+use wf_application::commands::flow::query::{Failure, Query, run};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::{Partition, ServiceError};
 
@@ -27,7 +27,7 @@ fn slice_events(
                     .iter()
                     .position(|event| event.at == target_at && event.version == target_ver)
             })
-            .ok_or_else(|| Failure::new(Reason::QueryCursorInvalid))?;
+            .ok_or_else(Failure::event_cursor_not_found)?;
         if descending {
             events.get(..pos).unwrap_or(&[])
         } else {
@@ -63,9 +63,9 @@ impl ShardState {
             .map_err(|failure| ServiceError::Query(Box::new(failure)))?;
         let Some((key, entry)) = loaded else {
             if after.is_some() {
-                return Err(ServiceError::Query(Box::new(Failure::new(
-                    Reason::QueryCursorInvalid,
-                ))));
+                return Err(ServiceError::Query(Box::new(
+                    Failure::event_cursor_not_found(),
+                )));
             }
             return Ok(finish_events_page(
                 query,

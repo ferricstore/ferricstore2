@@ -36,6 +36,24 @@ fn a_command_that_is_not_a_flow_command_is_not_served() {
 }
 
 #[test]
+fn a_telemetry_query_is_told_the_command_that_answers_it() {
+    // The SDKs' deprecated `flowQuery` and `flowHistory` send these.
+    let scene = Scene::new();
+    let asked = |args: &[&str]| refusal(scene.text("ferricstore.telemetry", &words(args)));
+    let refused = "ERR command ferricstore.telemetry is not supported by this server";
+    assert_eq!(
+        asked(&["flow_query", "TYPE", "order"]),
+        format!("{refused}; use FLOW.QUERY")
+    );
+    assert_eq!(
+        asked(&["FLOW_HISTORY", "order-1"]),
+        format!("{refused}; use FLOW.HISTORY")
+    );
+    assert_eq!(asked(&["CLUSTER_INFO"]), refused);
+    assert_eq!(asked(&[]), refused);
+}
+
+#[test]
 fn capabilities_name_what_the_node_serves() {
     let scene = Scene::new();
     let answered = scene.text("ferricstore.capabilities", &[]);

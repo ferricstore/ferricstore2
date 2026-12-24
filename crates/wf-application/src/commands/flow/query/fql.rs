@@ -23,7 +23,7 @@ mod tests;
 
 use lex::{Kind, Token};
 
-use super::error::{Failure as QueryFailure, Position, Reason};
+use super::error::{Cause, Failure as QueryFailure, Position, Reason};
 use super::field::{Field, Selector, ValueType, keyword};
 
 /// Longest query text.
@@ -155,26 +155,28 @@ pub struct Parsed {
     pub projection: Option<Vec<Selector>>,
 }
 
-/// A parser failure: the reason and the 1-based byte of the token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A parser failure: the reason, the 1-based byte of the token, and its
+/// specific diagnostic cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub(super) reason: Reason,
     pub(super) byte: usize,
+    pub(super) cause: Cause,
 }
 
 impl Failure {
-    const fn at(reason: Reason, byte: usize) -> Self {
-        Self { reason, byte }
+    const fn at(reason: Reason, byte: usize, cause: Cause) -> Self {
+        Self {
+            reason,
+            byte,
+            cause,
+        }
     }
 
     /// The query failure, with the position of the byte in `query`.
     #[must_use]
     pub fn diagnose(self, query: &[u8]) -> QueryFailure {
-        QueryFailure {
-            reason: self.reason,
-            position: Position::of(query, self.byte),
-            missing: Vec::new(),
-        }
+        QueryFailure::at(self.reason, Position::of(query, self.byte), self.cause)
     }
 }
 
@@ -220,19 +222,19 @@ impl<'t, 'q> Stream<'t, 'q> {
             })
     }
 
-    fn fail(&self, reason: Reason, ahead: usize) -> Failure {
-        Failure::at(reason, self.byte(ahead))
+    fn fail(&self, reason: Reason, ahead: usize, cause: Cause) -> Failure {
+        Failure::at(reason, self.byte(ahead), cause)
     }
 
-    fn shape(&self, ahead: usize) -> Failure {
-        self.fail(Reason::UnsupportedQueryShape, ahead)
+    fn shape(&self, ahead: usize, cause: Cause) -> Failure {
+        self.fail(Reason::UnsupportedQueryShape, ahead, cause)
     }
 
-    fn expect(&self, ahead: usize, expected: &Kind<'_>) -> Result<(), Failure> {
+    fn expect(&self, ahead: usize, expected: &Kind<'_>, cause: Cause) -> Result<(), Failure> {
         if self.kind(ahead) == Some(expected) {
             Ok(())
         } else {
-            Err(self.shape(ahead))
+            Err(self.shape(ahead, cause))
         }
     }
 
@@ -245,8 +247,10 @@ impl<'t, 'q> Stream<'t, 'q> {
         match self.kind(ahead) {
             None => Ok(()),
             Some(Kind::Semicolon) if self.kind(ahead.saturating_add(1)).is_none() => Ok(()),
-            Some(Kind::Semicolon) => Err(self.shape(ahead.saturating_add(1))),
-            Some(_) => Err(self.shape(ahead)),
+            Some(Kind::Semicolon) => {
+                Err(self.shape(ahead.saturating_add(1), Cause::TrailingTokens))
+            }
+            Some(_) => Err(self.shape(ahead, Cause::TrailingTokens)),
         }
     }
 }
@@ -260,6 +264,7 @@ pub fn parse(query: &[u8]) -> Result<Parsed, Failure> {
         return Err(Failure::at(
             Reason::QueryTooLarge,
             MAX_QUERY_BYTES.saturating_add(1),
+            Cause::QueryTooLarge,
         ));
     }
     let tokens = lex::tokenize(query)?;
@@ -280,15 +285,16 @@ pub fn parse(query: &[u8]) -> Result<Parsed, Failure> {
         Mode::Execute
     };
     if !stream.is(0, b"FROM") {
-        return Err(stream.fail(Reason::InvalidSyntax, 0));
+        return Err(stream.fail(Reason::InvalidSyntax, 0, Cause::ExpectedFrom));
     }
     let source_word = stream
         .word(1)
-        .ok_or_else(|| stream.fail(Reason::InvalidSyntax, 1))?;
-    let source = parse_source(source_word).map_err(|reason| stream.fail(reason, 1));
+        .ok_or_else(|| stream.fail(Reason::InvalidSyntax, 1, Cause::ExpectedSource))?;
+    let source = parse_source(source_word)
+        .map_err(|reason| stream.fail(reason, 1, Cause::UnsupportedSource));
     if !stream.is(2, b"WHERE") {
         source?;
-        return Err(stream.shape(2));
+        return Err(stream.shape(2, Cause::MissingWhere));
     }
     let source = source?;
     stream.skip(3);

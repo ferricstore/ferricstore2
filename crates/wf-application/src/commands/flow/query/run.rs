@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::super::term::{Term, map};
 use super::bind::compare;
 use super::cursor::{self, Key};
-use super::error::{Failure, Reason};
+use super::error::Failure;
 use super::field::{Field, Selector};
 use super::fql::{Direction, Literal, Mode, Predicate, Shape, Value};
 use super::{Query, answer};
@@ -280,7 +280,7 @@ pub(super) fn opened(query: &Query, key: &Key, now_ms: u64) -> Result<Option<Vec
     query
         .cursor
         .as_ref()
-        .map(|token| cursor::open(key, query.digest(), now_ms, token).map_err(Failure::new))
+        .map(|token| cursor::open(key, query.digest(), now_ms, token))
         .transpose()
 }
 
@@ -360,11 +360,11 @@ pub fn events(
         bytes
     };
     if let Some(token) = &query.cursor {
-        let after = cursor::open(key, query.digest(), now_ms, token).map_err(Failure::new)?;
+        let after = cursor::open(key, query.digest(), now_ms, token)?;
         let position = events
             .iter()
             .position(|event| encode(event.order) == after)
-            .ok_or(Failure::new(Reason::QueryCursorInvalid))?;
+            .ok_or_else(Failure::event_cursor_not_found)?;
         events.drain(..=position);
     }
     let limit = query.limit.unwrap_or(1);

@@ -20,5 +20,9 @@ mod kept_on_disk;
 mod policy_intent;
 #[path = "public_claim/main.rs"]
 mod public_claim;
+#[path = "query_docs.rs"]
+mod query_docs;
+#[path = "query_refusals.rs"]
+mod query_refusals;
 #[path = "queue_routing.rs"]
 mod queue_routing;

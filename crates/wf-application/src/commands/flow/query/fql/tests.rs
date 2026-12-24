@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 
+use super::super::error::Cause;
 use super::super::field::{Field, Selector, ValueType};
 use super::{
     Direction, Failure, Literal, MAX_QUERY_BYTES, MAX_RETURN_FIELDS, MAX_TOKENS, Mode, Predicate,
@@ -285,6 +286,7 @@ fn enforces_predicate_budget_at_the_first_excess_predicate() {
         Some(Failure {
             reason: Reason::UnsupportedQueryShape,
             byte: find_byte(&over, b"attribute.field12"),
+            cause: Cause::TooManyPredicates,
         })
     );
 }
@@ -309,6 +311,7 @@ fn enforces_in_value_budget_at_the_first_excess_value() {
         Some(Failure {
             reason: Reason::UnsupportedQueryShape,
             byte: find_byte(&over, b"'state20'"),
+            cause: Cause::TooManyInValues,
         })
     );
 }
@@ -334,6 +337,7 @@ fn enforces_return_projection_budget_at_the_first_excess_field() {
         Some(Failure {
             reason: Reason::QueryProjectionLimitExceeded,
             byte: find_byte(&over, excess.as_bytes()),
+            cause: Cause::TooManyProjectionFields,
         })
     );
 }
@@ -347,6 +351,7 @@ fn diagnostics_report_the_actual_failure_token() {
         Some(Failure {
             reason: Reason::UnsupportedQueryShape,
             byte: missing_tail.len().saturating_add(1),
+            cause: Cause::ExpectedOrderBy,
         })
     );
     let explain_cursor = b"EXPLAIN FROM runs WHERE partition_key = @tenant ORDER BY updated_at_ms DESC LIMIT 10 CURSOR @page RETURN RECORDS";
@@ -355,6 +360,7 @@ fn diagnostics_report_the_actual_failure_token() {
         Some(Failure {
             reason: Reason::QueryCursorInvalid,
             byte: find_byte(explain_cursor, b"CURSOR"),
+            cause: Cause::CursorInExplain,
         })
     );
 }

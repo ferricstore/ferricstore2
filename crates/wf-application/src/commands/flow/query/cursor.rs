@@ -7,7 +7,7 @@
 
 use sha2::{Digest, Sha256};
 
-use super::error::Reason;
+use super::error::{Cause, Failure, Reason};
 use crate::routing::{base64url_decode, base64url_nopad};
 
 const PREFIX: &[u8] = b"fqc1_";
@@ -61,24 +61,28 @@ pub fn issue(key: &Key, digest: &[u8; 32], now_ms: u64, continuation: &[u8]) -> 
     token
 }
 
+const fn invalid(cause: Cause) -> Failure {
+    Failure::with_cause(Reason::QueryCursorInvalid, cause)
+}
+
 /// The continuation of a cursor this node issued for the query with
 /// `digest`.
 ///
 /// # Errors
 /// `query_cursor_invalid` for a cursor of another query, node or format,
 /// and `query_cursor_expired` past its lifetime.
-pub fn open(key: &Key, digest: &[u8; 32], now_ms: u64, token: &[u8]) -> Result<Vec<u8>, Reason> {
+pub fn open(key: &Key, digest: &[u8; 32], now_ms: u64, token: &[u8]) -> Result<Vec<u8>, Failure> {
     let encoded = token
         .strip_prefix(PREFIX)
-        .ok_or(Reason::QueryCursorInvalid)?;
-    let raw = base64url_decode(encoded).ok_or(Reason::QueryCursorInvalid)?;
+        .ok_or_else(Failure::cursor_malformed)?;
+    let raw = base64url_decode(encoded).ok_or_else(Failure::cursor_malformed)?;
     let split = raw
         .len()
         .checked_sub(TAG_BYTES)
-        .ok_or(Reason::QueryCursorInvalid)?;
+        .ok_or_else(Failure::cursor_malformed)?;
     let (payload, sent) = raw
         .split_at_checked(split)
-        .ok_or(Reason::QueryCursorInvalid)?;
+        .ok_or_else(Failure::cursor_malformed)?;
     let expected = tag(key, payload);
     // Every byte is compared, so the time taken does not reveal the tag.
     let same = sent.len() == expected.len()
@@ -90,26 +94,40 @@ pub fn open(key: &Key, digest: &[u8; 32], now_ms: u64, token: &[u8]) -> Result<V
             })
             == 0;
     if !same {
-        return Err(Reason::QueryCursorInvalid);
+        return Err(invalid(Cause::CursorUnauthenticated));
     }
-    let (version, rest) = payload.split_first().ok_or(Reason::QueryCursorInvalid)?;
-    let (expires, rest) = rest.split_at_checked(8).ok_or(Reason::QueryCursorInvalid)?;
+    let (version, rest) = payload
+        .split_first()
+        .ok_or_else(Failure::cursor_malformed)?;
+    let (expires, rest) = rest
+        .split_at_checked(8)
+        .ok_or_else(Failure::cursor_malformed)?;
     let (bound_to, continuation) = rest
         .split_at_checked(DIGEST_BYTES)
-        .ok_or(Reason::QueryCursorInvalid)?;
-    if *version != VERSION || Some(bound_to) != digest.get(..DIGEST_BYTES) {
-        return Err(Reason::QueryCursorInvalid);
+        .ok_or_else(Failure::cursor_malformed)?;
+    if *version != VERSION {
+        return Err(Failure::cursor_malformed());
     }
-    let expires = u64::from_be_bytes(expires.try_into().map_err(|_| Reason::QueryCursorInvalid)?);
+    if Some(bound_to) != digest.get(..DIGEST_BYTES) {
+        return Err(invalid(Cause::CursorQueryMismatch));
+    }
+    let expires = u64::from_be_bytes(
+        expires
+            .try_into()
+            .map_err(|_| Failure::cursor_malformed())?,
+    );
     if now_ms >= expires {
-        return Err(Reason::QueryCursorExpired);
+        return Err(Failure::with_cause(
+            Reason::QueryCursorExpired,
+            Cause::CursorExpired,
+        ));
     }
     Ok(continuation.to_vec())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Reason, issue, open};
+    use super::{Cause, Failure, Reason, issue, open};
 
     #[test]
     fn a_cursor_opens_for_its_own_query_until_it_expires() {
@@ -118,17 +136,26 @@ mod tests {
         let token = issue(&key, &digest, 1_000, b"after");
         assert!(token.starts_with(b"fqc1_"));
         assert_eq!(open(&key, &digest, 2_000, &token), Ok(b"after".to_vec()));
+        let invalid = |cause| Err(Failure::with_cause(Reason::QueryCursorInvalid, cause));
         assert_eq!(
             open(&key, &[2_u8; 32], 2_000, &token),
-            Err(Reason::QueryCursorInvalid)
+            invalid(Cause::CursorQueryMismatch)
         );
         assert_eq!(
             open(&[8_u8; 32], &digest, 2_000, &token),
-            Err(Reason::QueryCursorInvalid)
+            invalid(Cause::CursorUnauthenticated)
         );
         assert_eq!(
             open(&key, &digest, 301_000, &token),
-            Err(Reason::QueryCursorExpired)
+            Err(Failure::with_cause(
+                Reason::QueryCursorExpired,
+                Cause::CursorExpired
+            ))
+        );
+        // Another query's expired cursor is that query's, before it is late.
+        assert_eq!(
+            open(&key, &[2_u8; 32], 301_000, &token),
+            invalid(Cause::CursorQueryMismatch)
         );
         let mut altered = token.clone();
         if let Some(last) = altered.last_mut() {
@@ -136,7 +163,13 @@ mod tests {
         }
         assert_eq!(
             open(&key, &digest, 2_000, &altered),
-            Err(Reason::QueryCursorInvalid)
+            invalid(Cause::CursorUnauthenticated)
         );
+        for malformed in [b"fqc2_AAAA".as_slice(), b"fqc1_*", b"fqc1_AAAA"] {
+            assert_eq!(
+                open(&key, &digest, 2_000, malformed),
+                invalid(Cause::CursorMalformed)
+            );
+        }
     }
 }
