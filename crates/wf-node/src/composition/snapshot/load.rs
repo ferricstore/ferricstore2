@@ -2,7 +2,7 @@
 //! record is in its shard before the next is read. What does not depend on
 //! an order across shards goes where it belongs as it comes; the policies,
 //! which index the records there are, and what names stubs wait for the end.
-//! Big values go to disk as they come. A finished Flow stays, for the kept
+//! Big values go to disk as they come, while it has room. A finished Flow stays, for the kept
 //! versions that come after it: those of a node are on disk but for the last
 //! round's.
 
@@ -33,9 +33,15 @@ impl From<Unread> for NodeError {
     }
 }
 
+/// Whether the disk has room for big values. What a node wrote after its
+/// snapshot is there until the snapshot is read and tells which files are
+/// used, and replay moves the values that stayed in memory till then.
+pub(in super::super) type Room<'a> = &'a dyn Fn() -> bool;
+
 /// The states a snapshot is loaded into.
 struct Shards<'a> {
     states: &'a mut [ShardState],
+    room: Room<'a>,
     count: u16,
     /// When the big values loaded so far go to disk.
     pace: Pace,
@@ -53,6 +59,9 @@ impl Shards<'_> {
         let Some(due) = self.pace.arrived(bytes) else {
             return;
         };
+        if !(self.room)() {
+            return;
+        }
         for state in self.states.iter_mut() {
             state.place(Some(due.noted_by));
         }
@@ -88,7 +97,7 @@ struct Later {
 /// Loads the newest snapshot of `files`, if there is one.
 pub(in super::super) fn newest(
     files: &SnapshotFiles,
-    states: &mut [ShardState],
+    (states, room): (&mut [ShardState], Room<'_>),
     shards: u16,
     stubs: &mut StubFiles,
 ) -> Result<Option<Cut>, NodeError> {
@@ -96,13 +105,13 @@ pub(in super::super) fn newest(
         stubs.adopt(&[])?;
         return Ok(None);
     };
-    load(states, (id, &mut body), shards, stubs).map(Some)
+    load((states, room), (id, &mut body), shards, stubs).map(Some)
 }
 
 /// Loads snapshot `id` into `states`, routing each record by partition, and
 /// names its stub files in `stubs`.
 pub(super) fn load(
-    states: &mut [ShardState],
+    (states, room): (&mut [ShardState], Room<'_>),
     (id, body): (u64, &mut dyn Read),
     shards: u16,
     stubs: &mut StubFiles,
@@ -115,6 +124,7 @@ pub(super) fn load(
     let mut later = Later::default();
     let mut into = Shards {
         states: &mut *states,
+        room,
         count: shards,
         pace: Pace::new(),
     };

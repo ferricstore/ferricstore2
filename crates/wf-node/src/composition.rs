@@ -195,8 +195,10 @@ impl QueueNode {
         for state in &mut states {
             state.list_stubs();
         }
-        let mut cut = snapshot::newest(&files, &mut states, config.shards, &mut stubs)?;
-        let named = cold.held();
+        let room = || cold::has_room(directory);
+        let into = (states.as_mut_slice(), &room as snapshot::Room<'_>);
+        let mut cut = snapshot::newest(&files, into, config.shards, &mut stubs)?;
+        let named = cold::sweep(&cold)?;
         // The snapshot files above created the data directory.
         let storage = match log {
             Some(storage) => storage,

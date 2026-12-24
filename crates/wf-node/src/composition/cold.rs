@@ -1,8 +1,8 @@
 //! Finished Flows on disk when the node opens (ADR-016): every shard shares
-//! one cold store and its writer thread, and after replay the node waits
-//! for replay's finished Flows to reach disk, then removes the cold files no
-//! stub names (written after the last snapshot and written again by
-//! replay, or emptied by retention).
+//! one cold store and its writer thread. Before replay the node removes the
+//! cold files written after the last snapshot, which replay writes again;
+//! after it, it waits for replay's finished Flows to reach disk, then
+//! removes the files no stub names any more (emptied by retention).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wf_storage::cold::{ColdQueue, ColdStore};
+use wf_storage::usage::Space;
 
-use crate::supervision::pressure::Pressure;
+use crate::supervision::pressure::{Pressure, roomy};
 use crate::supervision::shard::state::ShardState;
 
 use super::{NodeError, QueueNodeConfig};
@@ -44,6 +45,22 @@ pub(super) fn shards(
         })
         .collect();
     Ok((cold, states))
+}
+
+/// Whether the disk of the cold files in `directory` has room for more of
+/// them while there may be some that go; it has where that cannot be told.
+pub(super) fn has_room(directory: &Path) -> bool {
+    Space::of(directory).is_none_or(roomy)
+}
+
+/// Removes the cold files the loaded snapshot does not name; returns those
+/// it does. Replay reads no other and writes what was in them again, so they
+/// go before it does.
+pub(super) fn sweep(cold: &ColdStore) -> Result<HashSet<u64>, NodeError> {
+    let named = cold.held();
+    cold.remove_unreferenced(&named, &named)
+        .map_err(|_| NodeError::Cold)?;
+    Ok(named)
 }
 
 /// Moves replay's finished Flows to disk and removes cold files no stub

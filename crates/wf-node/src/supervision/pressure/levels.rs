@@ -41,6 +41,17 @@ pub(super) fn sending(limit: Option<u64>, shards: u16) -> usize {
     part.map_or(MOST_SENDING, |part| part.min(MOST_SENDING))
 }
 
+/// What stays free of a disk of `size` bytes past what the node must still
+/// write: what its log takes until a snapshot lets it go.
+fn spare(size: u64) -> u64 {
+    LOG_BYTES.min(percent(size, MOST_PERCENT))
+}
+
+/// Whether more than that is free.
+pub(crate) fn roomy(space: Space) -> bool {
+    space.free > spare(space.size)
+}
+
 fn percent(of: u64, percent: u64) -> u64 {
     of.checked_div(100).unwrap_or(0).saturating_mul(percent)
 }
@@ -118,7 +129,7 @@ impl Levels {
         let (owed, spare) = match keep {
             KeepFree::Nothing => return None,
             KeepFree::Bytes(bytes) => (0, bytes),
-            KeepFree::AsNeeded => (owed, LOG_BYTES.min(percent(size, MOST_PERCENT))),
+            KeepFree::AsNeeded => (owed, spare(size)),
         };
         let kept = owed.saturating_add(spare);
         let back = kept.saturating_add(spare >> 2);

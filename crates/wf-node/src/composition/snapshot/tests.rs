@@ -185,11 +185,20 @@ mod suite {
         }
 
         /// A node opened from snapshot `id`, `body`, with its stub files.
-        pub(super) fn restart(&self, (id, mut body): (u64, &[u8])) -> TestResult<Self> {
+        pub(super) fn restart(&self, snapshot: (u64, &[u8])) -> TestResult<Self> {
+            self.restart_on(snapshot, &|| true)
+        }
+
+        /// The same, on a disk that has `room` for big values or not.
+        pub(super) fn restart_on(
+            &self,
+            (id, mut body): (u64, &[u8]),
+            room: &dyn Fn() -> bool,
+        ) -> TestResult<Self> {
             let mut stubs = StubFiles::open(&self.directory.0).map_err(debug)?;
             let (state, cold) = shard()?;
             let mut states = vec![state];
-            load(&mut states, (id, &mut body), 1, &mut stubs)?;
+            load((&mut states, room), (id, &mut body), 1, &mut stubs)?;
             Ok(Self {
                 state: states.pop().ok_or("no shard")?,
                 stubs,

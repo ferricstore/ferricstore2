@@ -4,7 +4,8 @@ Status: accepted (2026-11-21). Solo decision, step 3 of the 21 Nov
 architecture plan the user approved ("Do all of it as you recommended");
 no independent review is claimed. Phases land one at a time.
 Amended by ADR-054 (24 Dec 2026): replay moves finished Flows to
-disk while it reads the log, not after it.
+disk while it reads the log, not after it, and cold files the snapshot does
+not name go before it starts.
 
 ## Context
 

@@ -20,6 +20,7 @@ use wf_storage::cold::ColdStore;
 use wf_storage::usage::Resident;
 
 use levels::Levels;
+pub(crate) use levels::roomy;
 use watcher::Watcher;
 
 /// How much of its disk a node keeps free.

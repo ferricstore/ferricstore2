@@ -61,7 +61,10 @@ next snapshot, or its next start, takes twice what it holds. Where it went:
    ends. When the images do not fit, the shards capture in turns.
 3. **Replay, a load and an install keep a running node's pace.** Finished Flows
    and big values go to disk every 4 MiB, and every 16 MiB, or less on a small
-   machine, the disk is waited for.
+   machine, the disk is waited for. **Cold files the snapshot does not name go
+   before replay**, which writes what is in them again, not after it. Which those
+   are is known once the snapshot is read; until then big values stay in memory
+   when no more than the log's part of the disk (decision 9) is free.
 4. **An install gives up the shard's Flows before it loads others.** One that
    breaks off leaves the shard empty, and it then refuses every request; the
    member's core stops on the failure and the node with it, as before
@@ -183,7 +186,7 @@ next snapshot, or its next start, takes twice what it holds. Where it went:
   `body.rs`: `Body`, a snapshot read in pieces; `writing.rs`: `Writing`, one
   written in pieces.
 - `wf-node/composition/snapshot/capture.rs` (shards to file) and `load.rs` (file
-  to shards); `Last` in `schedule.rs`, when the last one was in place.
+  to shards), with `Room`, whether big values may go to disk meanwhile; `Last` in `schedule.rs`, when the last one was in place.
 - `wf-node/supervision/shard`: `handle/capture.rs`; `image/cut.rs` with `Cut` and
   `Blocks`, an image written in blocks; `image/read.rs` with `Items`, one read
   item by item; `state/install.rs`, moved out of `export.rs`; `state/cold/pace.rs`
@@ -209,6 +212,11 @@ next snapshot, or its next start, takes twice what it holds. Where it went:
 - *Is a half-loaded shard ever served?* A load happens before the threads start.
   An install empties the shard first and marks it; until one succeeds it answers
   no request, reads included.
+- *Are the files that go before replay used by nothing?* The snapshot is whole
+  when they go: its check passed, and it names every file it needs. The log holds
+  what was decided since, and replay reads a finished Flow only from a file the
+  snapshot names or from one it wrote itself. The same files went after replay
+  before; if replay fails, the log has what they had.
 - *A wrong reading.* One that fails changes nothing, and the next is a moment
   later. A limit that is not there reads as none.
 - *What a request pays:* one relaxed load of an atomic that changes a few times a
@@ -219,29 +227,40 @@ next snapshot, or its next start, takes twice what it holds. Where it went:
 On 24 Dec 2026: macOS (Apple M4 Max) and Linux in Docker on the same machine,
 Rust 1.99.0. The gate runs both again.
 
-- **The mark set beforehand: a node with 512 MB, the test above.** It takes 15,936
-  Flows of 16 KiB, is `busy`, peaks at 366 MiB, starts again within 364, has
+- **The mark set beforehand: a node with 512 MB, the test above.** It takes 16,000
+  Flows of 16 KiB, is `busy`, peaks at 377 MiB, starts again within 350, has
   every acknowledged Flow, finishes all of them and takes new ones.
 - **Other sizes**, each filled until `busy`, killed, opened, checked and, where
   Flows waited, drained. None was killed by the kernel and nothing was missing:
 
   | Memory | Flows | Peak | Opening |
   |---|---|---|---|
-  | 256 MB | 16 KiB / 100 KB, waiting | 183 / 208 MiB | |
-  | 512 MB | 1 MB, waiting | 402 | |
-  | 512 MB, 16 shards | 16 KiB / 100 KB, waiting | 374 / 432 | |
-  | 512 MB | 469,800 of 100 B, waiting | 407 | |
-  | 512 MB, 16 shards | 429,400 finished | 360 | 343 |
-  | 1 GB | 2,857,600 finished | 874 | 884 |
-  | 2 GB | 6,367,600 finished | 1,793 | 1,800 |
-  | 4 GB | 13,354,000 finished | 3,604 | 3,561 |
+  | 256 MB | 6,464 of 16 KiB, waiting | 221 MiB | 182 MiB |
+  | 256 MB | 5,880 of 100 KB, waiting | 207 | 91 |
+  | 512 MB | 857 of 1 MB, waiting | 392 | 95 |
+  | 512 MB | 449,000 of 100 B, waiting | 395 | 350 |
+  | 512 MB, 16 shards | 12,544 of 16 KiB, waiting | 404 | 340 |
+  | 512 MB, 16 shards | 9,150 of 100 KB, waiting | 458 | 277 |
+  | 512 MB, 16 shards | 404,400 finished | 365 | 283 |
+  | 1 GB, 16 shards | 2,198,600 finished | 885 | 725 |
+  | 2 GB, 8 shards | 6,373,600 finished | 1,803 | 1,757 |
+  | 4 GB, 8 shards | 13,322,800 finished | 3,624 | 3,413 |
 
-- **Small disks** (the node with memory to spare): 500 MB, 900 MB and 1.5 GB,
-  payloads of 100 B, 16 KiB, 100 KB and 1 MB. New Flows were refused with a third
-  to two thirds free, every Flow finished (of 2 million small ones, the 735,000
-  there was time for), and at least 26% stayed free. All but the small ones then
-  took new Flows. v0.2.12 finished 10,209 of 56,000 on the same disk before its
-  log failed.
+- **Small disks** (the node with memory to spare), filled until `busy`, killed,
+  opened and drained. Every Flow was there and finished, and new ones were taken
+  after:
+
+  | Disk | Flows | Least free, in MiB |
+  |---|---|---|
+  | 500 MB | 10,944 of 16 KiB | 151 |
+  | 900 MB | 2,930 of 100 KB | 223 |
+  | 1.5 GB | 33,216 of 16 KiB | 433 |
+  | 1.5 GB | 394 of 1 MB | 447 |
+
+  Of 2 million Flows of 100 B on 1.5 GB, the 735,000 there was time for finished.
+  v0.2.12 finished 10,209 of 56,896 of 16 KiB on that disk before its log failed.
+  Before cold files went ahead of replay, the 900 MB disk had nothing left for a
+  moment while the node opened.
 - **With room, nothing is refused.** 1.3 GiB of payloads in 6 GB, and 1.5 million
   small Flows in 4 GB.
 - **To v0.2.12 and back.** The same directory opened by v0.2.12, this node, v0.2.12
@@ -257,7 +276,8 @@ Rust 1.99.0. The gate runs both again.
   watcher, the settings, the page, `FLOW.CREATE` when short, the slots ("16384
   slots for 8193 Flows"), the stub map, the stub chunks ("a piece of 4500008
   bytes"), the order index ("202 chunks" where 106 do), the cold writer's copy,
-  memory given back on Linux, and the disk's rule as it now is.
+  memory given back on Linux, the disk's rule as it now is, and the cold files
+  that go before replay ("it took room till then").
 - **Not tests first:** the arithmetic of `Levels::memory`, capturing in turns, the
   marks in place of lists, big values that do not wait while memory is short.
   What failed before those was a node killed in the runs above.

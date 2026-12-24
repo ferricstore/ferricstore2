@@ -50,7 +50,7 @@ const COLD_WAIT: Duration = Duration::from_millis(400);
 /// Waits for the cold writer, then reads every Flow, so each shard runs a
 /// round that turns the durable ones into stubs; twice, for a batch the
 /// first reads sent on.
-fn settle(node: &QueueNode, ids: &[String]) -> TestResult {
+pub(super) fn settle(node: &QueueNode, ids: &[String]) -> TestResult {
     for _ in 0..2 {
         std::thread::sleep(COLD_WAIT);
         for id in ids {

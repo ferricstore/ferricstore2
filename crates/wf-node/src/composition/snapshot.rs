@@ -36,7 +36,7 @@ mod schedule;
 use capture::{capture, write};
 use form::encode_header;
 pub(crate) use keep::Keep;
-pub(super) use load::newest;
+pub(super) use load::{Room, newest};
 pub(crate) use schedule::Backoff;
 
 struct Progress {

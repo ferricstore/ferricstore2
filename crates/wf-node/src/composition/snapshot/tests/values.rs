@@ -14,8 +14,9 @@ mod cases {
     /// Several times what a load may hold.
     const FLOWS: usize = 600;
 
-    #[test]
-    fn a_load_moves_big_values_to_disk_as_it_goes() -> TestResult {
+    /// A node of [`FLOWS`] Flows whose big payloads are in memory, and its
+    /// snapshot.
+    fn with_big_values() -> TestResult<(Node, (u64, Vec<u8>))> {
         let mut node = Node::start()?;
         for number in 0..FLOWS {
             node.state.apply(&Logged::Create {
@@ -30,7 +31,21 @@ mod cases {
             })?;
         }
         assert_eq!(node.state.payloads_held(), FLOWS * VALUE);
-        let (id, body) = node.snapshot(2)?;
+        let taken = node.snapshot(2)?;
+        Ok((node, taken))
+    }
+
+    #[test]
+    fn a_load_leaves_big_values_in_memory_on_a_disk_without_room() -> TestResult {
+        let (node, (id, body)) = with_big_values()?;
+        let restored = node.restart_on((id, &body), &|| false)?;
+        assert_eq!(restored.state.payloads_held(), FLOWS * VALUE);
+        Ok(())
+    }
+
+    #[test]
+    fn a_load_moves_big_values_to_disk_as_it_goes() -> TestResult {
+        let (node, (id, body)) = with_big_values()?;
         let restored = node.restart((id, &body))?;
         let held = restored.state.payloads_held();
         assert!(

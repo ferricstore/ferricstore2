@@ -31,6 +31,15 @@ fn a_short_node_stays_short_until_it_has_room_again() {
     assert!(!levels.short(83 * GIB, true));
 }
 
+#[test]
+fn a_disk_has_room_until_only_the_log_s_part_is_free() {
+    let roomy = |free, size| levels::roomy(Space { free, size });
+    assert!(roomy(513 * MIB, 100 * GIB));
+    assert!(!roomy(512 * MIB, 100 * GIB));
+    assert!(roomy(301 * MIB, 1000 * MIB));
+    assert!(!roomy(299 * MIB, 1000 * MIB));
+}
+
 /// What is owed by a node whose snapshot takes `snapshot` bytes and whose
 /// log takes `log`.
 const fn owed(snapshot: u64, log: u64) -> Owed {
