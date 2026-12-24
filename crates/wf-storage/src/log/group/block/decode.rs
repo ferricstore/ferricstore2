@@ -1,8 +1,6 @@
 //! Block decoding and recovery scanning for the group log.
 
-use super::{
-    CHECKSUM_BYTES, FIELDS_BYTES, HEADER_BYTES, MAGIC, Placed, RECORD_PREFIX_BYTES, VERSION,
-};
+use super::{CHECKSUM_BYTES, FIELDS_BYTES, HEADER_BYTES, MAGIC, RECORD_PREFIX_BYTES, VERSION};
 
 fn crc(fields: &[u8], payload: &[u8]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
@@ -36,51 +34,23 @@ pub(in super::super) fn verify_whole(bytes: &[u8], max_block_bytes: usize) -> bo
     true
 }
 
-/// Every complete block's records, where each one is (its block's offset
-/// and its index in the block), and the length of the valid prefix.
-pub(in super::super) type Scanned = (Vec<Vec<u8>>, Vec<Placed>, usize);
-
-/// The byte length and record count of the valid prefix of a segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in super::super) struct ValidPrefix {
-    pub(in super::super) bytes: usize,
-    pub(in super::super) records: usize,
-}
-
-/// Validates every complete block from `bytes` without allocating, returning
-/// the byte length and record count of the valid prefix; the bytes after it
-/// are a torn tail and space set aside after it.
+/// The whole valid block `bytes` starts with.
 ///
 /// # Errors
-/// The offset of a damaged block that precedes a block of a later write,
-/// or of a whole block in another format version.
-pub(in super::super) fn scan_valid(
+/// Whether they start one in another format version; none that is whole and
+/// valid otherwise.
+pub(in super::super) fn first(
     bytes: &[u8],
     max_block_bytes: usize,
-) -> Result<ValidPrefix, usize> {
-    let mut records = 0_usize;
-    let mut offset = 0_usize;
-    while let Some(rest) = bytes.get(offset..).filter(|rest| !rest.is_empty()) {
-        match validate_block(rest, max_block_bytes) {
-            Ok(valid) => {
-                records = records.saturating_add(valid.count);
-                offset = offset.checked_add(valid.size).ok_or(offset)?;
-            }
-            Err(foreign) if foreign || later_write(rest, offset, max_block_bytes) => {
-                return Err(offset);
-            }
-            Err(_) => {
-                return Ok(ValidPrefix {
-                    bytes: offset,
-                    records,
-                });
-            }
-        }
-    }
-    Ok(ValidPrefix {
-        bytes: offset,
-        records,
-    })
+) -> Result<BlockSlice<'_>, bool> {
+    validate_block(bytes, max_block_bytes)
+}
+
+/// Where in `bytes` what every block starts with is first.
+pub(in super::super) fn magic_in(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(MAGIC.len())
+        .position(|window| *window == MAGIC)
 }
 
 /// Visits every borrowed record slice in an already-validated segment prefix
@@ -109,58 +79,37 @@ pub(in super::super) fn visit_valid<E>(
     Ok(true)
 }
 
-/// Recovers every complete block from `bytes`, one segment; the bytes
-/// after the valid prefix are a torn tail: the rest of the last write,
-/// whose blocks reach the disk in any order, and space set aside after it.
-///
-/// # Errors
-/// The offset of a damaged block that precedes a block of a later write,
-/// or of a whole block in another format version.
-pub(in super::super) fn scan(bytes: &[u8], max_block_bytes: usize) -> Result<Scanned, usize> {
-    let mut records = Vec::new();
-    let mut placed = Vec::new();
-    let mut offset = 0_usize;
-    while let Some(rest) = bytes.get(offset..).filter(|rest| !rest.is_empty()) {
-        let valid = match validate_block(rest, max_block_bytes) {
-            Ok(valid) => valid,
-            Err(foreign) if foreign || later_write(rest, offset, max_block_bytes) => {
-                return Err(offset);
-            }
-            Err(_) => return Ok((records, placed, offset)),
-        };
-        for index in 0..valid.count {
-            placed.push((offset, u32::try_from(index).map_err(|_| offset)?));
-        }
-        let Some(block_records) = collect_records(valid.payload, valid.count) else {
-            return Err(offset);
-        };
-        records.extend(block_records);
-        offset = offset.checked_add(valid.size).ok_or(offset)?;
-    }
-    Ok((records, placed, offset))
-}
-
-fn later_write(rest: &[u8], at: usize, max_block_bytes: usize) -> bool {
-    let at = u64::try_from(at).unwrap_or(u64::MAX);
-    rest.windows(MAGIC.len())
-        .enumerate()
-        .skip(1)
-        .filter(|(_, window)| *window == MAGIC)
-        .any(|(start, _)| {
-            rest.get(start..).is_some_and(|block| {
-                matches!(
-                    validate_block(block, max_block_bytes),
-                    Ok(valid) if valid.write_start > at
-                )
-            })
-        })
-}
-
-struct BlockSlice<'a> {
+/// A whole valid block, at the start of the bytes it was found in.
+pub(in super::super) struct BlockSlice<'a> {
     payload: &'a [u8],
     count: usize,
     size: usize,
     write_start: u64,
+}
+
+impl<'a> BlockSlice<'a> {
+    /// How many records it holds.
+    pub(in super::super) const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Its bytes, header included.
+    pub(in super::super) const fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Where in its segment the write that holds it began.
+    pub(in super::super) const fn write_start(&self) -> u64 {
+        self.write_start
+    }
+
+    /// Hands `visit` its records; `Ok(true)` when they framed to its end.
+    pub(in super::super) fn visit<E>(
+        &self,
+        visit: &mut impl FnMut(&'a [u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        visit_payload(self.payload, self.count, visit)
+    }
 }
 
 fn validate_block(bytes: &[u8], max_block_bytes: usize) -> Result<BlockSlice<'_>, bool> {

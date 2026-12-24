@@ -119,10 +119,11 @@ impl EntryLog {
         window: usize,
     ) -> Result<Self, EntryLogError> {
         let storage = DirectoryStorage::open(directory).map_err(|_| GroupLogError::Unavailable)?;
-        Self::open_storage(Arc::new(storage), limits, window)
+        Self::open_with(Arc::new(storage), limits, window)
     }
 
-    /// Opens the entry log kept in `storage` and replays its records.
+    /// Opens the entry log kept in `storage` and replays its records, keeping
+    /// at most `window` bytes of entry bytes in memory.
     ///
     /// # Errors
     /// The group log's refusals, a record this log did not write, and an
@@ -130,18 +131,19 @@ impl EntryLog {
     pub fn open_with(
         storage: Arc<dyn SegmentStorage>,
         limits: GroupLogLimits,
-    ) -> Result<Self, EntryLogError> {
-        Self::open_storage(storage, limits, WINDOW_BYTES)
-    }
-
-    fn open_storage(
-        storage: Arc<dyn SegmentStorage>,
-        limits: GroupLogLimits,
         window: usize,
     ) -> Result<Self, EntryLogError> {
-        let (log, recovered) = GroupLog::open_with(storage, limits)?;
+        let mut purged: Option<EntryId> = None;
+        let (log, found) = GroupLog::open_replaying_records(storage, limits, |record| {
+            if let Some(upto) = codec::purge_of(record)
+                && purged.is_none_or(|held| held.index <= upto.index)
+            {
+                purged = Some(upto);
+            }
+            Ok::<(), GroupLogError>(())
+        })?;
         log.track_positions();
-        let state = State::replay(recovered, window, &log)?;
+        let state = State::replay(&log, (&found.segments, purged), window)?;
         let log = Arc::new(log);
         Ok(Self {
             notifier: Notifier::start(Arc::clone(&log))?,

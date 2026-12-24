@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::super::group::{GroupLog, Position, Recovered};
+use super::super::group::{GroupLog, Position};
 use super::codec::{self, Record};
 use super::kept::{Disk, State};
 use super::{EntryId, EntryLogError};
@@ -48,31 +48,28 @@ impl Seen {
 }
 
 impl State {
-    /// Rebuilds the in-memory state by replaying recovered group log records
-    /// from the highest purge. Each record is consumed: an entry keeps the
-    /// bytes of the record it came in (behind its header), where copying them
-    /// out held the whole log twice at the peak of every restart.
+    /// Rebuilds the in-memory state from the records of `segments`, the log's
+    /// as `log` was opened, from the highest purge, `purged`. An entry's bytes
+    /// past the window go as they come, so the log is never in memory whole
+    /// (ADR-054).
     pub(super) fn replay(
-        recovered: Recovered,
-        window: usize,
         log: &GroupLog,
+        (segments, purged): (&[u64], Option<EntryId>),
+        window: usize,
     ) -> Result<Self, EntryLogError> {
-        let Recovered {
-            records, positions, ..
-        } = recovered;
-        let purged = records
-            .iter()
-            .filter_map(|record| codec::purge_of(record))
-            .max_by_key(|upto| upto.index);
         let mut state = Self::new(window, purged);
         let mut seen = Seen::default();
-        for (position, record) in records.into_iter().enumerate() {
-            if let Some(id) = codec::entry_id_of(&record) {
+        let mut next = 0_usize;
+        log.replay_again(segments, |at, bytes| {
+            let record = next;
+            next = next.saturating_add(1);
+            if let Some(id) = codec::entry_id_of(bytes) {
                 seen.entry(id);
-                state.replay_entry(id, record, positions.get(position).copied(), position)?;
-                continue;
+                state.replay_entry(id, bytes, at)?;
+                state.evict(log);
+                return Ok(());
             }
-            match codec::decode(&record).ok_or(EntryLogError::Malformed { record: position })? {
+            match codec::decode(bytes).ok_or(EntryLogError::Malformed { record })? {
                 Record::Truncate(after) => {
                     seen.truncate(after);
                     state.truncate(after);
@@ -83,26 +80,24 @@ impl State {
                     state.purge(upto);
                 }
                 Record::Voter => state.voter = true,
-                Record::Entry(..) => return Err(EntryLogError::Malformed { record: position }),
+                Record::Entry(..) => return Err(EntryLogError::Malformed { record }),
             }
-        }
+            Ok(())
+        })?;
         state.from = seen.from;
-        state.evict(log);
         Ok(state)
     }
 
     fn replay_entry(
         &mut self,
         id: EntryId,
-        record: Vec<u8>,
-        at: Option<Position>,
-        position: usize,
+        record: &[u8],
+        at: Position,
     ) -> Result<(), EntryLogError> {
         if self.is_purged(id) {
             return Ok(());
         }
-        let at = at.ok_or(EntryLogError::Malformed { record: position })?;
-        let bytes = codec::take_entry_bytes(record);
+        let bytes = codec::take_entry_bytes(record.to_vec());
         self.push(id, bytes, (at.segment, Disk::At(at)))
     }
 }

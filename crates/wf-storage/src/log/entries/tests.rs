@@ -194,35 +194,25 @@ fn scratch_directory(tag: &str) -> TestResult<std::path::PathBuf> {
     Ok(directory)
 }
 
-/// Replaying a log read every record's bytes into the entry it made: the whole
-/// log twice in memory at once at every restart. An entry keeps the bytes of
-/// the record it was recovered in, behind its header.
+/// Replaying a log held every record of it in memory before the window was
+/// applied to any (ADR-054): each entry holds its own bytes and nothing of
+/// its neighbours', and what is past the window is not in memory.
 #[test]
-fn replay_makes_each_entry_of_the_record_it_was_recovered_in() -> TestResult {
+fn replay_keeps_the_bytes_of_the_window_and_no_more() -> TestResult {
     let directory = scratch_directory("wf-entries-replay")?;
     drop(cold_log(&directory)?);
     let (group, recovered) = GroupLog::open(&directory.join("log"), GroupLogLimits::default())?;
-    let spans: Vec<(usize, usize)> = recovered
-        .records
-        .iter()
-        .map(|record| {
-            let start = record.as_ptr().addr();
-            (start, start.saturating_add(record.len()))
-        })
-        .collect();
-    let state = State::replay(recovered, usize::MAX, &group)?;
+    let segments = recovered.segments.as_slice();
+    let state = State::replay(&group, (segments, None), usize::MAX)?;
     assert_eq!(state.entries.len(), 8);
-    assert_eq!(spans.len(), 8);
-    for (kept, (start, end)) in state.entries.iter().zip(spans) {
+    for kept in &state.entries {
         let bytes = kept.bytes.as_ref().ok_or("an entry not in memory")?;
         assert_eq!(bytes.as_slice(), &[7_u8; 100][..]);
-        let at = bytes.as_slice().as_ptr().addr();
-        assert!(
-            (start..end).contains(&at),
-            "entry {} was copied out of its record",
-            kept.id.index
-        );
     }
+    let state = State::replay(&group, (segments, None), 250)?;
+    assert_eq!(state.entries.len(), 8);
+    let held = state.entries.iter().map(|kept| kept.bytes.is_some());
+    assert_eq!(held.filter(|held| *held).count(), 2);
     std::fs::remove_dir_all(directory)?;
     Ok(())
 }

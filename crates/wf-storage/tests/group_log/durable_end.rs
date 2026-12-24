@@ -109,7 +109,7 @@ fn the_durable_end_goes_on_where_an_opened_log_ends() -> TestResult {
 }
 
 #[test]
-fn an_open_hands_the_records_over_a_segment_at_a_time() -> TestResult {
+fn an_open_hands_each_record_over_with_its_place() -> TestResult {
     let directory = directory("replaying")?;
     let path = directory.join("log");
     {
@@ -118,21 +118,24 @@ fn an_open_hands_the_records_over_a_segment_at_a_time() -> TestResult {
     }
     let storage: Arc<dyn SegmentStorage> = Arc::new(DirectoryStorage::open(&path)?);
     let segments = storage.segments()?.len();
-    let mut parts = Vec::new();
-    let (log, replayed) = GroupLog::open_replaying(Arc::clone(&storage), small(), |records| {
-        parts.push(records);
+    assert!(segments > 1);
+    let mut found = Vec::new();
+    let (log, replayed) = GroupLog::open_placing(Arc::clone(&storage), small(), |at, bytes| {
+        found.push((at, bytes.to_vec()));
         Ok::<(), GroupLogError>(())
     })?;
-    assert_eq!(parts.len(), segments);
-    assert!(parts.iter().all(|part| part.len() < 20));
-    assert_eq!(parts.concat(), (0..20).map(record).collect::<Vec<_>>());
     assert_eq!(replayed.records, 20);
     assert_eq!(replayed.segments.len(), segments);
+    for (index, (at, bytes)) in found.iter().enumerate() {
+        assert_eq!(*bytes, record(index));
+        let block = log.read_block(at.segment, at.offset)?;
+        assert_eq!(block.get(usize::try_from(at.index)?), Some(bytes));
+    }
     append(&log, 20..21)?;
     drop(log);
 
     // What the caller refuses ends the open with the caller's error.
-    let refused = GroupLog::open_replaying(storage, small(), |_| Err(GroupLogError::TooLarge));
+    let refused = GroupLog::open_placing(storage, small(), |_, _| Err(GroupLogError::TooLarge));
     assert_eq!(refused.err(), Some(GroupLogError::TooLarge));
     std::fs::remove_dir_all(directory)?;
     Ok(())
@@ -233,23 +236,26 @@ fn open_replaying_records_streams_borrowed_records_and_handles_tails_and_errors(
     });
     assert_eq!(refused.err(), Some(GroupLogError::TooLarge));
 
-    // Damage in an earlier segment refuses to open without replaying that segment.
+    // Damage in an earlier segment refuses to open, once the records before
+    // it in the segment were handed over and none after it.
     let first_path = segment(&path, 0)?;
     let full = std::fs::metadata(&first_path)?.len();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&first_path)?
         .set_len(full - 1)?;
-    let mut seen_on_corrupt = 0_usize;
-    let corrupt = GroupLog::open_replaying_records(storage, small(), |_| {
-        seen_on_corrupt += 1;
+    let mut seen_on_corrupt = Vec::new();
+    let corrupt = GroupLog::open_replaying_records(storage, small(), |bytes| {
+        seen_on_corrupt.push(bytes.to_vec());
         Ok::<(), GroupLogError>(())
     });
     assert!(matches!(
         corrupt.err(),
         Some(GroupLogError::Corrupt { segment: 0, offset }) if offset > 0 && offset < full - 1
     ));
-    assert_eq!(seen_on_corrupt, 0);
+    let before = seen_on_corrupt.len();
+    assert!(before > 0 && before < 20);
+    assert_eq!(seen_on_corrupt, (0..before).map(record).collect::<Vec<_>>());
 
     std::fs::remove_dir_all(directory)?;
     Ok(())

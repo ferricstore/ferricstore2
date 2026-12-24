@@ -109,7 +109,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::super::block::{Scratch, encode_into, scan_valid, visit_valid};
+    use super::super::block::{Scratch, encode_into};
     use super::super::record::RawBatch;
     use super::super::storage::SegmentWriter;
     use super::super::{stream_whole_blocks, whole_blocks};
@@ -269,34 +269,6 @@ mod tests {
             &mut buffer,
             &mut |_| Ok(())
         )?);
-        Ok(())
-    }
-
-    #[test]
-    fn scan_valid_and_visit_valid_match_torn_tail_and_corruption_rules() -> TestResult {
-        let first = encode_block(vec![b"r1".to_vec(), b"r2".to_vec()], 0)?;
-        let second = encode_block(vec![b"r3".to_vec()], u64::try_from(first.len())?)?;
-        let mut with_tail = first.clone();
-        with_tail.extend_from_slice(&[0_u8; 64]);
-        let valid = scan_valid(&with_tail, 65_536).map_err(|at| format!("unexpected err {at}"))?;
-        assert_eq!(valid.bytes, first.len());
-        assert_eq!(valid.records, 2);
-        let mut visited = Vec::new();
-        let ok = visit_valid(with_tail.get(..valid.bytes).unwrap_or(&[]), &mut |rec| {
-            visited.push(rec.to_vec());
-            Ok::<(), ()>(())
-        })
-        .map_err(|()| "visit error")?;
-        assert!(ok);
-        assert_eq!(visited, vec![b"r1".to_vec(), b"r2".to_vec()]);
-
-        // Damaged first block before a later write is reported as corruption at offset 0.
-        let mut middle_corrupt = first;
-        if let Some(last) = middle_corrupt.last_mut() {
-            *last ^= 0xFF;
-        }
-        middle_corrupt.extend_from_slice(&second);
-        assert_eq!(scan_valid(&middle_corrupt, 65_536), Err(0));
         Ok(())
     }
 }

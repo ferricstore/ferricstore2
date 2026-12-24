@@ -21,12 +21,9 @@ pub struct Recovered {
     pub truncated_bytes: u64,
     /// The segments present, oldest first.
     pub segments: Vec<u64>,
-    /// Where each segment's records start in `records`, by position in
-    /// `segments`.
-    pub starts: Vec<usize>,
 }
 
-/// What recovery found when the log was opened a segment at a time.
+/// What recovery found when the log's records were handed over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replayed {
     /// How many records were handed over.
@@ -63,11 +60,9 @@ impl GroupLog {
     ) -> Result<(Self, Recovered), GroupLogError> {
         let mut records = Vec::new();
         let mut positions = Vec::new();
-        let mut starts = Vec::new();
-        let (log, replayed) = Self::recovering(storage, limits, |found| {
-            starts.push(records.len());
-            records.extend(found.records);
-            positions.extend(recovery::positions(found.segment, &found.placed)?);
+        let (log, replayed) = Self::open_placing(storage, limits, |position, record| {
+            records.push(record.to_vec());
+            positions.push(position);
             Ok::<(), GroupLogError>(())
         })?;
         let recovered = Recovered {
@@ -75,29 +70,15 @@ impl GroupLog {
             positions,
             truncated_bytes: replayed.truncated_bytes,
             segments: replayed.segments,
-            starts,
         };
         Ok((log, recovered))
     }
 
     /// Opens the log kept in `storage` as [`Self::open_with`] does, handing
-    /// each segment's records to `replay` as it is read, oldest first, so
-    /// no more than one segment is in memory (ADR-049).
-    ///
-    /// # Errors
-    /// As [`Self::open_with`], and the first error of `replay`.
-    pub fn open_replaying<E: From<GroupLogError>>(
-        storage: Arc<dyn SegmentStorage>,
-        limits: GroupLogLimits,
-        mut replay: impl FnMut(Vec<Vec<u8>>) -> Result<(), E>,
-    ) -> Result<(Self, Replayed), E> {
-        Self::recovering(storage, limits, |found| replay(found.records))
-    }
-
-    /// Opens the log kept in `storage` as [`Self::open_replaying`] does,
-    /// handing each record as a borrowed slice directly from the segment
-    /// buffer so no per-record heap allocations occur during recovery
-    /// (ADR-049).
+    /// each record to `replay` as it is read, oldest first: a segment is read
+    /// a piece at a time (ADR-054), and no record is copied. A refusal may
+    /// come after records were handed over: what was made of them is not the
+    /// log's.
     ///
     /// # Errors
     /// As [`Self::open_with`], and the first error of `replay`.
@@ -106,20 +87,36 @@ impl GroupLog {
         limits: GroupLogLimits,
         mut replay: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(Self, Replayed), E> {
+        Self::open_placing(storage, limits, |_, record| replay(record))
+    }
+
+    /// Opens the log as [`Self::open_replaying_records`] does, handing
+    /// `replay` where each record is, too.
+    ///
+    /// # Errors
+    /// As [`Self::open_replaying_records`].
+    pub fn open_placing<E: From<GroupLogError>>(
+        storage: Arc<dyn SegmentStorage>,
+        limits: GroupLogLimits,
+        mut replay: impl FnMut(Position, &[u8]) -> Result<(), E>,
+    ) -> Result<(Self, Replayed), E> {
         let held = Self::start_open(storage.as_ref(), limits)?;
-        let opened =
-            recovery::recover_records(storage.as_ref(), limits.max_block_bytes, &mut replay)?;
+        let opened = recovery::recover(storage.as_ref(), limits.max_block_bytes, &mut replay)?;
         Ok(Self::finish_open(storage, limits, held, opened)?)
     }
 
-    fn recovering<E: From<GroupLogError>>(
-        storage: Arc<dyn SegmentStorage>,
-        limits: GroupLogLimits,
-        found: impl FnMut(recovery::Found) -> Result<(), E>,
-    ) -> Result<(Self, Replayed), E> {
-        let held = Self::start_open(storage.as_ref(), limits)?;
-        let opened = recovery::recover(storage.as_ref(), limits.max_block_bytes, found)?;
-        Ok(Self::finish_open(storage, limits, held, opened)?)
+    /// Hands `replay` every record of `segments` with its place once more: of
+    /// a log just opened, before anything is appended to it.
+    ///
+    /// # Errors
+    /// As [`Self::open_with`], and the first error of `replay`.
+    pub(crate) fn replay_again<E: From<GroupLogError>>(
+        &self,
+        segments: &[u64],
+        mut replay: impl FnMut(Position, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let most = self.limits.max_block_bytes;
+        recovery::again(self.storage.as_ref(), segments, most, &mut replay).map(drop)
     }
 
     fn start_open(

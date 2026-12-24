@@ -220,5 +220,6 @@ pub(super) fn open_gated_entries(
     Ok(wf_storage::log::EntryLog::open_with(
         Arc::new(storage),
         limits,
+        64 * 1024 * 1024,
     )?)
 }
