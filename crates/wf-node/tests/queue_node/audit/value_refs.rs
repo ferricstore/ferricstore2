@@ -3,7 +3,7 @@
 use wf_application::commands::flow::Term;
 use wf_node::composition::QueueNode;
 
-use super::{field, get, int, map, ok, text, texts};
+use super::{claimed, field, get, int, map, ok, text, texts};
 use crate::{TestResult, directory, open};
 
 const P: &str = "tenant-a";
@@ -132,6 +132,70 @@ fn attached_references_show_read_replace_and_rewind() -> TestResult {
     assert_eq!(
         field(&field(&field(&rewound, "value_refs"), "external"), "ref"),
         text("external-ref")
+    );
+    Ok(())
+}
+
+/// A claim answers the attached references it asks for by name, as
+/// `FLOW.GET` does: the worker needs them for its work. So does a claim
+/// that takes the Flow again after its lease ran out.
+#[test]
+fn a_claim_brings_the_attached_references_it_asks_for() -> TestResult {
+    let node = node("audit-claim-attached")?;
+    let shared = ok(
+        &node,
+        "FLOW.VALUE.PUT",
+        &with(P, &[("value", text("shared-bytes"))]),
+    )?;
+    create(
+        &node,
+        "ca",
+        "claim-attached",
+        &with(
+            P,
+            &[
+                ("values", map(&[("own", text("own-bytes"))])),
+                (
+                    "value_refs",
+                    map(&[
+                        ("shared", field(&shared, "ref")),
+                        ("external", text("external-ref")),
+                    ]),
+                ),
+            ],
+        ),
+    )?;
+    let claim = |now: i64, values: Term| -> TestResult<Term> {
+        claimed(
+            &node,
+            &with(
+                P,
+                &[
+                    ("type", text("claim-attached")),
+                    ("worker", text("w1")),
+                    ("lease_ms", int(1_000)),
+                    ("now_ms", int(now)),
+                    ("values", values),
+                ],
+            ),
+        )?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "nothing was claimed".into())
+    };
+    let both = map(&[("own", text("own-bytes")), ("shared", text("shared-bytes"))]);
+    let first = claim(1_000, texts(&["own", "shared", "external"]))?;
+    assert_eq!(field(&first, "values"), both);
+    let again = claim(5_000, Term::Bool(true))?;
+    assert_eq!(field(&again, "values"), both);
+    let one = claim(9_000, texts(&["shared"]))?;
+    assert_eq!(
+        field(&one, "values"),
+        map(&[("shared", text("shared-bytes"))])
+    );
+    assert_eq!(
+        field(&claim(13_000, Term::Bool(false))?, "values"),
+        Term::Nil
     );
     Ok(())
 }
