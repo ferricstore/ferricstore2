@@ -16,7 +16,9 @@ use super::budget::ConnBudget;
 use super::connection::{ReplyTo, outbox};
 use super::deadline::{self, Late};
 pub(super) use super::negotiated::Negotiated;
-use super::{cluster, complete_claim, exec, generic, mutate_many, pipeline, push, translate};
+use super::{
+    cluster, complete_claim, complete_many, exec, generic, mutate_many, pipeline, push, translate,
+};
 
 /// What every request of a connection shares.
 pub(super) struct Context {
@@ -270,7 +272,7 @@ pub(super) fn push_batchable(
     let prepared = if header.opcode == Opcode::FlowCreateMany.code() {
         translate::prepare_create_many_batch(context, negotiated, body, reply, ops)
     } else {
-        translate::prepare_complete_many_batch(context, negotiated, header, body, reply)
+        complete_many::prepare_batch(context, negotiated, header, body, reply, ops)
     };
     if let Some(op) = prepared {
         ops.push(op);
@@ -360,7 +362,7 @@ pub(super) fn handle(
             );
         }
         Some(Opcode::FlowCompleteMany) => {
-            translate::complete_many(context, *negotiated, header, body, reply);
+            complete_many::handle(context, *negotiated, header, body, reply);
         }
         Some(Opcode::FlowCompleteAndClaim) => {
             complete_claim::handle(context, header, body, reply);

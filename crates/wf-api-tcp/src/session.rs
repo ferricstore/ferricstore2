@@ -11,6 +11,7 @@ mod auth;
 mod budget;
 mod cluster;
 mod complete_claim;
+mod complete_many;
 mod connection;
 mod deadline;
 mod dispatch;

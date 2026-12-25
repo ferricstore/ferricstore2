@@ -520,8 +520,9 @@ the typed form `items` is a list of lists in the same order, or of maps that
 name `id`, `partition_key`, `lease_token` and `fencing_token` and may carry
 their own `result`, `error` or `payload`.
 
-`INDEPENDENT true` decides each Flow on its own. Without it, one Flow that is
-refused refuses every Flow of the batch in its partition.
+`INDEPENDENT true` decides each Flow on its own. Without it, a batch that names
+its partition is all or nothing: one Flow that is refused refuses them all, and
+the answer is that error. With `MIXED` each Flow is always decided on its own.
 
 **Answer:** as [`FLOW.CREATE_MANY`](#flowcreate_many)'s: `OK`, or for
 independent Flows a list in the order sent.

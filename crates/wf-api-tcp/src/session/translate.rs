@@ -15,7 +15,7 @@ use wf_application::commands::queue::{
 };
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header};
-use crate::request::{self, ClaimShape, DirectCompleteMany, DirectCreateMany};
+use crate::request::{self, ClaimShape, DirectCreateMany};
 use crate::response;
 
 use super::connection::ReplyTo;
@@ -345,54 +345,4 @@ pub(super) fn claim_due(
         request,
         Box::new(move |result| claim_reply(reply, result, shape, compact)),
     );
-}
-
-/// Prepares a compact `FLOW.COMPLETE_MANY` as a [`BatchOp`]; handles errors
-/// directly.
-pub(super) fn prepare_complete_many_batch(
-    context: &Context,
-    negotiated: Negotiated,
-    header: &Header,
-    body: &[u8],
-    reply: ReplyTo,
-) -> Option<BatchOp> {
-    let DirectCompleteMany {
-        independent,
-        ok_on_success,
-        completions,
-    } = match request::complete_many_direct(header.flags, body) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            refuse(reply, error.message());
-            return None;
-        }
-    };
-    if let Err(refusal) = context.check_keys_visit("FLOW.COMPLETE_MANY", |emit| {
-        keys::visit_completed_packed(&completions, emit)
-    }) {
-        generic::failed(reply, &refusal);
-        return None;
-    }
-    let single_ok = ok_on_success || !independent;
-    let compact = negotiated.ok_list();
-    Some(BatchOp::CompletePacked {
-        completions,
-        reply: Box::new(move |result| batch_reply_fast(reply, result, single_ok, compact)),
-    })
-}
-
-pub(super) fn complete_many(
-    context: &Context,
-    negotiated: Negotiated,
-    header: &Header,
-    body: &[u8],
-    reply: ReplyTo,
-) {
-    if let Some(BatchOp::CompletePacked { completions, reply }) =
-        prepare_complete_many_batch(context, negotiated, header, body, reply)
-    {
-        context
-            .service
-            .complete_many_packed_fast(completions, reply);
-    }
 }

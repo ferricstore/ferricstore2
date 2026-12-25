@@ -26,6 +26,7 @@ mod capabilities;
 mod claim_attributes;
 mod clock;
 mod cluster;
+mod compact_complete;
 mod compact_create;
 mod compact_replies;
 mod complete_claim;
@@ -284,6 +285,13 @@ impl FlowService for Scripted {
                 reply(Err(ServiceError::Domain(DomainError::StaleLease)));
             }
             FlowCommand::Mutate(mutation) => reply(Ok(Term::Bin(mutation.id))),
+            // One stale Flow refuses a batch that is all or nothing.
+            FlowCommand::Many(batch)
+                if batch.atomic()
+                    && batch.items.iter().any(|item| item.id.starts_with(b"stale")) =>
+            {
+                reply(Err(ServiceError::Domain(DomainError::StaleLease)));
+            }
             FlowCommand::Many(batch) => reply(Ok(Term::List(
                 batch
                     .items
