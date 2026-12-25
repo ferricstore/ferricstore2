@@ -270,6 +270,17 @@ fn an_approval_nobody_decided_in_time_reads_as_expired() -> TestResult {
     let overview = run(&node, "FLOW.GOVERNANCE.OVERVIEW", &[])??;
     let counts = field(&overview, "counts");
     assert_eq!(field(&counts, "pending_approvals"), Term::Int(1));
+    // A decision that comes later still does not change when it expired.
+    let decision = [
+        ("id", text("late")),
+        ("approver", text("a")),
+        ("now_ms", Term::Int(15_000)),
+    ];
+    conflict(run(&node, "FLOW.APPROVAL.APPROVE", &decision)?)?;
+    assert_eq!(
+        field(&get(&node, "late")?, "decided_at_ms"),
+        Term::Int(11_000)
+    );
     Ok(())
 }
 

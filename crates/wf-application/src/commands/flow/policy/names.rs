@@ -63,6 +63,14 @@ pub(super) fn patch(entries: &[(Vec<u8>, Term)]) -> Result<Entries, FlowError> {
     Ok(policy)
 }
 
+fn says_nothing(retention: &Term) -> bool {
+    match retention {
+        Term::Nil => true,
+        Term::List(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
 fn known(entries: Entries, names: &[&str]) -> Result<Entries, FlowError> {
     let mut policy = Entries::with_capacity(entries.len());
     let mut beside = Entries::new();
@@ -87,9 +95,10 @@ fn known(entries: Entries, names: &[&str]) -> Result<Entries, FlowError> {
             beside.retain(|(name, _)| !retention.iter().any(|(said, _)| said == name));
             retention.extend(beside);
         }
-        // `normalize` refuses what is neither a map nor nil.
-        Some((_, retention)) if !matches!(retention, Term::Nil) => {}
-        Some((_, retention)) => *retention = Term::Map(beside),
+        // Neither nil nor Elixir's empty keyword list says anything.
+        Some((_, retention)) if says_nothing(retention) => *retention = Term::Map(beside),
+        // `normalize` refuses what is not a map.
+        Some(_) => {}
         None => policy.push((b"retention".to_vec(), Term::Map(beside))),
     }
     Ok(policy)

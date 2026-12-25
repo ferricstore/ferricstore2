@@ -321,7 +321,7 @@ fn a_policy_takes_every_retention_name_and_no_unknown_one() -> TestResult {
             },
         }
     };
-    let set = set(
+    let first = set(
         &node,
         &[
             ("retention", options(&[("ttl_ms", Term::Int(5_000))])),
@@ -334,16 +334,31 @@ fn a_policy_takes_every_retention_name_and_no_unknown_one() -> TestResult {
         ],
     )??;
     // What `retention` itself says wins over a name beside it.
-    assert_eq!(field(&set, &["retention", "ttl_ms"]), Term::Int(5_000));
+    assert_eq!(field(&first, &["retention", "ttl_ms"]), Term::Int(5_000));
     assert_eq!(
-        field(&set, &["retention", "history_max_events"]),
+        field(&first, &["retention", "history_max_events"]),
         Term::Int(40)
     );
     let later = &["states", "later", "retention", "ttl_ms"];
-    assert_eq!(field(&set, later), Term::Int(3_000));
+    assert_eq!(field(&first, later), Term::Int(3_000));
     create_later(&node, "kept", "p")?;
     let kept = get_flow(&node, "kept", "p")?;
     assert_eq!(field(&kept, &["retention_ttl_ms"]), Term::Int(3_000));
+
+    // An empty `retention`, which Elixir sends as a list, says nothing.
+    let empty = |name| (name, Term::List(Vec::new()));
+    let days = |name| (name, Term::Int(8_000));
+    let state = options(&[empty("retention"), days("retention_ttl_ms")]);
+    let set = set(
+        &node,
+        &[
+            empty("retention"),
+            days("retention_ttl_ms"),
+            ("states", options(&[("later", state)])),
+        ],
+    )??;
+    assert_eq!(field(&set, &["retention", "ttl_ms"]), Term::Int(8_000));
+    assert_eq!(field(&set, later), Term::Int(8_000));
 
     let unknown = |name: &str| format!("ERR flow policy has no option {name}");
     // `priority` is an option of other commands, `max_retry` of none.

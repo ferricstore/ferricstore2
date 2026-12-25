@@ -264,9 +264,8 @@ fn decide(decision: &Decision, mut approval: Approval, wall: u64) -> Decided {
             None,
         );
     }
-    if approval.expires_at_ms.is_some_and(|at| now >= at) {
-        approval.status = Status::Expired;
-        approval.decided_at_ms = Some(now);
+    approval = approval.standing_at(now);
+    if approval.status == Status::Expired {
         let message = text(&[
             b"Approval ",
             &approval.id,
