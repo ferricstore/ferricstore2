@@ -1,6 +1,8 @@
 //! Packed claimed-Flow reply slab.
 
 use super::super::ClaimedFlow;
+use crate::commands::flow::Term;
+
 use super::ByteSpan;
 
 /// One claimed Flow inside a [`PackedClaimedFlows`] reply.
@@ -21,6 +23,9 @@ pub struct PackedClaimedItem {
     /// Whether it was taken from a worker whose lease ended. No reply carries
     /// it.
     pub reclaimed: bool,
+    /// Its attributes as an encoded map, when the claim asked for records;
+    /// an empty span otherwise.
+    pub attributes: ByteSpan,
 }
 
 /// Claimed Flows packed into a single contiguous byte buffer so replying drops
@@ -97,6 +102,7 @@ impl PackedClaimedFlows {
                 run_state,
                 priority,
                 reclaimed,
+                attributes: ByteSpan::default(),
             })
         })();
         if let Some(item) = added {
@@ -128,6 +134,7 @@ impl PackedClaimedFlows {
                 run_state: item.run_state.shifted(base)?,
                 priority: item.priority,
                 reclaimed: item.reclaimed,
+                attributes: item.attributes.shifted(base)?,
             });
         }
         Some(())
@@ -157,7 +164,32 @@ impl PackedClaimedFlows {
         item.run_state.slice(&self.data)
     }
 
-    /// Packs owned [`ClaimedFlow`]s into a single slab.
+    /// The encoded attributes map of `item`; empty when the claim did not ask
+    /// for records.
+    #[must_use]
+    pub fn item_attributes(&self, item: &PackedClaimedItem) -> &[u8] {
+        item.attributes.slice(&self.data)
+    }
+
+    /// Adds the attributes of `record` to the Flow pushed last.
+    fn attach_attributes(&mut self, record: &Term) -> Option<()> {
+        let attributes = record.get(b"attributes")?;
+        let saved = self.data.len();
+        let start = u32::try_from(saved).ok()?;
+        let span = attributes
+            .encode(&mut self.data)
+            .and_then(|()| u32::try_from(self.data.len()).ok()?.checked_sub(start));
+        if let (Some(len), Some(item)) = (span, self.items.last_mut()) {
+            item.attributes = ByteSpan::new(start, len);
+            Some(())
+        } else {
+            self.data.truncate(saved);
+            None
+        }
+    }
+
+    /// Packs owned [`ClaimedFlow`]s into a single slab, with the attributes of
+    /// those that have a record.
     #[must_use]
     pub fn from_unpacked(flows: &[ClaimedFlow]) -> Self {
         let bytes = flows.iter().fold(0_usize, |acc, flow| {
@@ -168,13 +200,16 @@ impl PackedClaimedFlows {
         });
         let mut packed = Self::with_capacity(flows.len(), bytes);
         for flow in flows {
-            let _pushed = packed.push(
+            let pushed = packed.push(
                 &flow.id,
                 &flow.partition,
                 &flow.lease_token,
                 flow.fence,
                 (&flow.run_state, flow.priority, flow.reclaimed),
             );
+            if let (Some(()), Some(record)) = (pushed, &flow.record) {
+                let _attached = packed.attach_attributes(record);
+            }
         }
         packed
     }

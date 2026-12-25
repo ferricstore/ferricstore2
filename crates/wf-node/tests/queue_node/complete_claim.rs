@@ -6,6 +6,7 @@
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
+use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
     BatchOutcomes, ClaimFlows, ClaimGovernance, CompleteAndClaimOutcome, CreateFlows, NewFlow,
@@ -531,6 +532,45 @@ fn fused_complete_and_claim_spills_short_claim_and_parks_when_blocking() -> Test
         let claimed_late = woken.claimed?;
         assert_eq!(claimed_late.len(), 1);
         assert_eq!(claimed_late.item_id(&claimed_late.items[0]), b"b-late");
+    }
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn a_packed_claim_for_records_carries_the_attributes() -> TestResult {
+    let dir = directory("packed-claim-attributes")?;
+    {
+        let node = open(&dir, 4)?;
+        let model = term_map(vec![("model", Term::text("big"))]);
+        let request = |flow_type: &str| {
+            let mut request = claim_spec(b"w1", 2, Some(b"p"));
+            request.flow_type = flow_type.into();
+            request.records = Some(Include::default());
+            request
+        };
+        for flow_type in ["claimed", "after"] {
+            for (id, attributes) in [("tagged", Some(model.clone())), ("plain", None)] {
+                let mut entries = vec![
+                    ("id", Term::text(&format!("{flow_type}-{id}"))),
+                    ("type", Term::text(flow_type)),
+                    ("partition_key", Term::text("p")),
+                ];
+                entries.extend(attributes.map(|attributes| ("attributes", attributes)));
+                run_flow(&node, "FLOW.CREATE", entries)?;
+            }
+        }
+        let claimed = call(|reply| node.claim_due_packed(request("claimed"), reply))??;
+        let nothing_done = pack_completions(None, &[])?;
+        let after = run_complete_and_claim(&node, nothing_done, request("after"))?.claimed?;
+        for flows in [claimed, after] {
+            assert_eq!(flows.len(), 2);
+            for item in &flows.items {
+                let attributes = Term::decode(flows.item_attributes(item)).map(|(map, _)| map);
+                let tagged = flows.item_id(item).ends_with(b"tagged");
+                assert_eq!(attributes, tagged.then(|| model.clone()));
+            }
+        }
     }
     std::fs::remove_dir_all(&dir)?;
     Ok(())

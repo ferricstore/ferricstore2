@@ -255,10 +255,12 @@ pub struct ClaimedJob<'a> {
     pub fencing_token: i64,
     /// Run state, sent for the state shapes.
     pub run_state: &'a [u8],
+    /// The attributes as an encoded map, sent for the attribute shapes. Empty
+    /// for none, which is sent as a map with no entries.
+    pub attributes: &'a [u8],
 }
 
-/// The compact claim reply (tag `0x80`). Attributes are always an empty map:
-/// this server refuses attribute options on create, so no Flow has any.
+/// The compact claim reply (tag `0x80`).
 ///
 /// # Errors
 /// Refuses more than `u32::MAX` jobs or an over-long field.

@@ -7,6 +7,7 @@
 //! service does not implement are refused by name.
 
 use wf_application::authorization::keys;
+use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::{self, FlowCommand};
 use wf_application::commands::queue::{
     BatchOp, BatchOutcomes, ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome, NewFlow,
@@ -312,7 +313,8 @@ pub(super) fn build_claim_request(
         block_ms,
         cancellation: block_ms.map(|_| context.closed.clone()),
         now_ms: None,
-        records: None,
+        // The attributes of a Flow come with its record.
+        records: parsed.shape.has_attributes().then(Include::default),
         governance: ClaimGovernance::default(),
     };
     Ok((request, parsed.shape))

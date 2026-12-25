@@ -63,6 +63,7 @@ fn the_sdk_queue_frames_get_elixir_shaped_compact_replies() -> TestResult {
         lease_token: &token,
         fencing_token: 1,
         run_state: b"queued",
+        attributes: &[],
     };
     assert_eq!(
         claimed.body,
@@ -94,6 +95,7 @@ fn without_negotiation_replies_are_typed() -> TestResult {
         lease_token: &token,
         fencing_token: 1,
         run_state: b"queued",
+        attributes: &[],
     };
     assert_eq!(
         claimed.body,

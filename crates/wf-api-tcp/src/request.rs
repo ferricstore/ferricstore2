@@ -177,6 +177,14 @@ pub enum ClaimShape {
     JobsStateAttributes,
 }
 
+impl ClaimShape {
+    /// Whether each job carries its Flow's attributes.
+    #[must_use]
+    pub const fn has_attributes(self) -> bool {
+        matches!(self, Self::JobsAttributes | Self::JobsStateAttributes)
+    }
+}
+
 /// The partitions a claim may take Flows from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Partitions {

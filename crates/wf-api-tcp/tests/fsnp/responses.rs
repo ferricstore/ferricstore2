@@ -44,6 +44,7 @@ fn compact_claim_jobs_match_elixir() -> TestResult {
             lease_token,
             fencing_token,
             run_state: b"running",
+            attributes: &[],
         });
     }
     assert_eq!(rows.0, []);
@@ -64,6 +65,7 @@ fn claim_shapes_add_run_state_and_attributes() -> TestResult {
         lease_token: b"w:1:1",
         fencing_token: 1,
         run_state: b"running",
+        attributes: &[],
     };
     let mut base = vec![0, 0, 0x80, 0, 0, 0, 1];
     for part in [b"f".as_slice(), b"__flow_auto__:1", b"w:1:1"] {
@@ -100,6 +102,7 @@ fn typed_claim_jobs_are_rows_of_typed_values() -> TestResult {
         lease_token: b"l",
         fencing_token: 2,
         run_state: b"running",
+        attributes: &[],
     };
     let body = response::typed_claim_jobs(&[job], ClaimShape::Jobs)?;
     let mut expected = vec![0, 0, 5, 0, 0, 0, 1, 5, 0, 0, 0, 4];

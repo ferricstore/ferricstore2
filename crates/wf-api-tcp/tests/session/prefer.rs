@@ -67,6 +67,7 @@ fn echoed(run_state: &str) -> TestResult<Vec<u8>> {
         lease_token: b"prefers:1:1",
         fencing_token: 1,
         run_state: run_state.as_bytes(),
+        attributes: &[],
     };
     Ok(response::typed_claim_jobs(&[job], ClaimShape::JobsState)?)
 }

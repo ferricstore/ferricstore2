@@ -187,6 +187,15 @@ pub(super) fn encode_service_error(
     }
 }
 
+/// A job's attributes as the map its row carries.
+fn encoded_attributes(job: ClaimedJob<'_>) -> &[u8] {
+    if job.attributes.is_empty() {
+        &EMPTY_ATTRIBUTES
+    } else {
+        job.attributes
+    }
+}
+
 pub(super) fn compact_claim_len(job: ClaimedJob<'_>, shape: ClaimShape) -> usize {
     let mut len = 20_usize
         .saturating_add(job.id.len())
@@ -198,11 +207,8 @@ pub(super) fn compact_claim_len(job: ClaimedJob<'_>, shape: ClaimShape) -> usize
     ) {
         len = len.saturating_add(4).saturating_add(job.run_state.len());
     }
-    if matches!(
-        shape,
-        ClaimShape::JobsAttributes | ClaimShape::JobsStateAttributes
-    ) {
-        len = len.saturating_add(EMPTY_ATTRIBUTES.len());
+    if shape.has_attributes() {
+        len = len.saturating_add(encoded_attributes(job).len());
     }
     len
 }
@@ -222,11 +228,8 @@ pub(super) fn write_compact_job(
     ) {
         put_bin(job.run_state, out)?;
     }
-    if matches!(
-        shape,
-        ClaimShape::JobsAttributes | ClaimShape::JobsStateAttributes
-    ) {
-        out.extend_from_slice(&EMPTY_ATTRIBUTES);
+    if shape.has_attributes() {
+        out.extend_from_slice(encoded_attributes(job));
     }
     Ok(())
 }
@@ -241,6 +244,7 @@ pub(super) fn packed_as_job<'a>(
         lease_token: flows.item_lease_token(item),
         fencing_token: i64::try_from(item.fence).unwrap_or(i64::MAX),
         run_state: flows.item_run_state(item),
+        attributes: flows.item_attributes(item),
     }
 }
 
@@ -312,11 +316,8 @@ fn write_typed_job(
         out.push(4);
         put_bin(job.run_state, out)?;
     }
-    if matches!(
-        shape,
-        ClaimShape::JobsAttributes | ClaimShape::JobsStateAttributes
-    ) {
-        out.extend_from_slice(&EMPTY_ATTRIBUTES);
+    if shape.has_attributes() {
+        out.extend_from_slice(encoded_attributes(job));
     }
     Ok(())
 }

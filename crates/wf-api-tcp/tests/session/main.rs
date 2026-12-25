@@ -23,6 +23,7 @@ use wf_domain::value::DomainError;
 mod auth;
 mod backpressure;
 mod capabilities;
+mod claim_attributes;
 mod clock;
 mod cluster;
 mod compact_create;
@@ -194,13 +195,15 @@ impl QueueService for Scripted {
                 b"queued".to_vec()
             },
             record: request.records.as_ref().map(|_| {
-                Term::Map(vec![
+                let mut entries = vec![
                     (b"fencing_token".to_vec(), Term::Int(1)),
                     (b"id".to_vec(), Term::text("f1")),
                     (b"lease_token".to_vec(), Term::text("w:1:1")),
                     (b"partition_key".to_vec(), Term::text("__flow_auto__:7")),
                     (b"state".to_vec(), Term::Bin(request.states.concat())),
-                ])
+                ];
+                entries.extend(attributes(&request.worker));
+                Term::Map(entries)
             }),
         };
         reply(Ok(vec![job].into_iter().take(request.limit).collect()));
@@ -212,6 +215,12 @@ impl QueueService for Scripted {
             .map(|completion| outcome(&completion.id, b"stale", DomainError::StaleLease))
             .collect()));
     }
+}
+
+/// The Flow that worker `tagged` claims has an attribute; others have none.
+fn attributes(worker: &[u8]) -> Option<(Vec<u8>, Term)> {
+    let model = Term::Map(vec![(b"model".to_vec(), Term::text("big"))]);
+    (worker == b"tagged").then(|| (b"attributes".to_vec(), model))
 }
 
 /// A claim's window and the partitions it prefers.
