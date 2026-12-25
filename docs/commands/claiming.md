@@ -376,7 +376,9 @@ the node says it can.
 Completes the Flows of the last claim and claims the next ones in one turn. It
 does what [`FLOW.COMPLETE_MANY`](lifecycle.md#flowcomplete_many) and then
 `FLOW.CLAIM_DUE` do, with one answer that has both parts. If completing one
-Flow is refused, the others are completed and the claim still runs.
+Flow is refused, the others are completed, as the workers of the SDKs ask with
+`INDEPENDENT`; without that the Flows go together, as in `FLOW.COMPLETE_MANY`.
+The claim runs either way.
 [ADR-036](../adr/036-flow-complete-and-claim.md) has its bytes.
 
 ### FLOW.PUSH.SUBSCRIBE

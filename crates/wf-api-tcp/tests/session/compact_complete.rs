@@ -1,8 +1,10 @@
-//! The SDK's compact `FLOW.COMPLETE_MANY`: a batch in one named partition that is not
-//! independent is all or nothing, whichever way it reaches the server (ADR-014).
+//! The SDK's compact `FLOW.COMPLETE_MANY`: a batch that is not independent goes
+//! together, whichever way it reaches the server (ADR-014): the whole batch in one
+//! named partition, else the Flows of each partition.
 
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 use wf_api_tcp::response::{self, ItemOutcome, STATUS_ERROR};
+use wf_application::commands::flow::Term;
 
 use super::handshake::negotiate;
 use super::{Client, TestResult, start};
@@ -65,24 +67,39 @@ fn one_stale_flow_refuses_a_batch_that_goes_together() -> TestResult {
 }
 
 #[test]
-fn other_batches_decide_each_flow() -> TestResult {
+fn independent_batches_decide_each_flow() -> TestResult {
     let running = start()?;
     let mut client = Client::connect(&running)?;
     negotiate(&mut client)?;
     let each = [ItemOutcome::Ok, ItemOutcome::Error("ERR stale flow lease")];
-    for (partition, independent) in [
-        (Some("p"), INDEPENDENT),
-        (None, INDEPENDENT),
-        (None, TOGETHER),
-        (None, DEFAULT),
-    ] {
+    for partition in [Some("p"), None] {
         let partial = client.call(
             COMPLETE_MANY,
             1,
             FLAG_CUSTOM_PAYLOAD,
-            &body(partition, independent, &["a", "stale1"])?,
+            &body(partition, INDEPENDENT, &["a", "stale1"])?,
         )?;
         assert_eq!(partial.body, response::item_outcomes(&each)?);
+    }
+    Ok(())
+}
+
+/// The general command groups them by partition; the fast path decides each.
+#[test]
+fn flows_of_several_partitions_go_to_the_general_command() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    negotiate(&mut client)?;
+    // The general command of the test's service names the Flows.
+    let general = response::term(&Term::List(vec![Term::text("a"), Term::text("b")]))?;
+    for together in [DEFAULT, TOGETHER] {
+        let answer = client.call(
+            COMPLETE_MANY,
+            1,
+            FLAG_CUSTOM_PAYLOAD,
+            &body(None, together, &["a", "b"])?,
+        )?;
+        assert_eq!(answer.body, general);
     }
     Ok(())
 }

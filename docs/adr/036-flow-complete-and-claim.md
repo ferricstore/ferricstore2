@@ -80,6 +80,11 @@ half without changing any workflow, lease, or durability semantics.
     serves a worker that completes, then claims in a separate request.
   - Completion and claim outcomes are joined independently so a per-item lease
     error on completions never discards freshly leased jobs (nor vice versa).
+  - Completions that are not independent go together, as in
+    `FLOW.COMPLETE_MANY` (ADR-014). The packed path decides each one, so since
+    26 Dec such a batch runs as the general `FLOW.COMPLETE_MANY` first and claims
+    after it, in two rounds. SDK workers send `independent`. Before, a refused
+    Flow left the others of its batch completed.
   - Pipelined `FLOW.COMPLETE_AND_CLAIM` frames also participate in
     `BatchOp` / `dispatch_batch` wakeup coalescing on a connection.
 - **ACL (ADR-030):**

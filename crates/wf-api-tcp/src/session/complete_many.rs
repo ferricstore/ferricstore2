@@ -1,6 +1,7 @@
 //! Compact `FLOW.COMPLETE_MANY`. A batch that decides each Flow on its own takes the
-//! packed fast path. One in a named partition that is not independent is all or
-//! nothing (ADR-014), which only the generic command does.
+//! packed fast path. Those of one that is not independent go together, all of them
+//! or, if each names its own partition, those of each partition (ADR-014), which only
+//! the generic command does.
 
 use wf_application::authorization::keys;
 use wf_application::commands::queue::BatchOp;
@@ -13,8 +14,8 @@ use super::dispatch::{Context, Negotiated, refuse};
 use super::generic;
 use super::translate::batch_reply_fast;
 
-/// Prepares the batch as a [`BatchOp`]. A batch that is all or nothing goes to
-/// the generic command, after `ops` to keep the request order; errors are
+/// Prepares the batch as a [`BatchOp`]. One that is not independent goes to the
+/// generic command, after `ops` to keep the request order; errors are
 /// answered directly.
 pub(super) fn prepare_batch(
     context: &Context,
@@ -35,7 +36,7 @@ pub(super) fn prepare_batch(
             return None;
         }
     };
-    if !independent && completions.partition.is_some() {
+    if !independent {
         if !ops.is_empty() {
             context.service.dispatch_batch(ops);
         }
@@ -55,11 +56,10 @@ pub(super) fn prepare_batch(
         generic::failed(reply, &refusal);
         return None;
     }
-    let single_ok = ok_on_success || !independent;
     let compact = negotiated.ok_list();
     Some(BatchOp::CompletePacked {
         completions,
-        reply: Box::new(move |result| batch_reply_fast(reply, result, single_ok, compact)),
+        reply: Box::new(move |result| batch_reply_fast(reply, result, ok_on_success, compact)),
     })
 }
 

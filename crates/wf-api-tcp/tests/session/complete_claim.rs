@@ -272,6 +272,44 @@ fn complete_and_claim_succeeds_and_reports_partial_errors_independently() -> Tes
     Ok(())
 }
 
+/// A completion that is not independent goes together here as in
+/// `FLOW.COMPLETE_MANY`, and the claim runs either way.
+#[test]
+fn a_batch_that_goes_together_is_refused_together_and_still_claims() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    let items: [CompleteItem<'_>; 2] = [
+        (b"job-1", None, b"w:1:1", 1),
+        (b"stale-2", None, b"w:1:1", 1),
+    ];
+    let body = |partition: &[u8], items: &[CompleteItem<'_>]| -> TestResult<Vec<u8>> {
+        let whole = build_request(items, b"w1", 1, 1)?;
+        // After both tags: the batch's partition, the clock and the mark.
+        let (tags, rest) = whole.split_at(2);
+        let (_none, rest) = rest.split_at(4);
+        let (clock, rest) = rest.split_at(8);
+        let mut out = tags.to_vec();
+        put_bin(partition, &mut out)?;
+        out.extend_from_slice(clock);
+        out.push(1);
+        out.extend_from_slice(rest.get(1..).unwrap_or_default());
+        Ok(out)
+    };
+    let refused = body(b"p", &items)?;
+    let frame = client.call(COMPLETE_AND_CLAIM, 1, FLAG_CUSTOM_PAYLOAD, &refused)?;
+    let (complete, claim) = decode_compact_reply(&frame.body)?;
+    let stale = "ERR stale flow lease".to_owned();
+    assert_eq!(complete, DecodedComplete::Error(STATUS_ERROR, stale));
+    assert!(matches!(claim, DecodedClaim::Jobs(ref jobs) if jobs.len() == 1));
+
+    let good = body(b"p", items.get(..1).unwrap_or_default())?;
+    let frame = client.call(COMPLETE_AND_CLAIM, 1, FLAG_CUSTOM_PAYLOAD, &good)?;
+    let (complete, claim) = decode_compact_reply(&frame.body)?;
+    assert_eq!(complete, DecodedComplete::AllOk(1));
+    assert!(matches!(claim, DecodedClaim::Jobs(ref jobs) if jobs.len() == 1));
+    Ok(())
+}
+
 #[test]
 fn complete_and_claim_refuses_non_compact_and_enforces_acls() -> TestResult {
     let running = start()?;

@@ -536,10 +536,12 @@ their own `result`, `error` or `payload`.
 
 `INDEPENDENT true` decides each Flow on its own. Without it, a batch that names
 its partition is all or nothing: one Flow that is refused refuses them all, and
-the answer is that error. With `MIXED` each Flow is always decided on its own.
+the answer is that error. With `MIXED`, the Flows of each partition go together:
+one that is refused refuses the others in its partition, and no more.
 
 **Answer:** as [`FLOW.CREATE_MANY`](#flowcreate_many)'s: `OK`, or for
-independent Flows a list in the order sent.
+independent Flows, and `MIXED` ones of which some were refused, a list in the
+order sent.
 
 ### FLOW.COMPLETE_MANY
 

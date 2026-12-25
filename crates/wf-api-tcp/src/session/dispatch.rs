@@ -237,7 +237,7 @@ pub(super) fn push_batchable(
     ops: &mut Vec<BatchOp>,
 ) {
     if header.opcode == Opcode::FlowCompleteAndClaim.code() {
-        if let Some(op) = complete_claim::prepare_batch(context, header, body, reply) {
+        if let Some(op) = complete_claim::prepare_batch(context, header, body, reply, ops) {
             ops.push(op);
         }
         return;
