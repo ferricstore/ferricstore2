@@ -12,6 +12,8 @@ const SINGLE: u8 = 0;
 const LEADER: u8 = 1;
 const FOLLOWER: u8 = 2;
 const STOPPING: u8 = 3;
+/// A follower whose shards get ready to serve.
+const PROMOTING: u8 = 4;
 
 /// The shards' shared role.
 #[derive(Clone)]
@@ -33,17 +35,29 @@ impl Role {
         matches!(self.0.load(Ordering::Acquire), SINGLE | LEADER)
     }
 
-    /// A follower's shards serve; a stopping member's never do again.
-    pub(crate) fn lead(&self) {
-        let _led = self
-            .0
-            .compare_exchange(FOLLOWER, LEADER, Ordering::AcqRel, Ordering::Acquire);
+    fn change(&self, from: u8, to: u8) -> bool {
+        self.0
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
-    pub(crate) fn follow(&self) {
-        let _followed =
-            self.0
-                .compare_exchange(LEADER, FOLLOWER, Ordering::AcqRel, Ordering::Acquire);
+    /// A follower's shards get ready to serve.
+    pub(crate) fn promote(&self) {
+        let _promoting = self.change(FOLLOWER, PROMOTING);
+    }
+
+    /// The shards that got ready serve, unless the member follows again since;
+    /// a stopping member's never do. Returns whether they do.
+    pub(crate) fn lead(&self) -> bool {
+        self.change(PROMOTING, LEADER)
+    }
+
+    /// The member follows. Returns whether it did not: its shards served, or got
+    /// ready to.
+    pub(crate) fn follow(&self) -> bool {
+        // In the order a promotion goes, so that one that ends between the two
+        // does not get by.
+        self.change(PROMOTING, FOLLOWER) || self.change(LEADER, FOLLOWER)
     }
 
     /// The member is stopping: its shards decide no more client requests,

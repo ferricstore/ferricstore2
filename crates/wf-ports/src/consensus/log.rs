@@ -224,7 +224,8 @@ pub trait ReplicatedMachine: Send + Sync {
     fn promote(&self, done: Applied);
 
     /// This member does not lead: called on every change of what it knows
-    /// while it does not, so it does nothing when already following.
+    /// while it does not, so it does nothing when already following. A promotion
+    /// that has not ended is undone: its `done` is called, and it does not serve.
     fn demote(&self);
 
     /// Starts capturing the machine as it is now, every proposal handed to

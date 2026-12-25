@@ -78,8 +78,10 @@ impl Countdown {
     }
 }
 
-/// Leads once every shard serves, then reports. The places of running limits
-/// that no Flow holds are looked for just before, and freed just after.
+/// Leads once every shard is ready to serve, then reports. The places of running
+/// limits that no Flow holds are looked for just before, and freed just after. A
+/// member demoted meanwhile does not lead: what its shards decided now would
+/// never be committed.
 fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
     Box::new(move |outcome| {
         let (Ok(()), Some(router)) = (&outcome, router.upgrade()) else {
@@ -87,8 +89,11 @@ fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
         };
         let free = Arc::clone(&router);
         unheld::find(&router, move |places| {
-            role.lead();
-            release_all(&free, places);
+            if role.lead() {
+                release_all(&free, places);
+            } else {
+                quiet(&Arc::downgrade(&free));
+            }
             done(Ok(()));
         });
     })
@@ -169,6 +174,11 @@ impl ReplicatedMachine for Replicas {
         let Some(router) = self.router.upgrade() else {
             return done(Err(machine_error("the node is stopping")));
         };
+        // One that led until now, and was not told that it stopped, starts
+        // over: the search for places that no Flow holds needs shards that
+        // decide nothing.
+        self.demote();
+        self.role.promote();
         let weak = Weak::clone(&self.router);
         let role = self.role.clone();
         let policies = Box::new(move |policies: Result<Vec<_>, ServiceError>| {
@@ -213,10 +223,8 @@ impl ReplicatedMachine for Replicas {
 
     fn demote(&self) {
         // Called on every change while this member does not lead.
-        if !self.role.serves() {
-            return;
+        if self.role.follow() {
+            quiet(&self.router);
         }
-        self.role.follow();
-        quiet(&self.router);
     }
 }

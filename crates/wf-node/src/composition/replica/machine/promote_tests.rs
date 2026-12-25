@@ -102,4 +102,44 @@ mod suite {
         std::fs::remove_dir_all(path)?;
         Ok(())
     }
+
+    /// Leading takes the shards' answers, and another member may take over
+    /// meanwhile: a round decided after that is never committed.
+    #[test]
+    fn a_member_that_stops_leading_before_its_shards_serve_does_not_serve() -> TestResult {
+        let path = std::env::temp_dir().join(format!("wf-demoted-{}", std::process::id()));
+        let config = QueueNodeConfig {
+            shards: 2,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&path, config)?;
+        let router = node.router.as_ref().ok_or("running node router")?;
+        let member = Replicas {
+            router: Arc::downgrade(router),
+            role: Role::follower(),
+        };
+        // Shard 0 waits here, so the promotion cannot end before the demotion.
+        let (open, gate) = mpsc::channel::<()>();
+        let done = Box::new(move |_oldest| {
+            let _opened = gate.recv_timeout(WAIT);
+        });
+        router.send(0, Request::OldestDue { done });
+        let (told, answer) = mpsc::channel();
+        member.promote(Box::new(move |outcome| {
+            let _told = told.send(outcome);
+        }));
+        member.demote();
+        open.send(())?;
+        answer.recv_timeout(WAIT)??;
+        assert!(!member.serves(), "another member leads");
+
+        lead(&member)?;
+        assert!(member.serves(), "it leads again later");
+        member.demote();
+        assert!(!member.serves());
+        drop(node);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
 }

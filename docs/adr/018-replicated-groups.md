@@ -221,7 +221,8 @@ machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
    found two older faults: a member whose promotion ended after another
    member took over stayed marked as leading (it now re-checks after the
    promotion, and the watcher demotes on every change while the member
-   does not lead), and members started at once could share an epoch, so
+   does not lead; since 26 Dec a demotion also ends a promotion that waits
+   for its shards, so the member does not serve in between), and members started at once could share an epoch, so
    one skipped the other's rounds as its own (only rounds this member
    proposed in this process are skipped).
 
