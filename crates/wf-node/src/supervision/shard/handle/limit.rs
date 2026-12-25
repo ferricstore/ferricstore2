@@ -12,8 +12,8 @@ use wf_application::commands::flow::governance::limit;
 use super::super::super::completer::Finish;
 use super::super::Done;
 use super::super::command::RoundLog;
-use super::super::state::ShardState;
 use super::super::state::lost::GivenBack;
+use super::super::state::{Parts, ShardState};
 
 /// Internal fast-path running-limit request bypassing `Term::Map` view
 /// allocation and supporting multi-shard batched releases.
@@ -33,6 +33,9 @@ pub(crate) enum LimitOp {
     },
     /// Gives back the places of Flows whose leases ended by `now`.
     GiveBackLost { now: u64, done: Done<GivenBack> },
+    /// The extension of this Flow, for which the place of `credit` may have been
+    /// taken again, was refused. Nobody waits for it.
+    NotExtended { flow: Parts, credit: Credit },
     /// The credits in use of the running limits here; answered at once.
     InUse { done: Done<Vec<Credit>> },
     /// The reservations in these limits that running Flows here hold; answered
@@ -55,6 +58,8 @@ impl LimitOp {
             Self::Lease { done, .. } => done(Err(error)),
             Self::ReleaseBatch { done, .. } => done(Err(error)),
             Self::GiveBackLost { done, .. } => done(Err(error)),
+            // The next leader looks for the places that no Flow has.
+            Self::NotExtended { .. } => {}
             Self::InUse { done } => done(Err(error)),
             Self::Held { done, .. } => done(Err(error)),
         }
@@ -89,6 +94,10 @@ pub(super) fn handle(
         LimitOp::GiveBackLost { now, done } => {
             let given_back = state.give_back_lost(now);
             Finish::boxed(move |durable| done(durable.map(|()| given_back)))
+        }
+        LimitOp::NotExtended { flow, credit } => {
+            state.not_extended(&flow, credit);
+            return None;
         }
         LimitOp::InUse { done } => {
             done(Ok(state.running_credits_in_use()));

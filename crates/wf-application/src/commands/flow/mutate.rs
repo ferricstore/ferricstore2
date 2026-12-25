@@ -121,9 +121,9 @@ pub enum Change {
         lease_ms: u64,
         /// Reply `OK` instead of the record (`return: ok_on_success`).
         ok_on_success: bool,
-        /// The node renewed the Flow's credit lease first (audit G54), when
-        /// its shard had given back the places of the Flows whose leases ended
-        /// up to this time; a client never sets it.
+        /// The node renewed the Flow's credit lease first (audit G54), after
+        /// this release of the Flow's place by its shard, 0 with none; a client
+        /// never sets it.
         renewed: Option<u64>,
     },
 }

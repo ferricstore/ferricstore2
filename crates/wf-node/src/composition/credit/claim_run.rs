@@ -312,6 +312,7 @@ pub(super) fn handle_spend_refusal(
     if run.ask_for_lost && park::is_credit_exhausted(&error) {
         return lost::give_back(router, run, error);
     }
+    let until = run.until();
     let GovernedRun {
         router: weak_router,
         cache,
@@ -328,7 +329,12 @@ pub(super) fn handle_spend_refusal(
         ..
     } = *run;
     let error = match error {
-        ServiceError::Governance(denial) if governed.auto.is_some() => {
+        ServiceError::Governance(mut denial) if governed.auto.is_some() => {
+            if !governed.strict {
+                let lease = (governed.scope.as_slice(), governed.shard_id);
+                let ahead = cache::kept(&cache, lease, until);
+                denial.leased = denial.leased.saturating_add(ahead);
+            }
             ServiceError::Governance(Box::new(denial.with_leased_as_free()))
         }
         error => error,

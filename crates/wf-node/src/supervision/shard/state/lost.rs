@@ -50,17 +50,19 @@ impl ShardState {
     }
 
     /// Queues for release the places, in any limit, of the Flows whose leases
-    /// ended by `now` and after those of the last look. Such a Flow still runs
+    /// ended by `now` and after those of the last look, or that were leased since
+    /// and ended before it. Such a Flow still runs
     /// as far as anyone knows, and keeps its credit's name: a release of a
     /// credit already released changes nothing, and an extension that comes late
     /// takes the place again, if there is one.
     pub(crate) fn give_back_lost(&mut self, now: u64) -> GivenBack {
-        let since = self.given_back_until.saturating_add(1);
+        let since = self.type_buckets.looked.places.saturating_add(1);
         if self.earliest_lease() > now || since > now {
             return GivenBack::default();
         }
         let until = self.look_until(since, now);
-        let before = self.credit_releases.len();
+        let mut looked = self.type_buckets.looked.places;
+        let mut places = 0_usize;
         for (type_id, priority) in self.type_buckets.ended_leases(now) {
             let queue = QueueKey {
                 type_id,
@@ -75,16 +77,18 @@ impl ShardState {
             {
                 // No later than the last lease seen: a caller's clock may be
                 // ahead of those the next leases are timed by.
-                self.given_back_until = self.given_back_until.max(at);
+                looked = looked.max(at);
                 let credit = self
                     .records
                     .slot(slot)
                     .and_then(|entry| credit_of(entry.meta.as_deref()));
-                self.credit_releases.extend(credit.cloned());
+                let given_back = credit.is_some_and(|credit| self.places.give_back(credit));
+                places = places.saturating_add(usize::from(given_back));
             }
         }
+        self.type_buckets.looked.places = looked;
         GivenBack {
-            places: self.credit_releases.len().saturating_sub(before),
+            places,
             more: until < now,
         }
     }
@@ -97,7 +101,7 @@ impl ShardState {
         if !self.live || self.earliest_lease() > now || now < next {
             return false;
         }
-        let since = self.lost_until.saturating_add(1);
+        let since = self.type_buckets.looked.told.saturating_add(1);
         let until = self.look_until(since, now);
         let since = (since, 0);
         let mut any = false;
@@ -126,7 +130,7 @@ impl ShardState {
                 });
             }
         }
-        self.lost_until = until;
+        self.type_buckets.looked.told = until;
         self.lost_checked_at = now;
         any
     }

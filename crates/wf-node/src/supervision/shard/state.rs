@@ -39,6 +39,7 @@ pub(crate) mod lost;
 mod mutate;
 mod ordered;
 mod placed;
+mod places;
 mod policy;
 mod preferred;
 mod query;
@@ -177,13 +178,11 @@ pub(crate) struct ShardState {
     /// FIFO lanes and round-staged arrivals (step 9b, Wave 10B).
     lanes: fifo::Lanes,
     freed: freed::FreedLog,
-    /// Up to when the claims that wait were told of leases that ended.
-    lost_until: u64,
     /// When `note_lost` last scanned ended leases (throttle clock, separate
-    /// from `lost_until`).
+    /// from how far it got, `index::Looked`).
     lost_checked_at: u64,
-    /// Up to which lease end the places of lost Flows were given back.
-    given_back_until: u64,
+    /// The places of lost Flows given back.
+    places: places::Places,
     /// Deadlines of live Flows with an active-time limit and next sweep time.
     deadlines: BTreeMap<(u64, u64), Key>,
     timeouts_due: u64,
@@ -251,9 +250,8 @@ impl ShardState {
             has_fifo_policy: false,
             lanes: Map::default(),
             freed: freed::FreedLog::default(),
-            lost_until: 0,
             lost_checked_at: 0,
-            given_back_until: 0,
+            places: places::Places::default(),
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
             catalog: catalog::Catalog::default(),
@@ -288,9 +286,9 @@ impl ShardState {
         self.live = false;
         self.follow();
         self.preferred.clear();
-        self.lost_until = 0;
+        self.type_buckets.looked = index::Looked::default();
         self.lost_checked_at = 0;
-        self.given_back_until = 0;
+        self.places = places::Places::default();
         self.child_events.clear();
         self.closing.clear();
         self.credit_releases.clear();

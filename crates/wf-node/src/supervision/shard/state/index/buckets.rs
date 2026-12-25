@@ -24,6 +24,16 @@ impl Default for BucketCounters {
     }
 }
 
+/// Up to which lease end the looks at the leases that ended went (`lost.rs`). A
+/// lease that ends before that, by a caller's clock, takes them back there.
+#[derive(Default)]
+pub(in super::super) struct Looked {
+    /// To tell the claims that wait.
+    pub(in super::super) told: u64,
+    /// To give back places in limits.
+    pub(in super::super) places: u64,
+}
+
 /// Per-`flow_type` 256-bucket due and leased counters with O(1)-maintained
 /// summary presence bitmasks and O(1)-maintained earliest running lease head.
 #[derive(Default)]
@@ -37,6 +47,7 @@ pub(in super::super) struct TypeBucketCounts {
     /// Earliest lease deadline `(deadline, type_id, priority)` for each
     /// non-empty `STATE_RUNNING` queue, giving O(1) `earliest_lease()`.
     running_heads: BTreeSet<(u64, u32, u8)>,
+    pub(in super::super) looked: Looked,
 }
 
 fn update_bucket_counter(counter: &mut u64, mask: &mut u64, bit: u64, added: bool) {
@@ -74,6 +85,13 @@ impl TypeBucketCounts {
         self.running_heads
             .range(..=(now, u32::MAX, u8::MAX))
             .map(|&(_, type_id, priority)| (type_id, priority))
+    }
+
+    /// Notes a new lease end.
+    pub(super) fn leased_until(&mut self, deadline: u64) {
+        let before = deadline.saturating_sub(1);
+        self.looked.told = self.looked.told.min(before);
+        self.looked.places = self.looked.places.min(before);
     }
 
     pub(in super::super) fn update_running_head(

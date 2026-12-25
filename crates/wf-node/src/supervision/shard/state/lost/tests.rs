@@ -6,6 +6,7 @@ mod suite {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use wf_application::commands::flow::effect::Credit;
     use wf_application::commands::flow::{self, FlowCommand, Term};
     use wf_application::commands::queue::Partition;
     use wf_storage::cold::{ColdQueue, ColdStore};
@@ -266,6 +267,29 @@ mod suite {
         Ok(())
     }
 
+    /// Callers time leases, too: one whose clock is behind takes a lease that
+    /// ends before those that were looked at.
+    #[test]
+    fn a_lease_that_ends_before_the_last_look_is_looked_at_too() -> TestResult {
+        let mut shard = shard("behind")?;
+        governed(&mut shard, "f1", 1_000)?;
+        shard.take_freed();
+        shard.take_freed_buckets();
+        shard.clear_freed_entries();
+        assert_eq!(given_back(&mut shard, 1_500), (vec!["f1".into()], false));
+        assert_eq!(told(&mut shard, 1_500), [(named("a"), 0, 1)]);
+        governed(&mut shard, "f2", 900)?;
+        assert_eq!(given_back(&mut shard, 1_600), (vec!["f2".into()], false));
+        assert_eq!(given_back(&mut shard, 1_600), (vec![], false));
+        shard.take_freed();
+        shard.take_freed_buckets();
+        shard.clear_freed_entries();
+        let heard: usize = told(&mut shard, 1_600).iter().map(|told| told.2).sum();
+        assert!(heard >= 1, "nobody hears of f2");
+        assert_eq!(told(&mut shard, 1_700), []);
+        Ok(())
+    }
+
     #[test]
     fn the_places_of_many_lost_flows_are_given_back_over_several_looks() -> TestResult {
         let mut shard = shard("many-places")?;
@@ -301,22 +325,44 @@ mod suite {
         let renewal = |shard: &ShardState, extend: &FlowCommand| {
             shard
                 .unrenewed_extension(1_200, extend, &partition)
-                .map(|renewal| (renewal.ended, renewal.given_back_until))
+                .map(|renewal| (renewal.again, renewal.released))
         };
-        let renewed = |extend: &mut FlowCommand, until: u64| {
+        let renewed = |extend: &mut FlowCommand, release: u64| {
             if let FlowCommand::Mutate(mutation) = extend
                 && let flow::mutate::Change::ExtendLease { renewed, .. } = &mut mutation.change
             {
-                *renewed = Some(until);
+                *renewed = Some(release);
             }
         };
         assert_eq!(renewal(&shard, &extend), Some((true, 0)));
         renewed(&mut extend, 0);
         assert_eq!(renewal(&shard, &extend), None, "nobody asked for its place");
         assert_eq!(given_back(&mut shard, 1_100), (vec!["f1".into()], false));
-        assert_eq!(renewal(&shard, &extend), Some((true, 1_000)));
-        renewed(&mut extend, 1_000);
+        assert_eq!(renewal(&shard, &extend), Some((true, 1)));
+        renewed(&mut extend, 1);
         assert_eq!(renewal(&shard, &extend), None);
+
+        // Its worker sent another one, which is refused: that gives back the
+        // place both took again, so this one takes it once more.
+        let key = (partition.clone(), b"f1".to_vec());
+        let credit = || Credit {
+            scope: b"limit".to_vec(),
+            shard_id: 0,
+            reservation_id: b"f1".to_vec(),
+        };
+        shard.not_extended(&key, credit());
+        assert_eq!(shard.take_credit_releases(), [credit()]);
+        assert_eq!(renewal(&shard, &extend), Some((true, 2)));
+        // Had this one got through first, the Flow would have its place.
+        let again = shard.on_place_taken_again(&extend, &partition);
+        assert_eq!(again.as_deref(), Some(b"f1".as_slice()));
+        shard.place_taken_again(b"f1");
+        shard.not_extended(&key, credit());
+        assert_eq!(shard.take_credit_releases(), []);
+        // One refused as another claim has the Flow gives back what it took.
+        let other = (partition.clone(), b"f2".to_vec());
+        shard.not_extended(&other, credit());
+        assert_eq!(shard.take_credit_releases(), [credit()]);
         Ok(())
     }
 }

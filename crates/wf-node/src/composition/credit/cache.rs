@@ -12,6 +12,7 @@ use wf_application::commands::queue::ServiceError;
 
 use super::claim_run::GovernedRun;
 use super::{Governed, MAX_CHUNK, SpendReply};
+pub(super) use store::kept;
 #[cfg(test)]
 pub(super) use store::stripe_index;
 use store::{ShardedCache, Slot};
@@ -270,6 +271,9 @@ pub(super) fn complete_fetch(
     let shard_id = leader.governed.shard_id;
     cache.with_stripe(&scope, shard_id, |slots| {
         let slot = slots.get_or_insert(&scope, shard_id);
+        if slot.ended_before(&ids) {
+            slot.expires = 0;
+        }
         if ids.len() < wanted {
             let lapsed = stash_into(slot, expires, now, ids);
             slot.in_flight = false;

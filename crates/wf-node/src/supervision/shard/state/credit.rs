@@ -101,11 +101,12 @@ pub(crate) struct Renewal {
     pub(crate) lease_ms: u64,
     /// The command time.
     pub(crate) now_ms: u64,
-    /// Whether the Flow's lease had ended, so that its place may have been
-    /// given back.
-    pub(crate) ended: bool,
-    /// Up to which lease end this shard had given places back.
-    pub(crate) given_back_until: u64,
+    /// Whether its place was given back, or may have been: its lease ended, by
+    /// the caller's clock or by this node's, and the leader before this one may
+    /// have looked.
+    pub(crate) again: bool,
+    /// Which release of its place was the last (`Places::last_release`).
+    pub(crate) released: u64,
 }
 
 impl ShardState {
@@ -137,18 +138,18 @@ impl ShardState {
         let ends = lease.deadline.get();
         let held = mutation.lease_token.as_deref() == Some(lease.token.as_bytes())
             && entry.record.fence().get() == mutation.fence;
-        let given_back_until = self.given_back_until;
-        let renewed = renewed.is_some_and(|until| ends <= until || ends > given_back_until);
-        if !held || renewed {
+        let credit = credit_of(entry.meta.as_deref())?;
+        let released = self.places.last_release(&credit.reservation_id);
+        if !held || renewed == Some(released) {
             return None;
         }
         let now_ms = mutation.now_ms.unwrap_or(wall);
         Some(Renewal {
-            credit: credit_of(entry.meta.as_deref())?.clone(),
+            credit: credit.clone(),
             lease_ms,
             now_ms,
-            ended: ends <= now_ms,
-            given_back_until,
+            again: released != 0 || ends <= now_ms.max(wall),
+            released,
         })
     }
 
@@ -231,12 +232,14 @@ impl ShardState {
 
     /// Whether a release waits for delivery.
     pub(crate) fn has_credit_releases(&self) -> bool {
-        !self.credit_releases.is_empty()
+        !self.credit_releases.is_empty() || self.places.has_releases()
     }
 
     /// The releases to deliver once this round is durable.
     pub(crate) fn take_credit_releases(&mut self) -> Vec<Credit> {
-        std::mem::take(&mut self.credit_releases)
+        let mut releases = std::mem::take(&mut self.credit_releases);
+        self.places.add_to(&mut releases);
+        releases
     }
 
     /// Stamps a claimed Flow with its credit in place inside the hot slab with

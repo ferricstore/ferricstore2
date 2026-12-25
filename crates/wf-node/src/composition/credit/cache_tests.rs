@@ -229,6 +229,44 @@ mod suite {
         Ok(())
     }
 
+    /// Has a claim of `amount` fetch the credits `ids`.
+    fn fetch(cache: &Cache, amount: usize, ids: Vec<Vec<u8>>) -> TestResult<cache::Fulfilled> {
+        let (run, _rx) = unit_run(cache, running_limit(100), amount);
+        let Acquire::Fetch(guard, _) = cache::acquire(cache, run) else {
+            return Err("expected a fetch".into());
+        };
+        let (cache, leader) = guard.disarm().ok_or("disarm failed")?;
+        let reply = SpendReply {
+            ids,
+            expires: 60_000,
+            lease_available: 0,
+            owner_free: 0,
+        };
+        Ok(cache::complete_fetch(&cache, leader, reply))
+    }
+
+    /// A lease can end while a fetch is on its way, by a clock ahead of the
+    /// fetch's own: the credits kept until then were its, and are not good for as
+    /// long as those of the lease that follows.
+    #[test]
+    fn credits_of_a_lease_that_ended_are_not_kept_with_those_of_the_next() -> TestResult {
+        let ids = |generation: u64, batch: &str, amount: u64| -> Vec<Vec<u8>> {
+            (1..=amount)
+                .map(|index| format!("flr1:{generation}:{batch}:{index}").into_bytes())
+                .collect()
+        };
+        for (generation, kept) in [(1, 4), (2, 0)] {
+            let cache = Cache::default();
+            // Four are left over, too few for the claim that comes next.
+            let first = fetch(&cache, 1, ids(1, "first", 5))?;
+            assert_eq!((first.cached_remaining, first.lapsed.len()), (4, 0));
+            let next = fetch(&cache, 5, ids(generation, "next", 7))?;
+            assert_eq!(next.cached_remaining, 2 + kept, "generation {generation}");
+            assert_eq!(next.lapsed.len(), 4 - kept, "generation {generation}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn credit_waiters_skips_cancelled_without_spending_wakeup_budget() {
         let waiters = CreditWaiters::default();

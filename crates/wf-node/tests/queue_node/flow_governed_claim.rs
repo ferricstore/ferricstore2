@@ -273,8 +273,18 @@ fn a_policy_running_limit_governs_claims_across_restarts() -> TestResult {
 /// could have had, although the limit's one lease holds the free credits.
 #[test]
 fn a_refused_claim_is_told_how_many_flows_may_still_run() -> TestResult {
+    told_how_many_may_run("strict_global")?;
+    // Places the node keeps ahead for later claims are free too.
+    told_how_many_may_run("approximate_global")
+}
+
+fn told_how_many_may_run(enforcement: &str) -> TestResult {
     let node = open(&directory("flow-governed-free")?, 4)?;
-    let limits = map(vec![("running", map(vec![("limit", Term::Int(3))]))]);
+    let running = map(vec![
+        ("limit", Term::Int(3)),
+        ("enforcement", text(enforcement)),
+    ]);
+    let limits = map(vec![("running", running)]);
     let state = map(vec![("governance", map(vec![("limits", limits)]))]);
     run(
         &node,

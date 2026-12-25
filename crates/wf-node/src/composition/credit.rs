@@ -41,6 +41,8 @@ mod older_leases_tests;
 mod park;
 mod release;
 mod renew;
+#[cfg(test)]
+mod renew_tests;
 pub(crate) mod running;
 #[cfg(test)]
 mod scale_tests;

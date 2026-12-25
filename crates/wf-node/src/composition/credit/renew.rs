@@ -12,10 +12,11 @@ use wf_application::commands::flow::mutate::Change;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Partition, ServiceError};
 
-use crate::supervision::shard::{Done, RenewFirst, Request};
+use crate::supervision::shard::state::Parts;
+use crate::supervision::shard::state::credit::Renewal;
+use crate::supervision::shard::{Done, LimitOp, RenewFirst, Request};
 
 use super::super::router::Router;
-use super::release;
 
 /// Renews a governed Flow's credit lease on its limit's shard (audit G54),
 /// then sends the extension back to the Flow's shard marked renewed; a
@@ -26,27 +27,34 @@ pub(crate) fn renew_first(router: Arc<OnceLock<Weak<Router>>>) -> RenewFirst {
         let Some(router) = router.get().and_then(Weak::upgrade) else {
             return done(Err(ServiceError::Unavailable));
         };
-        if let FlowCommand::Mutate(mutation) = command.as_mut()
-            && let Change::ExtendLease { renewed, .. } | Change::StepContinue { renewed, .. } =
+        let Renewal {
+            credit,
+            lease_ms,
+            now_ms,
+            again,
+            released,
+        } = renewal;
+        let mut done = done;
+        if let FlowCommand::Mutate(mutation) = command.as_mut() {
+            if let Change::ExtendLease { renewed, .. } | Change::StepContinue { renewed, .. } =
                 &mut mutation.change
-        {
-            *renewed = Some(renewal.given_back_until);
+            {
+                *renewed = Some(released);
+            }
+            if again {
+                let flow = (partition.clone(), mutation.id.clone());
+                done = told_if_refused(&router, flow, credit.clone(), done);
+            }
         }
         let Credit {
             scope,
             shard_id,
             reservation_id,
-        } = renewal.credit;
-        let again: Vec<Vec<u8>> = renewal
-            .ended
-            .then_some(reservation_id)
-            .into_iter()
-            .collect();
-        let done = given_back_unless_extended(&router, (&scope, shard_id), again.clone(), done);
+        } = credit;
         let fields = Fields {
-            ttl_ms: Some(renewal.lease_ms),
-            now_ms: Some(renewal.now_ms),
-            ids: again,
+            ttl_ms: Some(lease_ms),
+            now_ms: Some(now_ms),
+            ids: again.then_some(reservation_id).into_iter().collect(),
             ..Fields::default()
         };
         let limit_partition = Partition::parse(&scope);
@@ -79,23 +87,23 @@ pub(crate) fn renew_first(router: Arc<OnceLock<Weak<Router>>>) -> RenewFirst {
     })
 }
 
-/// `done`, giving the place an extension took `again` back when it is refused:
-/// another claim took the Flow meanwhile, and this one's worker has it no more.
-fn given_back_unless_extended(
+/// `done`, telling the shard of `flow` when the extension is refused for which
+/// the place of `credit` was taken again: only that shard knows whether the Flow
+/// has the place, as one that another extension of its worker got through for.
+fn told_if_refused(
     router: &Arc<Router>,
-    (scope, shard_id): (&[u8], u64),
-    again: Vec<Vec<u8>>,
+    flow: Parts,
+    credit: Credit,
     done: Done<Term>,
 ) -> Done<Term> {
-    if again.is_empty() {
-        return done;
-    }
-    let (router, scope) = (Arc::downgrade(router), scope.to_vec());
+    let router = Arc::downgrade(router);
     Box::new(move |extended| {
         if extended.is_err()
             && let Some(router) = router.upgrade()
         {
-            release(&router, (&scope, shard_id), &again, None);
+            let shard = router.route(&flow.0);
+            let refused = LimitOp::NotExtended { flow, credit };
+            router.send(shard, Request::Limit(refused));
         }
         done(extended);
     })

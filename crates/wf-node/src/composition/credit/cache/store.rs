@@ -22,6 +22,24 @@ pub(super) struct Slot {
     pub(super) waiters: VecDeque<GovernedRun>,
 }
 
+/// The lease generation that the reservation `id` names.
+fn generation(id: &[u8]) -> Option<&[u8]> {
+    id.split(|&byte| byte == b':').nth(1)
+}
+
+impl Slot {
+    /// Whether the lease of the credits kept here ended before that of `ids`
+    /// began, though not yet by the clock of the claim that fetched them: a new
+    /// lease has a new generation, which its reservations name
+    /// (`flr1:<generation>:<batch>:<n>`).
+    pub(super) fn ended_before(&self, ids: &[Vec<u8>]) -> bool {
+        match (self.ids.last(), ids.first()) {
+            (Some(kept), Some(new)) => generation(kept) != generation(new),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ShardSlots {
     scopes: HashMap<Vec<u8>, HashMap<u64, Slot>>,
@@ -117,4 +135,14 @@ impl ShardedCache {
         let mut guard = stripe.state.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut guard)
     }
+}
+
+/// How many credits `cache` keeps ahead for a claim whose lease ends at
+/// `until`.
+pub(in super::super) fn kept(cache: &ShardedCache, lease: (&[u8], u64), until: u64) -> u64 {
+    cache.with_stripe(lease.0, lease.1, |slots| {
+        let slot = slots.get(lease.0, lease.1);
+        let lasting = slot.filter(|slot| slot.expires >= until);
+        lasting.map_or(0, |slot| u64::try_from(slot.ids.len()).unwrap_or(u64::MAX))
+    })
 }

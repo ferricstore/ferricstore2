@@ -115,8 +115,12 @@ Each step is one commit with its tests.
   removal time of a Flow that became terminal (the shard's clock plus its
   retention, as Elixir uses its own clock there). A batch in one named
   partition that is not independent is all or nothing: the shard puts back
-  the Flows it changed when an item fails and logs nothing. Independent and
-  `MIXED` batches decide each item. The single-mutation probe matched Elixir
+  the Flows it changed when an item fails and logs nothing. An independent batch
+  decides each item. A `MIXED` one that is not independent does so for each
+  partition. (Until 26 Dec this said that `MIXED` batches decide each item. The
+  compact forms did, and the typed, text and HTTP ones did not: which Flows of a
+  batch changed depended on the client. All follow the rule for partitions now.)
+  The single-mutation probe matched Elixir
   on 33 of 38 commands (the rest: removal times taken at different moments,
   and two internal counters Elixir's `EXTEND_LEASE` reply leaks); the batch
   scenario, run through the SDK's own `_many` methods, matched exactly. The
@@ -191,7 +195,12 @@ Each step is one commit with its tests.
   stay together under any shard count. A parent that closes, or whose
   group resolves, cancels the running children of its groups that ask for
   it (`on_parent_closed: cancel_children`, the default), in one logged group
-  with its `children_cancelled` event. The
+  with its `children_cancelled` event. Children that go on
+  (`abandon_children`) may end after their parent: the group records it, and the
+  parent stays as it ended. (Until 26 Dec the last of them moved a completed,
+  failed or cancelled parent to the group's `success` or `failure` state, where
+  it could be claimed again, and cancelled the children of its other groups;
+  Elixir does so too.) The
   pipeline runs each Flow command as it would alone and replies with Elixir's
   typed list of `{lane_id, opcode, request_id, status, value}`; compact
   pipeline bodies (key-value modes) are refused. The child scenario matches
@@ -629,7 +638,7 @@ Each step is one commit with its tests.
      shards in which a lease has ended for the places of those Flows
      (`credit/lost.rs`, `LimitOp::GiveBackLost`, `ShardState::give_back_lost`)
      and spends once more. Each ended lease is looked at once
-     (`given_back_until`), at most about 4,096 of a type a look. A claim that
+     (`Looked::places`), at most about 4,096 of a type a look. A claim that
      finds a place asks nothing, so this costs only refused ones, and them only
      while some lease has ended. A waiting claim (`BLOCK` 0) does the same at its
      periodic look. The clock is the claim's, or the node's if that is behind, so
@@ -640,7 +649,7 @@ Each step is one commit with its tests.
      place under that name again; with none left the extension is refused with the
      text a lapsed credit lease always had, `ERR flow limit lease expired`. A look
      that comes between the renewal and the extension makes it renew again
-     (`ExtendLease::renewed` holds up to where the shard had given places back).
+     (`ExtendLease::renewed` holds which release of the place was the last).
      Giving places back at the end of each lease was the other choice: simpler,
      but it writes to the log for every Flow a worker is late with, also under
      limits nobody waits for, and goes by the node's clock where the rest of a
@@ -688,6 +697,33 @@ Each step is one commit with its tests.
   found by an upgrade from 0.2.13 under load, not by a test. The unit tests of
   `lost.rs`, `unheld.rs`, the late renewal and the freed leases were written after
   the code. The review of all this is the author's own.
+- Step 15d, third amendment, 26 Dec: an audit by another model of what 0.2.14
+  released found five faults in the second amendment. Each was first shown by a
+  test that failed:
+  1. *A refused extension could free the place of a Flow that runs.* The late
+     extension had its place taken again, and gave it back when it was refused.
+     But a refusal does not say whether the Flow has the place: with two
+     extensions on their way, the one that got through needs it. The Flow's shard
+     is asked now (`LimitOp::NotExtended`), and it alone gives places back
+     (`state/places.rs`).
+  2. *An extension by a clock that is behind did not take its place again.* Its
+     lease had not ended by that clock, though it had by the claim's that gave the
+     place back. The shard now remembers which places it gave back, until their
+     Flows have them again or leave `running`.
+  3. *A lease that ends before the last look was never looked at.* Callers time
+     leases: one whose clock is behind takes one that ends earlier than those
+     looked at, and its place was lost with its worker until a restart. Such a
+     lease takes the mark back (`Looked`), for places and for the claims that wait.
+  4. *Places set aside could outlive their lease.* A lease that ended during a
+     fetch, by a clock ahead of the fetch's, left its reservations in the cache
+     with the end of the lease that followed. Reservations name their lease's
+     generation, and those of an older one are released.
+  5. *A member demoted while it was being promoted served.* The promotion waits
+     for the shards; a demotion in that time found a member that did not lead yet
+     and changed nothing. The role has a state for it now (`Role::promote`).
+  A claim refused under `approximate_global` now counts the places the node keeps
+  ahead as `free`: a smaller claim gets them. The review of these fixes is the
+  author's own.
 - Compact delta WAL records & workflow mutation fast paths (Stage 5 Wave 9):
   `FLOW.EXTEND_LEASE`, `FLOW.TRANSITION`, `FLOW.FAIL`, `FLOW.RETRY`,
   `FLOW.CANCEL`, and `FLOW.STEP_CONTINUE` (plus their independent compact

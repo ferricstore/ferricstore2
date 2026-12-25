@@ -178,7 +178,11 @@ fn handle_extended(
                     },
                 ));
             }
+            let again = state.on_place_taken_again(&command, &partition);
             let result = state.execute_into(now, *command, partition, log);
+            if let Some(credit) = again.filter(|_| result.is_ok()) {
+                state.place_taken_again(&credit);
+            }
             Finish::Flow(done, result)
         }
         Request::Policy { command, done } => {

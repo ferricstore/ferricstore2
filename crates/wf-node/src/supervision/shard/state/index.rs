@@ -13,7 +13,7 @@ use super::preferred::Preferred;
 use super::records::SlotId;
 use super::{Entry, Key, Map, QueueKey, ShardState};
 
-pub(super) use buckets::TypeBucketCounts;
+pub(super) use buckets::{Looked, TypeBucketCounts};
 
 /// Mutable queue counter references updated on queue insert/remove.
 pub(super) struct QueueCounters<'a> {
@@ -82,6 +82,7 @@ pub(super) fn queue_insert_in(
             .first_key_value()
             .map(|(&(deadline, _), _)| deadline);
         due_map.insert(slot, slot_id);
+        counters.type_buckets.leased_until(slot.0);
         if prev_head.is_none_or(|old| slot.0 < old) {
             counters
                 .type_buckets
@@ -150,6 +151,7 @@ pub(super) fn queue_move_running_in(
             preferred.removed(queue, part_id, old);
         }
         due_map.insert(new_slot, slot_id);
+        type_buckets.leased_until(new_slot.0);
         preferred.added(queue, part_id, new_slot);
         let next_head = due_map
             .first_key_value()
