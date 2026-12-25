@@ -178,3 +178,56 @@ fn fast_spawn_children_matches_generic_flow_parse() -> Result<(), String> {
     assert!(fast_spawn_children(&dup, false).is_none());
     Ok(())
 }
+
+/// Only a claim puts a Flow in `running`: the general form refuses a spawn
+/// that would, so the fast one must leave it to it.
+#[test]
+fn fast_spawn_children_leaves_the_running_state_to_the_general_form() -> Result<(), String> {
+    let state = |name: &str| Value::Bin(name.as_bytes().to_vec());
+    let body = |success: &str, failure: &str, wait_state: &str, exhaust_to: bool| {
+        let mut entries = vec![
+            ("id", state("parent-1")),
+            ("partition_key", state("p1")),
+            ("fencing_token", Value::Int(1)),
+            ("group_id", state("grp1")),
+            ("wait", state("none")),
+            ("wait_state", state(wait_state)),
+            ("type", state("child_q")),
+            (
+                "children",
+                Value::Arr(vec![Value::Map(vec![(b"id".to_vec(), state("c1"))])]),
+            ),
+        ];
+        if exhaust_to {
+            entries.push((
+                "exhaust_to",
+                Value::Map(vec![
+                    (b"success".to_vec(), state(success)),
+                    (b"failure".to_vec(), state(failure)),
+                ]),
+            ));
+        } else {
+            entries.push(("success", state(success)));
+            entries.push(("failure", state(failure)));
+        }
+        encode_map(entries)
+    };
+    for exhaust_to in [true, false] {
+        let good = body("joined", "broken", "joining", exhaust_to)?;
+        assert!(fast_spawn_children(&good, false).is_some());
+        for (success, failure, wait_state) in [
+            ("running", "broken", "joining"),
+            ("joined", "running", "joining"),
+            ("joined", "broken", "running"),
+        ] {
+            let bad = body(success, failure, wait_state, exhaust_to)?;
+            let args = request::options("FLOW.SPAWN_CHILDREN", &bad).map_err(|e| e.to_string())?;
+            assert!(flow::parse("FLOW.SPAWN_CHILDREN", &args).is_err());
+            assert!(
+                fast_spawn_children(&bad, false).is_none(),
+                "{success}/{failure}/{wait_state} taken by the fast form"
+            );
+        }
+    }
+    Ok(())
+}

@@ -51,9 +51,13 @@ fn read_exhaust_to<'a>(reader: &mut Reader<'a>) -> Option<(&'a [u8], &'a [u8])> 
         }
         seen |= bit;
     }
-    let success = success.filter(|s| !s.is_empty() && s.len() <= MAX_STATE_BYTES)?;
-    let failure = failure.filter(|s| !s.is_empty() && s.len() <= MAX_STATE_BYTES)?;
-    Some((success, failure))
+    Some((success.filter(new_state)?, failure.filter(new_state)?))
+}
+
+/// Whether a spawn may put its parent in `state`; the general form says why
+/// not. Only a claim puts a Flow in `running`.
+fn new_state(state: &&[u8]) -> bool {
+    !state.is_empty() && state.len() <= MAX_STATE_BYTES && *state != b"running"
 }
 
 #[derive(Default)]
@@ -230,15 +234,10 @@ pub(super) fn fast_spawn_children(body: &[u8], client_clock: bool) -> Option<Flo
     };
     let (success, failure) = match f.exhaust_to {
         Some(pair) => pair,
-        None => (
-            f.success
-                .filter(|s| !s.is_empty() && s.len() <= MAX_STATE_BYTES)?,
-            f.failure
-                .filter(|s| !s.is_empty() && s.len() <= MAX_STATE_BYTES)?,
-        ),
+        None => (f.success.filter(new_state)?, f.failure.filter(new_state)?),
     };
     let wait_state = f.wait_state.filter(|s| !s.is_empty());
-    if wait_state.is_some_and(|s| s.len() > MAX_STATE_BYTES) {
+    if wait_state.is_some_and(|state| !new_state(&state)) {
         return None;
     }
     if f.lease_token.is_some_and(<[u8]>::is_empty) {
