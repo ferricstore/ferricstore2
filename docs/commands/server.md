@@ -44,6 +44,12 @@ may touch. A new node has one user, `default`, with no password, who may do
 everything. Before others can reach a node, give `default` a password or turn it
 off, and turn on [TLS](../../deploy/README.md#tls).
 
+**With the first user that is on and has a password, every new connection must
+sign in**, or it gets `NOAUTH Authentication required.` That includes programs
+that did without a user until then. Give them one first: `default` still takes
+any password while it has none, as in `ferric://default:any@host:6388`.
+Connections that are open already go on.
+
 ```text
 ACL SETUSER <name> <rule> [<rule> ...]
 ACL GETUSER <name>

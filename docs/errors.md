@@ -140,7 +140,7 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 
 | Message | Why | What to do |
 |---|---|---|
-| `NOAUTH Authentication required.` | The server wants a password. | Put the user in the URL: `ferric://alice:secret@host:6388`. |
+| `NOAUTH Authentication required.` | The server wants a password. It does from the moment the first user with a password is on, also from programs that connected without one before. | Put the user in the URL: `ferric://alice:secret@host:6388`. See [`ACL`](commands/server.md#acl). |
 | `WRONGPASS ...` | The name or the password is wrong. | |
 | `NOPERM ...` | The user may not run this command, or not on this partition. | An administrator can allow it: [`ACL SETUSER`](commands/server.md#acl). |
 
