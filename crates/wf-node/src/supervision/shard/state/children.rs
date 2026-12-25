@@ -224,7 +224,10 @@ impl ShardState {
                 continue;
             };
             group.finish(&event.child, &event.status, event.refs.clone());
-            let target = group.target().map(<[u8]>::to_vec);
+            // A parent that ended keeps the outcome of a late child, which
+            // moves it nowhere: ended Flows stay ended.
+            let ended = terminal(record.state());
+            let target = group.target().filter(|_| !ended).map(<[u8]>::to_vec);
             let kind = match event.status.as_slice() {
                 b"completed" => EventKind::ChildCompleted,
                 b"failed" => EventKind::ChildFailed,
@@ -247,7 +250,7 @@ impl ShardState {
             {
                 break;
             }
-            let is_terminal = terminal(record.state());
+            let is_terminal = !ended && terminal(record.state());
             if is_terminal {
                 meta.terminal_until =
                     Some(event.now.max(wall).saturating_add(meta.retention_ttl_ms));

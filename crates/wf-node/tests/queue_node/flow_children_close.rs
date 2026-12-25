@@ -164,6 +164,103 @@ fn abandoned_children_keep_running_when_their_parent_closes() -> TestResult {
     Ok(())
 }
 
+/// Claims both children and completes `ids` at `now`.
+fn complete_child(node: &QueueNode, ids: &[&str], now: i64) -> TestResult {
+    let kids = claim(node, "tc", now, None)?;
+    for id in ids {
+        let (_, token, fence) = kids
+            .iter()
+            .find(|(claimed, _, _)| *claimed == text(id))
+            .ok_or("child not claimed")?;
+        run(
+            node,
+            "FLOW.COMPLETE",
+            &[
+                ("id", text(id)),
+                ("partition_key", text("p")),
+                ("lease_token", token.clone()),
+                ("fencing_token", fence.clone()),
+                ("now_ms", Term::Int(now)),
+            ],
+        )??;
+    }
+    Ok(())
+}
+
+#[test]
+fn children_that_end_after_their_parent_do_not_open_it_again() -> TestResult {
+    let path = directory("children-late")?;
+    {
+        let node = open(&path, 4)?;
+        spawned(
+            &node,
+            &Group {
+                on_parent_closed: "abandon_children",
+                ..FANOUT
+            },
+        )?;
+        cancel_parent(&node)?;
+        let kept_until = field(&get(&node, "par")?, "terminal_retention_until_ms");
+        complete_child(&node, &["ka", "kb"], 1_020)?;
+        let parent = get(&node, "par")?;
+        assert_eq!(field(&parent, "state"), text("cancelled"));
+        assert_eq!(field(&parent, "next_run_at_ms"), Term::Nil);
+        assert_eq!(field(&parent, "terminal_retention_until_ms"), kept_until);
+        // What became of them is still told.
+        let summary = field(&group(&node)?, "summary");
+        assert_eq!(field(&summary, "completed"), Term::Int(2));
+    }
+    let node = open(&path, 3)?;
+    assert_eq!(field(&get(&node, "par")?, "state"), text("cancelled"));
+    assert_eq!(claim(&node, "tp", 1_030, None)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_child_that_ends_after_its_parent_leaves_the_children_of_the_last_group() -> TestResult {
+    let node = open(&directory("children-late-group")?, 4)?;
+    spawned(
+        &node,
+        &Group {
+            on_parent_closed: "abandon_children",
+            ..FANOUT
+        },
+    )?;
+    let transition = [
+        ("id", text("par")),
+        ("partition_key", text("p")),
+        ("signal", text("go")),
+        ("if_state", text("waiting")),
+        ("transition_to", text("dispatch")),
+        ("now_ms", Term::Int(1_005)),
+    ];
+    run(&node, "FLOW.SIGNAL", &transition)??;
+    let (_, token, fence) = claim(&node, "tp", 1_006, None)?
+        .pop()
+        .ok_or("parent not claimed")?;
+    let last = options(&[("id", text("n1")), ("type", text("next"))]);
+    run(
+        &node,
+        "FLOW.SPAWN_CHILDREN",
+        &[
+            ("id", text("par")),
+            ("partition_key", text("p")),
+            ("lease_token", token),
+            ("fencing_token", fence),
+            ("group_id", text("last")),
+            ("wait", text("none")),
+            ("success", text("completed")),
+            ("failure", text("failed")),
+            ("now_ms", Term::Int(1_007)),
+            ("children", Term::List(vec![last])),
+        ],
+    )??;
+    complete_child(&node, &["ka"], 1_020)?;
+    assert_eq!(field(&get(&node, "n1")?, "state"), text("queued"));
+    assert_eq!(field(&get(&node, "par")?, "state"), text("completed"));
+    Ok(())
+}
+
 #[test]
 fn the_first_child_of_a_wait_any_group_cancels_its_siblings() -> TestResult {
     let path = directory("children-any")?;

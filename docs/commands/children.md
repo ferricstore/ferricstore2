@@ -136,6 +136,8 @@ Good to know:
   [`FLOW.GET`](lifecycle.md#flowget).
 - A Flow can have several groups, one after another. A group that is done
   cancels its own children only, never those of another group.
+- A parent that ended stays ended. Children that go on after it
+  (`abandon_children`) still have their results in its group.
 - A parent may end with its spawn (`WAIT none` and `SUCCESS completed`). The
   children it has just made go on; those of its earlier groups are cancelled.
 - A child or a parent cannot be [rewound](forks.md#flowrewind).
