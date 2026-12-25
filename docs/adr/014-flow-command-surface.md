@@ -557,7 +557,8 @@ Each step is one commit with its tests.
   replay delivers the releases of the replayed log again (a release of a
   credit already released changes nothing), so no outbox is kept; a
   credit freed just before a snapshot and not yet delivered when the node
-  stops is reclaimed when its lease expires. Governed claims run on the
+  stops is reclaimed when its lease expires, or sooner for a policy's limit
+  (second amendment below). Governed claims run on the
   schedule thread and do not wait (`block_ms` is ignored). Elixir picks a
   policy lease's shard id with `phash2(worker)`; this node gives every
   worker lease 0 (amended below), so that id differs. Mutations accept the two
@@ -609,6 +610,84 @@ Each step is one commit with its tests.
   of 8). `approximate_global` is as before at a limit of 64 (median 1,143
   against 1,185) and slower at 1,000 (1,249 against 1,730, runs from 682 to
   2,030), since one fetch at a time serves the type in place of one a lease.
+- Step 15d, second amendment, 25 Dec: a running limit is kept over failures. A
+  review of the shared lease before its release asked what becomes of a place
+  when its Flow, its worker or its leader is lost. Leases by worker had ended by
+  themselves and freed what was lost with them; the shared one of a busy type
+  never ends. Seven faults. The first, the second, the fifth and the sixth are in
+  0.2.13 too; the others came with the shared lease, which no release had:
+  1. *A member that took over held nobody to policies' limits.* It applies
+     policies to its shards, but only `FLOW.POLICY.SET` on the leader and a lone
+     node's opening filled the table claims are checked with. `running::hold`
+     now replaces the whole table at promotion, before the member serves.
+  2. *A Flow taken back from a dead worker held two places.* Its new claim spent
+     a credit and overwrote the name of the last one, which nobody could release
+     any more. `ShardState::note_taken_back`, `stamp_credit_slot` and
+     `stamp_credit_in_place` queue the credit they replace; replay does the same.
+  3. *A full limit could not take back its own lost Flow*: the claim that would
+     free the place needed one. A claim refused by a full limit now asks the
+     shards in which a lease has ended for the places of those Flows
+     (`credit/lost.rs`, `LimitOp::GiveBackLost`, `ShardState::give_back_lost`)
+     and spends once more. Each ended lease is looked at once
+     (`given_back_until`), at most about 4,096 of a type a look. A claim that
+     finds a place asks nothing, so this costs only refused ones, and them only
+     while some lease has ended. A waiting claim (`BLOCK` 0) does the same at its
+     periodic look. The clock is the claim's, or the node's if that is behind, so
+     that a client whose clock is ahead does not take places from running Flows.
+     The lost Flow stays claimable and keeps its credit's name. Its worker, if it
+     was only slow, may still finish it. If it extends the lease late, the renewal
+     that comes first (audit G54) names the reservation, and takes an available
+     place under that name again; with none left the extension is refused with the
+     text a lapsed credit lease always had, `ERR flow limit lease expired`. A look
+     that comes between the renewal and the extension makes it renew again
+     (`ExtendLease::renewed` holds up to where the shard had given places back).
+     Giving places back at the end of each lease was the other choice: simpler,
+     but it writes to the log for every Flow a worker is late with, also under
+     limits nobody waits for, and goes by the node's clock where the rest of a
+     limit goes by the caller's.
+  4. *Places that no Flow held stayed in use for good*: those a leader had spent
+     for a claim it did not finish, those `approximate_global` had set aside in
+     its cache, and releases it had not delivered. A member that takes over, and a
+     lone node that opens, compares the reservations in use in policies' limits
+     with those its running Flows hold, before any shard serves, and releases the
+     rest (`credit/unheld.rs`; `LimitOp::InUse`, `LimitOp::Held`). It forgets
+     what its own cache held from an earlier time as leader. Shards are asked for
+     the Flows' credits only if a limit has any in use, and look only at types
+     with such a limit. Limits that clients name are left alone, since a client
+     may hold credits of them itself; what is lost there is free when the lease
+     ends, as before. A node on hold (`--hold`) changes nothing.
+  5. *An approximate limit could let too many run.* A claim served from places set
+     aside does not tell the limit, so the lease those came from could end while
+     its Flow ran on, and the limit counted that place as free. A fetch now leases
+     for twice the claim's `lease_ms`, and a place set aside serves only a claim
+     whose own lease ends before the limit's; the others are released.
+  6. *A Flow that went on to its next step could lose its place while it ran.*
+     `FLOW.STEP_CONTINUE` gives the Flow a new lease as `FLOW.EXTEND_LEASE` does,
+     but only the extension renewed the limit's (audit G54), so that one could end
+     first and its place go to another claim. The step renews it now, the same
+     way. Elixir renews at an extension only, and has this fault.
+  7. *Places that 0.2.13 had leased to single workers served nobody after an
+     upgrade*, for as long as those leases ran: a long Flow that is extended keeps
+     one alive, and a Flow from before the upgrade gives its place back to it. Of a
+     limit of 1,000, 240 could run. A spend that finds too little in the shared
+     lease now frees what the policy limit's other leases have left over
+     (`Owner::gather`), so that its refusal counts them and the claim leases them;
+     this is logged as the limit's whole record. A release into any of them wakes
+     the claims that wait, and a late worker's place may come from the free ones.
+  No format change: releases, leases and spends are logged as before, a renewal
+  as the limit's whole record, as before. Members on 0.2.13 replay all of it.
+  While one of them leads, the faults above are as they were in 0.2.13.
+  New files: `credit/lost.rs` (a refused claim asks for lost Flows' places),
+  `credit/unheld.rs` (places no Flow holds), `credit/release.rs` (the releases,
+  moved out of `credit.rs`) and `shard/handle/limit.rs` (`LimitOp` and its
+  handling, moved out of `shard.rs` and `handle.rs`).
+  Each fault was first shown by a test that failed on the code before its fix:
+  `replica/limits.rs` and `machine/promote_tests.rs` (1, 4), `flow_limit_reclaim.rs`
+  (2), `flow_limit_lost.rs` (3, 4, 6), `credit/lost_tests.rs` (5: "a fifth runs
+  under a limit of four") and `credit/older_leases_tests.rs` (7). The seventh was
+  found by an upgrade from 0.2.13 under load, not by a test. The unit tests of
+  `lost.rs`, `unheld.rs`, the late renewal and the freed leases were written after
+  the code. The review of all this is the author's own.
 - Compact delta WAL records & workflow mutation fast paths (Stage 5 Wave 9):
   `FLOW.EXTEND_LEASE`, `FLOW.TRANSITION`, `FLOW.FAIL`, `FLOW.RETRY`,
   `FLOW.CANCEL`, and `FLOW.STEP_CONTINUE` (plus their independent compact

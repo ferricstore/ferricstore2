@@ -65,6 +65,8 @@ pub enum Change {
         payload: Option<Vec<u8>>,
         /// Reply with a compact job instead of the record.
         compact: bool,
+        /// As [`Change::ExtendLease`]'s.
+        renewed: Option<u64>,
     },
     /// Release the lease and schedule another attempt.
     Retry {
@@ -119,9 +121,10 @@ pub enum Change {
         lease_ms: u64,
         /// Reply `OK` instead of the record (`return: ok_on_success`).
         ok_on_success: bool,
-        /// The node renewed the Flow's credit lease first (audit G54); a
-        /// client never sets it.
-        renewed: bool,
+        /// The node renewed the Flow's credit lease first (audit G54), when
+        /// its shard had given back the places of the Flows whose leases ended
+        /// up to this time; a client never sets it.
+        renewed: Option<u64>,
     },
 }
 
@@ -300,6 +303,7 @@ fn change(name: &str, opts: &Opts<'_>) -> Result<Change, FlowError> {
                 worker: opts.binary_or_nil("worker")?,
                 payload: binary(opts, "payload")?,
                 compact: matches!(opts.get("return"), Some(Term::Bin(shape)) if shape.eq_ignore_ascii_case(b"jobs_compact")),
+                renewed: None,
             }
         }
         "FLOW.RETRY" => Change::Retry {
@@ -333,7 +337,7 @@ fn change(name: &str, opts: &Opts<'_>) -> Result<Change, FlowError> {
         _ => Change::ExtendLease {
             lease_ms: lease_ms(opts)?,
             ok_on_success: matches!(opts.get("return"), Some(Term::Bin(mode)) if mode.eq_ignore_ascii_case(b"ok_on_success")),
-            renewed: false,
+            renewed: None,
         },
     })
 }

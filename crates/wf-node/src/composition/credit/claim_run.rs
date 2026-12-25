@@ -9,7 +9,8 @@
 //! 2. **Empty-check & wait phase:** on spend refusal, delegates to
 //!    [`super::park::on_spend_refusal`] which fans out short-circuiting
 //!    `Request::Peek` and parks blocking claims on empty queues or single-slot
-//!    credit exhaustion.
+//!    credit exhaustion. One refused by a full limit first asks for the places
+//!    of Flows whose workers are lost ([`super::lost`]) and spends again.
 //! 3. **Claim phase:** delegates to [`super::claim_with_credits`].
 
 mod lease;
@@ -24,6 +25,7 @@ use crate::supervision::waiters::Woken;
 use super::super::router::Router;
 use super::cache::{self, Acquire, Cached};
 use super::fetch;
+use super::lost;
 use super::park::{self, Blocking, EmptyPark, ParkedGoverned};
 use super::waiters::{FreeProbeGuard, HeadProbeGuard};
 use super::{
@@ -58,6 +60,8 @@ pub(super) struct GovernedRun {
     probe_guard: Option<HeadProbeGuard>,
     lease_retries: u8,
     pub(super) chunk_leases: u8,
+    /// Whether a refusal asks for the places of lost Flows first.
+    pub(super) ask_for_lost: bool,
     woken: Option<Woken>,
     reply: ClaimReply,
 }
@@ -69,6 +73,11 @@ impl GovernedRun {
 
     pub(super) fn fail(self, error: ServiceError) {
         self.reply.fail(error);
+    }
+
+    /// When the leases of the Flows it claims end.
+    pub(super) fn until(&self) -> u64 {
+        self.now.saturating_add(self.request.lease_ms)
     }
 
     #[cfg(test)]
@@ -96,6 +105,7 @@ impl GovernedRun {
             probe_guard: None,
             lease_retries: 0,
             chunk_leases: 0,
+            ask_for_lost: true,
             woken: None,
             reply,
         })
@@ -165,7 +175,8 @@ pub(super) fn start_with(
     if !governed.strict {
         let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
         let lease = (governed.scope.as_slice(), governed.shard_id);
-        match cache::take_hit(cache, lease.0, lease.1, wanted, now) {
+        let until = now.saturating_add(request.lease_ms);
+        match cache::take_hit(cache, lease.0, lease.1, wanted, until) {
             Cached::Hit(ids) => {
                 drop(free_guard);
                 drop(probe_guard);
@@ -220,6 +231,7 @@ pub(super) fn start_with(
         probe_guard,
         lease_retries: 0,
         chunk_leases: 0,
+        ask_for_lost: true,
         woken,
         reply,
     });
@@ -292,7 +304,14 @@ fn after_strict_spend(run: Box<GovernedRun>, result: Result<SpendReply, ServiceE
     }
 }
 
-fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: ServiceError) {
+pub(super) fn handle_spend_refusal(
+    router: &Arc<Router>,
+    run: Box<GovernedRun>,
+    error: ServiceError,
+) {
+    if run.ask_for_lost && park::is_credit_exhausted(&error) {
+        return lost::give_back(router, run, error);
+    }
     let GovernedRun {
         router: weak_router,
         cache,

@@ -32,8 +32,7 @@ use crate::supervision::shard::sink::Sink;
 use super::directory::{self, Takes};
 use super::snapshot::Keep;
 use super::{
-    BackupConfig, NodeError, QueueNode, QueueNodeConfig, Started, backup, cold, credit,
-    start_schedules,
+    BackupConfig, NodeError, QueueNode, QueueNodeConfig, Started, backup, cold, start_schedules,
 };
 
 /// This node's place in its group.
@@ -291,7 +290,7 @@ impl QueueNode {
             .transpose()?;
         let (schedule_jobs, scheduling) = start_schedules(&started.router, config.schedule_poll)?;
         Ok(Self {
-            credit_cache: credit::Cache::default(),
+            credit_cache: Arc::clone(&started.router.running.ahead),
             router: Some(started.router),
             waiters: started.waiters,
             shards: started.shards,

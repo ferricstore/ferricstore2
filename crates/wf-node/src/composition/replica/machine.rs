@@ -2,6 +2,8 @@
 //! the shards, promotion and demotion, and snapshots of the shards'
 //! portable images.
 
+#[cfg(test)]
+mod promote_tests;
 mod transfer;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +19,7 @@ use crate::supervision::shard::command::{self, Logged};
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::{ReplayItem, Request};
 
+use super::super::credit::{release_all, running, unheld};
 use super::super::replay::route_into;
 use super::super::router::{Router, WakeMask};
 use transfer::{export, install};
@@ -75,13 +78,19 @@ impl Countdown {
     }
 }
 
-/// Leads once every shard serves, then reports.
-fn promoted(role: Role, done: Applied) -> Applied {
+/// Leads once every shard serves, then reports. The places of running limits
+/// that no Flow holds are looked for just before, and freed just after.
+fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
     Box::new(move |outcome| {
-        if outcome.is_ok() {
+        let (Ok(()), Some(router)) = (&outcome, router.upgrade()) else {
+            return done(outcome);
+        };
+        let free = Arc::clone(&router);
+        unheld::find(&router, move |places| {
             role.lead();
-        }
-        done(outcome);
+            release_all(&free, places);
+            done(Ok(()));
+        });
     })
 }
 
@@ -166,7 +175,10 @@ impl ReplicatedMachine for Replicas {
             let (Ok(policies), Some(router)) = (policies, weak.upgrade()) else {
                 return done(Err(machine_error("shard 0 did not hand over its policies")));
             };
-            let promoted = promoted(role, done);
+            // The node's own table, which no shard fills as it applies a policy.
+            running::hold(&router.running, policies.iter());
+            router.running.ahead.forget();
+            let promoted = promoted(weak, role, done);
             let Some(countdown) = Countdown::new(router.shards.len(), promoted) else {
                 return;
             };

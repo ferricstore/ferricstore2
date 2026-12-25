@@ -10,6 +10,7 @@ use wf_application::commands::flow::governance::limit::{
     self, Owner, SpendFast, decide_in_memory, decide_lease_fast, decide_spend_owner,
     release_many_owner,
 };
+use wf_application::commands::flow::governance::policy::RUNNING_SCOPES;
 use wf_application::commands::flow::governance::{Change, Command, Kind, Listed};
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::workflow::Outcome;
@@ -189,12 +190,22 @@ impl ShardState {
         };
         // A member on an earlier version refuses to replay this spend, so its
         // outcome is logged.
-        let outgrows = owner.outgrows(command.shard_id, fields.amount);
-        let (reply, changed) = decide_spend_owner(owner, command, wall);
+        let mut whole = owner.outgrows(command.shard_id, fields.amount);
+        let (mut reply, mut changed) = decide_spend_owner(owner, command, wall);
+        // All claims under a policy's limit spend from one lease. Those of
+        // 0.2.13 had one a worker, and what is left in them would serve nobody:
+        // it is free, and the refusal says so.
+        if reply.is_err()
+            && command.scope.starts_with(RUNNING_SCOPES)
+            && owner.gather(command.shard_id)
+        {
+            (reply, _) = decide_spend_owner(owner, command, wall);
+            (whole, changed) = (true, true);
+        }
         if !changed {
             return reply;
         }
-        if reply.is_ok() && !outgrows {
+        if reply.is_ok() && !whole {
             let Ok(late) = &command.late else {
                 return Err(ServiceError::Unavailable);
             };

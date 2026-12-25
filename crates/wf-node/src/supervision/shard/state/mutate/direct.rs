@@ -153,6 +153,7 @@ impl ShardState {
                 worker,
                 payload: None,
                 compact,
+                ..
             } => self.direct_step_continue(
                 now,
                 mutation,

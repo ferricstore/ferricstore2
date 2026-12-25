@@ -401,7 +401,15 @@ What `running` takes:
 A claim gets all it asks for or nothing: `LIMIT` 5 is refused while only three more
 may run. The refusal says so: `requested` is 5 and `free` is 3. So let workers under
 a limit claim one Flow at a time, or ask again for `free`. With `BLOCK` 0 as well, a worker waits for its turn in place of being refused, and those that wait
-are served in the order they came.
+are served in the order they came. The limit is on claims: a Flow that its maker
+starts itself, with [`FLOW.START_AND_CLAIM`](claiming.md#flowstart_and_claim), is
+not refused by it and not counted.
+
+A worker that is gone keeps its place until its lease ends. After that, the next
+claim that finds the limit full has it, whether it takes that Flow over or another.
+If the worker was only late, it can still complete the Flow. It can extend its lease
+or go on to the next step while a place is free, and is refused with `ERR flow limit
+lease expired` when none is: it should stop, since the Flow will be handed to another.
 
 The commands below are for limits on something else, such as connections to an old
 database. A limit is a number of **credits**. A process leases some for its shard

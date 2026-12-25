@@ -39,6 +39,8 @@ mod flow_fork;
 mod flow_governed_claim;
 mod flow_info;
 mod flow_limit;
+mod flow_limit_lost;
+mod flow_limit_reclaim;
 mod flow_mutate;
 mod flow_overview;
 mod flow_payload;

@@ -223,6 +223,7 @@ impl ShardState {
                 version: boxed.record.version(),
                 entered: entered(fifo::logical_state(&boxed.record), &record),
             };
+            self.note_taken_back(&boxed, (&record, meta.as_deref()));
             // The holds of values still on disk pass to the new fields.
             let held = boxed
                 .meta

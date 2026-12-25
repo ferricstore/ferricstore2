@@ -8,7 +8,7 @@ use wf_application::commands::queue::{ClaimFlows, Partition};
 
 use crate::supervision::shard::ShardSummary;
 
-use super::Router;
+use super::{Router, ShardLink};
 
 impl Router {
     /// Returns the sole owning shard when a claim can touch at most one shard
@@ -84,6 +84,15 @@ impl Router {
             }
             None => self.weights(request),
         }
+    }
+
+    /// The shards with a running Flow whose lease ended by `now`.
+    pub(crate) fn with_ended_leases(&self, now: u64) -> Vec<usize> {
+        let ended = |link: &ShardLink| link.summary.expiry.load(Ordering::Relaxed) <= now;
+        let shards = self.shards.iter().enumerate();
+        shards
+            .filter_map(|(index, link)| ended(link).then_some(index))
+            .collect()
     }
 
     /// Borrows `holders` directly when no due-first filter applies, avoiding a

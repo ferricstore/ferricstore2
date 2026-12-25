@@ -163,9 +163,29 @@ pub fn decide_in_memory(
             (released.map(|()| owner.view()), created | changed)
         }
         Op::Renew => {
-            let (reply, changed) = renew(owner, shard, (now, fields.ttl_ms.unwrap_or(0)));
+            let until = now.saturating_add(fields.ttl_ms.unwrap_or(0));
+            let (reply, changed) = renew(owner, shard, (now, until), &fields.ids);
             (reply, created | changed)
         }
+    }
+}
+
+impl Owner {
+    /// Frees what every lease but the one of `shard` has left over. Returns
+    /// whether there was any.
+    pub fn gather(&mut self, shard: u64) -> bool {
+        let mut any = false;
+        for lease in self.leases.values_mut() {
+            if lease.shard_id != shard && lease.available > 0 {
+                lease.available = 0;
+                lease.pending_reclaim = 0;
+                any = true;
+            }
+        }
+        if any {
+            let _ = self.rebalance();
+        }
+        any
     }
 }
 
@@ -291,18 +311,40 @@ impl Command {
 }
 
 /// Elixir's `CreditLease.renew/3`: the shard's lease lasts at least until
-/// `now + ttl`; a lease already reclaimed is gone.
-fn renew(owner: &mut Owner, shard: u64, (now, ttl): (u64, u64)) -> (Result<Term, FlowError>, bool) {
+/// `until`; a lease already reclaimed is gone. The reservations `ids`, of Flows
+/// whose own leases ended, may have been given back since: each takes a credit
+/// again, of the lease's or a free one, and without one its place is gone, too.
+fn renew(
+    owner: &mut Owner,
+    shard: u64,
+    (now, until): (u64, u64),
+    ids: &[Vec<u8>],
+) -> (Result<Term, FlowError>, bool) {
     let mut changed = owner.reclaim(now);
-    let until = now.saturating_add(ttl);
-    match owner.leases.get_mut(&shard) {
-        Some(lease) => {
-            if until > lease.expires_at_ms {
-                lease.expires_at_ms = until;
-                changed = true;
-            }
-            (Ok(lease.view()), changed)
+    let Owner { leases, free, .. } = owner;
+    let Some(lease) = leases.get_mut(&shard) else {
+        return (Err(rejected("ERR flow limit lease expired")), changed);
+    };
+    for id in ids {
+        if lease.active.contains(id) {
+            continue;
         }
-        None => (Err(rejected("ERR flow limit lease expired")), changed),
+        if let Some(left) = lease.available.checked_sub(1) {
+            lease.available = left;
+            lease.pending_reclaim = lease.pending_reclaim.min(left);
+        } else if let Some(left) = free.checked_sub(1) {
+            *free = left;
+        } else {
+            return (Err(rejected("ERR flow limit lease expired")), changed);
+        }
+        lease.in_use = lease.in_use.saturating_add(1);
+        lease.recorded = lease.recorded.saturating_add(1);
+        lease.active.insert(id.clone());
+        changed = true;
     }
+    if until > lease.expires_at_ms {
+        lease.expires_at_ms = until;
+        changed = true;
+    }
+    (Ok(lease.view()), changed)
 }

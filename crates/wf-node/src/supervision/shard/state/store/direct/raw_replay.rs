@@ -172,8 +172,8 @@ impl ShardState {
         })?;
         if outcome == Outcome::Changed {
             let _ = self.stamp_credit_in_place(
-                &partition,
-                id,
+                (&partition, id),
+                reclaim,
                 Credit {
                     scope: scope.to_vec(),
                     shard_id,

@@ -24,7 +24,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::effect::Credit;
-use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed, limit};
+use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
 use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::info::{Read, Tally};
 use wf_application::commands::flow::policy::Installed;
@@ -48,7 +48,7 @@ use sink::Sink;
 use state::{Peeked, credit::CreditPool, tally::Counted};
 
 pub(crate) use driver::{ShardSummary, TYPE_BUCKETS, TypeMask, run};
-pub(crate) use handle::Capture;
+pub(crate) use handle::{Capture, LimitOp};
 pub(crate) use inbox::{ShardInbox, ShardSender};
 
 /// Items carried by a [`Request::CreatePacked`] request: either per-item
@@ -140,24 +140,6 @@ pub(crate) enum ReplayItem {
     RawSlice(EntryBytes),
     /// A multi-shard or special change already decoded and routed (`Expire`/`Group`/`Run`).
     Decoded(Logged),
-}
-
-/// Internal fast-path running-limit request bypassing `Term::Map` view
-/// allocation and supporting multi-shard batched releases.
-pub(crate) enum LimitOp {
-    Spend {
-        command: Box<limit::Command>,
-        done: Done<limit::SpendFast>,
-    },
-    Lease {
-        command: Box<limit::Command>,
-        done: Done<(u64, u64)>,
-    },
-    ReleaseBatch {
-        scope: Vec<u8>,
-        batches: Vec<(u64, Vec<Vec<u8>>)>,
-        done: Done<u64>,
-    },
 }
 
 /// Work for one shard.
@@ -303,7 +285,7 @@ pub(crate) enum Request {
         compact: bool,
         done: Done<EncodedQuery>,
     },
-    /// Internal fast-path limit spend, lease, or batched multi-shard release.
+    /// The node's own request on limits or the credits Flows hold.
     Limit(LimitOp),
     /// Any other Flow command, for the Flow in `partition` (ADR-014).
     Flow {

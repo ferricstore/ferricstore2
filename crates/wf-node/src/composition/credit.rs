@@ -8,8 +8,7 @@
 //! operations bypass `Term::Map` view construction and hit the shard's cached
 //! in-memory `limit::Owner` directly.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use wf_application::commands::flow::governance::limit::{self, Configuration, Fields, Op};
 use wf_application::commands::queue::{
@@ -17,11 +16,11 @@ use wf_application::commands::queue::{
 };
 
 use crate::supervision::shard::state::credit::CreditPool;
-use crate::supervision::shard::{Done, LimitOp, Releases, Request};
+use crate::supervision::shard::{Done, LimitOp, Request};
 use crate::supervision::waiters::Woken;
 
 use super::claim;
-use super::router::{Router, WakeMask};
+use super::router::Router;
 
 mod admit;
 mod cache;
@@ -34,13 +33,20 @@ mod fetch;
 mod followup_tests;
 #[cfg(test)]
 mod handover_tests;
+mod lost;
+#[cfg(test)]
+mod lost_tests;
+#[cfg(test)]
+mod older_leases_tests;
 mod park;
+mod release;
 mod renew;
 pub(crate) mod running;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unheld;
 #[cfg(test)]
 mod wait_tests;
 mod waiters;
@@ -50,6 +56,8 @@ mod woken_tests;
 use admit::ClaimReply;
 pub(in crate::composition) use admit::governed_claim_packed_with;
 pub(crate) use cache::Cache;
+use release::release;
+pub(crate) use release::{release_all, releaser};
 pub(crate) use renew::renew_first;
 
 pub(super) const MAX_CHUNK: u64 = 1_000;
@@ -290,103 +298,4 @@ fn claim_with_credits(
             );
         }),
     );
-}
-
-/// Releases credits across one or more `shard_id`s of `scope` in a single
-/// shard request (and single WAL record), waking matching credit waiters once
-/// durable.
-pub(super) fn release_batches(
-    router: &Arc<Router>,
-    scope: &[u8],
-    batches: Vec<(u64, Vec<Vec<u8>>)>,
-    wakes: &mut WakeMask,
-) {
-    if batches.is_empty() {
-        return;
-    }
-    let notify_counts: Vec<(u64, usize)> = batches
-        .iter()
-        .map(|(shard_id, ids)| (*shard_id, ids.len()))
-        .collect();
-    let partition = Partition::parse(scope);
-    let weak_router = Arc::downgrade(router);
-    let notify_scope = scope.to_vec();
-    let request = Request::Limit(LimitOp::ReleaseBatch {
-        scope: scope.to_vec(),
-        batches,
-        done: Box::new(move |result| {
-            if let Ok(free) = result
-                && let Some(router) = weak_router.upgrade()
-            {
-                let free_usize = usize::try_from(free).unwrap_or(usize::MAX);
-                router.running.credit_waiters.released_batch(
-                    Some(&router.waiters),
-                    &notify_scope,
-                    &notify_counts,
-                    free_usize,
-                );
-            }
-        }),
-    });
-    router.send_deferred(router.route(&partition), request, wakes);
-}
-
-/// Releases credits on one shard lease of `scope` and wakes matching credit
-/// waiters once durable.
-pub(super) fn release(
-    router: &Arc<Router>,
-    (scope, shard_id): (&[u8], u64),
-    ids: &[Vec<u8>],
-    _now: Option<u64>,
-) {
-    let chunk_size = usize::try_from(MAX_CHUNK).unwrap_or(1);
-    let mut wakes = WakeMask::default();
-    for batch in ids.chunks(chunk_size) {
-        release_batches(router, scope, vec![(shard_id, batch.to_vec())], &mut wakes);
-    }
-    router.flush_wakes(&mut wakes);
-}
-
-fn push_chunked_batches(
-    batches: &mut Vec<(u64, Vec<Vec<u8>>)>,
-    shard_id: u64,
-    ids: Vec<Vec<u8>>,
-    chunk_size: usize,
-) {
-    if ids.len() <= chunk_size {
-        batches.push((shard_id, ids));
-        return;
-    }
-    for chunk in ids.chunks(chunk_size) {
-        batches.push((shard_id, chunk.to_vec()));
-    }
-}
-
-/// The shards' credit releaser, grouping all credits of a scope across shard
-/// leases into one batched release per scope.
-pub(crate) fn releaser(router: Arc<OnceLock<Weak<Router>>>) -> Releases {
-    Arc::new(move |credits| {
-        let Some(router) = router.get().and_then(Weak::upgrade) else {
-            return;
-        };
-        let mut by_scope: HashMap<Vec<u8>, HashMap<u64, Vec<Vec<u8>>>> = HashMap::new();
-        for credit in credits {
-            by_scope
-                .entry(credit.scope)
-                .or_default()
-                .entry(credit.shard_id)
-                .or_default()
-                .push(credit.reservation_id);
-        }
-        let chunk_size = usize::try_from(MAX_CHUNK).unwrap_or(1);
-        let mut wakes = WakeMask::default();
-        for (scope, shards) in by_scope {
-            let mut batches = Vec::with_capacity(shards.len());
-            for (shard_id, ids) in shards {
-                push_chunked_batches(&mut batches, shard_id, ids, chunk_size);
-            }
-            release_batches(&router, &scope, batches, &mut wakes);
-        }
-        router.flush_wakes(&mut wakes);
-    })
 }

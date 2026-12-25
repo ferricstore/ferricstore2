@@ -1,22 +1,27 @@
 //! Limit credits of governed claims on a shard (ADR-014 step 15): a claim
 //! draws one credit per Flow it takes from the pool its composition spent,
 //! stamping it on the Flow; a credited Flow that leaves `running` queues
-//! its credit for release, delivered once the round is durable. Replay
+//! its credit for release, delivered once the round is durable, and so does
+//! one taken back from a lost worker, whose new claim drew another. Replay
 //! queues the releases of the log again; a release of a credit already
 //! released changes nothing.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
 use wf_application::commands::flow::FlowCommand;
 use wf_application::commands::flow::effect::Credit;
+use wf_application::commands::flow::governance::Kind;
+use wf_application::commands::flow::governance::limit::Owner;
+use wf_application::commands::flow::governance::policy::{RUNNING_SCOPES, running_scope};
 use wf_application::commands::flow::mutate::Change;
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowRecord;
 
+use super::cold::names::STATE_RUNNING;
 use super::records::SlotId;
-use super::{Key, ShardState};
+use super::{Entry, Key, ShardState};
 
 const RUNNING: &[u8] = b"running";
 
@@ -83,15 +88,32 @@ impl CreditPool {
     }
 }
 
-/// A credit lease to renew: the credit, the extended lease's length and
-/// the command time.
-pub(crate) type Renewal = (Credit, u64, u64);
+/// The credit stamped on a Flow of `meta`.
+pub(super) fn credit_of(meta: Option<&FlowMeta>) -> Option<&Credit> {
+    meta?.governance.as_deref()?.credit.as_ref()
+}
+
+/// A credit lease to renew before a Flow's own lease is extended.
+pub(crate) struct Renewal {
+    /// The credit the Flow runs on.
+    pub(crate) credit: Credit,
+    /// The extended lease's length.
+    pub(crate) lease_ms: u64,
+    /// The command time.
+    pub(crate) now_ms: u64,
+    /// Whether the Flow's lease had ended, so that its place may have been
+    /// given back.
+    pub(crate) ended: bool,
+    /// Up to which lease end this shard had given places back.
+    pub(crate) given_back_until: u64,
+}
 
 impl ShardState {
-    /// The credit lease to renew before extending the lease of the Flow
-    /// `command` names, as Elixir's `maybe_renew_governance_limit/2`: only
-    /// for a governed Flow whose current lease the command holds, and only
-    /// once (audit G54).
+    /// The credit lease to renew before `command` holds a Flow for longer, by
+    /// extending its lease, as Elixir's `maybe_renew_governance_limit/2`, or by
+    /// going on to its next step: only for a governed Flow whose current lease
+    /// the command holds, and only once (audit G54), unless its place was given
+    /// back since.
     pub(crate) fn unrenewed_extension(
         &self,
         wall: u64,
@@ -101,25 +123,79 @@ impl ShardState {
         let FlowCommand::Mutate(mutation) = command else {
             return None;
         };
-        let Change::ExtendLease {
-            lease_ms,
-            renewed: false,
-            ..
-        } = mutation.change
+        let (Change::ExtendLease {
+            lease_ms, renewed, ..
+        }
+        | Change::StepContinue {
+            lease_ms, renewed, ..
+        }) = mutation.change
         else {
             return None;
         };
         let entry = self.hot(&(partition.clone(), mutation.id.clone()))?;
-        let held =
-            entry.record.lease().is_some_and(|lease| {
-                mutation.lease_token.as_deref() == Some(lease.token.as_bytes())
-            }) && entry.record.fence().get() == mutation.fence;
-        let credit = entry
-            .meta
-            .as_deref()
-            .and_then(|meta| meta.governance.as_deref())
-            .and_then(|governance| governance.credit.clone())?;
-        held.then(|| (credit, lease_ms, mutation.now_ms.unwrap_or(wall)))
+        let lease = entry.record.lease()?;
+        let ends = lease.deadline.get();
+        let held = mutation.lease_token.as_deref() == Some(lease.token.as_bytes())
+            && entry.record.fence().get() == mutation.fence;
+        let given_back_until = self.given_back_until;
+        let renewed = renewed.is_some_and(|until| ends <= until || ends > given_back_until);
+        if !held || renewed {
+            return None;
+        }
+        let now_ms = mutation.now_ms.unwrap_or(wall);
+        Some(Renewal {
+            credit: credit_of(entry.meta.as_deref())?.clone(),
+            lease_ms,
+            now_ms,
+            ended: ends <= now_ms,
+            given_back_until,
+        })
+    }
+
+    /// The credits in use of the policies' running limits that route here.
+    pub(crate) fn running_credits_in_use(&self) -> Vec<Credit> {
+        let mut credits = Vec::new();
+        let mut add = |owner: &Owner| {
+            for lease in owner.leases.values() {
+                credits.extend(lease.active.iter().map(|id| Credit {
+                    scope: owner.scope.clone(),
+                    shard_id: lease.shard_id,
+                    reservation_id: id.clone(),
+                }));
+            }
+        };
+        // The cache is ahead of the stored form, and may be all there is.
+        let cached = self.limit_owners.values();
+        cached
+            .filter(|owner| owner.scope.starts_with(RUNNING_SCOPES))
+            .for_each(&mut add);
+        let from = (Kind::Limit, RUNNING_SCOPES.to_vec());
+        self.governance
+            .range(from..)
+            .take_while(|((kind, scope), _)| {
+                *kind == Kind::Limit && scope.starts_with(RUNNING_SCOPES)
+            })
+            .filter(|((_, scope), _)| !self.limit_owners.contains_key(scope))
+            .filter_map(|(_, bytes)| Owner::decode(bytes))
+            .for_each(|owner| add(&owner));
+        credits
+    }
+
+    /// The reservations that running Flows here hold in the running limits
+    /// `scopes`. Looks at no other type's Flows.
+    pub(crate) fn running_credits_held(&self, scopes: &HashSet<Vec<u8>>) -> Vec<Vec<u8>> {
+        let limited = |type_id| {
+            let name = self.names.name(type_id);
+            name.is_some_and(|name| scopes.contains(&running_scope(name)))
+        };
+        self.queues
+            .iter()
+            .filter(|(queue, _)| queue.state_id == STATE_RUNNING && limited(queue.type_id))
+            .flat_map(|(_, leases)| leases.iter())
+            .filter_map(|(_, &slot)| credit_of(self.records.slot(slot)?.meta.as_deref()))
+            .filter(|credit| scopes.contains(&credit.scope))
+            .map(|credit| credit.reservation_id.clone())
+            .collect()
     }
 
     /// Queues the credit of a Flow leaving `running`.
@@ -132,11 +208,24 @@ impl ShardState {
         if !was_running || record.state() == RUNNING {
             return;
         }
-        if let Some(credit) = meta
-            .and_then(|meta| meta.governance.as_deref())
-            .and_then(|governance| governance.credit.clone())
-        {
-            self.credit_releases.push(credit);
+        self.credit_releases.extend(credit_of(meta).cloned());
+    }
+
+    /// Queues the credit `held` ran on when its Flow is stored running on
+    /// another one: it was taken back from a lost worker.
+    pub(super) fn note_taken_back(
+        &mut self,
+        held: &Entry,
+        (record, meta): (&WorkflowRecord, Option<&FlowMeta>),
+    ) {
+        if held.record.state() != RUNNING || record.state() != RUNNING {
+            return;
+        }
+        let Some(last) = credit_of(held.meta.as_deref()) else {
+            return;
+        };
+        if credit_of(meta).is_some_and(|credit| credit != last) {
+            self.credit_releases.push(last.clone());
         }
     }
 
@@ -151,24 +240,32 @@ impl ShardState {
     }
 
     /// Stamps a claimed Flow with its credit in place inside the hot slab with
-    /// zero `WorkflowRecord` clone and zero remove/re-insert churn.
-    pub(super) fn stamp_credit_slot(&mut self, slot: SlotId, credit: Credit) -> bool {
+    /// zero `WorkflowRecord` clone and zero remove/re-insert churn. One that
+    /// was `taken_back` gives back the credit it had.
+    pub(super) fn stamp_credit_slot(
+        &mut self,
+        slot: SlotId,
+        credit: Credit,
+        taken_back: bool,
+    ) -> bool {
         let defaults = self.defaults();
         let Some(entry) = self.records.slot_mut(slot) else {
             return false;
         };
         let meta = entry.meta.get_or_insert_with(|| Box::new(defaults));
         let governance = meta.governance.get_or_insert_with(Box::default);
-        governance.credit = Some(credit);
+        let last = governance.credit.replace(credit).filter(|_| taken_back);
+        self.credit_releases.extend(last);
         true
     }
 
     /// Stamps a claimed Flow with its credit in place by `(partition, id)`
-    /// during `CLAIM_CREDITED` / `RECLAIM_CREDITED` replay.
+    /// during `CLAIM_CREDITED` / `RECLAIM_CREDITED` replay; the latter takes
+    /// it back.
     pub(super) fn stamp_credit_in_place(
         &mut self,
-        partition: &Partition,
-        id: &[u8],
+        (partition, id): (&Partition, &[u8]),
+        taken_back: bool,
         credit: Credit,
     ) -> bool {
         let defaults = self.defaults();
@@ -177,7 +274,8 @@ impl ShardState {
         };
         let meta = entry.meta.get_or_insert_with(|| Box::new(defaults));
         let governance = meta.governance.get_or_insert_with(Box::default);
-        governance.credit = Some(credit);
+        let last = governance.credit.replace(credit).filter(|_| taken_back);
+        self.credit_releases.extend(last);
         true
     }
 

@@ -91,6 +91,8 @@ pub(super) struct Fulfilled {
     pub(super) cached_remaining: usize,
     pub(super) next: FulfilledNext,
     pub(super) fallback: Vec<GovernedRun>,
+    /// Credits whose time ran out during the fetch, for the caller to release.
+    pub(super) lapsed: Vec<Vec<u8>>,
 }
 
 /// Next step when an in-flight chunk spend fails.
@@ -174,24 +176,27 @@ pub(super) fn spend_batch_after_lease(
 /// What the cache has for a claim.
 pub(super) enum Cached {
     Hit(Vec<Vec<u8>>),
-    /// Too few, with the credits whose time has run out: the lease they were
-    /// spent from may live on, so the caller releases them.
+    /// Too few, or for too short a time; with the credits of the latter: the
+    /// lease they were spent from may live on, so the caller releases them.
     Miss(Vec<Vec<u8>>),
 }
 
-/// Fast-path lookup avoiding `GovernedRun` allocation on a cache hit.
+/// Fast-path lookup avoiding `GovernedRun` allocation on a cache hit, for a
+/// claim whose own lease ends at `until`. The limit is not told of a hit, so
+/// the lease the credits were spent from must last as long as the claim's:
+/// once it ends, its places are free, whoever still runs on them.
 pub(super) fn take_hit(
     cache: &Cache,
     scope: &[u8],
     shard_id: u64,
     wanted: usize,
-    now: u64,
+    until: u64,
 ) -> Cached {
     cache.with_stripe(scope, shard_id, |slots| {
         let Some(slot) = slots.get_mut(scope, shard_id) else {
             return Cached::Miss(Vec::new());
         };
-        if slot.expires <= now {
+        if slot.expires < until {
             slot.expires = 0;
             return Cached::Miss(std::mem::take(&mut slot.ids));
         }
@@ -211,10 +216,7 @@ pub(super) fn acquire(cache: &Cache, run: Box<GovernedRun>) -> Acquire {
     let shard_id = run.governed.shard_id;
     cache.with_stripe(&scope, shard_id, |slots| {
         if let Some(slot) = slots.get_mut(&scope, shard_id) {
-            if slot.expires <= run.now {
-                slot.ids.clear();
-                slot.expires = 0;
-            } else if slot.ids.len() >= wanted {
+            if slot.expires >= run.until() && slot.ids.len() >= wanted {
                 let start = slot.ids.len().saturating_sub(wanted);
                 let ids = slot.ids.split_off(start);
                 return Acquire::Hit(run, ids);
@@ -236,17 +238,16 @@ pub(super) fn acquire(cache: &Cache, run: Box<GovernedRun>) -> Acquire {
     })
 }
 
-fn stash_into(slot: &mut Slot, expires: u64, now: u64, ids: Vec<Vec<u8>>) {
-    if ids.is_empty() {
-        return;
-    }
+/// Keeps `ids`, returning those kept until now if the lease they were spent
+/// from may have ended meanwhile: it may live on, too.
+fn stash_into(slot: &mut Slot, expires: u64, now: u64, ids: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     if slot.expires <= now {
         slot.expires = expires;
-        slot.ids = ids;
-    } else {
-        slot.expires = slot.expires.max(expires);
-        slot.ids.extend(ids);
+        return std::mem::replace(&mut slot.ids, ids);
     }
+    slot.expires = slot.expires.max(expires);
+    slot.ids.extend(ids);
+    Vec::new()
 }
 
 /// Distributes a completed chunk spend to `leader` and queued waiters, stashes
@@ -270,7 +271,7 @@ pub(super) fn complete_fetch(
     cache.with_stripe(&scope, shard_id, |slots| {
         let slot = slots.get_or_insert(&scope, shard_id);
         if ids.len() < wanted {
-            stash_into(slot, expires, now, ids);
+            let lapsed = stash_into(slot, expires, now, ids);
             slot.in_flight = false;
             let mut fallback = vec![*leader];
             fallback.extend(slot.waiters.drain(..));
@@ -280,15 +281,16 @@ pub(super) fn complete_fetch(
                 cached_remaining,
                 next: FulfilledNext::None,
                 fallback,
+                lapsed,
             };
         }
         let rest = ids.split_off(wanted);
         let mut ready = vec![(*leader, ids)];
-        stash_into(slot, expires, now, rest);
+        let lapsed = stash_into(slot, expires, now, rest);
         let mut remaining = VecDeque::new();
         while let Some(waiter) = slot.waiters.pop_front() {
             let need = usize::try_from(waiter.amount).unwrap_or(usize::MAX);
-            if slot.expires > waiter.now && slot.ids.len() >= need {
+            if slot.expires >= waiter.until() && slot.ids.len() >= need {
                 let start = slot.ids.len().saturating_sub(need);
                 ready.push((waiter, slot.ids.split_off(start)));
             } else {
@@ -303,6 +305,7 @@ pub(super) fn complete_fetch(
                 cached_remaining,
                 next: FulfilledNext::None,
                 fallback: Vec::new(),
+                lapsed,
             };
         };
         if lease_available >= next_leader.amount {
@@ -318,6 +321,7 @@ pub(super) fn complete_fetch(
                     batch,
                 ),
                 fallback: Vec::new(),
+                lapsed,
             };
         }
         if owner_free > 0 && next_leader.governed.auto.is_some() {
@@ -331,6 +335,7 @@ pub(super) fn complete_fetch(
                     Box::new(next_leader),
                 )),
                 fallback: Vec::new(),
+                lapsed,
             };
         }
         slot.in_flight = false;
@@ -341,6 +346,7 @@ pub(super) fn complete_fetch(
             cached_remaining,
             next: FulfilledNext::None,
             fallback,
+            lapsed,
         }
     })
 }

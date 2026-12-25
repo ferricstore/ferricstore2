@@ -125,7 +125,7 @@ pub(crate) fn fast_extend_lease(body: &[u8], client_clock: bool) -> Option<FlowC
         Change::ExtendLease {
             lease_ms,
             ok_on_success,
-            renewed: false,
+            renewed: None,
         },
     ))
 }
@@ -247,6 +247,7 @@ pub(crate) fn fast_step_continue(body: &[u8], client_clock: bool) -> Option<Flow
             worker: fields.worker.map(<[u8]>::to_vec),
             payload: None,
             compact: fields.compact,
+            renewed: None,
         },
     ))
 }

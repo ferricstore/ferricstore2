@@ -6,8 +6,8 @@ mod estimate;
 
 use wf_application::commands::queue::ServiceError;
 
+use super::Request;
 use super::state::{Peeked, PolicyCommand};
-use super::{LimitOp, Request};
 
 impl Request {
     /// The items it carries, at least one: its weight in the shard's
@@ -33,19 +33,20 @@ impl Request {
     /// Whether the node sent it itself: a follower still handles it
     /// (ADR-018).
     pub(crate) const fn internal(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Replay { .. }
-                | Self::Live { .. }
-                | Self::Quiet { .. }
-                | Self::Policies { .. }
-                | Self::Export { .. }
-                | Self::Install { .. }
-                | Self::ForgetParts
-                | Self::Capture(_)
-                | Self::VerifyCold { .. }
-                | Self::OldestDue { .. }
-        )
+            | Self::Live { .. }
+            | Self::Quiet { .. }
+            | Self::Policies { .. }
+            | Self::Export { .. }
+            | Self::Install { .. }
+            | Self::ForgetParts
+            | Self::Capture(_)
+            | Self::VerifyCold { .. }
+            | Self::OldestDue { .. } => true,
+            Self::Limit(op) => op.internal(),
+            _ => false,
+        }
     }
 
     /// Whether it only reads, changing nothing: a follower answers it,
@@ -79,11 +80,7 @@ impl Request {
             Self::ClaimPacked { done, .. } => done(Err(error)),
             Self::Capture(capture) => (capture.done)(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
-            Self::Limit(op) => match op {
-                LimitOp::Spend { done, .. } => done(Err(error)),
-                LimitOp::Lease { done, .. } => done(Err(error)),
-                LimitOp::ReleaseBatch { done, .. } => done(Err(error)),
-            },
+            Self::Limit(op) => op.fail(error),
             Self::GetEncoded { done, .. } => done(Err(error)),
             Self::HistoryEncoded { done, .. } => done(Err(error)),
             Self::QueryEncoded { done, .. } => done(Err(error)),

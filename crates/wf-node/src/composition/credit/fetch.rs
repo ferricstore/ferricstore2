@@ -8,7 +8,7 @@ use wf_application::commands::queue::ServiceError;
 use super::super::router::Router;
 use super::cache::{self, FailAction, FetchGuard, Fulfilled, FulfilledNext};
 use super::claim_run::{self, GovernedRun};
-use super::{SpendReply, lease_command, send_lease, send_spend, spend_command};
+use super::{SpendReply, lease_command, release, send_lease, send_spend, spend_command};
 
 /// Bounded single-flight `Op::Lease` attempts per fetch turn.
 const MAX_CHUNK_LEASES: u8 = 4;
@@ -18,10 +18,12 @@ pub(super) fn spend_chunk(router: &Arc<Router>, guard: FetchGuard, chunk: u64) {
     let Some(run) = guard.run() else {
         return;
     };
+    // The limit's lease lasts twice as long as this claim's, so that claims as
+    // long find the credits left over good for as long again.
     let command = spend_command(
         &run.governed,
         chunk,
-        (run.request.now_ms, run.request.lease_ms),
+        (run.request.now_ms, run.request.lease_ms.saturating_mul(2)),
     );
     let scope = run.governed.scope.clone();
     send_spend(
@@ -101,7 +103,9 @@ fn after_chunk_spend(guard: FetchGuard, attempt: u64, result: Result<SpendReply,
                 cached_remaining,
                 next,
                 fallback,
+                lapsed,
             } = cache::complete_fetch(&cache, run, spent);
+            release(&router, (&scope, shard_id), &lapsed, None);
             for (ready_run, ready_ids) in ready {
                 claim_run::claim_from_run(&router, ready_run, ready_ids);
             }

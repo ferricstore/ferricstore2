@@ -273,7 +273,7 @@ impl QueueNode {
         let (snapshot_stop, snapshotter) = start_snapshots(&snapshots, &router)?;
         let (schedule_jobs, scheduling) = start_schedules(&router, config.polls())?;
         Ok(Self {
-            credit_cache: credit::Cache::default(),
+            credit_cache: Arc::clone(&started.router.running.ahead),
             router: Some(started.router),
             waiters: started.waiters,
             shards: started.shards,

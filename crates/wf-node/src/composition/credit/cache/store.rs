@@ -92,6 +92,18 @@ pub(in super::super) fn stripe_index(scope: &[u8], shard_id: u64) -> usize {
 }
 
 impl ShardedCache {
+    /// Forgets every credit spent ahead, on a member that takes over: it kept
+    /// them when it last led, and the limits it now holds count them as lost.
+    pub(crate) fn forget(&self) {
+        for stripe in &self.stripes {
+            let mut slots = stripe.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in slots.scopes.values_mut().flat_map(HashMap::values_mut) {
+                slot.ids.clear();
+                slot.expires = 0;
+            }
+        }
+    }
+
     pub(super) fn with_stripe<R>(
         &self,
         scope: &[u8],

@@ -3,6 +3,7 @@
 //! once the round is durable.
 
 mod capture;
+mod limit;
 mod packed;
 mod role;
 
@@ -14,8 +15,9 @@ use wf_application::commands::queue::{CompleteFlow, NewFlow, Partition, ServiceE
 use super::super::completer::{Finish, ShardOutcomes};
 use super::command::RoundLog;
 use super::state::{self, ShardState};
-use super::{Done, LimitOp, RenewFirst, Request};
+use super::{Done, RenewFirst, Request};
 pub(crate) use capture::Capture;
+pub(crate) use limit::LimitOp;
 use packed::{complete_and_claim_packed, complete_packed, create_packed, mutate_packed};
 use role::role_change;
 
@@ -153,27 +155,6 @@ fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog)
 
 /// Applies one non-queue Flow or batch request (`Flow`, `Policy`, `RunSteps`,
 /// `ValueRead`, `CreateBatch`, `FlowBatch`).
-fn handle_limit(state: &mut ShardState, now: u64, op: LimitOp, log: &mut RoundLog) -> Finish {
-    match op {
-        LimitOp::Spend { command, done } => {
-            let result = state.limit_spend_fast_into(now, &command, log);
-            Finish::boxed(move |durable| done(durable.and(result)))
-        }
-        LimitOp::Lease { command, done } => {
-            let result = state.limit_lease_fast_into(now, &command, log);
-            Finish::boxed(move |durable| done(durable.and(result)))
-        }
-        LimitOp::ReleaseBatch {
-            scope,
-            batches,
-            done,
-        } => {
-            let result = state.limit_release_batch_into(&scope, &batches, log);
-            Finish::boxed(move |durable| done(durable.and(result)))
-        }
-    }
-}
-
 fn handle_extended(
     state: &mut ShardState,
     now: u64,
@@ -256,7 +237,7 @@ fn handle_extended(
             let result = state.query_encoded(&query, &partition, now, compact);
             Finish::EncodedQuery(done, result)
         }
-        Request::Limit(op) => handle_limit(state, now, op, log),
+        Request::Limit(op) => return limit::handle(state, now, op, log),
         Request::VerifyCold { done } => {
             let verified = state
                 .verify_cold()

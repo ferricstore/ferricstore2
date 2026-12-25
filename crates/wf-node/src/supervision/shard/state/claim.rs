@@ -345,7 +345,7 @@ impl ShardState {
                 credit.shard_id,
                 credit.reservation_id.clone(),
             );
-            if self.stamp_credit_slot(slot, credit) {
+            if self.stamp_credit_slot(slot, credit, reclaim) {
                 return command::encode_claim_credited_raw(
                     now,
                     &key.0,

@@ -165,3 +165,72 @@ fn a_limit_that_is_never_idle_keeps_giving_credits() -> TestResult {
     assert_eq!(held.map(|held| (held.in_use, held.available)), Some((0, 3)));
     Ok(())
 }
+
+/// A Flow extended after its lease ended may have had its place given back: it
+/// takes one again under the same reservation, while there is one.
+#[test]
+fn renewing_a_reservation_given_back_takes_a_place_again() {
+    let mut held = lease(0, (1, 1), &[b"here"]);
+    held.available = 1;
+    let mut owner = exhausted(vec![held]);
+    (owner.limit, owner.free) = (2, 0);
+    let mut slot = Some(owner);
+    let renew = |ids: &[&[u8]]| {
+        let fields = Fields {
+            ttl_ms: Some(1_000),
+            ids: ids.iter().map(|id| id.to_vec()).collect(),
+            ..Fields::default()
+        };
+        command(Op::Renew, 0, fields, Configuration::default())
+    };
+    let places = |slot: &Option<Owner>| {
+        let held = slot.as_ref().and_then(|owner| owner.leases.get(&0));
+        held.map(|held| (held.available, held.in_use, held.recorded))
+    };
+
+    // Still in use: nothing moves, and the lease lasts until 10,000 already.
+    let (reply, changed) = decide_in_memory(&mut slot, &renew(&[b"here"]), 100);
+    assert!(reply.is_ok() && !changed);
+    assert_eq!(places(&slot), Some((1, 1, 1)));
+
+    let (reply, changed) = decide_in_memory(&mut slot, &renew(&[b"back"]), 100);
+    assert!(reply.is_ok() && changed);
+    assert_eq!(places(&slot), Some((0, 2, 2)));
+
+    // No place is left for a third.
+    let before = slot.clone();
+    let (reply, changed) = decide_in_memory(&mut slot, &renew(&[b"late"]), 100);
+    let expired = Some("ERR flow limit lease expired".to_owned());
+    assert_eq!((refusal(reply), changed), (expired, false));
+    assert_eq!(slot, before);
+
+    // It is released like any other.
+    let released = [(0, vec![b"back".to_vec()])];
+    let (reply, changed) = release_many_in_memory(&mut slot, &released);
+    assert!(reply.is_ok() && changed);
+    assert_eq!(places(&slot), Some((1, 1, 2)));
+}
+
+/// A place that no lease has serves a late worker, too.
+#[test]
+fn renewing_a_reservation_given_back_takes_a_free_place() {
+    let mut held = lease(0, (1, 1), &[b"here"]);
+    held.available = 0;
+    let mut owner = exhausted(vec![held]);
+    (owner.limit, owner.free) = (2, 1);
+    let mut slot = Some(owner);
+    let fields = |id: &[u8]| Fields {
+        ttl_ms: Some(1_000),
+        ids: vec![id.to_vec()],
+        ..Fields::default()
+    };
+    let renew = |id: &[u8]| command(Op::Renew, 0, fields(id), Configuration::default());
+    let (reply, changed) = decide_in_memory(&mut slot, &renew(b"back"), 100);
+    assert!(reply.is_ok() && changed);
+    let held = slot.as_ref().map(|owner| {
+        let lease = owner.leases.get(&0);
+        (owner.free, lease.map(|held| (held.available, held.in_use)))
+    });
+    assert_eq!(held, Some((0, Some((0, 2)))));
+    assert!(decide_in_memory(&mut slot, &renew(b"late"), 100).0.is_err());
+}

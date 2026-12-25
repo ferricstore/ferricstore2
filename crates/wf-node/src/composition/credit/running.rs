@@ -25,7 +25,7 @@ use super::{AutoLease, Governed};
 /// The one lease every worker of a type spends a policy's running limit from.
 /// Under leases by worker, a credit given back stayed with the worker's lease,
 /// and the others were refused until it ended (ADR-014, step 15d).
-const SHARED_LEASE: u64 = 0;
+pub(super) const SHARED_LEASE: u64 = 0;
 
 const POLICY_STRIPES: usize = 16;
 const POLICY_STRIPE_MASK: usize = 15;
@@ -66,6 +66,8 @@ pub(crate) struct Running {
     writer: Mutex<HashMap<Vec<u8>, RunningPolicy>>,
     stripes: [PolicyStripe; POLICY_STRIPES],
     pub(crate) credit_waiters: super::waiters::CreditWaiters,
+    /// Credits of approximate limits spent ahead of the claims they are for.
+    pub(crate) ahead: super::Cache,
 }
 
 impl Default for Running {
@@ -77,6 +79,7 @@ impl Default for Running {
             writer: Mutex::new(HashMap::new()),
             stripes: std::array::from_fn(|_| PolicyStripe::new(Arc::clone(&empty))),
             credit_waiters: super::waiters::CreditWaiters::default(),
+            ahead: super::Cache::default(),
         }
     }
 }
@@ -130,15 +133,28 @@ fn rules(installed: &Installed) -> Option<RunningPolicy> {
     })
 }
 
-/// The rules of the policies shard 0 holds at open.
+/// The rules of the policies shard 0 holds at open; a member's shards start
+/// empty, and it takes the rules when it leads ([`hold`]).
 pub(crate) fn opened(owner: Option<&crate::supervision::shard::state::ShardState>) -> Running {
     let running = Running::default();
     if let Some(owner) = owner {
-        owner.policies().for_each(|installed| {
-            let _still = install(&running, installed);
-        });
+        hold(&running, owner.policies());
     }
     running
+}
+
+/// Keeps the rules of `policies`, all there are, in place of those held: a
+/// follower applies policies to its shards alone, so a member that takes over
+/// must do this before it serves.
+pub(crate) fn hold<'a>(running: &Running, policies: impl Iterator<Item = &'a Arc<Installed>>) {
+    let mut held = running
+        .writer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *held = policies
+        .filter_map(|installed| Some((installed.flow_type.clone(), rules(installed)?)))
+        .collect();
+    publish(running, &held);
 }
 
 /// Keeps `installed`'s rules, replacing the type's earlier ones; returns
@@ -155,6 +171,12 @@ pub(crate) fn install(running: &Running, installed: &Installed) -> bool {
         held.remove(&installed.flow_type);
         false
     };
+    publish(running, &held);
+    still_governed
+}
+
+/// Shows claims the rules `held`.
+fn publish(running: &Running, held: &HashMap<Vec<u8>, RunningPolicy>) {
     let mut mask = [0_u64; 4];
     for flow_type in held.keys() {
         let (word, bit) = bloom_slot(flow_type);
@@ -176,7 +198,6 @@ pub(crate) fn install(running: &Running, installed: &Installed) -> bool {
         slot.store(bits, Ordering::Release);
     }
     running.has_rules.store(!held.is_empty(), Ordering::Release);
-    still_governed
 }
 
 /// Joins matching state rules in a single pass with zero heap allocation:

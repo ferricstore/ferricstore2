@@ -64,6 +64,11 @@ impl Started {
         let passwords = supervision::auth::start().ok_or(NodeError::Thread)?;
         let release_router = Arc::new(OnceLock::new());
         let running = credit::running::opened(states.first());
+        let unheld = if role.serves() && !config.held {
+            credit::unheld::among(&states)
+        } else {
+            Vec::new()
+        };
         let poisoned = match &sink {
             Sink::Group { poisoned, .. } => Arc::clone(poisoned),
             Sink::Local { .. } => Arc::new(AtomicBool::new(false)),
@@ -111,6 +116,7 @@ impl Started {
             router.access.save_on_change();
         }
         let _set = release_router.set(Arc::downgrade(&router));
+        credit::release_all(&router, unheld);
         Ok(Self {
             router,
             waiters,
