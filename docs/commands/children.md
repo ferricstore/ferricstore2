@@ -17,7 +17,7 @@ FLOW.SPAWN_CHILDREN <parent id> PARTITION <key> GROUP <name> FENCING <n> [option
 | Option | Typed name | What it does | Default |
 |---|---|---|---|
 | | `id` | The parent. | required |
-| `PARTITION` | `partition_key` | The parent's partition. The children go there too, unless they name their own. | required |
+| `PARTITION` | `partition_key` | The parent's partition. The children go there too. | required |
 | `GROUP` | `group_id` | A name for this group of children, up to 128 bytes. A second spawn of the same group with the same children answers `OK` and makes nothing. | required |
 | `FENCING` | `fencing_token` | The parent's fencing token. | required |
 | `LEASE_TOKEN` | `lease_token` | The parent's lease token, when a worker holds it. | none |
@@ -30,8 +30,10 @@ FLOW.SPAWN_CHILDREN <parent id> PARTITION <key> GROUP <name> FENCING <n> [option
 | `ON_PARENT_CLOSED` | `on_parent_closed` | When the parent ends first: `cancel_children`, or `abandon_children`, which lets them go on. | `cancel_children` |
 | `RETENTION_TTL_MS`, `MAX_ACTIVE_MS`, `HISTORY_MAX_EVENTS`, `HISTORY_HOT_MAX_EVENTS` | the same in small letters | For every child, as in [`FLOW.CREATE`](lifecycle.md#flowcreate). | as there |
 
-To give each child a partition of its own, write `ITEMS MIXED <id> <partition> <type>
-<payload> ...`. In the typed form the children are `children`, a list of maps that take
+Children live beside their parent, which is why they and its change can be one write.
+`ITEMS MIXED <id> <partition> <type> <payload> ...` names a partition for each child,
+but one that is not the parent's is refused, except for the few names that happen to
+be stored in the same place. In the typed form the children are `children`, a list of maps that take
 `FLOW.CREATE`'s options, and `exhaust_to` may hold `success` and `failure`.
 Options beside `children`, such as `type`, `priority` or `values`, hold for all
 of them. Up to 100,000 children.
@@ -113,6 +115,19 @@ ends:
 {"id": "ask-1", "state": "answered", ...}
 ```
 
+A child cannot live in another partition:
+
+```fs
+> ["FLOW.CREATE", "trip-1", "TYPE", "trip", "PARTITION", "berlin"]
+"OK"
+> {"command": "FLOW.SPAWN_CHILDREN", "opcode": 544,
+   "payload": {"id": "trip-1", "partition_key": "berlin", "group_id": "hotels", "fencing_token": 0,
+               "wait": "none", "exhaust_to": {"success": "booked", "failure": "stuck"},
+               "children": [{"id": "hotel-1", "type": "hotel", "partition_key": "rome"}]}}
+{"error": {"code": "error",
+   "message": "CROSSSLOT Flow dependency keys must hash to the same shard", ...}}
+```
+
 Good to know:
 
 - Each child has `parent_flow_id`, `parent_partition_key` and `root_flow_id`, so
@@ -128,3 +143,4 @@ Good to know:
 | `ERR flow parent is terminal` | The parent has ended. |
 | `ERR stale flow lease` | The parent is held, and the tokens are not the current ones. |
 | `ERR flow already exists` | A child's id is taken. |
+| `CROSSSLOT Flow dependency keys must hash to the same shard` | A child names another partition than the parent's. |

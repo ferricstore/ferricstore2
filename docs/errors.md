@@ -113,6 +113,8 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 | `ERR flow fencing_token is required` | The command needs `FENCING`. | From the claim. For a Flow nobody holds: the `fencing_token` that `FLOW.GET` answers. |
 | `ERR flow max_active_ms exceeded` | It lived longer than its `MAX_ACTIVE_MS` allows. | It ends as `failed`. Allow more in the type's policy. |
 | `ERR flow parent is terminal` | The parent ended, and takes no more children. | |
+| `CROSSSLOT Flow shared value refs must hash to the Flow shard` | The shared value was put for another partition than the Flow's. | Put it again with the `PARTITION` of the Flow ([shared values](commands/values-and-signals.md#flowvalueput)). |
+| `CROSSSLOT Flow dependency keys must hash to the same shard` | The command joins Flows of different partitions, such as a parent and its children. | Give them the same `PARTITION`. |
 | `ERR flow child group idempotency conflict` | The `group_id` was used with other children. | Name another group. |
 
 **About order and policies**

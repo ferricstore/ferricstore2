@@ -34,7 +34,9 @@ Stores a value and answers its reference.
 
 Without an owner it is a **shared value**: put a large input once, and make a
 thousand Flows that point at it with `PAYLOAD_REF`, in place of storing it a
-thousand times. With an owner and a name it is a named value of that Flow.
+thousand times. Only Flows of the same partition can point at it, so put it with
+the `PARTITION` they have. With an owner and a name it is a named value of that
+Flow.
 
 ```text
 FLOW.VALUE.PUT <bytes> [TTL <ms>] [PARTITION <key>]
@@ -62,6 +64,10 @@ One price list for many Flows:
    "PAYLOAD_REF", "f:{f:jZAB0yxqcD2Vkhp3EVBQ8w}:v:s:AhAme7iKH_P82vIpDLJRzXV-:1",
    "ITEMS", "store-1", "store-2"]
 "OK"
+> ["FLOW.CREATE", "store-3", "TYPE", "reprice", "PARTITION", "other-shop",
+   "PAYLOAD_REF", "f:{f:jZAB0yxqcD2Vkhp3EVBQ8w}:v:s:AhAme7iKH_P82vIpDLJRzXV-:1"]
+{"error": {"code": "error",
+   "message": "CROSSSLOT Flow shared value refs must hash to the Flow shard", ...}}
 > ["FLOW.CLAIM_DUE", "reprice", "PARTITION", "shop", "WORKER", "w1", "LIMIT", 2]
 [{"id": "store-1", "payload": "books 10, pens 2", ...},
  {"id": "store-2", "payload": "books 10, pens 2", ...}]
@@ -137,7 +143,7 @@ FLOW.SIGNAL <id> SIGNAL <name> [IF_STATE <state> ...] [TRANSITION_TO <state>] [I
 | Option | Typed name | What it does | Default |
 |---|---|---|---|
 | `SIGNAL` | `signal` | What happened, in a name of your own. | required |
-| `IF_STATE` | `if_state` | Only if the Flow is in this state, or one of several. | any state |
+| `IF_STATE` | `if_state` | With `TRANSITION_TO`: only if the Flow is in this state, or one of several. A signal that moves nothing is not checked. | none |
 | `TRANSITION_TO` | `transition_to` | Move it to this state. Needs `IF_STATE`. | stay |
 | `RUN_AT` | `run_at_ms` | With a move: not to be claimed before this time. | now |
 | `IDEMPOTENCY_KEY` | `idempotency_key` | The event's own id. A second signal with it changes nothing and answers as the first. | none |

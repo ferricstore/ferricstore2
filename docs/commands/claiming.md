@@ -55,6 +55,35 @@ with that.
 "OK"
 ```
 
+### A crashed Flow comes to any claim
+
+`STATE` picks among the Flows that wait. A Flow whose lease ran out goes to the
+next claim of its type, **whatever state that claim asks for**, so that work is
+picked up again even in a state nobody asks for any more. Its `run_state` says
+where it stood. Choose what to do by that, never by the state you asked for:
+
+```fs
+> ["FLOW.CREATE", "book-1", "TYPE", "shop", "STATE", "charge"]
+"OK"
+> ["FLOW.CLAIM_DUE", "shop", "STATE", "charge", "WORKER", "w1", "LEASE_MS", 100, "RETURN", "jobs"]
+[{"id": "book-1", "type": "shop", "state": "running", "run_state": "charge",
+  "partition_key": "__flow_auto__:47", "lease_token": "w1:1798149494101:1",
+  "fencing_token": 1}]
+# wait 300 ms: w1 crashed before it charged the card
+> ["FLOW.CLAIM_DUE", "shop", "STATE", "ship", "RECLAIM_EXPIRED", "false", "WORKER", "w2", "RETURN", "jobs"]
+[]
+> ["FLOW.CLAIM_DUE", "shop", "STATE", "ship", "WORKER", "w2", "RETURN", "jobs"]
+[{"id": "book-1", "type": "shop", "state": "running", "run_state": "charge",
+  "partition_key": "__flow_auto__:47", "lease_token": "w2:1798149494412:2",
+  "fencing_token": 2}]
+```
+
+`w2` asked for `ship` and got an order that is not paid. It charges the card, as
+`run_state` says. A worker that can only ship gives the order back with
+[`FLOW.RELEASE`](lifecycle.md#flowrelease), and the next claim for `charge` finds
+it. Or it claims with `RECLAIM_EXPIRED false`, and another worker takes the
+crashed Flows with [`FLOW.RECLAIM`](#flowreclaim).
+
 ## FLOW.CLAIM_DUE
 
 Takes up to `LIMIT` Flows of a type that are due, highest priority first, and
@@ -70,7 +99,7 @@ FLOW.CLAIM_DUE <type> WORKER <name> [STATE <state> ...] [LIMIT <n>] [LEASE_MS <m
 | Option | Typed name | What it does | Default |
 |---|---|---|---|
 | | `type` | The type to work on. | required |
-| `STATE` | `state`, `states` | Only Flows in this state. Say it again for more. | every state |
+| `STATE` | `state`, `states` | Only waiting Flows in this state. Say it again for more. Flows whose lease ran out come [from every state](#a-crashed-flow-comes-to-any-claim). | every state |
 | `PARTITION` | `partition_key` | Only this partition; `ANY` for all of them. | Flows made without a partition |
 | `PARTITIONS` n key ... | `partition_keys` | Only these partitions. States times partitions may come to 64. | |
 | `PRIORITY` | `priority` | Only this priority. | all |
