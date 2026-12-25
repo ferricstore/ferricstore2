@@ -70,11 +70,12 @@ fn the_sdk_queue_frames_get_elixir_shaped_compact_replies() -> TestResult {
         response::compact_claim_jobs(&[expected], ClaimShape::JobsAttributes)?
     );
     let completed = client.call(COMPLETE_MANY, 1, FLAG_CUSTOM_PAYLOAD, SDK_COMPLETE_MANY)?;
-    assert_eq!(
-        completed.body,
-        response::ok_text(b"OK")?,
-        "non-independent batch"
-    );
+    // Not independent, so the general command has it: the service here names the
+    // Flows in place of the node's `OK`.
+    let (status, Typed::List(named)) = super::typed::reply(&completed.body)? else {
+        return Err("expected the Flows of the batch".into());
+    };
+    assert_eq!((status, named.len()), (0, 500), "non-independent batch");
     let listed = client.call(CREATE_MANY, 1, 0, &create_many(&["a", "b"], false)?)?;
     assert_eq!(listed.flags & FLAG_CUSTOM_PAYLOAD, FLAG_CUSTOM_PAYLOAD);
     assert_eq!(listed.body, response::compact_ok_list(2)?);
