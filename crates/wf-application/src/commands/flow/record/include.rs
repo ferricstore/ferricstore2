@@ -26,6 +26,9 @@ pub struct Include {
     pub max_bytes: u64,
     /// Named values, as `values`.
     pub values: Values,
+    /// Largest named value returned; one above it is reported in
+    /// `value_omitted` with its size in `value_sizes`. No limit when absent.
+    pub value_max_bytes: Option<u64>,
 }
 
 impl Default for Include {
@@ -34,6 +37,7 @@ impl Default for Include {
             payload: false,
             max_bytes: DEFAULT_PAYLOAD_MAX_BYTES,
             values: Values::None,
+            value_max_bytes: None,
         }
     }
 }

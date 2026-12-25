@@ -41,13 +41,14 @@ Options after `STATE <state>` hold for that state only, up to the next `STATE`.
 
 | Option | Typed name | What it does | Default |
 |---|---|---|---|
-| `RETENTION_TTL_MS` | `states.<state>.retention.ttl_ms` | How long to keep a Flow after it ends, up to a year. | 7 days |
-| `HISTORY_MAX_EVENTS` | `states.<state>.retention.history_max_events` | How many events of its history to keep, up to 1,000,000. | 100,000 |
+| `RETENTION_TTL_MS` | `retention.ttl_ms` | How long to keep a Flow after it ends, up to a year. | 7 days |
+| `HISTORY_MAX_EVENTS` | `retention.history_max_events` | How many events of its history to keep, up to 1,000,000. | 100,000 |
 | `MAX_ACTIVE_MS` | `max_active_ms` | Give up on a Flow this long after it was made, or `infinity`. For the type only. | no limit |
 | `MAX_RELEASES` | `max_releases` | How many times a Flow may be [handed back](lifecycle.md#flowrelease) before a release counts as a retry. For the type only. | 100 |
 
-The typed form takes `retention` for a state only. To set it for the type, use
-the text form.
+In the typed form, `retention` stands beside `retry`, for the type or inside
+`states.<state>`. The names a Flow is made with, `retention_ttl_ms` and
+`history_max_events`, work there too; what `retention` says wins over them.
 
 **In what order they run** (for a state)
 
@@ -147,6 +148,7 @@ A deploy that must not undo a newer one, in the typed form:
 | Refusal | Why |
 |---|---|
 | `ERR stale flow policy generation` | Somebody changed it since. Read it again. |
+| `ERR flow policy has no option <name>` | A policy has no option of that name, or not for a state. Look for a typing error; nothing was set. |
 | `ERR flow priority is not supported for fifo state` | A Flow with a priority in a `fifo` state. |
 | `ERR flow partition_key is required for fifo state` | A Flow without a partition in a `fifo` state. |
 

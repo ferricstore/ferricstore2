@@ -44,7 +44,7 @@ impl ShardState {
         };
         let attached = super::requested_refs(entry, &include.values);
         let payload_ref = payload_ref_of(entry, include);
-        let term = self.with_attached(term, now, attached);
+        let term = self.with_attached(term, now, attached, include);
         self.with_payload_ref(term, now, payload_ref, include)
     }
 

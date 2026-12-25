@@ -252,6 +252,27 @@ fn a_decision_after_expiry_records_the_expiry() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn an_approval_nobody_decided_in_time_reads_as_expired() -> TestResult {
+    let node = open(&directory("flow-approval-late")?, 4)?;
+    let late = Term::Int(11_000);
+    request(&node, "late", "p", &[("expires_at_ms", late.clone())])??;
+    request(&node, "open", "p", &[])??;
+    let read = get(&node, "late")?;
+    assert_eq!(field(&read, "status"), text("expired"));
+    assert_eq!(field(&read, "decided_at_ms"), late);
+    let listed = |status: &str| -> TestResult<Vec<Term>> {
+        let only = [("status", text(status))];
+        Ok(ids(&run(&node, "FLOW.APPROVAL.LIST", &only)??))
+    };
+    assert_eq!(listed("pending")?, vec![text("open")]);
+    assert_eq!(listed("expired")?, vec![text("late")]);
+    let overview = run(&node, "FLOW.GOVERNANCE.OVERVIEW", &[])??;
+    let counts = field(&overview, "counts");
+    assert_eq!(field(&counts, "pending_approvals"), Term::Int(1));
+    Ok(())
+}
+
 fn ids(listed: &Term) -> Vec<Term> {
     match listed {
         Term::List(items) => items.iter().map(|item| field(item, "id")).collect(),

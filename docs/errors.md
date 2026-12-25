@@ -123,6 +123,7 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 |---|---|---|
 | `ERR flow partition_key is required for fifo state` | A state that goes in order does so within a partition. | Give the Flow a `PARTITION`. |
 | `ERR flow priority is not supported for fifo state` | The order is the order. | Leave `PRIORITY` out. |
+| `ERR flow policy has no option <name>` | No policy, or no state in one, has an option of that name. Nothing was set. | Look for a typing error in the [options](commands/policies.md#flowpolicyset). |
 | `ERR stale flow policy generation` | Somebody changed the policy since you read it. | Read it again with `FLOW.POLICY.GET`, and set it with the new generation. |
 
 **About the command**

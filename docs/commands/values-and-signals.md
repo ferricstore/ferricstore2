@@ -143,7 +143,7 @@ FLOW.SIGNAL <id> SIGNAL <name> [IF_STATE <state> ...] [TRANSITION_TO <state>] [I
 | Option | Typed name | What it does | Default |
 |---|---|---|---|
 | `SIGNAL` | `signal` | What happened, in a name of your own. | required |
-| `IF_STATE` | `if_state` | With `TRANSITION_TO`: only if the Flow is in this state, or one of several. A signal that moves nothing is not checked. | none |
+| `IF_STATE` | `if_state` | Only if the Flow is in this state, or one of several; else the signal is refused and leaves nothing. | any state |
 | `TRANSITION_TO` | `transition_to` | Move it to this state. Needs `IF_STATE`. | stay |
 | `RUN_AT` | `run_at_ms` | With a move: not to be claimed before this time. | now |
 | `IDEMPOTENCY_KEY` | `idempotency_key` | The event's own id. A second signal with it changes nothing and answers as the first. | none |

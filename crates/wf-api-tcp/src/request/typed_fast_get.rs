@@ -45,6 +45,7 @@ struct GetFields<'a> {
     full: bool,
     payload: Option<bool>,
     payload_max_bytes: Option<u64>,
+    value_max_bytes: Option<u64>,
     seen: u16,
 }
 
@@ -75,7 +76,7 @@ impl<'a> GetFields<'a> {
                 1 << 4
             }
             b"value_max_bytes" => {
-                let _ = read_strict_non_neg_int(reader)?;
+                self.value_max_bytes = Some(read_strict_non_neg_int(reader)?);
                 1 << 5
             }
             b"include_cold" => {
@@ -133,6 +134,7 @@ pub(super) fn fast_get(body: &[u8]) -> Option<FlowCommand> {
             payload,
             max_bytes,
             values: Values::None,
+            value_max_bytes: fields.value_max_bytes,
         },
     }))
 }

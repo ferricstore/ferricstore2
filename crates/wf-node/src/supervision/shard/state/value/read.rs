@@ -13,7 +13,8 @@ use super::super::super::image::project::{ExtractedValue, extract_cold_value};
 use super::super::ShardState;
 use super::super::key::KeyRef;
 use super::super::records::Placed;
-use extract::{ReadOutcome, extract_from_entry, outcome_from_bytes, outcome_to_term, owner_of};
+pub(super) use extract::ReadOutcome;
+use extract::{extract_from_entry, outcome_from_bytes, outcome_to_term, owner_of};
 
 struct PendingCold {
     slot: usize,
@@ -74,7 +75,8 @@ impl ShardState {
         }
     }
 
-    fn read_one(&mut self, now: u64, reference: &[u8], max_bytes: u64) -> ReadOutcome {
+    /// The bytes behind `reference`, or their size above `max_bytes`.
+    pub(super) fn read_one(&mut self, now: u64, reference: &[u8], max_bytes: u64) -> ReadOutcome {
         let Some(parsed) = value::parse_ref(reference) else {
             return ReadOutcome::Missing;
         };

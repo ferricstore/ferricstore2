@@ -9,7 +9,7 @@ use wf_storage::cold::{ColdReader, Location};
 
 use super::super::super::Entry;
 
-pub(super) enum ReadOutcome {
+pub(in super::super) enum ReadOutcome {
     Missing,
     Bytes(Vec<u8>),
     Omitted(u64),

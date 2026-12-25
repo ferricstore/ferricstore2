@@ -4,9 +4,8 @@
 //!
 //! A policy is stored in its normalized form; a set merges its patch into
 //! that form (or replaces it), normalizes the result again and raises the
-//! type's generation. The typed protocol has no top-level `retention`,
-//! `version`, `mode` or `governance`; the text form may set a type-level
-//! retention. A state may carry a governance policy (ADR-014 step 15).
+//! type's generation. A name no policy has is refused. Only a state may
+//! carry a mode and a governance policy (ADR-014 step 15).
 
 use std::collections::BTreeMap;
 
@@ -18,6 +17,7 @@ use super::term::Term;
 
 mod flags;
 mod merge;
+mod names;
 mod normalize;
 mod request;
 mod resolve;
@@ -26,32 +26,11 @@ pub use flags::PolicyFlags;
 pub use merge::merge;
 pub use normalize::normalize;
 pub(crate) use normalize::retry_override;
-pub use request::{PolicyGet, PolicySet, parse_get, parse_set, parse_set_text};
+pub use request::{PolicyGet, PolicySet, parse_get, parse_set};
 pub use resolve::{Lifecycle, lifecycle, reply};
 
 /// Largest serialized policy, as Elixir's 256 KiB snapshot bound.
 const MAX_SNAPSHOT_BYTES: usize = 262_144;
-/// The keys of a set that belong to the policy itself.
-const POLICY_KEYS: [&str; 6] = [
-    "retry",
-    "states",
-    "max_active_ms",
-    "max_releases",
-    "indexed_attributes",
-    "indexed_state_meta",
-];
-
-/// The policy keys a text set may also carry.
-const TEXT_POLICY_KEYS: [&str; 8] = [
-    "retry",
-    "states",
-    "max_active_ms",
-    "max_releases",
-    "indexed_attributes",
-    "indexed_state_meta",
-    "retention",
-    "mode",
-];
 
 /// How often a Flow may be released in one place when its type's policy does
 /// not say (ADR-048).

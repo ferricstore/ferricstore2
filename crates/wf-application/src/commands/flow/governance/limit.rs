@@ -115,10 +115,10 @@ impl Owner {
         }
     }
 
-    fn exhausted(&self, requested: u64) -> FlowError {
+    fn exhausted(&self, shard: u64, requested: u64) -> FlowError {
         let mut message = b"Governance credits exhausted for ".to_vec();
         message.extend_from_slice(&self.scope);
-        let denial = Denial::new(
+        let mut denial = Denial::new(
             "GOVERNANCE_LIMIT_EXCEEDED",
             message,
             vec![
@@ -129,6 +129,7 @@ impl Owner {
         .with("requested", Field::Int(requested))
         .with("free", Field::Int(self.free))
         .with("limit", Field::Int(self.limit));
+        denial.leased = self.leases.get(&shard).map_or(0, |lease| lease.available);
         FlowError::Governance(Box::new(denial))
     }
 
@@ -209,7 +210,7 @@ impl Owner {
         let grant = requested.min(self.free);
         if grant == 0 {
             changed |= self.mark_reclaim(shard, requested);
-            return (Err(self.exhausted(requested)), changed);
+            return (Err(self.exhausted(shard, requested)), changed);
         }
         if !self.leases.contains_key(&shard) && self.epoch >= MAX_EXACT {
             return (
@@ -334,7 +335,7 @@ impl Owner {
         (now, ttl, epoch): (u64, Option<u64>, u64),
     ) -> Result<SpendFast, FlowError> {
         let Some(held) = self.leases.get(&shard) else {
-            return Err(self.exhausted(amount));
+            return Err(self.exhausted(shard, amount));
         };
         if held.epoch != epoch {
             return Err(rejected("ERR flow limit lease generation changed"));
@@ -345,7 +346,7 @@ impl Owner {
             ));
         }
         if held.available < amount {
-            return Err(self.exhausted(amount));
+            return Err(self.exhausted(shard, amount));
         }
         let epoch = if self.outgrows(shard, amount) {
             self.start_generation(shard)?

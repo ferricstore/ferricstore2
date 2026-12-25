@@ -303,3 +303,62 @@ fn a_snapshot_keeps_policies_after_the_log_holding_them_is_gone() -> TestResult 
     }
     Ok(())
 }
+
+/// The typed form takes the retention the text form takes, under the names
+/// Flows are created with too, and refuses a name no policy has: ignored, a
+/// misspelled option would look installed.
+#[test]
+fn a_policy_takes_every_retention_name_and_no_unknown_one() -> TestResult {
+    let node = open(&directory("flow-policy-names")?, 4)?;
+    let refused = |entries: &[(&str, Term)]| -> TestResult<String> {
+        let mut all = vec![("type", text("tp"))];
+        all.extend(entries.iter().cloned());
+        match flow::parse("FLOW.POLICY.SET", &options(&all)) {
+            Err(error) => Ok(error.to_string()),
+            Ok(command) => match call(|reply| node.execute(command, reply))? {
+                Err(error) => Ok(error.to_string()),
+                Ok(reply) => Err(format!("installed {reply:?}").into()),
+            },
+        }
+    };
+    let set = set(
+        &node,
+        &[
+            ("retention", options(&[("ttl_ms", Term::Int(5_000))])),
+            ("retention_ttl_ms", Term::Int(9_000)),
+            ("history_max_events", Term::Int(40)),
+            (
+                "states",
+                options(&[("later", options(&[("retention_ttl_ms", Term::Int(3_000))]))]),
+            ),
+        ],
+    )??;
+    // What `retention` itself says wins over a name beside it.
+    assert_eq!(field(&set, &["retention", "ttl_ms"]), Term::Int(5_000));
+    assert_eq!(
+        field(&set, &["retention", "history_max_events"]),
+        Term::Int(40)
+    );
+    let later = &["states", "later", "retention", "ttl_ms"];
+    assert_eq!(field(&set, later), Term::Int(3_000));
+    create_later(&node, "kept", "p")?;
+    let kept = get_flow(&node, "kept", "p")?;
+    assert_eq!(field(&kept, &["retention_ttl_ms"]), Term::Int(3_000));
+
+    let unknown = |name: &str| format!("ERR flow policy has no option {name}");
+    // `priority` is an option of other commands, `max_retry` of none.
+    for name in ["priority", "max_retry"] {
+        assert_eq!(refused(&[(name, Term::Int(1))])?, unknown(name));
+        let state = options(&[("later", options(&[(name, Term::Int(1))]))]);
+        assert_eq!(refused(&[("states", state)])?, unknown(name));
+    }
+    assert_eq!(
+        refused(&[("history_hot_max_events", Term::Int(1))])?,
+        "ERR flow retention history_hot_max_events is internal"
+    );
+    assert_eq!(
+        refused(&[("mode", text("fifo"))])?,
+        "ERR flow state mode is state-level only"
+    );
+    Ok(())
+}

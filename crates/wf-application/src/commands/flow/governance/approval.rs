@@ -184,7 +184,7 @@ impl Command {
         };
         match self {
             Self::Get(_) => (
-                Ok(existing.map_or(Term::Nil, |approval| approval.view())),
+                Ok(existing.map_or(Term::Nil, |approval| approval.standing_at(wall).view())),
                 None,
             ),
             Self::Request(new) => request(new, existing.as_ref(), wall),
@@ -288,6 +288,16 @@ fn decide(decision: &Decision, mut approval: Approval, wall: u64) -> Decided {
 }
 
 impl Approval {
+    /// The approval as it stands at `now`: one nobody decided in time is
+    /// expired from then on, also before a late decision records it.
+    fn standing_at(mut self, now: u64) -> Self {
+        if self.status == Status::Pending && self.expires_at_ms.is_some_and(|at| now >= at) {
+            self.status = Status::Expired;
+            self.decided_at_ms = self.expires_at_ms;
+        }
+        self
+    }
+
     /// The approval as Elixir replies with it.
     #[must_use]
     pub fn view(&self) -> Term {

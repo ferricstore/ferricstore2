@@ -112,11 +112,13 @@ fn direct_view_encoding_matches_plain_records() -> Result<(), String> {
                 payload: true,
                 max_bytes: 65_536,
                 values: Values::None,
+                value_max_bytes: None,
             },
             Include {
                 payload: true,
                 max_bytes: 64,
                 values: Values::None,
+                value_max_bytes: None,
             },
         ] {
             check_matches_term(&view, &include)?;
@@ -164,11 +166,18 @@ fn direct_view_encoding_matches_rich_meta() -> Result<(), String> {
             payload: true,
             max_bytes: 65_536,
             values: Values::All,
+            value_max_bytes: None,
         },
         Include {
             payload: true,
             max_bytes: 65_536,
             values: Values::Names(vec![b"v1".to_vec(), b"missing".to_vec()]),
+            value_max_bytes: None,
+        },
+        Include {
+            values: Values::All,
+            value_max_bytes: Some(4),
+            ..Include::default()
         },
     ] {
         check_matches_term(&rich_view, &include)?;

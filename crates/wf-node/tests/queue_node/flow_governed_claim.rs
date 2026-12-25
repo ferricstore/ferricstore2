@@ -269,6 +269,55 @@ fn a_policy_running_limit_governs_claims_across_restarts() -> TestResult {
     Ok(())
 }
 
+/// A claim gets all it asks for or nothing; its refusal says how many it
+/// could have had, although the limit's one lease holds the free credits.
+#[test]
+fn a_refused_claim_is_told_how_many_flows_may_still_run() -> TestResult {
+    let node = open(&directory("flow-governed-free")?, 4)?;
+    let limits = map(vec![("running", map(vec![("limit", Term::Int(3))]))]);
+    let state = map(vec![("governance", map(vec![("limits", limits)]))]);
+    run(
+        &node,
+        "FLOW.POLICY.SET",
+        vec![
+            ("type", text("tf")),
+            ("states", map(vec![("queued", state)])),
+        ],
+    )??;
+    for id in ["f1", "f2", "f3", "f4", "f5"] {
+        create(&node, id, "tf", 1_000)?;
+    }
+    let claim = |now: i64, limit: i64| -> TestResult<Result<usize, (Term, Term)>> {
+        let parsed = flow::claim::parse(
+            "FLOW.CLAIM_DUE",
+            &map(vec![
+                ("type", text("tf")),
+                ("state", text("queued")),
+                ("partition_key", text("p")),
+                ("worker", text("w")),
+                ("limit", Term::Int(limit)),
+                ("now_ms", Term::Int(now)),
+            ]),
+        )?;
+        match call(|reply| QueueService::claim(&node, parsed.request, reply))? {
+            Ok(claimed) => Ok(Ok(claimed.len())),
+            Err(ServiceError::Governance(denial)) => {
+                let told = denial.payload();
+                let field = |key: &[u8]| told.get(key).cloned().unwrap_or(Term::Nil);
+                Ok(Err((field(b"requested"), field(b"free"))))
+            }
+            Err(error) => Err(error.into()),
+        }
+    };
+    assert_eq!(claim(1_001, 5)?, Err((Term::Int(5), Term::Int(3))));
+    assert_eq!(claim(1_002, 5)?, Err((Term::Int(5), Term::Int(3))));
+    assert_eq!(claim(1_003, 2)?, Ok(2));
+    assert_eq!(claim(1_004, 5)?, Err((Term::Int(5), Term::Int(1))));
+    assert_eq!(claim(1_005, 1)?, Ok(1));
+    assert_eq!(claim(1_006, 1)?, Err((Term::Int(1), Term::Int(0))));
+    Ok(())
+}
+
 #[test]
 fn a_refused_batch_keeps_its_flows_credit() -> TestResult {
     // A batch put back after a Flow left `running` (audit gap G28) must not

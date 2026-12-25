@@ -249,7 +249,8 @@ Says no. Takes the same. The first answer counts:
 ### FLOW.APPROVAL.GET
 
 Reads one approval by its `id`. **Answer:** the approval, or `null`. `status` is
-`pending`, `approved`, `rejected` or `expired`.
+`pending`, `approved`, `rejected` or `expired`: one that nobody answered in time
+is `expired` from that moment, here and in the lists.
 
 ```fs
 > {"command": "FLOW.APPROVAL.GET", "opcode": 585, "payload": {"id": "refund-7"}}
@@ -398,8 +399,8 @@ What `running` takes:
 | `lease_size` | How many places the node takes from the limit at a time. There is seldom a reason to set it. | as many as the claim asks for |
 
 A claim gets all it asks for or nothing: `LIMIT` 5 is refused while only three more
-may run. So let workers under a limit claim one Flow at a time. With `BLOCK` 0 as
-well, a worker waits for its turn in place of being refused, and those that wait
+may run. The refusal says so: `requested` is 5 and `free` is 3. So let workers under
+a limit claim one Flow at a time, or ask again for `free`. With `BLOCK` 0 as well, a worker waits for its turn in place of being refused, and those that wait
 are served in the order they came.
 
 The commands below are for limits on something else, such as connections to an old

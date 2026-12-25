@@ -329,11 +329,17 @@ impl List {
                 .is_none_or(|flow_id| *flow_id == approval.flow_id)
     }
 
-    /// One shard's matching approvals, keyed newest request first.
+    /// One shard's matching approvals as they stand at `now`, keyed newest
+    /// request first.
     #[must_use]
-    pub fn select<'a>(&self, records: impl Iterator<Item = &'a [u8]>) -> Vec<(Vec<u8>, Term)> {
+    pub fn select<'a>(
+        &self,
+        records: impl Iterator<Item = &'a [u8]>,
+        now: u64,
+    ) -> Vec<(Vec<u8>, Term)> {
         records
             .filter_map(Approval::decode)
+            .map(|approval| approval.standing_at(now))
             .filter(|approval| self.matches(approval))
             .map(|approval| {
                 let mut key = (!approval.requested_at_ms).to_be_bytes().to_vec();

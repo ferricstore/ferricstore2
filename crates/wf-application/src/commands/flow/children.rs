@@ -77,16 +77,22 @@ fn exhaust_to(opts: &Opts<'_>) -> Result<(Vec<u8>, Vec<u8>), FlowError> {
             "ERR flow exhaust_to must include success and failure states".to_owned(),
         )
     })?;
-    bounded_state(&success)?;
-    bounded_state(&failure)?;
+    new_state(&success)?;
+    new_state(&failure)?;
     Ok((success, failure))
 }
 
 /// A state a group moves its parent into is a new state, held to 64 bytes
-/// as Elixir holds it (audit gap G33).
-fn bounded_state(state: &[u8]) -> Result<(), FlowError> {
+/// as Elixir holds it (audit gap G33), and never `running`: that one comes
+/// with a lease, which only a claim gives.
+fn new_state(state: &[u8]) -> Result<(), FlowError> {
     if state.len() > 64 {
         return Err(FlowError::flow("state", "is longer than 64 bytes"));
+    }
+    if state == b"running" {
+        return Err(FlowError::rejected(
+            "ERR flow running state is only entered by FLOW.CLAIM_DUE".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -334,7 +340,7 @@ pub fn parse(args: &Term) -> Result<SpawnChildren, FlowError> {
     let wait_state = opts
         .binary_or_nil("wait_state")?
         .filter(|state| !state.is_empty());
-    wait_state.as_deref().map_or(Ok(()), bounded_state)?;
+    wait_state.as_deref().map_or(Ok(()), new_state)?;
     let lease_token = match opts.get("lease_token") {
         None | Some(Term::Nil) => None,
         Some(Term::Bin(token)) if !token.is_empty() => Some(token.clone()),

@@ -170,7 +170,7 @@ impl Command {
                 .map(|(_, value)| *value)
         };
         match self {
-            Self::ApprovalList(list) => list.select(pick(Kind::Approval)),
+            Self::ApprovalList(list) => list.select(pick(Kind::Approval), wall),
             Self::BudgetList(list) => list.select(pick(Kind::Budget)),
             Self::LimitList(list) => list.select(pick(Kind::Limit), wall),
             Self::Overview(overview) => overview.select(records, wall),

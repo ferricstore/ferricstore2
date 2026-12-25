@@ -139,11 +139,11 @@ fn include(opts: &Opts<'_>, records: bool) -> Result<Option<Include>, FlowError>
             &format!("exceeds maximum {DEFAULT_PAYLOAD_MAX_BYTES}"),
         ));
     }
-    let values = values(opts)?;
     Ok(Some(Include {
         payload,
         max_bytes,
-        values,
+        values: values(opts)?,
+        value_max_bytes: opts.non_neg_integer("value_max_bytes")?,
     }))
 }
 

@@ -9,7 +9,8 @@ use super::super::super::create::MaxActive;
 use super::super::super::keys;
 use super::super::super::meta;
 use super::super::super::value_codec;
-use super::{Include, Values, View, fields};
+use super::named::named;
+use super::{Include, View, fields};
 
 struct MapWriter<'a> {
     out: &'a mut Vec<u8>,
@@ -196,7 +197,7 @@ impl View<'_> {
         w.int(b"priority", i64::from(self.priority))?;
         w.bin(b"type", record.workflow_type())?;
         w.u64(b"version", record.version())?;
-        self.encode_named_values(&mut w, &include.values)?;
+        self.encode_named_values(&mut w, include)?;
         self.encode_lineage(&mut w)?;
         self.encode_lease(&mut w)?;
         if !meta.state_meta.is_empty() {
@@ -281,43 +282,32 @@ impl View<'_> {
         rw.finish()
     }
 
-    fn encode_named_values(&self, w: &mut MapWriter<'_>, values: &Values) -> Option<()> {
-        match values {
-            Values::None => Some(()),
-            Values::All => {
-                if self.meta.values.is_empty() {
-                    return Some(());
-                }
-                w.key(b"values")?;
-                let mut vw = MapWriter::begin(w.out, self.meta.values.len().saturating_mul(64));
-                for (name, value) in &self.meta.values {
-                    vw.key(name)?;
-                    value_codec::encode_loaded(&value.bytes, vw.out)?;
-                }
-                vw.finish()
+    fn encode_named_values(&self, w: &mut MapWriter<'_>, include: &Include) -> Option<()> {
+        let named = named(self.meta, include);
+        if !named.brought.is_empty() {
+            w.key(b"values")?;
+            let mut vw = MapWriter::begin(w.out, named.brought.len().saturating_mul(64));
+            for (name, bytes) in named.brought {
+                vw.key(name)?;
+                value_codec::encode_loaded(bytes, vw.out)?;
             }
-            Values::Names(names) => {
-                let mut pairs: Vec<(&[u8], &[u8])> = names
-                    .iter()
-                    .filter_map(|name| {
-                        let value = self.meta.values.get(name)?;
-                        Some((name.as_slice(), value.bytes.as_slice()))
-                    })
-                    .collect();
-                if pairs.is_empty() {
-                    return Some(());
-                }
-                pairs.sort_by(|left, right| left.0.cmp(right.0));
-                pairs.dedup_by(|left, right| left.0 == right.0);
-                w.key(b"values")?;
-                let mut vw = MapWriter::begin(w.out, pairs.len().saturating_mul(64));
-                for (name, bytes) in pairs {
-                    vw.key(name)?;
-                    value_codec::encode_loaded(bytes, vw.out)?;
-                }
-                vw.finish()
-            }
+            vw.finish()?;
         }
+        if named.omitted.is_empty() {
+            return Some(());
+        }
+        w.key(b"value_omitted")?;
+        let mut ow = MapWriter::begin(w.out, named.omitted.len().saturating_mul(32));
+        for (name, _) in &named.omitted {
+            ow.bool_true(name)?;
+        }
+        ow.finish()?;
+        w.key(b"value_sizes")?;
+        let mut sw = MapWriter::begin(w.out, named.omitted.len().saturating_mul(32));
+        for (name, size) in &named.omitted {
+            sw.u64(name, *size)?;
+        }
+        sw.finish()
     }
 
     fn encode_lineage(&self, w: &mut MapWriter<'_>) -> Option<()> {

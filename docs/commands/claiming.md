@@ -132,8 +132,8 @@ workers.
 | `jobs_compact_attrs` | the same as `jobs_compact`, and its attributes |
 | `jobs_compact_state_attrs` | the same as `jobs_compact`, the state and the attributes |
 
-With `records`, the words `NOPAYLOAD`, `PAYLOAD MAXBYTES <n>` and `VALUE <name>`
-work as in `FLOW.GET`.
+With `records`, the words `NOPAYLOAD`, `PAYLOAD MAXBYTES <n>`, `VALUE <name>` and
+`VALUE_MAX_BYTES <n>` work as in [`FLOW.GET`](lifecycle.md#flowget).
 
 **Answer:** a list, empty when nothing is due.
 

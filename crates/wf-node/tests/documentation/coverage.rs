@@ -126,7 +126,8 @@ fn every_option_a_table_names_is_one_the_node_knows() -> TestResult {
             }))?;
             let refusal = answer.to_string();
             assert!(
-                !refusal.contains("unknown flow option"),
+                !refusal.contains("unknown flow option")
+                    && !refusal.contains("policy has no option"),
                 "{}, {section}: {option}: {refusal}",
                 name(&path)
             );

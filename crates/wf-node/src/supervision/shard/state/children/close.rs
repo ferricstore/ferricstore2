@@ -1,13 +1,15 @@
 //! A closed parent's children (Elixir's
 //! `flow_maybe_cancel_children_on_parent_closed`): when a parent becomes
-//! terminal, or a group of a parent that children changed is resolved, every
-//! group that asks for it (`on_parent_closed: cancel_children`, the default)
-//! cancels its running children. The group marks them cancelled (resolving as
-//! a failure if it was open), the parent records `children_cancelled`, and
+//! terminal, every group that asks for it (`on_parent_closed:
+//! cancel_children`, the default) cancels its running children; when children
+//! resolve one group and the parent goes on, only that group does. The group
+//! marks them cancelled (resolving as a failure if it was open), the parent
+//! records `children_cancelled`, and
 //! each child is cancelled without a lease or due time; a cancelled child
 //! closes its own children in turn. The parent and its children change in one
 //! logged group, at the parent's time of change.
 
+use wf_application::commands::flow::children::{ChildGroup, Wait};
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
@@ -26,30 +28,48 @@ impl ShardState {
         }
     }
 
-    /// Cancels the running children `parent`'s groups give up, if it closed
-    /// or one of those groups is resolved; returns the change to log.
+    /// Cancels the running children `parent` gives up: all of them once it
+    /// closed, else those of the groups whose wait is over. A group that is
+    /// still waited for keeps its children, and so does one nobody waits for
+    /// until its parent closes. Returns the change to log.
     pub(super) fn close_children(&mut self, wall: u64, parent: &Key) -> Option<Logged> {
         // A parent that closed first may be on disk (ADR-016).
         self.warm(parent).ok()?;
+        let closed = terminal(self.hot(parent)?.record.state());
+        let gives_up = |_: &[u8], group: &ChildGroup| {
+            closed || (group.resolved.is_some() && group.wait != Wait::None)
+        };
+        self.cancel_groups(wall, parent, gives_up)
+            .map(Logged::Group)
+    }
+
+    /// Cancels the running children of the groups of `parent` that ask for
+    /// it and that `gives_up` picks by id and group; the parent's after-image
+    /// comes first in the changes.
+    pub(super) fn cancel_groups(
+        &mut self,
+        wall: u64,
+        parent: &Key,
+        gives_up: impl Fn(&[u8], &ChildGroup) -> bool,
+    ) -> Option<Vec<Logged>> {
         let entry = self.hot(parent)?;
         let existing_meta = entry.meta.as_deref()?;
-        let closed = terminal(entry.record.state());
-        let due = existing_meta
+        let picked =
+            |id: &[u8], group: &ChildGroup| group.cancels_children() && gives_up(id, group);
+        if !existing_meta
             .child_groups
-            .values()
-            .any(|group| group.cancels_children() && (closed || group.resolved.is_some()));
-        if !due {
+            .iter()
+            .any(|(id, group)| picked(id, group))
+        {
             return None;
         }
         let mut meta = existing_meta.clone();
         let parent_partition = parent.0.name();
         let mut running = Vec::new();
-        for group in meta
-            .child_groups
-            .values_mut()
-            .filter(|group| group.cancels_children())
-        {
-            running.extend(group.cancel_running(parent_partition));
+        for (id, group) in &mut meta.child_groups {
+            if picked(id, group) {
+                running.extend(group.cancel_running(parent_partition));
+            }
         }
         running.sort();
         running.dedup();
@@ -75,7 +95,7 @@ impl ShardState {
             let child = flow_key(Partition::parse(&partition), id);
             group.extend(self.cancel_child(wall, &child, now));
         }
-        Some(Logged::Group(group))
+        Some(group)
     }
 
     /// Cancels one child that is not terminal yet.

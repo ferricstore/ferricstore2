@@ -308,6 +308,12 @@ fn handle_spend_refusal(router: &Arc<Router>, run: Box<GovernedRun>, error: Serv
         reply,
         ..
     } = *run;
+    let error = match error {
+        ServiceError::Governance(denial) if governed.auto.is_some() => {
+            ServiceError::Governance(Box::new(denial.with_leased_as_free()))
+        }
+        error => error,
+    };
     let scope = governed.scope.clone();
     let shard_id = governed.shard_id;
     let explicit = request.governance.given.then_some(governed);

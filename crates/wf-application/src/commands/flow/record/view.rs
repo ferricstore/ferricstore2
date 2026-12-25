@@ -1,6 +1,7 @@
 //! A stored Flow as Elixir's `RecordProjection.public/1` shows it.
 
 mod encode;
+mod named;
 
 use wf_domain::workflow::{FlowValue, WorkflowRecord, WorkflowStatus};
 use wf_types::version::TimestampMillis;
@@ -10,8 +11,10 @@ use super::super::keys;
 use super::super::meta;
 use super::super::term::{Term, map};
 use super::super::value_codec;
-use super::{FlowMeta, Include, Values};
+use super::{FlowMeta, Include};
 use crate::routing::Partition;
+
+pub use named::omitted_values;
 
 /// A stored Flow as one reply map.
 pub struct View<'a> {
@@ -181,27 +184,7 @@ impl View<'_> {
             ("type", Term::Bin(record.workflow_type().to_vec())),
             ("version", Term::int(record.version())),
         ]);
-        let mut values: Vec<(Vec<u8>, Term)> = match &include.values {
-            Values::None => Vec::new(),
-            Values::All => meta
-                .values
-                .iter()
-                .map(|(name, value)| (name.clone(), value_codec::load(&value.bytes)))
-                .collect(),
-            Values::Names(names) => names
-                .iter()
-                .filter_map(|name| {
-                    let value = meta.values.get(name)?;
-                    Some((name.clone(), value_codec::load(&value.bytes)))
-                })
-                .collect(),
-        };
-        if !values.is_empty() {
-            // Elixir's small maps list their keys in order.
-            values.sort_by(|left, right| left.0.cmp(&right.0));
-            values.dedup_by(|left, right| left.0 == right.0);
-            entries.push(("values", Term::Map(values)));
-        }
+        entries.extend(named::named(meta, include).terms());
         self.lineage(&mut entries);
         self.lease(&mut entries);
         if !meta.state_meta.is_empty() {

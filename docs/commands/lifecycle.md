@@ -178,7 +178,7 @@ Use it to answer "what happened to order 1042?" and to wait for a result. To
 find Flows you do not have the id of, use [`FLOW.QUERY`](../flow-query.md).
 
 ```text
-FLOW.GET <id> [PARTITION <key>] [PAYLOAD [MAXBYTES <n>] | NOPAYLOAD | FULL] [VALUE <name> ...]
+FLOW.GET <id> [PARTITION <key>] [PAYLOAD [MAXBYTES <n>] | NOPAYLOAD | FULL] [VALUE <name> ...] [VALUE_MAX_BYTES <n>]
 ```
 
 | Option | Typed name | What it does | Default |
@@ -188,6 +188,7 @@ FLOW.GET <id> [PARTITION <key>] [PAYLOAD [MAXBYTES <n>] | NOPAYLOAD | FULL] [VAL
 | `FULL` | `full` | The same as `PAYLOAD`. | `false` |
 | `MAXBYTES` | `payload_max_bytes` | Leave out a payload, result or error larger than this, and say its size. | 65,536, the most |
 | `VALUE` name | `values` | Send this named value. `true` in the typed form sends all. | not sent |
+| `VALUE_MAX_BYTES` | `value_max_bytes` | Leave out a named value larger than this, and say its size. | no limit |
 
 **Answer:** the Flow, or `null` when there is none (or its
 [retention](policies.md) is over).
@@ -215,6 +216,19 @@ null
 `order-2` is there, but in the partition `tenant-a`, which the last command did
 not say.
 
+Read the small named values and leave out the large ones. Those are named in
+`value_omitted`, with their sizes in `value_sizes`:
+
+```fs
+> {"command": "FLOW.CREATE", "opcode": 513,
+   "payload": {"id": "scan-1", "type": "scan",
+               "values": {"page": "7", "text": "a long page of text"}}}
+"OK"
+> ["FLOW.GET", "scan-1", "VALUE", "page", "VALUE", "text", "VALUE_MAX_BYTES", 10]
+{"id": "scan-1", "values": {"page": "7"}, "value_omitted": {"text": true},
+ "value_sizes": {"text": 19}, ...}
+```
+
 | Field | What it says |
 |---|---|
 | `id`, `type`, `partition_key` | What it is. A partition starting `__flow_auto__:` was chosen from the id. |
@@ -227,7 +241,7 @@ not say.
 | `lease_owner`, `lease_token`, `fencing_token`, `lease_deadline_ms` | Who holds it and until when. See [Claiming work](claiming.md#leases). |
 | `payload`, `result`, `error` | The bytes, when asked for, with `payload_size` and so on. Too large, and `payload_omitted` is `true`. |
 | `payload_ref`, `result_ref`, `error_ref` | Where the bytes are, for [`FLOW.VALUE.MGET`](values-and-signals.md#flowvaluemget). |
-| `value_refs`, `values` | The references of its named values, and the values asked for. |
+| `value_refs`, `values` | The references of its named values, and the values asked for. `value_omitted` and `value_sizes` name those over `VALUE_MAX_BYTES`. |
 | `attributes`, `state_meta` | The facts given to it. |
 | `parent_flow_id`, `parent_partition_key`, `root_flow_id`, `child_groups` | Its [family](children.md). |
 | `correlation_id` | Your own id for it. |

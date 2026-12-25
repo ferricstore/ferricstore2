@@ -19,7 +19,8 @@ pub struct Signal {
     pub partition_key: Option<Vec<u8>>,
     /// Signal name, recorded in history.
     pub signal: Vec<u8>,
-    /// States the Flow must be in for `transition_to`.
+    /// States the Flow must be in, one of them; required with
+    /// `transition_to`.
     pub if_state: Vec<Vec<u8>>,
     /// State to move to, releasing any lease.
     pub transition_to: Option<Vec<u8>>,

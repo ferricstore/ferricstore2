@@ -36,6 +36,10 @@ impl From<Option<Vec<u8>>> for Field {
 pub struct Denial {
     /// Its fields in reply order.
     pub fields: Vec<(&'static str, Field)>,
+    /// Credits the asking lease holds and could not spend, as they were
+    /// fewer than asked for. Not part of the reply: `free` counts what no
+    /// lease holds.
+    pub leased: u64,
 }
 
 /// `decision_id/2`: the URL-safe base64 SHA-256 of `reason:subject`.
@@ -76,13 +80,29 @@ impl Denial {
             rest.into_iter()
                 .map(|(key, value)| (key, Field::from(value))),
         );
-        Self { fields }
+        Self { fields, leased: 0 }
     }
 
     /// The decision with `key` set to `value` as well.
     #[must_use]
     pub fn with(mut self, key: &'static str, value: Field) -> Self {
         self.fields.push((key, value));
+        self
+    }
+
+    /// Counts the asking lease's credits as `free` too. A claim that leases
+    /// for itself is told so how many Flows may still run: it never sees the
+    /// lease, and one lease may hold every credit.
+    #[must_use]
+    pub fn with_leased_as_free(mut self) -> Self {
+        let leased = std::mem::take(&mut self.leased);
+        for (key, value) in &mut self.fields {
+            if let Field::Int(free) = value
+                && *key == "free"
+            {
+                *free = free.saturating_add(leased);
+            }
+        }
         self
     }
 

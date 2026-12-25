@@ -100,7 +100,15 @@ impl ShardState {
                 .state()
                 .to_vec(),
         };
-        self.apply_spawn_parent(&key, &parent_state, now, spawn.group_id, spawn.group)?;
+        // A parent that waits for nobody goes on at once, so it is due.
+        let due = (spawn.group.resolved.is_some() && !terminal(&parent_state)).then_some(now);
+        let group_id = spawn.group_id.clone();
+        self.apply_spawn_parent(
+            &key,
+            (&parent_state, due),
+            (wall, now),
+            (spawn.group_id, spawn.group),
+        )?;
         let mut group = Vec::with_capacity(children.len().saturating_add(1));
         group.push(self.after_image(&key)?);
         for (child_key, record, priority, meta) in children {
@@ -123,16 +131,22 @@ impl ShardState {
             }
             group.push(self.after_image(&child_key)?);
         }
+        if terminal(&parent_state) {
+            // The children this spawn made run on; cancelling them at once
+            // would make the spawn do nothing. Earlier groups close.
+            self.closing.retain(|closing| *closing != key);
+            let earlier = |id: &[u8], _: &ChildGroup| id != group_id;
+            group.extend(self.cancel_groups(wall, &key, earlier).unwrap_or_default());
+        }
         Ok(Some(Logged::Group(group)))
     }
 
     fn apply_spawn_parent(
         &mut self,
         key: &Key,
-        state: &[u8],
-        now: u64,
-        group_id: Vec<u8>,
-        group: ChildGroup,
+        (state, due): (&[u8], Option<u64>),
+        (wall, now): (u64, u64),
+        (group_id, group): (Vec<u8>, ChildGroup),
     ) -> Result<(), ServiceError> {
         let can_in_place = !terminal(state)
             && self.hot(key).is_some_and(|entry| {
@@ -157,8 +171,11 @@ impl ShardState {
                 .unwrap_or_else(|| self.defaults());
             meta.child_groups.insert(group_id, group);
             meta.releases = 0;
+            if terminal(state) {
+                meta.terminal_until = Some(now.max(wall).saturating_add(meta.retention_ttl_ms));
+            }
             let priority = entry.priority;
-            let record = parent_next(&entry.record, state, now, None, EventKind::ChildrenSpawned)
+            let record = parent_next(&entry.record, state, now, due, EventKind::ChildrenSpawned)
                 .ok_or(ServiceError::Unavailable)?;
             let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
             event.kind = HistoryKind::Event(EventKind::ChildrenSpawned);
@@ -183,7 +200,7 @@ impl ShardState {
             &mut entry.record,
             state,
             TimestampMillis::new(now),
-            None,
+            due.map(TimestampMillis::new),
             EventKind::ChildrenSpawned,
         )
         .map_err(|_| ServiceError::Unavailable)?;
@@ -215,7 +232,7 @@ impl ShardState {
                 old_state_id,
                 new_state_id,
                 old_due,
-                new_due: None,
+                new_due: due,
                 old_updated,
                 new_updated,
                 old_sequence,

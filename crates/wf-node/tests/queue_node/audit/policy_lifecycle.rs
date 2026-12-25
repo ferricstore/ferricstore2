@@ -126,8 +126,7 @@ fn a_policy_resolves_type_defaults_under_state_overrides() -> TestResult {
             ("states", map(&[("charge_card", charge_card)])),
         ],
     )?;
-    // Elixir's typed protocol has no top-level retention (`ERR native
-    // unknown flow option retention`); the text form sets its time.
+    // The text form names the type's retention without a map.
     let type_ttl = [text("flow-policy"), text("retention_ttl"), int(60_000)];
     let policy = text_set(&node, &type_ttl)?;
     assert_eq!(path(&policy, &["retry", "max_retries"]), int(5));

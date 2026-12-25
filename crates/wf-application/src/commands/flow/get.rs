@@ -46,7 +46,6 @@ pub fn parse(args: &Term) -> Result<GetFlow, FlowError> {
             ));
         }
     };
-    opts.non_neg_integer("value_max_bytes")?;
     // `PayloadReturn.options/2`: `payload` defaults to `full`; the cold and
     // projection hints are checked and have no use on a single node.
     let full = opts.boolean("full", false)?;
@@ -67,6 +66,7 @@ pub fn parse(args: &Term) -> Result<GetFlow, FlowError> {
             payload,
             max_bytes: max_bytes.unwrap_or(PAYLOAD_MAX_BYTES),
             values: super::claim::values(&opts)?,
+            value_max_bytes: opts.non_neg_integer("value_max_bytes")?,
         },
     })
 }

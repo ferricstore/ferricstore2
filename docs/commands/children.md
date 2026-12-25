@@ -23,11 +23,11 @@ FLOW.SPAWN_CHILDREN <parent id> PARTITION <key> GROUP <name> FENCING <n> [option
 | `LEASE_TOKEN` | `lease_token` | The parent's lease token, when a worker holds it. | none |
 | `FROM_STATE` | `from_state` | Only if the parent is in this state: `running` when it is held. | not checked |
 | `WAIT_STATE` | `wait_state` | The state the parent waits in. Choose one that no worker claims. | required, unless `WAIT none` |
-| `WAIT` | `wait` | `all`: until every child has ended. `any`: until one has completed. `none`: do not wait. | `all` |
-| `SUCCESS` | `success` | The state the parent goes to when it need not wait any longer. | required |
+| `WAIT` | `wait` | `all`: until every child has ended. `any`: until one has completed. `none`: do not wait; the parent goes to `SUCCESS` at once. | `all` |
+| `SUCCESS` | `success` | The state the parent goes to when it need not wait any longer. A worker can claim it there at once. | required |
 | `FAILURE` | `failure` | The state it goes to when a child fails and that counts. | required |
 | `ON_CHILD_FAILED` | `on_child_failed` | `fail_parent`: one failed child sends the parent to `FAILURE`. `ignore`: a failed child counts as ended. | `fail_parent` |
-| `ON_PARENT_CLOSED` | `on_parent_closed` | When the parent ends first: `cancel_children`, or `abandon_children`, which lets them go on. | `cancel_children` |
+| `ON_PARENT_CLOSED` | `on_parent_closed` | What becomes of children that still run when the parent ends or need not wait for this group any longer: `cancel_children`, or `abandon_children`, which lets them go on. With `WAIT none` they go on until the parent ends. | `cancel_children` |
 | `RETENTION_TTL_MS`, `MAX_ACTIVE_MS`, `HISTORY_MAX_EVENTS`, `HISTORY_HOT_MAX_EVENTS` | the same in small letters | For every child, as in [`FLOW.CREATE`](lifecycle.md#flowcreate). | as there |
 
 Children live beside their parent, which is why they and its change can be one write.
@@ -93,8 +93,8 @@ order moves by itself:
 ```
 
 Ask three models the same question and go on with the first answer, in the typed
-form. The parent waits in `asked`. The other two are cancelled when the parent
-ends:
+form. The parent waits in `asked`. When one has answered, the other two are
+cancelled:
 
 ```fs
 > ["FLOW.CREATE", "ask-1", "TYPE", "question", "PARTITION", "lab"]
@@ -134,13 +134,17 @@ Good to know:
   a [query](../flow-query.md) finds a family.
 - The parent reads its children's results itself, with
   [`FLOW.GET`](lifecycle.md#flowget).
-- A Flow can have several groups, one after another.
+- A Flow can have several groups, one after another. A group that is done
+  cancels its own children only, never those of another group.
+- A parent may end with its spawn (`WAIT none` and `SUCCESS completed`). The
+  children it has just made go on; those of its earlier groups are cancelled.
 - A child or a parent cannot be [rewound](forks.md#flowrewind).
 
 | Refusal | Why |
 |---|---|
 | `ERR flow child group idempotency conflict` | The group is there, with other children or options. |
 | `ERR flow parent is terminal` | The parent has ended. |
+| `ERR flow running state is only entered by FLOW.CLAIM_DUE` | `running` is named as `SUCCESS`, `FAILURE` or `WAIT_STATE`. |
 | `ERR stale flow lease` | The parent is held, and the tokens are not the current ones. |
 | `ERR flow already exists` | A child's id is taken. |
 | `CROSSSLOT Flow dependency keys must hash to the same shard` | A child names another partition than the parent's. |

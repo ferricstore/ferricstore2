@@ -97,7 +97,7 @@ const FORMS: &[Form] = &[
         Grammar::General(specs::VALUE_PUT),
     ),
     form("FLOW.SIGNAL", &["id"], Grammar::Signal),
-    form("FLOW.GET", &["id"], Grammar::Read(specs::PARTITION)),
+    form("FLOW.GET", &["id"], Grammar::Read(specs::GET)),
     form("FLOW.POLICY.SET", &["type"], Grammar::Policy),
     form(
         "FLOW.POLICY.GET",
@@ -241,8 +241,6 @@ pub fn parse_with_clock(
         super::strip_client_time(&mut map);
     }
     match form.name {
-        "FLOW.POLICY.SET" => super::policy::parse_set_text(&map)
-            .map(|set| Parsed::Command(FlowCommand::PolicySet(Box::new(set)))),
         "FLOW.CLAIM_DUE" | "FLOW.RECLAIM" => {
             claim::parse(form.name, &map)?;
             Ok(Parsed::Claim(form.name, map))

@@ -673,3 +673,24 @@ Each step is one commit with its tests.
     the driver's estimate still fits after the Expire was written first. A
     randomized flat-vs-mixed differential and a replicated retention guard
     (`tests/queue_node/replica_retention.rs`) pin the equivalence.
+- Fixes to the surface (25 December 2026). The FerricStore server made the
+  same ones, at its cluster feature level 13:
+  - `value_max_bytes` limits the named values a `FLOW.GET` or a claim brings;
+    those over it are named in `value_omitted` with their sizes in
+    `value_sizes`. It was read and ignored.
+  - `FLOW.SIGNAL` holds `if_state` without `transition_to` too.
+  - `FLOW.POLICY.SET` reads one set of names, typed and as text. The typed form
+    takes `retention` for a type; `retention_ttl_ms`, `history_max_events` and
+    `history_hot_max_events` stand for the names inside it; any other name is
+    refused (`ERR flow policy has no option <name>`), where names of other
+    commands were ignored.
+  - A parent whose group waits for none is due in its success state. When
+    children resolve a group and the parent goes on, only that group cancels
+    its children; a group nobody waits for keeps them until the parent ends. A
+    spawn that ends its own parent leaves the children it made. No group moves
+    its parent into `running`.
+  - An approval nobody decided by its `expires_at_ms` reads as `expired`; the
+    stored one still changes only at a late decision.
+  - A claim refused by a policy's running limit says in `free` how many Flows
+    may still run, counting the credits its own lease holds. `FLOW.LIMIT.*`
+    replies keep `free` as the credits no lease holds.

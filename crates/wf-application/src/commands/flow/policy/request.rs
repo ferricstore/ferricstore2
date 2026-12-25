@@ -4,7 +4,7 @@
 use super::super::FlowError;
 use super::super::opts::{MAX_EXACT, Opts};
 use super::super::term::Term;
-use super::{POLICY_KEYS, TEXT_POLICY_KEYS, check_size};
+use super::{check_size, names};
 
 const MAX_KEY_BYTES: usize = 65_535;
 const POLICY_KEY_PREFIX_BYTES: usize = 13;
@@ -59,27 +59,14 @@ fn target(opts: &Opts<'_>) -> Result<(Vec<u8>, Option<Vec<u8>>), FlowError> {
     Ok((flow_type, state))
 }
 
-/// Reads `FLOW.POLICY.SET`.
+/// Reads `FLOW.POLICY.SET`, typed or sent as text.
 ///
 /// # Errors
-/// The Elixir server's refusal text for an invalid option.
+/// The Elixir server's refusal text for an invalid option, or the name of
+/// one no policy has.
 pub fn parse_set(args: &Term) -> Result<PolicySet, FlowError> {
-    parse_set_with(args, &POLICY_KEYS)
-}
-
-/// Reads `FLOW.POLICY.SET` sent as text, which may also carry a type-level
-/// retention and (refused later) a type-level mode.
-///
-/// # Errors
-/// The Elixir server's refusal text for an invalid option.
-pub fn parse_set_text(args: &Term) -> Result<PolicySet, FlowError> {
-    parse_set_with(args, &TEXT_POLICY_KEYS)
-}
-
-fn parse_set_with(args: &Term, keys: &[&str]) -> Result<PolicySet, FlowError> {
-    let mut allowed = vec!["type", "state", "expected_generation", "replace"];
-    allowed.extend(keys);
-    let opts = Opts::new("FLOW.POLICY.SET", args, &allowed)?;
+    let opts = Opts::of_map("FLOW.POLICY.SET", args)?;
+    let patch = names::patch(opts.entries())?;
     let (flow_type, state) = target(&opts)?;
     let expected_generation = match opts.get("expected_generation") {
         None | Some(Term::Nil) => None,
@@ -101,14 +88,6 @@ fn parse_set_with(args: &Term, keys: &[&str]) -> Result<PolicySet, FlowError> {
         None => false,
         Some(Term::Bool(replace)) => *replace,
         Some(_) => return Err(rejected("ERR flow replace must be boolean")),
-    };
-    let patch: Vec<(Vec<u8>, Term)> = match args {
-        Term::Map(entries) => entries
-            .iter()
-            .filter(|(key, _)| keys.iter().any(|name| name.as_bytes() == key))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
     };
     check_size(&Term::Map(patch.clone()))?;
     Ok(PolicySet {

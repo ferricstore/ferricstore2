@@ -43,6 +43,15 @@ fn terminal(state: &[u8]) -> bool {
     matches!(state, b"completed" | b"failed" | b"cancelled")
 }
 
+/// A signal is refused for a Flow outside its `if_state`, whether it moves
+/// the Flow or only records itself; with no `if_state`, any state will do.
+fn check_state(current_state: &[u8], if_state: &[Vec<u8>]) -> Result<(), ServiceError> {
+    if if_state.is_empty() || if_state.iter().any(|state| state == current_state) {
+        return Ok(());
+    }
+    Err(rejected("ERR flow state mismatch"))
+}
+
 fn check_transition_guards(
     current_state: &[u8],
     if_state: &[Vec<u8>],
@@ -54,12 +63,7 @@ fn check_transition_guards(
     if if_state.is_empty() {
         return Err(rejected("ERR flow signal transition requires if_state"));
     }
-    if !if_state
-        .iter()
-        .any(|state| state.as_slice() == current_state)
-    {
-        return Err(rejected("ERR flow state mismatch"));
-    }
+    check_state(current_state, if_state)?;
     if terminal(target) {
         return Err(rejected(
             "ERR terminal flow state requires FLOW.COMPLETE, FLOW.FAIL, or FLOW.CANCEL",
@@ -175,8 +179,10 @@ impl ShardState {
             {
                 return Ok(DirectAttempt::Fallback);
             }
-            if let Some(target) = args.transition_to {
-                check_transition_guards(entry.record.state(), args.if_state, target)?;
+            let state = entry.record.state();
+            match args.transition_to {
+                Some(target) => check_transition_guards(state, args.if_state, target)?,
+                None => check_state(state, args.if_state)?,
             }
         }
         let old_state_id = entry.state_id;
@@ -323,8 +329,10 @@ impl ShardState {
                 None => {}
             }
         }
-        if let Some(target) = &signal.transition_to {
-            check_transition_guards(entry.record.state(), &signal.if_state, target)?;
+        let state = entry.record.state();
+        match &signal.transition_to {
+            Some(target) => check_transition_guards(state, &signal.if_state, target)?,
+            None => check_state(state, &signal.if_state)?,
         }
         let priority = entry.priority;
         let record = signaled(&entry.record, signal, now).ok_or(ServiceError::Unavailable)?;

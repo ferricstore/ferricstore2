@@ -2,12 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use wf_application::commands::flow::record::{FlowMeta, RETAINED_NAMED, Values};
+use wf_application::commands::flow::record::{
+    FlowMeta, Include, RETAINED_NAMED, Values, omitted_values,
+};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::flow::value_codec;
 use wf_application::commands::queue::{Partition, ServiceError};
 
 use super::super::{Entry, ShardState};
+use super::read::ReadOutcome;
 
 /// The attached references a read asks for by name (audit gap G9).
 pub(in crate::supervision::shard::state) fn requested_refs(
@@ -52,34 +55,46 @@ pub(in crate::supervision::shard::state) fn attach(
 
 impl ShardState {
     /// A read's `values` with the attached references it asked for that
-    /// resolve on this shard (audit gap G9); others are left out, as
-    /// Elixir leaves out references it cannot read.
+    /// resolve on this shard (audit gap G9), or the sizes of those over its
+    /// limit; others are left out, as Elixir leaves out references it cannot
+    /// read.
     pub(in crate::supervision::shard::state) fn with_attached(
         &mut self,
         term: Term,
         now: u64,
         attached: Vec<(Vec<u8>, Vec<u8>)>,
+        include: &Include,
     ) -> Term {
         let Term::Map(mut fields) = term else {
             return term;
         };
-        let resolved: Vec<(Vec<u8>, Term)> = attached
-            .into_iter()
-            .filter_map(|(name, reference)| {
-                let bytes = self.value_bytes(now, &reference)?;
-                Some((name, value_codec::load(&bytes)))
-            })
-            .collect();
-        if resolved.is_empty() {
-            return Term::Map(fields);
+        let limit = include.value_max_bytes.unwrap_or(u64::MAX);
+        let (mut brought, mut omitted) = (Vec::new(), Vec::new());
+        for (name, reference) in attached {
+            match self.read_one(now, &reference, limit) {
+                ReadOutcome::Bytes(bytes) => brought.push((name, value_codec::load(&bytes))),
+                ReadOutcome::Omitted(size) => omitted.push((name, size)),
+                ReadOutcome::Missing => {}
+            }
         }
-        match fields
-            .iter_mut()
-            .find(|(key, _)| key.as_slice() == b"values")
-        {
-            Some((_, Term::Map(values))) => values.extend(resolved),
-            _ => fields.push((b"values".to_vec(), Term::Map(resolved))),
+        add_to(&mut fields, "values", Term::Map(brought));
+        for (field, entries) in omitted_values(omitted) {
+            add_to(&mut fields, field, entries);
         }
         Term::Map(fields)
+    }
+}
+
+/// Adds the entries of `more` to the map under `field`, if there are any.
+fn add_to(fields: &mut Vec<(Vec<u8>, Term)>, field: &str, more: Term) {
+    let Term::Map(more) = more else {
+        return;
+    };
+    if more.is_empty() {
+        return;
+    }
+    match fields.iter_mut().find(|(key, _)| key == field.as_bytes()) {
+        Some((_, Term::Map(entries))) => entries.extend(more),
+        _ => fields.push((field.as_bytes().to_vec(), Term::Map(more))),
     }
 }

@@ -180,7 +180,7 @@ impl Overview {
         let mut listed: Listed = Vec::new();
         listed.extend(tagged(
             Kind::Approval,
-            self.approvals.select(pick(Kind::Approval)),
+            self.approvals.select(pick(Kind::Approval), wall),
         ));
         listed.extend(tagged(
             Kind::Budget,

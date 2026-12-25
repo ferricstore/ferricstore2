@@ -66,6 +66,7 @@ pub(super) const CLAIM_DUE: Spec = &[
     ("FORK_GROUP", "fork_group", Binary),
     ("ARM", "fork_arm", Binary),
     ("FORK_ARM", "fork_arm", Binary),
+    ("VALUE_MAX_BYTES", "value_max_bytes", NonNegative),
 ];
 
 pub(super) const FORK: Spec = &[
@@ -205,6 +206,13 @@ pub(super) const RETENTION_CLEANUP: Spec =
 
 pub(super) const PARTITION: Spec = &[
     ("PARTITION", "partition_key", Partition),
+    ("INCLUDE_COLD", "include_cold", Boolean),
+    ("CONSISTENT_PROJECTION", "consistent_projection", Boolean),
+];
+
+pub(super) const GET: Spec = &[
+    ("PARTITION", "partition_key", Partition),
+    ("VALUE_MAX_BYTES", "value_max_bytes", NonNegative),
     ("INCLUDE_COLD", "include_cold", Boolean),
     ("CONSISTENT_PROJECTION", "consistent_projection", Boolean),
 ];

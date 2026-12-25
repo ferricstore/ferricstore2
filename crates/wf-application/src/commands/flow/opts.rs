@@ -198,12 +198,8 @@ impl<'a> Opts<'a> {
         allowed: &[&str],
         extra: &[&str],
     ) -> Result<Self, FlowError> {
-        let Term::Map(entries) = args else {
-            return Err(FlowError::rejected(format!(
-                "ERR native {command} payload must be a map"
-            )));
-        };
-        for (key, _) in entries {
+        let opts = Self::of_map(command, args)?;
+        for (key, _) in opts.entries {
             if allowed.iter().any(|name| name.as_bytes() == key.as_slice())
                 || extra.iter().any(|name| name.as_bytes() == key.as_slice())
             {
@@ -224,7 +220,22 @@ impl<'a> Opts<'a> {
                 )));
             }
         }
-        Ok(Self { entries })
+        Ok(opts)
+    }
+
+    /// Reads a request map whose names the caller checks.
+    pub(super) fn of_map(command: &str, args: &'a Term) -> Result<Self, FlowError> {
+        match args {
+            Term::Map(entries) => Ok(Self { entries }),
+            _ => Err(FlowError::rejected(format!(
+                "ERR native {command} payload must be a map"
+            ))),
+        }
+    }
+
+    /// Every entry, in the order it was sent.
+    pub(super) const fn entries(&self) -> &'a [(Vec<u8>, Term)] {
+        self.entries
     }
 
     /// The value under `key`, nil included.

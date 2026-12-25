@@ -380,6 +380,7 @@ pub(crate) fn fast_claim(name: &str, body: &[u8], client_clock: bool) -> Option<
             payload: shape == ClaimReturn::Records,
             max_bytes: DEFAULT_PAYLOAD_MAX_BYTES,
             values: Values::None,
+            value_max_bytes: None,
         }),
         governance: ClaimGovernance::default(),
     };

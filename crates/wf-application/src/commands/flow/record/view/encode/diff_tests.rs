@@ -287,6 +287,7 @@ fn randomized_differential_encode_term_into_matches_view_term() -> Result<(), St
                 .copied()
                 .unwrap_or(65_536),
             values,
+            value_max_bytes: rng.flip().then(|| rng.pick(12)),
         };
         check_matches_term(&view, &include)?;
     }

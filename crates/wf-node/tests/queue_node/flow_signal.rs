@@ -161,3 +161,58 @@ fn signals_move_flows_and_repeat_only_with_the_same_content() -> TestResult {
     );
     Ok(())
 }
+
+/// A signal that moves nothing is held to its `if_state` too: it is not
+/// recorded and writes no value for a Flow in another state.
+#[test]
+fn a_signal_without_a_move_is_held_to_its_state() -> TestResult {
+    let path = directory("flow-signal-if-state")?;
+    let mismatch = || Err(ServiceError::rejected("ERR flow state mismatch".to_owned()));
+    {
+        let node = open(&path, 4)?;
+        run(
+            &node,
+            "FLOW.CREATE",
+            &[
+                ("id", text("g1")),
+                ("type", text("tg")),
+                ("now_ms", Term::Int(1_000)),
+                ("partition_key", text("p")),
+            ],
+        )??;
+        let value = ("values", options(&[("a", text("1"))]));
+        let elsewhere = ("if_state", text("waiting"));
+        assert_eq!(
+            signal(&node, 1_001, std::slice::from_ref(&elsewhere))?,
+            mismatch()
+        );
+        assert_eq!(
+            signal(&node, 1_001, &[elsewhere.clone(), value.clone()])?,
+            mismatch()
+        );
+        assert_eq!(field(&get(&node)?, "version"), Term::Int(1));
+        let here = Term::List(vec![text("waiting"), text("queued")]);
+        let once = [
+            ("if_state", here.clone()),
+            value,
+            ("idempotency_key", text("k1")),
+        ];
+        assert_eq!(signal(&node, 1_002, &once)??, text("OK"));
+        assert_eq!(signal(&node, 1_003, &[("if_state", here)])??, text("OK"));
+        signal(
+            &node,
+            1_004,
+            &[
+                ("transition_to", text("done")),
+                ("if_state", text("queued")),
+            ],
+        )??;
+        // The repeat of a signal is told it was applied, wherever the Flow is.
+        assert_eq!(signal(&node, 1_005, &once)??, text("OK"));
+    }
+    let node = open(&path, 3)?;
+    let record = get(&node)?;
+    assert_eq!(field(&record, "state"), text("done"));
+    assert_eq!(field(&record, "version"), Term::Int(4));
+    Ok(())
+}

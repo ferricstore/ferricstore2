@@ -138,7 +138,7 @@ impl ShardState {
                 value::payload_ref_of(&entry, include),
             )
         };
-        let term = self.with_attached(term, now, attached);
+        let term = self.with_attached(term, now, attached, include);
         Ok(self.with_payload_ref(term, now, payload_ref, include))
     }
 
