@@ -27,7 +27,7 @@ use wf_storage::snapshot::files::group::GroupSnapshots;
 use crate::supervision;
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
-use crate::supervision::shard::sink::Sink;
+use crate::supervision::shard::sink::{Backlog, Sink};
 
 use super::directory::{self, Takes};
 use super::snapshot::Keep;
@@ -56,6 +56,9 @@ pub struct Replica {
     /// unless set otherwise; every member is given the same).
     pub max_frame_bytes: u32,
 }
+
+/// What the group's log adds to a round in its entry's record, at least.
+const ENTRY_HEAD_BYTES: usize = 1024;
 
 /// How long a stopping node waits for its group's work to stop.
 const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -244,6 +247,8 @@ impl QueueNode {
             poisoned,
             completions,
             committed_seqs,
+            max_entry_bytes: config.append_bytes().saturating_sub(ENTRY_HEAD_BYTES),
+            backlog: Backlog::new(config.log.max_queued_bytes),
         };
         let started = Started::new(
             states,

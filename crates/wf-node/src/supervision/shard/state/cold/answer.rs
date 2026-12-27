@@ -7,6 +7,7 @@ use wf_storage::cold::ColdStore;
 use super::super::super::inbox::ShardInbox;
 use super::super::kept::Moved;
 use super::super::placed::Moving;
+use super::Cold;
 use super::settle::Ack;
 
 /// What the cold writer answers a shard: finished Flows' images, or kept
@@ -55,14 +56,22 @@ fn release_answer(store: &ColdStore, answer: Answer) {
 pub(in super::super) struct HeldAnswer {
     store: Arc<ColdStore>,
     answer: Option<Answer>,
+    bytes: usize,
 }
 
 impl HeldAnswer {
-    pub(in super::super) fn new(store: Arc<ColdStore>, answer: Answer) -> Self {
+    /// The answer to a batch of `bytes`.
+    pub(in super::super) fn new(store: Arc<ColdStore>, answer: Answer, bytes: usize) -> Self {
         Self {
             store,
             answer: Some(answer),
+            bytes,
         }
+    }
+
+    /// The bytes of the batch it answers.
+    pub(in super::super) const fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub(in super::super) fn take(mut self) -> Option<Answer> {
@@ -78,15 +87,35 @@ impl Drop for HeldAnswer {
     }
 }
 
-/// Sends a completed cold batch answer back to its shard wrapped in a
-/// [`HeldAnswer`] so any dropped or unread answer releases its cold holds.
+impl Cold {
+    /// The bytes that may follow those on their way to the cold writer.
+    pub(in super::super) fn room(&self) -> usize {
+        self.placing
+            .pressure()
+            .sending()
+            .saturating_sub(self.sending)
+    }
+
+    /// Notes a batch of `bytes` as on its way; the call that sends its answer
+    /// back to the shard, as a [`HeldAnswer`] so that one dropped or unread
+    /// releases its cold holds.
+    pub(in super::super) fn sending(&mut self, bytes: usize) -> impl FnOnce(Answer) + Send + use<> {
+        self.in_flight = self.in_flight.saturating_add(1);
+        self.sending = self.sending.saturating_add(bytes);
+        let sender = self.acks.0.clone();
+        let wake = self.wake.clone();
+        let store = Arc::clone(&self.store);
+        move |answer| deliver_answer(&sender, wake, HeldAnswer::new(store, answer, bytes))
+    }
+}
+
+/// Sends the answer to a cold batch back to its shard and wakes it.
 pub(in super::super) fn deliver_answer(
     sender: &mpsc::Sender<HeldAnswer>,
     wake: Option<Arc<ShardInbox>>,
-    store: Arc<ColdStore>,
-    answer: Answer,
+    held: HeldAnswer,
 ) {
-    if sender.send(HeldAnswer::new(store, answer)).is_ok()
+    if sender.send(held).is_ok()
         && let Some(inbox) = wake
     {
         inbox.wake_cold();

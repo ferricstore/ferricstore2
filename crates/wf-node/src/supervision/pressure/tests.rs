@@ -144,6 +144,8 @@ fn big_values_on_their_way_take_a_part_of_a_small_machine() {
     assert_eq!(sending(None, 16), 64);
     assert_eq!(sending(Some(64 * GIB), 16), 64);
     assert_eq!(sending(Some(512 * MIB), 4), 8);
+    // One at a time goes whatever the limit is, or what waits never would.
+    assert_eq!(levels::sending(Some(100), 16), 1);
 }
 
 /// The bytes a process holds, and its disk's space with what is owed.

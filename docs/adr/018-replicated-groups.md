@@ -11,6 +11,7 @@ Amended by ADR-046 (20 Dec 2026): a node whose Raft core stopped by itself
 stops too, with status 1.
 Amended by ADR-054 (24 Dec 2026): a shard gives up its Flows before
 it installs a snapshot's, and the entry log's window is sized by the machine.
+Amended by ADR-055 (28 Dec 2026): a round larger than one entry is several.
 
 ## Context
 

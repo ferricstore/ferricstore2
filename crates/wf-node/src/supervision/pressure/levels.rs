@@ -26,19 +26,20 @@ const LEAST_FREED: u64 = 64 * MIB;
 /// Bytes a second a node may take of memory or disk at most.
 const FASTEST: u64 = 4 * 1024 * MIB;
 
-/// Bytes of big values a shard has on their way to disk at most.
+/// Bytes a shard has on their way to disk at most.
 const MOST_SENDING: usize = 64 * 1024 * 1024;
 /// The part of the memory all shards' may take together.
 const SENDING_PART: u64 = 16;
 
-/// The bytes of big values each of `shards` shards may have on their way to
-/// disk in a process that may hold `limit` bytes.
+/// The bytes of finished Flows and values each of `shards` shards may have on
+/// their way to disk in a process that may hold `limit` bytes; at least one, so
+/// that something always goes.
 pub(super) fn sending(limit: Option<u64>, shards: u16) -> usize {
     let part = limit.and_then(|limit| {
         let each = SENDING_PART.checked_mul(u64::from(shards.max(1)))?;
         usize::try_from(limit.checked_div(each)?).ok()
     });
-    part.map_or(MOST_SENDING, |part| part.min(MOST_SENDING))
+    part.map_or(MOST_SENDING, |part| part.clamp(1, MOST_SENDING))
 }
 
 /// What stays free of a disk of `size` bytes past what the node must still

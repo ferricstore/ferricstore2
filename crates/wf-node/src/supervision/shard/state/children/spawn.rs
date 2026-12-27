@@ -21,7 +21,7 @@ use super::super::fifo;
 use super::super::flow::Executed;
 use super::super::index::{QueueCounters, queue_insert_in};
 use super::super::store::NonTerminalMove;
-use super::super::{Entry, Key, ShardState, flow_key};
+use super::super::{Entry, Key, ShardState, flow_key, size};
 use super::{parent_next, rejected, terminal};
 
 impl ShardState {
@@ -100,6 +100,11 @@ impl ShardState {
                 .state()
                 .to_vec(),
         };
+        let flows = children.iter().map(|(key, record, priority, meta)| {
+            let flow: size::Stored<'_> = (record, *priority, Some(meta));
+            (key, flow)
+        });
+        self.fits_spawn(&key, (&spawn.group_id, &spawn.group), flows)?;
         // A parent that waits for nobody goes on at once, so it is due.
         let due = (spawn.group.resolved.is_some() && !terminal(&parent_state)).then_some(now);
         let group_id = spawn.group_id.clone();

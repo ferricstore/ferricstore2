@@ -184,12 +184,8 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
         },
         removal: 100,
     };
-    answer::deliver_answer(
-        &tx,
-        None,
-        Arc::clone(&live.cold.store),
-        Answer::Cold(vec![ack]),
-    );
+    let held = answer::HeldAnswer::new(Arc::clone(&live.cold.store), Answer::Cold(vec![ack]), 10);
+    answer::deliver_answer(&tx, None, held);
     assert!(!live.cold_store().held().contains(&11));
     Ok(())
 }
@@ -212,12 +208,12 @@ fn buffered_held_answer_releases_cold_holds_when_receiver_drops_unread()
     // Sending into a live channel whose receiver then drops unread releases holds.
     live.cold_store().hold(21, 1);
     let (tx, rx) = mpsc::channel();
-    answer::deliver_answer(
-        &tx,
-        None,
+    let held = answer::HeldAnswer::new(
         Arc::clone(&live.cold.store),
         Answer::Cold(vec![make_ack(21)]),
+        10,
     );
+    answer::deliver_answer(&tx, None, held);
     drop(tx);
     assert!(live.cold_store().held().contains(&21));
     drop(rx);
@@ -229,6 +225,7 @@ fn buffered_held_answer_releases_cold_holds_when_receiver_drops_unread()
     let held = answer::HeldAnswer::new(
         Arc::clone(&live.cold.store),
         Answer::Cold(vec![make_ack(22)]),
+        10,
     );
     assert!(tx.send(held).is_ok());
     let received = rx.try_recv()?;

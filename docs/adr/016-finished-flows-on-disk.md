@@ -6,6 +6,9 @@ no independent review is claimed. Phases land one at a time.
 Amended by ADR-054 (24 Dec 2026): replay moves finished Flows to
 disk while it reads the log, not after it, and cold files the snapshot does
 not name go before it starts.
+Amended by ADR-055 (28 Dec 2026): a finished Flow whose replaced values take
+more than a record stays in memory with their places, and what is on its way to
+disk counts as one sum.
 
 ## Context
 

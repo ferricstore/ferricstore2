@@ -1,7 +1,6 @@
 //! The end of a shard round for finished Flows (ADR-016): images go to the
 //! cold writer, and its answers turn Flows into stubs.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
@@ -9,8 +8,8 @@ use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 
 use super::super::super::image::{self, Kept};
-use super::super::{Entry, Key, ShardState};
-use super::answer::{Answer, HeldAnswer, add_release, deliver_answer};
+use super::super::{Entry, Key, ShardState, size};
+use super::answer::{Answer, HeldAnswer, add_release};
 use super::listed::Mark;
 use super::{HOUR_MS, Stub, values};
 
@@ -175,25 +174,54 @@ impl ShardState {
     pub(crate) fn cool_noted_by(&mut self, noted_by: Option<Instant>) {
         self.records.unwarm();
         while let Ok(held) = self.cold.acks.1.try_recv() {
-            self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
             self.answered(held);
         }
+        self.send_noted_by(noted_by);
+    }
+
+    /// Hands to the cold writer what waits to go to disk, as much as there is
+    /// room for on the way: each byte is held twice until it is there, so the
+    /// rest waits in its Flows.
+    fn send_noted_by(&mut self, noted_by: Option<Instant>) {
+        self.demote();
         self.spill();
         self.place(noted_by);
-        if self.cold.demote.is_empty() {
+    }
+
+    /// Sends the Flows that turned terminal; one too large for an image stays,
+    /// and what it holds goes to disk value by value (ADR-055).
+    fn demote(&mut self) {
+        let room = self.cold.room();
+        if self.cold.demote.is_empty() || room == 0 {
             return;
         }
         let mut demoted = std::mem::take(&mut self.cold.demote);
         let per_item = self.cold.last_bytes_per_item.clamp(256, 8_192);
-        let mut bytes = Vec::with_capacity(demoted.len().saturating_mul(per_item));
+        let mut bytes = Vec::with_capacity(demoted.len().saturating_mul(per_item).min(room));
         let mut items = Vec::with_capacity(demoted.len());
         let mut pending = Vec::with_capacity(demoted.len());
+        let mut waiting = Vec::new();
         for key in demoted.drain(..) {
-            if let Some((hour_len, version, removal)) = self.encode_cold_into(&mut bytes, &key) {
+            if bytes.len() >= room {
+                waiting.push(key);
+                continue;
+            }
+            let Some(entry) = self.records.hot_key(&key) else {
+                continue;
+            };
+            if size::oversized(entry, self.largest) {
+                self.cold.placing.note(&key);
+                self.cold.kept.push(key);
+                continue;
+            }
+            if let Some((hour_len, version, removal)) =
+                self.encode_cold_into(&mut bytes, &key, entry)
+            {
                 items.push(hour_len);
                 pending.push((key, version, removal));
             }
         }
+        demoted.append(&mut waiting);
         if demoted.capacity() <= 4096 {
             self.cold.demote = demoted;
         }
@@ -203,10 +231,7 @@ impl ShardState {
         if let Some(avg) = bytes.len().checked_div(items.len()) {
             self.cold.last_bytes_per_item = avg.saturating_add(avg >> 2).clamp(256, 8_192);
         }
-        let sender = self.cold.acks.0.clone();
-        let wake = self.cold.wake.clone();
-        let store = Arc::clone(&self.cold.store);
-        self.cold.in_flight = self.cold.in_flight.saturating_add(1);
+        let deliver = self.cold.sending(bytes.len());
         self.cold.queue.send_framed(PackedColdBatch {
             bytes,
             items,
@@ -225,7 +250,7 @@ impl ShardState {
                     // Not written: the Flows stay in memory.
                     Err(_) => Vec::new(),
                 };
-                deliver_answer(&sender, wake, store, Answer::Cold(acks));
+                deliver(Answer::Cold(acks));
             }),
         });
     }
@@ -245,24 +270,29 @@ impl ShardState {
             let Ok(held) = self.cold.acks.1.recv_timeout(left) else {
                 break;
             };
-            self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
             self.answered(held);
         }
     }
 
-    /// [`Self::settle_cold`], until the big values noted by `noted_by` that
-    /// found no room on the way followed the others.
-    pub(crate) fn settle_noted_by(&mut self, noted_by: Instant, limit: Duration) {
+    /// [`Self::settle_cold`], until what found no room on the way followed the
+    /// others: finished Flows, replaced versions, and the big values noted by
+    /// `noted_by`.
+    pub(crate) fn settle_noted_by(&mut self, noted_by: Option<Instant>, limit: Duration) {
         loop {
             self.settle_cold(limit);
-            if self.cold.in_flight > 0 || !self.cold.placing.waits_since(noted_by) {
+            let waits = !self.cold.demote.is_empty()
+                || !self.cold.kept.is_empty()
+                || noted_by.is_some_and(|by| self.cold.placing.waits_since(by));
+            if self.cold.in_flight > 0 || !waits {
                 return;
             }
-            self.place(Some(noted_by));
+            self.send_noted_by(noted_by);
         }
     }
 
     fn answered(&mut self, held: HeldAnswer) {
+        self.cold.in_flight = self.cold.in_flight.saturating_sub(1);
+        self.cold.sending = self.cold.sending.saturating_sub(held.bytes());
         let Some(answer) = held.take() else {
             return;
         };
@@ -273,8 +303,7 @@ impl ShardState {
         }
     }
 
-    fn encode_cold_into(&self, out: &mut Vec<u8>, key: &Key) -> Option<Encoded> {
-        let entry = self.records.hot_key(key)?;
+    fn encode_cold_into(&self, out: &mut Vec<u8>, key: &Key, entry: &Entry) -> Option<Encoded> {
         // Schedules stay in memory: the poll reads them every second.
         if entry.record.workflow_type() == SCHEDULE_TYPE.as_bytes() {
             return None;

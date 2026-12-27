@@ -79,6 +79,7 @@ impl Started {
             &Links {
                 index: 0,
                 sink,
+                round_bytes: config.round_bytes(),
                 role: role.clone(),
                 summary: Arc::new(ShardSummary::new(
                     0,
@@ -149,6 +150,7 @@ fn start_shards(
         let shard_links = Links {
             index: u16::try_from(index).map_err(|_| NodeError::InvalidShards)?,
             sink: shared.sink.clone(),
+            round_bytes: shared.round_bytes,
             role: shared.role.clone(),
             summary: Arc::clone(&summary),
             counted: Arc::clone(&counted),

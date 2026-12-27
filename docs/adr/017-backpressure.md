@@ -6,6 +6,8 @@ no independent review is claimed.
 Amended by ADR-054 (24 Dec 2026): a node short of memory or disk
 answers `busy` to new Flows whatever waits, and what may wait is sized by the
 machine's memory.
+Amended by ADR-055 (28 Dec 2026): a round ends at a number of bytes, and a shard
+of a group waits while too much is proposed and not committed.
 
 ## Context
 

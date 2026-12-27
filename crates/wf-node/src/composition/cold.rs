@@ -41,6 +41,7 @@ pub(super) fn shards(
                 ),
             );
             state.share_pressure(Arc::clone(&pressure));
+            state.keep_within(config.append_bytes());
             state
         })
         .collect();
@@ -76,7 +77,7 @@ pub(super) fn tidy(
     }
     let mut referenced = HashSet::new();
     for state in states.iter_mut() {
-        state.settle_cold(SETTLE);
+        state.settle_noted_by(None, SETTLE);
         referenced.extend(state.cold_files());
     }
     cold.remove_unreferenced(&referenced, named)

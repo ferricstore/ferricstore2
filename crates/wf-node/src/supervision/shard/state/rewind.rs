@@ -328,6 +328,8 @@ impl ShardState {
         let priority = target.priority;
         let mut event = HistoryEvent::of(&restored, priority, &meta, &key.0);
         event.kind = HistoryKind::Rewound;
+        let events = std::slice::from_ref(&event);
+        self.fits(&key, (&restored, priority, Some(&meta)), events)?;
         self.put(
             key.clone(),
             (restored, priority, Some(Box::new(meta))),

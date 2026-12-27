@@ -347,6 +347,8 @@ pub(crate) struct Links {
     pub(crate) index: u16,
     /// Where the shard's rounds go (ADR-018).
     pub(crate) sink: Sink,
+    /// The bytes of changes after which a round takes no more requests.
+    pub(crate) round_bytes: usize,
     /// Whether the shard decides client requests (ADR-018).
     pub(crate) role: Role,
     /// Cache-line-aligned routing/claim/admission counters published by this shard.

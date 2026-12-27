@@ -31,9 +31,9 @@ use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use crate::supervision::pressure::{Pressure, Resource};
 
-use super::cold::answer::{Answer, deliver_answer};
+use super::cold::answer::Answer;
 use super::records::Placed;
-use super::{Entry, Key, Map, ShardState, flow_key};
+use super::{Entry, Key, Map, ShardState, flow_key, size};
 
 #[cfg(test)]
 mod tests;
@@ -61,9 +61,8 @@ pub(super) struct Placing {
     /// Flows with a big value in memory, each once, by when it was noted.
     waiting: VecDeque<(Instant, Key)>,
     noted: HashSet<Key, foldhash::fast::RandomState>,
-    /// The slots on their way, by Flow, and their bytes.
+    /// The slots on their way, by Flow.
     sent: Map<Key, [bool; 3]>,
-    sending: usize,
 }
 
 impl Placing {
@@ -74,7 +73,6 @@ impl Placing {
             waiting: VecDeque::new(),
             noted: HashSet::default(),
             sent: Map::default(),
-            sending: 0,
         }
     }
 
@@ -113,10 +111,10 @@ impl Placing {
             .is_some_and(|(noted, _)| *noted <= noted_by)
     }
 
-    /// The next Flow noted by `noted_by`, while there is room on the way.
+    /// The next Flow noted by `noted_by`.
     fn next_due(&mut self, noted_by: Instant) -> Option<Key> {
         let (noted, _) = self.waiting.front()?;
-        if self.sending >= self.pressure.sending() || *noted > noted_by {
+        if *noted > noted_by {
             return None;
         }
         let (_, key) = self.waiting.pop_front()?;
@@ -254,18 +252,22 @@ impl ShardState {
         };
         let mut images = Vec::new();
         let mut moving = Vec::new();
-        while let Some(key) = self.cold.placing.next_due(noted_by) {
+        let room = self.cold.room();
+        let mut bytes_sent = 0_usize;
+        while bytes_sent < room
+            && let Some(key) = self.cold.placing.next_due(noted_by)
+        {
             let Some(entry) = self.records.hot_key(&key) else {
                 continue;
             };
-            if !stays(&entry.record) {
+            if !stays(&entry.record) && !size::oversized(entry, self.largest) {
                 continue;
             }
             let placing = &mut self.cold.placing;
             let mut sent = placing.sent.get(&key).copied().unwrap_or_default();
             for (slot, bytes) in unsent(&entry.record, sent) {
                 mark(&mut sent, slot, true);
-                placing.sending = placing.sending.saturating_add(bytes.len());
+                bytes_sent = bytes_sent.saturating_add(bytes.len());
                 let bytes = Arc::new(bytes.to_vec());
                 images.push((VALUES, Arc::clone(&bytes)));
                 moving.push((key.clone(), slot, bytes));
@@ -277,10 +279,7 @@ impl ShardState {
         if images.is_empty() {
             return;
         }
-        let sender = self.cold.acks.0.clone();
-        let wake = self.cold.wake.clone();
-        let store = Arc::clone(&self.cold.store);
-        self.cold.in_flight = self.cold.in_flight.saturating_add(1);
+        let deliver = self.cold.sending(bytes_sent);
         self.cold.queue.send(ColdBatch {
             images,
             done: Box::new(move |result| {
@@ -295,7 +294,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                deliver_answer(&sender, wake, store, Answer::Placed(moved));
+                deliver(Answer::Placed(moved));
             }),
         });
     }
@@ -332,7 +331,6 @@ impl ShardState {
     /// A value handed to the writer is no longer on its way.
     fn answered_placed(&mut self, moved: &Moving) {
         let placing = &mut self.cold.placing;
-        placing.sending = placing.sending.saturating_sub(moved.bytes.len());
         let Some(sent) = placing.sent.get_mut(&moved.key) else {
             return;
         };

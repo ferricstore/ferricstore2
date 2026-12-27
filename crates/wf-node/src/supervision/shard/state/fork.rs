@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use wf_application::commands::flow::create::CreateFlow;
 use wf_application::commands::flow::fork::{self, Cancel, Command, Create, Fork, Group, Run, Seed};
 use wf_application::commands::flow::mutate;
 use wf_application::commands::flow::policy::FlowPolicy;
@@ -35,6 +36,13 @@ fn released(error: ServiceError) -> ServiceError {
         ServiceError::Unavailable => error,
         _ => rejected("ERR flow fork target event values were released"),
     }
+}
+
+/// The bytes of the values a run copies.
+fn copied(run: &CreateFlow) -> usize {
+    let values = run.values.values().map(Vec::len);
+    let payload = run.payload.as_ref().map(Vec::len);
+    values.chain(payload).fold(0, usize::saturating_add)
 }
 
 impl ShardState {
@@ -189,12 +197,14 @@ impl ShardState {
         if missing.is_empty() {
             return Ok(None);
         }
+        // Each run copies the source's values: too many are not even made.
+        self.fit_together(copied(&create.run).saturating_mul(missing.len()))?;
         let items = missing
             .into_iter()
             .enumerate()
             .map(|(position, id)| (position, create.run(id), partition.clone()))
             .collect();
-        let (replies, logged) = self.create_unit(wall, items, true);
+        let (replies, logged) = self.create_unit(wall, items);
         if let Some((_, Err(error))) = replies.into_iter().find(|(_, outcome)| outcome.is_err()) {
             let text = error.to_string();
             let taken = text.contains("idempotency conflict") || text.contains("exists");

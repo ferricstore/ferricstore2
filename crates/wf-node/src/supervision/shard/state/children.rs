@@ -200,6 +200,17 @@ impl ShardState {
         if self.warm(parent).is_err() {
             return;
         }
+        let at_once = if events.len() > 1 {
+            self.events_at_once(parent)
+        } else {
+            1
+        };
+        if events.len() > at_once {
+            for part in events.chunks(at_once) {
+                self.child_finished_batch(wall, parent, part, logged);
+            }
+            return;
+        }
         if self.try_child_finished_in_place(parent, events, logged) {
             return;
         }

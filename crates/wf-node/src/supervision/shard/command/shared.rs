@@ -8,6 +8,7 @@
 use wf_application::commands::queue::Partition;
 
 use super::super::image;
+use super::parts::split_groups;
 use super::{Logged, Malformed, RUN, Reader, bin};
 
 /// The round's changes as log records, each run of after-images holding
@@ -56,8 +57,10 @@ pub(crate) mod raw_clones {
 }
 
 /// Consumes `logged` into log records, moving already-encoded [`Logged::Raw`]
-/// buffers directly without re-encoding or cloning.
+/// buffers directly without re-encoding or cloning; a group larger than
+/// `max_bytes` goes as several (ADR-055).
 pub(crate) fn take_records(logged: Vec<Logged>, max_bytes: usize) -> Option<Vec<Vec<u8>>> {
+    let logged = split_groups(logged, max_bytes)?;
     if !logged
         .iter()
         .any(|change| matches!(change, Logged::Put { .. }))

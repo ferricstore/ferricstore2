@@ -112,6 +112,7 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 | `ERR terminal flow state requires FLOW.COMPLETE, FLOW.FAIL, or FLOW.CANCEL` | You named `completed`, `failed` or `cancelled` as the state to go to. | Use the command that ends it. |
 | `ERR flow fencing_token is required` | The command needs `FENCING`. | From the claim. For a Flow nobody holds: the `fencing_token` that `FLOW.GET` answers. |
 | `ERR flow max_active_ms exceeded` | It lived longer than its `MAX_ACTIVE_MS` allows. | It ends as `failed`. Allow more in the type's policy. |
+| `ERR flow is too large: it would take <n> bytes and may take at most <n>` | A Flow and all it holds take 31 MiB at most: its payload, result and error, named values, signals, effects and children, but not its history or the values it replaced. | Put what is large in a [shared value](commands/values-and-signals.md#flowvalueput) and give the Flow its reference, or start another Flow. This one goes on as it was. |
 | `ERR flow parent is terminal` | The parent ended, and takes no more children. | |
 | `CROSSSLOT Flow shared value refs must hash to the Flow shard` | The shared value was put for another partition than the Flow's. | Put it again with the `PARTITION` of the Flow ([shared values](commands/values-and-signals.md#flowvalueput)). |
 | `CROSSSLOT Flow dependency keys must hash to the same shard` | The command joins Flows of different partitions, such as a parent and its children. | Give them the same `PARTITION`. |
@@ -134,6 +135,7 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 | `ERR native unknown flow option <name>` | Typed form: the same. | |
 | `ERR wrong number of arguments for '<name>' command` | Something required is missing. | |
 | `ERR command <name> is not supported by this server` | ferricstore2 serves Flows, not key-value commands. | Use a [FerricStore](concepts.md#two-servers) server for those. |
+| `ERR flow command is too large: its Flows would take more than the <n> bytes they may take together` | `FLOW.SPAWN_CHILDREN` and `FLOW.FORK` make all their Flows or none, in one write of 31 MiB at most. Nothing was made. | Fewer at a time. A value they all have counts once for each: put it as a [shared value](commands/values-and-signals.md#flowvalueput) and give its reference. |
 | `ERR reply exceeds the response limit` | The answer is larger than 64 MiB. The command ran. | Ask for fewer at a time, or read values [by reference](commands/values-and-signals.md#flowvaluemget). |
 | `ERR too many blocked FLOW.CLAIM_DUE requests are waiting` | Too many workers wait on this node with `BLOCK`. | One claim for many jobs (`LIMIT`) in place of many claims. |
 

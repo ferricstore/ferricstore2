@@ -7,7 +7,8 @@
 //! records `children_cancelled`, and
 //! each child is cancelled without a lease or due time; a cancelled child
 //! closes its own children in turn. The parent and its children change in one
-//! logged group, at the parent's time of change.
+//! logged group, at the parent's time of change; one larger than the log takes
+//! at once is logged in parts (ADR-055).
 
 use wf_application::commands::flow::children::{ChildGroup, Wait};
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
@@ -44,8 +45,9 @@ impl ShardState {
     }
 
     /// Cancels the running children of the groups of `parent` that ask for
-    /// it and that `gives_up` picks by id and group; the parent's after-image
-    /// comes first in the changes.
+    /// it and that `gives_up` picks by id and group. The parent's after-image,
+    /// which says they are cancelled, comes last in the changes: a log that
+    /// ends between two parts of them (ADR-055) says so of none that runs.
     pub(super) fn cancel_groups(
         &mut self,
         wall: u64,
@@ -90,11 +92,13 @@ impl ShardState {
             (record, priority, Some(Box::new(meta))),
             Some(&history),
         );
-        let mut group = vec![self.after_image(parent).ok()?];
+        let closed = self.after_image(parent).ok()?;
+        let mut group = Vec::with_capacity(running.len().saturating_add(1));
         for (id, partition) in running {
             let child = flow_key(Partition::parse(&partition), id);
             group.extend(self.cancel_child(wall, &child, now));
         }
+        group.push(closed);
         Some(group)
     }
 

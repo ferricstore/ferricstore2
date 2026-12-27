@@ -67,7 +67,7 @@ impl Shards<'_> {
         }
         if due.wait {
             for state in self.states.iter_mut() {
-                state.settle_noted_by(due.noted_by, SETTLE);
+                state.settle_noted_by(Some(due.noted_by), SETTLE);
             }
         }
     }

@@ -225,6 +225,7 @@ impl ShardState {
                 priority,
             })
         } else {
+            self.fits(&key, (&record, priority, meta.as_deref()), &[])?;
             self.put(key.clone(), (record, priority, meta), None);
             self.after_image(&key)?
         };

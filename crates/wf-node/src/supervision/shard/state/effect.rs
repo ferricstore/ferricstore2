@@ -62,6 +62,9 @@ impl ShardState {
             .cloned()
             .unwrap_or_else(|| self.defaults());
         meta.governance = (!governance.is_empty()).then(|| Box::new(governance));
+        if let Err(error) = self.fits(&key, (&entry.record, entry.priority, Some(&meta)), &[]) {
+            return (Err(error), None);
+        }
         let flow = (entry.record.clone(), entry.priority, Some(Box::new(meta)));
         self.put(key.clone(), flow, None);
         match self.after_image_events(&key, 0) {

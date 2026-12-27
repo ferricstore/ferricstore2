@@ -2,6 +2,7 @@
 //! `insert`, `capture_old`, or intermediate `Logged` clones.
 
 use wf_application::commands::flow::history;
+use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::value::{DomainError, InputField};
 use wf_domain::workflow::{self, DirectComplete, FlowValue, Outcome};
@@ -257,6 +258,7 @@ impl ShardState {
         args: CompleteArgs<'_>,
         log: Option<&mut RoundLog>,
     ) -> Result<Outcome, ServiceError> {
+        let result = args.result.as_ref().map_or(0, Vec::len);
         let terminal = wf_domain::workflow::Terminal {
             guard: wf_domain::lease::LeaseGuard {
                 token: wf_domain::lease::LeaseToken::from_slice(args.token)
@@ -272,6 +274,17 @@ impl ShardState {
             operation: wf_domain::workflow::Operation::Complete(terminal),
         };
         let key = flow_key(args.partition.clone(), args.id.to_vec());
+        if log.is_some() && result > 0 {
+            self.warm(&key)?;
+            // A parent is logged whole when it closes its children.
+            let parent = |meta: &FlowMeta| !meta.child_groups.is_empty();
+            if let Some(entry) = self
+                .hot(&key)
+                .filter(|entry| entry.meta.as_deref().is_some_and(parent))
+            {
+                self.fits_with(&key, entry, result)?;
+            }
+        }
         let outcome = self.decide(key.clone(), &command, None)?;
         if outcome == Outcome::Changed
             && let Some(log) = log

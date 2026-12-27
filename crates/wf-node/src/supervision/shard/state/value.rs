@@ -33,7 +33,7 @@ use super::super::command::Logged;
 use super::catalog::catalog_remove_in;
 use super::children::terminal;
 use super::flow::Executed;
-use super::{Key, ShardState, flow_key};
+use super::{Key, ShardState, flow_key, size};
 
 /// A shared value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +159,7 @@ impl ShardState {
             if before.is_some() && !put.override_value {
                 return Err(conflict(name));
             }
+            self.fits_with(key, entry, size::named(key, name, put.value.len()))?;
             entry
                 .record
                 .version()
@@ -255,6 +256,8 @@ impl ShardState {
             .map_err(|_| ServiceError::Unavailable)?;
         let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
         event.kind = HistoryKind::ValuePut;
+        let events = std::slice::from_ref(&event);
+        self.fits(&key, (&record, priority, Some(&meta)), events)?;
         self.put(
             key.clone(),
             (record, priority, Some(Box::new(meta))),

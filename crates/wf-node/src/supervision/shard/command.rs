@@ -21,6 +21,7 @@ mod delta_raw;
 mod delta_tests;
 pub(crate) mod limit_delta;
 mod out;
+mod parts;
 pub(crate) mod peek;
 mod raw;
 mod round;
@@ -31,6 +32,7 @@ mod tests;
 
 pub(crate) use delta::DeltaLogged;
 pub(crate) use delta_raw::encode_claim_credited_raw;
+pub(crate) use parts::{framed_parts, part_ends};
 pub(crate) use raw::{encode_claim_raw, raw_create_arrival};
 pub(crate) use round::RoundLog;
 pub(crate) use shared::take_records;

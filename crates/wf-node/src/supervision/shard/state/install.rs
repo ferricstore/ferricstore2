@@ -47,7 +47,7 @@ impl ShardState {
         if let Some(due) = pace.arrived(bytes) {
             self.cool_noted_by(Some(due.noted_by));
             if due.wait {
-                self.settle_noted_by(due.noted_by, COOL_WAIT);
+                self.settle_noted_by(Some(due.noted_by), COOL_WAIT);
             }
         }
     }
@@ -137,6 +137,7 @@ impl ShardState {
         empty.cold.wake.clone_from(&self.cold.wake);
         empty.on_hold = self.on_hold;
         empty.share_pressure(self.pressure());
+        empty.largest = self.largest;
         *self = empty;
     }
 

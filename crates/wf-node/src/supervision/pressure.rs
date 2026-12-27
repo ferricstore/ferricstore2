@@ -90,8 +90,9 @@ impl Pressure {
         }
     }
 
-    /// The bytes of big values a shard may have on their way to disk before
-    /// the next one waits (ADR-029): each is held twice until it is there.
+    /// The bytes of finished Flows and values a shard may have on their way to
+    /// disk before the next one waits (ADR-055): each is held twice until it is
+    /// there.
     pub(crate) const fn sending(&self) -> usize {
         self.sending
     }

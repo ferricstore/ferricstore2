@@ -57,23 +57,23 @@ impl ShardState {
         let mut replies = Vec::with_capacity(items.len());
         let mut unit_log = RoundLog::default();
         for group in units(items, unit, |(_, _, partition)| partition) {
-            let decided = self.create_unit_into(wall, group, true, &mut unit_log);
+            let decided = self.create_unit_into(wall, group, (true, false), &mut unit_log);
             log.append_from(&mut unit_log);
             replies.extend(decided);
         }
         replies
     }
 
-    /// Creates one unit returning `Vec<Logged>` (used by `FLOW.FORK`); `atomic`
-    /// takes back what it created when an item fails.
+    /// Creates one unit returning `Vec<Logged>`, to log as one change (used by
+    /// `FLOW.FORK`): all of it, or none when an item fails or they are too
+    /// large together (ADR-055).
     pub(super) fn create_unit(
         &mut self,
         wall: u64,
         items: CreateItems,
-        atomic: bool,
     ) -> (BatchReplies, Vec<Logged>) {
         let mut unit_log = RoundLog::default();
-        let replies = self.create_unit_into(wall, items, atomic, &mut unit_log);
+        let replies = self.create_unit_into(wall, items, (true, true), &mut unit_log);
         let mut logged =
             Vec::with_capacity(unit_log.raw_count.saturating_add(unit_log.other.len()));
         for raw in unit_log.raw_slices() {
@@ -84,12 +84,13 @@ impl ShardState {
     }
 
     /// Creates one unit directly into `unit_log`; `atomic` takes back every
-    /// created Flow and clears `unit_log` when an item fails.
+    /// created Flow and clears `unit_log` when an item fails, or when the
+    /// Flows go `together` in one change that is too large.
     fn create_unit_into(
         &mut self,
         wall: u64,
         items: CreateItems,
-        atomic: bool,
+        (atomic, together): (bool, bool),
         unit_log: &mut RoundLog,
     ) -> BatchReplies {
         let allow_direct = !has_shared_large_payload(&items);
@@ -97,10 +98,13 @@ impl ShardState {
         let mut replies = Vec::with_capacity(items.len());
         let mut created: Vec<Key> = Vec::new();
         for (position, create, partition) in items {
-            let (outcome, inserted) =
+            let (mut outcome, inserted) =
                 self.create_item_into(wall, create, partition, allow_direct, unit_log);
             if atomic && let Some(key) = inserted {
                 created.push(key);
+            }
+            if together && outcome.is_ok() {
+                outcome = self.fit_together(unit_log.bytes()).and(outcome);
             }
             let Err(error) = outcome else {
                 replies.push((position, outcome));

@@ -22,7 +22,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use super::super::command::RoundLog;
 use super::flow::Executed;
 use super::store::DirectAttempt;
-use super::{Key, ShardState, flow_key};
+use super::{Key, ShardState, flow_key, size};
 
 mod direct;
 mod meta;
@@ -238,6 +238,10 @@ impl ShardState {
                 }
                 let mut event = HistoryEvent::of(&decided.record, priority, &meta, &key.0);
                 let record = decided.describe(mutation, &mut event);
+                if size::grows(mutation) {
+                    let events = std::slice::from_ref(&event);
+                    self.fits(&key, (&record, priority, Some(&meta)), events)?;
+                }
                 self.put(
                     key.clone(),
                     (record, priority, Some(Box::new(meta))),

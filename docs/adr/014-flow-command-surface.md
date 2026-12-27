@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-20). Solo decision on the user's request ("go 1 by
 one for all features to exist"); no independent review is claimed.
+Amended by ADR-055 (28 Dec 2026): what would make a Flow larger than a record
+of the log takes is refused.
 
 ## Context
 

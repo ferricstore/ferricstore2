@@ -28,9 +28,24 @@ pub(crate) struct RoundLog {
     pub(crate) raw_prefix: usize,
     group_prefix: Option<[u8; 9]>,
     pub(crate) other: Vec<Logged>,
+    /// The bytes the records in `other` take, framed.
+    other_bytes: usize,
 }
 
 impl RoundLog {
+    /// The bytes the round's records take in the log, framed: what is not
+    /// encoded yet as it would be alone.
+    pub(crate) const fn bytes(&self) -> usize {
+        self.raw_bytes.len().saturating_add(self.other_bytes)
+    }
+
+    /// Adds `change` to the records that are not flat.
+    fn push_other(&mut self, change: Logged) {
+        let length = change.encoded_len().unwrap_or(0);
+        self.other_bytes = self.other_bytes.saturating_add(length).saturating_add(4);
+        self.other.push(change);
+    }
+
     /// Configures the optional 9-byte `[NORMAL, epoch_be]` prefix to place at
     /// offset 0 of `raw_bytes` when this round logs any raw records.
     pub(crate) const fn set_group_prefix(&mut self, prefix: Option<[u8; 9]>) {
@@ -58,6 +73,7 @@ impl RoundLog {
         }
         (self.raw_count, self.raw_has_create, self.raw_prefix) = (0, false, 0);
         self.group_prefix = None;
+        self.other_bytes = 0;
         self.other.clear();
         if self.other.capacity() > 4_096 {
             self.other.shrink_to(256);
@@ -87,6 +103,8 @@ impl RoundLog {
             let Some((record, rest)) = tail.split_at_checked(len) else {
                 break;
             };
+            let framed = record.len().saturating_add(4);
+            self.other_bytes = self.other_bytes.saturating_add(framed);
             self.other.push(Logged::Raw(record.to_vec()));
             cursor = rest;
         }
@@ -100,7 +118,7 @@ impl RoundLog {
             return;
         }
         self.flush_raw_to_other();
-        self.other.push(change);
+        self.push_other(change);
     }
 
     /// Writes `change` to the flat slab when it has a flat form; `false` leaves it alone.
@@ -204,7 +222,7 @@ impl RoundLog {
         }
         let mut bytes = Vec::new();
         if write(&mut bytes, false).is_some() {
-            self.other.push(Logged::Raw(bytes));
+            self.push_other(Logged::Raw(bytes));
         }
     }
 

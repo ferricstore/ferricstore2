@@ -137,6 +137,10 @@ impl ShardState {
         let Some(write) = write else {
             return (Err(ServiceError::Unavailable), None);
         };
+        let stored = (&write.record, create.priority, Some(&meta));
+        if let Err(error) = self.fits(&key, stored, &[]) {
+            return (Err(error), None);
+        }
         self.put(
             key.clone(),
             (write.record, create.priority, Some(Box::new(meta))),

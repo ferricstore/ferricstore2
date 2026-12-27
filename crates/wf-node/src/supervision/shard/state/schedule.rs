@@ -170,6 +170,7 @@ impl ShardState {
         let record = restore_record(data, limits)
             .map_err(|_| rejected("ERR flow schedule definition too large"))?;
         let priority = self.hot(key).map_or(0, |entry| entry.priority);
+        self.fits(key, (&record, priority, Some(&meta)), &[])?;
         self.put(key.clone(), (record, priority, Some(Box::new(meta))), None);
         self.after_image(key)
     }

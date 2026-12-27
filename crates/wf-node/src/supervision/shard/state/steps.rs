@@ -150,6 +150,7 @@ impl ShardState {
         let removal_at = at.max(wall).saturating_add(meta.retention_ttl_ms);
         meta.terminal_until = Some(removal_at);
         events.push(HistoryEvent::of(&record, 0, &meta, &key.0));
+        self.fits(&key, (&record, 0, Some(&meta)), &events)?;
         let plain_terminal = !self.policies.contains_key(&spec.flow_type)
             && spec.payload.as_ref().is_none_or(|p| p.len() <= 64 * 1024)
             && spec.result.as_ref().is_none_or(|r| r.len() <= 64 * 1024);

@@ -352,6 +352,8 @@ impl ShardState {
         let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
         event.kind = HistoryKind::Signaled;
         event.extras[3] = Some(signal.signal.clone());
+        let events = std::slice::from_ref(&event);
+        self.fits(&key, (&record, priority, Some(&meta)), events)?;
         self.put(
             key.clone(),
             (record, priority, Some(Box::new(meta))),

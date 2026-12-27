@@ -1,6 +1,8 @@
 //! The shard thread's event loop, summary publication, and waiter wakeup.
 
 mod summary;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -77,16 +79,26 @@ fn release_round(
     (sequence, proposed_seq, failed): (&mut u64, &mut u64, &mut bool),
     finishes: Vec<Finish>,
 ) {
+    let bytes = log.bytes();
     let pending = if *failed {
         None
     } else {
-        links.sink.take_round(log, *sequence)
+        let taken = links.sink.take_round(log, *sequence);
+        if taken.is_none() {
+            let shard = links.index;
+            tracing::error!(
+                "shard {shard} answers no more: its log did not take {bytes} bytes of changes"
+            );
+        }
+        taken
     };
     match &pending {
         Some(Pending::Appended {
             sequence: covered, ..
         }) => *sequence = *covered,
-        Some(Pending::Prepared(Some(_))) => *proposed_seq = proposed_seq.saturating_add(1),
+        Some(Pending::Prepared(Some(_)) | Pending::Parts(_)) => {
+            *proposed_seq = proposed_seq.saturating_add(1);
+        }
         Some(Pending::Proposed(body)) if !body.is_empty() => {
             *proposed_seq = proposed_seq.saturating_add(1);
         }
@@ -179,6 +191,58 @@ fn tidy(state: &mut ShardState) {
     state.release_stale_cold_files();
 }
 
+/// Takes the next requests, without waiting for one while `busy`.
+fn receive(inbox: &ShardInbox, round: &mut Vec<Request>, busy: bool) -> Option<RecvOutcome> {
+    if busy {
+        inbox.try_recv_round(round, MAX_REQUESTS_PER_ROUND)
+    } else {
+        Some(inbox.recv_round(round, MAX_REQUESTS_PER_ROUND))
+    }
+}
+
+/// Counts the requests in `round` out of the shard's backlog.
+fn took(links: &Links, round: &[Request]) {
+    let taken = round.iter().fold(0_usize, |total, request| {
+        total.saturating_add(request.weight())
+    });
+    if taken > 0 {
+        links.summary.backlog.fetch_sub(taken, Ordering::Relaxed);
+    }
+}
+
+/// Applies `requests` until their changes fill the round (ADR-055); at least
+/// one, so that a shard whose sweeps fill its rounds still answers. Returns
+/// what to finish and whether all it took only read.
+fn apply_round(
+    state: &mut ShardState,
+    links: &Links,
+    (now, serving): (u64, bool),
+    requests: &mut std::vec::Drain<'_, Request>,
+    log: &mut RoundLog,
+) -> (Vec<Finish>, bool) {
+    let mut finishes: Vec<Finish> = Vec::with_capacity(requests.len());
+    let mut reads = true;
+    for request in requests {
+        reads &= request.reads_only();
+        if !serving && !request.internal() && !request.reads_only() {
+            request.fail(ServiceError::Reroute);
+            continue;
+        }
+        if state.broken_off() && !matches!(request, Request::Install { .. }) {
+            request.fail(ServiceError::Unavailable);
+            continue;
+        }
+        let at = (links.index, now);
+        if let Some(finish) = handle(state, at, request, (&mut *log, &links.renew)) {
+            finishes.push(finish);
+        }
+        if log.bytes() >= links.round_bytes {
+            break;
+        }
+    }
+    (finishes, reads)
+}
+
 /// The shard thread's loop; returns when the router drops its sender.
 pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links) {
     inbox.bind_current_thread();
@@ -191,23 +255,23 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
     let mut failed = false;
     let mut published = Published::from_state(&state);
     let mut round: Vec<Request> = Vec::with_capacity(MAX_REQUESTS_PER_ROUND);
+    // Requests taken that the last round had no more room for (ADR-055).
+    let mut rest: Vec<Request> = Vec::new();
     let mut log = RoundLog::default();
     loop {
         reset_buf(&mut round);
-        let outcome = if state.needs_attr_rebuild() {
-            inbox.try_recv_round(&mut round, MAX_REQUESTS_PER_ROUND)
+        links.sink.wait_for_room();
+        let outcome = if rest.is_empty() {
+            let outcome = receive(inbox, &mut round, state.needs_attr_rebuild());
+            if outcome == Some(RecvOutcome::Disconnected) {
+                break;
+            }
+            took(links, &round);
+            outcome
         } else {
-            Some(inbox.recv_round(&mut round, MAX_REQUESTS_PER_ROUND))
+            std::mem::swap(&mut round, &mut rest);
+            Some(RecvOutcome::Requests)
         };
-        if outcome == Some(RecvOutcome::Disconnected) {
-            break;
-        }
-        let taken = round.iter().fold(0_usize, |total, request| {
-            total.saturating_add(request.weight())
-        });
-        if taken > 0 {
-            links.summary.backlog.fetch_sub(taken, Ordering::Relaxed);
-        }
         now = committed_now(now);
         let serving = links.role.serves();
         log.reset();
@@ -235,28 +299,11 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
                 log.reserve_raw(raw_estimate.min(MAX_PREALLOC_RAW_BYTES));
             }
         }
-        let mut finishes: Vec<Finish> = Vec::with_capacity(round.len());
-        for request in round.drain(..) {
-            if !request.reads_only() {
-                all_reads_only = false;
-            }
-            if !serving && !request.internal() && !request.reads_only() {
-                request.fail(ServiceError::Reroute);
-                continue;
-            }
-            if state.broken_off() && !matches!(request, Request::Install { .. }) {
-                request.fail(ServiceError::Unavailable);
-                continue;
-            }
-            if let Some(finish) = handle(
-                &mut state,
-                (links.index, now),
-                request,
-                (&mut log, &links.renew),
-            ) {
-                finishes.push(finish);
-            }
-        }
+        let mut requests = round.drain(..);
+        let (mut finishes, reads) =
+            apply_round(&mut state, links, (now, serving), &mut requests, &mut log);
+        all_reads_only &= reads;
+        rest.extend(requests);
         if !all_reads_only {
             log.extend(state.settle_children(now));
         }

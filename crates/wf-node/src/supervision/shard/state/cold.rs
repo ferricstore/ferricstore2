@@ -130,8 +130,9 @@ pub(super) struct Cold {
     pub(super) cache: RefCell<cache::ColdCache>,
     pub(super) queue: Arc<ColdQueue>,
     pub(super) acks: (Sender<HeldAnswer>, Receiver<HeldAnswer>),
-    /// Batches sent and not answered yet.
+    /// Batches sent and not answered yet, and their bytes.
     pub(super) in_flight: usize,
+    pub(super) sending: usize,
     /// Kept versions a running Flow keeps in memory before they go to disk.
     pub(super) budget: u64,
     /// The holds of kept versions on disk.
@@ -184,6 +185,7 @@ impl Cold {
             queue,
             acks: channel(),
             in_flight: 0,
+            sending: 0,
             budget,
             kept: Vec::new(),
             moving: Map::default(),

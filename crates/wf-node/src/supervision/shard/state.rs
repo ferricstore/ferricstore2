@@ -48,6 +48,7 @@ mod retention;
 mod rewind;
 pub(crate) mod schedule;
 mod signal;
+mod size;
 mod steps;
 mod store;
 pub(crate) mod tally;
@@ -194,6 +195,8 @@ pub(crate) struct ShardState {
     cursor_key: [u8; 32],
     /// Finished Flows' cold files (ADR-016).
     cold: cold::Cold,
+    /// The most bytes a command's change may take in the log (ADR-055).
+    largest: usize,
     /// Reusable per-claim candidate buffer, shrunk on index pruning.
     claim_scratch: Vec<claim::Candidate>,
     /// Reusable lease-token formatting buffer for packed claims.
@@ -258,6 +261,7 @@ impl ShardState {
             attr_index: attr_index::AttrIndex::default(),
             cursor_key: query::cursor_key(),
             cold: cold::Cold::new(cold),
+            largest: usize::MAX,
             claim_scratch: Vec::new(),
             token_scratch: Vec::new(),
             upkeep: upkeep::Upkeep::default(),

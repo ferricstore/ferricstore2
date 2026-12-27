@@ -12,7 +12,7 @@ use wf_types::version::TimestampMillis;
 use super::super::command::{Logged, RoundLog, shared::raw_clones};
 use super::super::image::{self, Kept};
 use super::codec::{proposal_with_prefix, proposal_with_prefix_owned};
-use super::{Pending, Sink, proposal};
+use super::{Backlog, Pending, Sink, proposal};
 
 fn partition() -> Partition {
     Partition::parse(b"tenant")
@@ -24,6 +24,8 @@ fn group_sink() -> Sink {
         poisoned: Arc::new(AtomicBool::new(false)),
         completions: Arc::from(Vec::new()),
         committed_seqs: Arc::from(Vec::new()),
+        max_entry_bytes: usize::MAX,
+        backlog: Backlog::new(usize::MAX),
     }
 }
 

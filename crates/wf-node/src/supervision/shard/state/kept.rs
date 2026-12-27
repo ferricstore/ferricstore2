@@ -9,7 +9,7 @@
 //! snapshot names where they are in a section of its own; a cold image and
 //! a portable image carry their bytes, and a logged after-image carries
 //! only versions still in memory. A finished Flow's versions go to disk
-//! with its own image instead.
+//! with its own image instead, unless that would be too large (ADR-055).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,9 +20,9 @@ use wf_domain::workflow::WorkflowStatus;
 use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use super::super::image::StoredEntry;
-use super::cold::answer::{Answer, deliver_answer};
+use super::cold::answer::Answer;
 use super::records::PlacedMut;
-use super::{Key, ShardState};
+use super::{Key, ShardState, size};
 
 /// Kept versions smaller than this stay in memory: one on disk costs about
 /// as much.
@@ -72,6 +72,20 @@ fn running(status: WorkflowStatus) -> bool {
     )
 }
 
+/// How many of `resident` go to disk now: those that begin within `room`,
+/// where `sent` bytes are on their way already.
+fn fitting(resident: &[(&RetainedKey, &[u8])], room: usize, sent: &mut usize) -> usize {
+    let mut count = 0_usize;
+    for (_, bytes) in resident {
+        if *sent >= room {
+            break;
+        }
+        *sent = sent.saturating_add(bytes.len());
+        count = count.saturating_add(1);
+    }
+    count
+}
+
 impl ShardState {
     /// Notes a Flow that kept new versions this round.
     pub(super) fn kept_new(&mut self, key: &Key) {
@@ -89,6 +103,8 @@ impl ShardState {
         noted.retain(|key| seen.insert(key.clone()));
         let mut images = Vec::new();
         let mut moving = Vec::new();
+        let room = self.cold.room();
+        let mut bytes_sent = 0_usize;
         let in_flight = &self.cold.moving;
         for key in noted {
             let Some(entry) = self.records.hot_key(&key) else {
@@ -97,12 +113,12 @@ impl ShardState {
             let Some(meta) = entry.meta.as_deref() else {
                 continue;
             };
-            if !running(entry.record.status()) {
+            if !running(entry.record.status()) && !size::oversized(entry, self.largest) {
                 continue;
             }
             // Versions already on their way stay out until answered.
             let sent = in_flight.get(&key);
-            let resident: Vec<(&RetainedKey, &[u8])> = meta
+            let mut resident: Vec<(&RetainedKey, &[u8])> = meta
                 .retained
                 .iter()
                 .filter_map(|(kept, version)| match version {
@@ -122,6 +138,12 @@ impl ShardState {
             if u64::try_from(total).unwrap_or(u64::MAX) <= self.cold.budget {
                 continue;
             }
+            let fitting = fitting(&resident, room, &mut bytes_sent);
+            if fitting < resident.len() {
+                // The rest follows once there is room on the way.
+                self.cold.kept.push(key.clone());
+                resident.truncate(fitting);
+            }
             for (kept, bytes) in resident {
                 let bytes = Arc::new(bytes.to_vec());
                 images.push((VALUES, Arc::clone(&bytes)));
@@ -138,10 +160,7 @@ impl ShardState {
                 .or_default()
                 .insert(kept.clone());
         }
-        let sender = self.cold.acks.0.clone();
-        let wake = self.cold.wake.clone();
-        let store = Arc::clone(&self.cold.store);
-        self.cold.in_flight = self.cold.in_flight.saturating_add(1);
+        let deliver = self.cold.sending(bytes_sent);
         self.cold.queue.send(ColdBatch {
             images,
             done: Box::new(move |result| {
@@ -156,7 +175,7 @@ impl ShardState {
                         location: locations.as_mut().and_then(Iterator::next),
                     })
                     .collect();
-                deliver_answer(&sender, wake, store, Answer::Kept(moved));
+                deliver(Answer::Kept(moved));
             }),
         });
     }

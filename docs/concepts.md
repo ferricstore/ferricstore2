@@ -166,7 +166,7 @@ Four places to put data, and what each is for:
 | Put it in | When | Example |
 |---|---|---|
 | the **payload** | it is the input of the work | the order's lines |
-| a **[named value](commands/values-and-signals.md)** | a step makes it and a later one needs it; each has a name of its own and is sent only when asked for | the receipt, a 40 MB scan |
+| a **[named value](commands/values-and-signals.md)** | a step makes it and a later one needs it; each has a name of its own and is sent only when asked for | the receipt, a 4 MB scan |
 | an **attribute** | you want to find or count Flows by it | `region=eu`, `plan=free` |
 | the **state meta** | it says something about the state the Flow is in now | who has to approve |
 
@@ -175,6 +175,13 @@ Payloads and values are bytes to the node: JSON, MessagePack, a picture. Up to
 how large they are, and you fetch them
 [by reference](commands/values-and-signals.md#flowvaluemget). The SDKs do that
 by themselves.
+
+A request carries 16 MiB at most, and a Flow takes 31 MiB with all it holds: its
+payload, result and error, its named values, signals, effects and children. What
+would make it larger [is refused](errors.md#messages-and-what-to-do), and the Flow
+goes on as it was. What many Flows need goes in a
+[shared value](commands/values-and-signals.md#flowvalueput), which each only
+names. What is larger goes in a store for files, and the Flow has its address.
 
 Queries can filter by any attribute at once. To list the values it takes and how
 many Flows have each, name it in the type's policy as

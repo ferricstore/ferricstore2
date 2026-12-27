@@ -21,6 +21,10 @@ const KEPT_MEMORY_BYTES: u64 = 16 * 1024;
 /// a Flow done by then never writes it twice (ADR-029).
 const VALUE_DISK_AFTER: Duration = Duration::from_secs(2);
 
+/// The fewest and the most bytes of changes that end a shard's round.
+const LEAST_ROUND_BYTES: usize = 256 * 1024;
+const MOST_ROUND_BYTES: usize = 8 * 1024 * 1024;
+
 /// Node settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueNodeConfig {
@@ -80,6 +84,26 @@ impl QueueNodeConfig {
     /// How often due schedules fire by themselves, if they do.
     pub(super) fn polls(&self) -> Option<Duration> {
         self.schedule_poll.filter(|_| !self.held)
+    }
+
+    /// The most bytes one append to the log takes: half a block, and no more
+    /// than one record takes, since a run of after-images sharing a payload is
+    /// one record (perf note P1). A round past it is logged in parts, and what
+    /// one Flow takes stays below it (ADR-055).
+    pub(super) fn append_bytes(&self) -> usize {
+        (self.log.max_block_bytes >> 1).min(self.log.max_record_bytes)
+    }
+
+    /// The bytes of changes after which a shard's round takes no more
+    /// requests: half its share of what may wait for the disk, so that every
+    /// shard has a round on its way and one it fills (ADR-055).
+    pub(super) fn round_bytes(&self) -> usize {
+        let shares = usize::from(self.shards.max(1)).saturating_mul(2);
+        self.log
+            .max_queued_bytes
+            .checked_div(shares)
+            .unwrap_or(0)
+            .clamp(LEAST_ROUND_BYTES, MOST_ROUND_BYTES)
     }
 
     /// Whether a node on its own with these settings opens `directory`.

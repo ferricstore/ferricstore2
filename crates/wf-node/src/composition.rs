@@ -246,14 +246,7 @@ impl QueueNode {
             log: Arc::clone(&log),
             completions,
             completed_seqs,
-            // Half a block, and no more than one record takes: a run of
-            // after-images sharing a payload is one record (perf note P1).
-            max_append_bytes: config
-                .log
-                .max_block_bytes
-                .checked_div(2)
-                .unwrap_or(0)
-                .min(config.log.max_record_bytes),
+            max_append_bytes: config.append_bytes(),
         };
         let started = Started::new(
             states,

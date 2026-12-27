@@ -325,7 +325,7 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
         }
         shard.cold.demote.clear();
         shard.cold.in_flight = shard.cold.in_flight.saturating_add(1);
-        let held = answer::HeldAnswer::new(Arc::clone(&shard.cold.store), Answer::Cold(acks));
+        let held = answer::HeldAnswer::new(Arc::clone(&shard.cold.store), Answer::Cold(acks), 0);
         assert!(shard.cold.acks.0.send(held).is_ok());
         shard.cool();
     });
