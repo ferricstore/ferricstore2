@@ -6,7 +6,15 @@ Earlier agent/architecture-agent requirements below are superseded by this
 instruction. For authorized new artifacts, perform and record the concrete
 architecture/design review yourself; do not claim independent peer review.
 
-The user explicitly requested finishing all remaining implementation and required Elixir test coverage, with TDD and GPT-6.1-sol/max subagents that communicate and review each other. Keep dedicated architecture and performance review across milestones. Follow the active full-completion goal, docs/reviews/workflow-completion-coordination.md and the ordered milestones in docs/implementation-plan.md; do not stop or declare completion after one narrow increment. Later runtime adapters require their predecessor gates. Do not add fake durability/service behavior or mark full workflow parity passing without executed counterparts for all required cases.
+Current user policy (2026-12-27): **Rust-only server support (`ferricstore2`).**
+Only the Rust server (`ferricstore2`) is developed and supported going forward.
+The legacy Elixir server (`ferricstore/ferricstore`) is deprecated and archived
+(final release `v0.12.28`); do not develop, patch, or release the Elixir server.
+All five official client SDKs (`ferricstore-python`, `ferricstore-typescript`,
+`ferricstore-go`, `ferricstore-java`, and the Elixir client SDK
+`ferricstore-elixir`) remain supported against `ferricstore2`.
+
+The user explicitly requested finishing all remaining implementation and workflow test coverage, with TDD and GPT-6.1-sol/max subagents that communicate and review each other. Keep dedicated architecture and performance review across milestones. Follow the active full-completion goal, docs/reviews/workflow-completion-coordination.md and the ordered milestones in docs/implementation-plan.md; do not stop or declare completion after one narrow increment. Later runtime adapters require their predecessor gates. Do not add fake durability/service behavior or mark full workflow parity passing without executed counterparts for all required cases.
 
 Read README.md and docs/architecture.md before proposing changes. Keep the workflow-only scope. Source observations, proposed decisions and unresolved validation gates must be distinguished. Cite source paths and upstream primary documentation. Record disagreements and resolutions in docs/reviews; do not claim independent review unless it happened.
 
@@ -18,6 +26,6 @@ The user requires architecture consultation before creating any new file, type/c
 
 Group related code by responsibility. When a source module needs several files, use feature.rs with private children in feature/. For a multi-file Cargo integration target, use tests/<target>/main.rs and child modules beside it. Keep single-file modules and integration targets simple; Rust does not require one file per type. Production Rust files stay within 400 physical lines and tooling/integration files within 600, including comments and blank lines. Grouping never bypasses the named architecture consultation or changes a peer's tree without a concrete approved move.
 
-The existing Elixir workflow tests are mandatory acceptance inputs: read docs/workflow-test-parity.md. Preserve source identities, scenarios and assertions in Rust counterparts; do not silently drop cases, weaken assertions or count ignored/deferred tests as parity. tests/reference contains preserved upstream test sources and fixture/manifest data, not a runnable Rust implementation.
+The preserved historical Elixir workflow test suite in `tests/reference/elixir-baseline` remains a frozen behavioral reference for workflow coverage (see `docs/workflow-test-parity.md`), not an active upstream server to develop or track new changes against. Preserve covered workflow scenarios and assertions in Rust counterparts; do not silently drop cases, weaken assertions or count ignored/deferred tests as parity. `tests/reference` contains frozen historical test sources and fixture/manifest data, not a runnable Rust implementation.
 
 Linux and macOS are both required production and validation targets. Keep the core portable and review OS-specific storage, networking, locking, path and performance assumptions explicitly. Record native results separately for each OS; macOS execution does not count as Linux evidence.
