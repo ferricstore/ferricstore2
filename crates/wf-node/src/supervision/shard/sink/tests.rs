@@ -167,3 +167,20 @@ fn the_owned_proposal_is_the_borrowed_one_byte_for_byte() -> Result<(), String> 
     }
     Ok(())
 }
+
+#[test]
+fn what_the_group_has_not_committed_waits_for_the_disk() {
+    let sink = group_sink();
+    let waiting = sink.waiting();
+    assert_eq!(waiting(), 0);
+    let Sink::Group { backlog, .. } = &sink else {
+        return;
+    };
+    let proposed = backlog.add(60);
+    let more = backlog.add(40);
+    assert_eq!(waiting(), 100);
+    drop(proposed);
+    assert_eq!(waiting(), 40);
+    drop(more);
+    assert_eq!(waiting(), 0);
+}

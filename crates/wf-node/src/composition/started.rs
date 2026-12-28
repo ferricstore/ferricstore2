@@ -39,8 +39,8 @@ impl Started {
     ) -> Result<Self, NodeError> {
         let first = states.first().ok_or(NodeError::InvalidShards)?;
         let (pressure, cold) = (first.pressure(), first.value_files());
-        let watch =
-            Watch::start(&config.guard, (directory, cold), &pressure).ok_or(NodeError::Thread)?;
+        let written = (directory, cold, sink.waiting());
+        let watch = Watch::start(&config.guard, written, &pressure).ok_or(NodeError::Thread)?;
         for state in &mut states {
             state.share_level(level.clone());
             if config.held {
@@ -80,6 +80,7 @@ impl Started {
                 index: 0,
                 sink,
                 round_bytes: config.round_bytes(),
+                pressure: Arc::clone(&pressure),
                 role: role.clone(),
                 summary: Arc::new(ShardSummary::new(
                     0,
@@ -151,6 +152,7 @@ fn start_shards(
             index: u16::try_from(index).map_err(|_| NodeError::InvalidShards)?,
             sink: shared.sink.clone(),
             round_bytes: shared.round_bytes,
+            pressure: Arc::clone(&shared.pressure),
             role: shared.role.clone(),
             summary: Arc::clone(&summary),
             counted: Arc::clone(&counted),

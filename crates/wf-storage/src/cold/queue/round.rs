@@ -242,9 +242,11 @@ pub(super) fn sync_round(
     holds: &mut PendingHolds,
     placed: &mut Vec<(Done, Vec<Location>, Option<io::Error>)>,
     hour_cache: &mut (u64, Instant),
+    bytes: usize,
 ) {
     holds.flush_all(store);
     let synced = writers.sync();
+    store.written(bytes);
     for (done, locations, failure) in placed.drain(..) {
         let error = match (&synced, failure) {
             (Ok(()), None) => {

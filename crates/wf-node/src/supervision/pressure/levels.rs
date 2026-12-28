@@ -1,11 +1,12 @@
 //! At what level of a thing that fills up the node stops taking new Flows,
-//! when it takes them again, and how soon it looks again (ADR-054).
+//! then more and more of the rest, when it takes each again, and how soon it
+//! looks again (ADR-054, ADR-056, ADR-057).
 
 use std::time::Duration;
 
 use wf_storage::usage::Space;
 
-use super::KeepFree;
+use super::{KeepFree, Level};
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +32,14 @@ const MOST_FULL_PERCENT: u64 = 67;
 /// How far memory falls below that level before the node is no longer full, in
 /// percent of the limit.
 const FULL_BACK_PERCENT: u64 = 2;
+/// What is still kept at the levels after, in percent of what is where memory
+/// is full (ADR-057): close to each other, as what is under way takes tens of
+/// MiB at once however little is left.
+const SLOW_PERCENT: u64 = 90;
+const SPENT_PERCENT: u64 = 80;
+const END_PERCENT: u64 = 70;
+/// How far memory falls below each of these before it is past it.
+const LAST_BACK_PERCENT: u64 = 1;
 /// What the log takes before the next snapshot lets it go.
 const LOG_BYTES: u64 = 512 * MIB;
 /// A snapshot is not worth taking for less.
@@ -74,6 +83,17 @@ fn spare(size: u64) -> u64 {
     LOG_BYTES.min(percent(size, MOST_PERCENT))
 }
 
+/// What the log leaves free of a disk of `size` bytes whose next snapshot
+/// takes `snapshot`: room for that and for what the shards give the log at
+/// once. Who says what to `keep` free may say less.
+pub(super) fn reserve(keep: KeepFree, size: u64, snapshot: u64) -> u64 {
+    match keep {
+        KeepFree::Nothing => 0,
+        KeepFree::Bytes(bytes) => bytes.min(snapshot),
+        KeepFree::AsNeeded => snapshot.saturating_add(spare(size) >> 4),
+    }
+}
+
 /// Whether more than that is free.
 pub(crate) fn roomy(space: Space) -> bool {
     space.free > spare(space.size)
@@ -108,6 +128,8 @@ pub(super) struct Owed {
     /// The memory a snapshot may take while it is gathered; what is past it
     /// waits on the disk.
     pub(super) room: u64,
+    /// The bytes on their way there: the disk has them free yet.
+    pub(super) waiting: u64,
 }
 
 impl Owed {
@@ -118,13 +140,17 @@ impl Owed {
         self.held.map_or(since, |held| held.min(since))
     }
 
+    /// What the next snapshot takes of the disk while it is written.
+    pub(super) fn for_snapshot(self) -> u64 {
+        let next = self.next();
+        next.saturating_add(next.saturating_sub(self.room))
+    }
+
     /// The bytes it writes. A Flow that finishes is written to its cold file
     /// and is not in the snapshot after, so that is the same bytes; a value
     /// on disk is in no snapshot, and is written once more.
     pub(super) fn bytes(self) -> u64 {
-        let next = self.next();
-        next.saturating_add(next.saturating_sub(self.room))
-            .saturating_add(self.values)
+        self.for_snapshot().saturating_add(self.values)
     }
 
     /// Whether a snapshot now frees much more than it takes: the last one,
@@ -137,69 +163,125 @@ impl Owed {
     }
 }
 
-/// The levels of one thing that fills up, in bytes used.
+/// Where one level of a thing that fills up begins, in bytes used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Step {
+    /// From here on the node is at it.
+    from: u64,
+    /// Below here it no longer is.
+    until: u64,
+}
+
+impl Step {
+    /// Begins with `kept` bytes of `size` left, and ends with `back` more.
+    fn keeping(size: u64, kept: u64, back: u64) -> Self {
+        let from = size.saturating_sub(kept);
+        let until = from.saturating_sub(back);
+        Self { from, until }
+    }
+
+    /// Whether it is reached with `used` bytes used, having been so (`was`)
+    /// or not at the last look.
+    const fn reached(self, used: u64, was: bool) -> bool {
+        used >= if was { self.until } else { self.from }
+    }
+}
+
+/// The levels of one thing that fills up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Levels {
-    /// From here on the node takes no new Flows.
-    stop: u64,
-    /// Below here it takes them again.
-    resume: u64,
+    short: Step,
+    full: Step,
+    slow: Step,
+    spent: Step,
+    end: Step,
+    /// From here on nothing at all goes ahead but what finishes Flows.
+    last: u64,
 }
 
 impl Levels {
     /// The levels of a process that may hold `limit` bytes.
     pub(super) fn memory(limit: u64) -> Self {
-        Self::keeping(limit, kept(limit), MEMORY_BACK_PERCENT)
-    }
-
-    /// Those from which such a process takes nothing that only adds to Flows:
-    /// what is between the two is for the Flows it has.
-    pub(super) fn full(limit: u64) -> Self {
-        let kept = kept(limit);
-        let least = LEAST_FULL.min(percent(kept, MOST_FULL_PERCENT));
-        let kept = percent(kept, FULL_PERCENT).max(least);
-        Self::keeping(limit, kept, FULL_BACK_PERCENT)
-    }
-
-    /// Stops with `kept` bytes of `limit` left, and starts again `back` percent
-    /// of the limit lower.
-    fn keeping(limit: u64, kept: u64, back: u64) -> Self {
-        let stop = limit.saturating_sub(kept);
-        let resume = stop.saturating_sub(percent(limit, back));
-        Self { stop, resume }
+        let step = |kept, back| Step::keeping(limit, kept, percent(limit, back));
+        let short = kept(limit);
+        // What is between the two is for the Flows it has.
+        let least = LEAST_FULL.min(percent(short, MOST_FULL_PERCENT));
+        let full = percent(short, FULL_PERCENT).max(least);
+        let end = percent(full, END_PERCENT);
+        Self {
+            short: step(short, MEMORY_BACK_PERCENT),
+            full: step(full, FULL_BACK_PERCENT),
+            slow: step(percent(full, SLOW_PERCENT), LAST_BACK_PERCENT),
+            spent: step(percent(full, SPENT_PERCENT), LAST_BACK_PERCENT),
+            end: step(end, LAST_BACK_PERCENT),
+            last: limit.saturating_sub(end >> 1),
+        }
     }
 
     /// The levels of a disk of `size` bytes: as much stays free as `keep`
     /// says, or as the node needs to finish the Flows it has: the `owed`
-    /// bytes and those of its log until a snapshot lets it go.
+    /// bytes and those of its log until a snapshot lets it go. Of these last
+    /// half are left where it is full, and half of the rest at each level
+    /// after: the next snapshot fits whatever level it is at.
     pub(super) fn disk(keep: KeepFree, size: u64, owed: u64) -> Option<Self> {
         let (owed, spare) = match keep {
             KeepFree::Nothing => return None,
             KeepFree::Bytes(bytes) => (0, bytes),
             KeepFree::AsNeeded => (owed, spare(size)),
         };
-        let kept = owed.saturating_add(spare);
-        let back = kept.saturating_add(spare >> 2);
+        let step = |halved: u32| {
+            let spare = spare >> halved;
+            Step::keeping(size, owed.saturating_add(spare), spare >> 2)
+        };
         Some(Self {
-            stop: size.saturating_sub(kept),
-            resume: size.saturating_sub(back),
+            short: step(0),
+            full: step(1),
+            slow: step(2),
+            spent: step(3),
+            end: step(4),
+            last: step(5).from,
         })
     }
 
-    /// Whether the node is short with `used` bytes used, having been so
-    /// (`was`) or not at the last look.
-    pub(super) const fn short(self, used: u64, was: bool) -> bool {
-        used >= if was { self.resume } else { self.stop }
+    const fn step(self, level: Level) -> Step {
+        match level {
+            Level::Short => self.short,
+            Level::Full => self.full,
+            Level::Slow => self.slow,
+            Level::Spent => self.spent,
+            Level::End => self.end,
+        }
     }
 
-    /// How much may still be used.
+    /// The level reached with `used` bytes used; `was` is that of the last
+    /// look.
+    pub(super) fn reached(self, used: u64, was: Option<Level>) -> Option<Level> {
+        Level::ALL
+            .into_iter()
+            .rev()
+            .find(|level| self.step(*level).reached(used, was >= Some(*level)))
+    }
+
+    /// The bytes used from which on nothing goes ahead any more but what
+    /// finishes Flows: half of what is left at the last level.
+    pub(super) const fn last(self) -> u64 {
+        self.last
+    }
+
+    /// How much may still be used until the node takes no new Flows.
     pub(super) const fn room(self, used: u64) -> u64 {
-        self.stop.saturating_sub(used)
+        self.short.from.saturating_sub(used)
     }
 
-    /// The bytes free of `space` at which the node stops.
-    pub(super) const fn free_at_stop(self, space: Space) -> u64 {
-        space.size.saturating_sub(self.stop)
+    /// How much until it is past `level`, or at the first with none.
+    pub(super) fn until_next(self, used: u64, level: Option<Level>) -> u64 {
+        let next = Level::ALL.into_iter().find(|next| Some(*next) > level);
+        next.map_or(u64::MAX, |next| self.step(next).from.saturating_sub(used))
+    }
+
+    /// The bytes left of `size` where `level` begins.
+    pub(super) const fn left_at(self, level: Level, size: u64) -> u64 {
+        size.saturating_sub(self.step(level).from)
     }
 }
 

@@ -97,13 +97,55 @@ mod suite {
         };
         let after = |seconds| end + Duration::from_secs(seconds);
         let quick = last(Duration::from_millis(5));
-        assert!(!quick.over((3, 41), after(9)));
-        assert!(quick.over((3, 41), after(11)));
-        assert!(!quick.over((3, 40), after(11)), "nothing was logged since");
-        assert!(quick.over((4, 0), after(11)));
+        assert!(!quick.over((3, 41), after(9), false));
+        assert!(quick.over((3, 41), after(11), false));
+        assert!(
+            !quick.over((3, 40), after(11), false),
+            "nothing was logged since"
+        );
+        assert!(quick.over((4, 0), after(11), false));
         let long = last(Duration::from_secs(60));
-        assert!(!long.over((4, 0), after(230)));
-        assert!(long.over((4, 0), after(250)));
+        assert!(!long.over((4, 0), after(230), false));
+        assert!(long.over((4, 0), after(250), false));
+        // While the shards wait for it they do nothing else.
+        assert!(quick.over((3, 41), after(1), true));
+        assert!(!quick.over((3, 40), after(1), true));
+        assert!(!long.over((4, 0), after(50), true));
+        assert!(long.over((4, 0), after(61), true));
+    }
+
+    #[test]
+    fn shards_wait_for_a_snapshot_only_while_one_can_be_taken()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::env::temp_dir().join(format!("wf-snapshot-waits-{}", std::process::id()));
+        let config = QueueNodeConfig {
+            shards: 1,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&directory, config)?;
+        let router = node.router.as_ref().ok_or("no router")?;
+        let snapshots = node.snapshots.as_ref().ok_or("no snapshots")?;
+        let log = router.pressure.log();
+        log.limit(0, Some(0));
+        assert!(log.spent(), "the node takes snapshots");
+        // One that has nowhere to go fails.
+        let place = directory.join("snapshots");
+        let aside = directory.join("aside");
+        std::fs::rename(&place, &aside)?;
+        router.pressure.want_snapshot(true);
+        let until = Instant::now() + Duration::from_secs(20);
+        while log.spent() {
+            assert!(Instant::now() < until, "they wait for one that fails");
+            std::thread::sleep(CHECK / 10);
+        }
+        std::fs::rename(&aside, &place)?;
+        snapshots.take(router)?;
+        assert!(log.spent());
+        drop(node);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
     }
 
     #[test]

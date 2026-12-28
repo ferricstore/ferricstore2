@@ -32,6 +32,25 @@ impl ColdStore {
         self.values.load(Ordering::Relaxed)
     }
 
+    /// Counts `bytes` the writer thread is sent.
+    pub(super) fn sent(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.waiting.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` of them out: they are on the disk, or will not be.
+    pub(super) fn written(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.waiting.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// The bytes on their way to the disk: the writer thread was sent them and
+    /// has not synced them.
+    #[must_use]
+    pub fn waiting_bytes(&self) -> u64 {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
     /// The bytes of the unused files that wait for a snapshot.
     #[must_use]
     pub fn unused_bytes(&self) -> u64 {

@@ -72,6 +72,7 @@ impl Rig {
             &mut self.holds,
             &mut placed,
             &mut hour_cache,
+            0,
         );
         drop(sender);
         let mut answers: Vec<_> = receiver.iter().collect();
@@ -259,11 +260,49 @@ fn big_shared_images_are_not_copied_for_the_file() -> TestResult {
         &mut rig.holds,
         &mut placed,
         &mut hour_cache,
+        0,
     );
     let locations = receiver.recv()??;
     assert_eq!(locations.len(), images.len());
     for (location, (_, image)) in locations.into_iter().zip(&images) {
         assert!(rig.reads(location, image));
     }
+    Ok(())
+}
+
+#[test]
+fn what_was_sent_and_is_not_written_is_told() -> TestResult {
+    let rig = Rig::new("waiting", MAX_FILE_BYTES)?;
+    let queue = super::ColdQueue::spawn(&rig.store)?;
+    let (answered, answers) = mpsc::channel();
+    let (go, goes) = mpsc::channel::<()>();
+    let batch = |bytes: usize, wait: Option<mpsc::Receiver<()>>| {
+        let answered = answered.clone();
+        PackedColdBatch {
+            bytes: vec![7; bytes],
+            items: vec![(HOUR, u32::try_from(bytes).unwrap_or(0))],
+            done: Box::new(move |answer| {
+                let _told = answered.send(answer.is_ok());
+                if let Some(wait) = wait {
+                    let _went = wait.recv();
+                }
+            }),
+        }
+    };
+    assert_eq!(rig.store.waiting_bytes(), 0);
+    // The thread stands in the first one's answer while the others come.
+    queue.send_packed(batch(1_000, Some(goes)));
+    queue.flush();
+    assert!(answers.recv()?);
+    assert_eq!(rig.store.waiting_bytes(), 0);
+    queue.send_packed(batch(70_000, None));
+    queue.send_packed(batch(5_000, None));
+    assert_eq!(rig.store.waiting_bytes(), 75_000);
+    drop(go);
+    queue.flush();
+    assert!(answers.recv()? && answers.recv()?);
+    assert_eq!(rig.store.waiting_bytes(), 0);
+    drop(queue);
+    std::fs::remove_dir_all(&rig.directory)?;
     Ok(())
 }

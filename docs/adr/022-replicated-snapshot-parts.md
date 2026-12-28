@@ -9,6 +9,8 @@ which names none of its parts; a capture that fails all the same stops the
 member's node. Amended by ADR-054 (24 Dec 2026): an install moves finished
 Flows and big values to disk as they arrive. Amended by ADR-056 (28 Dec 2026):
 parts are synced and renamed by their bytes too, not only 64 at a time.
+Amended by ADR-058 (28 Dec 2026): from format level 3 on a part holds a long history's
+lists once.
 
 ## Context
 

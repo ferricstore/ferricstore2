@@ -87,9 +87,13 @@ pub(super) struct Last {
 impl Last {
     /// Whether the log moved since, its end now at `log`, and a node short
     /// of disk may take the next at `now`: it spends a fifth of its time on
-    /// snapshots at most.
-    fn over(&self, log: (u64, u64), now: Instant) -> bool {
-        let rest = self.took.saturating_mul(RESTS).max(REST);
+    /// snapshots at most, and half while its shards `wait` for one.
+    fn over(&self, log: (u64, u64), now: Instant, wait: bool) -> bool {
+        let rest = if wait {
+            self.took
+        } else {
+            self.took.saturating_mul(RESTS).max(REST)
+        };
         log != self.log && now.saturating_duration_since(self.end) >= rest
     }
 }
@@ -98,7 +102,7 @@ impl Snapshots {
     /// Whether the log moved `every` segments past the last snapshot, or
     /// `router`'s node is short of disk and one now frees some.
     fn due(&self, router: &Weak<Router>) -> bool {
-        if self.every == 0 {
+        if !self.takes_any() {
             return false;
         }
         let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
@@ -106,11 +110,11 @@ impl Snapshots {
             return true;
         }
         let log = self.log.durable_end();
-        let over = |last: Last| last.over(log, Instant::now());
-        progress.last.is_none_or(over)
-            && router
-                .upgrade()
-                .is_some_and(|router| router.pressure.wants_snapshot())
+        router.upgrade().is_some_and(|router| {
+            let pressure = &router.pressure;
+            let over = |last: Last| last.over(log, Instant::now(), pressure.log().spent());
+            pressure.wants_snapshot() && progress.last.is_none_or(over)
+        })
     }
 
     /// Takes a snapshot when one is due, the wait after the last failures is
@@ -136,6 +140,7 @@ impl Snapshots {
         match self.take(&router) {
             Ok(id) => tracing::info!("snapshot {id} taken"),
             Err(error) => {
+                router.pressure.log().freed_by_snapshots(false);
                 let wait = self
                     .backoff
                     .lock()
@@ -150,9 +155,15 @@ impl Snapshots {
         }
     }
 
-    /// A snapshot is in place, taken by the thread or asked for: the next
-    /// failure waits `first` again.
-    pub(super) fn reset_waits(&self) {
+    /// Whether the thread takes any.
+    pub(crate) const fn takes_any(&self) -> bool {
+        self.every != 0
+    }
+
+    /// A snapshot of `router`'s node is in place, taken by the thread or asked
+    /// for: the next failure waits `first` again.
+    pub(super) fn reset_waits(&self, router: &Router) {
+        router.pressure.log().freed_by_snapshots(self.takes_any());
         self.backoff
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

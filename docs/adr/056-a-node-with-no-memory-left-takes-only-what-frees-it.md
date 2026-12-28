@@ -19,6 +19,10 @@ ADR-054 (decisions 6, 7, 11 and 14, and "what it does not cover"),
 [ADR-049](049-backup-and-restore-of-a-node.md) (when what they write is synced),
 [ADR-015](015-hot-path-costs.md) (a setting of the allocator), and adds a name to
 the page of [ADR-051](051-metrics-in-prometheus-text.md).
+Amended by [ADR-057](057-the-last-of-memory-and-disk-is-for-finishing-flows.md) (28
+Dec 2026): what a Flow may need before it ends goes ahead one at a time once even less
+is left (decision 3), the disk has the same levels (decision 2), and
+`ferricstore_full` takes the place of `ferricstore_memory_full` (decision 9).
 
 ## Context
 

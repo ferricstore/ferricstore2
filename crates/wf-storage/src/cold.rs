@@ -106,6 +106,8 @@ pub struct ColdStore {
     files: Mutex<Files>,
     /// Bytes of values here that Flows in memory have (`values`).
     values: AtomicU64,
+    /// Bytes the writer thread was sent and has not written (`queue`).
+    waiting: AtomicU64,
 }
 
 /// Critical sections only move values, so a poisoned lock still holds
@@ -133,6 +135,7 @@ impl ColdStore {
             delete_epoch: AtomicU64::new(0),
             files: Mutex::new(Files::default()),
             values: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
         };
         let files = store.files()?;
         let next = files.iter().max().map_or(0, |last| last.saturating_add(1));

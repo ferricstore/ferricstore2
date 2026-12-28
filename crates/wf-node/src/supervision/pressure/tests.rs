@@ -4,7 +4,11 @@ use std::time::{Duration, Instant};
 use wf_storage::usage::Space;
 
 use super::levels::{Levels, MIB, Owed, lasts};
-use super::{Guard, KeepFree, Pressure, Resource, Watch, watcher};
+use super::one::Still;
+use super::{Guard, KeepFree, Level, Pressure, Resource, Watch, watcher};
+
+mod last;
+mod room;
 
 const GIB: u64 = 1024 * MIB;
 
@@ -18,15 +22,14 @@ const fn owed(snapshot: u64, log: u64) -> Owed {
         unused: 0,
         held: None,
         room: u64::MAX,
+        waiting: 0,
     }
 }
 
 #[test]
 fn a_disk_keeps_what_the_node_must_still_write() -> Result<(), Box<dyn std::error::Error>> {
     let kept = |keep, size, owed: Owed| {
-        let free = size;
-        Levels::disk(keep, size, owed.bytes())
-            .map(|levels| levels.free_at_stop(Space { free, size }))
+        Levels::disk(keep, size, owed.bytes()).map(|levels| levels.left_at(Level::Short, size))
     };
     let needed = KeepFree::AsNeeded;
     let log = 512 * MIB;
@@ -165,20 +168,21 @@ impl Machine {
     fn watcher(&self) -> Watcher {
         let (memory, disk) = (Self::clone(self), Self::clone(self));
         let pressure = Arc::new(Pressure::new(&Guard::default(), 1));
-        let new = watcher::New::default();
+        let log = watcher::Log::default();
         Watcher {
             memory: watcher::Memory {
                 pressure: Arc::clone(&pressure),
                 limit: 100 * GIB,
                 read: Box::new(move || memory.0.lock().ok().and_then(|told| told.0)),
-                new: Arc::clone(&new),
-                adds: watcher::Told::default(),
+                log: Arc::clone(&log),
+                still: Still::default(),
             },
             disk: watcher::Disk {
                 pressure: Arc::clone(&pressure),
                 keep: KeepFree::AsNeeded,
                 read: Box::new(move || disk.0.lock().ok().and_then(|told| told.1)),
-                new,
+                log,
+                still: Still::default(),
             },
             pressure,
         }
@@ -233,31 +237,35 @@ fn memory_that_goes_on_filling_is_marked_full_until_it_has_room_again() {
     let mut watcher = machine.watcher();
     let pressure = Arc::clone(&watcher.pressure);
     let now = Instant::now();
-    let full = Levels::full(100 * GIB).room(0);
+    let limit = 100 * GIB;
+    let full = limit - Levels::memory(limit).left_at(Level::Full, limit);
     machine.holds(Some(89 * GIB));
     watcher.look(now);
-    assert!(pressure.short(Resource::Memory) && !pressure.full());
+    assert!(pressure.short(Resource::Memory) && !pressure.at(Resource::Memory, Level::Full));
     // While it is short it looks the sooner the closer full is.
     machine.holds(Some(full.saturating_sub(20 * MIB)));
     let next = watcher.look(now);
     assert!(next < Duration::from_millis(10), "{next:?}");
-    assert!(!pressure.full());
+    assert!(!pressure.at(Resource::Memory, Level::Full));
     machine.holds(Some(full));
     watcher.look(now);
-    assert!(pressure.full() && pressure.short(Resource::Memory));
+    assert!(pressure.at(Resource::Memory, Level::Full) && pressure.short(Resource::Memory));
     machine.holds(None);
     watcher.look(now);
-    assert!(pressure.full(), "a reading that fails changes nothing");
+    assert!(
+        pressure.at(Resource::Memory, Level::Full),
+        "a reading that fails changes nothing"
+    );
     machine.holds(Some(88 * GIB));
     watcher.look(now);
-    assert!(pressure.short(Resource::Memory) && !pressure.full());
+    assert!(pressure.short(Resource::Memory) && !pressure.at(Resource::Memory, Level::Full));
     // All at once, and gone at once.
     machine.holds(Some(99 * GIB));
     watcher.look(now);
-    assert!(pressure.full());
+    assert!(pressure.at(Resource::Memory, Level::Full));
     machine.holds(Some(GIB));
     watcher.look(now);
-    assert!(!pressure.any() && !pressure.full());
+    assert!(!pressure.any() && !pressure.at(Resource::Memory, Level::Full));
 }
 
 #[test]

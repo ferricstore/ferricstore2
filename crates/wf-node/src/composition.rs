@@ -122,6 +122,8 @@ fn start_snapshots(
 ) -> Result<(mpsc::Sender<()>, JoinHandle<()>), NodeError> {
     let (stop_sender, stop) = mpsc::channel();
     let snapshots = Arc::clone(snapshots);
+    let freed = snapshots.takes_any();
+    router.pressure.log().freed_by_snapshots(freed);
     let router = Arc::downgrade(router);
     let thread = supervision::spawn("wf-snapshots".into(), move || {
         snapshots::run(&stop, SNAPSHOT_CHECK, || {

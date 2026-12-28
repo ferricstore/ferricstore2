@@ -13,8 +13,8 @@
 //! | `--peer-port` | `FERRICSTORE_PEER_PORT` | `7388` |
 //! | `--health-port` | `FERRICSTORE_HEALTH_PORT` | off |
 //! | `--shards` | `FERRICSTORE_SHARDS` | on its own, a shard a host CPU, `1..=16` (`4` if unknown); a group's member `16` (ADR-018) |
-//! | `--max-memory` | `FERRICSTORE_MAX_MEMORY` | `auto`: the least of the process's control group limits and the machine's memory; else bytes, or `0` not to look. Near it, new Flows are refused as busy (ADR-054) |
-//! | `--min-free-disk` | `FERRICSTORE_MIN_FREE_DISK` | `auto`: what finishing the Flows it has takes; else bytes, or `0` not to look. Below it, new Flows are refused as busy (ADR-054) |
+//! | `--max-memory` | `FERRICSTORE_MAX_MEMORY` | `auto`: the least of the process's control group limits and the machine's memory; else bytes, or `0` not to look. Near it, new Flows are refused as busy, then more (ADR-054, ADR-057) |
+//! | `--min-free-disk` | `FERRICSTORE_MIN_FREE_DISK` | `auto`: what finishing the Flows it has takes; else bytes, or `0` not to look. Below it, new Flows are refused as busy, then more (ADR-054, ADR-057) |
 //! | `--threads` | `FERRICSTORE_THREADS` | Tokio's |
 //! | `--retention-ms` | `FERRICSTORE_RETENTION_MS` | 7 days |
 //! | `--client-clock` | `FERRICSTORE_CLIENT_CLOCK` | `false` (tests and parity probes only; ADR-015) |

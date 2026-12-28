@@ -1,9 +1,10 @@
 //! Snapshot capture and restore of one shard's records (ADR-013).
 
 use wf_application::commands::flow::history;
+use wf_consensus::group::LISTS;
 
 use super::super::image::cut::{Blocks, Cut};
-use super::super::image::{self, Kept, Restored};
+use super::super::image::{self, Carried, Kept, Restored};
 use super::cold::Slot;
 use super::cold::listed::Mark;
 use super::events::History;
@@ -30,13 +31,14 @@ pub(crate) struct Captured {
 }
 
 /// Encodes one Flow record with its history streamed directly into `out`,
-/// avoiding intermediate `Vec<HistoryEvent>` allocations.
+/// avoiding intermediate `Vec<HistoryEvent>` allocations, in a form of format
+/// level `level` at most; whether that is the one of [`LISTS`].
 pub(super) fn encode_record_with_history(
     out: &mut Vec<u8>,
     key: &Key,
     entry: &Entry,
-    kept: Kept<'_>,
-) -> Option<()> {
+    (kept, level): (Kept<'_>, u16),
+) -> Option<bool> {
     image::encode_record(
         out,
         &key.0,
@@ -45,33 +47,39 @@ pub(super) fn encode_record_with_history(
         (&entry.record, entry.meta.as_deref(), None),
         kept,
     )?;
-    // `encode_record` ends with `0` when `events` is `None`; flip it to `1`
-    // and stream the snapshot history directly in place.
+    // `encode_record` ends with `0` when `events` is `None`; flip it to what
+    // follows and stream the snapshot history directly in place.
     let flag = out.last_mut()?;
     if *flag != 0 {
         return None;
     }
-    *flag = 1;
-    entry.history.encode_snapshot_into(out)
+    let shares = entry.history.shares(level);
+    if shares {
+        *flag = image::SHARES;
+        entry.history.encode_shared_into(out)?;
+    } else {
+        *flag = 1;
+        entry.history.encode_snapshot_into(out)?;
+    }
+    Some(shares)
 }
 
 impl ShardState {
-    fn encode_hot_records(&self, to: &mut impl Cut) -> Option<()> {
+    /// Writes the records in memory; whether any took a form of [`LISTS`].
+    fn encode_hot_records(&self, to: &mut impl Cut) -> Option<bool> {
+        let level = self.active_level();
         let mut entries: Vec<(&Key, &Entry)> = Vec::with_capacity(self.records.hot_len());
         entries.extend(self.records.in_memory());
         entries.sort_unstable_by_key(|(_, entry)| entry.sequence);
         image::count(to, entries.len())?;
+        let mut shares = false;
         for (key, entry) in entries {
-            encode_record_with_history(
-                to.out(),
-                key,
-                entry,
-                // Versions on disk are named in their own section.
-                Kept::Resident,
-            )?;
+            // Versions on disk are named in their own section.
+            let form = (Kept::Resident, level);
+            shares |= encode_record_with_history(to.out(), key, entry, form)?;
             to.cut()?;
         }
-        Some(())
+        Some(shares)
     }
 
     /// Sends the shard's image, every record in creation order, a block at a
@@ -98,7 +106,9 @@ impl ShardState {
             .saturating_add(128);
         let mut send = |block| send(Piece::Image(block));
         let mut blocks = Blocks::new(estimated, &mut send);
-        self.encode_hot_records(&mut blocks)?;
+        if self.encode_hot_records(&mut blocks)? {
+            self.stored_at(LISTS);
+        }
         self.encode_tail(now, &mut blocks)?;
         blocks.out().extend_from_slice(&stubs.section);
         blocks.cut()?;
@@ -222,11 +232,14 @@ impl ShardState {
         // A snapshot names where values on disk are (ADR-029).
         self.hold_placed(&restored.record, &mut meta);
         match restored.history {
-            Some(events) => {
+            Some(carried) => {
                 let cap = meta
                     .as_ref()
                     .map_or(history::default_cap(), |meta| meta.history_max_events);
-                let events = History::of(&events, cap);
+                let events = match carried {
+                    Carried::Events(events) => History::of(&events, cap),
+                    Carried::Shared(history) => history.capped(cap),
+                };
                 self.reinstate(key, (restored.record, restored.priority, meta, events));
             }
             None => self.put(key, (restored.record, restored.priority, meta), None),

@@ -34,7 +34,7 @@ pub(super) enum Contents {
 impl ShardState {
     /// Restores the finished Flow whose cold image a part carried.
     fn restore_finished(&mut self, image: &[u8]) -> Option<()> {
-        let (restored, history) = cold::image_parts(image)?;
+        let (restored, history) = cold::form::image_parts(image)?;
         let key = flow_key(restored.partition, restored.id);
         let meta = restored.meta.map(Box::new);
         self.reinstate(key, (restored.record, restored.priority, meta, history));

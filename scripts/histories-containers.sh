@@ -57,17 +57,18 @@ if [[ "$(uname -s)" != Linux && -z "${WF_HISTORY_NODE_BIN:-}" ]]; then
 fi
 
 if [[ -z "${WF_HISTORY_OLD_NODE_BIN:-}" ]]; then
-    # The newest release that knows no format level. Its containers are of
-    # the host's architecture, as this release's are.
-    old=0.2.10
+    # The last release; the format level it reads is `OLD` in
+    # tests/histories/upgrade.rs. Its containers are of the host's
+    # architecture, as this release's are.
+    old=0.2.15
     case "$(uname -m)" in
         arm64 | aarch64)
             platform=linux-arm64
-            digest=3456a17b2e67d714079d22c721092e2b4c7d201a79a16ba1a72e3a7dfbc2a2fe
+            digest=73c6ad5743bb9d234676bb400e32ca4fb057ee30ae1a4fdafb022389b0da961e
             ;;
         x86_64)
             platform=linux-x64
-            digest=7f6e0b1f32f62495d84a64cf5336426b7aabfebac332a150a761ab1626fa7b55
+            digest=37864f9cf8dec43e931d04624c9edc54a7e101d4903fa6eb7cfab01432f4b28d
             ;;
         *)
             printf 'No release of the node for %s\n' "$(uname -m)" >&2

@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
+use wf_consensus::group::LISTS;
 use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 
@@ -12,7 +13,7 @@ use super::super::super::image::{self, Kept};
 use super::super::{Entry, Key, ShardState, size};
 use super::answer::{Answer, HeldAnswer, add_release};
 use super::listed::Mark;
-use super::{HOUR_MS, Stub, values};
+use super::{HOUR_MS, Stub, form, values};
 
 /// The keys a list of Flows that finished keeps room for once it is empty.
 const KEPT_ROOM: usize = 4_096;
@@ -26,15 +27,15 @@ fn value_encoded_len(value: Option<&FlowValue>) -> usize {
 
 /// Appends one pre-framed cold record directly into `out`: 8-byte cold header
 /// (`[u32_be image_len][u32_be crc32]`) followed by the record's after-image
-/// without history (`u32` length + bytes) and packed history (`count`, `last`,
-/// bytes). Computing CRC32 here parallelizes checksum work across shard
+/// without history (`u32` length + bytes) and its history ([`form`]), the lists
+/// its events share once when it `shares` them. Computing CRC32 here parallelizes checksum work across shard
 /// threads so `wf-cold` writes contiguous runs with zero per-record checksums.
 /// Returns the unframed `image_len`, truncating `out` on failure.
 fn encode_framed_image_into(
     out: &mut Vec<u8>,
     key: &Key,
     entry: &Entry,
-    store: &ColdStore,
+    (store, shares): (&ColdStore, bool),
 ) -> Option<u32> {
     let record = &entry.record;
     let estimated = 136_usize
@@ -46,7 +47,7 @@ fn encode_framed_image_into(
         .saturating_add(value_encoded_len(record.payload()))
         .saturating_add(value_encoded_len(record.result()))
         .saturating_add(value_encoded_len(record.error()))
-        .saturating_add(entry.history.packed_estimate())
+        .saturating_add(entry.history.estimate(shares))
         .saturating_add(if entry.meta.is_some() { 128 } else { 0 });
     let frame_start = out.len();
     out.reserve(estimated);
@@ -74,7 +75,10 @@ fn encode_framed_image_into(
     if let Some(slot) = out.get_mut(image_start..record_start) {
         slot.copy_from_slice(&record_u32.to_be_bytes());
     }
-    entry.history.encode_packed_into(out);
+    if form::encode(out, &entry.history, shares).is_none() {
+        out.truncate(frame_start);
+        return None;
+    }
     let image_len = out.len().checked_sub(image_start)?;
     let Ok(len) = u32::try_from(image_len) else {
         out.truncate(frame_start);
@@ -117,9 +121,9 @@ pub(super) fn stub_with_ids(
     })
 }
 
-/// A finished Flow's packed metadata: `(removal_hour, image_len)`, version,
-/// and removal time.
-type Encoded = ((u64, u32), u64, u64);
+/// A finished Flow's packed metadata: `(removal_hour, image_len)` and whether
+/// its image has a form of [`LISTS`], its version and removal time.
+type Encoded = (((u64, u32), bool), u64, u64);
 
 /// A durable image of a Flow that finished, as the writer thread answers.
 pub(in super::super) struct Ack {
@@ -207,6 +211,7 @@ impl ShardState {
             .map_or(waiting, |fit| waiting.min(fit));
         let mut items = Vec::with_capacity(fit);
         let mut pending = Vec::with_capacity(fit);
+        let mut shared = false;
         while bytes.len() < room
             && let Some(key) = self.cold.demote.pop_front()
         {
@@ -218,9 +223,10 @@ impl ShardState {
                 self.cold.kept.push(key);
                 continue;
             }
-            if let Some((hour_len, version, removal)) =
+            if let Some(((hour_len, shares), version, removal)) =
                 self.encode_cold_into(&mut bytes, &key, entry)
             {
+                shared |= shares;
                 items.push(hour_len);
                 pending.push((key, version, removal));
             }
@@ -230,6 +236,9 @@ impl ShardState {
         }
         if items.is_empty() {
             return;
+        }
+        if shared {
+            self.stored_at(LISTS);
         }
         if let Some(avg) = bytes.len().checked_div(items.len()) {
             self.cold.last_bytes_per_item = avg.saturating_add(avg >> 2).clamp(256, 8_192);
@@ -312,8 +321,14 @@ impl ShardState {
             return None;
         }
         let (removal, _) = self.removal_slot(entry)?;
-        let len = encode_framed_image_into(out, key, entry, &self.cold.store)?;
-        Some(((removal / HOUR_MS, len), entry.record.version(), removal))
+        let shares = entry.history.shares(self.active_level());
+        let form = (&*self.cold.store, shares);
+        let len = encode_framed_image_into(out, key, entry, form)?;
+        Some((
+            ((removal / HOUR_MS, len), shares),
+            entry.record.version(),
+            removal,
+        ))
     }
 
     /// Emits a `tracing::warn!` at most once per cold file when a stub

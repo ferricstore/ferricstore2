@@ -249,8 +249,10 @@ pub(super) fn run(router: &Router, command: Command) -> Result<Term, ServiceErro
         Command::Resume(target) => pause(router, &target, false, wall),
         Command::Fire(target, fire_at) => {
             let now = target.now_ms.unwrap_or(wall);
+            let key = key_of(&target.id);
+            router.admit([router.route(&key.0)], Class::New)?;
             let claim = ScheduleOp::Claim {
-                key: key_of(&target.id),
+                key,
                 now,
                 worker: manual_worker(),
                 lease_ms: DEFAULT_LEASE_MS,
@@ -276,6 +278,7 @@ pub(super) fn run(router: &Router, command: Command) -> Result<Term, ServiceErro
         }
         Command::FireDue(request) => {
             let now = request.now_ms.unwrap_or(wall);
+            router.admit(0..router.shards.len(), Class::New)?;
             fire_due(
                 router,
                 now,
@@ -345,8 +348,13 @@ pub(super) fn waker(router: Arc<OnceLock<Weak<Router>>>) -> Wakes {
     })
 }
 
-/// The background poll: fires due schedules at wall time; whether it did.
+/// The background poll: fires due schedules at wall time; whether it did. On
+/// a node that takes no new Flows they wait, as they do while a node is down,
+/// and fire once it does (ADR-057).
 pub(super) fn poll(router: &Router) -> bool {
+    if router.pressure.any() {
+        return false;
+    }
     fire_due(router, wall_ms(), DEFAULT_LIMIT, (WORKER, DEFAULT_LEASE_MS))
         .is_ok_and(|(_, active)| active)
 }

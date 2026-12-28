@@ -83,6 +83,7 @@ fn release_round(
     let pending = if *failed {
         None
     } else {
+        links.pressure.log().give(bytes);
         let taken = links.sink.take_round(log, *sequence);
         if taken.is_none() {
             let shard = links.index;
@@ -211,25 +212,34 @@ fn took(links: &Links, round: &[Request]) {
 }
 
 /// Applies `requests` until their changes fill the round (ADR-055); at least
-/// one, so that a shard whose sweeps fill its rounds still answers. Returns
+/// one, so that a shard whose sweeps fill its rounds still answers. One whose
+/// log failed applies none: it has to refuse them all, and what they bring
+/// would stay in its memory. It takes none that changes something either while
+/// the log would take the next snapshot's room on the disk (ADR-057). Returns
 /// what to finish and whether all it took only read.
 fn apply_round(
     state: &mut ShardState,
     links: &Links,
-    (now, serving): (u64, bool),
+    (now, serving, failed): (u64, bool, bool),
     requests: &mut std::vec::Drain<'_, Request>,
     log: &mut RoundLog,
 ) -> (Vec<Finish>, bool) {
     let mut finishes: Vec<Finish> = Vec::with_capacity(requests.len());
     let mut reads = true;
+    let room = links.pressure.log().left();
     for request in requests {
         reads &= request.reads_only();
         if !serving && !request.internal() && !request.reads_only() {
             request.fail(ServiceError::Reroute);
             continue;
         }
-        if state.broken_off() && !matches!(request, Request::Install { .. }) {
+        let broken_off = state.broken_off() && !matches!(request, Request::Install { .. });
+        if broken_off || (failed && !request.internal()) {
             request.fail(ServiceError::Unavailable);
+            continue;
+        }
+        if log.bytes() >= room && request.changes() {
+            request.fail(ServiceError::Busy);
             continue;
         }
         let at = (links.index, now);
@@ -300,8 +310,13 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
             }
         }
         let mut requests = round.drain(..);
-        let (mut finishes, reads) =
-            apply_round(&mut state, links, (now, serving), &mut requests, &mut log);
+        let (mut finishes, reads) = apply_round(
+            &mut state,
+            links,
+            (now, serving, failed),
+            &mut requests,
+            &mut log,
+        );
         all_reads_only &= reads;
         rest.extend(requests);
         if !all_reads_only {

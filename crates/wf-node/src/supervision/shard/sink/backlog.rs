@@ -43,6 +43,12 @@ impl Backlog {
         }
     }
 
+    /// The bytes proposed and not committed now.
+    pub(super) fn bytes(&self) -> u64 {
+        let held = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        u64::try_from(*held).unwrap_or(u64::MAX)
+    }
+
     /// Waits until there is room, for at most `limit`: a shard also has to
     /// answer its member, which stops on its own once it lost its group.
     pub(super) fn wait(&self, limit: Duration) {

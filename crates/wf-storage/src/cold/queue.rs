@@ -92,6 +92,7 @@ pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The cold writer thread's queue.
 pub struct ColdQueue {
+    store: Arc<ColdStore>,
     sender: Option<std::sync::mpsc::Sender<Message>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -111,11 +112,12 @@ impl ColdQueue {
     /// The thread did not start.
     pub fn spawn_sized(store: &Arc<ColdStore>, max_file_bytes: u64) -> io::Result<Self> {
         let (sender, receiver) = std::sync::mpsc::channel::<Message>();
-        let store = Arc::clone(store);
+        let writes = Arc::clone(store);
         let thread = std::thread::Builder::new()
             .name("wf-cold".into())
-            .spawn(move || write_loop(&store, &receiver, max_file_bytes))?;
+            .spawn(move || write_loop(&writes, &receiver, max_file_bytes))?;
         Ok(Self {
+            store: Arc::clone(store),
             sender: Some(sender),
             thread: Some(thread),
         })
@@ -148,6 +150,8 @@ impl ColdQueue {
     }
 
     fn enqueue(&self, batch: QueuedBatch) {
+        let bytes = batch.byte_len();
+        self.store.sent(bytes);
         let refused = match &self.sender {
             Some(sender) => match sender.send(Message::Batch(batch)) {
                 Ok(()) => None,
@@ -159,6 +163,7 @@ impl ColdQueue {
             None => Some(batch),
         };
         if let Some(batch) = refused {
+            self.store.written(bytes);
             batch.fail(io::Error::other("the cold writer stopped"));
         }
     }
@@ -204,12 +209,17 @@ impl RoundState<'_> {
         false
     }
 
-    fn collect_and_stage(&mut self, receiver: &std::sync::mpsc::Receiver<Message>) -> bool {
+    /// Appends the next batches; how many bytes they hold, or none once the
+    /// queue is closed.
+    fn collect_and_stage(
+        &mut self,
+        receiver: &std::sync::mpsc::Receiver<Message>,
+    ) -> Option<usize> {
         let first = loop {
             match receiver.recv() {
                 Ok(Message::Batch(batch)) => break batch,
                 Ok(Message::Flush) => {}
-                Err(_) => return false,
+                Err(_) => return None,
             }
         };
         let mut bytes = 0_usize;
@@ -239,7 +249,7 @@ impl RoundState<'_> {
                 ) => break,
             }
         }
-        true
+        Some(bytes)
     }
 }
 
@@ -261,15 +271,16 @@ fn write_loop(
             holds: &mut holds,
             placed: &mut placed,
         };
-        if !round.collect_and_stage(receiver) {
+        let Some(bytes) = round.collect_and_stage(receiver) else {
             break;
-        }
+        };
         sync_round(
             store,
             &mut writers,
             &mut holds,
             &mut placed,
             &mut hour_cache,
+            bytes,
         );
         if placed.capacity() > 1_024 {
             placed.shrink_to(256);

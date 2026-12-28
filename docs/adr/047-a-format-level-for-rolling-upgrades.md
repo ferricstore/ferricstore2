@@ -4,6 +4,8 @@ Status: accepted (2026-12-22). The user's "k lets do it", given in answer to
 "should the version gate, then release, be next?", which said that both add
 stored data. Design and review are solo; no independent review is claimed.
 Built in steps, each recorded here with its tests before it reaches main.
+Amended by ADR-058 (28 Dec 2026): format level 3 is a history whose lists are there
+once.
 
 ## Context
 

@@ -2,27 +2,30 @@
 //! at what the process holds and one at what the disk has left, the more often
 //! the closer either is to its limit, and they mark what is short. While
 //! anything is, the node refuses the requests that start Flows as busy, and
-//! goes on with all that finish them. Once its memory is almost all used it
-//! refuses what only adds to Flows too (ADR-056).
+//! goes on with all that finish them. The less is left, the more of the rest
+//! it refuses as well (ADR-056, ADR-057).
 
 mod levels;
+mod one;
+mod room;
 #[cfg(test)]
 mod tests;
 mod watcher;
 
-use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use wf_storage::cold::ColdStore;
 use wf_storage::unsynced::Unsynced;
 use wf_storage::usage::Resident;
 
 use levels::Levels;
 pub(crate) use levels::roomy;
+use one::Ones;
+pub(crate) use room::LogRoom;
+use watcher::Written;
 
 /// How much of its disk a node keeps free.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,23 +63,65 @@ pub(crate) enum Resource {
     Disk,
 }
 
-impl Resource {
-    const fn bit(self) -> u8 {
+/// How little of a thing is left, each less than the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Level {
+    /// No new Flows are taken (ADR-054).
+    Short,
+    /// Nor what only adds to Flows (ADR-056).
+    Full,
+    /// What a Flow may need before it ends is taken one at a time when it is
+    /// large (ADR-057).
+    Slow,
+    /// Then only while nothing grows, and what is small one at a time.
+    Spent,
+    /// All of it only while nothing grows; and all that finishes Flows.
+    End,
+}
+
+impl Level {
+    /// Every level, the first reached first.
+    pub(crate) const ALL: [Self; 5] = [Self::Short, Self::Full, Self::Slow, Self::Spent, Self::End];
+    /// The bits of one resource: one for each level it has reached.
+    const BITS: u16 = 0b1_1111;
+
+    /// The bit only a resource at this level or past it has.
+    const fn bit(self) -> u16 {
         match self {
-            Self::Memory => 1,
-            Self::Disk => 2,
+            Self::Short => 0b0_0001,
+            Self::Full => 0b0_0010,
+            Self::Slow => 0b0_0100,
+            Self::Spent => 0b0_1000,
+            Self::End => 0b1_0000,
+        }
+    }
+
+    /// The bits of a resource at this level: its own and those before.
+    const fn reached(self) -> u16 {
+        (self.bit() << 1).wrapping_sub(1)
+    }
+}
+
+impl Resource {
+    /// Where its bits are.
+    const fn shift(self) -> u32 {
+        match self {
+            Self::Memory => 0,
+            Self::Disk => 8,
         }
     }
 }
 
-/// The bit beside those of [`Resource`] that says memory is almost all used.
-const FULL: u8 = 4;
-
 /// What the node is short of now, for every thread to see.
 pub(crate) struct Pressure {
-    short: AtomicU8,
+    short: AtomicU16,
+    /// The requests that bring a Flow something that may go ahead while these
+    /// are taken one at a time (ADR-057).
+    ones: Ones,
     /// Whether a snapshot would free some of the disk that is short.
     wants_snapshot: AtomicBool,
+    /// What the log may still take of it.
+    log: LogRoom,
     /// The memory the process may hold, when the node looks.
     limit: Option<u64>,
     /// The bytes of big values a shard may have on their way to disk.
@@ -95,8 +140,10 @@ impl Pressure {
     /// nothing yet.
     pub(crate) fn new(guard: &Guard, shards: u16) -> Self {
         Self {
-            short: AtomicU8::new(0),
+            short: AtomicU16::new(0),
+            ones: Ones::default(),
             wants_snapshot: AtomicBool::new(false),
+            log: LogRoom::default(),
             limit: guard.memory,
             sending: levels::sending(guard.memory, shards),
         }
@@ -134,12 +181,46 @@ impl Pressure {
 
     /// Whether it is short of `resource` now.
     pub(crate) fn short(&self, resource: Resource) -> bool {
-        self.short.load(Ordering::Relaxed) & resource.bit() != 0
+        self.at(resource, Level::Short)
     }
 
-    /// Whether its memory is almost all used (ADR-056).
-    pub(crate) fn full(&self) -> bool {
-        self.short.load(Ordering::Relaxed) & FULL != 0
+    /// Whether `resource` is at `level` or past it.
+    pub(crate) fn at(&self, resource: Resource, level: Level) -> bool {
+        self.short.load(Ordering::Relaxed) & (level.bit() << resource.shift()) != 0
+    }
+
+    /// Whether either is.
+    pub(crate) fn either(&self, level: Level) -> bool {
+        let bits = level.bit() | (level.bit() << Resource::Disk.shift());
+        self.short.load(Ordering::Relaxed) & bits != 0
+    }
+
+    /// The level `resource` is at.
+    fn level(&self, resource: Resource) -> Option<Level> {
+        let mut levels = Level::ALL.into_iter().rev();
+        levels.find(|level| self.at(resource, *level))
+    }
+
+    /// Whether a request that brings a Flow something may go ahead now: any
+    /// while there is room, and one at a time near the end of either, a
+    /// `large` one sooner.
+    pub(crate) fn takes_needed(&self, large: bool) -> bool {
+        let one = if large { Level::Slow } else { Level::Spent };
+        [Resource::Memory, Resource::Disk]
+            .into_iter()
+            .all(|resource| !self.at(resource, one) || self.ones.take(resource, large))
+    }
+
+    /// Says whether `resource` lets one more go ahead, of those not large and
+    /// of those that are.
+    pub(crate) fn let_one(&self, resource: Resource, [small, large]: [bool; 2]) {
+        self.ones.give(resource, false, small);
+        self.ones.give(resource, true, large);
+    }
+
+    /// What the log may still take of the disk.
+    pub(crate) const fn log(&self) -> &LogRoom {
+        &self.log
     }
 
     /// Whether the disk is short and a snapshot would free some of it.
@@ -152,22 +233,14 @@ impl Pressure {
         self.wants_snapshot.store(wants, Ordering::Relaxed);
     }
 
-    /// Marks it short of `resource`, or no longer.
-    pub(crate) fn mark(&self, resource: Resource, short: bool) {
-        self.set(resource.bit(), short);
-    }
-
-    /// Marks its memory almost all used, or no longer.
-    pub(crate) fn mark_full(&self, full: bool) {
-        self.set(FULL, full);
-    }
-
-    fn set(&self, bit: u8, on: bool) {
-        if on {
-            self.short.fetch_or(bit, Ordering::Relaxed);
-        } else {
-            self.short.fetch_and(!bit, Ordering::Relaxed);
-        }
+    /// Marks `resource` as at `level`, or as short of nothing. One thread
+    /// marks each; between the two steps it is at the lesser of both levels.
+    pub(crate) fn mark(&self, resource: Resource, level: Option<Level>) {
+        let shift = resource.shift();
+        let reached = level.map_or(0, Level::reached) << shift;
+        let others = !(Level::BITS << shift);
+        self.short.fetch_and(others | reached, Ordering::Relaxed);
+        self.short.fetch_or(reached, Ordering::Relaxed);
     }
 }
 
@@ -184,19 +257,19 @@ type Look = Box<dyn FnMut(Instant) -> Duration + Send>;
 impl Watch {
     /// Looks once, so that a node opened short takes no new Flow, and then
     /// on threads of its own; `None` when one does not start. `disk` is where
-    /// the node's data is, and its cold files.
+    /// the node writes.
     pub(crate) fn start(
         guard: &Guard,
-        disk: (&Path, Arc<ColdStore>),
+        disk: Written<'_>,
         pressure: &Arc<Pressure>,
     ) -> Option<Self> {
-        let new = watcher::New::default();
+        let log = watcher::Log::default();
         let mut looks: Vec<(&'static str, Look)> = Vec::new();
-        if let Some(mut memory) = watcher::Memory::new(guard, pressure, &new) {
+        if let Some(mut memory) = watcher::Memory::new(guard, pressure, &log) {
             memory.look(Instant::now());
             looks.push(("wf-memory", Box::new(move |now| memory.look(now))));
         }
-        if let Some(mut disk) = watcher::Disk::new(guard, disk, pressure, &new) {
+        if let Some(mut disk) = watcher::Disk::new(guard, disk, pressure, &log) {
             disk.look(Instant::now());
             looks.push(("wf-disk", Box::new(move |now| disk.look(now))));
         }

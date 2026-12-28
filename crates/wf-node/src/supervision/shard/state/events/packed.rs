@@ -4,7 +4,10 @@
 //! Event layout: kind code, then `at`, version, fence and attempts as
 //! LEB128; state as length and bytes; a lease flag with owner and deadline;
 //! next run time plus one (0 for none); priority; the payload, result and
-//! error reference versions (0 for none); a retry flag with the audit.
+//! error reference versions (0 for none); a retry flag with the audit; a bit
+//! per present extra (value references, attributes, state metadata, then
+//! those of the event), and each one's bytes. The first three are held as
+//! [`super::shared`] says.
 
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_domain::history::RetryHistory;
@@ -12,6 +15,7 @@ use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
 use wf_domain::retry::RetryDecision;
 use wf_types::version::TimestampMillis;
 
+use super::shared::SHARED;
 use super::{kind_code, kind_of};
 
 const BACKOFFS: [BackoffKind; 4] = [
@@ -22,14 +26,16 @@ const BACKOFFS: [BackoffKind; 4] = [
 ];
 
 /// Packed LEB128 event stream, oldest first.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct EncodedHistory {
     pub(super) bytes: Vec<u8>,
+    /// What the newest event with a shared list carries; empty with none.
+    pub(super) list: Box<[u8]>,
     pub(super) count: u32,
     pub(super) last_start: u32,
 }
 
-fn varint(out: &mut Vec<u8>, mut value: u64) {
+pub(super) fn varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let [low, ..] = value.to_le_bytes();
         let byte = low & 0x7F;
@@ -42,24 +48,24 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-fn bytes(out: &mut Vec<u8>, value: &[u8]) {
+pub(super) fn bytes(out: &mut Vec<u8>, value: &[u8]) {
     varint(out, u64::try_from(value.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(value);
 }
 
 /// The stream ended inside a value.
-struct Truncated;
+pub(super) struct Truncated;
 
-struct Cursor<'a>(&'a [u8]);
+pub(super) struct Cursor<'a>(pub(super) &'a [u8]);
 
 impl<'a> Cursor<'a> {
-    fn u8(&mut self) -> Option<u8> {
+    pub(super) fn u8(&mut self) -> Option<u8> {
         let (&byte, rest) = self.0.split_first()?;
         self.0 = rest;
         Some(byte)
     }
 
-    fn varint(&mut self) -> Option<u64> {
+    pub(super) fn varint(&mut self) -> Option<u64> {
         let mut value = 0_u64;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
@@ -71,18 +77,19 @@ impl<'a> Cursor<'a> {
         None
     }
 
-    fn bytes(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn bytes(&mut self) -> Option<&'a [u8]> {
         let length = usize::try_from(self.varint()?).ok()?;
+        self.take(length)
+    }
+
+    pub(super) fn take(&mut self, length: usize) -> Option<&'a [u8]> {
         let (head, rest) = self.0.split_at_checked(length)?;
         self.0 = rest;
         Some(head)
     }
 
     fn skip_bytes(&mut self) -> Option<()> {
-        let length = usize::try_from(self.varint()?).ok()?;
-        let (_, rest) = self.0.split_at_checked(length)?;
-        self.0 = rest;
-        Some(())
+        self.bytes().map(|_| ())
     }
 
     /// A value stored plus one, with 0 for none.
@@ -93,6 +100,7 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Appends `event` up to its extras.
 fn encode_with_at(out: &mut Vec<u8>, event: &HistoryEvent, at: u64) -> Option<()> {
     out.push(kind_code(event.kind));
     for number in [at, event.version, event.fence, event.attempts] {
@@ -118,18 +126,6 @@ fn encode_with_at(out: &mut Vec<u8>, event: &HistoryEvent, at: u64) -> Option<()
             out.push(1);
             encode_retry(out, retry)?;
         }
-    }
-    // A bit per present extra (value references, attributes, state
-    // metadata), then each one's JSON.
-    let mut present = 0_u8;
-    for (bit, extra) in event.extras.iter().enumerate() {
-        if extra.is_some() {
-            present |= 1_u8.checked_shl(u32::try_from(bit).ok()?)?;
-        }
-    }
-    out.push(present);
-    for extra in event.extras.iter().flatten() {
-        bytes(out, extra);
     }
     Some(())
 }
@@ -192,7 +188,8 @@ fn decode_retry(cursor: &mut Cursor<'_>) -> Option<RetryHistory> {
     })
 }
 
-fn decode(cursor: &mut Cursor<'_>) -> Option<HistoryEvent> {
+/// The next event, as the files hold it.
+pub(super) fn decode(cursor: &mut Cursor<'_>) -> Option<HistoryEvent> {
     let kind = kind_of(cursor.u8()?)?;
     let at = cursor.varint()?;
     let version = cursor.varint()?;
@@ -255,9 +252,9 @@ fn skip_retry(cursor: &mut Cursor<'_>) -> Option<()> {
     cursor.skip_bytes()
 }
 
-/// Advances `cursor` across one encoded event without allocating any buffers,
-/// matching [`decode`] validation byte-for-byte.
-fn skip_one(cursor: &mut Cursor<'_>) -> Option<()> {
+/// Advances `cursor` across one event up to its `present` byte, without a
+/// heap allocation, with the same checks as [`decode`].
+pub(super) fn skip_head(cursor: &mut Cursor<'_>) -> Option<()> {
     let _kind = kind_of(cursor.u8()?)?;
     for _ in 0..4 {
         let _num = cursor.varint()?;
@@ -281,7 +278,16 @@ fn skip_one(cursor: &mut Cursor<'_>) -> Option<()> {
         1 => skip_retry(cursor)?,
         _ => return None,
     }
+    Some(())
+}
+
+/// Advances `cursor` across one event, whether its list is shared or not.
+pub(super) fn skip_one(cursor: &mut Cursor<'_>) -> Option<()> {
+    skip_head(cursor)?;
     let present = cursor.u8()?;
+    if present & SHARED != 0 {
+        cursor.skip_bytes()?;
+    }
     for bit in 0_u32..7 {
         if present & 1_u8.checked_shl(bit)? != 0 {
             cursor.skip_bytes()?;
@@ -304,6 +310,7 @@ impl EncodedHistory {
             self.bytes.truncate(start);
             return;
         }
+        self.push_extras(event);
         self.last_start = u32::try_from(start).unwrap_or(u32::MAX);
         self.count = self.count.saturating_add(1);
         while u64::from(self.count) > cap.max(1) && self.drop_first() {}
@@ -334,49 +341,5 @@ impl EncodedHistory {
             }
             _ => 0,
         }
-    }
-
-    pub(super) fn events(&self) -> Vec<HistoryEvent> {
-        let mut cursor = Cursor(&self.bytes);
-        let mut events = Vec::with_capacity(usize::try_from(self.count).unwrap_or(0));
-        while !cursor.0.is_empty() {
-            match decode(&mut cursor) {
-                Some(event) => events.push(event),
-                None => break,
-            }
-        }
-        events
-    }
-
-    /// Decodes only the newest `count` events, skipping earlier events without
-    /// heap allocation.
-    pub(super) fn last_n(&self, count: usize) -> Vec<HistoryEvent> {
-        let total = usize::try_from(self.count).unwrap_or(0);
-        if count == 0 || total == 0 {
-            return Vec::new();
-        }
-        if count == 1 {
-            return self.last().into_iter().collect();
-        }
-        let mut cursor = Cursor(&self.bytes);
-        let skip = total.saturating_sub(count);
-        for _ in 0..skip {
-            if skip_one(&mut cursor).is_none() {
-                return Vec::new();
-            }
-        }
-        let mut events = Vec::with_capacity(count.min(total));
-        while !cursor.0.is_empty() {
-            match decode(&mut cursor) {
-                Some(event) => events.push(event),
-                None => break,
-            }
-        }
-        events
-    }
-
-    pub(super) fn last(&self) -> Option<HistoryEvent> {
-        let start = usize::try_from(self.last_start).ok()?;
-        decode(&mut Cursor(self.bytes.get(start..)?))
     }
 }

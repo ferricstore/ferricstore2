@@ -9,7 +9,6 @@ use wf_storage::cold::{ColdReader, Location};
 
 use crate::composition::NodeError;
 
-use super::super::image;
 use super::kept;
 use super::{Entry, ShardState};
 
@@ -24,7 +23,7 @@ fn verify_stub_batch(reader: &mut ColdReader, batch: &mut Vec<Location>) -> Resu
     let mut all_valid = true;
     reader
         .read_batch(batch, |_, bytes| {
-            if all_valid && !image::validate_cold_image(bytes) {
+            if all_valid && !super::cold::form::validate(bytes) {
                 all_valid = false;
             }
         })
@@ -155,7 +154,7 @@ mod tests {
     use wf_types::version::{Fence, TimestampMillis};
 
     use super::super::super::image::{self, Kept};
-    use super::super::cold::image_parts;
+    use super::super::cold::form::{image_parts, validate};
     use super::super::events::History;
     use super::super::tally::Tally;
 
@@ -216,13 +215,13 @@ mod tests {
     #[test]
     fn validate_cold_image_matches_image_parts_on_valid_and_corrupt_inputs() -> Result<(), String> {
         let valid = sample_cold_image()?;
-        assert!(image::validate_cold_image(&valid));
+        assert!(validate(&valid));
         assert!(image_parts(&valid).is_some());
 
         for cut in 0..valid.len() {
             let prefix = valid.get(..cut).ok_or("prefix")?;
             assert_eq!(
-                image::validate_cold_image(prefix),
+                validate(prefix),
                 image_parts(prefix).is_some(),
                 "mismatch at cut {cut}"
             );
@@ -234,10 +233,7 @@ mod tests {
             let bumped = u32::from_be_bytes(*len_slot).saturating_add(1);
             *len_slot = bumped.to_be_bytes();
         }
-        assert_eq!(
-            image::validate_cold_image(&bad_rec_len),
-            image_parts(&bad_rec_len).is_some()
-        );
+        assert_eq!(validate(&bad_rec_len), image_parts(&bad_rec_len).is_some());
 
         // Zero history count with non-empty packed bytes fails both.
         let rec_len = usize::try_from(u32::from_be_bytes(*valid.first_chunk::<4>().ok_or("len")?))
@@ -246,7 +242,7 @@ mod tests {
         if let Some(count_slot) = zero_count.get_mut(4 + rec_len..8 + rec_len) {
             count_slot.copy_from_slice(&0_u32.to_be_bytes());
         }
-        assert!(!image::validate_cold_image(&zero_count));
+        assert!(!validate(&zero_count));
         assert!(image_parts(&zero_count).is_none());
         Ok(())
     }

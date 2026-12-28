@@ -20,6 +20,11 @@ order index), and adds names to the page of
 2026): with hardly any memory left, values, plain signals and new schedules are
 refused too (decision 7); memory and disk have a thread each
 (decision 11); freed memory goes back after 100 ms (decision 6).
+Amended by [ADR-057](057-the-last-of-memory-and-disk-is-for-finishing-flows.md) (28
+Dec 2026): five levels, for the disk too; rewinds and schedules start no Flows while
+either is short (decision 7); what is on its way to the disk counts as used (decision
+9); the log leaves the next snapshot its room, and all changes wait for it when there
+is no more (decisions 9 and 10).
 
 ## Context
 

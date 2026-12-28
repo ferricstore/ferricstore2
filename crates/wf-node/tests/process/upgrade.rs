@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use wf_consensus::group::NEWEST;
 
 use super::group::members;
 use super::http::{DEFAULT, post};
@@ -51,10 +52,11 @@ fn a_new_group_writes_the_newest_level_and_names_its_members() -> TestResult {
         ["ferricstore2-1", "ferricstore2-2", "ferricstore2-3"]
     );
     // Asked again, the leader says the level; another names the leader.
+    let level = format!("\"value\":{NEWEST}");
     for port in ports {
         let answer = upgrade(port, "FINALIZE")?.to_string();
         assert!(
-            answer.contains("\"value\":2") || answer.contains("FINALIZE to ferricstore2-"),
+            answer.contains(&level) || answer.contains("FINALIZE to ferricstore2-"),
             "{answer}"
         );
     }

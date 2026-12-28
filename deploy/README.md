@@ -47,21 +47,34 @@ slows the producers down; before, it stopped the node.
 - **Memory:** new Flows stop at 88% of the container's limit, or of the
   machine's memory where there is none, a little sooner on a small one, and
   start again 4% lower. `FERRICSTORE_MAX_MEMORY` sets the limit in bytes.
-- **Hardly any memory left:** about halfway from there to the limit, and with 128
-  MiB left at the latest on a machine of 2 GB or more, the node is *full*. Then it
-  answers `busy` as well to what only adds to its memory: `FLOW.VALUE.PUT`, a
-  `FLOW.SIGNAL` without `TRANSITION_TO`, and `FLOW.SCHEDULE.CREATE`. What a Flow
-  may need before it can end goes through whatever is left, for that is how the
-  node gets room: claims, moves, retries, completions, signals that move a Flow,
-  effects and approvals. `ferricstore_memory_full` is 1 meanwhile.
 - **Disk:** the node keeps free what finishing the Flows it has takes: about as
   much as the data of those that wait or run, and 512 MiB. So a disk holds about
   half its size in waiting work. `FERRICSTORE_MIN_FREE_DISK` sets the bytes to
   keep free instead.
 
-`0` switches either off. The log says when new Flows, and what only adds, are
-first refused and why, and when they are taken again; `ferricstore_short_of` on the
-[metrics page](#metrics) is 1 meanwhile.
+The less is left after that, the more it answers `busy` to:
+
+| Left of memory (4 GB) | Left of disk, past the Flows' own part | Also `busy` |
+|---|---|---|
+| 12% | 512 MiB | what starts Flows: creates, `FLOW.REWIND`, `FLOW.FORK`, `FLOW.SCHEDULE.FIRE`. Schedules that are due wait, and fire once there is room |
+| 6% | 256 | what only adds: `FLOW.VALUE.PUT`, a `FLOW.SIGNAL` without `TRANSITION_TO`, `FLOW.SCHEDULE.CREATE` |
+| 5.4% | 128 | what a Flow may need before it ends, when it brings 1 KiB or more: signals that move it, effects, approvals, budgets, children, and moves with values or a payload. One goes ahead at a time, some 50 a second |
+| 4.8% | 64 | the same when it brings less: one at a time. A large one only while what is used does not grow |
+| 4.2% | 32 | both only while it does not grow |
+
+What finishes Flows goes on at every level, for that is how the node gets room:
+claims, renewals, completions, retries, cancels, and moves that bring nothing. A
+Flow that waits for a signal may wait longer while the node is that full.
+
+One thing stops these too, for a moment. The log holds what each change wrote until
+a snapshot is taken, and the snapshot needs room of its own. On a disk so full that
+the log would take that room, everything that changes a Flow is `busy` until the
+snapshot is written: for tenths of a second on a fast disk, longer on a slow one, and
+again as long as clients keep filling it. Reads go on.
+
+`0` switches either off. The log says when each kind is first refused and why,
+and when it is taken again. On the [metrics page](#metrics) `ferricstore_short_of`
+is 1 from the first row on, and `ferricstore_full` from the second.
 
 What a node needs:
 
@@ -283,8 +296,8 @@ groups:
       - alert: FerricStoreFull
         expr: max by (instance, resource) (ferricstore_short_of) == 1
         for: 1m
-      - alert: FerricStoreNoMemoryLeft
-        expr: ferricstore_memory_full == 1
+      - alert: FerricStoreNothingLeft
+        expr: max by (instance, resource) (ferricstore_full) == 1
         for: 1m
       - alert: FerricStoreConnectionsFull
         expr: ferricstore_connections / ferricstore_connections_limit > 0.9
@@ -297,7 +310,8 @@ groups:
 ```
 
 A node that is `Full` refuses new Flows until some finish, and one with
-`NoMemoryLeft` values and plain signals too ([Memory and disk](#memory-and-disk)); `process_resident_memory_bytes /
+`NothingLeft` values and plain signals too, and soon more
+([Memory and disk](#memory-and-disk)); `process_resident_memory_bytes /
 ferricstore_memory_limit_bytes` and `ferricstore_disk_free_bytes` say how near
 it is before that.
 
@@ -336,8 +350,15 @@ lead, the group stays at the oldest level and the log says so: send
 
 A node without a group has no level to raise and writes a release's new forms
 at once. It can go back to an older release until it stores the first of them:
-for 0.2.10 and before, until the first `FLOW.RELEASE`. From then on the older
-release refuses the data when it starts.
+
+- for 0.2.10 and before, until the first `FLOW.RELEASE`;
+- for 0.2.15 and before, until it writes the history of a Flow that carries named
+  values, attributes or state metadata through several events: about 1 KiB of
+  them, all events taken together, which a few values reach in a few events. It
+  writes one with its next snapshot, or when such a Flow ends.
+
+From then on the older release refuses the data when it starts. So keep a copy of
+the data directory, taken while the node is stopped, if you may want to go back.
 
 ## Stopping workers that hold Flows
 

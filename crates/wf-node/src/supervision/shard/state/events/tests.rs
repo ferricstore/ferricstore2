@@ -1,5 +1,7 @@
 mod packed;
+mod shared;
 mod spill;
+mod stored;
 
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::record::FlowMeta;
@@ -63,7 +65,7 @@ fn make_record(spec: &RecSpec<'_>) -> Result<WorkflowRecord, String> {
 }
 
 fn packed_bytes(history: &History) -> Vec<u8> {
-    let mut out = Vec::with_capacity(history.packed_estimate());
+    let mut out = Vec::with_capacity(history.estimate(false));
     history.encode_packed_into(&mut out);
     out
 }

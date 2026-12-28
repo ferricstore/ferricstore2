@@ -150,7 +150,7 @@ impl Snapshots {
         progress.written = Some(id);
         progress.base = base;
         // However it was asked for, a snapshot in place ends the waits.
-        self.reset_waits();
+        self.reset_waits(router);
         if let Some(begun) = begun {
             // A file not deleted now is tried again after the next one.
             drop(self.cold.snapshot_written(begun));

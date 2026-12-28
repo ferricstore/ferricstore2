@@ -63,7 +63,8 @@ fn finished_block(
 
 impl ShardState {
     fn encode_entry(&self, out: &mut Vec<u8>, key: &Key, entry: &Entry) -> Option<()> {
-        super::capture::encode_record_with_history(out, key, entry, Kept::All(self.cold_store()))
+        let form = (Kept::All(self.cold_store()), self.active_level());
+        super::capture::encode_record_with_history(out, key, entry, form).map(drop)
     }
 
     /// Packs hot Flows as `[u32_be len][record]` frames into ~256 KiB
@@ -211,5 +212,7 @@ impl ShardState {
 mod gone;
 #[cfg(test)]
 mod install_cold;
+#[cfg(test)]
+mod lists;
 #[cfg(test)]
 pub(super) mod tests;

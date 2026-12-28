@@ -16,8 +16,8 @@ use wf_domain::workflow::admission::MAX_INLINE_BYTES;
 use wf_types::bounds::MAX_RECORD_ID_BYTES;
 
 use super::super::command::{Malformed, Reader};
-use super::super::state::events::kind_of;
-use super::{KINDS, listed, values};
+use super::super::state::events::{Shared, kind_of};
+use super::{KINDS, SHARES, listed, values};
 
 /// Borrows an optional length-prefixed binary without allocating.
 #[inline]
@@ -94,34 +94,10 @@ impl Checker {
     }
 }
 
-/// Validates a cold-file Flow image
-/// (`[u32 record_len][record][u32 count][u32 last_start][packed history]`)
-/// without heap allocation; returns `true` iff decoding its record and packed
-/// history framing would succeed.
-pub(crate) fn validate_cold_image(bytes: &[u8]) -> bool {
-    validate_cold_inner(bytes).is_ok()
-}
-
-fn validate_cold_inner(bytes: &[u8]) -> Result<(), Malformed> {
-    let (length, rest) = bytes.split_first_chunk::<4>().ok_or(Malformed)?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).map_err(|_| Malformed)?;
-    let (record, rest) = rest.split_at_checked(length).ok_or(Malformed)?;
-    let (count, rest) = rest.split_first_chunk::<4>().ok_or(Malformed)?;
-    let (last, packed) = rest.split_first_chunk::<4>().ok_or(Malformed)?;
-    let count = u32::from_be_bytes(*count);
-    let last = u32::from_be_bytes(*last);
-    let fits = usize::try_from(last)
-        .is_ok_and(|start| start < packed.len() || (packed.is_empty() && start == 0));
-    if !fits || (count > 0) == packed.is_empty() {
-        return Err(Malformed);
-    }
-    let mut reader = Reader(record);
-    validate_record(&mut reader)?;
-    if reader.0.is_empty() {
-        Ok(())
-    } else {
-        Err(Malformed)
-    }
+/// Whether [`super::decode_one`] reads `bytes`, without building the record.
+pub(crate) fn validate_one(bytes: &[u8]) -> bool {
+    let mut reader = Reader(bytes);
+    validate_record(&mut reader).is_ok() && reader.0.is_empty()
 }
 
 fn validate_record(reader: &mut Reader<'_>) -> Result<(), Malformed> {
@@ -205,6 +181,7 @@ fn validate_record(reader: &mut Reader<'_>) -> Result<(), Malformed> {
     match reader.u8()? {
         0 => {}
         1 => validate_history(reader)?,
+        SHARES => Shared::read(reader).map(drop)?,
         _ => return Err(Malformed),
     }
     Ok(())

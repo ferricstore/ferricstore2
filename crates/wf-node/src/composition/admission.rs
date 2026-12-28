@@ -7,20 +7,23 @@
 //!
 //! A node short of memory or disk (ADR-054) refuses the requests that start
 //! Flows whatever the backlog, but for a running Flow's children: without
-//! them it would never end, and what it holds would never come free. One whose
-//! memory is almost all used refuses what only adds to Flows as well (ADR-056),
-//! but not what a Flow may need before it can end: a signal that moves it, a
-//! worker's effect, a question to a person.
+//! them it would never end, and what it holds would never come free. One with
+//! hardly any left refuses what only adds to Flows as well (ADR-056), but not
+//! what a Flow may need before it can end: a signal that moves it, a worker's
+//! effect, a question to a person. Near its very end it takes these one at a
+//! time, and at last none, the large ones first (ADR-057).
 
+mod class;
 #[cfg(test)]
 mod tests;
 
 use std::sync::atomic::Ordering;
 
-use wf_application::commands::flow::FlowCommand;
 use wf_application::commands::queue::ServiceError;
 
 use super::router::Router;
+use crate::supervision::pressure::Level;
+pub(crate) use class::Class;
 
 /// Per-shard backlog limits, in items: a batch counts each of its items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,35 +40,6 @@ impl Default for Admission {
         Self {
             new_work: 16_384,
             other: 65_536,
-        }
-    }
-}
-
-/// Which limit a request is held to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Class {
-    /// Starts Flows.
-    New,
-    /// Starts Flows a running Flow waits for.
-    Children,
-    /// Leaves something with a Flow, or for one, and moves none on.
-    Adds,
-    /// Any other client request.
-    Other,
-}
-
-impl Class {
-    pub(crate) const fn of(command: &FlowCommand) -> Self {
-        match command {
-            FlowCommand::Create(_)
-            | FlowCommand::CreateMany(_)
-            | FlowCommand::StartAndClaim(_)
-            | FlowCommand::RunSteps(_) => Self::New,
-            FlowCommand::SpawnChildren(_) => Self::Children,
-            FlowCommand::Fork(command) if command.starts_flows() => Self::New,
-            FlowCommand::ValuePut(_) => Self::Adds,
-            FlowCommand::Signal(signal) if signal.transition_to.is_none() => Self::Adds,
-            _ => Self::Other,
         }
     }
 }
@@ -89,15 +63,19 @@ impl Router {
         self.busy_when(full, class)
     }
 
-    /// The backlog at which requests of `class` are refused: none on a node
-    /// that is short, for those that start Flows of their own, and none on one
-    /// whose memory is full for those that only add.
+    /// The backlog at which requests of `class` are refused: none for those a
+    /// node with as little left as this one does not take now.
     fn most_waiting(&self, class: Class) -> usize {
         match class {
             Class::New if self.pressure.any() => 0,
-            Class::Adds if self.pressure.full() => 0,
-            Class::New | Class::Children => self.admission.new_work,
-            Class::Adds | Class::Other => self.admission.other,
+            Class::Adds if self.pressure.either(Level::Full) => 0,
+            Class::Children { large } | Class::Needs { large }
+                if !self.pressure.takes_needed(large) =>
+            {
+                0
+            }
+            Class::New | Class::Children { .. } => self.admission.new_work,
+            Class::Adds | Class::Needs { .. } | Class::Other => self.admission.other,
         }
     }
 
@@ -108,8 +86,8 @@ impl Router {
         }
         let [new, other] = &self.busy;
         let refused = match class {
-            Class::New | Class::Children => new,
-            Class::Adds | Class::Other => other,
+            Class::New | Class::Children { .. } => new,
+            Class::Adds | Class::Needs { .. } | Class::Other => other,
         };
         refused.fetch_add(1, Ordering::Relaxed);
         Err(ServiceError::Busy)

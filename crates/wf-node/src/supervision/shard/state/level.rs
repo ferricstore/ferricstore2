@@ -43,6 +43,11 @@ impl ShardState {
         self.level.held
     }
 
+    /// The newest level whose forms this node may write now.
+    pub(super) fn active_level(&self) -> u16 {
+        self.level.active.get()
+    }
+
     /// Decides a raise to `level`, on shard 0; the record that makes it, or
     /// none when the level is held already.
     pub(crate) fn raise_level(&mut self, level: u16) -> Option<Logged> {
@@ -56,7 +61,7 @@ impl ShardState {
     /// Refuses `what`, whose record an older member could not read, while the
     /// group writes a level below `level`.
     pub(super) fn require_level(&self, level: u16, what: &str) -> Result<(), ServiceError> {
-        let active = self.level.active.get();
+        let active = self.active_level();
         if active >= level {
             return Ok(());
         }

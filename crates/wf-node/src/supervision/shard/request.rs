@@ -67,6 +67,12 @@ impl Request {
         }
     }
 
+    /// Whether a client asked for it and it may change something, so that the
+    /// log takes it.
+    pub(crate) fn changes(&self) -> bool {
+        !self.internal() && !self.reads_only() && !matches!(self, Self::Peek { .. })
+    }
+
     /// Answers it with `error` without running it.
     pub(crate) fn fail(self, error: ServiceError) {
         match self {

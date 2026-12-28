@@ -7,9 +7,12 @@
 //! seamlessly into [`EncodedHistory`].
 
 mod direct;
+mod equal;
 mod inline;
 mod packed;
+mod shared;
 mod snapshot;
+mod stored;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +25,7 @@ use super::tally::Recording;
 use direct::INITIAL_HISTORY_CAP;
 use inline::{FastEvent, INLINE_EVENTS, INLINE_STATE_BUF, encode_fast_event, materialize_inline};
 use packed::EncodedHistory;
+pub(crate) use stored::Shared;
 
 #[derive(Clone, Debug)]
 enum Repr {
@@ -56,91 +60,6 @@ impl Default for History {
     }
 }
 
-impl PartialEq for History {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (
-                Repr::Inline {
-                    base_at: left_base,
-                    events: left_events,
-                    worker: left_worker,
-                    len: left_len,
-                    state_buf_len: left_state_len,
-                    priority: left_priority,
-                    state_buf: left_state_buf,
-                },
-                Repr::Inline {
-                    base_at: right_base,
-                    events: right_events,
-                    worker: right_worker,
-                    len: right_len,
-                    state_buf_len: right_state_len,
-                    priority: right_priority,
-                    state_buf: right_state_buf,
-                },
-            ) => {
-                if left_len != right_len {
-                    return false;
-                }
-                if *left_len == 0 {
-                    return true;
-                }
-                let n = usize::from(*left_len);
-                let sn = usize::from(*left_state_len);
-                left_base == right_base
-                    && left_priority == right_priority
-                    && left_worker == right_worker
-                    && left_state_len == right_state_len
-                    && left_events.get(..n) == right_events.get(..n)
-                    && left_state_buf.get(..sn) == right_state_buf.get(..sn)
-            }
-            (Repr::Encoded(left), Repr::Encoded(right)) => left == right,
-            (
-                Repr::Inline {
-                    base_at,
-                    events,
-                    worker,
-                    len,
-                    priority,
-                    state_buf,
-                    ..
-                },
-                Repr::Encoded(encoded),
-            )
-            | (
-                Repr::Encoded(encoded),
-                Repr::Inline {
-                    base_at,
-                    events,
-                    worker,
-                    len,
-                    priority,
-                    state_buf,
-                    ..
-                },
-            ) => {
-                if u32::from(*len) != encoded.count {
-                    return false;
-                }
-                if *len == 0 {
-                    return encoded.bytes.is_empty() && encoded.last_start == 0;
-                }
-                materialize_inline(
-                    *base_at,
-                    events,
-                    *len,
-                    *priority,
-                    state_buf,
-                    worker.as_deref(),
-                    encoded.bytes.len(),
-                ) == *encoded
-            }
-        }
-    }
-}
-
-impl Eq for History {}
-
 /// The domain event kinds by their index, then 14 for `value_put`.
 pub(crate) const fn kind_code(kind: HistoryKind) -> u8 {
     match kind {
@@ -169,6 +88,15 @@ impl History {
     #[cfg(test)]
     fn is_inline(&self) -> bool {
         matches!(self.0, Repr::Inline { .. })
+    }
+
+    /// The bytes held in memory for the events.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        match &self.0 {
+            Repr::Inline { .. } => 0,
+            Repr::Encoded(encoded) => encoded.bytes.len().saturating_add(encoded.list.len()),
+        }
     }
 
     /// Materializes `self` into [`EncodedHistory`] if inline, then runs `f`.
@@ -314,8 +242,9 @@ impl History {
         }
     }
 
-    /// Upper-bound byte estimate for [`Self::encode_packed_into`].
-    pub(crate) fn packed_estimate(&self) -> usize {
+    /// About how many bytes a file takes for it, or more, with its lists once
+    /// when it `shares` them.
+    pub(crate) fn estimate(&self, shares: bool) -> usize {
         match &self.0 {
             Repr::Inline {
                 len,
@@ -326,12 +255,18 @@ impl History {
                 .saturating_add(usize::from(*len).saturating_mul(48))
                 .saturating_add(usize::from(*state_buf_len))
                 .saturating_add(worker.as_ref().map_or(0, |w| w.len().saturating_add(12))),
-            Repr::Encoded(encoded) => 8_usize.saturating_add(encoded.bytes.len()),
+            Repr::Encoded(encoded) if shares => encoded
+                .bytes
+                .len()
+                .saturating_add(encoded.list.len())
+                .saturating_add(24),
+            Repr::Encoded(encoded) => 8_usize.saturating_add(encoded.plain_estimate()),
         }
     }
 
     /// Appends the packed cold-file form (`count`, `last_start`, stream bytes)
-    /// directly into `out` with zero intermediate heap allocation (ADR-016).
+    /// directly into `out`, without an intermediate heap allocation unless its
+    /// events share a list (ADR-016, ADR-058).
     pub(crate) fn encode_packed_into(&self, out: &mut Vec<u8>) {
         match &self.0 {
             Repr::Inline {
@@ -366,23 +301,33 @@ impl History {
                 }
             }
             Repr::Encoded(encoded) => {
-                out.extend_from_slice(&encoded.count.to_be_bytes());
-                out.extend_from_slice(&encoded.last_start.to_be_bytes());
-                out.extend_from_slice(&encoded.bytes);
+                let plain = encoded.plain();
+                out.extend_from_slice(&plain.count.to_be_bytes());
+                out.extend_from_slice(&plain.last_start.to_be_bytes());
+                out.extend_from_slice(&plain.bytes);
             }
         }
+    }
+
+    /// Whether a packed form's count and offset fit its bytes.
+    pub(crate) fn fits(bytes: &[u8], count: u32, last_start: u32) -> bool {
+        let starts = usize::try_from(last_start)
+            .is_ok_and(|start| start < bytes.len() || (bytes.is_empty() && start == 0));
+        starts && (count > 0) != bytes.is_empty()
     }
 
     /// A history from its packed form; `None` when the count or offset do
     /// not fit the bytes.
     pub(crate) fn from_packed(bytes: Vec<u8>, count: u32, last_start: u32) -> Option<Self> {
-        let fits = usize::try_from(last_start)
-            .is_ok_and(|start| start < bytes.len() || (bytes.is_empty() && start == 0));
-        (fits && (count > 0) != bytes.is_empty()).then_some(Self(Repr::Encoded(EncodedHistory {
-            bytes,
-            count,
-            last_start,
-        })))
+        Self::fits(&bytes, count, last_start).then(|| {
+            let history = EncodedHistory {
+                bytes,
+                count,
+                last_start,
+                ..EncodedHistory::default()
+            };
+            Self(Repr::Encoded(history.shared()))
+        })
     }
 
     /// A history of these events, in order.

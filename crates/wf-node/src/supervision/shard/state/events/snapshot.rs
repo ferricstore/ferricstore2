@@ -200,7 +200,7 @@ impl History {
                 state_buf,
                 worker.as_deref(),
             ),
-            Repr::Encoded(encoded) => encode_encoded_snapshot(&encoded.bytes, out),
+            Repr::Encoded(encoded) => encode_encoded_snapshot(&encoded.plain().bytes, out),
         }
     }
 }
@@ -302,7 +302,7 @@ mod tests {
 
         assert_eq!(actual, expected);
         let decoded = image::decode_one(&actual).ok_or("decode_one")?;
-        assert_eq!(decoded.history, Some(events));
+        assert_eq!(decoded.history.map(image::Carried::events), Some(events));
         Ok(())
     }
 

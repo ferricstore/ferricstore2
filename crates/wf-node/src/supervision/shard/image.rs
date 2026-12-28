@@ -7,7 +7,8 @@
 //! log records: binaries are a `u32` length and bytes, options a `0`/`1` byte
 //! then the value, integers big-endian. A record ends with `0`, or `1` and
 //! its fields beyond the lifecycle record (ADR-014, [`meta`]), then `0`, or
-//! `1` and its history events ([`history`]). An image is written in blocks
+//! `1` and its history events ([`history`]), or `2` and its history with the
+//! lists its events share once (ADR-058). An image is written in blocks
 //! ([`cut`]) and read item by item ([`read`]), never whole (ADR-054).
 
 pub(crate) mod blocks;
@@ -32,7 +33,7 @@ pub(crate) use one::{
     payload_split, peek_arrival, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
-pub(crate) use validate::{Checker, validate_cold_image};
+pub(crate) use validate::{Checker, validate_one};
 pub(crate) use values::Current;
 
 use wf_application::commands::flow::history::HistoryEvent;
@@ -47,7 +48,11 @@ use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
 use super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
+use super::state::events::{History, Shared};
 use cut::Cut;
+
+/// What stands before a history whose lists are there once.
+pub(crate) const SHARES: u8 = 2;
 
 /// One record of an image, ready to store in a shard.
 pub(crate) struct Restored {
@@ -56,8 +61,27 @@ pub(crate) struct Restored {
     pub(crate) priority: u8,
     pub(crate) record: WorkflowRecord,
     pub(crate) meta: Option<FlowMeta>,
-    /// History events, carried by snapshot images only.
-    pub(crate) history: Option<Vec<HistoryEvent>>,
+    /// A snapshot image's whole history, or the events a logged change adds.
+    pub(crate) history: Option<Carried>,
+}
+
+/// The history an image carries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Carried {
+    /// Each event with its own lists.
+    Events(Vec<HistoryEvent>),
+    /// The lists once, as from format level 3 on a snapshot may (ADR-058).
+    Shared(History),
+}
+
+impl Carried {
+    /// Every event, oldest first.
+    pub(crate) fn events(self) -> Vec<HistoryEvent> {
+        match self {
+            Self::Events(events) => events,
+            Self::Shared(history) => history.events(),
+        }
+    }
 }
 
 fn write_five_u64(out: &mut Vec<u8>, values: [u64; 5]) {
@@ -216,7 +240,8 @@ fn decode_record(
     };
     let history = match reader.u8()? {
         0 => None,
-        1 => Some(history::decode(reader)?),
+        1 => Some(Carried::Events(history::decode(reader)?)),
+        SHARES => Some(Carried::Shared(Shared::read(reader)?.history())),
         _ => return Err(Malformed),
     };
     Ok(Restored {

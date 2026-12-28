@@ -129,6 +129,7 @@ pub(super) fn batch_mutation(
     wakes: &mut WakeMask,
 ) {
     let total = batch.items.len();
+    let class = Class::of_batch(&batch);
     let mut per_shard: Vec<BatchItems> = (0..router.shards.len()).map(|_| Vec::new()).collect();
     for (position, mutation) in std::mem::take(&mut batch.items).into_iter().enumerate() {
         let partition = Partition::for_new_flow(&mutation.id, mutation.partition_key.as_deref());
@@ -136,7 +137,7 @@ pub(super) fn batch_mutation(
             items.push((position, mutation, partition));
         }
     }
-    if let Err(error) = router.admit(occupied(&per_shard), Class::Other) {
+    if let Err(error) = router.admit(occupied(&per_shard), class) {
         return reply(Err(error));
     }
     let parts = per_shard.iter().filter(|items| !items.is_empty()).count();

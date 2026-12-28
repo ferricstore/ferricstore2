@@ -1,8 +1,10 @@
 //! A round ends once its changes take its share of what may wait for the log;
 //! the requests it had no room for are the first of the next one (ADR-055).
 
+use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::{self, Term};
 use wf_application::commands::queue::Partition;
@@ -34,6 +36,7 @@ fn links(log: GroupLog, completions: mpsc::Sender<Completion>, round_bytes: usiz
             max_append_bytes: 32 * 1024 * 1024,
         },
         round_bytes,
+        pressure: Arc::default(),
         role: Role::single(),
         summary: Arc::new(ShardSummary::new(
             0,
@@ -74,17 +77,25 @@ fn request(n: usize, create: bool, answers: &mpsc::Sender<(usize, bool)>) -> Tes
 
 type TestRequest = Result<Request, Box<dyn std::error::Error>>;
 
-#[test]
-fn a_round_ends_at_its_bytes_and_the_rest_follows_in_order() -> TestResult {
-    let directory = std::env::temp_dir().join(format!("wf-round-bytes-{}", std::process::id()));
+/// An empty shard and its log in `directory`.
+fn opened(
+    directory: &Path,
+    limits: GroupLogLimits,
+) -> Result<(ShardState, GroupLog), Box<dyn std::error::Error>> {
     let store = ColdStore::open(&directory.join("cold")).map_err(|why| format!("{why:?}"))?;
     let queue = Arc::new(ColdQueue::spawn(&store).map_err(|why| format!("{why:?}"))?);
     let mut state = ShardState::new(60_000, (store, queue, (u64::MAX, Duration::MAX)));
     state.go_live();
     let storage = Arc::new(DirectoryStorage::open(&directory.join("log"))?);
-    let (log, _) = GroupLog::open_replaying_records(storage, GroupLogLimits::default(), |_| {
-        Ok::<_, GroupLogError>(())
-    })?;
+    let (log, _) =
+        GroupLog::open_replaying_records(storage, limits, |_| Ok::<_, GroupLogError>(()))?;
+    Ok((state, log))
+}
+
+#[test]
+fn a_round_ends_at_its_bytes_and_the_rest_follows_in_order() -> TestResult {
+    let directory = std::env::temp_dir().join(format!("wf-round-bytes-{}", std::process::id()));
+    let (state, log) = opened(&directory, GroupLogLimits::default())?;
     let (completions, rounds) = mpsc::channel();
     // Two creates and what completes a third.
     let links = links(log, completions, 2 * PAYLOAD + PAYLOAD / 2);
@@ -111,6 +122,85 @@ fn a_round_ends_at_its_bytes_and_the_rest_follows_in_order() -> TestResult {
     let order: Vec<(usize, bool)> = answered.try_iter().collect();
     let expected: Vec<(usize, bool)> = (0..10).flat_map(|n| [(n, true); 2]).collect();
     assert_eq!(order, expected);
+    drop(sender);
+    assert!(shard.join().is_ok());
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn a_shard_whose_log_failed_takes_nothing_more_into_memory() -> TestResult {
+    let directory = std::env::temp_dir().join(format!("wf-log-failed-{}", std::process::id()));
+    // It takes no change with a payload.
+    let limits = GroupLogLimits {
+        max_record_bytes: PAYLOAD / 2,
+        ..GroupLogLimits::default()
+    };
+    let (state, log) = opened(&directory, limits)?;
+    let (completions, _rounds) = mpsc::channel();
+    let links = links(log, completions, 1);
+    let summary = Arc::clone(&links.summary);
+    let inbox = ShardInbox::new();
+    let sender = ShardSender::new(Arc::clone(&inbox));
+    let (answers, answered) = mpsc::channel();
+    let shard = std::thread::spawn(move || run(state, &inbox, &links));
+    for n in 0..5 {
+        assert!(sender.push(request(n, true, &answers)?, false).is_ok());
+        assert_eq!(answered.recv_timeout(LIMIT)?, (n, false));
+    }
+    // A read would find what is not in the log.
+    assert!(sender.push(request(0, false, &answers)?, false).is_ok());
+    assert_eq!(answered.recv_timeout(LIMIT)?, (0, false));
+    drop(sender);
+    assert!(shard.join().is_ok());
+    assert_eq!(summary.ready.load(Ordering::Relaxed), 1);
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[test]
+fn a_log_without_room_takes_no_change_and_the_shard_goes_on() -> TestResult {
+    let directory = std::env::temp_dir().join(format!("wf-log-room-{}", std::process::id()));
+    let (state, log) = opened(&directory, GroupLogLimits::default())?;
+    let (completions, rounds) = mpsc::channel();
+    let links = links(log, completions, 100 * PAYLOAD);
+    let summary = Arc::clone(&links.summary);
+    let pressure = Arc::clone(&links.pressure);
+    pressure.log().freed_by_snapshots(true);
+    // Room for one create and a part of the next.
+    pressure
+        .log()
+        .limit(0, Some(u64::try_from(PAYLOAD * 3 / 2)?));
+    let inbox = ShardInbox::new();
+    let sender = ShardSender::new(Arc::clone(&inbox));
+    let (answers, answered) = mpsc::channel();
+    for n in 0..5 {
+        assert!(sender.push(request(n, true, &answers)?, false).is_ok());
+    }
+    // It finds what is there, whatever the log may take.
+    assert!(sender.push(request(0, false, &answers)?, false).is_ok());
+    let shard = std::thread::spawn(move || run(state, &inbox, &links));
+    let answer = |count: usize| {
+        let (mut got, until) = (Vec::new(), Instant::now() + LIMIT);
+        while got.len() < count && Instant::now() < until {
+            if let Ok(round) = rounds.recv_timeout(Duration::from_millis(20)) {
+                let finishes = round.finishes.into_iter();
+                finishes.for_each(|finish| finish.call(Ok(())));
+            }
+            got.extend(answered.try_iter());
+        }
+        got.sort_unstable();
+        got
+    };
+    let created = [(0, true), (0, true), (1, true)];
+    let refused = [(2, false), (3, false), (4, false)];
+    assert_eq!(answer(6), [&created[..], &refused[..]].concat());
+    assert_eq!(summary.ready.load(Ordering::Relaxed), 2);
+    assert!(pressure.log().spent());
+    // The next look finds that a snapshot let the log go.
+    pressure.log().limit(0, None);
+    assert!(sender.push(request(2, true, &answers)?, false).is_ok());
+    assert_eq!(answer(1), [(2, true)]);
     drop(sender);
     assert!(shard.join().is_ok());
     std::fs::remove_dir_all(directory)?;

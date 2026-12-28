@@ -90,6 +90,12 @@ impl LogGauge {
         self.0.has_failed()
     }
 
+    /// Record bytes that wait to be written.
+    #[must_use]
+    pub fn queued_bytes(&self) -> u64 {
+        u64::try_from(self.0.queued_bytes()).unwrap_or(u64::MAX)
+    }
+
     /// What the log tells of itself now.
     #[must_use]
     pub fn read(&self) -> LogReading {
@@ -97,7 +103,7 @@ impl LogGauge {
         let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
         LogReading {
             failed: self.failed(),
-            queued_bytes: u64::try_from(self.0.queued_bytes()).unwrap_or(u64::MAX),
+            queued_bytes: self.queued_bytes(),
             written_bytes: read(&timing.written),
             syncs: SyncTimes {
                 counts: timing.buckets.each_ref().map(read),

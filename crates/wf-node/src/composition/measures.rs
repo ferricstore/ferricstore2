@@ -9,7 +9,7 @@ use wf_consensus::group::{Member, Status};
 use wf_storage::log::{LogGauge, LogReading};
 use wf_storage::usage::{Disk, Space};
 
-use crate::supervision::pressure::{Pressure, Resource};
+use crate::supervision::pressure::{Level, Pressure, Resource};
 use crate::supervision::shard::Request;
 
 pub use super::backup::BackupStanding;
@@ -44,9 +44,9 @@ pub struct Measures {
     /// What it can be short of, and whether it is and refuses new Flows for
     /// it (ADR-054).
     pub short: [(&'static str, bool); 2],
-    /// Whether its memory is almost all used, and it refuses what only adds to
-    /// Flows too (ADR-056).
-    pub memory_full: bool,
+    /// Whether hardly any of each is left, and it refuses what only adds to
+    /// Flows too (ADR-056, ADR-057).
+    pub full: [(&'static str, bool); 2],
     /// Its place in its group; `None` on its own.
     pub group: Option<Status>,
     /// Its backup of itself; `None` without one.
@@ -107,6 +107,12 @@ fn oldest_due(router: &Router) -> Vec<Option<u64>> {
     oldest
 }
 
+/// Whether each thing a node can be short of is at `level` or past it.
+fn at(pressure: Option<&Pressure>, level: Level) -> [(&'static str, bool); 2] {
+    [("memory", Resource::Memory), ("disk", Resource::Disk)]
+        .map(|(name, of)| (name, pressure.is_some_and(|now| now.at(of, level))))
+}
+
 impl QueueNode {
     /// What the node tells of itself now. It looks at each file of its data
     /// directory and waits up to a second for its shards, so it is not for a
@@ -148,9 +154,8 @@ impl QueueNode {
             disk: Disk::of(&self.measured.data),
             space: Space::of(&self.measured.data),
             memory_limit: pressure.and_then(Pressure::limit),
-            short: [("memory", Resource::Memory), ("disk", Resource::Disk)]
-                .map(|(name, of)| (name, pressure.is_some_and(|now| now.short(of)))),
-            memory_full: pressure.is_some_and(Pressure::full),
+            short: at(pressure, Level::Short),
+            full: at(pressure, Level::Full),
             group: member.map(Member::status),
             backup: self.backup.as_ref().map(super::backup::Running::standing),
         }

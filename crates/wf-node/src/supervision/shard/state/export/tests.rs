@@ -48,6 +48,35 @@ pub(in super::super) mod suite {
         rest.is_empty()
     }
 
+    /// How many framed chunks `live` exports, and all it does as the parts of
+    /// a store that keeps none apart.
+    fn chunks_of(live: &mut ShardState) -> Result<(usize, Vec<Part>), Box<dyn std::error::Error>> {
+        let (mut chunks, mut parts) = (0_usize, Vec::new());
+        live.export_to(1000, &mut |item| match item {
+            Exported::Block(bytes) => {
+                parts.push(Part::Block(bytes));
+                true
+            }
+            Exported::Framed(bytes) => {
+                chunks = chunks.saturating_add(1);
+                unpack_framed(&bytes, &mut parts)
+            }
+            Exported::Part(bytes, reply) => {
+                unpack_framed(&bytes, &mut parts) && reply.send(None).is_ok()
+            }
+            Exported::Reuse(_, reply) => reply.send(true).is_ok(),
+        })
+        .ok_or("export_to returned None")?;
+        Ok((chunks, parts))
+    }
+
+    /// All of [`chunks_of`].
+    pub(in super::super) fn parts_of(
+        live: &mut ShardState,
+    ) -> Result<Vec<Part>, Box<dyn std::error::Error>> {
+        chunks_of(live).map(|(_, parts)| parts)
+    }
+
     #[test]
     fn export_hot_chunks_batches_frames_identically_and_round_trips()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -66,20 +95,7 @@ pub(in super::super) mod suite {
                 priority: 0,
             })?;
         }
-        let (mut framed_chunks, mut parts) = (0_usize, Vec::new());
-        live.export_to(1000, &mut |item| match item {
-            Exported::Block(bytes) => {
-                parts.push(Part::Block(bytes));
-                true
-            }
-            Exported::Framed(bytes) => {
-                framed_chunks = framed_chunks.saturating_add(1);
-                unpack_framed(&bytes, &mut parts)
-            }
-            Exported::Part(_, reply) => reply.send(None).is_ok(),
-            Exported::Reuse(_, reply) => reply.send(true).is_ok(),
-        })
-        .ok_or("export_to returned None")?;
+        let (framed_chunks, mut parts) = chunks_of(&mut live)?;
         assert!((2..20).contains(&framed_chunks));
         parts.push(Part::Commit);
         let (mut restored, mut iter) = (shard()?, parts.into_iter());

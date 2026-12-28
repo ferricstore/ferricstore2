@@ -21,7 +21,8 @@ use wf_storage::cold::Location;
 use super::super::key::{KeyLookup, Map};
 use super::super::records::Placed;
 use super::super::{Entry, Key, ShardState};
-use super::{Seen, Stub, image_parts};
+use super::form::image_parts;
+use super::{Seen, Stub};
 
 /// Per-shard decoded cold-entry budget (4 MiB).
 const BUDGET_BYTES: usize = 4 * 1024 * 1024;

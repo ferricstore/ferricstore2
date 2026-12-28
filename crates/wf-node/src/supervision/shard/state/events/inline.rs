@@ -247,5 +247,6 @@ pub(super) fn materialize_inline(
         bytes,
         count,
         last_start,
+        ..EncodedHistory::default()
     }
 }

@@ -41,6 +41,7 @@ use wf_application::commands::queue::{
 use wf_ports::consensus::log::{CommittedProposal, EntryBytes};
 
 use super::completer::{OutcomeDone, ShardOutcomes};
+use super::pressure::Pressure;
 use super::waiters::Waiters;
 use command::Logged;
 use role::Role;
@@ -349,6 +350,8 @@ pub(crate) struct Links {
     pub(crate) sink: Sink,
     /// The bytes of changes after which a round takes no more requests.
     pub(crate) round_bytes: usize,
+    /// What the node is short of.
+    pub(crate) pressure: Arc<Pressure>,
     /// Whether the shard decides client requests (ADR-018).
     pub(crate) role: Role,
     /// Cache-line-aligned routing/claim/admission counters published by this shard.

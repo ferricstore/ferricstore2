@@ -85,6 +85,7 @@ mod replica_trim;
 mod restart;
 mod retention;
 mod selection;
+mod shared_lists;
 mod snapshot;
 mod snapshot_backoff;
 

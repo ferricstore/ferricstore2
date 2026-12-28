@@ -159,6 +159,21 @@ impl Sink {
         }
     }
 
+    /// Tells the bytes of changes it took that may not be on the disk yet. It
+    /// does not keep the log open.
+    pub(crate) fn waiting(&self) -> Box<dyn Fn() -> u64 + Send> {
+        match self {
+            Self::Local { log, .. } => {
+                let log = log.gauge();
+                Box::new(move || log.queued_bytes())
+            }
+            Self::Group { backlog, .. } => {
+                let backlog = Arc::clone(backlog);
+                Box::new(move || backlog.bytes())
+            }
+        }
+    }
+
     /// Waits while the group has too much to commit; a node's own log makes
     /// its appends wait.
     pub(crate) fn wait_for_room(&self) {

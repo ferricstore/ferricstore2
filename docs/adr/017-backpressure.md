@@ -10,6 +10,8 @@ Amended by ADR-055 (28 Dec 2026): a round ends at a number of bytes, and a shard
 of a group waits while too much is proposed and not committed.
 Amended by ADR-056 (28 Dec 2026): a node with hardly any memory left answers
 `busy` to what only adds to it, too.
+Amended by ADR-057 (28 Dec 2026): changes are `busy` while the log would take the next
+snapshot's room on the disk, and a shard whose log failed refuses before it applies.
 
 ## Context
 

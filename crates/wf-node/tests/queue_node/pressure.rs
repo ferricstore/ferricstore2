@@ -2,6 +2,7 @@
 //! Flows as busy, and goes on with all that finish the ones it has: a Flow
 //! that runs may still start its children, or it could never end.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -9,15 +10,26 @@ use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{CreateFlows, QueueService, ServiceError};
 use wf_node::composition::{Guard, KeepFree, QueueNode, QueueNodeConfig};
 use wf_node::metrics::Sources;
+use wf_storage::usage::Space;
 
 use super::flow_children::{claim, field};
 use super::{TestResult, call, directory, flow as new_flow, open_with};
 
-/// More free space than any disk has.
+/// More free space than any disk has: there is nothing left at all.
 const NEVER_ENOUGH: Guard = Guard {
     memory: None,
     disk: KeepFree::Bytes(u64::MAX >> 1),
 };
+
+/// Half as much again as is free where `path` is: the node is short of it, and
+/// not full.
+fn a_little_more_than_free(path: &Path) -> TestResult<Guard> {
+    let free = Space::of(path).ok_or("the disk does not tell")?.free;
+    Ok(Guard {
+        memory: None,
+        disk: KeepFree::Bytes(free.saturating_add(free >> 1)),
+    })
+}
 
 fn config(guard: Guard) -> QueueNodeConfig {
     QueueNodeConfig {
@@ -112,7 +124,7 @@ fn a_node_short_of_disk_refuses_new_flows_and_finishes_the_ones_it_has() -> Test
         let (_, token, fence) = jobs.into_iter().next().ok_or("nothing to claim")?;
         (token, fence)
     };
-    let node = open_with(&path, config(NEVER_ENOUGH))?;
+    let node = open_with(&path, config(a_little_more_than_free(&path)?))?;
     for (form, refused) in starts(&node)? {
         assert!(refused, "{form} was not refused");
     }
@@ -182,10 +194,11 @@ fn the_metrics_page_says_what_the_node_is_short_of() -> TestResult {
     assert!(!blind.contains("ferricstore_memory_limit_bytes"));
     for (page, disk) in [(&roomy, 0), (&short, 1), (&blind, 0)] {
         for (resource, value) in [("memory", 0), ("disk", disk)] {
-            let line = format!("ferricstore_short_of{{resource=\"{resource}\"}} {value}\n");
-            assert!(page.contains(&line), "no {line} in {page}");
+            for name in ["short_of", "full"] {
+                let line = format!("ferricstore_{name}{{resource=\"{resource}\"}} {value}\n");
+                assert!(page.contains(&line), "no {line} in {page}");
+            }
         }
-        assert!(page.contains("ferricstore_memory_full 0\n"), "{page}");
         let told = |name: &str| -> TestResult<u64> {
             let line = page.lines().find_map(|line| line.strip_prefix(name));
             Ok(line.ok_or("not told")?.trim().parse()?)
@@ -212,8 +225,9 @@ fn a_node_past_its_memory_refuses_new_flows_where_the_system_tells_what_it_holds
     let told = cfg!(target_os = "linux");
     let refused = create(&node, "c1")? == Err(ServiceError::Busy);
     assert_eq!(refused, told);
-    // Nor does it take what only adds to the Flow it has; what moves it on goes
-    // through (ADR-056).
+    // Nor does it take what only adds to the Flow it has, or, with nothing left
+    // at all, a signal that moves it on; it goes on with what finishes it
+    // (ADR-056, ADR-057).
     let signal = |more: &[(&str, Term)]| {
         let mut entries = vec![("id", text("f1")), ("signal", text("s"))];
         entries.extend_from_slice(more);
@@ -225,9 +239,20 @@ fn a_node_past_its_memory_refuses_new_flows_where_the_system_tells_what_it_holds
         ("if_state", text("queued")),
         ("transition_to", text("paid")),
     ];
-    assert_eq!(signal(&moves)?, Ok(text("OK")));
+    let refused = signal(&moves)? == Err(ServiceError::Busy);
+    assert_eq!(refused, told);
+    let jobs = claim(&node, "tp", 1_001, None)?;
+    let (id, token, fence) = jobs.into_iter().next().ok_or("nothing to claim")?;
+    let done = [
+        ("id", id),
+        ("lease_token", token),
+        ("fencing_token", fence),
+        ("now_ms", Term::Int(1_002)),
+    ];
+    run(&node, "FLOW.COMPLETE", &done)??;
     let page = Sources::new(Arc::clone(&node), Arc::new(|| true), SystemTime::now()).page();
-    let line = format!("ferricstore_memory_full {}\n", u8::from(told));
+    let told = u8::from(told);
+    let line = format!("ferricstore_full{{resource=\"memory\"}} {told}\n");
     assert!(page.contains(&line), "{page}");
     drop(node);
     std::fs::remove_dir_all(path)?;

@@ -10,8 +10,10 @@ mod suite {
     use wf_application::commands::flow::{self, FlowService, Term};
     use wf_application::commands::queue::{QueueService, Reply, ServiceError};
 
-    use crate::composition::{QueueNode, QueueNodeConfig};
-    use crate::supervision::pressure::Resource;
+    use crate::composition::{QueueNode, QueueNodeConfig, schedule};
+    use crate::supervision::pressure::{Level, Resource};
+
+    mod last;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     type Answer = Result<Term, ServiceError>;
@@ -47,12 +49,27 @@ mod suite {
             Ok(self.node.as_ref().ok_or("closed")?)
         }
 
-        /// Marks its memory short, and full.
-        fn holds(&self, short: bool, full: bool) -> TestResult {
+        /// Marks how little it has left of `resource`.
+        fn has_left(&self, resource: Resource, level: Option<Level>) -> TestResult {
             let router = self.node()?.router.as_ref().ok_or("no router")?;
-            router.pressure.mark(Resource::Memory, short);
-            router.pressure.mark_full(full);
+            router.pressure.mark(resource, level);
             Ok(())
+        }
+
+        /// Lets one request of each size that brings a Flow something go
+        /// ahead.
+        fn let_one(&self) -> TestResult {
+            let router = self.node()?.router.as_ref().ok_or("no router")?;
+            for resource in [Resource::Memory, Resource::Disk] {
+                router.pressure.let_one(resource, [true; 2]);
+            }
+            Ok(())
+        }
+
+        /// Fires what is due, as the schedule thread does; whether any was.
+        fn poll(&self) -> TestResult<bool> {
+            let router = self.node()?.router.as_ref().ok_or("no router")?;
+            Ok(schedule::poll(router))
         }
 
         fn run(&self, name: &str, fields: &[(&str, Term)]) -> TestResult<Answer> {
@@ -152,7 +169,7 @@ mod suite {
             ("FLOW.SIGNAL", with(&flow, &[("signal", text("note"))])),
             ("FLOW.SIGNAL", with(&flow, &note)),
             ("FLOW.SIGNAL", with(&flow, &left)),
-            ("FLOW.SCHEDULE.CREATE", schedule(turn)),
+            ("FLOW.SCHEDULE.CREATE", daily(turn)),
         ]
     }
 
@@ -164,7 +181,7 @@ mod suite {
         ]
     }
 
-    fn schedule(id: &str) -> Fields {
+    fn daily(id: &str) -> Fields {
         vec![
             ("id", text(id)),
             ("delay_ms", Term::Int(86_400_000)),
@@ -189,7 +206,7 @@ mod suite {
         let opened = Opened::new("adds")?;
         let lease = opened.held("held")?;
         // Short of memory, it goes on with all but new Flows.
-        opened.holds(true, false)?;
+        opened.has_left(Resource::Memory, Some(Level::Short))?;
         for (name, fields) in adds(&lease, "a") {
             let done = opened.run(name, &fields)?;
             assert!(done.is_ok(), "{name} {fields:?}: {done:?}");
@@ -197,8 +214,11 @@ mod suite {
         let other = || opened.node().map(|node| node.measure().busy_other);
         assert_eq!(other()?, 0);
 
-        opened.holds(true, true)?;
-        assert!(opened.node()?.measure().memory_full);
+        opened.has_left(Resource::Memory, Some(Level::Full))?;
+        assert_eq!(
+            opened.node()?.measure().full,
+            [("memory", true), ("disk", false)]
+        );
         for (name, fields) in adds(&lease, "b") {
             let busy = Err(ServiceError::Busy);
             assert_eq!(opened.run(name, &fields)?, busy, "{name} {fields:?}");
@@ -206,8 +226,11 @@ mod suite {
         }
         assert_eq!(other()?, 12);
 
-        opened.holds(true, false)?;
-        assert!(!opened.node()?.measure().memory_full);
+        opened.has_left(Resource::Memory, Some(Level::Short))?;
+        assert_eq!(
+            opened.node()?.measure().full,
+            [("memory", false), ("disk", false)]
+        );
         for (name, fields) in adds(&lease, "b") {
             let done = opened.run_in_batch(name, &fields)?;
             assert!(done.is_ok(), "{name} {fields:?}: {done:?}");
@@ -221,10 +244,10 @@ mod suite {
         let held = opened.held("held")?;
         opened.run("FLOW.EFFECT.RESERVE", &reserve(&held, "sent"))??;
         opened.run("FLOW.APPROVAL.REQUEST", &approval("asked"))??;
-        opened.run("FLOW.SCHEDULE.CREATE", &schedule("daily"))??;
+        opened.run("FLOW.SCHEDULE.CREATE", &daily("daily"))??;
         opened.waits("other")?;
         opened.waits("paying")?;
-        opened.holds(true, true)?;
+        opened.has_left(Resource::Memory, Some(Level::Full))?;
         let taken = |name: &str, fields: &Fields| -> TestResult {
             let done = opened.run(name, fields)?;
             assert!(done.is_ok(), "{name} {fields:?}: {done:?}");

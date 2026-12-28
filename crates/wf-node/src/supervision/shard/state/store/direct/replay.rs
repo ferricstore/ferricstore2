@@ -291,7 +291,7 @@ impl ShardState {
                 else {
                     return Some(Err(ServiceError::Unavailable));
                 };
-                let hist = r.history.unwrap_or_default();
+                let hist = r.history.map(image::Carried::events).unwrap_or_default();
                 self.put_logged(
                     flow_key(r.partition, r.id),
                     (r.record, r.priority, r.meta.map(Box::new)),

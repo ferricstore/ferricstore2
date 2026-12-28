@@ -7,7 +7,7 @@ use std::time::Duration;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::{FlowValue, ValueSlot};
 
-use super::super::super::super::super::pressure::{Guard, KeepFree, Pressure, Resource};
+use super::super::super::super::super::pressure::{Guard, KeepFree, Level, Pressure, Resource};
 use super::super::super::records::Placed;
 use super::{BIG, Logged, SETTLE, ShardState, TestResult, flow_key, shard, shard_waiting};
 
@@ -25,8 +25,10 @@ fn a_big_value_does_not_wait_while_memory_is_short() -> TestResult {
         payload: Some(vec![7; BIG]),
         priority: 0,
     })?;
-    let mut on_disk = |short| {
-        shard.pressure().mark(Resource::Memory, short);
+    let mut on_disk = |short: bool| {
+        shard
+            .pressure()
+            .mark(Resource::Memory, short.then_some(Level::Short));
         shard.cool();
         shard.settle_cold(SETTLE);
         matches!(

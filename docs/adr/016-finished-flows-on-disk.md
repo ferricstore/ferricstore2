@@ -9,6 +9,8 @@ not name go before it starts.
 Amended by ADR-055 (28 Dec 2026): a finished Flow whose replaced values take
 more than a record stays in memory with their places, and what is on its way to
 disk counts as one sum.
+Amended by ADR-058 (28 Dec 2026): from format level 3 on an image holds a long
+history's lists once.
 
 ## Context
 

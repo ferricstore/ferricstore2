@@ -22,9 +22,7 @@ use wf_application::commands::flow::record::{RetainedKey, ValueFiles};
 use wf_application::commands::queue::ServiceError;
 use wf_storage::cold::{ColdQueue, ColdReader, ColdStore, Location};
 
-use super::super::image;
 use super::super::inbox::ShardInbox;
-use super::events::History;
 use super::kept::Files;
 use super::key::KeyLookup;
 use super::records::{Placed, PlacedMut, SlotId};
@@ -35,6 +33,7 @@ const HOUR_MS: u64 = 3_600_000;
 
 pub(super) mod answer;
 pub(super) mod cache;
+pub(super) mod form;
 pub(super) mod listed;
 pub(super) mod names;
 pub(crate) mod pace;
@@ -201,22 +200,6 @@ impl Cold {
             disk_reads: std::cell::Cell::new(0),
         }
     }
-}
-
-/// The Flow a cold image holds, its key included, and its history; a
-/// snapshot part carries the image as it is (ADR-022).
-pub(super) fn image_parts(bytes: &[u8]) -> Option<(image::Restored, History)> {
-    let (length, rest) = bytes.split_first_chunk::<4>()?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-    let (record, rest) = rest.split_at_checked(length)?;
-    let (count, rest) = rest.split_first_chunk::<4>()?;
-    let (last, packed) = rest.split_first_chunk::<4>()?;
-    let history = History::from_packed(
-        packed.to_vec(),
-        u32::from_be_bytes(*count),
-        u32::from_be_bytes(*last),
-    )?;
-    Some((image::decode_one(record)?, history))
 }
 
 /// The stored values of a Flow: payload, result, error and named values.
