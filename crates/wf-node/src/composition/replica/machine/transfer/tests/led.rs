@@ -15,6 +15,7 @@ mod cases {
     use wf_storage::snapshot::files::group::GroupSnapshots;
 
     use super::super::super::{export, install};
+    use super::super::on_disk::probe::wait_for_disk;
     use super::super::suite::{TempDir, TestResult, finish_flows, get_flow, part_count};
     use crate::composition::router::Router;
     use crate::composition::{QueueNode, QueueNodeConfig};
@@ -78,6 +79,7 @@ mod cases {
     fn followed(root: &TempDir, store: &GroupSnapshots) -> TestResult<(QueueNode, Vec<String>)> {
         let node = QueueNode::open(&root.0.join("src"), config())?;
         let keys = finish_flows(&node, "led", None, 512)?;
+        wait_for_disk(&node)?;
         let router = node.router.as_ref().ok_or("running node router")?;
         snapshot(router, store, 1)?;
         assert!(

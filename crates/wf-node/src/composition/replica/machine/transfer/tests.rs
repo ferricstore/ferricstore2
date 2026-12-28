@@ -20,11 +20,15 @@ mod suite {
     use wf_storage::snapshot::files::group::GroupSnapshots;
 
     use super::super::{export, install};
+    use super::on_disk::probe::wait_for_disk;
     use crate::composition::{QueueNode, QueueNodeConfig};
 
     pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// The payload of each Flow of [`finish_flows`].
+    pub(super) const PAYLOAD: &[u8] = &[b'x'; 256];
 
     pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -81,7 +85,6 @@ mod suite {
         partition: Option<&[u8]>,
         count: usize,
     ) -> TestResult<Vec<String>> {
-        let payload = vec![b'x'; 256];
         let mut keys = Vec::with_capacity(count);
         let mut flows = Vec::with_capacity(count);
         for idx in 0..count {
@@ -90,7 +93,7 @@ mod suite {
             flows.push(NewFlow {
                 id: id.into_bytes(),
                 partition: partition.map(<[u8]>::to_vec),
-                payload: Some(payload.clone()),
+                payload: Some(PAYLOAD.to_vec()),
             });
         }
         let created = call(|reply| {
@@ -153,12 +156,6 @@ mod suite {
             }
         }
 
-        for _ in 0..2 {
-            std::thread::sleep(Duration::from_millis(350));
-            for id in &keys {
-                let _ = get_flow(node, id, partition)?;
-            }
-        }
         Ok(keys)
     }
 
@@ -230,6 +227,7 @@ mod suite {
         };
         let node = QueueNode::open(&root.0.join("src"), cfg)?;
         let keys = finish_across_shards(&node, 512)?;
+        wait_for_disk(&node)?;
         let router = node.router.as_ref().ok_or("running node router")?;
 
         let snap_dir = root.0.join("snaps");
@@ -306,6 +304,7 @@ mod suite {
         };
         let node = QueueNode::open(&root.0.join("src"), cfg)?;
         let base_keys = finish_flows(&node, "base", None, 512)?;
+        wait_for_disk(&node)?;
         let router = node.router.as_ref().ok_or("running node router")?;
 
         let snap_dir = root.0.join("snaps");
@@ -329,6 +328,7 @@ mod suite {
         // stages a new `.part` (> MIN_PART_FLOWS = 64); the other 3 only Reuse.
         let one_part = b"single-shard-only";
         let extra_keys = finish_flows(&node, "extra", Some(one_part), 80)?;
+        wait_for_disk(&node)?;
 
         // Snapshot 2 fails after write_to: sink drops its newly staged part and
         // capture drops without committed().
@@ -377,3 +377,4 @@ mod suite {
 mod broken_off;
 mod led;
 mod level;
+mod on_disk;
