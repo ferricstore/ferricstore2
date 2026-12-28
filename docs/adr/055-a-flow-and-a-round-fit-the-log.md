@@ -8,7 +8,10 @@ review are solo; no independent review is claimed. Amends
 [ADR-016](016-finished-flows-on-disk.md) and
 [ADR-029](029-big-values-on-disk.md) (what goes to disk, and how much at once),
 [ADR-017](017-backpressure.md) (where a round ends, what waits for a group) and
-[ADR-018](018-replicated-groups.md) (a round is one entry or several).
+[ADR-018](018-replicated-groups.md) (a round is one entry or several). Amended by
+[ADR-056](056-a-node-with-no-memory-left-takes-only-what-frees-it.md) (28 Dec
+2026): values and signals are refused near the end of the memory, and what finds
+no room on its way to disk is no longer forgotten.
 
 ## Context
 

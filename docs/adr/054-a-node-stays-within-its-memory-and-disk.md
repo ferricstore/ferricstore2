@@ -15,7 +15,11 @@ and when), [ADR-016](016-finished-flows-on-disk.md) and
 [ADR-025](025-records-in-memory-apart.md) and
 [ADR-026](026-finished-flow-indexes-in-fewer-bytes.md) (the tables and the
 order index), and adds names to the page of
-[ADR-051](051-metrics-in-prometheus-text.md).
+[ADR-051](051-metrics-in-prometheus-text.md). Amended by
+[ADR-056](056-a-node-with-no-memory-left-takes-only-what-frees-it.md) (28 Dec
+2026): with hardly any memory left, values, plain signals and new schedules are
+refused too (decision 7); memory and disk have a thread each
+(decision 11); freed memory goes back after 100 ms (decision 6).
 
 ## Context
 

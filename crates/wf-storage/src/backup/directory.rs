@@ -5,6 +5,8 @@ use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use crate::unsynced::Unsynced;
+
 use super::identity::valid_id;
 use super::log::BackupLog;
 use super::synced::Synced;
@@ -24,6 +26,7 @@ const COPYING: &str = "copying";
 #[derive(Debug)]
 pub struct BackupDirectory {
     directory: PathBuf,
+    unsynced: Unsynced,
     /// The lock, for as long as this is.
     _held: File,
 }
@@ -151,14 +154,22 @@ impl BackupDirectory {
         }
         Ok(Self {
             directory,
+            unsynced: Unsynced::default(),
             _held: held,
         })
+    }
+
+    /// Has at most about `unsynced` of each file written wait for the disk.
+    #[must_use]
+    pub const fn with_unsynced(mut self, unsynced: Unsynced) -> Self {
+        self.unsynced = unsynced;
+        self
     }
 
     /// The log's side of the backup, written while files are stored.
     #[must_use]
     pub fn log(&self) -> BackupLog {
-        BackupLog::new(&self.directory)
+        BackupLog::new(&self.directory, self.unsynced)
     }
 
     /// The bases whose lists are whole, oldest first.
@@ -211,8 +222,12 @@ impl BackupDirectory {
             .create_new(true)
             .open(&copying)
             .map_err(at(&copying))?;
+        let mut unsynced = self.unsynced;
         let copied = read_pieces_into(source, length, buffer, false, |piece| {
             target.write_all(piece).map_err(at(&copying))?;
+            if unsynced.due(piece.len()) {
+                target.sync_data().map_err(at(&copying))?;
+            }
             between()
         })
         .and_then(|digest| {

@@ -389,7 +389,7 @@ impl ShardState {
         self.schedule_removal(&key, &entry);
         self.schedule_deadline(&key, &entry);
         if terminal(entry.record.state()) {
-            self.cold.demote.push(key.clone());
+            self.cold.demote.push_back(key.clone());
         }
         self.index_and_put(key, *entry);
     }

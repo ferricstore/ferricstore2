@@ -4,7 +4,8 @@ Status: accepted (2026-11-28). Solo decision after the user's "yea look"
 (why CPU per Flow grows with the Flows a node keeps); no independent review
 is claimed. Amended by ADR-054 (24 Dec 2026): new stubs are handed over in
 chunks of 768 KiB at most, so an hour's file has several a snapshot, and a stub
-says by a mark which capture handed it over.
+says by a mark which capture handed it over. Amended by ADR-056 (28 Dec 2026):
+the files are synced as they are written, not only at the end.
 
 ## Context
 

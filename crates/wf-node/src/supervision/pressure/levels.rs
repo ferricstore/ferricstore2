@@ -7,6 +7,9 @@ use wf_storage::usage::Space;
 
 use super::KeepFree;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const MIB: u64 = 1024 * 1024;
 
 /// The most a level may keep of a small machine, in percent.
@@ -18,6 +21,16 @@ const LEAST_MEMORY: u64 = 160 * MIB;
 /// How far memory falls below the level before new Flows come again, in
 /// percent of the limit, as in Elixir's node.
 const MEMORY_BACK_PERCENT: u64 = 4;
+/// What is still kept where memory is full, in percent of what is where new
+/// Flows stop (ADR-056).
+const FULL_PERCENT: u64 = 50;
+/// What the writes under way may still take there, and the most of what is
+/// kept that it is on a small machine, in percent.
+const LEAST_FULL: u64 = 128 * MIB;
+const MOST_FULL_PERCENT: u64 = 67;
+/// How far memory falls below that level before the node is no longer full, in
+/// percent of the limit.
+const FULL_BACK_PERCENT: u64 = 2;
 /// What the log takes before the next snapshot lets it go.
 const LOG_BYTES: u64 = 512 * MIB;
 /// A snapshot is not worth taking for less.
@@ -42,6 +55,19 @@ pub(super) fn sending(limit: Option<u64>, shards: u16) -> usize {
     part.map_or(MOST_SENDING, |part| part.clamp(1, MOST_SENDING))
 }
 
+/// The part of the memory a file written in the background may have waiting
+/// for the disk, and the least worth a sync.
+const UNSYNCED_PART: u64 = 64;
+const LEAST_UNSYNCED: u64 = 4 * MIB;
+
+/// The bytes a file written in the background may have waiting for the disk
+/// in a process that may hold `limit` bytes (ADR-056).
+pub(super) fn unsynced(limit: Option<u64>) -> u64 {
+    limit.map_or(u64::MAX, |limit| {
+        limit.div_euclid(UNSYNCED_PART).max(LEAST_UNSYNCED)
+    })
+}
+
 /// What stays free of a disk of `size` bytes past what the node must still
 /// write: what its log takes until a snapshot lets it go.
 fn spare(size: u64) -> u64 {
@@ -51,6 +77,14 @@ fn spare(size: u64) -> u64 {
 /// Whether more than that is free.
 pub(crate) fn roomy(space: Space) -> bool {
     space.free > spare(space.size)
+}
+
+/// What a process that may hold `limit` bytes keeps of them when it takes no
+/// new Flows.
+fn kept(limit: u64) -> u64 {
+    percent(limit, MEMORY_PERCENT)
+        .max(LEAST_MEMORY)
+        .min(percent(limit, MOST_PERCENT))
 }
 
 fn percent(of: u64, percent: u64) -> u64 {
@@ -115,11 +149,23 @@ pub(super) struct Levels {
 impl Levels {
     /// The levels of a process that may hold `limit` bytes.
     pub(super) fn memory(limit: u64) -> Self {
-        let kept = percent(limit, MEMORY_PERCENT)
-            .max(LEAST_MEMORY)
-            .min(percent(limit, MOST_PERCENT));
+        Self::keeping(limit, kept(limit), MEMORY_BACK_PERCENT)
+    }
+
+    /// Those from which such a process takes nothing that only adds to Flows:
+    /// what is between the two is for the Flows it has.
+    pub(super) fn full(limit: u64) -> Self {
+        let kept = kept(limit);
+        let least = LEAST_FULL.min(percent(kept, MOST_FULL_PERCENT));
+        let kept = percent(kept, FULL_PERCENT).max(least);
+        Self::keeping(limit, kept, FULL_BACK_PERCENT)
+    }
+
+    /// Stops with `kept` bytes of `limit` left, and starts again `back` percent
+    /// of the limit lower.
+    fn keeping(limit: u64, kept: u64, back: u64) -> Self {
         let stop = limit.saturating_sub(kept);
-        let resume = stop.saturating_sub(percent(limit, MEMORY_BACK_PERCENT));
+        let resume = stop.saturating_sub(percent(limit, back));
         Self { stop, resume }
     }
 

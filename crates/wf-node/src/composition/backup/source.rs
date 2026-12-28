@@ -12,7 +12,9 @@ use wf_consensus::group::Reader;
 use wf_storage::backup::{BackupError, Links, MemberBase, Reach};
 use wf_storage::log::{EntryLog, GroupLog};
 use wf_storage::snapshot::files::group::GroupSnapshots;
+use wf_storage::unsynced::Unsynced;
 
+use crate::composition::QueueNodeConfig;
 use crate::composition::router::Router;
 use crate::composition::schedule::wall_ms;
 use crate::composition::snapshot::{Keep, Snapshots};
@@ -33,6 +35,8 @@ const TRIES: usize = 8;
 pub(in crate::composition) struct Parts {
     pub(super) data: PathBuf,
     pub(super) shards: u16,
+    /// What a file of the backup may have waiting for the disk.
+    pub(super) unsynced: Unsynced,
     pub(super) log: Arc<GroupLog>,
     pub(super) keep: Arc<Keep>,
     pub(super) source: Source,
@@ -86,16 +90,17 @@ pub(super) struct Held {
 }
 
 impl Parts {
-    /// Those of the lone node with `shards` shards in `data`.
+    /// Those of the lone node of `config` in `data`.
     pub(in crate::composition) fn alone(
-        (data, shards): (PathBuf, u16),
+        (data, config): (PathBuf, &QueueNodeConfig),
         (log, keep): (&Arc<GroupLog>, Arc<Keep>),
         snapshots: &Arc<Snapshots>,
         router: &Arc<Router>,
     ) -> Self {
         Self {
             data,
-            shards,
+            shards: config.shards,
+            unsynced: config.guard.unsynced(),
             log: Arc::clone(log),
             keep,
             source: Source::Alone(Alone {
@@ -105,15 +110,16 @@ impl Parts {
         }
     }
 
-    /// Those of the group's member with `shards` shards in `data`.
+    /// Those of the group's member of `config` in `data`.
     pub(in crate::composition) fn member(
-        (data, shards): (PathBuf, u16),
+        (data, config): (PathBuf, &QueueNodeConfig),
         keep: Arc<Keep>,
         member: Member,
     ) -> Self {
         Self {
             data,
-            shards,
+            shards: config.shards,
+            unsynced: config.guard.unsynced(),
             log: Arc::clone(member.entries.group_log()),
             keep,
             source: Source::Member(member),

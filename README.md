@@ -33,7 +33,7 @@ A node backs itself up while it runs (`--backup-dir`), on its own or as a member
 
 `GET /metrics` on the health port tells Prometheus what a node did and how it stands: the Flows that wait and how long the oldest has, what was decided, the log's sync times, each member's lag, connections and the backup, with no Flow's name in it ([Metrics](deploy/README.md#metrics), [ADR-051](docs/adr/051-metrics-in-prometheus-text.md)).
 
-A node stays within the memory and the disk it has: near the end of either it refuses new Flows as `busy`, which the SDKs retry, and goes on finishing the ones it has ([Memory and disk](deploy/README.md#memory-and-disk), [ADR-054](docs/adr/054-a-node-stays-within-its-memory-and-disk.md)).
+A node stays within the memory and the disk it has: near the end of either it refuses new Flows as `busy`, which the SDKs retry, and goes on finishing the ones it has. With hardly any memory left it refuses values, plain signals and the like too ([Memory and disk](deploy/README.md#memory-and-disk), [ADR-054](docs/adr/054-a-node-stays-within-its-memory-and-disk.md), [ADR-056](docs/adr/056-a-node-with-no-memory-left-takes-only-what-frees-it.md)).
 
 ## Development
 

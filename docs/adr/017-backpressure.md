@@ -8,6 +8,8 @@ answers `busy` to new Flows whatever waits, and what may wait is sized by the
 machine's memory.
 Amended by ADR-055 (28 Dec 2026): a round ends at a number of bytes, and a shard
 of a group waits while too much is proposed and not committed.
+Amended by ADR-056 (28 Dec 2026): a node with hardly any memory left answers
+`busy` to what only adds to it, too.
 
 ## Context
 

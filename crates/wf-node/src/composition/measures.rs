@@ -44,6 +44,9 @@ pub struct Measures {
     /// What it can be short of, and whether it is and refuses new Flows for
     /// it (ADR-054).
     pub short: [(&'static str, bool); 2],
+    /// Whether its memory is almost all used, and it refuses what only adds to
+    /// Flows too (ADR-056).
+    pub memory_full: bool,
     /// Its place in its group; `None` on its own.
     pub group: Option<Status>,
     /// Its backup of itself; `None` without one.
@@ -147,6 +150,7 @@ impl QueueNode {
             memory_limit: pressure.and_then(Pressure::limit),
             short: [("memory", Resource::Memory), ("disk", Resource::Disk)]
                 .map(|(name, of)| (name, pressure.is_some_and(|now| now.short(of)))),
+            memory_full: pressure.is_some_and(Pressure::full),
             group: member.map(Member::status),
             backup: self.backup.as_ref().map(super::backup::Running::standing),
         }

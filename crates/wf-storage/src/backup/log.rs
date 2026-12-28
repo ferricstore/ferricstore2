@@ -6,6 +6,8 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
+use crate::unsynced::Unsynced;
+
 use super::directory::{LINES, SEGMENT, lines, numbered, remove};
 use super::synced::{Reach, Synced};
 use super::{BackupError, at, damaged, numbers, private, sync_directory};
@@ -53,14 +55,16 @@ impl OpenSegment {
 #[derive(Debug)]
 pub struct BackupLog {
     directory: PathBuf,
+    unsynced: Unsynced,
     /// The segment written last.
     segment: Option<OpenSegment>,
 }
 
 impl BackupLog {
-    pub(super) fn new(directory: &Path) -> Self {
+    pub(super) fn new(directory: &Path, unsynced: Unsynced) -> Self {
         Self {
             directory: directory.to_path_buf(),
+            unsynced,
             segment: None,
         }
     }
@@ -237,8 +241,11 @@ impl BackupLog {
     /// [`BackupError::Io`] when they cannot be written.
     pub fn append(&mut self, segment: u64, offset: u64, bytes: &[u8]) -> Result<(), BackupError> {
         let path = self.path(segment, SEGMENT);
-        let open = self.ensure_open(segment)?;
-        open.file.write_all_at(bytes, offset).map_err(at(&path))
+        let due = self.unsynced.due(bytes.len());
+        let file = &self.ensure_open(segment)?.file;
+        file.write_all_at(bytes, offset)
+            .and_then(|()| if due { file.sync_data() } else { Ok(()) })
+            .map_err(at(&path))
     }
 
     /// Makes `segment` durable up to `length` and adds its line: at `time`

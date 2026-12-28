@@ -187,7 +187,7 @@ impl Session {
 
     /// The backup `id`; `None` when it is of another log.
     fn with(root: &Path, parts: &Parts, id: &str) -> Result<Option<Self>, BackupError> {
-        let directory = BackupDirectory::open(root, id)?;
+        let directory = BackupDirectory::open(root, id)?.with_unsynced(parts.unsynced);
         let mut log = directory.log();
         let last = directory.bases()?.pop();
         let member = matches!(parts.source, Source::Member(_));

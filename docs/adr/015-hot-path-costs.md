@@ -1,7 +1,9 @@
 # ADR-015: Hot-path costs (step 1 of the 21 Nov architecture plan)
 
 Status: accepted (2026-11-21). Solo decisions on the user's request ("Do all
-of it as you recommended"); no independent review is claimed.
+of it as you recommended"); no independent review is claimed. Amended by
+ADR-056 (28 Dec 2026): on a node with a memory limit mimalloc gives freed memory
+back after 100 ms, not a second.
 
 ## Context
 

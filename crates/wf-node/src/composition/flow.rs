@@ -255,7 +255,7 @@ impl QueueNode {
                 put.shared_ref = Some(keys::value_ref(&partition, 's', &id, 1));
                 let index = router.route(&partition);
                 let pending = buckets.as_deref().map_or(0, |b| b.pending_weight(index));
-                if let Err(error) = router.admit_shard_with_pending(index, pending, Class::Other) {
+                if let Err(error) = router.admit_shard_with_pending(index, pending, Class::Adds) {
                     return reply(Err(error));
                 }
                 let request = Request::Flow {

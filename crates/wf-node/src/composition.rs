@@ -187,8 +187,9 @@ impl QueueNode {
         (log, backup): (Option<Arc<dyn SegmentStorage>>, Option<BackupConfig>),
     ) -> Result<Self, NodeError> {
         let opening = std::time::Instant::now();
-        let files = SnapshotFiles::open(&directory.join("snapshots"))?;
-        let mut stubs = StubFiles::open(&directory.join("stubs"))?;
+        let unsynced = config.guard.unsynced();
+        let files = SnapshotFiles::open(&directory.join("snapshots"))?.with_unsynced(unsynced);
+        let mut stubs = StubFiles::open(&directory.join("stubs"))?.with_unsynced(unsynced);
         let (cold, mut states) = cold::shards(directory, &config)?;
         // Replay from the last snapshot reads the cold files it names.
         cold.keep_for_snapshots();
@@ -258,7 +259,7 @@ impl QueueNode {
         let backup = backup
             .zip(keep)
             .map(|(to, keep)| {
-                let data = (directory.to_path_buf(), config.shards);
+                let data = (directory.to_path_buf(), &config);
                 let parts = backup::Parts::alone(data, (&log, keep), &snapshots, &router);
                 backup::Running::start(to, parts)
             })

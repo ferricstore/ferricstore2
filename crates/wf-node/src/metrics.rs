@@ -199,6 +199,11 @@ fn limits(page: &mut Page, measures: &Measures) {
         "resource",
         measures.short.map(|(name, short)| (name, u8::from(short))),
     );
+    page.gauge(
+        "ferricstore_memory_full",
+        "Whether memory is almost all used, and the node also refuses what only adds to it as busy.",
+    )
+    .is(u8::from(measures.memory_full));
 }
 
 /// The shards' Flows and queues.

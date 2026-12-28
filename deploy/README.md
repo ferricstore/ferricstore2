@@ -47,13 +47,20 @@ slows the producers down; before, it stopped the node.
 - **Memory:** new Flows stop at 88% of the container's limit, or of the
   machine's memory where there is none, a little sooner on a small one, and
   start again 4% lower. `FERRICSTORE_MAX_MEMORY` sets the limit in bytes.
+- **Hardly any memory left:** about halfway from there to the limit, and with 128
+  MiB left at the latest on a machine of 2 GB or more, the node is *full*. Then it
+  answers `busy` as well to what only adds to its memory: `FLOW.VALUE.PUT`, a
+  `FLOW.SIGNAL` without `TRANSITION_TO`, and `FLOW.SCHEDULE.CREATE`. What a Flow
+  may need before it can end goes through whatever is left, for that is how the
+  node gets room: claims, moves, retries, completions, signals that move a Flow,
+  effects and approvals. `ferricstore_memory_full` is 1 meanwhile.
 - **Disk:** the node keeps free what finishing the Flows it has takes: about as
   much as the data of those that wait or run, and 512 MiB. So a disk holds about
   half its size in waiting work. `FERRICSTORE_MIN_FREE_DISK` sets the bytes to
   keep free instead.
 
-`0` switches either off. The log says when new Flows are first refused and why,
-and when they are taken again; `ferricstore_short_of` on the
+`0` switches either off. The log says when new Flows, and what only adds, are
+first refused and why, and when they are taken again; `ferricstore_short_of` on the
 [metrics page](#metrics) is 1 meanwhile.
 
 What a node needs:
@@ -276,6 +283,9 @@ groups:
       - alert: FerricStoreFull
         expr: max by (instance, resource) (ferricstore_short_of) == 1
         for: 1m
+      - alert: FerricStoreNoMemoryLeft
+        expr: ferricstore_memory_full == 1
+        for: 1m
       - alert: FerricStoreConnectionsFull
         expr: ferricstore_connections / ferricstore_connections_limit > 0.9
         for: 5m
@@ -286,8 +296,8 @@ groups:
         for: 5m
 ```
 
-A node that is `Full` refuses new Flows until some finish
-([Memory and disk](#memory-and-disk)); `process_resident_memory_bytes /
+A node that is `Full` refuses new Flows until some finish, and one with
+`NoMemoryLeft` values and plain signals too ([Memory and disk](#memory-and-disk)); `process_resident_memory_bytes /
 ferricstore_memory_limit_bytes` and `ferricstore_disk_free_bytes` say how near
 it is before that.
 

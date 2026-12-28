@@ -1,6 +1,8 @@
 //! A node that has nothing left to do gives the system the memory it freed
 //! (ADR-054): what it holds is what its guard goes by, and a node that kept
-//! the memory of a burst would refuse new Flows with room for them.
+//! the memory of a burst would refuse new Flows with room for them. One that
+//! has much to do does so soon, or what it freed counts beside what it takes
+//! next (ADR-056).
 
 use std::time::{Duration, Instant};
 
@@ -52,5 +54,35 @@ fn an_idle_node_gives_back_what_a_burst_freed() -> TestResult {
         least <= settled,
         "{before} bytes before the burst, {most} after it and never less than {least} since"
     );
+    Ok(())
+}
+
+/// How soon a node started with `settings` has its allocator give back what is
+/// free, in milliseconds; `None` when it was not told.
+fn gives_back_after(settings: &[(&str, &str)]) -> TestResult<Option<String>> {
+    let dir = data_dir("allocator")?;
+    let (node, _line) = ready(&dir, false, settings)?;
+    // The process the test started, however it came to its environment.
+    let process = format!("/proc/{}", node.id());
+    let told = std::fs::read(format!("{process}/environ"))?;
+    let command = std::fs::read(format!("{process}/cmdline"))?;
+    stop(node)?;
+    let given = format!("--port\00\0--shards\02\0--data-dir\0{}\0", dir.display());
+    std::fs::remove_dir_all(dir)?;
+    assert!(command.ends_with(given.as_bytes()), "{command:?}");
+    Ok(told
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .find_map(|entry| entry.strip_prefix("MIMALLOC_PURGE_DELAY="))
+        .map(str::to_owned))
+}
+
+#[test]
+fn a_node_that_keeps_to_its_memory_gives_back_soon_what_it_freed() -> TestResult {
+    assert_eq!(gives_back_after(&[])?.as_deref(), Some("100"));
+    let own = [("MIMALLOC_PURGE_DELAY", "7")];
+    assert_eq!(gives_back_after(&own)?.as_deref(), Some("7"));
+    let unwatched = [("FERRICSTORE_MAX_MEMORY", "0")];
+    assert_eq!(gives_back_after(&unwatched)?, None);
     Ok(())
 }

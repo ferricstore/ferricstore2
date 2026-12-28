@@ -1,8 +1,9 @@
-//! Looks at the memory and the disk (ADR-054), marks what is short, and
-//! tells the log.
+//! Looks at the memory and at the disk (ADR-054), marks what is short, and
+//! tells the log. Each has a thread of its own (ADR-056): a disk may take
+//! seconds to say how full it is, and memory fills in a tenth of one.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use wf_storage::cold::ColdStore;
@@ -17,17 +18,21 @@ const MEMORY_LOOKS: (Duration, Duration) = (Duration::from_millis(1), Duration::
 const DISK_LOOKS: (Duration, Duration) = (Duration::from_millis(20), Duration::from_secs(1));
 /// How soon either is while it is short.
 const SHORT_LOOKS: Duration = Duration::from_millis(20);
-/// How long new Flows are taken again before the log says so: a node at its
+/// What is refused of a node that is short, as its log names it.
+const NEW: &str = "new Flows";
+/// What is refused as well once its memory is full (ADR-056).
+const ADDS: &str = "values, schedules and signals that move no Flow";
+/// How long these are taken again before the log says so: a node at its
 /// level stops and starts many times a second.
 const CALM: Duration = Duration::from_secs(10);
 
 /// More than the allocator keeps in one page with other blocks.
 const LARGE: usize = 4 * 1024 * 1024;
 
-/// Has the allocator give the system the memory that was freed. It does so a
-/// second after, but only when some thread takes or gives back a page: an
-/// idle node held all its last burst had freed, and refused new Flows with
-/// room for them. Nothing in the block is touched, so it takes no memory.
+/// Has the allocator give the system the memory that was freed. It does so
+/// soon after (`allocator`), but only when some thread takes or gives back a
+/// page: an idle node held all its last burst had freed, and refused new
+/// Flows with room for them. Nothing in the block is touched, so it takes no memory.
 fn give_back() {
     drop(std::hint::black_box(Vec::<u8>::with_capacity(LARGE)));
 }
@@ -54,96 +59,146 @@ fn read_disk(data: &Path, cold: Arc<ColdStore>, pressure: Arc<Pressure>) -> Read
     })
 }
 
-/// Looks at the memory and the disk, and marks what is short.
-pub(super) struct Watcher {
-    pub(super) pressure: Arc<Pressure>,
-    /// The bytes the process may hold, and what tells those it does.
-    pub(super) memory: Option<(u64, ReadMemory)>,
-    pub(super) disk: (KeepFree, ReadDisk),
-    /// When the disk is looked at again; at once when it was not yet.
-    pub(super) disk_due: Option<Instant>,
-    /// When the node was last short, once the log was told that it is.
-    pub(super) told: Option<Instant>,
+/// What the log was told of one kind of request.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Told {
+    /// When it was last refused, once the log knows that it is.
+    refused: Option<Instant>,
 }
 
-impl Watcher {
-    /// One that keeps the node whose data is in `data` and whose cold files
-    /// are `cold` to `guard`; none when there is nothing to look at.
-    pub(super) fn new(
-        guard: &Guard,
-        (data, cold): (&Path, Arc<ColdStore>),
-        pressure: &Arc<Pressure>,
-    ) -> Option<Self> {
-        let memory = guard.memory.and_then(|limit| {
-            let Some(resident) = Resident::open() else {
-                tracing::warn!(
-                    "the memory limit is not kept: the system does not tell what the process holds"
-                );
-                return None;
-            };
-            let read: ReadMemory = Box::new(move || resident.read());
-            Some((limit, read))
-        });
-        if memory.is_none() && guard.disk == KeepFree::Nothing {
-            return None;
+impl Told {
+    /// Tells the log `what` is refused, and why, unless it knows.
+    fn refused(&mut self, now: Instant, what: &str, why: impl FnOnce() -> String) {
+        if self.refused.replace(now).is_none() {
+            tracing::warn!("{what} are refused as busy: {}", why());
         }
+    }
+
+    /// Tells it that `what` is taken again, once it was for long enough.
+    fn taken(&mut self, now: Instant, what: &str) {
+        if let Some(refused) = self.refused
+            && now.saturating_duration_since(refused) >= CALM
+        {
+            self.refused = None;
+            tracing::info!("{what} are taken again");
+        }
+    }
+}
+
+/// What the log was told of new Flows, by whichever looks: they are refused
+/// for either.
+pub(super) type New = Arc<Mutex<Told>>;
+
+fn told(new: &New) -> MutexGuard<'_, Told> {
+    new.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Looks at the memory the process holds.
+pub(super) struct Memory {
+    pub(super) pressure: Arc<Pressure>,
+    /// The bytes the process may hold, and what tells those it does.
+    pub(super) limit: u64,
+    pub(super) read: ReadMemory,
+    /// What the log was told of new Flows, and of what only adds to Flows.
+    pub(super) new: New,
+    pub(super) adds: Told,
+}
+
+impl Memory {
+    /// One that keeps the process to the memory of `guard`; none when there is
+    /// nothing to look at.
+    pub(super) fn new(guard: &Guard, pressure: &Arc<Pressure>, new: &New) -> Option<Self> {
+        let limit = guard.memory?;
+        let Some(resident) = Resident::open() else {
+            tracing::warn!(
+                "the memory limit is not kept: the system does not tell what the process holds"
+            );
+            return None;
+        };
         Some(Self {
             pressure: Arc::clone(pressure),
-            memory,
-            disk: (guard.disk, read_disk(data, cold, Arc::clone(pressure))),
-            disk_due: None,
-            told: None,
+            limit,
+            read: Box::new(move || resident.read()),
+            new: Arc::clone(new),
+            adds: Told::default(),
         })
     }
 
-    /// Looks at what is due `now`; how long until the next look.
+    /// Looks `now`; how long until the next look.
     pub(super) fn look(&mut self, now: Instant) -> Duration {
         give_back();
-        let memory = self.look_at_memory(now);
-        let disk = match self.disk_due.map(|due| due.saturating_duration_since(now)) {
-            Some(left) if !left.is_zero() => left,
-            _ => {
-                let next = self.look_at_disk(now);
-                self.disk_due = now.checked_add(next);
-                next
-            }
-        };
-        self.tell_calm(now);
-        memory.min(disk)
+        let next = self.mark(now);
+        told(&self.new).taken(now, NEW);
+        self.adds.taken(now, ADDS);
+        next
     }
 
-    fn look_at_memory(&mut self, now: Instant) -> Duration {
-        let Some((limit, read)) = &mut self.memory else {
+    fn mark(&mut self, now: Instant) -> Duration {
+        let (limit, Some(held)) = (self.limit, (self.read)()) else {
             return MEMORY_LOOKS.1;
         };
-        let (limit, Some(held)) = (*limit, read()) else {
-            return MEMORY_LOOKS.1;
-        };
-        let levels = Levels::memory(limit);
-        if !levels.short(held, self.pressure.short(Resource::Memory)) {
-            self.pressure.mark(Resource::Memory, false);
+        let (levels, most) = (Levels::memory(limit), Levels::full(limit));
+        let short = levels.short(held, self.pressure.short(Resource::Memory));
+        let full = short && most.short(held, self.pressure.full());
+        self.pressure.mark(Resource::Memory, short);
+        self.pressure.mark_full(full);
+        if !short {
             return lasts(levels.room(held), MEMORY_LOOKS);
         }
-        self.pressure.mark(Resource::Memory, true);
-        self.tell_short(now, || {
+        let why = || {
             format!(
                 "the process holds {} MiB of the {} MiB of memory it may",
                 held / MIB,
                 limit / MIB
             )
-        });
-        SHORT_LOOKS
+        };
+        told(&self.new).refused(now, NEW, why);
+        if full {
+            self.adds.refused(now, ADDS, why);
+            return SHORT_LOOKS;
+        }
+        lasts(most.room(held), (MEMORY_LOOKS.0, SHORT_LOOKS))
+    }
+}
+
+/// Looks at the disk's space.
+pub(super) struct Disk {
+    pub(super) pressure: Arc<Pressure>,
+    pub(super) keep: KeepFree,
+    pub(super) read: ReadDisk,
+    pub(super) new: New,
+}
+
+impl Disk {
+    /// One that keeps the disk of the node whose data is in `data` and whose
+    /// cold files are `cold` as free as `guard` says; none when there is
+    /// nothing to look at.
+    pub(super) fn new(
+        guard: &Guard,
+        (data, cold): (&Path, Arc<ColdStore>),
+        pressure: &Arc<Pressure>,
+        new: &New,
+    ) -> Option<Self> {
+        (guard.disk != KeepFree::Nothing).then(|| Self {
+            pressure: Arc::clone(pressure),
+            keep: guard.disk,
+            read: read_disk(data, cold, Arc::clone(pressure)),
+            new: Arc::clone(new),
+        })
     }
 
-    fn look_at_disk(&mut self, now: Instant) -> Duration {
-        let (keep, read) = &mut self.disk;
-        if *keep == KeepFree::Nothing {
-            return DISK_LOOKS.1;
-        }
-        let Some((space, owed)) = read() else {
+    /// Looks `now`; how long until the next look.
+    pub(super) fn look(&mut self, now: Instant) -> Duration {
+        let next = self.mark(now);
+        told(&self.new).taken(now, NEW);
+        next
+    }
+
+    fn mark(&mut self, now: Instant) -> Duration {
+        let Some((space, owed)) = (self.read)() else {
             return DISK_LOOKS.1;
         };
-        let Some(levels) = Levels::disk(*keep, space.size, owed.bytes()) else {
+        let Some(levels) = Levels::disk(self.keep, space.size, owed.bytes()) else {
             return DISK_LOOKS.1;
         };
         let used = space.size.saturating_sub(space.free);
@@ -153,7 +208,7 @@ impl Watcher {
         if !short {
             return lasts(levels.room(used), DISK_LOOKS);
         }
-        self.tell_short(now, || {
+        told(&self.new).refused(now, NEW, || {
             format!(
                 "the data directory's disk has {} MiB free, and the node keeps {} MiB",
                 space.free / MIB,
@@ -161,23 +216,5 @@ impl Watcher {
             )
         });
         SHORT_LOOKS
-    }
-
-    /// Tells the log that new Flows are refused, unless it knows.
-    fn tell_short(&mut self, now: Instant, why: impl FnOnce() -> String) {
-        if self.told.replace(now).is_none() {
-            tracing::warn!("new Flows are refused as busy: {}", why());
-        }
-    }
-
-    /// Tells the log that new Flows are taken again, once they were for long
-    /// enough.
-    fn tell_calm(&mut self, now: Instant) {
-        if let Some(short) = self.told
-            && now.saturating_duration_since(short) >= CALM
-        {
-            self.told = None;
-            tracing::info!("new Flows are taken again");
-        }
     }
 }

@@ -185,6 +185,7 @@ fn the_metrics_page_says_what_the_node_is_short_of() -> TestResult {
             let line = format!("ferricstore_short_of{{resource=\"{resource}\"}} {value}\n");
             assert!(page.contains(&line), "no {line} in {page}");
         }
+        assert!(page.contains("ferricstore_memory_full 0\n"), "{page}");
         let told = |name: &str| -> TestResult<u64> {
             let line = page.lines().find_map(|line| line.strip_prefix(name));
             Ok(line.ok_or("not told")?.trim().parse()?)
@@ -203,9 +204,31 @@ fn a_node_past_its_memory_refuses_new_flows_where_the_system_tells_what_it_holds
         memory: Some(1),
         disk: KeepFree::Nothing,
     };
-    let node = open_with(&path, config(guard))?;
+    {
+        let node = open_with(&path, config(Guard::default()))?;
+        create(&node, "f1")??;
+    }
+    let node = Arc::new(open_with(&path, config(guard))?);
+    let told = cfg!(target_os = "linux");
     let refused = create(&node, "c1")? == Err(ServiceError::Busy);
-    assert_eq!(refused, cfg!(target_os = "linux"));
+    assert_eq!(refused, told);
+    // Nor does it take what only adds to the Flow it has; what moves it on goes
+    // through (ADR-056).
+    let signal = |more: &[(&str, Term)]| {
+        let mut entries = vec![("id", text("f1")), ("signal", text("s"))];
+        entries.extend_from_slice(more);
+        run(&node, "FLOW.SIGNAL", &entries)
+    };
+    let refused = signal(&[])? == Err(ServiceError::Busy);
+    assert_eq!(refused, told);
+    let moves = [
+        ("if_state", text("queued")),
+        ("transition_to", text("paid")),
+    ];
+    assert_eq!(signal(&moves)?, Ok(text("OK")));
+    let page = Sources::new(Arc::clone(&node), Arc::new(|| true), SystemTime::now()).page();
+    let line = format!("ferricstore_memory_full {}\n", u8::from(told));
+    assert!(page.contains(&line), "{page}");
     drop(node);
     std::fs::remove_dir_all(path)?;
     Ok(())

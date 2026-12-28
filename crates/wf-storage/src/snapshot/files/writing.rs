@@ -56,7 +56,11 @@ impl SnapshotFiles {
 impl Writing {
     fn put(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
         self.hasher.update(bytes);
-        self.file.write_all(bytes).map_err(unavailable)
+        self.file.write_all(bytes).map_err(unavailable)?;
+        if self.files.unsynced.due(bytes.len()) {
+            self.file.sync_data().map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     /// Adds the next `bytes` of the body.

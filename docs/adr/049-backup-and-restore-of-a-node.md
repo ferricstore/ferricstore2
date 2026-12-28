@@ -5,6 +5,7 @@ publish v0.2.11, add the SDK helpers, then start on backup and restore?",
 which said that it adds stored data: an id and a list of the backup's files
 with checksums. Design and review are solo; no independent review is claimed.
 The idea and its open questions are in `docs/notes/backup-restore.md`.
+Amended by ADR-056 (28 Dec 2026): its files are synced as they are written.
 
 ## Context
 

@@ -19,6 +19,7 @@ use wf_application::commands::queue::{Partition, ServiceError};
 use crate::supervision::shard::state::schedule::{ScheduleOp, ScheduleReply, Stored};
 use crate::supervision::shard::{Request, Wakes};
 
+use super::admission::Class;
 use super::router::Router;
 
 mod fire;
@@ -207,6 +208,7 @@ pub(super) fn run(router: &Router, command: Command) -> Result<Term, ServiceErro
             let definition = create::definition(&request, wall)?;
             let now = definition.created_at_ms;
             let key = key_of(&request.id);
+            router.admit([router.route(&key.0)], Class::Adds)?;
             let guard = (request.overwrite && request.expect.any()).then_some(request.expect);
             let created = ScheduleOp::Create {
                 key,

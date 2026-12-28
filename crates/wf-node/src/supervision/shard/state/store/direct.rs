@@ -195,7 +195,7 @@ impl ShardState {
             self.expiries.insert(slot, key.clone());
         }
         if is_term {
-            self.cold.demote.push(key.clone());
+            self.cold.demote.push_back(key.clone());
         }
         if needs_place || needs_lane {
             self.finish_create_rare(&key, needs_place, needs_lane);

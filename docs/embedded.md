@@ -84,9 +84,10 @@ way nothing that was answered is lost: a write is on disk before its answer.
   may use where that is less. The TypeScript and Elixir launchers set 64 MiB.
 - `--max-memory` is how much memory the node may use, in bytes: all of the
   machine's or the container's unless given, so give it a part when it shares
-  that with the application. Near it the node refuses new Flows as `busy`
+  that with the application. Near it the node refuses new Flows as `busy`, and
+  nearer still what only adds to it, such as a value
   ([Memory and disk](../deploy/README.md#memory-and-disk)). On macOS the node
-  cannot tell what it holds, and refuses none for it.
+  cannot tell what it holds, and refuses nothing for it.
 - `--min-free-disk` is how much disk to keep free, in bytes. Below it the node
   refuses new Flows as `busy` too, on macOS as well: a laptop whose disk is
   nearly full gives this error. Make room, or set `0` to not look.

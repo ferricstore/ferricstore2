@@ -50,7 +50,7 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 --discovery static 
 |---|---|---|---|
 | `--shards` | `FERRICSTORE_SHARDS` | one a CPU, at most 16; 16 in a group | How many parts the Flows are split into; each is worked on by itself. The same number on every member of a group. |
 | `--threads` | `FERRICSTORE_THREADS` | one a CPU | Threads that serve connections. |
-| `--max-memory` | `FERRICSTORE_MAX_MEMORY` | `auto` | The memory the node may use. Near it, new Flows are refused as `busy` and the rest goes on. `auto` is the container's limit, or all of the machine's; `0` does not look. Set it when the node shares its machine. It does nothing on macOS. |
+| `--max-memory` | `FERRICSTORE_MAX_MEMORY` | `auto` | The memory the node may use. Near it, new Flows are refused as `busy` and the rest goes on; nearer still, what only adds to the memory is refused too ([Memory and disk](../deploy/README.md#memory-and-disk)). `auto` is the container's limit, or all of the machine's; `0` does not look. Set it when the node shares its machine. It does nothing on macOS. |
 | `--min-free-disk` | `FERRICSTORE_MIN_FREE_DISK` | `auto` | The disk space to keep free; below it, new Flows are refused as `busy`. `auto` is what finishing the Flows it has takes; `0` does not look. |
 | `--max-new-backlog` | `FERRICSTORE_MAX_NEW_BACKLOG` | `16384` | How many changes that start Flows may wait in one shard. Past it they are answered `busy`, so that finishing work goes first. |
 | `--max-backlog` | `FERRICSTORE_MAX_BACKLOG` | `65536` | How many changes of any kind may wait in one shard. |

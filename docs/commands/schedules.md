@@ -65,7 +65,8 @@ schedule: give the Flow a [`RUN_AT`](lifecycle.md#flowcreate).
 | `queue_after_previous` | Make it once the last one has ended. |
 | `fail_schedule` | Stop the schedule in the state `failed`, for a person to look at. |
 
-**Answer:** the schedule. `next_run_at_ms` is when it is next due.
+**Answer:** the schedule. `next_run_at_ms` is when it is next due. A node with
+[hardly any memory left](../../deploy/README.md#memory-and-disk) answers `busy`.
 
 A report on weekdays at nine, Rome time:
 

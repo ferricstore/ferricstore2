@@ -222,7 +222,9 @@ is lost. If the connection breaks before the answer comes, you do not know:
 [Is it safe to send again?](errors.md#is-it-safe-to-send-again) says what to do.
 
 A node near the end of its memory or its disk refuses *new* Flows as `busy` and
-goes on finishing the ones it has. The SDKs wait and send again.
+goes on finishing the ones it has. With hardly any memory left it refuses as well
+what only adds to it, such as a value or a signal that moves nothing. The SDKs
+wait and send again.
 
 ## Two servers
 

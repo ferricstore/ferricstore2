@@ -34,8 +34,8 @@ use wf_application::commands::gateway::Members;
 use wf_node::composition::{QueueNode, Replica};
 use wf_node::metrics::Sources;
 use wf_node::settings::{self, Asked, Machine, Options};
-use wf_node::supervision::health;
 use wf_node::supervision::lifeline::{self, Stop};
+use wf_node::supervision::{allocator, health, log};
 use wf_node::verbs;
 
 /// The node allocates on every request; mimalloc's per-thread free lists
@@ -298,9 +298,17 @@ fn start(arguments: &[String]) -> Result<(), String> {
         Asked::Do(verb) => return print(&verbs::perform(&verb)?),
     };
     let settings = settings(flags)?;
+    let options = settings::options(&settings, Machine::here());
+    // First, as it may start the binary again (ADR-056).
+    let allocator = options.as_ref().map_or(Ok(()), |options| {
+        allocator::give_back_soon(&options.config.guard)
+    });
     settings::report_ignored(&settings);
-    wf_node::supervision::log::start(settings::log_level(&settings)?)?;
-    run(settings::options(&settings, Machine::here())?)
+    log::start(settings::log_level(&settings)?)?;
+    if let Err(reason) = allocator {
+        tracing::warn!("memory freed is given back after a second, not 100 ms: {reason}");
+    }
+    run(options?)
 }
 
 fn main() -> ExitCode {

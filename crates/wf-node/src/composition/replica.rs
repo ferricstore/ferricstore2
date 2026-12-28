@@ -158,6 +158,7 @@ fn stores(
             why: error.to_string(),
         }
     })?;
+    let snapshots = snapshots.with_unsynced(config.guard.unsynced());
     Ok((Arc::new(log), snapshots))
 }
 
@@ -289,7 +290,7 @@ impl QueueNode {
                     entries: log,
                     reader: member.reader(),
                 };
-                let data = (directory.to_path_buf(), config.shards);
+                let data = (directory.to_path_buf(), &config);
                 backup::Running::start(to, backup::Parts::member(data, keep, member))
             })
             .transpose()?;

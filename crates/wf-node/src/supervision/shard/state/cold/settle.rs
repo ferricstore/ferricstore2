@@ -1,6 +1,7 @@
 //! The end of a shard round for finished Flows (ADR-016): images go to the
 //! cold writer, and its answers turn Flows into stubs.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::schedule::SCHEDULE_TYPE;
@@ -12,6 +13,9 @@ use super::super::{Entry, Key, ShardState, size};
 use super::answer::{Answer, HeldAnswer, add_release};
 use super::listed::Mark;
 use super::{HOUR_MS, Stub, values};
+
+/// The keys a list of Flows that finished keeps room for once it is empty.
+const KEPT_ROOM: usize = 4_096;
 
 fn value_encoded_len(value: Option<&FlowValue>) -> usize {
     match value {
@@ -195,17 +199,17 @@ impl ShardState {
         if self.cold.demote.is_empty() || room == 0 {
             return;
         }
-        let mut demoted = std::mem::take(&mut self.cold.demote);
         let per_item = self.cold.last_bytes_per_item.clamp(256, 8_192);
-        let mut bytes = Vec::with_capacity(demoted.len().saturating_mul(per_item).min(room));
-        let mut items = Vec::with_capacity(demoted.len());
-        let mut pending = Vec::with_capacity(demoted.len());
-        let mut waiting = Vec::new();
-        for key in demoted.drain(..) {
-            if bytes.len() >= room {
-                waiting.push(key);
-                continue;
-            }
+        let waiting = self.cold.demote.len();
+        let mut bytes = Vec::with_capacity(waiting.saturating_mul(per_item).min(room));
+        let fit = room
+            .checked_div(per_item)
+            .map_or(waiting, |fit| waiting.min(fit));
+        let mut items = Vec::with_capacity(fit);
+        let mut pending = Vec::with_capacity(fit);
+        while bytes.len() < room
+            && let Some(key) = self.cold.demote.pop_front()
+        {
             let Some(entry) = self.records.hot_key(&key) else {
                 continue;
             };
@@ -221,9 +225,8 @@ impl ShardState {
                 pending.push((key, version, removal));
             }
         }
-        demoted.append(&mut waiting);
-        if demoted.capacity() <= 4096 {
-            self.cold.demote = demoted;
+        if self.cold.demote.is_empty() && self.cold.demote.capacity() > KEPT_ROOM {
+            self.cold.demote = VecDeque::new();
         }
         if items.is_empty() {
             return;

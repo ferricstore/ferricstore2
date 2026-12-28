@@ -51,6 +51,7 @@ use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, 
 
 use super::{at, create_durably, number, sync_directory};
 use crate::backup::{BackupError, Links};
+use crate::unsynced::Unsynced;
 use parts::Parts;
 use sink::Sink;
 use source::{Source, references};
@@ -111,6 +112,7 @@ pub struct GroupSnapshots {
     parts: Arc<Parts>,
     /// Numbers each write's temp file.
     writes: Arc<AtomicU64>,
+    unsynced: Unsynced,
 }
 
 impl GroupSnapshots {
@@ -127,6 +129,7 @@ impl GroupSnapshots {
             closed: Arc::new(AtomicBool::new(false)),
             parts: Arc::new(Parts::open(directory.join("parts"))?),
             writes: Arc::new(AtomicU64::new(0)),
+            unsynced: Unsynced::default(),
         };
         // A file already gone is fine: a stopped store's last step (a rename
         // under way as it closed) may move it meanwhile.
@@ -137,6 +140,13 @@ impl GroupSnapshots {
         remove_temps(directory)?;
         snapshots.collect()?;
         Ok(snapshots)
+    }
+
+    /// Has at most about `unsynced` of each snapshot written wait for the disk.
+    #[must_use]
+    pub const fn with_unsynced(mut self, unsynced: Unsynced) -> Self {
+        self.unsynced = unsynced;
+        self
     }
 
     fn path(&self, id: u64, suffix: &str) -> PathBuf {
@@ -268,6 +278,7 @@ impl GroupSnapshots {
             named: Vec::new(),
             created: Vec::new(),
             staged_parts: Vec::new(),
+            unsynced: self.unsynced,
             wrote_part: false,
         })
     }

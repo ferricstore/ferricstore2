@@ -54,6 +54,11 @@ FLOW.VALUE.PUT <bytes> [TTL <ms>] [PARTITION <key>]
 **Answer:** a map with `ref`, the reference to give to `PAYLOAD_REF`,
 `value_refs` or [`FLOW.VALUE.MGET`](#flowvaluemget).
 
+A node with [hardly any memory left](../../deploy/README.md#memory-and-disk) answers
+`busy`. A worker that has a value to keep gives it in the command that ends or
+moves the Flow, with [`values`](lifecycle.md#changes-every-command-can-make): that
+one is always taken, and saves a round trip.
+
 One price list for many Flows:
 
 ```fs
@@ -154,6 +159,10 @@ FLOW.SIGNAL <id> SIGNAL <name> [IF_STATE <state> ...] [TRANSITION_TO <state>] [I
 | `PARTITION` | `partition_key` | The Flow's partition. | none |
 
 **Answer:** `OK`.
+
+A node with [hardly any memory left](../../deploy/README.md#memory-and-disk) answers
+`busy` to a signal without `TRANSITION_TO`. One that moves its Flow is taken: a
+Flow that waits for it could not end otherwise.
 
 An order waits in a state that no worker claims, until the payment provider
 calls back. The provider may call twice, so its event id is the key:

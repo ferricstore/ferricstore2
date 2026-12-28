@@ -239,7 +239,7 @@ impl ShardState {
             (updated.saturating_add(self.retention_ms), sequence),
             key.clone(),
         );
-        self.cold.demote.push(key);
+        self.cold.demote.push_back(key);
     }
 
     fn complete_cold_or_missing(

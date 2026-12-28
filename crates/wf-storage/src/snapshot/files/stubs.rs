@@ -23,6 +23,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use super::{SnapshotError, create_durably, number, sync_directory, unavailable};
+use crate::unsynced::Unsynced;
 
 const SUFFIX: &str = ".stubs";
 const FRAME_BYTES: usize = 8;
@@ -41,6 +42,7 @@ pub struct StubFiles {
     new_files: Vec<u64>,
     /// Whether a file was created since the last sync.
     created: bool,
+    unsynced: Unsynced,
 }
 
 impl StubFiles {
@@ -58,7 +60,15 @@ impl StubFiles {
             open: BTreeMap::new(),
             new_files: Vec::new(),
             created: false,
+            unsynced: Unsynced::default(),
         })
+    }
+
+    /// Has at most about `unsynced` of the files together wait for the disk.
+    #[must_use]
+    pub const fn with_unsynced(mut self, unsynced: Unsynced) -> Self {
+        self.unsynced = unsynced;
+        self
     }
 
     fn path(&self, hour: u64) -> PathBuf {
@@ -160,7 +170,15 @@ impl StubFiles {
             .and_then(|added| start.checked_add(added))
             .ok_or(SnapshotError::Unavailable)?;
         self.staged.insert(hour, end);
+        if self.unsynced.due(framed.len()) {
+            self.sync_open()?;
+        }
         Ok(())
+    }
+
+    fn sync_open(&self) -> Result<(), SnapshotError> {
+        let mut open = self.open.values();
+        open.try_for_each(|file| file.sync_data().map_err(unavailable))
     }
 
     fn open_for_append(
@@ -207,9 +225,7 @@ impl StubFiles {
     /// # Errors
     /// [`SnapshotError::Unavailable`] when a sync fails.
     pub fn sync(&mut self) -> Result<(), SnapshotError> {
-        for file in self.open.values() {
-            file.sync_data().map_err(unavailable)?;
-        }
+        self.sync_open()?;
         self.open.clear();
         if self.created {
             sync_directory(&self.directory).map_err(unavailable)?;

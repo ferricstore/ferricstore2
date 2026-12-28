@@ -42,7 +42,8 @@ pub(super) fn settle(
     runtime: &Handle,
 ) -> Result<(), NodeError> {
     let snapshots = GroupSnapshots::open(&directory.join("group-snapshots"))
-        .map_err(|error| unfounded(&error))?;
+        .map_err(|error| unfounded(&error))?
+        .with_unsynced(config.guard.unsynced());
     let written = snapshots.adopted().map_err(|error| unfounded(&error))?;
     if written.is_none() {
         let voters = voters(directory, replica, runtime)?;

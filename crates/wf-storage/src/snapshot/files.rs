@@ -18,6 +18,8 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::unsynced::Unsynced;
+
 mod body;
 mod gathered;
 pub mod group;
@@ -75,6 +77,7 @@ impl std::error::Error for SnapshotError {}
 #[derive(Clone, Debug)]
 pub struct SnapshotFiles {
     directory: PathBuf,
+    unsynced: Unsynced,
 }
 
 fn unavailable(_: std::io::Error) -> SnapshotError {
@@ -134,6 +137,7 @@ impl SnapshotFiles {
         create_durably(directory).map_err(unavailable)?;
         let files = Self {
             directory: directory.to_path_buf(),
+            unsynced: Unsynced::default(),
         };
         for entry in fs::read_dir(directory).map_err(unavailable)? {
             let name = entry.map_err(unavailable)?.file_name();
@@ -146,6 +150,13 @@ impl SnapshotFiles {
             }
         }
         Ok(files)
+    }
+
+    /// Has at most about `unsynced` of each file written wait for the disk.
+    #[must_use]
+    pub const fn with_unsynced(mut self, unsynced: Unsynced) -> Self {
+        self.unsynced = unsynced;
+        self
     }
 
     fn path(&self, id: u64, suffix: &str) -> PathBuf {

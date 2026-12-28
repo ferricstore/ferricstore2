@@ -1,44 +1,12 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use wf_storage::usage::Space;
 
-use super::levels::{self, Levels, MIB, Owed, lasts};
-use super::watcher::Watcher;
-use super::{Guard, KeepFree, Pressure, Resource};
+use super::levels::{Levels, MIB, Owed, lasts};
+use super::{Guard, KeepFree, Pressure, Resource, Watch, watcher};
 
 const GIB: u64 = 1024 * MIB;
-
-fn stops_at(limit: u64) -> u64 {
-    limit - Levels::memory(limit).room(0)
-}
-
-#[test]
-fn memory_keeps_a_part_for_what_is_under_way() {
-    // An eighth or so of a big machine, more of a small one, never most.
-    assert_eq!(stops_at(100 * GIB) / GIB, 12);
-    assert_eq!(stops_at(GIB) / MIB, 160);
-    assert_eq!(stops_at(512 * MIB) / MIB, 153);
-    assert_eq!(stops_at(100 * MIB) / MIB, 30);
-}
-
-#[test]
-fn a_short_node_stays_short_until_it_has_room_again() {
-    let levels = Levels::memory(100 * GIB);
-    assert!(!levels.short(87 * GIB, false));
-    assert!(levels.short(89 * GIB, false));
-    assert!(levels.short(87 * GIB, true));
-    assert!(!levels.short(83 * GIB, true));
-}
-
-#[test]
-fn a_disk_has_room_until_only_the_log_s_part_is_free() {
-    let roomy = |free, size| levels::roomy(Space { free, size });
-    assert!(roomy(513 * MIB, 100 * GIB));
-    assert!(!roomy(512 * MIB, 100 * GIB));
-    assert!(roomy(301 * MIB, 1000 * MIB));
-    assert!(!roomy(299 * MIB, 1000 * MIB));
-}
 
 /// What is owed by a node whose snapshot takes `snapshot` bytes and whose
 /// log takes `log`.
@@ -139,13 +107,34 @@ fn a_level_that_is_near_is_looked_at_sooner() {
 }
 
 #[test]
-fn big_values_on_their_way_take_a_part_of_a_small_machine() {
-    let sending = |limit, shards| levels::sending(limit, shards) as u64 / MIB;
-    assert_eq!(sending(None, 16), 64);
-    assert_eq!(sending(Some(64 * GIB), 16), 64);
-    assert_eq!(sending(Some(512 * MIB), 4), 8);
-    // One at a time goes whatever the limit is, or what waits never would.
-    assert_eq!(levels::sending(Some(100), 16), 1);
+fn memory_is_looked_at_while_a_disk_does_not_answer() -> Result<(), Box<dyn std::error::Error>> {
+    let (answers, disk) = mpsc::channel::<()>();
+    let (looked, looks) = mpsc::channel();
+    let watch = Watch::of(vec![
+        (
+            "disk",
+            Box::new(move |_| {
+                let _answered = disk.recv();
+                Duration::from_secs(1)
+            }),
+        ),
+        (
+            "memory",
+            Box::new(move |_| {
+                let _told = looked.send(());
+                Duration::from_millis(1)
+            }),
+        ),
+    ])
+    .ok_or("no thread")?;
+    let told: Vec<_> = (0..5)
+        .map(|_| looks.recv_timeout(Duration::from_secs(5)))
+        .collect();
+    // The disk answers, or its thread would never end.
+    drop(answers);
+    drop(watch);
+    assert_eq!(told, [Ok(()); 5]);
+    Ok(())
 }
 
 /// The bytes a process holds, and its disk's space with what is owed.
@@ -175,19 +164,39 @@ impl Machine {
 
     fn watcher(&self) -> Watcher {
         let (memory, disk) = (Self::clone(self), Self::clone(self));
+        let pressure = Arc::new(Pressure::new(&Guard::default(), 1));
+        let new = watcher::New::default();
         Watcher {
-            pressure: Arc::new(Pressure::new(&Guard::default(), 1)),
-            memory: Some((
-                100 * GIB,
-                Box::new(move || memory.0.lock().ok().and_then(|told| told.0)),
-            )),
-            disk: (
-                KeepFree::AsNeeded,
-                Box::new(move || disk.0.lock().ok().and_then(|told| told.1)),
-            ),
-            disk_due: None,
-            told: None,
+            memory: watcher::Memory {
+                pressure: Arc::clone(&pressure),
+                limit: 100 * GIB,
+                read: Box::new(move || memory.0.lock().ok().and_then(|told| told.0)),
+                new: Arc::clone(&new),
+                adds: watcher::Told::default(),
+            },
+            disk: watcher::Disk {
+                pressure: Arc::clone(&pressure),
+                keep: KeepFree::AsNeeded,
+                read: Box::new(move || disk.0.lock().ok().and_then(|told| told.1)),
+                new,
+            },
+            pressure,
         }
+    }
+}
+
+/// Both that look, one after the other.
+struct Watcher {
+    pressure: Arc<Pressure>,
+    memory: watcher::Memory,
+    disk: watcher::Disk,
+}
+
+impl Watcher {
+    /// How long until memory is looked at again.
+    fn look(&mut self, now: Instant) -> Duration {
+        self.disk.look(now);
+        self.memory.look(now)
     }
 }
 
@@ -219,6 +228,39 @@ fn memory_that_fills_up_is_marked_until_it_has_room_again() {
 }
 
 #[test]
+fn memory_that_goes_on_filling_is_marked_full_until_it_has_room_again() {
+    let machine = Machine::default();
+    let mut watcher = machine.watcher();
+    let pressure = Arc::clone(&watcher.pressure);
+    let now = Instant::now();
+    let full = Levels::full(100 * GIB).room(0);
+    machine.holds(Some(89 * GIB));
+    watcher.look(now);
+    assert!(pressure.short(Resource::Memory) && !pressure.full());
+    // While it is short it looks the sooner the closer full is.
+    machine.holds(Some(full.saturating_sub(20 * MIB)));
+    let next = watcher.look(now);
+    assert!(next < Duration::from_millis(10), "{next:?}");
+    assert!(!pressure.full());
+    machine.holds(Some(full));
+    watcher.look(now);
+    assert!(pressure.full() && pressure.short(Resource::Memory));
+    machine.holds(None);
+    watcher.look(now);
+    assert!(pressure.full(), "a reading that fails changes nothing");
+    machine.holds(Some(88 * GIB));
+    watcher.look(now);
+    assert!(pressure.short(Resource::Memory) && !pressure.full());
+    // All at once, and gone at once.
+    machine.holds(Some(99 * GIB));
+    watcher.look(now);
+    assert!(pressure.full());
+    machine.holds(Some(GIB));
+    watcher.look(now);
+    assert!(!pressure.any() && !pressure.full());
+}
+
+#[test]
 fn a_disk_that_fills_up_is_marked_until_it_has_room_again() {
     let machine = Machine::default();
     let mut watcher = machine.watcher();
@@ -232,7 +274,6 @@ fn a_disk_that_fills_up_is_marked_until_it_has_room_again() {
         (700 * MIB, false),
     ] {
         machine.has_free(Some(free));
-        // The disk is not looked at with every look at the memory.
         now += Duration::from_secs(2);
         watcher.look(now);
         assert_eq!(pressure.short(Resource::Disk), short, "{free} free");

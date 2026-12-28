@@ -98,7 +98,7 @@ impl ShardState {
             ),
             key.clone(),
         );
-        self.cold.demote.push(key.clone());
+        self.cold.demote.push_back(key.clone());
         if info.retained_old {
             self.kept_new(key);
         }

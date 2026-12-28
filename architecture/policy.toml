@@ -50,7 +50,7 @@ external_normal = [
 kind = "runtime"
 normal = ["wf-types", "wf-domain", "wf-ports"]
 dev = ["wf-test-support"]
-modules = { log = true, state = true, transaction = true, snapshot = true, blob = true, cold = true, acl_file = true, backup = true, usage = true }
+modules = { log = true, state = true, transaction = true, snapshot = true, blob = true, cold = true, acl_file = true, backup = true, usage = true, unsynced = true }
 external_normal = [
   # ADR-015: group log block checksums.
   { name = "crc32fast", version = "=1.5.5", features = ["std"], default_features = false },

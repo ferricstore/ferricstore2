@@ -3,6 +3,7 @@
 //! thread for blocking claims, the snapshot thread and, when the node backs
 //! itself up (ADR-049), the backup thread.
 
+pub mod allocator;
 pub(crate) mod auth;
 pub(crate) mod backups;
 pub(crate) mod completer;

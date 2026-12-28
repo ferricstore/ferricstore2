@@ -92,6 +92,7 @@ observations, at `b3a51c7d`:
 | `ferricstore_http_requests_total{status}` | counter | |
 | `ferricstore_short_of{resource}` | gauge | 1 while the node refuses new Flows for want of `memory` or `disk` ([ADR-054](054-a-node-stays-within-its-memory-and-disk.md), as the next three) |
 | `ferricstore_memory_limit_bytes` | gauge | the memory the process may hold, when the node keeps to a limit |
+| `ferricstore_memory_full` | gauge | 1 while the node also refuses what only adds to its memory ([ADR-056](056-a-node-with-no-memory-left-takes-only-what-frees-it.md)) |
 | `ferricstore_disk_free_bytes` | gauge | on the disk of the data directory |
 | `ferricstore_disk_size_bytes` | gauge | |
 

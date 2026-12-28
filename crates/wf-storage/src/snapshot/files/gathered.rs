@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
 use super::{SnapshotError, SnapshotFiles, unavailable};
+use crate::unsynced::Unsynced;
 
 /// The name the blocks past the room are written under, for as long as it
 /// takes to remove it.
@@ -32,6 +33,7 @@ impl Block {
 struct Spool {
     file: File,
     end: u64,
+    unsynced: Unsynced,
 }
 
 /// Images gathered block by block: in memory while there is room, and past
@@ -39,6 +41,7 @@ struct Spool {
 #[derive(Debug)]
 pub struct Gathered {
     directory: PathBuf,
+    unsynced: Unsynced,
     room: usize,
     held: usize,
     images: Vec<Vec<Block>>,
@@ -47,11 +50,13 @@ pub struct Gathered {
 
 impl SnapshotFiles {
     /// Begins to gather `images` images, at most `room` bytes of them in
-    /// memory.
+    /// memory. As much of the others may wait for the disk: it is there for
+    /// both (ADR-056).
     #[must_use]
     pub fn gather(&self, images: usize, room: usize) -> Gathered {
         Gathered {
             directory: self.directory.clone(),
+            unsynced: self.unsynced.or_at_most(room),
             room,
             held: 0,
             images: (0..images).map(|_| Vec::new()).collect(),
@@ -91,9 +96,14 @@ impl Gathered {
             none => none.insert(Spool {
                 file: nameless(self.directory.join(SPOOL)).map_err(unavailable)?,
                 end: 0,
+                unsynced: self.unsynced,
             }),
         };
         spool.file.write_all(block).map_err(unavailable)?;
+        // Not to outlive a crash: what waits for the disk stays in memory.
+        if spool.unsynced.due(block.len()) {
+            spool.file.sync_data().map_err(unavailable)?;
+        }
         let offset = spool.end;
         let length = u64::try_from(block.len()).map_err(|_| SnapshotError::Unavailable)?;
         spool.end = offset.saturating_add(length);

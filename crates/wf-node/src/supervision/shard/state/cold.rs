@@ -12,7 +12,7 @@
 //! stub keeps.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -141,8 +141,9 @@ pub(super) struct Cold {
     pub(super) kept: Vec<Key>,
     /// Kept versions handed to the writer and not answered yet.
     pub(super) moving: Map<Key, BTreeSet<RetainedKey>>,
-    /// Flows that turned terminal this round.
-    pub(super) demote: Vec<Key>,
+    /// Flows that turned terminal and are not on their way to disk yet, in that
+    /// order.
+    pub(super) demote: VecDeque<Key>,
     /// Running estimate of encoded bytes per demoted Flow for slab pre-sizing.
     pub(super) last_bytes_per_item: usize,
     /// Values to put on disk (ADR-029).
@@ -189,7 +190,7 @@ impl Cold {
             budget,
             kept: Vec::new(),
             moving: Map::default(),
-            demote: Vec::new(),
+            demote: VecDeque::new(),
             last_bytes_per_item: 512,
             placing: super::placed::Placing::new(delay),
             listed: listed::Listed::default(),

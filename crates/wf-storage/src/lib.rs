@@ -14,4 +14,5 @@ pub mod log;
 pub mod snapshot;
 pub mod state;
 pub mod transaction;
+pub mod unsynced;
 pub mod usage;

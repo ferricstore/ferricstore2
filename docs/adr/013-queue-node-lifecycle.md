@@ -2,7 +2,8 @@
 
 Status: accepted (2026-11-20). Amended by ADR-054 (24 Dec 2026): a node
 short of disk takes a snapshot sooner, and a snapshot is taken and loaded in
-pieces, not whole.
+pieces, not whole. Amended by ADR-056 (28 Dec 2026): its file is synced as it is
+written.
 
 ## Context
 
