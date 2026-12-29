@@ -52,7 +52,7 @@ fn an_issuer_gives_what_it_may_do_itself() -> TestResult {
     for command in ["FLOW.CLAIM_DUE", "FLOW.COMPLETE_MANY", "HELLO", "SHARDS"] {
         assert!(login.allows(command), "{command}");
     }
-    assert!(!login.allows("FLOW.GET"), "it was not asked for");
+    assert!(!login.allows("FLOW.HISTORY"), "it was not asked for");
     // It is kept as a line of its own and read back the same.
     assert_eq!(User::decode(&login.encode())?, login);
     Ok(())

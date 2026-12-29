@@ -11,8 +11,8 @@
 //! takes `secret` as alice's password.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo};
@@ -43,6 +43,7 @@ const STATUS_NOPERM: u16 = 3;
 mod attempts;
 mod keys;
 mod push;
+mod reads;
 
 /// The clock a user's end is on, in milliseconds since the epoch.
 fn wall_ms() -> u64 {
@@ -69,6 +70,9 @@ pub(super) struct Guarded {
     attempts: Option<Arc<Limiter>>,
     /// As many sign-ins wait for the password thread as may.
     full: AtomicBool,
+    /// For each read the node checks (ADR-062), whether it came with its
+    /// caller's rights.
+    reads: Mutex<Vec<bool>>,
 }
 
 impl Guarded {
@@ -83,9 +87,15 @@ impl Guarded {
             users: Users::default(),
             attempts,
             full: AtomicBool::new(false),
+            reads: Mutex::default(),
         });
         guarded.alice(&ALICE)?;
         Ok(guarded)
+    }
+
+    /// The reads since it was last asked.
+    fn reads(&self) -> Vec<bool> {
+        std::mem::take(&mut self.reads.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// alice as these rules make her, changed from what she was.
@@ -117,6 +127,14 @@ impl QueueService for Guarded {
 
 impl FlowService for Guarded {
     fn execute(&self, command: FlowCommand, reply: Reply<Term>) {
+        let carried = match &command {
+            FlowCommand::Get(get) => Some(get.reader.is_some()),
+            FlowCommand::ValueMget(read) => Some(read.reader.is_some()),
+            _ => None,
+        };
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.extend(carried);
+        drop(reads);
         Scripted.execute(command, reply);
     }
 }
@@ -145,6 +163,15 @@ impl AccessService for Guarded {
         touched: &dyn Touched,
     ) -> Result<(), Refusal> {
         self.users.check_touched(session, command, touched)
+    }
+
+    fn check_flow(
+        &self,
+        session: &Session,
+        name: &str,
+        command: &mut FlowCommand,
+    ) -> Result<(), Refusal> {
+        self.users.check_flow(session, name, command)
     }
 
     fn attempts(&self) -> Option<Arc<Limiter>> {
@@ -309,6 +336,7 @@ fn a_connection_opened_before_any_password_keeps_running_as_default() -> TestRes
         users: Users::default(),
         attempts: None,
         full: AtomicBool::new(false),
+        reads: Mutex::default(),
     }))?;
     let mut admin = Client::connect(&running)?;
     assert_eq!(reply(&admin.call(PING, 0, 0, &[])?.body)?.0, 0);
@@ -381,6 +409,7 @@ fn in_protected_mode_a_client_on_this_host_is_served() -> TestResult {
         users: Users::default(),
         attempts: None,
         full: AtomicBool::new(false),
+        reads: Mutex::default(),
     });
     let running = serving_as(guarded, |port| ServerInfo {
         clients: ClientRules {

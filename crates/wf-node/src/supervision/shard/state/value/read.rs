@@ -14,7 +14,8 @@ use super::super::ShardState;
 use super::super::key::KeyRef;
 use super::super::records::Placed;
 pub(super) use extract::ReadOutcome;
-use extract::{extract_from_entry, outcome_from_bytes, outcome_to_term, owner_of};
+pub(in super::super) use extract::owner_of;
+use extract::{extract_from_entry, outcome_from_bytes, outcome_to_term};
 
 struct PendingCold {
     slot: usize,
@@ -24,7 +25,10 @@ struct PendingCold {
 
 impl ShardState {
     /// The partition of this shard whose hash tag is `tag`.
-    fn partition_for_tag(&mut self, tag: &[u8]) -> Option<Partition> {
+    pub(in crate::supervision::shard::state) fn partition_for_tag(
+        &mut self,
+        tag: &[u8],
+    ) -> Option<Partition> {
         if let Some(bucket) = tag.strip_prefix(b"fa:") {
             return std::str::from_utf8(bucket)
                 .ok()?

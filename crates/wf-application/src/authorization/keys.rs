@@ -121,7 +121,7 @@ pub fn access(command: &str) -> Access {
 }
 
 /// A named partition's key: `*` for `GLOBAL`.
-fn partition(key: &[u8]) -> &[u8] {
+pub(super) fn partition(key: &[u8]) -> &[u8] {
     if key.eq_ignore_ascii_case(b"GLOBAL") {
         GLOBAL
     } else {
@@ -215,6 +215,8 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
             }
         },
         FlowCommand::Governance(command) => governed(command),
+        // Its keys are checked where its values are (ADR-062).
+        FlowCommand::ValueMget(read) if read.reader.is_some() => Vec::new(),
         FlowCommand::ValueMget(_)
         | FlowCommand::RunSteps(_)
         | FlowCommand::RetentionCleanup(_)

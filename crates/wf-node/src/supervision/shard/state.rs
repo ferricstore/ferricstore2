@@ -44,6 +44,7 @@ mod places;
 mod policy;
 mod preferred;
 mod query;
+mod readable;
 mod records;
 mod retention;
 mod rewind;

@@ -69,7 +69,7 @@ fn a_login_loses_what_its_issuer_loses() -> TestResult {
     assert_eq!(claim(&session), Ok(()));
     assert_eq!(keys(&session, b"acme:1"), Ok(()));
     assert!(
-        refused(&users.check(&session, "FLOW.GET", NOW)),
+        refused(&users.check(&session, "FLOW.HISTORY", NOW)),
         "not given"
     );
 
@@ -92,7 +92,7 @@ fn a_login_loses_what_its_issuer_loses() -> TestResult {
     assert!(users.current(&mut session));
     assert_eq!(keys(&session, b"acme:1"), Ok(()));
     assert!(refused(&keys(&session, b"beta:1")));
-    assert!(refused(&users.check(&session, "FLOW.GET", NOW)));
+    assert!(refused(&users.check(&session, "FLOW.HISTORY", NOW)));
     Ok(())
 }
 

@@ -128,6 +128,7 @@ pub(super) fn fast_get(body: &[u8]) -> Option<FlowCommand> {
     }
     let payload = fields.payload.unwrap_or(fields.full);
     Some(FlowCommand::Get(GetFlow {
+        reader: None,
         id: id.to_vec(),
         partition_key: fields.partition_key.map(<[u8]>::to_vec),
         include: Include {

@@ -47,8 +47,9 @@ pub(in super::super) fn get_encoded_batch(router: &Router, gets: Vec<(GetFlow, E
         buckets.push(
             index,
             Request::GetEncoded {
-                id: get.id,
+                id: get.id.into_boxed_slice(),
                 include: get.include,
+                reader: get.reader,
                 partition,
                 done: reply,
             },
@@ -72,8 +73,9 @@ fn enqueue_get_encoded(
     router.send_deferred(
         index,
         Request::GetEncoded {
-            id: get.id,
+            id: get.id.into_boxed_slice(),
             include: get.include,
+            reader: get.reader,
             partition,
             done: reply,
         },

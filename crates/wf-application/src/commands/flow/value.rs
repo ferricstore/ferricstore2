@@ -11,6 +11,7 @@ use super::FlowError;
 use super::opts::Opts;
 use super::record::DEFAULT_PAYLOAD_MAX_BYTES;
 use super::term::Term;
+use crate::authorization::Reader;
 use crate::routing::{base64url_decode, base64url_valid};
 
 /// A value write.
@@ -42,6 +43,8 @@ pub struct ValueMget {
     pub refs: Vec<Vec<u8>>,
     /// Largest value returned inline.
     pub max_bytes: u64,
+    /// What the caller may read, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 /// What a reference names.
@@ -260,7 +263,11 @@ pub fn parse_mget(args: &Term) -> Result<ValueMget, FlowError> {
             ));
         }
     };
-    Ok(ValueMget { refs, max_bytes })
+    Ok(ValueMget {
+        refs,
+        max_bytes,
+        reader: None,
+    })
 }
 
 /// The omitted-value reply map for a value above `max_bytes`.

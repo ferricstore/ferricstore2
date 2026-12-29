@@ -12,7 +12,7 @@ use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
     self, AccessService, Credential, Refusal, Rule, Session, User, Users, parse_rule, secret,
 };
-use wf_application::commands::flow::Term;
+use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Reply, ServiceError};
 
 use crate::supervision::auth::{AuthPool, CryptoJob, IoJob, STAND_IN};
@@ -140,6 +140,17 @@ impl AccessService for QueueNode {
     ) -> Result<(), Refusal> {
         self.router.as_ref().map_or(Ok(()), |router| {
             router.access.users.check_touched(session, command, touched)
+        })
+    }
+
+    fn check_flow(
+        &self,
+        session: &Session,
+        name: &str,
+        command: &mut FlowCommand,
+    ) -> Result<(), Refusal> {
+        self.router.as_ref().map_or(Ok(()), |router| {
+            router.access.users.check_flow(session, name, command)
         })
     }
 

@@ -21,7 +21,7 @@ mod tests;
 use crate::authorization::touched::Touched;
 use crate::authorization::{Refusal, Session};
 use crate::commands::flow::text::{self, Parsed};
-use crate::commands::flow::{self, NodeService, Term, claim, term};
+use crate::commands::flow::{self, FlowCommand, NodeService, Term, claim, term};
 use crate::commands::queue::{Cancellation, ServiceError};
 
 /// Where a command's outcome goes: its reply, or its refusal, which keeps
@@ -101,6 +101,16 @@ impl Caller<'_> {
     pub fn check_touched(&self, command: &str, touched: &dyn Touched) -> Result<(), ServiceError> {
         self.service
             .check_touched(self.session, command, touched)
+            .map_err(refused)
+    }
+
+    /// As [`Self::check_touched`], for a Flow command about to run (ADR-062).
+    ///
+    /// # Errors
+    /// `NOPERM` for a key or a type outside the user's rules.
+    pub fn check_flow(&self, name: &str, command: &mut FlowCommand) -> Result<(), ServiceError> {
+        self.service
+            .check_flow(self.session, name, command)
             .map_err(refused)
     }
 
@@ -254,9 +264,9 @@ pub fn text(caller: &Caller<'_>, name: &[u8], args: &[Term], done: Done) {
         ))));
     }
     match text::parse_with_clock(name, args, caller.client_clock) {
-        Ok(Parsed::Command(command)) => {
+        Ok(Parsed::Command(mut command)) => {
             let named = String::from_utf8_lossy(&upper);
-            match caller.check_touched(&named, &command) {
+            match caller.check_flow(&named, &mut command) {
                 Ok(()) => caller.service.execute(command, done),
                 Err(refusal) => done(Err(refusal)),
             }
@@ -290,11 +300,11 @@ fn exec(caller: &Caller<'_>, options: &Term, done: Done) {
 
 /// Runs a Flow command from its typed option map.
 fn run_flow(caller: &Caller<'_>, name: &str, options: &Term, done: Done) {
-    let command = match flow::parse(name, options) {
+    let mut command = match flow::parse(name, options) {
         Ok(command) => command,
         Err(error) => return done(Err(error)),
     };
-    match caller.check_touched(name, &command) {
+    match caller.check_flow(name, &mut command) {
         Ok(()) => caller.service.execute(command, done),
         Err(refusal) => done(Err(refusal)),
     }

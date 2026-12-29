@@ -5,6 +5,7 @@ use super::create::partition_key;
 use super::opts::Opts;
 use super::record::Include;
 use super::term::Term;
+use crate::authorization::Reader;
 
 const ALLOWED: &[&str] = &[
     "id",
@@ -30,6 +31,8 @@ pub struct GetFlow {
     pub partition_key: Option<Vec<u8>>,
     /// What to include besides the record.
     pub include: Include,
+    /// What the caller may read, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 /// Reads `FLOW.GET`.
@@ -68,5 +71,6 @@ pub fn parse(args: &Term) -> Result<GetFlow, FlowError> {
             values: super::claim::values(&opts)?,
             value_max_bytes: opts.non_neg_integer("value_max_bytes")?,
         },
+        reader: None,
     })
 }

@@ -9,7 +9,7 @@ use super::issued::Login;
 use super::logins::{Node, basic};
 
 /// What `user` is answered for each of `commands`, over HTTP.
-fn all(node: &Node, user: &Login, commands: &[Value]) -> TestResult<Vec<Value>> {
+pub(super) fn all(node: &Node, user: &Login, commands: &[Value]) -> TestResult<Vec<Value>> {
     let body = json!({ "commands": commands }).to_string();
     let (status, answer) = post(node.http, Some(&basic(&user.name, &user.password)), &body)?;
     if status != 200 {
@@ -20,7 +20,7 @@ fn all(node: &Node, user: &Login, commands: &[Value]) -> TestResult<Vec<Value>> 
 }
 
 /// Commands in the text form, one a line.
-fn text(lines: &str) -> Vec<Value> {
+pub(super) fn text(lines: &str) -> Vec<Value> {
     lines
         .lines()
         .map(str::trim)
@@ -30,7 +30,7 @@ fn text(lines: &str) -> Vec<Value> {
 }
 
 /// A command in the typed form.
-fn typed(name: &str, opcode: u16, payload: &Value) -> Value {
+pub(super) fn typed(name: &str, opcode: u16, payload: &Value) -> Value {
     json!({ "command": name, "opcode": opcode, "payload": payload })
 }
 

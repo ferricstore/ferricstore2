@@ -3,9 +3,11 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::super::reader::Reader;
 use super::super::session::Session;
 use super::super::touched::Touched;
 use super::Users;
+use crate::commands::flow::FlowCommand;
 
 impl Users {
     /// Whether `session` still holds, as [`Self::current`] says, and its
@@ -103,5 +105,35 @@ impl Users {
             .rights(session.user(), self)
             .ok_or_else(|| gone(session))?
             .check_touched(command, touched)
+    }
+}
+
+impl Users {
+    /// What `session` may read, for a shard to ask; none when it reads
+    /// everything or is gone.
+    #[must_use]
+    pub fn reader(&self, session: &Session) -> Option<Reader> {
+        if self.is_open_default_session(session) {
+            return None;
+        }
+        if let Some(rights) = self.fresh_cached(session) {
+            return Reader::of(rights);
+        }
+        Reader::of(self.read().rights(session.user(), self)?)
+    }
+
+    /// As [`Self::check_touched`], for a Flow command about to run: a read
+    /// that only the shard can check takes the caller's rights along.
+    ///
+    /// # Errors
+    /// `NOPERM` for a key or a type outside the user's rules.
+    pub fn check_flow(
+        &self,
+        session: &Session,
+        name: &str,
+        command: &mut FlowCommand,
+    ) -> Result<(), Refusal> {
+        Reader::carry(command, || self.reader(session));
+        self.check_touched(session, name, command)
     }
 }

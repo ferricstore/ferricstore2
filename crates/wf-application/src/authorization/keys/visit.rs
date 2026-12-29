@@ -95,6 +95,8 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
             }
         },
         FlowCommand::Governance(command) => visit_governed(command, emit),
+        // Its keys are checked where its values are (ADR-062).
+        FlowCommand::ValueMget(read) if read.reader.is_some() => Ok(()),
         FlowCommand::ValueMget(_)
         | FlowCommand::RunSteps(_)
         | FlowCommand::RetentionCleanup(_)

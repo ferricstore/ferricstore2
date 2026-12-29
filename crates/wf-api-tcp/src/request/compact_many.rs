@@ -171,7 +171,11 @@ pub(crate) fn compact_value_mget(body: &[u8]) -> Result<ValueMget, RequestError>
             "ERR flow max_bytes must be a non-negative integer",
         ));
     };
-    Ok(ValueMget { refs, max_bytes })
+    Ok(ValueMget {
+        refs,
+        max_bytes,
+        reader: None,
+    })
 }
 
 /// Reads a compact body of command `name`: a batch mutation or a value read.

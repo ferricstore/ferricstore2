@@ -22,6 +22,7 @@ pub(crate) mod state;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 
+use wf_application::authorization::Reader;
 use wf_application::commands::flow::cleanup::Cleaned;
 use wf_application::commands::flow::effect::Credit;
 use wf_application::commands::flow::governance::{Command as GovernanceCommand, Listed};
@@ -232,6 +233,8 @@ pub(crate) enum Request {
     /// Values by reference; replies are by request position.
     ValueRead {
         refs: Vec<(usize, Vec<u8>)>,
+        /// What the caller may read, when it is limited (ADR-062).
+        reader: Option<Reader>,
         max_bytes: u64,
         done: Done<Vec<(usize, Term)>>,
     },
@@ -268,7 +271,9 @@ pub(crate) enum Request {
     },
     /// Zero-`Term` `FLOW.GET` returning pre-encoded FSNP typed-map bytes (Wave 10C).
     GetEncoded {
-        id: Vec<u8>,
+        id: Box<[u8]>,
+        /// What the caller may read, when it is limited (ADR-062).
+        reader: Option<Reader>,
         include: Include,
         partition: Partition,
         done: Done<Option<Arc<[u8]>>>,

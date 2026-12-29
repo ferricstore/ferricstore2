@@ -121,15 +121,15 @@ fn prepare_flow(
 ) -> Result<FlowCommand, ServiceError> {
     context.check(name)?;
     if let Some(slice) = body
-        && let Some(parsed) = request::fast_flow_command(name, slice, context.info.client_clock)
+        && let Some(mut parsed) = request::fast_flow_command(name, slice, context.info.client_clock)
     {
-        context.check_touched(name, &parsed)?;
+        context.check_flow(name, &mut parsed)?;
         return Ok(parsed);
     }
     let raw = decode_body_term(body)?;
     let args = context.admit(raw).map_err(super::deadline::Late::error)?;
-    let parsed = flow::parse(name, &args)?;
-    context.check_touched(name, &parsed)?;
+    let mut parsed = flow::parse(name, &args)?;
+    context.check_flow(name, &mut parsed)?;
     Ok(parsed)
 }
 

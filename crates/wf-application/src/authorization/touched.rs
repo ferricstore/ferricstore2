@@ -18,6 +18,8 @@ pub enum Acts<'a> {
     OnType(&'a [u8]),
     /// On a Flow whose lease it holds, or on none.
     UnderLease,
+    /// On Flows the shard checks as it reads them.
+    AsRead,
     /// On Flows whose type it does not say.
     Freely,
 }
@@ -25,7 +27,8 @@ pub enum Acts<'a> {
 /// Takes what each item of a command acts on.
 pub type ActsEmit<'a> = &'a mut dyn FnMut(Acts<'_>) -> Result<(), Refusal>;
 
-/// The Flow commands that tell what they act on by type or lease. A login of
+/// The Flow commands that tell what they act on by type or lease, and the
+/// reads a shard checks. A login of
 /// some types runs no other (ADR-062): one that is missing here is refused
 /// before its request is read.
 const TELL_TYPES: &[&str] = &[
@@ -44,6 +47,7 @@ const TELL_TYPES: &[&str] = &[
     "FLOW.EXTEND_LEASE",
     "FLOW.FAIL",
     "FLOW.FAIL_MANY",
+    "FLOW.GET",
     "FLOW.POLICY.GET",
     "FLOW.POLICY.SET",
     "FLOW.PUSH.CREDIT",
@@ -60,6 +64,7 @@ const TELL_TYPES: &[&str] = &[
     "FLOW.STEP_CONTINUE",
     "FLOW.TRANSITION",
     "FLOW.TRANSITION_MANY",
+    "FLOW.VALUE.MGET",
     "FLOW.VALUE.PUT",
 ];
 
@@ -124,6 +129,8 @@ impl Touched for FlowCommand {
             }
             // A shared value is no Flow's.
             Self::ValuePut(put) if put.named.is_none() => emit(Acts::UnderLease),
+            Self::Get(get) if get.reader.is_some() => emit(Acts::AsRead),
+            Self::ValueMget(read) if read.reader.is_some() => emit(Acts::AsRead),
             // Every effect is checked against the lease it names.
             Self::Effect(command) if !command.reads() => emit(Acts::UnderLease),
             Self::Effect(_)

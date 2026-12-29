@@ -245,6 +245,11 @@ impl CompiledUser {
         &self.user
     }
 
+    /// Whether some key or type is not its to read.
+    pub(super) fn limits_reads(&self) -> bool {
+        (self.flags & FLAG_READ_ALL_KEYS) == 0 || !self.user.types().is_empty()
+    }
+
     pub(super) fn expires_at_ms(&self) -> Option<u64> {
         self.ends.as_ref().map(|at| at.load(Ordering::Acquire))
     }
@@ -269,7 +274,7 @@ impl CompiledUser {
             return Ok(());
         }
         touched.acts(&mut |acts| match acts {
-            Acts::UnderLease => Ok(()),
+            Acts::UnderLease | Acts::AsRead => Ok(()),
             Acts::OnType(flow_type) if types.iter().any(|own| own == flow_type) => Ok(()),
             Acts::OnType(flow_type) => Err(Refusal::NoPerm(format!(
                 "NOPERM this login may not use Flows of type '{}'",

@@ -88,7 +88,7 @@ fn a_flow_command_that_tells_no_type_is_not_for_a_login_of_some() {
         );
     }
     for command in [
-        "FLOW.GET",
+        "FLOW.HISTORY",
         "FLOW.QUERY",
         "FLOW.REWIND",
         "FLOW.SIGNAL",

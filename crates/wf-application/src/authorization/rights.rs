@@ -26,7 +26,7 @@ pub(super) fn earlier(one: Option<u64>, other: Option<u64>) -> Option<u64> {
 
 impl<'a> Rights<'a> {
     /// The user, then its issuer.
-    fn each(self) -> impl Iterator<Item = &'a CompiledUser> {
+    pub(super) fn each(self) -> impl Iterator<Item = &'a CompiledUser> {
         std::iter::once(self.own)
             .chain(self.issuer)
             .map(Arc::as_ref)

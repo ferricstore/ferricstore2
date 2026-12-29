@@ -142,7 +142,7 @@ fn text_and_pipelined_commands_are_checked_alike() -> TestResult {
 
 /// Writes `frames` in one write, so the server reads them as one buffered
 /// burst and takes its coalesced dispatch, and returns each reply's status.
-fn burst(client: &mut Client, frames: &[(u16, Vec<u8>)]) -> TestResult<Vec<u16>> {
+pub(super) fn burst(client: &mut Client, frames: &[(u16, Vec<u8>)]) -> TestResult<Vec<u16>> {
     let mut out = Vec::new();
     let mut ids = Vec::new();
     for (opcode, body) in frames {

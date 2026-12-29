@@ -201,11 +201,14 @@ fn handle_extended(
         }
         Request::ValueRead {
             refs,
+            reader,
             max_bytes,
             done,
         } => {
-            let values = state.read_values(now, refs, max_bytes);
-            Finish::boxed(move |durable| done(durable.map(|()| values)))
+            let values = state
+                .check_values_read(reader.as_ref(), &refs)
+                .map(|()| state.read_values(now, refs, max_bytes));
+            Finish::boxed(move |durable| done(durable.and(values)))
         }
         Request::CreateBatch { items, unit, done } => {
             let replies = state.create_batch_into(now, items, unit, log);
@@ -217,11 +220,14 @@ fn handle_extended(
         }
         Request::GetEncoded {
             id,
+            reader,
             include,
             partition,
             done,
         } => {
-            let result = state.get_flow_encoded(now, &id, &include, &partition);
+            let result = state
+                .check_flow_read(reader.as_ref(), &id, &partition)
+                .and_then(|()| state.get_flow_encoded(now, &id, &include, &partition));
             Finish::EncodedGet(done, result)
         }
         Request::HistoryEncoded {

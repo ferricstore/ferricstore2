@@ -227,6 +227,7 @@ pub(in super::super) fn value_read(router: &Router, read: ValueMget, reply: Repl
                 index,
                 Request::ValueRead {
                     refs,
+                    reader: read.reader,
                     max_bytes: read.max_bytes,
                     done: Box::new(move |result| reply(result.map(values_in_order))),
                 },
@@ -251,6 +252,7 @@ pub(in super::super) fn value_read(router: &Router, read: ValueMget, reply: Repl
             index,
             Request::ValueRead {
                 refs,
+                reader: read.reader.clone(),
                 max_bytes: read.max_bytes,
                 done: Box::new(move |result| part.part(result)),
             },

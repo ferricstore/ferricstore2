@@ -67,11 +67,11 @@ pub(in super::super) fn try_prepare_fast_get(
     if context.check("FLOW.GET").is_err() {
         return Err(reply);
     }
-    let Some(command) = request::fast_flow_command("FLOW.GET", body, context.info.client_clock)
+    let Some(mut command) = request::fast_flow_command("FLOW.GET", body, context.info.client_clock)
     else {
         return Err(reply);
     };
-    if context.check_touched("FLOW.GET", &command).is_err() {
+    if context.check_flow("FLOW.GET", &mut command).is_err() {
         return Err(reply);
     }
     let FlowCommand::Get(get) = command else {
@@ -96,11 +96,12 @@ pub(in super::super) fn try_prepare_fast_history(
     if context.check("FLOW.HISTORY").is_err() {
         return Err(reply);
     }
-    let Some(command) = request::fast_flow_command("FLOW.HISTORY", body, context.info.client_clock)
+    let Some(mut command) =
+        request::fast_flow_command("FLOW.HISTORY", body, context.info.client_clock)
     else {
         return Err(reply);
     };
-    if context.check_touched("FLOW.HISTORY", &command).is_err() {
+    if context.check_flow("FLOW.HISTORY", &mut command).is_err() {
         return Err(reply);
     }
     let FlowCommand::History(query) = command else {
@@ -126,7 +127,8 @@ pub(in super::super) fn try_prepare_fast_query(
     if context.check("FLOW.QUERY").is_err() {
         return Err(reply);
     }
-    let Some(command) = request::fast_flow_command("FLOW.QUERY", body, context.info.client_clock)
+    let Some(mut command) =
+        request::fast_flow_command("FLOW.QUERY", body, context.info.client_clock)
     else {
         return Err(reply);
     };
@@ -136,7 +138,7 @@ pub(in super::super) fn try_prepare_fast_query(
     ) {
         return Err(reply);
     }
-    if context.check_touched("FLOW.QUERY", &command).is_err() {
+    if context.check_flow("FLOW.QUERY", &mut command).is_err() {
         return Err(reply);
     }
     let FlowCommand::Query(query) = command else {
@@ -163,7 +165,7 @@ pub(in super::super) fn prepare_coalesceable_flow(
         failed(reply, &refusal);
         return None;
     }
-    let command =
+    let mut command =
         if let Some(command) = request::fast_flow_command(name, body, context.info.client_clock) {
             command
         } else {
@@ -189,7 +191,7 @@ pub(in super::super) fn prepare_coalesceable_flow(
                 }
             }
         };
-    if let Err(refusal) = context.check_touched(name, &command) {
+    if let Err(refusal) = context.check_flow(name, &mut command) {
         failed(reply, &refusal);
         return None;
     }

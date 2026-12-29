@@ -252,8 +252,8 @@ pub(super) fn flow(
             Ok(mget) => mget,
             Err(error) => return refuse(reply, error.message()),
         };
-        let command = FlowCommand::ValueMget(mget);
-        if let Err(refusal) = context.check_touched(name, &command) {
+        let mut command = FlowCommand::ValueMget(mget);
+        if let Err(refusal) = context.check_flow(name, &mut command) {
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, ReplyCodec::Typed, reply);
@@ -263,8 +263,8 @@ pub(super) fn flow(
             return;
         };
         match request::compact_many_atomic_command(name, body, context.info.client_clock) {
-            Ok(Some(command)) => {
-                if let Err(refusal) = context.check_touched(name, &command) {
+            Ok(Some(mut command)) => {
+                if let Err(refusal) = context.check_flow(name, &mut command) {
                     return failed(reply, &refusal);
                 }
                 return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
@@ -276,9 +276,9 @@ pub(super) fn flow(
         reply
     };
     if !request::is_compact(flags)
-        && let Some(command) = request::fast_flow_command(name, body, context.info.client_clock)
+        && let Some(mut command) = request::fast_flow_command(name, body, context.info.client_clock)
     {
-        if let Err(refusal) = context.check_touched(name, &command) {
+        if let Err(refusal) = context.check_flow(name, &mut command) {
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
@@ -305,11 +305,11 @@ fn run_with_codec(
         Ok(args) => args,
         Err(late) => return super::deadline::refuse(late, reply),
     };
-    let command = match flow::parse(name, &args) {
+    let mut command = match flow::parse(name, &args) {
         Ok(command) => command,
         Err(error) => return failed(reply, &error),
     };
-    if let Err(refusal) = context.check_touched(name, &command) {
+    if let Err(refusal) = context.check_flow(name, &mut command) {
         return failed(reply, &refusal);
     }
     execute_with_codec(context, command, codec, reply);

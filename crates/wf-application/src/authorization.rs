@@ -14,6 +14,7 @@ pub mod file;
 pub mod issued;
 pub mod keys;
 mod pattern;
+mod reader;
 mod rights;
 mod rules;
 pub mod secret;
@@ -26,6 +27,7 @@ mod users;
 mod tests;
 
 pub use pattern::{Grant, KeyPattern, KeyRules, MAX_PATTERN_BYTES, MAX_PATTERNS};
+pub use reader::Reader;
 pub use rules::{Rule, parse_rule};
 pub use session::{Credential, Session};
 pub use user::User;
@@ -36,7 +38,7 @@ pub type KeyEmit<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), Refusal>;
 /// Streaming visitor yielding every key touched by a command.
 pub type KeyVisit<'a> = &'a mut dyn FnMut(KeyEmit<'_>) -> Result<(), Refusal>;
 
-use crate::commands::flow::Term;
+use crate::commands::flow::{FlowCommand, Term};
 use crate::commands::queue::{Reply, ServiceError};
 
 use touched::Touched;
@@ -90,6 +92,21 @@ pub trait AccessService: Send + Sync {
         _touched: &dyn Touched,
     ) -> Result<(), Refusal> {
         Ok(())
+    }
+
+    /// As [`Self::check_touched`], for a Flow command about to run: a read
+    /// that only the shard can check takes the caller's rights along
+    /// ([`Reader`], ADR-062), and is refused to a limited caller without.
+    ///
+    /// # Errors
+    /// `NOPERM` for a key or a type outside the user's rules.
+    fn check_flow(
+        &self,
+        session: &Session,
+        name: &str,
+        command: &mut FlowCommand,
+    ) -> Result<(), Refusal> {
+        self.check_touched(session, name, command)
     }
 
     /// Signs in as `name` with `password`: the session when it is an

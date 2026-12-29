@@ -125,7 +125,7 @@ pub(super) fn extract_from_entry(
     }
 }
 
-pub(super) fn owner_of(target: &ValueRef) -> Option<&[u8]> {
+pub(in super::super::super) fn owner_of(target: &ValueRef) -> Option<&[u8]> {
     match target {
         ValueRef::Flow { id, .. } => Some(id.as_slice()),
         ValueRef::Named { owner, .. } => Some(owner.as_slice()),

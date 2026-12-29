@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use wf_application::authorization::Session;
 use wf_application::authorization::touched::Touched;
-use wf_application::commands::flow::{self, NodeService, Term};
+use wf_application::commands::flow::{self, FlowCommand, NodeService, Term};
 use wf_application::commands::gateway::{Caller, refused};
 use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
 
@@ -80,6 +80,17 @@ impl Context {
     ) -> Result<(), ServiceError> {
         self.service
             .check_touched(&self.session, command, touched)
+            .map_err(refused)
+    }
+
+    /// As [`Self::check_touched`], for a Flow command about to run (ADR-062).
+    pub(super) fn check_flow(
+        &self,
+        name: &str,
+        command: &mut FlowCommand,
+    ) -> Result<(), ServiceError> {
+        self.service
+            .check_flow(&self.session, name, command)
             .map_err(refused)
     }
 

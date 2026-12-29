@@ -117,6 +117,7 @@ impl ShardState {
         get: &GetFlow,
         partition: &Partition,
     ) -> Result<Term, ServiceError> {
+        self.check_flow_read(get.reader.as_ref(), &get.id, partition)?;
         self.get_flow_parts(now, &get.id, &get.include, partition)
     }
 

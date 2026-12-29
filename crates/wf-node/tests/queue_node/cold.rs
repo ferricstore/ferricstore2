@@ -260,6 +260,7 @@ fn get_encoded_serves_cold_flows_and_refreshes_on_policy_change() -> TestResult 
     std::thread::sleep(std::time::Duration::from_millis(250));
     let get_wire = |payload: bool| -> TestResult<Option<std::sync::Arc<[u8]>>> {
         let req = GetFlow {
+            reader: None,
             id: id.as_bytes().to_vec(),
             partition_key: None,
             include: Include {
@@ -283,6 +284,7 @@ fn get_encoded_serves_cold_flows_and_refreshes_on_policy_change() -> TestResult 
         assert_eq!(&*second, expected.as_slice());
     }
     let missing = GetFlow {
+        reader: None,
         id: b"does-not-exist".to_vec(),
         partition_key: None,
         include: Include::default(),

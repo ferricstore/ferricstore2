@@ -23,6 +23,7 @@ mod group;
 mod group_backup;
 mod http;
 mod issued;
+mod issued_reads;
 mod issued_types;
 mod logins;
 #[cfg(target_os = "linux")]
