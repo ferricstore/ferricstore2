@@ -33,6 +33,13 @@ impl Piece {
     }
 }
 
+impl Piece {
+    /// Whether this piece, no `*`, takes every byte `inner` does.
+    fn covers(&self, inner: &Self) -> bool {
+        *inner != Self::Run && (0..=u8::MAX).all(|byte| self.takes(byte) || !inner.takes(byte))
+    }
+}
+
 /// A class's contents as a regular expression reads them; `None` for one
 /// Elixir's regular expression would not compile.
 fn class(contents: &[u8]) -> Option<Piece> {
@@ -105,19 +112,37 @@ fn compile_pieces(glob: &[u8]) -> Option<Vec<Piece>> {
     Some(pieces)
 }
 
-/// Whether `pieces` take all of `key`: the glob walk that returns to the
-/// last `*` on a mismatch.
+/// Whether `pieces` take all of `key`.
 fn takes_all(pieces: &[Piece], key: &[u8]) -> bool {
+    walk(pieces, key, |piece, byte| piece.takes(*byte))
+}
+
+/// Whether every key glob `inner` takes, `outer` takes too. It may say no
+/// where the answer is yes, as for `?*` in `*?`, never the other way: a `*`
+/// of `outer` takes any piece of `inner`, and every other piece one that
+/// takes no byte it does not.
+pub(super) fn within(inner: &[u8], outer: &[u8]) -> bool {
+    walk(&pieces(outer), &pieces(inner), Piece::covers)
+}
+
+/// A glob's pieces, a glob that would not compile as it is written.
+fn pieces(glob: &[u8]) -> Vec<Piece> {
+    compile_pieces(glob).unwrap_or_else(|| glob.iter().copied().map(Piece::Byte).collect())
+}
+
+/// Whether `pieces` take all of `items`, a piece that is no `*` one each:
+/// the glob walk that returns to the last `*` on a mismatch.
+fn walk<T>(pieces: &[Piece], items: &[T], takes: impl Fn(&Piece, &T) -> bool) -> bool {
     let (mut piece, mut at) = (0_usize, 0_usize);
     let mut back: Option<(usize, usize)> = None;
-    while let Some(&byte) = key.get(at) {
+    while let Some(item) = items.get(at) {
         match pieces.get(piece) {
             Some(Piece::Run) => {
                 piece = piece.saturating_add(1);
                 back = Some((piece, at));
                 continue;
             }
-            Some(own) if own.takes(byte) => {
+            Some(own) if takes(own, item) => {
                 piece = piece.saturating_add(1);
                 at = at.saturating_add(1);
                 continue;
@@ -214,70 +239,4 @@ impl Matcher {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn verify_glob(glob: &str, keys: &[&str]) -> Result<(), String> {
-        let matcher = Matcher::compile(glob.as_bytes());
-        let pieces = compile_pieces(glob.as_bytes());
-        for key in keys {
-            let expected = pieces.as_ref().map_or_else(
-                || key.as_bytes() == glob.as_bytes(),
-                |p| takes_all(p, key.as_bytes()),
-            );
-            if matcher.matches(key.as_bytes()) != expected {
-                return Err(format!(
-                    "mismatch for glob={glob:?} key={key:?}: matcher={matcher:?}"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn fast_matcher_matches_general_glob_walker_on_all_shapes() -> Result<(), String> {
-        let globs = [
-            "*",
-            "***",
-            "",
-            "exact",
-            "tenant:*",
-            "*:prod",
-            "tenant:*:prod",
-            "tenant:*:mid:*",
-            "a?c",
-            "a[0-9]b",
-            "a[^0-9]b",
-            "a[z-a]b",
-            "unclosed[abc",
-            "empty[]class",
-            "ab*ab",
-        ];
-        let keys = [
-            "",
-            "*",
-            "exact",
-            "exact1",
-            "tenant:",
-            "tenant:acme",
-            "tenant:acme:prod",
-            "tenant::prod",
-            "tenant:a:mid:z",
-            ":prod",
-            "prod",
-            "abc",
-            "a5b",
-            "azb",
-            "a[z-a]b",
-            "unclosed[abc",
-            "empty[]class",
-            "ab",
-            "abab",
-            "abxab",
-        ];
-        for glob in globs {
-            verify_glob(glob, &keys)?;
-        }
-        Ok(())
-    }
-}
+mod tests;

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use wf_application::authorization::{Refusal, keys};
+use wf_application::authorization::Refusal;
 use wf_application::commands::queue::{PackedClaimedFlows, ServiceError};
 
 use crate::response;
@@ -84,9 +84,7 @@ fn check_session(sub: &Subscription) -> Result<(), ServiceError> {
         .check(&session, "FLOW.CLAIM_DUE")
         .map_err(refused)?;
     sub.service
-        .check_keys_visit(&session, "FLOW.CLAIM_DUE", &mut |emit| {
-            keys::visit_claimed(&sub.base_claim, emit)
-        })
+        .check_touched(&session, "FLOW.CLAIM_DUE", &sub.base_claim)
         .map_err(refused)?;
     let next_gen = match (gen_before, sub.service.auth_generation()) {
         (Some(before), Some(after))

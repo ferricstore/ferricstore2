@@ -574,6 +574,10 @@ with any. Users are replicated through the group and survive restarts.
 `ACL SAVE` writes them to `acl.conf` in the data directory, in Elixir's
 format, and `ACL LOAD` replaces them with that file's, all or nothing;
 `FERRICSTORE_ACL_AUTO_SAVE=true` saves after every change.
+For workers that come and go, `ACL ISSUE` makes a
+[temporary login](../docs/commands/server.md#temporary-logins), which ends by
+itself and never has more rights than who issued it. Temporary logins are
+replicated and in backups as users are, and never in `acl.conf`.
 `FERRICSTORE_PROTECTED_MODE=true` turns clients on other hosts away while
 no user has a password (off by default, on in Elixir).
 Key patterns limit a user to some partitions: `~orders:*` reads and

@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use wf_application::authorization::{Session, keys};
+use wf_application::authorization::Session;
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::{Cancellation, ClaimFlows, ServiceError};
 
@@ -149,9 +149,7 @@ pub(super) fn subscribe(
         Ok(built) => built,
         Err(message) => return refuse(reply, &message),
     };
-    if let Err(refusal) = context.check_keys_visit("FLOW.CLAIM_DUE", |emit| {
-        keys::visit_claimed(&base_claim, emit)
-    }) {
+    if let Err(refusal) = context.check_touched("FLOW.CLAIM_DUE", &base_claim) {
         return generic::failed(reply, &refusal);
     }
     let runtime = tokio::runtime::Handle::current();

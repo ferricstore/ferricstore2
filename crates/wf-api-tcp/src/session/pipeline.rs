@@ -15,7 +15,6 @@ mod tests;
 
 use std::sync::Arc;
 
-use wf_application::authorization::keys;
 use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::query::Query;
@@ -124,13 +123,13 @@ fn prepare_flow(
     if let Some(slice) = body
         && let Some(parsed) = request::fast_flow_command(name, slice, context.info.client_clock)
     {
-        context.check_keys_visit(name, |emit| keys::visit_flow(&parsed, emit))?;
+        context.check_touched(name, &parsed)?;
         return Ok(parsed);
     }
     let raw = decode_body_term(body)?;
     let args = context.admit(raw).map_err(super::deadline::Late::error)?;
     let parsed = flow::parse(name, &args)?;
-    context.check_keys_visit(name, |emit| keys::visit_flow(&parsed, emit))?;
+    context.check_touched(name, &parsed)?;
     Ok(parsed)
 }
 
@@ -158,9 +157,7 @@ fn run_claim(
     };
     match claim::parse(name, &args) {
         Ok(mut parsed) => {
-            if let Err(refusal) =
-                context.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
-            {
+            if let Err(refusal) = context.check_touched(name, &parsed.request) {
                 return done(Err(refusal));
             }
             if parsed.request.block_ms.is_some() {

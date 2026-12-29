@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo};
 use wf_application::authorization::attempts::Limiter;
+use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
-    AccessService, Credential, KeyRules, Refusal, Session, User, Users, parse_rule,
+    AccessService, Credential, Refusal, Session, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
@@ -137,8 +138,13 @@ impl AccessService for Guarded {
         self.users.get(name)
     }
 
-    fn key_rules(&self, session: &Session) -> KeyRules {
-        self.users.key_rules(session)
+    fn check_touched(
+        &self,
+        session: &Session,
+        command: &str,
+        touched: &dyn Touched,
+    ) -> Result<(), Refusal> {
+        self.users.check_touched(session, command, touched)
     }
 
     fn attempts(&self) -> Option<Arc<Limiter>> {
@@ -154,7 +160,9 @@ impl AccessService for Guarded {
         reply(Ok(match self.users.credential(name, wall_ms()) {
             Credential::Refused => None,
             Credential::Open(session) => Some(session),
-            Credential::Hash(_, session) => (password == b"secret").then_some(session),
+            Credential::Hash(_, session) | Credential::Digest(_, session) => {
+                (password == b"secret").then_some(session)
+            }
         }));
     }
 

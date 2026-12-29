@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use wf_application::authorization::{AccessService, KeyVisit, Refusal, Rule, Session, User, Users};
+use wf_application::authorization::touched::Touched;
+use wf_application::authorization::{AccessService, Refusal, Rule, Session, User, Users};
 use wf_application::commands::flow::{FlowCommand, FlowService, NodeService, Term};
 use wf_application::commands::queue::{
     Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
@@ -250,7 +251,7 @@ impl AccessService for CountingAuthService {
         }
     }
 
-    fn check_keys_visit(&self, _: &Session, _: &str, _: KeyVisit<'_>) -> Result<(), Refusal> {
+    fn check_touched(&self, _: &Session, _: &str, _: &dyn Touched) -> Result<(), Refusal> {
         self.key_calls.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -335,13 +336,13 @@ impl AccessService for ExpiringUsersService {
             .check(session, command, self.now_ms.load(Ordering::Acquire))
     }
 
-    fn check_keys_visit(
+    fn check_touched(
         &self,
         session: &Session,
         command: &str,
-        visit: KeyVisit<'_>,
+        touched: &dyn Touched,
     ) -> Result<(), Refusal> {
-        self.users.check_keys_visit(session, command, visit)
+        self.users.check_touched(session, command, touched)
     }
 }
 

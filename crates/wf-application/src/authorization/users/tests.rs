@@ -1,8 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::super::pattern::KeyRules;
 use super::super::rules::parse_rule;
+use super::super::touched::tests::Keys;
 use super::*;
+
+mod logins;
 
 fn make_user(rules: &[&str]) -> Result<User, String> {
     let parsed = rules
@@ -36,7 +38,10 @@ fn open_default_fast_path_tracks_empty_catalog_and_refuses_stale_sessions() -> R
     assert!(users.hot.open_default.load(Ordering::Acquire));
     let default_session = users.open();
     assert_eq!(users.check(&default_session, "FLOW.GET", 0), Ok(()));
-    assert_eq!(users.key_rules(&default_session), KeyRules::All);
+    assert_eq!(
+        users.check_touched(&default_session, "FLOW.GET", &Keys(&[b"any"])),
+        Ok(())
+    );
 
     users.put(b"alice", Some(User::default_user()));
     assert!(!users.hot.open_default.load(Ordering::Acquire));
@@ -51,14 +56,17 @@ fn open_default_fast_path_tracks_empty_catalog_and_refuses_stale_sessions() -> R
         users.check(&alice_session, "FLOW.GET", 0),
         Err(Refusal::NoPerm(_))
     ));
-    assert_eq!(users.key_rules(&alice_session), KeyRules::none());
+    assert!(matches!(
+        users.check_touched(&alice_session, "FLOW.GET", &Keys(&[b"any"])),
+        Err(Refusal::NoPerm(_))
+    ));
 
     let stale_default = Session {
         user: None,
         revision: 1,
         seen: 0,
         auth_required: false,
-        cached: None,
+        ..Session::default()
     };
     assert_eq!(
         users.check(&stale_default, "FLOW.GET", 0),
@@ -100,18 +108,19 @@ fn compiled_session_cache_skips_clock_refreshes_on_change_and_isolates_instances
 
     // Zero-alloc scoped key check allows matching prefix and rejects others.
     assert_eq!(
-        users.check_keys_visit(&alice, "FLOW.CREATE_MANY", &mut |emit| {
-            emit(b"tenant:a")?;
-            emit(b"tenant:a")?;
-            emit(b"tenant:b")
-        }),
+        users.check_touched(
+            &alice,
+            "FLOW.CREATE_MANY",
+            &Keys(&[b"tenant:a", b"tenant:a", b"tenant:b"])
+        ),
         Ok(())
     );
     assert!(matches!(
-        users.check_keys_visit(&alice, "FLOW.CREATE_MANY", &mut |emit| {
-            emit(b"tenant:a")?;
-            emit(b"other:a")
-        }),
+        users.check_touched(
+            &alice,
+            "FLOW.CREATE_MANY",
+            &Keys(&[b"tenant:a", b"other:a"])
+        ),
         Err(Refusal::NoPerm(_))
     ));
 

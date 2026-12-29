@@ -9,7 +9,7 @@
 use jiff::Timestamp;
 
 use super::base64url;
-use super::rules::parse_kept;
+use super::rules::{self, parse_kept};
 use super::user::User;
 
 /// `ms` since the Unix epoch as the header names a save: ISO 8601, UTC.
@@ -97,12 +97,17 @@ fn parse_line(text: &str) -> Result<(Vec<u8>, User), String> {
             .strip_prefix("ERR ")
             .map_or_else(|| error.clone(), str::to_owned)
     };
-    let rules = texts
+    let read = texts
         .iter()
         .map(|text| parse_kept(text.as_bytes()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(unprefixed)?;
+    if read.iter().any(rules::is_of_a_login) {
+        return Err("a temporary login cannot be in an ACL file".to_owned());
+    }
     let mut user = User::new();
-    user.apply(&rules).map_err(unprefixed)?;
+    user.apply(&read)
+        .and_then(|()| user.check_name(&name))
+        .map_err(unprefixed)?;
     Ok((name, user))
 }

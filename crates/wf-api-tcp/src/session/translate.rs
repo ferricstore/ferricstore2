@@ -6,7 +6,6 @@
 //! item failed, a list of `ok` or `[error, message]` per item. Options the
 //! service does not implement are refused by name.
 
-use wf_application::authorization::keys;
 use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::{self, FlowCommand};
 use wf_application::commands::queue::{
@@ -163,9 +162,7 @@ fn submit_create_many(
     compact_ok: bool,
     reply: ReplyTo,
 ) {
-    if let Err(refusal) = context.check_keys_visit("FLOW.CREATE_MANY", |emit| {
-        keys::visit_created(&request, emit)
-    }) {
+    if let Err(refusal) = context.check_touched("FLOW.CREATE_MANY", &request) {
         return generic::failed(reply, &refusal);
     }
     context.service.create(
@@ -189,9 +186,7 @@ pub(super) fn prepare_create_many_batch(
             request,
             ok_on_success,
         }) => {
-            if let Err(refusal) = context.check_keys_visit("FLOW.CREATE_MANY", |emit| {
-                keys::visit_created_packed(&request, emit)
-            }) {
+            if let Err(refusal) = context.check_touched("FLOW.CREATE_MANY", &request) {
                 generic::failed(reply, &refusal);
                 return None;
             }
@@ -212,9 +207,7 @@ pub(super) fn prepare_create_many_batch(
                 }
             };
             let command = FlowCommand::CreateMany(Box::new(batch));
-            if let Err(refusal) = context
-                .check_keys_visit("FLOW.CREATE_MANY", |emit| keys::visit_flow(&command, emit))
-            {
+            if let Err(refusal) = context.check_touched("FLOW.CREATE_MANY", &command) {
                 generic::failed(reply, &refusal);
                 return None;
             }
@@ -335,9 +328,7 @@ pub(super) fn claim_due(
         Ok(built) => built,
         Err(message) => return refuse(reply, &message),
     };
-    if let Err(refusal) =
-        context.check_keys_visit("FLOW.CLAIM_DUE", |emit| keys::visit_claimed(&request, emit))
-    {
+    if let Err(refusal) = context.check_touched("FLOW.CLAIM_DUE", &request) {
         return generic::failed(reply, &refusal);
     }
     let compact = negotiated.claim_jobs();

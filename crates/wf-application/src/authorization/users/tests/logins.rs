@@ -1,0 +1,231 @@
+//! Temporary logins in the view (ADR-062): what they may do is what they
+//! were given and what their issuer may do now.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use super::super::super::issued::Issue;
+use super::super::super::touched::tests::Keys;
+use super::super::super::{Credential, Refusal, Rule, Session, User, Users, secret};
+
+use super::make_user;
+
+type TestResult = Result<(), String>;
+
+const NOW: u64 = 1_000_000;
+/// When a login of a minute ends.
+const END: u64 = NOW + 60_000;
+
+/// A view with `scaler`, who may issue, and its login `mailer.1`.
+fn view(scaler: &[&str]) -> Result<Users, String> {
+    let users = Users::default();
+    users.put(b"scaler", Some(make_user(scaler)?));
+    issue(&users, b"mailer.1")?;
+    Ok(users)
+}
+
+const SCALER: &[&str] = &["on", "~acme:*", "+@worker", "+flow.get", "+acl|issue"];
+
+fn issue(users: &Users, name: &[u8]) -> TestResult {
+    let words = ["TTL", "60", "~acme:*", "+@worker"].map(|word| word.as_bytes().to_vec());
+    let issuer = users.get(b"scaler").ok_or("no scaler")?;
+    let kept = secret::digest(b"random");
+    let login = Issue::read(&words)?
+        .login(b"scaler", &issuer, kept, NOW)
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    users.put(name, Some(login));
+    Ok(())
+}
+
+fn sign_in(users: &Users, now_ms: u64) -> Result<Session, String> {
+    match users.credential(b"mailer.1", now_ms) {
+        Credential::Digest(kept, session) if secret::matches(&kept, b"random") => Ok(session),
+        other => Err(format!("no sign-in: {other:?}")),
+    }
+}
+
+fn change(users: &Users, name: &[u8], rules: &[Rule]) -> TestResult {
+    let mut user = users.get(name).ok_or("no such user")?;
+    user.apply(rules)?;
+    users.put(name, Some(user));
+    Ok(())
+}
+
+fn refused(asked: &Result<(), Refusal>) -> bool {
+    matches!(asked, Err(Refusal::NoPerm(_)))
+}
+
+/// A right taken from the issuer is gone from its logins: for the connection
+/// that is open, before and after it looked the users up again.
+#[test]
+fn a_login_loses_what_its_issuer_loses() -> TestResult {
+    let users = view(SCALER)?;
+    let mut session = sign_in(&users, NOW)?;
+    let claim = |session: &Session| users.check(session, "FLOW.CLAIM_DUE", NOW);
+    let keys = |session: &Session, key: &[u8]| {
+        users.check_touched(session, "FLOW.CLAIM_DUE", &Keys(&[key]))
+    };
+    assert_eq!(claim(&session), Ok(()));
+    assert_eq!(keys(&session, b"acme:1"), Ok(()));
+    assert!(
+        refused(&users.check(&session, "FLOW.GET", NOW)),
+        "not given"
+    );
+
+    change(
+        &users,
+        b"scaler",
+        &[Rule::RemoveCommand("FLOW.CLAIM_DUE".to_owned())],
+    )?;
+    assert!(refused(&claim(&session)), "before it looked");
+    assert!(users.current(&mut session));
+    assert!(refused(&claim(&session)), "after it looked");
+    assert_eq!(users.check(&session, "FLOW.COMPLETE", NOW), Ok(()));
+
+    change(&users, b"scaler", &[Rule::ResetKeys])?;
+    assert!(refused(&keys(&session, b"acme:1")));
+    assert!(users.current(&mut session));
+    assert!(refused(&keys(&session, b"acme:1")));
+    // More for the issuer is no more for the login.
+    change(&users, b"scaler", &[Rule::AllKeys, Rule::AllCommands])?;
+    assert!(users.current(&mut session));
+    assert_eq!(keys(&session, b"acme:1"), Ok(()));
+    assert!(refused(&keys(&session, b"beta:1")));
+    assert!(refused(&users.check(&session, "FLOW.GET", NOW)));
+    Ok(())
+}
+
+/// An issuer that is off, gone or expired has no login that works.
+#[test]
+fn a_login_ends_with_its_issuer() -> TestResult {
+    for ended in [
+        vec![Rule::Off],
+        vec![Rule::ExpireAt(NOW)],
+        vec![Rule::Reset],
+    ] {
+        let users = view(SCALER)?;
+        let mut session = sign_in(&users, NOW)?;
+        change(&users, b"scaler", &ended)?;
+        assert!(refused(&users.check(&session, "FLOW.CLAIM_DUE", NOW)));
+        assert!(!users.current_with_clock(&mut session, || NOW), "{ended:?}");
+        assert_eq!(users.credential(b"mailer.1", NOW), Credential::Refused);
+    }
+    let users = view(SCALER)?;
+    let mut session = sign_in(&users, NOW)?;
+    users.put(b"scaler", None);
+    assert!(refused(&users.check(&session, "FLOW.CLAIM_DUE", NOW)));
+    assert!(!users.current(&mut session));
+    assert_eq!(users.credential(b"mailer.1", NOW), Credential::Refused);
+    Ok(())
+}
+
+/// The issuer's new password is no reason to stop its workers.
+#[test]
+fn a_login_outlives_its_issuer_s_password() -> TestResult {
+    let users = view(SCALER)?;
+    let mut session = sign_in(&users, NOW)?;
+    change(
+        &users,
+        b"scaler",
+        &[Rule::Hash("pbkdf2-sha256$1$a$b".to_owned())],
+    )?;
+    assert!(users.current(&mut session));
+    assert_eq!(users.check(&session, "FLOW.CLAIM_DUE", NOW), Ok(()));
+    Ok(())
+}
+
+/// Issuing or renewing a login wakes no connection and writes no file;
+/// revoking it wakes them.
+#[test]
+fn only_a_revoked_login_wakes_the_connections() -> TestResult {
+    let users = view(SCALER)?;
+    let saved = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&saved);
+    users.on_change(Box::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    let mut session = sign_in(&users, NOW)?;
+    let before = users.generation();
+    issue(&users, b"mailer.2")?;
+    let login = users.get(b"mailer.1").ok_or("no login")?;
+    users.put(b"mailer.1", Some(login.until(END + 5_000)));
+    assert_eq!(users.generation(), before);
+    // The session goes on until the new end, and a new one gets the same.
+    assert_eq!(session.left(|| END), Some(Duration::from_millis(5_000)));
+    assert_eq!(users.check(&session, "FLOW.CLAIM_DUE", END), Ok(()));
+    assert!(users.current_with_clock(&mut session, || END + 4_999));
+    assert!(!users.current_with_clock(&mut session, || END + 5_000));
+    assert_eq!(sign_in(&users, END)?.expires_at_ms(), Some(END + 5_000));
+    let shown = users.get(b"mailer.1").ok_or("no login")?;
+    assert_eq!(shown.expires_at_ms(), Some(END + 5_000));
+
+    // One that ends sooner has to be looked at now.
+    users.put(b"mailer.1", Some(shown.until(NOW + 1)));
+    assert_eq!(users.generation(), before + 1);
+    users.put_at(b"mailer.1", None, || NOW);
+    assert_eq!(users.generation(), before + 2);
+    assert!(!users.current(&mut session));
+    // One that ended has no connection left to close.
+    users.put_at(b"mailer.2", None, || END);
+    assert_eq!(users.generation(), before + 2);
+    assert_eq!(users.get(b"mailer.2"), None);
+    assert_eq!(saved.load(Ordering::SeqCst), 0, "no file was written");
+    Ok(())
+}
+
+/// The users are told without the logins, and the logins by who issued them.
+#[test]
+fn logins_are_not_among_the_users() -> TestResult {
+    let users = view(SCALER)?;
+    issue(&users, b"mailer.2")?;
+    assert_eq!(users.names(), [b"default".to_vec(), b"scaler".to_vec()]);
+    assert_eq!(users.all().len(), 2);
+    assert_eq!(users.issued_count(b"scaler"), (2, 2));
+    assert_eq!(users.issued_count(b"other"), (0, 2));
+    assert_eq!(users.issued_names(Some(b"scaler")).len(), 2);
+    assert_eq!(users.issued(None).len(), 2);
+    assert_eq!(users.issued(Some(b"other")).len(), 0);
+    assert_eq!(users.ended(END - 1, 9).len(), 0);
+    assert_eq!(users.ended(END, 1), [b"mailer.1".to_vec()]);
+    assert_eq!(users.ended(END, 9).len(), 2);
+
+    // A snapshot leaves both, and the sessions they have.
+    let mut session = sign_in(&users, NOW)?;
+    let all: Vec<(Vec<u8>, User)> = users.all().into_iter().chain(users.issued(None)).collect();
+    users.replace(all);
+    assert_eq!(users.issued_count(b"scaler"), (2, 2));
+    assert_eq!(users.names().len(), 2);
+    assert!(users.current(&mut session));
+    users.replace(users.all());
+    assert_eq!(users.issued_count(b"scaler"), (0, 0));
+    assert!(!users.current(&mut session));
+    Ok(())
+}
+
+/// A node without users that issues one stays open to all, and the login has
+/// only what it was given.
+#[test]
+fn a_login_of_the_open_default_user_is_held_to_its_rules() -> TestResult {
+    let users = Users::default();
+    let words = ["TTL", "60", "~acme:*", "+flow.get"].map(|word| word.as_bytes().to_vec());
+    let default = users.get(b"default").ok_or("no default")?;
+    let kept = secret::digest(b"random");
+    let login = Issue::read(&words)?
+        .login(b"default", &default, kept, NOW)
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    users.put(b"mailer.1", Some(login));
+    let open = users.open();
+    assert!(!open.auth_pending());
+    assert_eq!(users.check(&open, "ACL.SETUSER", NOW), Ok(()));
+    let session = sign_in(&users, NOW)?;
+    assert_eq!(users.check(&session, "FLOW.GET", NOW), Ok(()));
+    assert!(refused(&users.check(&session, "FLOW.CREATE", NOW)));
+    assert!(refused(&users.check(&session, "ACL.SETUSER", NOW)));
+    assert!(refused(&users.check_touched(
+        &session,
+        "FLOW.GET",
+        &Keys(&[b"beta:1"])
+    )));
+    Ok(())
+}

@@ -3,7 +3,6 @@
 //! or, if each names its own partition, those of each partition (ADR-014), which only
 //! the generic command does.
 
-use wf_application::authorization::keys;
 use wf_application::commands::queue::BatchOp;
 
 use crate::frame::Header;
@@ -50,9 +49,7 @@ pub(super) fn prepare_batch(
         );
         return None;
     }
-    if let Err(refusal) = context.check_keys_visit("FLOW.COMPLETE_MANY", |emit| {
-        keys::visit_completed_packed(&completions, emit)
-    }) {
+    if let Err(refusal) = context.check_touched("FLOW.COMPLETE_MANY", &completions) {
         generic::failed(reply, &refusal);
         return None;
     }

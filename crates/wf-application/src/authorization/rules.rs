@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use super::categories::CATEGORIES;
+use super::categories::{CATEGORIES, WORKER};
 use super::pattern::{self, Grant, KeyPattern, MAX_PATTERN_BYTES};
+use super::{base64url, secret};
 
 /// The longest password a rule may carry, as Elixir's.
 const MAX_PASSWORD_BYTES: usize = 4_096;
@@ -55,6 +56,15 @@ pub enum Rule {
     ExpireAt(u64),
     /// `persist`.
     Persist,
+    /// `+acl|issue` or `-acl|issue`: whether the user may issue temporary
+    /// logins (ADR-062), whatever its right to `ACL SETUSER`.
+    Issue(bool),
+    /// `issuedby:b<name>`: a temporary login, and who issued it. Only a kept
+    /// user names it.
+    IssuedBy(Vec<u8>),
+    /// `type:b<type>`: a type a temporary login may name. Only a kept user
+    /// names it.
+    Type(Vec<u8>),
 }
 
 /// Every command a category names: `ALL`.
@@ -68,13 +78,15 @@ pub(super) fn all_commands() -> &'static BTreeSet<&'static str> {
     })
 }
 
-/// The commands of category `name` (upper case), `ALL` among them.
+/// The commands of category `name` (upper case), `ALL` and `WORKER` (this
+/// server's own, ADR-062) among them.
 pub(super) fn category(name: &str) -> Option<(&'static str, Vec<&'static str>)> {
     if name == "ALL" {
         return Some(("ALL", all_commands().iter().copied().collect()));
     }
     CATEGORIES
         .iter()
+        .chain(std::iter::once(&WORKER))
         .find(|(category, _)| *category == name)
         .map(|(category, commands)| (*category, commands.split_ascii_whitespace().collect()))
 }
@@ -83,9 +95,32 @@ fn refused(rule: &str, why: &str) -> String {
     format!("ERR Error in ACL SETUSER modifier '{rule}': {why}")
 }
 
+/// The right to issue temporary logins, as a command is named. It is no
+/// command of the categories: a user kept before it follows the right to
+/// `ACL SETUSER`.
+pub(super) const ISSUE: &str = "ACL.ISSUE";
+
+/// A `+command` or `-command` rule.
+fn command_rule(rule: &str, name: &str, add: bool) -> Result<Rule, String> {
+    if canonical(name) == ISSUE {
+        return Ok(Rule::Issue(add));
+    }
+    let command = command(rule, name)?;
+    Ok(if add {
+        Rule::AddCommand(command)
+    } else {
+        Rule::RemoveCommand(command)
+    })
+}
+
+/// A command's name as the categories write it.
+fn canonical(name: &str) -> String {
+    name.to_ascii_uppercase().replace('|', ".")
+}
+
 /// A `+command` or `-command` rule's command, as Elixir names it.
 fn command(rule: &str, name: &str) -> Result<String, String> {
-    let upper = name.to_ascii_uppercase().replace('|', ".");
+    let upper = canonical(name);
     if all_commands().contains(upper.as_str()) {
         Ok(upper)
     } else {
@@ -185,10 +220,10 @@ fn other(rule: &str) -> Result<Rule, String> {
         ));
     }
     if let Some(name) = rule.strip_prefix('+') {
-        return command(rule, name).map(Rule::AddCommand);
+        return command_rule(rule, name, true);
     }
     if let Some(name) = rule.strip_prefix('-') {
-        return command(rule, name).map(Rule::RemoveCommand);
+        return command_rule(rule, name, false);
     }
     Err(refused(rule, "Syntax error"))
 }
@@ -204,15 +239,64 @@ fn key_rule(text: &[u8]) -> Option<(Grant, &[u8])> {
     .find_map(|(prefix, grant)| text.strip_prefix(prefix).map(|glob| (grant, glob)))
 }
 
+/// A word only a kept temporary login has (ADR-062): its digest, its issuer
+/// or a type.
+fn login_rule(text: &str) -> Option<Result<Rule, String>> {
+    if let Some(hash) = text
+        .strip_prefix('#')
+        .filter(|hash| secret::is_digest(hash))
+    {
+        return Some(Ok(Rule::Hash(hash.to_owned())));
+    }
+    let named = |encoded: &str| {
+        encoded
+            .strip_prefix('b')
+            .and_then(base64url::decode)
+            .ok_or_else(|| format!("ERR invalid rule of a temporary login '{text}'"))
+    };
+    if let Some(issuer) = text.strip_prefix("issuedby:") {
+        return Some(named(issuer).map(Rule::IssuedBy));
+    }
+    text.strip_prefix("type:")
+        .map(|flow_type| named(flow_type).map(Rule::Type))
+}
+
+/// Whether only a temporary login has `rule`.
+pub(super) fn is_of_a_login(rule: &Rule) -> bool {
+    match rule {
+        Rule::IssuedBy(_) | Rule::Type(_) => true,
+        Rule::Hash(hash) => secret::is_digest(hash),
+        _ => false,
+    }
+}
+
 /// A rule as a kept user or the users' file writes it: as [`parse_rule`]
-/// reads it, or a key pattern encoded as Elixir's formatter encodes one
-/// that is not one plain word.
+/// reads it, a key pattern encoded as Elixir's formatter encodes one that is
+/// not one plain word, or a word of a temporary login.
 ///
 /// # Errors
 /// As [`parse_rule`], or an encoded pattern that does not decode.
 pub(super) fn parse_kept(text: &[u8]) -> Result<Rule, String> {
-    match std::str::from_utf8(text).ok().and_then(pattern::decode) {
+    let plain = std::str::from_utf8(text).ok();
+    if let Some(rule) = plain.and_then(login_rule) {
+        return rule;
+    }
+    match plain.and_then(pattern::decode) {
         Some(decoded) => parse_rule(decoded?.as_bytes()),
         None => parse_rule(text),
+    }
+}
+
+/// A command as a rule names it, as Elixir's
+/// `format_acl_command_rule_name`: lower case, an `ACL` or `CLIENT`
+/// subcommand after `|`.
+pub(super) fn rule_name(command: &str) -> String {
+    match command.split_once('.') {
+        Some((parent @ ("ACL" | "CLIENT"), subcommand)) => format!(
+            "{}|{}",
+            parent.to_ascii_lowercase(),
+            subcommand.to_ascii_lowercase()
+        ),
+        _ => command.to_ascii_lowercase(),
     }
 }

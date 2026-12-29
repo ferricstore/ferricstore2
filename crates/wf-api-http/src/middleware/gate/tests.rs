@@ -144,7 +144,9 @@ impl AccessService for Node {
         let session = match self.users.credential(name, 0) {
             Credential::Refused => None,
             Credential::Open(session) => Some(session),
-            Credential::Hash(_, session) => (password == b"secret").then_some(session),
+            Credential::Hash(_, session) | Credential::Digest(_, session) => {
+                (password == b"secret").then_some(session)
+            }
         };
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(held) = held.as_mut() {

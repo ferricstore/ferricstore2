@@ -1,0 +1,201 @@
+//! What a command touches (ADR-030, ADR-062): its keys, which a user's
+//! patterns must take, and the Flows it acts on, which a temporary login
+//! may be limited to by their type. A request tells both, so a transport
+//! that checks one checks the other.
+
+use crate::commands::flow::FlowCommand;
+use crate::commands::queue::{
+    ClaimFlows, CreateFlows, PackedCompleteFlows, PackedCreateFlows, PackedMutationBatch,
+};
+
+use super::users::Refusal;
+use super::{KeyEmit, keys};
+
+/// On which Flows a command, or one item of a batch, acts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acts<'a> {
+    /// On Flows of the type it names.
+    OnType(&'a [u8]),
+    /// On a Flow whose lease it holds, or on none.
+    UnderLease,
+    /// On Flows whose type it does not say.
+    Freely,
+}
+
+/// Takes what each item of a command acts on.
+pub type ActsEmit<'a> = &'a mut dyn FnMut(Acts<'_>) -> Result<(), Refusal>;
+
+/// The Flow commands that tell what they act on by type or lease. A login of
+/// some types runs no other (ADR-062): one that is missing here is refused
+/// before its request is read.
+const TELL_TYPES: &[&str] = &[
+    "FLOW.CANCEL",
+    "FLOW.CANCEL_MANY",
+    "FLOW.CLAIM_DUE",
+    "FLOW.COMPLETE",
+    "FLOW.COMPLETE_AND_CLAIM",
+    "FLOW.COMPLETE_MANY",
+    "FLOW.CREATE",
+    "FLOW.CREATE_MANY",
+    "FLOW.EFFECT.COMPENSATE",
+    "FLOW.EFFECT.CONFIRM",
+    "FLOW.EFFECT.FAIL",
+    "FLOW.EFFECT.RESERVE",
+    "FLOW.EXTEND_LEASE",
+    "FLOW.FAIL",
+    "FLOW.FAIL_MANY",
+    "FLOW.POLICY.GET",
+    "FLOW.POLICY.SET",
+    "FLOW.PUSH.CREDIT",
+    "FLOW.PUSH.SUBSCRIBE",
+    "FLOW.PUSH.UNSUBSCRIBE",
+    "FLOW.RECLAIM",
+    "FLOW.RELEASE",
+    "FLOW.RELEASE_MANY",
+    "FLOW.RETRY",
+    "FLOW.RETRY_MANY",
+    "FLOW.RUN_STEPS_MANY",
+    "FLOW.SPAWN_CHILDREN",
+    "FLOW.START_AND_CLAIM",
+    "FLOW.STEP_CONTINUE",
+    "FLOW.TRANSITION",
+    "FLOW.TRANSITION_MANY",
+    "FLOW.VALUE.PUT",
+];
+
+/// Whether a login of some types may run `command` at all.
+pub(super) fn tells_types(command: &str) -> bool {
+    !command.starts_with("FLOW.") || TELL_TYPES.contains(&command)
+}
+
+/// A request whose keys and Flows can be checked.
+pub trait Touched {
+    /// Visits each key.
+    ///
+    /// # Errors
+    /// The first refusal of `emit`.
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal>;
+
+    /// Visits what each item acts on.
+    ///
+    /// # Errors
+    /// The first refusal of `emit`.
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal>;
+}
+
+/// What an item with this lease acts on. The Flow's own lease is compared
+/// with it when the command runs.
+fn under(lease: Option<&[u8]>) -> Acts<'static> {
+    if lease.is_some_and(|token| !token.is_empty()) {
+        Acts::UnderLease
+    } else {
+        Acts::Freely
+    }
+}
+
+impl Touched for FlowCommand {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        keys::visit_flow(self, emit)
+    }
+
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        match self {
+            Self::Create(create) => emit(Acts::OnType(&create.flow_type)),
+            Self::StartAndClaim(start) => emit(Acts::OnType(&start.create.flow_type)),
+            Self::RunSteps(steps) => emit(Acts::OnType(&steps.flow_type)),
+            Self::PolicySet(set) => emit(Acts::OnType(&set.flow_type)),
+            Self::PolicyGet(get) => emit(Acts::OnType(&get.flow_type)),
+            Self::CreateMany(batch) => batch
+                .items
+                .iter()
+                .try_for_each(|item| emit(Acts::OnType(&item.flow_type))),
+            Self::Mutate(mutation) => emit(under(mutation.lease_token.as_deref())),
+            Self::Many(batch) => batch
+                .items
+                .iter()
+                .try_for_each(|item| emit(under(item.lease_token.as_deref()))),
+            // The parent by its lease, each child by its type.
+            Self::SpawnChildren(spawn) => {
+                emit(under(spawn.lease_token.as_deref()))?;
+                spawn
+                    .children
+                    .iter()
+                    .try_for_each(|child| emit(Acts::OnType(&child.flow_type)))
+            }
+            // A shared value is no Flow's.
+            Self::ValuePut(put) if put.named.is_none() => emit(Acts::UnderLease),
+            // Every effect is checked against the lease it names.
+            Self::Effect(command) if !command.reads() => emit(Acts::UnderLease),
+            Self::Effect(_)
+            | Self::ValuePut(_)
+            | Self::Get(_)
+            | Self::History(_)
+            | Self::ValueMget(_)
+            | Self::Signal(_)
+            | Self::RetentionCleanup(_)
+            | Self::Rewind(_)
+            | Self::Info(_)
+            | Self::Query(_)
+            | Self::QueryIndexes(_)
+            | Self::Schedule(_)
+            | Self::Governance(_)
+            | Self::Fork(_) => emit(Acts::Freely),
+        }
+    }
+}
+
+impl Touched for ClaimFlows {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        keys::visit_claimed(self, emit)
+    }
+
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        emit(Acts::OnType(&self.flow_type))
+    }
+}
+
+impl Touched for CreateFlows {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        keys::visit_created(self, emit)
+    }
+
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        emit(Acts::OnType(&self.flow_type))
+    }
+}
+
+impl Touched for PackedCreateFlows {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        keys::visit_created_packed(self, emit)
+    }
+
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        emit(Acts::OnType(self.flow_type.slice(&self.data)))
+    }
+}
+
+/// A completion always carries its lease.
+impl Touched for PackedCompleteFlows {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        keys::visit_completed_packed(self, emit)
+    }
+
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        emit(Acts::UnderLease)
+    }
+}
+
+impl Touched for PackedMutationBatch {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        keys::visit_mutated_packed(self, emit)
+    }
+
+    fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        self.items
+            .iter()
+            .try_for_each(|item| emit(under(item.lease_token.map(|token| token.slice(&self.data)))))
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

@@ -18,7 +18,8 @@ pub mod failure;
 #[cfg(test)]
 mod tests;
 
-use crate::authorization::{KeyEmit, Refusal, Session, keys};
+use crate::authorization::touched::Touched;
+use crate::authorization::{Refusal, Session};
 use crate::commands::flow::text::{self, Parsed};
 use crate::commands::flow::{self, NodeService, Term, claim, term};
 use crate::commands::queue::{Cancellation, ServiceError};
@@ -92,18 +93,14 @@ impl Caller<'_> {
         self.service.check(self.session, command).map_err(refused)
     }
 
-    /// Whether the caller's user may touch the keys `command` visits
-    /// (ADR-030 step 3).
+    /// Whether the caller's user may run `command` on what it `touched`
+    /// (ADR-030 step 3, ADR-062).
     ///
     /// # Errors
-    /// `NOPERM` for a key outside the user's patterns.
-    pub fn check_keys_visit(
-        &self,
-        command: &str,
-        mut visit: impl FnMut(KeyEmit<'_>) -> Result<(), Refusal>,
-    ) -> Result<(), ServiceError> {
+    /// `NOPERM` for a key or a type outside the user's rules.
+    pub fn check_touched(&self, command: &str, touched: &dyn Touched) -> Result<(), ServiceError> {
         self.service
-            .check_keys_visit(self.session, command, &mut visit)
+            .check_touched(self.session, command, touched)
             .map_err(refused)
     }
 
@@ -142,6 +139,9 @@ const ACL_SUBCOMMANDS: [&[u8]; 9] = [
     b"CAT", b"DELUSER", b"GETUSER", b"LIST", b"LOAD", b"LOG", b"SAVE", b"SETUSER", b"WHOAMI",
 ];
 
+/// The subcommands of temporary logins, one right for all (ADR-062).
+const LOGIN_SUBCOMMANDS: [&[u8]; 4] = [b"ISSUE", b"ISSUED", b"RENEW", b"REVOKE"];
+
 /// The name a text command is checked by (ADR-030): `ACL.<SUBCOMMAND>`
 /// where Elixir's categories name it, else the command.
 fn checked(upper: &[u8], args: &[Term]) -> String {
@@ -152,18 +152,27 @@ fn checked(upper: &[u8], args: &[Term]) -> String {
         if ACL_SUBCOMMANDS.contains(&sub.as_slice()) {
             return format!("ACL.{}", String::from_utf8_lossy(&sub));
         }
+        if LOGIN_SUBCOMMANDS.contains(&sub.as_slice()) {
+            return "ACL.ISSUE".to_owned();
+        }
     }
     String::from_utf8_lossy(upper).into_owned()
 }
 
-/// `ACL` with its subcommand and arguments, as the caller's user.
+/// `ACL` with its subcommand and arguments, as the caller's user. A whole
+/// number, as an SDK's caller writes a `TTL`, is read as its digits.
 fn acl(caller: &Caller<'_>, args: &[Term], done: Done) {
     let mut texts = Vec::with_capacity(args.len());
     for arg in args {
-        let Term::Bin(text) = arg else {
-            return done(Err(rejected("ERR ACL arguments must be binaries")));
-        };
-        texts.push(text.clone());
+        texts.push(match arg {
+            Term::Bin(text) => text.clone(),
+            Term::Int(number) => number.to_string().into_bytes(),
+            _ => {
+                return done(Err(rejected(
+                    "ERR ACL arguments must be words or whole numbers",
+                )));
+            }
+        });
     }
     caller.service.acl(caller.session.user(), texts, done);
 }
@@ -198,9 +207,7 @@ fn run_claim(caller: &Caller<'_>, name: &str, options: &Term, done: Done) {
         Ok(parsed) => parsed,
         Err(error) => return done(Err(error)),
     };
-    if let Err(refusal) =
-        caller.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
-    {
+    if let Err(refusal) = caller.check_touched(name, &parsed.request) {
         return done(Err(refusal));
     }
     if parsed.request.block_ms.is_some() {
@@ -249,7 +256,7 @@ pub fn text(caller: &Caller<'_>, name: &[u8], args: &[Term], done: Done) {
     match text::parse_with_clock(name, args, caller.client_clock) {
         Ok(Parsed::Command(command)) => {
             let named = String::from_utf8_lossy(&upper);
-            match caller.check_keys_visit(&named, |emit| keys::visit_flow(&command, emit)) {
+            match caller.check_touched(&named, &command) {
                 Ok(()) => caller.service.execute(command, done),
                 Err(refusal) => done(Err(refusal)),
             }
@@ -287,7 +294,7 @@ fn run_flow(caller: &Caller<'_>, name: &str, options: &Term, done: Done) {
         Ok(command) => command,
         Err(error) => return done(Err(error)),
     };
-    match caller.check_keys_visit(name, |emit| keys::visit_flow(&command, emit)) {
+    match caller.check_touched(name, &command) {
         Ok(()) => caller.service.execute(command, done),
         Err(refusal) => done(Err(refusal)),
     }

@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use wf_application::authorization::{KeyEmit, Refusal, Session};
+use wf_application::authorization::Session;
+use wf_application::authorization::touched::Touched;
 use wf_application::commands::flow::{self, NodeService, Term};
 use wf_application::commands::gateway::{Caller, refused};
 use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
@@ -67,19 +68,18 @@ impl Context {
         self.service.check(&self.session, command).map_err(refused)
     }
 
-    /// Whether the connection's user may touch the keys `command` visits
-    /// (ADR-030 step 3), without allocating a temporary `Vec` or cloning
-    /// `KeyRules`.
+    /// Whether the connection's user may run `command` on what it `touched`
+    /// (ADR-030 step 3, ADR-062), without allocating.
     ///
     /// # Errors
-    /// `NOPERM` for a key outside the user's patterns.
-    pub(super) fn check_keys_visit(
+    /// `NOPERM` for a key or a type outside the user's rules.
+    pub(super) fn check_touched(
         &self,
         command: &str,
-        mut visit: impl FnMut(KeyEmit<'_>) -> Result<(), Refusal>,
+        touched: &dyn Touched,
     ) -> Result<(), ServiceError> {
         self.service
-            .check_keys_visit(&self.session, command, &mut visit)
+            .check_touched(&self.session, command, touched)
             .map_err(refused)
     }
 

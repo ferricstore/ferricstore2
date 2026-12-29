@@ -67,7 +67,7 @@ pub(crate) use key::{Key, KeyHash, Map, Parts, flow_key, flow_key_hashed};
 pub(crate) use mutate::PackedMutationSpec;
 pub(crate) use policy::{PolicyCommand, PolicyReply};
 pub(crate) use schedule::{ScheduleOp, ScheduleReply};
-pub(crate) use users::UserChange;
+pub(crate) use users::{LoginChange, Revoked, UserChange};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -3,19 +3,21 @@
 //! traversing `BTreeMap`/`BTreeSet`, or reading the wall clock on non-expiring
 //! sessions.
 
-use super::KeyVisit;
-use super::pattern::KeyRules;
-use super::session::Session;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::touched::{Acts, Touched};
 use super::user::User;
 use super::users::Refusal;
 
-/// Hot FSNP, Flow, ACL, Cluster, and Connection commands mapped to bits `0..116`
+/// Hot FSNP, Flow, ACL, Cluster, and Connection commands mapped to bits `0..117`
 /// of a `u128` mask so command checks execute in O(1) without `BTreeSet` lookup.
 const HOT_COMMANDS: &[&str] = &[
     "ACL",
     "ACL.CAT",
     "ACL.DELUSER",
     "ACL.GETUSER",
+    "ACL.ISSUE",
     "ACL.LIST",
     "ACL.LOAD",
     "ACL.LOG",
@@ -173,7 +175,9 @@ fn permitted_as(command: &str) -> &str {
 pub(super) struct CompiledUser {
     pub(super) users_id: u64,
     pub(super) revision: u64,
-    expires_at_ms: Option<u64>,
+    /// When the user expires. A renewed login shares it with the sessions
+    /// signed in as it (ADR-062), so they go on without looking it up again.
+    ends: Option<Arc<AtomicU64>>,
     hot_allowed: u128,
     flags: u8,
     user: User,
@@ -204,39 +208,26 @@ impl CompiledUser {
         Self {
             users_id,
             revision,
-            expires_at_ms: user.expires_at_ms(),
+            ends: user.expires_at_ms().map(|at| Arc::new(AtomicU64::new(at))),
             hot_allowed,
             flags,
             user,
         }
     }
 
-    pub(super) fn check(
-        &self,
-        session: &Session,
-        command: &str,
-        now_ms: impl FnOnce() -> u64,
-    ) -> Result<(), Refusal> {
-        if self.revision != session.revision {
-            return Err(Refusal::NoAuth);
+    /// The same login as `user` has it now, its end told to the sessions
+    /// that hold this one (ADR-062).
+    pub(super) fn renewed(&self, user: User) -> Self {
+        let mut renewed = Self::new(self.users_id, self.revision, user);
+        if let (Some(ends), Some(at)) = (&self.ends, renewed.expires_at_ms()) {
+            ends.store(at, Ordering::Release);
+            renewed.ends = Some(Arc::clone(ends));
         }
-        if !self.active_with_clock(now_ms) {
-            let shown = String::from_utf8_lossy(session.user());
-            return Err(Refusal::NoPerm(format!(
-                "NOPERM user '{shown}' is disabled or expired"
-            )));
-        }
-        if !self.allows(command) {
-            return Err(Refusal::NoPerm(format!(
-                "NOPERM this user has no permissions to run the '{}' command",
-                command.to_ascii_lowercase()
-            )));
-        }
-        Ok(())
+        renewed
     }
 
-    pub(super) fn active_with_clock(&self, now_ms: impl FnOnce() -> u64) -> bool {
-        (self.flags & FLAG_ENABLED) != 0 && self.expires_at_ms.is_none_or(|at| now_ms() < at)
+    pub(super) const fn enabled(&self) -> bool {
+        (self.flags & FLAG_ENABLED) != 0
     }
 
     pub(super) fn allows(&self, command: &str) -> bool {
@@ -254,24 +245,38 @@ impl CompiledUser {
         &self.user
     }
 
-    pub(super) const fn expires_at_ms(&self) -> Option<u64> {
-        self.expires_at_ms
+    pub(super) fn expires_at_ms(&self) -> Option<u64> {
+        self.ends.as_ref().map(|at| at.load(Ordering::Acquire))
     }
 
-    pub(super) fn key_rules(&self) -> KeyRules {
-        self.user.key_rules()
-    }
-
-    pub(super) fn check_keys_visit(
+    /// Whether the user may run `command` on what it `touched`: each key
+    /// within its patterns, and for a login of some types each Flow of one
+    /// of them or under its lease (ADR-062).
+    pub(super) fn check_touched(
         &self,
         command: &str,
-        visit: KeyVisit<'_>,
+        touched: &dyn Touched,
     ) -> Result<(), Refusal> {
         let read_all = (self.flags & FLAG_READ_ALL_KEYS) != 0;
         let write_all = (self.flags & FLAG_WRITE_ALL_KEYS) != 0;
-        self.user
-            .keys_ref()
-            .check_visit_with_flags(command, (read_all, write_all), visit)
+        self.user.keys_ref().check_visit_with_flags(
+            command,
+            (read_all, write_all),
+            &mut |emit| touched.keys(emit),
+        )?;
+        let types = self.user.types();
+        if types.is_empty() {
+            return Ok(());
+        }
+        touched.acts(&mut |acts| match acts {
+            Acts::UnderLease => Ok(()),
+            Acts::OnType(flow_type) if types.iter().any(|own| own == flow_type) => Ok(()),
+            Acts::OnType(flow_type) => Err(Refusal::NoPerm(format!(
+                "NOPERM this login may not use Flows of type '{}'",
+                String::from_utf8_lossy(flow_type)
+            ))),
+            Acts::Freely => Err(Refusal::untyped(command)),
+        })
     }
 }
 

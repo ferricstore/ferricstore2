@@ -33,7 +33,9 @@ fn session(name: &[u8]) -> TestResult<Session> {
     user.apply(&[parse_rule(b"on")?, parse_rule(b"nopass")?])?;
     users.put(name, Some(user));
     match users.credential(name, 0) {
-        Credential::Open(session) | Credential::Hash(_, session) => Ok(session),
+        Credential::Open(session)
+        | Credential::Hash(_, session)
+        | Credential::Digest(_, session) => Ok(session),
         Credential::Refused => Err("the user is not active".into()),
     }
 }

@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::pattern::{KeyRules, MAX_PATTERNS};
-use super::rules::{Rule, category, parse_kept};
+use super::rules::{ISSUE, Rule, all_commands, category};
+
+mod stored;
 
 /// The commands a user may run before its denials.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +17,18 @@ enum Commands {
     All,
     Only(BTreeSet<String>),
 }
+
+/// What a user is that was issued (ADR-062).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Login {
+    issuer: Vec<u8>,
+    /// The Flow types it may name; none for every type.
+    types: Vec<Vec<u8>>,
+}
+
+/// What no temporary login may run, whatever its rules: what these make
+/// outlives it, or is more than it.
+pub(super) const NEVER_A_LOGIN: [&str; 4] = [ISSUE, "ACL.DELUSER", "ACL.LOAD", "ACL.SETUSER"];
 
 /// A user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +40,10 @@ pub struct User {
     keys: KeyRules,
     all_channels: bool,
     expires_at_ms: Option<u64>,
+    /// Whether the user may issue temporary logins, where a rule said so;
+    /// who may run `ACL SETUSER` may otherwise.
+    issue: Option<bool>,
+    login: Option<Box<Login>>,
 }
 
 impl Default for User {
@@ -47,6 +65,8 @@ impl User {
             keys: KeyRules::none(),
             all_channels: false,
             expires_at_ms: None,
+            issue: None,
+            login: None,
         }
     }
 
@@ -62,6 +82,8 @@ impl User {
             keys: KeyRules::All,
             all_channels: true,
             expires_at_ms: None,
+            issue: None,
+            login: None,
         }
     }
 
@@ -77,12 +99,45 @@ impl User {
         self.enabled && self.expires_at_ms.is_none_or(|at| now_ms < at)
     }
 
-    pub(super) const fn expires_at_ms(&self) -> Option<u64> {
+    /// When the user expires, if it does.
+    #[must_use]
+    pub const fn expires_at_ms(&self) -> Option<u64> {
         self.expires_at_ms
     }
 
     pub(super) fn is_all_unrestricted(&self) -> bool {
-        matches!(self.commands, Commands::All) && self.denied.is_empty()
+        matches!(self.commands, Commands::All)
+            && self.denied.is_empty()
+            && self.issue != Some(false)
+            && self.login.is_none()
+    }
+
+    /// Refuses what user `name` may not be: `default` with a rule on
+    /// `acl|issue`. A release before it cannot read that rule and leaves the
+    /// user out, and a `default` that is not there is open to all.
+    ///
+    /// # Errors
+    /// What to do instead.
+    pub fn check_name(&self, name: &[u8]) -> Result<(), String> {
+        if name == b"default" && self.issue.is_some() {
+            return Err(
+                "ERR 'acl|issue' cannot be named for 'default', which has it with \
+                 'acl|setuser': name it for another user"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Who issued this temporary login (ADR-062); `None` for a user.
+    #[must_use]
+    pub fn issuer(&self) -> Option<&[u8]> {
+        self.login.as_ref().map(|login| login.issuer.as_slice())
+    }
+
+    /// The Flow types this temporary login may name; none for every type.
+    pub(super) fn types(&self) -> &[Vec<u8>] {
+        self.login.as_ref().map_or(&[], |login| &login.types)
     }
 
     pub(super) const fn keys_ref(&self) -> &KeyRules {
@@ -96,12 +151,13 @@ impl User {
     }
 
     /// Whether `other` signs in as this user does: the same password, on
-    /// or off, and expiry.
+    /// or off, and expiry. A temporary login that is renewed stays the same.
     #[must_use]
     pub fn same_credentials(&self, other: &Self) -> bool {
         self.enabled == other.enabled
             && self.password == other.password
-            && self.expires_at_ms == other.expires_at_ms
+            && self.login == other.login
+            && (self.login.is_some() || self.expires_at_ms == other.expires_at_ms)
     }
 
     /// The keys the user may touch (ADR-030 step 3).
@@ -113,6 +169,17 @@ impl User {
     /// Whether the user may run `command`, upper case as Elixir names it.
     #[must_use]
     pub fn allows(&self, command: &str) -> bool {
+        if self.login.is_some() && NEVER_A_LOGIN.contains(&command) {
+            return false;
+        }
+        if command == ISSUE {
+            return self.issue.unwrap_or_else(|| self.is_granted("ACL.SETUSER"));
+        }
+        self.is_granted(command)
+    }
+
+    /// Whether the rules on commands take `command`.
+    fn is_granted(&self, command: &str) -> bool {
         !self.denied.contains(command)
             && match &self.commands {
                 Commands::All => true,
@@ -169,6 +236,16 @@ impl User {
             Rule::ResetChannels => self.all_channels = false,
             Rule::ExpireAt(at) => self.expires_at_ms = Some(*at),
             Rule::Persist => self.expires_at_ms = None,
+            Rule::Issue(may) => self.issue = Some(*may),
+            Rule::IssuedBy(issuer) => {
+                self.login.get_or_insert_default().issuer.clone_from(issuer);
+            }
+            Rule::Type(flow_type) => {
+                self.login
+                    .get_or_insert_default()
+                    .types
+                    .push(flow_type.clone());
+            }
         }
         Ok(())
     }
@@ -176,6 +253,20 @@ impl User {
     fn set_commands(&mut self, commands: Commands) {
         self.commands = commands;
         self.denied.clear();
+        self.issue = None;
+    }
+
+    /// The commands the user may run, of those the categories name.
+    pub(super) fn granted(&self) -> impl Iterator<Item = &str> {
+        let (all, only) = match &self.commands {
+            Commands::All => (Some(all_commands()), None),
+            Commands::Only(allowed) => (None, Some(allowed)),
+        };
+        all.into_iter()
+            .flatten()
+            .copied()
+            .chain(only.into_iter().flatten().map(String::as_str))
+            .filter(|command| !self.denied.contains(*command))
     }
 
     fn category(&mut self, name: &str, add: bool) {
@@ -206,92 +297,33 @@ impl User {
         }
     }
 
-    /// The canonical rules, in the order Elixir's formatter writes them: on
-    /// or off, expiry, password, keys, channels, commands.
-    fn rules(&self) -> String {
-        let mut rules = vec![if self.enabled { "on" } else { "off" }.to_owned()];
-        if let Some(at) = self.expires_at_ms {
-            rules.push(format!("expireat:{at}"));
+    /// This user as a temporary login of `issuer` (ADR-062), on until
+    /// `expires_at_ms` for who has the secret `digest` is of.
+    pub(super) fn issued(
+        self,
+        issuer: &[u8],
+        types: &[Vec<u8>],
+        digest: String,
+        expires_at_ms: u64,
+    ) -> Self {
+        Self {
+            enabled: true,
+            password: Some(digest),
+            expires_at_ms: Some(expires_at_ms),
+            login: Some(Box::new(Login {
+                issuer: issuer.to_vec(),
+                types: types.to_vec(),
+            })),
+            ..self
         }
-        rules.push(
-            self.password
-                .as_ref()
-                .map_or_else(|| "nopass".to_owned(), |hash| format!("#{hash}")),
-        );
-        match &self.keys {
-            KeyRules::Patterns(patterns) if !patterns.is_empty() => {
-                rules.extend(patterns.iter().map(super::KeyPattern::token));
-            }
-            KeyRules::Patterns(_) => rules.push("resetkeys".to_owned()),
-            KeyRules::All => rules.push("~*".to_owned()),
-        }
-        rules.push(
-            if self.all_channels {
-                "&*"
-            } else {
-                "resetchannels"
-            }
-            .to_owned(),
-        );
-        match &self.commands {
-            Commands::All => {
-                rules.push("+@all".to_owned());
-                rules.extend(
-                    self.denied
-                        .iter()
-                        .map(|command| format!("-{}", rule_name(command))),
-                );
-            }
-            Commands::Only(allowed) => {
-                rules.push("-@all".to_owned());
-                rules.extend(
-                    allowed
-                        .iter()
-                        .map(|command| format!("+{}", rule_name(command))),
-                );
-            }
-        }
-        rules.join(" ")
     }
 
-    /// The stored form: the canonical rules.
+    /// The same temporary login until `expires_at_ms`.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        self.rules().into_bytes()
-    }
-
-    /// The user a stored form names.
-    ///
-    /// # Errors
-    /// A stored form that is not rules a user holds.
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let rules = bytes
-            .split(|byte| *byte == b' ')
-            .filter(|rule| !rule.is_empty())
-            .map(parse_kept)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut user = Self::new();
-        user.apply(&rules)?;
-        Ok(user)
-    }
-
-    /// The user's `ACL LIST` line.
-    #[must_use]
-    pub fn describe(&self, name: &[u8]) -> String {
-        format!("user {} {}", String::from_utf8_lossy(name), self.rules())
-    }
-}
-
-/// A command as a rule names it, as Elixir's
-/// `format_acl_command_rule_name`: lower case, an `ACL` or `CLIENT`
-/// subcommand after `|`.
-fn rule_name(command: &str) -> String {
-    match command.split_once('.') {
-        Some((parent @ ("ACL" | "CLIENT"), subcommand)) => format!(
-            "{}|{}",
-            parent.to_ascii_lowercase(),
-            subcommand.to_ascii_lowercase()
-        ),
-        _ => command.to_ascii_lowercase(),
+    pub fn until(self, expires_at_ms: u64) -> Self {
+        Self {
+            expires_at_ms: Some(expires_at_ms),
+            ..self
+        }
     }
 }

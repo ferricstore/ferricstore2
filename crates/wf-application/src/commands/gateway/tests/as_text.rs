@@ -102,14 +102,24 @@ fn the_users_rules_come_before_the_command() {
     );
 }
 
+/// An SDK's caller writes `TTL` as the number it is, so a whole number is
+/// read as its digits.
 #[test]
-fn acl_arguments_must_be_binaries() {
+fn acl_arguments_are_words_or_whole_numbers() {
     let scene = Scene::new();
+    let args = [Term::text("RENEW"), Term::text("TTL"), Term::Int(3_600)];
+    assert_eq!(scene.text("ACL", &args), Ok(Term::text("acl")));
     assert_eq!(
-        refusal(scene.text("ACL", &[Term::text("GETUSER"), Term::Int(1)])),
-        "ERR ACL arguments must be binaries"
+        scene.node.seen().acl,
+        [(
+            b"default".to_vec(),
+            vec![b"RENEW".to_vec(), b"TTL".to_vec(), b"3600".to_vec()]
+        )]
     );
-    assert_eq!(scene.node.seen().acl, Vec::new());
+    assert_eq!(
+        refusal(scene.text("ACL", &[Term::text("GETUSER"), Term::Bool(true)])),
+        "ERR ACL arguments must be words or whole numbers"
+    );
 }
 
 #[test]

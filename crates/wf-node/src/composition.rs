@@ -39,7 +39,7 @@ mod upgrade;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::Partition;
 use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogError, SegmentStorage};
@@ -66,6 +66,10 @@ use started::Started;
 
 /// How often the snapshot thread checks whether a snapshot is due.
 const SNAPSHOT_CHECK: Duration = Duration::from_millis(250);
+
+/// How often the schedule thread looks for temporary logins that ended
+/// (ADR-062).
+const SWEEP: Duration = Duration::from_secs(10);
 
 /// The running queue node. Dropping it stops the shards, releases their
 /// pending replies, fails waiting claims and closes the log.
@@ -94,6 +98,15 @@ pub struct QueueNode {
     _watch: Watch,
 }
 
+/// What the schedule thread does at each poll; whether a schedule fired.
+fn tick(router: &Router, swept: &mut Instant) -> bool {
+    if swept.elapsed() >= SWEEP {
+        *swept = Instant::now();
+        access::sweep(router);
+    }
+    schedule::poll(router)
+}
+
 /// Starts the schedule thread; dropping the returned sender stops it.
 fn start_schedules(
     router: &Arc<Router>,
@@ -102,11 +115,12 @@ fn start_schedules(
     let (jobs_sender, jobs) = mpsc::channel();
     let router = Arc::downgrade(router);
     let thread = supervision::spawn("wf-schedules".into(), move || {
+        let mut swept = Instant::now();
         let tick = poll.map(|_| {
             move || {
                 router
                     .upgrade()
-                    .is_some_and(|router| schedule::poll(&router))
+                    .is_some_and(|router| tick(&router, &mut swept))
             }
         });
         scheduler::run(&jobs, poll.unwrap_or(Duration::from_secs(3_600)), tick);

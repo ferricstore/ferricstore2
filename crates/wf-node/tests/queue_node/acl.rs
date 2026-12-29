@@ -6,7 +6,8 @@
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use wf_application::authorization::AccessService;
+use wf_application::authorization::touched::{ActsEmit, Touched};
+use wf_application::authorization::{AccessService, KeyEmit, Refusal};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 
@@ -18,6 +19,19 @@ use super::{TestResult, call, directory, open, open_with};
 /// fixed salt (Python's `hashlib.pbkdf2_hmac`).
 const ELIXIR_HASH: &str =
     "pbkdf2-sha256$100000$c2l4dGVlbi1ieXRlLXNsdA$fxk2fKeocsXW_CmmKqzl-2bDFDvSwWiDxV84Vk5cs5A";
+
+/// A request that touches one key.
+struct Key(&'static [u8]);
+
+impl Touched for Key {
+    fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        emit(self.0)
+    }
+
+    fn acts(&self, _: ActsEmit<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
 
 fn acl(node: &QueueNode, args: &[&str]) -> TestResult<Result<Term, ServiceError>> {
     let args = args.iter().map(|arg| arg.as_bytes().to_vec()).collect();
@@ -315,12 +329,13 @@ fn key_patterns_are_kept_shown_enforced_and_saved() -> TestResult {
     assert_eq!(user.get(b"keys"), Some(&Term::text(shown)));
     let session = call(|reply| node.authenticate(b"carol", b"secret".to_vec(), reply))??
         .ok_or("carol did not sign in")?;
-    let rules = node.key_rules(&session);
-    assert_eq!(rules.check("FLOW.CREATE", &[b"p:1"]), Ok(()));
-    assert!(rules.check("FLOW.CREATE", &[b"q:1"]).is_err());
-    assert_eq!(rules.check("FLOW.GET", &[b"with space"]), Ok(()));
+    let check =
+        |command: &str, key: &'static [u8]| node.check_touched(&session, command, &Key(key));
+    assert_eq!(check("FLOW.CREATE", b"p:1"), Ok(()));
+    assert!(check("FLOW.CREATE", b"q:1").is_err());
+    assert_eq!(check("FLOW.GET", b"with space"), Ok(()));
     assert!(
-        rules.check("FLOW.CREATE", &[b"with space"]).is_err(),
+        check("FLOW.CREATE", b"with space").is_err(),
         "%R~ grants reads only"
     );
     assert_eq!(acl(&node, &["SAVE"])??, Term::text("OK"));

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::compiled::CompiledUser;
+use super::rights::{Rights, earlier};
 
 /// A connection's user: `default` until it authenticates, the revision of
 /// the credentials it authenticated against, the changes to the users it
@@ -19,6 +20,8 @@ pub struct Session {
     /// Precompiled snapshot of this session's user captured at `seen`; allows
     /// lock-free command and key checks while `Users::generation() == seen`.
     pub(super) cached: Option<Arc<CompiledUser>>,
+    /// The issuer of a temporary login (ADR-062), captured with it.
+    pub(super) issuer: Option<Arc<CompiledUser>>,
 }
 
 impl PartialEq for Session {
@@ -53,10 +56,20 @@ impl Session {
         self.user.is_none() && self.revision == 0 && !self.auth_required
     }
 
-    /// Expiry timestamp of this session's cached user, if any.
+    /// Expiry timestamp of this session's cached user, if any; the earlier of
+    /// its own and its issuer's for a temporary login.
     #[must_use]
     pub fn expires_at_ms(&self) -> Option<u64> {
-        self.cached.as_deref().and_then(CompiledUser::expires_at_ms)
+        let ends = |user: &Option<Arc<CompiledUser>>| {
+            user.as_deref().and_then(CompiledUser::expires_at_ms)
+        };
+        earlier(ends(&self.cached), ends(&self.issuer))
+    }
+
+    /// Keeps what `rights` allow.
+    pub(super) fn hold(&mut self, rights: Rights<'_>) {
+        self.cached = Some(Arc::clone(rights.own));
+        self.issuer = rights.issuer.map(Arc::clone);
     }
 
     /// How long until this session's user expires (ADR-062), none once it
@@ -84,4 +97,7 @@ pub enum Credential {
     Open(Session),
     /// The password this hash was made from.
     Hash(String, Session),
+    /// The secret of a temporary login, kept as this digest (ADR-062):
+    /// [`secret::matches`](super::secret::matches) tells.
+    Digest(String, Session),
 }

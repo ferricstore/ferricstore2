@@ -92,7 +92,7 @@ impl Node {
 }
 
 /// The `Authorization` of `name` with `secret`.
-fn basic(name: &str, secret: &str) -> String {
+pub(super) fn basic(name: &str, secret: &str) -> String {
     let mut text = base64url::encode(format!("{name}:{secret}").as_bytes())
         .replace('-', "+")
         .replace('_', "/");

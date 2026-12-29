@@ -163,6 +163,30 @@ impl KeyRules {
         }
     }
 
+    /// The first rule that takes a key `outer` does not (ADR-062); `None`
+    /// once these keys all lie within `outer`, for reads and for writes.
+    pub(super) fn beyond(&self, outer: &Self) -> Option<String> {
+        let Self::Patterns(theirs) = outer else {
+            return None;
+        };
+        let lies = |glob: &str, grants: fn(Grant) -> bool| {
+            theirs.iter().any(|pattern| {
+                grants(pattern.grant) && glob::within(glob.as_bytes(), pattern.glob.as_bytes())
+            })
+        };
+        let within = |glob: &str, grant: Grant| {
+            (!grant.reads() || lies(glob, Grant::reads))
+                && (!grant.writes() || lies(glob, Grant::writes))
+        };
+        match self {
+            Self::All => (!within("*", Grant::ReadWrite)).then(|| "~*".to_owned()),
+            Self::Patterns(own) => own
+                .iter()
+                .find(|pattern| !within(&pattern.glob, pattern.grant))
+                .map(KeyPattern::token),
+        }
+    }
+
     /// Whether any pattern grants unrestricted read or write access (`*`).
     pub(super) fn wildcard_flags(&self) -> (bool, bool) {
         let Self::Patterns(patterns) = self else {

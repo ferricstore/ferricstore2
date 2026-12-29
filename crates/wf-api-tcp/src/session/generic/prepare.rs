@@ -1,7 +1,6 @@
 //! Frame preparation helpers for coalesced pipelined Flow commands
 //! (`FLOW.GET`, `FLOW.QUERY`, and plain typed-map `Flow` frames).
 
-use wf_application::authorization::keys;
 use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::query::Query;
@@ -72,10 +71,7 @@ pub(in super::super) fn try_prepare_fast_get(
     else {
         return Err(reply);
     };
-    if context
-        .check_keys_visit("FLOW.GET", |emit| keys::visit_flow(&command, emit))
-        .is_err()
-    {
+    if context.check_touched("FLOW.GET", &command).is_err() {
         return Err(reply);
     }
     let FlowCommand::Get(get) = command else {
@@ -104,10 +100,7 @@ pub(in super::super) fn try_prepare_fast_history(
     else {
         return Err(reply);
     };
-    if context
-        .check_keys_visit("FLOW.HISTORY", |emit| keys::visit_flow(&command, emit))
-        .is_err()
-    {
+    if context.check_touched("FLOW.HISTORY", &command).is_err() {
         return Err(reply);
     }
     let FlowCommand::History(query) = command else {
@@ -143,10 +136,7 @@ pub(in super::super) fn try_prepare_fast_query(
     ) {
         return Err(reply);
     }
-    if context
-        .check_keys_visit("FLOW.QUERY", |emit| keys::visit_flow(&command, emit))
-        .is_err()
-    {
+    if context.check_touched("FLOW.QUERY", &command).is_err() {
         return Err(reply);
     }
     let FlowCommand::Query(query) = command else {
@@ -199,7 +189,7 @@ pub(in super::super) fn prepare_coalesceable_flow(
                 }
             }
         };
-    if let Err(refusal) = context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit)) {
+    if let Err(refusal) = context.check_touched(name, &command) {
         failed(reply, &refusal);
         return None;
     }

@@ -22,6 +22,8 @@ mod connections;
 mod group;
 mod group_backup;
 mod http;
+mod issued;
+mod issued_types;
 mod logins;
 #[cfg(target_os = "linux")]
 mod memory;

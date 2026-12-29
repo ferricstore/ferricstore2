@@ -5,7 +5,6 @@
 
 mod prepare;
 
-use wf_application::authorization::keys;
 use wf_application::commands::flow::claim::ClaimReturn;
 use wf_application::commands::flow::query::eval::EncodedQuery;
 use wf_application::commands::flow::query::fql::{Mode, Source};
@@ -44,9 +43,7 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
                 Err(error) => return refuse(reply, &error.to_string()),
             }
         };
-    if let Err(refusal) =
-        context.check_keys_visit(name, |emit| keys::visit_claimed(&parsed.request, emit))
-    {
+    if let Err(refusal) = context.check_touched(name, &parsed.request) {
         return failed(reply, &refusal);
     }
     if parsed.request.block_ms.is_some() {
@@ -256,9 +253,7 @@ pub(super) fn flow(
             Err(error) => return refuse(reply, error.message()),
         };
         let command = FlowCommand::ValueMget(mget);
-        if let Err(refusal) =
-            context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit))
-        {
+        if let Err(refusal) = context.check_touched(name, &command) {
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, ReplyCodec::Typed, reply);
@@ -269,9 +264,7 @@ pub(super) fn flow(
         };
         match request::compact_many_atomic_command(name, body, context.info.client_clock) {
             Ok(Some(command)) => {
-                if let Err(refusal) =
-                    context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit))
-                {
+                if let Err(refusal) = context.check_touched(name, &command) {
                     return failed(reply, &refusal);
                 }
                 return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
@@ -285,9 +278,7 @@ pub(super) fn flow(
     if !request::is_compact(flags)
         && let Some(command) = request::fast_flow_command(name, body, context.info.client_clock)
     {
-        if let Err(refusal) =
-            context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit))
-        {
+        if let Err(refusal) = context.check_touched(name, &command) {
             return failed(reply, &refusal);
         }
         return execute_with_codec(context, command, reply_codec(name, negotiated), reply);
@@ -318,7 +309,7 @@ fn run_with_codec(
         Ok(command) => command,
         Err(error) => return failed(reply, &error),
     };
-    if let Err(refusal) = context.check_keys_visit(name, |emit| keys::visit_flow(&command, emit)) {
+    if let Err(refusal) = context.check_touched(name, &command) {
         return failed(reply, &refusal);
     }
     execute_with_codec(context, command, codec, reply);

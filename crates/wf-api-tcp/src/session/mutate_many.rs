@@ -3,7 +3,6 @@
 //! directly into [`PackedMutationBatch`] and participates in wakeup-coalesced
 //! [`BatchOp`] bursts.
 
-use wf_application::authorization::keys;
 use wf_application::commands::queue::BatchOp;
 
 use crate::request;
@@ -38,9 +37,7 @@ pub(super) fn prepare_mutate_many_batch(
 ) -> Option<BatchOp> {
     match request::compact_many_direct(name, body, context.info.client_clock) {
         Ok(Some(direct)) => {
-            if let Err(refusal) = context
-                .check_keys_visit(name, |emit| keys::visit_mutated_packed(&direct.batch, emit))
-            {
+            if let Err(refusal) = context.check_touched(name, &direct.batch) {
                 generic::failed(reply, &refusal);
                 return None;
             }
@@ -79,9 +76,7 @@ pub(super) fn try_direct_compact(
 ) -> Option<ReplyTo> {
     match request::compact_many_direct(name, body, context.info.client_clock) {
         Ok(Some(direct)) => {
-            if let Err(refusal) = context
-                .check_keys_visit(name, |emit| keys::visit_mutated_packed(&direct.batch, emit))
-            {
+            if let Err(refusal) = context.check_touched(name, &direct.batch) {
                 generic::failed(reply, &refusal);
                 return None;
             }

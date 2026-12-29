@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use wf_application::authorization::keys;
 use wf_application::commands::flow::{self, FlowCommand, Term};
 use wf_application::commands::queue::{
     BatchOp, BatchOutcomes, ClaimFlows, CompleteAndClaimOutcome, ItemOutcome, ServiceError,
@@ -74,15 +73,11 @@ pub(super) fn prepare_batch(
             return None;
         }
     };
-    if let Err(refusal) = context.check_keys_visit("FLOW.COMPLETE_MANY", |emit| {
-        keys::visit_completed_packed(&complete.completions, emit)
-    }) {
+    if let Err(refusal) = context.check_touched("FLOW.COMPLETE_MANY", &complete.completions) {
         generic::failed(reply, &refusal);
         return None;
     }
-    if let Err(refusal) = context.check_keys_visit("FLOW.CLAIM_DUE", |emit| {
-        keys::visit_claimed(&claim_request, emit)
-    }) {
+    if let Err(refusal) = context.check_touched("FLOW.CLAIM_DUE", &claim_request) {
         generic::failed(reply, &refusal);
         return None;
     }

@@ -11,10 +11,14 @@ pub mod base64url;
 mod categories;
 mod compiled;
 pub mod file;
+pub mod issued;
 pub mod keys;
 mod pattern;
+mod rights;
 mod rules;
+pub mod secret;
 mod session;
+pub mod touched;
 mod user;
 mod users;
 
@@ -34,6 +38,8 @@ pub type KeyVisit<'a> = &'a mut dyn FnMut(KeyEmit<'_>) -> Result<(), Refusal>;
 
 use crate::commands::flow::Term;
 use crate::commands::queue::{Reply, ServiceError};
+
+use touched::Touched;
 
 /// What a transport asks of the node's users (ADR-030). Without users
 /// (the defaults) no connection authenticates and `default` may run
@@ -70,24 +76,20 @@ pub trait AccessService: Send + Sync {
         Ok(())
     }
 
-    /// The keys `session`'s user may touch (ADR-030 step 3): every key
-    /// without users. A transport checks a command's keys against them
-    /// once it read the command.
-    fn key_rules(&self, _session: &Session) -> KeyRules {
-        KeyRules::All
-    }
-
-    /// Zero-allocation streaming key check against `session`'s rules.
+    /// Whether `session`'s user may run `command` on what it `touched`: each
+    /// key within its patterns (ADR-030 step 3), each Flow of a type it may
+    /// name (ADR-062). A transport asks once it read the command; without
+    /// users everything is allowed.
     ///
     /// # Errors
-    /// `NOPERM` for a key outside the user's patterns.
-    fn check_keys_visit(
+    /// `NOPERM` for a key or a type outside the user's rules.
+    fn check_touched(
         &self,
-        session: &Session,
-        command: &str,
-        visit: KeyVisit<'_>,
+        _session: &Session,
+        _command: &str,
+        _touched: &dyn Touched,
     ) -> Result<(), Refusal> {
-        self.key_rules(session).check_visit(command, visit)
+        Ok(())
     }
 
     /// Signs in as `name` with `password`: the session when it is an
@@ -113,11 +115,13 @@ pub trait AccessService: Send + Sync {
     }
 }
 
-/// Elixir's category names, lower case, as `ACL CAT` lists them.
+/// The category names, lower case, as `ACL CAT` lists them: Elixir's, and
+/// `worker` (ADR-062).
 #[must_use]
 pub fn category_names() -> Vec<String> {
     let mut names: Vec<String> = categories::CATEGORIES
         .iter()
+        .chain(std::iter::once(&categories::WORKER))
         .map(|(name, _)| name.to_ascii_lowercase())
         .chain(std::iter::once("all".to_owned()))
         .collect();

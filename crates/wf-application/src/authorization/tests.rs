@@ -1,4 +1,4 @@
-use super::base64url::{decode, encode};
+use super::touched::tests::Keys;
 use super::{Credential, KeyRules, Refusal, Rule, Session, User, Users, file, parse_rule};
 
 const HASH: &str = "pbkdf2-sha256$100000$c2FsdA$ZGlnZXN0";
@@ -191,7 +191,9 @@ fn alice_off(users: &Users) -> Result<(), String> {
 /// The session signing in as `name` makes, whatever its password.
 fn signed_in(users: &Users, name: &[u8]) -> Result<Session, String> {
     match users.credential(name, 0) {
-        Credential::Open(session) | Credential::Hash(_, session) => Ok(session),
+        Credential::Open(session)
+        | Credential::Hash(_, session)
+        | Credential::Digest(_, session) => Ok(session),
         Credential::Refused => Err(format!("{} refused", String::from_utf8_lossy(name))),
     }
 }
@@ -248,7 +250,7 @@ fn commands_are_checked_against_the_user() -> Result<(), String> {
     // Its keys are checked once the command is read: none.
     assert_eq!(users.check(&keyless, "FLOW.GET", 0), Ok(()));
     assert_eq!(
-        users.key_rules(&keyless).check("FLOW.GET", &[b"p:1"]),
+        users.check_touched(&keyless, "FLOW.GET", &Keys(&[b"p:1"])),
         Err(Refusal::NoPerm(
             "NOPERM this user has no permissions to access one of the keys mentioned in the command"
                 .to_owned()
@@ -378,21 +380,4 @@ fn the_view_lists_every_user_with_default() -> Result<(), String> {
     let names: Vec<&[u8]> = all.iter().map(|(name, _)| name.as_slice()).collect();
     assert_eq!(names, [&b"default"[..], b"zed"]);
     Ok(())
-}
-
-#[test]
-fn base64url_reads_back_as_written() {
-    for bytes in [
-        &b""[..],
-        b"f",
-        b"fo",
-        b"foo",
-        b"foob",
-        b"fooba",
-        b"foobar",
-        &[0xFB, 0xFF, 0xFE],
-    ] {
-        assert_eq!(decode(&encode(bytes)).as_deref(), Some(bytes));
-    }
-    assert_eq!(encode(&[0xFB, 0xFF]), "-_8");
 }

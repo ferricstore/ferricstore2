@@ -3,9 +3,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::super::KeyVisit;
-use super::super::pattern::KeyRules;
 use super::super::session::Session;
+use super::super::touched::Touched;
 use super::Users;
 
 impl Users {
@@ -24,6 +23,24 @@ pub enum Refusal {
     NoAuth,
     /// The user may not: `NOPERM`, in Elixir's words.
     NoPerm(String),
+}
+
+impl Refusal {
+    /// A login of some types ran a command that does not tell the type of
+    /// what it acts on (ADR-062).
+    pub(in super::super) fn untyped(command: &str) -> Self {
+        Self::NoPerm(format!(
+            "NOPERM this login is limited to some Flow types, and '{}' names none and holds no \
+             lease",
+            command.to_ascii_lowercase()
+        ))
+    }
+}
+
+/// Why nothing is allowed to a user who is gone.
+fn gone(session: &Session) -> Refusal {
+    let shown = String::from_utf8_lossy(session.user());
+    Refusal::NoPerm(format!("NOPERM user '{shown}' does not exist"))
 }
 
 impl Users {
@@ -56,58 +73,35 @@ impl Users {
         if self.is_open_default_session(session) {
             return Ok(());
         }
-        if let Some(compiled) = self.fresh_cached(session) {
-            return compiled.check(session, command, now_ms);
-        }
-        let catalog = self.read();
-        let name = session.user();
-        let Some((_, compiled, _)) =
-            catalog.kept_compiled(name, &self.default_compiled, self.hot.id)
-        else {
-            let shown = String::from_utf8_lossy(name);
-            return Err(Refusal::NoPerm(format!(
-                "NOPERM user '{shown}' does not exist"
-            )));
-        };
-        compiled.check(session, command, now_ms)
-    }
-
-    /// The keys `session`'s user may touch (ADR-030 step 3): every key on a
-    /// node that never stored a user, none for a user no longer kept.
-    pub fn key_rules(&self, session: &Session) -> KeyRules {
-        if self.is_open_default_session(session) {
-            return KeyRules::All;
-        }
-        if let Some(compiled) = self.fresh_cached(session) {
-            return compiled.key_rules();
+        if let Some(rights) = self.fresh_cached(session) {
+            return rights.check(session, command, now_ms);
         }
         self.read()
-            .kept(session.user())
-            .map_or_else(KeyRules::none, |(user, _)| user.key_rules())
+            .rights(session.user(), self)
+            .ok_or_else(|| gone(session))?
+            .check(session, command, now_ms)
     }
 
-    /// Zero-allocation streaming key check against `session`'s rules.
+    /// Whether `session` may run `command` on what it `touched`: each key
+    /// (ADR-030 step 3) and, for a login of some types, each Flow (ADR-062).
     ///
     /// # Errors
-    /// `NOPERM` for a key outside the user's patterns.
-    pub fn check_keys_visit(
+    /// `NOPERM` for a key or a type outside the user's rules.
+    pub fn check_touched(
         &self,
         session: &Session,
         command: &str,
-        visit: KeyVisit<'_>,
+        touched: &dyn Touched,
     ) -> Result<(), Refusal> {
         if self.is_open_default_session(session) {
             return Ok(());
         }
-        if let Some(compiled) = self.fresh_cached(session) {
-            return compiled.check_keys_visit(command, visit);
+        if let Some(rights) = self.fresh_cached(session) {
+            return rights.check_touched(command, touched);
         }
-        let catalog = self.read();
-        let Some((_, compiled, _)) =
-            catalog.kept_compiled(session.user(), &self.default_compiled, self.hot.id)
-        else {
-            return KeyRules::none().check_visit(command, visit);
-        };
-        compiled.check_keys_visit(command, visit)
+        self.read()
+            .rights(session.user(), self)
+            .ok_or_else(|| gone(session))?
+            .check_touched(command, touched)
     }
 }

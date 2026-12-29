@@ -3,7 +3,9 @@
 //! replicates it and snapshots hold it; storing one puts it in the
 //! node-wide view connections read, on a leader and on followers alike.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use wf_application::authorization::{Rule, User, Users};
 use wf_application::commands::flow::Term;
@@ -13,6 +15,12 @@ use wf_application::commands::queue::{Partition, ServiceError};
 use super::super::command::Logged;
 use super::ShardState;
 
+mod logins;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use logins::{LoginChange, Revoked};
+
 /// A change to the users.
 pub(crate) enum UserChange {
     /// `ACL SETUSER`: a user's rules, their passwords already hashes.
@@ -21,6 +29,35 @@ pub(crate) enum UserChange {
     Delete(Vec<u8>),
     /// `ACL LOAD`: every user, from the users' file.
     Load(Vec<(Vec<u8>, User)>),
+    /// A temporary login (ADR-062) that user `caller` issues, renews or
+    /// revokes at `now_ms`.
+    Login {
+        caller: Vec<u8>,
+        change: Box<LoginChange>,
+        now_ms: u64,
+    },
+    /// Removes temporary logins that ended a while before `now_ms`.
+    Sweep { now_ms: u64 },
+}
+
+/// Now, to tell a login that ended from one that was revoked: only the view
+/// asks, never a decision.
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The user a stored form names. One this release cannot read is left out,
+/// so it cannot sign in; `default` is off then, since it is open to all
+/// where it is not there.
+fn read(name: &[u8], value: &[u8]) -> Option<User> {
+    match User::decode(value) {
+        Ok(user) => Some(user),
+        Err(_) => (name == b"default").then(User::new),
+    }
 }
 
 /// A decided change's reply and what it logs.
@@ -33,10 +70,7 @@ impl ShardState {
             self.governance
                 .iter()
                 .filter(|((kind, _), _)| *kind == Kind::User)
-                .filter_map(|((_, name), value)| {
-                    let user = User::decode(value).ok()?;
-                    Some((name.clone(), user))
-                }),
+                .filter_map(|((_, name), value)| Some((name.clone(), read(name, value)?))),
         );
         self.users = Some(users);
     }
@@ -44,7 +78,8 @@ impl ShardState {
     /// Puts a stored or removed user in the view, if this shard keeps one.
     pub(super) fn show_user(&self, name: &[u8], value: Option<&[u8]>) {
         if let Some(users) = &self.users {
-            users.put(name, value.and_then(|value| User::decode(value).ok()));
+            let user = value.and_then(|value| read(name, value));
+            users.put_at(name, user, wall_ms);
         }
     }
 
@@ -54,6 +89,12 @@ impl ShardState {
             UserChange::Set(name, rules) => self.set_user(&name, &rules),
             UserChange::Delete(name) => self.delete_user(&name),
             UserChange::Load(users) => self.load_users(users),
+            UserChange::Login {
+                caller,
+                change,
+                now_ms,
+            } => self.change_login(&caller, *change, now_ms),
+            UserChange::Sweep { now_ms } => self.sweep_logins(now_ms),
         }
     }
 
@@ -75,12 +116,17 @@ impl ShardState {
             .get(&(Kind::User, name.to_vec()))
             .map(|value| User::decode(value));
         let mut user = match stored {
+            Some(Ok(user)) if user.issuer().is_some() => {
+                let refusal = "ERR a temporary login is not changed: renew or revoke it, or \
+                               issue another";
+                return (Err(ServiceError::rejected(refusal.to_owned())), None);
+            }
             Some(Ok(user)) => user,
             Some(Err(error)) => return (Err(ServiceError::rejected(error)), None),
             None if name == b"default" => User::default_user(),
             None => User::new(),
         };
-        if let Err(error) = user.apply(rules) {
+        if let Err(error) = user.apply(rules).and_then(|()| user.check_name(name)) {
             return (Err(ServiceError::rejected(error)), None);
         }
         let logged = self.store_user(name, Some(user.encode()));
@@ -95,20 +141,32 @@ impl ShardState {
         if !self.governance.contains_key(&(Kind::User, name.to_vec())) {
             return (Ok(Term::int(0)), None);
         }
-        let logged = self.store_user(name, None);
-        (Ok(Term::int(1)), Some(logged))
+        let mut logged = self.remove_logins_of(name);
+        logged.push(self.store_user(name, None));
+        (Ok(Term::int(1)), Some(Logged::Group(logged)))
     }
 
     /// `ACL LOAD`: the users become `users` (a file's, `default` among
-    /// them), logged as one change, so a load is all or nothing.
+    /// them), logged as one change, so a load is all or nothing. The
+    /// temporary logins of those who stay do too (ADR-062).
     fn load_users(&mut self, users: Vec<(Vec<u8>, User)>) -> Decided {
+        let kept = |name: &[u8]| users.iter().any(|(kept, _)| kept == name);
+        let logins: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self
+            .users
+            .iter()
+            .flat_map(|view| view.issued(None))
+            .map(|(name, login)| (name, login.issuer().map(<[u8]>::to_vec)))
+            .collect();
         let gone: Vec<Vec<u8>> = self
             .governance
             .keys()
-            .filter(|(kind, name)| {
-                *kind == Kind::User && !users.iter().any(|(kept, _)| kept == name)
+            .filter(|(kind, _)| *kind == Kind::User)
+            .map(|(_, name)| name)
+            .filter(|name| match logins.get(*name) {
+                Some(issuer) => !issuer.as_deref().is_some_and(kept),
+                None => !kept(name),
             })
-            .map(|(_, name)| name.clone())
+            .cloned()
             .collect();
         let mut logged: Vec<Logged> = gone
             .iter()

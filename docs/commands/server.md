@@ -55,6 +55,10 @@ ACL SETUSER <name> <rule> [<rule> ...]
 ACL GETUSER <name>
 ACL DELUSER <name> [<name> ...]
 ACL LIST | USERS | WHOAMI | CAT | SAVE | LOAD
+ACL ISSUE TTL <seconds> [NAME <label>] [TYPE <type> ...] <rule> [<rule> ...]
+ACL RENEW <username> TTL <seconds>
+ACL REVOKE <username> [<username> ...] | ALL [BY <issuer>]
+ACL ISSUED [ALL | BY <issuer>]
 ```
 
 | Command | What it does |
@@ -67,6 +71,7 @@ ACL LIST | USERS | WHOAMI | CAT | SAVE | LOAD
 | `ACL WHOAMI` | Your name. |
 | `ACL CAT` | The categories that rules can name. |
 | `ACL SAVE`, `ACL LOAD` | Writes the users to `acl.conf` in the data directory; puts back what is in that file. Users are kept without this. It is for copying them. |
+| `ACL ISSUE`, `RENEW`, `REVOKE`, `ISSUED` | Makes, extends, ends and lists [temporary logins](#temporary-logins). |
 
 | Rule | What it does |
 |---|---|
@@ -74,10 +79,12 @@ ACL LIST | USERS | WHOAMI | CAT | SAVE | LOAD
 | `>password`, `nopass`, `resetpass` | Sets the password; lets any do; takes it away. |
 | `+FLOW.GET`, `-FLOW.GET` | Allows or denies one command. |
 | `+@flow`, `-@flow` | Allows or denies a category. `+@all` is everything. |
+| `+@worker` | Allows what the workers of the SDKs send: claim or push, complete, fail, retry, release, extend, transition, continue, effects, values and children, and what a connection needs. Not creating Flows: add `+FLOW.CREATE`. |
+| `+ACL\|ISSUE`, `-ACL\|ISSUE` | May issue [temporary logins](#temporary-logins), or not. Who may run `ACL SETUSER` may, unless you take it away. |
 | `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none). `~*` is all. |
 | `%R~tenant-a*`, `%W~tenant-a*` | May only read, or only write, those. |
 | `resetkeys` | Takes the partitions away. |
-| `expireat:<seconds>`, `persist` | The user stops working at that time, in seconds since 1970; or never does. |
+| `expireat:<ms>`, `persist` | The user stops working at that time, in milliseconds since 1970, and its connections are closed; or never does. |
 | `reset` | Back to a new user. |
 
 A worker that may only do its work, for one tenant:
@@ -98,6 +105,67 @@ A worker that may only do its work, for one tenant:
 
 Over HTTP, sign in with `curl -u mailer:a-long-secret`. On the native port, put
 the user in the client's URL: `ferric://mailer:a-long-secret@host:6388`.
+
+### Temporary logins
+
+A login for a worker that ends by itself. Whatever starts your workers, an
+autoscaler for one, asks for a login for each and hands it over; no worker holds a
+password that lasts.
+
+First a user that may issue them. It needs no right over users, only what its
+workers do and `+ACL|ISSUE`:
+
+```fs
+> ["ACL", "SETUSER", "scaler", "on", ">a-long-secret", "~acme:*", "+@worker", "+ACL|ISSUE"]
+"OK"
+```
+
+Then, signed in as `scaler` (here as `default`), a login for an hour:
+
+```fs
+> ["ACL", "ISSUE", "TTL", 3600, "NAME", "mailer", "TYPE", "email", "~acme:*", "+@worker"]
+{"username": "mailer.Zk3vQ9dT1xYbN7sLw0Ra", "password": "q8Xw3mYv7RkZs1TfLd0GhJp5NcBa2EuVtI9oKx4MyWr",
+ "expires_at_ms": 1798653600000}
+```
+
+The worker signs in with these as any user does:
+`ferric://mailer.Zk3v...:q8Xw...@host:6388`. The password is not told again.
+
+```fs
+> ["ACL", "RENEW", "mailer.Zk3vQ9dT1xYbN7sLw0Ra", "TTL", 3600]
+{"username": "mailer.Zk3vQ9dT1xYbN7sLw0Ra", "expires_at_ms": 1798655400000}
+> ["ACL", "ISSUED"]
+[{"username": "mailer.Zk3vQ9dT1xYbN7sLw0Ra", "issuer": "default", "expires_at_ms": 1798655400000,
+  "rules": "type email ~acme:* +@worker"}]
+> ["ACL", "REVOKE", "mailer.Zk3vQ9dT1xYbN7sLw0Ra"]
+1
+> ["ACL", "DELUSER", "scaler"]
+1
+```
+
+- **It never has more rights than who issued it.** Each command and each key pattern
+  must be one the issuer has, or it is refused with `NOPERM`. The issuer's rights are
+  asked again at every command, so what is taken from the issuer is gone from its
+  logins too. A login makes no users and no other logins.
+- **It ends at `expires_at_ms`,** no later than its issuer does. Its connections are
+  closed then, and a claim that waits gets nothing more. What the worker still held
+  goes to another once the lease ends. An hour later or a week, up to 7 days:
+  `ACL RENEW` from the issuer, before the end, and the connections stay open.
+- **It ends early** when it is revoked, or when its issuer is turned off or deleted.
+  A new password for the issuer does not end its logins: after a leak, send
+  `ACL REVOKE ALL` too.
+- `TYPE` keeps it to Flows of these types: it claims and creates only them, and does
+  to any other Flow only what a lease allows. Reads such as `FLOW.GET` and
+  `FLOW.QUERY`, which name no type, are refused. **It keeps an honest worker to its
+  work, it does not keep tenants apart**: lease tokens can be guessed. Give each
+  tenant partitions of its own and a key pattern for them.
+- With a key pattern such as `~acme:*`, a worker claims with `PARTITION` or
+  `PARTITIONS`: a claim over all partitions needs `~*`.
+- `ACL RENEW` and `ACL REVOKE` of another user's logins take the right to run
+  `ACL SETUSER` and `ACL DELUSER`; to list them, `ACL LIST`.
+- A user has 10,000 logins at most at a time, and there are 20,000 at most in all.
+- In a group, issue them once every member runs a release that has them. Until then
+  they do not work on the older members.
 
 ## CLUSTER.ROLE
 

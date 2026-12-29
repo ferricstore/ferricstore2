@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::attempts::Limiter;
+use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
-    self, AccessService, Credential, KeyRules, KeyVisit, Refusal, Rule, Session, User, Users,
-    parse_rule,
+    self, AccessService, Credential, Refusal, Rule, Session, User, Users, parse_rule, secret,
 };
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{Reply, ServiceError};
@@ -21,6 +21,10 @@ use crate::supervision::shard::state::UserChange;
 
 use super::QueueNode;
 use super::router::Router;
+
+mod issue;
+
+pub(super) use issue::sweep;
 
 /// Shard 0, which keeps the users.
 const OWNER: usize = 0;
@@ -128,23 +132,14 @@ impl AccessService for QueueNode {
         self.router.as_ref()?.access.users.get(name)
     }
 
-    fn key_rules(&self, session: &Session) -> KeyRules {
-        self.router.as_ref().map_or(KeyRules::All, |router| {
-            router.access.users.key_rules(session)
-        })
-    }
-
-    fn check_keys_visit(
+    fn check_touched(
         &self,
         session: &Session,
         command: &str,
-        visit: KeyVisit<'_>,
+        touched: &dyn Touched,
     ) -> Result<(), Refusal> {
         self.router.as_ref().map_or(Ok(()), |router| {
-            router
-                .access
-                .users
-                .check_keys_visit(session, command, visit)
+            router.access.users.check_touched(session, command, touched)
         })
     }
 
@@ -158,6 +153,11 @@ impl AccessService for QueueNode {
             Credential::Refused => (STAND_IN.to_owned(), None, false),
             Credential::Open(session) => (STAND_IN.to_owned(), Some(session), true),
             Credential::Hash(hash, session) => (hash, Some(session), false),
+            // A random secret needs no slow hash (ADR-062), so a worker's
+            // sign-in waits for no password thread.
+            Credential::Digest(kept, session) => {
+                return reply(Ok(secret::matches(&kept, &password).then_some(session)));
+            }
         };
         // A check outlasts a client that hangs up, so only so many wait.
         let Some(room) = router.access.pool.room(password.len()) else {
@@ -221,6 +221,10 @@ fn run(router: &Arc<Router>, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Ter
                 .map(|name| Term::text(name))
                 .collect(),
         ))),
+        ("ISSUE", words) => issue::issue(router, caller, words, reply),
+        ("RENEW", words) => issue::renew(router, caller, words, reply),
+        ("REVOKE", words) => issue::revoke(router, caller, words, reply),
+        ("ISSUED", words) => issue::list(router, caller, words, reply),
         ("SAVE", []) => save(router, reply),
         ("LOAD", []) => load(router, reply),
         (
