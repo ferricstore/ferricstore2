@@ -118,3 +118,27 @@ fn a_login_reads_the_values_of_the_flows_it_may_work_on() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_login_stores_named_values_of_the_flows_it_may_work_on() -> TestResult {
+    let (node, login) = scene("issued-named-values")?;
+    let put = |owner: &str, partition: &str| {
+        let payload = json!({
+            "owner_flow_id": owner, "name": "ticket", "value": "seven",
+            "partition_key": partition,
+        });
+        typed("FLOW.VALUE.PUT", 0x020B, &payload)
+    };
+    let own = [put("mail-1", "acme:1")];
+    let answers = all(&node, &login, &own)?;
+    let stored = answers.first().ok_or("no answer")?;
+    assert_eq!(stored["value"]["version"], json!(1), "{stored}");
+
+    let others = [put("pay-1", "acme:1"), put("theirs", "other:1")];
+    for (command, answer) in others.iter().zip(all(&node, &login, &others)?) {
+        check_refused(command, &answer)?;
+    }
+    let pay = node.admin(&["FLOW.GET", "pay-1", "PARTITION", "acme:1"])?;
+    assert_eq!(pay["version"], json!(1), "{pay}");
+    Ok(())
+}

@@ -34,6 +34,8 @@ pub struct ValuePut {
     pub shared_ref: Option<Vec<u8>>,
     /// The `owner_flow_id` a shared put was given, echoed in its reply.
     pub shared_owner: Option<Vec<u8>>,
+    /// Whose Flows the caller may write, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 /// A value read.
@@ -211,6 +213,7 @@ pub fn parse_put(args: &Term) -> Result<ValuePut, FlowError> {
         ttl_ms,
         shared_ref: None,
         shared_owner,
+        reader: None,
     })
 }
 

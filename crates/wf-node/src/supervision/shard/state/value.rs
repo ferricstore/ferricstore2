@@ -124,7 +124,9 @@ impl ShardState {
         partition: Partition,
     ) -> Executed {
         let result = match &put.named {
-            Some((owner, name)) => self.named_put(wall, put, (owner, name), partition),
+            Some((owner, name)) => self
+                .check_flow_type(put.reader.as_ref(), owner, &partition)
+                .and_then(|()| self.named_put(wall, put, (owner, name), partition)),
             None => Ok(self.shared_put(wall, put, &partition)),
         };
         match result {

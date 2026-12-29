@@ -104,6 +104,7 @@ mod suite {
                     ttl_ms: None,
                     shared_ref: None,
                     shared_owner: None,
+                    reader: None,
                 };
                 source.value_put(2, &put, partition.clone()).0?;
             }

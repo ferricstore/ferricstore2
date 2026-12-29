@@ -114,5 +114,6 @@ pub(in super::super) fn fast_value_put(body: &[u8], client_clock: bool) -> Optio
         ttl_ms: fields.ttl_ms,
         shared_ref: None,
         shared_owner,
+        reader: None,
     })))
 }

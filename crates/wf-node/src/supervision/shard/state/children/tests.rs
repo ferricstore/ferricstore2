@@ -264,6 +264,7 @@ fn incremental_non_resolving_fanin_and_value_put_preserve_indexes_and_replay() -
         named: Some((b"parent".to_vec(), b"doc".to_vec())),
         shared_ref: None,
         shared_owner: None,
+        reader: None,
         partition_key: Some(b"p1".to_vec()),
         value: val.to_vec(),
         override_value: over,

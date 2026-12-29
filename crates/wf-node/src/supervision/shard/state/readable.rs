@@ -1,6 +1,6 @@
-//! What a limited caller may read (ADR-062): the shard knows the partition a
+//! What a limited caller may touch (ADR-062): the shard knows the partition a
 //! value's reference tells the hash of, and the type of a Flow, and asks the
-//! caller's rights about them before it reads.
+//! caller's rights about them before it runs the command.
 
 use wf_application::authorization::Reader;
 use wf_application::commands::flow::value;
@@ -21,9 +21,9 @@ impl ShardState {
         self.names.name(type_id).map(AsRef::as_ref)
     }
 
-    /// Refuses `FLOW.GET` of a Flow whose type the caller may not read. Its
-    /// key was checked when the command arrived.
-    pub(crate) fn check_flow_read(
+    /// Refuses `FLOW.GET` of a Flow, or a named value for one, whose type is
+    /// not the caller's. Its key was checked when the command arrived.
+    pub(crate) fn check_flow_type(
         &self,
         reader: Option<&Reader>,
         id: &[u8],
@@ -65,6 +65,6 @@ impl ShardState {
         let (Some(partition), Some(owner)) = (partition, owner) else {
             return Ok(());
         };
-        self.check_flow_read(Some(reader), owner, &partition)
+        self.check_flow_type(Some(reader), owner, &partition)
     }
 }

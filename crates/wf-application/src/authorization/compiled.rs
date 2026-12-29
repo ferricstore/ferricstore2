@@ -274,7 +274,7 @@ impl CompiledUser {
             return Ok(());
         }
         touched.acts(&mut |acts| match acts {
-            Acts::UnderLease | Acts::AsRead => Ok(()),
+            Acts::UnderLease | Acts::AtShard => Ok(()),
             Acts::OnType(flow_type) if types.iter().any(|own| own == flow_type) => Ok(()),
             Acts::OnType(flow_type) => Err(Refusal::NoPerm(format!(
                 "NOPERM this login may not use Flows of type '{}'",

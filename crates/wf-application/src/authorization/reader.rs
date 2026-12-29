@@ -1,6 +1,6 @@
-//! What a caller may read where only the shard knows what is read
+//! What a caller may touch where only the shard knows what is touched
 //! (ADR-062): a value's reference tells a hash of its partition, and
-//! `FLOW.GET` does not tell the Flow's type. A caller limited to some keys or
+//! `FLOW.GET` and a named `FLOW.VALUE.PUT` do not tell the Flow's type. A caller limited to some keys or
 //! types sends its rights along, and the shard asks them.
 
 use std::sync::Arc;
@@ -33,7 +33,7 @@ impl PartialEq for Reader {
 impl Eq for Reader {}
 
 fn refused(what: &str) -> ServiceError {
-    ServiceError::NoPerm(format!("NOPERM this user may not read {what}"))
+    ServiceError::NoPerm(format!("NOPERM this user may not {what}"))
 }
 
 impl Reader {
@@ -56,7 +56,7 @@ impl Reader {
             .all(|rules| rules.check("FLOW.VALUE.MGET", &[key]).is_ok())
     }
 
-    /// Whether it may read Flows of `flow_type`.
+    /// Whether it may act on Flows of `flow_type`.
     ///
     /// # Errors
     /// `NOPERM` for a type that is not one of the login's.
@@ -66,7 +66,7 @@ impl Reader {
             return Ok(());
         }
         let shown = String::from_utf8_lossy(flow_type);
-        Err(refused(&format!("Flows of type '{shown}'")))
+        Err(refused(&format!("act on Flows of type '{shown}'")))
     }
 
     /// Whether it may read a value kept in `partition`, `None` when the
@@ -89,15 +89,16 @@ impl Reader {
         if key.is_some_and(|key| self.reads(key)) {
             return Ok(());
         }
-        Err(refused("what one of the references names"))
+        Err(refused("read what one of the references names"))
     }
 
-    /// Gives `command` the rights of its caller, when it is a read that the
+    /// Gives `command` the rights of its caller, when it is one that the
     /// shard checks.
     pub fn carry(command: &mut FlowCommand, reader: impl FnOnce() -> Option<Self>) {
         match command {
             FlowCommand::Get(get) => get.reader = reader(),
             FlowCommand::ValueMget(read) => read.reader = reader(),
+            FlowCommand::ValuePut(put) if put.named.is_some() => put.reader = reader(),
             _ => {}
         }
     }

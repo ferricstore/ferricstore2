@@ -226,7 +226,7 @@ fn handle_extended(
             done,
         } => {
             let result = state
-                .check_flow_read(reader.as_ref(), &id, &partition)
+                .check_flow_type(reader.as_ref(), &id, &partition)
                 .and_then(|()| state.get_flow_encoded(now, &id, &include, &partition));
             Finish::EncodedGet(done, result)
         }
