@@ -3,7 +3,8 @@
 Status: accepted (2026-12-18). Solo decision on the user's request ("lets
 do the http and console"); no independent review is claimed. It replaces
 the HTTP design proposed on 9 Oct 2026 (`docs/transports/http.md`), which
-predates the node's shape (ADR-011) and was never built.
+predates the node's shape (ADR-011) and was never built. Amended by
+[ADR-062](062-temporary-logins.md) (30 Dec 2026): a claim stops waiting when its user ends.
 
 Built in four steps, all landed: the shared command runner and the
 opcode table (no change in behaviour), the listener, the console's pages,

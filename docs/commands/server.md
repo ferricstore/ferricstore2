@@ -154,8 +154,8 @@ The worker signs in with these as any user does:
 - **It ends early** when it is revoked, or when its issuer is turned off or deleted.
   A new password for the issuer does not end its logins: after a leak, send
   `ACL REVOKE ALL` too.
-- `TYPE` keeps it to Flows of these types: it claims, creates and reads only them, and
-  does to any other Flow only what a lease allows. Commands that name no type, such as
+- `TYPE` keeps it to Flows of these types: it claims, creates and reads only them, puts
+  named values on no others, and does to any other Flow only what a lease allows. Commands that name no type, such as
   `FLOW.QUERY` and `FLOW.SIGNAL`, are refused. Name the types of the children that a
   worker starts too. **It keeps an honest worker to its
   work, it does not keep tenants apart**: lease tokens can be guessed. Give each

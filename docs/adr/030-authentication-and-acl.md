@@ -1,7 +1,9 @@
 # ADR-030: Authentication and ACL users
 
 Status: accepted (2026-12-04). Solo decision on the user's request ("i
-want tls and auth"); no independent review is claimed.
+want tls and auth"); no independent review is claimed. Amended by
+[ADR-062](062-temporary-logins.md) (30 Dec 2026): logins that a user without `ACL SETUSER`
+issues, `FLOW.VALUE.MGET` for users of some keys, and values attached by reference.
 
 ## Context
 
@@ -85,9 +87,10 @@ passwords are already hashes. Hashes use Elixir's format
      target's partition or id;
    - `*` for a get or history without a partition, a claim naming none, a
      query not pinned to one, and commands over every partition (lists,
-     the overview, retention cleanup, `FLOW.VALUE.MGET`,
-     `FLOW.QUERY.INDEXES`, schedule and approval commands by id). Only a
-     pattern taking `*` covers it.
+     the overview, retention cleanup, `FLOW.QUERY.INDEXES`, schedule and
+     approval commands by id). Only a pattern taking `*` covers it;
+   - a value read by its reference, the partition it is in, which the shard
+     knows (ADR-062); one attached to a Flow, the Flow's own partition.
 
    A command reading its keys needs a pattern granting reads, one writing
    them a pattern granting writes, as Elixir's `KeyDiscovery` lists the

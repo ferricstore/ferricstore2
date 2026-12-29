@@ -1,6 +1,7 @@
 # ADR-037: Credit-based push delivery for Flow workers
 
-Status: accepted (2026-12-10). Solo decision.
+Status: accepted (2026-12-10). Solo decision. Amended by
+[ADR-062](062-temporary-logins.md) (30 Dec 2026): a subscription ends when its user does.
 
 ## Context
 

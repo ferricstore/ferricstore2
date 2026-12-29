@@ -43,12 +43,14 @@ Measured on v0.2.16:
    ACL ISSUED [ALL | BY autoscaler]      -> a list of {username, issuer, expires_at_ms, rules}
    ```
 
-   - `TTL` is in seconds, from 1 to 604,800 (7 days). `NAME` is a label of `A-Z a-z 0-9 . _ -`,
-     64 at most; the name is the label, a dot and 120 random bits. The password is 256 random
-     bits. Both fit in a URL as they are. The password is told once and kept as a digest.
+   - `TTL` is in seconds, from 1 to 604,800 (7 days), and may be sent as a number, as SDKs do.
+     `NAME` is a label of `A-Z a-z 0-9 . _ -`, 64 at most; the name is the label, a dot and 120
+     random bits. The password is 256 random bits. Both fit in a URL as they are. The password is
+     told once and kept as a digest.
    - The rules are key patterns and commands, as in `ACL SETUSER`. There must be one of each.
 3. **`+@worker`** names the commands a worker of the SDKs sends: claim, push, complete, fail,
-   retry, release, extend, transition, continue, effects, and what a connection needs.
+   retry, release, extend, transition, continue, effects, children, the `FLOW.GET` of a push
+   worker, the values of a step, and what a connection needs.
 4. **One permission, `+acl|issue`**, for the four commands. Who may run `ACL SETUSER` has it, and
    `-acl|issue` takes it away. An autoscaler is
    `ACL SETUSER autoscaler on >secret ~acme:* +@worker +acl|issue`, and needs no other right.
@@ -72,12 +74,14 @@ Measured on v0.2.16:
 ### `TYPE`
 
 8. With `TYPE` a login names only these types: in a claim, a push subscription, a create and
-   `START_AND_CLAIM`. Beyond that it does only what a lease allows: complete, fail, retry,
+   `START_AND_CLAIM`. It reads only their Flows and values, and puts named values on no others
+   (decision 14). Beyond that it does only what a lease allows: complete, fail, retry,
    release, extend, transition, continue and effects, each with the lease of the Flow. Any other
    Flow command is refused.
    - **It is a limit, not a wall.** A lease token is made of the worker's name, the time and a
      counter: who knows them can finish a Flow of another type in the same partition. The
      partitions are the wall; give each tenant its own.
+   - A shared value has no type and is not checked for one.
 
 ### How it is kept
 
@@ -97,9 +101,27 @@ Measured on v0.2.16:
 13. At most 10,000 logins of one issuer and 20,000 in all. A node with hardly any memory or disk
     left refuses an issue as it does what only adds (ADR-056), never a renewal or a revocation.
 
+### What only the shard knows
+
+14. **The shard checks what a command does not tell.** `FLOW.GET` and a named `FLOW.VALUE.PUT`
+    do not say the Flow's type, and a value's reference holds only a hash of its partition. The
+    command of a caller limited to some keys or types carries that caller's rights (`Reader`),
+    and the shard asks them where it has the Flow at hand. So `FLOW.VALUE.MGET`, which took a
+    user of every key before, is now for everyone who may read each value it names.
+    - A value of a Flow is under that Flow's partition, or its id when it has none; a shared
+      value under its partition, or `*` when it was put without one.
+    - One reference that is not the caller's refuses the read. A partition that is not there is
+      refused in the same words as another's, so nobody finds out which there are.
+    - A transport that forgets to send the rights along is refused, not let through.
+15. **A value attached by its reference must be of the Flow's own partition**, unless the caller
+    has every key. Until now a user of `~acme:*` could create a Flow with another tenant's
+    reference as its payload and read it there. A reference is no secret: it is made of the
+    hash, the Flow's id and a version. It needed a partition in the same slot, one in 1,024. This
+    was so since ADR-030.
+
 ### Older releases
 
-14. **No format level.** v0.2.16 cannot read a login's line, nor that of a user with
+16. **No format level.** v0.2.16 cannot read a login's line, nor that of a user with
     `+acl|issue`. It keeps and replicates the record and leaves the user out: it cannot sign in
     there. That is what an older member should do with a right it does not know, so nothing has
     to be raised, and a group may still go back. Issue once every member runs this release: until
@@ -116,6 +138,7 @@ Measured on v0.2.16:
 - A login made on the leader may reach another member some milliseconds later. A worker that signs
   in there at once may be refused, and tries again.
 - Two checks for a login where a user has one: its own rules and its issuer's.
+- A user of some partitions who attached a value from outside them is refused with `NOPERM`.
 - A backup holds the logins of its time. One restored brings back a revoked login that had not
   expired by then.
 
@@ -128,19 +151,31 @@ Measured on v0.2.16:
   that is in use today, and leaves the deleting and the renewing to the client.
 - **Copy the issuer's rights once, at the issue.** Then a right taken from the issuer lives on for
   the login's time.
-- **Check the type at the Flow.** The lease holder's type is known there, so it would be a wall.
-  It takes the types through every write path to the shard, for each command of every user.
+- **Check the type at the Flow for every command.** The lease holder's type is known there, so
+  it would be a wall. It takes the types through every write path to the shard. Decision 14 does
+  it for the three commands that carry neither a type nor a lease.
 - **A format level for the new words.** It would refuse an issue until `FINALIZE`, and end the way
   back to the last release for a login that lives an hour.
 
 ## New files and types
 
-- `wf-application`: `authorization/issued.rs` (`Issue`: a request read and checked),
-  `authorization/issued/logins.rs` (`Logins`: those the view keeps), `authorization/within.rs`
-  (whether a pattern lies in another), `authorization/touched.rs` (`Touched`: what a command
-  touches, its keys and its types).
+- `wf-application`, in `authorization/`: `issued.rs` (`Issue`: a request read and checked),
+  `issued/logins.rs` (`Logins`: those the view keeps), `rights.rs` (`Rights`: a user's own and
+  its issuer's), `secret.rs` (the name and the password), `touched.rs` (`Touched`: what a command
+  touches, its keys and its Flows), `reader.rs` (`Reader`: the rights a command carries to the
+  shard), `keys/attached.rs` (the keys of attached values). Whether a pattern lies in another is
+  in `pattern/glob.rs`. `AccessService::key_rules` is gone: every check goes through `Rights`.
 - `wf-node`: `composition/access/issue.rs` (the four commands), `state/users/logins.rs` (what
-  shard 0 decides).
+  shard 0 decides and sweeps), `state/readable.rs` (what a `Reader` is asked).
+
+## Found on the way
+
+- **A node on its own lost most of its users when it restarted from a snapshot**, in every release
+  up to v0.2.16. The snapshot's users went to the shard their names hash to, not to shard 0. With
+  `default` among them any password signed in as the administrator. A group was never affected.
+  The users go to shard 0 now, and those an affected node still has in its files come back.
+- The attached values of decision 15.
+- `expireat:` was said to be in seconds in the docs; it is in milliseconds.
 
 ## Design review (solo)
 
@@ -156,3 +191,41 @@ Measured on v0.2.16:
   user's.
 - *What does it cost the others?* A session without an expiry takes one branch more where it
   waits. A connection holds eight bytes more. Checked below.
+
+## Checked
+
+On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
+
+**Tests that failed first**, and what they showed:
+
+- a claim that waits, an idle connection and a push subscription past the login's end: a Flow
+  given to an expired user, and connections that stayed;
+- the four commands: `unknown subcommand 'issue'`;
+- `users_survive_a_restart_from_a_snapshot`: 7 of 8 users gone;
+- a `TTL` sent as a number: `ERR ACL arguments must be binaries`;
+- a login's `FLOW.GET` and `FLOW.VALUE.MGET`: `NOPERM` for its own Flows;
+- a foreign value attached: the read answered `their-secret`;
+- a named value on a Flow of its own type: `NOPERM`, found by the Python SDK's `put_value`.
+
+The tests of the model, of shard 0's decisions, of the attached keys and of each transport passing
+the rights along were written with their code, not before it.
+
+**The five SDKs**, from their repositories (Java: the 0.9.0 jar), each with a login of `~acme:* +@worker` and three types, issued
+by a user who may only issue: Python, Go, TypeScript, Java and Elixir each ran a queue worker with
+a retry, a push subscription, a workflow with children and their results, what is refused, a
+renewal and a revocation. They send the commands through the call each has for any command, so
+none needs a release for it. After a revocation four of them say `WRONGPASS`, Java that the
+connection is closed.
+
+**A group of three**, from v0.2.16 to this version one by one: the login works on the new members
+and is refused on the old one, whose administrator keeps the password; then on all. With its
+leader killed, an open connection claims on at the next leader within 3 s. Renewed, revoked and
+ended there, every member closes its connections; the sweep removes it 64 to 66 s after a login of
+2 s was made. A follower answers `ACL ISSUE` with `REROUTE`, as it does `ACL SETUSER`.
+
+**A node of v0.2.16 that lost its users**: 5 of 6 gone and any password let in as the
+administrator; this version on the same data has all of them and refuses a wrong password.
+
+**Cost**, in the node's CPU time for each `FLOW.GET`, against v0.2.16: 2.25 us for an
+administrator and for a user of some partitions, in both; 2.5 us for a temporary login. An issue
+takes 4.6 ms, a write synced to disk. 64 logins sign in at once in 6 ms, where 64 users took 158.

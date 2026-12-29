@@ -7,6 +7,8 @@ Built in steps, each recorded here with its tests before it reaches main.
 Amended by ADR-058 (28 Dec 2026): format level 3 is a history whose lists are there
 once. Amended by [ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026):
 format level 3 is also a logged change that says only what it changed.
+[ADR-062](062-temporary-logins.md) (30 Dec 2026) adds words to a user's rules without a level: an
+older member keeps such a user and does not let it in.
 
 ## Context
 
