@@ -4,8 +4,8 @@
 //!
 //! A command that would start after the request's time answers
 //! `deadline_exceeded` in its place; one that started is waited for. A
-//! waiting claim ends, and answers what it has, at the request's time,
-//! when the listener stops, and once its client is gone: hyper drops a
+//! waiting claim ends, and answers what it has, at the request's time, at
+//! the end of its login (ADR-062), when the listener stops, and once its client is gone: hyper drops a
 //! request whose connection closed, and the drop cancels the claim.
 
 use std::future::Future;
@@ -82,6 +82,12 @@ fn start(shared: &Shared, session: &Session, closed: &Cancellation, command: Com
     }
 }
 
+/// When the session's login ends (ADR-062): a claim waits no longer.
+fn session_ends(session: &Session) -> Option<Instant> {
+    let left = session.left(|| u64::try_from(now_ms()).unwrap_or(0))?;
+    Instant::now().checked_add(left)
+}
+
 /// Resolves at `deadline`, or once the listener stops.
 async fn ending(deadline: Instant, mut stopping: watch::Receiver<bool>) {
     let stopped = async move {
@@ -121,7 +127,8 @@ pub(super) async fn run(
     };
     let limit = shared.settings.max_response_bytes;
     let mut results = Results::new(wire, batch.encoding, batch.commands.len(), limit);
-    let mut ending = Box::pin(ending(deadline, shared.stopping.clone()));
+    let until = session_ends(session).map_or(deadline, |ends| ends.min(deadline));
+    let mut ending = Box::pin(ending(until, shared.stopping.clone()));
     let mut ended = false;
     for command in batch.commands {
         if Instant::now() >= deadline {

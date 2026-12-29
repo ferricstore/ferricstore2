@@ -22,14 +22,15 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 use super::super::super::budget::ConnBudget;
 use super::super::SESSION_CHECK;
 use super::IDLE_READ_BUF_BYTES;
+use super::waits::{Spare, Waits};
 
 /// Requests no further apart than this are close together: what makes a
 /// connection busy ([`BUSY_AFTER`]) and how long a busy one's timer waits
 /// ([`BUSY_TIMER_DELAYS`]) are both counted in it.
 #[cfg(not(test))]
-const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(15);
+pub(super) const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(15);
 #[cfg(test)]
-const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(5);
+pub(super) const IDLE_SHRINK_DELAY: Duration = Duration::from_millis(5);
 
 /// A connection is busy once this many requests in a row each came within
 /// the shrink delay of the one before; a new connection's first counts from
@@ -72,18 +73,6 @@ enum Timer {
     Pending,
     /// Fired since the last look.
     Fired,
-}
-
-/// What a connection holds beside its reader's buffers that it gives back
-/// while it waits for a request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in super::super) enum Spare {
-    /// Nothing.
-    None,
-    /// What a reply or two left behind.
-    Small,
-    /// What a burst grew.
-    Grown,
 }
 
 /// Persistent per-connection idle timer and what the connection last saw of
@@ -241,16 +230,18 @@ fn session_ended(state: &mut IdleState, holds: &mut impl FnMut() -> bool) -> boo
 fn next_deadline(
     state: &IdleState,
     now: TokioInstant,
-    (idle_wait, shrink_wait, last_session_check): (Duration, Duration, TokioInstant),
+    (waits, last_session_check): (&Waits<'_>, TokioInstant),
     timed: bool,
 ) -> TokioInstant {
     // A busy connection's timer is slow, and never past the idle timeout.
+    let slow = waits.shrink.saturating_mul(BUSY_TIMER_DELAYS);
     let wait = if timed {
-        shrink_wait.saturating_mul(BUSY_TIMER_DELAYS).min(idle_wait)
+        slow.min(waits.idle)
     } else {
-        idle_wait
+        waits.idle
     };
     let at = state.last_activity.checked_add(wait).unwrap_or(now);
+    let at = waits.ends.map_or(at, |ends| ends.min(at));
     if state.uses_polling() {
         let check_at = last_session_check.checked_add(SESSION_CHECK).unwrap_or(now);
         check_at.min(at)
@@ -274,7 +265,7 @@ fn check_polling_session(
 fn poll_timer_step(
     (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
     state: &mut IdleState,
-    (idle_wait, shrink_wait, budget, spare): (Duration, Duration, &ConnBudget, Spare),
+    waits: &Waits<'_>,
     (last_session_check, holds, on_idle): (
         &mut TokioInstant,
         &mut impl FnMut() -> bool,
@@ -282,6 +273,8 @@ fn poll_timer_step(
     ),
     cx: &mut Context<'_>,
 ) -> Option<Poll<Option<usize>>> {
+    let (idle_wait, shrink_wait, budget) = (waits.idle, waits.shrink, waits.budget);
+    let spare = waits.spare;
     state.reopen_answered(budget);
     let held = state.given == Given::Nothing
         && (spare != Spare::None || holds_buffers(buf, scratch) || budget.has_local_reserves());
@@ -293,7 +286,9 @@ fn poll_timer_step(
     if state.arrivals > 0 {
         state.settle_activity(now, shrink, shrink_wait);
     }
-    if state.uses_polling() && !check_polling_session(now, last_session_check, holds) {
+    if waits.over(now)
+        || (state.uses_polling() && !check_polling_session(now, last_session_check, holds))
+    {
         return Some(Poll::Ready(Some(0)));
     }
     let elapsed = now.saturating_duration_since(state.last_activity);
@@ -319,12 +314,7 @@ fn poll_timer_step(
     // for what a burst grew and what was taken from the node's limits.
     let timed = held
         && (spare == Spare::Grown || grew_buffers(buf, scratch) || budget.has_local_reserves());
-    let target = next_deadline(
-        state,
-        now,
-        (idle_wait, shrink_wait, *last_session_check),
-        timed,
-    );
+    let target = next_deadline(state, now, (waits, *last_session_check), timed);
     let (mode, wait) = if timed {
         (Armed::Shrink, shrink_wait)
     } else {
@@ -346,20 +336,14 @@ fn poll_timer_step(
     None
 }
 
-/// Computes `(idle_wait, shrink_wait)` from a connection's idle timeout.
-pub(super) fn idle_waits(idle: Duration) -> (Duration, Duration) {
-    let idle_wait = idle.max(Duration::from_millis(1));
-    let shrink_wait = idle_wait.min(IDLE_SHRINK_DELAY);
-    (idle_wait, shrink_wait)
-}
-
 /// Polls once for the first byte of the next frame, handling `budget.is_closing()`,
-/// a change of the users, deferred idle shrinking, and idle timeout without boxing.
+/// a change of the users, the end of the session's login (ADR-062), deferred
+/// idle shrinking, and idle timeout without boxing.
 pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
     reader: &mut R,
     (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
     state: &mut IdleState,
-    (idle_wait, shrink_wait, budget, spare): (Duration, Duration, &ConnBudget, Spare),
+    waits: &Waits<'_>,
     (last_session_check, holds, on_idle): (
         &mut TokioInstant,
         &mut impl FnMut() -> bool,
@@ -380,7 +364,7 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
             state.arrivals = state.arrivals.saturating_add(u16::from(got > 0));
             return Poll::Ready(Some(got));
         }
-        if budget.is_closing() {
+        if waits.budget.is_closing() {
             return Poll::Ready(None);
         }
         if session_ended(state, holds) {
@@ -389,7 +373,7 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
         if let Some(poll) = poll_timer_step(
             (buf, scratch),
             state,
-            (idle_wait, shrink_wait, budget, spare),
+            waits,
             (last_session_check, holds, on_idle),
             cx,
         ) {

@@ -20,6 +20,8 @@ mod quiet;
 mod timer;
 mod users;
 
+use users::lasting;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn rt(paused: bool) -> TestResult<tokio::runtime::Runtime> {
@@ -88,7 +90,7 @@ impl<R: AsyncRead + Unpin> BufDriver<R> {
                 self.watching.keep(cx.waker());
                 self.state.poll_idle_read(
                     &mut self.reader,
-                    (idle_wait, shrink_wait, budget, Spare::None),
+                    &lasting((idle_wait, shrink_wait), budget, Spare::None),
                     (&mut last, holds, &mut noop),
                     cx,
                 )

@@ -1,6 +1,7 @@
 //! What a connection holds of its user (ADR-030).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::compiled::CompiledUser;
 
@@ -56,6 +57,21 @@ impl Session {
     #[must_use]
     pub fn expires_at_ms(&self) -> Option<u64> {
         self.cached.as_deref().and_then(CompiledUser::expires_at_ms)
+    }
+
+    /// How long until this session's user expires (ADR-062), none once it
+    /// did; `None` for a user who does not. The clock is read only for one
+    /// who does.
+    ///
+    /// ```
+    /// use wf_application::authorization::Session;
+    ///
+    /// // The user a connection starts as has no end.
+    /// assert_eq!(Session::default().left(|| 1_000), None);
+    /// ```
+    pub fn left(&self, now_ms: impl FnOnce() -> u64) -> Option<Duration> {
+        let at = self.expires_at_ms()?;
+        Some(Duration::from_millis(at.saturating_sub(now_ms())))
     }
 }
 

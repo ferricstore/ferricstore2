@@ -43,6 +43,15 @@ mod attempts;
 mod keys;
 mod push;
 
+/// The clock a user's end is on, in milliseconds since the epoch.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// alice's rules: `+@flow -flow.policy.set`, a stand-in hash.
 const ALICE: [&str; 5] = [
     "on",
@@ -117,11 +126,11 @@ impl AccessService for Guarded {
     }
 
     fn current(&self, session: &mut Session) -> bool {
-        self.users.current(session)
+        self.users.current_with_clock(session, wall_ms)
     }
 
     fn check(&self, session: &Session, command: &str) -> Result<(), Refusal> {
-        self.users.check(session, command, 0)
+        self.users.check_with_clock(session, command, wall_ms)
     }
 
     fn user(&self, name: &[u8]) -> Option<User> {
@@ -142,7 +151,7 @@ impl AccessService for Guarded {
         if self.full.load(Ordering::SeqCst) {
             return reply(Err(ServiceError::NoAuth(COME_BACK.to_owned())));
         }
-        reply(Ok(match self.users.credential(name, 0) {
+        reply(Ok(match self.users.credential(name, wall_ms()) {
             Credential::Refused => None,
             Credential::Open(session) => Some(session),
             Credential::Hash(_, session) => (password == b"secret").then_some(session),

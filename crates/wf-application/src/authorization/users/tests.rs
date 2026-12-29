@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::super::pattern::KeyRules;
 use super::super::rules::parse_rule;
 use super::*;
 

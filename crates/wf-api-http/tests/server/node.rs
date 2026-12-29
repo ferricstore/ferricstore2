@@ -18,6 +18,15 @@ use super::TestResult;
 /// How long the Flow `slow` takes to read.
 pub(crate) const SLOW: Duration = Duration::from_millis(300);
 
+/// The clock a user's end is on, in milliseconds since the epoch.
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// A node that answers by script.
 pub(crate) struct Scripted {
     users: Users,
@@ -211,11 +220,11 @@ impl AccessService for Scripted {
     }
 
     fn current(&self, session: &mut Session) -> bool {
-        self.users.current(session)
+        self.users.current_with_clock(session, wall_ms)
     }
 
     fn check(&self, session: &Session, command: &str) -> Result<(), Refusal> {
-        self.users.check(session, command, 0)
+        self.users.check_with_clock(session, command, wall_ms)
     }
 
     fn user(&self, name: &[u8]) -> Option<User> {
@@ -238,7 +247,7 @@ impl AccessService for Scripted {
             });
             return;
         }
-        reply(Ok(match self.users.credential(name, 0) {
+        reply(Ok(match self.users.credential(name, wall_ms()) {
             Credential::Refused => None,
             Credential::Open(session) => Some(session),
             Credential::Hash(_, session) => (password == b"secret").then_some(session),

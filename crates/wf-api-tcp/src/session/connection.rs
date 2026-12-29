@@ -20,11 +20,14 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant as TokioInstant;
+use wf_application::authorization::Session;
 use wf_application::commands::queue::ServiceError;
 
 use crate::frame::{Header, Opcode};
 
 use super::budget::ConnBudget;
+use super::deadline;
 use super::dispatch::{self, Context, Negotiated, Next};
 
 mod coalesce;
@@ -130,6 +133,13 @@ fn session_allows(context: &mut Context, length: usize) -> bool {
     context.service.current(&mut context.session)
         && !(context.session.auth_pending()
             && length > super::auth::UNAUTHENTICATED_MAX_FRAME_BYTES)
+}
+
+/// When the session's login ends (ADR-062), on the runtime's clock: the
+/// connection is closed then, also while it waits.
+fn session_ends(session: &Session) -> Option<TokioInstant> {
+    let left = session.left(|| u64::try_from(deadline::now_ms()).unwrap_or(0))?;
+    TokioInstant::now().checked_add(left)
 }
 
 enum FrameAction {

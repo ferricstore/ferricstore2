@@ -9,10 +9,28 @@ use std::time::{Duration, Instant};
 
 use tokio::io::duplex;
 use tokio::sync::watch;
+use tokio::time::Instant as TokioInstant;
 
+use super::super::super::super::budget::ConnBudget;
 use super::super::super::super::watchers::Watchers;
 use super::super::idle::IdleState;
+use super::super::{Spare, Waits};
 use super::{BufDriver, TestResult, make_budget, rt};
+
+/// The waits of a connection whose login has no end.
+pub(super) fn lasting(
+    (idle, shrink): (Duration, Duration),
+    budget: &ConnBudget,
+    spare: Spare,
+) -> Waits<'_> {
+    Waits {
+        idle,
+        shrink,
+        budget,
+        spare,
+        ends: None,
+    }
+}
 
 /// What a reader keeps while it waits: a timer, and the users as it last
 /// saw them. It keeps no future of its own to hear of a change.
@@ -164,6 +182,72 @@ fn a_reader_whose_users_are_no_longer_watched_checks_its_session_on_a_timer() ->
             waited >= Duration::from_millis(1_500) && waited < Duration::from_secs(5),
             "the session was found ended after {waited:?}"
         );
+        Ok(())
+    })
+}
+
+/// Reads from `frames`, whose login ends when `ends` says as it is asked,
+/// until the reader gives up; how long that took.
+async fn read_until_over(
+    frames: &mut BufDriver<tokio::io::DuplexStream>,
+    ends: impl Fn() -> Option<TokioInstant>,
+) -> Result<Duration, Box<dyn std::error::Error>> {
+    let budget = make_budget();
+    let idle_wait = Duration::from_secs(60);
+    let began = TokioInstant::now();
+    let mut last = began;
+    let read = std::future::poll_fn(|cx| {
+        let waits = Waits {
+            ends: ends(),
+            ..lasting((idle_wait, Duration::from_millis(5)), &budget, Spare::None)
+        };
+        let ask = (&mut last, &mut || true, &mut || {});
+        frames
+            .state
+            .poll_idle_read(&mut frames.reader, &waits, ask, cx)
+    })
+    .await;
+    if read == Some(0) {
+        Ok(began.elapsed())
+    } else {
+        Err(format!("read {read:?}").into())
+    }
+}
+
+/// ADR-062: the login's end closes a connection that waits, long before its
+/// idle timeout and with nobody waking it.
+#[test]
+fn a_waiting_reader_gives_up_when_its_login_ends() -> TestResult {
+    rt(true)?.block_on(async {
+        for watched in [true, false] {
+            let (_client, server) = duplex(4096);
+            let (_tx, rx) = watch::channel(0_u64);
+            let mut frames = BufDriver::new(server, watched.then_some(rx));
+            let ends = TokioInstant::now().checked_add(Duration::from_secs(7));
+            let took = read_until_over(&mut frames, || ends).await?;
+            let secs = took.as_secs_f64();
+            assert!((7.0..7.01).contains(&secs), "watched {watched}: {took:?}");
+        }
+        Ok(())
+    })
+}
+
+/// A login renewed while its connection waits: the timer set for the old end
+/// fires and finds a new one.
+#[test]
+fn a_waiting_reader_follows_a_renewed_login() -> TestResult {
+    rt(true)?.block_on(async {
+        let (_client, server) = duplex(4096);
+        let (_tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::new(server, Some(rx));
+        let began = TokioInstant::now();
+        let took = read_until_over(&mut frames, || {
+            let renewed = began.elapsed() >= Duration::from_secs(3);
+            began.checked_add(Duration::from_secs(if renewed { 11 } else { 3 }))
+        })
+        .await?;
+        let secs = took.as_secs_f64();
+        assert!((11.0..11.01).contains(&secs), "{took:?}");
         Ok(())
     })
 }

@@ -73,3 +73,21 @@ fn signing_in_again_as_the_same_user_keeps_the_subscriptions() -> TestResult {
     assert_eq!(jobs, 2);
     Ok(())
 }
+
+/// ADR-062: a subscription ends with its login, whose connection is closed.
+#[test]
+fn a_subscription_ends_when_its_login_does() -> TestResult {
+    let guarded = Guarded::new()?;
+    let ends = wall_ms().saturating_add(900);
+    guarded.alice(&[&format!("expireat:{ends}")])?;
+    let (running, _guarded) = serving(guarded)?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(auth(&mut client, "alice", "secret")?, (0, bin("OK")));
+    let body = build_subscribe(SUBSCRIPTION, 0, 2, b"multi", 1)?;
+    let ok = client.call(PUSH_SUBSCRIBE, 1, FLAG_CUSTOM_PAYLOAD, &body)?;
+    assert_eq!(reply(&ok.body)?, (0, bin("OK")));
+    assert!(wall_ms() < ends, "too slow to subscribe in time");
+    assert!(closed(&mut client.stream)?, "still open");
+    assert!(wall_ms() >= ends, "closed before its end");
+    Ok(())
+}

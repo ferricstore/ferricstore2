@@ -12,9 +12,9 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::frame::{HEADER_LEN, Header};
 
-use super::super::super::budget::ConnBudget;
 use super::super::BODY_CHUNK;
 use super::idle;
+use super::waits::{self, Waits};
 
 /// The read buffer a connection gets with the first bytes of a request
 /// (512 B). While it waits for one it holds none (ADR-039).
@@ -119,7 +119,7 @@ impl FrameBuf {
     }
 
     pub(in super::super) fn idle_waits(idle: Duration) -> (Duration, Duration) {
-        idle::idle_waits(idle)
+        waits::idle_waits(idle)
     }
 
     pub(in super::super) fn peek_complete_buffered(&self) -> Option<Result<(Header, usize), ()>> {
@@ -253,7 +253,7 @@ impl FrameBuf {
     pub(in super::super) fn poll_idle_read<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
-        (idle_wait, shrink_wait, budget, spare): (Duration, Duration, &ConnBudget, idle::Spare),
+        waits: &Waits<'_>,
         (last_session_check, holds, on_idle): (
             &mut TokioInstant,
             &mut impl FnMut() -> bool,
@@ -267,7 +267,7 @@ impl FrameBuf {
             reader,
             (&mut self.buf, &mut self.scratch),
             &mut self.idle,
-            (idle_wait, shrink_wait, budget, spare),
+            waits,
             (last_session_check, holds, on_idle),
             cx,
         )

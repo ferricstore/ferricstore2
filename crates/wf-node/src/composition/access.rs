@@ -106,7 +106,7 @@ impl AccessService for QueueNode {
     fn current(&self, session: &mut Session) -> bool {
         self.router
             .as_ref()
-            .is_none_or(|router| router.access.users.current(session))
+            .is_none_or(|router| router.access.users.current_with_clock(session, wall_ms))
     }
 
     fn auth_generation(&self) -> Option<u64> {

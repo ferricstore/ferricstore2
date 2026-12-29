@@ -11,8 +11,8 @@ use wf_application::commands::queue::ServiceError;
 use crate::frame::{HEADER_LEN, Header};
 
 use super::super::super::budget::Permits;
-use super::super::reader::{BodyRef, FillNow, MAX_READ_BUF_BYTES, Spare};
-use super::super::{ReplyTo, session_allows};
+use super::super::reader::{BodyRef, FillNow, MAX_READ_BUF_BYTES, Spare, Waits};
+use super::super::{ReplyTo, session_allows, session_ends};
 use super::{DuplexConn, DuplexStream};
 
 pub(super) type AdmitFut = Pin<Box<dyn Future<Output = Option<Permits>> + Send>>;
@@ -133,13 +133,19 @@ impl<S: DuplexStream> DuplexConn<S> {
         } else {
             self.out.spare()
         };
-        let (idle_wait, shrink_wait) = self.idle_waits;
+        let waits = Waits {
+            idle: self.idle_waits.0,
+            shrink: self.idle_waits.1,
+            budget: &self.budget,
+            spare,
+            ends: session_ends(&self.context.session),
+        };
         let context = &mut self.context;
         let batch_ops = &mut self.batch_ops;
         let out = &mut self.out;
         let polled = self.frames.poll_idle_read(
             &mut self.stream,
-            (idle_wait, shrink_wait, &self.budget, spare),
+            &waits,
             (
                 &mut self.last_session_check,
                 &mut || context.service.current(&mut context.session),
