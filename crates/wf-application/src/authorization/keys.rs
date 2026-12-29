@@ -15,8 +15,10 @@ use crate::commands::queue::{
 };
 use crate::routing::Partition;
 
+mod attached;
 mod visit;
 
+pub use attached::visit_attached;
 pub use visit::{
     visit_claimed, visit_completed, visit_completed_packed, visit_created, visit_created_packed,
     visit_flow, visit_mutated_packed,

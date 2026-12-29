@@ -134,6 +134,12 @@ there, or `{"ref", "value_size", "value_omitted"}` for one that is too large.
 A program that has to read a large value asks once, reads `value_size`, and asks
 again with a `max_bytes` of that size.
 
+A [user limited to some partitions](server.md#acl) reads the values that are in them:
+those of its Flows, and those put with a `PARTITION` of its own. For any other
+reference the whole read is refused with `NOPERM`. It attaches a value with
+`PAYLOAD_REF` or `value_refs` only to a Flow of the value's own partition. A value put
+without a partition takes a user with every key, `~*`.
+
 ## FLOW.SIGNAL
 
 Tells a Flow that something happened outside: the customer paid, a person

@@ -100,7 +100,8 @@ fn under(lease: Option<&[u8]>) -> Acts<'static> {
 
 impl Touched for FlowCommand {
     fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
-        keys::visit_flow(self, emit)
+        keys::visit_flow(self, emit)?;
+        keys::visit_attached(self, emit)
     }
 
     fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
