@@ -1,13 +1,14 @@
 //! Loading a snapshot into fresh shards (ADR-013), item by item (ADR-054): a
 //! record is in its shard before the next is read. What does not depend on
 //! an order across shards goes where it belongs as it comes; the policies,
-//! which index the records there are, and what names stubs wait for the end.
-//! Big values go to disk as they come, while it has room. A finished Flow stays, for the kept
-//! versions that come after it: those of a node are on disk but for the last
-//! round's.
+//! which index the records there are, the users, which are shard 0's, and what
+//! names stubs wait for the end. Big values go to disk as they come, while it
+//! has room. A finished Flow stays, for the kept versions that come after it:
+//! those of a node are on disk but for the last round's.
 
 use std::io::Read;
 
+use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::Partition;
 use wf_storage::snapshot::files::stubs::StubFiles;
 use wf_storage::snapshot::files::{SnapshotError, SnapshotFiles};
@@ -87,6 +88,8 @@ pub(super) fn state_for<'a>(
 #[derive(Default)]
 struct Later {
     policies: Vec<Policy>,
+    /// Each user, and the image that held it.
+    users: Vec<(usize, Vec<u8>, Vec<u8>)>,
     /// The earliest removal each shard had scheduled.
     lows: Vec<u64>,
     gone: Gone,
@@ -168,13 +171,17 @@ fn load_image(
     for _ in 0..items.number()? {
         later.policies.push(items.policy()?);
     }
+    let shard = later.lows.len();
     for _ in 0..items.number()? {
         let (kind, name, value) = items.governed()?;
+        if kind == Kind::User.tag() {
+            later.users.push((shard, name, value));
+            continue;
+        }
         into.of(&Partition::parse(&name))?
             .restore_governance(kind, &name, Some(value))
             .map_err(|_| NodeError::SnapshotImage)?;
     }
-    let shard = later.lows.len();
     later.lows.push(items.number()?);
     for _ in 0..items.number()? {
         let (removal, location) = items.gone()?;
@@ -196,7 +203,17 @@ fn finish(
     mut later: Later,
     stubs: &mut StubFiles,
 ) -> Result<(), NodeError> {
-    // Policies belong to shard 0 whichever image held them.
+    // Policies and users belong to shard 0 whichever image held them.
+    // Releases up to 0.2.16 put a user where its name hashes to, and the next
+    // snapshot found it there; what shard 0 has of a user since is newer.
+    later.users.sort_by_key(|(shard, ..)| *shard == 0);
+    for (_, name, value) in later.users {
+        states
+            .first_mut()
+            .ok_or(NodeError::SnapshotImage)?
+            .restore_governance(Kind::User.tag(), &name, Some(value))
+            .map_err(|_| NodeError::SnapshotImage)?;
+    }
     for (flow_type, generation, policy) in later.policies {
         states
             .first_mut()

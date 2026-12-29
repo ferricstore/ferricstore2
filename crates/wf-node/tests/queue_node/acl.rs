@@ -78,6 +78,35 @@ fn users_survive_a_restart() -> TestResult {
     Ok(())
 }
 
+/// A snapshot holds every shard's governance records together, and the users
+/// are shard 0's whatever their names say. A node that lost them after a
+/// restart was open to all.
+#[test]
+fn users_survive_a_restart_from_a_snapshot() -> TestResult {
+    let path = directory("acl-snapshot")?;
+    let names: Vec<String> = (0..8).map(|at| format!("user{at}")).collect();
+    {
+        let node = open(&path, 4)?;
+        for name in &names {
+            acl(&node, &["SETUSER", name, "on", ">secret", "+@all", "~*"])??;
+        }
+        acl(&node, &["SETUSER", "default", ">secret"])??;
+        node.snapshot()?;
+    }
+    let node = open(&path, 4)?;
+    let lost: Vec<&String> = names
+        .iter()
+        .filter(|name| node.user(name.as_bytes()).is_none())
+        .collect();
+    assert!(lost.is_empty(), "lost {lost:?}");
+    assert!(node.session().auth_pending(), "the node is open to all");
+    assert!(!authenticates(&node, "default", "wrong")?);
+    assert!(authenticates(&node, "default", "secret")?);
+    // They are changed and removed where they are.
+    assert_eq!(acl(&node, &["DELUSER", "user3"])??, Term::int(1));
+    Ok(())
+}
+
 #[test]
 fn users_are_listed_removed_and_named() -> TestResult {
     let node = open(&directory("acl-list")?, 4)?;

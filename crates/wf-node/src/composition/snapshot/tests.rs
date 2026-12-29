@@ -386,4 +386,5 @@ mod suite {
 mod model;
 mod room;
 mod shards;
+mod users;
 mod values;
