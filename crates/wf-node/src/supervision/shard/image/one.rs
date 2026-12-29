@@ -100,9 +100,9 @@ pub(crate) fn decode_one(bytes: &[u8]) -> Option<Restored> {
     decode_one_with(bytes, None)
 }
 
-/// Decodes a logged after-image: a value it names as the Flow's own is
-/// taken from `current` (ADR-029).
-pub(crate) fn decode_one_with(bytes: &[u8], current: Option<Current<'_>>) -> Option<Restored> {
+/// Decodes a logged after-image: what it says of the Flow by naming what the
+/// Flow has is taken from `current` (ADR-029, ADR-059).
+pub(crate) fn decode_one_with(bytes: &[u8], current: Option<&Current<'_>>) -> Option<Restored> {
     let limits = AdmissionLimits::new(MAX_INLINE_BYTES, usize::MAX, 1).ok()?;
     let mut reader = Reader(bytes);
     let restored = decode_record(&mut reader, limits, current).ok()?;

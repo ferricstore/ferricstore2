@@ -16,6 +16,7 @@ use wf_types::version::TimestampMillis;
 
 use super::super::super::command::Logged;
 use super::super::catalog::catalog_insert_in;
+use super::super::changed::Was;
 use super::super::events::History;
 use super::super::fifo;
 use super::super::flow::Executed;
@@ -108,14 +109,14 @@ impl ShardState {
         // A parent that waits for nobody goes on at once, so it is due.
         let due = (spawn.group.resolved.is_some() && !terminal(&parent_state)).then_some(now);
         let group_id = spawn.group_id.clone();
-        self.apply_spawn_parent(
+        let was = self.apply_spawn_parent(
             &key,
             (&parent_state, due),
             (wall, now),
             (spawn.group_id, spawn.group),
         )?;
         let mut group = Vec::with_capacity(children.len().saturating_add(1));
-        group.push(self.after_image(&key)?);
+        group.push(self.after_image(&key, was)?);
         for (child_key, record, priority, meta) in children {
             let direct_child = !terminal(record.state())
                 && !self.policies.contains_key(record.workflow_type())
@@ -128,13 +129,13 @@ impl ShardState {
             if direct_child {
                 self.insert_direct_child(&child_key, record, priority, meta)?;
             } else {
-                self.put(
+                let _new = self.put(
                     child_key.clone(),
                     (record, priority, Some(Box::new(meta))),
                     None,
                 );
             }
-            group.push(self.after_image(&child_key)?);
+            group.push(self.after_image(&child_key, None)?);
         }
         if terminal(&parent_state) {
             // The children this spawn made run on; cancelling them at once
@@ -152,7 +153,7 @@ impl ShardState {
         (state, due): (&[u8], Option<u64>),
         (wall, now): (u64, u64),
         (group_id, group): (Vec<u8>, ChildGroup),
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Option<Was>, ServiceError> {
         let can_in_place = !terminal(state)
             && self.hot(key).is_some_and(|entry| {
                 !self
@@ -182,16 +183,16 @@ impl ShardState {
             let priority = entry.priority;
             let record = parent_next(&entry.record, state, now, due, EventKind::ChildrenSpawned)
                 .ok_or(ServiceError::Unavailable)?;
-            let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
+            let mut event = HistoryEvent::of(&record, priority, &meta, (&key.0, &self.lists));
             event.kind = HistoryKind::Event(EventKind::ChildrenSpawned);
-            self.put(
+            return Ok(self.put(
                 key.clone(),
                 (record, priority, Some(Box::new(meta))),
                 Some(&event),
-            );
-            return Ok(());
+            ));
         }
         let defaults = self.defaults();
+        let was = self.hot(key).map(|entry| self.before(entry));
         let Some((slot_id, _, entry)) = self.records.hot_slot_kv_mut_ref(&key.0, &key.1) else {
             return Err(ServiceError::Unavailable);
         };
@@ -213,7 +214,7 @@ impl ShardState {
         meta.child_groups.insert(group_id, group);
         meta.releases = 0;
         let cap = meta.history_max_events;
-        let mut event = HistoryEvent::of(&entry.record, priority, meta, &key.0);
+        let mut event = HistoryEvent::of(&entry.record, priority, meta, (&key.0, &self.lists));
         event.kind = HistoryKind::Event(EventKind::ChildrenSpawned);
         entry.history.push(&event, self.tally.recording(cap));
         let new_updated = entry.record.updated_at().get();
@@ -244,7 +245,7 @@ impl ShardState {
                 new_sequence,
             },
         );
-        Ok(())
+        Ok(was)
     }
 
     fn insert_direct_child(
@@ -277,7 +278,7 @@ impl ShardState {
                 &stored.record,
                 stored.priority,
                 stored.meta.as_deref(),
-                &key.0,
+                (&key.0, &self.lists),
                 self.tally.recording(cap),
             );
             Self::queue_slot(stored)

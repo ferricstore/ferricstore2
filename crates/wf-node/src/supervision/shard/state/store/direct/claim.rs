@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::history;
+use wf_application::commands::flow::history::{self, LastLists};
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::value::{DomainError, InputField};
 use wf_domain::workflow::{self, DirectClaim, Outcome};
@@ -54,6 +54,7 @@ struct ClaimIndexes<'a> {
     catalog: &'a mut Catalog,
     attr_index: &'a mut AttrIndex,
     tally: &'a mut Tally,
+    lists: &'a LastLists,
 }
 
 fn claim_entry_in_place<R>(
@@ -100,7 +101,7 @@ fn claim_entry_in_place<R>(
         &entry.record,
         entry.priority,
         entry.meta.as_deref(),
-        &key.0,
+        (&key.0, indexes.lists),
         indexes
             .tally
             .recording_of(cap, old_state_id == STATE_RUNNING),
@@ -197,6 +198,7 @@ impl ShardState {
                 },
                 catalog: &mut self.catalog,
                 attr_index: &mut self.attr_index,
+                lists: &self.lists,
                 tally: &mut self.tally,
             },
             DirectClaim {
@@ -259,6 +261,7 @@ impl ShardState {
                 },
                 catalog: &mut self.catalog,
                 attr_index: &mut self.attr_index,
+                lists: &self.lists,
                 tally: &mut self.tally,
             },
             DirectClaim {

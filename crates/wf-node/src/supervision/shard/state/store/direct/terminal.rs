@@ -179,7 +179,7 @@ impl ShardState {
             &entry.record,
             entry.priority,
             entry.meta.as_deref(),
-            &key.0,
+            (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
         let info = TerminalIndexUpdate {
@@ -273,7 +273,7 @@ impl ShardState {
             &entry.record,
             entry.priority,
             entry.meta.as_deref(),
-            &key.0,
+            (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
         let info = TerminalIndexUpdate {

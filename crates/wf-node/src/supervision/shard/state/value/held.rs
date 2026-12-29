@@ -10,6 +10,8 @@
 //! value moved there goes when retention removes its last holder. Both steps
 //! run inside the logged removal, so replay and every replica repeat them.
 
+use wf_application::commands::flow::pages::Pages;
+use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::flow::value::{self, ValueRef};
 use wf_application::commands::queue::{Partition, ServiceError, slot_for_tag};
 
@@ -71,6 +73,28 @@ pub(in crate::supervision::shard::state) fn check_slot(
 }
 
 impl ShardState {
+    /// Records what the Flow under `key` holds with the fields it has `now` and
+    /// did not with those it `had`: what a Flow held it holds until it is gone.
+    pub(in crate::supervision::shard::state) fn hold_added(
+        &mut self,
+        key: &Key,
+        now: Option<&FlowMeta>,
+        had: Option<&FlowMeta>,
+    ) {
+        let Some(now) = now else {
+            return;
+        };
+        let none = Pages::new();
+        let before = had.map_or(&none, |had| &had.value_refs);
+        let added = now.value_refs.changes(before).into_iter();
+        let payload = had.and_then(|had| had.payload_ref.as_ref());
+        let payload = now.payload_ref.iter().filter(|now| payload != Some(*now));
+        let mut added = added.filter_map(|(_, set)| set).chain(payload).peekable();
+        if added.peek().is_some() {
+            self.hold(key, added);
+        }
+    }
+
     /// Records that the Flow under `key` holds `refs`; its own values and
     /// shared values are not held.
     pub(in crate::supervision::shard::state) fn hold<'a>(

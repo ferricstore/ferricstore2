@@ -117,7 +117,7 @@ fn a_value_changed_on_its_way_to_disk_is_not_placed_even_with_its_old_checksum()
         b"f",
         donor.priority,
         (&donor.record, donor.meta.as_deref(), None),
-        Kept::Unlogged(shard.cold_store()),
+        Kept::Unlogged(shard.cold_store(), None),
     )
     .ok_or("not encoded")?;
     // f's old payload goes to the writer; f changes before the answer.

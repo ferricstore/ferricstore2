@@ -9,12 +9,14 @@
 //! the limit for the changes nobody asks for: a claim, a finished child.
 //!
 //! Most Flows are far from the limit. [`bound`] counts lengths, never less
-//! than the record takes, and only past the limit is the Flow written out to
-//! see what it takes.
+//! than the record takes. It guesses what the list of the Flow's values takes
+//! in an event, and past the limit it is told instead. Only when that is too
+//! much still is the Flow written out to see.
 
 use wf_application::commands::flow::children::ChildGroup;
-use wf_application::commands::flow::history::HistoryEvent;
+use wf_application::commands::flow::history::{HistoryEvent, Text};
 use wf_application::commands::flow::mutate::{Change, Mutation};
+use wf_application::commands::flow::pages::Weigh;
 use wf_application::commands::flow::record::{FlowMeta, Retained};
 use wf_application::commands::queue::ServiceError;
 use wf_domain::workflow::WorkflowRecord;
@@ -22,7 +24,7 @@ use wf_domain::workflow::WorkflowRecord;
 use super::super::image::{self, Kept};
 use super::{Entry, Key, ShardState};
 pub(super) use bound::named;
-use bound::{EACH, awaited, bound, sum, values, values_on_disk};
+use bound::{EACH, bound, named_in_event, sum, values, values_on_disk};
 
 mod bound;
 #[cfg(test)]
@@ -72,6 +74,13 @@ pub(super) fn grows(mutation: &Mutation) -> bool {
     sum(replaced) > SHORT || !mutation.values.is_empty() || !mutation.value_refs.is_empty()
 }
 
+/// [`bound`] for `events` events whose lists are not made yet.
+fn guess(key: &Key, flow: Stored<'_>, events: usize) -> usize {
+    let (_, _, meta) = flow;
+    let named = meta.map_or(0, |meta| named_in_event(key, meta));
+    bound(key, flow, (events, named.saturating_mul(events.max(1))))
+}
+
 fn too_large(size: usize, most: usize) -> ServiceError {
     ServiceError::rejected(format!(
         "ERR flow is too large: it would take {size} bytes and may take at most {most}"
@@ -92,13 +101,18 @@ impl ShardState {
         let (record, priority, meta) = flow;
         let made;
         let events = if let ([], Some(meta)) = (events, meta) {
-            made = [HistoryEvent::of(record, priority, meta, &key.0)];
+            made = [HistoryEvent::of(
+                record,
+                priority,
+                meta,
+                (&key.0, &self.lists),
+            )];
             &made
         } else {
             events
         };
         let parts = (record, meta, Some(events));
-        let kept = Kept::Unlogged(self.cold_store());
+        let kept = Kept::Unlogged(self.cold_store(), None);
         let image = image::encode_one(&key.0, &key.1, priority, parts, kept)?;
         // The record's tag and lengths, and its partition once more.
         Some(sum([image.len(), key.0.name().len(), 16]))
@@ -108,9 +122,27 @@ impl ShardState {
     /// record, its values on disk and what its running children will add.
     fn takes(&self, key: &Key, flow: Stored<'_>, events: &[HistoryEvent]) -> Option<usize> {
         let (record, _, meta) = flow;
-        let awaited = meta.map_or(0, |meta| sum(meta.child_groups.values().map(awaited)));
+        let awaited = meta.map_or(0, |meta| {
+            sum(meta.child_groups.values().map(ChildGroup::awaited))
+        });
         let logged = self.logged(key, flow, events)?;
         Some(sum([logged, values_on_disk(record, meta), awaited]))
+    }
+
+    /// What `flow` takes with `events`, from what it has and what they say:
+    /// never less than its record.
+    fn counted(&self, key: &Key, flow: Stored<'_>, events: &[HistoryEvent]) -> usize {
+        let (record, _, meta) = flow;
+        let length = |[list, ..]: &[Option<Text>; 7]| list.as_ref().map_or(0, |list| list.len());
+        let named = match (events, meta) {
+            // The change makes one event, of the Flow as it is then.
+            ([], Some(meta)) => {
+                let [list, _, _] = self.lists.carried(meta, &key.0, record.id().as_bytes());
+                list.map_or(0, |list| list.len())
+            }
+            _ => sum(events.iter().map(|event| length(&event.extras))),
+        };
+        bound(key, flow, (events.len(), named))
     }
 
     /// The bytes a change to `flow` takes: at most this many while within
@@ -121,9 +153,13 @@ impl ShardState {
         flow: Stored<'_>,
         events: &[HistoryEvent],
     ) -> Result<usize, ServiceError> {
-        let bound = bound(key, flow, events.len());
-        if bound <= self.largest {
-            return Ok(bound);
+        let guess = guess(key, flow, events.len());
+        if guess <= self.largest {
+            return Ok(guess);
+        }
+        let counted = self.counted(key, flow, events);
+        if counted <= self.largest {
+            return Ok(counted);
         }
         self.takes(key, flow, events)
             .ok_or(ServiceError::Unavailable)
@@ -162,14 +198,20 @@ impl ShardState {
         entry: &Entry,
         more: usize,
     ) -> Result<(), ServiceError> {
-        let flow = (&entry.record, entry.priority, entry.meta.as_deref());
-        if !self.live || bound(key, flow, 1).saturating_add(more) <= self.largest {
+        if !self.live {
             return Ok(());
         }
-        let size = self
-            .takes(key, flow, &[])
-            .ok_or(ServiceError::Unavailable)?
-            .saturating_add(more);
+        let flow = (&entry.record, entry.priority, entry.meta.as_deref());
+        let with = |size: usize| size.saturating_add(more);
+        if with(guess(key, flow, 1)) <= self.largest
+            || with(self.counted(key, flow, &[])) <= self.largest
+        {
+            return Ok(());
+        }
+        let size = with(
+            self.takes(key, flow, &[])
+                .ok_or(ServiceError::Unavailable)?,
+        );
         if size > self.largest {
             return Err(too_large(size, self.largest));
         }
@@ -182,8 +224,13 @@ impl ShardState {
     pub(super) fn events_at_once(&self, parent: &Key) -> usize {
         let event = self.hot(parent).and_then(|entry| {
             let meta = entry.meta.as_deref()?;
-            let event = HistoryEvent::of(&entry.record, entry.priority, meta, &parent.0);
-            let extras = event.extras.iter().flatten().map(Vec::len);
+            let event = HistoryEvent::of(
+                &entry.record,
+                entry.priority,
+                meta,
+                (&parent.0, &self.lists),
+            );
+            let extras = event.extras.iter().flatten().map(|text| text.len());
             Some(sum(extras.chain([EACH >> 1])))
         });
         let free = self.largest.checked_div(SPARE).unwrap_or(0) >> 1;
@@ -207,9 +254,9 @@ impl ShardState {
     ) -> Result<(), ServiceError> {
         let entry = self.hot(parent).ok_or(ServiceError::Unavailable)?;
         let meta = entry.meta.as_deref();
-        let alone = bound(parent, (&entry.record, entry.priority, meta), 1);
-        let bounds = children.clone().map(|(key, child)| bound(key, child, 1));
-        let sure = sum(bounds.chain([alone, bound::group(group)]));
+        let alone = guess(parent, (&entry.record, entry.priority, meta), 1);
+        let bounds = children.clone().map(|(key, child)| guess(key, child, 1));
+        let sure = sum(bounds.chain([alone, group.weight()]));
         if !self.live || sure <= self.largest {
             return Ok(());
         }

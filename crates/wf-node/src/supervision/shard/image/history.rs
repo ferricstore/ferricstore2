@@ -9,7 +9,9 @@
 //! kind, base, cap and jitter, exhaustion target), then the optional JSON of
 //! the value references, attributes and state metadata.
 
-use wf_application::commands::flow::history::HistoryEvent;
+use std::cell::OnceCell;
+
+use wf_application::commands::flow::history::{HistoryEvent, Lists, Text};
 use wf_domain::history::RetryHistory;
 use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
 use wf_domain::retry::RetryDecision;
@@ -18,7 +20,17 @@ use wf_types::version::TimestampMillis;
 use super::super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
 use super::super::state::events::{kind_code, kind_of};
 
-pub(super) fn encode(out: &mut Vec<u8>, events: &[HistoryEvent]) -> Option<()> {
+/// The mark of a list that is the one the Flow has after the change, which a
+/// member makes from the Flow (ADR-059).
+const THE_FLOWS: u8 = 2;
+
+/// Writes the events; the lists of one that are those the Flow `carries` only
+/// by a mark, in a change that says how its Flow changed.
+pub(super) fn encode(
+    out: &mut Vec<u8>,
+    events: &[HistoryEvent],
+    carries: Option<&Lists>,
+) -> Option<()> {
     out.extend_from_slice(&u32::try_from(events.len()).ok()?.to_be_bytes());
     for event in events {
         out.push(kind_code(event.kind));
@@ -49,7 +61,16 @@ pub(super) fn encode(out: &mut Vec<u8>, events: &[HistoryEvent]) -> Option<()> {
                 encode_retry(out, retry)?;
             }
         }
-        for extra in &event.extras {
+        let (lists, own) = event.extras.split_at(3);
+        for (at, list) in lists.iter().enumerate() {
+            let flows = carries.and_then(|carries| carries.get(at));
+            if list.is_some() && flows == Some(list) {
+                out.push(THE_FLOWS);
+            } else {
+                optional_bin(out, list.as_deref())?;
+            }
+        }
+        for extra in own {
             optional_bin(out, extra.as_deref())?;
         }
     }
@@ -117,8 +138,34 @@ fn decode_retry(reader: &mut Reader<'_>) -> Result<RetryHistory, Malformed> {
     })
 }
 
-pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Vec<HistoryEvent>, Malformed> {
+/// One of the first extras: its bytes, or the list the Flow carries.
+fn decode_list(
+    reader: &mut Reader<'_>,
+    flows: impl FnOnce() -> Option<Text>,
+) -> Result<Option<Text>, Malformed> {
+    if reader.0.first() == Some(&THE_FLOWS) {
+        reader.u8()?;
+        return flows().map(Some).ok_or(Malformed);
+    }
+    text(reader)
+}
+
+fn text(reader: &mut Reader<'_>) -> Result<Option<Text>, Malformed> {
+    Ok(reader.optional_bin()?.map(Text::from))
+}
+
+/// Reads the events; `carries` makes the lists the Flow carries, once and
+/// only when an event has them.
+pub(super) fn decode(
+    reader: &mut Reader<'_>,
+    carries: impl Fn() -> Option<Lists>,
+) -> Result<Vec<HistoryEvent>, Malformed> {
     let count = u32::from_be_bytes(reader.array()?);
+    let made: OnceCell<Option<Lists>> = OnceCell::new();
+    let flows = |at: usize| {
+        let lists = made.get_or_init(&carries).as_ref()?;
+        lists.get(at)?.clone()
+    };
     let mut events = Vec::new();
     for _ in 0..count {
         let kind = kind_of(reader.u8()?).ok_or(Malformed)?;
@@ -153,13 +200,13 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<Vec<HistoryEvent>, Malfo
                 _ => return Err(Malformed),
             },
             extras: [
-                reader.optional_bin()?,
-                reader.optional_bin()?,
-                reader.optional_bin()?,
-                reader.optional_bin()?,
-                reader.optional_bin()?,
-                reader.optional_bin()?,
-                reader.optional_bin()?,
+                decode_list(reader, || flows(0))?,
+                decode_list(reader, || flows(1))?,
+                decode_list(reader, || flows(2))?,
+                text(reader)?,
+                text(reader)?,
+                text(reader)?,
+                text(reader)?,
             ],
         });
     }

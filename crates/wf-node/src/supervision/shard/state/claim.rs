@@ -357,7 +357,8 @@ impl ShardState {
                 .map(Logged::Raw);
             }
         } else if self.stamp_credit(key, credit) {
-            return self.after_image_events(key, 1).ok();
+            // The claim itself is in it too: the log has not said it.
+            return self.after_image(key, None).ok();
         }
         command::encode_claim_raw(
             now,

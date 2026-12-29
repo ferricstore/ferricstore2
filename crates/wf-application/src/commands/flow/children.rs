@@ -368,7 +368,7 @@ pub fn parse(args: &Term) -> Result<SpawnChildren, FlowError> {
     group.request_hash = request_hash((&group_id, wait_state.as_deref()), &group, &children);
     for child in &children {
         group.add_running(
-            child.id.clone(),
+            &child.id,
             child
                 .partition_key
                 .clone()

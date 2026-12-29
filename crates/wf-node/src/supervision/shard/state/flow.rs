@@ -11,13 +11,11 @@ mod reads;
 
 pub(super) use create::is_plain_create;
 
-use wf_application::commands::flow::history::HistoryEvent;
-use wf_application::commands::flow::record::{DEFAULT_HISTORY_MAX_EVENTS, FlowMeta, View};
+use wf_application::commands::flow::record::{FlowMeta, View};
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Partition, ServiceError};
 
 use super::super::command::{Logged, RoundLog};
-use super::super::image::{self, Kept};
 use super::key::KeyRef;
 use super::{Entry, Key, ShardState};
 
@@ -129,71 +127,5 @@ impl ShardState {
             retention_ttl_ms: self.retention_ms,
             ..FlowMeta::default()
         }
-    }
-
-    /// Logs the stored Flow under `key` as its after-image.
-    pub(super) fn after_image(&mut self, key: &Key) -> Result<Logged, ServiceError> {
-        self.after_image_events(key, 1)
-    }
-
-    /// The after-image of `key` carrying the `count` events its change
-    /// appended and the value versions it kept, so replay keeps what the
-    /// record alone does not show; those versions are logged from now on.
-    pub(super) fn after_image_events(
-        &mut self,
-        key: &Key,
-        count: usize,
-    ) -> Result<Logged, ServiceError> {
-        let entry = self.hot(key).ok_or(ServiceError::Unavailable)?;
-        let latest = if count == 1 {
-            entry.history.last().into_iter().collect()
-        } else {
-            entry.history.last_n(count)
-        };
-        self.after_image_with_events(key, &latest)
-    }
-
-    /// Encodes the after-image of `key` using the caller's already-constructed
-    /// `latest` history events (trimmed to `history_max_events`), avoiding a
-    /// full encode-then-redecode roundtrip on multi-step and fan-in writes.
-    pub(super) fn after_image_with_events(
-        &mut self,
-        key: &Key,
-        latest: &[HistoryEvent],
-    ) -> Result<Logged, ServiceError> {
-        let entry = self.hot(key).ok_or(ServiceError::Unavailable)?;
-        let cap = entry
-            .meta
-            .as_deref()
-            .map_or(DEFAULT_HISTORY_MAX_EVENTS, |meta| meta.history_max_events)
-            .max(1);
-        let max_len = usize::try_from(cap).unwrap_or(usize::MAX);
-        let tail = latest
-            .get(latest.len().saturating_sub(max_len)..)
-            .unwrap_or(latest);
-        let image = image::encode_one(
-            &key.0,
-            &key.1,
-            entry.priority,
-            (&entry.record, entry.meta.as_deref(), Some(tail)),
-            Kept::Unlogged(self.cold_store()),
-        )
-        .ok_or(ServiceError::Unavailable)?;
-        let mut kept_new = false;
-        if let Some(meta) = self
-            .hot_mut(key)
-            .and_then(|entry| entry.meta.as_deref_mut())
-        {
-            kept_new = !meta.retained_unlogged.is_empty();
-            meta.retained_unlogged.clear();
-        }
-        if kept_new {
-            // It may now keep more than the budget in memory (phase D).
-            self.kept_new(key);
-        }
-        Ok(Logged::Put {
-            partition: key.0.clone(),
-            image,
-        })
     }
 }

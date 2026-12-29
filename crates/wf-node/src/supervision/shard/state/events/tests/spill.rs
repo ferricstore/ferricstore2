@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
+use wf_application::commands::flow::history::{HistoryEvent, HistoryKind, LastLists};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::history::{EventKind, RetryHistory};
@@ -191,7 +191,15 @@ fn meta_and_generic_push_spill_triggers_match_eager_reference() -> Result<(), St
                 exhausted_to: b"failed".to_vec(),
             },
         }),
-        extras: [None, None, None, Some(b"sig".to_vec()), None, None, None],
+        extras: [
+            None,
+            None,
+            None,
+            Some(b"sig".to_vec().into()),
+            None,
+            None,
+            None,
+        ],
     };
     let mut tally = Tally::default();
     fast.push(&retry_event, tally.recording(1_000));
@@ -252,11 +260,11 @@ fn check_sdk_inline_case(
             &claim,
             1,
             None,
-            &partition,
+            (&partition, &LastLists::default()),
             tally.recording(1_000),
             Some(&shared),
         );
-        let event = HistoryEvent::of(&claim, 1, &defaults, &partition);
+        let event = HistoryEvent::of(&claim, 1, &defaults, (&partition, &LastLists::default()));
         reference.push(&event, tally.recording(1_000));
     } else {
         push_both(&mut fast, &mut reference, &claim, 1, None, 1_000);

@@ -2,7 +2,6 @@
 //! (ADR-055): the names, values, signal keys, effects and child groups its
 //! image repeats, and what an event says of them again.
 
-use wf_application::commands::flow::children::ChildGroup;
 use wf_application::commands::flow::effect::Governance;
 use wf_application::commands::flow::record::{FlowMeta, Retained};
 use wf_domain::workflow::{FlowValue, ValueSlot, WorkflowRecord};
@@ -17,6 +16,11 @@ const LABELS: usize = 256 * 1024;
 /// At least what the format adds to one item: lengths, versions, a digest and
 /// the names of its fields.
 pub(super) const EACH: usize = 512;
+/// What it adds to a named value: two lengths and a version.
+const VALUE: usize = 16;
+/// What it adds to a pair of texts, a signal's key or a reference: two
+/// lengths.
+const PAIR: usize = 8;
 
 pub(super) fn sum(parts: impl IntoIterator<Item = usize>) -> usize {
     parts.into_iter().fold(0, usize::saturating_add)
@@ -42,65 +46,16 @@ pub(super) fn values_on_disk(record: &WorkflowRecord, meta: Option<&FlowMeta>) -
     }))
 }
 
-/// What finishing the children still running adds to `group`: a status and a
-/// reference to a result each, which names the child and its partition.
-pub(super) fn awaited(group: &ChildGroup) -> usize {
-    let running = |status: &Vec<u8>| status.as_slice() == b"running";
-    let children = group.children.iter().zip(group.child_partitions.values());
-    sum(children
-        .filter(|((_, status), _)| running(status))
-        .map(|((id, _), partition)| {
-            let named = id.len().saturating_mul(3);
-            sum([named, partition.len(), 112])
-        }))
+/// What `count` items take that the format adds `each` to, when their names
+/// and values take these.
+fn items(count: usize, each: usize, (names, values): (usize, usize)) -> usize {
+    sum([count.saturating_mul(each), names, values])
 }
 
-pub(super) fn group(group: &ChildGroup) -> usize {
-    let children = group.children.keys().map(|id| {
-        // Its id, its status and its partition, by id again.
-        id.len().saturating_mul(2).saturating_add(64)
-    });
-    let partitions = group.child_partitions.values().map(Vec::len);
-    let results = group.results.iter().map(|(id, (_, result, error))| {
-        let references = [result, error].map(|value| value.as_ref().map_or(0, Vec::len));
-        sum([id.len(), 64, sum(references)])
-    });
-    sum(children.chain(partitions).chain(results))
-        .saturating_add(EACH)
-        .saturating_add(awaited(group))
-}
-
+/// The effects by what they hold, the ledger by what it takes.
 fn governance(governance: &Governance) -> usize {
-    let effects = governance.effects.iter().map(|(key, effect)| {
-        let optional = [
-            &effect.idempotency_key,
-            &effect.external_id,
-            &effect.error,
-            &effect.reason,
-        ];
-        sum([
-            EACH,
-            key.len(),
-            effect.effect_type.len(),
-            effect.flow_type.len(),
-            effect.state.len(),
-            effect.operation_digest.len(),
-            effect.policy_hash.len(),
-            sum(optional.map(|field| field.as_ref().map_or(0, Vec::len))),
-        ])
-    });
-    let ledger = governance.ledger.iter().map(|event| {
-        let denial = event.denial.iter().flatten().map(Vec::len);
-        sum([
-            EACH,
-            event.id.len(),
-            event.effect_key.len(),
-            event.effect_type.len(),
-            event.policy_hash.len(),
-            sum(denial),
-        ])
-    });
-    sum(effects.chain(ledger))
+    let effects = &governance.effects;
+    items(effects.len(), EACH, effects.weight()).saturating_add(governance.ledger.encoded_bytes())
 }
 
 fn unlogged(meta: &FlowMeta) -> usize {
@@ -114,39 +69,33 @@ fn unlogged(meta: &FlowMeta) -> usize {
     }))
 }
 
-/// What the JSON of the Flow's named values and references takes in each
-/// event, where one byte can take six.
-fn named_in_event(key: &Key, meta: &FlowMeta) -> usize {
+/// What the JSON of the Flow's named values and references takes in an event
+/// at most, where one byte can take six: for when it is not made yet.
+pub(super) fn named_in_event(key: &Key, meta: &FlowMeta) -> usize {
     // The reference of a value names its Flow.
     let owner = sum([key.0.name().len(), key.1.len()]).saturating_mul(6);
-    let values = meta
-        .values
-        .keys()
-        .map(|name| sum([name.len().saturating_mul(8), owner, EACH]));
-    let references = meta
-        .value_refs
-        .iter()
-        .map(|(name, reference)| sum([name.len(), reference.len(), EACH]).saturating_mul(6));
-    sum(values.chain(references))
+    let (names, _) = meta.values.weight();
+    let count = meta.values.len();
+    let values = sum([
+        names.saturating_mul(8),
+        count.saturating_mul(owner.saturating_add(EACH)),
+    ]);
+    let references = items(meta.value_refs.len(), EACH, meta.value_refs.weight());
+    values.saturating_add(references.saturating_mul(6))
 }
 
+/// The maps know how many bytes they hold, so nothing is gone through.
 fn fields(meta: &FlowMeta) -> usize {
-    let named = meta
-        .values
-        .iter()
-        .map(|(name, value)| sum([EACH, name.len(), value.bytes.len()]));
-    let signals = meta
-        .signal_keys
-        .iter()
-        .map(|(key, digest)| sum([EACH, key.len(), digest.len()]));
-    let references = meta
-        .value_refs
-        .iter()
-        .map(|(name, reference)| sum([EACH, name.len(), reference.len()]));
-    sum(named.chain(signals).chain(references))
-        .saturating_add(sum(meta.child_groups.values().map(group)))
-        .saturating_add(meta.governance.as_deref().map_or(0, governance))
-        .saturating_add(unlogged(meta))
+    let (groups, children) = meta.child_groups.weight();
+    sum([
+        items(meta.values.len(), VALUE, meta.values.weight()),
+        items(meta.signal_keys.len(), PAIR, meta.signal_keys.weight()),
+        items(meta.value_refs.len(), PAIR, meta.value_refs.weight()),
+        groups,
+        children,
+        meta.governance.as_deref().map_or(0, governance),
+        unlogged(meta),
+    ])
 }
 
 /// What a Flow's names take: where it is, what it is and who has it, as often
@@ -185,17 +134,20 @@ fn names(key: &Key, record: &WorkflowRecord, meta: Option<&FlowMeta>) -> usize {
 }
 
 /// No less than what the record of a change to `flow` that appends `events`
-/// events takes, and what the changes nobody asks for add to it.
-pub(super) fn bound(key: &Key, (record, _, meta): Stored<'_>, events: usize) -> usize {
-    let event = meta
-        .map_or(0, |meta| named_in_event(key, meta))
-        .saturating_add(EACH >> 1)
-        .saturating_add(names(key, record, meta));
+/// events takes, and what the changes nobody asks for add to it. The lists of
+/// the Flow's values take no more than `named` in all the events together.
+pub(super) fn bound(
+    key: &Key,
+    (record, _, meta): Stored<'_>,
+    (events, named): (usize, usize),
+) -> usize {
+    let event = (EACH >> 1).saturating_add(names(key, record, meta));
     sum([
         EACH,
         values(record),
         meta.map_or(0, fields),
         event.saturating_mul(events.max(1)),
+        named,
     ])
 }
 

@@ -11,25 +11,40 @@ use wf_consensus::group::{NEWEST, OLDEST};
 
 /// The level the node's shards may write, which only rises.
 #[derive(Clone)]
-pub(crate) struct Active(Arc<AtomicU16>);
+pub(crate) struct Active {
+    level: Arc<AtomicU16>,
+    /// Whether the node has no group, which decides its level.
+    alone: bool,
+}
 
 impl Active {
     /// A node with no group: no other member reads what it writes.
     pub(crate) fn alone() -> Self {
-        Self(Arc::new(AtomicU16::new(NEWEST)))
+        Self {
+            level: Arc::new(AtomicU16::new(NEWEST)),
+            alone: true,
+        }
     }
 
     /// A group's member, until its log or a snapshot raises it.
     pub(crate) fn grouped() -> Self {
-        Self(Arc::new(AtomicU16::new(OLDEST)))
+        Self {
+            level: Arc::new(AtomicU16::new(OLDEST)),
+            alone: false,
+        }
+    }
+
+    /// Whether the node has no group.
+    pub(crate) const fn is_alone(&self) -> bool {
+        self.alone
     }
 
     pub(crate) fn get(&self) -> u16 {
-        self.0.load(Ordering::Acquire)
+        self.level.load(Ordering::Acquire)
     }
 
     pub(crate) fn raise(&self, level: u16) {
-        self.0.fetch_max(level, Ordering::AcqRel);
+        self.level.fetch_max(level, Ordering::AcqRel);
     }
 }
 
@@ -43,6 +58,10 @@ pub(crate) struct Level {
     /// The newest level whose forms the shard stored, which the snapshot of
     /// a node without a group names; a group's names the level it writes.
     pub(crate) stored: u16,
+    /// Whether the shard's log is to say the level next, and whether it has
+    /// since the node opened.
+    pub(crate) note: bool,
+    pub(crate) noted: bool,
 }
 
 impl Level {
@@ -51,6 +70,8 @@ impl Level {
             held: active.get(),
             active,
             stored: OLDEST,
+            note: false,
+            noted: false,
         }
     }
 }

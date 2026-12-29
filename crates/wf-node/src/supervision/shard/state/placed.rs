@@ -31,6 +31,7 @@ use wf_storage::cold::{ColdBatch, ColdStore, Location};
 
 use crate::supervision::pressure::{Pressure, Resource};
 
+use super::super::image::Found;
 use super::cold::answer::Answer;
 use super::records::Placed;
 use super::{Entry, Key, Map, ShardState, flow_key, size};
@@ -361,19 +362,26 @@ impl ShardState {
         }
     }
 
-    /// The value in `slot` of the Flow under `partition` and `id`, as a
-    /// logged after-image names it: from its cold image when this member
-    /// has the finished Flow on disk already, since demotion is each
-    /// member's own and the leader may still have held it.
-    pub(super) fn current_value(
-        &self,
-        (partition, id): (&Partition, &[u8]),
-        slot: ValueSlot,
-    ) -> Option<FlowValue> {
+    /// The Flow under `partition` and `id`, for a logged after-image that
+    /// names what it has: from its cold image when this member has the
+    /// finished Flow on disk already, since demotion is each member's own and
+    /// the leader may still have held it.
+    pub(super) fn current(&self, (partition, id): (&Partition, &[u8])) -> Option<Found<'_>> {
         let key = flow_key(partition.clone(), id.to_vec());
-        match self.records.get(&key)? {
-            Placed::Hot(entry) | Placed::Warm(entry) => entry.record.value(slot).cloned(),
-            Placed::Cold(stub) => self.load(partition, stub).ok()?.record.value(slot).cloned(),
-        }
+        Some(match self.records.get(&key)? {
+            Placed::Hot(entry) | Placed::Warm(entry) => {
+                Found::Held(&entry.record, entry.meta.as_deref())
+            }
+            Placed::Cold(stub) => {
+                let entry = self.load(partition, stub).ok()?;
+                Found::Loaded(Box::new((entry.record, entry.meta)))
+            }
+        })
+    }
+
+    /// What that Flow has in `slot`.
+    #[cfg(test)]
+    fn current_value(&self, key: (&Partition, &[u8]), slot: ValueSlot) -> Option<FlowValue> {
+        self.current(key)?.record().value(slot).cloned()
     }
 }

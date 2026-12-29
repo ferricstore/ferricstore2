@@ -302,7 +302,7 @@ impl ShardState {
         governance.credit = Some(credit);
         meta.governance = Some(Box::new(governance));
         let flow = (entry.record.clone(), entry.priority, Some(Box::new(meta)));
-        self.put(key.clone(), flow, None);
+        let _replaced = self.put(key.clone(), flow, None);
         true
     }
 }

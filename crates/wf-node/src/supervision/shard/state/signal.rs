@@ -216,9 +216,9 @@ impl ShardState {
             .meta
             .as_deref()
             .map_or_else(history::default_cap, |meta| meta.history_max_events);
-        let mut event = HistoryEvent::of(&entry.record, priority, meta_ref, &key.0);
+        let mut event = HistoryEvent::of(&entry.record, priority, meta_ref, (&key.0, &self.lists));
         event.kind = HistoryKind::Signaled;
-        event.extras[3] = Some(args.signal.to_vec());
+        event.extras[3] = Some(args.signal.to_vec().into());
         entry.history.push(&event, self.tally.recording(cap));
 
         if let Some(log) = log {
@@ -349,17 +349,17 @@ impl ShardState {
         if let Some(key) = &signal.idempotency_key {
             meta.signal_keys.insert(key.clone(), digest);
         }
-        let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
+        let mut event = HistoryEvent::of(&record, priority, &meta, (&key.0, &self.lists));
         event.kind = HistoryKind::Signaled;
-        event.extras[3] = Some(signal.signal.clone());
+        event.extras[3] = Some(signal.signal.clone().into());
         let events = std::slice::from_ref(&event);
         self.fits(&key, (&record, priority, Some(&meta)), events)?;
-        self.put(
+        let was = self.put(
             key.clone(),
             (record, priority, Some(Box::new(meta))),
             Some(&event),
         );
-        self.after_image(&key).map(Some)
+        self.after_image_with_events(&key, events, was).map(Some)
     }
 }
 

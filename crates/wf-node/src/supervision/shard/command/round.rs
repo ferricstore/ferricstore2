@@ -179,6 +179,13 @@ impl RoundLog {
             .map_or(0, |prefix| prefix.len())
     }
 
+    /// Puts `change` before what the round has already.
+    pub(crate) fn put_first(&mut self, change: Logged) {
+        self.flush_raw_to_other();
+        self.push_other(change);
+        self.other.rotate_right(1);
+    }
+
     pub(crate) fn extend(&mut self, changes: impl IntoIterator<Item = Logged>) {
         for change in changes {
             self.push(change);

@@ -327,7 +327,8 @@ impl ShardState {
                 return;
             }
         } else if self.stamp_credit(key, credit) {
-            log.extend(self.after_image_events(key, 1).ok());
+            // The claim itself is in it too: the log has not said it.
+            log.extend(self.after_image(key, None).ok());
             return;
         }
         log.push_claim_raw(

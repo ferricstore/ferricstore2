@@ -12,6 +12,7 @@
 //! ([`cut`]) and read item by item ([`read`]), never whole (ADR-054).
 
 pub(crate) mod blocks;
+mod change;
 pub(crate) mod cut;
 mod history;
 mod holdings;
@@ -21,11 +22,13 @@ mod one;
 pub(crate) mod project;
 pub(crate) mod read;
 mod stored;
+mod stubs;
 mod validate;
 mod values;
 #[cfg(test)]
 pub(crate) mod whole;
 
+pub(crate) use change::{Since, maps_weigh};
 pub(crate) use holdings::{Holding, HoldingEntry, encode as encode_holdings};
 pub(crate) use meta::{Kept, kept_bytes, value_bytes};
 pub(crate) use one::{
@@ -33,8 +36,10 @@ pub(crate) use one::{
     payload_split, peek_arrival, with_payload,
 };
 pub(crate) use stored::{Stored, StoredEntry, encode as encode_stored};
+use stubs::decode_stub;
+pub(crate) use stubs::{StubEntry, StubImage, encode_stub, encode_stubs};
 pub(crate) use validate::{Checker, validate_one};
-pub(crate) use values::Current;
+pub(crate) use values::{Current, Found};
 
 use wf_application::commands::flow::history::HistoryEvent;
 use wf_application::commands::flow::record::FlowMeta;
@@ -43,13 +48,16 @@ use wf_domain::lease::{Lease, LeaseToken};
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_domain::workflow::{ValueSlot, WorkflowRecord};
-use wf_storage::cold::Location;
 use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
 use super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
 use super::state::events::{History, Shared};
 use cut::Cut;
+
+/// What stands before the fields of a Flow that a change says only the
+/// changes of (ADR-059).
+const CHANGES: u8 = 2;
 
 /// What stands before a history whose lists are there once.
 pub(crate) const SHARES: u8 = 2;
@@ -142,30 +150,37 @@ pub(crate) fn encode_record(
             out.extend_from_slice(&lease.deadline.get().to_be_bytes());
         }
     }
-    values::encode(out, record.payload(), kept)?;
-    values::encode(out, record.result(), kept)?;
-    values::encode(out, record.error(), kept)?;
+    for slot in ValueSlot::ALL {
+        values::encode(out, (slot, record.value(slot)), kept)?;
+    }
     let (kind, version, fence) = record.latest_event_witness();
     if flow_meta.is_none() && events.is_none() {
         write_witness(out, event_kind_code(kind), version, fence.get(), true);
         return Some(());
     }
     write_witness(out, event_kind_code(kind), version, fence.get(), false);
-    match flow_meta {
-        None => out.push(0),
-        Some(flow_meta) => {
+    let was = kept.was();
+    match (flow_meta, was) {
+        (None, _) => out.push(0),
+        (Some(flow_meta), Some((version, was, _))) => {
+            out.push(CHANGES);
+            change::encode(out, flow_meta, (version, was), kept)?;
+        }
+        (Some(flow_meta), None) => {
             out.push(1);
-            meta::encode(out, flow_meta, kept)?;
+            meta::encode(out, flow_meta, kept, true)?;
         }
     }
-    match events {
-        None => out.push(0),
-        Some(events) => {
-            out.push(1);
-            history::encode(out, events)?;
-        }
-    }
-    Some(())
+    let Some(events) = events else {
+        out.push(0);
+        return Some(());
+    };
+    out.push(1);
+    let lists = was.filter(|_| !events.is_empty());
+    let carries = flow_meta
+        .zip(lists)
+        .map(|(flow_meta, (.., lists))| lists.carried(flow_meta, partition, id));
+    history::encode(out, events, carries.as_ref())
 }
 
 /// A record, its fields beyond the lifecycle record, and its history when
@@ -176,12 +191,12 @@ pub(crate) type Parts<'a> = (
     Option<&'a [HistoryEvent]>,
 );
 
-/// Reads one record; one a logged after-image names its values in takes
-/// them from `current`.
+/// Reads one record; what a logged change left as it was is taken from
+/// `current`.
 fn decode_record(
     reader: &mut Reader<'_>,
     limits: AdmissionLimits,
-    current: Option<Current<'_>>,
+    current: Option<&Current<'_>>,
 ) -> Result<Restored, Malformed> {
     let partition = Partition::parse(reader.bin()?);
     let id = reader.bin()?.to_vec();
@@ -236,11 +251,19 @@ fn decode_record(
     let meta = match reader.u8()? {
         0 => None,
         1 => Some(meta::decode(reader)?),
+        CHANGES => {
+            let was = current.and_then(|current| current.found(key));
+            Some(change::decode(reader, was.ok_or(Malformed)?.fields())?)
+        }
         _ => return Err(Malformed),
     };
     let history = match reader.u8()? {
         0 => None,
-        1 => Some(Carried::Events(history::decode(reader)?)),
+        1 => {
+            let changed = meta.as_ref().zip(current.map(Current::lists));
+            let carries = || changed.map(|(meta, lists)| lists.carried(meta, &partition, &id));
+            Some(Carried::Events(history::decode(reader, carries)?))
+        }
         SHARES => Some(Carried::Shared(Shared::read(reader)?.history())),
         _ => return Err(Malformed),
     };
@@ -264,79 +287,6 @@ pub(crate) type Policy = (Vec<u8>, u64, Vec<u8>);
 
 /// A governance record in an image: kind tag, name and stored form.
 pub(crate) type Governed = (u8, Vec<u8>, Vec<u8>);
-
-/// A finished Flow on disk as a shard image keeps it (ADR-016): where its
-/// image is, and what its catalog and removal entries need.
-pub(crate) struct StubImage {
-    pub(crate) partition: Partition,
-    pub(crate) id: Vec<u8>,
-    pub(crate) location: Location,
-    pub(crate) flow_type: Vec<u8>,
-    pub(crate) state: Vec<u8>,
-    pub(crate) updated_at: u64,
-    pub(crate) priority: u8,
-    pub(crate) removal: u64,
-    pub(crate) history: u64,
-    pub(crate) values: u64,
-}
-
-/// A stub to image: key, location, type, state, update time, priority,
-/// removal time, history and value counts.
-pub(crate) type StubEntry<'a> = (
-    (&'a Partition, &'a [u8]),
-    Location,
-    (&'a [u8], &'a [u8]),
-    (u64, u8, u64),
-    (u64, u64),
-);
-
-/// Writes a stub section: a count, then each stub.
-pub(crate) fn encode_stubs(out: &mut Vec<u8>, stubs: &[StubEntry<'_>]) -> Option<()> {
-    out.extend_from_slice(&u64::try_from(stubs.len()).ok()?.to_be_bytes());
-    stubs.iter().try_for_each(|stub| encode_stub(out, stub))
-}
-
-/// Writes one stub.
-pub(crate) fn encode_stub(
-    out: &mut Vec<u8>,
-    ((partition, id), location, (flow_type, state), (updated, priority, removal), counts): &StubEntry<'_>,
-) -> Option<()> {
-    bin(out, partition.name())?;
-    bin(out, id)?;
-    for number in [location.file, location.offset, u64::from(location.length)] {
-        out.extend_from_slice(&number.to_be_bytes());
-    }
-    bin(out, flow_type)?;
-    bin(out, state)?;
-    out.extend_from_slice(&updated.to_be_bytes());
-    out.push(*priority);
-    for number in [*removal, counts.0, counts.1] {
-        out.extend_from_slice(&number.to_be_bytes());
-    }
-    Some(())
-}
-
-fn decode_stub(reader: &mut Reader<'_>) -> Result<StubImage, Malformed> {
-    let partition = Partition::parse(reader.bin()?);
-    let id = reader.bin()?.to_vec();
-    let location = Location {
-        file: reader.u64()?,
-        offset: reader.u64()?,
-        length: u32::try_from(reader.u64()?).map_err(|_| Malformed)?,
-    };
-    Ok(StubImage {
-        partition,
-        id,
-        location,
-        flow_type: reader.bin()?.to_vec(),
-        state: reader.bin()?.to_vec(),
-        updated_at: reader.u64()?,
-        priority: reader.u8()?,
-        removal: reader.u64()?,
-        history: reader.u64()?,
-        values: reader.u64()?,
-    })
-}
 
 /// A shared value in a shard image.
 pub(crate) struct SharedValue {

@@ -122,7 +122,7 @@ fn the_ledger_keeps_the_newest_events_within_its_byte_budget() -> Result<(), Str
     let mut governance = Governance::default();
     for sequence in 1..=18_u64 {
         let message = vec![b'm'; 60_000];
-        governance.append(event(
+        governance.ledger.append(event(
             &format!("e{sequence}"),
             2_000 + sequence,
             Some(message),
@@ -133,34 +133,35 @@ fn the_ledger_keeps_the_newest_events_within_its_byte_budget() -> Result<(), Str
     assert!(stored.len() <= LEDGER_MAX_BYTES + 32, "{}", stored.len());
     assert!(governance.ledger.len() < 18);
     assert_eq!(
-        governance.ledger.last().map(|event| event.at_ms),
+        governance.ledger.iter().last().map(|event| event.at_ms),
         Some(2_018)
     );
     let mut many = Governance::default();
     for sequence in 0..1_005_u64 {
-        many.append(event(&format!("n{sequence}"), sequence, None))?;
+        many.ledger
+            .append(event(&format!("n{sequence}"), sequence, None))?;
     }
     assert_eq!(many.ledger.len(), LEDGER_MAX_EVENTS);
-    assert_eq!(many.ledger.first().map(|event| event.at_ms), Some(5));
+    assert_eq!(many.ledger.iter().next().map(|event| event.at_ms), Some(5));
     Ok(())
 }
 
 #[test]
 fn the_ledger_orders_by_time_and_keeps_an_id_once() -> Result<(), String> {
     let mut governance = Governance::default();
-    governance.append(event("late", 10, None))?;
-    governance.append(event("early", 5, None))?;
-    governance.append(event("tie", 10, None))?;
+    governance.ledger.append(event("late", 10, None))?;
+    governance.ledger.append(event("early", 5, None))?;
+    governance.ledger.append(event("tie", 10, None))?;
     let order: Vec<&[u8]> = governance
         .ledger
         .iter()
         .map(|event| event.id.as_slice())
         .collect();
     assert_eq!(order, [b"early".as_slice(), b"late", b"tie"]);
-    governance.append(event("late", 10, None))?;
+    governance.ledger.append(event("late", 10, None))?;
     assert_eq!(governance.ledger.len(), 3);
     assert_eq!(
-        governance.append(event("late", 11, None)),
+        governance.ledger.append(event("late", 11, None)),
         Err("ERR flow governance ledger event id already exists".to_owned())
     );
     Ok(())

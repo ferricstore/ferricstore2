@@ -264,7 +264,7 @@ pub(super) fn fast_spawn_children(body: &[u8], client_clock: bool) -> Option<Flo
     group.request_hash = children::request_hash((group_id, wait_state), &group, &parsed_children);
     for child in &parsed_children {
         group.add_running(
-            child.id.clone(),
+            &child.id,
             child
                 .partition_key
                 .clone()

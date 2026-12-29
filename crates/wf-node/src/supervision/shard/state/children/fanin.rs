@@ -3,7 +3,7 @@
 //! `WorkflowRecord` as well as full queue/lane/deadline reindexing on the first
 //! `N - 1` child completions of a `Wait::All` fan-in.
 
-use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
+use wf_application::commands::flow::history::{HistoryEvent, HistoryKind, LastLists};
 use wf_domain::history::EventKind;
 use wf_domain::workflow;
 use wf_types::version::TimestampMillis;
@@ -12,7 +12,7 @@ use super::super::super::command::Logged;
 use super::super::catalog::catalog_remove_in;
 use super::super::tally::Tally;
 use super::super::{Entry, Key, ShardState};
-use super::{ChildEvent, terminal};
+use super::{ChildEvent, finish, terminal};
 
 struct NonResolvingPlan {
     matched: usize,
@@ -78,7 +78,7 @@ fn plan_non_resolving_fanin(entry: &Entry, events: &[ChildEvent]) -> Option<NonR
 
 fn apply_non_resolving_events(
     entry: &mut Entry,
-    parent: &Key,
+    (parent, lists): (&Key, &LastLists),
     events: &[ChildEvent],
     (tally, out): (&mut Tally, &mut Vec<HistoryEvent>),
 ) {
@@ -86,14 +86,9 @@ fn apply_non_resolving_events(
         return;
     };
     for event in events {
-        let Some(group) = meta
-            .child_groups
-            .values_mut()
-            .find(|group| group.waits_for(&event.child))
-        else {
+        if finish(meta, event).is_none() {
             continue;
-        };
-        group.finish(&event.child, &event.status, event.refs.clone());
+        }
         let kind = child_event_kind(&event.status);
         if workflow::touch_in_place(
             &mut entry.record,
@@ -104,7 +99,8 @@ fn apply_non_resolving_events(
         {
             break;
         }
-        let mut history_event = HistoryEvent::of(&entry.record, entry.priority, meta, &parent.0);
+        let mut history_event =
+            HistoryEvent::of(&entry.record, entry.priority, meta, (&parent.0, lists));
         history_event.kind = HistoryKind::Event(kind);
         let recording = tally.recording(meta.history_max_events);
         entry.history.push_clamped(&mut history_event, recording);
@@ -134,15 +130,16 @@ impl ShardState {
             self.attr_index.remove(plan.seq, plan.old_updated);
         }
         let mut applied = Vec::with_capacity(plan.matched);
+        let was = self.hot(parent).map(|entry| self.before(entry));
         if let Some(entry) = self.records.hot_mut_key(parent) {
             let told = (&mut self.tally, &mut applied);
-            apply_non_resolving_events(entry, parent, events, told);
+            apply_non_resolving_events(entry, (parent, &self.lists), events, told);
         }
         if plan.final_updated != plan.old_updated {
             self.reinsert_updated_indexes(parent);
         }
         if !applied.is_empty()
-            && let Ok(change) = self.after_image_with_events(parent, &applied)
+            && let Ok(change) = self.after_image_with_events(parent, &applied, was)
         {
             logged.push(change);
         }

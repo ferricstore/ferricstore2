@@ -109,7 +109,7 @@ fn an_after_image_naming_a_value_finds_it_in_a_flow_this_member_has_on_disk() ->
         &id,
         entry.priority,
         (&entry.record, entry.meta.as_deref(), None),
-        Kept::Unlogged(shard.cold_store()),
+        Kept::Unlogged(shard.cold_store(), None),
     )
     .ok_or("not encoded")?;
     // This member has the finished Flow on disk by then.

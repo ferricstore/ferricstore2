@@ -3,7 +3,7 @@
 
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::ServiceError;
-use wf_consensus::group::{NEWEST, OLDEST, RELEASES};
+use wf_consensus::group::{LISTS, NEWEST, OLDEST, RELEASES};
 use wf_domain::workflow::Outcome;
 
 use super::super::command::Logged;
@@ -27,6 +27,30 @@ impl ShardState {
     /// that did.
     pub(crate) fn stored_at(&mut self, level: u16) {
         self.level.stored = self.level.stored.max(level);
+    }
+
+    /// Whether everything this node wrote so far is of a form that releases
+    /// before level [`LISTS`] read, and no group decided to leave them behind.
+    pub(super) const fn keeps_older_form(&self) -> bool {
+        self.level.active.is_alone() && self.level.stored < LISTS
+    }
+
+    /// The shard is about to log a change as what changed. The first time on a
+    /// node of its own its log is to say the level before it, so that a
+    /// release that does not read it says so and stops there.
+    pub(super) fn told_change(&mut self) {
+        if self.level.active.is_alone() {
+            self.level.note |= !self.level.noted;
+            self.stored_at(LISTS);
+        }
+    }
+
+    /// The record that says the level, when this round's log is to begin with
+    /// it.
+    pub(crate) fn take_level_note(&mut self) -> Option<Logged> {
+        let level = &mut self.level;
+        level.noted |= level.note;
+        std::mem::take(&mut level.note).then_some(Logged::Level(LISTS))
     }
 
     /// Notes the level of a whole Flow's form before it is stored: one that

@@ -11,7 +11,7 @@ use super::Kept;
 fn a_count_of_releases_is_written_only_when_there_is_one() -> Result<(), String> {
     let encoded = |meta: &FlowMeta| -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        super::encode(&mut out, meta, Kept::Resident).ok_or("encode")?;
+        super::encode(&mut out, meta, Kept::Resident, true).ok_or("encode")?;
         Ok(out)
     };
     let plain = FlowMeta::default();

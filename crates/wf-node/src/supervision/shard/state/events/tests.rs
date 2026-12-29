@@ -3,7 +3,7 @@ mod shared;
 mod spill;
 mod stored;
 
-use wf_application::commands::flow::history::HistoryEvent;
+use wf_application::commands::flow::history::{HistoryEvent, LastLists};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::history::EventKind;
@@ -80,12 +80,23 @@ fn push_both(
 ) {
     let partition = Partition::Auto(7);
     let mut tally = Tally::default();
-    fast.push_record(record, priority, meta, &partition, tally.recording(cap));
+    fast.push_record(
+        record,
+        priority,
+        meta,
+        (&partition, &LastLists::default()),
+        tally.recording(cap),
+    );
     let defaults = FlowMeta {
         history_max_events: cap,
         ..FlowMeta::default()
     };
-    let event = HistoryEvent::of(record, priority, meta.unwrap_or(&defaults), &partition);
+    let event = HistoryEvent::of(
+        record,
+        priority,
+        meta.unwrap_or(&defaults),
+        (&partition, &LastLists::default()),
+    );
     reference.push(&event, tally.recording(cap));
 }
 

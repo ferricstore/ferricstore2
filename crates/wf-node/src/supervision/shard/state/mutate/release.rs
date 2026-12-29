@@ -2,7 +2,7 @@
 //! `FLOW.RELEASE` (ADR-048), which is a retry once the Flow was released as
 //! often as its type allows.
 
-use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
+use wf_application::commands::flow::history::{HistoryEvent, HistoryKind, Text};
 use wf_application::commands::flow::mutate::{Change, Mutation};
 use wf_application::commands::flow::policy::DEFAULT_MAX_RELEASES;
 use wf_application::commands::flow::term::{self, Term};
@@ -35,9 +35,9 @@ impl Decided {
         if let Change::Release { reason, .. } = &mutation.change {
             if self.released {
                 event.kind = HistoryKind::Released;
-                event.extras[4].clone_from(reason);
+                event.extras[4] = reason.clone().map(Text::from);
             } else {
-                event.extras[4] = Some(PAST_LIMIT.to_vec());
+                event.extras[4] = Some(PAST_LIMIT.to_vec().into());
             }
         }
         event.retry = self.retry;

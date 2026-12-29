@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
+use wf_application::commands::flow::history::{HistoryEvent, HistoryKind, LastLists};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowRecord;
@@ -117,10 +117,10 @@ impl History {
         record: &WorkflowRecord,
         priority: u8,
         meta: Option<&FlowMeta>,
-        partition: &Partition,
+        place: (&Partition, &LastLists),
         recording: Recording<'_>,
     ) {
-        self.push_record_with_worker_arc(record, priority, meta, partition, recording, None);
+        self.push_record_with_worker_arc(record, priority, meta, place, recording, None);
     }
 
     /// Like [`Self::push_record`], reusing a pre-shared `worker_arc` when
@@ -131,7 +131,7 @@ impl History {
         record: &WorkflowRecord,
         priority: u8,
         meta: Option<&FlowMeta>,
-        partition: &Partition,
+        place: (&Partition, &LastLists),
         mut recording: Recording<'_>,
         worker_arc: Option<&Arc<[u8]>>,
     ) {
@@ -149,7 +149,7 @@ impl History {
             ..FlowMeta::default()
         };
         let flow_meta = meta.unwrap_or(&defaults);
-        let event = HistoryEvent::of(record, priority, flow_meta, partition);
+        let event = HistoryEvent::of(record, priority, flow_meta, place);
         self.append(&event, cap);
     }
 }

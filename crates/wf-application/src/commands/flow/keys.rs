@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::routing::{Partition, write_base64url_nopad};
 
-fn push_u64(out: &mut Vec<u8>, mut value: u64) {
+/// Appends `value` in decimal digits.
+pub(super) fn push_u64(out: &mut Vec<u8>, mut value: u64) {
     let mut buf = [0_u8; 20];
     let mut pos = buf.len();
     loop {
@@ -64,11 +65,21 @@ pub fn write_named_value_ref(
     name: &[u8],
     version: u64,
 ) {
+    write_named_value_prefix(out, partition, owner);
+    write_named_value_end(out, name, version);
+}
+
+/// What the references of all named values of Flow `owner` begin with.
+pub(super) fn write_named_value_prefix(out: &mut Vec<u8>, partition: &Partition, owner: &[u8]) {
     out.extend_from_slice(b"f:{");
     partition.write_tag(out);
     out.extend_from_slice(b"}:v:n:");
     write_base64url_nopad(owner, out);
     out.push(b':');
+}
+
+/// What the reference of one named value ends with.
+pub(super) fn write_named_value_end(out: &mut Vec<u8>, name: &[u8], version: u64) {
     write_base64url_nopad(name, out);
     out.push(b':');
     push_u64(out, version);

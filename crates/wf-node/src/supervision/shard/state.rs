@@ -13,6 +13,7 @@ mod attr_index;
 mod batch;
 mod capture;
 mod catalog;
+mod changed;
 mod children;
 mod claim;
 pub(crate) mod cold;
@@ -73,6 +74,7 @@ use std::sync::Arc;
 
 use cold::names::{Names, Partitions};
 use events::History;
+use wf_application::commands::flow::history::LastLists;
 use wf_application::commands::flow::{
     governance::{Kind, limit},
     policy::Installed,
@@ -158,6 +160,8 @@ pub(crate) struct ShardState {
     /// rebuilt on a miss when Flows were added since (`tags_at`).
     tags: Map<String, Partition>,
     tags_at: u64,
+    /// The lists of values its events made last.
+    lists: LastLists,
     /// Whether changes are live; replay re-applies logged parent changes
     /// instead of queueing child events.
     live: bool,
@@ -243,6 +247,7 @@ impl ShardState {
             schedule_wakes: Vec::new(),
             tags: Map::default(),
             tags_at: 0,
+            lists: LastLists::default(),
             live: false,
             on_hold: false,
             contents: install::Contents::Whole,

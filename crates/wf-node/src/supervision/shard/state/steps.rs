@@ -102,7 +102,7 @@ impl ShardState {
         })
         .map_err(ServiceError::Domain)?;
         let mut events = Vec::with_capacity(spec.states.len().saturating_add(1));
-        events.push(HistoryEvent::of(&record, 0, &meta, &key.0));
+        events.push(HistoryEvent::of(&record, 0, &meta, (&key.0, &self.lists)));
         let mut at = now;
         for pair in spec.states.windows(2) {
             let [from, to] = pair else { continue };
@@ -126,7 +126,7 @@ impl ShardState {
                 },
             )
             .map_err(ServiceError::Domain)?;
-            events.push(HistoryEvent::of(&record, 0, &meta, &key.0));
+            events.push(HistoryEvent::of(&record, 0, &meta, (&key.0, &self.lists)));
         }
         at = at.saturating_add(1);
         let lease = record.lease().ok_or(ServiceError::Unavailable)?;
@@ -149,7 +149,7 @@ impl ShardState {
         }
         let removal_at = at.max(wall).saturating_add(meta.retention_ttl_ms);
         meta.terminal_until = Some(removal_at);
-        events.push(HistoryEvent::of(&record, 0, &meta, &key.0));
+        events.push(HistoryEvent::of(&record, 0, &meta, (&key.0, &self.lists)));
         self.fits(&key, (&record, 0, Some(&meta)), &events)?;
         let plain_terminal = !self.policies.contains_key(&spec.flow_type)
             && spec.payload.as_ref().is_none_or(|p| p.len() <= 64 * 1024)
@@ -157,9 +157,9 @@ impl ShardState {
         if plain_terminal {
             self.insert_completed_chain(&key, record, meta, &events, removal_at)?;
         } else {
-            self.put_events(key.clone(), (record, 0, Some(Box::new(meta))), &events);
+            let _new = self.put_events(key.clone(), (record, 0, Some(Box::new(meta))), &events);
         }
-        self.after_image_with_events(&key, &events)
+        self.after_image_with_events(&key, &events, None)
     }
 
     fn insert_completed_chain(

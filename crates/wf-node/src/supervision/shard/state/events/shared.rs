@@ -21,9 +21,13 @@
 
 use std::borrow::Cow;
 
-use wf_application::commands::flow::history::HistoryEvent;
+use wf_application::commands::flow::history::{HistoryEvent, Text};
 
 use super::packed::{Cursor, EncodedHistory, bytes, decode, skip_head, skip_one, varint};
+pub(super) use way::way;
+use way::{before, way_back};
+
+mod way;
 
 /// The first three extras are in the history's list.
 pub(super) const SHARED: u8 = 1 << 7;
@@ -35,7 +39,7 @@ const CARRIED: u8 = 0b111;
 /// and most Flows come back from disk to end.
 pub(super) const WORTH_SHARING: usize = 1_024;
 
-type Extras = [Option<Vec<u8>>; 7];
+type Extras = [Option<Text>; 7];
 
 /// Which of `extras` are there, a bit each.
 fn present(extras: &Extras) -> u8 {
@@ -45,7 +49,7 @@ fn present(extras: &Extras) -> u8 {
         .fold(0, |bits, extra| (bits << 1) | u8::from(extra.is_some()))
 }
 
-fn carried(extras: &Extras) -> impl Iterator<Item = &Vec<u8>> {
+fn carried(extras: &Extras) -> impl Iterator<Item = &Text> {
     extras.iter().take(3).flatten()
 }
 
@@ -94,31 +98,6 @@ fn list_of(extras: &Extras) -> Box<[u8]> {
     list.into_boxed_slice()
 }
 
-/// How many bytes `left` and `right` have in common from the start.
-fn common<'a>(left: impl Iterator<Item = &'a u8>, right: impl Iterator<Item = &'a u8>) -> usize {
-    left.zip(right).take_while(|(l, r)| l == r).count()
-}
-
-/// The way from the list `new` back to `old`; back to nothing when there
-/// was no list.
-fn way_back(old: &[u8], new: &[u8]) -> Vec<u8> {
-    let (old_head, old) = halves(old).unwrap_or((&[0], &[]));
-    let (_, new) = halves(new).unwrap_or_default();
-    let start = common(old.iter(), new.iter());
-    let old_rest = old.get(start..).unwrap_or_default();
-    let new_rest = new.get(start..).unwrap_or_default();
-    let end = common(old_rest.iter().rev(), new_rest.iter().rev());
-    let between = old_rest
-        .get(..old_rest.len().saturating_sub(end))
-        .unwrap_or_default();
-    let mut way = Vec::with_capacity(between.len().saturating_add(16));
-    way.extend_from_slice(old_head);
-    varint(&mut way, u64::try_from(start).unwrap_or(u64::MAX));
-    varint(&mut way, u64::try_from(end).unwrap_or(u64::MAX));
-    way.extend_from_slice(between);
-    way
-}
-
 /// How many bytes the texts of `list` take; `None` when it is no list.
 pub(super) fn texts(list: &[u8]) -> Option<usize> {
     let mut cursor = Cursor(list);
@@ -129,32 +108,6 @@ pub(super) fn texts(list: &[u8]) -> Option<usize> {
         .try_fold(0, usize::checked_add)?;
     let bits = list.first().copied()?;
     (bits & !CARRIED == 0 && told == cursor.0.len()).then_some(told)
-}
-
-/// How many bytes the texts of the list take that `back` leads to, and how
-/// many it takes from the one it starts at; `None` when it is no way back.
-pub(super) fn way(back: &[u8]) -> Option<(usize, usize)> {
-    let mut cursor = Cursor(back);
-    let lengths = lengths(&mut cursor)?;
-    let told = lengths
-        .into_iter()
-        .flatten()
-        .try_fold(0, usize::checked_add)?;
-    let start = usize::try_from(cursor.varint()?).ok()?;
-    let takes = start.checked_add(usize::try_from(cursor.varint()?).ok()?)?;
-    let whole = takes.checked_add(cursor.0.len())? == told;
-    (back.first()? & !CARRIED == 0 && whole).then_some((told, takes))
-}
-
-/// The list before `list`, by the way back an event holds.
-fn before(list: &[u8], way: &[u8]) -> Option<Vec<u8>> {
-    let (head, rest) = halves(way)?;
-    let (_, texts) = halves(list)?;
-    let mut cursor = Cursor(rest);
-    let start = usize::try_from(cursor.varint()?).ok()?;
-    let end = usize::try_from(cursor.varint()?).ok()?;
-    let end = texts.len().checked_sub(end)?;
-    Some([head, texts.get(..start)?, cursor.0, texts.get(end..)?].concat())
 }
 
 /// An event in memory: everything before its `present` byte, that byte, the

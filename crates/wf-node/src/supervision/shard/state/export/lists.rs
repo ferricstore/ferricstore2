@@ -42,7 +42,15 @@ fn events(last: EventKind, state: &[u8]) -> Vec<HistoryEvent> {
         priority: 0,
         refs: [None; 3],
         retry: None,
-        extras: [Some(names.clone()), None, None, None, None, None, None],
+        extras: [
+            Some(names.clone().into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
     };
     (1..=EVENTS).map(event).collect()
 }

@@ -146,6 +146,7 @@ impl ShardState {
 
 #[cfg(test)]
 mod tests {
+    use wf_application::commands::flow::history::LastLists;
     use wf_application::commands::queue::Partition;
     use wf_domain::history::EventKind;
     use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
@@ -190,7 +191,7 @@ mod tests {
             &record,
             0,
             None,
-            &partition,
+            (&partition, &LastLists::default()),
             Tally::default().recording(100),
         );
         let rec_bytes = image::encode_one(

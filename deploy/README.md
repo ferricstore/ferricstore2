@@ -339,7 +339,9 @@ commands, over the native protocol (`COMMAND_EXEC`) or HTTP:
   and answers the level then active. It is refused, naming the members, while
   one runs an older release or does not answer. **After it, no member can go
   back to a release that does not read that level**: such a member stops when
-  it starts. Commands new in a release may be refused until then.
+  it starts. Commands new in a release may be refused until then. What a release
+  made faster may wait for it too: until a group is raised to level 3, each change of
+  a Flow writes all the Flow carries to every member's log.
 
 Both need the permission of `CLUSTER.PROMOTE`.
 
@@ -352,10 +354,10 @@ A node without a group has no level to raise and writes a release's new forms
 at once. It can go back to an older release until it stores the first of them:
 
 - for 0.2.10 and before, until the first `FLOW.RELEASE`;
-- for 0.2.15 and before, until it writes the history of a Flow that carries named
-  values, attributes or state metadata through several events: about 1 KiB of
-  them, all events taken together, which a few values reach in a few events. It
-  writes one with its next snapshot, or when such a Flow ends.
+- for 0.2.15 and before, until it changes a Flow that carries 1 KiB or more of named
+  values, signal keys, effects, children or attributes, or writes the history of one
+  that carried less through several events: about 1 KiB of it, all events taken
+  together. It writes a history with its next snapshot, or when such a Flow ends.
 
 From then on the older release refuses the data when it starts. So keep a copy of
 the data directory, taken while the node is stopped, if you may want to go back.

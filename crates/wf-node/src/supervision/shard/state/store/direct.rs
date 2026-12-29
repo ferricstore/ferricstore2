@@ -151,7 +151,7 @@ impl ShardState {
                 &stored.record,
                 stored.priority,
                 None,
-                &key.0,
+                (&key.0, &self.lists),
                 self.tally.recording(history::default_cap()),
             );
             if let Some(log) = log {

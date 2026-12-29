@@ -226,8 +226,8 @@ impl ShardState {
             })
         } else {
             self.fits(&key, (&record, priority, meta.as_deref()), &[])?;
-            self.put(key.clone(), (record, priority, meta), None);
-            self.after_image(&key)?
+            let _new = self.put(key.clone(), (record, priority, meta), None);
+            self.after_image(&key, None)?
         };
         let reply = self
             .record_term(&key, &Include::default())
@@ -284,7 +284,7 @@ impl ShardState {
                 &stored.record,
                 stored.priority,
                 None,
-                &key.0,
+                (&key.0, &self.lists),
                 self.tally.recording(history::default_cap()),
             );
             if let Some(log) = log {

@@ -1,14 +1,15 @@
 //! A Flow's effects and governance ledger as stored with the Flow, and the
 //! reply maps Elixir builds from them (`public_effect/2`, ledger events).
 
-use std::collections::BTreeMap;
-
+use super::super::pages::{Pages, Weigh};
 use super::super::term::{Term, map};
-use super::{LEDGER_MAX_BYTES, LEDGER_MAX_EVENTS, Status};
+use super::Status;
 
 mod credit;
+mod ledger;
 
 pub use credit::Credit;
+pub use ledger::{Event, Kind, Ledger, LedgerChanges};
 
 /// One effect of a Flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,64 +42,40 @@ pub struct Effect {
     pub latency_ms: Option<u64>,
 }
 
-/// What a ledger event records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// An effect reached a status.
-    Effect(Status),
-    /// A reservation the policy refused.
-    EffectDenied,
-}
-
-impl Kind {
-    fn name(self) -> String {
-        match self {
-            Self::Effect(status) => format!("effect_{}", status.name()),
-            Self::EffectDenied => "effect_denied".to_owned(),
-        }
-    }
-
-    fn parse(name: &[u8]) -> Option<Self> {
-        if name == b"effect_denied" {
-            return Some(Self::EffectDenied);
-        }
-        name.strip_prefix(b"effect_")
-            .and_then(Status::parse)
-            .map(Self::Effect)
-    }
-}
-
-/// One governance ledger event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Event {
-    /// Its id: deterministic for effect moves, numbered for refusals.
-    pub id: Vec<u8>,
-    /// What it records.
-    pub kind: Kind,
-    /// When.
-    pub at_ms: u64,
-    /// The effect's key.
-    pub effect_key: Vec<u8>,
-    /// The effect's type.
-    pub effect_type: Vec<u8>,
-    /// The policy hash in force.
-    pub policy_hash: Vec<u8>,
-    /// A refusal's code, message and policy.
-    pub denial: Option<[Vec<u8>; 3]>,
-}
-
 /// A Flow's effects by key, its ledger in time order, how many refusals it
 /// has recorded (numbering their event ids), and the limit credit it holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Governance {
     /// Effects by key.
-    pub effects: BTreeMap<Vec<u8>, Effect>,
+    pub effects: Pages<Vec<u8>, Effect>,
     /// Ledger events, oldest first.
-    pub ledger: Vec<Event>,
+    pub ledger: Ledger,
     /// Refusals recorded so far.
     pub denials: u64,
     /// The limit credit of its last governed claim.
     pub credit: Option<Credit>,
+}
+
+impl Weigh for Effect {
+    fn weight(&self) -> usize {
+        let named = [
+            &self.effect_type,
+            &self.flow_type,
+            &self.state,
+            &self.operation_digest,
+            &self.policy_hash,
+        ];
+        let set = [
+            &self.idempotency_key,
+            &self.external_id,
+            &self.error,
+            &self.reason,
+        ];
+        named
+            .into_iter()
+            .chain(set.into_iter().flatten())
+            .fold(0, |sum, field| sum.saturating_add(field.len()))
+    }
 }
 
 /// The Flow fields every view carries.
@@ -153,77 +130,6 @@ impl Effect {
             entries.push(("decision", Term::text(decision)));
         }
         map(entries)
-    }
-}
-
-impl Event {
-    /// The event as `FLOW.GOVERNANCE.LEDGER` lists it.
-    #[must_use]
-    pub fn view(&self, owner: Owner<'_>) -> Term {
-        let status = match self.kind {
-            Kind::Effect(status) => status.name(),
-            Kind::EffectDenied => "denied",
-        };
-        let mut entries = vec![
-            ("id", bin(&self.id)),
-            ("flow_id", bin(owner.id)),
-            ("partition_key", bin(owner.partition_key)),
-            ("kind", Term::text(&self.kind.name())),
-            ("at_ms", Term::int(self.at_ms)),
-            ("effect_key", bin(&self.effect_key)),
-            ("effect_type", bin(&self.effect_type)),
-            ("status", Term::text(status)),
-            ("policy_hash", bin(&self.policy_hash)),
-            ("policy_version", Term::Nil),
-        ];
-        if let Some([code, message, policy]) = &self.denial {
-            entries.extend([
-                ("code", bin(code)),
-                ("message", bin(message)),
-                ("policy", bin(policy)),
-            ]);
-        }
-        map(entries)
-    }
-
-    fn term(&self) -> Term {
-        let mut entries = vec![
-            ("id", bin(&self.id)),
-            ("kind", Term::text(&self.kind.name())),
-            ("at_ms", Term::int(self.at_ms)),
-            ("effect_key", bin(&self.effect_key)),
-            ("effect_type", bin(&self.effect_type)),
-            ("policy_hash", bin(&self.policy_hash)),
-        ];
-        if let Some(denial) = &self.denial {
-            entries.push((
-                "denial",
-                Term::List(denial.iter().map(|part| bin(part)).collect()),
-            ));
-        }
-        map(entries)
-    }
-
-    fn from_term(term: &Term) -> Option<Self> {
-        let denial = match term.get(b"denial") {
-            None => None,
-            Some(Term::List(parts)) => match parts.as_slice() {
-                [Term::Bin(code), Term::Bin(message), Term::Bin(policy)] => {
-                    Some([code.clone(), message.clone(), policy.clone()])
-                }
-                _ => return None,
-            },
-            Some(_) => return None,
-        };
-        Some(Self {
-            id: text(term, "id")?,
-            kind: Kind::parse(&text(term, "kind")?)?,
-            at_ms: integer(term, "at_ms")?,
-            effect_key: text(term, "effect_key")?,
-            effect_type: text(term, "effect_type")?,
-            policy_hash: text(term, "policy_hash")?,
-            denial,
-        })
     }
 }
 
@@ -339,52 +245,5 @@ impl Governance {
             denials: u64::try_from(*denials).ok()?,
             credit,
         })
-    }
-
-    /// `Ledger.put_event/3`: appends `event` in time order (an equal event
-    /// already present is kept once), then keeps the newest
-    /// [`LEDGER_MAX_EVENTS`] within [`LEDGER_MAX_BYTES`].
-    ///
-    /// # Errors
-    /// Elixir's text when another event holds the id.
-    pub fn append(&mut self, event: Event) -> Result<(), String> {
-        if let Some(existing) = self.ledger.iter().find(|held| held.id == event.id) {
-            return if *existing == event {
-                Ok(())
-            } else {
-                Err("ERR flow governance ledger event id already exists".to_owned())
-            };
-        }
-        self.ledger.push(event);
-        // A stable sort keeps arrival order among events at one time.
-        self.ledger.sort_by_key(|event| event.at_ms);
-        let excess = self.ledger.len().saturating_sub(LEDGER_MAX_EVENTS);
-        self.ledger.drain(..excess);
-        // Drop the oldest until the encoded list fits, keeping the newest.
-        let sizes: Vec<usize> = self.ledger.iter().map(encoded_size).collect();
-        let mut total = sizes
-            .iter()
-            .fold(LIST_HEADER_BYTES, |sum, size| sum.saturating_add(*size));
-        let mut dropped: usize = 0;
-        for size in &sizes {
-            if total <= LEDGER_MAX_BYTES || dropped.saturating_add(1) >= sizes.len() {
-                break;
-            }
-            total = total.saturating_sub(*size);
-            dropped = dropped.saturating_add(1);
-        }
-        self.ledger.drain(..dropped);
-        Ok(())
-    }
-}
-
-/// A list's tag and count before its items.
-const LIST_HEADER_BYTES: usize = 5;
-
-fn encoded_size(event: &Event) -> usize {
-    let mut out = Vec::new();
-    match event.term().encode(&mut out) {
-        Some(()) => out.len(),
-        None => usize::MAX,
     }
 }

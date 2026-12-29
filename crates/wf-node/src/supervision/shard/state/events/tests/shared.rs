@@ -26,7 +26,8 @@ pub(super) fn event(index: u64, lists: [Option<Vec<u8>>; 3]) -> HistoryEvent {
         priority: 1,
         refs: [Some(1), None, None],
         retry: None,
-        extras: [names, attributes, state_meta, None, None, None, None],
+        extras: [names, attributes, state_meta, None, None, None, None]
+            .map(|text| text.map(Into::into)),
     }
 }
 
@@ -154,7 +155,7 @@ fn a_loaded_history_keeps_the_list_once_too() -> Result<(), String> {
 #[test]
 fn the_file_form_holds_each_list_in_full() {
     let mut first = event(0, [Some(b"{\"a\":1}".to_vec()), None, Some(b"{}".to_vec())]);
-    first.extras[3] = Some(b"paid".to_vec());
+    first.extras[3] = Some(b"paid".to_vec().into());
     let second = HistoryEvent {
         version: 2,
         ..first.clone()
@@ -218,7 +219,7 @@ fn any_mix_of_lists_reads_saves_and_loads_like_plain_events() -> Result<(), Stri
             if let (0..=2, Some(last)) = (dice.roll(6), model.last()) {
                 next.extras.clone_from(&last.extras);
             }
-            next.extras[3] = (dice.roll(4) == 0).then(|| b"paid".to_vec());
+            next.extras[3] = (dice.roll(4) == 0).then(|| b"paid".to_vec().into());
             history.push(&next, tally.recording(cap));
             model.push(next);
             if u64::try_from(model.len()).unwrap_or(0) > cap {

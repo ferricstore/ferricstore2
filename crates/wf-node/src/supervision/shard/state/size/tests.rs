@@ -93,9 +93,13 @@ impl Shard {
     fn sizes(&self, meta: &FlowMeta, events: usize) -> TestResult<(usize, usize)> {
         let entry = self.state.hot(&self.key).ok_or("no Flow")?;
         let flow = (&entry.record, 0, Some(meta));
-        let event = HistoryEvent::of(&entry.record, 0, meta, &self.key.0);
+        let event = HistoryEvent::of(&entry.record, 0, meta, (&self.key.0, &self.state.lists));
         let events = vec![event; events];
-        let counted = bound(&self.key, flow, events.len());
+        let counted = self.state.counted(&self.key, flow, &events);
+        let guessed = guess(&self.key, flow, events.len());
+        if guessed < counted {
+            return Err(format!("{guessed} guessed, {counted} counted").into());
+        }
         let taken = self.state.takes(&self.key, flow, &events);
         Ok((counted, taken.ok_or("not encoded")?))
     }
@@ -131,7 +135,7 @@ fn filled(count: usize, length: usize) -> FlowMeta {
         meta.retained
             .insert(kept.clone(), Retained::Bytes(vec![b'k'; length]));
         meta.retained_unlogged.push(kept);
-        group.add_running(key.clone(), vec![b'c'; length]);
+        group.add_running(&key, vec![b'c'; length]);
         governance.effects.insert(key.clone(), effect(length));
         governance.ledger.push(event(&key, length));
     }
@@ -208,6 +212,38 @@ fn a_flow_is_never_counted_to_take_less_than_its_record_takes() -> TestResult {
 }
 
 #[test]
+fn many_small_items_are_counted_for_about_what_they_take() -> TestResult {
+    let shard = Shard::new(b"p", b"f", 10)?;
+    let mut keys = FlowMeta::default();
+    let mut values = FlowMeta::default();
+    let mut references = FlowMeta::default();
+    for n in 0..10_000 {
+        let key = format!("key-{n}").into_bytes();
+        keys.signal_keys.insert(key.clone(), vec![b'd'; 32]);
+        values
+            .values
+            .insert(key.clone(), NamedValue::new(1, vec![b'v'; 32]));
+        references.value_refs.insert(key, vec![b'r'; 60]);
+    }
+    for (what, meta) in [
+        ("keys", keys),
+        ("values", values),
+        ("references", references),
+    ] {
+        let entry = shard.state.hot(&shard.key).ok_or("no Flow")?;
+        let flow = (&entry.record, 0, Some(&meta));
+        let taken = takes(&shard, &meta)?;
+        let counted = shard.state.counted(&shard.key, flow, &[]);
+        assert!(counted >= taken, "{what}: {counted} < {taken}");
+        assert!(
+            counted < taken + taken / 50 + 2_048,
+            "{what}: {counted} for {taken}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn labels_take_no_more_than_they_are_counted_for() -> TestResult {
     let shard = Shard::new(b"p", b"f", 10)?;
     let (counted, taken) = shard.sizes(&labelled()?, 1)?;
@@ -253,16 +289,14 @@ fn a_running_child_is_counted_for_what_its_end_adds() -> TestResult {
     let mut group = ChildGroup::new(Wait::All, true, true, b"done".to_vec(), b"failed".to_vec());
     let children: Vec<Vec<u8>> = (0..200).map(|n| name(n, 60)).collect();
     for child in &children {
-        group.add_running(child.clone(), vec![b'c'; 40]);
+        group.add_running(child, vec![b'c'; 40]);
     }
     meta.child_groups.insert(b"group".to_vec(), group.clone());
     let running = takes(&shard, &meta)?;
     let partition = Partition::Named(vec![b'c'; 40]);
     for child in &children {
         let result = wf_application::commands::flow::keys::value_ref(&partition, 'r', child, 9);
-        let ended = (b"completed".to_vec(), Some(result), None);
-        group.children.insert(child.clone(), ended.0.clone());
-        group.results.insert(child.clone(), ended);
+        group.finish(child, b"completed", (Some(result), None));
     }
     meta.child_groups.insert(b"group".to_vec(), group);
     let ended = takes(&shard, &meta)?;

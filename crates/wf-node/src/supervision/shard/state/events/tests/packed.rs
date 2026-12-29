@@ -58,13 +58,13 @@ fn rich_event(index: u64, at: u64, with_retry: bool, all_extras: bool) -> Histor
         }),
         extras: if all_extras {
             [
-                Some(b"{\"v\":{\"version\":1}}".to_vec()),
-                Some(b"{\"env\":\"prod\"}".to_vec()),
-                Some(b"{\"s\":{\"k\":1}}".to_vec()),
-                Some(b"sig".to_vec()),
-                Some(b"active_timeout".to_vec()),
-                Some(b"60000".to_vec()),
-                Some(b"1000-1".to_vec()),
+                Some(b"{\"v\":{\"version\":1}}".to_vec().into()),
+                Some(b"{\"env\":\"prod\"}".to_vec().into()),
+                Some(b"{\"s\":{\"k\":1}}".to_vec().into()),
+                Some(b"sig".to_vec().into()),
+                Some(b"active_timeout".to_vec().into()),
+                Some(b"60000".to_vec().into()),
+                Some(b"1000-1".to_vec().into()),
             ]
         } else {
             Default::default()

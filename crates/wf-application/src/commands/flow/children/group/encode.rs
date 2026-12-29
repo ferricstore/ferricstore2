@@ -1,7 +1,6 @@
 //! Direct FSNP typed-map encoder for [`super::ChildGroup`].
 
-use std::collections::BTreeMap;
-
+use super::super::super::pages::Pages;
 use super::ChildGroup;
 
 fn put_key(out: &mut Vec<u8>, key: &[u8]) -> Option<()> {
@@ -22,7 +21,7 @@ fn put_u64_entry(out: &mut Vec<u8>, key: &[u8], val: u64) -> Option<()> {
     Some(())
 }
 
-fn put_text_map(out: &mut Vec<u8>, entries: &BTreeMap<Vec<u8>, Vec<u8>>) -> Option<()> {
+fn put_text_map(out: &mut Vec<u8>, entries: &Pages<Vec<u8>, Vec<u8>>) -> Option<()> {
     out.push(6);
     out.extend_from_slice(&u32::try_from(entries.len()).ok()?.to_be_bytes());
     for (k, v) in entries {

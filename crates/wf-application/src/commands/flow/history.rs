@@ -6,20 +6,24 @@
 //! in Elixir's history streams, with an empty string for nil. Event ids are
 //! `<at>-<version>`.
 
+mod carried;
 mod encode;
 #[cfg(test)]
 mod encode_tests;
 mod query;
+mod text;
 
+pub use carried::{LastLists, Lists};
 pub use encode::{EncodedValuePair, encode_history_into, encode_value_pair_into};
 pub use query::{HistoryQuery, parse};
+pub use text::Text;
 
 use wf_domain::history::{EventKind, RetryHistory};
 use wf_domain::workflow::WorkflowRecord;
 
+use super::keys;
 use super::record::{DEFAULT_HISTORY_MAX_EVENTS, FlowMeta};
 use super::term::{Term, map};
-use super::{json, keys};
 use crate::routing::Partition;
 
 /// What a history event records: a lifecycle change the domain decided, or
@@ -81,7 +85,7 @@ pub struct HistoryEvent {
     /// after the event, each when not empty, then a signal's name, then the
     /// reason and limit of an active-time timeout, then the event the Flow
     /// was last rewound to.
-    pub extras: [Option<Vec<u8>>; 7],
+    pub extras: [Option<Text>; 7],
 }
 
 /// Names of [`HistoryEvent::extras`], in order.
@@ -95,13 +99,12 @@ pub(super) const EXTRAS: [&str; 6] = [
 ];
 
 /// The JSON extras of a Flow's fields, as Elixir adds them to each event.
-fn extras(meta: &FlowMeta, partition: &Partition, id: &[u8]) -> [Option<Vec<u8>>; 7] {
-    let value_refs = (!meta.values.is_empty() || !meta.value_refs.is_empty())
-        .then(|| json::encode_value_refs(&meta.values, &meta.value_refs, partition, id));
-    let attributes =
-        (!meta.attributes.is_empty()).then(|| json::encode_attributes(&meta.attributes));
-    let state_meta =
-        (!meta.state_meta.is_empty()).then(|| json::encode_state_meta(&meta.state_meta));
+fn extras(
+    meta: &FlowMeta,
+    (partition, lists): (&Partition, &LastLists),
+    id: &[u8],
+) -> [Option<Text>; 7] {
+    let [value_refs, attributes, state_meta] = lists.carried(meta, partition, id);
     [
         value_refs,
         attributes,
@@ -109,18 +112,19 @@ fn extras(meta: &FlowMeta, partition: &Partition, id: &[u8]) -> [Option<Vec<u8>>
         None,
         None,
         None,
-        meta.rewound_to.clone(),
+        meta.rewound_to.clone().map(Text::from),
     ]
 }
 
 impl HistoryEvent {
-    /// The event for a record's latest version.
+    /// The event for a record's latest version, of a Flow in the partition
+    /// `place` names; it also has the lists that were made last.
     #[must_use]
     pub fn of(
         record: &WorkflowRecord,
         priority: u8,
         meta: &FlowMeta,
-        partition: &Partition,
+        place: (&Partition, &LastLists),
     ) -> Self {
         let (kind, _, _) = record.latest_event_witness();
         Self {
@@ -143,7 +147,7 @@ impl HistoryEvent {
                 record.error().map(|_| meta.error_version),
             ],
             retry: None,
-            extras: extras(meta, partition, record.id().as_bytes()),
+            extras: extras(meta, place, record.id().as_bytes()),
         }
     }
 
@@ -225,7 +229,7 @@ pub fn event_term(
         ("result_ref", reference('r', result)),
         (
             "rewound_to_event_id",
-            Term::Bin(event.extras[6].clone().unwrap_or_default()),
+            bin_or_empty(event.extras[6].as_deref()),
         ),
         (
             "root_flow_id",
@@ -240,7 +244,7 @@ pub fn event_term(
         Term::Map(mut entries) => {
             for (name, json) in EXTRAS.iter().zip(&event.extras) {
                 if let Some(json) = json {
-                    entries.push((name.as_bytes().to_vec(), Term::Bin(json.clone())));
+                    entries.push((name.as_bytes().to_vec(), Term::Bin(json.to_vec())));
                 }
             }
             Term::Map(entries)

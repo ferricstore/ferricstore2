@@ -9,7 +9,9 @@ Amends [ADR-014](014-flow-command-surface.md) (how a history is held),
 [ADR-013](013-queue-node-lifecycle.md) and
 [ADR-022](022-replicated-snapshot-parts.md) (the image in a snapshot and in a group's
 parts), and adds a level to
-[ADR-047](047-a-format-level-for-rolling-upgrades.md).
+[ADR-047](047-a-format-level-for-rolling-upgrades.md). Amended by
+[ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): the log no longer is as
+it was, and a history's list is made once for many events.
 
 ## Context
 

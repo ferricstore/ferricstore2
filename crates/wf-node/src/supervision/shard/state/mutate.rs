@@ -236,18 +236,20 @@ impl ShardState {
                 ) {
                     self.fifo_entry(&decided.record, priority, explicit)?;
                 }
-                let mut event = HistoryEvent::of(&decided.record, priority, &meta, &key.0);
+                let mut event =
+                    HistoryEvent::of(&decided.record, priority, &meta, (&key.0, &self.lists));
                 let record = decided.describe(mutation, &mut event);
                 if size::grows(mutation) {
                     let events = std::slice::from_ref(&event);
                     self.fits(&key, (&record, priority, Some(&meta)), events)?;
                 }
-                self.put(
+                let was = self.put(
                     key.clone(),
                     (record, priority, Some(Box::new(meta))),
                     Some(&event),
                 );
-                Some(self.after_image(&key)?)
+                let events = std::slice::from_ref(&event);
+                Some(self.after_image_with_events(&key, events, was)?)
             }
         };
         Ok((self.mutation_reply(&key, mutation), logged))

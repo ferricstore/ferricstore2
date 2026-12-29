@@ -9,6 +9,7 @@ use wf_types::identity::RecordId;
 use wf_types::version::{Fence, TimestampMillis};
 
 use crate::commands::flow::create::MaxActive;
+use crate::commands::flow::pages::Pages;
 use crate::commands::flow::record::{FlowMeta, Include, NamedValue, Values, View};
 use crate::commands::flow::term::Term;
 use crate::commands::flow::value_codec;
@@ -131,9 +132,9 @@ fn direct_view_encoding_matches_plain_records() -> Result<(), String> {
 fn direct_view_encoding_matches_rich_meta() -> Result<(), String> {
     let completed = sample_completed_record()?;
     let partition = Partition::parse(b"tenant-a");
-    let mut values = BTreeMap::new();
+    let mut values = Pages::new();
     values.insert(b"v1".to_vec(), NamedValue::new(2, b"hello".to_vec()));
-    let mut value_refs = BTreeMap::new();
+    let mut value_refs = Pages::new();
     value_refs.insert(b"ext".to_vec(), b"f:{fa:1}:v:s:abc:1".to_vec());
     let mut attrs = BTreeMap::new();
     attrs.insert("env".to_owned(), Term::text("prod"));

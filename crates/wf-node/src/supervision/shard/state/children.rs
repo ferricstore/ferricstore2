@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use wf_application::commands::flow::children::ChildGroup;
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::keys;
 use wf_application::commands::flow::record::FlowMeta;
@@ -37,6 +38,18 @@ pub(crate) struct ChildEvent {
 
 fn rejected(text: &str) -> ServiceError {
     ServiceError::rejected(text.to_owned())
+}
+
+/// Records the end of a child in the group that waits for it: the group as it
+/// is then. `None` when no group waits for the child.
+fn finish<'a>(meta: &'a mut FlowMeta, event: &ChildEvent) -> Option<&'a ChildGroup> {
+    let mut groups = meta.child_groups.iter();
+    let waits = groups.find(|(_, group)| group.waits_for(&event.child));
+    let id = waits.map(|(id, _)| id.clone())?;
+    meta.child_groups.update(&id, |group| {
+        group.finish(&event.child, &event.status, event.refs.clone());
+    })?;
+    meta.child_groups.get(&id)
 }
 
 pub(super) fn terminal(state: &[u8]) -> bool {
@@ -180,11 +193,12 @@ impl ShardState {
             event.at = event.at.max(floor);
             floor = event.at;
         }
-        self.put_with_events(parent.clone(), (flow.0, flow.1, Some(flow.2)), history);
+        let flow = (flow.0, flow.1, Some(flow.2));
+        let was = self.put_with_events(parent.clone(), flow, history);
         if resolved_any {
             self.closing.push(parent.clone());
         }
-        if let Ok(change) = self.after_image_with_events(parent, history) {
+        if let Ok(change) = self.after_image_with_events(parent, history, was) {
             logged.push(change);
         }
     }
@@ -227,14 +241,9 @@ impl ShardState {
         let last_idx = events.len().saturating_sub(1);
 
         for (idx, event) in events.iter().enumerate() {
-            let Some(group) = meta
-                .child_groups
-                .values_mut()
-                .find(|group| group.waits_for(&event.child))
-            else {
+            let Some(group) = finish(&mut meta, event) else {
                 continue;
             };
-            group.finish(&event.child, &event.status, event.refs.clone());
             // A parent that ended keeps the outcome of a late child, which
             // moves it nowhere: ended Flows stay ended.
             let ended = terminal(record.state());
@@ -268,7 +277,8 @@ impl ShardState {
             } else if target.is_some() {
                 meta.releases = 0;
             }
-            let mut history_event = HistoryEvent::of(&record, priority, &meta, &parent.0);
+            let mut history_event =
+                HistoryEvent::of(&record, priority, &meta, (&parent.0, &self.lists));
             history_event.kind = HistoryKind::Event(kind);
             history_events.push(history_event);
             resolved_any |= target.is_some() || is_terminal;

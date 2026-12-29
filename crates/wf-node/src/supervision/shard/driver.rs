@@ -334,6 +334,9 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
         if !all_reads_only {
             published.sync(&links.summary, &state);
         }
+        if let Some(level) = state.take_level_note() {
+            log.put_first(level);
+        }
         notify_waiters(links, &mut state, &log);
         let round_log = std::mem::take(&mut log);
         release_round(

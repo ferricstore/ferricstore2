@@ -14,7 +14,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use wf_application::commands::flow::record::{Retained, RetainedKey, StoredValue, ValueFiles};
+use wf_application::commands::flow::record::{
+    MIN_STORED_BYTES, Retained, RetainedKey, StoredValue, ValueFiles,
+};
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::WorkflowStatus;
 use wf_storage::cold::{ColdBatch, ColdStore, Location};
@@ -23,10 +25,6 @@ use super::super::image::StoredEntry;
 use super::cold::answer::Answer;
 use super::records::PlacedMut;
 use super::{Key, ShardState, size};
-
-/// Kept versions smaller than this stay in memory: one on disk costs about
-/// as much.
-const MIN_STORED_BYTES: usize = 64;
 
 /// The cold writer's group for kept versions: files that roll by size
 /// only, since a running Flow has no removal hour.
@@ -116,6 +114,11 @@ impl ShardState {
             if !running(entry.record.status()) && !size::oversized(entry, self.largest) {
                 continue;
             }
+            // No more in memory than it may have: nothing to look for.
+            let in_memory = meta.retained.weight().1;
+            if u64::try_from(in_memory).unwrap_or(u64::MAX) <= self.cold.budget {
+                continue;
+            }
             // Versions already on their way stay out until answered.
             let sent = in_flight.get(&key);
             let mut resident: Vec<(&RetainedKey, &[u8])> = meta
@@ -188,22 +191,23 @@ impl ShardState {
             let Some(location) = moved.location else {
                 continue;
             };
-            let version = self
+            let retained = self
                 .records
                 .hot_mut_key(&moved.key)
                 .and_then(|entry| entry.meta.as_deref_mut())
-                .and_then(|meta| meta.retained.get_mut(&moved.kept));
+                .map(|meta| &mut meta.retained);
             let same = |version: &Retained| {
                 matches!(version, Retained::Bytes(bytes)
                     if *bytes == *moved.bytes
                         && u32::try_from(bytes.len()) == Ok(location.length))
             };
-            match version {
-                Some(version) if same(version) => {
-                    *version = Retained::Stored(Arc::new(StoredValue::new(
+            match retained {
+                Some(retained) if retained.get(&moved.kept).is_some_and(same) => {
+                    let stored = Retained::Stored(Arc::new(StoredValue::new(
                         (location.file, location.offset, location.length),
                         Arc::clone(&self.cold.files),
                     )));
+                    retained.insert(moved.kept, stored);
                 }
                 _ => drop(self.cold.store.release(location.file, 1)),
             }

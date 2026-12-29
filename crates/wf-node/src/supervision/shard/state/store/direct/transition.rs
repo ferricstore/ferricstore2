@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::history::{self, HistoryEvent};
+use wf_application::commands::flow::history::{self, HistoryEvent, LastLists};
 use wf_application::commands::flow::policy::{Installed, PolicyFlags};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
@@ -215,7 +215,7 @@ impl ShardState {
             &entry.record,
             entry.priority,
             entry.meta.as_deref(),
-            &key.0,
+            (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
         let (type_id, part_id, priority) = (entry.type_id, entry.part_id, entry.priority);
@@ -324,7 +324,7 @@ impl ShardState {
         let sequence = entry.sequence;
         let recording = self.tally.recording(history::default_cap());
         let audit = (self.retention_ms, &*run_state, run_at);
-        push_retry_history(entry, &key.0, audit, recording);
+        push_retry_history(entry, (&key.0, &self.lists), audit, recording);
         self.note_arrival(type_id, new_state_id, part_id, priority);
         let mv = NonTerminalMove {
             slot_id,
@@ -365,7 +365,7 @@ fn direct_eligible(
 
 fn push_retry_history(
     entry: &mut Entry,
-    partition: &Partition,
+    place: (&Partition, &LastLists),
     (retention_ms, run_state, run_at): (u64, &[u8], TimestampMillis),
     recording: Recording<'_>,
 ) {
@@ -374,7 +374,7 @@ fn push_retry_history(
         ..FlowMeta::default()
     };
     let meta_ref = entry.meta.as_deref().unwrap_or(&defaults);
-    let mut event = HistoryEvent::of(&entry.record, entry.priority, meta_ref, partition);
+    let mut event = HistoryEvent::of(&entry.record, entry.priority, meta_ref, place);
     event.retry = Some(RetryHistory {
         decision: RetryDecision::Scheduled,
         run_state: run_state.to_vec(),

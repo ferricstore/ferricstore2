@@ -5,7 +5,9 @@ one for all features to exist"); no independent review is claimed.
 Amended by ADR-055 (28 Dec 2026): what would make a Flow larger than a record
 of the log takes is refused.
 Amended by ADR-058 (28 Dec 2026): events that carry the same values, attributes
-and state metadata hold them once.
+and state metadata hold them once. Amended by
+[ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): copies of a Flow
+share the entries of its maps.
 
 ## Context
 

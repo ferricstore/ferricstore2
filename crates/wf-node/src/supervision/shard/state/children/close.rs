@@ -68,9 +68,10 @@ impl ShardState {
         let mut meta = existing_meta.clone();
         let parent_partition = parent.0.name();
         let mut running = Vec::new();
-        for (id, group) in &mut meta.child_groups {
+        for (id, group) in &existing_meta.child_groups {
             if picked(id, group) {
-                running.extend(group.cancel_running(parent_partition));
+                let cancel = |group: &mut ChildGroup| group.cancel_running(parent_partition);
+                running.extend(meta.child_groups.update(id, cancel).unwrap_or_default());
             }
         }
         running.sort();
@@ -85,14 +86,15 @@ impl ShardState {
             EventKind::ChildrenCancelled,
         )?;
         let priority = entry.priority;
-        let mut history = HistoryEvent::of(&record, priority, &meta, &parent.0);
+        let mut history = HistoryEvent::of(&record, priority, &meta, (&parent.0, &self.lists));
         history.kind = HistoryKind::Event(EventKind::ChildrenCancelled);
-        self.put(
+        let was = self.put(
             parent.clone(),
             (record, priority, Some(Box::new(meta))),
             Some(&history),
         );
-        let closed = self.after_image(parent).ok()?;
+        let events = std::slice::from_ref(&history);
+        let closed = self.after_image_with_events(parent, events, was).ok()?;
         let mut group = Vec::with_capacity(running.len().saturating_add(1));
         for (id, partition) in running {
             let child = flow_key(Partition::parse(&partition), id);
@@ -117,13 +119,14 @@ impl ShardState {
         meta.terminal_until = Some(now.max(wall).saturating_add(meta.retention_ttl_ms));
         let record = parent_next(&entry.record, b"cancelled", now, None, EventKind::Cancelled)?;
         let priority = entry.priority;
-        let mut history = HistoryEvent::of(&record, priority, &meta, &key.0);
+        let mut history = HistoryEvent::of(&record, priority, &meta, (&key.0, &self.lists));
         history.kind = HistoryKind::Event(EventKind::Cancelled);
-        self.put(
+        let was = self.put(
             key.clone(),
             (record, priority, Some(Box::new(meta))),
             Some(&history),
         );
-        self.after_image(key).ok()
+        self.after_image_with_events(key, std::slice::from_ref(&history), was)
+            .ok()
     }
 }

@@ -3,11 +3,10 @@
 //! (Wave 10B), while metadata, policies, terminal creates, and idempotent
 //! collisions fall back to the full after-image path.
 
-use std::collections::BTreeMap;
-
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::create::{CreateFlow, MaxActive};
 use wf_application::commands::flow::meta::{self, StateMeta};
+use wf_application::commands::flow::pages::Pages;
 use wf_application::commands::flow::policy;
 use wf_application::commands::flow::record::{FlowMeta, NamedValue};
 use wf_application::commands::queue::{Partition, ServiceError};
@@ -141,12 +140,12 @@ impl ShardState {
         if let Err(error) = self.fits(&key, stored, &[]) {
             return (Err(error), None);
         }
-        self.put(
+        let _new = self.put(
             key.clone(),
             (write.record, create.priority, Some(Box::new(meta))),
             None,
         );
-        match self.after_image(&key) {
+        match self.after_image(&key, None) {
             Ok(logged) => (Ok(ok()), Some(logged)),
             Err(error) => (Err(error), None),
         }
@@ -155,7 +154,7 @@ impl ShardState {
     pub(in super::super) fn new_meta(&self, create: &CreateFlow) -> Result<FlowMeta, ServiceError> {
         let state_meta =
             meta::merge_state_meta(&StateMeta::new(), &create.state, &create.state_meta)?;
-        let values: BTreeMap<Vec<u8>, NamedValue> = create
+        let values: Pages<Vec<u8>, NamedValue> = create
             .values
             .iter()
             .map(|(name, bytes)| (name.clone(), NamedValue::new(1, bytes.clone())))

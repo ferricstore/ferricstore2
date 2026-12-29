@@ -7,6 +7,7 @@ use std::sync::Arc;
 use wf_domain::workflow::{FlowValue, OnDisk};
 
 use super::FlowMeta;
+use crate::commands::flow::pages::{Pages, Weigh};
 
 /// A replaced payload in [`FlowMeta::retained`].
 pub const RETAINED_PAYLOAD: u8 = b'p';
@@ -21,7 +22,7 @@ pub const RETAINED_NAMED: u8 = b'n';
 pub type RetainedKey = (u8, Vec<u8>, u64);
 
 /// Kept versions by kind, name and version.
-pub type RetainedMap = std::collections::BTreeMap<RetainedKey, Retained>;
+pub type RetainedMap = Pages<RetainedKey, Retained>;
 
 /// One kept value version, in the value codec's stored form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +31,20 @@ pub enum Retained {
     Bytes(Vec<u8>),
     /// Where the stored bytes are on disk (ADR-016 phase D).
     Stored(Arc<StoredValue>),
+}
+
+/// Kept versions shorter than this stay in memory: one on disk costs about as
+/// much.
+pub const MIN_STORED_BYTES: usize = 64;
+
+/// The bytes that could go to disk (ADR-016 phase D).
+impl Weigh for Retained {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Bytes(bytes) if bytes.len() >= MIN_STORED_BYTES => bytes.len(),
+            Self::Bytes(_) | Self::Stored(_) => 0,
+        }
+    }
 }
 
 /// The files kept versions on disk are in.
@@ -209,11 +224,9 @@ impl FlowMeta {
     pub fn newest_named_version(&self, name: &[u8]) -> u64 {
         let kept = self
             .retained
-            .keys()
-            .filter(|(kind, kept, _)| *kind == RETAINED_NAMED && kept.as_slice() == name)
-            .map(|(_, _, version)| *version)
-            .max()
-            .unwrap_or(0);
+            .up_to(&(RETAINED_NAMED, name.to_vec(), u64::MAX))
+            .filter(|((kind, kept, _), _)| *kind == RETAINED_NAMED && kept.as_slice() == name)
+            .map_or(0, |((_, _, version), _)| *version);
         self.values
             .get(name)
             .map_or(kept, |value| value.version.max(kept))

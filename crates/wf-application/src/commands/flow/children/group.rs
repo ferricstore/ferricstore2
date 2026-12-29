@@ -1,11 +1,14 @@
 //! A parent's child group: its policies, its children's statuses and
 //! results, Elixir's resolution rules and the reply form.
 
+mod changes;
+mod counts;
 mod encode;
 
-use std::collections::BTreeMap;
-
+use super::super::pages::Pages;
 use super::super::term::{Term, map};
+
+use counts::StatusCounts;
 
 /// How many children a group waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,50 +34,6 @@ impl Wait {
 /// A finished child's status and its result and error references.
 pub type ChildResult = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StatusCounts {
-    running: u64,
-    completed: u64,
-    failed: u64,
-    cancelled: u64,
-}
-
-impl StatusCounts {
-    fn from_children(children: &BTreeMap<Vec<u8>, Vec<u8>>) -> Self {
-        let mut counts = Self::default();
-        for status in children.values() {
-            counts.add(status);
-        }
-        counts
-    }
-
-    fn add(&mut self, status: &[u8]) {
-        match status {
-            b"running" => self.running = self.running.saturating_add(1),
-            b"completed" => self.completed = self.completed.saturating_add(1),
-            b"failed" => self.failed = self.failed.saturating_add(1),
-            b"cancelled" => self.cancelled = self.cancelled.saturating_add(1),
-            _ => {}
-        }
-    }
-
-    fn remove(&mut self, status: &[u8]) {
-        match status {
-            b"running" => self.running = self.running.saturating_sub(1),
-            b"completed" => self.completed = self.completed.saturating_sub(1),
-            b"failed" => self.failed = self.failed.saturating_sub(1),
-            b"cancelled" => self.cancelled = self.cancelled.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    const fn terminal(self) -> u64 {
-        self.completed
-            .saturating_add(self.failed)
-            .saturating_add(self.cancelled)
-    }
-}
-
 /// One child group of a parent Flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChildGroup {
@@ -93,11 +52,11 @@ pub struct ChildGroup {
     /// Hash of the spawn request, for idempotent retries.
     pub request_hash: Vec<u8>,
     /// Child id to status: `running`, then a terminal state.
-    pub children: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub children: Pages<Vec<u8>, Vec<u8>>,
     /// Child id to partition.
-    pub child_partitions: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub child_partitions: Pages<Vec<u8>, Vec<u8>>,
     /// Finished children: status and result and error references.
-    pub results: BTreeMap<Vec<u8>, ChildResult>,
+    pub results: Pages<Vec<u8>, ChildResult>,
     /// `success` or `failure` once resolved.
     pub resolved: Option<Vec<u8>>,
     counts: StatusCounts,
@@ -120,9 +79,9 @@ impl ChildGroup {
             success,
             failure,
             request_hash: Vec::new(),
-            children: BTreeMap::new(),
-            child_partitions: BTreeMap::new(),
-            results: BTreeMap::new(),
+            children: Pages::new(),
+            child_partitions: Pages::new(),
+            results: Pages::new(),
             resolved: (wait == Wait::None).then(|| b"success".to_vec()),
             counts: StatusCounts::default(),
         }
@@ -130,18 +89,17 @@ impl ChildGroup {
 
     /// Registers one newly spawned running child and its partition in O(1)
     /// status-counter time.
-    pub fn add_running(&mut self, id: Vec<u8>, partition: Vec<u8>) {
-        if let Some(prev) = self.children.insert(id.clone(), b"running".to_vec()) {
-            self.counts.remove(&prev);
-        }
-        self.counts.add(b"running");
-        self.child_partitions.insert(id, partition);
+    pub fn add_running(&mut self, id: &[u8], partition: Vec<u8>) {
+        self.count_out(id);
+        self.children.insert(id.to_vec(), b"running".to_vec());
+        self.child_partitions.insert(id.to_vec(), partition);
+        self.count_in(id);
     }
 
     /// Recomputes cached status counts from `self.children` after direct map
     /// edits in tests.
     pub fn sync_counts(&mut self) {
-        self.counts = StatusCounts::from_children(&self.children);
+        self.counts = StatusCounts::of(&self.children, &self.child_partitions);
     }
 
     /// Cached `(completed, failed, cancelled)` counts in O(1).
@@ -199,12 +157,7 @@ impl ChildGroup {
             return Vec::new();
         }
         for id in &running {
-            if let Some(prev) = self.children.insert(id.clone(), b"cancelled".to_vec()) {
-                self.counts.remove(&prev);
-            }
-            self.counts.add(b"cancelled");
-            self.results
-                .insert(id.clone(), (b"cancelled".to_vec(), None, None));
+            self.end(id, b"cancelled", (None, None));
         }
         self.resolved.get_or_insert_with(|| b"failure".to_vec());
         running
@@ -220,6 +173,20 @@ impl ChildGroup {
             .collect()
     }
 
+    /// Gives `child` the status it ended with and its result.
+    fn end(
+        &mut self,
+        child: &[u8],
+        status: &[u8],
+        (result, error): (Option<Vec<u8>>, Option<Vec<u8>>),
+    ) {
+        self.count_out(child);
+        self.children.insert(child.to_vec(), status.to_vec());
+        self.results
+            .insert(child.to_vec(), (status.to_vec(), result, error));
+        self.count_in(child);
+    }
+
     /// Records a finished child and resolves the group when it is done.
     pub fn finish(
         &mut self,
@@ -227,12 +194,7 @@ impl ChildGroup {
         status: &[u8],
         refs: (Option<Vec<u8>>, Option<Vec<u8>>),
     ) {
-        if let Some(prev) = self.children.insert(child.to_vec(), status.to_vec()) {
-            self.counts.remove(&prev);
-        }
-        self.counts.add(status);
-        self.results
-            .insert(child.to_vec(), (status.to_vec(), refs.0, refs.1));
+        self.end(child, status, refs);
         let total = u64::try_from(self.children.len()).unwrap_or(u64::MAX);
         let terminal = self.counts.terminal();
         let failed = status != b"completed";
@@ -259,7 +221,7 @@ impl ChildGroup {
     /// The group as the record reply shows it.
     #[must_use]
     pub fn term(&self) -> Term {
-        let texts = |entries: &BTreeMap<Vec<u8>, Vec<u8>>| {
+        let texts = |entries: &Pages<Vec<u8>, Vec<u8>>| {
             Term::Map(
                 entries
                     .iter()
@@ -329,7 +291,7 @@ impl ChildGroup {
     }
 }
 
-fn texts_of(term: Option<&Term>) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+fn texts_of(term: Option<&Term>) -> Option<Pages<Vec<u8>, Vec<u8>>> {
     match term? {
         Term::Map(entries) => entries
             .iter()
@@ -372,11 +334,12 @@ impl ChildGroup {
                         ),
                     ))
                 })
-                .collect::<Option<BTreeMap<_, _>>>()?,
+                .collect::<Option<Pages<_, _>>>()?,
             _ => return None,
         };
         let children = texts_of(term.get(b"children"))?;
-        let counts = StatusCounts::from_children(&children);
+        let child_partitions = texts_of(term.get(b"child_partitions"))?;
+        let counts = StatusCounts::of(&children, &child_partitions);
         Some(Self {
             wait,
             fail_parent: bin_of(term.get(b"on_child_failed"))?.as_slice() == b"fail_parent",
@@ -386,7 +349,7 @@ impl ChildGroup {
             failure: bin_of(exhaust.get(b"failure"))?,
             request_hash: bin_of(term.get(b"request_hash"))?,
             children,
-            child_partitions: texts_of(term.get(b"child_partitions"))?,
+            child_partitions,
             results,
             resolved: bin_of(term.get(b"resolved")),
             counts,

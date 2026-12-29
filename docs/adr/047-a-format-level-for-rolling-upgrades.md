@@ -5,7 +5,8 @@ Status: accepted (2026-12-22). The user's "k lets do it", given in answer to
 stored data. Design and review are solo; no independent review is claimed.
 Built in steps, each recorded here with its tests before it reaches main.
 Amended by ADR-058 (28 Dec 2026): format level 3 is a history whose lists are there
-once.
+once. Amended by [ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026):
+format level 3 is also a logged change that says only what it changed.
 
 ## Context
 

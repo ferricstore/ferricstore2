@@ -66,8 +66,8 @@ impl ShardState {
             return (Err(error), None);
         }
         let flow = (entry.record.clone(), entry.priority, Some(Box::new(meta)));
-        self.put(key.clone(), flow, None);
-        match self.after_image_events(&key, 0) {
+        let was = self.put(key.clone(), flow, None);
+        match self.after_image_with_events(&key, &[], was) {
             Ok(logged) => (reply, Some(logged)),
             Err(error) => (Err(error), None),
         }

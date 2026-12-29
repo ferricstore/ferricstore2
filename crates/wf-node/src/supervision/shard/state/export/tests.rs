@@ -71,7 +71,7 @@ pub(in super::super) mod suite {
     }
 
     /// All of [`chunks_of`].
-    pub(in super::super) fn parts_of(
+    pub(in super::super::super) fn parts_of(
         live: &mut ShardState,
     ) -> Result<Vec<Part>, Box<dyn std::error::Error>> {
         chunks_of(live).map(|(_, parts)| parts)

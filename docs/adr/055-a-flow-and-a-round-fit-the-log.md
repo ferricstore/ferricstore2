@@ -11,7 +11,9 @@ review are solo; no independent review is claimed. Amends
 [ADR-018](018-replicated-groups.md) (a round is one entry or several). Amended by
 [ADR-056](056-a-node-with-no-memory-left-takes-only-what-frees-it.md) (28 Dec
 2026): values and signals are refused near the end of the memory, and what finds
-no room on its way to disk is no longer forgotten.
+no room on its way to disk is no longer forgotten. Amended by
+[ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): a change no longer
+logs its Flow whole; the limit stays.
 
 ## Context
 

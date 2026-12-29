@@ -23,6 +23,7 @@ pub mod many;
 pub mod meta;
 pub mod mutate;
 mod opts;
+pub mod pages;
 pub mod policy;
 pub mod query;
 pub mod record;

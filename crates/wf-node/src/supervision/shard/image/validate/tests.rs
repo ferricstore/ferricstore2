@@ -190,13 +190,13 @@ fn rich_events() -> Vec<HistoryEvent> {
             },
         }),
         extras: [
-            Some(b"{}".to_vec()),
+            Some(b"{}".to_vec().into()),
             None,
-            Some(b"{}".to_vec()),
+            Some(b"{}".to_vec().into()),
             None,
             None,
             None,
-            Some(b"1000-1".to_vec()),
+            Some(b"1000-1".to_vec().into()),
         ],
     }]
 }

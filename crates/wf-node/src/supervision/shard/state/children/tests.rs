@@ -99,7 +99,7 @@ fn seed_parent_with_children(
     group.request_hash = b"hash".to_vec();
     for i in 0..count {
         let cid = format!("c-{i:02}").into_bytes();
-        group.add_running(cid.clone(), b"p1".to_vec());
+        group.add_running(&cid, b"p1".to_vec());
         children.push(make_child(cid));
     }
     let spawn = SpawnChildren {

@@ -10,7 +10,9 @@ worse for Flows done within a second, and changed to the delay below. No
 independent review is claimed. Amended by ADR-054 (24 Dec 2026): a big value does
 not wait in memory while the node is short of it, and what is on its way to disk
 at once is sized by the machine. Amended by ADR-055 (28 Dec 2026): that is one sum
-with the finished Flows and replaced values on their way.
+with the finished Flows and replaced values on their way. Amended by
+[ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): every change that
+knows what its Flow was names what it left.
 
 ## Context
 

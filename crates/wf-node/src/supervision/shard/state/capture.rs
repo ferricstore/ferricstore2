@@ -242,7 +242,9 @@ impl ShardState {
                 };
                 self.reinstate(key, (restored.record, restored.priority, meta, events));
             }
-            None => self.put(key, (restored.record, restored.priority, meta), None),
+            None => {
+                let _new = self.put(key, (restored.record, restored.priority, meta), None);
+            }
         }
     }
 }

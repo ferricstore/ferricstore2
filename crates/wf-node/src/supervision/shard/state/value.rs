@@ -178,6 +178,7 @@ impl ShardState {
             catalog_remove_in(&mut self.catalog, bucket, (old_updated, seq));
             self.attr_index.remove(seq, old_updated);
         }
+        let was = self.hot(key).map(|entry| self.before(entry));
         let (version, retained_grew, event) = {
             let entry = self
                 .records
@@ -195,7 +196,8 @@ impl ShardState {
                 .insert(name.to_vec(), NamedValue::new(version, put.value.clone()));
             workflow::touch_in_place(&mut entry.record, TimestampMillis::new(now), None)
                 .map_err(|_| ServiceError::Unavailable)?;
-            let mut event = HistoryEvent::of(&entry.record, entry.priority, meta, &key.0);
+            let mut event =
+                HistoryEvent::of(&entry.record, entry.priority, meta, (&key.0, &self.lists));
             event.kind = HistoryKind::ValuePut;
             let recording = self.tally.recording(meta.history_max_events);
             entry.history.push_clamped(&mut event, recording);
@@ -207,7 +209,7 @@ impl ShardState {
         if retained_grew {
             self.kept_new(key);
         }
-        let logged = self.after_image_with_events(key, std::slice::from_ref(&event))?;
+        let logged = self.after_image_with_events(key, std::slice::from_ref(&event), was)?;
         let created = before.is_none();
         Ok((
             named_put_reply(&key.0, owner, name, version, true, created),
@@ -254,16 +256,16 @@ impl ShardState {
         let mut record = entry.record.clone();
         workflow::touch_in_place(&mut record, TimestampMillis::new(now), None)
             .map_err(|_| ServiceError::Unavailable)?;
-        let mut event = HistoryEvent::of(&record, priority, &meta, &key.0);
+        let mut event = HistoryEvent::of(&record, priority, &meta, (&key.0, &self.lists));
         event.kind = HistoryKind::ValuePut;
         let events = std::slice::from_ref(&event);
         self.fits(&key, (&record, priority, Some(&meta)), events)?;
-        self.put(
+        let was = self.put(
             key.clone(),
             (record, priority, Some(Box::new(meta))),
             Some(&event),
         );
-        let logged = self.after_image(&key)?;
+        let logged = self.after_image_with_events(&key, events, was)?;
         Ok((
             named_put_reply(&key.0, owner, name, version, true, before.is_none()),
             Some(logged),

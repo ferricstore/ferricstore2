@@ -17,13 +17,14 @@
 mod tests;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::children::ChildGroup;
 use wf_application::commands::flow::create::MaxActive;
 use wf_application::commands::flow::effect::Governance;
+use wf_application::commands::flow::history::LastLists;
 use wf_application::commands::flow::meta::{self, Attributes, StateMeta};
+use wf_application::commands::flow::pages::Pages;
 use wf_application::commands::flow::record::{
     FlowMeta, NamedValue, Placed, Retained, RetainedKey, RetainedMap,
 };
@@ -31,6 +32,7 @@ use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdStore, Location};
 
 use super::super::command::{Malformed, Reader, bin, optional_bin, optional_u64};
+use super::Since;
 
 /// Which kept value versions an image carries (perf note P2), with the
 /// store to read those on disk from (ADR-016 phase D).
@@ -43,8 +45,21 @@ pub(crate) enum Kept<'a> {
     /// own.
     Resident,
     /// Those no logged after-image carries yet: replay adds them to the
-    /// ones the Flow had, so a change logs only the versions it kept.
-    Unlogged(&'a ColdStore),
+    /// ones the Flow had, so a change logs only the versions it kept. With
+    /// what the Flow was before the change, when that is known, it says what
+    /// of the Flow the change left as it was (ADR-059).
+    Unlogged(&'a ColdStore, Option<Since<'a>>),
+}
+
+impl<'a> Kept<'a> {
+    /// The Flow's version and fields before the change, when the image is to
+    /// say how those changed, and the lists the shard made last.
+    pub(super) fn was(self) -> Option<(u64, &'a FlowMeta, &'a LastLists)> {
+        let Self::Unlogged(_, Some(since)) = self else {
+            return None;
+        };
+        since.meta.map(|meta| (since.version, meta, since.lists))
+    }
 }
 
 /// The bytes of a kept version, read from its cold file when on disk;
@@ -105,7 +120,7 @@ fn selected<'a>(meta: &'a FlowMeta, kept: Kept<'_>) -> Option<Selected<'a>> {
                 add(key, version, None)?;
             }
         }
-        Kept::Unlogged(store) => {
+        Kept::Unlogged(store, _) => {
             for key in &meta.retained_unlogged {
                 if let Some((key, version)) = meta.retained.get_key_value(key) {
                     add(key, version, Some(store))?;
@@ -137,7 +152,16 @@ fn encode_retained(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Option
     Some(())
 }
 
-pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Option<()> {
+/// Writes the fields: the `whole` of them, or with the maps that may hold
+/// many entries empty, for a change that says how those differ (ADR-059).
+pub(super) fn encode(
+    out: &mut Vec<u8>,
+    meta: &FlowMeta,
+    kept: Kept<'_>,
+    whole: bool,
+) -> Option<()> {
+    let none = FlowMeta::default();
+    let maps = if whole { meta } else { &none };
     for lineage in [
         &meta.parent_flow_id,
         &meta.parent_partition_key,
@@ -157,9 +181,9 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
     }
     out.extend_from_slice(&meta.history_hot_max_events.to_be_bytes());
     out.extend_from_slice(&meta.history_max_events.to_be_bytes());
-    encode_maps(out, meta)?;
-    out.extend_from_slice(&u32::try_from(meta.values.len()).ok()?.to_be_bytes());
-    for (name, value) in &meta.values {
+    encode_maps(out, maps)?;
+    out.extend_from_slice(&u32::try_from(maps.values.len()).ok()?.to_be_bytes());
+    for (name, value) in &maps.values {
         bin(out, name)?;
         out.extend_from_slice(&value.version.to_be_bytes());
         bin(out, &value.bytes)?;
@@ -173,14 +197,14 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
     }
     optional_u64(out, meta.ttl_ms);
     optional_u64(out, meta.terminal_until);
-    out.extend_from_slice(&u32::try_from(meta.signal_keys.len()).ok()?.to_be_bytes());
-    for (key, digest) in &meta.signal_keys {
+    out.extend_from_slice(&u32::try_from(maps.signal_keys.len()).ok()?.to_be_bytes());
+    for (key, digest) in &maps.signal_keys {
         bin(out, key)?;
         bin(out, digest)?;
     }
     out.push(6);
-    out.extend_from_slice(&u32::try_from(meta.child_groups.len()).ok()?.to_be_bytes());
-    for (id, group) in &meta.child_groups {
+    out.extend_from_slice(&u32::try_from(maps.child_groups.len()).ok()?.to_be_bytes());
+    for (id, group) in &maps.child_groups {
         bin(out, id)?;
         group.encode_term_into(out)?;
     }
@@ -194,14 +218,14 @@ pub(super) fn encode(out: &mut Vec<u8>, meta: &FlowMeta, kept: Kept<'_>) -> Opti
         bin(out, name.as_bytes())?;
     }
     optional_bin(out, meta.indexed_state_meta.as_deref().map(str::as_bytes))?;
-    let governance = match meta.governance.as_deref() {
+    let governance = match maps.governance.as_deref() {
         Some(governance) => Some(governance.encode()?),
         None => None,
     };
     optional_bin(out, governance.as_deref())?;
     // Attached references (audit gap G9): name and reference each.
-    out.extend_from_slice(&u32::try_from(meta.value_refs.len()).ok()?.to_be_bytes());
-    for (name, reference) in &meta.value_refs {
+    out.extend_from_slice(&u32::try_from(maps.value_refs.len()).ok()?.to_be_bytes());
+    for (name, reference) in &maps.value_refs {
         bin(out, name)?;
         bin(out, reference)?;
     }
@@ -248,13 +272,13 @@ fn decode_tail(reader: &mut Reader<'_>) -> Result<(Option<Vec<u8>>, u64), Malfor
     Ok((reference, if counted { reader.u64()? } else { 0 }))
 }
 
-fn read_term(reader: &mut Reader<'_>) -> Result<Term, Malformed> {
+pub(super) fn read_term(reader: &mut Reader<'_>) -> Result<Term, Malformed> {
     let (value, rest) = Term::decode(reader.0).ok_or(Malformed)?;
     reader.0 = rest;
     Ok(value)
 }
 
-fn text_map(value: Term) -> Result<Vec<(String, Term)>, Malformed> {
+pub(super) fn text_map(value: Term) -> Result<Vec<(String, Term)>, Malformed> {
     let Term::Map(entries) = value else {
         return Err(Malformed);
     };
@@ -284,7 +308,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         state_meta.insert(state, text_map(entries)?.into_iter().collect());
     }
     let count = u32::from_be_bytes(reader.array()?);
-    let mut values = BTreeMap::new();
+    let mut values = Pages::new();
     for _ in 0..count {
         let name = reader.bin()?.to_vec();
         let version = reader.u64()?;
@@ -310,7 +334,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         terminal_until: reader.optional_u64()?,
         signal_keys: {
             let count = u32::from_be_bytes(reader.array()?);
-            let mut keys = BTreeMap::new();
+            let mut keys = Pages::new();
             for _ in 0..count {
                 let key = reader.bin()?.to_vec();
                 keys.insert(key, reader.bin()?.to_vec());
@@ -321,7 +345,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
             Term::Map(entries) => entries
                 .into_iter()
                 .map(|(id, group)| Ok((id, ChildGroup::from_term(&group).ok_or(Malformed)?)))
-                .collect::<Result<BTreeMap<_, _>, Malformed>>()?,
+                .collect::<Result<Pages<_, _>, Malformed>>()?,
             _ => return Err(Malformed),
         },
         rewound_to: reader.optional_bin()?,
@@ -341,7 +365,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
             .transpose()?,
         value_refs: {
             let count = u32::from_be_bytes(reader.array()?);
-            let mut refs = BTreeMap::new();
+            let mut refs = Pages::new();
             for _ in 0..count {
                 let name = reader.bin()?.to_vec();
                 refs.insert(name, reader.bin()?.to_vec());
@@ -362,7 +386,7 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
 /// Kept value versions (ADR-016 phase C).
 fn decode_retained(reader: &mut Reader<'_>) -> Result<RetainedMap, Malformed> {
     let count = u32::from_be_bytes(reader.array()?);
-    let mut retained = BTreeMap::new();
+    let mut retained = Pages::new();
     for _ in 0..count {
         let kind = reader.u8()?;
         let name = reader.bin()?.to_vec();

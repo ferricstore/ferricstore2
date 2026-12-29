@@ -8,18 +8,17 @@ pub(super) use direct::{
     NonTerminalMove, RetryArgs, StepContinueArgs, TransitionArgs,
 };
 
-use wf_application::commands::flow::history::{self, HistoryEvent};
+use wf_application::commands::flow::history::{self, HistoryEvent, LastLists};
 use wf_application::commands::flow::record::FlowMeta;
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::workflow::{
     self, CommittedCommand, InPlaceChange, InPlaceDecision, Outcome, WorkflowRecord,
 };
 
+use super::changed::Was;
 use super::events::History;
-use super::fifo;
-use super::placed;
 use super::tally::Tally;
-use super::{Entry, Key, ShardState};
+use super::{Entry, Key, ShardState, fifo, placed};
 
 fn terminal(state: &[u8]) -> bool {
     matches!(state, b"completed" | b"failed" | b"cancelled")
@@ -27,7 +26,7 @@ fn terminal(state: &[u8]) -> bool {
 
 fn record_history(
     entry: &mut Entry,
-    partition: &wf_application::commands::queue::Partition,
+    place: (&Partition, &LastLists),
     appended: &[HistoryEvent],
     (tally, was_running): (&mut Tally, bool),
 ) {
@@ -40,7 +39,7 @@ fn record_history(
             &entry.record,
             entry.priority,
             entry.meta.as_deref(),
-            partition,
+            place,
             tally.recording_of(cap, was_running),
         );
         return;
@@ -105,23 +104,24 @@ impl ShardState {
         // Moved, not copied: `write` reads only the previous record and
         // history.
         let meta = previous.as_mut().and_then(|previous| previous.meta.take());
-        self.write(key, (record, priority, meta), previous, &[]);
+        let _replaced = self.write(key, (record, priority, meta), previous, &[]);
     }
 
     /// Stores a whole Flow, replacing any record under its key; `event` is
     /// the change's own history event when it carries more than the record
-    /// shows (a retry's audit).
+    /// shows (a retry's audit). Returns what the Flow was, for its log
+    /// ([`super::changed`]).
     pub(super) fn put(
         &mut self,
         key: Key,
         flow: (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         event: Option<&HistoryEvent>,
-    ) {
+    ) -> Option<Was> {
         self.put_with_events(
             key,
             flow,
             event.map(std::slice::from_ref).unwrap_or_default(),
-        );
+        )
     }
 
     pub(super) fn put_with_events(
@@ -129,11 +129,11 @@ impl ShardState {
         key: Key,
         flow: (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         events: &[HistoryEvent],
-    ) {
+    ) -> Option<Was> {
         self.stores(flow.2.as_deref());
         let flow = self.stamped(flow);
         let previous = self.take_entry(&key);
-        self.write(key, flow, previous, events);
+        self.write(key, flow, previous, events)
     }
 
     /// Stores a logged after-image: it carries the value versions its
@@ -165,7 +165,7 @@ impl ShardState {
             meta.retained = kept;
         }
         let flow = self.stamped((record, priority, meta));
-        self.write(key, flow, previous, events);
+        let _replaced = self.write(key, flow, previous, events);
     }
 
     /// Stores a whole Flow with the events its change appended, in order;
@@ -176,10 +176,10 @@ impl ShardState {
         key: Key,
         flow: (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         events: &[HistoryEvent],
-    ) {
+    ) -> Option<Was> {
         let flow = self.stamped(flow);
         let previous = self.take_entry(&key);
-        self.write(key, flow, previous, events);
+        self.write(key, flow, previous, events)
     }
 
     /// A live whole-Flow write records the attribute names its type's
@@ -205,18 +205,18 @@ impl ShardState {
     }
 
     /// Inserts the new state of a Flow; a new version appends its history
-    /// event to the history the Flow had.
+    /// event to the history the Flow had. Returns what it replaced.
     fn write(
         &mut self,
         key: Key,
         (record, priority, meta): (WorkflowRecord, u8, Option<Box<FlowMeta>>),
         previous: Option<Box<Entry>>,
         appended: &[HistoryEvent],
-    ) {
+    ) -> Option<Was> {
         let type_id = self.names.id(record.workflow_type()).unwrap_or(u32::MAX);
         let state_id = self.names.id(record.state()).unwrap_or(u32::MAX);
         // The Flow keeps its box across changes.
-        let (boxed, before) = if let Some(mut boxed) = previous {
+        let (boxed, before, was) = if let Some(mut boxed) = previous {
             let before = Before {
                 terminal: terminal(boxed.record.state()),
                 running: boxed.record.state() == b"running",
@@ -230,13 +230,15 @@ impl ShardState {
                 .as_deref_mut()
                 .map(|meta| std::mem::take(&mut meta.placed))
                 .unwrap_or_default();
-            boxed.record = record;
+            let was = Was::replaced(
+                std::mem::replace(&mut boxed.record, record),
+                std::mem::replace(&mut boxed.meta, meta),
+            );
             boxed.priority = priority;
             boxed.type_id = type_id;
             boxed.state_id = state_id;
-            boxed.meta = meta;
             placed::carry(&mut boxed, held, || self.defaults());
-            (boxed, Some(before))
+            (boxed, Some(before), Some(was))
         } else {
             let part_id = self.partitions.id(&key.0);
             let entry = Entry {
@@ -249,9 +251,12 @@ impl ShardState {
                 meta,
                 history: History::default(),
             };
-            (Box::new(entry), None)
+            (Box::new(entry), None, None)
         };
+        let had = was.as_ref().and_then(Was::fields);
+        self.hold_added(&key, boxed.meta.as_deref(), had);
         self.store_box(key, boxed, before, appended);
+        was
     }
 
     /// Decides `command` for the Flow under `key` and stores what it
@@ -292,10 +297,8 @@ impl ShardState {
             return;
         };
         let logical = Copied::of(fifo::logical_state(&entry.record));
-        let (was_terminal, was_running) = (
-            terminal(entry.record.state()),
-            entry.record.state() == b"running",
-        );
+        let was = entry.record.state();
+        let (was_terminal, was_running) = (terminal(was), was == b"running");
         let version = entry.record.version();
         change.apply(&mut entry.record, command);
         entry.state_id = self.names.id(entry.record.state()).unwrap_or(u32::MAX);
@@ -331,12 +334,12 @@ impl ShardState {
             boxed.sequence = self.sequence();
         }
         if before.is_none_or(|before| boxed.record.version() > before.version) {
-            record_history(&mut boxed, &key.0, appended, (&mut self.tally, was_running));
-        }
-        if let Some(meta) = boxed.meta.as_deref()
-            && (!meta.value_refs.is_empty() || meta.payload_ref.is_some())
-        {
-            self.hold(&key, meta.value_refs.values().chain(&meta.payload_ref));
+            record_history(
+                &mut boxed,
+                (&key.0, &self.lists),
+                appended,
+                (&mut self.tally, was_running),
+            );
         }
         self.insert(key, boxed);
     }

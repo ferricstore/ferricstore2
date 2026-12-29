@@ -156,15 +156,16 @@ impl ShardState {
         meta.ttl_ms = None;
         meta.terminal_until = Some(now.max(wall).saturating_add(meta.retention_ttl_ms));
         let priority = entry.priority;
-        let mut event = HistoryEvent::of(&failed, priority, &meta, &key.0);
-        event.extras[4] = Some(b"max_active_ms".to_vec());
-        event.extras[5] = Some(limit.to_string().into_bytes());
-        self.put(
+        let mut event = HistoryEvent::of(&failed, priority, &meta, (&key.0, &self.lists));
+        event.extras[4] = Some(b"max_active_ms".to_vec().into());
+        event.extras[5] = Some(limit.to_string().into_bytes().into());
+        let was = self.put(
             key.clone(),
             (failed, priority, Some(Box::new(meta))),
             Some(&event),
         );
-        self.after_image(key).ok()
+        self.after_image_with_events(key, std::slice::from_ref(&event), was)
+            .ok()
     }
 
     /// `FLOW.RETENTION_CLEANUP` on this shard: timeouts first, then

@@ -90,8 +90,10 @@ fn ledger(list: &LedgerList, flow: &Flow<'_>, governance: &Governance) -> Term {
         event.at_ms >= list.from_ms && list.to_ms.is_none_or(|to| event.at_ms <= to)
     });
     let events: Vec<Term> = if list.rev {
+        let mut window: Vec<_> = window.collect();
+        window.reverse();
         window
-            .rev()
+            .into_iter()
             .take(list.limit)
             .map(|event| event.view(flow.owner()))
             .collect()
@@ -194,7 +196,7 @@ fn reserve(reserve: &Reserve, flow: &Flow<'_>, governance: &mut Governance, wall
     governance
         .effects
         .insert(reserve.effect_key.clone(), effect);
-    match governance.append(event) {
+    match governance.ledger.append(event) {
         Ok(()) => (Ok(view), true),
         Err(text) => (Err(rejected(&text)), true),
     }
@@ -256,8 +258,28 @@ fn deny(
         ]),
     };
     // Elixir answers the refusal whether or not its ledger write succeeds.
-    let _appended = governance.append(event);
+    let _appended = governance.ledger.append(event);
     (Err(refused(denial)), true)
+}
+
+impl Effect {
+    /// Ends a reserved effect as `update` says.
+    fn move_to(&mut self, update: &Update, now: u64) {
+        self.status = update.status;
+        self.updated_at_ms = now;
+        for (slot, value) in [
+            (&mut self.external_id, &update.external_id),
+            (&mut self.error, &update.error),
+            (&mut self.reason, &update.reason),
+        ] {
+            if value.is_some() {
+                slot.clone_from(value);
+            }
+        }
+        if update.latency_ms.is_some() {
+            self.latency_ms = update.latency_ms;
+        }
+    }
 }
 
 fn update(update: &Update, flow: &Flow<'_>, governance: &mut Governance, wall: u64) -> Decided {
@@ -268,7 +290,7 @@ fn update(update: &Update, flow: &Flow<'_>, governance: &mut Governance, wall: u
         Ok(now) => now.unwrap_or(wall),
         Err(text) => return (Err(rejected(text)), false),
     };
-    let Some(effect) = governance.effects.get_mut(&update.effect_key) else {
+    let Some(effect) = governance.effects.get(&update.effect_key) else {
         return (Err(rejected("ERR flow effect not found")), false);
     };
     if effect.status == update.status {
@@ -306,23 +328,12 @@ fn update(update: &Update, flow: &Flow<'_>, governance: &mut Governance, wall: u
             false,
         );
     }
-    effect.status = update.status;
-    effect.updated_at_ms = now;
-    for (slot, value) in [
-        (&mut effect.external_id, &update.external_id),
-        (&mut effect.error, &update.error),
-        (&mut effect.reason, &update.reason),
-    ] {
-        if value.is_some() {
-            slot.clone_from(value);
-        }
-    }
-    if update.latency_ms.is_some() {
-        effect.latency_ms = update.latency_ms;
-    }
+    let mut effect = effect.clone();
+    effect.move_to(update, now);
     let view = effect.view(flow.owner(), &update.effect_key, Some(update.status.name()));
-    let event = effect_event(flow, &update.effect_key, effect);
-    match governance.append(event) {
+    let event = effect_event(flow, &update.effect_key, &effect);
+    governance.effects.insert(update.effect_key.clone(), effect);
+    match governance.ledger.append(event) {
         Ok(()) => (Ok(view), true),
         Err(text) => (Err(rejected(&text)), true),
     }

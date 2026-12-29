@@ -1,11 +1,10 @@
 //! What a Flow carries beyond its lifecycle record, and the record map the
 //! Elixir server replies with (`Ferricstore.Flow.RecordProjection.public/1`).
 
-use std::collections::BTreeMap;
-
 use super::children::ChildGroup;
 use super::create::MaxActive;
 use super::meta::{Attributes, StateMeta};
+use super::pages::{Pages, Weigh};
 
 mod include;
 pub mod retained;
@@ -13,8 +12,8 @@ mod view;
 
 pub use include::{DEFAULT_PAYLOAD_MAX_BYTES, Include, Values};
 pub use retained::{
-    Placed, RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT, Retained,
-    RetainedKey, RetainedMap, StoredValue, ValueFiles,
+    MIN_STORED_BYTES, Placed, RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT,
+    Retained, RetainedKey, RetainedMap, StoredValue, ValueFiles,
 };
 pub use view::{View, attached, hydrated, omitted, omitted_values, payload_fields};
 
@@ -53,6 +52,12 @@ impl NamedValue {
     }
 }
 
+impl Weigh for NamedValue {
+    fn weight(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 /// A Flow's fields beyond the lifecycle record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowMeta {
@@ -77,7 +82,7 @@ pub struct FlowMeta {
     /// Per-state metadata.
     pub state_meta: StateMeta,
     /// Named values, by name.
-    pub values: BTreeMap<Vec<u8>, NamedValue>,
+    pub values: Pages<Vec<u8>, NamedValue>,
     /// Version of the payload, result and error references.
     pub payload_version: u64,
     /// Version of the result reference.
@@ -89,9 +94,9 @@ pub struct FlowMeta {
     /// When a terminal Flow is removed, set when it became terminal.
     pub terminal_until: Option<u64>,
     /// Signal idempotency keys and the digest of the content each applied.
-    pub signal_keys: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub signal_keys: Pages<Vec<u8>, Vec<u8>>,
     /// Child groups by id.
-    pub child_groups: BTreeMap<Vec<u8>, ChildGroup>,
+    pub child_groups: Pages<Vec<u8>, ChildGroup>,
     /// The history event the Flow was last rewound to (ADR-014 step 10).
     pub rewound_to: Option<Vec<u8>>,
     /// The attribute names its type's policy indexed when the Flow was last
@@ -110,7 +115,7 @@ pub struct FlowMeta {
     pub retained_unlogged: Vec<RetainedKey>,
     /// References attached by name (`value_refs`, audit gap G9): values
     /// this Flow names but does not own.
-    pub value_refs: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub value_refs: Pages<Vec<u8>, Vec<u8>>,
     /// A stored value given as the payload (`payload_ref`, audit gap G16);
     /// it replaces the record's own payload until a command sets one.
     pub payload_ref: Option<Vec<u8>>,
@@ -134,21 +139,21 @@ impl Default for FlowMeta {
             history_max_events: DEFAULT_HISTORY_MAX_EVENTS,
             attributes: Attributes::new(),
             state_meta: StateMeta::new(),
-            values: BTreeMap::new(),
+            values: Pages::new(),
             payload_version: 1,
             result_version: 1,
             error_version: 1,
             ttl_ms: None,
             terminal_until: None,
-            signal_keys: BTreeMap::new(),
-            child_groups: BTreeMap::new(),
+            signal_keys: Pages::new(),
+            child_groups: Pages::new(),
             rewound_to: None,
             indexed_attributes: Vec::new(),
             indexed_state_meta: None,
             governance: None,
-            retained: BTreeMap::new(),
+            retained: Pages::new(),
             retained_unlogged: Vec::new(),
-            value_refs: BTreeMap::new(),
+            value_refs: Pages::new(),
             payload_ref: None,
             releases: 0,
             placed: Placed::default(),

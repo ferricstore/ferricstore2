@@ -70,13 +70,13 @@ fn sample_events() -> [HistoryEvent; 2] {
             },
         }),
         extras: [
-            Some(b"{\"v\":1}".to_vec()),
-            Some(b"{\"a\":2}".to_vec()),
-            Some(b"{\"m\":3}".to_vec()),
-            Some(b"sig-x".to_vec()),
-            Some(b"timeout".to_vec()),
-            Some(b"60000".to_vec()),
-            Some(b"1000-1".to_vec()),
+            Some(b"{\"v\":1}".to_vec().into()),
+            Some(b"{\"a\":2}".to_vec().into()),
+            Some(b"{\"m\":3}".to_vec().into()),
+            Some(b"sig-x".to_vec().into()),
+            Some(b"timeout".to_vec().into()),
+            Some(b"60000".to_vec().into()),
+            Some(b"1000-1".to_vec().into()),
         ],
     };
     [ev_plain, ev_rich]

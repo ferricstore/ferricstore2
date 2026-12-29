@@ -342,27 +342,21 @@ pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
 
 /// Appends URL-safe unpadded base64 of `bytes` directly into `out`.
 pub(crate) fn write_base64url_nopad(bytes: &[u8], out: &mut Vec<u8>) {
-    for chunk in bytes.chunks(3) {
-        let (first, second, third) = match *chunk {
-            [first, second, third] => (first, Some(second), Some(third)),
-            [first, second] => (first, Some(second), None),
-            [first] => (first, None, None),
-            _ => continue,
-        };
-        let group = (u32::from(first).wrapping_shl(16))
-            | (u32::from(second.unwrap_or(0)).wrapping_shl(8))
-            | u32::from(third.unwrap_or(0));
-        let characters = match (second, third) {
-            (Some(_), Some(_)) => 4,
-            (Some(_), None) => 3,
-            _ => 2,
-        };
-        for shift in [18_u32, 12, 6, 0].into_iter().take(characters) {
-            let index = usize::try_from(group.wrapping_shr(shift) & 0x3F).unwrap_or(0);
-            if let Some(&character) = BASE64URL.get(index) {
-                out.push(character);
-            }
+    out.reserve(bytes.len().div_ceil(3).saturating_mul(4));
+    let (whole, rest) = bytes.as_chunks::<3>();
+    for &[first, second, third] in whole {
+        out.extend_from_slice(&b64_triple(first, second, third));
+    }
+    match *rest {
+        [first] => {
+            let [one, two, _, _] = b64_triple(first, 0, 0);
+            out.extend_from_slice(&[one, two]);
         }
+        [first, second] => {
+            let [one, two, three, _] = b64_triple(first, second, 0);
+            out.extend_from_slice(&[one, two, three]);
+        }
+        _ => {}
     }
 }
 

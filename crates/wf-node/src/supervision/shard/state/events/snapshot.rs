@@ -207,7 +207,7 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-    use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
+    use wf_application::commands::flow::history::{HistoryEvent, HistoryKind, LastLists};
     use wf_application::commands::queue::Partition;
     use wf_domain::history::{EventKind, RetryHistory};
     use wf_domain::lease::{Lease, LeaseToken};
@@ -321,11 +321,29 @@ mod tests {
 
         let mut inline = History::default();
         assert_snapshot_parity(&inline, &created)?;
-        inline.push_record(&created, 1, None, &part, Tally::default().recording(100));
+        inline.push_record(
+            &created,
+            1,
+            None,
+            (&part, &LastLists::default()),
+            Tally::default().recording(100),
+        );
         assert_snapshot_parity(&inline, &created)?;
-        inline.push_record(&claimed, 1, None, &part, Tally::default().recording(100));
+        inline.push_record(
+            &claimed,
+            1,
+            None,
+            (&part, &LastLists::default()),
+            Tally::default().recording(100),
+        );
         assert_snapshot_parity(&inline, &claimed)?;
-        inline.push_record(&done, 1, None, &part, Tally::default().recording(100));
+        inline.push_record(
+            &done,
+            1,
+            None,
+            (&part, &LastLists::default()),
+            Tally::default().recording(100),
+        );
         assert_snapshot_parity(&inline, &done)?;
 
         // Spilled EncodedHistory with retry audit, custom kinds, refs, and extras.
@@ -358,13 +376,13 @@ mod tests {
                     },
                 }),
                 extras: [
-                    Some(b"{}".to_vec()),
+                    Some(b"{}".to_vec().into()),
                     None,
-                    Some(b"{\"a\":1}".to_vec()),
+                    Some(b"{\"a\":1}".to_vec().into()),
                     None,
-                    Some(b"reason".to_vec()),
+                    Some(b"reason".to_vec().into()),
                     None,
-                    Some(b"1000-1".to_vec()),
+                    Some(b"1000-1".to_vec().into()),
                 ],
             },
             Tally::default().recording(100),

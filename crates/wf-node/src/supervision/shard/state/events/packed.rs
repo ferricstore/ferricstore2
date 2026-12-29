@@ -9,7 +9,7 @@
 //! those of the event), and each one's bytes. The first three are held as
 //! [`super::shared`] says.
 
-use wf_application::commands::flow::history::HistoryEvent;
+use wf_application::commands::flow::history::{HistoryEvent, Text};
 use wf_domain::history::RetryHistory;
 use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
 use wf_domain::retry::RetryDecision;
@@ -215,10 +215,10 @@ pub(super) fn decode(cursor: &mut Cursor<'_>) -> Option<HistoryEvent> {
         _ => return None,
     };
     let present = cursor.u8()?;
-    let mut extras: [Option<Vec<u8>>; 7] = Default::default();
+    let mut extras: [Option<Text>; 7] = Default::default();
     for (bit, extra) in extras.iter_mut().enumerate() {
         if present & 1_u8.checked_shl(u32::try_from(bit).ok()?)? != 0 {
-            *extra = Some(cursor.bytes()?.to_vec());
+            *extra = Some(cursor.bytes()?.to_vec().into());
         }
     }
     Some(HistoryEvent {

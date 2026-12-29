@@ -287,8 +287,7 @@ impl ShardState {
                 Ok(Outcome::Changed)
             }
             Logged::Put { image: bytes, .. } => {
-                let Some(r) = image::decode_one_with(bytes, Some(&|k, s| self.current_value(k, s)))
-                else {
+                let Some(r) = self.read_change(bytes) else {
                     return Some(Err(ServiceError::Unavailable));
                 };
                 let hist = r.history.map(image::Carried::events).unwrap_or_default();

@@ -5,7 +5,9 @@ short of disk takes a snapshot sooner, and a snapshot is taken and loaded in
 pieces, not whole. Amended by ADR-056 (28 Dec 2026): its file is synced as it is
 written.
 Amended by ADR-057 (28 Dec 2026): one follows the last sooner while changes wait for
-it. Amended by ADR-058 (28 Dec 2026): it holds a long history's lists once.
+it. Amended by ADR-058 (28 Dec 2026): it holds a long history's lists once. Amended
+by [ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): a logged change
+may say only what it changed.
 
 ## Context
 

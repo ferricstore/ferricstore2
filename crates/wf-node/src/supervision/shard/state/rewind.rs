@@ -10,11 +10,10 @@
 //! or an event no longer held is refused. Replaced value versions are kept
 //! (ADR-016 phase C), so an event's values come back as it named them.
 
-use std::collections::BTreeMap;
-
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::json;
 use wf_application::commands::flow::meta::{self, Attributes, StateMeta};
+use wf_application::commands::flow::pages::Pages;
 use wf_application::commands::flow::record::{
     FlowMeta, NamedValue, RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT,
 };
@@ -141,7 +140,7 @@ type Restored = (Option<FlowValue>, Option<FlowValue>, Option<FlowValue>);
 fn named_values(
     event: &HistoryEvent,
     (meta, store): (&mut FlowMeta, &ColdStore),
-) -> Result<BTreeMap<Vec<u8>, NamedValue>, ServiceError> {
+) -> Result<Pages<Vec<u8>, NamedValue>, ServiceError> {
     let restored = event_values(event, meta, store)?;
     let replaced: Vec<(Vec<u8>, NamedValue)> = meta
         .values
@@ -163,10 +162,10 @@ pub(super) fn event_values(
     event: &HistoryEvent,
     meta: &FlowMeta,
     store: &ColdStore,
-) -> Result<BTreeMap<Vec<u8>, NamedValue>, ServiceError> {
+) -> Result<Pages<Vec<u8>, NamedValue>, ServiceError> {
     let current = &meta.values;
     let Some(text) = &event.extras[0] else {
-        return Ok(BTreeMap::new());
+        return Ok(Pages::new());
     };
     let Some(Term::Map(refs)) = json::decode(text) else {
         return Err(not_found());
@@ -198,9 +197,9 @@ pub(super) fn event_values(
 
 /// The references an event shows attached (audit gap G9): its value refs
 /// without a version.
-pub(super) fn event_refs(event: &HistoryEvent) -> BTreeMap<Vec<u8>, Vec<u8>> {
+pub(super) fn event_refs(event: &HistoryEvent) -> Pages<Vec<u8>, Vec<u8>> {
     let Some(Term::Map(refs)) = event.extras[0].as_deref().and_then(json::decode) else {
-        return BTreeMap::new();
+        return Pages::new();
     };
     refs.into_iter()
         .filter(|(_, entry)| matches!(entry.get(b"version"), Some(Term::Nil) | None))
@@ -326,15 +325,15 @@ impl ShardState {
         )
         .then(|| now.max(wall).saturating_add(meta.retention_ttl_ms));
         let priority = target.priority;
-        let mut event = HistoryEvent::of(&restored, priority, &meta, &key.0);
+        let mut event = HistoryEvent::of(&restored, priority, &meta, (&key.0, &self.lists));
         event.kind = HistoryKind::Rewound;
         let events = std::slice::from_ref(&event);
         self.fits(&key, (&restored, priority, Some(&meta)), events)?;
-        self.put(
+        let was = self.put(
             key.clone(),
             (restored, priority, Some(Box::new(meta))),
             Some(&event),
         );
-        self.after_image(&key)
+        self.after_image_with_events(&key, events, was)
     }
 }
