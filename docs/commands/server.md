@@ -79,7 +79,7 @@ ACL ISSUED [ALL | BY <issuer>]
 | `>password`, `nopass`, `resetpass` | Sets the password; lets any do; takes it away. |
 | `+FLOW.GET`, `-FLOW.GET` | Allows or denies one command. |
 | `+@flow`, `-@flow` | Allows or denies a category. `+@all` is everything. |
-| `+@worker` | Allows what the workers of the SDKs send: claim or push, complete, fail, retry, release, extend, transition, continue, effects, values and children, and what a connection needs. Not creating Flows: add `+FLOW.CREATE`. |
+| `+@worker` | Allows what the workers of the SDKs send: claim or push, read a Flow and its values, complete, fail, retry, release, extend, transition, continue, effects and children, and what a connection needs. Not creating Flows: add `+FLOW.CREATE`. |
 | `+ACL\|ISSUE`, `-ACL\|ISSUE` | May issue [temporary logins](#temporary-logins), or not. Who may run `ACL SETUSER` may, unless you take it away. |
 | `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none). `~*` is all. |
 | `%R~tenant-a*`, `%W~tenant-a*` | May only read, or only write, those. |
@@ -154,9 +154,10 @@ The worker signs in with these as any user does:
 - **It ends early** when it is revoked, or when its issuer is turned off or deleted.
   A new password for the issuer does not end its logins: after a leak, send
   `ACL REVOKE ALL` too.
-- `TYPE` keeps it to Flows of these types: it claims and creates only them, and does
-  to any other Flow only what a lease allows. Reads such as `FLOW.GET` and
-  `FLOW.QUERY`, which name no type, are refused. **It keeps an honest worker to its
+- `TYPE` keeps it to Flows of these types: it claims, creates and reads only them, and
+  does to any other Flow only what a lease allows. Commands that name no type, such as
+  `FLOW.QUERY` and `FLOW.SIGNAL`, are refused. Name the types of the children that a
+  worker starts too. **It keeps an honest worker to its
   work, it does not keep tenants apart**: lease tokens can be guessed. Give each
   tenant partitions of its own and a key pattern for them.
 - With a key pattern such as `~acme:*`, a worker claims with `PARTITION` or
