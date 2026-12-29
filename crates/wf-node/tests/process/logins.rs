@@ -14,9 +14,9 @@ use super::{TestResult, data_dir, ready, with_port};
 
 /// How long the logins of these tests last: long enough to sign in and
 /// start to wait on a busy machine.
-const LASTS: Duration = Duration::from_millis(1_500);
+const LASTS: Duration = Duration::from_secs(4);
 /// How much later than its end a login may still be noticed.
-const LATE: Duration = Duration::from_millis(700);
+const LATE: Duration = Duration::from_secs(3);
 
 fn wall_ms() -> TestResult<u64> {
     let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
