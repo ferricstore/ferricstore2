@@ -26,6 +26,15 @@ impl<'a> Reader<'a> {
         self.take(1)?.first().copied().ok_or_else(invalid)
     }
 
+    /// A yes or no, as 1 or 0.
+    pub(super) fn flag(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid()),
+        }
+    }
+
     pub(super) fn u16(&mut self) -> io::Result<u16> {
         Ok(u16::from_be_bytes(
             self.take(2)?.try_into().map_err(|_| invalid())?,

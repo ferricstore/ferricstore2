@@ -11,7 +11,10 @@ and 14), ADR-056 (decisions 2, 3 and 9, and "what it does not cover"),
 [ADR-017](017-backpressure.md) (another reason to be busy),
 [ADR-013](013-queue-node-lifecycle.md) (when a snapshot is taken) and the page of
 [ADR-051](051-metrics-in-prometheus-text.md). The stored form that this work
-changed as well is in [ADR-058](058-a-history-writes-a-list-once.md).
+changed as well is in [ADR-058](058-a-history-writes-a-list-once.md). Amended by
+[ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): a Flow is no longer
+logged whole. Amended by [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec
+2026): a group no longer goes by its leader alone.
 
 ## Context
 

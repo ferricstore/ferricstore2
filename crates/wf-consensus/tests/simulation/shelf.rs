@@ -19,6 +19,7 @@ use wf_ports::consensus::log::{
 };
 
 use super::TestResult;
+use super::space::Space;
 
 #[derive(Default)]
 struct State {
@@ -27,6 +28,18 @@ struct State {
     closed: bool,
     adopted: BTreeMap<u64, Arc<Vec<u8>>>,
     finished: BTreeMap<u64, Arc<Vec<u8>>>,
+    /// The room on the disk, which the member's log takes some of too.
+    space: Space,
+}
+
+impl State {
+    /// Tells the room what the snapshots hold now.
+    fn measured(&self) {
+        let length = |bytes: &Arc<Vec<u8>>| u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let all = self.adopted.values().chain(self.finished.values());
+        let newest = self.adopted.values().next_back().map_or(0, length);
+        self.space.snapshots(all.map(length).sum(), newest);
+    }
 }
 
 /// One member's snapshots; clones share them.
@@ -48,6 +61,17 @@ fn too_long(error: &dyn std::fmt::Display) -> ConsensusLogError {
 }
 
 impl Shelf {
+    /// One on the disk with this room.
+    pub(crate) fn on(space: Space) -> Self {
+        let state = State {
+            space,
+            ..State::default()
+        };
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -95,6 +119,7 @@ impl Shelf {
     }
 
     fn restart(state: &mut State) {
+        state.measured();
         state.start = state.start.saturating_add(1);
         state.closed = false;
     }
@@ -136,7 +161,10 @@ impl SnapshotSink for Sink {
             bytes,
         } = *self;
         let length = u64::try_from(bytes.len()).map_err(|error| too_long(&error))?;
-        shelf.changing(start)?.finished.insert(id, Arc::new(bytes));
+        let mut state = shelf.changing(start)?;
+        state.space.snapshot(length)?;
+        state.finished.insert(id, Arc::new(bytes));
+        state.measured();
         Ok(length)
     }
 }
@@ -188,6 +216,7 @@ impl SnapshotStore for Snapshots {
         adopted.clear();
         adopted.insert(id, kept);
         finished.retain(|other, _| *other > id);
+        state.measured();
         Ok(())
     }
 

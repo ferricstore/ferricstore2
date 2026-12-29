@@ -16,10 +16,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::super::TestResult;
-use super::super::checks;
 use super::super::disk::Appends;
 use super::super::world::World;
 use super::founded::founded;
+use super::full_disks::{filled, fitted};
 use super::reads_and_roles::served;
 use super::{SEEDED, faulty, simulate};
 
@@ -40,13 +40,20 @@ enum Scenario {
     /// A group founded with data (ADR-052), its members started one after
     /// another, then as in step 1.
     Founded,
+    /// Step 1's on disks that fill up one after another (ADR-060).
+    Filled,
     /// Step 1's on disks that lose what they acknowledged: it must break,
     /// so the long run can be tested.
     Lossy,
 }
 
 /// What a long run tries on each seed.
-const SCENARIOS: [Scenario; 3] = [Scenario::Faults, Scenario::Served, Scenario::Founded];
+const SCENARIOS: [Scenario; 4] = [
+    Scenario::Faults,
+    Scenario::Served,
+    Scenario::Founded,
+    Scenario::Filled,
+];
 
 /// What one run of a seed left: the history it ran and what it broke.
 #[derive(PartialEq, Eq)]
@@ -62,11 +69,12 @@ impl Scenario {
             Self::Faults => simulate(seed, faulty(seed, Appends::Kept)),
             Self::Served => simulate(seed, served(seed)),
             Self::Founded => simulate(seed, founded(seed)),
+            Self::Filled => simulate(seed, filled(seed)),
             Self::Lossy => simulate(seed, faulty(seed, Appends::Lost)),
         }));
         match ran {
             Ok(Ok(world)) => Ran {
-                broken: checks::hold(&world).err(),
+                broken: fitted(&world).err(),
                 history: world.history,
             },
             Ok(Err(error)) => Ran::stopped(&format!("the scenario stopped: {error}")),

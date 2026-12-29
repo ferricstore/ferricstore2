@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use openraft::Instant as _;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
+use wf_ports::consensus::reserves::Left;
 
 use super::super::roles::Role;
 use super::super::transport::Transport;
@@ -41,6 +42,9 @@ pub struct Other {
     /// How long since it last answered this leader; `None` when it has not
     /// answered it yet.
     pub silent: Option<Duration>,
+    /// What it has left of its memory and disk, when it said so in the last
+    /// two seconds (ADR-060).
+    pub left: Option<Left>,
 }
 
 /// How many entries a log whose last one is `last` has.
@@ -60,6 +64,7 @@ impl<T: Transport> Member<T> {
             let at = seen.heartbeat.as_ref()?.get(member)?.as_ref()?;
             Some(at.elapsed())
         };
+        let lately = self.supplies.lately();
         let others = seen
             .replication
             .iter()
@@ -70,6 +75,7 @@ impl<T: Transport> Member<T> {
                 behind: entries(seen.last_log_index)
                     .saturating_sub(entries(held.as_ref().map(|held| held.index))),
                 silent: answered(member),
+                left: lately.get(member).copied(),
             })
             .collect();
         Status {

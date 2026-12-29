@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use wf_consensus::group::{Other, Status};
+use wf_ports::consensus::reserves::Left;
 
 use super::{Page, group};
 
@@ -17,10 +18,15 @@ fn told(status: &Status) -> String {
 
 #[test]
 fn a_leader_tells_of_the_others_and_a_new_member_of_no_entry() {
-    let other = |member, behind, silent| Other {
+    let other = |member, behind, silent, left| Other {
         member,
         behind,
         silent,
+        left,
+    };
+    let short = Left {
+        disk: 4,
+        ..Left::AMPLE
     };
     let leader = Status {
         leads: true,
@@ -31,8 +37,8 @@ fn a_leader_tells_of_the_others_and_a_new_member_of_no_entry() {
         applied: Some(40),
         snapshot: Some(30),
         others: vec![
-            other(1, 0, Some(Duration::from_millis(1_500))),
-            other(3, 42, None),
+            other(1, 0, Some(Duration::from_millis(1_500)), Some(short)),
+            other(3, 42, None, None),
         ],
     };
     assert_eq!(
@@ -44,7 +50,9 @@ fn a_leader_tells_of_the_others_and_a_new_member_of_no_entry() {
          ferricstore_group_member_lag_entries{member=\"1\"} 0\n\
          ferricstore_group_member_lag_entries{member=\"3\"} 42\n\
          ferricstore_group_member_silence_seconds{member=\"1\"} 1.5\n\
-         ferricstore_group_member_silence_seconds{member=\"3\"} +Inf"
+         ferricstore_group_member_silence_seconds{member=\"3\"} +Inf\n\
+         ferricstore_group_member_memory_level{member=\"1\"} 0\n\
+         ferricstore_group_member_disk_level{member=\"1\"} 4"
     );
     let new = Status {
         leads: false,

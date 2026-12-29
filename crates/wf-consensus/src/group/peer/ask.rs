@@ -4,8 +4,8 @@
 //! the leader's read index, which a follower asks before it answers
 //! reads (ADR-018); whether a member may vote, which a leader asks before a
 //! role change that counts on it (ADR-053); and a role change, which a member that does not lead
-//! asks of the leader (ADR-020); and the newest format level a member reads
-//! (ADR-047).
+//! asks of the leader (ADR-020); the newest format level a member reads
+//! (ADR-047); and what a member has left of its memory and disk (ADR-060).
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,11 +15,13 @@ use openraft::Snapshot;
 use openraft::raft::VoteRequest;
 use openraft::type_config::alias::SnapshotOf;
 use wf_ports::consensus::log::SnapshotStore;
+use wf_ports::consensus::reserves::Left;
 
 use super::super::Config;
 use super::super::level::{OLDEST, Reads};
 use super::super::roles::Role;
 use super::super::snapshot::{self, Stored, aside};
+use super::super::supplies::{Need, Supplies};
 use super::super::transport::Transport;
 use super::super::wire::{self, Held, Recipient, Request, Response};
 use super::parted::{Mirror, PartedSink};
@@ -95,6 +97,9 @@ pub(crate) async fn status<T: Transport>(
 /// dozen bytes, so it never needs the snapshot frame limit.
 const PROBE_FRAME_BYTES: u32 = 64 * 1024;
 
+/// How a release that does not know a request refuses it.
+const UNKNOWN: &str = "malformed peer message";
+
 /// The format levels `recipient`, at `address`, reads (ADR-047). A member
 /// that refuses the question as malformed runs a release that does not know
 /// it; one that cannot be reached, refuses for another reason (such as a
@@ -112,7 +117,7 @@ pub(crate) async fn level<T: Transport>(
     );
     match ask(&mut link, &Request::Level, CONNECT_TIMEOUT).await {
         Ok(Response::Level(newest)) if newest >= OLDEST => Reads::Upto(newest),
-        Ok(Response::Failed(why)) if why == "malformed peer message" => Reads::Upto(OLDEST),
+        Ok(Response::Failed(why)) if why == UNKNOWN => Reads::Upto(OLDEST),
         _ => Reads::Unknown,
     }
 }
@@ -156,6 +161,26 @@ pub(crate) async fn read_index<T: Transport>(
     }
 }
 
+/// What the member `link` reaches has left of its memory and disk, asked by
+/// its leader, whose own disk has `need` (ADR-060). One that runs a release
+/// that does not know the question does not look, as far as anyone knows.
+///
+/// # Errors
+/// The member cannot be reached within `deadline`, refuses for another
+/// reason, or answers something else.
+pub(crate) async fn left<T: Transport>(
+    link: &mut Link<T>,
+    need: Need,
+    deadline: Duration,
+) -> io::Result<Left> {
+    match ask(link, &Request::Left(need), deadline).await? {
+        Response::Left(left) => Ok(left),
+        Response::Failed(why) if why == UNKNOWN => Ok(Left::AMPLE),
+        Response::Failed(why) => Err(io::Error::other(why)),
+        _ => Err(mismatched_answer()),
+    }
+}
+
 /// Asks the member `link` reaches, which leads, to give member `member`
 /// `role`; the refusal's reply text when it refuses.
 ///
@@ -176,7 +201,7 @@ pub(crate) async fn change<T: Transport>(
 
 /// The newest snapshot of the member `link` reaches, if its last index is
 /// past `after` and at most `upto`, received into `store` (finished, not
-/// adopted).
+/// adopted) if `supplies` has room for it.
 ///
 /// # Errors
 /// The member cannot be reached, refuses the request or answers something
@@ -184,7 +209,8 @@ pub(crate) async fn change<T: Transport>(
 pub(crate) async fn newest<T: Transport>(
     link: &mut Link<T>,
     (after, upto): (u64, u64),
-    (store, mirror): (&Arc<dyn SnapshotStore>, &mut Mirror),
+    (store, supplies): (&Arc<dyn SnapshotStore>, &Supplies),
+    mirror: &mut Mirror,
 ) -> io::Result<Option<SnapshotOf<Config, Stored>>> {
     let request = Request::Newest {
         after,
@@ -199,6 +225,11 @@ pub(crate) async fn newest<T: Transport>(
             Response::Newest(Some(announced)) => announced,
             Response::Newest(None) => return Ok(None),
             _ => return Err(mismatched_answer()),
+        };
+        let Some(_turn) = supplies.receives(length) else {
+            // Its bytes are on their way: they go with the connection.
+            link.close();
+            return Err(io::Error::other("no room for the snapshot on this disk"));
         };
         let id = snapshot::id_of(&meta);
         let opening = Arc::clone(store);

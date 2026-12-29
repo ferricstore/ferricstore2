@@ -69,7 +69,7 @@ impl Backoff {
 }
 
 /// The least a node short of disk waits after a snapshot for one it takes
-/// before the log is long.
+/// before the log is long, while it refuses new Flows alone.
 const REST: Duration = Duration::from_secs(10);
 /// How many times as long as the last one took it waits at the least.
 const RESTS: u32 = 4;
@@ -87,7 +87,7 @@ pub(super) struct Last {
 impl Last {
     /// Whether the log moved since, its end now at `log`, and a node short
     /// of disk may take the next at `now`: it spends a fifth of its time on
-    /// snapshots at most, and half while its shards `wait` for one.
+    /// snapshots at most, and half while clients `wait` for one.
     fn over(&self, log: (u64, u64), now: Instant, wait: bool) -> bool {
         let rest = if wait {
             self.took
@@ -112,7 +112,7 @@ impl Snapshots {
         let log = self.log.durable_end();
         router.upgrade().is_some_and(|router| {
             let pressure = &router.pressure;
-            let over = |last: Last| last.over(log, Instant::now(), pressure.log().spent());
+            let over = |last: Last| last.over(log, Instant::now(), pressure.waits_for_snapshot());
             pressure.wants_snapshot() && progress.last.is_none_or(over)
         })
     }

@@ -55,6 +55,23 @@ fn a_log_leaves_the_next_snapshot_its_room() {
 }
 
 #[test]
+fn a_snapshot_is_waited_for_once_more_than_new_flows_are_refused() {
+    let machine = Machine::default();
+    let mut watcher = machine.watcher();
+    let pressure = Arc::clone(&watcher.pressure);
+    pressure.log().freed_by_snapshots(true);
+    let heavy = Owed {
+        held: Some(GIB),
+        ..owed(GIB, 8 * GIB)
+    };
+    for (more, waited) in [(400, false), (200, true), (0, true), (900, false)] {
+        machine.owes(Some(GIB + more * MIB), heavy);
+        watcher.disk.look(Instant::now());
+        assert_eq!(pressure.waits_for_snapshot(), waited, "{more} MiB more");
+    }
+}
+
+#[test]
 fn a_log_no_snapshot_lets_go_is_not_held_back() {
     let machine = Machine::default();
     let mut watcher = machine.watcher();
@@ -106,5 +123,26 @@ fn what_is_on_its_way_to_the_disk_counts_as_there() {
         machine.owes(Some(600 * MIB), owed);
         watcher.disk.look(Instant::now());
         assert_eq!(pressure.level(Resource::Disk), expected, "{waiting}");
+    }
+}
+
+#[test]
+fn a_snapshot_that_is_written_takes_its_room_once() {
+    let machine = Machine::default();
+    let mut watcher = machine.watcher();
+    let pressure = Arc::clone(&watcher.pressure);
+    let log = pressure.log();
+    log.freed_by_snapshots(true);
+    let whole = GIB + SPARE + 100 * MIB;
+    for written in [0, GIB / 2, GIB] {
+        let owed = Owed {
+            held: Some(GIB),
+            unfinished: written,
+            ..owed(GIB, 8 * GIB)
+        };
+        machine.owes(Some(whole - written), owed);
+        watcher.disk.look(Instant::now());
+        assert_eq!(mib(log.left()), 100, "{} MiB written", written / MIB);
+        assert_eq!(pressure.level(Resource::Disk), Some(Level::Full));
     }
 }

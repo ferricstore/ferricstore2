@@ -6,7 +6,9 @@ roles at start, then changing them while the group runs); no independent
 review is claimed. Amended by ADR-043 (20 Dec 2026): a leader answers a
 change that changes nothing only once a quorum confirmed it leads; and by
 ADR-053 (24 Dec 2026): it makes a change only while a majority of the voters
-it leaves may vote.
+it leaves may vote. Amended by
+[ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a leader
+whose disk stays short hands leadership on as well.
 
 ## Context
 

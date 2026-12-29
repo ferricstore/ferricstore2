@@ -254,7 +254,7 @@ impl QueueNode {
         let started = Started::new(
             states,
             (&config, directory),
-            sink,
+            (sink, log.gauge()),
             (Role::single(), Active::alone()),
         )?;
         let router = Arc::clone(&started.router);

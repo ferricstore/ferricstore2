@@ -94,6 +94,18 @@ pub(super) fn reserve(keep: KeepFree, size: u64, snapshot: u64) -> u64 {
     }
 }
 
+/// What another member's entries leave free of a disk of `size` bytes even
+/// when no snapshot would free any: enough for all that is on its way there.
+/// Who says what to `keep` free may say less.
+pub(super) fn least(keep: KeepFree, size: u64) -> u64 {
+    let least = spare(size) >> 4;
+    match keep {
+        KeepFree::Nothing => 0,
+        KeepFree::Bytes(bytes) => bytes.min(least),
+        KeepFree::AsNeeded => least,
+    }
+}
+
 /// Whether more than that is free.
 pub(crate) fn roomy(space: Space) -> bool {
     space.free > spare(space.size)
@@ -117,6 +129,8 @@ fn percent(of: u64, percent: u64) -> u64 {
 pub(super) struct Owed {
     /// The bytes of its largest snapshot.
     pub(super) snapshot: u64,
+    /// Those of the next that are written already.
+    pub(super) unfinished: u64,
     /// Those of its log.
     pub(super) log: u64,
     /// Those of the values on disk that Flows in memory have.
@@ -146,11 +160,24 @@ impl Owed {
         next.saturating_add(next.saturating_sub(self.room))
     }
 
+    /// What it still takes: what is written of it is not free any more.
+    pub(super) fn rest_of_snapshot(self) -> u64 {
+        let written = self.unfinished.min(self.next());
+        self.for_snapshot().saturating_sub(written)
+    }
+
     /// The bytes it writes. A Flow that finishes is written to its cold file
     /// and is not in the snapshot after, so that is the same bytes; a value
     /// on disk is in no snapshot, and is written once more.
     pub(super) fn bytes(self) -> u64 {
-        self.for_snapshot().saturating_add(self.values)
+        self.rest_of_snapshot().saturating_add(self.values)
+    }
+
+    /// Whether a log as long as this is let go early on a disk of `size` bytes
+    /// that is short: a group's member takes its snapshots by entries, which
+    /// may be of any size, and what is free past the next one is soon gone.
+    pub(super) fn logged_much(self, size: u64) -> bool {
+        self.log >= spare(size) >> 2
     }
 
     /// Whether a snapshot now frees much more than it takes: the last one,

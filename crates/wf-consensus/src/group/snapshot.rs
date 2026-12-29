@@ -21,6 +21,7 @@ use wf_ports::consensus::log::{
 };
 
 use super::proposer::Handed;
+use super::supplies::Turn;
 use super::{Config, codec};
 
 fn invalid() -> io::Error {
@@ -262,8 +263,8 @@ type Capturing = oneshot::Receiver<Result<Box<dyn MachineCapture>, ConsensusLogE
 /// Where a snapshot being built comes from.
 pub(super) enum Source {
     /// The machine, captured at the applied position `meta` names, with the
-    /// rounds handed on then.
-    Machine(Capturing, Unchanged),
+    /// rounds handed on then, and the room it takes while it is written.
+    Machine(Capturing, Unchanged, Turn),
     /// A snapshot another member took, already stored here.
     Offered(Stored),
 }
@@ -315,8 +316,10 @@ impl RaftSnapshotBuilder<Config> for Capture {
     /// while it wrote builds nothing, and the snapshot held stays.
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<Config, Stored>, io::Error> {
         let stored = match self.source.take().ok_or_else(invalid)? {
-            Source::Machine(receiver, unchanged) => {
-                let Some(stored) = self.written(receiver, unchanged).await? else {
+            Source::Machine(receiver, unchanged, turn) => {
+                let written = self.written(receiver, unchanged).await?;
+                drop(turn);
+                let Some(stored) = written else {
                     return Ok(self.held());
                 };
                 stored

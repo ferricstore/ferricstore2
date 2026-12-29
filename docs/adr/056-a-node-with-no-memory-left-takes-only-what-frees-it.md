@@ -22,7 +22,9 @@ the page of [ADR-051](051-metrics-in-prometheus-text.md).
 Amended by [ADR-057](057-the-last-of-memory-and-disk-is-for-finishing-flows.md) (28
 Dec 2026): what a Flow may need before it ends goes ahead one at a time once even less
 is left (decision 3), the disk has the same levels (decision 2), and
-`ferricstore_full` takes the place of `ferricstore_memory_full` (decision 9).
+`ferricstore_full` takes the place of `ferricstore_memory_full` (decision 9). Amended
+by [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): in a group the
+memory most members have left counts.
 
 ## Context
 

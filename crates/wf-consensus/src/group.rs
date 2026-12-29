@@ -18,6 +18,7 @@ mod proposer;
 mod reads;
 mod roles;
 mod snapshot;
+mod supplies;
 #[cfg(test)]
 mod testing;
 mod transport;

@@ -106,7 +106,8 @@ impl Bridge {
     /// A builder of a snapshot at the applied position; while the machine
     /// serves as the leader's, or holds a round this start decided whose
     /// entry it has not applied (a demoted leader's may, ADR-041), one of
-    /// the snapshot offered, if it is newer than this member's.
+    /// the snapshot offered, if it is newer than this member's. None too
+    /// while the disk has no room for one (ADR-060).
     pub(super) fn capture(&self) -> Option<Capture> {
         let offered = self
             .offered
@@ -116,12 +117,14 @@ impl Bridge {
         let handed = self.handed.total();
         let settled = handed == self.own_applied.load(Ordering::Acquire);
         let (sender, receiver) = oneshot::channel();
-        let started = settled
+        // Its turn before the capture, which is not free either.
+        let turn = settled.then(|| self.supplies.writes_own()).flatten();
+        let started = turn.is_some()
             && self.machine.snapshot(Box::new(move |captured| {
                 // The builder may have been dropped; nothing waits then.
                 let _sent = sender.send(captured);
             }));
-        let (meta, source) = if started {
+        let (meta, source) = if let Some(turn) = turn.filter(|_| started) {
             let (last_log_id, last_membership) = self.position();
             let meta = SnapshotMeta {
                 last_log_id,
@@ -131,7 +134,7 @@ impl Bridge {
                 handed: Arc::clone(&self.handed),
                 at: handed,
             };
-            (meta, Source::Machine(receiver, unchanged))
+            (meta, Source::Machine(receiver, unchanged, turn))
         } else {
             let Snapshot { meta, snapshot } =
                 offered.filter(|offered| self.newer(&offered.meta))?;

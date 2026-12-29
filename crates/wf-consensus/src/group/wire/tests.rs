@@ -9,8 +9,12 @@ use openraft::raft::{
 use openraft::type_config::alias::SnapshotOf;
 use openraft::{Snapshot, SnapshotMeta, StoredMembership};
 use wf_ports::consensus::log::EntryId;
+use wf_ports::consensus::reserves::Left;
+
+mod left;
 
 use super::super::roles::Role;
+use super::super::supplies::Need;
 use super::super::{Proposal, codec};
 use super::{
     AppendWire, Held, Leader, Recipient, Request, Response, decode_request, decode_request_owned,

@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use wf_consensus::group::Status;
+use wf_ports::consensus::reserves::Left;
 use wf_storage::log::{LogReading, SYNC_BOUNDS_NS};
 use wf_storage::usage;
 
@@ -193,19 +194,25 @@ fn limits(page: &mut Page, measures: &Measures) {
     }
     page.gauge(
         "ferricstore_short_of",
-        "Whether the node is short of memory or disk, and refuses new Flows as busy.",
+        "Whether the node is short of memory or disk, or most of the group it leads is, and refuses new Flows as busy.",
     )
     .by(
         "resource",
-        measures.short.map(|(name, short)| (name, u8::from(short))),
+        measures
+            .short
+            .iter()
+            .map(|(name, short)| (*name, u8::from(*short))),
     );
     page.gauge(
         "ferricstore_full",
-        "Whether hardly any memory or disk is left, and the node also refuses what only adds to it as busy.",
+        "Whether hardly any of it is left, and the node also refuses what only adds to Flows as busy.",
     )
     .by(
         "resource",
-        measures.full.map(|(name, full)| (name, u8::from(full))),
+        measures
+            .full
+            .iter()
+            .map(|(name, full)| (*name, u8::from(*full))),
     );
 }
 
@@ -262,6 +269,9 @@ fn log(page: &mut Page, log: &LogReading) {
     )
     .is(u8::from(log.failed));
 }
+
+/// One of the levels a member says it is at.
+type Level = fn(&Left) -> u8;
 
 /// The node's place in its group, and on its leader the others'.
 fn group(page: &mut Page, status: &Status) {
@@ -325,8 +335,27 @@ fn group(page: &mut Page, status: &Status) {
     )
     .by(
         "member",
-        others.map(|one| (one.member, Seconds(one.silent))),
+        others.clone().map(|one| (one.member, Seconds(one.silent))),
     );
+    let levels: [(_, _, Level); 2] = [
+        (
+            "ferricstore_group_member_memory_level",
+            "On the leader: how far the member's memory has run down, 0 with room to 5 with none, when it said so lately.",
+            |left| left.memory,
+        ),
+        (
+            "ferricstore_group_member_disk_level",
+            "On the leader: how far the member's disk has run down, 0 with room to 5 with none, when it said so lately.",
+            |left| left.disk,
+        ),
+    ];
+    for (name, help, level) in levels {
+        let told = others
+            .clone()
+            .filter_map(|one| Some((one.member, one.left?)));
+        page.gauge(name, help)
+            .by("member", told.map(|(member, left)| (member, level(&left))));
+    }
 }
 
 /// The node's backup of itself.

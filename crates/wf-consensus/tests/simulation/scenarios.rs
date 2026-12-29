@@ -4,6 +4,7 @@
 //! which the checks must catch. Step 3's are a child's.
 
 mod founded;
+mod full_disks;
 mod long_runs;
 mod lost_data;
 mod reads_and_roles;
@@ -367,9 +368,10 @@ fn acknowledged_writes_outlive_cuts_crashes_and_a_wiped_member() -> TestResult {
 
 /// `OpenRaft`'s leader id is a term and a member (`leader_id_adv`, its
 /// default, which the group takes): a member may lead a term after another
-/// led it, and the group still keeps every write. Seeds 1063 and 1200 elect
+/// led it, and the group still keeps every write. Seeds 2053 and 2533 elect
 /// m1 and then another member in term 2. A long run found it in seed 1043
-/// (ADR-041, step 4), whose history `OpenRaft` 0.10.2 moved (ADR-044). It
+/// (ADR-041, step 4), whose history `OpenRaft` 0.10.2 moved (ADR-044), and
+/// what the leader asks the others moved the next ones' (ADR-060). It
 /// takes a second member winning a vote of the same term before the first
 /// one's entries reach anyone, an order of deliveries the world cannot
 /// stage, so the test holds seeds that show it: every check holds on each,
@@ -381,7 +383,7 @@ fn acknowledged_writes_outlive_cuts_crashes_and_a_wiped_member() -> TestResult {
 )]
 fn two_members_may_lead_one_term_and_the_group_keeps_its_writes() -> TestResult {
     let mut elected = Vec::new();
-    for (seed, first, second) in [(1063, "m1", "m2"), (1200, "m1", "m3")] {
+    for (seed, first, second) in [(2053, "m1", "m2"), (2533, "m1", "m3")] {
         let world = simulate(seed, faulty(seed, Appends::Kept))?;
         let history = world.history.join("\n");
         checks::hold(&world).map_err(|broken| format!("seed {seed}: {broken}\n{history}"))?;

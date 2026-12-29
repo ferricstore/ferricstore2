@@ -1,7 +1,7 @@
 //! A replicated round that holds a `Put` is encoded from its changes; the fast-path records
 //! already in it (`Logged::Raw`) go into the proposal as they are, not as a clone of each.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::Partition;
@@ -171,7 +171,10 @@ fn the_owned_proposal_is_the_borrowed_one_byte_for_byte() -> Result<(), String> 
 #[test]
 fn what_the_group_has_not_committed_waits_for_the_disk() {
     let sink = group_sink();
-    let waiting = sink.waiting();
+    // What another member sent waits in the log.
+    let sent = Arc::new(AtomicU64::new(0));
+    let queued = Arc::clone(&sent);
+    let waiting = sink.waiting(move || queued.load(Ordering::Relaxed));
     assert_eq!(waiting(), 0);
     let Sink::Group { backlog, .. } = &sink else {
         return;
@@ -181,6 +184,11 @@ fn what_the_group_has_not_committed_waits_for_the_disk() {
     assert_eq!(waiting(), 100);
     drop(proposed);
     assert_eq!(waiting(), 40);
+    // Most of it is in both, on its way from one to the other.
+    sent.store(30, Ordering::Relaxed);
+    assert_eq!(waiting(), 40);
     drop(more);
+    assert_eq!(waiting(), 30);
+    sent.store(0, Ordering::Relaxed);
     assert_eq!(waiting(), 0);
 }

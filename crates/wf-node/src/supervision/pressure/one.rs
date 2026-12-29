@@ -23,6 +23,8 @@ const fn bit(resource: Resource, large: bool) -> u8 {
         (Resource::Memory, true) => 0b0010,
         (Resource::Disk, false) => 0b0100,
         (Resource::Disk, true) => 0b1000,
+        (Resource::Group, false) => 0b01_0000,
+        (Resource::Group, true) => 0b10_0000,
     }
 }
 
@@ -36,6 +38,11 @@ impl Ones {
         } else {
             self.0.fetch_and(!bit, Ordering::Relaxed);
         }
+    }
+
+    /// Whether one may; it still may after.
+    pub(super) fn waits(&self, resource: Resource, large: bool) -> bool {
+        self.0.load(Ordering::Relaxed) & bit(resource, large) != 0
     }
 
     /// Whether one may; the next one may not.

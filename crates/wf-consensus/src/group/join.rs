@@ -24,6 +24,7 @@ use super::ballot::Ballot;
 use super::peer::{self, Answering};
 use super::reads::ReadIndexCoalescer;
 use super::snapshot::aside;
+use super::supplies::Supplies;
 use super::transport::{Tcp, Transport};
 use super::wire::{self, Held, Leader, Recipient};
 
@@ -97,18 +98,21 @@ pub async fn serve_member<SM>(
         (peers, id, voter),
         (log, store, limit),
         (read_index, Arc::default(), ballot),
+        Arc::default(),
     )
     .await;
 }
 
-/// [`serve_member`] over `transport` with its `ballot`; `formed` is set once
-/// this member knows whether it formed the group.
+/// [`serve_member`] over `transport` with its `ballot`, taking entries and
+/// snapshots as far as its `supplies` go; `formed` is set once this member
+/// knows whether it formed the group.
 pub(super) async fn serve_member_with<T: Transport, SM>(
     (transport, listener): (T, T::Listener),
     raft: Raft<Config, SM>,
     (peers, id, voter): (BTreeMap<u64, String>, u64, bool),
     (log, store, limit): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>, u32),
     (read_index, formed, ballot): (ReadIndexCoalescer, Arc<OnceLock<bool>>, Arc<Ballot>),
+    supplies: Arc<Supplies>,
 ) where
     SM: RaftStateMachine<Config, SnapshotData = super::Stored>,
 {
@@ -142,6 +146,7 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
                 read_index,
                 peers: Arc::new(peers.clone()),
                 transport: transport.clone(),
+                supplies,
             },
             (limit, store),
         ),

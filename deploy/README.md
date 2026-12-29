@@ -83,12 +83,31 @@ What a node needs:
   finished Flow keeps some 280 bytes of memory until its retention ends.
 - **Disk** for twice the data of the Flows that wait or run, for that of the
   finished ones until their retention ends, and 1 GiB.
-- **The same of both for every member of a group.** The one that leads refuses
-  for the group and looks at its own machine alone.
+- **The same of both for every member of a group.** The next section says what
+  happens when one has less.
 - **A limit on the container**, or the node takes all of the machine's memory for
   its own.
 
 On macOS the node cannot tell what memory it holds, so only the disk is watched.
+
+### In a group
+
+Every member watches its own memory and disk, and the one that leads asks the
+others what they have left. A change needs a majority of the members, so the group
+has as much left as that majority:
+
+- **One of three is full:** nothing is refused. That member takes no more changes, says
+  so in its log and waits. Once it has room it catches up by itself. Until then the
+  group can lose no other member, so free its disk soon.
+- **Two of three are full:** the group refuses clients as one node would in the table
+  above, until there is room on one of them.
+- **The one that leads is full:** the same, and after 10 seconds it hands leadership to a
+  member whose disk has room, if there is one. Memory does not do this: the others hold
+  the same Flows.
+
+A member too small for the data never catches up. Give it as large a disk as the others
+have. `ferricstore_group_member_disk_level`, on the page of the one that leads, is above
+0 for a member that is short.
 
 ## Backup and restore
 
@@ -278,6 +297,9 @@ groups:
       - alert: FerricStoreMemberBehind
         expr: ferricstore_group_member_lag_entries > 10000
         for: 5m
+      - alert: FerricStoreMemberFull
+        expr: ferricstore_group_member_disk_level > 0
+        for: 1m
       - alert: FerricStoreLogFailed
         expr: ferricstore_log_failed == 1
       - alert: FerricStoreSlowDisk
@@ -311,7 +333,9 @@ groups:
 
 A node that is `Full` refuses new Flows until some finish, and one with
 `NothingLeft` values and plain signals too, and soon more
-([Memory and disk](#memory-and-disk)); `process_resident_memory_bytes /
+([Memory and disk](#memory-and-disk)). In a group these say it of each member's own
+memory and disk, and with `resource="group"`, on the one that leads, of most of them:
+that is what clients are refused for. `process_resident_memory_bytes /
 ferricstore_memory_limit_bytes` and `ferricstore_disk_free_bytes` say how near
 it is before that.
 

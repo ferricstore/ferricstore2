@@ -3,12 +3,13 @@
 //! to it, and the history of what happened, in group time. A write goes to
 //! a member whose machine serves, which takes it as decided before it is
 //! proposed; a start whose write the group then loses stops, as a node
-//! does (ADR-018), and starts again. Reads, role changes and hand-overs
-//! are the children's (step 3).
+//! does (ADR-018), and starts again. Writes, reads, role changes and
+//! hand-overs are the children's (step 3).
 
 mod founding;
 mod reads;
 mod roles;
+mod writes;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,6 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 use wf_consensus::group::{MAX_FRAME_BYTES, Member, MemberConfig, Proposer};
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
@@ -27,12 +27,12 @@ use super::draws::Draws;
 use super::machine::Recorder;
 use super::network::{Bound, Endpoint, Network, Start};
 use super::shelf::Shelf;
+use super::space::Space;
 
 pub(crate) use reads::{Read, Seen, read};
 pub(crate) use roles::{change, handing_over};
+pub(crate) use writes::{Outcome, write};
 
-/// How long a write may wait for its outcome.
-const WRITE_WAIT: Duration = Duration::from_secs(3);
 /// How often the world looks at who leads.
 const LOOK_EVERY: Duration = Duration::from_millis(10);
 /// How often a node looks for a lost round, in milliseconds (its lifeline).
@@ -41,15 +41,6 @@ const LOST_CHECK: u64 = 200;
 /// keeps behind one: few, so members install snapshots often.
 const SNAPSHOT_EVERY: u64 = 10;
 const KEEP_LOGS: u64 = 5;
-
-/// What a write came to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Acknowledged,
-    Refused,
-    Unknown,
-    NoLeader,
-}
 
 struct Running {
     start: Start,
@@ -65,6 +56,8 @@ struct Slot {
     voter: bool,
     disk: Disk,
     shelf: Shelf,
+    /// The room on its disk, for its log and its snapshots.
+    space: Space,
     starts: u64,
     /// The millisecond this start waits to hear a leader before it stands.
     patience: u64,
@@ -162,11 +155,13 @@ impl World {
         let slots = peers
             .iter()
             .map(|(id, address)| {
+                let space = Space::default();
                 let slot = Slot {
                     address: address.clone(),
                     voter: *id <= voters,
-                    disk: Disk::new(draws.next(), appends),
-                    shelf: Shelf::default(),
+                    disk: Disk::new(draws.next(), appends, space.clone()),
+                    shelf: Shelf::on(space.clone()),
+                    space,
                     starts: 0,
                     patience: 0,
                     running: None,
@@ -248,6 +243,7 @@ impl World {
             keep_logs: KEEP_LOGS,
             max_frame_bytes: MAX_FRAME_BYTES,
             election_timeout: patience..patience.saturating_add(1),
+            reserves: Arc::new(slot.space.open()),
         };
         let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) =
             (Arc::new(slot.disk.open()), Arc::new(slot.shelf.open()));
@@ -429,6 +425,12 @@ impl World {
         (index < serving.len()).then(|| serving.swap_remove(index))
     }
 
+    /// The room on member `id`'s disk.
+    pub(crate) fn space(&self, id: u64) -> TestResult<Space> {
+        let slot = self.slots.get(&id).ok_or("no such member")?;
+        Ok(slot.space.clone())
+    }
+
     /// Every member's log as its readers see it.
     pub(crate) fn logs(&self) -> Vec<(u64, Image)> {
         self.slots
@@ -496,78 +498,6 @@ pub(crate) async fn start(world: &RefCell<World>, id: u64) -> TestResult {
         machine,
     };
     world.try_borrow_mut()?.started(id, running)
-}
-
-/// Writes `value` through a member whose machine serves, if one does: the
-/// machine takes it as decided, then the member proposes it. Waits for its
-/// outcome; a write the group loses stops the start that decided it.
-pub(crate) async fn write(world: &RefCell<World>, value: u64) -> TestResult<Outcome> {
-    let (id, answer) = {
-        let mut world = world.try_borrow_mut()?;
-        let Some(serving) = world.serving() else {
-            world.note(&format!("write {value}: no leader"));
-            return Ok(Outcome::NoLeader);
-        };
-        (serving.id, world.proposed(&serving, value)?)
-    };
-    let (outcome, why) = match tokio::time::timeout(WRITE_WAIT, answer).await {
-        Ok(Ok(Ok(()))) => (Outcome::Acknowledged, String::new()),
-        Ok(Ok(Err(why))) => (Outcome::Refused, why),
-        Ok(Err(_)) | Err(_) => (Outcome::Unknown, String::new()),
-    };
-    let mut world = world.try_borrow_mut()?;
-    if outcome == Outcome::Acknowledged {
-        world.acknowledged.push(value);
-    }
-    world.note(&format!("write {value} via m{id}: {outcome:?} {why}"));
-    Ok(outcome)
-}
-
-impl World {
-    /// Has `serving`'s machine take `value` as decided and its member
-    /// propose it, counted not committed until it is; the answer is how its
-    /// round ended. A start whose write the group loses stops.
-    fn proposed(
-        &self,
-        serving: &Serving,
-        value: u64,
-    ) -> TestResult<oneshot::Receiver<Result<(), String>>> {
-        let body = value.to_be_bytes().to_vec();
-        if !serving.machine.decide(body.clone()) {
-            let id = serving.id;
-            return Err(format!("m{id}'s machine served and refused write {value}").into());
-        }
-        let (lost, uncommitted) = (Arc::clone(&self.lost), Arc::clone(&self.uncommitted));
-        let start = serving.start;
-        count(&uncommitted, start, true);
-        let (sent, answer) = oneshot::channel();
-        serving.proposer.propose(
-            0,
-            Some(body),
-            Box::new(move |outcome: Result<(), String>| {
-                if outcome.is_ok() {
-                    count(&uncommitted, start, false);
-                } else {
-                    lost.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(start);
-                }
-                let _told = sent.send(outcome);
-            }),
-        );
-        Ok(answer)
-    }
-}
-
-/// Counts one more write of `start` not committed, or one fewer.
-fn count(uncommitted: &Mutex<BTreeMap<Start, u64>>, start: Start, more: bool) {
-    let mut uncommitted = uncommitted.lock().unwrap_or_else(PoisonError::into_inner);
-    let left = uncommitted.entry(start).or_default();
-    *left = if more {
-        left.saturating_add(1)
-    } else {
-        left.saturating_sub(1)
-    };
 }
 
 /// Lets `length` of group time pass, looking at who leads as it does and

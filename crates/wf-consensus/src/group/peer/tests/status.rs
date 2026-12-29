@@ -31,6 +31,7 @@ fn a_member_that_just_started_says_what_its_log_holds() -> TestResult {
             read_index: ReadIndexCoalescer::for_raft(raft.clone()),
             peers: Arc::default(),
             transport: Tcp,
+            supplies: Arc::default(),
         };
         let (answer, _) = handle(&raft, &answering, Request::Status).await;
         let Response::Status(held) = answer else {

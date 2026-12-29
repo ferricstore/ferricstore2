@@ -86,6 +86,7 @@ fn a_stopped_member_s_log_and_snapshot_store_take_no_more_changes() -> TestResul
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
         election_timeout: ELECTION_TIMEOUT,
+        reserves: Arc::new(wf_ports::consensus::reserves::Ample),
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) =
         (Arc::clone(&log) as _, Arc::clone(&store) as _);
@@ -203,6 +204,7 @@ fn never_leading(root: &Root) -> TestResult<(tokio::runtime::Runtime, Member, Pr
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
         election_timeout: ELECTION_TIMEOUT,
+        reserves: Arc::new(wf_ports::consensus::reserves::Ample),
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
     let runtime = runtime()?;
@@ -294,6 +296,7 @@ fn started(
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
         election_timeout: ELECTION_TIMEOUT,
+        reserves: Arc::new(wf_ports::consensus::reserves::Ample),
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);
     Ok(Member::start(

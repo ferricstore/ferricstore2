@@ -90,6 +90,12 @@ impl ShardState {
         self.cold.kept.push(key.clone());
     }
 
+    /// Whether a Flow that keeps `bytes` of replaced versions in memory has
+    /// more there than it may.
+    pub(super) fn keeps_too_much(&self, bytes: usize) -> bool {
+        u64::try_from(bytes).unwrap_or(u64::MAX) > self.cold.budget
+    }
+
     /// Hands the versions of Flows that keep more than the budget in memory
     /// to the cold writer.
     pub(super) fn spill(&mut self) {
@@ -115,8 +121,7 @@ impl ShardState {
                 continue;
             }
             // No more in memory than it may have: nothing to look for.
-            let in_memory = meta.retained.weight().1;
-            if u64::try_from(in_memory).unwrap_or(u64::MAX) <= self.cold.budget {
+            if !self.keeps_too_much(meta.retained.weight().1) {
                 continue;
             }
             // Versions already on their way stay out until answered.
@@ -138,7 +143,7 @@ impl ShardState {
             let total = resident.iter().fold(0_usize, |total, (_, bytes)| {
                 total.saturating_add(bytes.len())
             });
-            if u64::try_from(total).unwrap_or(u64::MAX) <= self.cold.budget {
+            if !self.keeps_too_much(total) {
                 continue;
             }
             let fitting = fitting(&resident, room, &mut bytes_sent);

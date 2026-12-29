@@ -77,6 +77,7 @@ mod replica_large_rounds;
 mod replica_lease;
 mod replica_measures;
 mod replica_parts;
+mod replica_pressure;
 mod replica_reads;
 mod replica_retention;
 mod replica_roles;
@@ -161,15 +162,18 @@ fn flow(id: &str) -> NewFlow {
     }
 }
 
-fn create(node: &QueueNode, ids: &[&str]) -> TestResult<Vec<ItemOutcome>> {
-    let request = CreateFlows {
+fn create_request(ids: &[&str]) -> CreateFlows {
+    CreateFlows {
         flow_type: b"jobs".to_vec(),
         state: b"queued".to_vec(),
         run_at_ms: None,
         priority: 0,
         flows: ids.iter().map(|id| flow(id)).collect(),
-    };
-    Ok(call(|reply| node.create(request, reply))??)
+    }
+}
+
+fn create(node: &QueueNode, ids: &[&str]) -> TestResult<Vec<ItemOutcome>> {
+    Ok(call(|reply| node.create(create_request(ids), reply))??)
 }
 
 fn claim_request(limit: usize) -> ClaimFlows {

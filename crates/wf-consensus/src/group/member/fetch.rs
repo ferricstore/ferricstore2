@@ -8,6 +8,7 @@ use std::sync::Arc;
 use wf_ports::consensus::log::SnapshotStore;
 
 use super::super::machine::Taken;
+use super::super::supplies::Supplies;
 use super::super::transport::Transport;
 use super::super::{Link, peer};
 
@@ -27,12 +28,13 @@ pub(super) struct Fetching {
 
 impl Fetching {
     /// The first newer snapshot a member `links` reaches holds (its last
-    /// index past `after` and at most `upto`), received into `store`.
+    /// index past `after` and at most `upto`), received into the store `into`
+    /// names if its supplies have room.
     pub(super) async fn fetch<T: Transport>(
         &mut self,
         links: &mut [Link<T>],
         (after, upto): (u64, u64),
-        store: &Arc<dyn SnapshotStore>,
+        into: (&Arc<dyn SnapshotStore>, &Supplies),
     ) -> Option<Taken> {
         links.sort_by_key(|link| Some(link.member()) != self.from);
         for link in links {
@@ -46,7 +48,7 @@ impl Fetching {
             } else {
                 peer::Mirror::new()
             };
-            match peer::newest(link, (after, upto), (store, &mut held)).await {
+            match peer::newest(link, (after, upto), into, &mut held).await {
                 Ok(Some(snapshot)) => {
                     *self = Self {
                         from: Some(member),

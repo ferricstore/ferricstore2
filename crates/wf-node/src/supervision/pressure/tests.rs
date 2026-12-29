@@ -5,9 +5,10 @@ use wf_storage::usage::Space;
 
 use super::levels::{Levels, MIB, Owed, lasts};
 use super::one::Still;
-use super::{Guard, KeepFree, Level, Pressure, Resource, Watch, watcher};
+use super::{Guard, KeepFree, Level, Pressure, Resource, Role, Watch, Whose, watcher};
 
 mod last;
+mod member;
 mod room;
 
 const GIB: u64 = 1024 * MIB;
@@ -17,6 +18,7 @@ const GIB: u64 = 1024 * MIB;
 const fn owed(snapshot: u64, log: u64) -> Owed {
     Owed {
         snapshot,
+        unfinished: 0,
         log,
         values: 0,
         unused: 0,
@@ -165,23 +167,30 @@ impl Machine {
         }
     }
 
+    /// What looks at a node of its own.
     fn watcher(&self) -> Watcher {
+        self.watcher_of(&Whose {
+            role: Role::single(),
+            member: false,
+        })
+    }
+
+    fn watcher_of(&self, whose: &Whose) -> Watcher {
         let (memory, disk) = (Self::clone(self), Self::clone(self));
         let pressure = Arc::new(Pressure::new(&Guard::default(), 1));
-        let log = watcher::Log::default();
         Watcher {
             memory: watcher::Memory {
                 pressure: Arc::clone(&pressure),
                 limit: 100 * GIB,
                 read: Box::new(move || memory.0.lock().ok().and_then(|told| told.0)),
-                log: Arc::clone(&log),
+                whose: whose.clone(),
                 still: Still::default(),
             },
             disk: watcher::Disk {
                 pressure: Arc::clone(&pressure),
                 keep: KeepFree::AsNeeded,
                 read: Box::new(move || disk.0.lock().ok().and_then(|told| told.1)),
-                log,
+                whose: whose.clone(),
                 still: Still::default(),
             },
             pressure,

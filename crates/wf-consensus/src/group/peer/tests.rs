@@ -16,16 +16,19 @@ use wf_storage::snapshot::files::group::GroupSnapshots;
 use super::super::ballot::Ballot;
 use super::super::machine::Bridge;
 use super::super::reads::ReadIndexCoalescer;
+use super::super::supplies::Supplies;
 use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::super::transport::Tcp;
 use super::super::wire::{self, Recipient, Request, Response};
 use super::super::{Config, LogStore, codec, snapshot};
 use super::server::{handle, wanted};
-use super::{Answering, Link, Peers, frame, newest, read_index, serving};
+use super::{Answering, Link, Mirror, Peers, frame, newest, read_index, serving};
 
 mod inline;
+mod left;
 mod link;
 mod lost;
+mod newest;
 mod status;
 
 /// Frames of at most this many bytes, so a test snapshot spans several.
@@ -169,6 +172,14 @@ async fn started(
 
 /// A one-member group that leads, served over loopback with `ballot`.
 async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
+    served_from(root, (ballot, Arc::default())).await
+}
+
+/// [`served_with`] of a member that has these `supplies`.
+async fn served_from(
+    root: &Root,
+    (ballot, supplies): (Arc<Ballot>, Arc<Supplies>),
+) -> TestResult<Served> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?.to_string();
     let peers = BTreeMap::from([(1, address.clone())]);
@@ -186,6 +197,7 @@ async fn served_with(root: &Root, ballot: Arc<Ballot>) -> TestResult<Served> {
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),
         peers: Arc::new(peers),
         transport: Tcp,
+        supplies,
     };
     let serving = serving::<Tcp, _>(
         listener,
@@ -241,88 +253,6 @@ impl Served {
         self.server.abort();
         Ok(self.raft.shutdown().await?)
     }
-}
-
-/// A member answers a request for its newest snapshot with the snapshot,
-/// its metadata and then its bytes, only when its last index lies past the
-/// asker's own and at most what the asker applied; otherwise, and before
-/// it has one, it answers that it has none.
-#[test]
-fn a_member_sends_its_newest_snapshot_only_between_the_bounds() -> TestResult {
-    let root = Root::new();
-    let fetched = store(&root, "fetched")?;
-    runtime()?.block_on(async {
-        let served = served(&root).await?;
-        let mut link = Link::to(Tcp, served.address.clone(), served.own, LIMIT);
-        let mut held = super::Mirror::new();
-        assert!(
-            newest(&mut link, (0, 100), (&fetched, &mut held))
-                .await?
-                .is_none()
-        );
-        let index = served.snapshot().await?;
-        let snapshot = newest(&mut link, (0, index), (&fetched, &mut held))
-            .await?
-            .ok_or("no snapshot")?;
-        assert_eq!(
-            snapshot.meta.last_log_id.map(|log_id| log_id.index),
-            Some(index)
-        );
-        let mut source = snapshot.snapshot.open()?;
-        assert_eq!(snapshot::read_head(&mut source)?, snapshot.meta);
-        let mut rest = Vec::new();
-        source.read_to_end(&mut rest)?;
-        assert_eq!(rest, b"captured");
-        assert!(
-            newest(&mut link, (index, 100), (&fetched, &mut held))
-                .await?
-                .is_none()
-        );
-        assert!(
-            newest(
-                &mut link,
-                (0, index.saturating_sub(1)),
-                (&fetched, &mut held)
-            )
-            .await?
-            .is_none()
-        );
-        served.stop().await
-    })
-}
-
-/// A leader asks a follower for its snapshots over one kept connection,
-/// and minutes pass between two of them. A connection the follower closed
-/// meanwhile is opened again, and the leader still holds the copies of the
-/// follower's parts it named before: dropping them would send the whole
-/// machine each time (ADR-023).
-#[test]
-fn a_kept_connection_idle_for_minutes_still_asks_with_the_parts_held() -> TestResult {
-    let root = Root::new();
-    let fetched = store(&root, "fetched")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let served = served(&root).await?;
-        let index = served.snapshot().await?;
-        let mut link = Link::to(Tcp, served.address.clone(), served.own, LIMIT);
-        let mut held = super::Mirror::new();
-        newest(&mut link, (0, index), (&fetched, &mut held))
-            .await?
-            .ok_or("no snapshot")?;
-        let parts = super::Mirror::from([(5, 9)]);
-        held.clone_from(&parts);
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(300)).await;
-        tokio::time::resume();
-        // What the server does about the time that passed.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let newer = newest(&mut link, (index, 100), (&fetched, &mut held)).await?;
-        assert!(newer.is_none());
-        assert_eq!(held, parts);
-        served.stop().await
-    })
 }
 
 /// A snapshot sent to another member of the group is refused without being

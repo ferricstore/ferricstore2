@@ -3,15 +3,15 @@
 //! seconds to say how full it is, and memory fills in a tenth of one.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wf_storage::cold::ColdStore;
-use wf_storage::usage::{Resident, Space, log_bytes, snapshot_bytes};
+use wf_storage::usage::{Resident, Space, log_bytes, snapshot_bytes, unfinished_bytes};
 
-use super::levels::{Levels, MIB, Owed, lasts, reserve};
+use super::levels::{Levels, MIB, Owed, lasts, least, reserve};
 use super::one::Still;
-use super::{Guard, KeepFree, Level, Pressure, Resource};
+use super::{Guard, KeepFree, Level, Pressure, Resource, Whose};
 
 /// How soon the memory is looked at again: at the least and at the most.
 const MEMORY_LOOKS: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(250));
@@ -60,6 +60,7 @@ fn read_disk((data, cold, queued): Written<'_>, pressure: Arc<Pressure>) -> Read
         let waiting = queued().saturating_add(cold.waiting_bytes());
         let owed = Owed {
             snapshot: snapshot_bytes(&data),
+            unfinished: unfinished_bytes(&data),
             log: log_bytes(&data),
             values: cold.value_bytes(),
             unused: cold.unused_bytes(),
@@ -71,33 +72,41 @@ fn read_disk((data, cold, queued): Written<'_>, pressure: Arc<Pressure>) -> Read
     })
 }
 
-/// What the log was told of one kind of request.
+/// What the log was told of one thing that goes on for a while.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Told {
-    /// When it was last refused, once the log knows that it is.
-    refused: Option<Instant>,
+struct Told {
+    /// When it last was so, once the log knows that it is.
+    since: Option<Instant>,
 }
 
 impl Told {
-    /// Tells the log `what` is refused, and why, unless it knows.
-    fn refused(&mut self, now: Instant, what: &str, why: impl FnOnce() -> String) {
-        if self.refused.replace(now).is_none() {
-            tracing::warn!("{what} are refused as busy: {}", why());
-        }
+    /// It is so `now`; whether the log does not know yet.
+    fn begins(&mut self, now: Instant) -> bool {
+        self.since.replace(now).is_none()
     }
 
-    /// Tells it that `what` is taken again, once it was for long enough.
-    fn taken(&mut self, now: Instant, what: &str) {
-        if let Some(refused) = self.refused
-            && now.saturating_duration_since(refused) >= CALM
-        {
-            self.refused = None;
+    /// It is not; whether the log is to know, as that is so for long enough.
+    fn ends(&mut self, now: Instant) -> bool {
+        let over = self
+            .since
+            .is_some_and(|last| now.saturating_duration_since(last) >= CALM);
+        if over {
+            self.since = None;
+        }
+        over
+    }
+
+    /// Tells the log whether `what` is `refused`, and why.
+    fn refused(&mut self, now: Instant, refused: bool, what: &str, why: impl FnOnce() -> String) {
+        if refused && self.begins(now) {
+            tracing::warn!("{what} are refused as busy: {}", why());
+        } else if !refused && self.ends(now) {
             tracing::info!("{what} are taken again");
         }
     }
 }
 
-/// What the log was told of each kind, by whichever looks: they are refused
+/// What the log was told of a node that is short, by whichever looks: it is
 /// for either.
 #[derive(Debug, Default)]
 pub(super) struct Kinds {
@@ -106,20 +115,41 @@ pub(super) struct Kinds {
     large: Told,
     small: Told,
     changes: Told,
+    /// Of a member that does not lead, and so refuses no client.
+    follows: Told,
+    entries: Told,
 }
 
-pub(super) type Log = Arc<Mutex<Kinds>>;
-
-/// Tells `log` what a node at `level` refuses, and why, and what it takes
-/// again.
-fn tell(log: &Log, now: Instant, level: Option<Level>, why: impl Fn() -> String) {
-    let mut kinds = log.lock().unwrap_or_else(PoisonError::into_inner);
+/// Tells the log what a node at `level` refuses, and why, and what it takes
+/// again. One that does not `serve` refuses no client.
+pub(super) fn tell(
+    pressure: &Pressure,
+    (now, serves): (Instant, bool),
+    level: Option<Level>,
+    why: impl Fn() -> String,
+) {
+    let mut kinds = pressure.told();
+    if !serves {
+        let (follows, entries) = (kinds.follows, kinds.entries);
+        *kinds = Kinds {
+            follows,
+            entries,
+            ..Kinds::default()
+        };
+        if level.is_some() && kinds.follows.begins(now) {
+            tracing::warn!("this member is short of room: {}", why());
+        } else if level.is_none() && kinds.follows.ends(now) {
+            tracing::info!("this member has room again");
+        }
+        return;
+    }
+    kinds.follows = Told::default();
     let Kinds {
         new,
         adds,
         large,
         small,
-        changes: _,
+        ..
     } = &mut *kinds;
     for (told, what, from) in [
         (new, NEW, Level::Short),
@@ -127,11 +157,29 @@ fn tell(log: &Log, now: Instant, level: Option<Level>, why: impl Fn() -> String)
         (large, LARGE_NEEDS, Level::Slow),
         (small, NEEDS, Level::Spent),
     ] {
-        if level >= Some(from) {
-            told.refused(now, what, &why);
-        } else {
-            told.taken(now, what);
-        }
+        told.refused(now, level >= Some(from), what, &why);
+    }
+}
+
+/// Tells it whether the log is `spent`, and why: a node that serves takes no
+/// change then, and a member that does not none of its group's.
+pub(super) fn tell_changes(
+    pressure: &Pressure,
+    (now, serves): (Instant, bool),
+    spent: bool,
+    why: impl FnOnce() -> String,
+) {
+    let mut kinds = pressure.told();
+    if serves {
+        kinds.entries = Told::default();
+        kinds.changes.refused(now, spent, CHANGES, why);
+    } else if spent && kinds.entries.begins(now) {
+        tracing::warn!(
+            "this member takes no more of its group's changes: {}",
+            why()
+        );
+    } else if !spent && kinds.entries.ends(now) {
+        tracing::info!("this member takes its group's changes again");
     }
 }
 
@@ -141,14 +189,14 @@ pub(super) struct Memory {
     /// The bytes the process may hold, and what tells those it does.
     pub(super) limit: u64,
     pub(super) read: ReadMemory,
-    pub(super) log: Log,
+    pub(super) whose: Whose,
     pub(super) still: Still,
 }
 
 impl Memory {
     /// One that keeps the process to the memory of `guard`; none when there is
     /// nothing to look at.
-    pub(super) fn new(guard: &Guard, pressure: &Arc<Pressure>, log: &Log) -> Option<Self> {
+    pub(super) fn new(guard: &Guard, pressure: &Arc<Pressure>, whose: &Whose) -> Option<Self> {
         let limit = guard.memory?;
         let Some(resident) = Resident::open() else {
             tracing::warn!(
@@ -160,7 +208,7 @@ impl Memory {
             pressure: Arc::clone(pressure),
             limit,
             read: Box::new(move || resident.read()),
-            log: Arc::clone(log),
+            whose: whose.clone(),
             still: Still::default(),
         })
     }
@@ -176,7 +224,7 @@ impl Memory {
         self.pressure.mark(Resource::Memory, level);
         let lets = self.still.lets(level, (held, levels.last()), now);
         self.pressure.let_one(Resource::Memory, lets);
-        tell(&self.log, now, level, || {
+        tell(&self.pressure, self.whose.at(now), level, || {
             format!(
                 "the process holds {} MiB of the {} MiB of memory it may",
                 held / MIB,
@@ -193,7 +241,7 @@ pub(super) struct Disk {
     pub(super) pressure: Arc<Pressure>,
     pub(super) keep: KeepFree,
     pub(super) read: ReadDisk,
-    pub(super) log: Log,
+    pub(super) whose: Whose,
     pub(super) still: Still,
 }
 
@@ -204,13 +252,13 @@ impl Disk {
         guard: &Guard,
         written: Written<'_>,
         pressure: &Arc<Pressure>,
-        log: &Log,
+        whose: &Whose,
     ) -> Option<Self> {
         (guard.disk != KeepFree::Nothing).then(|| Self {
             pressure: Arc::clone(pressure),
             keep: guard.disk,
             read: read_disk(written, Arc::clone(pressure)),
-            log: Arc::clone(log),
+            whose: whose.clone(),
             still: Still::default(),
         })
     }
@@ -230,42 +278,45 @@ impl Disk {
         let used = space.size.saturating_sub(free);
         let level = levels.reached(used, self.pressure.level(Resource::Disk));
         self.pressure.mark(Resource::Disk, level);
-        let frees = level.is_some() && owed.outdated();
+        let long = self.whose.member && owed.logged_much(space.size);
+        let frees = level.is_some() && (owed.outdated() || long);
         self.pressure.want_snapshot(frees);
-        let kept = reserve(self.keep, space.size, owed.for_snapshot());
+        let kept = reserve(self.keep, space.size, owed.rest_of_snapshot());
         let room = frees.then(|| free.saturating_sub(kept));
         self.pressure.log().limit(given, room);
+        let least = least(self.keep, space.size);
+        if self.whose.member {
+            let kept = if frees { kept.max(least) } else { least };
+            let room = free.saturating_sub(kept);
+            self.pressure.log().limit_entries(given, room, least >> 1);
+        }
+        self.pressure.snapshots().is(
+            free >= owed.for_snapshot(),
+            free.saturating_sub(least),
+            owed.rest_of_snapshot(),
+        );
         let lets = self.still.lets(level, (used, levels.last()), now);
         self.pressure.let_one(Resource::Disk, lets);
-        tell(&self.log, now, level, || {
+        tell(&self.pressure, self.whose.at(now), level, || {
             format!(
                 "the data directory's disk has {} MiB free, and the node keeps {} MiB",
                 free / MIB,
                 levels.left_at(Level::Short, space.size) / MIB
             )
         });
-        self.tell_changes(now, (free, kept));
+        let spent = self.pressure.log().spent();
+        tell_changes(&self.pressure, self.whose.at(now), spent, || {
+            let (free, kept) = (free / MIB, kept / MIB);
+            let disk = format!("the data directory's disk has {free} MiB free");
+            if frees {
+                format!("{disk}, and the next snapshot, which lets the log go, needs {kept} MiB")
+            } else {
+                format!("{disk}, and a snapshot would let little of it go")
+            }
+        });
         if level.is_some() {
             return SHORT_LOOKS;
         }
         lasts(levels.room(used), DISK_LOOKS)
-    }
-
-    /// Tells the log whether the shards wait for a snapshot that takes `kept`
-    /// of the `free` bytes.
-    fn tell_changes(&self, now: Instant, (free, kept): (u64, u64)) {
-        let mut kinds = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.pressure.log().spent() {
-            kinds.changes.refused(now, CHANGES, || {
-                format!(
-                    "the next snapshot lets the log go, and may need {} MiB of the {} MiB the \
-                     data directory's disk has free",
-                    kept / MIB,
-                    free / MIB
-                )
-            });
-        } else {
-            kinds.changes.taken(now, CHANGES);
-        }
     }
 }

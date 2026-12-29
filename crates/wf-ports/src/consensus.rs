@@ -17,6 +17,7 @@ mod membership;
 mod mutation;
 mod public_claim;
 mod public_credit;
+pub mod reserves;
 pub use public_claim::{PublicClaimReadLimits, PublicClaimRequestLookup, PublicClaimSubmitPort};
 mod workflow_release;
 pub use public_credit::{CreditRequestLookup, PublicCreditSubmitPort};

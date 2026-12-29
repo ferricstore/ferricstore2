@@ -231,6 +231,12 @@ impl ShardState {
         let mut meta = restored.meta.map(Box::new);
         // A snapshot names where values on disk are (ADR-029).
         self.hold_placed(&restored.record, &mut meta);
+        let kept = meta.as_deref().map_or(0, |meta| meta.retained.weight().1);
+        if self.keeps_too_much(kept) {
+            // Another member's has their bytes (ADR-018): they go to disk
+            // here as well.
+            self.kept_new(&key);
+        }
         match restored.history {
             Some(carried) => {
                 let cap = meta

@@ -104,6 +104,7 @@ fn three(root: &Root) -> TestResult<BTreeMap<u64, Started>> {
             keep_logs: 10,
             max_frame_bytes: MAX_FRAME_BYTES,
             election_timeout: ELECTION_TIMEOUT,
+            reserves: Arc::new(wf_ports::consensus::reserves::Ample),
         };
         let runtime = runtime()?;
         let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log as _, store as _);

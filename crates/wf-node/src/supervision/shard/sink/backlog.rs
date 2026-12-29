@@ -17,7 +17,7 @@ pub(crate) struct Backlog {
 
 /// One proposal's part of a [`Backlog`], until its outcome is known or nobody
 /// waits for that any more.
-pub(super) struct Proposed {
+pub(crate) struct Proposed {
     backlog: Arc<Backlog>,
     bytes: usize,
 }
@@ -33,7 +33,7 @@ impl Backlog {
     }
 
     /// Notes a proposal of `bytes`.
-    pub(super) fn add(self: &Arc<Self>, bytes: usize) -> Proposed {
+    pub(crate) fn add(self: &Arc<Self>, bytes: usize) -> Proposed {
         let mut held = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
         *held = held.saturating_add(bytes);
         drop(held);
@@ -44,7 +44,7 @@ impl Backlog {
     }
 
     /// The bytes proposed and not committed now.
-    pub(super) fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         let held = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
         u64::try_from(*held).unwrap_or(u64::MAX)
     }

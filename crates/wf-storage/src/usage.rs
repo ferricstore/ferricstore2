@@ -77,11 +77,22 @@ impl Disk {
     }
 }
 
+/// What the name of a snapshot ends with until it is whole.
+const UNFINISHED: &str = "tmp";
+
 /// Whether the file at `path` is a snapshot, whole.
 fn is_snapshot(path: &Path) -> bool {
     path.extension()
         .and_then(|ending| ending.to_str())
         .is_some_and(|ending| SNAPSHOTS.contains(&ending))
+}
+
+/// Whether it is one that is not whole yet.
+fn is_unfinished(path: &Path) -> bool {
+    path.extension().is_some_and(|ending| ending == UNFINISHED)
+        && path
+            .file_stem()
+            .is_some_and(|name| is_snapshot(Path::new(name)))
 }
 
 /// When `file`, at `path`, was written, if it is a snapshot.
@@ -110,6 +121,15 @@ pub fn snapshot_bytes(data: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// The bytes the data directory `data` has of a snapshot that is not whole
+/// yet: the disk has them no more, and the snapshot takes that much less.
+#[must_use]
+pub fn unfinished_bytes(data: &Path) -> u64 {
+    files(data, &["snapshots", "group-snapshots"])
+        .filter(|(path, _)| is_unfinished(path))
+        .fold(0, |all, (_, bytes)| all.saturating_add(bytes))
+}
+
 /// The bytes of the log in the data directory `data`: the next snapshot
 /// holds what they made of the last one.
 #[must_use]
@@ -121,7 +141,7 @@ pub fn log_bytes(data: &Path) -> u64 {
 mod tests {
     use std::time::Duration;
 
-    use super::{Disk, log_bytes, snapshot_bytes};
+    use super::{Disk, log_bytes, snapshot_bytes, unfinished_bytes};
 
     #[test]
     fn a_store_s_files_are_counted_and_only_a_kept_snapshot_is_the_newest()
@@ -162,9 +182,14 @@ mod tests {
         std::fs::write(data.join("snapshots/2.snapshot"), [0; 20])?;
         std::fs::write(data.join("snapshots/3.snapshot.tmp"), [0; 90])?;
         assert_eq!(snapshot_bytes(data), 30);
+        assert_eq!(unfinished_bytes(data), 90);
         std::fs::create_dir_all(data.join("group-snapshots/parts"))?;
         std::fs::write(data.join("group-snapshots/7.gsnap"), [0; 40])?;
         assert_eq!(snapshot_bytes(data), 40);
+        std::fs::remove_file(data.join("snapshots/3.snapshot.tmp"))?;
+        assert_eq!(unfinished_bytes(data), 0);
+        std::fs::write(data.join("group-snapshots/9.1.gsnap.tmp"), [0; 50])?;
+        assert_eq!(unfinished_bytes(data), 50);
         std::fs::remove_dir_all(data)?;
         Ok(())
     }

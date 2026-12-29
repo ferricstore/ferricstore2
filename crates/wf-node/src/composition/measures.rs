@@ -42,11 +42,12 @@ pub struct Measures {
     /// The memory the process may hold, when the node keeps to it.
     pub memory_limit: Option<u64>,
     /// What it can be short of, and whether it is and refuses new Flows for
-    /// it (ADR-054).
-    pub short: [(&'static str, bool); 2],
+    /// it (ADR-054): `memory`, `disk` and, of a group's member, `group`, what
+    /// most of the members have least of, while it leads (ADR-060).
+    pub short: Vec<(&'static str, bool)>,
     /// Whether hardly any of each is left, and it refuses what only adds to
     /// Flows too (ADR-056, ADR-057).
-    pub full: [(&'static str, bool); 2],
+    pub full: Vec<(&'static str, bool)>,
     /// Its place in its group; `None` on its own.
     pub group: Option<Status>,
     /// Its backup of itself; `None` without one.
@@ -107,10 +108,14 @@ fn oldest_due(router: &Router) -> Vec<Option<u64>> {
     oldest
 }
 
-/// Whether each thing a node can be short of is at `level` or past it.
-fn at(pressure: Option<&Pressure>, level: Level) -> [(&'static str, bool); 2] {
-    [("memory", Resource::Memory), ("disk", Resource::Disk)]
-        .map(|(name, of)| (name, pressure.is_some_and(|now| now.at(of, level))))
+/// Whether each thing a node can be short of is at `level` or past it; a
+/// `member` can be of what its group has.
+fn at(pressure: Option<&Pressure>, member: bool, level: Level) -> Vec<(&'static str, bool)> {
+    let own = [("memory", Resource::Memory), ("disk", Resource::Disk)];
+    let group = member.then_some(("group", Resource::Group));
+    let each = own.into_iter().chain(group);
+    each.map(|(name, of)| (name, pressure.is_some_and(|now| now.at(of, level))))
+        .collect()
 }
 
 impl QueueNode {
@@ -154,8 +159,8 @@ impl QueueNode {
             disk: Disk::of(&self.measured.data),
             space: Space::of(&self.measured.data),
             memory_limit: pressure.and_then(Pressure::limit),
-            short: at(pressure, Level::Short),
-            full: at(pressure, Level::Full),
+            short: at(pressure, member.is_some(), Level::Short),
+            full: at(pressure, member.is_some(), Level::Full),
             group: member.map(Member::status),
             backup: self.backup.as_ref().map(super::backup::Running::standing),
         }

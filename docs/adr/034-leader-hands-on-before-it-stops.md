@@ -3,7 +3,9 @@
 Status: accepted (2026-12-05). Solo decision. The user asked how this
 node's Raft compares with other products; I named leadership transfer on
 a clean stop as the one gap, and the user said "Yes let's go". No
-independent review is claimed.
+independent review is claimed. Amended by
+[ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a leader
+whose disk stays short hands leadership on as one that stops does.
 
 ## Context
 

@@ -159,17 +159,18 @@ impl Sink {
         }
     }
 
-    /// Tells the bytes of changes it took that may not be on the disk yet. It
-    /// does not keep the log open.
-    pub(crate) fn waiting(&self) -> Box<dyn Fn() -> u64 + Send> {
+    /// Tells the bytes of changes that may not be on the disk yet, of which
+    /// `queued` tells those the node's log has.
+    pub(crate) fn waiting(
+        &self,
+        queued: impl Fn() -> u64 + Send + 'static,
+    ) -> Box<dyn Fn() -> u64 + Send> {
         match self {
-            Self::Local { log, .. } => {
-                let log = log.gauge();
-                Box::new(move || log.queued_bytes())
-            }
+            Self::Local { .. } => Box::new(queued),
             Self::Group { backlog, .. } => {
                 let backlog = Arc::clone(backlog);
-                Box::new(move || backlog.bytes())
+                // What was proposed here goes from one to the other.
+                Box::new(move || backlog.bytes().max(queued()))
             }
         }
     }

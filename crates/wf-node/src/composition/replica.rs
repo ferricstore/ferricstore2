@@ -11,6 +11,7 @@
 
 mod founding;
 mod machine;
+mod parts;
 pub(crate) mod restored;
 
 use std::collections::BTreeMap;
@@ -19,18 +20,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{MemberRole, Reply, Route, ServiceError};
-use wf_consensus::group::{ELECTION_TIMEOUT, Member, MemberConfig, Role as GroupRole};
+use wf_consensus::group::{Member, Role as GroupRole};
 use wf_ports::consensus::log::{ConsensusLog, SnapshotStore};
-use wf_storage::log::{ENTRY_WINDOW_BYTES, EntryLog};
-use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use crate::supervision;
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::{Backlog, Sink};
 
+use parts::{kept_for_backup, stores};
+
 use super::directory::{self, Takes};
-use super::snapshot::Keep;
 use super::{
     BackupConfig, NodeError, QueueNode, QueueNodeConfig, Started, backup, cold, start_schedules,
 };
@@ -138,40 +138,6 @@ impl Group {
     }
 }
 
-/// Opens the member's log and its snapshot files.
-fn stores(
-    directory: &Path,
-    config: &QueueNodeConfig,
-) -> Result<(Arc<EntryLog>, GroupSnapshots), NodeError> {
-    let group = directory.join("group");
-    // As much in memory for the members behind as may wait for the disk, which
-    // the node sets by its machine's memory (ADR-054).
-    let window = ENTRY_WINDOW_BYTES.min(config.log.max_queued_bytes);
-    let log =
-        EntryLog::open_keeping(&group, config.log, window).map_err(|error| NodeError::Store {
-            store: "the entry log",
-            why: format!("{}: {error}", group.display()),
-        })?;
-    let snapshots = GroupSnapshots::open(&directory.join("group-snapshots")).map_err(|error| {
-        NodeError::Store {
-            store: "the group's snapshot files",
-            why: error.to_string(),
-        }
-    })?;
-    let snapshots = snapshots.with_unsynced(config.guard.unsynced());
-    Ok((Arc::new(log), snapshots))
-}
-
-/// What keeps the member's log for its backup: all there is, until the backup
-/// says what it needs.
-fn kept_for_backup(log: &EntryLog) -> Result<Arc<Keep>, NodeError> {
-    let oldest = log.group_log().oldest_segment()?;
-    let keep = Arc::new(Keep::from(oldest));
-    let floor = Arc::clone(&keep);
-    log.hold_back(Box::new(move |before| floor.removable(before)));
-    Ok(keep)
-}
-
 impl QueueNode {
     /// Opens member `replica.id` of a replicated group in `directory`. A
     /// voter that finds a lone node's data there founds the group with it
@@ -243,35 +209,28 @@ impl QueueNode {
         let (completions, committed_seqs, completers) =
             supervision::completer::start_group(config.shards, &poisoned, &lost)
                 .ok_or(NodeError::Thread)?;
+        let backlog = Backlog::new(config.log.max_queued_bytes);
         let sink = Sink::Group {
             proposer: Arc::clone(&proposer),
             poisoned,
             completions,
             committed_seqs,
             max_entry_bytes: config.append_bytes().saturating_sub(ENTRY_HEAD_BYTES),
-            backlog: Backlog::new(config.log.max_queued_bytes),
+            backlog: Arc::clone(&backlog),
         };
         let started = Started::new(
             states,
             (&config, directory),
-            sink,
+            (sink, log.gauge()),
             (role.clone(), Active::grouped()),
         )?;
         let machine = Arc::new(machine::Replicas {
             router: Arc::downgrade(&started.router),
-            role,
+            role: role.clone(),
         });
         let replicas = Arc::clone(&machine);
-        let member = MemberConfig {
-            id: replica.id,
-            peers: replica.peers,
-            voter: replica.voter,
-            listener: replica.listener,
-            snapshot_every: replica.snapshot_every,
-            keep_logs: replica.keep_logs,
-            max_frame_bytes: replica.max_frame_bytes,
-            election_timeout: ELECTION_TIMEOUT,
-        };
+        let id = replica.id;
+        let member = parts::member(replica, &started.router.pressure, (backlog, role));
         let gauge = log.gauge();
         let stores = (
             Arc::clone(&log) as Arc<dyn ConsensusLog>,
@@ -285,7 +244,7 @@ impl QueueNode {
             .zip(keep)
             .map(|(to, keep)| {
                 let member = backup::Member {
-                    id: replica.id,
+                    id,
                     snapshots,
                     entries: log,
                     reader: member.reader(),

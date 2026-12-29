@@ -23,7 +23,11 @@
 //! voter or `0` for replica; its answer is `9`. Kind `10` asks a member to
 //! take over leadership (ADR-034, `transfer`). Kind `11` asks for the newest
 //! format level a member reads (ADR-047); its answer is `11` and the level as
-//! a `u16`. A vote is its term, node
+//! a `u16`. Kind `12` asks what a member has left of its memory and disk
+//! (ADR-060), with how soon the leader's own disk needs a snapshot (`0` not,
+//! `1` soon, `2` now); its answer is `12`, how far each has run down, whether
+//! it takes one more small and one more large change, and the bytes its log
+//! may still take behind a presence byte. A vote is its term, node
 //! and committed byte; an optional log id is a presence byte and the id's
 //! term, node and index; an entry is its id, its payload length and payload
 //! (`codec::encode`). Conflict hints are not sent; they are optional.
@@ -46,8 +50,10 @@ use openraft::raft::{
 use openraft::type_config::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
 
 use wf_ports::consensus::log::EntryBytes;
+use wf_ports::consensus::reserves::Left;
 
 use super::roles::Role;
+use super::supplies::Need;
 use super::{Config, codec, snapshot};
 #[cfg(test)]
 pub(crate) use append::encode_append;
@@ -92,6 +98,9 @@ pub(crate) enum Request {
     TransferLeader(TransferLeaderRequest<Config>),
     /// The newest format level the member reads (ADR-047).
     Level,
+    /// What the member has left of its memory and disk, asked by the leader,
+    /// whose own disk needs a snapshot so soon (ADR-060).
+    Left(Need),
 }
 
 /// What a member holds: its last log index, the vote it holds, and the
@@ -152,6 +161,8 @@ pub(crate) enum Response {
     Transferred(TransferLeaderResponse<Config>),
     /// To a request for the newest format level the member reads.
     Level(u16),
+    /// To a request for what the member has left.
+    Left(Left),
 }
 
 fn invalid() -> io::Error {
@@ -223,6 +234,14 @@ pub(crate) fn encode_request(recipient: Recipient, request: &Request) -> io::Res
         Request::Status => out.push(6),
         Request::ReadIndex => out.push(8),
         Request::Level => out.push(11),
+        Request::Left(need) => out.extend_from_slice(&[
+            12,
+            match need {
+                Need::None => 0,
+                Need::Soon => 1,
+                Need::Now => 2,
+            },
+        ]),
         Request::Change(member, role) => {
             out.push(9);
             put_u64(&mut out, *member);
@@ -292,6 +311,12 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
         6 => Request::Status,
         8 => Request::ReadIndex,
         11 => Request::Level,
+        12 => Request::Left(match reader.u8()? {
+            0 => Need::None,
+            1 => Need::Soon,
+            2 => Need::Now,
+            _ => return Err(invalid()),
+        }),
         9 => {
             let member = reader.u64()?;
             match reader.u8()? {

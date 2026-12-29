@@ -12,6 +12,8 @@ Amended by ADR-056 (28 Dec 2026): a node with hardly any memory left answers
 `busy` to what only adds to it, too.
 Amended by ADR-057 (28 Dec 2026): changes are `busy` while the log would take the next
 snapshot's room on the disk, and a shard whose log failed refuses before it applies.
+Amended by [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a leader is
+`busy` for want of what most members have left, too.
 
 ## Context
 

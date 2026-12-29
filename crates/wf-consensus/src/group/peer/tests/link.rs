@@ -14,6 +14,7 @@ use tokio::net::TcpListener;
 use wf_ports::consensus::log::{ConsensusLogError, SnapshotSink, SnapshotSource, SnapshotStore};
 
 use super::super::super::snapshot::Stored;
+use super::super::super::supplies::Supplies;
 use super::super::super::testing::Nonblocking;
 use super::super::super::transport::Tcp;
 use super::super::super::wire::{Recipient, Response, encode_response};
@@ -173,7 +174,13 @@ fn newest_closes_link_when_store_create_fails() -> TestResult {
         let mut link = Link::to(Tcp, address, TARGET, LIMIT);
         let store: Arc<dyn SnapshotStore> = Arc::new(FailingCreateStore);
         let mut mirror = Mirror::new();
-        let res = newest(&mut link, (0, 10), (&store, &mut mirror)).await;
+        let res = newest(
+            &mut link,
+            (0, 10),
+            (&store, &Supplies::default()),
+            &mut mirror,
+        )
+        .await;
         server.abort();
         assert!(res.is_err());
         assert!(

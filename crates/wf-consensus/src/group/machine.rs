@@ -42,6 +42,7 @@ use wf_ports::consensus::log::{Applied, CommittedProposal, ReplicatedMachine, Sn
 use super::proposer::Handed;
 use super::roles::{self, Role};
 use super::snapshot::{self, Capture, Current, Stored};
+use super::supplies::Supplies;
 use super::{Config, Proposal};
 
 /// A snapshot as `OpenRaft` hands it around.
@@ -97,6 +98,8 @@ pub(crate) struct Bridge {
     /// The term in which the machine is currently promoted as leader (`0` when
     /// following or demoted), shared with the proposer and watcher.
     leader_term: Arc<AtomicU64>,
+    /// What says whether the disk has room for a snapshot (ADR-060).
+    supplies: Arc<Supplies>,
 }
 
 /// Waits for a machine call that reports through `Applied`.
@@ -130,7 +133,14 @@ impl Bridge {
             handed: Arc::default(),
             own_applied: Arc::default(),
             leader_term: Arc::default(),
+            supplies: Arc::default(),
         }
+    }
+
+    /// It, asking `supplies` before it writes a snapshot.
+    pub(super) fn supplied(self, supplies: &Arc<Supplies>) -> Self {
+        let supplies = Arc::clone(supplies);
+        Self { supplies, ..self }
     }
 
     /// Where this start's proposer counts the rounds it is handed.

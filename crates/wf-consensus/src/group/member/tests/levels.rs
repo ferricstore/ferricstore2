@@ -112,6 +112,7 @@ fn start_member(
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
         election_timeout: ELECTION_TIMEOUT,
+        reserves: Arc::new(wf_ports::consensus::reserves::Ample),
     };
     let stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>) = (log, store);
     let (member, _proposer) = Member::start(runtime.handle(), config, stores, Arc::new(Machine))?;

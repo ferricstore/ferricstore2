@@ -2,6 +2,8 @@
 //! the node's Tokio runtime: Raft over the consensus log, peer server,
 //! proposer, leadership watcher, and snapshot coordination.
 
+mod asking;
+mod config;
 mod fetch;
 mod levels;
 mod membership;
@@ -11,18 +13,18 @@ mod status;
 mod tests;
 mod watch;
 
+pub use config::{ELECTION_TIMEOUT, MemberConfig};
 pub use levels::Levels;
 pub use status::{Other, Status};
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use openraft::Raft;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
-use openraft::{Raft, SnapshotPolicy};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
@@ -33,35 +35,14 @@ use super::machine::Bridge;
 use super::proposer::{self, Proposer};
 use super::reads::{self, Asking, ReadIndexCoalescer, Reader};
 use super::roles;
+use super::supplies::Supplies;
 use super::transport::{Listening, Tcp, Transport};
 use super::wire::{self, Recipient};
 use super::{Config, LogStore, Peers};
+use config::raft_config;
 
 /// How long [`Member::shutdown`] waits for its Raft to stop.
 const STOP_WAIT: Duration = Duration::from_secs(10);
-
-/// How a member reaches the others: over TCP or another transport (ADR-041).
-pub struct MemberConfig<L = std::net::TcpListener> {
-    /// This member's id.
-    pub id: u64,
-    /// Every member's Raft address (`host:port`), this one's included.
-    pub peers: BTreeMap<u64, String>,
-    /// Whether this member joins as a voter (`false` joins as a learner, ADR-020).
-    pub voter: bool,
-    /// The bound listener for other members' Raft traffic.
-    pub listener: L,
-    /// Entries applied between snapshots (`0` disables periodic snapshots).
-    pub snapshot_every: u64,
-    /// Entries kept in the log behind a snapshot.
-    pub keep_logs: u64,
-    /// Largest peer frame size (default [`super::MAX_FRAME_BYTES`]).
-    pub max_frame_bytes: u32,
-    /// Election timeout draw range in milliseconds ([`ELECTION_TIMEOUT`]).
-    pub election_timeout: Range<u64>,
-}
-
-/// Election timeout draw range for production nodes, in milliseconds.
-pub const ELECTION_TIMEOUT: Range<u64> = 500..1_000;
 
 /// A member that could not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,34 +58,6 @@ impl std::error::Error for MemberError {}
 
 fn failed(error: &impl fmt::Display) -> MemberError {
     MemberError(error.to_string())
-}
-
-/// Max entries per append RPC; the log store bounds bytes first (ADR-018).
-const PAYLOAD_ENTRIES: u64 = 4_096;
-
-/// The group's `OpenRaft` settings, keeping `keep_logs` entries behind a
-/// snapshot and drawing election timeouts from `election_timeout`.
-fn raft_config(
-    keep_logs: u64,
-    election_timeout: Range<u64>,
-) -> Result<openraft::Config, MemberError> {
-    openraft::Config {
-        heartbeat_interval: 100,
-        // Skip redundant heartbeats while replication replies renew the lease.
-        heartbeat_min_interval: Some(100),
-        election_timeout_min: election_timeout.start,
-        election_timeout_max: election_timeout.end,
-        snapshot_policy: SnapshotPolicy::Never,
-        max_in_snapshot_log_to_keep: keep_logs,
-        // `ballot` blocks voting until caught up after data loss (ADR-019).
-        allow_log_reversion: Some(true),
-        // Avoid disruptive elections from partitioned followers (ADR-018).
-        enable_pre_vote: Some(true),
-        max_payload_entries: PAYLOAD_ENTRIES,
-        ..openraft::Config::default()
-    }
-    .validate()
-    .map_err(|error| failed(&error))
 }
 
 /// Called once with a role change's outcome: the refusal's reply text when
@@ -124,6 +77,7 @@ pub struct Member<T = Tcp> {
     stepping: Arc<AtomicBool>,
     formed: Arc<OnceLock<bool>>,
     levels_flight: levels::Flight,
+    supplies: Arc<Supplies>,
 }
 
 /// A process's epoch: the wall clock in nanoseconds when it starts, so a
@@ -134,6 +88,15 @@ fn epoch() -> u64 {
         .map_or(1, |elapsed| {
             u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
         })
+}
+
+/// The ballot of a member that keeps `log` and starts where `bridge` is.
+fn ballot_of(log: &dyn ConsensusLog, bridge: &Bridge) -> Arc<Ballot> {
+    let ballot = Arc::new(Ballot::new(!log.voter()));
+    if let Some(position) = bridge.position().0 {
+        ballot.starts(position);
+    }
+    ballot
 }
 
 impl<T: Transport> Member<T> {
@@ -201,10 +164,8 @@ impl<T: Transport> Member<T> {
         raft_cfg: openraft::Config,
         (transport, peers, max_frame_bytes): (T, BTreeMap<u64, String>, u32),
         (log, store): (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
-        machine: Arc<dyn ReplicatedMachine>,
-        epoch: u64,
+        bridge: Bridge,
     ) -> Result<(Bridge, Raft<Config, Bridge>), MemberError> {
-        let bridge = Bridge::new(machine, (id, epoch), Arc::clone(&store));
         bridge.restore().await.map_err(|error| failed(&error))?;
         let raft = Raft::new(
             id,
@@ -232,14 +193,15 @@ impl<T: Transport> Member<T> {
         let (transport, listener) = config.listener.ready().map_err(|error| failed(&error))?;
         let (id, peers, voter) = (config.id, config.peers, config.voter);
         let (max_frame_bytes, snapshot_every) = (config.max_frame_bytes, config.snapshot_every);
+        let supplies = Arc::new(Supplies::of(config.reserves));
         let closing = (Arc::clone(&log), Arc::clone(&store));
+        let bridge = Bridge::new(Arc::clone(&machine), (id, epoch), Arc::clone(&store));
         let (bridge, raft) = Self::start_raft(
             id,
             raft_cfg,
             (transport.clone(), peers.clone(), max_frame_bytes),
             (Arc::clone(&log), Arc::clone(&store)),
-            Arc::clone(&machine),
-            epoch,
+            bridge.supplied(&supplies),
         )
         .await?;
         let leader_term = bridge.leader_term();
@@ -264,15 +226,12 @@ impl<T: Transport> Member<T> {
             limit: max_frame_bytes,
             transport: transport.clone(),
         });
-        let ballot = Arc::new(Ballot::new(!log.voter()));
-        if let Some(position) = bridge.position().0 {
-            ballot.starts(position);
-        }
+        let ballot = ballot_of(&*log, &bridge);
         let own = Recipient {
             group: wire::group_id(&peers),
             member: id,
         };
-        let listed = peers.keys().copied().collect();
+        let place = (peers.clone(), own, max_frame_bytes);
         let group = (peers.clone(), max_frame_bytes, voter);
         let stepping = Arc::new(AtomicBool::new(false));
         let formed = Arc::new(OnceLock::new());
@@ -280,13 +239,20 @@ impl<T: Transport> Member<T> {
         let tasks = vec![
             runtime.spawn(roles::keep(
                 raft.clone(),
-                listed,
+                peers.keys().copied().collect(),
                 (id, Arc::clone(&stepping)),
+                (Arc::clone(&supplies), Arc::clone(&machine)),
             )),
             runtime.spawn(snapshots::snapshots(
                 (raft.clone(), bridge),
-                (peers.clone(), own, max_frame_bytes),
+                place.clone(),
                 (snapshot_every, transport.clone()),
+                Arc::clone(&supplies),
+            )),
+            runtime.spawn(asking::ask(
+                (raft.clone(), Arc::clone(&supplies)),
+                place,
+                transport.clone(),
             )),
             runtime.spawn(serve_member_with(
                 (transport.clone(), listener),
@@ -294,6 +260,7 @@ impl<T: Transport> Member<T> {
                 (peers, id, voter),
                 (log, store, max_frame_bytes),
                 (read_index, Arc::clone(&formed), ballot),
+                Arc::clone(&supplies),
             )),
             runtime.spawn(proposing),
             runtime.spawn(reading),
@@ -317,6 +284,7 @@ impl<T: Transport> Member<T> {
                 stepping,
                 formed,
                 levels_flight: Arc::default(),
+                supplies,
             },
             proposer,
         ))

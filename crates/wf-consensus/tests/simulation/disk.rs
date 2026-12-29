@@ -18,6 +18,7 @@ use wf_ports::consensus::log::{
 };
 
 use super::draws::Draws;
+use super::space::Space;
 
 /// The first of `entries` that leaves a gap after `last`, which the real
 /// log refuses: an empty log takes any first index.
@@ -27,6 +28,15 @@ fn gap(last: Option<EntryId>, entries: &[Entry]) -> Option<u64> {
         let leaves = next.is_some_and(|next| id.index > next);
         next = id.index.checked_add(1);
         leaves.then_some(id.index)
+    })
+}
+
+/// The bytes `entries` take on the disk: each its own and its id.
+fn bytes<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> u64 {
+    let each = entries.into_iter().map(|(_, entry)| entry.len());
+    each.fold(0, |all, len| {
+        let len = u64::try_from(len).unwrap_or(u64::MAX);
+        all.saturating_add(len).saturating_add(24)
     })
 }
 
@@ -107,9 +117,16 @@ struct State {
     /// Microseconds a change takes to become durable.
     delay: std::ops::Range<u64>,
     appends: Appends,
+    /// The room on it, which the member's snapshots take some of too.
+    space: Space,
 }
 
 impl State {
+    /// Tells the room what the log holds now.
+    fn measured(&self) {
+        self.space.log(bytes(self.seen.entries.values()));
+    }
+
     /// Makes the changes numbered up to `upto` durable; their callers' calls.
     fn flush_through(&mut self, upto: u64) -> Vec<Durable> {
         let mut dones = Vec::new();
@@ -155,7 +172,7 @@ fn fenced() -> ConsensusLogError {
 }
 
 impl Disk {
-    pub(crate) fn new(seed: u64, appends: Appends) -> Self {
+    pub(crate) fn new(seed: u64, appends: Appends, space: Space) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 start: 0,
@@ -167,6 +184,7 @@ impl Disk {
                 draws: Draws::new(seed),
                 delay: 200..5_000,
                 appends,
+                space,
             })),
         }
     }
@@ -224,6 +242,7 @@ impl Disk {
     fn restart(state: &mut State) {
         // The crashed start's waiting callers die with it, uncalled.
         state.pending.clear();
+        state.measured();
         state.start = state.start.saturating_add(1);
         state.closed = false;
     }
@@ -303,7 +322,9 @@ impl ConsensusLog for Log {
                     "entry {index} leaves a gap"
                 )));
             }
+            state.space.append(bytes(&entries))?;
             state.seen.append(&entries);
+            state.measured();
             if entries.is_empty() || state.appends == Appends::Lost {
                 // Nothing to make durable, or a disk that never will.
                 drop(state);
@@ -342,6 +363,7 @@ impl ConsensusLog for Log {
             let dones = state.flush_through(u64::MAX);
             state.seen.truncate_after(after);
             state.durable.truncate_after(after);
+            state.measured();
             dones
         };
         for done in dones {
@@ -354,6 +376,7 @@ impl ConsensusLog for Log {
         let deferred = {
             let mut state = self.changing()?;
             state.seen.purge(upto);
+            state.measured();
             state.defer(Change::Purge(upto), None)
         };
         self.disk.flush_later(self.start, deferred);
@@ -384,7 +407,7 @@ impl ConsensusLog for Log {
 /// acts on what a later start wrote.
 #[test]
 fn a_crashed_start_reads_nothing() {
-    let disk = Disk::new(1, Appends::Kept);
+    let disk = Disk::new(1, Appends::Kept, Space::default());
     let crashed = disk.open();
     disk.crash();
     assert!(crashed.entries(0..10).is_err());

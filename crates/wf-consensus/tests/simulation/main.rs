@@ -13,6 +13,7 @@ mod machine;
 mod network;
 mod scenarios;
 mod shelf;
+mod space;
 mod world;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

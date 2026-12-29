@@ -6,8 +6,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
+use wf_storage::log::LogGauge;
+
 use crate::supervision;
-use crate::supervision::pressure::Watch;
+use crate::supervision::pressure::{Watch, Whose};
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::sink::Sink;
@@ -34,13 +36,20 @@ impl Started {
     pub(crate) fn new(
         mut states: Vec<ShardState>,
         (config, directory): (&QueueNodeConfig, &Path),
-        sink: Sink,
+        (sink, log): (Sink, LogGauge),
         (role, level): (Role, Active),
     ) -> Result<Self, NodeError> {
         let first = states.first().ok_or(NodeError::InvalidShards)?;
         let (pressure, cold) = (first.pressure(), first.value_files());
-        let written = (directory, cold, sink.waiting());
-        let watch = Watch::start(&config.guard, written, &pressure).ok_or(NodeError::Thread)?;
+        // It does not keep the log open.
+        let waiting = sink.waiting(move || log.queued_bytes());
+        let written = (directory, cold, waiting);
+        let whose = Whose {
+            role: role.clone(),
+            member: matches!(sink, Sink::Group { .. }),
+        };
+        let watch =
+            Watch::start(&config.guard, written, &pressure, &whose).ok_or(NodeError::Thread)?;
         for state in &mut states {
             state.share_level(level.clone());
             if config.held {

@@ -122,6 +122,7 @@ fn alone(
         keep_logs: 10,
         max_frame_bytes: MAX_FRAME_BYTES,
         election_timeout: ELECTION_TIMEOUT,
+        reserves: Arc::new(wf_ports::consensus::reserves::Ample),
     };
     let runtime = runtime()?;
     let (member, proposer) = Member::start(

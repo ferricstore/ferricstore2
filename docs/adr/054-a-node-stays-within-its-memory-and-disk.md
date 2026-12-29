@@ -24,7 +24,9 @@ Amended by [ADR-057](057-the-last-of-memory-and-disk-is-for-finishing-flows.md) 
 Dec 2026): five levels, for the disk too; rewinds and schedules start no Flows while
 either is short (decision 7); what is on its way to the disk counts as used (decision
 9); the log leaves the next snapshot its room, and all changes wait for it when there
-is no more (decisions 9 and 10).
+is no more (decisions 9 and 10). Amended by
+[ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): each member of a
+group looks after its own disk, and most of them decide what clients are refused.
 
 ## Context
 

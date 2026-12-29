@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::{Either, select};
+use openraft::raft::AppendEntriesRequest;
 use openraft::storage::RaftStateMachine;
 use openraft::type_config::alias::{SnapshotMetaOf, VoteOf};
 use openraft::type_config::async_runtime::watch::WatchReceiver;
@@ -22,21 +23,26 @@ use super::super::level::NEWEST;
 use super::super::reads::ReadIndexCoalescer;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
+use super::super::supplies::Supplies;
 use super::super::transport::{Tcp, Transport};
 use super::super::wire::{self, Held, Leader, Recipient, Request, Response};
 use super::super::{Config, snapshot::aside};
-use super::parted::InlineParted;
 use super::{MAX_FRAME_BYTES, SNAPSHOT_TIMEOUT, frame};
 use arrival::{decode_body, next_request, timed};
+use newest::own_newest;
 
 mod arrival;
+mod newest;
+#[cfg(test)]
+pub(super) use newest::wanted;
 
 /// What a member serves with: the largest frame and its snapshot store.
 pub(in super::super) type Serving = (u32, Arc<dyn SnapshotStore>);
 
 /// The member a server answers for: whether it may vote now, its own
-/// address, whether it joins its group as a voter (ADR-020), and how it
-/// reaches the others, which it asks before a role change (ADR-053).
+/// address, whether it joins its group as a voter (ADR-020), how it reaches
+/// the others, which it asks before a role change (ADR-053), and what it has
+/// left of its memory and disk (ADR-060).
 #[derive(Clone)]
 pub(in super::super) struct Answering<T> {
     pub(in super::super) ballot: Arc<Ballot>,
@@ -45,6 +51,7 @@ pub(in super::super) struct Answering<T> {
     pub(in super::super) read_index: ReadIndexCoalescer,
     pub(in super::super) peers: Arc<BTreeMap<u64, String>>,
     pub(in super::super) transport: T,
+    pub(in super::super) supplies: Arc<Supplies>,
 }
 
 impl<T> Answering<T> {
@@ -60,6 +67,12 @@ impl<T> Answering<T> {
 
 /// The answer to a vote request while this member may not vote.
 const NOT_VOTING: &str = "member catching up: no vote";
+/// The answer to entries while this member's disk has no room for them: it
+/// stays in its group, and the leader sends them again (ADR-060).
+const NO_ROOM: &str = "no room on this member's disk";
+/// How long a snapshot with no room waits before its connection ends: its
+/// leader sends it again at once.
+const NO_ROOM_PAUSE: Duration = Duration::from_secs(1);
 
 /// How long the server waits after a connection it could not take before
 /// it tries again, and the least time between two warnings of it.
@@ -111,6 +124,7 @@ pub async fn serve<SM>(
         read_index: ReadIndexCoalescer::for_raft(raft.clone()),
         peers: Arc::new(peers),
         transport: Tcp,
+        supplies: Arc::default(),
     };
     serving::<Tcp, SM>(listener, raft, answering, (MAX_FRAME_BYTES, store)).await;
 }
@@ -170,6 +184,10 @@ async fn connection<S, T: Transport, SM>(
             Ok((recipient, Request::Snapshot(vote, meta, length)))
                 if recipient == own && answering.ballot.admits(&vote).is_ok() =>
             {
+                let Some(_turn) = answering.supplies.receives(length) else {
+                    tokio::time::sleep(NO_ROOM_PAUSE).await;
+                    return;
+                };
                 let Some(stored) = timed(
                     SNAPSHOT_TIMEOUT,
                     receive(&mut stream, (&store, &meta, length), limit),
@@ -270,6 +288,33 @@ where
         )
 }
 
+/// The answer to `append`. Without room for its entries it is whether they
+/// follow what this member holds, as one they do not needs others, or a
+/// snapshot, which may have room (ADR-060).
+async fn appended<T: Transport, SM>(
+    raft: &Raft<Config, SM>,
+    answering: &Answering<T>,
+    mut append: AppendEntriesRequest<Config>,
+) -> Response
+where
+    SM: RaftStateMachine<Config, SnapshotData = Stored>,
+{
+    // A member that may have lost its log acknowledges no leader older than
+    // a vote it may have lost, nor any before it knows (ADR-042).
+    if let Err(refused) = answering.ballot.take(&append) {
+        return Response::Failed(refused.to_owned());
+    }
+    let room = answering.supplies.take(&append.entries);
+    if !room {
+        append.entries.clear();
+    }
+    match raft.append_entries(append).await {
+        Ok(Ok(_)) if !room => Response::Failed(NO_ROOM.to_owned()),
+        Ok(answer) => Response::Append(answer),
+        Err(error) => Response::Failed(error.to_string()),
+    }
+}
+
 /// The answer to `request`, and the snapshot whose bytes follow it (a
 /// fetched one).
 pub(super) async fn handle<T: Transport, SM>(
@@ -283,15 +328,7 @@ where
     let ballot = &answering.ballot;
     let failed = |error: &dyn std::fmt::Display| Response::Failed(error.to_string());
     let response = match request {
-        // A member that may have lost its log acknowledges no leader older
-        // than a vote it may have lost, nor any before it knows (ADR-042).
-        Request::Append(append) => match ballot.take(&append) {
-            Err(refused) => failed(&refused),
-            Ok(()) => raft
-                .append_entries(append)
-                .await
-                .map_or_else(|error| failed(&error), Response::Append),
-        },
+        Request::Append(append) => appended(raft, answering, append).await,
         // A member that may have lost its log gives no vote (ADR-019): the
         // candidate counts it as unreachable. Nor does it take over
         // leadership, which needs its own vote (ADR-034).
@@ -325,6 +362,7 @@ where
             },
         ),
         Request::Level => Response::Level(NEWEST),
+        Request::Left(need) => Response::Left(answering.supplies.answer(need)),
         // Read with its bytes by `connection`.
         Request::Snapshot(..) => failed(&"snapshot without its bytes"),
         Request::Newest { after, upto, held } => {
@@ -343,58 +381,4 @@ where
             .map_or_else(Response::Failed, Response::ReadIndex),
     };
     (response, None)
-}
-
-/// Whether a snapshot whose last index is `index` answers a request for
-/// one past `after` and at most `upto`.
-pub(super) fn wanted(index: Option<u64>, after: u64, upto: u64) -> bool {
-    index.is_some_and(|index| index > after && index <= upto)
-}
-
-/// This member's newest snapshot if its last index is past `after` and at
-/// most `upto`: its metadata and length, then its bytes as stored, the
-/// parts the asker holds copies of (`held`) named only (ADR-023); its index
-/// is looked up first, so a request it declines copies nothing.
-async fn own_newest<SM>(
-    raft: &Raft<Config, SM>,
-    (after, upto): (u64, u64),
-    held: Vec<u64>,
-) -> (Response, Option<Box<dyn SnapshotSource>>)
-where
-    SM: RaftStateMachine<Config, SnapshotData = Stored>,
-{
-    let taken = raft.metrics().borrow_watched().snapshot;
-    if !wanted(taken.map(|log_id| log_id.index), after, upto) {
-        return (Response::Newest(None), None);
-    }
-    let snapshot = match raft.get_snapshot().await {
-        Ok(snapshot) => snapshot.filter(|snapshot| {
-            let index = snapshot.meta.last_log_id.map(|log_id| log_id.index);
-            wanted(index, after, upto)
-        }),
-        Err(error) => return (Response::Failed(error.to_string()), None),
-    };
-    let Some(Snapshot { meta, snapshot }) = snapshot else {
-        return (Response::Newest(None), None);
-    };
-    let blocks = snapshot.store().blocks();
-    match aside(blocks, move || open_parted(&snapshot, &held)).await {
-        Ok(source) => (
-            Response::Newest(Some((meta, source.length()))),
-            Some(source),
-        ),
-        Err(error) => (Response::Failed(error.to_string()), None),
-    }
-}
-
-/// `stored` as stored, or as inline items when its store keeps no parts.
-fn open_parted(stored: &Stored, held: &[u64]) -> std::io::Result<Box<dyn SnapshotSource>> {
-    let parted = stored
-        .store()
-        .open_parted(stored.id(), held)
-        .map_err(std::io::Error::other)?;
-    match parted {
-        Some(source) => Ok(source),
-        None => Ok(Box::new(InlineParted::new(stored.open()?)?)),
-    }
 }

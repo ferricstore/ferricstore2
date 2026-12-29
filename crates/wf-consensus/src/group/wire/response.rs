@@ -3,6 +3,7 @@
 use std::io;
 
 use openraft::raft::{AppendError, SnapshotResponse, VoteResponse};
+use wf_ports::consensus::reserves::Left;
 
 use super::reader::Reader;
 use super::transfer;
@@ -87,6 +88,14 @@ pub(crate) fn encode_response_into(response: &Response, out: &mut Vec<u8>) -> io
             out.push(11);
             out.extend_from_slice(&level.to_be_bytes());
         }
+        Response::Left(left) => {
+            let takes = [left.small, left.large, left.room.is_some()].map(u8::from);
+            out.extend_from_slice(&[12, left.memory, left.disk]);
+            out.extend_from_slice(&takes);
+            if let Some(room) = left.room {
+                put_u64(out, room);
+            }
+        }
     }
     Ok(())
 }
@@ -141,6 +150,18 @@ pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
         9 => Response::Changed,
         10 => Response::Transferred(transfer::read_response(&mut reader)?),
         11 => Response::Level(reader.u16()?),
+        12 => {
+            let (memory, disk) = (reader.u8()?, reader.u8()?);
+            let (small, large) = (reader.flag()?, reader.flag()?);
+            let room = reader.flag()?.then(|| reader.u64()).transpose()?;
+            Response::Left(Left {
+                memory,
+                disk,
+                small,
+                large,
+                room,
+            })
+        }
         _ => return Err(invalid()),
     };
     reader.done(response)

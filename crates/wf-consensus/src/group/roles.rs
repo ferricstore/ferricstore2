@@ -5,8 +5,8 @@
 //! one member's role at a time when asked, which needs no joint
 //! configuration; an answer that changes nothing comes only once a quorum
 //! confirmed the leader still leads (ADR-043). A leader that is stopping,
-//! or that no longer votes, hands leadership to the most up-to-date voter
-//! (ADR-034, `leading`).
+//! that no longer votes, or whose disk stays short, hands leadership to the
+//! most up-to-date voter (ADR-034, ADR-060, `leading`).
 
 mod leading;
 mod voting;
@@ -27,7 +27,7 @@ use super::reads::read_option;
 use super::transport::Transport;
 use super::wire::{self, Recipient};
 
-pub(super) use leading::{handed, keep};
+pub(super) use leading::{handed, holds_all, keep};
 pub(super) use voting::Reach;
 
 /// A member's role in its group.

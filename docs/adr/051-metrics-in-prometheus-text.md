@@ -5,7 +5,8 @@ list whose first entry was a metrics endpoint ("Prometheus and Grafana can
 alert on a lagging follower, slow disk or a growing queue") and whose second
 was a backup of clusters. Nothing is stored. Design and review are solo; no
 independent review is claimed. The idea is note 3, part A, of the notes of
-18 December.
+18 December. Amended by [ADR-060](060-every-member-of-a-group-counts.md) (29
+Dec 2026): `resource="group"`, and what each member has left.
 
 ## Context
 
@@ -83,6 +84,8 @@ observations, at `b3a51c7d`:
 | `ferricstore_group_*` | gauge | in a group: `leads`, `has_leader`, `votes`, `term`, `last_log_index`, `applied_index`, `snapshot_index` |
 | `ferricstore_group_member_lag_entries{member}` | gauge | on the leader: entries the member does not hold yet |
 | `ferricstore_group_member_silence_seconds{member}` | gauge | on the leader: since the member last answered; `+Inf` until it first did |
+| `ferricstore_group_member_memory_level{member}` | gauge | on the leader: how far the member's memory has run down as it last said, 0 with room for new Flows to 5 ([ADR-060](060-every-member-of-a-group-counts.md), as the next) |
+| `ferricstore_group_member_disk_level{member}` | gauge | on the leader: how far its disk has |
 | `ferricstore_backup_timestamp_seconds` | gauge | the newest moment the backup holds |
 | `ferricstore_backup_base_timestamp_seconds` | gauge | when its newest base was taken |
 | `ferricstore_backup_failing` | gauge | 1 while the last try failed |
@@ -90,7 +93,7 @@ observations, at `b3a51c7d`:
 | `ferricstore_connections_limit{listener}` | gauge | |
 | `ferricstore_connections_accepted_total{listener}` | counter | |
 | `ferricstore_http_requests_total{status}` | counter | |
-| `ferricstore_short_of{resource}` | gauge | 1 while the node refuses new Flows for want of `memory` or `disk` ([ADR-054](054-a-node-stays-within-its-memory-and-disk.md), as the next three) |
+| `ferricstore_short_of{resource}` | gauge | 1 while the node refuses new Flows for want of `memory` or `disk`, or, on the leader of a `group`, of what most members have left; a member that does not lead says it of its own ([ADR-054](054-a-node-stays-within-its-memory-and-disk.md), as the next three) |
 | `ferricstore_memory_limit_bytes` | gauge | the memory the process may hold, when the node keeps to a limit |
 | `ferricstore_full{resource}` | gauge | 1 while hardly any `memory` or `disk` is left and the node also refuses what only adds to it ([ADR-056](056-a-node-with-no-memory-left-takes-only-what-frees-it.md), [ADR-057](057-the-last-of-memory-and-disk-is-for-finishing-flows.md)) |
 | `ferricstore_disk_free_bytes` | gauge | on the disk of the data directory |
