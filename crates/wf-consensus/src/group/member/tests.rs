@@ -38,7 +38,7 @@ fn a_snapshot_is_due_every_so_many_applied_entries() {
 #[test]
 fn a_leader_sends_a_member_up_to_4096_entries_a_request() -> TestResult {
     assert_eq!(
-        raft_config(1_000, ELECTION_TIMEOUT)?.max_payload_entries,
+        raft_config(1_000, ELECTION_TIMEOUT, true)?.max_payload_entries,
         4_096
     );
     Ok(())
@@ -51,7 +51,7 @@ fn a_leader_sends_a_member_up_to_4096_entries_a_request() -> TestResult {
 #[test]
 fn reads_confirm_leadership_with_a_quorum_not_a_lease() -> TestResult {
     assert_ne!(
-        raft_config(1_000, ELECTION_TIMEOUT)?.enable_local_lease_read,
+        raft_config(1_000, ELECTION_TIMEOUT, true)?.enable_local_lease_read,
         Some(true)
     );
     assert_eq!(

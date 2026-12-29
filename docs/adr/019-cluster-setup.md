@@ -4,7 +4,10 @@ Status: accepted (2026-11-21). Solo decision at the user's request ("make it
 easy to setup cluster of nodes with discovery support like kubernetes need
 or other tools"); no independent review is claimed. Amended by ADR-042
 (20 Dec 2026): what a member that lost its data takes, and `Status`'s
-answer.
+answer. Amended by
+[ADR-061](061-a-member-that-lost-its-data-does-not-stand.md) (29 Dec 2026):
+a member that may have lost its data does not stand for election before it
+may vote.
 
 ## Context
 
@@ -61,10 +64,11 @@ and answers `GET /health/live` and `GET /health/ready` on
   entries and snapshots only from such a leader, and none before every
   other member answered (ADR-042, 20 Dec): its acknowledgments count
   toward a commit as its vote would, and with its log it lost the vote
-  that kept it from an older leader's entries. It may stand for election
-  meanwhile, since each voter checks a candidate's log against its own. A
-  group with one member down and another that lost its data has no
-  majority until one of them is back.
+  that kept it from an older leader's entries. Nor does it stand for
+  election (ADR-061, 29 Dec; until then it did, "since each voter checks a
+  candidate's log against its own", but its own vote for itself checks
+  nothing). A group with one member down and another that lost its data has
+  no majority until one of them is back.
 - **Which member may have lost its data** (26 Nov): one whose log lacks the
   mark that it votes (entry log record `W`). The mark is saved once the
   member may vote: it settled into a new group, or caught up after losing

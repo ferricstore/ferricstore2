@@ -146,15 +146,17 @@ fn disks_that_fill_up_under_faults_lose_nothing_and_never_overrun() -> TestResul
 
 /// The seeds a long run found it in. In seed 1203 a member wrote its own
 /// snapshot while its leader sent it one: either fitted, the two did not. In
-/// 1393 entries took more of the disk than was counted for them, as the log
-/// writes a few bytes around each. The member that found no room stopped.
+/// 1393 and 1426 entries took more of the disk than was counted for them, as
+/// the log writes a few bytes around each. The member that found no room
+/// stopped. Seed 1426 went on to lose writes as well: a member that had lost
+/// its data led (ADR-061; `lost_data` has it staged).
 #[test]
 #[cfg_attr(
     not(tokio_unstable),
     ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
 )]
 fn the_seeds_a_long_run_found_an_overrun_disk_in_hold() -> TestResult {
-    for seed in [1203, 1393] {
+    for seed in [1203, 1393, 1426] {
         let world = simulate(seed, filled(seed))?;
         let history = world.history.join("\n");
         fitted(&world).map_err(|broken| format!("seed {seed}: {broken}\n{history}"))?;

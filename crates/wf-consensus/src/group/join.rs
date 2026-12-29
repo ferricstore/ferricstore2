@@ -92,6 +92,7 @@ pub async fn serve_member<SM>(
 {
     let read_index = ReadIndexCoalescer::for_raft(raft.clone());
     let ballot = Arc::new(Ballot::new(!log.voter()));
+    raft.runtime_config().elect(log.voter());
     serve_member_with(
         (Tcp, listener),
         raft,
@@ -126,6 +127,9 @@ pub(super) async fn serve_member_with<T: Transport, SM>(
         let forms = fresh && join(&raft, &transport, &peers, (own, voter), &ballot).await;
         let _set = formed.set(forms);
         if fresh && ballot.votes() {
+            // Its own vote elects it as another's would, so it stands for
+            // election no sooner than it votes (ADR-061).
+            raft.runtime_config().elect(true);
             // `join` also returns when the member stops. A mark that is not
             // saved only makes the next start ask again.
             let saving = Arc::clone(&log);

@@ -5,7 +5,9 @@
 //! whose log lacks the mark that it votes (saved once it may) may have lost
 //! its storage, or stopped while catching up after losing it, and its vote
 //! could then elect a member that lacks entries only it and a stopped
-//! member held: those entries would be lost. So such a member first asks
+//! member held: those entries would be lost. It could elect the member
+//! itself, which asks nobody for its own vote, so until it votes it does not
+//! stand for election either (ADR-061). So such a member first asks
 //! every other member what it holds. If none holds a log beyond a forming
 //! group's first entry, the group is new and it votes. Otherwise it votes
 //! once it applied a commit point that a leader at least as new as every

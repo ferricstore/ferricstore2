@@ -3,7 +3,9 @@
 Status: accepted (2026-12-20). Solo decision under the user's "yes lets
 work on this" (the simulation plan of ADR-041): it fixes the fault that
 ADR-041's long runs found in production code (step 4), as step 2 fixed the
-one it found. It amends ADR-019. No independent review is claimed.
+one it found. It amends ADR-019. No independent review is claimed. Amended
+by [ADR-061](061-a-member-that-lost-its-data-does-not-stand.md) (29 Dec
+2026): it does not stand for election meanwhile either.
 
 ## Context
 

@@ -168,6 +168,11 @@ impl Space {
         self.lock().overrun
     }
 
+    /// The bytes of the newest snapshot.
+    pub(crate) fn newest(&self) -> u64 {
+        self.lock().newest
+    }
+
     /// The bytes the log holds.
     pub(crate) fn logged(&self) -> u64 {
         self.lock().log

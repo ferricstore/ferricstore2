@@ -3,11 +3,14 @@
 //! seeds a long run found it in; and its leader sends it no entries read
 //! for a plan it dropped (ADR-044), on the seeds a long run found that in.
 
+use std::time::Duration;
+
 use super::super::TestResult;
 use super::super::checks;
 use super::super::disk::Appends;
-use super::super::world::{Outcome, start, write};
-use super::reads_and_roles::served;
+use super::super::world::{Outcome, pass, start, write};
+use super::full_disks::written;
+use super::reads_and_roles::{leading_after_a_write, served};
 use super::{faulty, group, replaced, settle, simulate};
 
 /// Seed 1859's history, staged: the leader is cut off and another member
@@ -50,6 +53,61 @@ fn a_cut_off_leader_commits_nothing_with_a_member_that_lost_its_data() -> TestRe
                 return Err(format!("m{old} committed write {value}\n{history}").into());
             }
         }
+        settle(&world).await?;
+        Ok(world.into_inner())
+    })?;
+    let history = world.history.join("\n");
+    checks::hold(&world).map_err(|broken| format!("{broken}\n{history}"))?;
+    Ok(())
+}
+
+/// Seed 1426's history of disks that fill up, staged: writes are committed
+/// by the leader and one follower while the third is behind; that follower
+/// loses its disk, gets the leader's snapshot back but none of the entries
+/// after it, and the leader stops. Only the leader's disk holds those
+/// entries then. The member that lost its data is ahead of the third, whose
+/// vote and its own would make a majority: it must not stand for election,
+/// as it must not vote, until it caught up. Once the leader is back every
+/// write is there.
+#[test]
+#[cfg_attr(
+    not(tokio_unstable),
+    ignore = "a seed replays only on a seeded Tokio: run scripts/simulate.sh"
+)]
+fn a_member_that_lost_its_data_does_not_lead_before_it_caught_up() -> TestResult {
+    let world = simulate(1, async {
+        let world = group(1, Appends::Kept).await?;
+        let leader = leading_after_a_write(&world).await?;
+        let mut others = (1..=3).filter(|id| *id != leader);
+        let (lost, behind) = (
+            others.next().ok_or("no follower")?,
+            others.next().ok_or("no second follower")?,
+        );
+        world.try_borrow_mut()?.crash(behind);
+        // The last of them come after the leader's newest snapshot.
+        for values in [2..=50, 51..=55] {
+            pass(&world, Duration::from_secs(1)).await?;
+            written(&world, values, Outcome::Acknowledged).await?;
+        }
+        world.try_borrow_mut()?.wipe(lost);
+        // Room for a snapshot, and none for an entry beside it.
+        let snapshot = world.try_borrow()?.space(leader)?.newest();
+        world.try_borrow()?.space(lost)?.fill(snapshot);
+        world.try_borrow()?.space(behind)?.fill(0);
+        start(&world, lost).await?;
+        start(&world, behind).await?;
+        pass(&world, Duration::from_secs(5)).await?;
+        let machines = world.try_borrow()?.machines();
+        let back = machines.iter().find(|(id, _)| *id == lost);
+        let back = back.map_or(0, |(_, writes)| writes.len());
+        assert!((1..55).contains(&back), "m{lost} got {back} of 55 back");
+        world.try_borrow_mut()?.crash(leader);
+        world.try_borrow()?.space(lost)?.clear();
+        pass(&world, Duration::from_secs(10)).await?;
+        let leading = world.try_borrow()?.leading();
+        let history = world.try_borrow()?.history.join("\n");
+        assert!(leading.is_empty(), "{leading:?} lead\n{history}");
+        world.try_borrow()?.space(behind)?.clear();
         settle(&world).await?;
         Ok(world.into_inner())
     })?;

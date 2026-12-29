@@ -189,7 +189,7 @@ impl<T: Transport> Member<T> {
     where
         L: Listening<Transport = T>,
     {
-        let raft_cfg = raft_config(config.keep_logs, config.election_timeout)?;
+        let raft_cfg = raft_config(config.keep_logs, config.election_timeout, log.voter())?;
         let (transport, listener) = config.listener.ready().map_err(|error| failed(&error))?;
         let (id, peers, voter) = (config.id, config.peers, config.voter);
         let (max_frame_bytes, snapshot_every) = (config.max_frame_bytes, config.snapshot_every);

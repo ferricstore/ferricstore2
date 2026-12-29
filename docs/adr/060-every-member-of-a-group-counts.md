@@ -115,7 +115,8 @@ to wait instead of dying, and the group has to know when too many wait.
 ## Design review (solo)
 
 - *Can acknowledged data be lost?* A member says it holds an entry only once it is on its disk. One
-  without room says it does not. Nothing here changes who may be elected.
+  without room says it does not. Nothing here changes who may be elected; the runs for it found that
+  someone could be who must not, which is [ADR-061](061-a-member-that-lost-its-data-does-not-stand.md).
 - *Can a group stop for good?* The levels leave room for what finishes Flows, on most members now and
   not on the leader alone. Below that somebody has to free disk, as on one node.
 - *Can a full member never come back?* It needs room for one snapshot. It gets that when its own log

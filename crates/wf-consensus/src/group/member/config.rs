@@ -38,10 +38,13 @@ pub const ELECTION_TIMEOUT: Range<u64> = 500..1_000;
 const PAYLOAD_ENTRIES: u64 = 4_096;
 
 /// The group's `OpenRaft` settings, keeping `keep_logs` entries behind a
-/// snapshot and drawing election timeouts from `election_timeout`.
+/// snapshot and drawing election timeouts from `election_timeout`. The member
+/// stands for election once those run out if it `votes`; one that may have
+/// lost its data does once it caught up (ADR-061).
 pub(super) fn raft_config(
     keep_logs: u64,
     election_timeout: Range<u64>,
+    votes: bool,
 ) -> Result<openraft::Config, MemberError> {
     openraft::Config {
         heartbeat_interval: 100,
@@ -53,6 +56,7 @@ pub(super) fn raft_config(
         max_in_snapshot_log_to_keep: keep_logs,
         // `ballot` blocks voting until caught up after data loss (ADR-019).
         allow_log_reversion: Some(true),
+        enable_elect: votes,
         // Avoid disruptive elections from partitioned followers (ADR-018).
         enable_pre_vote: Some(true),
         max_payload_entries: PAYLOAD_ENTRIES,
