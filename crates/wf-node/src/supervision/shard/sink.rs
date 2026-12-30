@@ -1,7 +1,9 @@
 //! Where a shard round's changes go (ADR-018): the node's own group log,
 //! whose completer releases the round's replies after the sync, or a
 //! replicated group's proposer, which releases them after the commit. A
-//! round without changes waits for the shard's earlier rounds either way.
+//! round without changes waits for the shard's earlier rounds either way; what
+//! promises nothing, a peek and a claim that took none, is answered without
+//! the sink (ADR-065).
 
 mod backlog;
 mod codec;

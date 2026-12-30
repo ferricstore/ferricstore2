@@ -7,7 +7,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::{self, Term};
-use wf_application::commands::queue::Partition;
+use wf_application::commands::queue::{
+    ClaimFlows, ClaimGovernance, ClaimedFlow, PackedClaimedFlows, Partition, ServiceError,
+};
 use wf_storage::cold::{ColdQueue, ColdStore};
 use wf_storage::log::{DirectoryStorage, GroupLog, GroupLogError, GroupLogLimits};
 
@@ -201,6 +203,94 @@ fn a_log_without_room_takes_no_change_and_the_shard_goes_on() -> TestResult {
     pressure.log().limit(0, None);
     assert!(sender.push(request(2, true, &answers)?, false).is_ok());
     assert_eq!(answer(1), [(2, true)]);
+    drop(sender);
+    assert!(shard.join().is_ok());
+    std::fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+/// A claim of up to ten Flows of `flow_type` in partition `p`, packed or not;
+/// it answers how many it took.
+fn claim(flow_type: &str, packed: bool, taken: &mpsc::Sender<Option<usize>>) -> Request {
+    let request = Arc::new(ClaimFlows {
+        flow_type: flow_type.as_bytes().to_vec(),
+        states: vec![b"queued".to_vec()],
+        worker: b"w".to_vec(),
+        lease_ms: 30_000,
+        limit: 10,
+        priority: None,
+        partitions: None,
+        any_partition: false,
+        prefer: None,
+        reclaim: None,
+        block_ms: None,
+        cancellation: None,
+        now_ms: None,
+        records: None,
+        governance: ClaimGovernance::default(),
+    });
+    let partitions: Option<Arc<[Partition]>> =
+        Some(Arc::from(vec![Partition::Named(b"p".to_vec())]));
+    let (taken, limit, credits) = (taken.clone(), 10, None);
+    if packed {
+        let done = Box::new(move |claimed: Result<PackedClaimedFlows, ServiceError>| {
+            let _sent = taken.send(claimed.ok().map(|flows| flows.len()));
+        });
+        Request::ClaimPacked {
+            request,
+            limit,
+            partitions,
+            credits,
+            done,
+        }
+    } else {
+        let done = Box::new(move |claimed: Result<Vec<ClaimedFlow>, ServiceError>| {
+            let _sent = taken.send(claimed.ok().map(|flows| flows.len()));
+        });
+        Request::Claim {
+            request,
+            limit,
+            partitions,
+            credits,
+            done,
+        }
+    }
+}
+
+/// A worker that finds nothing is told at once: what it was told promises
+/// nothing, so it does not wait for a disk that others' changes keep busy.
+#[test]
+fn a_claim_that_finds_nothing_does_not_wait_for_the_disk() -> TestResult {
+    let directory = std::env::temp_dir().join(format!("wf-claim-none-{}", std::process::id()));
+    let (state, log) = opened(&directory, GroupLogLimits::default())?;
+    let (completions, rounds) = mpsc::channel();
+    let links = links(log, completions, 100 * PAYLOAD);
+    let inbox = ShardInbox::new();
+    let sender = ShardSender::new(Arc::clone(&inbox));
+    let (answers, answered) = mpsc::channel();
+    let (taken, claims) = mpsc::channel();
+    let shard = std::thread::spawn(move || run(state, &inbox, &links));
+    for packed in [false, true] {
+        let n = usize::from(packed);
+        assert!(sender.push(request(n, true, &answers)?, false).is_ok());
+        assert!(sender.push(claim("other", packed, &taken), false).is_ok());
+        // Nothing here finishes a round, as if the disk had not answered.
+        assert_eq!(claims.recv_timeout(Duration::from_secs(3)), Ok(Some(0)));
+        // One that takes a Flow is told once the disk has it.
+        assert!(sender.push(claim("jobs", packed, &taken), false).is_ok());
+        assert!(claims.recv_timeout(Duration::from_millis(200)).is_err());
+        let until = Instant::now() + LIMIT;
+        let mut took = None;
+        while took.is_none() && Instant::now() < until {
+            if let Ok(round) = rounds.recv_timeout(Duration::from_millis(20)) {
+                let finishes = round.finishes.into_iter();
+                finishes.for_each(|finish| finish.call(Ok(())));
+            }
+            took = claims.try_iter().next();
+        }
+        assert_eq!(took, Some(Some(1)));
+        assert_eq!(answered.recv_timeout(LIMIT)?, (n, true));
+    }
     drop(sender);
     assert!(shard.join().is_ok());
     std::fs::remove_dir_all(directory)?;

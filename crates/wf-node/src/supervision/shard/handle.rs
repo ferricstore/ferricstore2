@@ -114,7 +114,10 @@ fn schedule(
     Finish::boxed(move |durable| done(durable.and(result)))
 }
 
-/// A claim, governed or not; its Flows are answered once durable.
+/// A claim, governed or not; its Flows are answered once durable. One that
+/// took none is answered at once, as a peek is: that there was nothing to
+/// take promises nothing, whatever becomes of the changes before it, so a
+/// worker that asks for work does not wait for the disk (ADR-065).
 fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog) -> Option<Finish> {
     match request {
         Request::Claim {
@@ -131,6 +134,10 @@ fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog)
                 partitions.as_deref(),
             );
             log.extend(taken.logged);
+            if taken.claimed.is_empty() {
+                done(Ok(taken.claimed));
+                return None;
+            }
             Some(Finish::Claim(done, taken.claimed))
         }
         Request::ClaimPacked {
@@ -139,16 +146,20 @@ fn claim(state: &mut ShardState, now: u64, request: Request, log: &mut RoundLog)
             partitions,
             credits,
             done,
-        } => Some(Finish::ClaimPacked(
-            done,
-            state.claim_packed(
+        } => {
+            let claimed = state.claim_packed(
                 now,
                 &request,
                 (limit, credits.as_deref()),
                 partitions.as_deref(),
                 log,
-            ),
-        )),
+            );
+            if claimed.is_empty() {
+                done(Ok(claimed));
+                return None;
+            }
+            Some(Finish::ClaimPacked(done, claimed))
+        }
         _ => None,
     }
 }
