@@ -67,6 +67,20 @@ impl Grant {
     const fn writes(self) -> bool {
         matches!(self, Self::ReadWrite | Self::Write)
     }
+
+    /// Whether the patterns of `theirs` that `take` a glob grant this
+    /// together: one may read it and another write it.
+    fn given_by(self, theirs: &[KeyPattern], mut take: impl FnMut(&KeyPattern) -> bool) -> bool {
+        let (mut reads, mut writes) = (self.reads(), self.writes());
+        theirs.iter().any(|theirs| {
+            let grant = theirs.grant;
+            if (reads && grant.reads() || writes && grant.writes()) && take(theirs) {
+                reads &= !grant.reads();
+                writes &= !grant.writes();
+            }
+            !reads && !writes
+        })
+    }
 }
 
 /// One key pattern.
@@ -182,15 +196,11 @@ impl KeyRules {
             return Ok(());
         };
         let mut work = Work::of_a_login();
-        let mut lies = |inner: &Inner, grants: fn(Grant) -> bool| {
-            theirs
-                .iter()
-                .any(|theirs| grants(theirs.grant) && inner.within(&theirs.matcher, &mut work))
-        };
         let mut within = |glob: &str, grant: Grant| {
             let inner = Inner::of(glob.as_bytes());
-            (!grant.reads() || lies(&inner, Grant::reads))
-                && (!grant.writes() || lies(&inner, Grant::writes))
+            // One it has word for word needs no comparing.
+            grant.given_by(theirs, |theirs| theirs.glob == glob)
+                || grant.given_by(theirs, |theirs| inner.within(&theirs.matcher, &mut work))
         };
         let beyond = match self {
             Self::All => (!within("*", Grant::ReadWrite)).then(|| "~*".to_owned()),

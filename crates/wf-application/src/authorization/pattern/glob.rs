@@ -163,10 +163,10 @@ fn takes_all(pieces: &[Piece], key: &[u8]) -> bool {
 pub(super) struct Work(usize);
 
 impl Work {
-    /// What the keys of one temporary login may take, about a millisecond:
-    /// tens of plain patterns against thousands.
+    /// What the keys of one temporary login may take, a few milliseconds at
+    /// most: tens of patterns with a few `*` each against a thousand such.
     pub(super) const fn of_a_login() -> Self {
-        Self(1 << 20)
+        Self(1 << 21)
     }
 
     /// Takes one of what is left, if there is.

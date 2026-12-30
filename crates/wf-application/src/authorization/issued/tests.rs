@@ -58,6 +58,38 @@ fn an_issuer_gives_what_it_may_do_itself() -> TestResult {
     Ok(())
 }
 
+/// An issuer with a pattern for each of many tenants gives keys within the
+/// last of them, however alike they are: what comparing may take is for
+/// patterns made to take long.
+#[test]
+fn an_issuer_with_many_patterns_gives_its_own() -> TestResult {
+    let own = |count: u32, glob: &dyn Fn(u32) -> String| {
+        let keys: Vec<String> = (1..=count).map(|tenant| glob(tenant)).collect();
+        format!("on {} +@worker +acl|issue", keys.join(" "))
+    };
+    let asked = |count: u32, glob: &dyn Fn(u32) -> String| {
+        let keys: Vec<String> = (count - 31..=count).map(|tenant| glob(tenant)).collect();
+        format!("TTL 60 {} +@worker", keys.join(" "))
+    };
+    let middle = |tenant: u32| format!("~*:tenant-{tenant:04}:*");
+    let narrow = |tenant: u32| format!("~us-east:tenant-{tenant:04}:orders:create:*");
+    ask(&own(400, &middle), &asked(400, &narrow))?;
+    let end = |tenant: u32| format!("~*:{tenant:04}:prod-events");
+    let narrow = |tenant: u32| format!("~us:{tenant:04}:prod-events");
+    ask(&own(1_200, &end), &asked(1_200, &narrow))?;
+    let stars = |tenant: u32| format!("~acme:tenant-{tenant:04}:*:jobs:*");
+    let narrow = |tenant: u32| format!("~acme:tenant-{tenant:04}:eu:jobs:mail:*");
+    ask(&own(1_200, &stars), &asked(1_200, &narrow))?;
+    // As they are, as many as a user may have.
+    ask(&own(4_096, &middle), &asked(4_096, &middle))?;
+    // One that reads and one that writes give both together.
+    ask(
+        "on %R~*:a:* %W~*:a:* +@worker +acl|issue",
+        "TTL 60 ~eu:a:* +@worker",
+    )?;
+    Ok(())
+}
+
 /// Each way to ask for more than the issuer has.
 #[test]
 fn an_issuer_cannot_give_more_than_it_has() {
