@@ -47,6 +47,19 @@ impl Board {
         types.all(|queues| queues.preferring.is_empty())
     }
 
+    /// The waiters an arrival looks at because of what they prefer.
+    #[cfg(test)]
+    pub(in super::super) fn preferring(
+        &self,
+        flow_type: &[u8],
+        name: Option<&[u8]>,
+        state: &[u8],
+    ) -> Vec<usize> {
+        let queues = self.by_type.get(flow_type).into_iter();
+        let each = queues.flat_map(|queues| queues.preferring.iter(name, state));
+        each.map(|(_, id)| id).collect()
+    }
+
     /// Wakes the waiters that prefer the partition or the state of `arrival`: the
     /// best rank first, then the longest parked (ADR-050, ADR-066).
     fn wake_preferring(

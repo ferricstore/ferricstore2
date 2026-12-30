@@ -124,28 +124,32 @@ fn partitions(
         return Ok((partitions, None));
     }
     let window_ms = u64::try_from(reader.i64().ok_or_else(invalid)?).ok();
-    let mut listed = |bit, option: &str, most| {
+    let mut listed = |bit, option: &str, (raw, most)| {
         if mode & bit == 0 {
             return Ok(Vec::new());
         }
-        prefer_names(reader, (option, most), invalid)
+        prefer_names(reader, option, (raw, most), invalid)
     };
+    let partitions_most = (claim::MAX_RAW_PREFER_PARTITIONS, Preference::MAX_PARTITIONS);
+    let states_most = (claim::MAX_RAW_PREFER_STATES, Preference::MAX_STATES);
     let prefer = Preferred {
         window_ms,
-        partitions: listed(PREFERS, "prefer_partitions", Preference::MAX_PARTITIONS)?,
-        states: listed(PREFERS_STATES, "prefer_states", Preference::MAX_STATES)?,
+        partitions: listed(PREFERS, "prefer_partitions", partitions_most)?,
+        states: listed(PREFERS_STATES, "prefer_states", states_most)?,
     };
     Ok((partitions, Some(prefer)))
 }
 
-/// The names of `option`, of which a claim prefers `most`.
+/// The names of `option`: `raw` at most before repeats go, of which a claim
+/// prefers `most`.
 fn prefer_names(
     reader: &mut Reader<'_>,
-    (option, most): (&str, usize),
+    option: &str,
+    (raw, most): (usize, usize),
     invalid: &impl Fn() -> RequestError,
 ) -> Result<Vec<Vec<u8>>, RequestError> {
     let count = reader.count(MIN_NAME_BYTES).ok_or_else(invalid)?;
-    if count > claim::MAX_RAW_PREFER_PARTITIONS.max(claim::MAX_RAW_PREFER_STATES) {
+    if count > raw {
         return Err(RequestError::new(format!(
             "ERR flow {option} exceeds maximum {most}"
         )));

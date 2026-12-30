@@ -185,16 +185,16 @@ pub(super) fn general(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
 }
 
 /// The partitions or states a claim prefers, `option`: a count, which may be
-/// none, and the names.
+/// none and `most` before repeats go, and the names.
 fn counted<'a>(
-    option: &str,
+    (option, most): (&str, usize),
     count: &Term,
     words: &'a [Term],
 ) -> Result<(Term, &'a [Term]), FlowError> {
     let count = int(count).and_then(|count| usize::try_from(count).ok());
     let count =
         count.ok_or_else(|| FlowError::flow(option, "must be a count and that many names"))?;
-    if count > MAX_RAW_PREFER_PARTITIONS.max(MAX_RAW_PREFER_STATES) {
+    if count > most {
         return Err(too_many(option));
     }
     let (names, after) = words
@@ -254,12 +254,14 @@ pub(super) fn read(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
                 after
             }
             ("PREFER_PARTITIONS", [count, more @ ..]) => {
-                let (partitions, after) = counted("prefer_partitions", count, more)?;
+                let option = ("prefer_partitions", MAX_RAW_PREFER_PARTITIONS);
+                let (partitions, after) = counted(option, count, more)?;
                 options.push("prefer_partitions", partitions);
                 after
             }
             ("PREFER_STATES", [count, more @ ..]) => {
-                let (states, after) = counted("prefer_states", count, more)?;
+                let option = ("prefer_states", MAX_RAW_PREFER_STATES);
+                let (states, after) = counted(option, count, more)?;
                 options.push("prefer_states", states);
                 after
             }

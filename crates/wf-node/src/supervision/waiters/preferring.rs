@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 use foldhash::HashMap;
 use wf_application::commands::queue::{Partition, Preference};
 
+use super::model::PartitionScope;
+use super::queues::QueueSlot;
+
 /// The rank of a partition or a state the waiter does not prefer.
 const REST: u8 = u8::MAX;
 
@@ -34,8 +37,75 @@ type Lines = HashMap<Vec<u8>, Line>;
 #[derive(Default)]
 pub(super) struct Preferring {
     partitions: Lines,
-    states: Lines,
+    states: Scoped,
     pairs: HashMap<Vec<u8>, Lines>,
+}
+
+/// Lines of states by what their waiters take from, as the scope queues
+/// ([`QueueSlot`]): an arrival passes by those of other partitions.
+#[derive(Default)]
+struct Scoped {
+    broad: Lines,
+    auto: Lines,
+    named: HashMap<Vec<u8>, Lines>,
+}
+
+impl Scoped {
+    /// Changes the lines of the waiters that take from `scope`.
+    fn change(&mut self, scope: &PartitionScope, change: impl FnOnce(&mut Lines)) {
+        match (QueueSlot::classify(scope), QueueSlot::named_key(scope)) {
+            (QueueSlot::Named, Some(name)) => change_under(&mut self.named, name, change),
+            (QueueSlot::Auto, _) => change(&mut self.auto),
+            (QueueSlot::Broad | QueueSlot::Named, _) => change(&mut self.broad),
+        }
+    }
+
+    /// Those that prefer `state` and may take from partition `name`, `None` for
+    /// an auto one.
+    fn iter(&self, name: Option<&[u8]>, state: &[u8]) -> impl Iterator<Item = (Place, usize)> + '_ {
+        let narrow = match name {
+            Some(name) => self.named.get(name),
+            None => Some(&self.auto),
+        };
+        let narrow = narrow.and_then(|lines| lines.get(state));
+        merged(self.broad.get(state), narrow)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.broad.is_empty() && self.auto.is_empty() && self.named.is_empty()
+    }
+}
+
+/// Changes the lines under `name`, which is kept only while it has some.
+fn change_under(named: &mut HashMap<Vec<u8>, Lines>, name: &[u8], change: impl FnOnce(&mut Lines)) {
+    if let Some(lines) = named.get_mut(name) {
+        change(lines);
+        if lines.is_empty() {
+            named.remove(name);
+        }
+        return;
+    }
+    let mut lines = Lines::default();
+    change(&mut lines);
+    if !lines.is_empty() {
+        named.insert(name.to_vec(), lines);
+    }
+}
+
+/// Both lines as one.
+fn merged<'a>(
+    one: Option<&'a Line>,
+    other: Option<&'a Line>,
+) -> impl Iterator<Item = (Place, usize)> + 'a {
+    let mut one = one.into_iter().flatten().peekable();
+    let mut other = other.into_iter().flatten().peekable();
+    let next = std::iter::from_fn(move || match (one.peek(), other.peek()) {
+        (Some((first, _)), Some((second, _))) if second < first => other.next(),
+        (Some(_), _) => one.next(),
+        (None, _) => other.next(),
+    });
+    next.map(|(place, id)| (*place, *id))
 }
 
 /// Each of `listed` with its rank, repeats left out.
@@ -88,70 +158,73 @@ fn leave(lines: &mut Lines, name: &[u8], place: Place) {
     }
 }
 
+/// Enters `id` in the line of each state `prefer` names, by `partition` first.
+fn enter_states(lines: &mut Lines, prefer: &Preference, (partition, seq): (u8, u64), id: usize) {
+    for (state, rank) in states(prefer) {
+        enter(lines, state, ((partition, rank), seq), id);
+    }
+}
+
+/// Undoes [`enter_states`].
+fn leave_states(lines: &mut Lines, prefer: &Preference, (partition, seq): (u8, u64)) {
+    for (state, rank) in states(prefer) {
+        leave(lines, state, ((partition, rank), seq));
+    }
+}
+
 impl Preferring {
-    /// Adds waiter `id`, the `seq`th that parked.
-    pub(super) fn link(&mut self, prefer: Option<&Preference>, seq: u64, id: usize) {
+    /// Adds waiter `id`, the `seq`th that parked, which takes from `scope`.
+    pub(super) fn link(
+        &mut self,
+        (prefer, scope): (Option<&Preference>, &PartitionScope),
+        seq: u64,
+        id: usize,
+    ) {
         let Some(prefer) = prefer else {
             return;
         };
-        for (state, rank) in states(prefer) {
-            enter(&mut self.states, state, ((REST, rank), seq), id);
-        }
+        self.states
+            .change(scope, |lines| enter_states(lines, prefer, (REST, seq), id));
         for (name, rank) in partitions(prefer) {
             enter(&mut self.partitions, name, ((rank, REST), seq), id);
-            if prefer.states.is_empty() {
-                continue;
-            }
-            let mut lines = self.pairs.remove(name).unwrap_or_default();
-            for (state, second) in states(prefer) {
-                enter(&mut lines, state, ((rank, second), seq), id);
-            }
-            self.pairs.insert(name.to_vec(), lines);
+            change_under(&mut self.pairs, name, |lines| {
+                enter_states(lines, prefer, (rank, seq), id);
+            });
         }
     }
 
     /// Takes the `seq`th waiter that parked out.
-    pub(super) fn unlink(&mut self, prefer: Option<&Preference>, seq: u64) {
+    pub(super) fn unlink(
+        &mut self,
+        (prefer, scope): (Option<&Preference>, &PartitionScope),
+        seq: u64,
+    ) {
         let Some(prefer) = prefer else {
             return;
         };
-        for (state, rank) in states(prefer) {
-            leave(&mut self.states, state, ((REST, rank), seq));
-        }
+        self.states
+            .change(scope, |lines| leave_states(lines, prefer, (REST, seq)));
         for (name, rank) in partitions(prefer) {
             leave(&mut self.partitions, name, ((rank, REST), seq));
-            let Some(lines) = self.pairs.get_mut(name) else {
-                continue;
-            };
-            for (state, second) in states(prefer) {
-                leave(lines, state, ((rank, second), seq));
-            }
-            if lines.is_empty() {
-                self.pairs.remove(name);
-            }
+            change_under(&mut self.pairs, name, |lines| {
+                leave_states(lines, prefer, (rank, seq));
+            });
         }
     }
 
     /// The waiters that prefer partition `name`, `None` for an auto one, or
-    /// `state`, in the order they are woken in. One that prefers both comes
-    /// again, by a worse rank than its own ([`rank`]).
+    /// `state` and may take from it, in the order they are woken in. One that
+    /// prefers both comes again, by a worse rank than its own ([`rank`]).
     pub(super) fn iter(
         &self,
         name: Option<&[u8]>,
         state: &[u8],
-    ) -> impl Iterator<Item = (Rank, usize)> {
+    ) -> impl Iterator<Item = (Rank, usize)> + '_ {
         let pairs = name.and_then(|name| self.pairs.get(name)?.get(state));
-        let mut pairs = pairs.into_iter().flatten().peekable();
         let alone = name.and_then(|name| self.partitions.get(name));
-        let mut alone = alone.into_iter().flatten().peekable();
-        let of_partition = std::iter::from_fn(move || match (pairs.peek(), alone.peek()) {
-            (Some((pair, _)), Some((other, _))) if other < pair => alone.next(),
-            (Some(_), _) => pairs.next(),
-            (None, _) => alone.next(),
-        });
-        of_partition
-            .chain(self.states.get(state).into_iter().flatten())
-            .map(|(&(rank, _), &id)| (rank, id))
+        merged(pairs, alone)
+            .chain(self.states.iter(name, state))
+            .map(|((rank, _), id)| (rank, id))
     }
 
     #[cfg(test)]

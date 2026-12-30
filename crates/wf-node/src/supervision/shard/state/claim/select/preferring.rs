@@ -154,8 +154,8 @@ impl ShardState {
     }
 
     /// Adds the Flows of `queue` that may be among the first `limit`; `ranks`
-    /// are those of the partitions. The state is the queue's, so an expired
-    /// lease, which is in `running`, has no rank by state.
+    /// are those of the partitions. The state is the queue's; an expired lease,
+    /// which is in `running`, has no rank by it.
     fn rank_queue(
         &self,
         (queue, due, index): (QueueKey, &Due, usize),
@@ -163,8 +163,8 @@ impl ShardState {
         wanted: &Wanted<'_>,
         out: &mut Vec<Ranked>,
     ) {
-        let state = self.names.name(queue.state_id);
-        let state = state.and_then(|name| prefer.state_rank(name));
+        let state = (wanted.mode == Mode::Due).then(|| self.names.name(queue.state_id));
+        let state = state.flatten().and_then(|name| prefer.state_rank(name));
         let partition_of = |slot_id| {
             let part_id = self.records.slot(slot_id).map(|entry| entry.part_id);
             let mut ranks = ranks.iter();

@@ -75,8 +75,15 @@ What the code gives, at `b450afa0`:
 - **Can a Flow wait forever?** The window is of due times alone, as before.
 - **Is a waiter woken twice?** One that prefers both is kept under the partition, the state and the pair. It is
   looked at only in its best place for the arrival, and leaves all of them when it is woken.
-- **What does a parked claim cost?** One entry per preferred partition, one per state and one per pair: 80 at the most
-  by decision 4.
+- **What does a parked claim cost?** One entry per preferred partition, one per state and one per pair: 84 at the most
+  by decision 4 (16 and 4).
+- **What does an arrival look at?** Those that prefer its partition, and those that prefer its state and may take
+  from its partition. The lines of a state are kept by what their waiters take from, as the queues of all waiters are.
+  The first code had one line for each state: with a worker per tenant that prefers the same step, an arrival
+  looked at the workers of all tenants. The review of the code found it.
+- **What does a large claim hold?** What a shard answers when it is asked what it has: up to `limit` Flows of each rank, 16
+  bytes each. There are 85 ranks at the most (17 x 5), where partitions alone gave 17. So a claim of 10,000
+  Flows with both lists full holds up to 14 MB for each shard while it is decided, if that many are due, and 3 MB before.
 - **Who pays?** A claim without the fields pays nothing new: the check whether it prefers anything is
   there already.
 - **A group of two releases.** Claims are decided on the leader from the client's request. The preference is
@@ -102,7 +109,11 @@ On 30 and 31 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
 Two tests of what does not change passed beforehand: priority comes before the state, and expired
 leases go by partition alone.
 
-**After it**: all tests of the workspace, 4,603, and the documentation's examples. Among them is a run of 33 s
+**The review of the code** found the shared line of a state (above); its test looked at 52 waiters where 2 could
+take the Flow, and passes now. It also asked for the cases of too many pairs, of a body that ends before its states, and of the
+claims that take one state only, all of which were right already.
+
+**After it**: all tests of the workspace, 4,607, and the documentation's examples. Among them is a run of 33 s
 in which claims park, prefer and give up while Flows arrive, and no Flow is left beside a claim
 that could take it.
 

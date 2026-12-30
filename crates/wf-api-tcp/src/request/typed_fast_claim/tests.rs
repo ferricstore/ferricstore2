@@ -1,3 +1,5 @@
+mod states;
+
 use wf_application::commands::flow::claim::MAX_RAW_PREFER_PARTITIONS;
 use wf_application::commands::flow::{self, Term, claim};
 use wf_application::commands::queue::Preference;

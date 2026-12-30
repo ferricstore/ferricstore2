@@ -219,8 +219,9 @@ impl TypeQueues {
         parked: &Parked,
         (id, seq): (usize, u64),
     ) -> (QueueSlot, Option<usize>) {
-        self.preferring.link(parked.prefer.as_deref(), seq, id);
         let scope = &parked.scope;
+        let prefers = (parked.prefer.as_deref(), scope);
+        self.preferring.link(prefers, seq, id);
         let slot = QueueSlot::classify(scope);
         match slot {
             QueueSlot::Broad => (slot, link_opt_tail(&mut self.broad, id)),
@@ -245,7 +246,8 @@ impl TypeQueues {
 
     pub(super) fn unlink(&mut self, slot: QueueSlot, entry: &Entry) {
         let (parked, prev, next) = (&entry.parked, entry.prev, entry.next);
-        self.preferring.unlink(parked.prefer.as_deref(), entry.seq);
+        let prefers = (parked.prefer.as_deref(), &parked.scope);
+        self.preferring.unlink(prefers, entry.seq);
         match slot {
             QueueSlot::Broad => update_opt_queue(&mut self.broad, prev, next),
             QueueSlot::Auto => update_opt_queue(&mut self.auto, prev, next),

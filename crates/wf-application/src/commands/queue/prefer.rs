@@ -66,15 +66,14 @@ impl Preference {
         if partition.is_none() && state.is_none() {
             return Self::REST;
         }
-        let last = |listed: usize| u8::try_from(listed).unwrap_or(Self::REST);
-        let partition = partition.unwrap_or_else(|| last(self.partitions.len()));
-        let (state, states) = (
-            state.unwrap_or_else(|| last(self.states.len())),
-            last(self.states.len()).saturating_add(1),
-        );
+        let last =
+            |listed: usize, most: usize| u8::try_from(listed.min(most)).unwrap_or(Self::REST);
+        let partitions = last(self.partitions.len(), Self::MAX_PARTITIONS);
+        let states = last(self.states.len(), Self::MAX_STATES);
         partition
-            .saturating_mul(states)
-            .saturating_add(state)
+            .unwrap_or(partitions)
+            .saturating_mul(states.saturating_add(1))
+            .saturating_add(state.unwrap_or(states))
             .min(Self::REST.saturating_sub(1))
     }
 }

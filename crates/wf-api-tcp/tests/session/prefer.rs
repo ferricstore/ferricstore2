@@ -185,12 +185,32 @@ fn wrong_preferred_states_are_refused() -> TestResult {
     let whole = with_states(&["ANY"], -1, (&["a"], &["b"]))?;
     let (cut, _) = whole.split_at(whole.len().saturating_sub(1));
     let long = [whole.as_slice(), &[0]].concat();
-    for broken in [cut, &long, &[0x43], &[0x40], &[0xC0], &[0x20]] {
+    // It ends after the preferred partitions, where the states are to follow.
+    let mut no_states = preferring(&["ANY"], -1, &["a"])?;
+    if let Some(mode) = no_states.first_mut() {
+        *mode |= 0x40;
+    }
+    for broken in [cut, &long, &no_states, &[0x43], &[0x40], &[0xC0], &[0x20]] {
         assert_eq!(
             refusal(&mut client, &claim(broken)?)?,
             "ERR native compact FLOW.CLAIM_DUE payload is invalid"
         );
     }
+    // Eight and eight are 64 pairs; nine and eight are not.
+    let each: Vec<String> = (0..9).map(|index| format!("n{index}")).collect();
+    let each: Vec<&str> = each.iter().map(String::as_str).collect();
+    let (eight, _) = each.split_at(8);
+    let most = claim(&with_states(&["ANY"], -1, (eight, eight))?)?;
+    let reply = client.call(CLAIM_DUE, 1, FLAG_CUSTOM_PAYLOAD, &most)?;
+    let listed = eight.join(",");
+    assert_eq!(reply.body, echoed(&format!("60000:{listed};{listed}"))?);
+    assert_eq!(
+        refusal(
+            &mut client,
+            &claim(&with_states(&["ANY"], -1, (&each, eight))?)?
+        )?,
+        "ERR flow prefer_partitions times prefer_states exceeds maximum 64"
+    );
     let many = ["s"; 65];
     assert_eq!(
         refusal(&mut client, &claim(&with_states(&[], -1, (&[], &many))?)?)?,
@@ -205,8 +225,16 @@ fn the_claims_inside_other_commands_carry_one() -> TestResult {
     let mut client = Client::connect(&running)?;
     // These claims take from `queued` alone.
     let good = with_states(&["ANY"], -1, (&["m-b"], &["queued"]))?;
-    let outside = preferring(&["m-a"], -1, &["m-b"])?;
-    let refused = "ERR flow prefer_partitions names 'm-b'";
+    let outside = [
+        (
+            preferring(&["m-a"], -1, &["m-b"])?,
+            "ERR flow prefer_partitions names 'm-b'",
+        ),
+        (
+            with_states(&["ANY"], -1, (&["m-b"], &["render"]))?,
+            "ERR flow prefer_states names 'render'",
+        ),
+    ];
     for (opcode, body) in [
         (
             COMPLETE_AND_CLAIM,
@@ -214,15 +242,17 @@ fn the_claims_inside_other_commands_carry_one() -> TestResult {
         ),
         (PUSH_SUBSCRIBE, build_subscribe(7, 1, 1, b"prefers", 2)?),
     ] {
-        let sent = ending(body.clone(), &outside)?;
-        let answer = client.call(opcode, 1, FLAG_CUSTOM_PAYLOAD, &sent)?;
-        let (status, value) = reply(&answer.body)?;
-        assert_eq!(status, STATUS_ERROR);
-        let Typed::Bin(message) = at(&value, &["message"])? else {
-            return Err("no message".into());
-        };
-        let message = String::from_utf8_lossy(message);
-        assert!(message.starts_with(refused), "{message}");
+        for (outside, refused) in &outside {
+            let sent = ending(body.clone(), outside)?;
+            let answer = client.call(opcode, 1, FLAG_CUSTOM_PAYLOAD, &sent)?;
+            let (status, value) = reply(&answer.body)?;
+            assert_eq!(status, STATUS_ERROR);
+            let Typed::Bin(message) = at(&value, &["message"])? else {
+                return Err("no message".into());
+            };
+            let message = String::from_utf8_lossy(message);
+            assert!(message.starts_with(refused), "{message}");
+        }
         let sent = ending(body, &good)?;
         let id = client.send(opcode, 1, FLAG_CUSTOM_PAYLOAD, &sent)?;
         // The subscription is acknowledged first, then its batch comes.
