@@ -55,7 +55,12 @@ It is kept in the login's line as `renews:<ttl ms>:<last end ms>`, part of forma
    one over HTTP behind a load balancer.
 8. **The leader decides, by its users and its clock.** Who asks goes along with the words, and what
    they may do is asked of shard 0 there, as for a command the leader gets itself. The other member
-   has asked its own view before, as for every command.
+   has asked its own view before, as for every command. That view may be behind, so a digest of how the
+   caller signed in goes along too (`SignedIn`: on or off, the kept hash, the end, a login's issuer,
+   types and last end). Shard 0 compares it with the user as it is by now and refuses with `NOAUTH session
+   credentials changed`, also what the leader was asked itself. A change to a user's rights ends no
+   session and neither does a renewal, so both are left out of the digest. Its bytes are fixed by a test:
+   members of two releases compare them.
 9. **The password does not travel.** The member that was asked makes the name and the secret. It
    passes on the name and the digest, as the log does, and tells the password to the client.
 10. **It is asked again only while nothing was done**: no leader is known, the one known cannot be
@@ -119,7 +124,9 @@ would have to travel or be hashed twice.
 - `wf-ports`: `ReplicatedMachine::asked` and `Told`.
 - `wf-node`: `composition/access/asked.rs` (`Asked`: a command as it is passed on, decided and
   answered).
-- `wf-application`: `Renewals` in `authorization/user.rs`.
+- `wf-application`: `Renewals` in `authorization/user.rs`; `authorization/signed_in.rs` (`SignedIn`:
+  who asks and how it signed in) and `authorization/user/credentials.rs` (what two sign-ins are
+  compared by).
 
 ## Design review (solo)
 
@@ -128,6 +135,12 @@ would have to travel or be hashed twice.
   set once. No command changes it, and `ACL SETUSER` is refused on a login.
 - *Can it renew another?* Its own name is compared with the one it signed in with, on the leader. For any
   other it needs `acl|issue`, which no login can have.
+- *Does an old session get a login?* It did, in the first version of this. A member that is behind keeps
+  a session whose user has another password by now, and passed its commands on in that user's name. So
+  whoever knew the old password could still get a login for a day (`MAX`), after the password was changed
+  and the user's logins were revoked. Hence the digest of decision 8. `CLUSTER.PROMOTE` and `DEMOTE`,
+  which ADR-020 passes on, are still allowed by the asked member's view alone: they give nobody a way in,
+  and that was so before.
 - *Is a command done twice?* Only one that said it did not lead, or was never reached, is
   followed by another try. A renewal or a revocation done twice does the same as once.
 - *Can it be passed around?* The leader's answer to a command that was passed on is its own or "does not lead".
@@ -149,6 +162,9 @@ On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
 - `any_member_of_a_group_issues_renews_and_revokes`, on three processes: `REROUTE this member does not
   lead the slot` from the first member that does not lead.
 
+- `whoever_signed_in_before_the_user_changed_is_refused`, on shard 0: a login for a caller who had signed
+  in before the user had a password.
+
 The tests of the way to the leader (what is asked again and what is not, an earlier release, many at
 once, the bytes) and `a_renewal_outlives_the_leader` were written with or after their code.
 
@@ -157,6 +173,11 @@ end, idle, waiting and over HTTP, and each of its connections is closed at the l
 asking. In a group each member issues, lists what it issued, renews and revokes, and gives the
 leader's refusals as they are. With the leader killed, a renewal sent at once to each of the two that are
 left is answered `ok`.
+
+**An old session at a member that is behind** (`stale_session.py`): the member is paused, the leader takes
+1,500 Flows, a new password for the issuer and `ACL REVOKE ALL`, the member goes on, and the old session
+asks for a login at once. Before the digest it got one in 6 of 6 rounds; now it gets `NOAUTH` in 6 of 6
+and no login is left.
 
 **The five SDKs of today, unchanged**, each on a group of three with the leader's address last: one user
 issues, and a login renews itself three times and reads a Flow. Before, four failed with `REROUTE`; now all five

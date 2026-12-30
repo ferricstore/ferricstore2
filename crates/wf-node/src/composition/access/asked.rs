@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use wf_application::authorization::SignedIn;
 use wf_application::authorization::issued::{self, Issue};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{Reply, ServiceError};
@@ -43,7 +44,7 @@ impl Command {
 /// One command: who asks, and with which words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Asked {
-    pub(super) caller: Vec<u8>,
+    pub(super) caller: SignedIn,
     pub(super) command: Command,
     pub(super) words: Vec<Vec<u8>>,
 }
@@ -75,7 +76,9 @@ impl Asked {
             }
             (Command::Renew, _) => "ACL RENEW <username> TTL <seconds>",
             (Command::Revoke, [all]) if is(all, b"ALL") => {
-                return Ok(LoginChange::Revoke(Revoked::Of(self.caller.clone())));
+                return Ok(LoginChange::Revoke(Revoked::Of(
+                    self.caller.name().to_vec(),
+                )));
             }
             (Command::Revoke, [all, by, issuer]) if is(all, b"ALL") && is(by, b"BY") => {
                 return Ok(LoginChange::Revoke(Revoked::Of(issuer.clone())));
@@ -88,10 +91,14 @@ impl Asked {
         Err(rejected(format!("ERR use {form}")))
     }
 
-    /// Its bytes on the way to the leader: a list of who asks, the command
-    /// and its words.
+    /// Its bytes on the way to the leader: a list of who asks, the digest of
+    /// how it signed in, the command and its words.
     fn encode(&self) -> Option<Vec<u8>> {
-        let head = [self.caller.clone(), self.command.name().to_vec()];
+        let head = [
+            self.caller.name().to_vec(),
+            self.caller.credentials().to_vec(),
+            self.command.name().to_vec(),
+        ];
         let words = head.into_iter().chain(self.words.iter().cloned());
         let mut out = Vec::new();
         Term::List(words.map(Term::Bin).collect()).encode(&mut out)?;
@@ -108,9 +115,9 @@ impl Asked {
             Term::Bin(word) => Some(word),
             _ => None,
         });
-        let (caller, command) = (words.next()??, words.next()??);
+        let (name, credentials, command) = (words.next()??, words.next()??, words.next()??);
         Some(Self {
-            caller,
+            caller: SignedIn::told(name, credentials),
             command: Command::ALL
                 .into_iter()
                 .find(|known| known.name() == command)?,
@@ -207,6 +214,7 @@ fn encoded(outcome: &Result<Term, ServiceError>) -> Vec<u8> {
                 ServiceError::Busy => 3,
                 ServiceError::Unavailable => 4,
                 ServiceError::Reroute => 5,
+                ServiceError::NoAuth(_) => 6,
                 _ => 1,
             };
             (kind, Term::text(&error.to_string()))
@@ -236,6 +244,7 @@ fn outcome(answer: &[u8]) -> Result<Term, ServiceError> {
         Some((2, value)) => Err(ServiceError::NoPerm(text(value))),
         Some((3, _)) => Err(ServiceError::Busy),
         Some((5, _)) => Err(ServiceError::Reroute),
+        Some((6, value)) => Err(ServiceError::NoAuth(text(value))),
         _ => Err(ServiceError::Unavailable),
     }
 }

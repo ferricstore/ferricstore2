@@ -9,6 +9,7 @@ use std::sync::Arc;
 use super::pattern::{KeyRules, MAX_PATTERNS};
 use super::rules::{ISSUE, RENEW, Rule, all_commands, category};
 
+mod credentials;
 mod stored;
 
 /// The commands a user may run before its denials.
@@ -156,16 +157,6 @@ impl User {
     #[must_use]
     pub fn password(&self) -> Option<&str> {
         self.password.as_deref()
-    }
-
-    /// Whether `other` signs in as this user does: the same password, on
-    /// or off, and expiry. A temporary login that is renewed stays the same.
-    #[must_use]
-    pub fn same_credentials(&self, other: &Self) -> bool {
-        self.enabled == other.enabled
-            && self.password == other.password
-            && self.login == other.login
-            && (self.login.is_some() || self.expires_at_ms == other.expires_at_ms)
     }
 
     /// Whether `other` may do what this user may, for as long: only their

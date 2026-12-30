@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::authorization::{AccessService, Refusal, Session};
+use crate::authorization::{AccessService, Refusal, Session, SignedIn};
 use crate::commands::flow::{FlowCommand, FlowService, Term, term};
 use crate::commands::queue::{
     ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
@@ -117,8 +117,8 @@ impl AccessService for Recorder {
         Ok(())
     }
 
-    fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
-        self.seen().acl.push((caller.to_vec(), args));
+    fn acl(&self, caller: &SignedIn, args: Vec<Vec<u8>>, reply: Reply<Term>) {
+        self.seen().acl.push((caller.name().to_vec(), args));
         reply(Ok(Term::text("acl")));
     }
 }

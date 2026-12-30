@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::compiled::CompiledUser;
 use super::rights::{Rights, earlier};
+use super::signed_in::SignedIn;
 
 /// A connection's user: `default` until it authenticates, the revision of
 /// the credentials it authenticated against, the changes to the users it
@@ -40,6 +41,15 @@ impl Session {
     #[must_use]
     pub fn user(&self) -> &[u8] {
         self.user.as_deref().unwrap_or(b"default")
+    }
+
+    /// The user it runs as, and how that user signed in when it began.
+    #[must_use]
+    pub fn signed_in(&self) -> SignedIn {
+        match &self.cached {
+            Some(own) => SignedIn::of(self.user(), own.user()),
+            None => SignedIn::ended(self.user()),
+        }
     }
 
     /// Whether the connection must authenticate before anything but the

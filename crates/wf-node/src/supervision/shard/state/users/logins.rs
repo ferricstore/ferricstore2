@@ -2,8 +2,8 @@
 //! as it is now, so it checks what the issuer may give here, where the
 //! issuer cannot change in between.
 
-use wf_application::authorization::User;
 use wf_application::authorization::issued::{self, Issue, MAX_LOGINS, MAX_OF_ISSUER};
+use wf_application::authorization::{SignedIn, User};
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::flow::term::map;
@@ -18,6 +18,8 @@ use super::Decided;
 /// How long a login is kept after its end: members whose clocks are behind
 /// still know it then as one that ended.
 const GRACE_MS: u64 = 60_000;
+/// Whoever asks signed in as the user was before.
+const CHANGED: &str = "NOAUTH session credentials changed";
 /// The most logins one sweep removes.
 const SWEPT: usize = 256;
 
@@ -83,7 +85,7 @@ impl ShardState {
     /// What `caller` does to the temporary logins at `now_ms`.
     pub(super) fn change_login(
         &mut self,
-        caller: &[u8],
+        caller: &SignedIn,
         change: LoginChange,
         now_ms: u64,
     ) -> Decided {
@@ -94,8 +96,13 @@ impl ShardState {
         }
     }
 
-    fn decide_login(&mut self, caller: &[u8], change: LoginChange, now_ms: u64) -> Outcome {
-        let user = self.kept_user(caller).unwrap_or_default();
+    fn decide_login(&mut self, caller: &SignedIn, change: LoginChange, now_ms: u64) -> Outcome {
+        // Where it was asked may not know yet that the session ended.
+        let user = self
+            .kept_user(caller.name())
+            .filter(|user| caller.holds(user))
+            .ok_or_else(|| ServiceError::NoAuth(CHANGED.to_owned()))?;
+        let caller = caller.name();
         let itself = matches!(&change, LoginChange::Renew { name, .. } if name == caller);
         if !(itself && user.issuer().is_some()) {
             issued::may_issue(caller, &user, now_ms).map_err(refused)?;

@@ -19,6 +19,7 @@ mod rights;
 mod rules;
 pub mod secret;
 mod session;
+mod signed_in;
 pub mod touched;
 mod user;
 mod users;
@@ -30,6 +31,7 @@ pub use pattern::{Grant, KeyPattern, KeyRules, MAX_PATTERN_BYTES, MAX_PATTERNS};
 pub use reader::Reader;
 pub use rules::{Rule, parse_rule};
 pub use session::{Credential, Session, Standing};
+pub use signed_in::SignedIn;
 pub use user::{Renewals, User};
 pub use users::{Refusal, Users};
 
@@ -137,8 +139,8 @@ pub trait AccessService: Send + Sync {
         None
     }
 
-    /// Runs `ACL` with `args` (the subcommand first) for user `caller`.
-    fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
+    /// Runs `ACL` with `args` (the subcommand first) for `caller`.
+    fn acl(&self, caller: &SignedIn, args: Vec<Vec<u8>>, reply: Reply<Term>) {
         drop((caller, args));
         reply(Err(ServiceError::rejected(
             "ERR unknown command 'ACL'".to_owned(),

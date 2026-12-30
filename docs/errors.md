@@ -144,6 +144,7 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 | Message | Why | What to do |
 |---|---|---|
 | `NOAUTH Authentication required.` | The server wants a password. It does from the moment the first user with a password is on, also from programs that connected without one before. | Put the user in the URL: `ferric://alice:secret@host:6388`. See [`ACL`](commands/server.md#acl). |
+| `NOAUTH session credentials changed` | The user got another password, was turned off or was removed after this connection signed in. | Sign in again with what is right now. |
 | `WRONGPASS ...` | The name or the password is wrong, or the user is off or expired. So is a [temporary login](commands/server.md#temporary-logins) that ended: its connection is closed, and it cannot sign in again. | Ask for a new login; renew one before it ends. |
 | `ERR this member has not reached its group since it started, ...` | A group's member just started and finds no leader, so it does not know who may come in. Over HTTP: 503 `authentication_unavailable`. | Try again, or another member. If it lasts, too few of the group's voters are up. |
 | `NOPERM ...` | The user may not run this command, or not on this partition. | An administrator can allow it: [`ACL SETUSER`](commands/server.md#acl). |

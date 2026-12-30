@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use wf_application::authorization::attempts::Limiter;
 use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
-    self, AccessService, Refusal, Rule, Session, User, Users, parse_rule,
+    self, AccessService, Refusal, Rule, Session, SignedIn, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Reply, ServiceError};
@@ -182,7 +182,7 @@ impl AccessService for QueueNode {
         Some(Arc::clone(&router.access.attempts))
     }
 
-    fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
+    fn acl(&self, caller: &SignedIn, args: Vec<Vec<u8>>, reply: Reply<Term>) {
         let Some(router) = self.router.as_ref() else {
             return reply(Err(ServiceError::Unavailable));
         };
@@ -191,7 +191,7 @@ impl AccessService for QueueNode {
 }
 
 /// Runs one `ACL` subcommand.
-fn run(router: &Arc<Router>, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
+fn run(router: &Arc<Router>, caller: &SignedIn, args: Vec<Vec<u8>>, reply: Reply<Term>) {
     let mut args = args.into_iter();
     let subcommand = args
         .next()
@@ -219,7 +219,7 @@ fn run(router: &Arc<Router>, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Ter
         ("USERS", []) => reply(Ok(Term::List(
             users.names().into_iter().map(Term::Bin).collect(),
         ))),
-        ("WHOAMI", []) => reply(Ok(Term::Bin(caller.to_vec()))),
+        ("WHOAMI", []) => reply(Ok(Term::Bin(caller.name().to_vec()))),
         ("CAT", []) => reply(Ok(Term::List(
             authorization::category_names()
                 .iter()
@@ -229,7 +229,7 @@ fn run(router: &Arc<Router>, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Ter
         ("ISSUE", words) => issue::issue(router, caller, words, reply),
         ("RENEW", words) => issue::change(router, (caller, Command::Renew), words, reply),
         ("REVOKE", words) => issue::change(router, (caller, Command::Revoke), words, reply),
-        ("ISSUED", words) => issue::list(router, caller, words, reply),
+        ("ISSUED", words) => issue::list(router, caller.name(), words, reply),
         ("SAVE", []) => save(router, reply),
         ("LOAD", []) => load(router, reply),
         (

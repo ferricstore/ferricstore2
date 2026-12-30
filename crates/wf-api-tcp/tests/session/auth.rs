@@ -19,7 +19,7 @@ use wf_api_tcp::session::{ClientRules, Connections, InFlight, ServerInfo};
 use wf_application::authorization::attempts::Limiter;
 use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
-    AccessService, Credential, Refusal, Session, User, Users, parse_rule,
+    AccessService, Credential, Refusal, Session, SignedIn, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
@@ -193,12 +193,12 @@ impl AccessService for Guarded {
         }));
     }
 
-    fn acl(&self, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Term>) {
+    fn acl(&self, caller: &SignedIn, args: Vec<Vec<u8>>, reply: Reply<Term>) {
         let whoami = args
             .first()
             .is_some_and(|sub| sub.eq_ignore_ascii_case(b"WHOAMI"));
         reply(Ok(if whoami {
-            Term::Bin(caller.to_vec())
+            Term::Bin(caller.name().to_vec())
         } else {
             Term::Nil
         }));

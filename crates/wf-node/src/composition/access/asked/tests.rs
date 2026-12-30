@@ -1,13 +1,14 @@
 //! A command on the temporary logins and its answer between members
 //! (ADR-064).
 
+use wf_application::authorization::User;
 use wf_application::commands::flow::term::map;
 
 use super::*;
 
 fn asked(command: Command, words: &[&str]) -> Asked {
     Asked {
-        caller: b"scaler".to_vec(),
+        caller: SignedIn::of(b"scaler", &User::default_user()),
         command,
         words: words.iter().map(|word| word.as_bytes().to_vec()).collect(),
     }
@@ -39,12 +40,17 @@ fn a_command_it_does_not_know_is_not_read() {
         out
     };
     let word = Term::text;
-    let known = encode(vec![word("scaler"), word("RENEW")]);
+    let known = encode(vec![word("scaler"), word("digest"), word("RENEW")]);
     assert!(Asked::decode(&known).is_some());
     for question in [
-        encode(vec![word("scaler"), word("EXTEND")]),
-        encode(vec![word("scaler"), word("RENEW"), Term::Nil]),
-        encode(vec![word("scaler")]),
+        encode(vec![word("scaler"), word("digest"), word("EXTEND")]),
+        encode(vec![
+            word("scaler"),
+            word("digest"),
+            word("RENEW"),
+            Term::Nil,
+        ]),
+        encode(vec![word("scaler"), word("digest")]),
         [known.as_slice(), &[0]].concat(),
         Vec::new(),
     ] {
@@ -86,6 +92,7 @@ fn an_outcome_reads_back_as_the_leader_told_it() {
         Ok(Term::int(3)),
         Err(ServiceError::rejected("ERR no temporary login".to_owned())),
         Err(ServiceError::NoPerm("NOPERM no".to_owned())),
+        Err(ServiceError::NoAuth("NOAUTH changed".to_owned())),
         Err(ServiceError::Busy),
         Err(ServiceError::Unavailable),
         Err(ServiceError::Reroute),

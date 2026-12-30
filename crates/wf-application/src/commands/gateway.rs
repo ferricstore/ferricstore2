@@ -186,7 +186,7 @@ fn acl(caller: &Caller<'_>, args: &[Term], done: Done) {
             }
         });
     }
-    caller.service.acl(caller.session.user(), texts, done);
+    caller.service.acl(&caller.session.signed_in(), texts, done);
 }
 
 /// What to send for the Elixir server's telemetry queries, which the SDKs'

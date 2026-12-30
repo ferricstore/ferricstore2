@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use wf_application::authorization::touched::{ActsEmit, Touched};
-use wf_application::authorization::{AccessService, KeyEmit, Refusal};
+use wf_application::authorization::{AccessService, KeyEmit, Refusal, SignedIn};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 
@@ -35,7 +35,8 @@ impl Touched for Key {
 
 fn acl(node: &QueueNode, args: &[&str]) -> TestResult<Result<Term, ServiceError>> {
     let args = args.iter().map(|arg| arg.as_bytes().to_vec()).collect();
-    call(|reply| node.acl(b"default", args, reply))
+    let caller = SignedIn::of(b"default", &node.user(b"default").unwrap_or_default());
+    call(|reply| node.acl(&caller, args, reply))
 }
 
 fn authenticates(node: &QueueNode, name: &str, password: &str) -> TestResult<bool> {

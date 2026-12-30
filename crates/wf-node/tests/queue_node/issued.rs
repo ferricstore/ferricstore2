@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use wf_application::authorization::{AccessService, Session, User};
+use wf_application::authorization::{AccessService, Session, SignedIn, User};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 use wf_node::composition::QueueNode;
@@ -17,7 +17,9 @@ fn acl(node: &QueueNode, caller: &str, words: &str) -> TestResult<Result<Term, S
         .split(' ')
         .map(|word| word.as_bytes().to_vec())
         .collect();
-    call(|reply| node.acl(caller.as_bytes(), args, reply))
+    let user = node.user(caller.as_bytes()).unwrap_or_default();
+    let caller = SignedIn::of(caller.as_bytes(), &user);
+    call(|reply| node.acl(&caller, args, reply))
 }
 
 fn sign_in(node: &QueueNode, name: &str, password: &str) -> TestResult<Option<Session>> {
@@ -177,9 +179,9 @@ fn an_issuer_is_refused_what_it_does_not_have() -> TestResult {
     }
     // Who has no right to issue, is off or does not exist issues nothing.
     acl(&node, "default", "SETUSER plain on nopass ~* +@worker")??;
-    for caller in ["plain", "nobody"] {
+    for (caller, why) in [("plain", "NOPERM"), ("nobody", "NOAUTH")] {
         let answer = acl(&node, caller, "ISSUE TTL 60 ~acme:* +@worker")?;
-        assert!(refused(&answer, "NOPERM"), "{caller}: {answer:?}");
+        assert!(refused(&answer, why), "{caller}: {answer:?}");
     }
     acl(&node, "default", "SETUSER scaler off")??;
     let answer = acl(&node, "scaler", "ISSUE TTL 60 ~acme:* +@worker")?;

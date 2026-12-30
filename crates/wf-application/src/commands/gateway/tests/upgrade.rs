@@ -3,7 +3,7 @@
 
 use std::sync::mpsc;
 
-use crate::authorization::{AccessService, Refusal, Session};
+use crate::authorization::{AccessService, Refusal, Session, SignedIn};
 use crate::commands::flow::{FlowCommand, FlowService, Term, term};
 use crate::commands::queue::{
     ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
@@ -208,7 +208,7 @@ impl AccessService for StepDown {
         Ok(())
     }
 
-    fn acl(&self, _caller: &[u8], _args: Vec<Vec<u8>>, reply: Reply<Term>) {
+    fn acl(&self, _caller: &SignedIn, _args: Vec<Vec<u8>>, reply: Reply<Term>) {
         reply(Ok(Term::text("acl")));
     }
 }

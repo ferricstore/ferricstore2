@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ring::rand::{SecureRandom, SystemRandom};
 use wf_application::authorization::issued::{self, Issue};
 use wf_application::authorization::secret::{self, SECRET_BYTES};
-use wf_application::authorization::{User, base64url};
+use wf_application::authorization::{SignedIn, User, base64url};
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::term::map;
 use wf_application::commands::gateway::refused;
@@ -36,7 +36,12 @@ fn random<const N: usize>() -> Result<String, ServiceError> {
 
 /// `ACL ISSUE`: replies the login's name, its password, which nothing tells
 /// again, and when it ends.
-pub(super) fn issue(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], reply: Reply<Term>) {
+pub(super) fn issue(
+    router: &Arc<Router>,
+    caller: &SignedIn,
+    words: &[Vec<u8>],
+    reply: Reply<Term>,
+) {
     let made = Issue::read(words).map_err(rejected).and_then(|issue| {
         let name = format!("{}.{}", issue.label(), random::<NAME_BYTES>()?);
         Ok((name, random::<SECRET_BYTES>()?))
@@ -48,7 +53,7 @@ pub(super) fn issue(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], repl
     let digest = secret::digest(password.as_bytes());
     let made = [name.into_bytes(), digest.into_bytes()];
     let asked = Asked {
-        caller: caller.to_vec(),
+        caller: caller.clone(),
         command: Command::Issue,
         words: made.into_iter().chain(words.iter().cloned()).collect(),
     };
@@ -73,12 +78,12 @@ fn with_password(login: Term, password: &str) -> Term {
 /// gone.
 pub(super) fn change(
     router: &Arc<Router>,
-    (caller, command): (&[u8], Command),
+    (caller, command): (&SignedIn, Command),
     words: &[Vec<u8>],
     reply: Reply<Term>,
 ) {
     let asked = Asked {
-        caller: caller.to_vec(),
+        caller: caller.clone(),
         command,
         words: words.to_vec(),
     };

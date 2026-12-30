@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
-    AccessService, Credential, Refusal, Session, User, Users, parse_rule,
+    AccessService, Credential, Refusal, Session, SignedIn, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, FlowService, Term, term};
 use wf_application::commands::queue::{
@@ -262,7 +262,7 @@ impl AccessService for Scripted {
         }));
     }
 
-    fn acl(&self, caller: &[u8], _args: Vec<Vec<u8>>, reply: Reply<Term>) {
-        reply(Ok(Term::Bin(caller.to_vec())));
+    fn acl(&self, caller: &SignedIn, _args: Vec<Vec<u8>>, reply: Reply<Term>) {
+        reply(Ok(Term::Bin(caller.name().to_vec())));
     }
 }

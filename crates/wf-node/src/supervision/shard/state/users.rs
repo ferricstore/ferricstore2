@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wf_application::authorization::{Rule, User, Users};
+use wf_application::authorization::{Rule, SignedIn, User, Users};
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::{Partition, ServiceError};
@@ -33,7 +33,7 @@ pub(crate) enum UserChange {
     /// A temporary login (ADR-062) that user `caller` issues, renews or
     /// revokes at `now_ms`.
     Login {
-        caller: Vec<u8>,
+        caller: SignedIn,
         change: Box<LoginChange>,
         now_ms: u64,
     },

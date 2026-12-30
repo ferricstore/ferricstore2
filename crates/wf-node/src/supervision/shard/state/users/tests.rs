@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod suite {
     mod renewals;
+    mod signed_in;
 
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -11,7 +12,7 @@ mod suite {
     use std::time::Duration;
 
     use wf_application::authorization::issued::{Issue, MAX_LOGINS, MAX_OF_ISSUER};
-    use wf_application::authorization::{Rule, User, Users, parse_rule, secret};
+    use wf_application::authorization::{Rule, SignedIn, User, Users, parse_rule, secret};
     use wf_application::commands::flow::Term;
     use wf_application::commands::flow::governance::Kind;
     use wf_application::commands::queue::ServiceError;
@@ -84,8 +85,23 @@ mod suite {
             change: LoginChange,
             now_ms: u64,
         ) -> (Result<Term, ServiceError>, Option<Logged>) {
+            self.login_as(self.signed_in(caller), change, now_ms)
+        }
+
+        /// `name`, signed in as it is now.
+        fn signed_in(&self, name: &str) -> SignedIn {
+            let user = self.users.get(name.as_bytes()).unwrap_or_default();
+            SignedIn::of(name.as_bytes(), &user)
+        }
+
+        fn login_as(
+            &mut self,
+            caller: SignedIn,
+            change: LoginChange,
+            now_ms: u64,
+        ) -> (Result<Term, ServiceError>, Option<Logged>) {
             self.state.user_command(UserChange::Login {
-                caller: caller.as_bytes().to_vec(),
+                caller,
                 change: Box::new(change),
                 now_ms,
             })
