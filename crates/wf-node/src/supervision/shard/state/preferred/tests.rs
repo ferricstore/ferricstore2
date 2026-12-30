@@ -102,6 +102,7 @@ fn preferring(names: &[&str]) -> ClaimFlows {
                 .iter()
                 .map(|name| Partition::parse(name.as_bytes()))
                 .collect(),
+            states: Vec::new(),
             window_ms: Preference::DEFAULT_WINDOW_MS,
             from_ms: None,
         })),

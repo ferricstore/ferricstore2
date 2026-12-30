@@ -22,6 +22,7 @@ fn request(limit: usize, window_ms: u64) -> Arc<ClaimFlows> {
         any_partition: true,
         prefer: Some(Box::new(Preference {
             partitions: vec![Partition::parse(b"a"), Partition::parse(b"b")],
+            states: Vec::new(),
             window_ms,
             from_ms: None,
         })),

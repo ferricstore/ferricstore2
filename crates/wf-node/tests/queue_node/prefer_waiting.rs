@@ -1,5 +1,5 @@
 //! No Flow waits beside a claim that can take it, whatever each waiting
-//! claim takes and prefers (ADR-013, ADR-050).
+//! claim takes and prefers (ADR-013, ADR-050, ADR-066).
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,7 +11,7 @@ use wf_application::commands::queue::{
 };
 use wf_node::composition::QueueNode;
 
-use super::prefer::{Rng, map, partitions, policy, preferring, wall_ms};
+use super::prefer::{Rng, STATES, map, partitions, policy, preferring, wall_ms};
 use super::{TestResult, call, complete, completion, directory, open};
 
 const ROUNDS: u64 = 50;
@@ -41,6 +41,7 @@ type Answer = (usize, Vec<ClaimedFlow>);
 #[derive(Debug)]
 struct Left {
     partition: String,
+    state: String,
     priority: u8,
     /// Whether a worker was lost with it: it waits for its lease to end.
     lost: bool,
@@ -61,6 +62,14 @@ struct Waiting<'a> {
     answers: Receiver<Answer>,
 }
 
+/// A state of a Flow. Only the first has a running limit, so all are of that
+/// one when there is a `limit`.
+fn state(rng: &mut Rng, limit: Limit) -> TestResult<&'static str> {
+    let of = if limit.is_some() { 1 } else { STATES.len() };
+    let at = usize::try_from(rng.below(u64::try_from(of)?))?;
+    Ok(STATES.get(at).copied().ok_or("no state")?)
+}
+
 /// A claim of its own mix of preference, scope, priority and lost work; only
 /// its preference is its own when they are `alike`.
 fn random_claim(rng: &mut Rng, parts: &[String], kind: Kind) -> TestResult<ClaimFlows> {
@@ -77,9 +86,17 @@ fn random_claim(rng: &mut Rng, parts: &[String], kind: Kind) -> TestResult<Claim
         2
     };
     let mut request = preferring(usize::try_from(1 + rng.below(most))?, &names, window);
+    if limit.is_none() {
+        request.states = Vec::new();
+    }
     request.lease_ms = HELD;
-    if names.is_empty() {
-        request.prefer = None;
+    let mut states: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..rng.below(3) {
+        states.push(state(rng, limit)?.as_bytes().to_vec());
+    }
+    match request.prefer.as_mut() {
+        Some(prefer) if !(names.is_empty() && states.is_empty()) => prefer.states = states,
+        _ => request.prefer = None,
     }
     if limit.is_none() && rng.below(4) == 0 {
         // Its worker is lost with what it takes.
@@ -89,13 +106,14 @@ fn random_claim(rng: &mut Rng, parts: &[String], kind: Kind) -> TestResult<Claim
         request.reclaim = Some(0);
         return Ok(request);
     }
-    match rng.below(6) {
+    match rng.below(7) {
         0 => {
             let listed = vec![rng.pick(parts)?.as_bytes().to_vec()];
             (request.any_partition, request.partitions) = (false, Some(listed));
         }
         1 => request.priority = Some(u8::try_from(rng.below(3))?),
         2 if limit.is_none() => request.states = vec![b"running".to_vec()],
+        3 => request.states = vec![state(rng, limit)?.as_bytes().to_vec()],
         _ => {}
     }
     request.reclaim = [None, Some(0), Some(100)][usize::try_from(rng.below(3))?];
@@ -107,17 +125,18 @@ fn random_claim(rng: &mut Rng, parts: &[String], kind: Kind) -> TestResult<Claim
 fn random_flow(
     rng: &mut Rng,
     parts: &[String],
-    id: &str,
+    (id, limit): (&str, Limit),
     now: Option<u64>,
 ) -> TestResult<(CreateFlows, Left)> {
     let left = Left {
         partition: rng.pick(parts)?.to_owned(),
+        state: state(rng, limit)?.to_owned(),
         priority: u8::try_from(rng.below(3))?,
         lost: false,
     };
     let request = CreateFlows {
         flow_type: b"jobs".to_vec(),
-        state: b"queued".to_vec(),
+        state: left.state.clone().into_bytes(),
         run_at_ms: now.map(|now| now + 5 + rng.below(4) * 5),
         priority: left.priority,
         flows: vec![NewFlow {
@@ -135,7 +154,8 @@ fn takes(request: &ClaimFlows, flow: &Left) -> bool {
     let kind = if flow.lost {
         request.reclaim.is_some() || request.running_only()
     } else {
-        !request.running_only()
+        request.states.is_empty()
+            || (request.states.iter()).any(|name| name == flow.state.as_bytes())
     };
     kind && listed.is_none_or(|names| names.iter().any(|name| name == flow.partition.as_bytes()))
         && request.priority.is_none_or(|only| only == flow.priority)
@@ -179,6 +199,7 @@ impl Waiting<'_> {
         if lost {
             let left = Left {
                 partition: String::from_utf8_lossy(&job.partition).into_owned(),
+                state: String::from_utf8_lossy(&job.run_state).into_owned(),
                 priority: job.priority,
                 lost,
             };
@@ -218,10 +239,11 @@ fn lost(
     let mut lost = Vec::new();
     for number in 0..rng.below(3) {
         let id = format!("l{round}-{number}");
-        let (request, left) = random_flow(rng, parts, &id, None)?;
+        let (request, left) = random_flow(rng, parts, (&id, None), None)?;
         call(|reply| node.create(request, reply))??;
         let mut worker = preferring(1, &[], 1);
         (worker.prefer, worker.lease_ms) = (None, 5 + rng.below(4) * 5);
+        worker.states = Vec::new();
         let taken = call(|reply| node.claim(worker, reply))??;
         assert_eq!(taken.len(), 1, "{id}");
         lost.push((id, Left { lost: true, ..left }));
@@ -250,7 +272,7 @@ fn round(
     for flow in 0..=rng.below(4) {
         let later = (rng.below(3) == 0).then(wall_ms).transpose()?;
         let id = format!("f{number}-{flow}");
-        let (request, left) = random_flow(rng, parts, &id, later)?;
+        let (request, left) = random_flow(rng, parts, (&id, kind.limit), later)?;
         node.create(request, Box::new(|_| {}));
         flows.insert(id, left);
     }
@@ -268,6 +290,9 @@ fn round(
     while !flows.is_empty() {
         let mut rest = preferring(if kind.limit.is_some() { 1 } else { 100 }, &[], 1);
         (rest.prefer, rest.reclaim, rest.lease_ms) = (None, Some(0), HELD);
+        if kind.limit.is_none() {
+            rest.states = Vec::new();
+        }
         waiting.start(0, rest);
         waiting.hear(&mut flows, |waiting, _| waiting.claims.is_empty())?;
     }

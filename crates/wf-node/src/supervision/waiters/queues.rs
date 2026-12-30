@@ -9,7 +9,8 @@
 //! Arrivals only inspect `broad` + the matching `auto` or `named[name]` queue,
 //! merge-walking their heads by monotonic `seq` to preserve strict global FIFO
 //! order in O(matched) instead of scanning every parked tenant. Waiters that
-//! prefer partitions are also in [`Preferring`], which arrivals look at first.
+//! prefer partitions or states are also in [`Preferring`], which arrivals look
+//! at first.
 
 use std::ops::ControlFlow;
 use std::time::Instant;
@@ -193,7 +194,7 @@ pub(super) struct TypeQueues {
     pub(super) broad: Option<Queue>,
     pub(super) auto: Option<Queue>,
     pub(super) named: HashMap<Vec<u8>, Queue>,
-    /// Every waiter of the queues above that prefers partitions.
+    /// Every waiter of the queues above that prefers partitions or states.
     pub(super) preferring: Preferring,
 }
 

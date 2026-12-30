@@ -291,11 +291,12 @@ pub(super) fn build_claim_request(
                 .to_owned(),
         );
     };
+    let states: Vec<Vec<u8>> = parsed.state.into_iter().collect();
     let ((partitions, any_partition), prefer) =
-        request::claim_scope(parsed.partitions, parsed.prefer.as_ref())?;
+        request::claim_scope(parsed.partitions, &states, parsed.prefer.as_ref())?;
     let request = ClaimFlows {
         flow_type: parsed.flow_type,
-        states: parsed.state.into_iter().collect(),
+        states,
         worker: parsed.worker,
         lease_ms,
         limit,

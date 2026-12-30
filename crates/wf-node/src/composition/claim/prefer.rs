@@ -1,7 +1,8 @@
-//! How a claim that prefers partitions is split over shards (ADR-050).
+//! How a claim that prefers partitions or states is split over shards (ADR-050,
+//! ADR-066).
 //!
 //! Each shard says when the Flows it could give fell due and how the claim
-//! ranks their partitions. Ordered together, with one start for the windows,
+//! ranks them. Ordered together, with one start for the windows,
 //! the first ones are what one queue of all Flows would give; each shard is
 //! asked for as many as it has among them, and told that start, so it takes
 //! just those.

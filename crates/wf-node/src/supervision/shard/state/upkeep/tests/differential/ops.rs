@@ -138,6 +138,7 @@ impl Pair {
                 partitions: (names.iter().skip(from))
                     .map(|name| Partition::parse(name))
                     .collect(),
+                states: Vec::new(),
                 window_ms: [1, 700, 60_000][self.rng.index(3)],
                 from_ms: None,
             }));

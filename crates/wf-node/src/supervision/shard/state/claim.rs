@@ -43,7 +43,8 @@ pub(crate) struct Peeked {
     /// The highest priority among the due Flows it could claim, and how
     /// many of them have it (audit gap G30).
     pub(crate) top: Option<(u8, usize)>,
-    /// What it could give a claim that prefers partitions (ADR-050).
+    /// What it could give a claim that prefers partitions or states (ADR-050,
+    /// ADR-066).
     pub(crate) ranking: Option<Box<Ranking>>,
 }
 

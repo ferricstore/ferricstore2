@@ -22,8 +22,10 @@ const MIN_COMPLETE_ITEM_BYTES: usize = 20;
 /// Set in a partition mode when the partitions the claim prefers follow
 /// (ADR-050).
 const PREFERS: u8 = 0x80;
-/// Smallest partition name: its length.
-const MIN_PARTITION_BYTES: usize = 4;
+/// Set in a partition mode when the states the claim prefers follow (ADR-066).
+const PREFERS_STATES: u8 = 0x40;
+/// Smallest name of a partition or state: its length.
+const MIN_NAME_BYTES: usize = 4;
 
 /// Returns the payload tag and a reader after it when the frame carries a
 /// compact payload.
@@ -112,31 +114,40 @@ fn partitions(
     invalid: &impl Fn() -> RequestError,
 ) -> Result<(Partitions, Option<Preferred>), RequestError> {
     let mode = reader.u8().ok_or_else(invalid)?;
-    let partitions = match mode & !PREFERS {
+    let partitions = match mode & !(PREFERS | PREFERS_STATES) {
         0 => Partitions::Any,
         1 => Partitions::One(owned(reader.bin()).ok_or_else(invalid)?),
         2 => Partitions::Many(names(reader).ok_or_else(invalid)?),
         _ => return Err(invalid()),
     };
-    if mode & PREFERS == 0 {
+    if mode & (PREFERS | PREFERS_STATES) == 0 {
         return Ok((partitions, None));
     }
+    let window_ms = u64::try_from(reader.i64().ok_or_else(invalid)?).ok();
+    let mut listed = |bit, option: &str, most| {
+        if mode & bit == 0 {
+            return Ok(Vec::new());
+        }
+        prefer_names(reader, (option, most), invalid)
+    };
     let prefer = Preferred {
-        window_ms: u64::try_from(reader.i64().ok_or_else(invalid)?).ok(),
-        partitions: prefer_names(reader, invalid)?,
+        window_ms,
+        partitions: listed(PREFERS, "prefer_partitions", Preference::MAX_PARTITIONS)?,
+        states: listed(PREFERS_STATES, "prefer_states", Preference::MAX_STATES)?,
     };
     Ok((partitions, Some(prefer)))
 }
 
+/// The names of `option`, of which a claim prefers `most`.
 fn prefer_names(
     reader: &mut Reader<'_>,
+    (option, most): (&str, usize),
     invalid: &impl Fn() -> RequestError,
 ) -> Result<Vec<Vec<u8>>, RequestError> {
-    let count = reader.count(MIN_PARTITION_BYTES).ok_or_else(invalid)?;
-    if count > claim::MAX_RAW_PREFER_PARTITIONS {
+    let count = reader.count(MIN_NAME_BYTES).ok_or_else(invalid)?;
+    if count > claim::MAX_RAW_PREFER_PARTITIONS.max(claim::MAX_RAW_PREFER_STATES) {
         return Err(RequestError::new(format!(
-            "ERR flow prefer_partitions exceeds maximum {}",
-            Preference::MAX_PARTITIONS
+            "ERR flow {option} exceeds maximum {most}"
         )));
     }
     let mut names = Vec::with_capacity(count);
@@ -147,7 +158,7 @@ fn prefer_names(
 }
 
 fn names(reader: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
-    let count = reader.count(MIN_PARTITION_BYTES)?;
+    let count = reader.count(MIN_NAME_BYTES)?;
     let mut names = Vec::with_capacity(count);
     for _ in 0..count {
         names.push(owned(reader.bin())?);
@@ -155,12 +166,13 @@ fn names(reader: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
     Some(names)
 }
 
-/// Where a claim takes Flows from, and what of that first.
+/// Where a claim of `states` takes Flows from, and what of that first.
 ///
 /// # Errors
 /// The refusal of a preference the claim cannot have.
 pub(crate) fn claim_scope(
     partitions: Partitions,
+    states: &[Vec<u8>],
     prefer: Option<&Preferred>,
 ) -> Result<(claim::Scope, Option<Box<Preference>>), String> {
     let scope = match partitions {
@@ -169,8 +181,14 @@ pub(crate) fn claim_scope(
         Partitions::Many(partitions) => (Some(partitions), false),
     };
     let prefer = match prefer {
-        Some(prefer) => claim::preference(&prefer.partitions, prefer.window_ms, &scope)
-            .map_err(|error| error.to_string())?,
+        Some(prefer) => {
+            let asked = claim::Asked {
+                partitions: &prefer.partitions,
+                states: &prefer.states,
+                window_ms: prefer.window_ms,
+            };
+            claim::preference(&asked, &scope, states).map_err(|error| error.to_string())?
+        }
         None => None,
     };
     Ok((scope, prefer))

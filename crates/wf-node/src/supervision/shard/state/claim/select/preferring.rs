@@ -1,11 +1,11 @@
-//! Selection for a claim that prefers partitions (ADR-050): by priority, then
-//! by window of due time, then by how the claim ranks the partition, then by
-//! due time and creation order.
+//! Selection for a claim that prefers partitions or states (ADR-050, ADR-066):
+//! by priority, then by window of due time, then by how the claim ranks the
+//! partition and the state, then by due time and creation order.
 //!
-//! The first `limit` Flows in that order are among the first `limit` of each
-//! preferred partition and the first `limit` of all: any other Flow has that
-//! many ahead of it. The index of preferred partitions gives the former
-//! without walking past other partitions' backlog.
+//! All Flows of a queue are in one state. The first `limit` of them in that
+//! order are among the first `limit` of each preferred partition and the first
+//! `limit` of all: any other has that many ahead of it. The index of preferred
+//! partitions gives the former without walking past other partitions' backlog.
 
 use wf_application::commands::queue::{ClaimFlows, Partition, Preference};
 
@@ -17,10 +17,12 @@ use super::{next_due, take_due};
 #[cfg(test)]
 mod tests;
 
-/// The rank of every partition the claim does not prefer: after all others.
-const REST: u8 = u8::MAX;
-/// Distinct rank buckets (`0..Preference::MAX_PARTITIONS` plus `REST`).
-const MAX_RANK_BUCKETS: usize = Preference::MAX_PARTITIONS.saturating_add(1);
+/// Most ranks a preference gives: one per partition and state it names, each
+/// list with one more for the others, and `REST`.
+const MAX_RANK_BUCKETS: usize = Preference::MAX_PAIRS
+    .saturating_add(Preference::MAX_PARTITIONS)
+    .saturating_add(Preference::MAX_STATES)
+    .saturating_add(1);
 
 /// Where a ranked Flow's slab slot comes from: already known (FIFO lane head or
 /// unpreferred queue walk) or deferred to a lookup in `matched[index]` once the
@@ -32,10 +34,10 @@ enum Source {
 }
 
 /// A Flow of one priority a claim may take: when it fell due and its creation
-/// sequence, its partition's rank, and where to fetch its slab slot if chosen.
+/// sequence, its rank, and where to fetch its slab slot if chosen.
 type Ranked = ((u64, u64), u8, Source);
 
-/// The Flows a shard could give a claim that prefers partitions, all of the
+/// The Flows a shard could give a claim that prefers something, all of the
 /// first kind it has any of: due before expired (or expired first for ratio
 /// batch reclaims), then by priority.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,8 +45,7 @@ pub(crate) struct Ranking {
     /// Whether they are leased Flows whose lease expired.
     pub(crate) expired: bool,
     pub(crate) priority: u8,
-    /// When each fell due, or its lease ended, and its partition's rank, in
-    /// no order. Capped at `limit` earliest due times per rank: a Flow the
+    /// When each fell due, or its lease ended, and its rank, in no order. Capped at `limit` earliest due times per rank: a Flow the
     /// claim could take that is not here has as many better ones here as the
     /// claim may take.
     pub(crate) flows: Vec<(u64, u8)>,
@@ -89,8 +90,7 @@ fn resolve_slot(matched: &[(QueueKey, &Due)], slot: (u64, u64), source: Source) 
     }
 }
 
-/// Caps `found` to at most `limit` earliest due times per rank (`0..16` and
-/// `REST`): since `window(from, due)` is monotonic in `due`, the
+/// Caps `found` to at most `limit` earliest due times per rank: since `window(from, due)` is monotonic in `due`, the
 /// `(limit + 1)`-th oldest Flow of the same rank can never enter the global
 /// top `limit` for any `from`.
 fn cap_ranking_flows(found: &[Ranked], limit: usize) -> Vec<(u64, u8)> {
@@ -153,20 +153,22 @@ impl ShardState {
         ranks
     }
 
-    /// Adds the Flows of `queue` that may be among the first `limit`.
+    /// Adds the Flows of `queue` that may be among the first `limit`; `ranks`
+    /// are those of the partitions. The state is the queue's, so an expired
+    /// lease, which is in `running`, has no rank by state.
     fn rank_queue(
         &self,
         (queue, due, index): (QueueKey, &Due, usize),
-        ranks: &[(u8, u32)],
+        (prefer, ranks): (&Preference, &[(u8, u32)]),
         wanted: &Wanted<'_>,
         out: &mut Vec<Ranked>,
     ) {
-        let rank_at = |slot_id| {
+        let state = self.names.name(queue.state_id);
+        let state = state.and_then(|name| prefer.state_rank(name));
+        let partition_of = |slot_id| {
             let part_id = self.records.slot(slot_id).map(|entry| entry.part_id);
-            ranks
-                .iter()
-                .find(|(_, preferred)| Some(*preferred) == part_id)
-                .map_or(REST, |(rank, _)| *rank)
+            let mut ranks = ranks.iter();
+            ranks.find_map(|&(rank, preferred)| (Some(preferred) == part_id).then_some(rank))
         };
         let Wanted {
             now,
@@ -178,22 +180,27 @@ impl ShardState {
         if mode == Mode::Due
             && let Some(heads) = self.lane_heads(queue, now, request, partitions)
         {
-            let ranked = |(slot, slot_id)| (slot, rank_at(slot_id), Source::Slot(slot_id));
+            let ranked = |(slot, slot_id)| {
+                let rank = prefer.rank(partition_of(slot_id), state);
+                (slot, rank, Source::Slot(slot_id))
+            };
             return out.extend(heads.into_iter().map(ranked));
         }
         for &(rank, part_id) in ranks {
             let times = self.preferred.times(queue, part_id).into_iter();
             let first = times.flat_map(|times| times.range(..=(now, u64::MAX)).take(limit));
+            let rank = prefer.rank(Some(rank), state);
             out.extend(first.map(|(slot, ())| (*slot, rank, Source::Queue(index))));
         }
         if partitions.is_some_and(|listed| ranks.len() == listed.len()) {
             return;
         }
         let first = take_due(due, &self.records, now, request, partitions, limit);
+        let rest = prefer.rank(None, state);
         out.extend(
             first
-                .map(|(slot, slot_id)| (slot, rank_at(slot_id), Source::Slot(slot_id)))
-                .filter(|(_, rank, _)| *rank == REST),
+                .filter(|(_, slot_id)| partition_of(*slot_id).is_none())
+                .map(|(slot, slot_id)| (slot, rest, Source::Slot(slot_id))),
         );
     }
 
@@ -201,7 +208,7 @@ impl ShardState {
     fn ranked_priority(
         &self,
         matched: &[(QueueKey, &Due)],
-        ranks: &[(u8, u32)],
+        ranks: (&Preference, &[(u8, u32)]),
         priority: u8,
         wanted: &Wanted<'_>,
     ) -> Vec<Ranked> {
@@ -214,7 +221,7 @@ impl ShardState {
         found
     }
 
-    /// [`Self::candidates_into`] for a claim that prefers partitions.
+    /// [`Self::candidates_into`] for a claim that prefers something.
     pub(super) fn preferring_into(
         &self,
         (now, limit): (u64, usize),
@@ -243,7 +250,7 @@ impl ShardState {
             if room == 0 {
                 return;
             }
-            let mut found = self.ranked_priority(&matched, &ranks, priority, &wanted);
+            let mut found = self.ranked_priority(&matched, (prefer, &ranks), priority, &wanted);
             if found.is_empty() {
                 continue;
             }
@@ -289,7 +296,7 @@ impl ShardState {
         let mut top = None;
         let mut ranking = None;
         for priority in (0_u8..=2).rev() {
-            let found = self.ranked_priority(&matched, &ranks, priority, &wanted);
+            let found = self.ranked_priority(&matched, (prefer, &ranks), priority, &wanted);
             if found.is_empty() {
                 continue;
             }
@@ -317,7 +324,7 @@ impl ShardState {
         }
     }
 
-    /// Unified [`ShardState::peek`] for a claim that prefers partitions: scans
+    /// Unified [`ShardState::peek`] for a claim that prefers something: scans
     /// each mode once to compute `available`, `top`, `wait_ms`, and `ranking`.
     pub(in super::super) fn peek_preferring(
         &self,

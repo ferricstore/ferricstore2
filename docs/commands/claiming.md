@@ -104,6 +104,7 @@ FLOW.CLAIM_DUE <type> WORKER <name> [STATE <state> ...] [LIMIT <n>] [LEASE_MS <m
 | `PARTITIONS` n key ... | `partition_keys` | Only these partitions. States times partitions may come to 64. | |
 | `PRIORITY` | `priority` | Only this priority. | all |
 | `PREFER_PARTITIONS` n key ... | `prefer_partitions` | Take from these first, best first, and from the others after. Up to 16. | none |
+| `PREFER_STATES` n state ... | `prefer_states` | The same for states. With both, the partition counts first. Up to 16, and up to 64 when multiplied with the partitions. | none |
 | `PREFER_WINDOW_MS` | `prefer_window_ms` | How long a Flow may be passed over for a preferred one. | 60,000 |
 | `RECLAIM_EXPIRED` | `reclaim_expired` | Whether to take Flows whose lease ran out. | `true` |
 | `RECLAIM_RATIO` | `reclaim_ratio` | How much of `LIMIT` goes to those first, in percent. | 25 |
@@ -197,6 +198,24 @@ for B:
 [["r-2", "model-b", "gpu-1:1798149493340:1", 1]]
 ```
 
+A worker that serves every step of a comic page, and would rather draw, as its image
+model is loaded:
+
+```fs
+> ["FLOW.CREATE", "page-1", "TYPE", "page", "STATE", "letter", "PARTITION", "book-7"]
+"OK"
+> ["FLOW.CREATE", "page-2", "TYPE", "page", "STATE", "draw", "PARTITION", "book-7"]
+"OK"
+> ["FLOW.CLAIM_DUE", "page", "WORKER", "artist-1", "PARTITION", "ANY",
+   "PREFER_STATES", 1, "draw", "LIMIT", 2, "RETURN", "jobs_compact_state"]
+[["page-2", "book-7", "artist-1:1798149493341:1", 1, "draw"],
+ ["page-1", "book-7", "artist-1:1798149493341:1", 1, "letter"]]
+```
+
+`PRIORITY` counts before both. A Flow whose worker was lost is taken over whatever
+state it was in, so a preferred state does not bring it forward; a preferred partition
+does.
+
 | Refusal | Why |
 |---|---|
 | `ERR flow worker is required` | No `WORKER`. |
@@ -214,7 +233,8 @@ of its own that looks after what crashed workers left, for example to log it.
 FLOW.RECLAIM <type> WORKER <name> [LIMIT <n>] [LEASE_MS <ms>] [option value ...]
 ```
 
-The options and the answer are [`FLOW.CLAIM_DUE`](#flowclaim_due)'s.
+The options and the answer are [`FLOW.CLAIM_DUE`](#flowclaim_due)'s, but for the states:
+it takes over Flows of every state, and prefers none.
 
 ```fs
 > ["FLOW.CREATE_MANY", "site-a", "TYPE", "crawl", "ITEMS", "page-1", "", "page-2", ""]

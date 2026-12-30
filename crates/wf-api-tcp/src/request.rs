@@ -196,13 +196,16 @@ pub enum Partitions {
     Many(Vec<Vec<u8>>),
 }
 
-/// The partitions a compact claim prefers (ADR-050), as sent.
+/// The partitions and states a compact claim prefers (ADR-050, ADR-066), as
+/// sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferred {
     /// How far apart Flows taken out of due order may fall due, if given.
     pub window_ms: Option<u64>,
     /// The partitions, best first.
     pub partitions: Vec<Vec<u8>>,
+    /// The states, best first.
+    pub states: Vec<Vec<u8>>,
 }
 
 /// `FLOW.CLAIM_DUE` in its compact form.
@@ -230,7 +233,7 @@ pub struct ClaimDue {
     pub shape: ClaimShape,
     /// Partitions to claim from.
     pub partitions: Partitions,
-    /// Partitions of those to claim from first, if named.
+    /// Partitions and states of those to claim from first, if named.
     pub prefer: Option<Preferred>,
 }
 

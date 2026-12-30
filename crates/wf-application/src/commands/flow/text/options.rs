@@ -4,9 +4,8 @@
 //! then its value coerced by the option's kind, with the same `ERR` texts.
 
 use super::super::FlowError;
-use super::super::claim::MAX_RAW_PREFER_PARTITIONS;
+use super::super::claim::{MAX_RAW_PREFER_PARTITIONS, MAX_RAW_PREFER_STATES, too_many};
 use super::super::term::Term;
-use crate::commands::queue::Preference;
 
 /// How an option's value is read.
 #[derive(Clone, Copy)]
@@ -185,27 +184,28 @@ pub(super) fn general(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
     Ok(options)
 }
 
-/// The partitions a claim prefers: a count, which may be none, and the names.
-fn counted<'a>(count: &Term, words: &'a [Term]) -> Result<(Term, &'a [Term]), FlowError> {
+/// The partitions or states a claim prefers, `option`: a count, which may be
+/// none, and the names.
+fn counted<'a>(
+    option: &str,
+    count: &Term,
+    words: &'a [Term],
+) -> Result<(Term, &'a [Term]), FlowError> {
     let count = int(count).and_then(|count| usize::try_from(count).ok());
-    let count = count.ok_or_else(|| {
-        FlowError::flow("prefer_partitions", "must be a count and that many names")
-    })?;
-    if count > MAX_RAW_PREFER_PARTITIONS {
-        return Err(FlowError::flow(
-            "prefer_partitions",
-            &format!("exceeds maximum {}", Preference::MAX_PARTITIONS),
-        ));
+    let count =
+        count.ok_or_else(|| FlowError::flow(option, "must be a count and that many names"))?;
+    if count > MAX_RAW_PREFER_PARTITIONS.max(MAX_RAW_PREFER_STATES) {
+        return Err(too_many(option));
     }
     let (names, after) = words
         .split_at_checked(count)
-        .ok_or_else(|| FlowError::flow("prefer_partitions", "count mismatch"))?;
+        .ok_or_else(|| FlowError::flow(option, "count mismatch"))?;
     Ok((Term::List(names.to_vec()), after))
 }
 
 /// `parse_flow_read_options/3`: `FULL`, `NOPAYLOAD`, `PAYLOAD [MAXBYTES n]`,
 /// `VALUE`, `PARTITIONS n ...` and attribute filters, then spec options; and
-/// `PREFER_PARTITIONS n ...` (ADR-050).
+/// `PREFER_PARTITIONS n ...` (ADR-050) and `PREFER_STATES n ...` (ADR-066).
 pub(super) fn read(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
     let mut options = Options::default();
     let mut rest = args;
@@ -254,8 +254,13 @@ pub(super) fn read(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
                 after
             }
             ("PREFER_PARTITIONS", [count, more @ ..]) => {
-                let (partitions, after) = counted(count, more)?;
+                let (partitions, after) = counted("prefer_partitions", count, more)?;
                 options.push("prefer_partitions", partitions);
+                after
+            }
+            ("PREFER_STATES", [count, more @ ..]) => {
+                let (states, after) = counted("prefer_states", count, more)?;
+                options.push("prefer_states", states);
                 after
             }
             ("ATTRIBUTE", [key, value, more @ ..]) => {

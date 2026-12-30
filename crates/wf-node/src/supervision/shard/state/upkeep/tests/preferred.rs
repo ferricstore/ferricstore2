@@ -17,6 +17,7 @@ fn preferring(limit: usize, name: &str) -> ClaimFlows {
     let mut request = claim_request(limit);
     request.prefer = Some(Box::new(Preference {
         partitions: vec![Partition::parse(name.as_bytes())],
+        states: Vec::new(),
         window_ms: Preference::DEFAULT_WINDOW_MS,
         from_ms: None,
     }));

@@ -2,10 +2,12 @@
 //! name, in a map and in the text form.
 
 use super::super::parse as parse_claim;
-use super::{Scope, preference};
+use super::{Asked, Scope, preference};
 use crate::commands::flow::text::{self, Parsed};
 use crate::commands::flow::{FlowError, Term};
 use crate::commands::queue::{Partition, Preference};
+
+mod states;
 
 type Entry<'a> = (&'a str, Term);
 
@@ -40,6 +42,7 @@ fn prefer(names: &[&str], window_ms: u64) -> Preference {
             .iter()
             .map(|name| Partition::parse(name.as_bytes()))
             .collect(),
+        states: Vec::new(),
         window_ms,
         from_ms: None,
     }
@@ -139,7 +142,12 @@ fn a_window_is_some_time_and_not_past_the_longest() {
     }
     // The compact form checks the same number itself.
     let scope: Scope = (None, true);
-    assert!(preference(&[b"a".to_vec()], Some(0), &scope).is_err());
+    let asked = Asked {
+        partitions: &[b"a".to_vec()],
+        window_ms: Some(0),
+        ..Asked::default()
+    };
+    assert!(preference(&asked, &scope, &[]).is_err());
 }
 
 #[test]

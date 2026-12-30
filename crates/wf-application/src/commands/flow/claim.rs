@@ -16,7 +16,8 @@ mod scope;
 
 use filters::states;
 pub(super) use filters::values;
-pub use prefer::{MAX_RAW_PREFER_PARTITIONS, preference};
+pub(super) use prefer::too_many;
+pub use prefer::{Asked, MAX_RAW_PREFER_PARTITIONS, MAX_RAW_PREFER_STATES, preference};
 pub use scope::{Scope, scope, scope_owned};
 
 const ALLOWED: &[&str] = &[
@@ -42,6 +43,7 @@ const ALLOWED: &[&str] = &[
     "partition_key",
     "partition_keys",
     "prefer_partitions",
+    "prefer_states",
     "prefer_window_ms",
     "fork_group",
     "fork_arm",
@@ -226,7 +228,7 @@ pub fn parse(name: &str, args: &Term) -> Result<ParsedClaim, FlowError> {
         None => scope::named(&opts)?,
     };
     scope::footprint(states.len(), scope.0.as_ref().map_or(0, Vec::len))?;
-    let prefer = prefer::named(&opts, &scope)?;
+    let prefer = prefer::named(&opts, &scope, &states)?;
     let (partitions, any_partition) = scope;
     let request = ClaimFlows {
         flow_type,

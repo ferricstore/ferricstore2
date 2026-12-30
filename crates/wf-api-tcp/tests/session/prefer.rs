@@ -1,6 +1,7 @@
-//! A compact claim names the partitions it prefers (ADR-050): bit 7 of its
-//! partition mode, then the window and the names, in `FLOW.CLAIM_DUE` and in
-//! the claims inside `FLOW.COMPLETE_AND_CLAIM` and `FLOW.PUSH.SUBSCRIBE`.
+//! A compact claim names the partitions it prefers (ADR-050), by bit 7 of its
+//! partition mode, and the states, by bit 6 (ADR-066): then come the window and
+//! the names of each, in `FLOW.CLAIM_DUE` and in the claims inside
+//! `FLOW.COMPLETE_AND_CLAIM` and `FLOW.PUSH.SUBSCRIBE`.
 
 use wf_api_tcp::frame::FLAG_CUSTOM_PAYLOAD;
 use wf_api_tcp::request::ClaimShape;
@@ -41,6 +42,28 @@ fn preferring(partitions: &[&str], window_ms: i64, preferred: &[&str]) -> TestRe
     out.extend_from_slice(&window_ms.to_be_bytes());
     out.extend_from_slice(&u32::try_from(preferred.len())?.to_be_bytes());
     for one in preferred {
+        name(&mut out, one.as_bytes())?;
+    }
+    Ok(out)
+}
+
+/// [`preferring`] with bit 6 set and `states` after it; without bit 7 when no
+/// partition is preferred.
+fn with_states(
+    partitions: &[&str],
+    window_ms: i64,
+    (preferred, states): (&[&str], &[&str]),
+) -> TestResult<Vec<u8>> {
+    let mut out = preferring(partitions, window_ms, preferred)?;
+    let mode = out.first_mut().ok_or("no partition mode")?;
+    *mode |= 0x40;
+    if preferred.is_empty() {
+        *mode &= !0x80;
+        // The empty count of partitions goes with its bit.
+        out.truncate(out.len().saturating_sub(4));
+    }
+    out.extend_from_slice(&u32::try_from(states.len())?.to_be_bytes());
+    for one in states {
         name(&mut out, one.as_bytes())?;
     }
     Ok(out)
@@ -120,10 +143,68 @@ fn a_wrong_preference_is_refused() -> TestResult {
 }
 
 #[test]
+fn preferred_states_reach_the_service() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    for (partitions, window_ms, preferred, run_state) in [
+        (
+            &["ANY"][..],
+            -1,
+            (&[][..], &["render", "letter"][..]),
+            "60000:;render,letter",
+        ),
+        (
+            &["m-a", "m-b"],
+            250,
+            (&["m-b"], &["render"]),
+            "250:m-b;render",
+        ),
+        (&[], 1, (&[], &["a", "a"]), "1:;a"),
+        (&["ANY"], -1, (&["m"], &[]), "60000:m"),
+        (&["ANY"], -1, (&[], &[]), "none"),
+    ] {
+        let body = claim(&with_states(partitions, window_ms, preferred)?)?;
+        let reply = client.call(CLAIM_DUE, 1, FLAG_CUSTOM_PAYLOAD, &body)?;
+        assert_eq!(reply.body, echoed(run_state)?, "{run_state}");
+    }
+    Ok(())
+}
+
+#[test]
+fn wrong_preferred_states_are_refused() -> TestResult {
+    let running = start()?;
+    let mut client = Client::connect(&running)?;
+    assert_eq!(
+        refusal(
+            &mut client,
+            &claim(&with_states(&[], -1, (&[], &["running"]))?)?
+        )?,
+        "ERR flow prefer_states names 'running', which this claim does not take from; claim \
+         state ANY or list it in states"
+    );
+    let whole = with_states(&["ANY"], -1, (&["a"], &["b"]))?;
+    let (cut, _) = whole.split_at(whole.len().saturating_sub(1));
+    let long = [whole.as_slice(), &[0]].concat();
+    for broken in [cut, &long, &[0x43], &[0x40], &[0xC0], &[0x20]] {
+        assert_eq!(
+            refusal(&mut client, &claim(broken)?)?,
+            "ERR native compact FLOW.CLAIM_DUE payload is invalid"
+        );
+    }
+    let many = ["s"; 65];
+    assert_eq!(
+        refusal(&mut client, &claim(&with_states(&[], -1, (&[], &many))?)?)?,
+        "ERR flow prefer_states exceeds maximum 16"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_claims_inside_other_commands_carry_one() -> TestResult {
     let running = start()?;
     let mut client = Client::connect(&running)?;
-    let good = preferring(&["ANY"], -1, &["m-b"])?;
+    // These claims take from `queued` alone.
+    let good = with_states(&["ANY"], -1, (&["m-b"], &["queued"]))?;
     let outside = preferring(&["m-a"], -1, &["m-b"])?;
     let refused = "ERR flow prefer_partitions names 'm-b'";
     for (opcode, body) in [
@@ -151,7 +232,7 @@ fn the_claims_inside_other_commands_carry_one() -> TestResult {
             assert_eq!(reply(&answer.body)?, (0, bin("OK")));
             answer = client.receive()?;
         }
-        let echo = b"60000:m-b";
+        let echo = b"60000:m-b;queued";
         assert!(
             answer.body.windows(echo.len()).any(|part| part == echo),
             "{:?}",
@@ -168,9 +249,8 @@ fn the_handshake_says_that_claims_can_prefer() -> TestResult {
     let hello = encode(&map(&[("compression", bin("none"))]))?;
     let (status, value) = reply(&client.call(HELLO, 0, 0, &hello)?.body)?;
     assert_eq!(status, 0);
-    assert_eq!(
-        at(&value, &["capabilities", "claim_preference"])?,
-        &Typed::Bool(true)
-    );
+    for told in ["claim_preference", "claim_state_preference"] {
+        assert_eq!(at(&value, &["capabilities", told])?, &Typed::Bool(true));
+    }
     Ok(())
 }

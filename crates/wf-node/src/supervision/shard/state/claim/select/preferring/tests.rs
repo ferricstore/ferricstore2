@@ -15,6 +15,9 @@ use super::super::super::super::super::command::{Logged, RoundLog};
 use super::super::super::super::ShardState;
 use super::super::super::super::cold::names::STATE_RUNNING;
 
+mod peek;
+mod states;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +64,7 @@ fn create(
 fn prefer(names: &[&str], window_ms: u64) -> Preference {
     Preference {
         partitions: names.iter().map(|name| part(name)).collect(),
+        states: Vec::new(),
         window_ms,
         from_ms: None,
     }
@@ -148,13 +152,15 @@ fn expected(shard: &ShardState, now: u64, request: &ClaimFlows) -> Vec<String> {
             && request.priority.is_none_or(|only| only == queue.priority)
             && request.allows(partitions.as_deref(), &key.0)
         {
-            let rank = request
-                .prefer
-                .as_ref()
-                .and_then(|prefer| prefer.partitions.iter().position(|named| *named == key.0));
+            let rank = request.prefer.as_ref().map(|prefer| {
+                let partition = prefer.partitions.iter().position(|named| *named == key.0);
+                let mut states = prefer.states.iter();
+                let state = states.position(|named| state.as_deref() == Some(named));
+                [partition, state].map(|place| place.unwrap_or(usize::MAX))
+            });
             let group = (expired, Reverse(queue.priority));
             let id = String::from_utf8_lossy(&key.1).into_owned();
-            found.push((group, due, rank.unwrap_or(usize::MAX), sequence, id));
+            found.push((group, due, rank, sequence, id));
         }
     }
     let oldest = |group| {
@@ -308,6 +314,15 @@ fn random_request(rng: &mut Rng) -> TestResult<ClaimFlows> {
     let window = rng.pick(&[1, 50, 400, 60_000])?;
     let limit = usize::try_from(1 + rng.below(12))?;
     let mut request = request(limit, prefer(&preferred, window));
+    let states: &[&str] = rng.pick(&[
+        &[][..],
+        &["retrying"],
+        &["ready", "queued"],
+        &["ready", "ready", "retrying"],
+    ])?;
+    if let Some(prefer) = request.prefer.as_mut() {
+        prefer.states = states.iter().map(|name| name.as_bytes().to_vec()).collect();
+    }
     request.reclaim = rng.pick(&[None, Some(0)])?;
     request.priority = rng.pick(&[None, None, Some(0), Some(1)])?;
     match rng.below(4) {
@@ -333,7 +348,7 @@ fn random_claims_take_what_sorting_everything_would() -> TestResult {
         for _ in 0..60 {
             for _ in 0..rng.below(12) {
                 let due = now.saturating_sub(500) + rng.below(900);
-                let state = rng.pick(&["queued", "queued", "retrying"])?;
+                let state = rng.pick(&["queued", "queued", "retrying", "ready"])?;
                 let priority = rng.pick(&[0, 0, 0, 1, 2])?;
                 let id = format!("f{next}");
                 next += 1;
@@ -361,37 +376,5 @@ fn random_claims_take_what_sorting_everything_would() -> TestResult {
         }
     }
     assert!(taken > 5_000, "only {taken} Flows were claimed");
-    Ok(())
-}
-
-#[test]
-fn peek_caps_ranking_per_rank_and_aligns_reclaim_order() -> TestResult {
-    let mut shard = shard()?;
-    for (idx, state) in ["queued", "retrying", "ready"].into_iter().enumerate() {
-        let base = u64::try_from(idx)? * 10;
-        for (part, tag, due) in [("a", 0, 10), ("a", 1, 40), ("b", 0, 15), ("b", 1, 45)] {
-            let id = format!("{part}{idx}{tag}");
-            create(&mut shard, (&id, part), (state, 0, due + base))?;
-        }
-    }
-    create(&mut shard, ("future", "a"), ("queued", 0, 1_250))?;
-    let mut req = request(2, prefer(&["a"], 60_000));
-    let peeked = shard.peek(1_000, &req, 2, None);
-    assert_eq!(
-        (peeked.available, peeked.top, peeked.wait_ms),
-        (2, Some((0, 2)), Some(250))
-    );
-    let ranking = peeked.ranking.ok_or("missing ranking")?;
-    let mut flows = ranking.flows;
-    flows.sort_unstable();
-    assert_eq!((ranking.expired, ranking.priority), (false, 0));
-    assert_eq!(flows, [(10, 0), (15, u8::MAX), (20, 0), (25, u8::MAX)]);
-    assert_eq!(ids(&mut shard, 100, &any_one()), ["a00"]);
-    req.reclaim = Some(50);
-    let batch = shard.peek(2_000, &req, 2, None).ranking.ok_or("missing")?;
-    assert!(batch.expired);
-    req.reclaim = Some(0);
-    let zero = shard.peek(2_000, &req, 2, None).ranking.ok_or("missing")?;
-    assert!(!zero.expired);
     Ok(())
 }

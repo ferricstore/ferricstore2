@@ -55,7 +55,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// creates of ids or claims by workers starting with `busy` are refused as
 /// busy, and creates of ids starting with `reroute` as not led here.
 /// A claim by worker `probe` echoes its options as the run state, and one by
-/// worker `prefers` the partitions it prefers; a claim by
+/// worker `prefers` the partitions and states it prefers; a claim by
 /// worker `park` keeps its cancellation in [`PARKED`] and never replies.
 /// Worker `governed` answers as the node answers a claim under a running
 /// limit with one credit free, which it does not park: no Flows at first,
@@ -225,7 +225,7 @@ fn attributes(worker: &[u8]) -> Option<(Vec<u8>, Term)> {
     (worker == b"tagged").then(|| (b"attributes".to_vec(), model))
 }
 
-/// A claim's window and the partitions it prefers.
+/// A claim's window and the partitions it prefers, then the states if any.
 fn preference(prefer: Option<&Preference>) -> String {
     prefer.map_or_else(
         || "none".to_owned(),
@@ -235,7 +235,14 @@ fn preference(prefer: Option<&Preference>) -> String {
                 .iter()
                 .map(|partition| String::from_utf8_lossy(partition.name()))
                 .collect();
-            format!("{}:{}", prefer.window_ms, names.join(","))
+            let mut told = format!("{}:{}", prefer.window_ms, names.join(","));
+            if !prefer.states.is_empty() {
+                told = format!(
+                    "{told};{}",
+                    String::from_utf8_lossy(&prefer.states.join(&b","[..]))
+                );
+            }
+            told
         },
     )
 }

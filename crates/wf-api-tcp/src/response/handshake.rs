@@ -118,6 +118,8 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
         ),
         // A claim may name the partitions it prefers (ADR-050).
         ("claim_preference", Value::Bool(true)),
+        // And the states (ADR-066).
+        ("claim_state_preference", Value::Bool(true)),
         (
             "limits",
             map(vec![

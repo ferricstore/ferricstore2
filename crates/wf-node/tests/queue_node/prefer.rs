@@ -1,5 +1,5 @@
-//! A claim that prefers partitions takes, over every shard, what one queue
-//! of all Flows would give it (ADR-050).
+//! A claim that prefers partitions and states takes, over every shard, what one
+//! queue of all Flows would give it (ADR-050, ADR-066).
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -17,11 +17,13 @@ use super::complete_claim::{pack_completions, run_complete_and_claim};
 use super::{TestResult, call, claim_request, directory, open};
 
 const AUTO: &str = "__flow_auto__:";
+pub(super) const STATES: [&str; 3] = ["queued", "render", "letter"];
 
 /// A Flow the test made and no claim has taken yet.
 struct Waiting {
     id: String,
     partition: String,
+    state: &'static str,
     priority: u8,
     due: u64,
 }
@@ -38,7 +40,7 @@ fn make(node: &QueueNode, flows: &[Waiting]) -> TestResult {
     for flow in flows {
         let request = CreateFlows {
             flow_type: b"jobs".to_vec(),
-            state: b"queued".to_vec(),
+            state: flow.state.as_bytes().to_vec(),
             run_at_ms: Some(flow.due),
             priority: flow.priority,
             flows: vec![NewFlow {
@@ -69,6 +71,7 @@ pub(super) fn preferring(limit: usize, names: &[&str], window_ms: u64) -> ClaimF
             .iter()
             .map(|name| Partition::parse(name.as_bytes()))
             .collect(),
+        states: Vec::new(),
         window_ms,
         from_ms: None,
     };
@@ -89,6 +92,7 @@ pub(super) fn ids(claimed: &PackedClaimedFlows) -> Vec<String> {
 /// What sorting all of `waiting` gives `request`.
 fn expected(waiting: &[Waiting], request: &ClaimFlows) -> BTreeSet<String> {
     let prefer = request.prefer.as_deref();
+    assert!(request.states.is_empty(), "{request:?}");
     let allowed = |flow: &&Waiting| match &request.partitions {
         Some(listed) => listed.iter().any(|name| name == flow.partition.as_bytes()),
         None => request.any_partition || flow.partition.starts_with(AUTO),
@@ -100,14 +104,17 @@ fn expected(waiting: &[Waiting], request: &ClaimFlows) -> BTreeSet<String> {
     };
     let key = |flow: &Waiting| {
         let window = prefer.map_or(u64::MAX, |prefer| prefer.window_ms);
-        let rank = prefer.and_then(|prefer| {
+        let rank = prefer.map(|prefer| {
             let mut named = prefer.partitions.iter();
-            named.position(|name| name.name() == flow.partition.as_bytes())
+            let partition = named.position(|name| name.name() == flow.partition.as_bytes());
+            let mut named = prefer.states.iter();
+            let state = named.position(|name| name == flow.state.as_bytes());
+            [partition, state].map(|place| place.unwrap_or(usize::MAX))
         });
         (
             Reverse(flow.priority),
             (flow.due - oldest(flow.priority)) / window,
-            rank.unwrap_or(usize::MAX),
+            rank,
             flow.due,
         )
     };
@@ -157,6 +164,16 @@ fn random_claim(rng: &mut Rng, parts: &[String]) -> TestResult<ClaimFlows> {
     }
     let window = [1, 300, 2_500, 60_000][usize::try_from(rng.below(4))?];
     let mut request = preferring(usize::try_from(1 + rng.below(14))?, &names, window);
+    request.states = Vec::new();
+    let states: &[&str] = [
+        &[][..],
+        &["letter"],
+        &["render", "queued"],
+        &["none has it", "queued", "letter"],
+    ][usize::try_from(rng.below(4))?];
+    if let Some(prefer) = request.prefer.as_mut() {
+        prefer.states = states.iter().map(|name| name.as_bytes().to_vec()).collect();
+    }
     match rng.below(5) {
         0 => request.any_partition = false,
         1 => {
@@ -193,6 +210,7 @@ fn takes_what_one_queue_would_give((seed, shards): (u64, u16)) -> TestResult {
         waiting.push(Waiting {
             id: format!("f{number}"),
             partition: rng.pick(&parts)?.to_owned(),
+            state: STATES[usize::try_from(rng.below(3))?],
             priority: u8::try_from(rng.below(3) * rng.below(2))?,
             due: base + (number * 7_919) % 50_000,
         });
@@ -261,6 +279,7 @@ fn queued(node: &QueueNode, flows: &[(&str, &str)]) -> TestResult {
         let flow = Waiting {
             id: (*id).to_owned(),
             partition: (*partition).to_owned(),
+            state: "queued",
             priority: 0,
             due: base + number,
         };

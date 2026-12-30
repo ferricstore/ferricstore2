@@ -5,7 +5,8 @@ Status: accepted (2026-12-22). The user's "yes start", given in answer to
 and states later, priority before preference, and nothing waits for ever.
 Nothing new is stored. Design and review are solo; no independent review is
 claimed. The idea and its open questions are in
-`docs/notes/preferred-partitions.md`.
+`docs/notes/preferred-partitions.md`. Amended by
+[ADR-066](066-a-claim-names-the-states-it-prefers.md) (states too).
 
 ## Context
 

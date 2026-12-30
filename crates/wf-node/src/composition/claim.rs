@@ -8,8 +8,8 @@
 //! Flows of more than one priority are held across multiple shards, counts
 //! first and each round goes to the shards whose Flows reach the highest
 //! priority, for as many as they hold at it (audit gap G30); one that prefers
-//! partitions counts first too ([`prefer`], ADR-050). A blocking claim that
-//! found nothing parks in the waiter thread and starts a new attempt when woken.
+//! partitions or states counts first too ([`prefer`], ADR-050, ADR-066). A
+//! blocking claim that found nothing parks in the waiter thread and starts a new attempt when woken.
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;

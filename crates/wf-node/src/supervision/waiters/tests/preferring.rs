@@ -13,6 +13,8 @@ use super::super::epochs::EpochTable;
 use super::super::model::{ArrivalPartition, Parked, PartitionScope, Wake};
 use super::{Log, arrival, parked_entry, take_log};
 
+mod states;
+
 /// A board, its wakes, and a claim of every partition by waiter `id` that
 /// prefers `names`.
 struct Fixture {
@@ -39,6 +41,7 @@ impl Fixture {
             partitions: (names.iter())
                 .map(|name| Partition::parse(name.as_bytes()))
                 .collect(),
+            states: Vec::new(),
             window_ms: 60_000,
             from_ms: None,
         }));

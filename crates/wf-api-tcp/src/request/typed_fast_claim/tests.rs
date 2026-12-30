@@ -199,6 +199,19 @@ fn fast_claim_supports_prefer_options_matching_generic() -> Result<(), String> {
         (
             "FLOW.CLAIM_DUE",
             vec![
+                ("type", Term::text("jobs")),
+                ("worker", Term::text("w1")),
+                ("states", Term::List(vec![Term::text("s"), Term::text("t")])),
+                ("prefer_states", Term::List(vec![Term::text("t")])),
+                (
+                    "prefer_partitions",
+                    Term::List(vec![Term::text("__flow_auto__:1")]),
+                ),
+            ],
+        ),
+        (
+            "FLOW.CLAIM_DUE",
+            vec![
                 ("type", Term::Bin(b"jobs".to_vec())),
                 ("worker", Term::Bin(b"w1".to_vec())),
                 (
@@ -246,6 +259,10 @@ fn fast_claim_falls_back_on_invalid_or_oversized_preferences() -> Result<(), Str
         .collect();
     let bad_cases: Vec<Vec<(&str, Term)>> = vec![
         vec![("prefer_partitions", Term::Bin(b"p1".to_vec()))],
+        vec![("prefer_states", Term::Bin(b"s1".to_vec()))],
+        vec![("prefer_states", Term::List(vec![Term::Bin(Vec::new())]))],
+        vec![("prefer_states", Term::List(vec![Term::text("running")]))],
+        vec![("prefer_states", Term::List(vec![Term::text("s"); 65]))],
         vec![("prefer_partitions", Term::List(vec![Term::Bin(Vec::new())]))],
         vec![("prefer_partitions", Term::List(vec![Term::Int(1)]))],
         vec![("prefer_partitions", Term::List(seventeen))],
@@ -342,7 +359,7 @@ fn compact_claim_due_caps_raw_prefer_partitions_before_allocating() -> Result<()
     let cap_u32 = u32::try_from(MAX_RAW_PREFER_PARTITIONS).map_err(|e| e.to_string())?;
     let at_cap = encode_compact_claim_prefer(cap_u32, MAX_RAW_PREFER_PARTITIONS);
     let parsed = claim_due(FLAG_CUSTOM_PAYLOAD, &at_cap).map_err(|e| e.to_string())?;
-    let (_, pref) = claim_scope(parsed.partitions, parsed.prefer.as_ref())?;
+    let (_, pref) = claim_scope(parsed.partitions, &[], parsed.prefer.as_ref())?;
     let pref = pref.ok_or("expected deduplicated preference")?;
     assert_eq!(pref.partitions.len(), 1);
 

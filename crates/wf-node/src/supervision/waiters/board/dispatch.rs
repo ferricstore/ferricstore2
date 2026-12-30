@@ -6,6 +6,7 @@ use std::time::Instant;
 use wf_application::commands::queue::Cancellation;
 
 use super::super::model::{ArrivalPartition, WaiterAction};
+use super::super::preferring::rank;
 use super::super::{Arrival, Wake, Woken};
 use super::{Board, PendingWake};
 
@@ -39,15 +40,15 @@ impl Board {
         }
     }
 
-    /// Whether no waiter is kept by a partition it prefers.
+    /// Whether no waiter is kept by what it prefers.
     #[cfg(test)]
     pub(in super::super) fn none_prefers(&self) -> bool {
         let mut types = self.by_type.values();
         types.all(|queues| queues.preferring.is_empty())
     }
 
-    /// Wakes the waiters that prefer the partition of `arrival`: the best rank
-    /// first, then the longest parked (ADR-050).
+    /// Wakes the waiters that prefer the partition or the state of `arrival`: the
+    /// best rank first, then the longest parked (ADR-050, ADR-066).
     fn wake_preferring(
         &mut self,
         arrival: &Arc<Arrival>,
@@ -58,21 +59,27 @@ impl Board {
         if *remaining == 0 {
             return;
         }
-        let ArrivalPartition::Named(name) = &arrival.partition else {
-            return;
+        let name = match &arrival.partition {
+            ArrivalPartition::Named(name) => Some(name.as_slice()),
+            ArrivalPartition::Auto => None,
         };
         let Some(queues) = self.by_type.get(&arrival.flow_type) else {
             return;
         };
         let mut budget = *remaining;
         let mut actions: Vec<(usize, WaiterAction)> = Vec::new();
-        for id in queues.preferring.iter(name) {
+        for (at, id) in queues.preferring.iter(name, &arrival.state) {
             if budget == 0 {
                 break;
             }
             let Some(entry) = self.slab.get(id) else {
                 continue;
             };
+            let prefer = entry.parked.prefer.as_deref();
+            // One that prefers both was looked at by its better rank.
+            if prefer.is_none_or(|prefer| rank(prefer, name, &arrival.state) != at) {
+                continue;
+            }
             let action = entry.parked.classify(arrival, now, budget);
             if action == WaiterAction::Skip {
                 continue;

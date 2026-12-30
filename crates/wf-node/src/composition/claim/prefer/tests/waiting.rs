@@ -46,6 +46,7 @@ mod tests {
         let partitions = names.iter().map(|name| Partition::parse(name.as_bytes()));
         let prefer = Preference {
             partitions: partitions.collect(),
+            states: Vec::new(),
             window_ms: 60_000,
             from_ms: None,
         };

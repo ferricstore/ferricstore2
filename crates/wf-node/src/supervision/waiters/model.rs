@@ -97,7 +97,8 @@ pub(crate) struct Parked {
     pub(crate) priority: Option<u8>,
     /// Partition filter of this claim.
     pub(crate) scope: PartitionScope,
-    /// The partitions whose arrivals wake it before others (ADR-050).
+    /// The partitions and states whose arrivals wake it before others
+    /// (ADR-050, ADR-066).
     pub(crate) prefer: Option<Box<Preference>>,
     /// Whether the request uses an explicit client `now_ms` clock.
     pub(crate) custom_clock: bool,
