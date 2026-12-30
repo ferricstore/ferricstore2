@@ -161,14 +161,15 @@ impl AccessService for QueueNode {
         // Every sign-in checks a hash, so a refused or password-less one
         // takes as long as one with a password.
         let (hash, session, open) = match router.access.users.credential(name, wall_ms()) {
-            Credential::Refused => (STAND_IN.to_owned(), None, false),
+            // A random secret needs no slow hash (ADR-062), so a worker's
+            // sign-in waits for no password thread; a wrong one does, as it
+            // would tell that the login lives.
+            Credential::Digest(kept, session) if secret::matches(&kept, &password) => {
+                return reply(Ok(Some(session)));
+            }
+            Credential::Refused | Credential::Digest(..) => (STAND_IN.to_owned(), None, false),
             Credential::Open(session) => (STAND_IN.to_owned(), Some(session), true),
             Credential::Hash(hash, session) => (hash, Some(session), false),
-            // A random secret needs no slow hash (ADR-062), so a worker's
-            // sign-in waits for no password thread.
-            Credential::Digest(kept, session) => {
-                return reply(Ok(secret::matches(&kept, &password).then_some(session)));
-            }
         };
         // A check outlasts a client that hangs up, so only so many wait.
         let Some(room) = router.access.pool.room(password.len()) else {

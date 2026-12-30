@@ -238,3 +238,32 @@ fn an_ended_default_user_locks_no_one_out() -> TestResult {
     assert_eq!(client.call(&["PING"])?.0, 0);
     Ok(())
 }
+
+/// The shortest of three sign-ins as `name` with a wrong secret.
+fn refused_in(node: &Node, name: &str) -> TestResult<Duration> {
+    let mut shortest = Duration::MAX;
+    for _ in 0..3 {
+        let mut client = Native::connect(node.native)?;
+        let asked = Instant::now();
+        let (status, why) = client.call(&["AUTH", name, "wrong"])?;
+        shortest = shortest.min(asked.elapsed());
+        if status == 0 || !why.contains("WRONGPASS") {
+            return Err(format!("{name}: {status} {why}").into());
+        }
+    }
+    Ok(shortest)
+}
+
+/// How long a refusal takes does not tell that a login of that name lives.
+#[test]
+fn a_wrong_secret_takes_as_long_for_a_login_as_for_no_one() -> TestResult {
+    let node = node("issued-timing")?;
+    let login = issue(&node, "60")?;
+    let no_one = refused_in(&node, "no-one")?;
+    let refused = refused_in(&node, &login.name)?;
+    assert!(
+        refused * 4 > no_one,
+        "a login refused in {refused:?}, no one in {no_one:?}"
+    );
+    Ok(())
+}
