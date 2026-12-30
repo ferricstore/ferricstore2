@@ -202,6 +202,8 @@ impl ShardState {
         let now = mutation.now_ms.unwrap_or(wall);
         let key: Key = flow_key(partition, mutation.id.clone());
         self.warm(&key)?;
+        let at = (&key.0, Some(&key));
+        self.check_attached(mutation.reader.as_ref(), at, mutation.attached())?;
         let defaults = self.defaults();
         let entry = self
             .hot(&key)
@@ -322,6 +324,7 @@ mod tests {
                 run_at_ms: None,
                 reason: None,
             },
+            reader: None,
         }
     }
 

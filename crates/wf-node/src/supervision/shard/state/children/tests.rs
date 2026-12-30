@@ -51,6 +51,7 @@ fn make_child(id: Vec<u8>) -> CreateFlow {
         values: BTreeMap::new(),
         value_refs: BTreeMap::new(),
         payload_ref: None,
+        reader: None,
     }
 }
 
@@ -113,6 +114,7 @@ fn seed_parent_with_children(
         fence: 1,
         now_ms: None,
         children,
+        reader: None,
     };
     let (spawn_res, spawn_logged) = state.spawn_children(1_020, spawn, part.clone());
     spawn_res.map_err(|e| e.to_string())?;

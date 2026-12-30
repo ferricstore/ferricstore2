@@ -1,7 +1,8 @@
 //! What a caller may touch where only the shard knows what is touched
-//! (ADR-062): a value's reference tells a hash of its partition, and
-//! `FLOW.GET` and a named `FLOW.VALUE.PUT` do not tell the Flow's type. A caller limited to some keys or
-//! types sends its rights along, and the shard asks them.
+//! (ADR-062): a value's reference tells a hash of its partition, and neither
+//! `FLOW.GET`, a named `FLOW.VALUE.PUT` nor a value that is attached tells
+//! the type of its Flow. A caller limited to some keys or types sends its
+//! rights along, and the shard asks them.
 
 use std::sync::Arc;
 
@@ -53,20 +54,22 @@ impl Reader {
         let users = std::iter::once(&self.0.own).chain(&self.0.issuer);
         users
             .map(|user| user.user().keys_ref())
-            .all(|rules| rules.check("FLOW.VALUE.MGET", &[key]).is_ok())
+            .all(|rules| rules.check(keys::READS, &[key]).is_ok())
     }
 
-    /// Whether it may act on Flows of `flow_type`.
+    /// Whether it may act on Flows of `flow_type`, `None` when the shard
+    /// does not know it.
     ///
     /// # Errors
-    /// `NOPERM` for a type that is not one of the login's.
-    pub fn check_type(&self, flow_type: &[u8]) -> Result<(), ServiceError> {
+    /// `NOPERM` for a type that is not one of the login's. It does not say
+    /// which it is: the login did not name it.
+    pub fn check_type(&self, flow_type: Option<&[u8]>) -> Result<(), ServiceError> {
         let types = self.0.own.user().types();
-        if types.is_empty() || types.iter().any(|own| own == flow_type) {
+        let own = |flow_type| types.iter().any(|own| own == flow_type);
+        if types.is_empty() || flow_type.is_some_and(own) {
             return Ok(());
         }
-        let shown = String::from_utf8_lossy(flow_type);
-        Err(refused(&format!("act on Flows of type '{shown}'")))
+        Err(refused("act on a Flow that is not of its types"))
     }
 
     /// Whether it may read a value kept in `partition`, `None` when the
@@ -94,12 +97,12 @@ impl Reader {
 
     /// Gives `command` the rights of its caller, when it is one that the
     /// shard checks.
-    pub fn carry(command: &mut FlowCommand, reader: impl FnOnce() -> Option<Self>) {
+    pub fn carry(command: &mut FlowCommand, reader: impl Fn() -> Option<Self>) {
         match command {
             FlowCommand::Get(get) => get.reader = reader(),
             FlowCommand::ValueMget(read) => read.reader = reader(),
             FlowCommand::ValuePut(put) if put.named.is_some() => put.reader = reader(),
-            _ => {}
+            command => keys::lend(command, reader),
         }
     }
 }

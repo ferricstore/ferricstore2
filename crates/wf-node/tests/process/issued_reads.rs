@@ -91,18 +91,16 @@ fn a_login_reads_the_values_of_the_flows_it_may_work_on() -> TestResult {
     let theirs = shared(&["PARTITION", "acme:1"])?;
     let gone = own.replace("mail-1", "mail-9");
     let mget = |refs: &[&str]| typed("FLOW.VALUE.MGET", 0x020C, &json!({ "refs": refs }));
-    let read = mget(&[&own, &theirs, &gone, "no-reference"]);
+    let read = mget(&[&own, &theirs, "no-reference"]);
     let answers = all(&node, &login, std::slice::from_ref(&read))?;
     let told = answers.first().ok_or("no answer")?;
-    assert_eq!(
-        told["value"],
-        json!(["mail-1", "all", null, null]),
-        "{told}"
-    );
+    assert_eq!(told["value"], json!(["mail-1", "all", null]), "{told}");
 
-    // Another type's, another tenant's, one of a partition no Flow is in,
-    // and a value kept under no partition: alone and among its own.
+    // Another type's, one of a Flow that is not there, whose type nobody
+    // knows, another tenant's, one of a partition no Flow is in, and a value
+    // kept under no partition: alone and among its own.
     let hidden = [
+        gone,
         payload_of(&node, "pay-1", "acme:1")?,
         payload_of(&node, "theirs", "other:1")?,
         "f:{f:AAAAAAAAAAAAAAAAAAAAAA}:v:p:mail-1:1".to_owned(),

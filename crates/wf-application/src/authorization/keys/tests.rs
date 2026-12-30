@@ -96,6 +96,27 @@ fn a_flow_s_key_is_its_partition_or_its_id() -> TestResult {
     Ok(())
 }
 
+/// An empty name is routed as a partition of that name, so it is its key: an
+/// id the caller may use does not stand in for it.
+#[test]
+fn an_empty_partition_is_a_key_of_its_own() -> TestResult {
+    let read = vec![
+        ("id", text("p:1")),
+        ("partition_key", text("")),
+        ("effect_key", text("e")),
+    ];
+    assert_eq!(keys("FLOW.EFFECT.GET", read)?, [""]);
+    let flows = vec![CompleteFlow {
+        id: b"p:1".to_vec(),
+        partition: Some(Vec::new()),
+        lease_token: b"w:1:1".to_vec(),
+        fence: 1,
+        result: None,
+    }];
+    assert_eq!(completed(&flows), [b""]);
+    Ok(())
+}
+
 #[test]
 fn a_batch_touches_where_each_flow_lands() -> TestResult {
     let item = |id: &str, partition: Option<&str>| {
@@ -115,6 +136,17 @@ fn a_batch_touches_where_each_flow_lands() -> TestResult {
         ),
     ];
     assert_eq!(keys("FLOW.CREATE_MANY", batch)?, ["p:1", "q:1"]);
+    // A null names none, and a batch in no partition has none to give.
+    let null = |id| map(vec![("id", text(id)), ("partition_key", Term::Nil)]);
+    for (partition, key) in [(text("p:1"), "p:1"), (Term::Nil, "a")] {
+        let batch = vec![
+            ("type", text("jobs")),
+            ("state", text("queued")),
+            ("partition_key", partition),
+            ("items", Term::List(vec![null("a")])),
+        ];
+        assert_eq!(keys("FLOW.CREATE_MANY", batch)?, [key]);
+    }
     let request = CreateFlows {
         flow_type: b"jobs".to_vec(),
         state: b"queued".to_vec(),
@@ -179,6 +211,19 @@ fn a_claim_query_or_count_touches_the_partitions_it_names_or_every_one() -> Test
     assert_eq!(claim_keys(Some("p:1"))?, [b"p:1".to_vec()]);
     assert_eq!(claim_keys(None)?, [b"*".to_vec()]);
     assert_eq!(claim_keys(Some("ANY"))?, [b"*".to_vec()]);
+    let governed = vec![
+        ("type", text("jobs")),
+        ("worker", text("w")),
+        ("partition_key", text("p:1")),
+        ("governance_limit_scope", text("mails")),
+        ("governance_shard_id", Term::Int(0)),
+    ];
+    let governed = claim::parse("FLOW.CLAIM_DUE", &map(governed))?.request;
+    same_keys(
+        visited(|emit| visit_claimed(&governed, emit)),
+        vec!["p:1".to_owned(), "mails".to_owned()],
+    )?;
+    assert_eq!(claimed(&governed), [b"p:1".as_slice(), b"mails"]);
     let query = |params: Vec<(&str, Term)>| {
         let text_query = "FROM runs WHERE partition_key = @partition AND type = @type \
             AND state = @state ORDER BY updated_at_ms ASC LIMIT 10 RETURN RECORDS";

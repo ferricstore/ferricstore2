@@ -122,6 +122,10 @@ pub fn parse(args: &Term) -> Result<CreateMany, FlowError> {
     for item in items {
         let mut options = shared.clone();
         for (key, value) in item_entries(item)? {
+            // A null partition names none: the item is in its batch's.
+            if key == b"partition_key" && value == Term::Nil {
+                continue;
+            }
             options.retain(|(existing, _)| *existing != key);
             options.push((key, value));
         }
@@ -305,6 +309,7 @@ fn build_compact_item(shared: &SharedCompact, item: CompactItem) -> Result<Creat
         values: BTreeMap::new(),
         value_refs: BTreeMap::new(),
         payload_ref: None,
+        reader: None,
     })
 }
 

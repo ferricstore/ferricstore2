@@ -7,6 +7,9 @@ use super::opts::Opts;
 use super::term::Term;
 use super::value_codec;
 use super::{FlowError, MAX_FLOW_ID_BYTES};
+use crate::authorization::Reader;
+
+pub use super::attached::{payload_ref, value_refs};
 
 const ALLOWED: &[&str] = &[
     "id",
@@ -39,7 +42,6 @@ pub const MAX_TYPE_BYTES: usize = 128;
 pub const MAX_STATE_BYTES: usize = 64;
 /// Longest correlation id.
 pub const MAX_CORRELATION_ID_BYTES: usize = 256;
-const MAX_REF_BYTES: usize = 256;
 /// Parent, root and correlation ids, as Elixir's references (audit gap G32).
 const MAX_LINEAGE_BYTES: usize = 4_096;
 /// Longest partition key.
@@ -103,6 +105,8 @@ pub struct CreateFlow {
     pub value_refs: BTreeMap<Vec<u8>, Vec<u8>>,
     /// A stored value as the payload, when no payload is given (G16).
     pub payload_ref: Option<Vec<u8>>,
+    /// What the caller may attach, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 pub(super) fn bounded(key: &str, value: Option<&[u8]>, max: usize) -> Result<(), FlowError> {
@@ -251,51 +255,6 @@ pub fn values(opts: &Opts<'_>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, FlowError> 
     }
 }
 
-/// The `payload_ref` option: a stored value as the payload (audit gap
-/// G16).
-///
-/// # Errors
-/// Anything but a non-empty reference of at most 256 bytes.
-pub fn payload_ref(opts: &Opts<'_>) -> Result<Option<Vec<u8>>, FlowError> {
-    match opts.get("payload_ref") {
-        None | Some(Term::Nil) => Ok(None),
-        Some(Term::Bin(bytes)) if !bytes.is_empty() && bytes.len() <= MAX_REF_BYTES => {
-            Ok(Some(bytes.clone()))
-        }
-        Some(_) => Err(FlowError::rejected(format!(
-            "ERR flow payload_ref must be a reference of 1 to {MAX_REF_BYTES} bytes"
-        ))),
-    }
-}
-
-/// The `value_refs` option: names to references this Flow attaches but
-/// does not own (audit gap G9).
-///
-/// # Errors
-/// A name that is empty, or a reference that is not a non-empty binary up
-/// to 256 bytes.
-pub fn value_refs(opts: &Opts<'_>) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, FlowError> {
-    match opts.get("value_refs") {
-        None | Some(Term::Nil) => Ok(BTreeMap::new()),
-        Some(Term::Map(entries)) => entries
-            .iter()
-            .map(|(name, reference)| match reference {
-                Term::Bin(bytes)
-                    if !name.is_empty() && !bytes.is_empty() && bytes.len() <= MAX_REF_BYTES =>
-                {
-                    Ok((name.clone(), bytes.clone()))
-                }
-                _ => Err(FlowError::rejected(
-                    "ERR flow value_refs must map names to references".to_owned(),
-                )),
-            })
-            .collect(),
-        Some(_) => Err(FlowError::rejected(
-            "ERR flow value_refs must be a map".to_owned(),
-        )),
-    }
-}
-
 /// The partition key option: a non-empty binary up to 256 bytes.
 ///
 /// # Errors
@@ -393,5 +352,6 @@ pub fn parse(args: &Term) -> Result<CreateFlow, FlowError> {
         values: values(&opts)?,
         value_refs: value_refs(&opts)?,
         payload_ref,
+        reader: None,
     })
 }

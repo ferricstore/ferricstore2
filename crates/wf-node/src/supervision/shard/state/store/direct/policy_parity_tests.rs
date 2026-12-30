@@ -117,6 +117,7 @@ fn plain_mutation(
         override_values: Vec::new(),
         payload_ref: None,
         change,
+        reader: None,
     }
 }
 
@@ -290,6 +291,7 @@ fn run_decide_ops(shard: &mut ShardState, part: &Partition) -> Result<(), String
         value_refs: BTreeMap::new(),
         drop_values: Vec::new(),
         override_values: Vec::new(),
+        reader: None,
     };
     let (res, _) = shard.signal(500, &signal, part.clone());
     res.map_err(|e| e.to_string())?;

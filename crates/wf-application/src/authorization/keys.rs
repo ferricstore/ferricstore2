@@ -1,9 +1,9 @@
 //! The keys a command touches, as Elixir's ACL checks them (ADR-030 step
 //! 3): a Flow's partition, or its id when it has none; a partition named
 //! `GLOBAL`, a command over every partition and one that names none touch
-//! `*`, which only a pattern taking `*` covers. A batch touches each of
-//! its Flows' partitions, as each Flow lands, where Elixir checks a batch
-//! partition alone when one is given.
+//! `*`, which only a pattern of every key covers (ADR-062): it is no name.
+//! A batch touches each of its Flows' partitions, as each Flow lands, where
+//! Elixir checks a batch partition alone when one is given.
 
 use crate::commands::flow::governance::{self, approval};
 use crate::commands::flow::info::Scope;
@@ -19,6 +19,7 @@ mod attached;
 mod visit;
 
 pub use attached::visit_attached;
+pub(super) use attached::{lend, unasked};
 pub use visit::{
     visit_claimed, visit_completed, visit_completed_packed, visit_created, visit_created_packed,
     visit_flow, visit_mutated_packed,
@@ -26,6 +27,9 @@ pub use visit::{
 
 /// The key a command over every partition touches.
 pub const GLOBAL: &[u8] = b"*";
+
+/// A command that reads its keys and does nothing else.
+pub(super) const READS: &str = "FLOW.VALUE.MGET";
 
 /// What a command does with its keys, as Elixir's `KeyDiscovery` lists
 /// Flow commands; a command it does not list reads and writes.
@@ -131,20 +135,16 @@ pub(super) fn partition(key: &[u8]) -> &[u8] {
     }
 }
 
-/// The partition when one is named, else `fallback`.
+/// The partition when one is named, else `fallback`. An empty name is one:
+/// a compact batch may give it, and is routed by it.
 fn partition_or<'a>(named: Option<&'a [u8]>, fallback: &'a [u8]) -> &'a [u8] {
-    named
-        .filter(|key| !key.is_empty())
-        .map_or(fallback, partition)
+    named.map_or(fallback, partition)
 }
 
-/// Each Flow's partition or id, `batch`'s partition for one without its own.
-fn each<'a>(
-    batch: Option<&'a Vec<u8>>,
-    flows: impl Iterator<Item = (&'a [u8], Option<&'a Vec<u8>>)>,
-) -> Vec<&'a [u8]> {
+/// Each Flow's partition or id.
+fn each<'a>(flows: impl Iterator<Item = (&'a [u8], Option<&'a Vec<u8>>)>) -> Vec<&'a [u8]> {
     flows
-        .map(|(id, own)| partition_or(own.or(batch).map(Vec::as_slice), id))
+        .map(|(id, own)| partition_or(own.map(Vec::as_slice), id))
         .collect()
 }
 
@@ -156,7 +156,6 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
             vec![partition_or(create.partition_key.as_deref(), &create.id)]
         }
         FlowCommand::CreateMany(batch) => each(
-            batch.partition_key.as_ref(),
             batch
                 .items
                 .iter()
@@ -167,7 +166,6 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
             vec![partition_or(query.partition_key.as_deref(), GLOBAL)]
         }
         FlowCommand::Many(batch) => each(
-            batch.partition_key.as_ref(),
             batch
                 .items
                 .iter()
@@ -178,7 +176,6 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
             put.named.as_ref().map_or(GLOBAL, |(owner, _)| owner),
         )],
         FlowCommand::RunSteps(steps) if !steps.items.is_empty() => each(
-            None,
             steps
                 .items
                 .iter()
@@ -186,14 +183,10 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
         ),
         FlowCommand::SpawnChildren(spawn) => {
             let mut keys = vec![partition_or(Some(&spawn.partition_key), &spawn.parent_id)];
-            keys.extend(
-                spawn
-                    .children
-                    .iter()
-                    .filter_map(|child| child.partition_key.as_deref())
-                    .filter(|key| !key.is_empty())
-                    .map(partition),
-            );
+            let children = spawn.children.iter();
+            keys.extend(each(
+                children.map(|child| (child.id.as_slice(), child.partition_key.as_ref())),
+            ));
             keys
         }
         FlowCommand::PolicySet(set) => vec![&set.flow_type],
@@ -245,7 +238,9 @@ fn scheduled(command: &schedule::Command) -> Vec<&[u8]> {
         Term::Bin(value) if !value.is_empty() => Some(value.as_slice()),
         _ => None,
     };
-    let target = field(b"partition_key").or_else(|| field(b"id"));
+    let target = field(b"partition_key")
+        .map(partition)
+        .or_else(|| field(b"id"));
     vec![id.unwrap_or(GLOBAL), target.unwrap_or(GLOBAL)]
 }
 
@@ -277,23 +272,25 @@ fn governed(command: &governance::Command) -> Vec<&[u8]> {
     }
 }
 
-/// The keys of a claim: its partitions, or `*` without them.
+/// The keys of a claim: its partitions, or `*` without them, and the limit
+/// it spends from, as a `FLOW.LIMIT.SPEND` touches it.
 #[must_use]
 pub fn claimed(request: &ClaimFlows) -> Vec<&[u8]> {
-    match &request.partitions {
+    let mut keys = match &request.partitions {
         Some(partitions) if !partitions.is_empty() => partitions
             .iter()
             .map(|named| partition(named.as_slice()))
             .collect(),
         _ => vec![GLOBAL],
-    }
+    };
+    keys.extend(request.governance.scope.as_deref());
+    keys
 }
 
 /// The keys of a queue create: each Flow's partition or id.
 #[must_use]
 pub fn created(request: &CreateFlows) -> Vec<&[u8]> {
     each(
-        None,
         request
             .flows
             .iter()
@@ -315,7 +312,6 @@ pub fn created_packed(request: &PackedCreateFlows) -> Vec<&[u8]> {
 #[must_use]
 pub fn completed(completions: &[CompleteFlow]) -> Vec<&[u8]> {
     each(
-        None,
         completions
             .iter()
             .map(|flow| (flow.id.as_slice(), flow.partition.as_ref())),

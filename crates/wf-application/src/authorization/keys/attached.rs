@@ -1,24 +1,93 @@
 //! The values a command attaches to a Flow by their references, which the
 //! Flow's readers then read with it. A reference is no secret: it is made of
-//! a hash of the partition, a Flow's id and a version. So who may attach one
-//! must be allowed the key it lies under.
+//! a hash of the partition, a Flow's id and a version. So one may attach
+//! what one may read, and the shard that holds the values asks the caller's
+//! rights about them ([`Reader`], ADR-062).
 
-use std::collections::BTreeMap;
-
-use crate::commands::flow::create::CreateFlow;
 use crate::commands::flow::value::{ValueRef, parse_ref};
 use crate::commands::flow::{FlowCommand, Term, schedule};
 use crate::routing::Partition;
 
 use super::super::KeyEmit;
+use super::super::reader::Reader;
 use super::super::users::Refusal;
+use super::GLOBAL;
 
-/// The key of a value whose partition its reference does not tell, or that
-/// was kept under none: only a pattern of every key takes it.
-const ANY_OTHER: &[u8] = b"* of another partition";
+/// Gives each part of `command` that attaches a value the rights of its
+/// caller, which `reader` tells.
+pub(in super::super) fn lend(command: &mut FlowCommand, reader: impl Fn() -> Option<Reader>) {
+    match command {
+        FlowCommand::Create(new) if new.attached().next().is_some() => new.reader = reader(),
+        FlowCommand::StartAndClaim(start) if start.create.attached().next().is_some() => {
+            start.create.reader = reader();
+        }
+        FlowCommand::CreateMany(batch) => {
+            for new in &mut batch.items {
+                if new.attached().next().is_some() {
+                    new.reader = reader();
+                }
+            }
+        }
+        // The parent's rights are asked for all its children at once.
+        FlowCommand::SpawnChildren(spawn) => {
+            let attaches = spawn
+                .children
+                .iter()
+                .any(|new| new.attached().next().is_some());
+            if attaches {
+                spawn.reader = reader();
+            }
+        }
+        FlowCommand::Mutate(change) if change.attached().next().is_some() => {
+            change.reader = reader();
+        }
+        FlowCommand::Many(batch) => {
+            for change in &mut batch.items {
+                if change.attached().next().is_some() {
+                    change.reader = reader();
+                }
+            }
+        }
+        FlowCommand::Signal(signal) if signal.attached().next().is_some() => {
+            signal.reader = reader();
+        }
+        _ => {}
+    }
+}
 
-/// Visits the key of `reference`, which a Flow of `partition` attaches. The
-/// Flow's own partition is among the command's keys already.
+/// Whether `command` attaches a value about which no shard will ask: its
+/// caller is not limited, or the transport forgot to say so.
+pub(in super::super) fn unasked(command: &FlowCommand) -> bool {
+    match command {
+        FlowCommand::Create(new) => new.reader.is_none() && new.attached().next().is_some(),
+        FlowCommand::StartAndClaim(start) => {
+            start.create.reader.is_none() && start.create.attached().next().is_some()
+        }
+        FlowCommand::CreateMany(batch) => batch
+            .items
+            .iter()
+            .any(|new| new.reader.is_none() && new.attached().next().is_some()),
+        FlowCommand::SpawnChildren(spawn) => {
+            let mut children = spawn.children.iter();
+            spawn.reader.is_none() && children.any(|new| new.attached().next().is_some())
+        }
+        FlowCommand::Mutate(change) => {
+            change.reader.is_none() && change.attached().next().is_some()
+        }
+        FlowCommand::Many(batch) => batch
+            .items
+            .iter()
+            .any(|change| change.reader.is_none() && change.attached().next().is_some()),
+        FlowCommand::Signal(signal) => {
+            signal.reader.is_none() && signal.attached().next().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Visits the key of `reference`, which the Flows of a schedule in
+/// `partition` attach. A value of that partition adds none: whoever reads
+/// such a Flow reads there.
 fn visit(
     partition: Option<&Partition>,
     reference: &[u8],
@@ -31,29 +100,15 @@ fn visit(
     if parsed.tag.starts_with(b"fa:") {
         return match &parsed.target {
             ValueRef::Flow { id: owner, .. } | ValueRef::Named { owner, .. } => emit(owner),
-            ValueRef::Shared => emit(ANY_OTHER),
+            ValueRef::Shared => emit(GLOBAL),
         };
     }
     let own = partition.is_some_and(|partition| partition.tag().as_bytes() == parsed.tag);
-    if own { Ok(()) } else { emit(ANY_OTHER) }
+    if own { Ok(()) } else { emit(GLOBAL) }
 }
 
-/// Visits what the Flow `id` attaches.
-fn of_flow(
-    (id, partition): (&[u8], Option<&[u8]>),
-    payload: Option<&Vec<u8>>,
-    named: &BTreeMap<Vec<u8>, Vec<u8>>,
-    emit: KeyEmit<'_>,
-) -> Result<(), Refusal> {
-    if payload.is_none() && named.is_empty() {
-        return Ok(());
-    }
-    let partition = Partition::for_new_flow(id, partition);
-    let mut references = payload.into_iter().chain(named.values());
-    references.try_for_each(|reference| visit(Some(&partition), reference, emit))
-}
-
-/// Visits what the Flows of a new schedule will attach.
+/// Visits what the Flows of a new schedule will attach: they are made when
+/// it is due, by nobody whose rights could be asked then.
 fn of_schedule(request: &schedule::Command, emit: KeyEmit<'_>) -> Result<(), Refusal> {
     let schedule::Command::Create(request) = request else {
         return Ok(());
@@ -74,43 +129,15 @@ fn of_schedule(request: &schedule::Command, emit: KeyEmit<'_>) -> Result<(), Ref
     }
 }
 
-/// Visits the key of each value `command` attaches to a Flow.
+/// Visits the key of each value `command` attaches that no shard asks
+/// about; the caller must be allowed to read it.
 ///
 /// # Errors
 /// The first refusal of `emit`.
 pub fn visit_attached(command: &FlowCommand, emit: KeyEmit<'_>) -> Result<(), Refusal> {
-    let mut create = |batch: Option<&Vec<u8>>, new: &CreateFlow| {
-        let own = new.partition_key.as_ref().or(batch);
-        let flow = (new.id.as_slice(), own.map(Vec::as_slice));
-        of_flow(flow, new.payload_ref.as_ref(), &new.value_refs, emit)
-    };
     match command {
-        FlowCommand::Create(new) => create(None, new),
-        FlowCommand::StartAndClaim(start) => create(None, &start.create),
-        FlowCommand::CreateMany(many) => {
-            let batch = many.partition_key.as_ref();
-            many.items.iter().try_for_each(|new| create(batch, new))
-        }
-        FlowCommand::SpawnChildren(spawn) => {
-            spawn.children.iter().try_for_each(|new| create(None, new))
-        }
-        FlowCommand::Mutate(change) => {
-            let flow = (change.id.as_slice(), change.partition_key.as_deref());
-            of_flow(flow, change.payload_ref.as_ref(), &change.value_refs, emit)
-        }
-        FlowCommand::Many(batch) => batch.items.iter().try_for_each(|change| {
-            let own = change
-                .partition_key
-                .as_ref()
-                .or(batch.partition_key.as_ref());
-            let flow = (change.id.as_slice(), own.map(Vec::as_slice));
-            of_flow(flow, change.payload_ref.as_ref(), &change.value_refs, emit)
-        }),
-        FlowCommand::Signal(signal) => {
-            let flow = (signal.id.as_slice(), signal.partition_key.as_deref());
-            of_flow(flow, None, &signal.value_refs, emit)
-        }
         FlowCommand::Schedule(command) => of_schedule(command, emit),
+        command if unasked(command) => emit(GLOBAL),
         _ => Ok(()),
     }
 }

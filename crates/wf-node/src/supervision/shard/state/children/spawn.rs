@@ -90,6 +90,11 @@ impl ShardState {
         if self.check_parent(&spawn, &key)?.is_none() {
             return Ok(None);
         }
+        for child in &spawn.children {
+            let within = Partition::for_new_flow(&child.id, child.partition_key.as_deref());
+            let at = (&within, Some(&key));
+            self.check_attached(spawn.reader.as_ref(), at, child.attached())?;
+        }
         let children = self.prepare_children(std::mem::take(&mut spawn.children), &key, now)?;
         let parent_state = match (&spawn.group.resolved, &spawn.wait_state) {
             (Some(_), _) => spawn.group.success.clone(),

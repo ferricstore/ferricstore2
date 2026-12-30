@@ -16,14 +16,13 @@ use super::{GLOBAL, partition, partition_or};
 
 type Emit<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), Refusal>;
 
+/// Each Flow by the partition it is routed to, whatever its batch names.
 fn visit_each<'a>(
-    batch: Option<&'a Vec<u8>>,
     flows: impl Iterator<Item = (&'a [u8], Option<&'a Vec<u8>>)>,
     emit: Emit<'_>,
 ) -> Result<(), Refusal> {
-    let batch = batch.map(Vec::as_slice);
     for (id, own) in flows {
-        emit(partition_or(own.map(Vec::as_slice).or(batch), id))?;
+        emit(partition_or(own.map(Vec::as_slice), id))?;
     }
     Ok(())
 }
@@ -38,7 +37,6 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
             emit(partition_or(create.partition_key.as_deref(), &create.id))
         }
         FlowCommand::CreateMany(batch) => visit_each(
-            batch.partition_key.as_ref(),
             batch
                 .items
                 .iter()
@@ -48,7 +46,6 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
         FlowCommand::Get(get) => emit(partition_or(get.partition_key.as_deref(), GLOBAL)),
         FlowCommand::History(query) => emit(partition_or(query.partition_key.as_deref(), GLOBAL)),
         FlowCommand::Many(batch) => visit_each(
-            batch.partition_key.as_ref(),
             batch
                 .items
                 .iter()
@@ -60,7 +57,6 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
             put.named.as_ref().map_or(GLOBAL, |(owner, _)| owner),
         )),
         FlowCommand::RunSteps(steps) if !steps.items.is_empty() => visit_each(
-            None,
             steps
                 .items
                 .iter()
@@ -69,12 +65,11 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
         ),
         FlowCommand::SpawnChildren(spawn) => {
             emit(partition_or(Some(&spawn.partition_key), &spawn.parent_id))?;
-            for child in &spawn.children {
-                if let Some(key) = child.partition_key.as_deref().filter(|key| !key.is_empty()) {
-                    emit(partition(key))?;
-                }
-            }
-            Ok(())
+            let children = spawn.children.iter();
+            visit_each(
+                children.map(|child| (child.id.as_slice(), child.partition_key.as_ref())),
+                emit,
+            )
         }
         FlowCommand::PolicySet(set) => emit(&set.flow_type),
         FlowCommand::PolicyGet(get) => emit(&get.flow_type),
@@ -122,7 +117,9 @@ fn visit_scheduled(command: &schedule::Command, emit: Emit<'_>) -> Result<(), Re
         Term::Bin(value) if !value.is_empty() => Some(value.as_slice()),
         _ => None,
     };
-    let target = field(b"partition_key").or_else(|| field(b"id"));
+    let target = field(b"partition_key")
+        .map(partition)
+        .or_else(|| field(b"id"));
     let id = id.unwrap_or(GLOBAL);
     let target = target.unwrap_or(GLOBAL);
     if target == GLOBAL && id != GLOBAL {
@@ -177,6 +174,9 @@ fn visit_governed(command: &governance::Command, emit: Emit<'_>) -> Result<(), R
 /// # Errors
 /// Propagates the first [`Refusal`] returned by `emit`.
 pub fn visit_claimed(request: &ClaimFlows, emit: Emit<'_>) -> Result<(), Refusal> {
+    if let Some(limit) = &request.governance.scope {
+        emit(limit)?;
+    }
     match &request.partitions {
         Some(partitions) if !partitions.is_empty() => {
             for named in partitions {
@@ -194,7 +194,6 @@ pub fn visit_claimed(request: &ClaimFlows, emit: Emit<'_>) -> Result<(), Refusal
 /// Propagates the first [`Refusal`] returned by `emit`.
 pub fn visit_created(request: &CreateFlows, emit: Emit<'_>) -> Result<(), Refusal> {
     visit_each(
-        None,
         request
             .flows
             .iter()
@@ -223,7 +222,6 @@ pub fn visit_created_packed(request: &PackedCreateFlows, emit: Emit<'_>) -> Resu
 /// Propagates the first [`Refusal`] returned by `emit`.
 pub fn visit_completed(completions: &[CompleteFlow], emit: Emit<'_>) -> Result<(), Refusal> {
     visit_each(
-        None,
         completions
             .iter()
             .map(|flow| (flow.id.as_slice(), flow.partition.as_ref())),

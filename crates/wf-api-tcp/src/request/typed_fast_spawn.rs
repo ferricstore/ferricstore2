@@ -282,5 +282,6 @@ pub(super) fn fast_spawn_children(body: &[u8], client_clock: bool) -> Option<Flo
         fence,
         now_ms,
         children: parsed_children,
+        reader: None,
     })))
 }

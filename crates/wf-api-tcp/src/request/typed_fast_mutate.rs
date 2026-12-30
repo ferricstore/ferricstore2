@@ -335,5 +335,6 @@ pub(super) fn fast_mutate(
         override_values: Vec::new(),
         payload_ref: None,
         change,
+        reader: None,
     })))
 }

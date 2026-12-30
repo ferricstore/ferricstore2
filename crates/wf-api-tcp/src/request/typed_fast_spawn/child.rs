@@ -204,5 +204,6 @@ pub(super) fn build_child(
         values: BTreeMap::new(),
         value_refs: BTreeMap::new(),
         payload_ref: None,
+        reader: None,
     })
 }

@@ -26,6 +26,8 @@ mod http;
 mod issued;
 mod issued_reads;
 mod issued_types;
+mod issued_values;
+mod limited;
 mod logins;
 #[cfg(target_os = "linux")]
 mod memory;

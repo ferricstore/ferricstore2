@@ -223,6 +223,7 @@ mod tests {
             values: BTreeMap::new(),
             value_refs: BTreeMap::new(),
             payload_ref: None,
+            reader: None,
         }
     }
 

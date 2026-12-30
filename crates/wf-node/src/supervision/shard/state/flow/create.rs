@@ -201,6 +201,11 @@ impl ShardState {
         })
         .and_then(|mut meta| {
             let partition = Partition::for_new_flow(&create.id, create.partition_key.as_deref());
+            self.check_attached(
+                create.reader.as_ref(),
+                (&partition, None),
+                create.attached(),
+            )?;
             super::super::value::attach(&mut meta, &create.value_refs, &partition)?;
             if let Some(reference) = &create.payload_ref {
                 super::super::value::check_slot(&partition, reference)?;

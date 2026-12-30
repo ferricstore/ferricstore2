@@ -12,6 +12,7 @@ pub use group::{ChildGroup, ChildResult, Wait};
 use super::create::{self, CreateFlow, MaxActive};
 use super::opts::Opts;
 use super::term::Term;
+use crate::authorization::Reader;
 
 /// The longest new child group id.
 const MAX_GROUP_ID_BYTES: usize = 128;
@@ -41,6 +42,8 @@ pub struct SpawnChildren {
     pub now_ms: Option<u64>,
     /// The children to create; each defaults to the parent's partition.
     pub children: Vec<CreateFlow>,
+    /// What the caller may attach to them, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 fn policy(
@@ -144,16 +147,16 @@ fn child(item: &Term, opts: &Opts<'_>, parent_partition: &[u8]) -> Result<Create
             entries.push((key.as_bytes().to_vec(), value.clone()));
         }
     }
-    let inherited = !entries.iter().any(|(key, _)| key == b"partition_key");
     if let Some(now) = opts.get("now_ms") {
         entries.push((b"now_ms".to_vec(), now.clone()));
     }
     // Read without the parent's partition: a fork's worker may spawn
     // children into its fork's lane (ADR-035).
     let mut create = create::parse(&Term::Map(entries))?;
-    if inherited {
-        create.partition_key = Some(parent_partition.to_vec());
-    }
+    // One that names none, or null, is in its parent's.
+    create
+        .partition_key
+        .get_or_insert_with(|| parent_partition.to_vec());
     Ok(create)
 }
 
@@ -386,5 +389,6 @@ pub fn parse(args: &Term) -> Result<SpawnChildren, FlowError> {
         fence,
         now_ms: opts.non_neg_integer("now_ms")?,
         children,
+        reader: None,
     })
 }

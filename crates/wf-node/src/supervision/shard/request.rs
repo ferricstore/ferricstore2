@@ -271,6 +271,7 @@ mod tests {
                     values: BTreeMap::new(),
                     value_refs: BTreeMap::new(),
                     payload_ref: None,
+                    reader: None,
                 },
                 worker: b"worker-9".to_vec(),
                 lease_ms: 30_000,

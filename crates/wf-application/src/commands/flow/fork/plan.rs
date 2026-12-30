@@ -77,6 +77,7 @@ impl Fork {
             values: seed.values,
             value_refs: BTreeMap::new(),
             payload_ref: None,
+            reader: None,
         };
         let create = Create {
             group: self.group,

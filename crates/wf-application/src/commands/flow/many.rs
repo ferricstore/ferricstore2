@@ -194,6 +194,10 @@ pub fn parse(name: &str, args: &Term) -> Result<ManyMutation, FlowError> {
     for item in items {
         let mut options = shared.clone();
         for (key, value) in item_entries(single, item)? {
+            // A null partition names none: the item is in its batch's.
+            if key == b"partition_key" && value == Term::Nil {
+                continue;
+            }
             options.retain(|(existing, _)| *existing != key);
             options.push((key, value));
         }

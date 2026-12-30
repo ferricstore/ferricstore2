@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use super::FlowError;
 use super::create::{partition_key, values};
 use super::meta::{self, Attributes};
+use crate::authorization::Reader;
 use wf_domain::policy::RetryOverride;
 
 use super::opts::Opts;
@@ -160,6 +161,8 @@ pub struct Mutation {
     pub payload_ref: Option<Vec<u8>>,
     /// The change.
     pub change: Change,
+    /// What the caller may attach, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 impl Mutation {
@@ -392,5 +395,6 @@ pub fn parse(name: &str, args: &Term) -> Result<Mutation, FlowError> {
         override_values: names(&opts, "override_values")?,
         payload_ref: super::create::payload_ref(&opts)?.filter(|_| !opts.has("payload")),
         change,
+        reader: None,
     })
 }

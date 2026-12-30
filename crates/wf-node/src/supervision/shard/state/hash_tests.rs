@@ -60,6 +60,7 @@ fn plain(id: &[u8]) -> CreateFlow {
         values: BTreeMap::new(),
         value_refs: BTreeMap::new(),
         payload_ref: None,
+        reader: None,
     }
 }
 

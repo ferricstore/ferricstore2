@@ -6,6 +6,7 @@
 //! shard that owns the Flow and replies with the [`Term`] the Elixir server
 //! would send.
 
+mod attached;
 pub mod children;
 pub mod claim;
 pub mod cleanup;

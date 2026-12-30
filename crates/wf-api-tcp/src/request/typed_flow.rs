@@ -40,6 +40,7 @@ fn build_mutation(
         override_values: Vec::new(),
         payload_ref: None,
         change,
+        reader: None,
     }))
 }
 

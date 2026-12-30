@@ -9,6 +9,7 @@ use super::FlowError;
 use super::create::{partition_key, values};
 use super::opts::Opts;
 use super::term::Term;
+use crate::authorization::Reader;
 
 /// One signal to one Flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub struct Signal {
     pub drop_values: Vec<Vec<u8>>,
     /// Named values whose bytes may change.
     pub override_values: Vec<Vec<u8>>,
+    /// What the caller may attach, when it is limited (ADR-062).
+    pub reader: Option<Reader>,
 }
 
 impl Signal {
@@ -151,5 +154,6 @@ pub fn parse(args: &Term) -> Result<Signal, FlowError> {
         value_refs: super::create::value_refs(&opts)?,
         drop_values: opts.binary_list("drop_values")?,
         override_values: opts.binary_list("override_values")?,
+        reader: None,
     })
 }

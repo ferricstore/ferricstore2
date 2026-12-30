@@ -23,18 +23,24 @@ struct PendingCold {
     target: ValueRef,
 }
 
+/// What the hash tag of an auto bucket starts with.
+const AUTO: &[u8] = b"fa:";
+
+/// The auto bucket whose hash tag is `tag`; no named partition's tells its
+/// name.
+pub(in crate::supervision::shard::state) fn auto_for_tag(tag: &[u8]) -> Option<Partition> {
+    let bucket = std::str::from_utf8(tag.strip_prefix(AUTO)?).ok()?;
+    bucket.parse().ok().map(Partition::Auto)
+}
+
 impl ShardState {
     /// The partition of this shard whose hash tag is `tag`.
     pub(in crate::supervision::shard::state) fn partition_for_tag(
         &mut self,
         tag: &[u8],
     ) -> Option<Partition> {
-        if let Some(bucket) = tag.strip_prefix(b"fa:") {
-            return std::str::from_utf8(bucket)
-                .ok()?
-                .parse()
-                .ok()
-                .map(Partition::Auto);
+        if tag.starts_with(AUTO) {
+            return auto_for_tag(tag);
         }
         let tag = std::str::from_utf8(tag).ok()?;
         if !self.tags.contains_key(tag) && self.tags_at != self.next_sequence {

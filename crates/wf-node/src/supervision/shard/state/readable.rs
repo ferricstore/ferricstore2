@@ -1,24 +1,26 @@
 //! What a limited caller may touch (ADR-062): the shard knows the partition a
 //! value's reference tells the hash of, and the type of a Flow, and asks the
-//! caller's rights about them before it runs the command.
+//! caller's rights about them before it runs the command. What it does not
+//! know it refuses to one limited to some types.
 
 use wf_application::authorization::Reader;
 use wf_application::commands::flow::value;
 use wf_application::commands::queue::{Partition, ServiceError};
 
 use super::ShardState;
-use super::key::KeyRef;
+use super::key::{Key, KeyRef};
 use super::records::Placed;
-use super::value::owner_of;
+use super::value::{auto_for_tag, owner_of};
 
 impl ShardState {
     /// The type of the Flow `id` in `partition`, if there is one.
     fn type_of(&self, id: &[u8], partition: &Partition) -> Option<&[u8]> {
-        let type_id = match self.records.get(&KeyRef::new(partition, id))? {
-            Placed::Hot(entry) | Placed::Warm(entry) => entry.type_id,
-            Placed::Cold(stub) => stub.flow_type,
+        let named = match self.records.get(&KeyRef::new(partition, id))? {
+            Placed::Hot(entry) | Placed::Warm(entry) => Some(entry.record.workflow_type()),
+            Placed::Cold(stub) => self.names.name(stub.flow_type).map(AsRef::as_ref),
         };
-        self.names.name(type_id).map(AsRef::as_ref)
+        // No type is named so.
+        Some(named.unwrap_or(b""))
     }
 
     /// Refuses `FLOW.GET` of a Flow, or a named value for one, whose type is
@@ -33,7 +35,56 @@ impl ShardState {
             return Ok(());
         };
         self.type_of(id, partition)
-            .map_or(Ok(()), |flow_type| reader.check_type(flow_type))
+            .map_or(Ok(()), |flow_type| reader.check_type(Some(flow_type)))
+    }
+
+    /// Refuses to attach to a Flow of `partition` one of `references` that
+    /// the caller may not read: the Flow's readers will read it there. What
+    /// `holder` holds already, the Flow the caller acts on, it may pass on.
+    pub(super) fn check_attached<'a>(
+        &self,
+        reader: Option<&Reader>,
+        (partition, holder): (&Partition, Option<&Key>),
+        mut references: impl Iterator<Item = &'a Vec<u8>>,
+    ) -> Result<(), ServiceError> {
+        let Some(reader) = reader else {
+            return Ok(());
+        };
+        references.try_for_each(|reference| {
+            let passed_on = holder.is_some_and(|holder| self.held.has(holder, reference));
+            match value::parse_ref(reference) {
+                Some(parsed) if !passed_on => {
+                    self.check_to_attach(reader, partition, (reference, &parsed))
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+
+    fn check_to_attach(
+        &self,
+        reader: &Reader,
+        partition: &Partition,
+        (reference, parsed): (&Vec<u8>, &value::ParsedRef),
+    ) -> Result<(), ServiceError> {
+        let owner = owner_of(&parsed.target);
+        // Whoever reads the Flow reads its partition. An auto bucket is
+        // none: its Flows' keys are their ids.
+        let own = matches!(partition, Partition::Named(_))
+            && partition.tag().as_bytes() == parsed.tag.as_slice();
+        let from = if own {
+            Some(partition.clone())
+        } else {
+            let kept = self.shared.get(reference);
+            let from = kept.map(|kept| kept.partition.clone());
+            let from = from.or_else(|| auto_for_tag(&parsed.tag));
+            reader.check_value(from.as_ref(), owner)?;
+            from
+        };
+        match (from, owner) {
+            (Some(from), Some(owner)) => reader.check_type(self.type_of(owner, &from)),
+            _ => Ok(()),
+        }
     }
 
     /// Refuses `FLOW.VALUE.MGET` when one of `refs` names a value the caller
@@ -65,6 +116,6 @@ impl ShardState {
         let (Some(partition), Some(owner)) = (partition, owner) else {
             return Ok(());
         };
-        self.check_flow_type(Some(reader), owner, &partition)
+        reader.check_type(self.type_of(owner, &partition))
     }
 }

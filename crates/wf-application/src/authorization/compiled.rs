@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::keys::READS;
 use super::touched::{Acts, Touched};
 use super::user::User;
 use super::users::Refusal;
@@ -264,11 +265,10 @@ impl CompiledUser {
     ) -> Result<(), Refusal> {
         let read_all = (self.flags & FLAG_READ_ALL_KEYS) != 0;
         let write_all = (self.flags & FLAG_WRITE_ALL_KEYS) != 0;
-        self.user.keys_ref().check_visit_with_flags(
-            command,
-            (read_all, write_all),
-            &mut |emit| touched.keys(emit),
-        )?;
+        let (keys, flags) = (self.user.keys_ref(), (read_all, write_all));
+        keys.check_visit_with_flags(command, flags, &mut |emit| touched.keys(emit))?;
+        // To attach a value is to read it, whatever the command does.
+        keys.check_visit_with_flags(READS, flags, &mut |emit| touched.attached(emit))?;
         let types = self.user.types();
         if types.is_empty() {
             return Ok(());

@@ -80,6 +80,15 @@ pub trait Touched {
     /// The first refusal of `emit`.
     fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal>;
 
+    /// Visits the key of each value it attaches to a Flow, which one must be
+    /// allowed to read; not those about which the shard asks.
+    ///
+    /// # Errors
+    /// The first refusal of `emit`.
+    fn attached(&self, _emit: KeyEmit<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     /// Visits what each item acts on.
     ///
     /// # Errors
@@ -99,11 +108,18 @@ fn under(lease: Option<&[u8]>) -> Acts<'static> {
 
 impl Touched for FlowCommand {
     fn keys(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
-        keys::visit_flow(self, emit)?;
+        keys::visit_flow(self, emit)
+    }
+
+    fn attached(&self, emit: KeyEmit<'_>) -> Result<(), Refusal> {
         keys::visit_attached(self, emit)
     }
 
     fn acts(&self, emit: ActsEmit<'_>) -> Result<(), Refusal> {
+        // Whose values it attaches, only the shard can tell.
+        if keys::unasked(self) {
+            emit(Acts::Freely)?;
+        }
         match self {
             Self::Create(create) => emit(Acts::OnType(&create.flow_type)),
             Self::StartAndClaim(start) => emit(Acts::OnType(&start.create.flow_type)),

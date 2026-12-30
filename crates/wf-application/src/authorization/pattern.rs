@@ -257,6 +257,10 @@ impl KeyRules {
             if !need_read && !need_write {
                 return Ok(());
             }
+            // Every key: no pattern but `*` takes it, whatever its bytes.
+            if key == keys::GLOBAL {
+                return Err(Refusal::NoPerm(KEYS_REFUSED.to_owned()));
+            }
             if let Some(len) = last_len
                 && last.get(..len) == Some(key)
             {

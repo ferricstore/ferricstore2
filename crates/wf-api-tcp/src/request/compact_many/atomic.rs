@@ -140,6 +140,7 @@ fn read_atomic_items(
             override_values: Vec::new(),
             payload_ref: None,
             change,
+            reader: None,
         });
     }
     Ok(items)

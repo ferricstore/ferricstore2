@@ -127,6 +127,7 @@ pub(super) fn fast_signal(body: &[u8], client_clock: bool) -> Option<FlowCommand
         value_refs: BTreeMap::new(),
         drop_values: Vec::new(),
         override_values: Vec::new(),
+        reader: None,
     })))
 }
 
@@ -271,6 +272,7 @@ pub(super) fn fast_start_and_claim(body: &[u8], client_clock: bool) -> Option<Fl
             values: BTreeMap::new(),
             value_refs: BTreeMap::new(),
             payload_ref: None,
+            reader: None,
         },
         worker: worker.to_vec(),
         lease_ms,

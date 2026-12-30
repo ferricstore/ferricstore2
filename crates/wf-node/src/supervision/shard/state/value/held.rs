@@ -31,6 +31,12 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    /// Whether the Flow under `key` holds `reference`.
+    pub(in crate::supervision::shard::state) fn has(&self, key: &Key, reference: &Vec<u8>) -> bool {
+        let refs = self.by_flow.get(key);
+        refs.is_some_and(|refs| refs.contains(reference))
+    }
+
     /// One reference to `owner`'s values is no longer held.
     fn forget_owner(&mut self, owner: &(Vec<u8>, Vec<u8>)) {
         let Some(count) = self.owners.get_mut(owner) else {

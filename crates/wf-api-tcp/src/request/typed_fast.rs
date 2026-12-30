@@ -196,6 +196,7 @@ pub(crate) fn fast_create(body: &[u8], client_clock: bool) -> Option<FlowCommand
         values: BTreeMap::new(),
         value_refs: BTreeMap::new(),
         payload_ref: None,
+        reader: None,
     })))
 }
 

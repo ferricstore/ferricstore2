@@ -343,6 +343,8 @@ impl ShardState {
             self.fifo_entry(&record, priority, Some(signal.partition_key.is_some()))?;
             meta.releases = 0;
         }
+        let at = (&key.0, Some(&key));
+        self.check_attached(signal.reader.as_ref(), at, signal.attached())?;
         write_values(&mut meta, &signal.values, &signal.override_values)?;
         super::value::drop_values(&mut meta, &signal.drop_values);
         super::value::attach(&mut meta, &signal.value_refs, &key.0)?;
