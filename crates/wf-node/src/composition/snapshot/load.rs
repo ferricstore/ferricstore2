@@ -25,6 +25,8 @@ use super::NodeError;
 use super::form;
 use super::restore::{Gone, restore_stubs};
 
+mod users;
+
 impl From<Unread> for NodeError {
     fn from(unread: Unread) -> Self {
         match unread {
@@ -197,23 +199,16 @@ fn load_image(
     Ok(())
 }
 
+/// Puts what waited where it belongs.
 fn finish(
     states: &mut [ShardState],
     (head, shards): (&form::Head, u16),
     mut later: Later,
     stubs: &mut StubFiles,
 ) -> Result<(), NodeError> {
-    // Policies and users belong to shard 0 whichever image held them.
-    // Releases up to 0.2.16 put a user where its name hashes to, and the next
-    // snapshot found it there; what shard 0 has of a user since is newer.
-    later.users.sort_by_key(|(shard, ..)| *shard == 0);
-    for (_, name, value) in later.users {
-        states
-            .first_mut()
-            .ok_or(NodeError::SnapshotImage)?
-            .restore_governance(Kind::User.tag(), &name, Some(value))
-            .map_err(|_| NodeError::SnapshotImage)?;
-    }
+    let first = states.first_mut().ok_or(NodeError::SnapshotImage)?;
+    users::restore(first, later.users).map_err(|_| NodeError::SnapshotImage)?;
+    // Policies belong to shard 0 whichever image held them.
     for (flow_type, generation, policy) in later.policies {
         states
             .first_mut()

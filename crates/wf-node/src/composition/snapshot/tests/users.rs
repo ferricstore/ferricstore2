@@ -10,6 +10,7 @@ mod cases {
     use super::super::suite::{HOUR, Node, TestResult, shard, stage};
     use crate::composition::snapshot::encode_header;
     use crate::composition::snapshot::load::load;
+    use crate::supervision::shard::state::ShardState;
 
     /// A user of these rules in the shard of `node`.
     fn put(node: &mut Node, name: &str, rules: &str) -> TestResult {
@@ -20,12 +21,9 @@ mod cases {
         Ok(())
     }
 
-    #[test]
-    fn users_a_snapshot_has_in_another_shard_come_back_to_the_first() -> TestResult {
-        let mut nodes = [Node::start()?, Node::start()?];
-        put(&mut nodes[0], "ann", "on nopass ~* +ping")?;
-        put(&mut nodes[1], "ann", "on nopass ~* +@all")?;
-        put(&mut nodes[1], "bob", "on nopass ~* +@all")?;
+    /// What the shards of `nodes` hold of users once a node of as many
+    /// shards loaded their snapshot.
+    fn loaded(mut nodes: [Node; 2]) -> TestResult<Vec<Vec<(String, String)>>> {
         let (mut images, mut parts) = (Vec::new(), Vec::new());
         for node in &mut nodes {
             let image = node.state.image(HOUR, (1, None), u64::MAX);
@@ -51,19 +49,47 @@ mod cases {
         for state in &mut states {
             state.settle_cold(Duration::from_secs(5));
         }
-        let kept: Vec<Vec<(String, String)>> = states
-            .iter()
-            .map(|state| {
-                state
-                    .governance_records()
-                    .map(|(_, name, rules)| (lossy(name), lossy(rules)))
-                    .collect()
-            })
-            .collect();
+        let users = |state: &ShardState| {
+            state
+                .governance_records()
+                .map(|(_, name, rules)| (lossy(name), lossy(rules)))
+                .collect()
+        };
+        Ok(states.iter().map(users).collect())
+    }
+
+    fn expected(users: &[(&str, &str)]) -> Vec<Vec<(String, String)>> {
+        let owned = |(name, rules): &(&str, &str)| ((*name).to_owned(), (*rules).to_owned());
+        vec![users.iter().map(owned).collect(), Vec::new()]
+    }
+
+    /// A user only another shard has was lost to the node, which said so to
+    /// who deleted it, and may have been deleted before that: it comes back
+    /// off, for an administrator to decide.
+    #[test]
+    fn users_a_snapshot_has_in_another_shard_come_back_to_the_first_off() -> TestResult {
+        let mut nodes = [Node::start()?, Node::start()?];
+        put(&mut nodes[0], "ann", "on nopass ~* &* -@all +ping")?;
+        put(&mut nodes[1], "ann", "on nopass ~* &* +@all")?;
+        put(&mut nodes[1], "bob", "on nopass ~* &* +@all")?;
         // What shard 0 has of a user is newer than what was left elsewhere.
-        let expected = [("ann", "on nopass ~* +ping"), ("bob", "on nopass ~* +@all")]
-            .map(|(name, rules)| (name.to_owned(), rules.to_owned()));
-        assert_eq!(kept, [expected.to_vec(), Vec::new()]);
+        let kept = [
+            ("ann", "on nopass ~* &* -@all +ping"),
+            ("bob", "off nopass ~* &* +@all"),
+        ];
+        assert_eq!(loaded(nodes)?, expected(&kept));
+        Ok(())
+    }
+
+    /// Without its `default` a node is open to all, and `default` cannot be
+    /// deleted: it comes back as it was.
+    #[test]
+    fn a_default_user_in_another_shard_comes_back_as_it_was() -> TestResult {
+        let mut nodes = [Node::start()?, Node::start()?];
+        let rules = "on #pbkdf2-sha256$1$a$b ~* &* +@all";
+        put(&mut nodes[1], "default", rules)?;
+        let kept = [("default", rules)];
+        assert_eq!(loaded(nodes)?, expected(&kept));
         Ok(())
     }
 
