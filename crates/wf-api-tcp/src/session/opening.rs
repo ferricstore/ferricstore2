@@ -4,7 +4,9 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 
@@ -17,6 +19,9 @@ use super::{Shared, connection, dispatch};
 /// not know whether its group asks for a password.
 const NOT_CAUGHT_UP: &str = "ERR this member has not reached its group since it started, so it \
      does not know the group's users; try again, or another member";
+
+/// How long a client that is turned away has to read why and hang up.
+const TELLING: Duration = Duration::from_secs(1);
 
 /// Starts the connection of `client`, its address and its slot; once the
 /// node knows its users, when it does not yet.
@@ -116,12 +121,22 @@ async fn refuse_plaintext(mut stream: TcpStream, held: dispatch::Context) {
     drop(held);
 }
 
-/// Tells a client why its connection does not open.
+/// Tells a client why its connection does not open. What it had sent is read
+/// and dropped: closed with that unread, the connection would be reset, and
+/// the client might not see why.
 async fn refuse(stream: &mut TcpStream, text: &str) {
-    if let Some(out) = refusal(text) {
-        // The connection closes either way.
-        let _sent = tokio::io::AsyncWriteExt::write_all(stream, &out).await;
-    }
+    let Some(out) = refusal(text) else {
+        return;
+    };
+    let told = async {
+        stream.write_all(&out).await?;
+        stream.shutdown().await?;
+        let mut unread = [0_u8; 512];
+        while stream.read(&mut unread).await? > 0 {}
+        Ok::<_, std::io::Error>(())
+    };
+    // The connection closes either way.
+    let _told = tokio::time::timeout(TELLING, told).await;
 }
 
 /// The frame a connection refused before its first request gets: an error

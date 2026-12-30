@@ -46,7 +46,8 @@ it serves, so it does not.
    - every sign-in, over HTTP too, since the user may be new, or have another password by now.
 4. **When the group does not answer** within the time of a read (5 s to find a leader, 5 s to catch
    up):
-   - a native connection is told that this member has not reached its group, and closed;
+   - a native connection is told that this member has not reached its group, and closed; over TLS
+     it is only closed;
    - a sign-in goes by the users the member has. So an administrator can look at a member that is cut
      off, with the password of its last snapshot. Whom that refuses is told `unavailable`, over HTTP
      503, and not that the password is wrong.
@@ -87,4 +88,9 @@ On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
 - `a_sign_in_at_a_member_that_just_started_waits_for_it` failed: `WRONGPASS` for the right
   password.
 
-Both pass since. `a_new_group_without_passwords_is_open` passed before and passes still.
+Both pass since. `a_new_group_without_passwords_is_open` passed before and passes still. The test of
+a node that ran out of open files asked a member cut off from its group for a `PING` within 2 s; for
+the clients' port it uses a node of its own now.
+
+**The program that keeps asking**, with the release build: 4,687 requests without a password while
+the members started, and each was refused with `NOAUTH`.

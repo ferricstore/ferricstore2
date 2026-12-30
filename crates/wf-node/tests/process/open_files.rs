@@ -7,9 +7,10 @@
 //! clients' port, the health port its supervisor probes, and the peer port
 //! the other members of its group replicate through.
 //!
-//! The node starts under a shell that lets it hold few open files, as a
-//! member of a group of two whose other member is not running, so that it
-//! listens for peers too.
+//! The node starts under a shell that lets it hold few open files. For the
+//! peer port it is a member of a group of two whose other member is not
+//! running. Such a member answers no client before it reached its group
+//! (ADR-063), so for the clients' port the node is on its own.
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};
@@ -56,18 +57,21 @@ fn free_ports() -> TestResult<[u16; 5]> {
     Ok(ports)
 }
 
-/// The node, as the first member of a group of two, and its ports.
-fn member(dir: &Path) -> TestResult<(Child, Ports)> {
+/// The node and its ports: on its own, or as the first member of a group
+/// of two.
+fn node(dir: &Path, grouped: bool) -> TestResult<(Child, Ports)> {
     let [clients, peers, health, other, others_peers] = free_ports()?;
     let members = format!("127.0.0.1:{clients}:{peers},127.0.0.1:{other}:{others_peers}");
     let binary = OsStr::new(env!("CARGO_BIN_EXE_ferricstore2"));
     let mut node = with_descriptors(binary, DESCRIPTORS);
-    node.env("FERRICSTORE_DISCOVERY", "static")
-        .env("FERRICSTORE_CLUSTER_NODES", members)
-        .env("FERRICSTORE_NODE_ID", "1")
-        .env("FERRICSTORE_NATIVE_PORT", clients.to_string())
-        .env("FERRICSTORE_PEER_PORT", peers.to_string())
+    node.env("FERRICSTORE_NATIVE_PORT", clients.to_string())
         .env("FERRICSTORE_HEALTH_PORT", health.to_string());
+    if grouped {
+        node.env("FERRICSTORE_DISCOVERY", "static")
+            .env("FERRICSTORE_CLUSTER_NODES", members)
+            .env("FERRICSTORE_NODE_ID", "1")
+            .env("FERRICSTORE_PEER_PORT", peers.to_string());
+    }
     let (child, _line) = serving(node, dir)?;
     let ports = Ports {
         clients,
@@ -142,10 +146,14 @@ fn takes_again(port: u16, taken: fn(u16, Duration) -> bool) -> TestResult {
 }
 
 /// Runs [`takes_again`] against one listener of a node of its own.
-fn filled(tag: &str, port: fn(&Ports) -> u16, taken: fn(u16, Duration) -> bool) -> TestResult {
+fn filled(
+    (tag, grouped): (&str, bool),
+    port: fn(&Ports) -> u16,
+    taken: fn(u16, Duration) -> bool,
+) -> TestResult {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = data_dir(tag)?;
-    let (mut node, ports) = started(|| member(&dir))?;
+    let (mut node, ports) = started(|| node(&dir, grouped))?;
     let outcome = takes_again(port(&ports), taken);
     let _killed = node.kill();
     let _waited = node.wait();
@@ -155,15 +163,15 @@ fn filled(tag: &str, port: fn(&Ports) -> u16, taken: fn(u16, Duration) -> bool) 
 
 #[test]
 fn a_node_that_ran_out_of_open_files_takes_clients_again() -> TestResult {
-    filled("files-clients", |ports| ports.clients, pinged)
+    filled(("files-clients", false), |ports| ports.clients, pinged)
 }
 
 #[test]
 fn a_node_that_ran_out_of_open_files_answers_probes_again() -> TestResult {
-    filled("files-health", |ports| ports.health, probed)
+    filled(("files-health", true), |ports| ports.health, probed)
 }
 
 #[test]
 fn a_node_that_ran_out_of_open_files_takes_its_peers_again() -> TestResult {
-    filled("files-peers", |ports| ports.peers, heard)
+    filled(("files-peers", true), |ports| ports.peers, heard)
 }
