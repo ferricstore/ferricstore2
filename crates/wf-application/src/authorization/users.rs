@@ -16,6 +16,7 @@ use super::user::User;
 use crate::commands::queue::Cancellation;
 
 mod checks;
+mod known;
 mod logins;
 
 pub use checks::Refusal;
@@ -108,6 +109,8 @@ struct HotMeta {
     id: u64,
     changes: AtomicU64,
     open_default: AtomicBool,
+    /// Whether there may be users who are not here yet (ADR-063).
+    partial: AtomicBool,
 }
 
 /// The node-wide view of the users.
@@ -126,6 +129,7 @@ impl Default for Users {
                 id,
                 changes: AtomicU64::new(0),
                 open_default: AtomicBool::new(true),
+                partial: AtomicBool::new(false),
             },
             catalog: RwLock::new(Catalog {
                 users: BTreeMap::new(),
@@ -251,13 +255,13 @@ impl Users {
     }
 
     /// A new connection's session: `default`, asked to authenticate once
-    /// some enabled user has a password.
+    /// some enabled user has a password, or while one may have (ADR-063).
     #[must_use]
     pub fn open(&self) -> Session {
         let catalog = self.read();
         let mut session = Session {
             seen: self.hot.changes.load(Ordering::Acquire),
-            auth_required: catalog.auth_required(),
+            auth_required: catalog.auth_required() || self.partial(),
             ..Session::default()
         };
         if let Some(rights) = catalog.rights(b"default") {
@@ -286,6 +290,8 @@ impl Users {
         };
         session.hold(rights);
         match rights.own.user().password() {
+            // The user may have got one since.
+            None if self.partial() => Credential::Refused,
             None => Credential::Open(session),
             Some(digest) if rights.issuer.is_some() => {
                 Credential::Digest(digest.to_owned(), session)

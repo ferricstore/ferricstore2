@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use wf_application::authorization::attempts::Limiter;
 use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{
-    self, AccessService, Credential, Refusal, Rule, Session, User, Users, parse_rule, secret,
+    self, AccessService, Refusal, Rule, Session, User, Users, parse_rule,
 };
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::{Reply, ServiceError};
 
-use crate::supervision::auth::{AuthPool, CryptoJob, IoJob, STAND_IN};
+use crate::supervision::auth::{AuthPool, CryptoJob, IoJob};
 use crate::supervision::shard::Request;
 use crate::supervision::shard::state::UserChange;
 
@@ -23,15 +23,12 @@ use super::QueueNode;
 use super::router::Router;
 
 mod issue;
+mod sign_in;
 
 pub(super) use issue::sweep;
 
 /// Shard 0, which keeps the users.
 const OWNER: usize = 0;
-
-/// What a sign-in is told while as many wait for the password threads as
-/// may: to come back, in the words of an attempt past the limit.
-const TOO_MANY_WAIT: &str = "ERR too many authentication attempts; retry after 1000 ms";
 
 /// The node's users, its auth worker pool, and the directory of its users'
 /// file. 64-byte aligned so `Router` (`#[repr(C)]`) isolates its leading
@@ -154,34 +151,24 @@ impl AccessService for QueueNode {
         })
     }
 
+    fn users_known(&self) -> bool {
+        self.router
+            .as_ref()
+            .is_none_or(|router| router.access.users.known())
+    }
+
+    fn when_users_known(&self, done: Reply<()>) {
+        match self.router.as_ref() {
+            Some(router) => sign_in::when_known(router, done),
+            None => done(Err(ServiceError::Unavailable)),
+        }
+    }
+
     fn authenticate(&self, name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
-        let Some(router) = self.router.as_ref() else {
-            return reply(Err(ServiceError::Unavailable));
-        };
-        // Every sign-in checks a hash, so a refused or password-less one
-        // takes as long as one with a password.
-        let (hash, session, open) = match router.access.users.credential(name, wall_ms()) {
-            // A random secret needs no slow hash (ADR-062), so a worker's
-            // sign-in waits for no password thread; a wrong one does, as it
-            // would tell that the login lives.
-            Credential::Digest(kept, session) if secret::matches(&kept, &password) => {
-                return reply(Ok(Some(session)));
-            }
-            Credential::Refused | Credential::Digest(..) => (STAND_IN.to_owned(), None, false),
-            Credential::Open(session) => (STAND_IN.to_owned(), Some(session), true),
-            Credential::Hash(hash, session) => (hash, Some(session), false),
-        };
-        // A check outlasts a client that hangs up, so only so many wait.
-        let Some(room) = router.access.pool.room(password.len()) else {
-            return reply(Err(ServiceError::NoAuth(TOO_MANY_WAIT.to_owned())));
-        };
-        let job = CryptoJob::Check {
-            hash,
-            password,
-            room,
-            done: Box::new(move |matched| reply(Ok(session.filter(|_| open || matched)))),
-        };
-        router.access.send_crypto(job);
+        match self.router.as_ref() {
+            Some(router) => sign_in::authenticate(router, name, password, reply),
+            None => reply(Err(ServiceError::Unavailable)),
+        }
     }
 
     fn attempts(&self) -> Option<Arc<Limiter>> {

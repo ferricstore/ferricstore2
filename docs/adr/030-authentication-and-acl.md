@@ -4,7 +4,9 @@ Status: accepted (2026-12-04). Solo decision on the user's request ("i
 want tls and auth"); no independent review is claimed. Amended by
 [ADR-062](062-temporary-logins.md) (30 Dec 2026): logins that a user without `ACL SETUSER`
 issues, `FLOW.VALUE.MGET` for users of some keys, values attached by reference, and which key an
-item without a partition, an unnamed partition and every partition are.
+item without a partition, an unnamed partition and every partition are. Amended by
+[ADR-063](063-a-member-lets-no-one-in-before-it-knows-its-users.md) (30 Dec 2026): a group's member
+that has not caught up lets no one in without a password.
 
 ## Context
 

@@ -158,7 +158,7 @@ fn the_workers_of_a_deleted_issuer_are_disconnected() -> TestResult {
 }
 
 /// One command of `user` on the member with HTTP port `port`.
-fn ask(port: u16, user: Option<&Login>, command: &Value) -> TestResult<(u16, Value)> {
+pub(super) fn ask(port: u16, user: Option<&Login>, command: &Value) -> TestResult<(u16, Value)> {
     let basic = user.map_or_else(
         || DEFAULT.to_owned(),
         |user| super::logins::basic(&user.name, &user.password),
@@ -170,7 +170,7 @@ fn ask(port: u16, user: Option<&Login>, command: &Value) -> TestResult<(u16, Val
 }
 
 /// The answer of the member that leads shard 0, once there is one.
-fn led(ports: &[u16], command: &Value) -> TestResult<Value> {
+pub(super) fn led(ports: &[u16], command: &Value) -> TestResult<Value> {
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         for port in ports {

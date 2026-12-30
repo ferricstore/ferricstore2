@@ -224,6 +224,8 @@ impl QueueNode {
             (sink, log.gauge()),
             (role.clone(), Active::grouped()),
         )?;
+        // The group may have users this member has not heard of (ADR-063).
+        started.router.access.users.expect_more();
         let machine = Arc::new(machine::Replicas {
             router: Arc::downgrade(&started.router),
             role: role.clone(),

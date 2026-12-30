@@ -20,6 +20,7 @@ mod gauge;
 mod generic;
 mod mutate_many;
 mod negotiated;
+mod opening;
 mod pipeline;
 mod push;
 mod stop;
@@ -35,14 +36,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
-use crate::{frame, response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::queue::Closed;
 
 pub use gauge::Gauge;
+use opening::refusal;
 pub use stop::Server;
 pub use tls::Tls;
 
@@ -324,72 +325,6 @@ async fn accept(listener: TcpListener, tls: Option<Arc<Tls>>, shared: Arc<Shared
         if stream.set_nodelay(true).is_err() {
             continue;
         }
-        // Subscribe before capturing the connection's session so any auth
-        // generation bump after `session()` is guaranteed to wake this watcher.
-        let auth_watch = shared.auth_watch.clone();
-        // The context keeps the connection's slot until the connection
-        // ends, so its task holds the connection and nothing else
-        // (ADR-039).
-        let context = shared.context(peer.ip(), slot);
-        // Spawn plain, TLS-refused, and TLS tasks separately so plain TCP
-        // futures never pay for `TlsStream` / `TlsConn` state inside a
-        // combined enum future.
-        if let Some(tls) = tls.clone() {
-            tokio::spawn(secured(stream, tls, context, auth_watch));
-        } else if context.info.clients.require_tls {
-            tokio::spawn(refuse_plaintext(stream, context));
-        } else {
-            tokio::spawn(connection::run_plain(stream, context, auth_watch));
-        }
+        opening::open(&shared, stream, (peer.ip(), slot), tls.clone());
     }
-}
-
-/// Starts a connection after its TLS handshake, which must end within the
-/// frame deadline. The connection then runs as a task of its own, which
-/// holds nothing of the handshake (ADR-039).
-async fn secured(
-    stream: TcpStream,
-    tls: Arc<Tls>,
-    context: dispatch::Context,
-    auth_watch: Option<watch::Receiver<u64>>,
-) {
-    let deadline = context.info.connections.frame_timeout;
-    let peer = context.peer;
-    match tokio::time::timeout(deadline, tls.acceptor().accept(stream)).await {
-        Ok(Ok(stream)) => {
-            tokio::spawn(connection::run_tls(stream, context, auth_watch));
-        }
-        Ok(Err(error)) => tracing::debug!("TLS handshake with {peer} failed: {error}"),
-        Err(_) => tracing::debug!("TLS handshake with {peer} timed out"),
-    }
-}
-
-/// Tells a plaintext client TLS is required, as Elixir does (an error on
-/// lane 0, opcode 0 and request 0), and closes its connection, whose slot
-/// `held` keeps until then.
-async fn refuse_plaintext(mut stream: TcpStream, held: dispatch::Context) {
-    if let Ok(peer) = stream.peer_addr() {
-        tracing::debug!("plaintext client {} refused: TLS is required", peer.ip());
-    }
-    if let Some(out) = refusal("ERR TLS required: plaintext connections are not permitted") {
-        // The connection closes either way.
-        let _sent = tokio::io::AsyncWriteExt::write_all(&mut stream, &out).await;
-    }
-    drop(held);
-}
-
-/// The frame a connection refused before its first request gets: an error
-/// on lane 0, opcode 0 and request 0, as Elixir sends it.
-fn refusal(text: &str) -> Option<Vec<u8>> {
-    let header = frame::Header {
-        flags: 0,
-        lane: 0,
-        opcode: 0,
-        request_id: 0,
-        body_len: 0,
-    };
-    let mut out = Vec::new();
-    let body = response::error(response::STATUS_ERROR, text).ok()?;
-    header.encode_response(0, &body, &mut out).ok()?;
-    Some(out)
 }

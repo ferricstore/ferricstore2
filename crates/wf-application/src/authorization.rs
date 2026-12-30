@@ -109,6 +109,20 @@ pub trait AccessService: Send + Sync {
         self.check_touched(session, name, command)
     }
 
+    /// Whether the node knows if a new connection must sign in. A group's
+    /// member does not from its start until it caught up with its group
+    /// (ADR-063); a transport then opens none before
+    /// [`Self::when_users_known`] answers.
+    fn users_known(&self) -> bool {
+        true
+    }
+
+    /// Calls `done` once the node knows its users, or with an error when it
+    /// cannot find out now.
+    fn when_users_known(&self, done: Reply<()>) {
+        done(Ok(()));
+    }
+
     /// Signs in as `name` with `password`: the session when it is an
     /// active user's password, or the user has none.
     fn authenticate(&self, _name: &[u8], password: Vec<u8>, reply: Reply<Option<Session>>) {
