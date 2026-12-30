@@ -21,7 +21,7 @@ const TOO_MANY_WAIT: &str = "ERR too many authentication attempts; retry after 1
 /// answers them all, so any number of clients that connect meanwhile delays
 /// no one's answer.
 #[derive(Debug, Default)]
-pub(super) struct Waiting(Mutex<Vec<Asked>>);
+pub(super) struct Waiting(Arc<Mutex<Vec<Asked>>>);
 
 struct Asked(Reply<()>);
 
@@ -32,21 +32,38 @@ impl fmt::Debug for Asked {
 }
 
 impl Waiting {
-    /// Adds `done`; whether the group is to be asked, as no one waits yet.
-    fn join(&self, done: Reply<()>) -> bool {
+    /// Adds `done`; the question to ask for everyone, when no one waited yet.
+    fn join(&self, done: Reply<()>) -> Option<Question> {
         let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         waiting.push(Asked(done));
-        waiting.len() == 1
+        (waiting.len() == 1).then(|| Question(Some(Arc::clone(&self.0))))
+    }
+}
+
+/// The question everyone in the list waits for the answer to.
+struct Question(Option<Arc<Mutex<Vec<Asked>>>>);
+
+impl Question {
+    /// Tells everyone what the group answered. Who comes after asks again.
+    fn answer(mut self, known: &Result<(), ServiceError>) {
+        self.tell(known);
     }
 
-    /// Tells everyone what the group answered.
-    fn tell(&self, known: &Result<(), ServiceError>) {
-        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let told = std::mem::take(&mut *waiting);
-        drop(waiting);
+    fn tell(&mut self, known: &Result<(), ServiceError>) {
+        let Some(waiting) = self.0.take() else {
+            return;
+        };
+        let told = std::mem::take(&mut *waiting.lock().unwrap_or_else(PoisonError::into_inner));
         for Asked(done) in told {
             done(known.clone());
         }
+    }
+}
+
+impl Drop for Question {
+    /// A thread that was to answer may end with the question unanswered.
+    fn drop(&mut self) {
+        self.tell(&Err(ServiceError::Unavailable));
     }
 }
 
@@ -58,13 +75,13 @@ pub(super) fn when_known(router: &Arc<Router>, done: Reply<()>) {
     if !router.access.users.partial() {
         return done(Ok(()));
     }
-    if !router.access.waiting.join(done) {
+    let Some(question) = router.access.waiting.join(done) else {
         return;
-    }
+    };
     let asked = Arc::clone(router);
     router.when_readable(Box::new(move |readable| {
         if readable.is_err() {
-            return asked.access.waiting.tell(&readable);
+            return question.answer(&readable);
         }
         let known = Arc::clone(&asked);
         // Any read of shard 0 is answered after what was applied before it.
@@ -76,10 +93,7 @@ pub(super) fn when_known(router: &Arc<Router>, done: Reply<()>) {
             &asked,
             any,
             Box::new(move |answered| {
-                let access = &known.access;
-                access
-                    .waiting
-                    .tell(&answered.map(|_| access.users.complete()));
+                question.answer(&answered.map(|_| known.access.users.complete()));
             }),
         );
     }));
@@ -159,7 +173,7 @@ mod tests {
     use super::Waiting;
 
     #[test]
-    fn one_question_answers_everyone_who_waits() {
+    fn one_question_answers_everyone_who_waits() -> Result<(), &'static str> {
         let waiting = Waiting::default();
         let (known, refused) = (Arc::new(AtomicUsize::new(0)), Arc::<AtomicUsize>::default());
         let join = || {
@@ -170,12 +184,21 @@ mod tests {
             }))
         };
         let told = || (known.load(Ordering::SeqCst), refused.load(Ordering::SeqCst));
-        assert_eq!([join(), join(), join()], [true, false, false]);
-        waiting.tell(&Err(ServiceError::Unavailable));
+        let question = join().ok_or("no question")?;
+        assert!(join().is_none() && join().is_none());
+        question.answer(&Err(ServiceError::Unavailable));
         assert_eq!(told(), (0, 3));
         // Who comes after that asks again.
-        assert_eq!([join(), join()], [true, false]);
-        waiting.tell(&Ok(()));
+        let question = join().ok_or("no question")?;
+        assert!(join().is_none());
+        question.answer(&Ok(()));
         assert_eq!(told(), (2, 3));
+        // One that nobody answers, as its thread is gone, leaves no one waiting.
+        let question = join().ok_or("no question")?;
+        assert!(join().is_none());
+        drop(question);
+        assert_eq!(told(), (2, 5));
+        assert!(join().is_some());
+        Ok(())
     }
 }
