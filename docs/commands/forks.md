@@ -80,7 +80,9 @@ FLOW.FORK <id> TO_EVENT <event id> GROUP <group> ARM <arm> [COUNT <n>] [TTL <ms>
 | `PARTITION` | `partition_key` | The Flow's partition. | none |
 
 **Answer:** the `ids` of the copies, and the `type` and `partition_key` they were
-given. Sent twice, it answers the same and makes nothing new.
+given. Sent twice, it answers the same and makes nothing new. A user limited to
+some partitions needs the right to read and to write both the Flow's partition and
+`__flow_fork__:<group>`, as in `~acme:* ~__flow_fork__:*`.
 
 Ordinary claims never see the copies. A worker for one arm asks for it with
 `FORK_GROUP` and `ARM`, and the type of the *original*:

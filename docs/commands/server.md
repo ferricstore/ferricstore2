@@ -81,8 +81,8 @@ ACL ISSUED [ALL | BY <issuer>]
 | `+@flow`, `-@flow` | Allows or denies a category. `+@all` is everything. |
 | `+@worker` | Allows what the workers of the SDKs send: claim or push, read a Flow and its values, complete, fail, retry, release, extend, transition, continue, effects and children, and what a connection needs. Not creating Flows: add `+FLOW.CREATE`. |
 | `+ACL\|ISSUE`, `-ACL\|ISSUE` | May issue [temporary logins](#temporary-logins), or not. Who may run `ACL SETUSER` may, unless you take it away. |
-| `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none), and limits, budgets and circuits whose name does. `~*` is all, and only it allows a command over all partitions. |
-| `%R~tenant-a*`, `%W~tenant-a*` | May only read, or only write, those. |
+| `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none), and limits, budgets and circuits whose name does. `~*` is all, and only it allows a command over all partitions. A partition `__flow_auto__:<n>`, which replies name for a Flow without one, counts as none. |
+| `%R~tenant-a*`, `%W~tenant-a*` | May only read, or only write, those. A claim is a write and tells what the Flows carry, so a user who may only create gets no `+FLOW.CLAIM_DUE`. |
 | `resetkeys` | Takes the partitions away. |
 | `expireat:<ms>`, `persist` | The user stops working at that time, in milliseconds since 1970, and its connections are closed; or never does. |
 | `reset` | Back to a new user. |

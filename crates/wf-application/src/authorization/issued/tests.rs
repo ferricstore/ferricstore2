@@ -64,11 +64,11 @@ fn an_issuer_gives_what_it_may_do_itself() -> TestResult {
 #[test]
 fn an_issuer_with_many_patterns_gives_its_own() -> TestResult {
     let own = |count: u32, glob: &dyn Fn(u32) -> String| {
-        let keys: Vec<String> = (1..=count).map(|tenant| glob(tenant)).collect();
+        let keys: Vec<String> = (1..=count).map(glob).collect();
         format!("on {} +@worker +acl|issue", keys.join(" "))
     };
     let asked = |count: u32, glob: &dyn Fn(u32) -> String| {
-        let keys: Vec<String> = (count - 31..=count).map(|tenant| glob(tenant)).collect();
+        let keys: Vec<String> = (count - 31..=count).map(glob).collect();
         format!("TTL 60 {} +@worker", keys.join(" "))
     };
     let middle = |tenant: u32| format!("~*:tenant-{tenant:04}:*");

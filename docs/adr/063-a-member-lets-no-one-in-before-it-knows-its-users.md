@@ -44,13 +44,24 @@ it serves, so it does not.
    - a new native connection, unless a user with a password is known already, which is enough to
      ask for one;
    - every sign-in, over HTTP too, since the user may be new, or have another password by now.
+
+   One question to the group answers everyone who waits, so a flood of connections does not make
+   the others wait longer. If the thread that was to answer it ends, they are told that the member
+   cannot say.
 4. **When the group does not answer** within the time of a read (5 s to find a leader, 5 s to catch
-   up):
+   up), **no one comes in**:
    - a native connection is told that this member has not reached its group, and closed; over TLS
-     it is only closed;
-   - a sign-in goes by the users the member has. So an administrator can look at a member that is cut
-     off, with the password of its last snapshot. Whom that refuses is told `unavailable`, over HTTP
-     503, and not that the password is wrong.
+     it is only closed. What the client sent meanwhile is read, 64 KiB of it at most, for a second,
+     so that it sees the answer and not a reset;
+   - a sign-in is answered `unavailable`, over HTTP 503, and not that the password is wrong.
+
+   As first built, a sign-in went then by the users of the last snapshot, so that an administrator
+   could look at a member that is cut off. But that let in a user deleted since, or one with a
+   password changed since; and the longer the member was cut off, the likelier.
+5. **Protected mode is asked again once a client signed in**, over HTTP and the native protocol. It
+   turns clients of other hosts away while no user has a password. That is known when the
+   connection opens; the last password may be taken away before the client signs in, as `default`
+   with any password.
 
 ## Consequences
 
@@ -59,7 +70,11 @@ it serves, so it does not.
 - A worker that signs in at a member that is starting waits, and is let in.
 - A native client of a group that has no leader waits up to 5 s for its first answer from a member
   that just started, and is then refused. Before, it was let in and each command refused.
-- `GET /health/live`, `GET /health/ready` and the metrics page need no user and answer as before.
+- A member that restarted while cut off from its group lets nobody in, not an administrator
+  either. `GET /health/live`, `GET /health/ready` and the metrics page need no user and answer as
+  before; they and the log tell its state. A member that was cut off since keeps its users.
+- A client that hangs up while it waits is noticed when the question is answered, 10 s at most. It
+  holds its slot of `FERRICSTORE_MAX_CONNECTIONS` until then.
 
 ## Alternatives
 
@@ -69,6 +84,8 @@ it serves, so it does not.
   time and does not end it: a member that lost its data, or joins, still knows nobody.
 - **Refuse at once instead of waiting.** Clients that connect while a group starts would see an
   error where they saw none.
+
+- **Let an administrator in by the last snapshot** when the group does not answer. See decision 4.
 
 ## New files
 
@@ -88,7 +105,15 @@ On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
 - `a_sign_in_at_a_member_that_just_started_waits_for_it` failed: `WRONGPASS` for the right
   password.
 
-Both pass since. `a_new_group_without_passwords_is_open` passed before and passes still. The test of
+- `a_member_that_is_cut_off_signs_in_no_one_by_its_snapshot` failed: 200 for a user of the
+  snapshot, where 503 is right;
+- a client of another host signed in while protected mode was on and the last password had been
+  taken away since it connected: `OK`, over HTTP and the native protocol;
+- a client that waits held up a server that stops; one that sent much was read without end; one
+  without TLS waited for the users before it was told that it needs TLS;
+- a question that no one answers left those who wait waiting.
+
+All pass since. `a_new_group_without_passwords_is_open` passed before and passes still. The test of
 a node that ran out of open files asked a member cut off from its group for a `PING` within 2 s; for
 the clients' port it uses a node of its own now.
 

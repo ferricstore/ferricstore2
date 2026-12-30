@@ -82,7 +82,8 @@ passwords are already hashes. Hashes use Elixir's format
    transport has read a Flow command, it checks the keys the command
    touches against them:
    - a Flow's partition, or its id when it has none; a partition named
-     `GLOBAL` is every partition;
+     `GLOBAL` is every partition, and naming the bucket of a Flow without
+     one (`__flow_auto__:239`, as replies do) is naming none (ADR-062);
    - a batch, each of its Flows where it lands: in the batch's partition
      when it names none; a spawn, the parent and each child's partition,
      the parent's when it names none;
@@ -101,7 +102,10 @@ passwords are already hashes. Hashes use Elixir's format
 
    A command reading its keys needs a pattern granting reads, one writing
    them a pattern granting writes, as Elixir's `KeyDiscovery` lists the
-   Flow commands (a command it does not list needs both).
+   Flow commands (a command it does not list needs both, and so does
+   `FLOW.FORK`: a fork holds what the Flow does, ADR-062). A claim is a
+   write, and gives the worker what the Flow carries: who may write a
+   partition and claim reads what is claimed there.
 
 ## Consequences
 
@@ -129,13 +133,20 @@ Step 1 (4 Dec):
   checks its session every second (5 Dec). Elixir pushes the close at
   once. Closing cancels the session's waiting claims, so none answers a
   revoked user.
+- A change of a user is known on another member once that applied it,
+  mostly milliseconds later. A command is checked when it arrives, so one
+  let in just before the change is still answered, as if it had come
+  first. A claim that waits is asked again when it is given a Flow
+  (ADR-062).
 - Users ride shard 0's governance records: no new log, snapshot or
   replication format.
 
 Step 2 (4 Dec):
 
 - Protected mode is checked when a connection opens, after a TLS
-  handshake, against the same decision `require_auth` takes. A client on
+  handshake, against the same decision `require_auth` takes, and again
+  when a client has signed in: the last password may be gone since
+  (ADR-063). A client on
   this host (127.0.0.0/8, `::1`, or an IPv4-mapped loopback address) is
   always served.
 - `acl.conf`:

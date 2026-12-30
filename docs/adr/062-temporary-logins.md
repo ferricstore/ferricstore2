@@ -4,7 +4,7 @@ Status: accepted (2026-12-30). The user asked for "an ability to create temporar
 workers", chose that the server issues them, and asked two things of it: whoever may issue
 cannot give permissions it does not have, and a connection whose login expired is closed.
 The design is solo. The user had another agent review the code; what it found, and what became of
-each finding, is under [Second review](#second-review). Amends
+each finding, is under [Second review](#second-review) and [Third review](#third-review). Amends
 [ADR-030](030-authentication-and-acl.md) (users), [ADR-037](037-flow-push-delivery.md) and
 [ADR-038](038-http-api-and-console.md) (when a claim stops waiting) and
 [ADR-047](047-a-format-level-for-rolling-upgrades.md) (format level 4).
@@ -29,10 +29,15 @@ Measured on v0.2.16:
 1. **A connection ends when its login does**, also one that is idle or waits for a Flow. A claim
    that waits takes nothing from then on, over TCP, TLS, push and HTTP. This holds for every user
    with an expiry. What the worker still holds goes to another once its lease ends.
+   - It ends wherever the connection is: idle, waiting, in the middle of a request that has not all
+     come, or while an answer is sent.
    - **What waits for a Flow ends with the right to it.** A claim or a subscription that waits is
      asked again whether its user, and the issuer of a login, still stand as they did when it
-     began. Once either changed or is gone, it answers with no Flow, and the next command is
-     checked by the rights of now. A renewal ends nothing, nor does a change that changes nothing.
+     began, when it is given a Flow and when its user changes. Once either changed or is gone, it
+     answers with no Flow, and the next command is checked by the rights of now, also the next of
+     one HTTP request. A renewal ends nothing, nor does a change that changes nothing, nor a new
+     password for the issuer, which leaves its rights as they were.
+   - A command that was let in before the change and does not wait is done as if it had come first.
    - A login's end may move, by a renewal or by an end given to its issuer. A connection looks at
      the end its login has now, not at the one it signed in with.
    - A connection that did not sign in has no login to end. It stays when `default` is off or
@@ -71,8 +76,9 @@ Measured on v0.2.16:
 
 5. **It is checked twice.** Once when it is issued: each command must be one the issuer may run,
    and each pattern must lie within one of the issuer's. The refusal names what is too much.
-   Shard 0 compares the patterns, so a comparison has a budget of a million steps, about a
-   millisecond. Patterns made to take longer are refused, never taken unread.
+   Shard 0 compares the patterns, so a comparison has a budget of two million steps, 3.5 ms at
+   most. Patterns made to take longer are refused, never taken unread. A pattern the issuer has
+   word for word is not compared.
    Then **at every command: a login may do what it was given and what its issuer may do now.**
    So a right taken from the issuer is gone from its logins, and a mistake in the first check
    cannot give anything away.
@@ -94,7 +100,7 @@ Measured on v0.2.16:
      counter: who knows them can finish a Flow of another type in the same partition. The
      partitions are the wall; give each tenant its own.
    - A shared value has no type and is not checked for one. A value of a Flow that is gone is
-     refused, as nobody knows its type.
+     refused, as nobody knows its type: another Flow may have taken the id since.
    - A refusal does not name the type that a Flow has. That a Flow is there cannot be hidden from
      who may write in its partition: `FLOW.CREATE` says so.
    - `FLOW.EFFECT.GET` is in `@worker`, but a login with types is refused it: it carries no lease.
@@ -147,7 +153,13 @@ Measured on v0.2.16:
     by the Flow's id.
 17. **Every partition is no name.** A command over all of them needs a pattern of every key,
     `~*`. It was matched as if its name were `*`, which patterns such as `~?` and `~[^_]*` take.
+    - **Nor is the bucket of a Flow without a partition.** Replies name it, `__flow_auto__:239`,
+      and a client may send it back. The key is then the Flow's id, or `*` where a command names
+      no Flow. The bucket's name was the key, so `~*:*` or `~_*` took every Flow without a
+      partition, whatever its id.
 18. **A claim that spends from a limit needs the limit's key**, as the commands on the limit do.
+    **A fork needs the right to read** the Flow it is of, and not only to write: the fork gets its
+    payload and values.
 
 ### Older releases
 
@@ -173,6 +185,8 @@ Measured on v0.2.16:
   is one whose claim spends from a limit outside them.
 - A batch item with a null partition is made in its batch's partition, where it was made in one of
   its id's.
+- A user of the pattern `~__flow_auto__:*`, given to work on Flows without a partition, is refused.
+  Such a user needs patterns of the ids, and `~*` to claim them.
 - With the first login, or the first user with `+acl|issue`, there is no way back to v0.2.16.
 - A backup holds the logins of its time. One restored brings back a revoked login that had not
   expired by then.
@@ -274,6 +288,45 @@ Not changed, and why:
 - The comparison of the secret folds over two digests with no early exit, so there is no timing
   to read from it.
 
+## Third review
+
+The same agent read the branch again at `0264450a`. It found 11 of the 18 closed and named 13 more
+findings and some notes. The same was done with them; the commits after `0264450a` have the tests.
+
+| Finding | Since | What became of it |
+|---|---|---|
+| 1. Protected mode was asked before the member knew its users, and not again at the sign-in | this branch; ADR-030 when the last password goes meanwhile | ADR-063, decision 5 |
+| 2. A timer gave a Flow to a claim that had ended a moment before | this branch | It goes to the next that waits. Not asked once more inside the shard: see below |
+| 3. What waits did not look at the clock, so a shortened login, or a client that signed in as another, was given Flows after the end; nor did a connection in the middle of a request close | this branch | Decision 1 |
+| 4. After a renewal and an installed snapshot, a revocation did not reach a claim that waited | this branch | All that stand for one login share its end and that it is over |
+| 5. Who may only write a partition attaches a value of that partition and claims it | ADR-030 | Not changed, see below |
+| 6. The bucket of a Flow without a partition was a key | ADR-030 | Decision 17 |
+| 7. A kept value was read by the id of a Flow that is gone | this branch | Decision 8 |
+| 8, 12. A cut-off member signed in by an old snapshot; a flood of connections held up its sign-ins | v0.1.0, ADR-063 | ADR-063, decisions 3 and 4 |
+| 9. A user this release cannot read is left out | ADR-030 | Not changed, see below |
+| 10. An issuer with some hundreds of patterns was refused its own | this branch | Decision 5 |
+| 11. A new password for the issuer ended every claim of its logins; a later claim of an HTTP request had the rights of its start | this branch | Decision 1 |
+| 13. A fork asked for the right to write only | ADR-030 | Decision 18 |
+
+Not changed, and why:
+
+- *2, inside the shard.* A claim is decided on the shard and its user is changed on shard 0. Asking
+  once more there narrows the time between the two and does not end it. A claim let in before the
+  change is concurrent with it, as any other command is.
+- *5.* The right to write a partition with that to claim is the right to be given what its Flows
+  carry: who has both may claim the Flow whose value it is, before it ends or once rewound. With
+  the right to read asked for as well, a producer that may only write could no longer attach the
+  value it has just put. To keep a producer from reading, leave out `+flow.claim_due`.
+- *9.* Its user is left out, so it signs in no one, and `default` is off when it cannot be read. What
+  is left is a node whose `default` never got a password, and that is open with any password
+  whoever else there is (ADR-030). Format levels keep such users from a member that cannot read
+  them.
+- `ACL SETUSER ""` makes a user without a name, as in v0.2.16. It cannot issue.
+- A value of another partition in the same slot is refused where the partition of the reference is
+  not known. That is the safe way to be wrong.
+- A busy native connection may close up to 240 ms after its login's end, as its timer looks at
+  other things first. It is given no Flow in that time.
+
 ## Checked
 
 On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
@@ -296,11 +349,18 @@ The second review's tests failed first too; the commits say how. A few of them:
 - a comparison of patterns that ran for more than 8 minutes, now 0.3 s in a debug build;
 - a wrong secret refused in 0.06 ms, where an unknown name took 129 ms.
 
+And of the third's:
+
+- a connection with half a request open 15 s after a login of 3 s was made;
+- `FLOW.CREATE` in `__flow_auto__:239` asking for that key and not for `f1`;
+- the payload `pay-secret` read by a login of type `mail`;
+- 32 keys within 400 patterns `~*:tenant-0001:*` refused.
+
 The tests of the model, of shard 0's decisions, of the attached keys and of each transport passing
 the rights along were written with their code, not before it.
 
-**The five SDKs**, from their repositories (Java: the 0.9.0 jar), each with a login of `~acme:* +@worker` and three types, issued
-by a user who may only issue: Python, Go, TypeScript, Java and Elixir each ran a queue worker with
+**The five SDKs**, from their repositories (Java: the 0.9.0 jar), each with a login of
+`~acme:* +@worker` and three types, issued by a user who may only issue: Python, Go, TypeScript, Java and Elixir each ran a queue worker with
 a retry, a push subscription, a workflow with children and their results, what is refused, a
 renewal and a revocation. They send the commands through the call each has for any command, so
 none needs a release for it. After a revocation four of them say `WRONGPASS`, Java that the
