@@ -345,6 +345,8 @@ fn commands_read_or_write_their_keys_as_elixir_lists_them() {
     assert_eq!(access("FLOW.CREATE"), Access::Write);
     assert_eq!(access("FLOW.CLAIM_DUE"), Access::Write);
     assert_eq!(access("FLOW.QUERY.INDEXES"), Access::ReadWrite);
+    // It hands out copies of what the Flow holds; Elixir lists it as a write.
+    assert_eq!(access("FLOW.FORK"), Access::ReadWrite);
 }
 
 #[test]

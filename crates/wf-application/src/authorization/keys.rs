@@ -32,7 +32,9 @@ pub const GLOBAL: &[u8] = b"*";
 pub(super) const READS: &str = "FLOW.VALUE.MGET";
 
 /// What a command does with its keys, as Elixir's `KeyDiscovery` lists
-/// Flow commands; a command it does not list reads and writes.
+/// Flow commands; a command it does not list reads and writes, and so does
+/// `FLOW.FORK`, which it lists as a write: a fork's payload and values are
+/// those of the Flow it is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     /// Reads its keys.
@@ -98,7 +100,6 @@ pub fn access(command: &str) -> Access {
         | "FLOW.CANCEL"
         | "FLOW.CANCEL_MANY"
         | "FLOW.REWIND"
-        | "FLOW.FORK"
         | "FLOW.FORK.CANCEL"
         | "FLOW.RETENTION_CLEANUP"
         | "FLOW.EFFECT.RESERVE"
