@@ -81,7 +81,7 @@ ACL ISSUED [ALL | BY <issuer>]
 | `+@flow`, `-@flow` | Allows or denies a category. `+@all` is everything. |
 | `+@worker` | Allows what the workers of the SDKs send: claim or push, read a Flow and its values, complete, fail, retry, release, extend, transition, continue, effects and children, and what a connection needs. Not creating Flows: add `+FLOW.CREATE`. |
 | `+ACL\|ISSUE`, `-ACL\|ISSUE` | May issue [temporary logins](#temporary-logins), or not. Who may run `ACL SETUSER` may, unless you take it away. |
-| `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none). `~*` is all. |
+| `~tenant-a*` | May read and write Flows whose partition starts so (or whose id does, when they have none), and limits, budgets and circuits whose name does. `~*` is all, and only it allows a command over all partitions. |
 | `%R~tenant-a*`, `%W~tenant-a*` | May only read, or only write, those. |
 | `resetkeys` | Takes the partitions away. |
 | `expireat:<ms>`, `persist` | The user stops working at that time, in milliseconds since 1970, and its connections are closed; or never does. |
@@ -151,12 +151,14 @@ The worker signs in with these as any user does:
   closed then, and a claim that waits gets nothing more. What the worker still held
   goes to another once the lease ends. An hour later or a week, up to 7 days:
   `ACL RENEW` from the issuer, before the end, and the connections stay open.
+- **What waits goes by the rights of now.** When the worker or its issuer loses a right, a claim
+  that waits answers with no Flow and a push subscription ends.
 - **It ends early** when it is revoked, or when its issuer is turned off or deleted.
   A new password for the issuer does not end its logins: after a leak, send
   `ACL REVOKE ALL` too.
 - `TYPE` keeps it to Flows of these types: it claims, creates and reads only them, puts
   named values on no others, and does to any other Flow only what a lease allows. Commands that name no type, such as
-  `FLOW.QUERY` and `FLOW.SIGNAL`, are refused. Name the types of the children that a
+  `FLOW.QUERY`, `FLOW.SIGNAL` and `FLOW.EFFECT.GET`, are refused. Name the types of the children that a
   worker starts too. **It keeps an honest worker to its
   work, it does not keep tenants apart**: lease tokens can be guessed. Give each
   tenant partitions of its own and a key pattern for them.
@@ -165,8 +167,9 @@ The worker signs in with these as any user does:
 - `ACL RENEW` and `ACL REVOKE` of another user's logins take the right to run
   `ACL SETUSER` and `ACL DELUSER`; to list them, `ACL LIST`.
 - A user has 10,000 logins at most at a time, and there are 20,000 at most in all.
-- In a group, issue them once every member runs a release that has them. Until then
-  they do not work on the older members.
+- In a group that was upgraded from 0.2.16 or before, `ACL ISSUE` and `+ACL|ISSUE` are
+  refused until every member runs the new release and you sent
+  [`CLUSTER.UPGRADE FINALIZE`](#clusterupgrade).
 
 ## CLUSTER.ROLE
 

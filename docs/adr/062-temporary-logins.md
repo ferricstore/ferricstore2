@@ -3,11 +3,11 @@
 Status: accepted (2026-12-30). The user asked for "an ability to create temporary creds for
 workers", chose that the server issues them, and asked two things of it: whoever may issue
 cannot give permissions it does not have, and a connection whose login expired is closed.
-Design and review are solo; no independent review is claimed. Amends
+The design is solo. The user had another agent review the code; what it found, and what became of
+each finding, is under [Second review](#second-review). Amends
 [ADR-030](030-authentication-and-acl.md) (users), [ADR-037](037-flow-push-delivery.md) and
 [ADR-038](038-http-api-and-console.md) (when a claim stops waiting) and
-[ADR-047](047-a-format-level-for-rolling-upgrades.md) (a name in the users' rules that the last
-release does not know).
+[ADR-047](047-a-format-level-for-rolling-upgrades.md) (format level 4).
 
 ## Context
 
@@ -29,6 +29,14 @@ Measured on v0.2.16:
 1. **A connection ends when its login does**, also one that is idle or waits for a Flow. A claim
    that waits takes nothing from then on, over TCP, TLS, push and HTTP. This holds for every user
    with an expiry. What the worker still holds goes to another once its lease ends.
+   - **What waits for a Flow ends with the right to it.** A claim or a subscription that waits is
+     asked again whether its user, and the issuer of a login, still stand as they did when it
+     began. Once either changed or is gone, it answers with no Flow, and the next command is
+     checked by the rights of now. A renewal ends nothing, nor does a change that changes nothing.
+   - A login's end may move, by a renewal or by an end given to its issuer. A connection looks at
+     the end its login has now, not at the one it signed in with.
+   - A connection that did not sign in has no login to end. It stays when `default` is off or
+     over, and may do nothing but sign in; else no one could.
 
 ### The commands
 
@@ -48,6 +56,8 @@ Measured on v0.2.16:
      random bits. The password is 256 random bits. Both fit in a URL as they are. The password is
      told once and kept as a digest.
    - The rules are key patterns and commands, as in `ACL SETUSER`. There must be one of each.
+   - A user without a name issues nothing: the view keeps no login of one, so nothing would count,
+     list or remove them.
 3. **`+@worker`** names the commands a worker of the SDKs sends: claim, push, complete, fail,
    retry, release, extend, transition, continue, effects, children, the `FLOW.GET` of a push
    worker, the values of a step, and what a connection needs.
@@ -61,6 +71,8 @@ Measured on v0.2.16:
 
 5. **It is checked twice.** Once when it is issued: each command must be one the issuer may run,
    and each pattern must lie within one of the issuer's. The refusal names what is too much.
+   Shard 0 compares the patterns, so a comparison has a budget of a million steps, about a
+   millisecond. Patterns made to take longer are refused, never taken unread.
    Then **at every command: a login may do what it was given and what its issuer may do now.**
    So a right taken from the issuer is gone from its logins, and a mistake in the first check
    cannot give anything away.
@@ -81,7 +93,12 @@ Measured on v0.2.16:
    - **It is a limit, not a wall.** A lease token is made of the worker's name, the time and a
      counter: who knows them can finish a Flow of another type in the same partition. The
      partitions are the wall; give each tenant its own.
-   - A shared value has no type and is not checked for one.
+   - A shared value has no type and is not checked for one. A value of a Flow that is gone is
+     refused, as nobody knows its type.
+   - A refusal does not name the type that a Flow has. That a Flow is there cannot be hidden from
+     who may write in its partition: `FLOW.CREATE` says so.
+   - `FLOW.EFFECT.GET` is in `@worker`, but a login with types is refused it: it carries no lease.
+     `FLOW.EFFECT.RESERVE` tells the same.
 
 ### How it is kept
 
@@ -94,12 +111,16 @@ Measured on v0.2.16:
 10. **The leader's shard 0 deletes a login a minute after its end**, 256 at a time. The minute is
     for members whose clocks differ.
 11. **Signing in checks a SHA-256 digest**, in constant time, on the connection's own thread. A
-    slow hash protects a password someone thought of; this one is 256 random bits.
+    slow hash protects a password someone thought of; this one is 256 random bits. A wrong secret
+    does go through the slow hash, as a name no one has does: refused at once, it told which
+    logins live.
 12. **An issue or a renewal wakes nobody.** A change of a user makes every connection look at the
     users again. A new login is no concern of the others, and a renewed one's end is shared with
     its sessions. A revocation does wake them. An issue does not write `acl.conf` either.
-13. At most 10,000 logins of one issuer and 20,000 in all. A node with hardly any memory or disk
-    left refuses an issue as it does what only adds (ADR-056), never a renewal or a revocation.
+13. At most 10,000 logins of one issuer and 20,000 in all. At the limit an issue first removes
+    those that ended and were not swept yet, 256 at most, and is refused when there is none. A node
+    with hardly any memory or disk left refuses an issue as it does what only adds (ADR-056), never
+    a renewal or a revocation.
 
 ### What only the shard knows
 
@@ -113,22 +134,32 @@ Measured on v0.2.16:
     - One reference that is not the caller's refuses the read. A partition that is not there is
       refused in the same words as another's, so nobody finds out which there are.
     - A transport that forgets to send the rights along is refused, not let through.
-15. **A value attached by its reference must be of the Flow's own partition**, unless the caller
-    has every key. Until now a user of `~acme:*` could create a Flow with another tenant's
-    reference as its payload and read it there. A reference is no secret: it is made of the
-    hash, the Flow's id and a version. It needed a partition in the same slot, one in 1,024. This
-    was so since ADR-030.
+15. **To attach a value by its reference is to read it.** Who reads the Flow reads the value
+    there. So the value must be of the Flow's own partition, or one the caller may read; the
+    right to write is not enough. A login of some types may not attach the value of a Flow of
+    another. Until now a user of `~acme:*` could create a Flow with another tenant's reference
+    as its payload and read it there. A reference is no secret: it is made of the hash, the
+    Flow's id and a version. It needed a partition in the same slot, one in 1,024. This was so
+    since ADR-030.
+16. **A key is checked where the Flow lands.** An item of a batch, or a child, whose
+    `partition_key` is null is in its batch's or its parent's partition; it was checked there, and
+    made or changed in another. A partition named with no bytes is one of its own; it was checked
+    by the Flow's id.
+17. **Every partition is no name.** A command over all of them needs a pattern of every key,
+    `~*`. It was matched as if its name were `*`, which patterns such as `~?` and `~[^_]*` take.
+18. **A claim that spends from a limit needs the limit's key**, as the commands on the limit do.
 
 ### Older releases
 
-16. **No format level.** v0.2.16 cannot read a login's line, nor that of a user with
-    `+acl|issue`. It keeps and replicates the record and leaves the user out: it cannot sign in
-    there. That is what an older member should do with a right it does not know, so nothing has
-    to be raised, and a group may still go back. Issue once every member runs this release: until
-    then a login does not work on the older ones.
-    - One user must not be unreadable: `default` that is missing is open to all. So
-      `acl|issue` cannot be named for `default`, and from this release on a stored `default` that
-      cannot be read is off.
+19. **Logins, and the rule `acl|issue`, are format level 4** (ADR-047). v0.2.16 cannot read
+    such a user and leaves it out. A group could so end with a member that knows no user with a
+    password, which is open to all; and an older leader deletes an issuer without its logins,
+    which would work again for the next user of that name.
+    - In a group both are refused until every member reads the level and `CLUSTER.UPGRADE
+      FINALIZE` raised it. A new group is there at once.
+    - A node of its own writes the level in its log before the first of them, and in its
+      snapshots. From then on an older release does not start on its data.
+    - From this release on a stored `default` that cannot be read is off.
 
 ## Consequences
 
@@ -138,7 +169,11 @@ Measured on v0.2.16:
 - A login made on the leader may reach another member some milliseconds later. A worker that signs
   in there at once may be refused, and tries again.
 - Two checks for a login where a user has one: its own rules and its issuer's.
-- A user of some partitions who attached a value from outside them is refused with `NOPERM`.
+- A user of some partitions who attached a value from outside them is refused with `NOPERM`. So
+  is one whose claim spends from a limit outside them.
+- A batch item with a null partition is made in its batch's partition, where it was made in one of
+  its id's.
+- With the first login, or the first user with `+acl|issue`, there is no way back to v0.2.16.
 - A backup holds the logins of its time. One restored brings back a revoked login that had not
   expired by then.
 
@@ -154,8 +189,12 @@ Measured on v0.2.16:
 - **Check the type at the Flow for every command.** The lease holder's type is known there, so
   it would be a wall. It takes the types through every write path to the shard. Decision 14 does
   it for the three commands that carry neither a type nor a lease.
-- **A format level for the new words.** It would refuse an issue until `FINALIZE`, and end the way
-  back to the last release for a login that lives an hour.
+- **No format level**, as this was first built: an older member leaves the user out, which is what
+  it should do with a right it does not know, and the group may still go back. The second review
+  showed what else an older member then does (decision 19).
+- **Ask `FLOW.PUSH.SUBSCRIBE` and `FLOW.COMPLETE_AND_CLAIM` of the user's rules by their own
+  names.** They stand for `FLOW.CLAIM_DUE`, and for that and `FLOW.COMPLETE_MANY` (ADR-036,
+  ADR-037), so who has those has these. Users who name only the latter would stop working.
 
 ## New files and types
 
@@ -165,16 +204,26 @@ Measured on v0.2.16:
   touches, its keys and its Flows), `reader.rs` (`Reader`: the rights a command carries to the
   shard), `keys/attached.rs` (the keys of attached values). Whether a pattern lies in another is
   in `pattern/glob.rs`. `AccessService::key_rules` is gone: every check goes through `Rights`.
+  `commands/queue/cancellation.rs`: `Closed` (who waited hung up) and `Cancellation` (that, and
+  the `Standing` of its user and the issuer).
 - `wf-node`: `composition/access/issue.rs` (the four commands), `state/users/logins.rs` (what
-  shard 0 decides and sweeps), `state/readable.rs` (what a `Reader` is asked).
+  shard 0 decides and sweeps), `state/readable.rs` (what a `Reader` is asked),
+  `composition/snapshot/load/users.rs` (users an older release put in another shard).
 
 ## Found on the way
 
 - **A node on its own lost most of its users when it restarted from a snapshot**, in every release
   up to v0.2.16. The snapshot's users went to the shard their names hash to, not to shard 0. With
   `default` among them any password signed in as the administrator. A group was never affected.
-  The users go to shard 0 now, and those an affected node still has in its files come back.
-- The attached values of decision 15.
+  The users go to shard 0 now.
+  - Users of an affected node that are still in its snapshot files, in another shard's part, were
+    lost to it since: `ACL DELUSER` said there is no such user. So they come back **off**, and the
+    log names them at the start: `ACL SETUSER <name> on` or `ACL DELUSER <name>`. `default` comes
+    back as it was, since without it the node is open to all.
+- **A change of a user made while a node on its own took a snapshot could be lost** at the next
+  restart: a password went back, a deleted user was back. Whether the snapshot had the change was
+  asked of the shard the name hashes to.
+- Decisions 15 to 18, all since key patterns came (ADR-030).
 - `expireat:` was said to be in seconds in the docs; it is in milliseconds.
 
 ## Design review (solo)
@@ -192,6 +241,39 @@ Measured on v0.2.16:
 - *What does it cost the others?* A session without an expiry takes one branch more where it
   waits. A connection holds eight bytes more. Checked below.
 
+## Second review
+
+The user had another agent (Gemini) read the branch at `cbee5578`. It named 18 findings. Each was
+confirmed in the code or with a test that failed, and fixed with that test in the same commit;
+none was taken on its word.
+
+| Finding | Since | What became of it |
+|---|---|---|
+| 1. A connection that did not sign in was closed when `default` was over, so nobody could sign in | this branch | Decision 1 |
+| 2. A user changed during a snapshot went back at the restart | v0.1.0 | "Found on the way" |
+| 3, 9. An older member that left out the only user with a password was open to all; an older leader deleted an issuer without its logins, and left such users out of `acl.conf` | this branch | Decision 19 |
+| 4, 5. A null partition of an item or a child passed the check of another | ADR-030 | Decision 16 |
+| 6, 7. A value attached with the right to write alone, or from a Flow of another type | ADR-030, this branch | Decision 15 |
+| 8. A user found in another shard's part of a snapshot came back on, though deleted since | this branch | Off, and named in the log |
+| 10, 13, 14. A claim or subscription that waited went on after a right was taken, the issuer got an end, or, over HTTP, the login was revoked; a renewed HTTP claim stopped at the old end | this branch | Decision 1 |
+| 11. A user without a name could issue logins that nothing counts | this branch | Decision 2 |
+| 12. Patterns made to be slow to compare held shard 0 for minutes | this branch | Decision 5 |
+| 15. A value of a Flow that is gone was read whatever its type | this branch | Decision 8 |
+| 16. A claim spent from another's limit; an empty partition was checked by the Flow's id | ADR-030 | Decisions 16, 18 |
+| 17. The refusal named the type; a wrong secret told that a login lives | this branch | Decisions 8, 11 |
+| 18. `ACL LOAD` could log an issuer's removal before its logins'; ended logins counted at the limits until the sweep | this branch | Logins first; decision 13 |
+
+Not changed, and why:
+
+- That a Flow is there cannot be hidden from who may write in its partition (decision 8).
+- `ACL RENEW` and `ACL REVOKE` tell whether a login of that name lives. The name holds 120 random
+  bits, so nobody tries them.
+- `-flow.push.subscribe` alone takes nothing away (see Alternatives).
+- Who may run `ACL DELUSER` may delete a login with it, also without `acl|issue`: it deletes any
+  user.
+- The comparison of the secret folds over two digests with no early exit, so there is no timing
+  to read from it.
+
 ## Checked
 
 On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
@@ -206,6 +288,13 @@ On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
 - a login's `FLOW.GET` and `FLOW.VALUE.MGET`: `NOPERM` for its own Flows;
 - a foreign value attached: the read answered `their-secret`;
 - a named value on a Flow of its own type: `NOPERM`, found by the Python SDK's `put_value`.
+
+The second review's tests failed first too; the commits say how. A few of them:
+
+- a claim given a Flow after `ACL SETUSER scaler -flow.claim_due`;
+- a Flow of another partition cancelled through an item with a null partition;
+- a comparison of patterns that ran for more than 8 minutes, now 0.3 s in a debug build;
+- a wrong secret refused in 0.06 ms, where an unknown name took 129 ms.
 
 The tests of the model, of shard 0's decisions, of the attached keys and of each transport passing
 the rights along were written with their code, not before it.

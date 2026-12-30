@@ -136,8 +136,8 @@ again with a `max_bytes` of that size.
 
 A [user limited to some partitions](server.md#acl) reads the values that are in them:
 those of its Flows, and those put with a `PARTITION` of its own. For any other
-reference the whole read is refused with `NOPERM`. It attaches a value with
-`PAYLOAD_REF` or `value_refs` only to a Flow of the value's own partition. A value put
+reference the whole read is refused with `NOPERM`. With `PAYLOAD_REF` or `value_refs`
+it attaches a value of the Flow's own partition, or one it may read. A value put
 without a partition takes a user with every key, `~*`.
 
 ## FLOW.SIGNAL

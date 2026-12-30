@@ -3,7 +3,8 @@
 Status: accepted (2026-12-04). Solo decision on the user's request ("i
 want tls and auth"); no independent review is claimed. Amended by
 [ADR-062](062-temporary-logins.md) (30 Dec 2026): logins that a user without `ACL SETUSER`
-issues, `FLOW.VALUE.MGET` for users of some keys, and values attached by reference.
+issues, `FLOW.VALUE.MGET` for users of some keys, values attached by reference, and which key an
+item without a partition, an unnamed partition and every partition are.
 
 ## Context
 
@@ -80,17 +81,21 @@ passwords are already hashes. Hashes use Elixir's format
    touches against them:
    - a Flow's partition, or its id when it has none; a partition named
      `GLOBAL` is every partition;
-   - a batch, each of its Flows where it lands; a spawn, the parent and
-     each child's partition;
+   - a batch, each of its Flows where it lands: in the batch's partition
+     when it names none; a spawn, the parent and each child's partition,
+     the parent's when it names none;
+   - a claim that spends from a limit, the limit's scope too (ADR-062);
    - a policy command, its type; a governance record, its scope; a new
      approval, its id, Flow and scope; a new schedule, its id and its
      target's partition or id;
    - `*` for a get or history without a partition, a claim naming none, a
      query not pinned to one, and commands over every partition (lists,
      the overview, retention cleanup, `FLOW.QUERY.INDEXES`, schedule and
-     approval commands by id). Only a pattern taking `*` covers it;
+     approval commands by id). It is no name: only a pattern of every key,
+     such as `~*`, covers it (ADR-062);
    - a value read by its reference, the partition it is in, which the shard
-     knows (ADR-062); one attached to a Flow, the Flow's own partition.
+     knows (ADR-062); one attached to a Flow, the Flow's own partition or
+     one the user may read.
 
    A command reading its keys needs a pattern granting reads, one writing
    them a pattern granting writes, as Elixir's `KeyDiscovery` lists the

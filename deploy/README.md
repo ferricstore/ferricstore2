@@ -381,7 +381,9 @@ at once. It can go back to an older release until it stores the first of them:
 - for 0.2.15 and before, until it changes a Flow that carries 1 KiB or more of named
   values, signal keys, effects, children or attributes, or writes the history of one
   that carried less through several events: about 1 KiB of it, all events taken
-  together. It writes a history with its next snapshot, or when such a Flow ends.
+  together. It writes a history with its next snapshot, or when such a Flow ends;
+- for 0.2.16 and before, until the first temporary login, or the first user with
+  `+ACL|ISSUE`.
 
 From then on the older release refuses the data when it starts. So keep a copy of
 the data directory, taken while the node is stopped, if you may want to go back.
