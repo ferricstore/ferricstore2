@@ -221,3 +221,20 @@ fn a_login_works_on_every_member_of_a_group() -> TestResult {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+/// A `default` user that ended keeps no one from signing in: a connection
+/// starts without a user, and stays until it says who it is.
+#[test]
+fn an_ended_default_user_locks_no_one_out() -> TestResult {
+    let node = Node::start("issued-default-ended")?;
+    node.admin(&["ACL", "SETUSER", "admin", "on", ">s3cret", "~*", "+@all"])?;
+    node.admin(&["ACL", "SETUSER", "default", "expireat:1"])?;
+    let mut client = Native::connect(node.native)?;
+    std::thread::sleep(Duration::from_millis(300));
+    let (status, why) = client.call(&["PING"])?;
+    assert!(status != 0 && why.contains("NOAUTH"), "{status} {why}");
+    let (status, why) = client.call(&["AUTH", "admin", "s3cret"])?;
+    assert_eq!(status, 0, "{why}");
+    assert_eq!(client.call(&["PING"])?.0, 0);
+    Ok(())
+}

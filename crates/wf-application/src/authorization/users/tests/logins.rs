@@ -229,3 +229,44 @@ fn a_login_of_the_open_default_user_is_held_to_its_rules() -> TestResult {
     )));
     Ok(())
 }
+
+/// A user without a name cannot issue: the view keeps no login of one, so
+/// nothing would count, list or remove it.
+#[test]
+fn a_user_without_a_name_issues_nothing() -> TestResult {
+    let nameless = make_user(SCALER)?;
+    let words = ["TTL", "60", "~acme:*", "+@worker"].map(|word| word.as_bytes().to_vec());
+    let login = Issue::read(&words)?.login(b"", &nameless, secret::digest(b"random"), NOW);
+    assert!(
+        matches!(&login, Err(Refusal::NoPerm(why)) if why.contains("may not issue")),
+        "{login:?}"
+    );
+    Ok(())
+}
+
+/// A connection that did not sign in runs as `default` or as nobody yet.
+/// Either way it stays when `default` ends: how else would one sign in?
+#[test]
+fn a_connection_that_did_not_sign_in_outlives_the_default_user() -> TestResult {
+    for password in ["#pbkdf2-sha256$100000$c2FsdA$ZGlnZXN0", "nopass"] {
+        let admin = ["on", password, "~*", "+@all"];
+        let users = Users::default();
+        users.put(b"admin", Some(make_user(&admin)?));
+        users.put(
+            b"default",
+            Some(make_user(&["on", "nopass", "~*", "+@all", "expireat:1"])?),
+        );
+        let mut session = users.open();
+        assert_eq!(session.left(|| NOW), None);
+        assert!(users.current_with_clock(&mut session, || NOW), "{password}");
+        let asked = users.check(&session, "PING", NOW);
+        assert!(asked.is_err(), "{password}: {asked:?}");
+        // Who signed in as `default` ends with it.
+        let Credential::Open(mut signed) = users.credential(b"default", 0) else {
+            return Err("default takes no password".to_owned());
+        };
+        assert_eq!(signed.left(|| NOW), Some(Duration::ZERO));
+        assert!(!users.current_with_clock(&mut signed, || NOW));
+    }
+    Ok(())
+}

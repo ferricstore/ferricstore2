@@ -228,10 +228,11 @@ pub fn ends(ttl_ms: u64, issuer: &User, now_ms: u64) -> u64 {
 /// logins.
 ///
 /// # Errors
-/// `NOPERM` for one who is off, expired, a temporary login itself or without
-/// the right.
+/// `NOPERM` for one who is off, expired, a temporary login itself, without
+/// the right or without a name, which a login is kept with.
 pub fn may_issue(name: &[u8], issuer: &User, now_ms: u64) -> Result<(), Refusal> {
-    if issuer.active(now_ms) && issuer.issuer().is_none() && issuer.allows(ISSUE) {
+    let may = issuer.active(now_ms) && issuer.issuer().is_none() && issuer.allows(ISSUE);
+    if may && !name.is_empty() {
         return Ok(());
     }
     Err(Refusal::NoPerm(format!(

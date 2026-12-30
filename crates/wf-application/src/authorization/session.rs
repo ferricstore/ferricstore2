@@ -72,9 +72,10 @@ impl Session {
         self.issuer = rights.issuer.map(Arc::clone);
     }
 
-    /// How long until this session's user expires (ADR-062), none once it
-    /// did; `None` for a user who does not. The clock is read only for one
-    /// who does.
+    /// How long until this session ends with its user (ADR-062), none once
+    /// it did; `None` for a user who does not expire. A connection that did
+    /// not sign in stays when `default` expires: it may do nothing then but
+    /// sign in. The clock is read only for a user who expires.
     ///
     /// ```
     /// use wf_application::authorization::Session;
@@ -83,6 +84,7 @@ impl Session {
     /// assert_eq!(Session::default().left(|| 1_000), None);
     /// ```
     pub fn left(&self, now_ms: impl FnOnce() -> u64) -> Option<Duration> {
+        self.user.as_ref()?;
         let at = self.expires_at_ms()?;
         Some(Duration::from_millis(at.saturating_sub(now_ms())))
     }
