@@ -73,6 +73,62 @@ fn a_member_that_has_not_caught_up_lets_no_one_in() -> TestResult {
     Ok(())
 }
 
+/// Settings under which a member keeps snapshots, and little log.
+fn snapshots() -> Vec<(&'static str, String)> {
+    vec![
+        ("FERRICSTORE_SNAPSHOT_EVERY", "20".to_owned()),
+        ("FERRICSTORE_KEEP_LOGS", "5".to_owned()),
+    ]
+}
+
+/// A member that started from a snapshot and is cut off signs in no one by
+/// the users of it: they may be gone, or have another password by now.
+#[test]
+fn a_member_that_is_cut_off_signs_in_no_one_by_its_snapshot() -> TestResult {
+    let root = data_dir("behind-snapshot")?;
+    let mut group = members(&root, [1, 2, 3], |_| snapshots())?;
+    let ports: Vec<u16> = group.http.values().copied().collect();
+    let rules = json!(["ACL", "SETUSER", "bob", "on", ">old", "~*", "+@all"]);
+    led(&ports, &rules)?;
+    let kept = root.join("1").join("group-snapshots");
+    let taken = || std::fs::read_dir(&kept).is_ok_and(|kept| kept.flatten().count() > 0);
+    for flow in 0..400 {
+        let create = json!([
+            "FLOW.CREATE",
+            format!("f{flow}"),
+            "TYPE",
+            "mail",
+            "PARTITION",
+            "acme:1"
+        ]);
+        led(&ports, &create)?;
+        if flow > 60 && taken() {
+            break;
+        }
+    }
+    assert!(taken(), "no snapshot");
+    for id in 1..=3 {
+        group.kill(id)?;
+    }
+    group.start(1, snapshots())?;
+    let (port, web) = (group.native(1)?, *group.http.get(&1).ok_or("no port")?);
+    let native = std::thread::spawn(move || {
+        let mut client = Native::connect(port).map_err(|error| error.to_string())?;
+        let answer = client.call(&["AUTH", "bob", "old"]);
+        answer.map_err(|error| error.to_string())
+    });
+    let bob = Login {
+        name: "bob".to_owned(),
+        password: "old".to_owned(),
+    };
+    assert_eq!(ask(web, Some(&bob), &json!(["ACL", "LIST"]))?.0, 503);
+    let (status, why) = native.join().map_err(|_| "panicked")??;
+    assert!(status != 0 && !why.contains("WRONGPASS"), "{status} {why}");
+    drop(group);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 /// A worker that signs in at a member that just started is let in, however
 /// far the member is behind: it is not told that its password is wrong.
 #[test]

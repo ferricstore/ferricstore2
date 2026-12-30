@@ -40,6 +40,8 @@ pub(crate) struct Access {
     directory: PathBuf,
     /// The sign-in attempts of every transport (ADR-038).
     attempts: Arc<Limiter>,
+    /// Who waits for the group's users (ADR-063).
+    waiting: sign_in::Waiting,
 }
 
 impl Access {
@@ -49,6 +51,7 @@ impl Access {
             pool,
             directory,
             attempts: Arc::default(),
+            waiting: sign_in::Waiting::default(),
         }
     }
 

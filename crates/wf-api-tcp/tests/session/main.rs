@@ -37,6 +37,7 @@ mod handshake;
 mod lanes;
 mod negotiation;
 mod no_reply;
+mod opening;
 mod options;
 mod pipeline_rules;
 mod prefer;

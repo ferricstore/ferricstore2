@@ -1,7 +1,8 @@
 //! Signing in: the user's password or a temporary login's secret, checked
 //! once this node knows its users (ADR-063).
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use wf_application::authorization::{Credential, Session, secret};
 use wf_application::commands::flow::policy::PolicyGet;
@@ -16,6 +17,39 @@ use crate::supervision::auth::{CryptoJob, Room, STAND_IN};
 /// may: to come back, in the words of an attempt past the limit.
 const TOO_MANY_WAIT: &str = "ERR too many authentication attempts; retry after 1000 ms";
 
+/// Who waits for this node to know its users. One question to the group
+/// answers them all, so any number of clients that connect meanwhile delays
+/// no one's answer.
+#[derive(Debug, Default)]
+pub(super) struct Waiting(Mutex<Vec<Asked>>);
+
+struct Asked(Reply<()>);
+
+impl fmt::Debug for Asked {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Asked")
+    }
+}
+
+impl Waiting {
+    /// Adds `done`; whether the group is to be asked, as no one waits yet.
+    fn join(&self, done: Reply<()>) -> bool {
+        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        waiting.push(Asked(done));
+        waiting.len() == 1
+    }
+
+    /// Tells everyone what the group answered.
+    fn tell(&self, known: &Result<(), ServiceError>) {
+        let mut waiting = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let told = std::mem::take(&mut *waiting);
+        drop(waiting);
+        for Asked(done) in told {
+            done(known.clone());
+        }
+    }
+}
+
 /// Calls `done` once this node knows its users: at once, but in a group's
 /// member that started and has not caught up since. That asks the leader as a
 /// read does, then shard 0, which applies the changes of users; an error when
@@ -24,10 +58,13 @@ pub(super) fn when_known(router: &Arc<Router>, done: Reply<()>) {
     if !router.access.users.partial() {
         return done(Ok(()));
     }
+    if !router.access.waiting.join(done) {
+        return;
+    }
     let asked = Arc::clone(router);
     router.when_readable(Box::new(move |readable| {
-        if let Err(error) = readable {
-            return done(Err(error));
+        if readable.is_err() {
+            return asked.access.waiting.tell(&readable);
         }
         let known = Arc::clone(&asked);
         // Any read of shard 0 is answered after what was applied before it.
@@ -39,17 +76,18 @@ pub(super) fn when_known(router: &Arc<Router>, done: Reply<()>) {
             &asked,
             any,
             Box::new(move |answered| {
-                done(answered.map(|_| known.access.users.complete()));
+                let access = &known.access;
+                access
+                    .waiting
+                    .tell(&answered.map(|_| access.users.complete()));
             }),
         );
     }));
 }
 
 /// Signs in as `name` with `password`. A member that has not caught up with
-/// its group waits for it, since the user may be new or have another password
-/// there. When the group does not answer it goes by the users it has, so an
-/// administrator can still look at a member that is cut off; whom it does not
-/// let in may be right, and is told to come back.
+/// its group waits for it, since the user may be new, gone or have another
+/// password there; when the group does not answer it signs in no one.
 pub(super) fn authenticate(
     router: &Arc<Router>,
     name: &[u8],
@@ -66,15 +104,9 @@ pub(super) fn authenticate(
     let (waited, name) = (Arc::clone(router), name.to_vec());
     when_known(
         router,
-        Box::new(move |known| {
-            let unsure = known.is_err();
-            let told: Reply<Option<Session>> = Box::new(move |checked| {
-                reply(match checked {
-                    Ok(None) if unsure => Err(ServiceError::Unavailable),
-                    checked => checked,
-                });
-            });
-            check(&waited, &name, (password, Some(room)), told);
+        Box::new(move |known| match known {
+            Ok(()) => check(&waited, &name, (password, Some(room)), reply),
+            Err(error) => reply(Err(error)),
         }),
     );
 }
@@ -115,4 +147,35 @@ fn check(
         done: Box::new(move |matched| reply(Ok(session.filter(|_| open || matched)))),
     };
     router.access.send_crypto(job);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use wf_application::commands::queue::ServiceError;
+
+    use super::Waiting;
+
+    #[test]
+    fn one_question_answers_everyone_who_waits() {
+        let waiting = Waiting::default();
+        let (known, refused) = (Arc::new(AtomicUsize::new(0)), Arc::<AtomicUsize>::default());
+        let join = || {
+            let (known, refused) = (Arc::clone(&known), Arc::clone(&refused));
+            waiting.join(Box::new(move |told| {
+                let count = if told.is_ok() { known } else { refused };
+                count.fetch_add(1, Ordering::SeqCst);
+            }))
+        };
+        let told = || (known.load(Ordering::SeqCst), refused.load(Ordering::SeqCst));
+        assert_eq!([join(), join(), join()], [true, false, false]);
+        waiting.tell(&Err(ServiceError::Unavailable));
+        assert_eq!(told(), (0, 3));
+        // Who comes after that asks again.
+        assert_eq!([join(), join()], [true, false]);
+        waiting.tell(&Ok(()));
+        assert_eq!(told(), (2, 3));
+    }
 }

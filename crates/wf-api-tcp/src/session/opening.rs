@@ -13,7 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use crate::{frame, response};
 
 use super::tls::Tls;
-use super::{Shared, connection, dispatch};
+use super::{Shared, connection, dispatch, stop};
 
 /// What a client is told whose connection a member cannot open, as it does
 /// not know whether its group asks for a password.
@@ -22,16 +22,21 @@ const NOT_CAUGHT_UP: &str = "ERR this member has not reached its group since it 
 
 /// How long a client that is turned away has to read why and hang up.
 const TELLING: Duration = Duration::from_secs(1);
+/// How much of what it sent is read meanwhile: its first requests.
+const READ_MEANWHILE: u64 = 64 * 1024;
 
 /// Starts the connection of `client`, its address and its slot; once the
-/// node knows its users, when it does not yet.
+/// node knows its users, when it does not yet. A client that needs TLS and
+/// has none is turned away.
 pub(super) fn open(
     shared: &Arc<Shared>,
     stream: TcpStream,
     client: (IpAddr, OwnedSemaphorePermit),
     tls: Option<Arc<Tls>>,
 ) {
-    if shared.service.users_known() {
+    if tls.is_none() && shared.info.clients.require_tls {
+        tokio::spawn(refuse_plaintext(stream, client));
+    } else if shared.service.users_known() {
         start(shared, stream, client, tls);
     } else {
         tokio::spawn(start_later(Arc::clone(shared), stream, client, tls));
@@ -40,7 +45,7 @@ pub(super) fn open(
 
 /// As [`open`], after the node learned of its users. A client whose
 /// connection it cannot open is told so, unless it speaks TLS, and tries
-/// again.
+/// again; a server that stops waits for none.
 async fn start_later(
     shared: Arc<Shared>,
     mut stream: TcpStream,
@@ -52,8 +57,11 @@ async fn start_later(
         // The client may be gone.
         let _told = told.send(known.is_ok());
     }));
-    if known.await == Ok(true) {
-        return start(&shared, stream, client, tls);
+    let mut closing = Box::pin(shared.stop.clone().closing());
+    match stop::until(known, closing.as_mut()).await {
+        Some(Ok(true)) => return start(&shared, stream, client, tls),
+        Some(_) => {}
+        None => return,
     }
     tracing::debug!("client {} refused: the group does not answer", client.0);
     if tls.is_none() {
@@ -74,13 +82,10 @@ fn start(
     // ends, so its task holds the connection and nothing else
     // (ADR-039).
     let context = shared.context(peer, slot);
-    // Spawn plain, TLS-refused, and TLS tasks separately so plain TCP
-    // futures never pay for `TlsStream` / `TlsConn` state inside a
-    // combined enum future.
+    // Spawn plain and TLS tasks separately so plain TCP futures never pay
+    // for `TlsStream` / `TlsConn` state inside a combined enum future.
     if let Some(tls) = tls {
         tokio::spawn(secured(stream, tls, context, auth_watch));
-    } else if context.info.clients.require_tls {
-        tokio::spawn(refuse_plaintext(stream, context));
     } else {
         tokio::spawn(connection::run_plain(stream, context, auth_watch));
     }
@@ -107,23 +112,21 @@ async fn secured(
 }
 
 /// Tells a plaintext client TLS is required, as Elixir does (an error on
-/// lane 0, opcode 0 and request 0), and closes its connection, whose slot
-/// `held` keeps until then.
-async fn refuse_plaintext(mut stream: TcpStream, held: dispatch::Context) {
-    if let Ok(peer) = stream.peer_addr() {
-        tracing::debug!("plaintext client {} refused: TLS is required", peer.ip());
-    }
+/// lane 0, opcode 0 and request 0), and closes its connection, which keeps
+/// its `slot` until then.
+async fn refuse_plaintext(mut stream: TcpStream, (peer, slot): (IpAddr, OwnedSemaphorePermit)) {
+    tracing::debug!("plaintext client {peer} refused: TLS is required");
     refuse(
         &mut stream,
         "ERR TLS required: plaintext connections are not permitted",
     )
     .await;
-    drop(held);
+    drop(slot);
 }
 
-/// Tells a client why its connection does not open. What it had sent is read
-/// and dropped: closed with that unread, the connection would be reset, and
-/// the client might not see why.
+/// Tells a client why its connection does not open. What it had sent, up to
+/// [`READ_MEANWHILE`], is read and dropped: closed with that unread, the
+/// connection would be reset, and the client might not see why.
 async fn refuse(stream: &mut TcpStream, text: &str) {
     let Some(out) = refusal(text) else {
         return;
@@ -132,7 +135,8 @@ async fn refuse(stream: &mut TcpStream, text: &str) {
         stream.write_all(&out).await?;
         stream.shutdown().await?;
         let mut unread = [0_u8; 512];
-        while stream.read(&mut unread).await? > 0 {}
+        let mut sent = stream.take(READ_MEANWHILE);
+        while sent.read(&mut unread).await? > 0 {}
         Ok::<_, std::io::Error>(())
     };
     // The connection closes either way.
