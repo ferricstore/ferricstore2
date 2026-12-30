@@ -179,8 +179,8 @@ mod tests {
         let join = || {
             let (known, refused) = (Arc::clone(&known), Arc::clone(&refused));
             waiting.join(Box::new(move |told| {
-                let count = if told.is_ok() { known } else { refused };
-                count.fetch_add(1, Ordering::SeqCst);
+                told.map_or(&refused, |()| &known)
+                    .fetch_add(1, Ordering::SeqCst);
             }))
         };
         let told = || (known.load(Ordering::SeqCst), refused.load(Ordering::SeqCst));

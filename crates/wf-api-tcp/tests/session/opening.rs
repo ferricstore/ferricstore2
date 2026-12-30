@@ -27,9 +27,8 @@ impl Behind {
             let waiting =
                 std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
             if !waiting.is_empty() {
-                for done in waiting {
-                    done(Err(ServiceError::Unavailable));
-                }
+                let give_up = |done: Reply<()>| done(Err(ServiceError::Unavailable));
+                waiting.into_iter().for_each(give_up);
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(10));
