@@ -40,7 +40,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::{frame, response};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use wf_application::commands::flow::NodeService;
-use wf_application::commands::queue::Cancellation;
+use wf_application::commands::queue::Closed;
 
 pub use gauge::Gauge;
 pub use stop::Server;
@@ -256,7 +256,7 @@ impl Shared {
             service: Arc::clone(&self.service),
             info: Arc::clone(&self.info),
             client_id: self.taking.number(),
-            closed: Cancellation::new(),
+            closed: Closed::new(),
             node: Arc::clone(&self.node),
             session: self.service.session(),
             peer,

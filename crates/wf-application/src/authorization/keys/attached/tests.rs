@@ -49,8 +49,8 @@ fn flow_with(attached: Option<(&'static str, Term)>) -> Term {
 }
 
 /// Every command that attaches a value, as it does with `attached`.
-fn commands(attached: &Option<(&'static str, Term)>) -> TestResult<Vec<FlowCommand>> {
-    let item = flow_with(attached.clone());
+fn commands(attached: Option<&(&'static str, Term)>) -> TestResult<Vec<FlowCommand>> {
+    let item = flow_with(attached.cloned());
     let mut commands = Vec::new();
     let mut add = |name: &str, shared: &[(&'static str, Term)], list: Option<&'static str>| {
         let mut entries = match (list, &item) {
@@ -120,13 +120,13 @@ fn a_value_is_attached_with_the_caller_s_rights_or_every_key() -> TestResult {
         ("payload_ref", reference()),
         ("value_refs", options(&[("doc", reference())])),
     ] {
-        for mut command in commands(&Some(attached.clone()))? {
+        for mut command in commands(Some(&attached))? {
             assert_eq!(keys(&command)?, ["*"], "{command:?}");
             lend(&mut command, || Some(reader.clone()));
             assert_eq!(keys(&command)?.len(), 0, "{command:?}");
         }
     }
-    for mut command in commands(&None)? {
+    for mut command in commands(None)? {
         assert_eq!(keys(&command)?.len(), 0, "{command:?}");
         lend(&mut command, || Some(reader.clone()));
         assert!(

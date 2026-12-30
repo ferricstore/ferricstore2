@@ -20,7 +20,7 @@ use wf_application::commands::flow::{Term, term};
 use wf_application::commands::gateway::deadline::Late;
 use wf_application::commands::gateway::failure::{self, Failure, Status};
 use wf_application::commands::gateway::{self, Caller, Done};
-use wf_application::commands::queue::{Cancellation, ServiceError};
+use wf_application::commands::queue::{Closed, ServiceError};
 
 use crate::request::{Batch, Command, Wire};
 use crate::response::{Reply, Results};
@@ -39,7 +39,7 @@ fn now_ms() -> i64 {
 /// Ends a batch's waiting claim when the batch is dropped while a command
 /// is under way: its client is gone.
 struct Gone {
-    closed: Cancellation,
+    closed: Closed,
     under_way: bool,
 }
 
@@ -66,7 +66,7 @@ fn late() -> Failure {
 }
 
 /// Starts `command` for `session`'s user; its outcome goes to `done`.
-fn start(shared: &Shared, session: &Session, closed: &Cancellation, command: Command, done: Done) {
+fn start(shared: &Shared, session: &Session, closed: &Closed, command: Command, done: Done) {
     let caller = Caller {
         service: &*shared.node.service,
         session,
@@ -88,26 +88,36 @@ fn session_ends(session: &Session) -> Option<Instant> {
     Instant::now().checked_add(left)
 }
 
+/// Why a waiting claim waits no longer.
+#[derive(PartialEq, Eq)]
+enum End {
+    Time,
+    Stopped,
+}
+
 /// Resolves at `deadline`, or once the listener stops.
-async fn ending(deadline: Instant, mut stopping: watch::Receiver<bool>) {
+async fn ending(deadline: Instant, mut stopping: watch::Receiver<bool>) -> End {
     let stopped = async move {
         // A listener that is gone has stopped as well.
         let _stopped = stopping.wait_for(|stopping| *stopping).await;
     };
-    let _ended = tokio::time::timeout_at(deadline, stopped).await;
+    match tokio::time::timeout_at(deadline, stopped).await {
+        Ok(()) => End::Stopped,
+        Err(_) => End::Time,
+    }
 }
 
 /// What a started command answered; the error is its dropped callback.
 type Answered = Result<Result<Term, ServiceError>, oneshot::error::RecvError>;
 
-/// The command's answer, or nothing once `ending` resolves before it.
+/// The command's answer, or the end when `ending` resolves before it.
 async fn first(
     outcome: &mut oneshot::Receiver<Result<Term, ServiceError>>,
-    ending: &mut Pin<Box<impl Future<Output = ()>>>,
-) -> Option<Answered> {
+    ending: &mut Pin<Box<impl Future<Output = End>>>,
+) -> Result<Answered, End> {
     std::future::poll_fn(|context| match Pin::new(&mut *outcome).poll(context) {
-        Poll::Ready(answered) => Poll::Ready(Some(answered)),
-        Poll::Pending => ending.as_mut().poll(context).map(|()| None),
+        Poll::Ready(answered) => Poll::Ready(Ok(answered)),
+        Poll::Pending => ending.as_mut().poll(context).map(Err),
     })
     .await
 }
@@ -120,15 +130,15 @@ pub(super) async fn run(
     wire: Wire,
     deadline: Instant,
 ) -> Reply {
-    let closed = Cancellation::new();
+    let closed = Closed::new();
     let mut gone = Gone {
         closed: closed.clone(),
         under_way: false,
     };
     let limit = shared.settings.max_response_bytes;
     let mut results = Results::new(wire, batch.encoding, batch.commands.len(), limit);
-    let until = session_ends(session).map_or(deadline, |ends| ends.min(deadline));
-    let mut ending = Box::pin(ending(until, shared.stopping.clone()));
+    let until = || session_ends(session).map_or(deadline, |ends| ends.min(deadline));
+    let mut ends = Box::pin(ending(until(), shared.stopping.clone()));
     let mut ended = false;
     for command in batch.commands {
         if Instant::now() >= deadline {
@@ -147,19 +157,24 @@ pub(super) async fn run(
                 let _sent = sender.send(outcome);
             }),
         );
-        let early = if ended {
-            None
-        } else {
-            first(&mut outcome, &mut ending).await
-        };
-        let answered = if let Some(answered) = early {
-            answered
-        } else {
+        let answered = loop {
+            if ended {
+                break outcome.await;
+            }
+            let end = match first(&mut outcome, &mut ends).await {
+                Ok(answered) => break answered,
+                Err(end) => end,
+            };
+            // A login that was renewed meanwhile goes on (ADR-062).
+            let later = until();
+            if end == End::Time && later > Instant::now() {
+                ends = Box::pin(ending(later, shared.stopping.clone()));
+                continue;
+            }
             // The request's time is up or the listener stops: a waiting
             // claim ends, and what started is waited for.
             ended = true;
             closed.cancel();
-            outcome.await
         };
         gone.under_way = false;
         results.push(match answered {

@@ -22,7 +22,7 @@ use tokio::time::{Instant as TokioInstant, Sleep};
 use super::super::super::budget::ConnBudget;
 use super::super::SESSION_CHECK;
 use super::IDLE_READ_BUF_BYTES;
-use super::waits::{Spare, Waits};
+use super::waits::{Login, Spare, Waits};
 
 /// Requests no further apart than this are close together: what makes a
 /// connection busy ([`BUSY_AFTER`]) and how long a busy one's timer waits
@@ -214,7 +214,11 @@ pub(super) fn prepare_idle(buf: &mut Vec<u8>, scratch: &mut Vec<u8>, budget: &Co
 /// as last seen. The connection's task is woken to look when they change
 /// (`Watchers`), where a future of its own cost every connection a fifth
 /// of a kilobyte (ADR-039).
-fn session_ended(state: &mut IdleState, holds: &mut impl FnMut() -> bool) -> bool {
+fn session_ended(
+    state: &mut IdleState,
+    waits: &mut Waits<'_>,
+    look: &mut impl FnMut() -> Login,
+) -> bool {
     let Some(users) = state.users.as_mut() else {
         return false;
     };
@@ -224,7 +228,7 @@ fn session_ended(state: &mut IdleState, holds: &mut impl FnMut() -> bool) -> boo
         // Nothing tells of a change any more: the timer checks from now on.
         Err(_) => state.users = None,
     }
-    !holds()
+    !waits.holds(look)
 }
 
 fn next_deadline(
@@ -253,22 +257,23 @@ fn next_deadline(
 fn check_polling_session(
     now: TokioInstant,
     last: &mut TokioInstant,
-    holds: &mut impl FnMut() -> bool,
+    waits: &mut Waits<'_>,
+    look: &mut impl FnMut() -> Login,
 ) -> bool {
     if now.saturating_duration_since(*last) < SESSION_CHECK {
         return true;
     }
     *last = now;
-    holds()
+    waits.holds(look)
 }
 
 fn poll_timer_step(
     (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
     state: &mut IdleState,
-    waits: &Waits<'_>,
-    (last_session_check, holds, on_idle): (
+    waits: &mut Waits<'_>,
+    (last_session_check, look, on_idle): (
         &mut TokioInstant,
-        &mut impl FnMut() -> bool,
+        &mut impl FnMut() -> Login,
         &mut impl FnMut(),
     ),
     cx: &mut Context<'_>,
@@ -287,7 +292,7 @@ fn poll_timer_step(
         state.settle_activity(now, shrink, shrink_wait);
     }
     if waits.over(now)
-        || (state.uses_polling() && !check_polling_session(now, last_session_check, holds))
+        || (state.uses_polling() && !check_polling_session(now, last_session_check, waits, look))
     {
         return Some(Poll::Ready(Some(0)));
     }
@@ -303,7 +308,7 @@ fn poll_timer_step(
         return None;
     }
     if elapsed >= idle_wait {
-        if !holds() || budget.idle() {
+        if !waits.holds(look) || budget.idle() {
             return Some(Poll::Ready(Some(0)));
         }
         state.last_activity = now;
@@ -329,7 +334,7 @@ fn poll_timer_step(
     }
     state.armed = Armed::None;
     if state.uses_polling()
-        && !check_polling_session(TokioInstant::now(), last_session_check, holds)
+        && !check_polling_session(TokioInstant::now(), last_session_check, waits, look)
     {
         return Some(Poll::Ready(Some(0)));
     }
@@ -343,10 +348,10 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
     reader: &mut R,
     (buf, scratch): (&mut Vec<u8>, &mut Vec<u8>),
     state: &mut IdleState,
-    waits: &Waits<'_>,
-    (last_session_check, holds, on_idle): (
+    waits: &mut Waits<'_>,
+    (last_session_check, look, on_idle): (
         &mut TokioInstant,
-        &mut impl FnMut() -> bool,
+        &mut impl FnMut() -> Login,
         &mut impl FnMut(),
     ),
     cx: &mut Context<'_>,
@@ -367,14 +372,14 @@ pub(super) fn poll_first_byte<R: AsyncRead + Unpin>(
         if waits.budget.is_closing() {
             return Poll::Ready(None);
         }
-        if session_ended(state, holds) {
+        if session_ended(state, waits, look) {
             return Poll::Ready(Some(0));
         }
         if let Some(poll) = poll_timer_step(
             (buf, scratch),
             state,
             waits,
-            (last_session_check, holds, on_idle),
+            (last_session_check, look, on_idle),
             cx,
         ) {
             return poll;

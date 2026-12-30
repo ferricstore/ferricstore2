@@ -19,6 +19,15 @@ pub(in super::super) enum Spare {
     Grown,
 }
 
+/// What a look at the connection's session tells.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum Login {
+    /// It holds no longer.
+    Over,
+    /// It holds, until then if its user has an end (ADR-062).
+    Holds(Option<TokioInstant>),
+}
+
 /// How long a connection waits for a request, and for what else.
 pub(in super::super) struct Waits<'a> {
     /// The idle timeout.
@@ -37,6 +46,18 @@ impl Waits<'_> {
     /// Whether the connection's login ended by `now`.
     pub(super) fn over(&self, now: TokioInstant) -> bool {
         self.ends.is_some_and(|ends| now >= ends)
+    }
+
+    /// Whether the session `look` finds still holds. The connection waits
+    /// for the end it has now: its issuer may have been given another.
+    pub(super) fn holds(&mut self, look: &mut impl FnMut() -> Login) -> bool {
+        match look() {
+            Login::Over => false,
+            Login::Holds(ends) => {
+                self.ends = ends;
+                true
+            }
+        }
     }
 }
 

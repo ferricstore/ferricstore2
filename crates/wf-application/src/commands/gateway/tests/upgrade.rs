@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use crate::authorization::{AccessService, Refusal, Session};
 use crate::commands::flow::{FlowCommand, FlowService, Term, term};
 use crate::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
+    ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
     ItemOutcome, QueueService, Reply, Route, ServiceError,
 };
 
@@ -216,7 +216,7 @@ impl AccessService for StepDown {
 fn run_stepdown(after: Option<u64>) -> Result<Term, ServiceError> {
     let service = StepDown { after };
     let session = Session::default();
-    let closed = Cancellation::new();
+    let closed = Closed::new();
     let caller = Caller {
         service: &service,
         session: &session,

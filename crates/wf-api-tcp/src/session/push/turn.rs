@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use wf_application::authorization::Refusal;
-use wf_application::commands::queue::{PackedClaimedFlows, ServiceError};
+use wf_application::commands::queue::{Cancellation, PackedClaimedFlows, ServiceError};
 
 use crate::response;
 
@@ -100,6 +100,15 @@ fn check_session(sub: &Subscription) -> Result<(), ServiceError> {
     Ok(())
 }
 
+impl Subscription {
+    /// What cancels its claim that waits: the subscription's end, or a
+    /// change of what its user may do (ADR-062), which the next turn checks.
+    fn waiting(&self) -> Cancellation {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cancelled.of(&session)
+    }
+}
+
 pub(super) fn terminate(sub: &Arc<Subscription>, error: &ServiceError) {
     sub.cancelled.cancel();
     if let Some(registry) = sub.registry.upgrade() {
@@ -146,7 +155,7 @@ pub(super) fn pump(sub: &Arc<Subscription>) {
         let mut request = sub.base_claim.clone();
         request.limit = take;
         request.block_ms = Some(0);
-        request.cancellation = Some(sub.cancelled.clone());
+        request.cancellation = Some(sub.waiting());
         let sub_cb = Arc::clone(sub);
         sub.service.claim_due_packed(
             request,

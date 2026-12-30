@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use wf_application::authorization::Session;
 use wf_application::commands::flow::NodeService;
-use wf_application::commands::queue::{Cancellation, ClaimFlows, ServiceError};
+use wf_application::commands::queue::{ClaimFlows, Closed, ServiceError};
 
 use crate::frame::Header;
 use crate::request::{self, ClaimShape, PushCredit, PushSubscribe, PushUnsubscribe};
@@ -88,7 +88,7 @@ struct Subscription {
     asked: AtomicUsize,
     credits: AtomicUsize,
     state: AtomicU8,
-    cancelled: Cancellation,
+    cancelled: Closed,
     service: Arc<dyn NodeService>,
     session: Mutex<Session>,
     /// Last `AccessService::auth_generation()` verified for this subscription's
@@ -171,7 +171,7 @@ pub(super) fn subscribe(
             asked: AtomicUsize::new(max_batch),
             credits: AtomicUsize::new(initial_credits),
             state: AtomicU8::new(STATE_IDLE),
-            cancelled: Cancellation::new(),
+            cancelled: Closed::new(),
             service: Arc::clone(&context.service),
             session: Mutex::new(context.session.clone()),
             checked_auth_gen: AtomicU64::new(AUTH_GEN_UNCHECKED),

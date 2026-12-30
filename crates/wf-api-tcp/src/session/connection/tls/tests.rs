@@ -12,8 +12,7 @@ use tokio_rustls::TlsConnector;
 use wf_application::authorization::{AccessService, Session};
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
-    Reply,
+    ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, ItemOutcome, QueueService, Reply,
 };
 
 use crate::frame::Opcode;
@@ -101,7 +100,7 @@ fn make_context_with(
             clients: ClientRules::default(),
         }),
         client_id: 1,
-        closed: Cancellation::new(),
+        closed: Closed::new(),
         node: Node::new(&connections),
         session: Session::default(),
         peer: IpAddr::V4(Ipv4Addr::LOCALHOST),

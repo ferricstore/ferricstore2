@@ -9,8 +9,8 @@
 use wf_application::commands::flow::record::Include;
 use wf_application::commands::flow::{self, FlowCommand};
 use wf_application::commands::queue::{
-    BatchOp, BatchOutcomes, ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome, NewFlow,
-    PackedClaimedFlows, ServiceError,
+    BatchOp, BatchOutcomes, Cancellation, ClaimFlows, ClaimGovernance, CreateFlows, ItemOutcome,
+    NewFlow, PackedClaimedFlows, ServiceError,
 };
 
 use crate::frame::{FLAG_CUSTOM_PAYLOAD, Header};
@@ -304,13 +304,21 @@ pub(super) fn build_claim_request(
         prefer,
         reclaim: parsed.reclaim_expired.then_some(ratio),
         block_ms,
-        cancellation: block_ms.map(|_| context.closed.clone()),
+        cancellation: block_ms.map(|_| context.waiting()),
         now_ms: None,
         // The attributes of a Flow come with its record.
         records: parsed.shape.has_attributes().then(Include::default),
         governance: ClaimGovernance::default(),
     };
     Ok((request, parsed.shape))
+}
+
+impl Context {
+    /// What cancels a claim that waits: the connection's end, or a change of
+    /// what its user may do (ADR-062).
+    pub(super) fn waiting(&self) -> Cancellation {
+        self.closed.of(&self.session)
+    }
 }
 
 pub(super) fn claim_due(

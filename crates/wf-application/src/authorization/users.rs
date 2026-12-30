@@ -13,6 +13,7 @@ use super::issued::Logins;
 use super::rights::Rights;
 use super::session::{Credential, Session};
 use super::user::User;
+use crate::commands::queue::Cancellation;
 
 mod checks;
 mod logins;
@@ -22,49 +23,65 @@ pub use checks::Refusal;
 static NEXT_USERS_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The users, the temporary logins (ADR-062) and the last revision given.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Catalog {
     users: BTreeMap<Vec<u8>, Arc<CompiledUser>>,
     logins: Logins,
     revisions: u64,
+    /// The `default` user before any change, at revision 0.
+    unchanged: Arc<CompiledUser>,
+}
+
+fn unchanged_default(users_id: u64) -> Arc<CompiledUser> {
+    Arc::new(CompiledUser::new(users_id, 0, User::default_user()))
 }
 
 impl Catalog {
     /// The user `name` that was not issued; `default` is the default user
     /// until changed.
-    fn user<'a>(&'a self, name: &[u8], users: &'a Users) -> Option<&'a Arc<CompiledUser>> {
+    fn user(&self, name: &[u8]) -> Option<&Arc<CompiledUser>> {
         match self.users.get(name) {
             Some(kept) => Some(kept),
-            None => (name == b"default").then(|| users.default_user()),
+            None => (name == b"default").then_some(&self.unchanged),
         }
     }
 
     /// What `name` may do; none for a login whose issuer is gone.
-    fn rights<'a>(&'a self, name: &[u8], users: &'a Users) -> Option<Rights<'a>> {
-        if let Some(own) = self.user(name, users) {
+    fn rights(&self, name: &[u8]) -> Option<Rights<'_>> {
+        if let Some(own) = self.user(name) {
             return Some(Rights { own, issuer: None });
         }
         let own = self.logins.get(name)?;
-        let issuer = self.user(own.user().issuer()?, users)?;
+        let issuer = self.user(own.user().issuer()?)?;
         Some(Rights {
             own,
             issuer: Some(issuer),
         })
     }
 
-    /// `user` as the view keeps it: under the revision it had while its
-    /// credentials stay.
-    fn compiled(&mut self, name: &[u8], user: User, users: &Users) -> Arc<CompiledUser> {
-        let kept = self
-            .user(name, users)
-            .or_else(|| self.logins.get(name))
+    /// `user` as the view keeps it: what it had for a user who did not
+    /// change, else under the revision it had while its credentials stay.
+    /// What waits in the name of a user who changed is told.
+    fn compiled(&mut self, name: &[u8], user: User) -> Arc<CompiledUser> {
+        let id = self.unchanged.users_id;
+        let had = self.user(name).or_else(|| self.logins.get(name));
+        if let Some(had) = had.filter(|had| *had.user() == user) {
+            return Arc::clone(had);
+        }
+        let kept = had
             .filter(|kept| kept.user().same_credentials(&user))
             .map(|kept| kept.revision);
+        if let Some(had) = had {
+            had.changed();
+        }
+        if self.unchanged.over() {
+            self.unchanged = unchanged_default(id);
+        }
         let revision = kept.unwrap_or_else(|| {
             self.revisions = self.revisions.saturating_add(1);
             self.revisions
         });
-        Arc::new(CompiledUser::new(users.hot.id, revision, user))
+        Arc::new(CompiledUser::new(id, revision, user))
     }
 
     fn auth_required(&self) -> bool {
@@ -98,20 +115,24 @@ struct HotMeta {
 pub struct Users {
     hot: HotMeta,
     catalog: RwLock<Catalog>,
-    default_compiled: OnceLock<Arc<CompiledUser>>,
     hook: OnceLock<Hook>,
 }
 
 impl Default for Users {
     fn default() -> Self {
+        let id = NEXT_USERS_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             hot: HotMeta {
-                id: NEXT_USERS_ID.fetch_add(1, Ordering::Relaxed),
+                id,
                 changes: AtomicU64::new(0),
                 open_default: AtomicBool::new(true),
             },
-            catalog: RwLock::default(),
-            default_compiled: OnceLock::new(),
+            catalog: RwLock::new(Catalog {
+                users: BTreeMap::new(),
+                logins: Logins::default(),
+                revisions: 0,
+                unchanged: unchanged_default(id),
+            }),
             hook: OnceLock::new(),
         }
     }
@@ -120,12 +141,6 @@ impl Default for Users {
 impl Users {
     fn read(&self) -> RwLockReadGuard<'_, Catalog> {
         self.catalog.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The `default` user before any change, at revision 0.
-    fn default_user(&self) -> &Arc<CompiledUser> {
-        self.default_compiled
-            .get_or_init(|| Arc::new(CompiledUser::new(self.hot.id, 0, User::default_user())))
     }
 
     fn fresh_cached<'a>(&self, session: &'a Session) -> Option<Rights<'a>> {
@@ -157,6 +172,8 @@ impl Users {
     fn finish_mutation(&self, empty: bool) {
         self.hot.open_default.store(empty, Ordering::Release);
         self.hot.changes.fetch_add(1, Ordering::AcqRel);
+        // What waits in the name of who changed ends.
+        Cancellation::look_again();
     }
 
     /// Keeps `user` under `name`, or removes `name` for `None`.
@@ -171,11 +188,21 @@ impl Users {
         let mut fresh = BTreeMap::new();
         let mut logins = Logins::default();
         for (name, user) in users {
-            let kept = catalog.compiled(&name, user, self);
+            let kept = catalog.compiled(&name, user);
             if kept.user().issuer().is_some() {
                 logins.insert(name, kept);
             } else {
                 fresh.insert(name, kept);
+            }
+        }
+        for (name, had) in &catalog.users {
+            if !fresh.contains_key(name) {
+                had.removed();
+            }
+        }
+        for name in catalog.logins.names() {
+            if let (Some(had), None) = (catalog.logins.get(name), logins.get(name)) {
+                had.removed();
             }
         }
         catalog.users = fresh;
@@ -190,9 +217,7 @@ impl Users {
     #[must_use]
     pub fn get(&self, name: &[u8]) -> Option<User> {
         let catalog = self.read();
-        let kept = catalog
-            .user(name, self)
-            .or_else(|| catalog.logins.get(name))?;
+        let kept = catalog.user(name).or_else(|| catalog.logins.get(name))?;
         Some(kept.user().clone())
     }
 
@@ -235,7 +260,7 @@ impl Users {
             auth_required: catalog.auth_required(),
             ..Session::default()
         };
-        if let Some(rights) = catalog.rights(b"default", self) {
+        if let Some(rights) = catalog.rights(b"default") {
             session.revision = rights.own.revision;
             session.hold(rights);
         }
@@ -248,7 +273,7 @@ impl Users {
     pub fn credential(&self, name: &[u8], now_ms: u64) -> Credential {
         let catalog = self.read();
         let Some(rights) = catalog
-            .rights(name, self)
+            .rights(name)
             .filter(|rights| rights.active(|| now_ms))
         else {
             return Credential::Refused;
@@ -278,7 +303,7 @@ impl Users {
             return true;
         }
         let catalog = self.read();
-        let kept = catalog.rights(session.user(), self).filter(|rights| {
+        let kept = catalog.rights(session.user()).filter(|rights| {
             rights.own.revision == session.revision
                 && rights.issuer.is_none_or(|issuer| issuer.enabled())
         });

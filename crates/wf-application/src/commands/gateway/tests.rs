@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::authorization::{AccessService, Refusal, Session};
 use crate::commands::flow::{FlowCommand, FlowService, Term, term};
 use crate::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
+    ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, FormatLevels, HeldBack,
     ItemOutcome, MemberRole, QueueService, Reply, Route, ServiceError,
 };
 
@@ -143,7 +143,7 @@ impl Members for Pair {
 struct Scene {
     node: Arc<Recorder>,
     session: Session,
-    closed: Cancellation,
+    closed: Closed,
     client_clock: bool,
     grouped: bool,
 }
@@ -157,7 +157,7 @@ impl Scene {
         Self {
             node: Arc::new(node),
             session: Session::default(),
-            closed: Cancellation::new(),
+            closed: Closed::new(),
             client_clock: false,
             grouped: false,
         }

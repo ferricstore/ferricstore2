@@ -12,7 +12,7 @@ use crate::frame::{HEADER_LEN, Header};
 
 use super::super::super::budget::Permits;
 use super::super::reader::{BodyRef, FillNow, MAX_READ_BUF_BYTES, Spare, Waits};
-use super::super::{ReplyTo, session_allows, session_ends};
+use super::super::{ReplyTo, login, session_allows, session_ends};
 use super::{DuplexConn, DuplexStream};
 
 pub(super) type AdmitFut = Pin<Box<dyn Future<Output = Option<Permits>> + Send>>;
@@ -133,7 +133,7 @@ impl<S: DuplexStream> DuplexConn<S> {
         } else {
             self.out.spare()
         };
-        let waits = Waits {
+        let mut waits = Waits {
             idle: self.idle_waits.0,
             shrink: self.idle_waits.1,
             budget: &self.budget,
@@ -145,10 +145,10 @@ impl<S: DuplexStream> DuplexConn<S> {
         let out = &mut self.out;
         let polled = self.frames.poll_idle_read(
             &mut self.stream,
-            &waits,
+            &mut waits,
             (
                 &mut self.last_session_check,
-                &mut || context.service.current(&mut context.session),
+                &mut || login(context),
                 &mut || {
                     if batch_ops.is_empty() && batch_ops.capacity() > 0 {
                         batch_ops.shrink_to(0);

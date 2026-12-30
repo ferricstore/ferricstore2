@@ -13,21 +13,21 @@ use super::make_user;
 
 type TestResult = Result<(), String>;
 
-const NOW: u64 = 1_000_000;
+pub(super) const NOW: u64 = 1_000_000;
 /// When a login of a minute ends.
-const END: u64 = NOW + 60_000;
+pub(super) const END: u64 = NOW + 60_000;
 
 /// A view with `scaler`, who may issue, and its login `mailer.1`.
-fn view(scaler: &[&str]) -> Result<Users, String> {
+pub(super) fn view(scaler: &[&str]) -> Result<Users, String> {
     let users = Users::default();
     users.put(b"scaler", Some(make_user(scaler)?));
     issue(&users, b"mailer.1")?;
     Ok(users)
 }
 
-const SCALER: &[&str] = &["on", "~acme:*", "+@worker", "+flow.get", "+acl|issue"];
+pub(super) const SCALER: &[&str] = &["on", "~acme:*", "+@worker", "+flow.get", "+acl|issue"];
 
-fn issue(users: &Users, name: &[u8]) -> TestResult {
+pub(super) fn issue(users: &Users, name: &[u8]) -> TestResult {
     let words = ["TTL", "60", "~acme:*", "+@worker"].map(|word| word.as_bytes().to_vec());
     let issuer = users.get(b"scaler").ok_or("no scaler")?;
     let kept = secret::digest(b"random");
@@ -38,14 +38,14 @@ fn issue(users: &Users, name: &[u8]) -> TestResult {
     Ok(())
 }
 
-fn sign_in(users: &Users, now_ms: u64) -> Result<Session, String> {
+pub(super) fn sign_in(users: &Users, now_ms: u64) -> Result<Session, String> {
     match users.credential(b"mailer.1", now_ms) {
         Credential::Digest(kept, session) if secret::matches(&kept, b"random") => Ok(session),
         other => Err(format!("no sign-in: {other:?}")),
     }
 }
 
-fn change(users: &Users, name: &[u8], rules: &[Rule]) -> TestResult {
+pub(super) fn change(users: &Users, name: &[u8], rules: &[Rule]) -> TestResult {
     let mut user = users.get(name).ok_or("no such user")?;
     user.apply(rules)?;
     users.put(name, Some(user));

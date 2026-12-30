@@ -6,19 +6,18 @@
 //! Transports translate their own requests into these types and never touch
 //! shard state. Partition routing matches the Elixir server.
 
+mod cancellation;
 mod error;
 mod packed;
 mod packed_mutate;
 mod prefer;
 mod route;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
 use super::flow::Term;
 use super::flow::record::Include;
 
 pub use crate::routing::{Partition, SLOTS, shard_for_slot, slot_for_tag};
+pub use cancellation::{Cancellation, Closed};
 pub use error::{ItemOutcome, ServiceError};
 pub use packed::{
     BatchOp, BatchOutcomes, ByteSpan, CompleteAndClaimOutcome, PackedClaimedFlows,
@@ -129,49 +128,6 @@ impl ClaimFlows {
         matches!(self.states.as_slice(), [state] if state.as_slice() == b"running")
     }
 }
-
-/// Global monotonic counter bumped whenever any [`Cancellation`] transitions
-/// from uncancelled to cancelled, letting waiter boards skip quiet O(N) scans.
-static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// Cancels a waiting claim; clones share one flag.
-#[derive(Clone, Debug, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
-
-impl Cancellation {
-    /// A flag that is not set.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Global monotonic counter bumped whenever any cancellation fires.
-    #[must_use]
-    pub fn global_epoch() -> u64 {
-        CANCEL_EPOCH.load(Ordering::Acquire)
-    }
-
-    /// Sets the flag for every clone.
-    pub fn cancel(&self) {
-        if !self.0.swap(true, Ordering::AcqRel) {
-            CANCEL_EPOCH.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    /// Whether any clone was cancelled.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-impl PartialEq for Cancellation {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for Cancellation {}
 
 /// A claimed Flow as the client sees it.
 #[derive(Clone, Debug, PartialEq)]

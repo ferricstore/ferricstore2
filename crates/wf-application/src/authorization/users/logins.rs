@@ -18,28 +18,29 @@ enum Concerns {
 }
 
 impl Catalog {
-    fn put(
-        &mut self,
-        name: &[u8],
-        user: Option<User>,
-        users: &Users,
-        now_ms: impl FnOnce() -> u64,
-    ) -> Concerns {
+    fn remove(&mut self, name: &[u8], now_ms: impl FnOnce() -> u64) -> Concerns {
+        let Some(login) = self.logins.remove(name) else {
+            if let Some(had) = self.users.remove(name) {
+                had.removed();
+            }
+            return Concerns::Users;
+        };
+        let ended = login.expires_at_ms().is_some_and(|at| at <= now_ms());
+        login.removed();
+        // Its own connections closed when it ended.
+        if ended {
+            Concerns::NoOne
+        } else {
+            Concerns::Sessions
+        }
+    }
+
+    fn put(&mut self, name: &[u8], user: Option<User>, now_ms: impl FnOnce() -> u64) -> Concerns {
         let Some(user) = user else {
-            return match self.logins.remove(name) {
-                // Its own connections closed when it ended.
-                Some(login) if login.expires_at_ms().is_some_and(|at| at <= now_ms()) => {
-                    Concerns::NoOne
-                }
-                Some(_) => Concerns::Sessions,
-                None => {
-                    self.users.remove(name);
-                    Concerns::Users
-                }
-            };
+            return self.remove(name, now_ms);
         };
         if user.issuer().is_none() {
-            let kept = self.compiled(name, user, users);
+            let kept = self.compiled(name, user);
             self.logins.remove(name);
             self.users.insert(name.to_vec(), kept);
             return Concerns::Users;
@@ -60,7 +61,7 @@ impl Catalog {
                 Concerns::NoOne
             };
         }
-        let kept = self.compiled(name, user, users);
+        let kept = self.compiled(name, user);
         let before = self.logins.insert(name.to_vec(), kept).is_some();
         let was_user = self.users.remove(name).is_some();
         match (was_user, before) {
@@ -76,7 +77,7 @@ impl Users {
     /// that was revoked: only a revocation has connections to wake.
     pub fn put_at(&self, name: &[u8], user: Option<User>, now_ms: impl FnOnce() -> u64) {
         let mut catalog = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
-        let concerns = catalog.put(name, user, self, now_ms);
+        let concerns = catalog.put(name, user, now_ms);
         if matches!(concerns, Concerns::NoOne) {
             return;
         }

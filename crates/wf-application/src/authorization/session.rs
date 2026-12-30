@@ -66,6 +66,16 @@ impl Session {
         earlier(ends(&self.cached), ends(&self.issuer))
     }
 
+    /// The rights this session has now, for what waits in its name; `None`
+    /// on a node without users.
+    #[must_use]
+    pub fn standing(&self) -> Option<Standing> {
+        Some(Standing {
+            own: Arc::clone(self.cached.as_ref()?),
+            issuer: self.issuer.clone(),
+        })
+    }
+
     /// Keeps what `rights` allow.
     pub(super) fn hold(&mut self, rights: Rights<'_>) {
         self.cached = Some(Arc::clone(rights.own));
@@ -87,6 +97,23 @@ impl Session {
         self.user.as_ref()?;
         let at = self.expires_at_ms()?;
         Some(Duration::from_millis(at.saturating_sub(now_ms())))
+    }
+}
+
+/// The rights a claim waits with (ADR-062): the caller's, and its issuer's
+/// for a temporary login, as they were when it began.
+#[derive(Clone, Debug)]
+pub struct Standing {
+    own: Arc<CompiledUser>,
+    issuer: Option<Arc<CompiledUser>>,
+}
+
+impl Standing {
+    /// Whether they are not what they were: the user or the issuer was
+    /// changed or removed. A login that is renewed keeps its rights.
+    #[must_use]
+    pub fn over(&self) -> bool {
+        self.own.over() || self.issuer.as_deref().is_some_and(CompiledUser::over)
     }
 }
 

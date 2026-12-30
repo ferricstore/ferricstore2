@@ -18,7 +18,7 @@ const LASTS: Duration = Duration::from_secs(4);
 /// How much later than its end a login may still be noticed.
 const LATE: Duration = Duration::from_secs(3);
 
-fn wall_ms() -> TestResult<u64> {
+pub(super) fn wall_ms() -> TestResult<u64> {
     let since = SystemTime::now().duration_since(UNIX_EPOCH)?;
     Ok(u64::try_from(since.as_millis())?)
 }
@@ -85,7 +85,7 @@ impl Node {
     }
 
     /// The state of Flow `id` in partition `acme:1`.
-    fn state(&self, id: &str) -> TestResult<String> {
+    pub(super) fn state(&self, id: &str) -> TestResult<String> {
         let flow = self.admin(&["FLOW.GET", id, "PARTITION", "acme:1"])?;
         Ok(flow["state"].as_str().ok_or("no state")?.to_owned())
     }
@@ -137,13 +137,18 @@ impl Native {
         for arg in args {
             text(&mut body, arg)?;
         }
+        self.frame((0x0100, 0), &body)
+    }
+
+    /// Sends one request of `opcode` and `flags`.
+    pub(super) fn frame(&mut self, (opcode, flags): (u16, u8), body: &[u8]) -> TestResult {
         self.sent = self.sent.saturating_add(1);
-        let mut frame = b"FSNP\x01\x00".to_vec();
+        let mut frame = vec![b'F', b'S', b'N', b'P', 1, flags];
         frame.extend_from_slice(&0_u32.to_be_bytes());
-        frame.extend_from_slice(&0x0100_u16.to_be_bytes());
+        frame.extend_from_slice(&opcode.to_be_bytes());
         frame.extend_from_slice(&self.sent.to_be_bytes());
         frame.extend_from_slice(&u32::try_from(body.len())?.to_be_bytes());
-        frame.extend_from_slice(&body);
+        frame.extend_from_slice(body);
         Ok(self.stream.write_all(&frame)?)
     }
 

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use wf_application::authorization::{AccessService, Session};
 use wf_application::commands::flow::{FlowCommand, FlowService, Term};
 use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
-    Reply,
+    Cancellation, ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, ItemOutcome,
+    QueueService, Reply,
 };
 
 use crate::codec::Value;
@@ -71,7 +71,7 @@ fn make_context(service: Arc<CaptureClaim>) -> Context {
             clients: ClientRules::default(),
         }),
         client_id: 1,
-        closed: Cancellation::new(),
+        closed: Closed::new(),
         node: Node::new(&guards),
         session: Session::default(),
         peer: IpAddr::V4(Ipv4Addr::LOCALHOST),

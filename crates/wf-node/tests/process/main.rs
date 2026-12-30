@@ -27,6 +27,7 @@ mod issued;
 mod issued_reads;
 mod issued_types;
 mod issued_values;
+mod issued_waits;
 mod limited;
 mod logins;
 #[cfg(target_os = "linux")]

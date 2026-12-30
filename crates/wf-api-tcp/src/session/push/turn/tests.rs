@@ -7,8 +7,8 @@ use wf_application::authorization::touched::Touched;
 use wf_application::authorization::{AccessService, Refusal, Rule, Session, User, Users};
 use wf_application::commands::flow::{FlowCommand, FlowService, NodeService, Term};
 use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
-    Reply, ServiceError,
+    ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, ItemOutcome, QueueService, Reply,
+    ServiceError,
 };
 
 use super::super::super::budget::{ConnBudget, Node};
@@ -110,7 +110,7 @@ fn make_subscription_with_session(
         asked: AtomicUsize::new(max_batch),
         credits: AtomicUsize::new(credits),
         state: AtomicU8::new(STATE_IDLE),
-        cancelled: Cancellation::new(),
+        cancelled: Closed::new(),
         service,
         session: Mutex::new(session),
         checked_auth_gen: AtomicU64::new(AUTH_GEN_UNCHECKED),

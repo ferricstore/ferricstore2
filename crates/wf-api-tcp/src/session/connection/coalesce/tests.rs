@@ -14,8 +14,7 @@ use wf_application::commands::flow::{
     EncodedGetReply, EncodedHistoryReply, EncodedQueryReply, FlowCommand, FlowService, Term,
 };
 use wf_application::commands::queue::{
-    Cancellation, ClaimFlows, ClaimedFlow, CompleteFlow, CreateFlows, ItemOutcome, QueueService,
-    Reply,
+    ClaimFlows, ClaimedFlow, Closed, CompleteFlow, CreateFlows, ItemOutcome, QueueService, Reply,
 };
 
 use crate::codec::Value;
@@ -129,7 +128,7 @@ fn make_context(counts: Arc<Counters>) -> Context {
             clients: ClientRules::default(),
         }),
         client_id: 1,
-        closed: Cancellation::new(),
+        closed: Closed::new(),
         node: Node::new(&guards),
         session: Session::default(),
         peer: IpAddr::V4(Ipv4Addr::LOCALHOST),

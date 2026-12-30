@@ -39,7 +39,7 @@ mod tests;
 mod tls;
 mod writer;
 
-use reader::FrameBuf;
+use reader::{FrameBuf, Login};
 pub(super) use reply::{INLINE_BODY_CAP, Outgoing, ReplyFrame, ReplyTo, send_push_frame};
 pub(super) use tls::{run_plain, run_tls};
 
@@ -133,6 +133,15 @@ fn session_allows(context: &mut Context, length: usize) -> bool {
     context.service.current(&mut context.session)
         && !(context.session.auth_pending()
             && length > super::auth::UNAUTHENTICATED_MAX_FRAME_BYTES)
+}
+
+/// Looks at the session: whether it still holds, and until when.
+fn login(context: &mut Context) -> Login {
+    if context.service.current(&mut context.session) {
+        Login::Holds(session_ends(&context.session))
+    } else {
+        Login::Over
+    }
 }
 
 /// When the session's login ends (ADR-062), on the runtime's clock: the

@@ -14,7 +14,7 @@ use crate::frame::{HEADER_LEN, Header};
 
 use super::super::BODY_CHUNK;
 use super::idle;
-use super::waits::{self, Waits};
+use super::waits::{self, Login, Waits};
 
 /// The read buffer a connection gets with the first bytes of a request
 /// (512 B). While it waits for one it holds none (ADR-039).
@@ -253,10 +253,10 @@ impl FrameBuf {
     pub(in super::super) fn poll_idle_read<R: AsyncRead + Unpin>(
         &mut self,
         reader: &mut R,
-        waits: &Waits<'_>,
-        (last_session_check, holds, on_idle): (
+        waits: &mut Waits<'_>,
+        (last_session_check, look, on_idle): (
             &mut TokioInstant,
-            &mut impl FnMut() -> bool,
+            &mut impl FnMut() -> Login,
             &mut impl FnMut(),
         ),
         cx: &mut Context<'_>,
@@ -268,7 +268,7 @@ impl FrameBuf {
             (&mut self.buf, &mut self.scratch),
             &mut self.idle,
             waits,
-            (last_session_check, holds, on_idle),
+            (last_session_check, look, on_idle),
             cx,
         )
     }

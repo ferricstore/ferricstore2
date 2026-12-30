@@ -21,7 +21,7 @@ use super::super::super::super::budget::ConnBudget;
 use super::super::super::SESSION_CHECK;
 use super::super::idle::BUSY_TIMER_DELAYS;
 use super::quiet::{Woken, busy, reader, request, wait_once, woken};
-use super::users::lasting;
+use super::users::{lasting, login};
 use super::{
     BufDriver, FrameBuf, Spare, TestResult, encode_request_frame, make_budget, read_one_frame, rt,
 };
@@ -88,8 +88,8 @@ fn wait_unwatched(
     let mut cx = Context::from_waker(waker);
     frames.state.poll_idle_read(
         &mut frames.reader,
-        &lasting((idle_wait, shrink_wait), budget, Spare::None),
-        (last, &mut || holds, &mut || {}),
+        &mut lasting((idle_wait, shrink_wait), budget, Spare::None),
+        (last, &mut || login(holds), &mut || {}),
         &mut cx,
     )
 }

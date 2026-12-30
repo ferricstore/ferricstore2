@@ -161,7 +161,7 @@ fn run_claim(
                 return done(Err(refusal));
             }
             if parsed.request.block_ms.is_some() {
-                parsed.request.cancellation = Some(context.closed.clone());
+                parsed.request.cancellation = Some(context.waiting());
             }
             let shape = parsed.shape;
             context.service.claim(

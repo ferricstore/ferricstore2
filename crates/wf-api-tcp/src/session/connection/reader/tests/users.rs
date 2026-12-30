@@ -14,7 +14,7 @@ use tokio::time::Instant as TokioInstant;
 use super::super::super::super::budget::ConnBudget;
 use super::super::super::super::watchers::Watchers;
 use super::super::idle::IdleState;
-use super::super::{Spare, Waits};
+use super::super::{Login, Spare, Waits};
 use super::{BufDriver, TestResult, make_budget, rt};
 
 /// The waits of a connection whose login has no end.
@@ -29,6 +29,15 @@ pub(super) fn lasting(
         budget,
         spare,
         ends: None,
+    }
+}
+
+/// A session without an end, by whether it holds.
+pub(super) const fn login(holds: bool) -> Login {
+    if holds {
+        Login::Holds(None)
+    } else {
+        Login::Over
     }
 }
 
@@ -197,14 +206,14 @@ async fn read_until_over(
     let began = TokioInstant::now();
     let mut last = began;
     let read = std::future::poll_fn(|cx| {
-        let waits = Waits {
+        let mut waits = Waits {
             ends: ends(),
             ..lasting((idle_wait, Duration::from_millis(5)), &budget, Spare::None)
         };
-        let ask = (&mut last, &mut || true, &mut || {});
+        let ask = (&mut last, &mut || Login::Holds(ends()), &mut || {});
         frames
             .state
-            .poll_idle_read(&mut frames.reader, &waits, ask, cx)
+            .poll_idle_read(&mut frames.reader, &mut waits, ask, cx)
     })
     .await;
     if read == Some(0) {
@@ -248,6 +257,52 @@ fn a_waiting_reader_follows_a_renewed_login() -> TestResult {
         .await?;
         let secs = took.as_secs_f64();
         assert!((11.0..11.01).contains(&secs), "{took:?}");
+        Ok(())
+    })
+}
+
+/// A change of the users may give the login an end it did not have as the
+/// reader began to wait: the reader waits for that one from then on.
+#[test]
+fn a_reader_waits_for_the_end_its_login_is_given() -> TestResult {
+    rt(true)?.block_on(async {
+        let (_client, server) = duplex(4096);
+        let watchers = Arc::new(Watchers::default());
+        let (tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::watched(server, Some(rx), &watchers);
+        let began = TokioInstant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tx.send_replace(1);
+            watchers.wake();
+            std::future::pending::<()>().await;
+        });
+        let budget = make_budget();
+        let ends = began + Duration::from_millis(400);
+        // What the connection knows of its session until it looks again.
+        let mut known = None;
+        let mut last = began;
+        let read = std::future::poll_fn(|cx| {
+            frames.watching.keep(cx.waker());
+            let waits = (Duration::from_secs(60), Duration::from_millis(5));
+            let mut waits = Waits {
+                ends: known,
+                ..lasting(waits, &budget, Spare::None)
+            };
+            let mut look = || {
+                known = Some(ends);
+                Login::Holds(known)
+            };
+            let ask = (&mut last, &mut look, &mut || {});
+            frames
+                .state
+                .poll_idle_read(&mut frames.reader, &mut waits, ask, cx)
+        })
+        .await;
+        let took = began.elapsed();
+        assert_eq!(read, Some(0));
+        let late = Duration::from_millis(450);
+        assert!(began + took >= ends && took < late, "closed after {took:?}");
         Ok(())
     })
 }

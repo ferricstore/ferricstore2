@@ -22,7 +22,7 @@ use crate::authorization::touched::Touched;
 use crate::authorization::{Refusal, Session};
 use crate::commands::flow::text::{self, Parsed};
 use crate::commands::flow::{self, FlowCommand, NodeService, Term, claim, term};
-use crate::commands::queue::{Cancellation, ServiceError};
+use crate::commands::queue::{Closed, ServiceError};
 
 /// Where a command's outcome goes: its reply, or its refusal, which keeps
 /// its status and, for a query failure, its diagnostic.
@@ -68,7 +68,7 @@ pub struct Caller<'a> {
     /// production.
     pub client_clock: bool,
     /// Ends the caller's waiting claims: set once the caller is gone.
-    pub closed: &'a Cancellation,
+    pub closed: &'a Closed,
     /// The server's clock in milliseconds since the epoch, read only when a
     /// command carries a deadline.
     pub now_ms: fn() -> i64,
@@ -221,7 +221,7 @@ fn run_claim(caller: &Caller<'_>, name: &str, options: &Term, done: Done) {
         return done(Err(refusal));
     }
     if parsed.request.block_ms.is_some() {
-        parsed.request.cancellation = Some(caller.closed.clone());
+        parsed.request.cancellation = Some(caller.closed.of(caller.session));
     }
     let shape = parsed.shape;
     caller.service.claim(

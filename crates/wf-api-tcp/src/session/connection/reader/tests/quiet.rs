@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use super::super::super::super::budget::ConnBudget;
 use super::super::idle::BUSY_AFTER;
-use super::users::lasting;
+use super::users::{lasting, login};
 use super::{
     BufDriver, FrameBuf, IDLE_READ_BUF_BYTES, Spare, TestResult, encode_request_frame, make_budget,
     read_one_frame, rt,
@@ -74,8 +74,8 @@ pub(super) fn wait_once(
     let mut cx = Context::from_waker(waker);
     frames.state.poll_idle_read(
         &mut frames.reader,
-        &lasting((idle_wait, shrink_wait), budget, spare),
-        (&mut last, &mut || true, &mut || {
+        &mut lasting((idle_wait, shrink_wait), budget, spare),
+        (&mut last, &mut || login(true), &mut || {
             *gave_back = gave_back.saturating_add(1);
         }),
         &mut cx,

@@ -125,7 +125,7 @@ fn a_waiting_claim_ends_with_its_caller() {
     let ends: Vec<bool> = seen
         .claimed
         .iter()
-        .map(|claim| claim.cancellation.as_ref() == Some(&scene.closed))
+        .map(|claim| claim.cancellation == Some(scene.closed.of(&scene.session)))
         .collect();
     assert_eq!(ends, [true, false, true, false]);
     let waits: Vec<Option<u64>> = seen.claimed.iter().map(|claim| claim.block_ms).collect();

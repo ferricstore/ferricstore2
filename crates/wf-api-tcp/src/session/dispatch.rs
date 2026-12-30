@@ -6,7 +6,7 @@ use wf_application::authorization::Session;
 use wf_application::authorization::touched::Touched;
 use wf_application::commands::flow::{self, FlowCommand, NodeService, Term};
 use wf_application::commands::gateway::{Caller, refused};
-use wf_application::commands::queue::{BatchOp, Cancellation, ServiceError};
+use wf_application::commands::queue::{BatchOp, Closed, ServiceError};
 
 use crate::frame::{FLAG_COMPRESSED, FLAG_CUSTOM_PAYLOAD, FLAG_MORE_CHUNKS, Header, Opcode};
 use crate::request::{self, RequestError};
@@ -27,7 +27,7 @@ pub(super) struct Context {
     pub(super) info: Arc<ServerInfo>,
     pub(super) client_id: u64,
     /// Set when the connection stops reading; cancels its waiting claims.
-    pub(super) closed: Cancellation,
+    pub(super) closed: Closed,
     /// What every connection shares of the node's limits.
     pub(super) node: Arc<super::budget::Node>,
     /// The connection's user (ADR-030): `default` until it authenticates.

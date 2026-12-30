@@ -79,7 +79,7 @@ impl Users {
             return rights.check(session, command, now_ms);
         }
         self.read()
-            .rights(session.user(), self)
+            .rights(session.user())
             .ok_or_else(|| gone(session))?
             .check(session, command, now_ms)
     }
@@ -102,7 +102,7 @@ impl Users {
             return rights.check_touched(command, touched);
         }
         self.read()
-            .rights(session.user(), self)
+            .rights(session.user())
             .ok_or_else(|| gone(session))?
             .check_touched(command, touched)
     }
@@ -119,7 +119,7 @@ impl Users {
         if let Some(rights) = self.fresh_cached(session) {
             return Reader::of(rights);
         }
-        Reader::of(self.read().rights(session.user(), self)?)
+        Reader::of(self.read().rights(session.user())?)
     }
 
     /// As [`Self::check_touched`], for a Flow command about to run: a read

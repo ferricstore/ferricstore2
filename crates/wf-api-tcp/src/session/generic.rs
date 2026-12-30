@@ -47,7 +47,7 @@ pub(super) fn claim(context: &Context, name: &str, body: &[u8], reply: ReplyTo) 
         return failed(reply, &refusal);
     }
     if parsed.request.block_ms.is_some() {
-        parsed.request.cancellation = Some(context.closed.clone());
+        parsed.request.cancellation = Some(context.waiting());
     }
     let shape = parsed.shape;
     if matches!(

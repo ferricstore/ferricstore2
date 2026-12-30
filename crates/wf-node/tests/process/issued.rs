@@ -28,11 +28,11 @@ impl Login {
         })
     }
 
-    fn pair(&self) -> (&str, &str) {
+    pub(super) fn pair(&self) -> (&str, &str) {
         (&self.name, &self.password)
     }
 
-    fn connect(&self, port: u16) -> TestResult<Native> {
+    pub(super) fn connect(&self, port: u16) -> TestResult<Native> {
         let mut client = Native::connect(port)?;
         let (status, why) = client.call(&["AUTH", &self.name, &self.password])?;
         if status == 0 {
@@ -43,10 +43,10 @@ impl Login {
     }
 }
 
-const SCALER: Option<(&str, &str)> = Some(("scaler", "s3cret"));
+pub(super) const SCALER: Option<(&str, &str)> = Some(("scaler", "s3cret"));
 
 /// A node with an autoscaler, who may only work and issue.
-fn node(tag: &str) -> TestResult<Node> {
+pub(super) fn node(tag: &str) -> TestResult<Node> {
     let node = Node::start(tag)?;
     node.admin(&[
         "ACL",
@@ -61,7 +61,7 @@ fn node(tag: &str) -> TestResult<Node> {
     Ok(node)
 }
 
-fn issue(node: &Node, ttl: &str) -> TestResult<Login> {
+pub(super) fn issue(node: &Node, ttl: &str) -> TestResult<Login> {
     let answer = node.run(
         SCALER,
         &[
@@ -83,7 +83,7 @@ const CLAIM: [&str; 9] = [
     "RETURN",
 ];
 
-fn claim() -> Vec<&'static str> {
+pub(super) fn claim() -> Vec<&'static str> {
     CLAIM.iter().copied().chain(["jobs"]).collect()
 }
 

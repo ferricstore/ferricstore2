@@ -29,7 +29,7 @@ mod tests;
 pub use pattern::{Grant, KeyPattern, KeyRules, MAX_PATTERN_BYTES, MAX_PATTERNS};
 pub use reader::Reader;
 pub use rules::{Rule, parse_rule};
-pub use session::{Credential, Session};
+pub use session::{Credential, Session, Standing};
 pub use user::User;
 pub use users::{Refusal, Users};
 

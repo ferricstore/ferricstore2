@@ -5,6 +5,7 @@ use super::super::touched::tests::Keys;
 use super::*;
 
 mod logins;
+mod standing;
 
 fn make_user(rules: &[&str]) -> Result<User, String> {
     let parsed = rules
