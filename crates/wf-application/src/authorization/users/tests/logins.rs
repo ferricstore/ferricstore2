@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::super::super::issued::Issue;
+use super::super::super::pattern::{Grant, KeyPattern};
 use super::super::super::touched::tests::Keys;
 use super::super::super::{Credential, Refusal, Rule, Session, User, Users, secret};
 
@@ -268,5 +269,40 @@ fn a_connection_that_did_not_sign_in_outlives_the_default_user() -> TestResult {
         assert_eq!(signed.left(|| NOW), Some(Duration::ZERO));
         assert!(!users.current_with_clock(&mut signed, || NOW));
     }
+    Ok(())
+}
+
+/// Shard 0 compares the keys asked for with the issuer's, so a comparison
+/// made to be long must not hold it up: it is refused once it took enough.
+#[test]
+fn keys_made_to_be_slow_to_compare_are_refused_soon() -> TestResult {
+    let class = format!("[{}]", "a".repeat(14));
+    let nested = format!("*{}c", class.repeat(120));
+    let mut issuer = make_user(&["on", "nopass", "+ping", "+acl|issue"])?;
+    let patterns =
+        (0..4_096).map(|_| Rule::KeyPattern(KeyPattern::new(nested.clone(), Grant::ReadWrite)));
+    issuer.apply(&patterns.collect::<Vec<_>>())?;
+    let asked = format!("~{}d", "a".repeat(250));
+    let words = ["TTL", "60", "+ping", &asked].map(|word| word.as_bytes().to_vec());
+    let began = std::time::Instant::now();
+    let login = Issue::read(&words)?.login(b"scaler", &issuer, secret::digest(b"random"), NOW);
+    let took = began.elapsed();
+    assert!(matches!(login, Err(Refusal::NoPerm(_))), "issued");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    // One of as many patterns that are not is found.
+    let plain = (0..4_096)
+        .map(|at| Rule::KeyPattern(KeyPattern::new(format!("tenant:{at}:*"), Grant::ReadWrite)));
+    let mut issuer = make_user(&["on", "nopass", "+ping", "+acl|issue"])?;
+    issuer.apply(&plain.collect::<Vec<_>>())?;
+    let asked: Vec<String> = (4_064..4_096)
+        .map(|at| format!("~tenant:{at}:mail:*"))
+        .collect();
+    let words = ["TTL", "60", "+ping"]
+        .into_iter()
+        .chain(asked.iter().map(String::as_str));
+    let words: Vec<Vec<u8>> = words.map(|word| word.as_bytes().to_vec()).collect();
+    Issue::read(&words)?
+        .login(b"scaler", &issuer, secret::digest(b"random"), NOW)
+        .map_err(|refusal| format!("{refusal:?}"))?;
     Ok(())
 }

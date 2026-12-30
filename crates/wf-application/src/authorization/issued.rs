@@ -1,7 +1,7 @@
 //! `ACL ISSUE` (ADR-062): what is asked for, read, and the temporary login
 //! it makes, which never has a right its issuer has not nor lasts longer.
 
-use super::pattern::KeyRules;
+use super::pattern::{Beyond, KeyRules};
 use super::rules::{self, ISSUE, Rule, parse_rule};
 use super::user::{NEVER_A_LOGIN, User};
 use super::users::Refusal;
@@ -204,11 +204,18 @@ impl Issue {
                 rules::rule_name(command)
             )));
         }
-        if let Some(pattern) = self.asked.keys_ref().beyond(issuer.keys_ref()) {
-            return Err(Refusal::NoPerm(format!(
-                "NOPERM user '{shown}' cannot give the keys '{pattern}', which are not all its own"
-            )));
-        }
+        self.asked
+            .keys_ref()
+            .lie_within(issuer.keys_ref())
+            .map_err(|beyond| match beyond {
+                Beyond::Outside(rule) => Refusal::NoPerm(format!(
+                    "NOPERM user '{shown}' cannot give the keys '{rule}', which are not all its own"
+                )),
+                Beyond::Unknown(rule) => Refusal::NoPerm(format!(
+                    "NOPERM the keys '{rule}' take too long to compare with those of user \
+                     '{shown}': give fewer or simpler patterns"
+                )),
+            })?;
         Ok(self
             .asked
             .clone()

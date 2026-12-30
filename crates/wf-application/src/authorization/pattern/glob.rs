@@ -2,6 +2,40 @@
 //! `*`, exact literals, `prefix*`, `*suffix`, and `prefix*suffix` before
 //! falling back to the general backtracking glob walker.
 
+/// The bytes a class takes, a bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Bytes([u64; 4]);
+
+impl Bytes {
+    fn bit(byte: u8) -> (usize, u64) {
+        (usize::from(byte >> 6), 1 << (byte & 63))
+    }
+
+    fn insert(&mut self, byte: u8) {
+        let (word, bit) = Self::bit(byte);
+        if let Some(word) = self.0.get_mut(word) {
+            *word |= bit;
+        }
+    }
+
+    fn has(self, byte: u8) -> bool {
+        let (word, bit) = Self::bit(byte);
+        self.0.get(word).is_some_and(|word| word & bit != 0)
+    }
+
+    /// Whether every byte `inner` has is one of these.
+    fn cover(self, inner: Self) -> bool {
+        self.0
+            .iter()
+            .zip(inner.0)
+            .all(|(own, inner)| inner & !own == 0)
+    }
+
+    fn negated(self) -> Self {
+        Self(self.0.map(|word| !word))
+    }
+}
+
 /// One byte of a glob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Piece {
@@ -11,11 +45,8 @@ enum Piece {
     One,
     /// A byte as written.
     Byte(u8),
-    /// `[...]`: inclusive ranges, negated with `^`.
-    Class {
-        negated: bool,
-        ranges: Vec<(u8, u8)>,
-    },
+    /// `[...]`.
+    Class(Bytes),
 }
 
 impl Piece {
@@ -23,20 +54,31 @@ impl Piece {
         match self {
             Self::Run | Self::One => true,
             Self::Byte(own) => *own == byte,
-            Self::Class { negated, ranges } => {
-                ranges
-                    .iter()
-                    .any(|(low, high)| (*low..=*high).contains(&byte))
-                    != *negated
-            }
+            Self::Class(bytes) => bytes.has(byte),
         }
     }
-}
 
-impl Piece {
+    /// The bytes this piece, no `*`, takes.
+    fn bytes(&self) -> Bytes {
+        match self {
+            Self::Run | Self::One => Bytes::default().negated(),
+            Self::Byte(own) => {
+                let mut bytes = Bytes::default();
+                bytes.insert(*own);
+                bytes
+            }
+            Self::Class(bytes) => *bytes,
+        }
+    }
+
     /// Whether this piece, no `*`, takes every byte `inner` does.
     fn covers(&self, inner: &Self) -> bool {
-        *inner != Self::Run && (0..=u8::MAX).all(|byte| self.takes(byte) || !inner.takes(byte))
+        match (self, inner) {
+            (_, Self::Run) => false,
+            (Self::Run | Self::One, _) => true,
+            (Self::Byte(own), Self::Byte(byte)) => own == byte,
+            (own, inner) => own.bytes().cover(inner.bytes()),
+        }
     }
 }
 
@@ -48,7 +90,7 @@ fn class(contents: &[u8]) -> Option<Piece> {
         Some((b'^', rest)) => (true, rest),
         _ => (false, contents),
     };
-    let mut ranges = Vec::new();
+    let mut bytes = Bytes::default();
     while let Some((&first, after)) = rest.split_first() {
         let (low, after) = escaped(first, after)?;
         match after.split_first() {
@@ -58,16 +100,16 @@ fn class(contents: &[u8]) -> Option<Piece> {
                 if high < low {
                     return None;
                 }
-                ranges.push((low, high));
+                (low..=high).for_each(|byte| bytes.insert(byte));
                 rest = tail;
             }
             _ => {
-                ranges.push((low, low));
+                bytes.insert(low);
                 rest = after;
             }
         }
     }
-    Some(Piece::Class { negated, ranges })
+    Some(Piece::Class(if negated { bytes.negated() } else { bytes }))
 }
 
 /// A class byte, `\` taking the next as written.
@@ -114,28 +156,109 @@ fn compile_pieces(glob: &[u8]) -> Option<Vec<Piece>> {
 
 /// Whether `pieces` take all of `key`.
 fn takes_all(pieces: &[Piece], key: &[u8]) -> bool {
-    walk(pieces, key, |piece, byte| piece.takes(*byte))
+    walk(pieces, key, |piece, byte| piece.takes(*byte), || true)
 }
 
-/// Whether every key glob `inner` takes, `outer` takes too. It may say no
-/// where the answer is yes, as for `?*` in `*?`, never the other way: a `*`
-/// of `outer` takes any piece of `inner`, and every other piece one that
-/// takes no byte it does not.
-pub(super) fn within(inner: &[u8], outer: &[u8]) -> bool {
-    walk(&pieces(outer), &pieces(inner), Piece::covers)
+/// How many pieces may still be compared.
+pub(super) struct Work(usize);
+
+impl Work {
+    /// What the keys of one temporary login may take, about a millisecond:
+    /// tens of plain patterns against thousands.
+    pub(super) const fn of_a_login() -> Self {
+        Self(1 << 20)
+    }
+
+    /// Takes one of what is left, if there is.
+    fn spend(&mut self) -> bool {
+        let left = self.0.checked_sub(1);
+        self.0 = left.unwrap_or(0);
+        left.is_some()
+    }
+
+    /// Whether all of it was spent, so that an answer no may be wrong.
+    pub(super) const fn is_spent(&self) -> bool {
+        self.0 == 0
+    }
 }
 
-/// A glob's pieces, a glob that would not compile as it is written.
-fn pieces(glob: &[u8]) -> Vec<Piece> {
-    compile_pieces(glob).unwrap_or_else(|| glob.iter().copied().map(Piece::Byte).collect())
+/// The pieces of one glob, to ask whether it lies within others.
+pub(super) struct Inner {
+    pieces: Vec<Piece>,
+    /// The bytes it starts with, up to the first piece that is no byte.
+    head: Vec<u8>,
+}
+
+impl Inner {
+    /// `glob`; one that would not compile as it is written.
+    pub(super) fn of(glob: &[u8]) -> Self {
+        let written = || glob.iter().copied().map(Piece::Byte).collect();
+        let pieces: Vec<Piece> = compile_pieces(glob).unwrap_or_else(written);
+        let head = pieces.iter().map_while(|piece| match piece {
+            Piece::Byte(byte) => Some(*byte),
+            _ => None,
+        });
+        Self {
+            head: head.collect(),
+            pieces,
+        }
+    }
+
+    fn starts(&self, with: &[u8], work: &mut Work) -> bool {
+        if let Some(head) = self.head.get(..with.len()) {
+            return head == with;
+        }
+        with.len() <= self.pieces.len() && Self::same(self.pieces.iter().zip(with), work)
+    }
+
+    fn ends(&self, with: &[u8], work: &mut Work) -> bool {
+        let pieces = self.pieces.iter().rev().zip(with.iter().rev());
+        with.len() <= self.pieces.len() && Self::same(pieces, work)
+    }
+
+    fn same<'a>(pairs: impl Iterator<Item = (&'a Piece, &'a u8)>, work: &mut Work) -> bool {
+        let mut pairs = pairs;
+        pairs.all(|(piece, byte)| work.spend() && Piece::Byte(*byte).covers(piece))
+    }
+
+    /// Whether `outer` takes every key this glob takes. It may say no where
+    /// the answer is yes, as for `?*` in `*?` or once `work` is spent, never
+    /// the other way: a `*` of `outer` takes any piece of this, and every
+    /// other piece one that takes no byte it does not.
+    pub(super) fn within(&self, outer: &Matcher, work: &mut Work) -> bool {
+        if !work.spend() {
+            return false;
+        }
+        match &outer.0 {
+            Kind::Any => true,
+            Kind::Exact(all) => self.pieces.len() == all.len() && self.starts(all, work),
+            Kind::Prefix(head) => self.starts(head, work),
+            Kind::Suffix(tail) => self.ends(tail, work),
+            Kind::PrefixSuffix(head, tail) => {
+                self.pieces.len() >= head.len().saturating_add(tail.len())
+                    && self.starts(head, work)
+                    && self.ends(tail, work)
+            }
+            Kind::Glob(pieces) => walk(pieces, &self.pieces, Piece::covers, || work.spend()),
+        }
+    }
 }
 
 /// Whether `pieces` take all of `items`, a piece that is no `*` one each:
-/// the glob walk that returns to the last `*` on a mismatch.
-fn walk<T>(pieces: &[Piece], items: &[T], takes: impl Fn(&Piece, &T) -> bool) -> bool {
+/// the glob walk that returns to the last `*` on a mismatch. It says no once
+/// `goes_on` does.
+fn walk<T>(
+    pieces: &[Piece],
+    items: &[T],
+    takes: impl Fn(&Piece, &T) -> bool,
+    mut goes_on: impl FnMut() -> bool,
+) -> bool {
     let (mut piece, mut at) = (0_usize, 0_usize);
     let mut back: Option<(usize, usize)> = None;
     while let Some(item) = items.get(at) {
+        if !goes_on() {
+            return false;
+        }
         match pieces.get(piece) {
             Some(Piece::Run) => {
                 piece = piece.saturating_add(1);

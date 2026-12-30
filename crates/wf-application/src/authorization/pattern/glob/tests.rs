@@ -80,6 +80,11 @@ fn globs(most: usize) -> Vec<String> {
     all
 }
 
+/// Whether `inner` lies within `outer`, with nothing else to compare.
+fn within(inner: &str, outer: &str) -> bool {
+    Inner::of(inner.as_bytes()).within(&Matcher::compile(outer.as_bytes()), &mut Work::of_a_login())
+}
+
 /// Which of `keys` a glob takes, a bit each.
 fn taken(glob: &str, keys: &[Vec<u8>]) -> Vec<bool> {
     let matcher = Matcher::compile(glob.as_bytes());
@@ -111,7 +116,7 @@ fn a_glob_within_another_takes_no_key_the_other_does_not() -> Result<(), String>
     for ((inner_takes, inner), (outer_takes, outer)) in pairs {
         let mut both = inner_takes.iter().zip(outer_takes);
         let subset = both.all(|(inner, outer)| *outer || !*inner);
-        match (within(inner.as_bytes(), outer.as_bytes()), subset) {
+        match (within(inner, outer), subset) {
             (true, false) => return Err(format!("{inner:?} is not within {outer:?}")),
             (true, true) => yes = yes.saturating_add(1),
             (false, true) => missed = missed.saturating_add(1),
@@ -154,10 +159,6 @@ fn a_glob_lies_within_the_ones_an_issuer_would_have() {
         ("a\n*", "a*", true),
         ("a?", "a[^\n]", false),
     ] {
-        assert_eq!(
-            within(inner.as_bytes(), outer.as_bytes()),
-            lies,
-            "{inner:?} within {outer:?}"
-        );
+        assert_eq!(within(inner, outer), lies, "{inner:?} within {outer:?}");
     }
 }

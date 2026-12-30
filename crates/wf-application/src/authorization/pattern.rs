@@ -17,7 +17,7 @@ mod glob;
 #[cfg(test)]
 mod tests;
 
-use glob::Matcher;
+use glob::{Inner, Matcher, Work};
 
 /// The most key patterns one user may hold, as Elixir's.
 pub const MAX_PATTERNS: usize = 4_096;
@@ -138,6 +138,14 @@ pub(super) fn decode(token: &str) -> Option<Result<String, String>> {
     Some(decoded.ok_or_else(invalid))
 }
 
+/// A rule on keys that was not found to lie within another user's.
+pub(super) enum Beyond {
+    /// It takes a key they do not.
+    Outside(String),
+    /// There was too much to compare.
+    Unknown(String),
+}
+
 /// The keys a user may touch: every one, or those its patterns take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyRules {
@@ -163,27 +171,38 @@ impl KeyRules {
         }
     }
 
-    /// The first rule that takes a key `outer` does not (ADR-062); `None`
-    /// once these keys all lie within `outer`, for reads and for writes.
-    pub(super) fn beyond(&self, outer: &Self) -> Option<String> {
+    /// Whether these keys all lie within `outer`, for reads and for writes
+    /// (ADR-062).
+    ///
+    /// # Errors
+    /// The first rule that takes a key `outer` does not, or that is not told
+    /// from one in reasonable time.
+    pub(super) fn lie_within(&self, outer: &Self) -> Result<(), Beyond> {
         let Self::Patterns(theirs) = outer else {
-            return None;
+            return Ok(());
         };
-        let lies = |glob: &str, grants: fn(Grant) -> bool| {
-            theirs.iter().any(|pattern| {
-                grants(pattern.grant) && glob::within(glob.as_bytes(), pattern.glob.as_bytes())
-            })
+        let mut work = Work::of_a_login();
+        let mut lies = |inner: &Inner, grants: fn(Grant) -> bool| {
+            theirs
+                .iter()
+                .any(|theirs| grants(theirs.grant) && inner.within(&theirs.matcher, &mut work))
         };
-        let within = |glob: &str, grant: Grant| {
-            (!grant.reads() || lies(glob, Grant::reads))
-                && (!grant.writes() || lies(glob, Grant::writes))
+        let mut within = |glob: &str, grant: Grant| {
+            let inner = Inner::of(glob.as_bytes());
+            (!grant.reads() || lies(&inner, Grant::reads))
+                && (!grant.writes() || lies(&inner, Grant::writes))
         };
-        match self {
+        let beyond = match self {
             Self::All => (!within("*", Grant::ReadWrite)).then(|| "~*".to_owned()),
             Self::Patterns(own) => own
                 .iter()
                 .find(|pattern| !within(&pattern.glob, pattern.grant))
                 .map(KeyPattern::token),
+        };
+        match beyond {
+            None => Ok(()),
+            Some(rule) if work.is_spent() => Err(Beyond::Unknown(rule)),
+            Some(rule) => Err(Beyond::Outside(rule)),
         }
     }
 
