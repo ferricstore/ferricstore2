@@ -166,6 +166,16 @@ pub(super) fn begin(
     })
 }
 
+/// Whether protected mode turns the client away now: no user has a password
+/// any more, which one had as the connection opened.
+fn turned_away(context: &Context) -> bool {
+    let protected = context.info.clients.protected_mode;
+    protected && {
+        let auth_required = context.service.session().auth_pending();
+        protected_refuses(protected, context.peer, auth_required)
+    }
+}
+
 /// Answers an `AUTH` the password thread checked: the connection takes the
 /// user's session once the password matches, which ends the push
 /// subscriptions of another user (the same user's go on: each turn checks
@@ -179,6 +189,10 @@ pub(super) fn finish(context: &mut Context, checking: Checking, answer: Option<C
         ..
     } = checking;
     match answer {
+        Some(Ok(Some(_))) if turned_away(context) => {
+            context.limiter.undo(attempt);
+            generic::failed(reply, &ServiceError::NoAuth(PROTECTED.to_owned()));
+        }
         Some(Ok(Some(session))) => {
             context.limiter.success(attempt);
             if context.session.user() != session.user()

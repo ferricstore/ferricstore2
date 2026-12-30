@@ -49,17 +49,18 @@ async fn run(
     let Ok(_running) = shared.in_flight.try_acquire() else {
         return Err(Refusal::ServerOverloaded);
     };
-    let auth_required = || shared.node.service.session().auth_pending();
-    let rules = shared.settings.clients;
-    if let Some(message) = rules.turns_away(shared.secure, peer, auth_required) {
-        return Err(Refusal::Forbidden { message });
-    }
+    let turned_away = || {
+        let auth_required = || shared.node.service.session().auth_pending();
+        let rules = shared.settings.clients;
+        rules.turns_away(shared.secure, peer, auth_required)
+    };
     let deadline = Instant::now()
         .checked_add(shared.settings.request_timeout)
         .ok_or(Refusal::Internal)?;
     // A sign-in waits for the password threads: within the request's
     // time, or the node cannot check the password now.
-    let admitted = shared.gate.admit(peer, header(&request, &AUTHORIZATION));
+    let credentials = header(&request, &AUTHORIZATION);
+    let admitted = shared.gate.admit_unless(turned_away, peer, credentials);
     let session = match tokio::time::timeout_at(deadline, admitted).await {
         Ok(admitted) => admitted?,
         Err(_) => return Err(Refusal::AuthenticationUnavailable),

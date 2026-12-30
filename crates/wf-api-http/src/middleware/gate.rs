@@ -167,6 +167,27 @@ impl Gate {
         );
     }
 
+    /// As [`Self::admit`], for a client that `turned_away` gives no reason
+    /// to turn away.
+    ///
+    /// # Errors
+    /// As [`Self::admit`], and [`Refusal::Forbidden`] for that reason.
+    pub(crate) async fn admit_unless(
+        self: &Arc<Self>,
+        turned_away: impl Fn() -> Option<&'static str>,
+        peer: IpAddr,
+        authorization: Option<&[u8]>,
+    ) -> Result<Session, Refusal> {
+        let welcome =
+            || turned_away().map_or(Ok(()), |message| Err(Refusal::Forbidden { message }));
+        welcome()?;
+        let session = self.admit(peer, authorization).await?;
+        // A member that catches up with its group knows only by now whether
+        // some user has a password (ADR-063).
+        welcome()?;
+        Ok(session)
+    }
+
     /// The session of the user `authorization` signs in, for a client at
     /// `peer`.
     ///

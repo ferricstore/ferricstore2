@@ -19,6 +19,7 @@ use crate::middleware::sessions::Keep;
 use super::Gate;
 
 mod limits;
+mod protected;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

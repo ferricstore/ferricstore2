@@ -190,3 +190,31 @@ fn reauth_cancels_active_push_subscriptions_and_failed_auth_keeps_them() -> Test
         Ok(())
     })
 }
+
+/// The last user with a password may be gone since the connection opened:
+/// protected mode then keeps out who signs in from another host without one.
+#[test]
+fn protected_mode_keeps_out_who_signs_in_once_nobody_has_a_password() -> TestResult {
+    let mut context = make_context(Arc::new(HeldClaimService::default()));
+    let info = Arc::get_mut(&mut context.info).ok_or("shared settings")?;
+    info.clients.protected_mode = true;
+    let (outgoing, _replies) = outbox::channel();
+    let budget = ConnBudget::new(
+        InFlight::default(),
+        Connections::default(),
+        Arc::clone(&context.node),
+    );
+    let another = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+    for (peer, user) in [
+        (another, &b"default"[..]),
+        (IpAddr::V4(Ipv4Addr::LOCALHOST), b"bob"),
+    ] {
+        context.peer = peer;
+        let reply = make_reply(&outgoing, &budget, Opcode::Auth.code())?;
+        let checking = begin(&context, Ok((b"bob".to_vec(), b"any".to_vec())), reply)
+            .ok_or("expected Checking")?;
+        finish(&mut context, checking, Some(Ok(Some(signed_in(b"bob")?))));
+        assert_eq!(context.session.user(), user, "{peer}");
+    }
+    Ok(())
+}
