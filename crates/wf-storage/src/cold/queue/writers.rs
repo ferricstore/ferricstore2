@@ -130,6 +130,8 @@ impl Writers {
         for writer in self.closing.drain(..) {
             drop(writer.seal());
         }
+        // One without a writer, also since none could be made, has no file open.
+        self.recent.retain(|hour| self.open.contains_key(hour));
     }
 
     /// How many hours have a writer.

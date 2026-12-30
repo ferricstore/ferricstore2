@@ -122,6 +122,25 @@ fn a_file_that_fails_as_it_is_let_go_fails_its_round() -> TestResult {
     Ok(())
 }
 
+/// An hour whose file broke has none open, so it takes no other's place.
+#[test]
+fn an_hour_whose_file_broke_makes_room_for_another() -> TestResult {
+    let mut rig = Rig::new("broke", MAX_FILE_BYTES)?;
+    let hours = hours(u64::try_from(KEPT_OPEN)? + 1);
+    let (last, first) = hours.split_last().ok_or("no hours")?;
+    let write = |rig: &mut Rig, hours: &[u64]| {
+        let answers = rig.write(&[hours], |hours, done| packed((0, image), hours, done));
+        (places(answers).is_ok(), rig.writers.open_files())
+    };
+    assert_eq!(write(&mut rig, first), (true, KEPT_OPEN));
+    // The first hour's file is the one that breaks, and the latest used.
+    let latest: Vec<u64> = first.iter().rev().copied().collect();
+    rig.arm(Fault::Sync);
+    assert_eq!(write(&mut rig, &latest), (false, KEPT_OPEN - 1));
+    assert_eq!(write(&mut rig, &[*last]), (true, KEPT_OPEN));
+    Ok(())
+}
+
 /// Once an hour is over its file is sealed, and it goes with its last Flow,
 /// whether the writer had let it go or not.
 #[test]
