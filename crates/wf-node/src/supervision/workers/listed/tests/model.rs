@@ -88,6 +88,7 @@ mod runs {
             let (told, workers) = listed.list(&list(100), at(now));
             assert_eq!(told.workers, alive.len(), "seed {seed} at {now}");
             assert_eq!(listed.kept(), (alive.len(), named), "seed {seed} at {now}");
+            assert_eq!(listed.ending(), alive.len(), "seed {seed} at {now}");
             for live in workers {
                 let own = after
                     .values()

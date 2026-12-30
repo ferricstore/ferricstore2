@@ -410,7 +410,7 @@ FLOW.WORKER_HEARTBEAT <pool> <worker> [TTL <ms>] PARTITIONS <n> <partition> ...
 |---|---|
 | `assigned_partitions` | Your own partitions now, in the order you named them. |
 | `workers` | How many workers live in the pool. |
-| `epoch` | Another number whenever a worker came, went or named other partitions. |
+| `epoch` | Another number whenever a worker came, went or named other partitions. `0` while the pool has nobody. |
 | `settling` | `true` while the node may not have heard of every worker, just after it started or began to lead its group. Keep the partitions you had; if you had none, take these. |
 
 ```fs
@@ -439,6 +439,8 @@ Good to know:
 
 - Send it again after a third of `TTL`, on any connection. A closed connection does
   not end a worker; only time or `FLOW.WORKER_LEAVE` does.
+- Take over what an answer gives you whenever it is not `settling`, also when its `epoch`
+  is the one you know: that a node has settled is no change of the pool.
 - The split is by chance, as the three and one above show. The more partitions there
   are for each worker, the more even it is; with as many as workers, some get none.
 - It is advice and no lock. Any worker may claim from any partition, and a lease
@@ -446,7 +448,9 @@ Good to know:
 - The node keeps the list in memory, up to 16,384 workers. In a group, ask the
   member that leads, as for a claim.
 - Whoever may claim may send it. The pool's name and the partitions must fit the
-  user's keys: one with `~acme:*` names its pools `acme:...`.
+  user's keys: one with `~acme:*` names its pools `acme:...`. Keys are what divides
+  pools between tenants. A temporary login's `TYPE` does not: it may send a heartbeat
+  to any pool its keys allow.
 
 ### FLOW.WORKER_LEAVE
 
@@ -468,7 +472,7 @@ FLOW.WORKER_LEAVE <pool> <worker>
 ### FLOW.WORKERS
 
 Lists the workers that live in a pool, by name. Whoever may run `FLOW.INFO` may
-run it.
+run it, so a temporary login with a `TYPE` may not.
 
 ```text
 FLOW.WORKERS <pool> [LIMIT <n>]

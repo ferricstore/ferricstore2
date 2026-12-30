@@ -36,19 +36,35 @@ fn the_pool_and_each_partition_are_keys() -> Result<(), String> {
     Ok(())
 }
 
+/// A worker's own act on no Flow, so a login of some types may send them. Who
+/// else works is not for such a login, as a pool says no type.
 #[test]
-fn they_act_on_no_flow_and_only_the_list_reads() -> Result<(), String> {
+fn a_login_of_some_types_heartbeats_and_does_not_list() -> Result<(), String> {
     let who = [("pool", bin("gpu")), ("worker", bin("w1"))];
+    let [pool, worker] = who.clone();
+    let keys = ("partition_keys", list(&["a"]));
+    let beat = of("FLOW.WORKER_HEARTBEAT", &[pool.clone(), worker, keys])?;
     let leave = of("FLOW.WORKER_LEAVE", &who)?;
-    let mut acts = Vec::new();
-    let told = leave.acts(&mut |act| {
-        acts.push(format!("{act:?}"));
-        Ok(())
-    });
-    assert_eq!(told, Ok(()));
-    assert_eq!(acts, [format!("{:?}", Acts::UnderLease)]);
+    let workers = of("FLOW.WORKERS", &[pool])?;
+    for (command, expected) in [
+        (beat, Acts::UnderLease),
+        (leave, Acts::UnderLease),
+        (workers, Acts::Freely),
+    ] {
+        let mut acts = Vec::new();
+        let told = command.acts(&mut |act| {
+            acts.push(format!("{act:?}"));
+            Ok(())
+        });
+        assert_eq!(told, Ok(()));
+        assert_eq!(acts, [format!("{expected:?}")], "{command:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_list_reads() {
     assert_eq!(access("FLOW.WORKER_HEARTBEAT"), Access::Write);
     assert_eq!(access("FLOW.WORKER_LEAVE"), Access::Write);
     assert_eq!(access("FLOW.WORKERS"), Access::Read);
-    Ok(())
 }

@@ -56,6 +56,7 @@ fn aimed_at_pay() -> Vec<Value> {
          FLOW.REWIND pay-1 TO_EVENT 1-1 PARTITION acme:1
          FLOW.FORK pay-1 TO_EVENT 1-1 GROUP g ARM a PARTITION acme:1
          FLOW.INFO pay PARTITION acme:1
+         FLOW.WORKERS acme:pay
          FLOW.STATS pay PARTITION acme:1
          FLOW.ATTRIBUTES pay PARTITION acme:1
          FLOW.ATTRIBUTE_VALUES pay a PARTITION acme:1
@@ -159,6 +160,8 @@ fn a_login_of_one_type_works_on_it() -> TestResult {
     let mut work = text(&format!(
         "FLOW.EXTEND_LEASE {}
          FLOW.VALUE.PUT shared PARTITION acme:1
+         FLOW.WORKER_HEARTBEAT acme:mail w PARTITIONS 1 acme:1
+         FLOW.WORKER_LEAVE acme:mail w
          FLOW.COMPLETE {}
          FLOW.RELEASE {}",
         held(one),

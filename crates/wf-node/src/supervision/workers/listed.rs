@@ -1,13 +1,14 @@
-//! Every pool of a node, how many workers and partitions they name together,
-//! and when the next worker's time is up.
+//! Every pool of a node, how many partitions its workers name together, and
+//! whose time is up next.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use wf_application::commands::flow::workers::{DEFAULT_TTL_MS, Heartbeat, Leave, List, Live, Told};
 use wf_application::commands::queue::ServiceError;
 
 use super::Moment;
-use super::pool::Pool;
+use super::pool::{Name, Pool};
 
 #[cfg(test)]
 mod tests;
@@ -19,14 +20,13 @@ const MAX_NAMED: usize = 262_144;
 
 /// Every pool that has a worker.
 pub(super) struct Listed {
-    pools: HashMap<Vec<u8>, Pool>,
+    pools: HashMap<Name, Pool>,
     /// Since when the node leads.
     since_ms: u64,
-    /// All workers, and all partitions they name.
-    workers: usize,
+    /// Every worker by when its time is up, with its pool.
+    ends: BTreeSet<(u64, Name, Name)>,
+    /// All partitions they name.
     named: usize,
-    /// No worker's time is up before this.
-    next_ms: u64,
     /// The number of the last change in any pool.
     epoch: u64,
 }
@@ -37,9 +37,8 @@ impl Listed {
         Self {
             pools: HashMap::new(),
             since_ms,
-            workers: 0,
+            ends: BTreeSet::new(),
             named: 0,
-            next_ms: u64::MAX,
             epoch: 0,
         }
     }
@@ -55,20 +54,12 @@ impl Listed {
     ) -> Result<(Told, Vec<Vec<u8>>), ServiceError> {
         self.expire(at);
         let until_ms = at.steady_ms.saturating_add(beat.ttl_ms);
-        let known = self.pools.get_mut(&beat.pool);
-        let same = known.is_some_and(|pool| pool.extend(&beat.worker, until_ms, &beat.partitions));
-        if !same {
+        if !self.extend(beat, until_ms) {
             self.room(beat)?;
             self.remove(&beat.pool, &beat.worker);
-            self.workers = self.workers.saturating_add(1);
-            self.named = self.named.saturating_add(beat.partitions.len());
-            let epoch = self.changed(at);
-            let pool = self.pools.entry(beat.pool.clone()).or_default();
-            pool.join(&beat.worker, until_ms, &beat.partitions);
-            pool.epoch = epoch;
+            self.join(beat, (until_ms, at));
         }
-        self.next_ms = self.next_ms.min(until_ms);
-        let own = self.pools.get_mut(&beat.pool).map(|pool| {
+        let own = self.pools.get_mut(beat.pool.as_slice()).map(|pool| {
             pool.longest_ms = pool.longest_ms.max(beat.ttl_ms);
             pool.own(&beat.worker)
         });
@@ -78,21 +69,13 @@ impl Listed {
     /// A worker stops.
     pub(super) fn leave(&mut self, leave: &Leave, at: Moment) {
         self.expire(at);
-        if self.remove(&leave.pool, &leave.worker) {
-            let epoch = self.changed(at);
-            match self.pools.get_mut(&leave.pool) {
-                Some(pool) if pool.len() > 0 => pool.epoch = epoch,
-                _ => {
-                    self.pools.remove(&leave.pool);
-                }
-            }
-        }
+        self.take_out(&leave.pool, &leave.worker, at);
     }
 
     /// Who lives in a pool.
     pub(super) fn list(&mut self, list: &List, at: Moment) -> (Told, Vec<Live>) {
         self.expire(at);
-        let pool = self.pools.get(&list.pool);
+        let pool = self.pools.get(list.pool.as_slice());
         let workers = pool.map(|pool| pool.list(list.limit, at.steady_ms));
         (self.told(&list.pool, at), workers.unwrap_or_default())
     }
@@ -110,9 +93,9 @@ impl Listed {
 
     /// Whether one more fits, or one that lives with what it names now.
     fn room(&self, beat: &Heartbeat) -> Result<(), ServiceError> {
-        let pool = self.pools.get(&beat.pool);
+        let pool = self.pools.get(beat.pool.as_slice());
         let known = pool.and_then(|pool| pool.named(&beat.worker));
-        if known.is_none() && self.workers >= MAX_WORKERS {
+        if known.is_none() && self.ends.len() >= MAX_WORKERS {
             return Err(ServiceError::rejected(format!(
                 "ERR there are {MAX_WORKERS} workers, as many as are kept"
             )));
@@ -126,15 +109,66 @@ impl Listed {
         Ok(())
     }
 
+    /// Lets a worker live on that names what it named. Returns whether it does.
+    fn extend(&mut self, beat: &Heartbeat, until_ms: u64) -> bool {
+        let pool = self.pools.get_mut(beat.pool.as_slice());
+        let before = pool.and_then(|pool| pool.extend(&beat.worker, until_ms, &beat.partitions));
+        let Some(before) = before else {
+            return false;
+        };
+        let end = (
+            before,
+            Name::from(beat.pool.as_slice()),
+            Name::from(beat.worker.as_slice()),
+        );
+        if before != until_ms
+            && let Some((_, pool, worker)) = self.ends.take(&end)
+        {
+            self.ends.insert((until_ms, pool, worker));
+        }
+        true
+    }
+
+    /// A worker comes that is not there.
+    fn join(&mut self, beat: &Heartbeat, (until_ms, at): (u64, Moment)) {
+        let epoch = self.changed(at);
+        let known = self.pools.get_key_value(beat.pool.as_slice());
+        let name = known.map_or_else(
+            || Name::from(beat.pool.as_slice()),
+            |(known, _)| Arc::clone(known),
+        );
+        let worker = Name::from(beat.worker.as_slice());
+        let pool = self.pools.entry(Arc::clone(&name)).or_default();
+        pool.join(&worker, until_ms, &beat.partitions);
+        pool.epoch = epoch;
+        self.named = self.named.saturating_add(beat.partitions.len());
+        self.ends.insert((until_ms, name, worker));
+    }
+
     /// Takes `worker` out of `pool`. Returns whether it was there.
     fn remove(&mut self, pool: &[u8], worker: &[u8]) -> bool {
         let known = self.pools.get_mut(pool);
-        let Some(named) = known.and_then(|pool| pool.remove(worker)) else {
+        let Some(gone) = known.and_then(|pool| pool.remove(worker)) else {
             return false;
         };
-        self.workers = self.workers.saturating_sub(1);
-        self.named = self.named.saturating_sub(named);
+        self.named = self.named.saturating_sub(gone.named);
+        self.ends
+            .remove(&(gone.until_ms, Name::from(pool), Name::from(worker)));
         true
+    }
+
+    /// Takes `worker` out of `pool`, and the pool away with its last.
+    fn take_out(&mut self, pool: &[u8], worker: &[u8], at: Moment) {
+        if !self.remove(pool, worker) {
+            return;
+        }
+        let epoch = self.changed(at);
+        match self.pools.get_mut(pool) {
+            Some(pool) if pool.len() > 0 => pool.epoch = epoch,
+            _ => {
+                self.pools.remove(pool);
+            }
+        }
     }
 
     /// The number of a change now: larger than any before, on this node and,
@@ -144,33 +178,27 @@ impl Listed {
         self.epoch
     }
 
-    /// Takes out all whose time is up.
+    /// Takes out all whose time is up, and looks at no other.
     fn expire(&mut self, at: Moment) {
-        if at.steady_ms < self.next_ms {
-            return;
+        while self
+            .ends
+            .first()
+            .is_some_and(|(until_ms, _, _)| *until_ms <= at.steady_ms)
+            && let Some((_, pool, worker)) = self.ends.pop_first()
+        {
+            self.take_out(&pool, &worker, at);
         }
-        let pools = self.pools.iter();
-        let over: Vec<_> = pools
-            .map(|(name, pool)| (name.clone(), pool.over(at.steady_ms)))
-            .filter(|(_, over)| !over.is_empty())
-            .collect();
-        for (name, over) in over {
-            for worker in over {
-                self.remove(&name, &worker);
-            }
-            let epoch = self.changed(at);
-            if let Some(pool) = self.pools.get_mut(&name) {
-                pool.epoch = epoch;
-            }
-        }
-        self.pools.retain(|_, pool| pool.len() > 0);
-        let next = self.pools.values().filter_map(Pool::next_ms).min();
-        self.next_ms = next.unwrap_or(u64::MAX);
     }
 
     /// Workers and named partitions kept.
     #[cfg(test)]
     fn kept(&self) -> (usize, usize) {
-        (self.workers, self.named)
+        (self.pools.values().map(Pool::len).sum(), self.named)
+    }
+
+    /// How many workers have an end.
+    #[cfg(test)]
+    fn ending(&self) -> usize {
+        self.ends.len()
     }
 }

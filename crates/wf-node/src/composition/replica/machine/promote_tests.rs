@@ -141,6 +141,8 @@ mod suite {
         let list = || workers(router, "FLOW.WORKERS", vec![("pool", Term::text("gpu"))]);
         assert_eq!(list()?.get(b"count"), Some(&Term::Int(2)));
         member.demote();
+        let kept = list()?.get(b"count").cloned();
+        assert_eq!(kept, Some(Term::Int(0)), "it follows and keeps none");
         lead(&member)?;
         assert_eq!(list()?.get(b"count"), Some(&Term::Int(0)));
         assert_eq!(list()?.get(b"settling"), Some(&Term::Bool(true)));

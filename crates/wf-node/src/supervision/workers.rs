@@ -56,9 +56,20 @@ impl Workers {
         self.listed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The node is about to lead. Whom it heard of when it led before may have
-    /// left since.
-    pub(crate) fn lead(&self) {
+    /// Lets the node begin to lead by `begin`, which says whether it does. It
+    /// has heard of nobody then: a heartbeat is let through once it leads, and
+    /// waits here until the list is empty.
+    pub(crate) fn lead(&self, begin: impl FnOnce() -> bool) -> bool {
+        let mut listed = self.listed();
+        let leads = begin();
+        if leads {
+            *listed = Listed::since(self.now().steady_ms);
+        }
+        leads
+    }
+
+    /// The node leads no more, and keeps none of those it heard of.
+    pub(crate) fn follow(&self) {
         *self.listed() = Listed::since(self.now().steady_ms);
     }
 

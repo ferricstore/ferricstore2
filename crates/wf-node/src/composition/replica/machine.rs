@@ -91,9 +91,7 @@ fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
         };
         let free = Arc::clone(&router);
         unheld::find(&router, move |places| {
-            // Before the first heartbeat can come.
-            free.workers.lead();
-            if role.lead() {
+            if free.workers.lead(|| role.lead()) {
                 release_all(&free, places);
             } else {
                 quiet(&Arc::downgrade(&free));
@@ -228,6 +226,9 @@ impl ReplicatedMachine for Replicas {
     fn demote(&self) {
         // Called on every change while this member does not lead.
         if self.role.follow() {
+            if let Some(router) = self.router.upgrade() {
+                router.workers.follow();
+            }
             quiet(&self.router);
         }
     }

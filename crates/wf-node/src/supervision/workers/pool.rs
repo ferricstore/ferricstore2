@@ -10,14 +10,23 @@ use std::sync::Arc;
 use wf_application::commands::flow::workers::Live;
 use wf_application::commands::flow::workers::rank::{name, rank};
 
-/// A worker's or a partition's name.
-type Name = Arc<[u8]>;
+/// The name of a pool, a worker or a partition.
+pub(super) type Name = Arc<[u8]>;
 
 /// One live worker.
 struct Member {
     until_ms: u64,
     /// The partitions it named, in its order.
     named: Vec<Name>,
+    /// How many of them are its own.
+    assigned: u64,
+}
+
+/// One that went: until when it would have lived, and how many partitions it
+/// named.
+pub(super) struct Gone {
+    pub(super) until_ms: u64,
+    pub(super) named: usize,
 }
 
 /// The live workers of a pool.
@@ -43,65 +52,75 @@ impl Pool {
     }
 
     /// Lets `worker` live until `until_ms` if it lives and names just these.
-    /// Returns whether it does.
-    pub(super) fn extend(&mut self, worker: &[u8], until_ms: u64, named: &[Vec<u8>]) -> bool {
-        let Some(member) = self.members.get_mut(worker) else {
-            return false;
-        };
+    /// Returns until when it lived before, if so.
+    pub(super) fn extend(
+        &mut self,
+        worker: &[u8],
+        until_ms: u64,
+        named: &[Vec<u8>],
+    ) -> Option<u64> {
+        let member = self.members.get_mut(worker)?;
         let own = member.named.iter().map(AsRef::as_ref);
-        let same = own.eq(named.iter().map(Vec::as_slice));
-        if same {
-            member.until_ms = until_ms;
-        }
-        same
+        own.eq(named.iter().map(Vec::as_slice))
+            .then(|| std::mem::replace(&mut member.until_ms, until_ms))
     }
 
     /// `worker` comes; it was not there.
-    pub(super) fn join(&mut self, worker: &[u8], until_ms: u64, named: &[Vec<u8>]) {
+    pub(super) fn join(&mut self, worker: &Name, until_ms: u64, named: &[Vec<u8>]) {
         let hash = name(worker);
-        let worker = Name::from(worker);
-        let named = named.iter().map(|partition| {
-            let ranks = (rank(hash, name(partition)), Arc::clone(&worker));
-            let ranked = self.ranked.entry(Name::from(partition.as_slice()));
+        let mut member = Member {
+            until_ms,
+            named: Vec::with_capacity(named.len()),
+            assigned: 0,
+        };
+        for partition in named {
             // One copy of the name for all who name it.
-            let partition = Arc::clone(ranked.key());
-            ranked.or_default().insert(ranks);
-            partition
-        });
-        let named = named.collect();
-        let member = Member { until_ms, named };
-        self.members.insert(worker, member);
+            let known = self.ranked.get_key_value(partition.as_slice());
+            let partition = known.map_or_else(
+                || Name::from(partition.as_slice()),
+                |(known, _)| Arc::clone(known),
+            );
+            let ranks = (rank(hash, name(&partition)), Arc::clone(worker));
+            let ranked = self.ranked.entry(Arc::clone(&partition)).or_default();
+            let before = ranked.last().filter(|first| **first < ranks);
+            let before = before.map(|(_, worker)| Arc::clone(worker));
+            let takes = before.is_some() || ranked.is_empty();
+            ranked.insert(ranks);
+            if takes {
+                member.assigned = member.assigned.saturating_add(1);
+            }
+            if let Some(other) = before.and_then(|other| self.members.get_mut(&other)) {
+                other.assigned = other.assigned.saturating_sub(1);
+            }
+            member.named.push(partition);
+        }
+        self.members.insert(Arc::clone(worker), member);
     }
 
-    /// `worker` goes. Returns how many partitions it named; `None` when it was
-    /// not there.
-    pub(super) fn remove(&mut self, worker: &[u8]) -> Option<usize> {
+    /// `worker` goes; `None` when it was not there.
+    pub(super) fn remove(&mut self, worker: &[u8]) -> Option<Gone> {
         let (worker, member) = self.members.remove_entry(worker)?;
         let hash = name(&worker);
         for partition in &member.named {
             let Some(ranked) = self.ranked.get_mut(partition) else {
                 continue;
             };
-            ranked.remove(&(rank(hash, name(partition)), Arc::clone(&worker)));
+            let ranks = (rank(hash, name(partition)), Arc::clone(&worker));
+            let had = ranked.last() == Some(&ranks);
+            ranked.remove(&ranks);
+            let next = ranked.last().filter(|_| had);
+            let next = next.and_then(|(_, next)| self.members.get_mut(next));
+            if let Some(next) = next {
+                next.assigned = next.assigned.saturating_add(1);
+            }
             if ranked.is_empty() {
                 self.ranked.remove(partition);
             }
         }
-        Some(member.named.len())
-    }
-
-    /// Those whose time is up at `now_ms`.
-    pub(super) fn over(&self, now_ms: u64) -> Vec<Name> {
-        let over = self
-            .members
-            .iter()
-            .filter(|(_, member)| member.until_ms <= now_ms);
-        over.map(|(worker, _)| Arc::clone(worker)).collect()
-    }
-
-    /// When the next one's time is up.
-    pub(super) fn next_ms(&self) -> Option<u64> {
-        self.members.values().map(|member| member.until_ms).min()
+        Some(Gone {
+            until_ms: member.until_ms,
+            named: member.named.len(),
+        })
     }
 
     /// Who has `partition`.
@@ -124,17 +143,12 @@ impl Pool {
 
     /// The first `limit` by name.
     pub(super) fn list(&self, limit: usize, now_ms: u64) -> Vec<Live> {
-        let mut assigned: HashMap<&Name, u64> = HashMap::new();
-        for (_, worker) in self.ranked.values().filter_map(BTreeSet::last) {
-            let own = assigned.entry(worker).or_default();
-            *own = own.saturating_add(1);
-        }
         let first = self.members.iter().take(limit);
         first
             .map(|(worker, member)| Live {
                 worker: worker.to_vec(),
                 expires_in_ms: member.until_ms.saturating_sub(now_ms),
-                assigned: assigned.get(worker).copied().unwrap_or(0),
+                assigned: member.assigned,
             })
             .collect()
     }

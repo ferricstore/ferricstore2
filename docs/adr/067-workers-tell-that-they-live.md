@@ -48,9 +48,9 @@ What the code gives, at `41bb48f9`:
 4. **The list of workers is in the memory of the member that leads.** Nothing is logged. A
    heartbeat is refused by a member that does not lead, as a claim is, and the client goes to the one that does.
 5. **After a start or a change of leader the list is empty, and the node says so with `settling`**: until it
-   has led for the longest `ttl_ms` it heard in the pool. By then every worker of before has come
-   back or is gone. Meanwhile a worker keeps the partitions it had; one that had none takes
-   those of the answer. The assignment depends on nothing but the names, so when all are
+   has led for the longest `ttl_ms` it heard in the pool, or 30 s while the pool is empty. By then every worker of before has come
+   back or is gone. Only one that said a longer time than all who came back may still come later, and is a new worker then.
+   Meanwhile a worker keeps the partitions it had; one that had none takes those of the answer. The assignment depends on nothing but the names, so when all are
    back each has what it had before.
 6. **`FLOW.WORKER_LEAVE pool worker`**, for a clean stop: its partitions move at once and not when its time is up. It
    answers `OK` also when the worker is not there.
@@ -61,7 +61,8 @@ What the code gives, at `41bb48f9`:
 9. **Rights.** A pool is a key, as a partition is: a user limited to `tenant-a:*` names its pools so. The
    partitions of a heartbeat are keys too. The first two commands need the right to run `FLOW.CLAIM_DUE`, the
    third that of `FLOW.INFO`; they have no names of their own in the rules, so no older member meets a rule it does not know (ADR-047).
-   A temporary login of some types may use them: they act on no Flow.
+   A temporary login of some types may send the first two: a worker tells of itself and acts on no Flow. It may not list,
+   as it may not run `FLOW.INFO`. Keys divide pools between tenants; types do not, as a pool has none.
 10. **Bounds**: 16,384 workers and 262,144 named partitions, all pools together. Past them a new worker is refused
     and those that live go on. A worker whose time is up makes room.
 11. **On the wire**: opcodes `0x0263`, `0x0264` and `0x0265`; text forms
@@ -98,7 +99,8 @@ It is not ownership, as a consumer group has: any worker may still claim any par
   grows as long as the members' clocks agree. A worker compares it for being the same and nothing else.
 - **What if the leader is cut off?** It may answer until it notices, as with any answer that is not stored. The new
   leader settles.
-- **A leader that follows and leads again** starts with an empty list, so nobody who left meanwhile is still there.
+- **A leader that follows and leads again** starts with an empty list, so nobody who left meanwhile is still there. It
+  empties the list as it stops leading, so a follower keeps no memory of it, and again under the list's lock as it begins to lead.
 
 ## Checked
 
@@ -116,18 +118,29 @@ Written with the code or after it: a worker that prefers what it was given claim
 follower refuses, and the next leader settles and comes to the same split; opcodes, text forms, the
 capability, and a user who is limited to some keys or types, over a connection.
 
-**After it**: all tests of the workspace, 4,635, and the documentation's examples.
+**After the first review** by another agent, each with a test that failed first (7):
+
+- `FLOW.WORKERS` told a temporary login of some types who works in a pool, though it may not run `FLOW.INFO`;
+- a node that stopped leading kept the workers it had heard of in memory;
+- the end of one worker looked at all others, and a short list at every partition of the pool: 11.8 s and 89 s for what the two
+  tests do, now 0.1 s and 0.4 s in the same build. Each worker's end is in one ordered list, and how many partitions are its own is counted as
+  others come and go;
+- the text form of a heartbeat took options that are for reads, and other commands took `pool` for a known option.
+
+The review also asked whether the list could be emptied late, after the node began to lead and heard of some. The group's
+order does not allow it, but it was not said where the list is, so it is now emptied under its lock in the same step.
+
+**After it**: all tests of the workspace, 4,639, and the documentation's examples.
 
 **Cost**, release build, on a machine with other work:
 
-| A pool of | Another heartbeat | A worker comes | A list of 100 | Looking for those whose time is up |
+| A pool of | Another heartbeat | A worker comes | A list of 100 | All end at once |
 |---|---|---|---|---|
-| 10 workers, 16 partitions each | 0.4 us | 11 us | 20 us | 22 us |
-| 256 workers, 1,024 each (the most named) | 37 us | 130 us | 59 us | 1 us |
-| 16,384 workers, 16 each (the most) | 0.4 us | 3 us | 17 us | 148 us |
+| 10 workers, 16 partitions each | 0.7 us | 2 us | 0.2 us | 0.1 ms |
+| 256 workers, 1,024 each (the most named) | 44 us | 212 us | 2 us | 27 ms |
+| 16,384 workers, 16 each (the most) | 0.7 us | 3 us | 2 us | 37 ms |
 
-The last is done at most once in two thirds of the shortest `ttl_ms`. So the most that is kept, each heard every 10 s, takes the lock
-for less than 0.1% of the time.
+So the most that is kept, each heard every 10 s, takes the lock for about 0.1% of the time. Only these three commands take it.
 
 ## New files
 
@@ -136,4 +149,4 @@ for less than 0.1% of the time.
 - `wf-node`: `supervision/workers.rs`, the list behind its lock and its clock; `supervision/workers/listed.rs`, all pools
   of a node, its bounds and whose time is up; `supervision/workers/pool.rs`, who lives in one pool and which partitions are whose.
 - Tests: `wf-application` `flow/workers/tests.rs` and `tests/{keys,text}.rs`; `wf-node` `workers/listed/tests.rs`,
-  `tests/model.rs` and `tests/queue_node/workers.rs`; `wf-api-tcp` `tests/session/auth/workers.rs`.
+  `tests/{bounds,model}.rs` and `tests/queue_node/workers.rs`; `wf-api-tcp` `tests/session/auth/workers.rs`.

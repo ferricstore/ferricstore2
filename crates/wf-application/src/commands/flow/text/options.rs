@@ -203,6 +203,42 @@ fn counted<'a>(
     Ok((Term::List(names.to_vec()), after))
 }
 
+/// `PARTITIONS n ...`: a count of one or more, and the names.
+fn counted_partitions<'a>(
+    count: &Term,
+    words: &'a [Term],
+) -> Result<(Term, &'a [Term]), FlowError> {
+    let count = int(count)
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|count| *count > 0)
+        .ok_or_else(|| FlowError::flow("partition_keys", "must be a non-empty list"))?;
+    let (partitions, after) = words
+        .split_at_checked(count)
+        .ok_or_else(|| FlowError::flow("partition_keys", "count mismatch"))?;
+    Ok((Term::List(partitions.to_vec()), after))
+}
+
+/// `PARTITIONS n ...` and spec options, and nothing else (ADR-067).
+pub(super) fn partitions(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
+    let mut options = Options::default();
+    let mut rest = args;
+    while let Some((name, tail)) = rest.split_first() {
+        rest = match tail {
+            [count, more @ ..] if upper_is(name, "PARTITIONS") => {
+                let (partitions, after) = counted_partitions(count, more)?;
+                options.push("partition_keys", partitions);
+                after
+            }
+            [value, more @ ..] => {
+                spec_option(&mut options, spec, name, value)?;
+                more
+            }
+            [] => return Err(syntax()),
+        };
+    }
+    Ok(options)
+}
+
 /// `parse_flow_read_options/3`: `FULL`, `NOPAYLOAD`, `PAYLOAD [MAXBYTES n]`,
 /// `VALUE`, `PARTITIONS n ...` and attribute filters, then spec options; and
 /// `PREFER_PARTITIONS n ...` (ADR-050) and `PREFER_STATES n ...` (ADR-066).
@@ -239,18 +275,8 @@ pub(super) fn read(args: &[Term], spec: Spec) -> Result<Options, FlowError> {
                 more
             }
             ("PARTITIONS", [count, more @ ..]) => {
-                let count = int(count)
-                    .and_then(|count| usize::try_from(count).ok())
-                    .filter(|count| *count > 0)
-                    .ok_or_else(|| {
-                        FlowError::rejected(
-                            "ERR flow partition_keys must be a non-empty list".to_owned(),
-                        )
-                    })?;
-                let (partitions, after) = more.split_at_checked(count).ok_or_else(|| {
-                    FlowError::rejected("ERR flow partition_keys count mismatch".to_owned())
-                })?;
-                options.push("partition_keys", Term::List(partitions.to_vec()));
+                let (partitions, after) = counted_partitions(count, more)?;
+                options.push("partition_keys", partitions);
                 after
             }
             ("PREFER_PARTITIONS", [count, more @ ..]) => {

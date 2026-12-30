@@ -59,6 +59,19 @@ fn what_is_not_the_form_is_refused() {
             "ERR flow partition_keys must be a non-empty list",
         ),
         ("FLOW.WORKER_LEAVE gpu w1 TTL 9000", "ERR syntax error"),
+        // What a claim or a read takes beside its partitions.
+        (
+            "FLOW.WORKER_HEARTBEAT gpu w1 FULL NOPAYLOAD PARTITIONS 1 a",
+            "ERR syntax error",
+        ),
+        (
+            "FLOW.WORKER_HEARTBEAT gpu w1 PARTITIONS 1 a ATTRIBUTE k v",
+            "ERR syntax error",
+        ),
+        (
+            "FLOW.WORKER_HEARTBEAT gpu w1 PARTITIONS 1 a PREFER_PARTITIONS 1 a",
+            "ERR syntax error",
+        ),
     ] {
         assert_eq!(said(words), Err(refusal.to_owned()), "{words}");
     }

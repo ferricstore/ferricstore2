@@ -65,7 +65,6 @@ const TELL_TYPES: &[&str] = &[
     "FLOW.TRANSITION_MANY",
     "FLOW.VALUE.MGET",
     "FLOW.VALUE.PUT",
-    "FLOW.WORKERS",
     "FLOW.WORKER_HEARTBEAT",
     "FLOW.WORKER_LEAVE",
 ];
@@ -146,8 +145,11 @@ impl Touched for FlowCommand {
                     .iter()
                     .try_for_each(|child| emit(Acts::OnType(&child.flow_type)))
             }
-            // A shared value is no Flow's, and a pool's workers are none.
+            // A shared value is no Flow's.
             Self::ValuePut(put) if put.named.is_none() => emit(Acts::UnderLease),
+            // A worker tells of itself. Who else works is for whoever may
+            // count Flows, as a pool has no type.
+            Self::Workers(command) if command.lists() => emit(Acts::Freely),
             Self::Workers(_) => emit(Acts::UnderLease),
             // Its owner is named without its type or a lease.
             Self::ValuePut(put) if put.reader.is_some() => emit(Acts::AtShard),

@@ -1,5 +1,6 @@
 //! Who lives, what is whose, and what moves when (ADR-067).
 
+mod bounds;
 mod model;
 
 use super::*;

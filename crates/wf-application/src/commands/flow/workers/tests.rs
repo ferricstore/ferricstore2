@@ -136,6 +136,16 @@ fn what_is_missing_empty_or_too_long_is_refused() {
     );
 }
 
+/// As before there were pools: a word a command does not know is refused.
+#[test]
+fn no_other_command_takes_a_pool() {
+    let flow = [("id", bin("x")), ("type", bin("t")), ("pool", bin("gpu"))];
+    assert_eq!(
+        run("FLOW.CREATE", &flow),
+        Err("ERR native unknown flow option pool".to_owned())
+    );
+}
+
 #[test]
 fn a_worker_leaves_and_a_pool_is_listed() {
     let who = [("pool", bin("gpu")), ("worker", bin("w1"))];

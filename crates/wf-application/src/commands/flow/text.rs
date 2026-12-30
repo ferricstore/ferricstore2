@@ -13,7 +13,7 @@ mod specs;
 
 use super::term::Term;
 use super::{FlowCommand, FlowError, claim};
-use options::{Options, Spec, general, read, signal};
+use options::{Options, Spec, general, partitions, read, signal};
 
 /// A text command, ready for the service.
 #[derive(Debug, PartialEq)]
@@ -69,6 +69,7 @@ fn nest_retry(options: Options) -> Options {
 enum Grammar {
     General(Spec),
     Read(Spec),
+    Partitions(Spec),
     Signal,
     Retry,
     Policy,
@@ -157,7 +158,7 @@ const FORMS: &[Form] = &[
     form(
         "FLOW.WORKER_HEARTBEAT",
         &["pool", "worker"],
-        Grammar::Read(specs::WORKER_HEARTBEAT),
+        Grammar::Partitions(specs::WORKER_HEARTBEAT),
     ),
     form(
         "FLOW.WORKER_LEAVE",
@@ -239,6 +240,7 @@ pub fn parse_with_clock(
     let mut options = match form.grammar {
         Grammar::General(spec) => general(rest, spec)?,
         Grammar::Read(spec) => read(rest, spec)?,
+        Grammar::Partitions(spec) => partitions(rest, spec)?,
         Grammar::Signal => signal(rest)?,
         Grammar::Retry => nest_retry(general(rest, specs::RETRY)?),
         Grammar::Policy => policy::options(rest)?,

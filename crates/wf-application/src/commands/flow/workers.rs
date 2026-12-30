@@ -63,6 +63,12 @@ impl Command {
         }
     }
 
+    /// Whether it tells who lives, and changes nothing.
+    #[must_use]
+    pub const fn lists(&self) -> bool {
+        matches!(self, Self::List(_))
+    }
+
     /// The partitions it names.
     #[must_use]
     pub fn partitions(&self) -> &[Vec<u8>] {
