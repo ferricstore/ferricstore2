@@ -221,7 +221,7 @@ fn run_claim(caller: &Caller<'_>, name: &str, options: &Term, done: Done) {
         return done(Err(refusal));
     }
     if parsed.request.block_ms.is_some() {
-        parsed.request.cancellation = Some(caller.closed.of(caller.session));
+        parsed.request.cancellation = Some(caller.closed.of(caller.session, caller.now_ms));
     }
     let shape = parsed.shape;
     caller.service.claim(

@@ -146,6 +146,33 @@ fn what_waits_goes_on_while_the_login_is_renewed() -> TestResult {
     Ok(())
 }
 
+/// The commands of one request run with the rights their user has by then: a
+/// claim after a change waits as one of a new request would.
+#[test]
+fn a_later_claim_of_a_request_waits_with_the_rights_of_then() -> TestResult {
+    let node = node("waits-batch")?;
+    let login = issue(&node, "600")?;
+    let (port, basic) = (
+        node.http,
+        super::logins::basic(&login.name, &login.password),
+    );
+    let asked = spawn(move || {
+        let body = json!({ "commands": [claim(), claim()] }).to_string();
+        let answer = super::http::post(port, Some(&basic), &body);
+        answer.map_err(|error| error.to_string())
+    });
+    sleep(SETTLED);
+    node.admin(&["ACL", "SETUSER", "scaler", "+info"])?;
+    sleep(SETTLED);
+    create(&node, "f1", "acme:1")?;
+    let (status, answer) = asked.join().map_err(|_| "the request failed")??;
+    assert_eq!(status, 200, "{answer}");
+    let answer: serde_json::Value = serde_json::from_str(&answer)?;
+    let taken = |at: usize| answer["results"][at]["value"].as_array().map(Vec::len);
+    assert_eq!([taken(0), taken(1)], [Some(0), Some(1)], "{answer}");
+    Ok(())
+}
+
 /// An end given to the issuer later is the end of its logins' connections
 /// too, idle or waiting.
 #[test]
@@ -164,6 +191,52 @@ fn a_connection_closes_at_the_end_its_issuer_is_given() -> TestResult {
         let took = began.elapsed();
         assert!(took > Duration::from_millis(1_300), "{took:?}");
         assert!(took < Duration::from_millis(3_500), "{took:?}");
+    }
+    Ok(())
+}
+
+/// How many requests a connection may have under way.
+const UNDER_WAY: usize = 4_096;
+
+/// Connections of `login` that each stopped in the middle of something: in a
+/// request's header, before its body, and with one request more than may be
+/// under way.
+fn stalled(node: &Node, login: &Login) -> TestResult<[Native; 3]> {
+    let mut clients = [
+        login.connect(node.native)?,
+        login.connect(node.native)?,
+        login.connect(node.native)?,
+    ];
+    let [header, body, full] = &mut clients;
+    header.begin(1)?;
+    body.begin(24)?;
+    for _ in 0..=UNDER_WAY {
+        full.send(&claim())?;
+    }
+    Ok(clients)
+}
+
+/// A client that stops in the middle of a request is turned away with its
+/// login all the same, at its end or once it is revoked.
+#[test]
+fn a_connection_closes_with_its_login_in_the_middle_of_a_request() -> TestResult {
+    let node = node("waits-stalled")?;
+    let login = issue(&node, "3")?;
+    let began = Instant::now();
+    for (at, client) in stalled(&node, &login)?.iter_mut().enumerate() {
+        client.closed()?;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(5), "{at}: {took:?}");
+    }
+    let login = issue(&node, "600")?;
+    let mut clients = stalled(&node, &login)?;
+    sleep(SETTLED);
+    node.run(SCALER, &["ACL", "REVOKE", &login.name])?;
+    let began = Instant::now();
+    for (at, client) in clients.iter_mut().enumerate() {
+        client.closed()?;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(2), "{at}: {took:?}");
     }
     Ok(())
 }

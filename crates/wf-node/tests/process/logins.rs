@@ -144,6 +144,16 @@ impl Native {
         self.frame((0x0100, 0), &body)
     }
 
+    /// Sends the first `length` bytes of a request, and no more of it.
+    pub(super) fn begin(&mut self, length: usize) -> TestResult {
+        let mut frame = b"FSNP\x01\0\0\0\0\0\x01\0".to_vec();
+        frame.extend_from_slice(&u64::MAX.to_be_bytes());
+        frame.extend_from_slice(&100_u32.to_be_bytes());
+        Ok(self
+            .stream
+            .write_all(frame.get(..length).ok_or("a longer header")?)?)
+    }
+
     /// Sends one request of `opcode` and `flags`.
     pub(super) fn frame(&mut self, (opcode, flags): (u16, u8), body: &[u8]) -> TestResult {
         self.sent = self.sent.saturating_add(1);

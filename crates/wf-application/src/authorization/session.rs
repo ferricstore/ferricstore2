@@ -67,12 +67,13 @@ impl Session {
     }
 
     /// The rights this session has now, for what waits in its name; `None`
-    /// on a node without users.
+    /// on a node without users. `now_ms` tells when they end.
     #[must_use]
-    pub fn standing(&self) -> Option<Standing> {
+    pub fn standing(&self, now_ms: fn() -> i64) -> Option<Standing> {
         Some(Standing {
             own: Arc::clone(self.cached.as_ref()?),
             issuer: self.issuer.clone(),
+            now_ms,
         })
     }
 
@@ -106,14 +107,19 @@ impl Session {
 pub struct Standing {
     own: Arc<CompiledUser>,
     issuer: Option<Arc<CompiledUser>>,
+    /// The server's clock, read only for a user who expires.
+    now_ms: fn() -> i64,
 }
 
 impl Standing {
-    /// Whether they are not what they were: the user or the issuer was
-    /// changed or removed. A login that is renewed keeps its rights.
+    /// Whether they are not what they were: the user was changed or removed,
+    /// or its issuer's rights were, or either's time is up. A login that is
+    /// renewed keeps its rights, and so do the logins of an issuer with a
+    /// new password.
     #[must_use]
     pub fn over(&self) -> bool {
-        self.own.over() || self.issuer.as_deref().is_some_and(CompiledUser::over)
+        let issuer = self.issuer.as_deref();
+        self.own.over(self.now_ms) || issuer.is_some_and(|user| user.rights_over(self.now_ms))
     }
 }
 

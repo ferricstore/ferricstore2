@@ -79,7 +79,7 @@ async fn run(
     };
     let batch = request::read(wire, &body, shared.settings.max_batch_commands)?;
     drop(body);
-    Ok(batch::run(shared, &session, batch, wire, deadline).await)
+    Ok(batch::run(shared, session, batch, wire, deadline).await)
 }
 
 /// Answers a request to `/v1/commands`, in the form it came in.

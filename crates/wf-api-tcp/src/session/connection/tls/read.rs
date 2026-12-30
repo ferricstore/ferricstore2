@@ -192,7 +192,7 @@ impl<S: DuplexStream> DuplexConn<S> {
                 ReadOutcome::Progress
             }
             FillNow::Pending => {
-                if self.poll_frame_deadline(deadline, cx) {
+                if self.poll_given_up(Some(deadline), cx) {
                     self.enter_eof();
                     ReadOutcome::Progress
                 } else {
@@ -238,7 +238,7 @@ impl<S: DuplexStream> DuplexConn<S> {
             }
             FillNow::Pending => {
                 let deadline = deadline.unwrap_or_else(|| self.frame_deadline());
-                if self.poll_frame_deadline(deadline, cx) {
+                if self.poll_given_up(Some(deadline), cx) {
                     self.enter_eof();
                     ReadOutcome::Progress
                 } else {
@@ -269,6 +269,10 @@ impl<S: DuplexStream> DuplexConn<S> {
                     ReadOutcome::Progress
                 }
                 Poll::Ready(None) => {
+                    self.enter_eof();
+                    ReadOutcome::Progress
+                }
+                Poll::Pending if self.poll_given_up(None, cx) => {
                     self.enter_eof();
                     ReadOutcome::Progress
                 }

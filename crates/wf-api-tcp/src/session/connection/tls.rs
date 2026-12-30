@@ -24,8 +24,8 @@ use super::super::budget::{ConnBudget, Permits};
 use super::super::dispatch::{Context, Negotiated};
 use super::coalesce::try_dispatch_coalesced;
 use super::outbox;
-use super::reader::{BodyRef, FrameBuf};
-use super::{FrameAction, Orders, ReplyTo, dispatch_frame};
+use super::reader::{BodyRef, FrameBuf, Login};
+use super::{FrameAction, Orders, ReplyTo, dispatch_frame, login};
 
 mod drive;
 mod out;
@@ -157,7 +157,20 @@ impl<S: DuplexStream> DuplexConn<S> {
             .unwrap_or_else(TokioInstant::now)
     }
 
-    fn poll_frame_deadline(&mut self, deadline: TokioInstant, cx: &mut TaskContext<'_>) -> bool {
+    /// Whether to wait no longer for the rest of a request: its `frame` time
+    /// is up, or the session does not hold any more (ADR-062).
+    fn poll_given_up(&mut self, frame: Option<TokioInstant>, cx: &mut TaskContext<'_>) -> bool {
+        let Login::Holds(ends) = login(&mut self.context) else {
+            return true;
+        };
+        [frame, ends]
+            .into_iter()
+            .flatten()
+            .min()
+            .is_some_and(|until| self.poll_deadline(until, cx))
+    }
+
+    fn poll_deadline(&mut self, deadline: TokioInstant, cx: &mut TaskContext<'_>) -> bool {
         if let Some(sleep) = self.frame_sleep.as_mut() {
             if sleep.deadline() != deadline || sleep.is_elapsed() {
                 sleep.as_mut().reset(deadline);

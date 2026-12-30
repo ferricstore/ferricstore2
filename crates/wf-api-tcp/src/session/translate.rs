@@ -18,6 +18,7 @@ use crate::request::{self, ClaimShape, DirectCreateMany};
 use crate::response;
 
 use super::connection::ReplyTo;
+use super::deadline;
 use super::dispatch::{Context, Negotiated, refuse};
 use super::generic;
 
@@ -317,7 +318,7 @@ impl Context {
     /// What cancels a claim that waits: the connection's end, or a change of
     /// what its user may do (ADR-062).
     pub(super) fn waiting(&self) -> Cancellation {
-        self.closed.of(&self.session)
+        self.closed.of(&self.session, deadline::now_ms)
     }
 }
 

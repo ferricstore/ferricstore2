@@ -164,7 +164,11 @@ impl Board {
                 .parked
                 .deadline
                 .is_some_and(|deadline| deadline <= now);
-            let wake = if expired {
+            // The boards look for cancelled claims every so often only.
+            let wake = if entry.parked.is_cancelled() {
+                self.hand_on(&mut entry.parked);
+                Wake::Cancelled
+            } else if expired {
                 self.hand_on(&mut entry.parked);
                 Wake::Expired
             } else {

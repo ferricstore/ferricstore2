@@ -182,8 +182,11 @@ pub(super) struct CompiledUser {
     hot_allowed: u128,
     flags: u8,
     /// Whether the view has another user under this name or none, so what
-    /// waits in this one's name ends.
-    over: AtomicBool,
+    /// waits in this one's name ends. A renewed login shares it.
+    over: Arc<AtomicBool>,
+    /// Whether that one may do other things, so what waits in the name of
+    /// this one's logins ends. A user with a new password shares it.
+    rights_over: Arc<AtomicBool>,
     user: User,
 }
 
@@ -215,20 +218,31 @@ impl CompiledUser {
             ends: user.expires_at_ms().map(|at| Arc::new(AtomicU64::new(at))),
             hot_allowed,
             flags,
-            over: AtomicBool::new(false),
+            over: Arc::default(),
+            rights_over: Arc::default(),
             user,
         }
     }
 
-    /// Tells what waits in this user's name that it was changed.
-    pub(super) fn changed(&self) {
+    /// The same user as `user` has it now. What waits in this one's name is
+    /// told, and what waits in the name of its logins unless only the
+    /// password is another.
+    pub(super) fn changed(&self, revision: u64, user: User) -> Self {
+        let mut changed = Self::new(self.users_id, revision, user);
         self.over.store(true, Ordering::Release);
+        if self.user.same_rights(&changed.user) {
+            changed.rights_over = Arc::clone(&self.rights_over);
+        } else {
+            self.rights_over.store(true, Ordering::Release);
+        }
+        changed
     }
 
-    /// Tells what waits in this user's name that it is gone, and the
-    /// sessions of a login that it ended, renewed since or not.
+    /// Tells what waits in this user's name or in the name of its logins
+    /// that it is gone, and the sessions of a login that it ended.
     pub(super) fn removed(&self) {
-        self.changed();
+        self.over.store(true, Ordering::Release);
+        self.rights_over.store(true, Ordering::Release);
         if self.user.issuer().is_some()
             && let Some(ends) = &self.ends
         {
@@ -236,15 +250,30 @@ impl CompiledUser {
         }
     }
 
-    /// Whether the user was changed or removed since.
-    pub(super) fn over(&self) -> bool {
-        self.over.load(Ordering::Acquire) || self.expires_at_ms() == Some(0)
+    /// Whether what waits in the user's own name ends: the user was changed
+    /// or removed since, or expired by `now_ms`.
+    pub(super) fn over(&self, now_ms: fn() -> i64) -> bool {
+        self.over.load(Ordering::Acquire) || self.ended(now_ms)
+    }
+
+    /// Whether what waits in the name of the user's logins ends: the user's
+    /// rights were changed or removed since, or it expired by `now_ms`.
+    pub(super) fn rights_over(&self, now_ms: fn() -> i64) -> bool {
+        self.rights_over.load(Ordering::Acquire) || self.ended(now_ms)
+    }
+
+    fn ended(&self, now_ms: fn() -> i64) -> bool {
+        let ended = |at| at <= u64::try_from(now_ms()).unwrap_or(0);
+        self.expires_at_ms().is_some_and(ended)
     }
 
     /// The same login as `user` has it now, its end told to the sessions
-    /// that hold this one (ADR-062).
+    /// that hold this one (ADR-062). What comes after ends what waits since
+    /// before as well.
     pub(super) fn renewed(&self, user: User) -> Self {
         let mut renewed = Self::new(self.users_id, self.revision, user);
+        renewed.over = Arc::clone(&self.over);
+        renewed.rights_over = Arc::clone(&self.rights_over);
         if let (Some(ends), Some(at)) = (&self.ends, renewed.expires_at_ms()) {
             ends.store(at, Ordering::Release);
             renewed.ends = Some(Arc::clone(ends));

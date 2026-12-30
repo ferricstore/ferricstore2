@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::Partition;
+use wf_application::commands::queue::{Cancellation, Partition};
 
 use super::super::board::Board;
 use super::super::epochs::EpochTable;
@@ -222,5 +222,36 @@ fn handle_batch_coalesces_consecutive_arrivals_and_preserves_fifo_around_parks()
     assert_eq!(take_log(&log)?, vec![(1, Wake::Retry), (2, Wake::Retry)]);
     board.stop_all();
     assert_eq!(take_log(&log)?, vec![(3, Wake::Stopped)]);
+    Ok(())
+}
+
+/// The boards look for cancelled claims every so often only, and a Flow may
+/// fall due between: who may not have it any more is not resumed for it, and
+/// tells who waits next when it is due.
+#[test]
+fn a_cancelled_waiter_is_not_resumed_for_what_falls_due() -> Result<(), String> {
+    let epochs = EpochTable::new();
+    let mut board = Board::new(epochs.clone());
+    let log: Log = Arc::new(Mutex::new(Vec::new()));
+    let t0 = Instant::now();
+    let due = t0 + Duration::from_secs(1);
+    let epoch = epochs.epoch_for(b"delayed");
+    let gone = Cancellation::new();
+    for id in 1..=3 {
+        let mut waits = parked_entry(id, b"delayed", PartitionScope::Auto, epoch, &log);
+        waits.due = (id == 1).then_some(due);
+        waits.cancellation = Some(if id < 3 {
+            gone.clone()
+        } else {
+            Cancellation::new()
+        });
+        board.park(waits, t0);
+    }
+    gone.cancel();
+    board.fire(due);
+    assert_eq!(
+        take_log(&log)?,
+        [(1, Wake::Cancelled), (2, Wake::Cancelled), (3, Wake::Retry)]
+    );
     Ok(())
 }

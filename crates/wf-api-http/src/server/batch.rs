@@ -122,10 +122,11 @@ async fn first(
     .await
 }
 
-/// Runs `batch` for `session`'s user and answers it over `wire`.
+/// Runs `batch` for `session`'s user, each command with the rights the user
+/// has by then, and answers it over `wire`.
 pub(super) async fn run(
     shared: &Shared,
-    session: &Session,
+    mut session: Session,
     batch: Batch,
     wire: Wire,
     deadline: Instant,
@@ -137,19 +138,24 @@ pub(super) async fn run(
     };
     let limit = shared.settings.max_response_bytes;
     let mut results = Results::new(wire, batch.encoding, batch.commands.len(), limit);
-    let until = || session_ends(session).map_or(deadline, |ends| ends.min(deadline));
-    let mut ends = Box::pin(ending(until(), shared.stopping.clone()));
+    let until = |session: &Session| {
+        let ends = session_ends(session);
+        ends.map_or(deadline, |ends| ends.min(deadline))
+    };
+    let mut ends = Box::pin(ending(until(&session), shared.stopping.clone()));
     let mut ended = false;
     for command in batch.commands {
         if Instant::now() >= deadline {
             results.push(Err(late()));
             continue;
         }
+        // Whom it holds for no longer is refused as the command is checked.
+        let _holds = shared.node.service.current(&mut session);
         let (sender, mut outcome) = oneshot::channel();
         gone.under_way = true;
         start(
             shared,
-            session,
+            &session,
             &closed,
             command,
             Box::new(move |outcome| {
@@ -166,7 +172,7 @@ pub(super) async fn run(
                 Err(end) => end,
             };
             // A login that was renewed meanwhile goes on (ADR-062).
-            let later = until();
+            let later = until(&session);
             if end == End::Time && later > Instant::now() {
                 ends = Box::pin(ending(later, shared.stopping.clone()));
                 continue;

@@ -150,6 +150,30 @@ impl User {
             && (self.login.is_some() || self.expires_at_ms == other.expires_at_ms)
     }
 
+    /// Whether `other` may do what this user may, for as long: only their
+    /// passwords may differ.
+    pub(super) fn same_rights(&self, other: &Self) -> bool {
+        let Self {
+            enabled,
+            password: _,
+            commands,
+            denied,
+            keys,
+            all_channels,
+            expires_at_ms,
+            issue,
+            login,
+        } = self;
+        *enabled == other.enabled
+            && *commands == other.commands
+            && *denied == other.denied
+            && *keys == other.keys
+            && *all_channels == other.all_channels
+            && *expires_at_ms == other.expires_at_ms
+            && *issue == other.issue
+            && *login == other.login
+    }
+
     /// The keys the user may touch (ADR-030 step 3).
     #[must_use]
     pub fn key_rules(&self) -> KeyRules {

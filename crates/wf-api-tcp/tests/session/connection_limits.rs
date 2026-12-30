@@ -107,7 +107,10 @@ fn a_client_that_stops_reading_is_closed_after_the_send_timeout() -> TestResult 
     let mut client = Client::connect(&running)?;
     let body = echo(&"m".repeat(1024 * 1024))?;
     for request in 0..32 {
-        client.send(COMMAND_EXEC, request, 0, &body)?;
+        // A slow machine may still send when the time is up.
+        if client.send(COMMAND_EXEC, request, 0, &body).is_err() {
+            break;
+        }
     }
     std::thread::sleep(Duration::from_secs(1));
     client

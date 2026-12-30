@@ -61,28 +61,38 @@ impl Catalog {
     }
 
     /// `user` as the view keeps it: what it had for a user who did not
-    /// change, else under the revision it had while its credentials stay.
-    /// What waits in the name of a user who changed is told.
+    /// change or a login that was renewed, else under the revision it had
+    /// while its credentials stay. What waits in the name of a user who
+    /// changed is told.
     fn compiled(&mut self, name: &[u8], user: User) -> Arc<CompiledUser> {
         let id = self.unchanged.users_id;
-        let had = self.user(name).or_else(|| self.logins.get(name));
-        if let Some(had) = had.filter(|had| *had.user() == user) {
-            return Arc::clone(had);
+        let had = self.user(name).or_else(|| self.logins.get(name)).cloned();
+        let Some(had) = had else {
+            return Arc::new(CompiledUser::new(id, self.next_revision(), user));
+        };
+        if *had.user() == user {
+            return had;
         }
-        let kept = had
-            .filter(|kept| kept.user().same_credentials(&user))
-            .map(|kept| kept.revision);
-        if let Some(had) = had {
-            had.changed();
+        let same = had.user().same_credentials(&user);
+        if same && had.user().issuer().is_some() {
+            return Arc::new(had.renewed(user));
         }
-        if self.unchanged.over() {
+        let revision = if same {
+            had.revision
+        } else {
+            self.next_revision()
+        };
+        let changed = Arc::new(had.changed(revision, user));
+        if Arc::ptr_eq(&had, &self.unchanged) {
+            // What waits as it from here on is another's.
             self.unchanged = unchanged_default(id);
         }
-        let revision = kept.unwrap_or_else(|| {
-            self.revisions = self.revisions.saturating_add(1);
-            self.revisions
-        });
-        Arc::new(CompiledUser::new(id, revision, user))
+        changed
+    }
+
+    fn next_revision(&mut self) -> u64 {
+        self.revisions = self.revisions.saturating_add(1);
+        self.revisions
     }
 
     fn auth_required(&self) -> bool {

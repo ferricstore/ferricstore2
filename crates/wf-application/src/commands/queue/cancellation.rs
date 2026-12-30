@@ -35,8 +35,9 @@ impl Closed {
         self.0.load(Ordering::Acquire)
     }
 
-    /// What cancels a waiting claim of `session`'s user: this, or a change
-    /// of what the user may do now (ADR-062). The claim replies with no
+    /// What cancels a waiting claim of `session`'s user: this, a change of
+    /// what the user may do now, or the user's end by the clock `now_ms`,
+    /// in milliseconds since the epoch (ADR-062). The claim replies with no
     /// Flows then, and what the client asks next is checked as the user
     /// stands.
     ///
@@ -46,17 +47,17 @@ impl Closed {
     ///
     /// let users = Users::default();
     /// let closed = Closed::new();
-    /// let waits = closed.of(&users.open());
+    /// let waits = closed.of(&users.open(), || 1_000);
     /// assert!(!waits.is_cancelled());
     /// // Whoever waits as `default` may do nothing any more.
     /// users.put(b"default", Some(User::new()));
     /// assert!(waits.is_cancelled() && !closed.is_cancelled());
     /// ```
     #[must_use]
-    pub fn of(&self, session: &Session) -> Cancellation {
+    pub fn of(&self, session: &Session, now_ms: fn() -> i64) -> Cancellation {
         Cancellation {
             closed: self.clone(),
-            caller: session.standing(),
+            caller: session.standing(now_ms),
         }
     }
 }

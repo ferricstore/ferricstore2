@@ -1,11 +1,18 @@
 //! What a claim that waits asks of its user's rights (ADR-062).
 
-use super::super::super::{Rule, User, Users};
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use super::super::super::{Credential, Rule, User, Users};
 use super::logins::{END, NOW, SCALER, change, issue, sign_in, view};
 use super::make_user;
 use crate::commands::queue::{Cancellation, Closed};
 
 type TestResult = Result<(), String>;
+
+/// [`NOW`] as the server's clock tells it.
+fn now() -> i64 {
+    1_000_000
+}
 
 /// Whether what `session` waits for is cancelled by `change`.
 fn cancels(
@@ -13,7 +20,7 @@ fn cancels(
     session: &super::super::super::Session,
     change: impl FnOnce(&Users) -> TestResult,
 ) -> Result<bool, String> {
-    let waits = Closed::new().of(session);
+    let waits = Closed::new().of(session, now);
     if waits.is_cancelled() {
         return Err("cancelled before the change".to_owned());
     }
@@ -99,6 +106,92 @@ fn a_renewed_login_that_is_revoked_ends_what_it_waits_for() -> TestResult {
     Ok(())
 }
 
+/// A snapshot may bring a login another end than it was renewed to: what
+/// waits since before both hears of the login's end all the same.
+#[test]
+fn a_login_renewed_by_a_snapshot_ends_what_it_waits_for_once_revoked() -> TestResult {
+    let users = view(SCALER)?;
+    let session = sign_in(&users, NOW)?;
+    let login = users.get(b"mailer.1").ok_or("no login")?;
+    users.put(b"mailer.1", Some(login.clone().until(END + 60_000)));
+    let renewed = cancels(&users, &session, |users| {
+        users.replace([
+            (b"scaler".to_vec(), make_user(SCALER)?),
+            (b"mailer.1".to_vec(), login.until(END + 120_000)),
+        ]);
+        Ok(())
+    })?;
+    assert!(!renewed, "a longer life takes no right");
+    assert_eq!(session.expires_at_ms(), Some(END + 120_000));
+    assert!(cancels(&users, &session, |users| {
+        users.put(b"mailer.1", None);
+        Ok(())
+    })?);
+    Ok(())
+}
+
+/// The issuer's password is no right of its logins: a new one leaves what
+/// they wait for, and what they wait for still hears of what comes after.
+#[test]
+fn a_new_password_of_the_issuer_ends_nothing_its_logins_wait_for() -> TestResult {
+    let users = view(SCALER)?;
+    let session = sign_in(&users, NOW)?;
+    let password = [Rule::Hash("other".to_owned())];
+    assert!(!cancels(&users, &session, |users| {
+        change(users, b"scaler", &password)
+    })?);
+    assert!(cancels(&users, &session, |users| {
+        change(users, b"scaler", &[Rule::ResetKeys])
+    })?);
+    // What waits in the issuer's own name ends: it signed in with the old
+    // one.
+    let users = view(&["on", "nopass", "~*", "+@all"])?;
+    let Credential::Open(session) = users.credential(b"scaler", NOW) else {
+        return Err("no sign-in".to_owned());
+    };
+    assert!(cancels(&users, &session, |users| {
+        change(users, b"scaler", &password)
+    })?);
+    Ok(())
+}
+
+static CLOCK: AtomicI64 = AtomicI64::new(0);
+
+fn clock() -> i64 {
+    CLOCK.load(Ordering::Relaxed)
+}
+
+/// Nobody has to tell what waits that its user ended: not that the login was
+/// renewed to a sooner end, nor that the connection signed in as another.
+#[test]
+fn what_waits_ends_with_its_user_by_the_clock() -> TestResult {
+    let at = |ms: u64| -> TestResult {
+        let ms = i64::try_from(ms).map_err(|error| error.to_string())?;
+        CLOCK.store(ms, Ordering::Relaxed);
+        Ok(())
+    };
+    at(NOW)?;
+    let users = view(SCALER)?;
+    let waits = Closed::new().of(&sign_in(&users, NOW)?, clock);
+    let login = users.get(b"mailer.1").ok_or("no login")?;
+    users.put(b"mailer.1", Some(login.until(NOW + 2_000)));
+    at(NOW + 1_999)?;
+    assert!(!waits.is_cancelled());
+    at(NOW + 2_000)?;
+    assert!(waits.is_cancelled());
+
+    // A user who ends, with whom a connection goes on that never signed in.
+    at(NOW)?;
+    let users = Users::default();
+    let ends = make_user(&["on", "nopass", "~*", "+@all", "expireat:1002000"])?;
+    users.put(b"default", Some(ends));
+    let waits = Closed::new().of(&users.open(), clock);
+    assert!(!waits.is_cancelled());
+    at(NOW + 2_000)?;
+    assert!(waits.is_cancelled());
+    Ok(())
+}
+
 /// A clock set back may put a login's end in the future again, after the
 /// login was removed: it stays ended.
 #[test]
@@ -130,6 +223,6 @@ fn a_default_user_that_is_back_waits_again() -> TestResult {
         users.replace(Vec::<(Vec<u8>, User)>::new());
         Ok(())
     })?);
-    assert!(!Closed::new().of(&users.open()).is_cancelled());
+    assert!(!Closed::new().of(&users.open(), now).is_cancelled());
     Ok(())
 }

@@ -13,6 +13,7 @@ use wf_application::commands::queue::{Cancellation, PackedClaimedFlows, ServiceE
 use crate::response;
 
 use super::super::connection::send_push_frame;
+use super::super::deadline::now_ms;
 use super::{MAX_PUSH_CREDITS, PUSH_BATCH_OPCODE, Subscription};
 
 #[cfg(test)]
@@ -105,7 +106,7 @@ impl Subscription {
     /// change of what its user may do (ADR-062), which the next turn checks.
     fn waiting(&self) -> Cancellation {
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-        self.cancelled.of(&session)
+        self.cancelled.of(&session, now_ms)
     }
 }
 

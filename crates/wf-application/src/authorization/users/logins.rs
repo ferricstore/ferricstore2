@@ -6,6 +6,7 @@ use std::sync::{Arc, PoisonError};
 
 use super::super::user::User;
 use super::{Catalog, Users};
+use crate::commands::queue::Cancellation;
 
 /// Whom a change of the view concerns.
 enum Concerns {
@@ -27,8 +28,10 @@ impl Catalog {
         };
         let ended = login.expires_at_ms().is_some_and(|at| at <= now_ms());
         login.removed();
-        // Its own connections closed when it ended.
+        // Its own connections closed when it ended. A claim of its may still
+        // wait on one that signed in as another since.
         if ended {
+            Cancellation::look_again();
             Concerns::NoOne
         } else {
             Concerns::Sessions
