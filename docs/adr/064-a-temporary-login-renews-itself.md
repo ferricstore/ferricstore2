@@ -81,8 +81,10 @@ It is kept in the login's line as `renews:<ttl ms>:<last end ms>`, part of forma
     is not closed at the end its login had before the renewal that was just answered. If the member
     cannot follow just then the answer is given all the same, as the command is done.
 12. At most 16 go to the leader at once, each over a connection of its own; the others wait for
-    their turn within the 5 s, and then get `BUSY`: nothing was done. What waits is a request in
-    flight, so the limits on those bound the queue. Whoever asked is answered also when the member stops.
+    their turn within the 5 s, and then get `BUSY`: nothing was done. So does at once whoever comes when
+    16 MiB are on their way or waiting, each counted with 1 KiB more than its words. The limits on
+    requests in flight do not bound that: an HTTP client that hangs up frees its place, and one `PIPELINE`
+    holds many commands. Whoever asked is answered also when the member stops.
 13. The peer request is kind `13`, a command in the node's own words. `wf-consensus` carries it and
     its answer and knows neither. A leader of an earlier release refuses the kind, and the client gets
     `REROUTE` as before. In such a group logins are refused anyway until it is upgraded.
@@ -169,8 +171,9 @@ findings:
 - *A leader cut off from the others said `ok` to a renewal that moved nothing and `0` to a revocation*
   of a login it did not have, though the others may have decided otherwise. Fixed: a quorum confirms
   first (decision 8).
-- *A command waited for a turn up to 16 s and not 5.* Fixed (decision 12). The queue has no limit of its own:
-  what waits in it is bounded as a request in flight.
+- *A command waited for a turn up to 16 s and not 5, in a queue without a limit.* Both fixed (decision 12).
+  The limit came a review later: the first answer to it was that requests in flight are bounded, which
+  a client that hangs up gets around.
 - *Who waited when the member stopped was never answered.* Fixed.
 - *`max_expires_at_ms` was later than the end of an issuer that expires*, and `ACL ISSUED` told both ends
   so. A worker would not have stopped claiming in time. Fixed (decision 6).

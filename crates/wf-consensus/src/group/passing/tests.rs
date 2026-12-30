@@ -1,6 +1,8 @@
 //! A command passed on to the leader (ADR-064) is asked again only while
 //! nothing was done with it.
 
+mod waiting;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -234,120 +236,6 @@ fn a_member_answers_for_its_machine() -> TestResult {
         }
         let none = answered(None, b"question".to_vec()).await;
         assert!(matches!(none, Response::Failed(why) if why == NOT_LED));
-        Ok(())
-    })
-}
-
-/// More commands than go at once all get their answer.
-#[test]
-fn many_commands_take_turns() -> TestResult {
-    const MANY: usize = AT_ONCE * 3;
-    runtime()?.block_on(async {
-        let machine = Decides {
-            answers: Mutex::new(vec![Some(b"done"); MANY]),
-            waits: None,
-        };
-        let (_known, asker) = asker(Some(1), "", machine);
-        let Asker {
-            known,
-            place,
-            transport,
-            machine,
-        } = asker;
-        let (passing, passes) = start(known, place, transport, &machine);
-        let passes = tokio::spawn(passes);
-        let (tell, mut answers) = mpsc::unbounded_channel();
-        for _ in 0..MANY {
-            let tell = tell.clone();
-            let done = Box::new(move |answer| {
-                let _sent = tell.send(answer);
-            });
-            passing.pass(b"question".to_vec(), done);
-        }
-        for _ in 0..MANY {
-            assert_eq!(answers.recv().await, Some(Ok(b"done".to_vec())));
-        }
-        passes.abort();
-        let _stopped = passes.await;
-        let refused = Box::new(move |answer| {
-            let _sent = tell.send(answer);
-        });
-        passing.pass(b"question".to_vec(), refused);
-        assert_eq!(answers.recv().await, Some(Err(Unanswered::NotLed)));
-        Ok(())
-    })
-}
-
-type Answers = mpsc::UnboundedReceiver<(usize, Result<Vec<u8>, Unanswered>)>;
-
-/// As many commands as go at once, to a leader that never answers, and one
-/// more, which came a while before; with where their answers go.
-fn stuck(before: Duration) -> TestResult<(tokio::task::JoinHandle<()>, Answers)> {
-    let machine = Decides {
-        waits: Some(Mutex::default()),
-        ..Decides::default()
-    };
-    let (known, asker) = asker(Some(1), "", machine);
-    let (questions, waiting) = mpsc::unbounded_channel();
-    let (tell, answers) = mpsc::unbounded_channel();
-    for number in 0..=AT_ONCE {
-        let tell = tell.clone();
-        let came = if number == AT_ONCE {
-            Instant::now().checked_sub(before)
-        } else {
-            Some(Instant::now())
-        };
-        let done: Passed = Box::new(move |answer| {
-            let _sent = tell.send((number, answer));
-        });
-        let sent = questions.send(Question {
-            words: b"question".to_vec(),
-            came: came.ok_or("a clock that just began")?,
-            waiter: Waiter::of(done),
-        });
-        sent.map_err(|_| "no one takes them")?;
-    }
-    let passes = tokio::spawn(async move {
-        run(Arc::new(asker), waiting).await;
-        drop((known, questions));
-    });
-    Ok((passes, answers))
-}
-
-/// A leader that takes commands and answers none holds every turn: whoever
-/// waits for one is told in time.
-#[test]
-fn a_command_waits_for_its_turn_no_longer_than_for_a_leader() -> TestResult {
-    runtime()?.block_on(async {
-        let began = Instant::now();
-        let left = Duration::from_millis(300);
-        let (passes, mut answers) = stuck(LOOK_FOR.saturating_sub(left))?;
-        let told = answers.recv().await;
-        assert_eq!(told, Some((AT_ONCE, Err(Unanswered::Busy))));
-        let took = began.elapsed();
-        assert!(took >= left && took < LOOK_FOR, "after {took:?}");
-        passes.abort();
-        Ok(())
-    })
-}
-
-/// Everyone who asked is told when the member stops: one that was on its way
-/// may have been done.
-#[test]
-fn a_member_that_stops_tells_who_waits() -> TestResult {
-    runtime()?.block_on(async {
-        let (passes, mut answers) = stuck(Duration::ZERO)?;
-        // Until each that has a turn is on its way.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        passes.abort();
-        let mut told = Vec::new();
-        while let Some(answer) = answers.recv().await {
-            told.push(answer);
-        }
-        told.sort_by_key(|(number, _)| *number);
-        let lost = (0..AT_ONCE).map(|number| (number, Err(Unanswered::Lost)));
-        let waited = (AT_ONCE, Err(Unanswered::NotLed));
-        assert_eq!(told, lost.chain([waited]).collect::<Vec<_>>());
         Ok(())
     })
 }

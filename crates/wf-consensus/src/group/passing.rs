@@ -18,7 +18,7 @@ use std::time::Duration;
 use openraft::RaftMetrics;
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use wf_ports::consensus::log::ReplicatedMachine;
@@ -41,8 +41,11 @@ const ANSWER_IN: Duration = Duration::from_secs(10);
 /// How long to wait before the next try.
 const AGAIN: Duration = Duration::from_millis(50);
 /// The most commands on their way at once, each over a connection of its own.
-/// Those that wait are requests in flight, which each transport bounds.
 const AT_ONCE: usize = 16;
+/// The most bytes of all that were passed on and have no answer yet.
+const ROOM: usize = 16 * 1024 * 1024;
+/// What one takes of them besides its words.
+const EACH: usize = 1024;
 
 /// Why a command passed on has no answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,8 @@ pub type Passed = Box<dyn FnOnce(Result<Vec<u8>, Unanswered>) + Send>;
 /// there is one.
 struct Waiter {
     done: Option<Passed>,
+    /// Its part of [`ROOM`]; none for one that found no room.
+    room: Option<OwnedSemaphorePermit>,
     /// Whether the command may have been sent.
     asking: bool,
 }
@@ -71,11 +76,17 @@ impl Waiter {
     fn of(done: Passed) -> Self {
         Self {
             done: Some(done),
+            room: None,
             asking: false,
         }
     }
 
     fn tell(mut self, answer: Result<Vec<u8>, Unanswered>) {
+        self.end(answer);
+    }
+
+    fn end(&mut self, answer: Result<Vec<u8>, Unanswered>) {
+        self.room = None;
         if let Some(done) = self.done.take() {
             done(answer);
         }
@@ -84,13 +95,11 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            done(Err(if self.asking {
-                Unanswered::Lost
-            } else {
-                Unanswered::NotLed
-            }));
-        }
+        self.end(Err(if self.asking {
+            Unanswered::Lost
+        } else {
+            Unanswered::NotLed
+        }));
     }
 }
 
@@ -105,6 +114,9 @@ struct Question {
 #[derive(Clone)]
 pub struct Passing {
     questions: mpsc::UnboundedSender<Question>,
+    /// [`ROOM`]: whoever asked may be gone, and its request with it, while
+    /// its command still waits.
+    room: Arc<Semaphore>,
 }
 
 impl Passing {
@@ -112,10 +124,20 @@ impl Passing {
     /// ([`ReplicatedMachine::asked`]), this member's own machine if it leads
     /// by then; `done` with the answer, or why there is none.
     pub fn pass(&self, question: Vec<u8>, done: Passed) {
+        let mut waiter = Waiter::of(done);
+        // One larger than all the room takes all of it.
+        let takes = question.len().saturating_add(EACH).min(ROOM);
+        let room = u32::try_from(takes)
+            .ok()
+            .and_then(|takes| Arc::clone(&self.room).try_acquire_many_owned(takes).ok());
+        if room.is_none() {
+            return waiter.tell(Err(Unanswered::Busy));
+        }
+        waiter.room = room;
         let question = Question {
             words: question,
             came: Instant::now(),
-            waiter: Waiter::of(done),
+            waiter,
         };
         // One that comes after the member stopped is dropped, and so told.
         let _sent = self.questions.send(question);
@@ -143,7 +165,7 @@ pub(super) fn start<T: Transport>(
     place: Place,
     transport: T,
     machine: &Arc<dyn ReplicatedMachine>,
-) -> (Passing, impl Future<Output = ()> + Send + 'static) {
+) -> (Passing, impl Future<Output = ()> + Send + use<T>) {
     let (questions, waiting) = mpsc::unbounded_channel();
     let asker = Asker {
         known,
@@ -151,7 +173,9 @@ pub(super) fn start<T: Transport>(
         transport,
         machine: Arc::clone(machine),
     };
-    (Passing { questions }, run(Arc::new(asker), waiting))
+    let room = Arc::new(Semaphore::new(ROOM));
+    let passing = Passing { questions, room };
+    (passing, run(Arc::new(asker), waiting))
 }
 
 async fn run<T: Transport>(asker: Arc<Asker<T>>, mut waiting: mpsc::UnboundedReceiver<Question>) {
