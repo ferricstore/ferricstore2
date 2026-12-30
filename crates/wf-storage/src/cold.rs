@@ -231,7 +231,7 @@ impl ColdStore {
         lock(&self.files).usage.entry(file).or_default();
         Ok(ColdWriter {
             store: Arc::clone(self),
-            handle,
+            handle: Some(handle),
             file,
             length: 0,
             buffer: Vec::new(),

@@ -1,6 +1,6 @@
 //! Appending to one cold file (ADR-016).
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::sync::Arc;
 
@@ -15,7 +15,8 @@ pub(super) mod fault;
 /// Appends images to one cold file.
 pub struct ColdWriter {
     pub(super) store: Arc<ColdStore>,
-    pub(super) handle: File,
+    /// The file, unless the writer let it go ([`Self::let_go`]).
+    pub(super) handle: Option<File>,
     pub(super) file: u64,
     pub(super) length: u64,
     /// Appended images not yet written to the file.
@@ -47,6 +48,27 @@ impl ColdWriter {
     #[must_use]
     pub(super) const fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    /// Whether the writer has its file open.
+    #[cfg(test)]
+    pub(super) const fn is_open(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    /// Closes the file until the next write opens it again, for a writer
+    /// that gets no images now. What was written to it is made durable
+    /// first, since a sync through another handle may not tell of a write
+    /// that failed; what waits in the buffer stays there. A failure breaks
+    /// the writer, so the next [`Self::sync`] tells of it.
+    pub(super) fn let_go(&mut self) {
+        if self.dirty {
+            drop(self.sync());
+        }
+        self.handle = None;
+        if self.buffer.is_empty() {
+            self.buffer = Vec::new();
+        }
     }
 
     /// Reserves space in the internal staging buffer for upcoming appends.
@@ -165,6 +187,18 @@ impl ColdWriter {
         synced.and(sealed)
     }
 
+    /// The file, opened again if the writer let it go. No one deletes a file
+    /// that is not sealed, so it is there.
+    fn open(&mut self) -> io::Result<&mut File> {
+        let handle = match self.handle.take() {
+            Some(handle) => handle,
+            None => OpenOptions::new()
+                .append(true)
+                .open(self.store.path(self.file))?,
+        };
+        Ok(self.handle.insert(handle))
+    }
+
     fn usable(&self) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other("the cold file failed an earlier write"));
@@ -182,18 +216,18 @@ impl ColdWriter {
     fn write_file(&mut self, bytes: &[u8]) -> io::Result<()> {
         #[cfg(test)]
         if let Some(kept) = fault::take_write(&self.store.directory) {
-            self.handle.write_all(bytes.get(..kept).unwrap_or(bytes))?;
+            self.open()?.write_all(bytes.get(..kept).unwrap_or(bytes))?;
             return Err(io::Error::other("injected partial cold write"));
         }
-        self.handle.write_all(bytes)
+        self.open()?.write_all(bytes)
     }
 
     /// Makes the file's written bytes durable.
-    fn sync_file(&self) -> io::Result<()> {
+    fn sync_file(&mut self) -> io::Result<()> {
         #[cfg(test)]
         if fault::take_sync(&self.store.directory) {
             return Err(io::Error::other("injected cold sync failure"));
         }
-        self.handle.sync_data()
+        self.open()?.sync_data()
     }
 }

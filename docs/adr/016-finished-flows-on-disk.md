@@ -14,6 +14,8 @@ history's lists once.
 Amended by [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a member
 that is sent a snapshot moves the values its running Flows replaced to disk as they
 arrive.
+Amended on 30 Dec 2026: only the removal hours used last keep their file open (the last
+section).
 
 ## Context
 
@@ -193,3 +195,28 @@ five cold-tier bottlenecks addressed together in Wave 10C:
    `ColdCache::get_encoded` in O(1) with zero allocations), and transcode
    straight into `flow_record_v1` (`0x84`) when negotiated without constructing
    any intermediate `Term::Map`.
+
+## Amendment: a removal hour keeps its file, not its open file (30 Dec 2026)
+
+Every removal hour has a file of its own, so that a file goes whole once its hour is over. The
+writer thread kept each of them open until then: one per hour of the retention. A node with the
+default retention of 7 days had 168 files open for writing after a week (seen on a live v0.2.7:
+219 cold files open, 168 of them for writing), each with the buffer it had grown. A retention of
+30 days takes 720, one of a year 8,760. macOS lets a process have 256 open files by default and
+many Linux hosts 1,024: past that, no finished Flow leaves memory and no client connects.
+
+- **The 16 hours used last keep their file open** (`KEPT_OPEN`). Any other hour has a writer
+  without an open file and without a buffer. Its next image opens the same file again, to append.
+  So the number of files does not change, nor when they are deleted. A file that is not sealed is
+  never deleted, so it is there. The readers have a limit of their own (64, above).
+- **A round over many hours syncs each file once, as before.** Images under 64 KiB wait in memory
+  until the round's sync, which opens the files of the other hours one at a time. Only a big
+  image, which goes to its file at once, can make a file be synced and closed within the round.
+- **What was written is synced before the file is closed.** Linux tells of a failed write on the
+  files that are open then, and may not tell one opened later. When that sync fails, the writer is
+  broken, and the round's own sync fails with it: nobody is told that an image is there.
+
+Tests: `many_removal_hours_keep_few_files_open` (168 hours, three times over) and
+`one_round_over_many_hours_keeps_few_files_open` (small and big images), which failed before;
+`a_file_that_fails_as_it_is_let_go_fails_its_round` and
+`the_files_of_hours_that_are_over_go_with_their_flows`, which hold what the change must not break.

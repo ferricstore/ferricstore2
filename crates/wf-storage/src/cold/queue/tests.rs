@@ -13,6 +13,8 @@ use super::round::{PendingHolds, append_batch, sync_round, wall_hour};
 use super::writers::Writers;
 use super::{ColdBatch, Done, MAX_FILE_BYTES, PackedColdBatch, QueuedBatch};
 
+mod files;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Answers = Vec<io::Result<Vec<Location>>>;
 
@@ -27,6 +29,8 @@ struct Rig {
     store: Arc<ColdStore>,
     writers: Writers,
     holds: PendingHolds,
+    /// The most files the writers had open after a batch of a round.
+    most_open: usize,
 }
 
 impl Rig {
@@ -43,6 +47,7 @@ impl Rig {
             store,
             writers: Writers::new(max_file_bytes),
             holds: PendingHolds::default(),
+            most_open: 0,
         })
     }
 
@@ -53,6 +58,11 @@ impl Rig {
     /// Runs one writer round over `batches`, each a list of images, and
     /// returns each batch's answer in order.
     fn round(&mut self, batches: &[&[&[u8]]]) -> Answers {
+        self.write(batches, |images, done| framed(images, done))
+    }
+
+    /// One writer round over the batch `queued` makes of each of `batches`.
+    fn write<T>(&mut self, batches: &[T], queued: impl Fn(&T, Done) -> QueuedBatch) -> Answers {
         let (sender, receiver) = mpsc::channel();
         let mut placed = Vec::new();
         for (index, images) in batches.iter().enumerate() {
@@ -62,8 +72,9 @@ impl Rig {
                 &self.store,
                 &mut self.writers,
                 &mut self.holds,
-                framed(images, done),
+                queued(images, done),
             ));
+            self.most_open = self.most_open.max(self.writers.open_files());
         }
         let mut hour_cache = (wall_hour(), Instant::now());
         sync_round(
