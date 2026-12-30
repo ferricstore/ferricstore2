@@ -117,11 +117,8 @@ fn visit_scheduled(command: &schedule::Command, emit: Emit<'_>) -> Result<(), Re
         Term::Bin(value) if !value.is_empty() => Some(value.as_slice()),
         _ => None,
     };
-    let target = field(b"partition_key")
-        .map(partition)
-        .or_else(|| field(b"id"));
+    let target = partition_or(field(b"partition_key"), field(b"id").unwrap_or(GLOBAL));
     let id = id.unwrap_or(GLOBAL);
-    let target = target.unwrap_or(GLOBAL);
     if target == GLOBAL && id != GLOBAL {
         emit(GLOBAL)?;
         emit(id)

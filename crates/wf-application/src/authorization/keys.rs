@@ -126,9 +126,10 @@ pub fn access(command: &str) -> Access {
     }
 }
 
-/// A named partition's key: `*` for `GLOBAL`.
+/// A named partition's key: `*` for `GLOBAL`, and for a bucket of the Flows
+/// without a partition, which are anyone's.
 pub(super) fn partition(key: &[u8]) -> &[u8] {
-    if key.eq_ignore_ascii_case(b"GLOBAL") {
+    if key.eq_ignore_ascii_case(b"GLOBAL") || Partition::auto_bucket(key).is_some() {
         GLOBAL
     } else {
         key
@@ -136,9 +137,12 @@ pub(super) fn partition(key: &[u8]) -> &[u8] {
 }
 
 /// The partition when one is named, else `fallback`. An empty name is one:
-/// a compact batch may give it, and is routed by it.
+/// a compact batch may give it, and is routed by it. The bucket of a Flow
+/// without a partition is none: replies tell it, and clients send it back.
 fn partition_or<'a>(named: Option<&'a [u8]>, fallback: &'a [u8]) -> &'a [u8] {
-    named.map_or(fallback, partition)
+    named
+        .filter(|name| Partition::auto_bucket(name).is_none())
+        .map_or(fallback, partition)
 }
 
 /// Each Flow's partition or id.
@@ -238,10 +242,8 @@ fn scheduled(command: &schedule::Command) -> Vec<&[u8]> {
         Term::Bin(value) if !value.is_empty() => Some(value.as_slice()),
         _ => None,
     };
-    let target = field(b"partition_key")
-        .map(partition)
-        .or_else(|| field(b"id"));
-    vec![id.unwrap_or(GLOBAL), target.unwrap_or(GLOBAL)]
+    let target = partition_or(field(b"partition_key"), field(b"id").unwrap_or(GLOBAL));
+    vec![id.unwrap_or(GLOBAL), target]
 }
 
 /// A governance command's keys: a record's scope; a new approval's id,
