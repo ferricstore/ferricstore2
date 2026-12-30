@@ -61,6 +61,12 @@ impl RoundLog {
         }
     }
 
+    /// The changes the round has so far: a request that leaves it as it was
+    /// changed nothing.
+    pub(crate) const fn changes(&self) -> usize {
+        self.raw_count.saturating_add(self.other.len())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.raw_count == 0 && self.other.is_empty()
     }

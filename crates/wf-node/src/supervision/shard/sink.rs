@@ -1,15 +1,15 @@
 //! Where a shard round's changes go (ADR-018): the node's own group log,
 //! whose completer releases the round's replies after the sync, or a
 //! replicated group's proposer, which releases them after the commit. A
-//! round without changes waits for the shard's earlier rounds either way; what
-//! promises nothing, a peek and a claim that took none, is answered without
-//! the sink (ADR-065).
+//! round without changes waits for the shard's earlier rounds either way; a
+//! claim that took nothing and changed nothing does not, as long as nothing
+//! was lost (ADR-065).
 
 mod backlog;
 mod codec;
 mod group;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -183,6 +183,31 @@ impl Sink {
         if let Self::Group { backlog, .. } = self {
             backlog.wait(ROOM_WAIT);
         }
+    }
+
+    /// Whether changes were lost, so that the shards hold what no restart
+    /// brings back: the node's log failed, or the group lost a round.
+    fn lost(&self) -> bool {
+        match self {
+            Self::Local { log, .. } => log.gauge().failed(),
+            Self::Group {
+                proposer, poisoned, ..
+            } => poisoned.load(Ordering::Acquire) || proposer.get().is_none(),
+        }
+    }
+
+    /// Finishes at once what promises nothing (ADR-065): refused when changes
+    /// were lost.
+    pub(crate) fn finish_now(&self, finishes: Vec<Finish>) {
+        if finishes.is_empty() {
+            return;
+        }
+        let outcome = if self.lost() {
+            Err(ServiceError::Unavailable)
+        } else {
+            Ok(())
+        };
+        finish_all(finishes, &outcome);
     }
 
     /// Releases the round's replies once its changes are durable.

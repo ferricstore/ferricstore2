@@ -24,6 +24,8 @@ use crate::supervision::waiters::{Parked, Wake, Woken};
 use super::admission::Class;
 use super::router::{Router, WakeMask, first_round_shares};
 
+#[cfg(test)]
+mod lost_tests;
 mod packed;
 mod phased;
 #[cfg(test)]

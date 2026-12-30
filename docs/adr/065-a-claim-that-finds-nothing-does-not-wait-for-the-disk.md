@@ -1,7 +1,8 @@
 # ADR-065: A claim that finds nothing does not wait for the disk
 
 Status: accepted (2026-12-30). Found while looking into the time-outs of idle workers on a live
-v0.2.7; every release since has it. Design and review are solo; no independent review is claimed.
+v0.2.7; every release since has it. The design is solo. The first version missed three cases
+that its code review then found: the two limits of "at once" and the claim that fails a Flow, below.
 Amends [ADR-018](018-replicated-groups.md) and the rule of the group log
 ([ADR-011](011-fast-runtime-shape.md)): a round without changes waits for its shard's earlier ones.
 
@@ -34,8 +35,8 @@ it on the connection wait too, though their own shards were done.
 
 ## Decision
 
-**A shard answers a claim that took no Flow at once**, as it always answered a peek. This holds for
-both forms of the claim, on a node of its own and in a group.
+**A shard answers a claim that took no Flow and changed nothing without waiting for the disk.** This
+holds for both forms of the claim, on a node of its own and in a group.
 
 "There is nothing for you" promises nothing. Take what it may have been true because of: another
 worker's claim, a completion, a cancel, none of them durable yet. If a crash takes that change back,
@@ -43,9 +44,22 @@ the Flow is due again, and whoever asks next is given it. The worker that was to
 worse off than if it had asked a moment earlier or later, and it asks again in any case. The same
 happens today without any crash, when a lease ends.
 
+"At once" has two limits:
+
+- **Not before its round is published.** A shard publishes what it holds (which types are due, which
+  are leased, when the next lease ends) after it applied the round, and then wakes the claims that
+  wait. A claim that may wait looks at what is published as soon as it is told "nothing", and
+  waits by it. So it is told after that, not while the round is still being applied: it would miss a
+  lease that the same round gave, and not look again when that lease ends.
+- **Not when changes were lost.** Once the node's log failed, or its group lost a round, the shard
+  holds changes that no restart brings back, and refuses everything. "Nothing" may be true only
+  because of such a change, so this claim is refused too, as before this decision.
+
 What still waits, as before:
 
 - A claim that took a Flow. The worker acts on it, so the claim must be durable first.
+- A claim that took none but changed something: it fails the Flows it meets that ran longer than
+  their `max_active_ms`, which also gives back the places they held.
 - `FLOW.COMPLETE_AND_CLAIM`, also when it claims nothing: it tells that the Flow is completed.
 - Every read.
 
@@ -69,5 +83,9 @@ on the disk's.
   everything that changes something, and in `/metrics` (the time of the log's syncs, ADR-051).
 - A worker may be told "nothing" while the change that took the Flow is not durable yet. Nobody may
   take an empty claim as proof that a queue is done: that was never so, since a lease can end.
-- Test: `a_claim_that_finds_nothing_does_not_wait_for_the_disk`, which failed before on both forms
-  of the claim.
+- Tests, each of which failed first: `a_claim_that_finds_nothing_does_not_wait_for_the_disk`; and
+  against the version that answered while it applied the round,
+  `a_claim_that_failed_a_flow_waits_for_the_disk`,
+  `a_claim_that_finds_nothing_is_told_after_what_its_round_changed`,
+  `a_member_that_lost_a_round_does_not_say_that_there_is_nothing` and
+  `a_node_whose_log_failed_does_not_say_that_there_is_nothing`. All cover both forms of the claim.

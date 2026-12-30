@@ -18,7 +18,8 @@ when it is short of disk.
 Amended by [ADR-064](064-a-temporary-login-renews-itself.md) (30 Dec 2026): a
 member that does not lead passes the commands of temporary logins on.
 Amended by [ADR-065](065-a-claim-that-finds-nothing-does-not-wait-for-the-disk.md)
-(30 Dec 2026): a claim that took no Flow is answered at once.
+(30 Dec 2026): a claim that took no Flow and changed nothing does not wait for
+the disk or the group.
 
 ## Context
 

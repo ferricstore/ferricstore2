@@ -192,6 +192,15 @@ impl Finish {
         Self::Boxed(Box::new(f))
     }
 
+    /// Whether it tells a claim that it took nothing.
+    pub(crate) fn took_none(&self) -> bool {
+        match self {
+            Self::Claim(_, claimed) => claimed.is_empty(),
+            Self::ClaimPacked(_, claimed) => claimed.is_empty(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn call(self, durable: Result<(), ServiceError>) {
         match self {
             Self::Outcomes(done, outcomes) => done.deliver(durable.map(|()| outcomes)),

@@ -455,3 +455,31 @@ fn a_node_whose_log_failed_is_not_ready_and_says_so() -> TestResult {
     assert!(!node.ready(), "ready, and it refuses everything");
     Ok(())
 }
+
+/// A node whose log failed holds changes its log does not: it does not say
+/// that there is nothing to take either (ADR-065).
+#[test]
+fn a_node_whose_log_failed_does_not_say_that_there_is_nothing() -> TestResult {
+    let path = directory("claims-failed")?;
+    let fails = Arc::new(AtomicBool::new(false));
+    let log = Failing {
+        inner: DirectoryStorage::open(&path.join("log"))?,
+        fails: Arc::clone(&fails),
+    };
+    let node = QueueNode::open_with_log(&path, QueueNodeConfig::default(), Arc::new(log))?;
+    let nothing = ClaimFlows {
+        flow_type: b"other".to_vec(),
+        partitions: Some(vec![b"p".to_vec()]),
+        ..claim_request(1)
+    };
+    let packed = |request| call(|reply| node.claim_due_packed(request, reply));
+    let claimed = call(|reply| node.claim(nothing.clone(), reply))??;
+    assert_eq!((claimed.len(), packed(nothing.clone())??.len()), (0, 0));
+    fails.store(true, Ordering::SeqCst);
+    assert!(create(&node, &["b"]).is_err());
+    let claimed = call(|reply| node.claim(nothing.clone(), reply))?;
+    assert!(claimed.is_err(), "it says that it took {claimed:?}");
+    let claimed = packed(nothing)?;
+    assert!(claimed.is_err(), "it says that it took {claimed:?}");
+    Ok(())
+}

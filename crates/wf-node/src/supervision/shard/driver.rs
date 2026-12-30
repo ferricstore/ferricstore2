@@ -211,24 +211,37 @@ fn took(links: &Links, round: &[Request]) {
     }
 }
 
+/// What a round's requests left to do.
+struct Applied {
+    /// To finish once the round's changes are durable.
+    durable: Vec<Finish>,
+    /// To finish once what the round did is published: claims that took
+    /// nothing and changed nothing, which promise nothing (ADR-065).
+    at_once: Vec<Finish>,
+    /// Whether all it took only read.
+    reads: bool,
+}
+
 /// Applies `requests` until their changes fill the round (ADR-055); at least
 /// one, so that a shard whose sweeps fill its rounds still answers. One whose
 /// log failed applies none: it has to refuse them all, and what they bring
 /// would stay in its memory. It takes none that changes something either while
-/// the log would take the next snapshot's room on the disk (ADR-057). Returns
-/// what to finish and whether all it took only read.
+/// the log would take the next snapshot's room on the disk (ADR-057).
 fn apply_round(
     state: &mut ShardState,
     links: &Links,
     (now, serving, failed): (u64, bool, bool),
     requests: &mut std::vec::Drain<'_, Request>,
     log: &mut RoundLog,
-) -> (Vec<Finish>, bool) {
-    let mut finishes: Vec<Finish> = Vec::with_capacity(requests.len());
-    let mut reads = true;
+) -> Applied {
+    let mut applied = Applied {
+        durable: Vec::with_capacity(requests.len()),
+        at_once: Vec::new(),
+        reads: true,
+    };
     let room = links.pressure.log().left();
     for request in requests {
-        reads &= request.reads_only();
+        applied.reads &= request.reads_only();
         if !serving && !request.internal() && !request.reads_only() {
             request.fail(ServiceError::Reroute);
             continue;
@@ -243,14 +256,20 @@ fn apply_round(
             continue;
         }
         let at = (links.index, now);
+        let before = log.changes();
         if let Some(finish) = handle(state, at, request, (&mut *log, &links.renew)) {
-            finishes.push(finish);
+            // One that took nothing may have failed Flows that ran out of time.
+            if finish.took_none() && log.changes() == before {
+                applied.at_once.push(finish);
+            } else {
+                applied.durable.push(finish);
+            }
         }
         if log.bytes() >= links.round_bytes {
             break;
         }
     }
-    (finishes, reads)
+    applied
 }
 
 /// The shard thread's loop; returns when the router drops its sender.
@@ -310,7 +329,11 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
             }
         }
         let mut requests = round.drain(..);
-        let (mut finishes, reads) = apply_round(
+        let Applied {
+            durable: mut finishes,
+            at_once,
+            reads,
+        } = apply_round(
             &mut state,
             links,
             (now, serving, failed),
@@ -338,6 +361,7 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
             log.put_first(level);
         }
         notify_waiters(links, &mut state, &log);
+        links.sink.finish_now(at_once);
         let round_log = std::mem::take(&mut log);
         release_round(
             links,
