@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::Partition;
 use wf_domain::workflow::Outcome;
 
@@ -43,9 +44,23 @@ impl Cut {
     /// Whether a change to `partition` at this point of the log is already
     /// in the snapshot.
     fn holds(&self, partition: &Partition) -> bool {
-        shard_index(partition, self.shards)
-            .and_then(|index| self.seen.get(index))
-            .is_some_and(|seen| !seen)
+        shard_index(partition, self.shards).is_some_and(|index| self.awaits(index))
+    }
+
+    /// Whether `change` is already in the snapshot. A user is the first
+    /// shard's, wherever its name hashes to.
+    fn holds_change(&self, change: &Logged) -> bool {
+        if is_user(change) {
+            return self.awaits(0);
+        }
+        change
+            .partition()
+            .is_some_and(|partition| self.holds(partition))
+    }
+
+    /// Whether shard `index` has not logged its marker yet.
+    fn awaits(&self, index: usize) -> bool {
+        self.seen.get(index).is_some_and(|seen| !seen)
     }
 }
 
@@ -175,21 +190,19 @@ fn unheld(logged: Logged, cut: &Cut) -> Option<Logged> {
                 .collect();
             (!changes.is_empty()).then_some(Logged::Group(changes))
         }
-        other => match other.partition() {
-            Some(partition) if cut.holds(partition) => None,
-            _ => Some(other),
-        },
+        other => (!cut.holds_change(&other)).then_some(other),
     }
 }
 
+fn is_user(change: &Logged) -> bool {
+    matches!(change, Logged::Governance { kind, .. } if *kind == Kind::User.tag())
+}
+
 /// The shard a change is applied on: policies, the format level (ADR-047)
-/// and users are shard 0's,
-/// whichever log holds them (ADR-030); any other change its partition's.
+/// and users are shard 0's, whichever log holds them (ADR-030); any other
+/// change its partition's.
 fn owner(change: &Logged, shards: u16) -> Option<usize> {
-    let users = wf_application::commands::flow::governance::Kind::User.tag();
-    if matches!(change, Logged::Policy { .. } | Logged::Level(_))
-        || matches!(change, Logged::Governance { kind, .. } if *kind == users)
-    {
+    if matches!(change, Logged::Policy { .. } | Logged::Level(_)) || is_user(change) {
         return Some(0);
     }
     shard_index(change.partition()?, shards)

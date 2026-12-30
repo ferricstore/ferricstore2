@@ -8,10 +8,11 @@ mod suite {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
+    use wf_application::commands::flow::governance::Kind;
     use wf_application::commands::queue::Partition;
     use wf_storage::cold::{ColdQueue, ColdStore};
 
-    use super::super::Replay;
+    use super::super::{Cut, Replay, shard_index};
     use crate::supervision::pressure::{Guard, Pressure};
     use crate::supervision::shard::command::Logged;
     use crate::supervision::shard::state::ShardState;
@@ -128,5 +129,62 @@ mod suite {
             "{most} bytes were in memory"
         );
         Ok(())
+    }
+
+    fn user(name: &str, rules: Option<&str>) -> Logged {
+        Logged::Governance {
+            partition: Partition::parse(name.as_bytes()),
+            kind: Kind::User.tag(),
+            name: name.as_bytes().to_vec(),
+            value: rules.map(|rules| rules.as_bytes().to_vec()),
+        }
+    }
+
+    /// Users are shard 0's, so its marker tells whether a snapshot has a
+    /// change of one, not the marker of the shard the name hashes to.
+    #[test]
+    fn a_change_of_a_user_after_the_first_shard_s_marker_is_replayed() -> TestResult {
+        let names = ["ann", "bob", "cy", "dee", "eve", "fay"];
+        let elsewhere = |name: &&str| shard_index(&Partition::parse(name.as_bytes()), 2) == Some(1);
+        assert!(names.iter().any(elsewhere), "no name of the second shard");
+        let (mut states, _dir) = shards()?;
+        let mut cut = Cut::new(7, 0, 2);
+        let mut replay = Replay::new(&mut states, 2, Some(&mut cut));
+        let mut apply = |change: Logged| -> TestResult {
+            let record = change.encode().ok_or("the change does not encode")?;
+            Ok(replay
+                .apply(&record)
+                .map_err(|error| format!("{error:?}"))?)
+        };
+        let marker = |shard| Logged::Marker { snapshot: 7, shard };
+        for name in names {
+            apply(user(name, Some("on nopass ~* +@all")))?;
+        }
+        apply(marker(0))?;
+        apply(user("ann", Some("on nopass ~* +ping")))?;
+        apply(Logged::Group(
+            names[1..]
+                .iter()
+                .map(|name| user(name, Some("off nopass ~* +ping")))
+                .collect(),
+        ))?;
+        apply(marker(1))?;
+        let kept: Vec<(String, String)> = states[0]
+            .governance_records()
+            .map(|(_, name, rules)| (lossy(name), lossy(rules)))
+            .collect();
+        let expected: Vec<(String, String)> = names
+            .iter()
+            .map(|name| {
+                let on = if *name == "ann" { "on" } else { "off" };
+                ((*name).to_owned(), format!("{on} nopass ~* +ping"))
+            })
+            .collect();
+        assert_eq!(kept, expected);
+        Ok(())
+    }
+
+    fn lossy(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
     }
 }
