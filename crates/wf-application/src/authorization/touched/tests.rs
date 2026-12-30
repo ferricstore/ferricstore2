@@ -37,7 +37,7 @@ fn login(types: &[&str]) -> Result<CompiledUser, String> {
     Ok(CompiledUser::new(
         1,
         1,
-        user.issued(b"a", &types, String::new(), 9),
+        user.issued(b"a", &types, String::new(), (9, None)),
     ))
 }
 

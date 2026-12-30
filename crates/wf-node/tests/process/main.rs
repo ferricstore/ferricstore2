@@ -26,6 +26,7 @@ mod group_backup;
 mod http;
 mod issued;
 mod issued_reads;
+mod issued_renewals;
 mod issued_types;
 mod issued_values;
 mod issued_waits;

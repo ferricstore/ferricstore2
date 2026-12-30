@@ -110,6 +110,7 @@ fn a_login_is_issued_used_renewed_listed_and_revoked() -> TestResult {
     assert!(ends(&renewed)? > one.ends + 5_000_000);
     assert_eq!(text(&renewed, b"username")?, one.name);
     assert_eq!(renewed.get(b"password"), None);
+    assert_eq!(renewed.get(b"max_expires_at_ms"), Some(&Term::Nil));
 
     let mut listed = names(&node, "scaler", "ISSUED")?;
     listed.sort();
@@ -206,10 +207,119 @@ fn a_login_cannot_issue_or_renew_itself() -> TestResult {
     let answer = acl(&node, "default", &format!("SETUSER {} +@all", one.name))?;
     assert!(refused(&answer, "ERR"), "{answer:?}");
     // The words of a kept login are no rules.
-    for word in ["issuedby:bYQ", "type:bbWFpbA"] {
+    for word in ["issuedby:bYQ", "type:bbWFpbA", "renews:60000:9000000000000"] {
         let answer = acl(&node, "default", &format!("SETUSER other on {word}"))?;
         assert!(refused(&answer, "ERR"), "{answer:?}");
     }
+    Ok(())
+}
+
+fn last_end(term: &Term) -> TestResult<i64> {
+    match term.get(b"max_expires_at_ms") {
+        Some(Term::Int(at)) => Ok(*at),
+        other => Err(format!("max_expires_at_ms is {other:?}").into()),
+    }
+}
+
+/// Issued with `MAX`, a login renews itself, as long at a time as it was
+/// issued for, and nobody renews it past the last end.
+#[test]
+fn a_login_with_a_last_end_renews_itself_up_to_it() -> TestResult {
+    let node = with_scaler(&directory("issued-max")?)?;
+    let told = acl(
+        &node,
+        "scaler",
+        "ISSUE TTL 600 MAX 900 TYPE mail ~acme:* +@worker",
+    )??;
+    let (name, began, last) = (text(&told, b"username")?, ends(&told)?, last_end(&told)?);
+    assert_eq!(last - began, 300_000);
+    // Asked for longer, it gets what it was issued for.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let renewed = acl(&node, &name, &format!("RENEW {name} TTL 604800"))??;
+    let now = ends(&renewed)?;
+    assert!(now > began && now < began + 60_000, "{began} {renewed:?}");
+    assert_eq!(last_end(&renewed)?, last);
+    assert_eq!(text(&renewed, b"username")?, name);
+    // A shorter renewal takes nothing away: `ACL REVOKE` ends a login early.
+    for caller in [name.as_str(), "scaler", "default"] {
+        let kept = acl(&node, caller, &format!("RENEW {name} TTL 1"))??;
+        assert_eq!(ends(&kept)?, now, "{caller}");
+    }
+    // Nor may its issuer or an administrator go past the last end.
+    for caller in ["scaler", "default"] {
+        let renewed = acl(&node, caller, &format!("RENEW {name} TTL 6000"))??;
+        assert_eq!(ends(&renewed)?, last, "{caller}");
+    }
+    let Term::List(rows) = acl(&node, "scaler", "ISSUED")?? else {
+        return Err("no list".into());
+    };
+    let row = rows.first().ok_or("no row")?;
+    assert_eq!((ends(row)?, last_end(row)?), (last, last));
+    Ok(())
+}
+
+/// It renews itself and no other, does nothing else that an issuer does, and
+/// not once its issuer may issue no more.
+#[test]
+fn a_login_renews_only_itself_and_only_while_its_issuer_may_issue() -> TestResult {
+    let node = with_scaler(&directory("issued-max-own")?)?;
+    let words = "TTL 600 MAX 900 ~acme:* +@worker";
+    let (one, two) = (
+        issue(&node, "scaler", words)?,
+        issue(&node, "scaler", words)?,
+    );
+    for asked in [
+        format!("RENEW {} TTL 600", two.name),
+        "RENEW scaler TTL 600".to_owned(),
+        "RENEW nobody TTL 600".to_owned(),
+        format!("REVOKE {}", one.name),
+        "REVOKE ALL".to_owned(),
+        "ISSUED".to_owned(),
+        format!("ISSUE {words}"),
+    ] {
+        let answer = acl(&node, &one.name, &asked)?;
+        assert!(refused(&answer, "NOPERM"), "{asked}: {answer:?}");
+    }
+    let session = sign_in(&node, &one.name, &one.password)?.ok_or("no sign-in")?;
+    assert_eq!(node.check(&session, "ACL.RENEW"), Ok(()));
+    assert!(node.check(&session, "ACL.ISSUE").is_err());
+    let plain = issue(&node, "scaler", WORKER)?;
+    let session = sign_in(&node, &plain.name, &plain.password)?.ok_or("no sign-in")?;
+    assert!(node.check(&session, "ACL.RENEW").is_err());
+
+    acl(&node, "default", "SETUSER scaler -acl|issue")??;
+    let mut session = sign_in(&node, &one.name, &one.password)?.ok_or("no sign-in")?;
+    assert!(node.current(&mut session));
+    assert!(node.check(&session, "ACL.RENEW").is_err());
+    let answer = acl(&node, &one.name, &format!("RENEW {} TTL 600", one.name))?;
+    assert!(refused(&answer, "NOPERM"), "{answer:?}");
+    // An administrator still may.
+    acl(&node, "default", &format!("RENEW {} TTL 600", one.name))??;
+    Ok(())
+}
+
+/// The last end is at least the first, given once, and 7 days off at most.
+#[test]
+fn a_last_end_that_makes_no_sense_is_refused() -> TestResult {
+    let node = with_scaler(&directory("issued-max-bad")?)?;
+    for words in [
+        "TTL 60 MAX 59",
+        "TTL 60 MAX 0",
+        "TTL 60 MAX 604801",
+        "TTL 60 MAX -1",
+        "TTL 60 MAX x",
+        "TTL 60 MAX 90 MAX 90",
+        "MAX 90",
+    ] {
+        let answer = acl(&node, "scaler", &format!("ISSUE {words} ~acme:* +@worker"))?;
+        let told = format!("{answer:?}");
+        assert!(
+            refused(&answer, "ERR") && !told.contains("modifier"),
+            "{told}"
+        );
+    }
+    let answer = acl(&node, "scaler", "ISSUE TTL 60 ~acme:* +@worker MAX")?;
+    assert!(refused(&answer, "ERR"), "{answer:?}");
     Ok(())
 }
 

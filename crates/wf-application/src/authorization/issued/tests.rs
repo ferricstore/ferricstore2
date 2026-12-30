@@ -1,7 +1,7 @@
 //! What an issuer may give (ADR-062): nothing it may not do itself.
 
-use super::super::{Refusal, User, parse_rule, secret};
-use super::{Issue, may_issue};
+use super::super::{Refusal, Renewals, User, parse_rule, secret};
+use super::{Issue, itself, may_issue, renewed};
 
 type TestResult = Result<(), String>;
 
@@ -188,6 +188,12 @@ fn only_words_for_keys_and_commands_are_rules_of_a_login() {
         "TTL 60 ~acme:* +flow.get &*",
         "TTL 60 ~acme:* +flow.get issuedby:bYWRtaW4",
         "TTL 60 ~acme:* +flow.get type:bbWFpbA",
+        "TTL 60 ~acme:* +flow.get renews:1:2",
+        "TTL 60 ~acme:* +acl|renew",
+        "TTL 60 MAX 59 ~acme:* +flow.get",
+        "TTL 60 MAX 604801 ~acme:* +flow.get",
+        "TTL 60 MAX 70 MAX 80 ~acme:* +flow.get",
+        "MAX 60 ~acme:* +flow.get",
         // Something is missing, or no time a login lasts.
         "~acme:* +flow.get",
         "TTL 60 ~acme:*",
@@ -222,6 +228,73 @@ fn a_login_ends_no_later_than_its_issuer() -> TestResult {
         "TTL 60 ~acme:* +flow.get",
     )?;
     assert_eq!(login.expires_at_ms(), Some(until));
+    Ok(())
+}
+
+/// `MAX` is kept with the login and lets it renew itself, nothing else.
+#[test]
+fn a_login_with_a_last_end_may_renew_itself() -> TestResult {
+    let login = ask(SCALER, "TTL 60 MAX 600 TYPE mail ~acme:* +@worker")?;
+    let renewals = Renewals {
+        ttl_ms: 60_000,
+        until_ms: NOW + 600_000,
+    };
+    assert_eq!(login.renewals(), Some(renewals));
+    assert_eq!(login.expires_at_ms(), Some(NOW + 60_000));
+    assert!(login.allows("ACL.RENEW") && !login.allows("ACL.ISSUE"));
+    assert_eq!(User::decode(&login.encode())?, login);
+    let issuer = user(SCALER)?;
+    let may = |login: &User, issuer: &User| itself(login, b"scaler", issuer, NOW).map_err(told);
+    assert_eq!(may(&login, &issuer), Ok(renewals));
+    for gone in [
+        "on ~acme:* +@worker",
+        "off +acl|issue",
+        "on expireat:1 +@all",
+    ] {
+        assert!(may(&login, &user(gone)?).is_err(), "{gone}");
+    }
+
+    let plain = ask(SCALER, "TTL 60 ~acme:* +@worker")?;
+    assert!(plain.renewals().is_none() && !plain.allows("ACL.RENEW"));
+    assert!(may(&plain, &issuer).is_err());
+    // Of users, who may issue may renew.
+    for rules in [
+        "on +acl|issue",
+        "on +@all",
+        "on +@all -acl|issue",
+        "on +@flow",
+    ] {
+        let kept = user(rules)?;
+        assert_eq!(
+            kept.allows("ACL.RENEW"),
+            kept.allows("ACL.ISSUE"),
+            "{rules}"
+        );
+    }
+    Ok(())
+}
+
+/// A renewal ends at the first of what was asked, the last end and the
+/// issuer's, and never before the login did.
+#[test]
+fn when_a_renewed_login_ends() -> TestResult {
+    let login = ask(SCALER, "TTL 60 MAX 600 ~acme:* +@worker")?;
+    let plain = ask(SCALER, "TTL 60 ~acme:* +@worker")?;
+    let issuer = user(SCALER)?;
+    let ending = user(&format!("on expireat:{} +@all", NOW + 90_000))?;
+    let ended = user(&format!("on expireat:{} +@all", NOW + 5_000))?;
+    for (login, issuer, ttl_ms, after) in [
+        (&login, &issuer, 100_000, 100_000),
+        (&login, &issuer, 700_000, 600_000),
+        (&login, &issuer, u64::MAX, 600_000),
+        (&login, &issuer, 1_000, 60_000),
+        (&login, &ending, 100_000, 90_000),
+        (&login, &ended, 100_000, 60_000),
+        (&plain, &issuer, 700_000, 700_000),
+        (&plain, &issuer, 1_000, 60_000),
+    ] {
+        assert_eq!(renewed(login, issuer, ttl_ms, NOW), NOW + after, "{ttl_ms}");
+    }
     Ok(())
 }
 
@@ -268,8 +341,26 @@ fn half_a_temporary_login_is_not_read() -> TestResult {
         let half = whole.replace(&part, "");
         assert!(User::decode(half.as_bytes()).is_err(), "{half}");
     }
-    for bad in ["issuedby:YQ", "issuedby:b", "issuedby:b*", "type:x"] {
+    for bad in [
+        "issuedby:YQ",
+        "issuedby:b",
+        "issuedby:b*",
+        "type:x",
+        "renews:1:2",
+    ] {
         let line = whole.replace("issuedby:bYQ", bad);
+        assert!(User::decode(line.as_bytes()).is_err(), "{line}");
+    }
+    User::decode(format!("{whole} renews:1:2").as_bytes())?;
+    for bad in [
+        "renews:",
+        "renews:1",
+        "renews:1:",
+        "renews:1:-2",
+        "renews:1:2:3",
+        "renews:1:x",
+    ] {
+        let line = format!("{whole} {bad}");
         assert!(User::decode(line.as_bytes()).is_err(), "{line}");
     }
     Ok(())

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::pattern::{KeyRules, MAX_PATTERNS};
-use super::rules::{ISSUE, Rule, all_commands, category};
+use super::rules::{ISSUE, RENEW, Rule, all_commands, category};
 
 mod stored;
 
@@ -24,6 +24,17 @@ struct Login {
     issuer: Vec<u8>,
     /// The Flow types it may name; none for every type.
     types: Vec<Vec<u8>>,
+    renewals: Option<Renewals>,
+}
+
+/// How a temporary login that was issued with `MAX` may renew itself, and
+/// until when anyone may (ADR-062).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Renewals {
+    /// How long one renewal of its own lasts at most, in milliseconds.
+    pub ttl_ms: u64,
+    /// Its last end: no renewal goes past it.
+    pub until_ms: u64,
 }
 
 /// What no temporary login may run, whatever its rules: what these make
@@ -130,6 +141,13 @@ impl User {
         self.login.as_ref().map_or(&[], |login| &login.types)
     }
 
+    /// How this temporary login may renew itself; `None` for one that only
+    /// its issuer renews, and for a user.
+    #[must_use]
+    pub fn renewals(&self) -> Option<Renewals> {
+        self.login.as_ref()?.renewals
+    }
+
     pub(super) const fn keys_ref(&self) -> &KeyRules {
         &self.keys
     }
@@ -186,7 +204,11 @@ impl User {
         if self.login.is_some() && NEVER_A_LOGIN.contains(&command) {
             return false;
         }
-        if command == ISSUE {
+        // Who issues logins renews them; a login renews at most itself.
+        if command == RENEW && self.login.is_some() {
+            return self.renewals().is_some();
+        }
+        if [ISSUE, RENEW].contains(&command) {
             return self.issue.unwrap_or_else(|| self.is_granted("ACL.SETUSER"));
         }
         self.is_granted(command)
@@ -260,6 +282,9 @@ impl User {
                     .types
                     .push(flow_type.clone());
             }
+            Rule::Renews(renewals) => {
+                self.login.get_or_insert_default().renewals = Some(*renewals);
+            }
         }
         Ok(())
     }
@@ -318,7 +343,7 @@ impl User {
         issuer: &[u8],
         types: &[Vec<u8>],
         digest: String,
-        expires_at_ms: u64,
+        (expires_at_ms, renewals): (u64, Option<Renewals>),
     ) -> Self {
         Self {
             enabled: true,
@@ -327,6 +352,7 @@ impl User {
             login: Some(Box::new(Login {
                 issuer: issuer.to_vec(),
                 types: types.to_vec(),
+                renewals,
             })),
             ..self
         }

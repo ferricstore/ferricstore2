@@ -30,7 +30,7 @@ pub use pattern::{Grant, KeyPattern, KeyRules, MAX_PATTERN_BYTES, MAX_PATTERNS};
 pub use reader::Reader;
 pub use rules::{Rule, parse_rule};
 pub use session::{Credential, Session, Standing};
-pub use user::User;
+pub use user::{Renewals, User};
 pub use users::{Refusal, Users};
 
 /// Callback invoked for each key visited during a zero-allocation ACL check.

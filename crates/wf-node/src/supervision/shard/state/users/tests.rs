@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod suite {
+    mod renewals;
+
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,7 +104,7 @@ mod suite {
             let words = ["TTL", "60", "~acme:*", "+ping"].map(|word| word.as_bytes().to_vec());
             let change = LoginChange::Issue {
                 name: name.as_bytes().to_vec(),
-                issue: Issue::read(&words)?,
+                issue: Box::new(Issue::read(&words)?),
                 digest: secret::digest(b"random"),
             };
             let (reply, logged) = self.login(caller, change, now_ms);
@@ -122,33 +124,6 @@ mod suite {
             name: name.as_bytes().to_vec(),
             ttl_ms,
         }
-    }
-
-    #[test]
-    fn a_login_is_renewed_until_it_ends_and_never_past_its_issuer() -> TestResult {
-        let mut member = member()?;
-        let until = NOW + 100_000;
-        member.set("scaler", &format!("on nopass ~* +@all expireat:{until}"))?;
-        member.issue("scaler", "m.1")?;
-        let ends = |member: &Member| {
-            member
-                .users
-                .get(b"m.1")
-                .and_then(|user| user.expires_at_ms())
-        };
-        assert_eq!(ends(&member), Some(NOW + 60_000));
-        let last = NOW + 59_999;
-        member.login("scaler", renew("m.1", 60_000), last).0?;
-        assert_eq!(ends(&member), Some(until), "as its issuer");
-        // Once it ended, it is over.
-        let (reply, logged) = member.login("default", renew("m.1", 60_000), until);
-        assert!(reply.is_err() && logged.is_none());
-        // Nor is a user renewed as a login is.
-        for name in ["scaler", "default", "nobody"] {
-            let (reply, _) = member.login("default", renew(name, 60_000), NOW);
-            assert!(reply.is_err(), "{name}");
-        }
-        Ok(())
     }
 
     #[test]

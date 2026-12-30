@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 
 use super::categories::{CATEGORIES, WORKER};
 use super::pattern::{self, Grant, KeyPattern, MAX_PATTERN_BYTES};
+use super::user::Renewals;
 use super::{base64url, secret};
 
 /// The longest password a rule may carry, as Elixir's.
@@ -62,6 +63,9 @@ pub enum Rule {
     /// `issuedby:b<name>`: a temporary login, and who issued it. Only a kept
     /// user names it.
     IssuedBy(Vec<u8>),
+    /// `renews:<ms>:<ms>`: how long a temporary login may renew itself at a
+    /// time, and its last end. Only a kept user names it.
+    Renews(Renewals),
     /// `type:b<type>`: a type a temporary login may name. Only a kept user
     /// names it.
     Type(Vec<u8>),
@@ -99,6 +103,10 @@ fn refused(rule: &str, why: &str) -> String {
 /// command of the categories: a user kept before it follows the right to
 /// `ACL SETUSER`.
 pub(super) const ISSUE: &str = "ACL.ISSUE";
+
+/// The right to renew a temporary login. No rule names it: who may issue has
+/// it, and a login has it for itself when it was issued with `MAX`.
+pub(super) const RENEW: &str = "ACL.RENEW";
 
 /// A `+command` or `-command` rule.
 fn command_rule(rule: &str, name: &str, add: bool) -> Result<Rule, String> {
@@ -239,8 +247,18 @@ fn key_rule(text: &[u8]) -> Option<(Grant, &[u8])> {
     .find_map(|(prefix, grant)| text.strip_prefix(prefix).map(|glob| (grant, glob)))
 }
 
-/// A word only a kept temporary login has (ADR-062): its digest, its issuer
-/// or a type.
+/// The two times of `renews:<ttl>:<until>`.
+fn renewals(times: &str) -> Option<Renewals> {
+    let time = |text: &str| text.parse().ok().filter(|ms| *ms <= MAX_EXPIRY_MS);
+    let (ttl_ms, until_ms) = times.split_once(':')?;
+    Some(Renewals {
+        ttl_ms: time(ttl_ms)?,
+        until_ms: time(until_ms)?,
+    })
+}
+
+/// A word only a kept temporary login has (ADR-062): its digest, its issuer,
+/// how it renews itself or a type.
 fn login_rule(text: &str) -> Option<Result<Rule, String>> {
     if let Some(hash) = text
         .strip_prefix('#')
@@ -248,14 +266,18 @@ fn login_rule(text: &str) -> Option<Result<Rule, String>> {
     {
         return Some(Ok(Rule::Hash(hash.to_owned())));
     }
+    let invalid = || format!("ERR invalid rule of a temporary login '{text}'");
     let named = |encoded: &str| {
         encoded
             .strip_prefix('b')
             .and_then(base64url::decode)
-            .ok_or_else(|| format!("ERR invalid rule of a temporary login '{text}'"))
+            .ok_or_else(invalid)
     };
     if let Some(issuer) = text.strip_prefix("issuedby:") {
         return Some(named(issuer).map(Rule::IssuedBy));
+    }
+    if let Some(times) = text.strip_prefix("renews:") {
+        return Some(renewals(times).map(Rule::Renews).ok_or_else(invalid));
     }
     text.strip_prefix("type:")
         .map(|flow_type| named(flow_type).map(Rule::Type))
@@ -264,7 +286,7 @@ fn login_rule(text: &str) -> Option<Result<Rule, String>> {
 /// Whether only a temporary login has `rule`.
 pub(super) fn is_of_a_login(rule: &Rule) -> bool {
     match rule {
-        Rule::IssuedBy(_) | Rule::Type(_) => true,
+        Rule::IssuedBy(_) | Rule::Renews(_) | Rule::Type(_) => true,
         Rule::Hash(hash) => secret::is_digest(hash),
         _ => false,
     }

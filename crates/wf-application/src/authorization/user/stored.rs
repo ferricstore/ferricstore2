@@ -6,12 +6,12 @@ use super::super::categories::WORKER;
 use super::super::pattern::{KeyPattern, KeyRules};
 use super::super::rules::{parse_kept, rule_name};
 use super::super::{base64url, secret};
-use super::{Commands, User};
+use super::{Commands, Renewals, User};
 
 impl User {
     /// The canonical rules, in the order Elixir's formatter writes them: on
     /// or off, expiry, password, keys, channels, commands. A temporary
-    /// login's issuer and types follow its digest.
+    /// login's issuer, renewals and types follow its digest.
     fn rules(&self) -> String {
         let mut rules = vec![if self.enabled { "on" } else { "off" }.to_owned()];
         if let Some(at) = self.expires_at_ms {
@@ -24,6 +24,9 @@ impl User {
         );
         if let Some(login) = &self.login {
             rules.push(format!("issuedby:b{}", base64url::encode(&login.issuer)));
+            if let Some(Renewals { ttl_ms, until_ms }) = login.renewals {
+                rules.push(format!("renews:{ttl_ms}:{until_ms}"));
+            }
             rules.extend(
                 login
                     .types

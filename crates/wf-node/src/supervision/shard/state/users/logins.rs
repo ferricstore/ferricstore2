@@ -27,10 +27,10 @@ pub(crate) enum LoginChange {
     /// digest of its secret.
     Issue {
         name: Vec<u8>,
-        issue: Issue,
+        issue: Box<Issue>,
         digest: String,
     },
-    /// `ACL RENEW`: the login lasts `ttl_ms` from now.
+    /// `ACL RENEW`: the login lasts `ttl_ms` from now, or as long as it did.
     Renew { name: Vec<u8>, ttl_ms: u64 },
     /// `ACL REVOKE`.
     Revoke(Revoked),
@@ -67,13 +67,15 @@ fn check_owner(
     )))
 }
 
-fn lasts(name: &[u8], login: &User) -> Term {
+/// How long login `name` of `issuer` lasts.
+fn lasts(name: &[u8], login: &User, issuer: &User) -> Term {
+    let own = login.expires_at_ms().unwrap_or(0);
+    let ends = issuer.expires_at_ms().map_or(own, |end| end.min(own));
+    let last = login.renewals().map(|renewals| renewals.until_ms);
     map(vec![
         ("username", Term::Bin(name.to_vec())),
-        (
-            "expires_at_ms",
-            Term::int(login.expires_at_ms().unwrap_or(0)),
-        ),
+        ("expires_at_ms", Term::int(ends)),
+        ("max_expires_at_ms", last.map_or(Term::Nil, Term::int)),
     ])
 }
 
@@ -94,7 +96,10 @@ impl ShardState {
 
     fn decide_login(&mut self, caller: &[u8], change: LoginChange, now_ms: u64) -> Outcome {
         let user = self.kept_user(caller).unwrap_or_default();
-        issued::may_issue(caller, &user, now_ms).map_err(refused)?;
+        let itself = matches!(&change, LoginChange::Renew { name, .. } if name == caller);
+        if !(itself && user.issuer().is_some()) {
+            issued::may_issue(caller, &user, now_ms).map_err(refused)?;
+        }
         match change {
             LoginChange::Issue {
                 name,
@@ -111,7 +116,7 @@ impl ShardState {
                 let ended = self.room(caller, now_ms)?;
                 let mut logged = self.remove_logins(&ended);
                 logged.push(self.store_user(&name, Some(&login)));
-                Ok((lasts(&name, &login), logged))
+                Ok((lasts(&name, &login, &user), logged))
             }
             LoginChange::Renew { name, ttl_ms } => {
                 self.renew_login((caller, &user), &name, ttl_ms, now_ms)
@@ -163,14 +168,27 @@ impl ShardState {
         let ended = || rejected(format!("ERR no temporary login '{shown}'; issue another"));
         let login = self.kept_user(name).ok_or_else(ended)?;
         let issuer = login.issuer().ok_or_else(ended)?.to_vec();
-        check_owner(caller, &issuer, "ACL.SETUSER")?;
+        let itself = caller.0 == name;
+        if !itself {
+            check_owner(caller, &issuer, "ACL.SETUSER")?;
+        }
         let of = self.kept_user(&issuer).ok_or_else(ended)?;
         if !login.active(now_ms) || !of.active(now_ms) {
             return Err(ended());
         }
-        let login = login.until(issued::ends(ttl_ms, &of, now_ms));
+        let ttl_ms = if itself {
+            let may = issued::itself(&login, &issuer, &of, now_ms).map_err(refused)?;
+            ttl_ms.min(may.ttl_ms)
+        } else {
+            ttl_ms
+        };
+        let ends = issued::renewed(&login, &of, ttl_ms, now_ms);
+        if login.expires_at_ms() == Some(ends) {
+            return Ok((lasts(name, &login, &of), Vec::new()));
+        }
+        let login = login.until(ends);
         let logged = self.store_user(name, Some(&login));
-        Ok((lasts(name, &login), vec![logged]))
+        Ok((lasts(name, &login, &of), vec![logged]))
     }
 
     fn revoke_logins(&mut self, caller: (&[u8], &User), which: Revoked) -> Outcome {

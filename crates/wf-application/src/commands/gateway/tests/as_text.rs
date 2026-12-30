@@ -102,6 +102,22 @@ fn the_users_rules_come_before_the_command() {
     );
 }
 
+/// One right issues, lists and revokes logins. A renewal is checked by its own
+/// name, since a login may renew itself and do no other of them.
+#[test]
+fn a_renewal_is_checked_by_its_own_name() {
+    let scene = Scene::new();
+    for sub in ["issue", "ISSUED", "Revoke", "renew", "RENEW"] {
+        assert_eq!(scene.text("ACL", &words(&[sub])), Ok(Term::text("acl")));
+    }
+    let issue = "ACL.ISSUE";
+    let renew = "ACL.RENEW";
+    assert_eq!(
+        scene.node.seen().checked,
+        [issue, issue, issue, renew, renew]
+    );
+}
+
 /// An SDK's caller writes `TTL` as the number it is, so a whole number is
 /// read as its digits.
 #[test]

@@ -272,6 +272,29 @@ fn a_connection_that_did_not_sign_in_outlives_the_default_user() -> TestResult {
     Ok(())
 }
 
+/// Who may not renew is told a right there is: no rule gives a user that to
+/// renew alone, and none gives it to a login.
+#[test]
+fn who_may_not_renew_is_told_what_is_missing() -> TestResult {
+    let users = view(SCALER)?;
+    let login = sign_in(&users, NOW)?;
+    let told = |asked: Result<(), Refusal>| format!("{asked:?}");
+    let renew = |session: &Session| told(users.check(session, "ACL.RENEW", NOW));
+    assert!(renew(&login).contains("'acl.renew'"), "{}", renew(&login));
+    users.put(
+        b"default",
+        Some(make_user(&["on", "nopass", "~*", "+@flow"])?),
+    );
+    let user = users.open();
+    assert!(renew(&user).contains("'acl.issue'"), "{}", renew(&user));
+    users.put(
+        b"default",
+        Some(make_user(&["on", "nopass", "+acl|issue"])?),
+    );
+    assert_eq!(users.check(&users.open(), "ACL.RENEW", NOW), Ok(()));
+    Ok(())
+}
+
 /// Shard 0 compares the keys asked for with the issuer's, so a comparison
 /// made to be long must not hold it up: it is refused once it took enough.
 #[test]

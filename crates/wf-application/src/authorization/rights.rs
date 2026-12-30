@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::compiled::CompiledUser;
+use super::rules::{ISSUE, RENEW};
 use super::session::Session;
 use super::touched::{self, Touched};
 use super::users::Refusal;
@@ -61,9 +62,14 @@ impl<'a> Rights<'a> {
             )));
         }
         if !self.each().all(|user| user.allows(command)) {
+            // A user is told the right to ask for: no rule names the other.
+            let lacks = match self.issuer {
+                None if command == RENEW => ISSUE,
+                _ => command,
+            };
             return Err(Refusal::NoPerm(format!(
                 "NOPERM this user has no permissions to run the '{}' command",
-                command.to_ascii_lowercase()
+                lacks.to_ascii_lowercase()
             )));
         }
         if !self.own.user().types().is_empty() && !touched::tells_types(command) {

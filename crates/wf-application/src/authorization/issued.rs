@@ -3,7 +3,7 @@
 
 use super::pattern::{Beyond, KeyRules};
 use super::rules::{self, ISSUE, Rule, parse_rule};
-use super::user::{NEVER_A_LOGIN, User};
+use super::user::{NEVER_A_LOGIN, Renewals, User};
 use super::users::Refusal;
 use crate::commands::flow::create::MAX_TYPE_BYTES;
 
@@ -13,7 +13,8 @@ mod tests;
 
 pub(super) use logins::Logins;
 
-/// The longest a temporary login lasts, in seconds: 7 days.
+/// The longest a temporary login lasts without a renewal, and the longest it
+/// renews itself for, in seconds: 7 days.
 pub const MAX_TTL_SECONDS: u64 = 604_800;
 /// The most temporary logins one user may have at a time.
 pub const MAX_OF_ISSUER: usize = 10_000;
@@ -46,24 +47,28 @@ const LABEL: &str = "login";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issue {
     ttl_ms: u64,
+    /// How long after its issue it ends for good, if it may renew itself.
+    max_ms: Option<u64>,
     label: String,
     types: Vec<Vec<u8>>,
     /// The keys and commands it would have, as a user with these rules.
     asked: User,
 }
 
-/// The time `seconds` names, in milliseconds.
+/// The time `seconds` names, in milliseconds, for option `TTL` or `MAX`.
 ///
 /// # Errors
 /// Anything but a whole number from 1 to [`MAX_TTL_SECONDS`].
-pub fn ttl_ms(seconds: &[u8]) -> Result<u64, String> {
+pub fn lasting_ms(option: &str, seconds: &[u8]) -> Result<u64, String> {
     std::str::from_utf8(seconds)
         .ok()
         .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|text| text.parse::<u64>().ok())
         .filter(|seconds| (1..=MAX_TTL_SECONDS).contains(seconds))
         .map(|seconds| seconds.saturating_mul(1_000))
-        .ok_or_else(|| format!("ERR TTL must be a number of seconds from 1 to {MAX_TTL_SECONDS}"))
+        .ok_or_else(|| {
+            format!("ERR {option} must be a number of seconds from 1 to {MAX_TTL_SECONDS}")
+        })
 }
 
 /// Keeps an option's value, the only one it may have.
@@ -128,14 +133,16 @@ fn never(command: &str) -> String {
 }
 
 impl Issue {
-    /// Reads `TTL <seconds> [NAME <label>] [TYPE <type>]... <rules>...`, in
-    /// any order, the rules as `ACL SETUSER` reads keys and commands.
+    /// Reads `TTL <seconds> [MAX <seconds>] [NAME <label>] [TYPE <type>]...
+    /// <rules>...`, in any order, the rules as `ACL SETUSER` reads keys and
+    /// commands.
     ///
     /// # Errors
     /// Which word is missing, given twice, or not one a temporary login may
     /// have.
     pub fn read(words: &[Vec<u8>]) -> Result<Self, String> {
-        let (mut ttl, mut name, mut types, mut given) = (None, None, Vec::new(), Vec::new());
+        let (mut ttl, mut max, mut name) = (None, None, None);
+        let (mut types, mut given) = (Vec::new(), Vec::new());
         let mut words = words.iter();
         while let Some(word) = words.next() {
             let mut value = |option: &str| {
@@ -144,7 +151,9 @@ impl Issue {
                     .ok_or_else(|| format!("ERR ACL ISSUE: {option} needs a value"))
             };
             if word.eq_ignore_ascii_case(b"TTL") {
-                once(&mut ttl, ttl_ms(value("TTL")?)?, "TTL")?;
+                once(&mut ttl, lasting_ms("TTL", value("TTL")?)?, "TTL")?;
+            } else if word.eq_ignore_ascii_case(b"MAX") {
+                once(&mut max, lasting_ms("MAX", value("MAX")?)?, "MAX")?;
             } else if word.eq_ignore_ascii_case(b"NAME") {
                 once(&mut name, label(value("NAME")?)?, "NAME")?;
             } else if word.eq_ignore_ascii_case(b"TYPE") {
@@ -169,8 +178,13 @@ impl Issue {
         if let Some(command) = asked.granted().find(|name| NEVER_A_LOGIN.contains(name)) {
             return Err(never(command));
         }
+        let ttl_ms = ttl.ok_or("ERR ACL ISSUE needs TTL <seconds>")?;
+        if max.is_some_and(|max_ms| max_ms < ttl_ms) {
+            return Err("ERR MAX must be at least TTL".to_owned());
+        }
         Ok(Self {
-            ttl_ms: ttl.ok_or("ERR ACL ISSUE needs TTL <seconds>")?,
+            ttl_ms,
+            max_ms: max,
             label: name.unwrap_or_else(|| LABEL.to_owned()),
             types,
             asked,
@@ -216,19 +230,47 @@ impl Issue {
                      '{shown}': give fewer or simpler patterns"
                 )),
             })?;
+        let renewals = self.max_ms.map(|max_ms| Renewals {
+            ttl_ms: self.ttl_ms,
+            until_ms: now_ms.saturating_add(max_ms),
+        });
+        let ends = no_later(now_ms.saturating_add(self.ttl_ms), issuer.expires_at_ms());
         Ok(self
             .asked
             .clone()
-            .issued(name, &self.types, digest, ends(self.ttl_ms, issuer, now_ms)))
+            .issued(name, &self.types, digest, (ends, renewals)))
     }
 }
 
-/// When a login that lasts `ttl_ms` from `now_ms` ends: no later than its
-/// issuer.
+/// `at`, or `end` if there is one and it is earlier.
+fn no_later(at: u64, end: Option<u64>) -> u64 {
+    end.map_or(at, |end| end.min(at))
+}
+
+/// When `login`, renewed for `ttl_ms` from `now_ms`, ends: no later than its
+/// issuer or its own last end, and no earlier than it did. `ACL REVOKE` ends
+/// one early; of two who renew it, the one who asks for less takes nothing
+/// away.
 #[must_use]
-pub fn ends(ttl_ms: u64, issuer: &User, now_ms: u64) -> u64 {
-    let at = now_ms.saturating_add(ttl_ms);
-    issuer.expires_at_ms().map_or(at, |end| end.min(at))
+pub fn renewed(login: &User, issuer: &User, ttl_ms: u64, now_ms: u64) -> u64 {
+    let last = login.renewals().map(|renewals| renewals.until_ms);
+    let at = no_later(now_ms.saturating_add(ttl_ms), last);
+    no_later(at, issuer.expires_at_ms()).max(login.expires_at_ms().unwrap_or(0))
+}
+
+/// How `login` of user `name`, as `issuer` stands at `now_ms`, may renew
+/// itself.
+///
+/// # Errors
+/// `NOPERM` for one issued without `MAX`, or whose issuer may no longer
+/// issue: what it could not have issued today does not go on.
+pub fn itself(login: &User, name: &[u8], issuer: &User, now_ms: u64) -> Result<Renewals, Refusal> {
+    may_issue(name, issuer, now_ms)?;
+    login.renewals().ok_or_else(|| {
+        Refusal::NoPerm(
+            "NOPERM this login was issued without MAX, so only its issuer renews it".to_owned(),
+        )
+    })
 }
 
 /// Whether user `name`, as `issuer` stands at `now_ms`, may issue temporary

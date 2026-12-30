@@ -149,8 +149,10 @@ const ACL_SUBCOMMANDS: [&[u8]; 9] = [
     b"CAT", b"DELUSER", b"GETUSER", b"LIST", b"LOAD", b"LOG", b"SAVE", b"SETUSER", b"WHOAMI",
 ];
 
-/// The subcommands of temporary logins, one right for all (ADR-062).
-const LOGIN_SUBCOMMANDS: [&[u8]; 4] = [b"ISSUE", b"ISSUED", b"RENEW", b"REVOKE"];
+/// The subcommands of temporary logins, one right for all (ADR-062). Who has
+/// it may `RENEW` too, and a login may renew itself, so that one is checked
+/// by its own name.
+const LOGIN_SUBCOMMANDS: [&[u8]; 3] = [b"ISSUE", b"ISSUED", b"REVOKE"];
 
 /// The name a text command is checked by (ADR-030): `ACL.<SUBCOMMAND>`
 /// where Elixir's categories name it, else the command.
@@ -159,7 +161,7 @@ fn checked(upper: &[u8], args: &[Term]) -> String {
         && let Some(Term::Bin(sub)) = args.first()
     {
         let sub = sub.to_ascii_uppercase();
-        if ACL_SUBCOMMANDS.contains(&sub.as_slice()) {
+        if ACL_SUBCOMMANDS.contains(&sub.as_slice()) || sub == b"RENEW" {
             return format!("ACL.{}", String::from_utf8_lossy(&sub));
         }
         if LOGIN_SUBCOMMANDS.contains(&sub.as_slice()) {

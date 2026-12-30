@@ -63,7 +63,7 @@ pub(super) fn issue(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], repl
     };
     let change = LoginChange::Issue {
         name: format!("{}.{id}", issue.label()).into_bytes(),
-        issue,
+        issue: Box::new(issue),
         digest: secret::digest(password.as_bytes()),
     };
     let told = Box::new(move |decided: Result<Term, ServiceError>| {
@@ -88,7 +88,7 @@ pub(super) fn renew(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], repl
         [name, ttl, seconds] if ttl.eq_ignore_ascii_case(b"TTL") => (name, seconds),
         _ => return usage(reply, "ACL RENEW <username> TTL <seconds>"),
     };
-    match issued::ttl_ms(seconds) {
+    match issued::lasting_ms("TTL", seconds) {
         Ok(ttl_ms) => {
             let name = name.clone();
             decide(router, caller, LoginChange::Renew { name, ttl_ms }, reply);
@@ -160,6 +160,12 @@ fn shown(name: &[u8], login: &User) -> Term {
         (
             "expires_at_ms",
             Term::int(login.expires_at_ms().unwrap_or(0)),
+        ),
+        (
+            "max_expires_at_ms",
+            login
+                .renewals()
+                .map_or(Term::Nil, |renewals| Term::int(renewals.until_ms)),
         ),
         ("rules", Term::text(&login.given())),
     ])
