@@ -186,9 +186,9 @@ fn logins_are_not_among_the_users() -> TestResult {
     assert_eq!(users.issued_names(Some(b"scaler")).len(), 2);
     assert_eq!(users.issued(None).len(), 2);
     assert_eq!(users.issued(Some(b"other")).len(), 0);
-    assert_eq!(users.ended(END - 1, 9).len(), 0);
-    assert_eq!(users.ended(END, 1), [b"mailer.1".to_vec()]);
-    assert_eq!(users.ended(END, 9).len(), 2);
+    assert_eq!(users.ended(END - 1, None, 9).len(), 0);
+    assert_eq!(users.ended(END, None, 1), [b"mailer.1".to_vec()]);
+    assert_eq!(users.ended(END, None, 9).len(), 2);
 
     // A snapshot leaves both, and the sessions they have.
     let mut session = sign_in(&users, NOW)?;

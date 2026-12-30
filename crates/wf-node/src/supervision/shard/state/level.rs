@@ -35,22 +35,24 @@ impl ShardState {
         self.level.active.is_alone() && self.level.stored < LISTS
     }
 
-    /// The shard is about to log a change as what changed. The first time on a
-    /// node of its own its log is to say the level before it, so that a
-    /// release that does not read it says so and stops there.
-    pub(super) fn told_change(&mut self) {
+    /// The shard is about to log a form of `level`. The first time on a node
+    /// of its own its log is to say the level before it, so that a release
+    /// that does not read it says so and stops there.
+    pub(super) fn writes_at(&mut self, level: u16) {
         if self.level.active.is_alone() {
-            self.level.note |= !self.level.noted;
-            self.stored_at(LISTS);
+            if self.level.noted < level {
+                self.level.note = self.level.note.max(level);
+            }
+            self.stored_at(level);
         }
     }
 
     /// The record that says the level, when this round's log is to begin with
     /// it.
     pub(crate) fn take_level_note(&mut self) -> Option<Logged> {
-        let level = &mut self.level;
-        level.noted |= level.note;
-        std::mem::take(&mut level.note).then_some(Logged::Level(LISTS))
+        let note = std::mem::take(&mut self.level.note);
+        self.level.noted = self.level.noted.max(note);
+        (note > 0).then_some(Logged::Level(note))
     }
 
     /// Notes the level of a whole Flow's form before it is stored: one that

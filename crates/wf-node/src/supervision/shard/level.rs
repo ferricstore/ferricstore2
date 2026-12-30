@@ -58,10 +58,10 @@ pub(crate) struct Level {
     /// The newest level whose forms the shard stored, which the snapshot of
     /// a node without a group names; a group's names the level it writes.
     pub(crate) stored: u16,
-    /// Whether the shard's log is to say the level next, and whether it has
-    /// since the node opened.
-    pub(crate) note: bool,
-    pub(crate) noted: bool,
+    /// The level the shard's log is to say next, and the newest it said
+    /// since the node opened; 0 for none.
+    pub(crate) note: u16,
+    pub(crate) noted: u16,
 }
 
 impl Level {
@@ -70,8 +70,8 @@ impl Level {
             held: active.get(),
             active,
             stored: OLDEST,
-            note: false,
-            noted: false,
+            note: 0,
+            noted: 0,
         }
     }
 }

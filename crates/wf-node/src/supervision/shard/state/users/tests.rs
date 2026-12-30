@@ -13,11 +13,13 @@ mod suite {
     use wf_application::commands::flow::Term;
     use wf_application::commands::flow::governance::Kind;
     use wf_application::commands::queue::ServiceError;
+    use wf_consensus::group::{LOGINS, OLDEST};
     use wf_storage::cold::{ColdQueue, ColdStore};
 
     use super::super::super::ShardState;
     use super::super::{LoginChange, Revoked, UserChange};
     use crate::supervision::shard::command::Logged;
+    use crate::supervision::shard::level::Active;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -88,13 +90,22 @@ mod suite {
         }
 
         fn issue(&mut self, caller: &str, name: &str) -> Result<Option<Logged>, String> {
+            self.issue_at(caller, name, NOW)
+        }
+
+        fn issue_at(
+            &mut self,
+            caller: &str,
+            name: &str,
+            now_ms: u64,
+        ) -> Result<Option<Logged>, String> {
             let words = ["TTL", "60", "~acme:*", "+ping"].map(|word| word.as_bytes().to_vec());
             let change = LoginChange::Issue {
                 name: name.as_bytes().to_vec(),
                 issue: Issue::read(&words)?,
                 digest: secret::digest(b"random"),
             };
-            let (reply, logged) = self.login(caller, change, NOW);
+            let (reply, logged) = self.login(caller, change, now_ms);
             reply.map(|_| logged).map_err(|error| error.to_string())
         }
 
@@ -223,6 +234,53 @@ mod suite {
         Ok(())
     }
 
+    /// Logins that ended make room for new ones before they are swept, and
+    /// another member removes them with the log.
+    #[test]
+    fn logins_that_ended_make_room() -> TestResult {
+        let (mut member, mut follower) = (member()?, member()?);
+        let set = member.set("one", "on nopass ~* +ping +acl|issue")?;
+        let mut logs = vec![set];
+        for at in 0..MAX_OF_ISSUER {
+            logs.push(member.issue("one", &format!("one.{at}"))?);
+        }
+        let ended = NOW + 60_000;
+        assert!(member.issue_at("one", "early", ended - 1).is_err());
+        logs.push(member.issue_at("one", "one.more", ended)?);
+        for logged in logs.into_iter().flatten() {
+            follower.state.apply(&logged)?;
+        }
+        assert_eq!(follower.stored(), member.stored());
+        let (own, _) = member.users.issued_count(b"one");
+        assert!(own < MAX_OF_ISSUER, "{own}");
+        assert!(member.users.get(b"one.more").is_some());
+        Ok(())
+    }
+
+    /// The change is logged in parts when it is large: a login goes before
+    /// its issuer, so that no part leaves one to a later user of that name.
+    #[test]
+    fn a_load_removes_logins_before_their_issuers() -> TestResult {
+        let mut member = member()?;
+        for (issuer, login) in [("ann", "m.1"), ("zed", "a.1")] {
+            member.set(issuer, "on nopass ~* +ping +acl|issue")?;
+            member.issue(issuer, login)?;
+        }
+        let file = vec![(b"default".to_vec(), User::default_user())];
+        let Some(Logged::Group(parts)) = member.change(UserChange::Load(file))?.1 else {
+            return Err("not logged as one change".into());
+        };
+        let names: Vec<String> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Logged::Governance { name, .. } => Some(String::from_utf8_lossy(name).into()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["a.1", "m.1", "ann", "zed", "default"]);
+        Ok(())
+    }
+
     /// Another member that applies the log has the same users and logins, and
     /// so has one that starts from what is stored.
     #[test]
@@ -268,6 +326,75 @@ mod suite {
             assert_eq!(users.get(b"default"), Some(User::new()));
             assert!(users.check(&users.open(), "FLOW.GET", NOW).is_err());
         }
+        Ok(())
+    }
+
+    /// A release before format level 4 cannot read a user who is named the
+    /// right to issue, nor a login: it leaves them out, and a node all of
+    /// whose users with a password are left out is open to all. So a group
+    /// takes neither before every member reads them (ADR-047).
+    #[test]
+    fn a_group_takes_no_login_before_every_member_reads_it() -> TestResult {
+        let mut member = member()?;
+        member.state.share_level(Active::grouped());
+        member.set("root", "on nopass ~* +@all")?;
+        let told = |refused: String| {
+            assert!(
+                refused.contains("needs format level 4") && refused.contains("FINALIZE"),
+                "{refused}"
+            );
+        };
+        for rules in ["on nopass ~* +@worker +acl|issue", "-acl|issue"] {
+            let asked = member
+                .set("scaler", rules)
+                .map_err(|error| error.to_string());
+            told(asked.err().ok_or("taken")?);
+        }
+        told(member.issue("root", "m.1").err().ok_or("issued")?);
+        let mut user = User::new();
+        user.apply(&[Rule::Issue(true)])?;
+        let load = UserChange::Load(vec![
+            (b"default".to_vec(), User::default_user()),
+            (b"scaler".to_vec(), user),
+        ]);
+        let asked = member.change(load).map_err(|error| error.to_string());
+        told(asked.err().ok_or("loaded")?);
+        assert_eq!(member.stored(), [b"root".to_vec()]);
+
+        member.state.take_level(LOGINS)?;
+        member.set("scaler", "on nopass ~* +ping +acl|issue")?;
+        member.issue("scaler", "m.1")?;
+        Ok(())
+    }
+
+    /// A node of its own takes them at once, and says so in its log before
+    /// the first, so that an earlier release does not start on it.
+    #[test]
+    fn a_node_alone_says_the_level_before_its_first_login() -> TestResult {
+        let mut member = member()?;
+        member.set("ann", "on nopass ~* +@all")?;
+        assert_eq!(member.state.take_level_note(), None);
+        assert_eq!(member.state.stored_level(), OLDEST);
+        member.issue("ann", "m.1")?;
+        let note = member.state.take_level_note();
+        assert_eq!(note, Some(Logged::Level(LOGINS)));
+        assert_eq!(member.state.stored_level(), LOGINS);
+        member.set("ann", "-acl|issue")?;
+        assert_eq!(member.state.take_level_note(), None, "said once");
+
+        // Its next snapshot says it too, whatever the log still has.
+        let mut again = self::member()?;
+        let records: Vec<(u8, Vec<u8>, Vec<u8>)> = member
+            .state
+            .governance_records()
+            .map(|(kind, name, value)| (kind, name.to_vec(), value.to_vec()))
+            .collect();
+        again.state.users = None;
+        for (kind, name, value) in records {
+            again.state.restore_governance(kind, &name, Some(value))?;
+        }
+        again.state.keep_users(Arc::default());
+        assert_eq!(again.state.stored_level(), LOGINS);
         Ok(())
     }
 }

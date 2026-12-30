@@ -11,6 +11,13 @@ pub(in super::super) struct Logins {
     kept: BTreeMap<Vec<u8>, Arc<CompiledUser>>,
     /// Each issuer's logins.
     issued: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+    /// Every login by when it ends, the first first.
+    ends: BTreeSet<(u64, Vec<u8>)>,
+}
+
+/// When `login` ends, as it was kept.
+fn end(login: &CompiledUser) -> u64 {
+    login.user().expires_at_ms().unwrap_or(0)
 }
 
 impl Logins {
@@ -31,12 +38,14 @@ impl Logins {
                 .or_default()
                 .insert(name.clone());
         }
+        self.ends.insert((end(&login), name.clone()));
         self.kept.insert(name, login);
         before
     }
 
     pub(in super::super) fn remove(&mut self, name: &[u8]) -> Option<Arc<CompiledUser>> {
         let login = self.kept.remove(name)?;
+        self.ends.remove(&(end(&login), name.to_vec()));
         if let Some(issuer) = login.user().issuer()
             && let Some(names) = self.issued.get_mut(issuer)
         {
@@ -65,13 +74,11 @@ impl Logins {
         self.issued.get(issuer).map_or(0, BTreeSet::len)
     }
 
-    /// At most `most` logins that ended by `at_ms`.
-    pub(in super::super) fn ended(&self, at_ms: u64, most: usize) -> Vec<Vec<u8>> {
-        self.kept
+    /// The logins that ended by `at_ms`, the first first.
+    pub(in super::super) fn ended(&self, at_ms: u64) -> impl Iterator<Item = &Vec<u8>> {
+        self.ends
             .iter()
-            .filter(|(_, login)| login.expires_at_ms().is_none_or(|end| end <= at_ms))
-            .map(|(name, _)| name.clone())
-            .take(most)
-            .collect()
+            .take_while(move |(end, _)| *end <= at_ms)
+            .map(|(_, name)| name)
     }
 }

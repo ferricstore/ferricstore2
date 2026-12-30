@@ -9,6 +9,7 @@ use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::flow::term::map;
 use wf_application::commands::gateway::refused;
 use wf_application::commands::queue::ServiceError;
+use wf_consensus::group::LOGINS;
 
 use super::super::super::command::Logged;
 use super::super::ShardState;
@@ -103,12 +104,14 @@ impl ShardState {
                 if self.governance.contains_key(&(Kind::User, name.clone())) {
                     return Err(rejected("ERR the name is taken; try again".to_owned()));
                 }
-                self.check_room(caller)?;
+                self.require_level(LOGINS, "ACL ISSUE")?;
                 let login = issue
                     .login(caller, &user, digest, now_ms)
                     .map_err(refused)?;
-                let logged = self.store_user(&name, Some(login.encode()));
-                Ok((lasts(&name, &login), vec![logged]))
+                let ended = self.room(caller, now_ms)?;
+                let mut logged = self.remove_logins(&ended);
+                logged.push(self.store_user(&name, Some(&login)));
+                Ok((lasts(&name, &login), logged))
             }
             LoginChange::Renew { name, ttl_ms } => {
                 self.renew_login((caller, &user), &name, ttl_ms, now_ms)
@@ -122,21 +125,31 @@ impl ShardState {
         self.users.as_ref()?.get(name)
     }
 
-    fn check_room(&self, issuer: &[u8]) -> Result<(), ServiceError> {
+    /// The logins to remove for one more of `issuer`: none while there is
+    /// room, then some that ended and were not swept yet.
+    fn room(&self, issuer: &[u8], now_ms: u64) -> Result<Vec<Vec<u8>>, ServiceError> {
         let users = self.users.as_ref().ok_or(ServiceError::Unavailable)?;
         let (own, all) = users.issued_count(issuer);
         if own >= MAX_OF_ISSUER {
-            return Err(rejected(format!(
-                "ERR a user has at most {MAX_OF_ISSUER} temporary logins at a time; revoke some \
-                 or let them last shorter"
-            )));
+            let ended = users.ended(now_ms, Some(issuer), SWEPT);
+            if ended.is_empty() {
+                return Err(rejected(format!(
+                    "ERR a user has at most {MAX_OF_ISSUER} temporary logins at a time; revoke \
+                     some or let them last shorter"
+                )));
+            }
+            return Ok(ended);
         }
         if all >= MAX_LOGINS {
-            return Err(rejected(format!(
-                "ERR there are {MAX_LOGINS} temporary logins, as many as are kept"
-            )));
+            let ended = users.ended(now_ms, None, SWEPT);
+            if ended.is_empty() {
+                return Err(rejected(format!(
+                    "ERR there are {MAX_LOGINS} temporary logins, as many as are kept"
+                )));
+            }
+            return Ok(ended);
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn renew_login(
@@ -156,7 +169,7 @@ impl ShardState {
             return Err(ended());
         }
         let login = login.until(issued::ends(ttl_ms, &of, now_ms));
-        let logged = self.store_user(name, Some(login.encode()));
+        let logged = self.store_user(name, Some(&login));
         Ok((lasts(name, &login), vec![logged]))
     }
 
@@ -214,7 +227,7 @@ impl ShardState {
 
     pub(super) fn sweep_logins(&mut self, now_ms: u64) -> Decided {
         let names = self.users.as_ref().map_or_else(Vec::new, |users| {
-            users.ended(now_ms.saturating_sub(GRACE_MS), SWEPT)
+            users.ended(now_ms.saturating_sub(GRACE_MS), None, SWEPT)
         });
         let logged = self.remove_logins(&names);
         let count = u64::try_from(logged.len()).unwrap_or(u64::MAX);

@@ -38,7 +38,8 @@ pub struct QueueNodeConfig {
     pub snapshot_segments: u64,
     /// How long the schedule thread waits idle before firing due schedules
     /// at wall time; `None` fires them only on `FLOW.SCHEDULE.FIRE_DUE`
-    /// (ADR-014 step 13).
+    /// (ADR-014 step 13). The thread also removes temporary logins that
+    /// ended (ADR-062), so with `None` they stay until their place is needed.
     pub schedule_poll: Option<Duration>,
     /// Per-shard backlog limits for client requests (ADR-017).
     pub admission: Admission,

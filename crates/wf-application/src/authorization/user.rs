@@ -112,21 +112,11 @@ impl User {
             && self.login.is_none()
     }
 
-    /// Refuses what user `name` may not be: `default` with a rule on
-    /// `acl|issue`. A release before it cannot read that rule and leaves the
-    /// user out, and a `default` that is not there is open to all.
-    ///
-    /// # Errors
-    /// What to do instead.
-    pub fn check_name(&self, name: &[u8]) -> Result<(), String> {
-        if name == b"default" && self.issue.is_some() {
-            return Err(
-                "ERR 'acl|issue' cannot be named for 'default', which has it with \
-                 'acl|setuser': name it for another user"
-                    .to_owned(),
-            );
-        }
-        Ok(())
+    /// Whether the user's rules say what releases before temporary logins
+    /// cannot read (ADR-062): it is one, or is named the right to issue them.
+    #[must_use]
+    pub const fn tells_of_logins(&self) -> bool {
+        self.login.is_some() || self.issue.is_some()
     }
 
     /// Who issued this temporary login (ADR-062); `None` for a user.

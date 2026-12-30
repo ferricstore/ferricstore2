@@ -106,8 +106,6 @@ fn parse_line(text: &str) -> Result<(Vec<u8>, User), String> {
         return Err("a temporary login cannot be in an ACL file".to_owned());
     }
     let mut user = User::new();
-    user.apply(&read)
-        .and_then(|()| user.check_name(&name))
-        .map_err(unprefixed)?;
+    user.apply(&read).map_err(unprefixed)?;
     Ok((name, user))
 }

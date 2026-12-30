@@ -8,8 +8,8 @@ pub const OLDEST: u16 = 1;
 
 /// The newest level this release reads. Level 2 adds the record that raises a
 /// group's level, the snapshot that carries it, and [`RELEASES`]; level 3
-/// adds [`LISTS`].
-pub const NEWEST: u16 = 3;
+/// adds [`LISTS`]; level 4 adds [`LOGINS`].
+pub const NEWEST: u16 = 4;
 
 /// The level that adds a Flow's count of releases, the history event of one
 /// and the policy key that bounds them (ADR-048).
@@ -18,6 +18,10 @@ pub const RELEASES: u16 = 2;
 /// The level at which a history in a snapshot or a cold file may hold the
 /// lists its events share once (ADR-058).
 pub const LISTS: u16 = 3;
+
+/// The level that adds temporary logins and the rule on who may issue them
+/// (ADR-062). A release before it leaves such a user out.
+pub const LOGINS: u16 = 4;
 
 /// What a member answered when asked for the newest level it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

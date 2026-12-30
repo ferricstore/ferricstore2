@@ -11,6 +11,7 @@ use wf_application::authorization::{Rule, User, Users};
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::governance::Kind;
 use wf_application::commands::queue::{Partition, ServiceError};
+use wf_consensus::group::LOGINS;
 
 use super::super::command::Logged;
 use super::ShardState;
@@ -66,12 +67,16 @@ type Decided = (Result<Term, ServiceError>, Option<Logged>);
 impl ShardState {
     /// Keeps `users` current: the users stored now, then every change.
     pub(crate) fn keep_users(&mut self, users: Arc<Users>) {
-        users.replace(
-            self.governance
-                .iter()
-                .filter(|((kind, _), _)| *kind == Kind::User)
-                .filter_map(|((_, name), value)| Some((name.clone(), read(name, value)?))),
-        );
+        let kept: Vec<(Vec<u8>, User)> = self
+            .governance
+            .iter()
+            .filter(|((kind, _), _)| *kind == Kind::User)
+            .filter_map(|((_, name), value)| Some((name.clone(), read(name, value)?)))
+            .collect();
+        if kept.iter().any(|(_, user)| user.tells_of_logins()) {
+            self.stored_at(LOGINS);
+        }
+        users.replace(kept);
         self.users = Some(users);
     }
 
@@ -98,8 +103,12 @@ impl ShardState {
         }
     }
 
-    /// Stores user `name` as `value` (`None`: removed); the change to log.
-    fn store_user(&mut self, name: &[u8], value: Option<Vec<u8>>) -> Logged {
+    /// Stores user `name` as `user` (`None`: removed); the change to log.
+    fn store_user(&mut self, name: &[u8], user: Option<&User>) -> Logged {
+        if user.is_some_and(User::tells_of_logins) {
+            self.writes_at(LOGINS);
+        }
+        let value = user.map(User::encode);
         let logged = Logged::Governance {
             partition: Partition::parse(name),
             kind: Kind::User.tag(),
@@ -108,6 +117,16 @@ impl ShardState {
         };
         self.store_governance((Kind::User, name.to_vec()), value);
         logged
+    }
+
+    /// Refuses a user that an earlier member could not read while there may be
+    /// one (ADR-047): it would leave the user out, and is open to all once it
+    /// left out the last with a password.
+    fn check_readable(&self, user: &User) -> Result<(), ServiceError> {
+        if user.tells_of_logins() {
+            self.require_level(LOGINS, "a user with a rule on 'acl|issue'")?;
+        }
+        Ok(())
     }
 
     fn set_user(&mut self, name: &[u8], rules: &[Rule]) -> Decided {
@@ -126,10 +145,11 @@ impl ShardState {
             None if name == b"default" => User::default_user(),
             None => User::new(),
         };
-        if let Err(error) = user.apply(rules).and_then(|()| user.check_name(name)) {
-            return (Err(ServiceError::rejected(error)), None);
+        let applied = user.apply(rules).map_err(ServiceError::rejected);
+        if let Err(error) = applied.and_then(|()| self.check_readable(&user)) {
+            return (Err(error), None);
         }
-        let logged = self.store_user(name, Some(user.encode()));
+        let logged = self.store_user(name, Some(&user));
         (Ok(Term::text("OK")), Some(logged))
     }
 
@@ -150,6 +170,12 @@ impl ShardState {
     /// them), logged as one change, so a load is all or nothing. The
     /// temporary logins of those who stay do too (ADR-062).
     fn load_users(&mut self, users: Vec<(Vec<u8>, User)>) -> Decided {
+        if let Err(error) = users
+            .iter()
+            .try_for_each(|(_, user)| self.check_readable(user))
+        {
+            return (Err(error), None);
+        }
         let kept = |name: &[u8]| users.iter().any(|(kept, _)| kept == name);
         let logins: BTreeMap<Vec<u8>, Option<Vec<u8>>> = self
             .users
@@ -157,7 +183,8 @@ impl ShardState {
             .flat_map(|view| view.issued(None))
             .map(|(name, login)| (name, login.issuer().map(<[u8]>::to_vec)))
             .collect();
-        let gone: Vec<Vec<u8>> = self
+        let of_a_login = |name: &Vec<u8>| logins.contains_key(name);
+        let (mut gone, issuers): (Vec<Vec<u8>>, Vec<Vec<u8>>) = self
             .governance
             .keys()
             .filter(|(kind, _)| *kind == Kind::User)
@@ -167,13 +194,15 @@ impl ShardState {
                 None => !kept(name),
             })
             .cloned()
-            .collect();
+            .partition(of_a_login);
+        // Logins before their issuers: see `remove_logins_of`.
+        gone.extend(issuers);
         let mut logged: Vec<Logged> = gone
             .iter()
             .map(|name| self.store_user(name, None))
             .collect();
         for (name, user) in users {
-            logged.push(self.store_user(&name, Some(user.encode())));
+            logged.push(self.store_user(&name, Some(&user)));
         }
         (Ok(Term::text("OK")), Some(Logged::Group(logged)))
     }

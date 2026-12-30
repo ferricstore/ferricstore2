@@ -119,9 +119,22 @@ impl Users {
         (catalog.logins.count_of(issuer), catalog.logins.len())
     }
 
-    /// At most `most` temporary logins that ended by `at_ms`.
+    /// At most `most` temporary logins, of issuer `by` or all, that ended by
+    /// `at_ms`.
     #[must_use]
-    pub fn ended(&self, at_ms: u64, most: usize) -> Vec<Vec<u8>> {
-        self.read().logins.ended(at_ms, most)
+    pub fn ended(&self, at_ms: u64, by: Option<&[u8]>, most: usize) -> Vec<Vec<u8>> {
+        let catalog = self.read();
+        let is_of = |name: &Vec<u8>| {
+            by.is_none_or(|issuer| {
+                let login = catalog.logins.get(name);
+                login.and_then(|login| login.user().issuer()) == Some(issuer)
+            })
+        };
+        let ended = catalog.logins.ended(at_ms);
+        ended
+            .filter(|name| is_of(name))
+            .take(most)
+            .cloned()
+            .collect()
     }
 }

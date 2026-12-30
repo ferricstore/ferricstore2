@@ -169,7 +169,7 @@ fn shown(name: &[u8], login: &User) -> Term {
 /// another refuses, and is told by it what went.
 pub(in super::super) fn sweep(router: &Router) {
     let now_ms = wall_ms();
-    if router.access.users.ended(now_ms, 1).is_empty() {
+    if router.access.users.ended(now_ms, None, 1).is_empty() {
         return;
     }
     router.send(

@@ -130,7 +130,7 @@ impl ShardState {
             .ok_or(ServiceError::Unavailable)?;
         drop(was);
         if tells {
-            self.told_change();
+            self.writes_at(LISTS);
         }
         let mut kept_new = false;
         if let Some(meta) = self

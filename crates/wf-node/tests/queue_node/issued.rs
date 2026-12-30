@@ -316,9 +316,8 @@ fn a_login_outlives_a_restart_and_a_load_of_the_users() -> TestResult {
     Ok(())
 }
 
-/// The right to issue is taken from who has every right, and is not one
-/// for `default` to be named with: an older member that could not read it
-/// would leave `default` open.
+/// The right to issue is taken from who has every right, `default` among
+/// them.
 #[test]
 fn the_right_to_issue_is_given_and_taken() -> TestResult {
     let node = open(&directory("issued-right")?, 4)?;
@@ -332,9 +331,8 @@ fn the_right_to_issue_is_given_and_taken() -> TestResult {
     assert!(refused(&answer, "NOPERM"), "{answer:?}");
     let boss: User = node.user(b"boss").ok_or("no boss")?;
     assert!(boss.allows("ACL.SETUSER") && !boss.allows("ACL.ISSUE"));
-    for rule in ["+acl|issue", "-acl|issue"] {
-        let answer = acl(&node, "default", &format!("SETUSER default {rule}"))?;
-        assert!(refused(&answer, "ERR"), "{answer:?}");
-    }
+    acl(&node, "default", "SETUSER default -acl|issue")??;
+    let answer = acl(&node, "default", "ISSUE TTL 60 ~acme:* +@worker")?;
+    assert!(refused(&answer, "NOPERM"), "{answer:?}");
     Ok(())
 }
