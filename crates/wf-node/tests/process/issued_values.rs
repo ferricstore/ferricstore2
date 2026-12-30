@@ -1,6 +1,8 @@
 //! A temporary login of some Flow types (ADR-062) does not read another
 //! type's value by attaching its reference to a Flow of its own.
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 use super::TestResult;
@@ -194,6 +196,58 @@ fn a_login_of_a_type_attaches_its_own_values() -> TestResult {
     );
     let spawned = all(&node, &login, &[spawn])?;
     assert_eq!(spawned[0]["status"], "ok", "{spawned:?}");
+    Ok(())
+}
+
+/// A value stays while a Flow holds it, also once the Flow it was of is gone.
+/// Its reference names that Flow's id, which says nothing of a Flow that took
+/// the id since.
+#[test]
+fn a_login_of_a_type_reads_no_value_by_the_id_of_a_flow_that_is_gone() -> TestResult {
+    let (node, login, ..) = scene("issued-id-again")?;
+    let own = "acme:1";
+    let mut pay = Value::Null;
+    for flow in [
+        json!({ "id": "gone", "type": "pay", "partition_key": own, "payload": SECRET,
+                "retention_ttl_ms": 1 }),
+        json!({ "id": "holder", "type": "pay", "partition_key": own }),
+    ] {
+        let mut flow = flow;
+        if !pay.is_null() {
+            flow["value_refs"] = json!({ "doc": pay });
+        }
+        let made = post_admin(&node, &typed("FLOW.CREATE", 0x0201, &flow))?;
+        assert_eq!(made["status"], "ok", "{made}");
+        pay = node.admin(&["FLOW.GET", "gone", "PARTITION", own])?["payload_ref"].take();
+    }
+    node.admin(&["FLOW.CANCEL", "gone", "FENCING", "0", "PARTITION", own])?;
+    let began = Instant::now();
+    while !node
+        .admin(&["FLOW.GET", "gone", "PARTITION", own])?
+        .is_null()
+    {
+        assert!(began.elapsed() < Duration::from_secs(20), "it stays");
+        let clean = typed("FLOW.RETENTION_CLEANUP", 0x0221, &json!({ "limit": 10 }));
+        post_admin(&node, &clean)?;
+    }
+
+    let again = json!({ "id": "gone", "type": "mail", "partition_key": own });
+    let read = typed("FLOW.VALUE.MGET", 0x020C, &json!({ "refs": [pay] }));
+    let attach = json!({ "id": "thief", "type": "mail", "partition_key": own,
+                         "payload_ref": pay });
+    let attach = typed("FLOW.CREATE", 0x0201, &attach);
+    let answers = all(
+        &node,
+        &login,
+        &[typed("FLOW.CREATE", 0x0201, &again), read.clone(), attach],
+    )?;
+    assert_eq!(answers[0]["status"], "ok", "{answers:?}");
+    for answer in &answers[1..] {
+        assert!(answer.to_string().contains("NOPERM"), "{answer}");
+    }
+    // Who may read any type reads it by its reference as before.
+    let kept = post_admin(&node, &read)?;
+    assert!(kept.to_string().contains(SECRET), "{kept}");
     Ok(())
 }
 

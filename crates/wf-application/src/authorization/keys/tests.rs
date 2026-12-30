@@ -157,7 +157,10 @@ fn the_bucket_of_a_flow_without_a_partition_is_no_key() -> TestResult {
         &map(vec![
             ("type", text("jobs")),
             ("worker", text("w")),
-            ("partition_keys", Term::List(vec![text("p:1"), text(BUCKET)])),
+            (
+                "partition_keys",
+                Term::List(vec![text("p:1"), text(BUCKET)]),
+            ),
         ]),
     )?;
     assert_eq!(strings(&claimed(&claim.request)), ["p:1", "*"]);

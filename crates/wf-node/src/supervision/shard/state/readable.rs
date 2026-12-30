@@ -23,6 +23,16 @@ impl ShardState {
         Some(named.unwrap_or(b""))
     }
 
+    /// The type of the Flow `reference` is a value of. None is known of one
+    /// that is kept for others: its own Flow is gone, and another may have
+    /// taken the id since.
+    fn type_behind(&self, reference: &[u8], owner: &[u8], partition: &Partition) -> Option<&[u8]> {
+        if self.shared.contains_key(reference) {
+            return None;
+        }
+        self.type_of(owner, partition)
+    }
+
     /// Refuses `FLOW.GET` of a Flow, or a named value for one, whose type is
     /// not the caller's. Its key was checked when the command arrived.
     pub(crate) fn check_flow_type(
@@ -82,7 +92,9 @@ impl ShardState {
             from
         };
         match (from, owner) {
-            (Some(from), Some(owner)) => reader.check_type(self.type_of(owner, &from)),
+            (Some(from), Some(owner)) => {
+                reader.check_type(self.type_behind(reference, owner, &from))
+            }
             _ => Ok(()),
         }
     }
@@ -116,6 +128,6 @@ impl ShardState {
         let (Some(partition), Some(owner)) = (partition, owner) else {
             return Ok(());
         };
-        reader.check_type(self.type_of(owner, &partition))
+        reader.check_type(self.type_behind(reference, owner, &partition))
     }
 }
