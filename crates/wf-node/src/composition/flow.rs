@@ -213,6 +213,7 @@ impl QueueNode {
                 flush_buckets(&mut buckets, router, wakes);
                 return policy::set(router, set, reply);
             }
+            FlowCommand::Workers(command) => return reply(router.workers.run(&command)),
             FlowCommand::Fork(command) => {
                 flush_buckets(&mut buckets, router, wakes);
                 return fork::run(router, *command, reply);

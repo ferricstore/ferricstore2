@@ -120,6 +120,8 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
         ("claim_preference", Value::Bool(true)),
         // And the states (ADR-066).
         ("claim_state_preference", Value::Bool(true)),
+        // Workers may say that they live (ADR-067).
+        ("worker_heartbeat", Value::Bool(true)),
         (
             "limits",
             map(vec![

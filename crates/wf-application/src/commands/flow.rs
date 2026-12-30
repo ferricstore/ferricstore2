@@ -10,6 +10,7 @@ mod attached;
 pub mod children;
 pub mod claim;
 pub mod cleanup;
+mod client_time;
 pub mod create;
 pub mod create_many;
 pub mod effect;
@@ -37,7 +38,9 @@ pub mod term;
 pub mod text;
 pub mod value;
 pub mod value_codec;
+pub mod workers;
 
+pub use client_time::{strip_client_time, without_client_time};
 pub use opts::MAX_EXACT;
 pub use term::Term;
 
@@ -97,6 +100,8 @@ pub enum FlowCommand {
     Governance(Box<governance::Command>),
     /// A `FLOW.FORK` command (ADR-035).
     Fork(Box<fork::Command>),
+    /// `FLOW.WORKER_HEARTBEAT`, `FLOW.WORKER_LEAVE` or `FLOW.WORKERS` (ADR-067).
+    Workers(Box<workers::Command>),
 }
 
 impl FlowCommand {
@@ -153,35 +158,8 @@ impl FlowCommand {
             | Self::RetentionCleanup(_)
             | Self::Info(_)
             | Self::QueryIndexes(_)
-            | Self::Schedule(_) => None,
-        }
-    }
-}
-
-/// The options without the client's clock reading: `now_ms` at the top
-/// level and in batch items and children. A node that decides with its own
-/// clock drops it before reading a client's command (ADR-015).
-#[must_use]
-pub fn without_client_time(args: &Term) -> Term {
-    let mut owned = args.clone();
-    strip_client_time(&mut owned);
-    owned
-}
-
-/// Removes `now_ms` from `args` (and from `items` and `children` lists) in
-/// place without cloning the term tree (ADR-015).
-pub fn strip_client_time(args: &mut Term) {
-    let Term::Map(entries) = args else {
-        return;
-    };
-    entries.retain(|(key, _)| key.as_slice() != b"now_ms");
-    for (key, value) in entries {
-        if matches!(key.as_slice(), b"items" | b"children")
-            && let Term::List(items) = value
-        {
-            for item in items {
-                strip_client_time(item);
-            }
+            | Self::Schedule(_)
+            | Self::Workers(_) => None,
         }
     }
 }
@@ -244,6 +222,9 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
         "FLOW.FORK.GET" => fork::parse_get(args).map(|group| fork::Command::Get(group).into()),
         "FLOW.FORK.CANCEL" => {
             fork::parse_cancel(args).map(|cancel| fork::Command::Cancel(cancel).into())
+        }
+        name if workers::is_workers(name) => {
+            workers::parse(name, args).map(|command| FlowCommand::Workers(Box::new(command)))
         }
         name if governance::is_governance(name) => {
             governance::parse(name, args).map(|command| FlowCommand::Governance(Box::new(command)))

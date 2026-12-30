@@ -84,6 +84,12 @@ pub(super) const FORK: Spec = &[
 
 pub(super) const FORK_CANCEL: Spec = &[("REASON", "reason", Binary)];
 
+/// Beside its `PARTITIONS n ...` (ADR-067).
+pub(super) const WORKER_HEARTBEAT: Spec =
+    &[("TTL", "ttl_ms", Positive), ("TTL_MS", "ttl_ms", Positive)];
+
+pub(super) const WORKERS: Spec = &[("LIMIT", "limit", Positive)];
+
 /// No options.
 pub(super) const NONE: Spec = &[];
 

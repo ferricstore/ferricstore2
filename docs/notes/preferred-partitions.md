@@ -2,7 +2,8 @@
 
 Status: preferred partitions approved on 22 Dec 2026 ("yes start"); ADR-050
 decides them, and its bound on being passed over replaces the one sketched
-here. Preferred states followed on 30 Dec 2026 (ADR-066). This is the note as it was written on
+here. Preferred states followed on 30 Dec 2026 (ADR-066), and on 31 Dec the worker
+heartbeat, which says which partitions to prefer (ADR-067). This is the note as it was written on
 19 Dec 2026, against v0.2.8 (main `c52c2c6b`).
 
 ## What it is

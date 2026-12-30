@@ -385,6 +385,106 @@ This command has a typed form only.
  ...}
 ```
 
+## FLOW.WORKER_HEARTBEAT
+
+Says that a worker lives, and answers which partitions it should take from first.
+Use it when workers keep something warm for a partition, such as a loaded model
+or a full cache, and you do not want to say by hand which worker has which. The
+workers of a **pool** send it; the node shares their partitions out. When a
+worker goes, the others take over its partitions and nothing else moves.
+
+```text
+FLOW.WORKER_HEARTBEAT <pool> <worker> [TTL <ms>] PARTITIONS <n> <partition> ...
+```
+
+| Option | Typed name | What it does | Default |
+|---|---|---|---|
+| | `pool` | The workers that share partitions. The type they work on is a good name. | required |
+| | `worker` | Your name, one of its own in the pool. | required |
+| `PARTITIONS` n key ... | `partition_keys` | The partitions you could take from, up to 1,024. You are given some of these and no others. | required |
+| `TTL` | `ttl_ms` | How long you count as living without another heartbeat, from 1,000 to 600,000. | 30,000 |
+
+**Answer:**
+
+| Field | What it says |
+|---|---|
+| `assigned_partitions` | Your own partitions now, in the order you named them. |
+| `workers` | How many workers live in the pool. |
+| `epoch` | Another number whenever a worker came, went or named other partitions. |
+| `settling` | `true` while the node may not have heard of every worker, just after it started or began to lead its group. Keep the partitions you had; if you had none, take these. |
+
+```fs
+> ["FLOW.WORKER_HEARTBEAT", "render", "gpu-1", "PARTITIONS", 4, "anime", "photo", "comic", "sketch"]
+{"assigned_partitions": ["anime", "photo", "comic", "sketch"], "epoch": 1798149493702,
+ "workers": 1, ...}
+> ["FLOW.WORKER_HEARTBEAT", "render", "gpu-2", "PARTITIONS", 4, "anime", "photo", "comic", "sketch"]
+{"assigned_partitions": ["sketch"], "epoch": 1798149493704, "workers": 2, ...}
+> ["FLOW.WORKER_HEARTBEAT", "render", "gpu-1", "PARTITIONS", 4, "anime", "photo", "comic", "sketch"]
+{"assigned_partitions": ["anime", "photo", "comic"], "epoch": 1798149493704, "workers": 2, ...}
+```
+
+Name them in your next claim with [`PREFER_PARTITIONS`](#flowclaim_due), up to 16.
+You still get work from the others when your own have none, so no Flow waits for
+a worker that is busy or gone:
+
+```fs
+> ["FLOW.CREATE", "page-7", "TYPE", "render", "PARTITION", "photo"]
+"OK"
+> ["FLOW.CLAIM_DUE", "render", "WORKER", "gpu-1", "PARTITION", "ANY",
+   "PREFER_PARTITIONS", 3, "anime", "photo", "comic", "RETURN", "jobs_compact"]
+[["page-7", "photo", "gpu-1:1798149493710:1", 1]]
+```
+
+Good to know:
+
+- Send it again after a third of `TTL`, on any connection. A closed connection does
+  not end a worker; only time or `FLOW.WORKER_LEAVE` does.
+- The split is by chance, as the three and one above show. The more partitions there
+  are for each worker, the more even it is; with as many as workers, some get none.
+- It is advice and no lock. Any worker may claim from any partition, and a lease
+  still says who holds a Flow.
+- The node keeps the list in memory, up to 16,384 workers. In a group, ask the
+  member that leads, as for a claim.
+- Whoever may claim may send it. The pool's name and the partitions must fit the
+  user's keys: one with `~acme:*` names its pools `acme:...`.
+
+### FLOW.WORKER_LEAVE
+
+Says that a worker stops. Its partitions go to the others at once, and not when its
+time is up. Send it on a clean stop, after you have
+[released](lifecycle.md#flowrelease) or finished what you hold.
+
+```text
+FLOW.WORKER_LEAVE <pool> <worker>
+```
+
+**Answer:** `OK`, also when the node does not know the worker.
+
+```fs
+> ["FLOW.WORKER_LEAVE", "render", "gpu-2"]
+"OK"
+```
+
+### FLOW.WORKERS
+
+Lists the workers that live in a pool, by name. Whoever may run `FLOW.INFO` may
+run it.
+
+```text
+FLOW.WORKERS <pool> [LIMIT <n>]
+```
+
+`LIMIT` (`limit`) is 100 when you do not say it, and at most 1,000.
+
+**Answer:** `count`, all that live; `epoch` and `settling` as above; and of each
+worker its name (`worker`), for how long it still counts as living
+(`expires_in_ms`) and how many partitions are its own (`assigned`).
+
+```fs
+> ["FLOW.WORKERS", "render"]
+{"count": 1, "workers": [{"worker": "gpu-1", "assigned": 4, ...}], ...}
+```
+
 ## Commands the SDKs send
 
 These save round trips for busy workers. They have a compact binary form on the

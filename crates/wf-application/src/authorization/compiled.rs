@@ -167,6 +167,8 @@ fn permitted_as(command: &str) -> &str {
         "CLUSTER.UPGRADE" => "CLUSTER.PROMOTE",
         "FLOW.RELEASE" => "FLOW.RETRY",
         "FLOW.RELEASE_MANY" => "FLOW.RETRY_MANY",
+        "FLOW.WORKER_HEARTBEAT" | "FLOW.WORKER_LEAVE" => "FLOW.CLAIM_DUE",
+        "FLOW.WORKERS" => "FLOW.INFO",
         _ => command,
     }
 }

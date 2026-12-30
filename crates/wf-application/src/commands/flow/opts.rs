@@ -9,7 +9,7 @@ use super::term::Term;
 
 /// Elixir's native `@known_flow_options`, sorted: the option names any Flow
 /// command may carry (a command ignores the ones it does not read).
-const KNOWN_OPTIONS: [&str; 161] = [
+const KNOWN_OPTIONS: [&str; 162] = [
     "actual_amount",
     "after_ms",
     "amount",
@@ -121,6 +121,7 @@ const KNOWN_OPTIONS: [&str; 161] = [
     "payload_refs",
     "policy_hash",
     "policy_version",
+    "pool",
     "priority",
     "reason",
     "reason_ref",

@@ -1,0 +1,87 @@
+//! The workers that live, by pool, in the memory of the node that leads
+//! (ADR-067). Nothing of it is logged: a node that starts to lead has heard of
+//! nobody, and says so until every worker of before had time to come back.
+//!
+//! A heartbeat takes this one lock, on the thread that read the request, and
+//! no shard. What it does under it is bounded by the partitions it names.
+
+mod listed;
+mod pool;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use wf_application::commands::flow::Term;
+use wf_application::commands::flow::workers::{Command, assigned, listed as answer};
+use wf_application::commands::queue::ServiceError;
+
+use listed::Listed;
+
+/// When something happens: by a clock that does not jump, for how long workers
+/// live, and by the wall's, for numbers that grow over members (`epoch`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Moment {
+    steady_ms: u64,
+    wall_ms: u64,
+}
+
+/// Who lives in each pool of a node.
+pub(crate) struct Workers {
+    listed: Mutex<Listed>,
+    opened: Instant,
+}
+
+fn ms(length: std::time::Duration) -> u64 {
+    u64::try_from(length.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Workers {
+    /// Nobody, for a node that opens now.
+    pub(crate) fn new() -> Self {
+        Self {
+            listed: Mutex::new(Listed::since(0)),
+            opened: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> Moment {
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+        Moment {
+            steady_ms: ms(self.opened.elapsed()),
+            wall_ms: wall.map_or(0, ms),
+        }
+    }
+
+    fn listed(&self) -> MutexGuard<'_, Listed> {
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The node is about to lead. Whom it heard of when it led before may have
+    /// left since.
+    pub(crate) fn lead(&self) {
+        *self.listed() = Listed::since(self.now().steady_ms);
+    }
+
+    /// Answers one command.
+    ///
+    /// # Errors
+    /// A worker more than the node keeps.
+    pub(crate) fn run(&self, command: &Command) -> Result<Term, ServiceError> {
+        // Read under the lock, so that time does not go back between two.
+        let mut listed = self.listed();
+        let at = self.now();
+        match command {
+            Command::Heartbeat(beat) => listed
+                .beat(beat, at)
+                .map(|(told, partitions)| assigned(told, partitions)),
+            Command::Leave(leave) => {
+                listed.leave(leave, at);
+                Ok(Term::text("OK"))
+            }
+            Command::List(list) => {
+                let (told, workers) = listed.list(list, at);
+                Ok(answer(told, workers))
+            }
+        }
+    }
+}

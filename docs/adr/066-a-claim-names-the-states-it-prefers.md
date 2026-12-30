@@ -117,6 +117,9 @@ claims that take one state only, all of which were right already.
 in which claims park, prefer and give up while Flows arrive, and no Flow is left beside a claim
 that could take it.
 
+**A claim that prefers nothing costs what it did**: 34.8 thousand instructions of the server for each Flow created, claimed and
+completed, before and after (200,000 Flows, 4 clients, 3 runs each, built alike).
+
 ## New files
 
 - `wf-api-tcp`: `request/typed_fast_claim/prefer.rs`, the preference in the fast reader of a typed

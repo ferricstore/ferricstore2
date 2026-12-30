@@ -15,6 +15,7 @@ pub(crate) mod scheduler;
 pub(crate) mod shard;
 pub(crate) mod snapshots;
 pub(crate) mod waiters;
+pub(crate) mod workers;
 
 use std::thread::JoinHandle;
 

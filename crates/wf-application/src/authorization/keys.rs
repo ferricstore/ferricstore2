@@ -70,9 +70,12 @@ pub fn access(command: &str) -> Access {
         | "FLOW.SCHEDULE.GET"
         | "FLOW.SCHEDULE.LIST"
         | "FLOW.VALUE.MGET"
-        | "FLOW.FORK.GET" => Access::Read,
+        | "FLOW.FORK.GET"
+        | "FLOW.WORKERS" => Access::Read,
         "FLOW.CREATE"
         | "FLOW.CREATE_MANY"
+        | "FLOW.WORKER_HEARTBEAT"
+        | "FLOW.WORKER_LEAVE"
         | "FLOW.VALUE.PUT"
         | "FLOW.SIGNAL"
         | "FLOW.SPAWN_CHILDREN"
@@ -215,6 +218,10 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
             }
         },
         FlowCommand::Governance(command) => governed(command),
+        // The pool, and what a worker could take from.
+        FlowCommand::Workers(command) => std::iter::once(partition(command.pool()))
+            .chain(command.partitions().iter().map(|name| partition(name)))
+            .collect(),
         // Its keys are checked where its values are (ADR-062).
         FlowCommand::ValueMget(read) if read.reader.is_some() => Vec::new(),
         FlowCommand::ValueMget(_)

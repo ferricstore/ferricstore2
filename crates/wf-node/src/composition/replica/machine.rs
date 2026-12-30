@@ -91,6 +91,8 @@ fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
         };
         let free = Arc::clone(&router);
         unheld::find(&router, move |places| {
+            // Before the first heartbeat can come.
+            free.workers.lead();
             if role.lead() {
                 release_all(&free, places);
             } else {

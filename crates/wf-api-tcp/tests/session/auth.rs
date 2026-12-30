@@ -44,6 +44,7 @@ mod attempts;
 mod keys;
 mod push;
 mod reads;
+mod workers;
 
 /// The clock a user's end is on, in milliseconds since the epoch.
 fn wall_ms() -> u64 {

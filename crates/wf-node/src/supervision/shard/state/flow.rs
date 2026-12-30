@@ -88,7 +88,8 @@ impl ShardState {
             FlowCommand::Governance(command) => self.governance(now, &command),
             FlowCommand::Fork(command) => self.fork(now, *command, partition),
             // Batches and reads by reference are split over shards before
-            // they reach one; policies have requests of their own.
+            // they reach one; policies have requests of their own; the node keeps its
+            // workers itself.
             FlowCommand::Many(_)
             | FlowCommand::CreateMany(_)
             | FlowCommand::ValueMget(_)
@@ -98,7 +99,8 @@ impl ShardState {
             | FlowCommand::RetentionCleanup(_)
             | FlowCommand::Info(_)
             | FlowCommand::QueryIndexes(_)
-            | FlowCommand::Schedule(_) => (Err(ServiceError::Unavailable), None),
+            | FlowCommand::Schedule(_)
+            | FlowCommand::Workers(_) => (Err(ServiceError::Unavailable), None),
         }
     }
 

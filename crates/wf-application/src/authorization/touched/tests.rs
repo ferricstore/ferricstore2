@@ -83,7 +83,9 @@ fn a_flow_command_that_tells_no_type_is_not_for_a_login_of_some() {
     let known = rules::all_commands();
     for command in TELL_TYPES {
         assert!(
-            known.contains(command) || command.starts_with("FLOW.RELEASE"),
+            known.contains(command)
+                || command.starts_with("FLOW.RELEASE")
+                || command.starts_with("FLOW.WORKER"),
             "{command}"
         );
     }

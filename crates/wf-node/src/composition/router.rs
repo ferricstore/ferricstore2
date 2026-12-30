@@ -12,6 +12,7 @@ use crate::supervision::shard::role::Role;
 use crate::supervision::shard::state::tally::Counted;
 use crate::supervision::shard::{Request, ShardSender, ShardSummary};
 use crate::supervision::waiters::Waiters;
+use crate::supervision::workers::Workers;
 
 mod holders;
 mod split;
@@ -100,6 +101,8 @@ pub(crate) struct Router {
     pub(crate) passing: OnceLock<Passing>,
     /// Whether the node is on hold (ADR-049).
     pub(crate) held: bool,
+    /// The workers that live, while the node leads (ADR-067).
+    pub(crate) workers: Workers,
 }
 
 /// Called once with whether the shards may answer a read.

@@ -103,6 +103,52 @@ mod suite {
         Ok(())
     }
 
+    fn workers(router: &Router, name: &str, options: Vec<(&str, Term)>) -> TestResult<Term> {
+        let options = options.into_iter();
+        let options = options.map(|(key, value)| (key.as_bytes().to_vec(), value));
+        let FlowCommand::Workers(command) = flow::parse(name, &Term::Map(options.collect()))?
+        else {
+            return Err("not a command of the workers".into());
+        };
+        Ok(router.workers.run(&command)?)
+    }
+
+    /// Who left while another member led is not there when this one leads
+    /// again, and it says that others may be missing (ADR-067).
+    #[test]
+    fn a_member_that_leads_has_heard_of_no_worker() -> TestResult {
+        let path = std::env::temp_dir().join(format!("wf-workers-{}", std::process::id()));
+        let config = QueueNodeConfig {
+            shards: 2,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&path, config)?;
+        let router = node.router.as_ref().ok_or("running node router")?;
+        let member = Replicas {
+            router: Arc::downgrade(router),
+            role: Role::follower(),
+        };
+        lead(&member)?;
+        for worker in ["w1", "w2"] {
+            let options = vec![
+                ("pool", Term::text("gpu")),
+                ("worker", Term::text(worker)),
+                ("partition_keys", Term::List(vec![Term::text("a")])),
+            ];
+            workers(router, "FLOW.WORKER_HEARTBEAT", options)?;
+        }
+        let list = || workers(router, "FLOW.WORKERS", vec![("pool", Term::text("gpu"))]);
+        assert_eq!(list()?.get(b"count"), Some(&Term::Int(2)));
+        member.demote();
+        lead(&member)?;
+        assert_eq!(list()?.get(b"count"), Some(&Term::Int(0)));
+        assert_eq!(list()?.get(b"settling"), Some(&Term::Bool(true)));
+        drop(node);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
     /// Leading takes the shards' answers, and another member may take over
     /// meanwhile: a round decided after that is never committed.
     #[test]

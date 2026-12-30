@@ -122,6 +122,7 @@ impl Started {
             reader: OnceLock::new(),
             passing: OnceLock::new(),
             held: config.held,
+            workers: supervision::workers::Workers::new(),
             access: super::access::Access::new(users, passwords, directory.to_path_buf()),
         });
         if config.acl_auto_save {

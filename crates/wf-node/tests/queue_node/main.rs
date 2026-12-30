@@ -90,6 +90,7 @@ mod selection;
 mod shared_lists;
 mod snapshot;
 mod snapshot_backoff;
+mod workers;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

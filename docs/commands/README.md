@@ -86,7 +86,7 @@ Some commands have one form only; their page says so.
 | a type | 128 bytes |
 | a state | 64 bytes |
 | a partition | 256 bytes |
-| a worker | 256 bytes |
+| a worker, a pool | 256 bytes |
 | a correlation id | 256 bytes |
 
 [Errors](../errors.md) lists what can go wrong and what to do about it.
@@ -127,6 +127,9 @@ Some commands have one form only; their page says so.
 | [`FLOW.PUSH.SUBSCRIBE`](claiming.md#flowpushsubscribe) | 605 | Have work sent to you |
 | [`FLOW.PUSH.CREDIT`](claiming.md#flowpushcredit) | 606 | Say you can take more |
 | [`FLOW.PUSH.UNSUBSCRIBE`](claiming.md#flowpushunsubscribe) | 607 | Stop it |
+| [`FLOW.WORKER_HEARTBEAT`](claiming.md#flowworker_heartbeat) | 611 | Say that you live, and learn which partitions to prefer |
+| [`FLOW.WORKER_LEAVE`](claiming.md#flowworker_leave) | 612 | Say that you stop |
+| [`FLOW.WORKERS`](claiming.md#flowworkers) | 613 | See who lives in a pool |
 
 **[Values and signals](values-and-signals.md)**
 

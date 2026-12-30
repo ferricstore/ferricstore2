@@ -155,6 +155,17 @@ const FORMS: &[Form] = &[
     form("FLOW.STATS", &["type"], Grammar::General(specs::STATS)),
     form("FLOW.INFO", &["type"], Grammar::General(specs::PARTITION)),
     form(
+        "FLOW.WORKER_HEARTBEAT",
+        &["pool", "worker"],
+        Grammar::Read(specs::WORKER_HEARTBEAT),
+    ),
+    form(
+        "FLOW.WORKER_LEAVE",
+        &["pool", "worker"],
+        Grammar::General(specs::NONE),
+    ),
+    form("FLOW.WORKERS", &["pool"], Grammar::General(specs::WORKERS)),
+    form(
         "FLOW.RETENTION_CLEANUP",
         &[],
         Grammar::General(specs::RETENTION_CLEANUP),

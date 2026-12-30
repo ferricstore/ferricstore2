@@ -40,6 +40,9 @@ fn a_command_an_earlier_release_did_not_know_needs_a_permission_it_did() -> Resu
         ("CLUSTER.UPGRADE", "cluster.promote"),
         ("FLOW.RELEASE", "flow.retry"),
         ("FLOW.RELEASE_MANY", "flow.retry_many"),
+        ("FLOW.WORKER_HEARTBEAT", "flow.claim_due"),
+        ("FLOW.WORKER_LEAVE", "flow.claim_due"),
+        ("FLOW.WORKERS", "flow.info"),
     ] {
         for (rules, allowed) in [
             (["-@all".to_owned(), format!("+{permission}")], true),
