@@ -195,10 +195,11 @@ fn a_reader_whose_users_are_no_longer_watched_checks_its_session_on_a_timer() ->
     })
 }
 
-/// Reads from `frames`, whose login ends when `ends` says as it is asked,
-/// until the reader gives up; how long that took.
+/// Reads from `frames`, whose login ends when `ends` says as it is asked and
+/// `known` says before, until the reader gives up; how long that took.
 async fn read_until_over(
     frames: &mut BufDriver<tokio::io::DuplexStream>,
+    known: impl Fn() -> Option<TokioInstant>,
     ends: impl Fn() -> Option<TokioInstant>,
 ) -> Result<Duration, Box<dyn std::error::Error>> {
     let budget = make_budget();
@@ -207,7 +208,7 @@ async fn read_until_over(
     let mut last = began;
     let read = std::future::poll_fn(|cx| {
         let mut waits = Waits {
-            ends: ends(),
+            ends: known(),
             ..lasting((idle_wait, Duration::from_millis(5)), &budget, Spare::None)
         };
         let ask = (&mut last, &mut || Login::Holds(ends()), &mut || {});
@@ -233,7 +234,7 @@ fn a_waiting_reader_gives_up_when_its_login_ends() -> TestResult {
             let (_tx, rx) = watch::channel(0_u64);
             let mut frames = BufDriver::new(server, watched.then_some(rx));
             let ends = TokioInstant::now().checked_add(Duration::from_secs(7));
-            let took = read_until_over(&mut frames, || ends).await?;
+            let took = read_until_over(&mut frames, || ends, || ends).await?;
             let secs = took.as_secs_f64();
             assert!((7.0..7.01).contains(&secs), "watched {watched}: {took:?}");
         }
@@ -250,13 +251,37 @@ fn a_waiting_reader_follows_a_renewed_login() -> TestResult {
         let (_tx, rx) = watch::channel(0_u64);
         let mut frames = BufDriver::new(server, Some(rx));
         let began = TokioInstant::now();
-        let took = read_until_over(&mut frames, || {
+        let ends = || {
             let renewed = began.elapsed() >= Duration::from_secs(3);
             began.checked_add(Duration::from_secs(if renewed { 11 } else { 3 }))
-        })
-        .await?;
+        };
+        let took = read_until_over(&mut frames, ends, ends).await?;
         let secs = took.as_secs_f64();
         assert!((11.0..11.01).contains(&secs), "{took:?}");
+        Ok(())
+    })
+}
+
+/// Its issuer was given more time just before it ended: the connection was
+/// not told yet, and looks before it closes.
+#[test]
+fn a_reader_looks_again_at_the_end_it_knew() -> TestResult {
+    rt(true)?.block_on(async {
+        let (_client, server) = duplex(4096);
+        let (_tx, rx) = watch::channel(0_u64);
+        let mut frames = BufDriver::new(server, Some(rx));
+        let began = TokioInstant::now();
+        let after = |secs| began.checked_add(Duration::from_secs(secs));
+        // It knows the later end once it looked.
+        let looked = std::cell::Cell::new(false);
+        let known = || after(if looked.get() { 9 } else { 4 });
+        let ends = || {
+            looked.set(true);
+            after(9)
+        };
+        let took = read_until_over(&mut frames, known, ends).await?;
+        let secs = took.as_secs_f64();
+        assert!((9.0..9.01).contains(&secs), "{took:?}");
         Ok(())
     })
 }

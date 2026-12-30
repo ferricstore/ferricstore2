@@ -453,8 +453,9 @@ durable.
 
 ## What differs from `ferricstore-http`
 
-- A member that does not lead answers `reroute`; Elixir forwards. `GET
-  /leader` exists for that reason.
+- A member that does not lead answers `reroute`, but for the few commands
+  it passes on ([Clusters](#clusters)); Elixir forwards all. `GET /leader`
+  exists for that reason.
 - A request from another site is refused (the `Origin` rule).
 - The probes take `GET` and `HEAD` only and answer `cache-control:
   no-store`; an unknown path answers a JSON 404.

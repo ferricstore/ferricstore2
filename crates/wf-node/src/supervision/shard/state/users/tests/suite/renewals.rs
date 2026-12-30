@@ -105,8 +105,16 @@ fn a_renewal_tells_the_end_of_the_issuer_when_it_comes_first() -> TestResult {
     member.set("scaler", &format!("expireat:{}", NOW + 20_000))?;
     let told = member.login("m.1", renew("m.1", 60_000), NOW + 10_000).0?;
     assert_eq!(told.get(b"expires_at_ms"), Some(&Term::int(NOW + 20_000)));
+    // So is the last end: once the two are the same there is no more to get.
+    let last = told.get(b"max_expires_at_ms");
+    assert_eq!(last, Some(&Term::int(NOW + 20_000)));
+    // It is told, not kept: the issuer may be given more time again.
+    member.set("scaler", &format!("expireat:{}", NOW + 9_000_000))?;
+    let told = member.login("m.1", renew("m.1", 60_000), NOW + 10_000).0?;
+    assert_eq!(told.get(b"expires_at_ms"), Some(&Term::int(NOW + 70_000)));
     let last = told.get(b"max_expires_at_ms");
     assert_eq!(last, Some(&Term::int(NOW + 3_000_000)));
+    member.set("scaler", &format!("expireat:{}", NOW + 20_000))?;
     // With the issuer over, it is too.
     let late = member.login("m.1", renew("m.1", 60_000), NOW + 20_000).0;
     assert!(late.is_err());

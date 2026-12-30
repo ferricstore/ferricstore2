@@ -12,7 +12,11 @@ use wf_node::composition::QueueNode;
 use super::{TestResult, call, directory, open};
 
 /// Runs `ACL <words>` as `caller`.
-fn acl(node: &QueueNode, caller: &str, words: &str) -> TestResult<Result<Term, ServiceError>> {
+pub(super) fn acl(
+    node: &QueueNode,
+    caller: &str,
+    words: &str,
+) -> TestResult<Result<Term, ServiceError>> {
     let args = words
         .split(' ')
         .map(|word| word.as_bytes().to_vec())
@@ -257,6 +261,18 @@ fn a_login_with_a_last_end_renews_itself_up_to_it() -> TestResult {
     };
     let row = rows.first().ok_or("no row")?;
     assert_eq!((ends(row)?, last_end(row)?), (last, last));
+    // With an issuer that ends before, it does too, and so it is listed.
+    let sooner = last - 1_000;
+    acl(
+        &node,
+        "default",
+        &format!("SETUSER scaler expireat:{sooner}"),
+    )??;
+    let Term::List(rows) = acl(&node, "default", "ISSUED ALL")?? else {
+        return Err("no list".into());
+    };
+    let row = rows.first().ok_or("no row")?;
+    assert_eq!((ends(row)?, last_end(row)?), (sooner, sooner));
     Ok(())
 }
 

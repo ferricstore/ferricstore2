@@ -41,6 +41,7 @@ const ANSWER_IN: Duration = Duration::from_secs(10);
 /// How long to wait before the next try.
 const AGAIN: Duration = Duration::from_millis(50);
 /// The most commands on their way at once, each over a connection of its own.
+/// Those that wait are requests in flight, which each transport bounds.
 const AT_ONCE: usize = 16;
 
 /// Why a command passed on has no answer.
@@ -48,6 +49,8 @@ const AT_ONCE: usize = 16;
 pub enum Unanswered {
     /// No leader took it: nothing was done.
     NotLed,
+    /// Others were on their way all the time it could wait: nothing was done.
+    Busy,
     /// It was sent to the leader and its answer did not come: it may have
     /// been done.
     Lost,
@@ -56,11 +59,46 @@ pub enum Unanswered {
 /// Called once with the leader's answer to a command passed on.
 pub type Passed = Box<dyn FnOnce(Result<Vec<u8>, Unanswered>) + Send>;
 
+/// Who waits for an answer: told once, also when the member stops before
+/// there is one.
+struct Waiter {
+    done: Option<Passed>,
+    /// Whether the command may have been sent.
+    asking: bool,
+}
+
+impl Waiter {
+    fn of(done: Passed) -> Self {
+        Self {
+            done: Some(done),
+            asking: false,
+        }
+    }
+
+    fn tell(mut self, answer: Result<Vec<u8>, Unanswered>) {
+        if let Some(done) = self.done.take() {
+            done(answer);
+        }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            done(Err(if self.asking {
+                Unanswered::Lost
+            } else {
+                Unanswered::NotLed
+            }));
+        }
+    }
+}
+
 /// A command, when it came, and who waits for its answer.
 struct Question {
     words: Vec<u8>,
     came: Instant,
-    done: Passed,
+    waiter: Waiter,
 }
 
 /// Passes commands on to the leader; clones share it.
@@ -77,11 +115,10 @@ impl Passing {
         let question = Question {
             words: question,
             came: Instant::now(),
-            done,
+            waiter: Waiter::of(done),
         };
-        if let Err(returned) = self.questions.send(question) {
-            (returned.0.done)(Err(Unanswered::NotLed));
-        }
+        // One that comes after the member stopped is dropped, and so told.
+        let _sent = self.questions.send(question);
     }
 }
 
@@ -121,16 +158,20 @@ async fn run<T: Transport>(asker: Arc<Asker<T>>, mut waiting: mpsc::UnboundedRec
     let turns = Arc::new(Semaphore::new(AT_ONCE));
     // Those on their way stop with the member.
     let mut asking = JoinSet::new();
-    while let Some(question) = waiting.recv().await {
+    while let Some(mut question) = waiting.recv().await {
         while asking.try_join_next().is_some() {}
-        let Ok(turn) = Arc::clone(&turns).acquire_owned().await else {
-            return;
+        let left = LOOK_FOR.saturating_sub(question.came.elapsed());
+        let turn = tokio::time::timeout(left, Arc::clone(&turns).acquire_owned()).await;
+        let Ok(Ok(turn)) = turn else {
+            question.waiter.tell(Err(Unanswered::Busy));
+            continue;
         };
         let asker = Arc::clone(&asker);
+        question.waiter.asking = true;
         asking.spawn(async move {
             let answer = asker.ask(&question.words, question.came).await;
             drop(turn);
-            (question.done)(answer);
+            question.waiter.tell(answer);
         });
     }
 }

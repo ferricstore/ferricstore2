@@ -3,6 +3,7 @@
 //! three (`asked`); the last reads this member's view. The secret is made here
 //! and told once: the log and the other members get its digest.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -116,33 +117,32 @@ pub(super) fn list(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], reply
             "NOPERM another user's temporary logins need the right to run 'acl.list'".to_owned(),
         )));
     }
-    reply(Ok(Term::List(
-        users
-            .issued(by)
-            .iter()
-            .map(|(name, login)| shown(name, login))
-            .collect(),
-    )));
+    let logins = users.issued(by);
+    // When each issuer ends: there are many logins and few of them.
+    let mut issuers = BTreeMap::new();
+    let mut rows = Vec::with_capacity(logins.len());
+    for (name, login) in &logins {
+        let ends = login.issuer().and_then(|issuer| {
+            let look = || users.get(issuer).and_then(|user| user.expires_at_ms());
+            *issuers.entry(issuer).or_insert_with(look)
+        });
+        rows.push(shown(name, login, ends));
+    }
+    reply(Ok(Term::List(rows)));
 }
 
-/// One login as `ACL ISSUED` tells it: never its digest.
-fn shown(name: &[u8], login: &User) -> Term {
+/// One login as `ACL ISSUED` tells it, whose issuer ends at `issuer`: never
+/// its digest.
+fn shown(name: &[u8], login: &User, issuer: Option<u64>) -> Term {
+    let (ends, last) = issued::ends(login, issuer);
     map(vec![
         ("username", Term::Bin(name.to_vec())),
         (
             "issuer",
             Term::Bin(login.issuer().unwrap_or_default().to_vec()),
         ),
-        (
-            "expires_at_ms",
-            Term::int(login.expires_at_ms().unwrap_or(0)),
-        ),
-        (
-            "max_expires_at_ms",
-            login
-                .renewals()
-                .map_or(Term::Nil, |renewals| Term::int(renewals.until_ms)),
-        ),
+        ("expires_at_ms", Term::int(ends)),
+        ("max_expires_at_ms", last.map_or(Term::Nil, Term::int)),
         ("rules", Term::text(&login.given())),
     ])
 }

@@ -149,7 +149,7 @@ worker lost its connection. See [A step can run twice](concepts.md#a-step-can-ru
 | `ERR this member has not reached its group since it started, ...` | A group's member just started and finds no leader, so it does not know who may come in. Over HTTP: 503 `authentication_unavailable`. | Try again, or another member. If it lasts, too few of the group's voters are up. |
 | `NOPERM ...` | The user may not run this command, or not on this partition. | An administrator can allow it: [`ACL SETUSER`](commands/server.md#acl). |
 | `NOPERM user '<name>' cannot give '<command>', which it may not run itself` | `ACL ISSUE` asked for more than the issuer has. The same for keys. | Ask for less, or give the issuer the right too. |
-| `NOPERM this login is limited to some Flow types, ...` | A [temporary login](commands/server.md#temporary-logins) with `TYPE` sent a command that names no type and holds no lease, such as `FLOW.GET`. | Issue it without `TYPE`. |
+| `NOPERM this login is limited to some Flow types, ...` | A [temporary login](commands/server.md#temporary-logins) with `TYPE` sent a command that names no type and holds no lease, such as `FLOW.HISTORY`. | Issue it without `TYPE`. |
 
 **About the node**
 

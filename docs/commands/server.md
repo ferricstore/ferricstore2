@@ -189,7 +189,7 @@ ACL RENEW <its own username> TTL <seconds>
 - **Renew when about half of the time is over**, not all workers at the same moment, and try
   again when it fails. A worker that crashed renews nothing, and its login ends by itself.
 - **Nothing moves the end past `max_expires_at_ms`**, neither the worker nor its issuer nor an
-  administrator. Once `expires_at_ms` comes near it, stop claiming, finish what you hold, and
+  administrator. If the issuer itself ends before that, you see the issuer's end there. Once `expires_at_ms` comes near it, stop claiming, finish what you hold, and
   ask whoever started the worker for a new login, or exit and be started again.
 - It renews no other login, and gets no other right by it. It can renew only while its issuer
   may issue.

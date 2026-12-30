@@ -1,6 +1,6 @@
 //! What tells two users apart by how they sign in (ADR-064).
 
-use crate::authorization::{Credential, Renewals, Rule, SignedIn, User, Users};
+use crate::authorization::{Credential, Renewals, Rule, Session, SignedIn, User, Users};
 
 fn user(rules: &[Rule]) -> Result<User, String> {
     let mut user = User::new();
@@ -125,7 +125,9 @@ fn a_caller_without_credentials_holds_for_no_one() {
 #[test]
 fn a_session_tells_how_its_user_signed_in() -> Result<(), String> {
     let users = Users::default();
-    assert!(users.open().signed_in().holds(&User::default_user()));
+    for open in [users.open(), Session::default()] {
+        assert!(open.signed_in().holds(&User::default_user()));
+    }
     let then = user(&[Rule::On, hash("a")])?;
     users.put(b"scaler", Some(then.clone()));
     let Credential::Hash(_, mut session) = users.credential(b"scaler", 1) else {

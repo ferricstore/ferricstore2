@@ -71,9 +71,7 @@ fn check_owner(
 
 /// How long login `name` of `issuer` lasts.
 fn lasts(name: &[u8], login: &User, issuer: &User) -> Term {
-    let own = login.expires_at_ms().unwrap_or(0);
-    let ends = issuer.expires_at_ms().map_or(own, |end| end.min(own));
-    let last = login.renewals().map(|renewals| renewals.until_ms);
+    let (ends, last) = issued::ends(login, issuer.expires_at_ms());
     map(vec![
         ("username", Term::Bin(name.to_vec())),
         ("expires_at_ms", Term::int(ends)),

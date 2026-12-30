@@ -43,7 +43,9 @@ By ADR-062 only the issuer renews a login, or who may run `ACL SETUSER`.
 5. **A renewal never shortens a login.** It ends at the later of its end and the one asked for. One that
    moves nothing logs nothing. `ACL REVOKE` ends a login early.
 6. **The answers tell the last end**: `max_expires_at_ms` in those of `ISSUE`, `RENEW` and `ISSUED`,
-   `null` without one. A worker sees from it when to stop claiming and ask for a new login.
+   `null` without one. A worker sees from it when to stop claiming and ask for a new login. Neither
+   end is told later than the issuer's own, which counts first. It is only told so: an issuer that
+   is given more time gives its logins theirs back.
 
 It is kept in the login's line as `renews:<ttl ms>:<last end ms>`, part of format level 4
 (ADR-062, decision 19), which no release has yet. In a later release it would take another level.
@@ -61,6 +63,11 @@ It is kept in the login's line as `renews:<ttl ms>:<last end ms>`, part of forma
    credentials changed`, also what the leader was asked itself. A change to a user's rights ends no
    session and neither does a renewal, so both are left out of the digest. Its bytes are fixed by a test:
    members of two releases compare them.
+
+   **A quorum confirms first that it leads**, as before a read (ADR-018). A refusal and a change that
+   moves nothing are logged nowhere, so nothing else would tell a leader that is cut off from the others
+   that it is not the leader any more. Without a quorum the answer is `REROUTE` after 5 s, and nothing was
+   done. It costs a trip to the other members for each of these commands, which are few.
 9. **The password does not travel.** The member that was asked makes the name and the secret. It
    passes on the name and the digest, as the log does, and tells the password to the client.
 10. **It is asked again only while nothing was done**: no leader is known, the one known cannot be
@@ -74,7 +81,8 @@ It is kept in the login's line as `renews:<ttl ms>:<last end ms>`, part of forma
     is not closed at the end its login had before the renewal that was just answered. If the member
     cannot follow just then the answer is given all the same, as the command is done.
 12. At most 16 go to the leader at once, each over a connection of its own; the others wait for
-    their turn within the 5 s.
+    their turn within the 5 s, and then get `BUSY`: nothing was done. What waits is a request in
+    flight, so the limits on those bound the queue. Whoever asked is answered also when the member stops.
 13. The peer request is kind `13`, a command in the node's own words. `wf-consensus` carries it and
     its answer and knows neither. A leader of an earlier release refuses the kind, and the client gets
     `REROUTE` as before. In such a group logins are refused anyway until it is upgraded.
@@ -145,10 +153,36 @@ would have to travel or be hashed twice.
   followed by another try. A renewal or a revocation done twice does the same as once.
 - *Can it be passed around?* The leader's answer to a command that was passed on is its own or "does not lead".
   It never passes it on.
-- *What if the leader is cut off and does not know it?* Its decision is not committed and its answer
-  does not come within 10 s, as for a client of its own.
-- *Can one user take all the turns?* One who may issue and sends thousands at once makes the others
-  wait, up to 5 s, on the members that do not lead. On the leader itself there is no such queue.
+- *What if the leader is cut off and does not know it?* No quorum confirms that it leads, so it says
+  nothing of a login (decision 8). If it is cut off right after that, its change is not committed and its
+  answer does not come within 10 s.
+- *Can one user take all the turns?* One who may issue, or a login that renews itself, and that sends
+  thousands at once makes the others wait, up to 5 s, on the members that do not lead. On the leader
+  itself there is no such queue.
+
+## Second review
+
+Another agent read the first two commits, and then the digest of decision 8. What became of each of its
+findings:
+
+- *A session that ended got a login through a member that is behind.* Fixed before its answer came (above).
+- *A leader cut off from the others said `ok` to a renewal that moved nothing and `0` to a revocation*
+  of a login it did not have, though the others may have decided otherwise. Fixed: a quorum confirms
+  first (decision 8).
+- *A command waited for a turn up to 16 s and not 5.* Fixed (decision 12). The queue has no limit of its own:
+  what waits in it is bounded as a request in flight.
+- *Who waited when the member stopped was never answered.* Fixed.
+- *`max_expires_at_ms` was later than the end of an issuer that expires*, and `ACL ISSUED` told both ends
+  so. A worker would not have stopped claiming in time. Fixed (decision 6).
+- *A connection closed at its issuer's old end when the issuer was given more time in the last 0.2 s.*
+  Older than this. Fixed: it looks again before it closes.
+- *A user turned off and on again with the same password signs in as before*, so a session from before
+  still holds for a member that is behind. Not changed: whoever has the password may come in again, and that
+  session ends once its member catches up. To put somebody out, give the user another password.
+- *A leader that cannot write any more answers "unavailable", though nothing was done.* Not changed: it is
+  the careful one of the two answers, and a client may send the command again after either.
+- *The leader takes the name and the digest of a login from the other member as they are.* Not changed: they
+  come from members, which write to the log as well.
 
 ## Checked
 
@@ -163,7 +197,12 @@ On 30 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0.
   lead the slot` from the first member that does not lead.
 
 - `whoever_signed_in_before_the_user_changed_is_refused`, on shard 0: a login for a caller who had signed
-  in before the user had a password.
+  in before the user had a password;
+- `a_leader_without_a_quorum_says_nothing_of_a_login`: the leader of three, alone, answered a renewal with
+  the login's end;
+- a command that had waited 4.7 s for its turn: answered after 10 s more; one that waited when the member
+  stopped: never answered;
+- the last end told of a login whose issuer ends sooner: almost 50 minutes too late.
 
 The tests of the way to the leader (what is asked again and what is not, an earlier release, many at
 once, the bytes) and `a_renewal_outlives_the_leader` were written with or after their code.

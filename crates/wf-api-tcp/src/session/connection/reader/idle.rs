@@ -291,7 +291,8 @@ fn poll_timer_step(
     if state.arrivals > 0 {
         state.settle_activity(now, shrink, shrink_wait);
     }
-    if waits.over(now)
+    // Its end may have been moved since the connection last looked.
+    if (waits.over(now) && (!waits.holds(look) || waits.over(now)))
         || (state.uses_polling() && !check_polling_session(now, last_session_check, waits, look))
     {
         return Some(Poll::Ready(Some(0)));

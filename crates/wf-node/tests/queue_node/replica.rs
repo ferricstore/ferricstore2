@@ -20,6 +20,7 @@ mod founding;
 mod leads;
 mod level;
 mod limits;
+mod logins;
 mod lost;
 mod release;
 mod stopped;

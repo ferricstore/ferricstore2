@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::compiled::CompiledUser;
 use super::rights::{Rights, earlier};
 use super::signed_in::SignedIn;
+use super::user::User;
 
 /// A connection's user: `default` until it authenticates, the revision of
 /// the credentials it authenticated against, the changes to the users it
@@ -48,6 +49,8 @@ impl Session {
     pub fn signed_in(&self) -> SignedIn {
         match &self.cached {
             Some(own) => SignedIn::of(self.user(), own.user()),
+            // As a connection starts where nothing gave it another user.
+            None if self.is_open_default() => SignedIn::of(self.user(), &User::default_user()),
             None => SignedIn::ended(self.user()),
         }
     }

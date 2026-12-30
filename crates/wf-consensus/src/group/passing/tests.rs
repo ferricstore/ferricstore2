@@ -19,10 +19,12 @@ use super::*;
 const LIMIT: u32 = 64 * 1024;
 
 /// A machine that answers a command with what `answers` holds next: `None`
-/// says that it does not lead, and with none left it never tells.
+/// says that it does not lead, and with none left it never tells: it forgets
+/// who asked, or lets them wait where `waits` keeps them.
 #[derive(Default)]
 struct Decides {
     answers: Mutex<Vec<Option<&'static [u8]>>>,
+    waits: Option<Mutex<Vec<Told>>>,
 }
 
 impl ReplicatedMachine for Decides {
@@ -50,6 +52,8 @@ impl ReplicatedMachine for Decides {
             && question == b"question"
         {
             told(answer.map(<[u8]>::to_vec));
+        } else if let Some(Ok(mut waits)) = self.waits.as_ref().map(Mutex::lock) {
+            waits.push(told);
         }
     }
 }
@@ -146,6 +150,7 @@ fn a_command_waits_for_the_next_leader() -> TestResult {
         let gone = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
         let machine = Decides {
             answers: Mutex::new(vec![Some(b"own"), None]),
+            waits: None,
         };
         let (known, asker) = asker(Some(2), &gone.to_string(), machine);
         let elected = tokio::spawn(async move {
@@ -216,6 +221,7 @@ fn a_member_answers_for_its_machine() -> TestResult {
     runtime()?.block_on(async {
         let machine: Arc<dyn ReplicatedMachine> = Arc::new(Decides {
             answers: Mutex::new(vec![None, Some(b"done")]),
+            waits: None,
         });
         let machine = Some(&machine);
         for expected in [Ok(b"done".to_vec()), Err(NOT_LED), Err(NOT_TOLD)] {
@@ -239,6 +245,7 @@ fn many_commands_take_turns() -> TestResult {
     runtime()?.block_on(async {
         let machine = Decides {
             answers: Mutex::new(vec![Some(b"done"); MANY]),
+            waits: None,
         };
         let (_known, asker) = asker(Some(1), "", machine);
         let Asker {
@@ -267,6 +274,80 @@ fn many_commands_take_turns() -> TestResult {
         });
         passing.pass(b"question".to_vec(), refused);
         assert_eq!(answers.recv().await, Some(Err(Unanswered::NotLed)));
+        Ok(())
+    })
+}
+
+type Answers = mpsc::UnboundedReceiver<(usize, Result<Vec<u8>, Unanswered>)>;
+
+/// As many commands as go at once, to a leader that never answers, and one
+/// more, which came a while before; with where their answers go.
+fn stuck(before: Duration) -> TestResult<(tokio::task::JoinHandle<()>, Answers)> {
+    let machine = Decides {
+        waits: Some(Mutex::default()),
+        ..Decides::default()
+    };
+    let (known, asker) = asker(Some(1), "", machine);
+    let (questions, waiting) = mpsc::unbounded_channel();
+    let (tell, answers) = mpsc::unbounded_channel();
+    for number in 0..=AT_ONCE {
+        let tell = tell.clone();
+        let came = if number == AT_ONCE {
+            Instant::now().checked_sub(before)
+        } else {
+            Some(Instant::now())
+        };
+        let done: Passed = Box::new(move |answer| {
+            let _sent = tell.send((number, answer));
+        });
+        let sent = questions.send(Question {
+            words: b"question".to_vec(),
+            came: came.ok_or("a clock that just began")?,
+            waiter: Waiter::of(done),
+        });
+        sent.map_err(|_| "no one takes them")?;
+    }
+    let passes = tokio::spawn(async move {
+        run(Arc::new(asker), waiting).await;
+        drop((known, questions));
+    });
+    Ok((passes, answers))
+}
+
+/// A leader that takes commands and answers none holds every turn: whoever
+/// waits for one is told in time.
+#[test]
+fn a_command_waits_for_its_turn_no_longer_than_for_a_leader() -> TestResult {
+    runtime()?.block_on(async {
+        let began = Instant::now();
+        let left = Duration::from_millis(300);
+        let (passes, mut answers) = stuck(LOOK_FOR.saturating_sub(left))?;
+        let told = answers.recv().await;
+        assert_eq!(told, Some((AT_ONCE, Err(Unanswered::Busy))));
+        let took = began.elapsed();
+        assert!(took >= left && took < LOOK_FOR, "after {took:?}");
+        passes.abort();
+        Ok(())
+    })
+}
+
+/// Everyone who asked is told when the member stops: one that was on its way
+/// may have been done.
+#[test]
+fn a_member_that_stops_tells_who_waits() -> TestResult {
+    runtime()?.block_on(async {
+        let (passes, mut answers) = stuck(Duration::ZERO)?;
+        // Until each that has a turn is on its way.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        passes.abort();
+        let mut told = Vec::new();
+        while let Some(answer) = answers.recv().await {
+            told.push(answer);
+        }
+        told.sort_by_key(|(number, _)| *number);
+        let lost = (0..AT_ONCE).map(|number| (number, Err(Unanswered::Lost)));
+        let waited = (AT_ONCE, Err(Unanswered::NotLed));
+        assert_eq!(told, lost.chain([waited]).collect::<Vec<_>>());
         Ok(())
     })
 }

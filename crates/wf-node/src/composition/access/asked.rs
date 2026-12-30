@@ -126,21 +126,37 @@ impl Asked {
     }
 }
 
+/// Why this member did not decide a command: nothing was done.
+#[derive(Clone, Copy)]
+enum Undecided {
+    /// It does not lead.
+    NotLed,
+    /// It leads as far as it knows, and no quorum said so in time.
+    Alone,
+}
+
+/// Called once with what was decided, or why nothing was.
+type Decided = Box<dyn FnOnce(Result<Result<Term, ServiceError>, Undecided>) + Send>;
+
 /// Has shard 0 decide `asked`, here if this member leads, otherwise on the
 /// member that does.
 pub(super) fn decide(router: &Arc<Router>, asked: Asked, reply: Reply<Term>) {
     let asked = Arc::new(asked);
     let (next, again) = (Arc::clone(router), Arc::clone(&asked));
-    let told = Box::new(move |outcome| match outcome {
-        Err(ServiceError::Reroute) => pass(next, &again, reply),
-        outcome => reply(outcome),
+    let told = Box::new(move |decided| match decided {
+        Ok(outcome) => reply(outcome),
+        Err(Undecided::NotLed) => pass(next, &again, reply),
+        // It looked for a leader as long as passing it on would.
+        Err(Undecided::Alone) => reply(Err(ServiceError::Reroute)),
     });
     here(router, &asked, told);
 }
 
-/// Has this member's shard 0 decide `asked`; refused as not led here, with
-/// nothing done, if it does not lead.
-fn here(router: &Router, asked: &Asked, reply: Reply<Term>) {
+/// Has this member's shard 0 decide `asked`, if it leads. A quorum confirms
+/// that first, as before a read: what shard 0 refuses, and what changes
+/// nothing, is logged nowhere, and a leader cut off from the others would
+/// tell of logins as they were before.
+fn here(router: &Arc<Router>, asked: &Asked, done: Decided) {
     let change = asked.change().and_then(|change| {
         router.serving()?;
         if asked.command == Command::Issue {
@@ -150,20 +166,33 @@ fn here(router: &Router, asked: &Asked, reply: Reply<Term>) {
         Ok(change)
     });
     let change = match change {
-        Ok(change) => change,
-        Err(error) => return reply(Err(error)),
+        Ok(change) => Box::new(change),
+        Err(error) => return done(decided(Err(error))),
     };
-    router.send(
-        OWNER,
-        Request::User {
-            change: UserChange::Login {
-                caller: asked.caller.clone(),
-                change: Box::new(change),
-                now_ms: wall_ms(),
+    let (shards, caller) = (Arc::clone(router), asked.caller.clone());
+    router.when_readable(Box::new(move |leads| match leads {
+        Ok(()) => shards.send(
+            OWNER,
+            Request::User {
+                change: UserChange::Login {
+                    caller,
+                    change,
+                    now_ms: wall_ms(),
+                },
+                done: Box::new(move |outcome| done(decided(outcome))),
             },
-            done: reply,
-        },
-    );
+        ),
+        Err(ServiceError::Reroute) => done(Err(Undecided::Alone)),
+        Err(error) => done(Ok(Err(error))),
+    }));
+}
+
+/// What a member that leads answered; one that does not refuses all alike.
+fn decided(outcome: Result<Term, ServiceError>) -> Result<Result<Term, ServiceError>, Undecided> {
+    match outcome {
+        Err(ServiceError::Reroute) => Err(Undecided::NotLed),
+        outcome => Ok(outcome),
+    }
 }
 
 /// Has the member that leads decide `asked`. Its answer is given once this
@@ -177,6 +206,7 @@ fn pass(router: Arc<Router>, asked: &Asked, reply: Reply<Term>) {
         let outcome = match answer {
             Ok(answer) => outcome(&answer),
             Err(Unanswered::NotLed) => Err(ServiceError::Reroute),
+            Err(Unanswered::Busy) => Err(ServiceError::Busy),
             Err(Unanswered::Lost) => Err(ServiceError::Unavailable),
         };
         match outcome {
@@ -190,17 +220,14 @@ fn pass(router: Arc<Router>, asked: &Asked, reply: Reply<Term>) {
 
 /// Answers a command another member passed on, as its group's machine
 /// (`ReplicatedMachine::asked`). It is never passed on again.
-pub(in super::super) fn answer(router: &Router, question: &[u8], told: Told) {
+pub(in super::super) fn answer(router: &Arc<Router>, question: &[u8], told: Told) {
     let Some(asked) = Asked::decode(question) else {
         return told(Some(encoded(&Err(ServiceError::Reroute))));
     };
-    let reply = Box::new(move |outcome| {
-        told(match outcome {
-            Err(ServiceError::Reroute) => None,
-            outcome => Some(encoded(&outcome)),
-        });
+    let done = Box::new(move |decided: Result<_, Undecided>| {
+        told(decided.ok().map(|outcome| encoded(&outcome)));
     });
-    here(router, &asked, reply);
+    here(router, &asked, done);
 }
 
 /// An outcome's bytes on the way back: `0` and the reply, or what kind of

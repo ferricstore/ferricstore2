@@ -71,6 +71,27 @@ pub fn lasting_ms(option: &str, seconds: &[u8]) -> Result<u64, String> {
         })
 }
 
+/// When `login` ends, and its last end if it has one, as they are told:
+/// neither is later than `issuer`, the end of who issued it.
+///
+/// ```
+/// use wf_application::authorization::{Rule, User, issued};
+///
+/// let mut login = User::new();
+/// login.apply(&[Rule::IssuedBy(b"scaler".to_vec()), Rule::ExpireAt(9_000)])?;
+/// assert_eq!(issued::ends(&login, None), (9_000, None));
+/// assert_eq!(issued::ends(&login, Some(5_000)), (5_000, None));
+/// # Ok::<(), String>(())
+/// ```
+#[must_use]
+pub fn ends(login: &User, issuer: Option<u64>) -> (u64, Option<u64>) {
+    let within = |at: u64| issuer.map_or(at, |end| end.min(at));
+    (
+        within(login.expires_at_ms().unwrap_or(0)),
+        login.renewals().map(|renewals| within(renewals.until_ms)),
+    )
+}
+
 /// Keeps an option's value, the only one it may have.
 fn once<T>(kept: &mut Option<T>, value: T, option: &str) -> Result<(), String> {
     match kept.replace(value) {
