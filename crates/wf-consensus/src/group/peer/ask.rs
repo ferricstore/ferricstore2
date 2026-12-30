@@ -5,7 +5,8 @@
 //! reads (ADR-018); whether a member may vote, which a leader asks before a
 //! role change that counts on it (ADR-053); and a role change, which a member that does not lead
 //! asks of the leader (ADR-020); the newest format level a member reads
-//! (ADR-047); and what a member has left of its memory and disk (ADR-060).
+//! (ADR-047); what a member has left of its memory and disk (ADR-060); and a
+//! command that only the leader decides (ADR-064).
 
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,6 +20,7 @@ use wf_ports::consensus::reserves::Left;
 
 use super::super::Config;
 use super::super::level::{OLDEST, Reads};
+use super::super::passing::NOT_LED;
 use super::super::roles::Role;
 use super::super::snapshot::{self, Stored, aside};
 use super::super::supplies::{Need, Supplies};
@@ -196,6 +198,40 @@ pub(crate) async fn change<T: Transport>(
         Response::Changed => Ok(Ok(())),
         Response::Failed(why) => Ok(Err(why)),
         _ => Err(mismatched_answer()),
+    }
+}
+
+/// What came of a command passed on to a member.
+pub(crate) enum Answer {
+    /// It decided: its answer.
+    Told(Vec<u8>),
+    /// It was not reached, or does not lead: nothing was done.
+    NotLed,
+    /// It runs a release that does not know the question: nothing was done.
+    Unknown,
+    /// It was sent the command, and nobody can say what came of it.
+    Lost,
+}
+
+/// Has member `to` of the group at `address` decide the command `question`,
+/// within `deadline` once it is reached.
+pub(crate) async fn pass<T: Transport>(
+    (transport, address): (&T, &str),
+    (recipient, limit): (Recipient, u32),
+    question: &[u8],
+    deadline: Duration,
+) -> Answer {
+    let mut link = Link::to(transport.clone(), address.to_owned(), recipient, limit);
+    // Connected first: a member that cannot be reached was sent nothing.
+    match link.connect().await {
+        Ok(stream) => link.stream = Some(stream),
+        Err(_) => return Answer::NotLed,
+    }
+    match ask(&mut link, &Request::Asked(question.to_vec()), deadline).await {
+        Ok(Response::Told(answer)) => Answer::Told(answer),
+        Ok(Response::Failed(why)) if why == NOT_LED => Answer::NotLed,
+        Ok(Response::Failed(why)) if why == UNKNOWN => Answer::Unknown,
+        _ => Answer::Lost,
     }
 }
 

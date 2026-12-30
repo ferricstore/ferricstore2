@@ -96,6 +96,10 @@ pub(crate) fn encode_response_into(response: &Response, out: &mut Vec<u8>) -> io
                 put_u64(out, room);
             }
         }
+        Response::Told(answer) => {
+            out.push(13);
+            put_bytes(out, answer)?;
+        }
     }
     Ok(())
 }
@@ -162,6 +166,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> io::Result<Response> {
                 room,
             })
         }
+        13 => Response::Told(reader.bytes()?.to_vec()),
         _ => return Err(invalid()),
     };
     reader.done(response)

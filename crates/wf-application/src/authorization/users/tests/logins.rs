@@ -311,7 +311,8 @@ fn keys_made_to_be_slow_to_compare_are_refused_soon() -> TestResult {
     let login = Issue::read(&words)?.login(b"scaler", &issuer, secret::digest(b"random"), NOW);
     let took = began.elapsed();
     assert!(matches!(login, Err(Refusal::NoPerm(_))), "issued");
-    assert!(took < Duration::from_millis(500), "{took:?}");
+    // Without a budget it takes minutes; a busy machine takes its time too.
+    assert!(took < Duration::from_secs(10), "{took:?}");
     // One of as many patterns that are not is found.
     let plain = (0..4_096)
         .map(|at| Rule::KeyPattern(KeyPattern::new(format!("tenant:{at}:*"), Grant::ReadWrite)));

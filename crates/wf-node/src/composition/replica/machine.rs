@@ -13,12 +13,14 @@ use wf_application::commands::queue::ServiceError;
 
 use wf_ports::consensus::log::{
     Applied, Captured, CommittedProposal, ConsensusLogError, ReplicatedMachine, SnapshotSource,
+    Told,
 };
 
 use crate::supervision::shard::command::{self, Logged};
 use crate::supervision::shard::role::Role;
 use crate::supervision::shard::{ReplayItem, Request};
 
+use super::super::access;
 use super::super::credit::{release_all, running, unheld};
 use super::super::replay::route_into;
 use super::super::router::{Router, WakeMask};
@@ -225,6 +227,13 @@ impl ReplicatedMachine for Replicas {
         // Called on every change while this member does not lead.
         if self.role.follow() {
             quiet(&self.router);
+        }
+    }
+
+    fn asked(&self, question: Vec<u8>, told: Told) {
+        match self.router.upgrade() {
+            Some(router) => access::answer(&router, &question, told),
+            None => told(None),
         }
     }
 }

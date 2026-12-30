@@ -212,6 +212,10 @@ pub trait ConsensusLog: Send + Sync {
 /// Called once a machine applied what it was given, or failed to.
 pub type Applied = Box<dyn FnOnce(Result<(), ConsensusLogError>) + Send>;
 
+/// Called once with what a machine that leads answers a question another
+/// member passed on, or `None` when it does not lead: nothing was done then.
+pub type Told = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
+
 /// The replicated state a group's committed entries change (ADR-018): the
 /// consensus adapter hands it other members' proposals in commit order, and
 /// tells it when this member starts and stops leading.
@@ -240,6 +244,13 @@ pub trait ReplicatedMachine: Send + Sync {
     /// The new state takes effect only once the whole of `snapshot` was
     /// read and checked; a read error leaves the machine as it was.
     fn install(&self, snapshot: Box<dyn SnapshotSource>, done: Applied);
+
+    /// Answers `question`, a command in the machine's own words that a member
+    /// that does not lead passed on (ADR-064); `told` once it is decided and
+    /// committed. A machine that takes none says it does not lead.
+    fn asked(&self, _question: Vec<u8>, told: Told) {
+        told(None);
+    }
 }
 
 /// Where a capture is written (ADR-022): bytes, and parts a store may keep

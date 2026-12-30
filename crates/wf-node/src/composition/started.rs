@@ -120,6 +120,7 @@ impl Started {
             poisoned,
             claim_turn: std::sync::atomic::AtomicUsize::new(0),
             reader: OnceLock::new(),
+            passing: OnceLock::new(),
             held: config.held,
             access: super::access::Access::new(users, passwords, directory.to_path_buf()),
         });

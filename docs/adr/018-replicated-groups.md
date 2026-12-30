@@ -15,6 +15,8 @@ Amended by ADR-055 (28 Dec 2026): a round larger than one entry is several.
 Amended by [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a
 member takes no entries its disk has no room for, and takes a snapshot early
 when it is short of disk.
+Amended by [ADR-064](064-a-temporary-login-renews-itself.md) (30 Dec 2026): a
+member that does not lead passes the commands of temporary logins on.
 
 ## Context
 

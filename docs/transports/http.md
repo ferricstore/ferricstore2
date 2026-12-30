@@ -420,7 +420,8 @@ from the listener's own origin.
 
 Every member serves the listener. A member that does not lead answers
 `reroute` in place for what only the leader runs, as on the native port;
-it does not forward. An HTTP
+it does not forward, except `ACL ISSUE`, `ACL RENEW` and `ACL REVOKE`, and
+`CLUSTER.PROMOTE` and `CLUSTER.DEMOTE`. An HTTP
 client has no member table, so point it at the leader: a balancer that
 health-checks `GET /leader` sends requests to the one member that answers
 200, and follows a change of leader on its next check. A request that

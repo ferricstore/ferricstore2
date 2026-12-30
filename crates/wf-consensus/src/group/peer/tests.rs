@@ -198,6 +198,7 @@ async fn served_from(
         peers: Arc::new(peers),
         transport: Tcp,
         supplies,
+        machine: None,
     };
     let serving = serving::<Tcp, _>(
         listener,

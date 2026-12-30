@@ -9,6 +9,8 @@ ADR-053 (24 Dec 2026): it makes a change only while a majority of the voters
 it leaves may vote. Amended by
 [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a leader
 whose disk stays short hands leadership on as well.
+[ADR-064](064-a-temporary-login-renews-itself.md) (30 Dec 2026) passes the
+commands of temporary logins on to the leader as this does a role change.
 
 ## Context
 

@@ -32,12 +32,13 @@ use wf_ports::consensus::log::{ConsensusLog, ReplicatedMachine, SnapshotStore};
 use super::ballot::Ballot;
 use super::join::serve_member_with;
 use super::machine::Bridge;
+use super::passing::{self, Passing};
 use super::proposer::{self, Proposer};
 use super::reads::{self, Asking, ReadIndexCoalescer, Reader};
 use super::roles;
 use super::supplies::Supplies;
 use super::transport::{Listening, Tcp, Transport};
-use super::wire::{self, Recipient};
+use super::wire::Recipient;
 use super::{Config, LogStore, Peers};
 use config::raft_config;
 
@@ -72,6 +73,7 @@ pub struct Member<T = Tcp> {
     runtime: Handle,
     tasks: Vec<JoinHandle<()>>,
     reader: Reader,
+    passing: Passing,
     group: (BTreeMap<u64, String>, u32, bool),
     stores: (Arc<dyn ConsensusLog>, Arc<dyn SnapshotStore>),
     stepping: Arc<AtomicBool>,
@@ -212,9 +214,7 @@ impl<T: Transport> Member<T> {
             bridge.handed(),
             Arc::clone(&leader_term),
         );
-        if let Some(slot) = proposer_slot {
-            let _set = slot.set(proposer.clone());
-        }
+        let _set = proposer_slot.map(|slot| slot.set(proposer.clone()));
         // Set after `proposer_slot` is populated and before any promotion runs.
         let _set = bridge.metrics.set(raft.metrics());
         let read_index = ReadIndexCoalescer::for_raft(raft.clone());
@@ -226,12 +226,11 @@ impl<T: Transport> Member<T> {
             limit: max_frame_bytes,
             transport: transport.clone(),
         });
-        let ballot = ballot_of(&*log, &bridge);
-        let own = Recipient {
-            group: wire::group_id(&peers),
-            member: id,
-        };
+        let own = Recipient::of(&peers, id);
         let place = (peers.clone(), own, max_frame_bytes);
+        let (passing, passes) =
+            passing::start(raft.metrics(), place.clone(), transport.clone(), &machine);
+        let ballot = ballot_of(&*log, &bridge);
         let group = (peers.clone(), max_frame_bytes, voter);
         let stepping = Arc::new(AtomicBool::new(false));
         let formed = Arc::new(OnceLock::new());
@@ -260,10 +259,11 @@ impl<T: Transport> Member<T> {
                 (peers, id, voter),
                 (log, store, max_frame_bytes),
                 (read_index, Arc::clone(&formed), ballot),
-                Arc::clone(&supplies),
+                (Arc::clone(&supplies), Some(Arc::clone(&machine))),
             )),
             runtime.spawn(proposing),
             runtime.spawn(reading),
+            runtime.spawn(passes),
             runtime.spawn(watch::watch(
                 raft.server_metrics(),
                 id,
@@ -279,6 +279,7 @@ impl<T: Transport> Member<T> {
                 runtime,
                 tasks,
                 reader,
+                passing,
                 group,
                 stores: closing,
                 stepping,
@@ -320,6 +321,12 @@ impl<T: Transport> Member<T> {
     #[must_use]
     pub fn reader(&self) -> Reader {
         self.reader.clone()
+    }
+
+    /// Passes a command that only the leader decides on to it (ADR-064).
+    #[must_use]
+    pub fn passing(&self) -> Passing {
+        self.passing.clone()
     }
 
     /// Whether this member leads and its Raft core is still running.

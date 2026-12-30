@@ -1,4 +1,4 @@
-//! What a renewal does to a temporary login (ADR-062), by whoever asks.
+//! What a renewal does to a temporary login (ADR-064), by whoever asks.
 
 use super::*;
 

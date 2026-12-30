@@ -11,6 +11,7 @@ use super::logins::{Native, Node};
 use super::{TestResult, data_dir, group::members};
 
 /// A login as `ACL ISSUE` told it.
+#[derive(Clone)]
 pub(super) struct Login {
     pub(super) name: String,
     pub(super) password: String,

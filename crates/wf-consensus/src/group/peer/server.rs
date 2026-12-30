@@ -16,10 +16,11 @@ use openraft::{Raft, Snapshot};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::Instant;
-use wf_ports::consensus::log::{SnapshotSource, SnapshotStore};
+use wf_ports::consensus::log::{ReplicatedMachine, SnapshotSource, SnapshotStore};
 
 use super::super::ballot::Ballot;
 use super::super::level::NEWEST;
+use super::super::passing;
 use super::super::reads::ReadIndexCoalescer;
 use super::super::roles;
 use super::super::snapshot::{self, Stored};
@@ -41,8 +42,9 @@ pub(in super::super) type Serving = (u32, Arc<dyn SnapshotStore>);
 
 /// The member a server answers for: whether it may vote now, its own
 /// address, whether it joins its group as a voter (ADR-020), how it reaches
-/// the others, which it asks before a role change (ADR-053), and what it has
-/// left of its memory and disk (ADR-060).
+/// the others, which it asks before a role change (ADR-053), what it has
+/// left of its memory and disk (ADR-060), and its machine, which answers the
+/// commands others pass on to it (ADR-064).
 #[derive(Clone)]
 pub(in super::super) struct Answering<T> {
     pub(in super::super) ballot: Arc<Ballot>,
@@ -52,6 +54,7 @@ pub(in super::super) struct Answering<T> {
     pub(in super::super) peers: Arc<BTreeMap<u64, String>>,
     pub(in super::super) transport: T,
     pub(in super::super) supplies: Arc<Supplies>,
+    pub(in super::super) machine: Option<Arc<dyn ReplicatedMachine>>,
 }
 
 impl<T> Answering<T> {
@@ -125,6 +128,7 @@ pub async fn serve<SM>(
         peers: Arc::new(peers),
         transport: Tcp,
         supplies: Arc::default(),
+        machine: None,
     };
     serving::<Tcp, SM>(listener, raft, answering, (MAX_FRAME_BYTES, store)).await;
 }
@@ -379,6 +383,7 @@ where
             .read_index()
             .await
             .map_or_else(Response::Failed, Response::ReadIndex),
+        Request::Asked(question) => passing::answered(answering.machine.as_ref(), question).await,
     };
     (response, None)
 }

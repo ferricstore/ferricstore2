@@ -242,6 +242,7 @@ impl QueueNode {
             Member::start_with_proposer(runtime.handle(), member, stores, machine, &proposer)
                 .map_err(NodeError::Member)?;
         let _set = started.router.reader.set(member.reader());
+        let _set = started.router.passing.set(member.passing());
         let backup = backup
             .zip(keep)
             .map(|(to, keep)| {

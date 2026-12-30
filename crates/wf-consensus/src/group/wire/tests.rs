@@ -12,6 +12,7 @@ use wf_ports::consensus::log::EntryId;
 use wf_ports::consensus::reserves::Left;
 
 mod left;
+mod passed;
 
 use super::super::roles::Role;
 use super::super::supplies::Need;

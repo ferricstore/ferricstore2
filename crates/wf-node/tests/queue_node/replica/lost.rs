@@ -20,6 +20,11 @@ fn the_lowest_member_that_lost_its_data_rejoins_instead_of_forming_a_group() -> 
     }
     let first = serving(&nodes, "probe-1")?;
     create(nodes.get(&first).ok_or("no leader")?, &ids("k", 10))??;
+    // The others are of the group before member 1 goes: one that had not heard
+    // of it yet would hold nothing either, and two of three are then lost.
+    for node in nodes.values() {
+        assert_eq!(state_of(node, "k9")?, Term::text("queued"));
+    }
     // Member 1 loses its data while the others keep the group.
     drop(nodes.remove(&1));
     std::fs::remove_dir_all(path.join("n1"))?;

@@ -21,10 +21,13 @@ use crate::supervision::shard::state::UserChange;
 
 use super::QueueNode;
 use super::router::Router;
+use asked::Command;
 
+mod asked;
 mod issue;
 mod sign_in;
 
+pub(super) use asked::answer;
 pub(super) use issue::sweep;
 
 /// Shard 0, which keeps the users.
@@ -224,8 +227,8 @@ fn run(router: &Arc<Router>, caller: &[u8], args: Vec<Vec<u8>>, reply: Reply<Ter
                 .collect(),
         ))),
         ("ISSUE", words) => issue::issue(router, caller, words, reply),
-        ("RENEW", words) => issue::renew(router, caller, words, reply),
-        ("REVOKE", words) => issue::revoke(router, caller, words, reply),
+        ("RENEW", words) => issue::change(router, (caller, Command::Renew), words, reply),
+        ("REVOKE", words) => issue::change(router, (caller, Command::Revoke), words, reply),
         ("ISSUED", words) => issue::list(router, caller, words, reply),
         ("SAVE", []) => save(router, reply),
         ("LOAD", []) => load(router, reply),

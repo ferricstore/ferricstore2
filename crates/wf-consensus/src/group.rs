@@ -12,6 +12,7 @@ mod level;
 mod log_store;
 mod machine;
 mod member;
+mod passing;
 mod peer;
 mod proposal;
 mod proposer;
@@ -35,6 +36,7 @@ pub use log_store::LogStore;
 pub use member::{
     Changed, ELECTION_TIMEOUT, Levels, Member, MemberConfig, MemberError, Other, Status,
 };
+pub use passing::{Passed, Passing, Unanswered};
 pub use peer::{Link, MAX_FRAME_BYTES, Peers, serve};
 pub use proposal::Proposal;
 pub use proposer::{Committed, Proposer};

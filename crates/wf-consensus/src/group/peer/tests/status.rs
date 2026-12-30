@@ -32,6 +32,7 @@ fn a_member_that_just_started_says_what_its_log_holds() -> TestResult {
             peers: Arc::default(),
             transport: Tcp,
             supplies: Arc::default(),
+            machine: None,
         };
         let (answer, _) = handle(&raft, &answering, Request::Status).await;
         let Response::Status(held) = answer else {

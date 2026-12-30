@@ -92,7 +92,7 @@ impl<T: Transport> Link<T> {
         self.stream = None;
     }
 
-    async fn connect(&self) -> io::Result<BufReader<T::Stream>> {
+    pub(super) async fn connect(&self) -> io::Result<BufReader<T::Stream>> {
         let addr = self
             .address
             .as_deref()

@@ -35,7 +35,7 @@ and send again by themselves when the server says `busy` or `reroute`.
 | `error` | The command was understood and refused. `message` says why. | See [below](#messages-and-what-to-do). |
 | `bad_request` | The command or its options could not be read. | Correct it; sending it again gives the same. |
 | `busy` | The node has too much waiting, or is near the end of its memory or disk. Nothing ran. Near that end only commands that start new Flows are refused, and with hardly any memory left also [those that only add to it](../deploy/README.md#memory-and-disk); claims, completions, retries, moves and `FLOW.SPAWN_CHILDREN` always go on. | Wait `retry_after_ms` and send it again. If it goes on: more workers, or [more room](../deploy/README.md#memory-and-disk). |
-| `reroute` | This member does not lead its group. Nothing ran. | The SDKs go to the one that does. Over HTTP, send to the [leader](transports/http.md#clusters). |
+| `reroute` | This member does not lead its group, or knows no leader now. Nothing ran. | The SDKs go to the one that does. Over HTTP, send to the [leader](transports/http.md#clusters). |
 | `deadline_exceeded` | HTTP: the request's time was up before this command began. It did not run. | Send it again, in a smaller batch. |
 | `binary_reply` | HTTP: the answer is not text, and plain JSON cannot carry it. The command ran. | Ask in another [envelope](transports/http.md#envelopes). |
 | `GOVERNANCE_...` | A budget, a limit, an approval or an effect says no. | See [Governance](commands/governance.md). |

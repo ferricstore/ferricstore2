@@ -27,12 +27,15 @@
 //! (ADR-060), with how soon the leader's own disk needs a snapshot (`0` not,
 //! `1` soon, `2` now); its answer is `12`, how far each has run down, whether
 //! it takes one more small and one more large change, and the bytes its log
-//! may still take behind a presence byte. A vote is its term, node
+//! may still take behind a presence byte. Kind `13` passes a command that only
+//! the leader decides on to it (ADR-064), in words that are the node's own;
+//! its answer is `13` and the node's answer. A vote is its term, node
 //! and committed byte; an optional log id is a presence byte and the id's
 //! term, node and index; an entry is its id, its payload length and payload
 //! (`codec::encode`). Conflict hints are not sent; they are optional.
 
 mod append;
+mod owned;
 mod reader;
 mod recipient;
 mod response;
@@ -41,7 +44,6 @@ mod tests;
 mod transfer;
 
 use std::io;
-use std::sync::Arc;
 
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
@@ -58,6 +60,7 @@ use super::{Config, codec, snapshot};
 #[cfg(test)]
 pub(crate) use append::encode_append;
 pub(crate) use append::{AppendWire, encode_append_wire};
+pub(crate) use owned::{decode_request_owned, is_nonempty_append};
 use reader::Reader;
 pub(crate) use recipient::{Recipient, group_id};
 #[cfg(test)]
@@ -101,6 +104,9 @@ pub(crate) enum Request {
     /// What the member has left of its memory and disk, asked by the leader,
     /// whose own disk needs a snapshot so soon (ADR-060).
     Left(Need),
+    /// A command the leader decides, passed on in the node's own words
+    /// (ADR-064).
+    Asked(Vec<u8>),
 }
 
 /// What a member holds: its last log index, the vote it holds, and the
@@ -163,6 +169,8 @@ pub(crate) enum Response {
     Level(u16),
     /// To a request for what the member has left.
     Left(Left),
+    /// To a command passed on: the leader's answer, in the node's own words.
+    Told(Vec<u8>),
 }
 
 fn invalid() -> io::Error {
@@ -242,6 +250,10 @@ pub(crate) fn encode_request(recipient: Recipient, request: &Request) -> io::Res
                 Need::Now => 2,
             },
         ]),
+        Request::Asked(question) => {
+            out.push(13);
+            put_bytes(&mut out, question)?;
+        }
         Request::Change(member, role) => {
             out.push(9);
             put_u64(&mut out, *member);
@@ -334,6 +346,7 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
             Request::Newest { after, upto, held }
         }
         10 => Request::TransferLeader(transfer::read_request(&mut reader)?),
+        13 => Request::Asked(reader.bytes()?.to_vec()),
         kind @ (2 | 3) => {
             let vote = VoteRequest::new(reader.vote()?, reader.log_id()?);
             if kind == 2 {
@@ -344,46 +357,5 @@ pub(crate) fn decode_request(bytes: &[u8]) -> io::Result<(Recipient, Request)> {
         }
         _ => return Err(invalid()),
     };
-    reader.done((recipient, request))
-}
-
-/// Whether `body` is a non-empty `AppendEntries` frame (> max 88-byte heartbeat).
-pub(crate) fn is_nonempty_append(body: &[u8]) -> bool {
-    body.len() > 88 && body.get(16) == Some(&1)
-}
-
-/// Decodes a request backed by a single owned `Arc<Vec<u8>>` frame, slicing
-/// every `AppendEntries` payload directly out of `frame` with zero copies.
-///
-/// # Errors
-/// Bytes no member wrote.
-pub(crate) fn decode_request_owned(frame: &Arc<Vec<u8>>) -> io::Result<(Recipient, Request)> {
-    let total_len = frame.len();
-    let mut reader = Reader(frame);
-    let recipient = Recipient {
-        group: reader.u64()?,
-        member: reader.u64()?,
-    };
-    if reader.u8()? != 1 {
-        return decode_request(frame);
-    }
-    let vote = reader.vote()?;
-    let prev_log_id = reader.log_id()?;
-    let leader_commit = reader.log_id()?;
-    let count = usize::try_from(reader.u32()?).map_err(|_| invalid())?;
-    let max_entries = reader.0.len().checked_div(29).unwrap_or(0);
-    let mut entries = Vec::with_capacity(count.min(max_entries));
-    for _ in 0..count {
-        let id = reader.entry_id()?.ok_or_else(invalid)?;
-        let (start, len) = reader.bytes_span(total_len)?;
-        let entry = EntryBytes::sliced(Arc::clone(frame), start, len);
-        entries.push(codec::decode(id, entry)?);
-    }
-    let request = Request::Append(AppendEntriesRequest {
-        vote,
-        prev_log_id,
-        entries,
-        leader_commit,
-    });
     reader.done((recipient, request))
 }

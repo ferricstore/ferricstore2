@@ -1,4 +1,4 @@
-//! A temporary login with a last end (ADR-062) on the wire: its worker
+//! A temporary login with a last end (ADR-064) on the wire: its worker
 //! renews it over any transport and works on, until the last end closes its
 //! connections whatever it asks for.
 
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::TestResult;
 use super::issued::{Login, SCALER, ask, claim, led, node};
 use super::logins::{Node, wall_ms};
-use super::{data_dir, group::members};
+use super::{data_dir, group::members, http::get};
 
 /// A login of `ttl` seconds that renews itself for up to `max`.
 fn issue(node: &Node, ttl: &str, max: &str) -> TestResult<Login> {
@@ -102,33 +102,97 @@ fn a_worker_renews_itself_over_http() -> TestResult {
     Ok(())
 }
 
-/// Renewed on the member that leads, a login stays on every member; another
-/// member names the one to ask, or takes it there itself.
+/// Every member takes the commands of temporary logins, whoever leads: a
+/// worker or the one that issues for it may be connected to any (ADR-064).
+/// What one of them answered, it knows itself.
 #[test]
-fn a_worker_of_a_group_renews_itself() -> TestResult {
+fn any_member_of_a_group_issues_renews_and_revokes() -> TestResult {
     let root = data_dir("renewals-group")?;
     let group = members(&root, [1, 2, 3], |_| Vec::new())?;
     let ports: Vec<u16> = group.http.values().copied().collect();
-    let words = json!([
-        "ACL", "ISSUE", "TTL", "8", "MAX", "600", "~acme:*", "+@worker"
-    ]);
-    let login = Login::of(&led(&ports, &words)?)?;
+    let words = [
+        "ACL", "ISSUE", "TTL", "8", "MAX", "600", "~acme:*", "+@worker",
+    ];
+    // Waits for the group to lead, and for its format level.
+    let first = Login::of(&led(&ports, &json!(words))?)?;
     let began = Instant::now();
-    let mut renewed = 0_u32;
+    for port in &ports {
+        let (_, answer) = ask(*port, None, &json!(words))?;
+        assert_eq!(answer["status"], "ok", "{answer}");
+        let made = Login::of(&answer)?;
+        let (_, listed) = ask(*port, None, &json!(["ACL", "ISSUED"]))?;
+        assert!(listed.to_string().contains(&made.name), "{listed}");
+        assert_eq!(ask(*port, Some(&made), &json!(["PING"]))?.0, 200);
+
+        // What the one that leads refuses is told as it told it.
+        for (who, command, why) in [
+            (
+                Some(&made),
+                json!(["ACL", "RENEW", first.name, "TTL", "8"]),
+                "noperm",
+            ),
+            (Some(&made), json!(["ACL", "REVOKE", made.name]), "noperm"),
+            (None, json!(["ACL", "RENEW", "no.one", "TTL", "8"]), "error"),
+        ] {
+            let (_, answer) = ask(*port, who, &command)?;
+            assert_eq!(answer["error"]["code"], why, "{command}: {answer}");
+        }
+
+        let (_, gone) = ask(*port, None, &json!(["ACL", "REVOKE", made.name]))?;
+        assert_eq!(gone["value"], 1, "{gone}");
+        assert_eq!(ask(*port, Some(&made), &json!(["PING"]))?.0, 401);
+    }
     while began.elapsed() < Duration::from_secs(11) {
         sleep(Duration::from_millis(1_000));
         for port in &ports {
-            let renew = json!(["ACL", "RENEW", login.name, "TTL", "8"]);
-            let (status, answer): (u16, Value) = ask(*port, Some(&login), &renew)?;
-            assert_eq!(status, 200, "{answer}");
-            let elsewhere = answer["error"]["code"] == "reroute";
-            assert!(answer["status"] == "ok" || elsewhere, "{answer}");
-            renewed += u32::from(!elsewhere);
+            let renew = json!(["ACL", "RENEW", first.name, "TTL", "8"]);
+            let (status, answer): (u16, Value) = ask(*port, Some(&first), &renew)?;
+            assert_eq!((status, &answer["status"]), (200, &json!("ok")), "{answer}");
         }
     }
-    assert!(renewed > 5, "{renewed} renewals");
     for port in &ports {
+        assert_eq!(ask(*port, Some(&first), &json!(["PING"]))?.0, 200);
+    }
+    drop(group);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// A renewal sent as the leader dies waits for the next one: no worker is
+/// turned away for a failover.
+#[test]
+fn a_renewal_outlives_the_leader() -> TestResult {
+    let root = data_dir("renewals-failover")?;
+    let mut group = members(&root, [1, 2, 3], |_| Vec::new())?;
+    let ports: Vec<u16> = group.http.values().copied().collect();
+    let words = [
+        "ACL", "ISSUE", "TTL", "20", "MAX", "600", "~acme:*", "+@worker",
+    ];
+    let login = Login::of(&led(&ports, &json!(words))?)?;
+    let leads = |port: &u16| Ok::<_, Box<dyn std::error::Error>>(get(*port, "/leader")?.0 == 200);
+    let mut leader = None;
+    for (id, port) in &group.http {
+        // Known to each of them before its leader goes.
         assert_eq!(ask(*port, Some(&login), &json!(["PING"]))?.0, 200);
+        if leads(port)? {
+            leader = Some(*id);
+        }
+    }
+    let leader = leader.ok_or("no leader")?;
+    group.kill(leader)?;
+    let left = group.http.iter().filter(|(id, _)| **id != leader);
+    let renewals: Vec<_> = left
+        .map(|(_, port)| (*port, login.clone()))
+        .map(|(port, login)| {
+            std::thread::spawn(move || {
+                let renew = json!(["ACL", "RENEW", login.name, "TTL", "20"]);
+                ask(port, Some(&login), &renew).map_err(|error| error.to_string())
+            })
+        })
+        .collect();
+    for renewal in renewals {
+        let (status, answer) = renewal.join().map_err(|_| "a renewal panicked")??;
+        assert_eq!((status, &answer["status"]), (200, &json!("ok")), "{answer}");
     }
     drop(group);
     std::fs::remove_dir_all(root)?;

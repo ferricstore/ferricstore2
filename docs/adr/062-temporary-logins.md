@@ -8,6 +8,8 @@ each finding, is under [Second review](#second-review) and [Third review](#third
 [ADR-030](030-authentication-and-acl.md) (users), [ADR-037](037-flow-push-delivery.md) and
 [ADR-038](038-http-api-and-console.md) (when a claim stops waiting) and
 [ADR-047](047-a-format-level-for-rolling-upgrades.md) (format level 4).
+Amended by [ADR-064](064-a-temporary-login-renews-itself.md) (30 Dec 2026): a login may renew itself
+up to a last end, a renewal never shortens one, and any member of a group takes the commands.
 
 ## Context
 
@@ -316,7 +318,9 @@ Not changed, and why:
 - *5.* The right to write a partition with that to claim is the right to be given what its Flows
   carry: who has both may claim the Flow whose value it is, before it ends or once rewound. With
   the right to read asked for as well, a producer that may only write could no longer attach the
-  value it has just put. To keep a producer from reading, leave out `+flow.claim_due`.
+  value it has just put. To keep a producer from reading, leave out `+flow.claim_due`. With it, such
+  a user can be given any value of the partition: also one kept of a Flow that is over, and a shared
+  value that no Flow carries.
 - *9.* Its user is left out, so it signs in no one, and `default` is off when it cannot be read. What
   is left is a node whose `default` never got a password, and that is open with any password
   whoever else there is (ADR-030). Format levels keep such users from a member that cannot read
@@ -370,7 +374,8 @@ connection is closed.
 and is refused on the old one, whose administrator keeps the password; then on all. With its
 leader killed, an open connection claims on at the next leader within 3 s. Renewed, revoked and
 ended there, every member closes its connections; the sweep removes it 64 to 66 s after a login of
-2 s was made. A follower answers `ACL ISSUE` with `REROUTE`, as it does `ACL SETUSER`.
+2 s was made. A follower answered `ACL ISSUE` with `REROUTE`, as it does `ACL SETUSER`; ADR-064
+changed that.
 
 **A node of v0.2.16 that lost its users**: 5 of 6 gone and any password let in as the
 administrator; this version on the same data has all of them and refuses a wrong password.

@@ -14,6 +14,16 @@ pub(crate) struct Recipient {
     pub(crate) member: u64,
 }
 
+impl Recipient {
+    /// Member `member` of the group `peers` lists.
+    pub(crate) fn of(peers: &BTreeMap<u64, String>, member: u64) -> Self {
+        Self {
+            group: group_id(peers),
+            member,
+        }
+    }
+}
+
 /// A group's id: the first eight bytes of the SHA-256 of its member list,
 /// each member's id and Raft address in id order. Every member is given the
 /// same list, so they agree on it; another group lists other addresses.

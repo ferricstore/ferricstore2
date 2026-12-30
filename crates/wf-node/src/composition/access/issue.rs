@@ -1,7 +1,7 @@
 //! The commands of temporary logins (ADR-062): `ACL ISSUE`, `RENEW`,
-//! `REVOKE` and `ISSUED`. Shard 0 decides the first three; the last reads
-//! this member's view. The secret is made here and told once: the log and
-//! the other members get its digest.
+//! `REVOKE` and `ISSUED`. Shard 0 of the member that leads decides the first
+//! three (`asked`); the last reads this member's view. The secret is made here
+//! and told once: the log and the other members get its digest.
 
 use std::sync::Arc;
 
@@ -15,10 +15,10 @@ use wf_application::commands::gateway::refused;
 use wf_application::commands::queue::{Reply, ServiceError};
 
 use crate::supervision::shard::Request;
-use crate::supervision::shard::state::{LoginChange, Revoked, UserChange};
+use crate::supervision::shard::state::UserChange;
 
-use super::super::admission::Class;
 use super::super::router::Router;
+use super::asked::{self, Asked, Command};
 use super::{OWNER, rejected, wall_ms};
 
 /// The random bytes in a login's name, so that no two are the same and none
@@ -34,42 +34,28 @@ fn random<const N: usize>() -> Result<String, ServiceError> {
     Ok(base64url::encode(&bytes))
 }
 
-/// Has shard 0 decide `change` for `caller`.
-fn decide(router: &Router, caller: &[u8], change: LoginChange, reply: Reply<Term>) {
-    router.send(
-        OWNER,
-        Request::User {
-            change: UserChange::Login {
-                caller: caller.to_vec(),
-                change: Box::new(change),
-                now_ms: wall_ms(),
-            },
-            done: reply,
-        },
-    );
-}
-
 /// `ACL ISSUE`: replies the login's name, its password, which nothing tells
 /// again, and when it ends.
 pub(super) fn issue(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], reply: Reply<Term>) {
     let made = Issue::read(words).map_err(rejected).and_then(|issue| {
-        // It only adds, so a node that has hardly any room left takes none.
-        router.admit([OWNER], Class::Adds)?;
-        Ok((random::<NAME_BYTES>()?, random::<SECRET_BYTES>()?, issue))
+        let name = format!("{}.{}", issue.label(), random::<NAME_BYTES>()?);
+        Ok((name, random::<SECRET_BYTES>()?))
     });
-    let (id, password, issue) = match made {
+    let (name, password) = match made {
         Ok(made) => made,
         Err(error) => return reply(Err(error)),
     };
-    let change = LoginChange::Issue {
-        name: format!("{}.{id}", issue.label()).into_bytes(),
-        issue: Box::new(issue),
-        digest: secret::digest(password.as_bytes()),
+    let digest = secret::digest(password.as_bytes());
+    let made = [name.into_bytes(), digest.into_bytes()];
+    let asked = Asked {
+        caller: caller.to_vec(),
+        command: Command::Issue,
+        words: made.into_iter().chain(words.iter().cloned()).collect(),
     };
     let told = Box::new(move |decided: Result<Term, ServiceError>| {
         reply(decided.map(|login| with_password(login, &password)));
     });
-    decide(router, caller, change, told);
+    asked::decide(router, asked, told);
 }
 
 /// `login` as shard 0 replies it, and the password.
@@ -82,36 +68,21 @@ fn with_password(login: Term, password: &str) -> Term {
     Term::Map(fields)
 }
 
-/// `ACL RENEW <username> TTL <seconds>`.
-pub(super) fn renew(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], reply: Reply<Term>) {
-    let (name, seconds) = match words {
-        [name, ttl, seconds] if ttl.eq_ignore_ascii_case(b"TTL") => (name, seconds),
-        _ => return usage(reply, "ACL RENEW <username> TTL <seconds>"),
+/// `ACL RENEW <username> TTL <seconds>`: replies when it ends then; and
+/// `ACL REVOKE <username>...` or `ACL REVOKE ALL [BY <issuer>]`: how many are
+/// gone.
+pub(super) fn change(
+    router: &Arc<Router>,
+    (caller, command): (&[u8], Command),
+    words: &[Vec<u8>],
+    reply: Reply<Term>,
+) {
+    let asked = Asked {
+        caller: caller.to_vec(),
+        command,
+        words: words.to_vec(),
     };
-    match issued::lasting_ms("TTL", seconds) {
-        Ok(ttl_ms) => {
-            let name = name.clone();
-            decide(router, caller, LoginChange::Renew { name, ttl_ms }, reply);
-        }
-        Err(error) => reply(Err(rejected(error))),
-    }
-}
-
-/// `ACL REVOKE <username>...` or `ACL REVOKE ALL [BY <issuer>]`: replies how
-/// many are gone.
-pub(super) fn revoke(router: &Arc<Router>, caller: &[u8], words: &[Vec<u8>], reply: Reply<Term>) {
-    let which = match words {
-        [all] if is(all, b"ALL") => Revoked::Of(caller.to_vec()),
-        [all, by, issuer] if is(all, b"ALL") && is(by, b"BY") => Revoked::Of(issuer.clone()),
-        [first, ..] if !is(first, b"ALL") => Revoked::Named(words.to_vec()),
-        _ => {
-            return usage(
-                reply,
-                "ACL REVOKE <username>... or ACL REVOKE ALL [BY <issuer>]",
-            );
-        }
-    };
-    decide(router, caller, LoginChange::Revoke(which), reply);
+    asked::decide(router, asked, reply);
 }
 
 fn is(word: &[u8], name: &[u8]) -> bool {

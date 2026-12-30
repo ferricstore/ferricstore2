@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{Partition, ServiceError, shard_for_slot};
-use wf_consensus::group::Reader;
+use wf_consensus::group::{Passing, Reader};
 
 use crate::supervision::pressure::Pressure;
 use crate::supervision::shard::level::Active;
@@ -95,6 +95,9 @@ pub(crate) struct Router {
     /// A group member's reader, set once the member started; none for a
     /// node on its own (ADR-018).
     pub(crate) reader: OnceLock<Reader>,
+    /// How a member passes on what only the leader decides (ADR-064), set and
+    /// missing as [`Self::reader`].
+    pub(crate) passing: OnceLock<Passing>,
     /// Whether the node is on hold (ADR-049).
     pub(crate) held: bool,
 }
