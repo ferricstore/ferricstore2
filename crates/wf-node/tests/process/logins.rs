@@ -13,8 +13,12 @@ use super::http::{DEFAULT, http_port, post};
 use super::{TestResult, data_dir, ready, with_port};
 
 /// How long the logins of these tests last: long enough to sign in and
-/// start to wait on a busy machine.
-const LASTS: Duration = Duration::from_secs(4);
+/// start to wait; on a busy machine that may take one of the longer.
+const LASTS: [Duration; 3] = [
+    Duration::from_secs(4),
+    Duration::from_secs(12),
+    Duration::from_secs(36),
+];
 /// How much later than its end a login may still be noticed.
 const LATE: Duration = Duration::from_secs(3);
 
@@ -186,10 +190,35 @@ impl Native {
     }
 }
 
-/// A user who works in `acme:*` until `LASTS` from now; when that is.
-fn worker(node: &Node) -> TestResult<u64> {
-    let lasts = u64::try_from(LASTS.as_millis())?;
-    let ends = wall_ms()?.saturating_add(lasts);
+/// Runs `test` with a login that lasts long enough: one that says `None`
+/// was not ready before its login ended, and is run with the next.
+fn lasting(test: impl Fn(Duration) -> TestResult<Option<()>>) -> TestResult {
+    for lasts in LASTS {
+        if test(lasts)?.is_some() {
+            return Ok(());
+        }
+    }
+    Err("this machine takes too long to sign in".into())
+}
+
+/// A connection of `w1`, with the 'PING' it answered; `None` when its login
+/// ended before.
+fn signed_in(node: &Node, ends: u64) -> TestResult<Option<Native>> {
+    let mut client = Native::connect(node.native)?;
+    for command in [&["AUTH", "w1", "s3cret"][..], &["PING"]] {
+        client.send(command)?;
+        match client.answer()? {
+            Some((0, _)) => {}
+            _ if until(ends)?.is_zero() => return Ok(None),
+            refused => return Err(format!("{command:?}: {refused:?}").into()),
+        }
+    }
+    Ok(Some(client))
+}
+
+/// A user who works in `acme:*` until `lasts` from now; when that is.
+fn worker(node: &Node, lasts: Duration) -> TestResult<u64> {
+    let ends = wall_ms()?.saturating_add(u64::try_from(lasts.as_millis())?);
     let expires = format!("expireat:{ends}");
     node.admin(&[
         "ACL", "SETUSER", "w1", "on", ">s3cret", "~acme:*", "+@flow", "+ping", &expires,
@@ -229,45 +258,57 @@ fn check_closed(client: &mut Native, ends: u64, what: &str) -> TestResult {
 
 #[test]
 fn a_connection_closes_when_its_login_ends() -> TestResult {
-    let node = Node::start("login-idle")?;
-    let ends = worker(&node)?;
-    let mut idle = Native::connect(node.native)?;
-    assert_eq!(idle.call(&["AUTH", "w1", "s3cret"])?.0, 0);
-    assert_eq!(idle.call(&["PING"])?.0, 0);
-    check_closed(&mut idle, ends, "an idle connection")?;
-    // It cannot come back.
-    let mut again = Native::connect(node.native)?;
-    let (status, why) = again.call(&["AUTH", "w1", "s3cret"])?;
-    assert_ne!(status, 0, "{why}");
-    Ok(())
+    lasting(|lasts| {
+        let node = Node::start("login-idle")?;
+        let ends = worker(&node, lasts)?;
+        let Some(mut idle) = signed_in(&node, ends)? else {
+            return Ok(None);
+        };
+        check_closed(&mut idle, ends, "an idle connection")?;
+        // It cannot come back.
+        let mut again = Native::connect(node.native)?;
+        let (status, why) = again.call(&["AUTH", "w1", "s3cret"])?;
+        assert_ne!(status, 0, "{why}");
+        Ok(Some(()))
+    })
 }
 
 #[test]
 fn a_claim_that_waits_takes_nothing_once_its_login_ended() -> TestResult {
-    let node = Node::start("login-waits")?;
-    let ends = worker(&node)?;
-    let mut waiting = Native::connect(node.native)?;
-    assert_eq!(waiting.call(&["AUTH", "w1", "s3cret"])?.0, 0);
-    waiting.send(&claim())?;
-    check_closed(&mut waiting, ends, "a connection that waits for a Flow")?;
-    node.admin(&["FLOW.CREATE", "f1", "TYPE", "mail", "PARTITION", "acme:1"])?;
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(node.state("f1")?, "queued");
-    Ok(())
+    lasting(|lasts| {
+        let node = Node::start("login-waits")?;
+        let ends = worker(&node, lasts)?;
+        let Some(mut waiting) = signed_in(&node, ends)? else {
+            return Ok(None);
+        };
+        waiting.send(&claim())?;
+        check_closed(&mut waiting, ends, "a connection that waits for a Flow")?;
+        node.admin(&["FLOW.CREATE", "f1", "TYPE", "mail", "PARTITION", "acme:1"])?;
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(node.state("f1")?, "queued");
+        Ok(Some(()))
+    })
 }
 
 #[test]
 fn an_http_claim_that_waits_takes_nothing_once_its_login_ended() -> TestResult {
-    let node = Node::start("login-http")?;
-    let ends = worker(&node)?;
-    let began = Instant::now();
-    let left = until(ends)?;
-    let answer = node.run(Some(("w1", "s3cret")), &claim())?;
-    let took = began.elapsed();
-    assert_eq!(answer, json!({ "status": "ok", "value": [] }));
-    assert!(took < left.saturating_add(LATE), "{took:?} of {left:?}");
-    node.admin(&["FLOW.CREATE", "f1", "TYPE", "mail", "PARTITION", "acme:1"])?;
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(node.state("f1")?, "queued");
-    Ok(())
+    lasting(|lasts| {
+        let node = Node::start("login-http")?;
+        let ends = worker(&node, lasts)?;
+        let began = Instant::now();
+        let left = until(ends)?;
+        let answer = node.run(Some(("w1", "s3cret")), &claim())?;
+        let took = began.elapsed();
+        // Its login ended before the claim began to wait.
+        if answer["error"]["code"] == "noperm" || answer["refused"] == 401 {
+            assert!(took >= left, "{answer} after {took:?} of {left:?}");
+            return Ok(None);
+        }
+        assert_eq!(answer, json!({ "status": "ok", "value": [] }));
+        assert!(took < left.saturating_add(LATE), "{took:?} of {left:?}");
+        node.admin(&["FLOW.CREATE", "f1", "TYPE", "mail", "PARTITION", "acme:1"])?;
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(node.state("f1")?, "queued");
+        Ok(Some(()))
+    })
 }

@@ -16,7 +16,8 @@ const SETTLED: Duration = Duration::from_millis(500);
 const SUBSCRIBE: (u16, u8) = (0x025D, FLAG_CUSTOM_PAYLOAD);
 const FLAG_CUSTOM_PAYLOAD: u8 = 0x02;
 
-/// A subscription to the due Flows of type `mail` in `acme:1`.
+/// A subscription to the due Flows of type `mail` in `acme:2`: beside the
+/// claims in `acme:1`, since it goes on and could take what is theirs.
 fn subscription() -> TestResult<Vec<u8>> {
     let mut body = vec![0xA1];
     body.extend_from_slice(&7_u64.to_be_bytes());
@@ -39,12 +40,12 @@ fn subscription() -> TestResult<Vec<u8>> {
     body.extend_from_slice(&i64::MIN.to_be_bytes());
     // One partition, and jobs alone in the reply.
     body.extend_from_slice(&[1, 1]);
-    bin(b"acme:1", &mut body)?;
+    bin(b"acme:2", &mut body)?;
     Ok(body)
 }
 
-fn create(node: &Node, id: &str) -> TestResult {
-    node.admin(&["FLOW.CREATE", id, "TYPE", "mail", "PARTITION", "acme:1"])?;
+fn create(node: &Node, id: &str, partition: &str) -> TestResult {
+    node.admin(&["FLOW.CREATE", id, "TYPE", "mail", "PARTITION", partition])?;
     Ok(())
 }
 
@@ -93,7 +94,8 @@ fn what_waits_ends_with_the_right_to_it() -> TestResult {
     let mut waiting = wait(&node, &login)?;
     node.admin(&["ACL", "SETUSER", "scaler", "-flow.claim_due"])?;
     let began = Instant::now();
-    create(&node, "f1")?;
+    create(&node, "f1", "acme:1")?;
+    create(&node, "f2", "acme:2")?;
 
     let (status, taken) = waiting.native.answer()?.ok_or("closed")?;
     assert!(status == 0 && !taken.contains("f1"), "{status} {taken}");
@@ -104,6 +106,8 @@ fn what_waits_ends_with_the_right_to_it() -> TestResult {
     let took = began.elapsed();
     assert!(took < Duration::from_secs(2), "told after {took:?}");
     assert_eq!(node.state("f1")?, "queued");
+    let of_push = node.admin(&["FLOW.GET", "f2", "PARTITION", "acme:2"])?;
+    assert_eq!(of_push["state"], "queued");
 
     // The connection goes on; what it asks for next is refused.
     assert_eq!(waiting.native.call(&["PING"])?.0, 0);
@@ -123,8 +127,8 @@ fn what_waits_goes_on_while_the_login_is_renewed() -> TestResult {
     let renewed = node.run(SCALER, &["ACL", "RENEW", &login.name, "TTL", "600"])?;
     assert_eq!(renewed["status"], "ok", "{renewed}");
     sleep(Duration::from_millis(3_000).saturating_sub(began.elapsed()));
-    for id in ["f1", "f2", "f3"] {
-        create(&node, id)?;
+    for (id, partition) in [("f1", "acme:1"), ("f2", "acme:1"), ("f3", "acme:2")] {
+        create(&node, id, partition)?;
     }
     let (status, taken) = waiting.native.answer()?.ok_or("closed")?;
     assert!(status == 0 && taken.contains('f'), "{status} {taken}");
@@ -132,11 +136,11 @@ fn what_waits_goes_on_while_the_login_is_renewed() -> TestResult {
     let taken = answer["results"][0]["value"].as_array().map(Vec::len);
     assert_eq!(taken, Some(1), "{answer}");
     let (status, pushed) = waiting.pushed.answer()?.ok_or("closed")?;
-    assert!(status == 0 && pushed.contains('f'), "{status} {pushed}");
+    assert!(status == 0 && pushed.contains("f3"), "{status} {pushed}");
 
     node.admin(&["ACL", "SETUSER", "scaler", "+ping"])?;
     sleep(SETTLED);
-    create(&node, "f4")?;
+    create(&node, "f4", "acme:2")?;
     let (status, pushed) = waiting.pushed.answer()?.ok_or("closed")?;
     assert!(status == 0 && pushed.contains("f4"), "{status} {pushed}");
     Ok(())
