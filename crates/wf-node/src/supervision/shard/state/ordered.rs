@@ -52,8 +52,7 @@ impl<K: Ord + Clone, V> Ordered<K, V> {
         self.len
     }
 
-    #[cfg(test)]
-    const fn is_empty(&self) -> bool {
+    pub(super) const fn is_empty(&self) -> bool {
         self.len == 0
     }
 

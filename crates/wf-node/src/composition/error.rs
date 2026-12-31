@@ -41,6 +41,8 @@ pub enum NodeError {
     /// The cold files of finished Flows could not be opened or tidied
     /// (ADR-016).
     Cold,
+    /// The archive of finished Flows did not start, and why (ADR-068).
+    Archive(String),
     /// A replicated group's log or member refused to start, or the request
     /// is not one a replicated node serves yet (ADR-018).
     Group(&'static str),
@@ -74,6 +76,7 @@ impl fmt::Display for NodeError {
             Self::Capture => formatter.write_str("a shard did not capture its snapshot"),
             Self::Stopped => formatter.write_str("the node is stopping"),
             Self::Cold => formatter.write_str("cold files of finished Flows refused to open"),
+            Self::Archive(why) => write!(formatter, "archive: {why}"),
             Self::Group(problem) => write!(formatter, "replicated group: {problem}"),
             Self::Member(error) => write!(formatter, "replicated group: {error}"),
             Self::Store { store, why } => {

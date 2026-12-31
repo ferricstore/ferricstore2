@@ -12,12 +12,15 @@ mod tls;
 
 use std::error::Error;
 use std::fmt;
+use std::future::poll_fn;
+use std::task::Poll;
 use std::time::Duration;
 
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::{ObjectStoreExt, RetryConfig, RetryError};
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use wf_ports::archive::{PackStore, Part, StoreError};
 
@@ -77,6 +80,8 @@ pub struct S3 {
     store: AmazonS3,
     /// Taken as it is dropped.
     runtime: Option<Runtime>,
+    /// Whether it was closed.
+    closed: watch::Sender<bool>,
 }
 
 impl fmt::Debug for S3 {
@@ -137,17 +142,26 @@ impl S3 {
         Ok(Self {
             store,
             runtime: Some(runtime),
+            closed: watch::Sender::new(false),
         })
     }
 
-    /// Waits for `call`, up to [`DEADLINE`].
+    /// Waits for `call`, up to [`DEADLINE`] and until the store is closed.
     fn wait<T>(&self, call: impl Future<Output = Result<T, StoreError>>) -> Result<T, StoreError> {
+        let over = || Err(StoreError::Failed("the archive is closed".to_owned()));
         let Some(runtime) = &self.runtime else {
-            return Err(StoreError::Failed("the archive is closed".to_owned()));
+            return over();
         };
+        let mut told = self.closed.subscribe();
         runtime.block_on(async {
+            let mut closed = Box::pin(told.wait_for(|closed| *closed));
+            let mut call = Box::pin(tokio::time::timeout(DEADLINE, call));
             let late = |_| StoreError::Failed("the store did not answer in time".to_owned());
-            tokio::time::timeout(DEADLINE, call).await.map_err(late)?
+            poll_fn(|cx| match closed.as_mut().poll(cx) {
+                Poll::Ready(_) => Poll::Ready(over()),
+                Poll::Pending => call.as_mut().poll(cx).map(|done| done.map_err(late)?),
+            })
+            .await
         })
     }
 }
@@ -264,5 +278,9 @@ impl PackStore for S3 {
                 deleted => deleted,
             }
         })
+    }
+
+    fn close(&self) {
+        self.closed.send_replace(true);
     }
 }

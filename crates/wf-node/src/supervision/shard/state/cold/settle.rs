@@ -28,9 +28,8 @@ fn value_encoded_len(value: Option<&FlowValue>) -> usize {
 /// Appends one pre-framed cold record directly into `out`: 8-byte cold header
 /// (`[u32_be image_len][u32_be crc32]`) followed by the record's after-image
 /// without history (`u32` length + bytes) and its history ([`form`]), the lists
-/// its events share once when it `shares` them. Computing CRC32 here parallelizes checksum work across shard
-/// threads so `wf-cold` writes contiguous runs with zero per-record checksums.
-/// Returns the unframed `image_len`, truncating `out` on failure.
+/// its events share once when it `shares` them. The CRC32 is computed here, on
+/// the shards' threads. Returns `image_len`, truncating `out` on failure.
 fn encode_framed_image_into(
     out: &mut Vec<u8>,
     key: &Key,
@@ -91,6 +90,18 @@ fn encode_framed_image_into(
         header.copy_from_slice(&[l0, l1, l2, l3, c0, c1, c2, c3]);
     }
     Some(len)
+}
+
+/// The image of a Flow that is not on disk, as its cold file would have it.
+pub(in super::super) fn image_of(
+    key: &Key,
+    entry: &Entry,
+    (store, level): (&ColdStore, u16),
+) -> Option<Vec<u8>> {
+    let mut framed = Vec::new();
+    let form = (store, entry.history.shares(level));
+    encode_framed_image_into(&mut framed, key, entry, form)?;
+    Some(framed.split_off(8))
 }
 
 /// A stub from already-interned `(flow_type, state)` ids; none when the
@@ -357,25 +368,26 @@ impl ShardState {
         let listing = self.tracks_fresh_stubs();
         let mut releases: Vec<(u64, u64)> = Vec::new();
         for ack in acks {
-            let Ack {
-                key,
-                version,
-                location,
-                removal,
-            } = ack;
+            let (key, version, location, removal) =
+                (ack.key, ack.version, ack.location, ack.removal);
             if u32::try_from(location.file).is_err() || u32::try_from(location.offset).is_err() {
                 let _ = self.warn_overflow_once(location);
                 add_release(&mut releases, location.file);
                 continue;
             }
             let listed_key = listing.then(|| key.clone());
+            let mut ends = (removal, 0);
             let demoted = self.records.demote_if(key, |entry| {
+                ends.1 = entry.sequence;
                 make_stub(retention_ms, (version, location, removal), entry)
             });
-            match (demoted, listed_key) {
-                (true, Some(key)) => self.listed(key),
-                (true, None) => {}
-                (false, _) => add_release(&mut releases, location.file),
+            if !demoted {
+                add_release(&mut releases, location.file);
+                continue;
+            }
+            self.removals.on_disk(&ends, location.length);
+            if let Some(key) = listed_key {
+                self.listed(key);
             }
         }
         if !releases.is_empty() {

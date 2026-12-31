@@ -11,7 +11,7 @@ use super::{TestResult, call, directory, open};
 mod limit;
 mod snapshots;
 
-fn map(entries: &[(&str, Term)]) -> Term {
+pub(super) fn map(entries: &[(&str, Term)]) -> Term {
     Term::Map(
         entries
             .iter()
@@ -20,20 +20,20 @@ fn map(entries: &[(&str, Term)]) -> Term {
     )
 }
 
-fn text(value: &str) -> Term {
+pub(super) fn text(value: &str) -> Term {
     Term::text(value)
 }
 
-type Answer = Result<Term, ServiceError>;
+pub(super) type Answer = Result<Term, ServiceError>;
 
-fn run(node: &QueueNode, name: &str, entries: &[(&str, Term)]) -> TestResult<Answer> {
+pub(super) fn run(node: &QueueNode, name: &str, entries: &[(&str, Term)]) -> TestResult<Answer> {
     match flow::parse(name, &map(entries)) {
         Ok(command) => call(|reply| node.execute(command, reply)),
         Err(error) => Ok(Err(error)),
     }
 }
 
-fn field(record: &Term, key: &str) -> Term {
+pub(super) fn field(record: &Term, key: &str) -> Term {
     record.get(key.as_bytes()).cloned().unwrap_or(Term::Nil)
 }
 
@@ -131,7 +131,7 @@ fn events(node: &QueueNode, id: &str) -> TestResult<Vec<Term>> {
         .collect()
 }
 
-fn limit(node: &QueueNode, max: Term) -> TestResult<Answer> {
+pub(super) fn limit(node: &QueueNode, max: Term) -> TestResult<Answer> {
     run(
         node,
         "FLOW.POLICY.SET",

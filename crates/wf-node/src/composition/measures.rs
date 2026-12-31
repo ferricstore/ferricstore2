@@ -12,6 +12,7 @@ use wf_storage::usage::{Disk, Space};
 use crate::supervision::pressure::{Level, Pressure, Resource};
 use crate::supervision::shard::Request;
 
+pub use super::archive::ArchiveStanding;
 pub use super::backup::BackupStanding;
 
 use super::QueueNode;
@@ -52,6 +53,8 @@ pub struct Measures {
     pub group: Option<Status>,
     /// Its backup of itself; `None` without one.
     pub backup: Option<BackupStanding>,
+    /// Its archive of finished Flows; `None` without one.
+    pub archive: Option<ArchiveStanding>,
 }
 
 /// What one shard tells of itself.
@@ -163,6 +166,7 @@ impl QueueNode {
             full: at(pressure, member.is_some(), Level::Full),
             group: member.map(Member::status),
             backup: self.backup.as_ref().map(super::backup::Running::standing),
+            archive: router.and_then(super::archive::measured),
         }
     }
 }

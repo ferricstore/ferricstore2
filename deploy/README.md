@@ -209,6 +209,59 @@ every member has the same one. It cannot be undone in place, since the directory
 is then that member's: take a backup or a copy first. A node on its own refuses
 a member's directory; to go back to one, restore the backup of a member.
 
+## Finished Flows in S3
+
+A finished Flow is removed when its retention ends. To keep the Flows of some
+types for longer, give the node a bucket and the names of one or more classes:
+
+```sh
+export AWS_REGION=eu-central-1
+ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 \
+  --archive-url s3://my-flows/production --archive-classes audit,short-term
+```
+
+Then name a class in a type's [policy](../docs/commands/policies.md#flowpolicyset):
+`FLOW.POLICY.SET invoice ARCHIVE audit`. What happens to the Flows is in
+[Keeping finished Flows](../docs/commands/archive.md). This version writes
+packs and has no command yet that reads a Flow back.
+
+**The bucket.** Every class is a folder below the prefix, so a rule of the bucket
+can move `production/audit/` to a cheaper storage class after a while and let
+`production/short-term/` expire after a year. The node never deletes a pack that
+is stored: what a rule deletes is gone. The node needs `s3:PutObject`, `s3:GetObject` and
+`s3:DeleteObject` below the prefix. It does not list the bucket.
+
+**The prefix** belongs to one node or one group, and stays the same as long as its
+data does: the node knows its packs by name, not by address. Give a node made
+from a backup of another another prefix, or it deletes packs the other is
+writing.
+
+**Every member of a group** gets the same settings, since any of them may lead.
+A group writes the first class only at format level 5: see
+[Upgrading a group](#upgrading-a-group).
+
+**Credentials** come from the usual variables: `AWS_REGION`, `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, or the role of the machine, the
+task or the pod. For another store that speaks S3 set `AWS_ENDPOINT_URL`, and
+`AWS_ALLOW_HTTP=true` if it has no TLS. `AWS_SERVER_SIDE_ENCRYPTION` and
+`AWS_SSE_KMS_KEY_ID` choose how the bucket encrypts. A private certificate authority goes in
+`SSL_CERT_FILE`.
+
+**While the store cannot be reached** the node goes on, and says so in the log.
+Finished Flows wait on it past their retention and take memory and disk as before,
+so watch `ferricstore_archive_failing` and
+`ferricstore_archive_waiting_since_timestamp_seconds`
+([Metrics](#metrics)); `FLOW.ARCHIVE.STATUS` tells the last error. A store that
+takes a call and does not answer counts as failing only after some minutes; how long
+the first Flow waits shows it before. Set the alert's 7200 seconds to twice your
+`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`.
+
+**Packs.** The Flows of a class are written together once the first has waited
+an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`), or once there are 64 MiB or 100,000 of
+them. A pack is two objects, `<class>/<year>/<month>/<day>/<id>.fpk` with
+the Flows and `.fpi` with their index, compressed and with a checksum for
+every 64 KiB.
+
 ## A group: how members find each other
 
 `FERRICSTORE_DISCOVERY` picks how a node learns its members:
@@ -329,6 +382,13 @@ groups:
           ferricstore_backup_failing == 1
           or time() - ferricstore_backup_timestamp_seconds > 300
         for: 5m
+      - alert: FerricStoreArchiveStopped
+        expr: >-
+          ferricstore_archive_failing == 1
+          or time() - ferricstore_archive_waiting_since_timestamp_seconds > 7200
+        for: 30m
+      - alert: FerricStoreArchiveUnreadable
+        expr: ferricstore_archive_unreadable_flows > 0
 ```
 
 A node that is `Full` refuses new Flows until some finish, and one with
@@ -383,7 +443,8 @@ at once. It can go back to an older release until it stores the first of them:
   that carried less through several events: about 1 KiB of it, all events taken
   together. It writes a history with its next snapshot, or when such a Flow ends;
 - for 0.2.16 and before, until the first temporary login, or the first user with a
-  rule for `ACL|ISSUE`, be it `+` or `-`.
+  rule for `ACL|ISSUE`, be it `+` or `-`;
+- for 0.2.17 and before, until the first policy that names a class of the archive.
 
 From then on the older release refuses the data when it starts. So keep a copy of
 the data directory, taken while the node is stopped, if you may want to go back.

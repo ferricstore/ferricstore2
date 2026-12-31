@@ -24,8 +24,8 @@ mod resolve;
 
 pub use flags::PolicyFlags;
 pub use merge::merge;
-pub use normalize::normalize;
 pub(crate) use normalize::retry_override;
+pub use normalize::{archive_class, normalize};
 pub use request::{PolicyGet, PolicySet, parse_get, parse_set};
 pub use resolve::{Lifecycle, lifecycle, reply};
 
@@ -96,6 +96,9 @@ pub struct FlowPolicy {
     pub max_active_ms: Option<u64>,
     /// How often a Flow may be released before it moves on (ADR-048).
     pub max_releases: Option<u64>,
+    /// The class finished Flows are archived in once their retention ends;
+    /// without one they are removed (ADR-068).
+    pub archive: Option<String>,
     /// Type-wide retention, set only through the text form.
     pub retention: Option<Retention>,
     /// Type-wide retry override.
@@ -127,6 +130,9 @@ impl FlowPolicy {
         }
         if let Some(max) = self.max_releases {
             entries.push((b"max_releases".to_vec(), Term::int(max)));
+        }
+        if let Some(class) = &self.archive {
+            entries.push((b"archive".to_vec(), Term::text(class)));
         }
         if let Some(retry) = &self.retry {
             entries.push((b"retry".to_vec(), override_term(retry)));

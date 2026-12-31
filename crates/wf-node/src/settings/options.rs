@@ -50,6 +50,8 @@ pub struct Options {
     pub config: QueueNodeConfig,
     /// What the node backs itself up to, when it does (ADR-049).
     pub backup: Option<BackupConfig>,
+    /// Where it keeps finished Flows, when it does (ADR-068).
+    pub archive: Option<super::ArchiveSettings>,
     /// Entries applied between a member's snapshots.
     pub snapshot_every: u64,
     /// Entries a member keeps in its log behind a snapshot.
@@ -118,6 +120,7 @@ pub fn options(settings: &BTreeMap<String, String>, machine: Machine) -> Result<
     };
     Ok(Options {
         backup: super::backup(settings, &data_dir)?,
+        archive: super::archive(settings)?,
         data_dir,
         bind_host,
         advertise_host,

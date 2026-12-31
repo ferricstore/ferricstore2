@@ -16,7 +16,7 @@ use crate::supervision::shard::sink::Sink;
 use crate::supervision::shard::state::ShardState;
 use crate::supervision::shard::state::tally::Counted;
 use crate::supervision::shard::{self, Links, ShardInbox, ShardSender, ShardSummary};
-use crate::supervision::waiters::Waiters;
+use crate::supervision::waiters::{Message, Waiters};
 
 use super::router::{Router, ShardLink, auto_shard_table, new_turn_stripes};
 use super::{NodeError, QueueNodeConfig, credit};
@@ -43,7 +43,7 @@ impl Started {
         let (pressure, cold) = (first.pressure(), first.value_files());
         // It does not keep the log open.
         let waiting = sink.waiting(move || log.queued_bytes());
-        let written = (directory, cold, waiting);
+        let written = (directory, Arc::clone(&cold), waiting);
         let whose = Whose {
             role: role.clone(),
             member: matches!(sink, Sink::Group { .. }),
@@ -59,16 +59,13 @@ impl Started {
         let (waiter_sender, waiter_receiver) = mpsc::channel();
         let waiters = Waiters::new(waiter_sender, states.len());
         let inboxes: Vec<Arc<ShardInbox>> = (0..states.len()).map(|_| ShardInbox::new()).collect();
-        let waiter_inboxes = inboxes.clone();
-        let waiter_handle = waiters.clone();
-        let waiter = supervision::spawn("wf-waiters".into(), move || {
-            waiter_handle.run(&waiter_receiver, &waiter_inboxes);
-        })
-        .ok_or(NodeError::Thread)?;
-        // Shard 0 keeps the users; the view starts from what it restored.
+        let waiter = start_waiters(waiters.clone(), waiter_receiver, inboxes.clone())?;
+        // Shard 0 keeps both; the views start from what it restored.
         let users = Arc::new(wf_application::authorization::Users::default());
+        let packs = Arc::<supervision::packs::Packs>::default();
         if let Some(first) = states.first_mut() {
             first.keep_users(Arc::clone(&users));
+            first.keep_packs(Arc::clone(&packs));
         }
         let passwords = supervision::auth::start().ok_or(NodeError::Thread)?;
         let release_router = Arc::new(OnceLock::new());
@@ -123,6 +120,9 @@ impl Started {
             passing: OnceLock::new(),
             held: config.held,
             workers: supervision::workers::Workers::new(),
+            archive: OnceLock::new(),
+            cold,
+            packs,
             access: super::access::Access::new(users, passwords, directory.to_path_buf()),
         });
         if config.acl_auto_save {
@@ -138,6 +138,16 @@ impl Started {
             watch,
         })
     }
+}
+
+/// Starts the waiter thread.
+fn start_waiters(
+    waiters: Waiters,
+    told: mpsc::Receiver<Message>,
+    inboxes: Vec<Arc<ShardInbox>>,
+) -> Result<JoinHandle<()>, NodeError> {
+    let run = move || waiters.run(&told, &inboxes);
+    supervision::spawn("wf-waiters".into(), run).ok_or(NodeError::Thread)
 }
 
 /// Starts one thread per shard; each gets `shared`'s log, completions,

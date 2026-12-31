@@ -1,0 +1,160 @@
+//! Finished Flows kept in an object store after their retention (ADR-068): the
+//! shards set them aside, and the leader's archiver, a thread of its own, puts
+//! them into packs and has the shards remove those a stored pack has.
+
+mod archiver;
+mod job;
+mod names;
+mod status;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use wf_application::commands::flow::Term;
+use wf_application::commands::flow::archive::Waiting;
+use wf_application::commands::flow::policy::{PolicySet, archive_class};
+use wf_application::commands::queue::ServiceError;
+use wf_ports::archive::PackStore;
+
+use super::router::Router;
+use super::{NodeError, QueueNode};
+
+pub(super) use archiver::Running;
+pub use status::ArchiveStanding;
+pub(super) use status::{measured, status};
+
+/// Where a node keeps finished Flows, and how.
+#[derive(Clone)]
+pub struct ArchiveConfig {
+    /// The store packs are kept in.
+    pub store: Arc<dyn PackStore>,
+    /// What the name of every object begins with.
+    pub prefix: String,
+    /// The classes a type's policy may name.
+    pub classes: Vec<String>,
+    /// How long a Flow whose retention ended waits for others at most.
+    pub max_wait: Duration,
+    /// How long after it was begun a pack that is not stored was given up by
+    /// whoever wrote it, so that what there is of it is deleted.
+    pub abandoned_after: Duration,
+}
+
+impl ArchiveConfig {
+    /// How long a pack may take whoever began it: its two writes to the store
+    /// are given up after ten minutes each.
+    pub const ABANDONED_AFTER: Duration = Duration::from_mins(30);
+}
+
+/// Flows of a class that could not be read when their turn came.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Unread {
+    flows: u64,
+    /// What they take on disk.
+    bytes: u64,
+}
+
+/// How the archiver stands.
+#[derive(Debug, Default)]
+struct Standing {
+    /// What went wrong in the last try, and when.
+    failed: Option<(u64, String)>,
+    /// By class; one of which all could be read is not here.
+    unread: BTreeMap<String, Unread>,
+    /// What waited when it looked last, of every class.
+    waiting: Waiting,
+}
+
+/// A node's archive.
+pub(crate) struct Archive {
+    config: ArchiveConfig,
+    standing: Mutex<Standing>,
+}
+
+impl Archive {
+    fn standing(&self) -> MutexGuard<'_, Standing> {
+        self.standing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has(&self, class: &[u8]) -> bool {
+        let mut classes = self.config.classes.iter();
+        classes.any(|name| name.as_bytes() == class)
+    }
+}
+
+/// How often what an operator has to see to is said in the log.
+const REMIND: Duration = Duration::from_hours(1);
+
+/// When something was last said in the log.
+#[derive(Default)]
+pub(super) struct Reminder(Option<Instant>);
+
+impl Reminder {
+    /// Whether it is to be said now, for the first time or again.
+    fn due(&mut self) -> bool {
+        let due = self.0.is_none_or(|said| said.elapsed() >= REMIND);
+        if due {
+            self.0 = Some(Instant::now());
+        }
+        due
+    }
+}
+
+/// Says in the log that finished Flows wait on a node that has no archive for
+/// them.
+pub(super) fn remind(router: &Router, reminder: &mut Reminder) {
+    let waits = router.packs.wanted() && router.archive.get().is_none();
+    if waits && router.serving().is_ok() && reminder.due() {
+        tracing::warn!(
+            "the policy of a type names a class of the archive and this node has no archive: \
+             the type's finished Flows stay past their retention until FERRICSTORE_ARCHIVE_URL \
+             is set or FLOW.POLICY.SET takes the class away"
+        );
+    }
+}
+
+/// Refuses a set of a class the node does not have: its Flows would wait for
+/// ever. One that is no class at all is refused where policies are read.
+pub(super) fn check(router: &Router, set: &PolicySet) -> Result<(), ServiceError> {
+    let given = set.patch.iter().find(|(key, _)| key == b"archive");
+    let Some((_, Term::Bin(class))) = given else {
+        return Ok(());
+    };
+    if !archive_class(class) {
+        return Ok(());
+    }
+    let Some(archive) = router.archive.get() else {
+        return Err(ServiceError::rejected(
+            "ERR this node has no archive: FERRICSTORE_ARCHIVE_URL and \
+             FERRICSTORE_ARCHIVE_CLASSES set one"
+                .to_owned(),
+        ));
+    };
+    if archive.has(class) {
+        return Ok(());
+    }
+    Err(ServiceError::rejected(format!(
+        "ERR this node has no archive class '{}'; it has: {}",
+        String::from_utf8_lossy(class),
+        archive.config.classes.join(", ")
+    )))
+}
+
+impl QueueNode {
+    /// Keeps finished Flows as `config` says, those whose type's policy
+    /// names a class.
+    ///
+    /// # Errors
+    /// Refuses a second archive, and when its thread does not start.
+    pub fn archive_to(&mut self, config: ArchiveConfig) -> Result<(), NodeError> {
+        let router = self.router.as_ref().ok_or(NodeError::Stopped)?;
+        let archive = Arc::new(Archive {
+            config,
+            standing: Mutex::default(),
+        });
+        let twice = |_| NodeError::Archive("the node has one already".to_owned());
+        router.archive.set(Arc::clone(&archive)).map_err(twice)?;
+        self.archiver = Some(Running::start(router, archive)?);
+        Ok(())
+    }
+}

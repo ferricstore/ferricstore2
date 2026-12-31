@@ -2,6 +2,7 @@
 //! as Prometheus reads it. A name, once released, is a contract, and none of
 //! them holds anything a client named.
 
+mod archive;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -165,6 +166,9 @@ fn node(page: &mut Page, measures: &Measures) {
     }
     if let Some(status) = &measures.group {
         group(page, status);
+    }
+    if let Some(standing) = &measures.archive {
+        archive::archive(page, standing);
     }
     if let Some(standing) = &measures.backup {
         backup(page, standing);

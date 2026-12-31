@@ -43,6 +43,7 @@ Options after `STATE <state>` hold for that state only, up to the next `STATE`.
 |---|---|---|---|
 | `RETENTION_TTL_MS` | `retention.ttl_ms` | How long to keep a Flow after it ends, up to a year. | 7 days |
 | `HISTORY_MAX_EVENTS` | `retention.history_max_events` | How many events of its history to keep, up to 1,000,000. | 100,000 |
+| `ARCHIVE` | `archive` | Keep finished Flows in S3 when their retention ends, in this class of [the archive](archive.md); `NONE` (typed: `null`) for no longer. The class is one of those the node was started with. For the type only. | not kept |
 | `MAX_ACTIVE_MS` | `max_active_ms` | Give up on a Flow this long after it was made, or `infinity`. For the type only. | no limit |
 | `MAX_RELEASES` | `max_releases` | How many times a Flow may be [handed back](lifecycle.md#flowrelease) before a release counts as a retry. For the type only. | 100 |
 
@@ -149,6 +150,8 @@ A deploy that must not undo a newer one, in the typed form:
 |---|---|
 | `ERR stale flow policy generation` | Somebody changed it since. Read it again. |
 | `ERR flow policy has no option <name>` | A policy has no option of that name, or not for a state. Look for a typing error; nothing was set. |
+| `ERR this node has no archive class '<name>'; it has: ...` | The node was started with other classes. |
+| `ERR this node has no archive: ...` | The node was started without [an archive](archive.md). |
 | `ERR flow priority is not supported for fifo state` | A Flow with a priority in a `fifo` state. |
 | `ERR flow partition_key is required for fifo state` | A Flow without a partition in a `fifo` state. |
 

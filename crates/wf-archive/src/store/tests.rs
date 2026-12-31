@@ -2,6 +2,7 @@
 //! was asked.
 
 use std::net::{SocketAddr, TcpListener};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::*;
@@ -282,6 +283,29 @@ fn a_store_that_is_not_there_is_told_in_time() -> TestResult {
     };
     assert!(why.contains(&gone.to_string()), "{why}");
     assert!(started.elapsed() < Duration::from_secs(30));
+    Ok(())
+}
+
+/// A server that takes the request and says nothing.
+#[test]
+fn a_call_that_waits_ends_when_the_store_is_closed() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let store = Arc::new(store(listener.local_addr()?)?);
+    let putting = Arc::clone(&store);
+    let put = std::thread::spawn(move || putting.put("a", vec![1; 1_000]));
+    let (connection, _) = listener.accept()?;
+    let closing = Instant::now();
+    store.close();
+    let closed = Err(StoreError::Failed("the archive is closed".to_owned()));
+    let answer = put.join().map_err(|_| "the call panicked")?;
+    assert_eq!(answer, closed);
+    // And so does every later one.
+    assert_eq!(store.put("b", Vec::new()), closed);
+    assert_eq!(store.delete("a"), closed);
+    assert_eq!(store.read(&[whole("a")]), [closed.map(|()| Vec::new())]);
+    let took = closing.elapsed();
+    assert!(took < Duration::from_secs(5), "after {took:?}");
+    drop(connection);
     Ok(())
 }
 

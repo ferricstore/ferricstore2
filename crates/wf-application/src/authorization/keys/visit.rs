@@ -4,7 +4,7 @@
 
 use crate::commands::flow::governance::{self, approval};
 use crate::commands::flow::info::Scope;
-use crate::commands::flow::{FlowCommand, Term, fork, schedule};
+use crate::commands::flow::{FlowCommand, Term, archive, fork, schedule};
 use crate::commands::queue::{
     ClaimFlows, CompleteFlow, CreateFlows, PackedCompleteFlows, PackedCreateFlows,
     PackedMutationBatch,
@@ -100,7 +100,8 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
         FlowCommand::ValueMget(_)
         | FlowCommand::RunSteps(_)
         | FlowCommand::RetentionCleanup(_)
-        | FlowCommand::QueryIndexes(_) => emit(GLOBAL),
+        | FlowCommand::QueryIndexes(_)
+        | FlowCommand::Archive(archive::Command::Status) => emit(GLOBAL),
         FlowCommand::Mutate(_)
         | FlowCommand::StartAndClaim(_)
         | FlowCommand::Signal(_)

@@ -131,56 +131,55 @@ mod suite {
         Ok(())
     }
 
-    fn user(name: &str, rules: Option<&str>) -> Logged {
+    /// The record of this kind under `name` is now `value`.
+    fn kept(kind: Kind, name: &str, value: &str) -> Logged {
         Logged::Governance {
             partition: Partition::parse(name.as_bytes()),
-            kind: Kind::User.tag(),
+            kind: kind.tag(),
             name: name.as_bytes().to_vec(),
-            value: rules.map(|rules| rules.as_bytes().to_vec()),
+            value: Some(value.as_bytes().to_vec()),
         }
     }
 
-    /// Users are shard 0's, so its marker tells whether a snapshot has a
-    /// change of one, not the marker of the shard the name hashes to.
+    /// Users and packs are shard 0's, so its marker tells whether a snapshot has
+    /// a change of one, not the marker of the shard the name hashes to.
     #[test]
-    fn a_change_of_a_user_after_the_first_shard_s_marker_is_replayed() -> TestResult {
+    fn a_change_of_what_the_first_shard_keeps_is_replayed_after_its_marker() -> TestResult {
         let names = ["ann", "bob", "cy", "dee", "eve", "fay"];
         let elsewhere = |name: &&str| shard_index(&Partition::parse(name.as_bytes()), 2) == Some(1);
         assert!(names.iter().any(elsewhere), "no name of the second shard");
-        let (mut states, _dir) = shards()?;
-        let mut cut = Cut::new(7, 0, 2);
-        let mut replay = Replay::new(&mut states, 2, Some(&mut cut));
-        let mut apply = |change: Logged| -> TestResult {
-            let record = change.encode().ok_or("the change does not encode")?;
-            Ok(replay
-                .apply(&record)
-                .map_err(|error| format!("{error:?}"))?)
-        };
-        let marker = |shard| Logged::Marker { snapshot: 7, shard };
-        for name in names {
-            apply(user(name, Some("on nopass ~* +@all")))?;
+        for kind in [Kind::User, Kind::Pack] {
+            let (mut states, _dir) = shards()?;
+            let mut cut = Cut::new(7, 0, 2);
+            let mut replay = Replay::new(&mut states, 2, Some(&mut cut));
+            let mut apply = |change: Logged| -> TestResult {
+                let record = change.encode().ok_or("the change does not encode")?;
+                Ok(replay
+                    .apply(&record)
+                    .map_err(|error| format!("{error:?}"))?)
+            };
+            let marker = |shard| Logged::Marker { snapshot: 7, shard };
+            for name in names {
+                apply(kept(kind, name, "on nopass ~* +@all"))?;
+            }
+            apply(marker(0))?;
+            apply(kept(kind, "ann", "on nopass ~* +ping"))?;
+            let others = names.iter().skip(1);
+            let off = others.map(|name| kept(kind, name, "off nopass ~* +ping"));
+            apply(Logged::Group(off.collect()))?;
+            apply(marker(1))?;
+            let found: Vec<(String, String)> = states[0]
+                .governance_records()
+                .map(|(_, name, value)| (lossy(name), lossy(value)))
+                .collect();
+            let on = |name| ["off", "on"][usize::from(name == "ann")];
+            let expected = names.iter().map(|name| {
+                let value = format!("{} nopass ~* +ping", on(*name));
+                ((*name).to_owned(), value)
+            });
+            let expected: Vec<(String, String)> = expected.collect();
+            assert_eq!(found, expected, "{kind:?}");
         }
-        apply(marker(0))?;
-        apply(user("ann", Some("on nopass ~* +ping")))?;
-        apply(Logged::Group(
-            names[1..]
-                .iter()
-                .map(|name| user(name, Some("off nopass ~* +ping")))
-                .collect(),
-        ))?;
-        apply(marker(1))?;
-        let kept: Vec<(String, String)> = states[0]
-            .governance_records()
-            .map(|(_, name, rules)| (lossy(name), lossy(rules)))
-            .collect();
-        let expected: Vec<(String, String)> = names
-            .iter()
-            .map(|name| {
-                let on = if *name == "ann" { "on" } else { "off" };
-                ((*name).to_owned(), format!("{on} nopass ~* +ping"))
-            })
-            .collect();
-        assert_eq!(kept, expected);
         Ok(())
     }
 

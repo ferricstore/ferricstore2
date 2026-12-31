@@ -170,7 +170,7 @@ modules = { worker = true, handler = true, shutdown = true, client = false }
 
 [packages.wf-node]
 kind = "runtime"
-normal = ["wf-types", "wf-domain", "wf-ports", "wf-application", "wf-storage", "wf-consensus", "wf-projection", "wf-wire", "wf-api-http", "wf-api-tcp", "wf-worker"]
+normal = ["wf-types", "wf-domain", "wf-ports", "wf-application", "wf-archive", "wf-storage", "wf-consensus", "wf-projection", "wf-wire", "wf-api-http", "wf-api-tcp", "wf-worker"]
 dev = ["wf-test-support"]
 modules = { configuration = true, composition = true, metrics = true, supervision = true, shutdown = true, recovery = true, settings = true, verbs = true }
 # ADR-011: src/main.rs is the node binary.

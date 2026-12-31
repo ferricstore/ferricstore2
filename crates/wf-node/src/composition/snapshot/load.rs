@@ -180,7 +180,13 @@ fn load_image(
             later.users.push((shard, name, value));
             continue;
         }
-        into.of(&Partition::parse(&name))?
+        let first = Kind::from_tag(kind).is_some_and(Kind::on_first_shard);
+        let owner = if first {
+            into.states.first_mut().ok_or(NodeError::SnapshotImage)?
+        } else {
+            into.of(&Partition::parse(&name))?
+        };
+        owner
             .restore_governance(kind, &name, Some(value))
             .map_err(|_| NodeError::SnapshotImage)?;
     }

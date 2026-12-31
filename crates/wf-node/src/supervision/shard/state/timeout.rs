@@ -177,7 +177,7 @@ impl ShardState {
         let max = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut logged = self.time_out(wall, now, max);
         let timeouts = logged.len();
-        let remaining = max.saturating_sub(timeouts);
+        let remaining = self.set_aside(now, max.saturating_sub(timeouts));
         let (keys, hashes, history, values_count) = self.collect_expired(now, remaining);
         let flows = keys.len();
         if !keys.is_empty() {
@@ -190,11 +190,8 @@ impl ShardState {
         let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
         // Whether this shard still has work due, so the reply's
         // continuation is exact (audit gap G8).
-        let more = self
-            .expiries
-            .first_key_value()
-            .is_some_and(|((until, _), _)| *until <= now)
-            || self.any_overdue(now);
+        let more =
+            self.removals.first_due().is_some_and(|until| until <= now) || self.any_overdue(now);
         let cleaned = Cleaned {
             flows: count(flows),
             history,
@@ -216,15 +213,7 @@ impl ShardState {
         let mut hashes = Vec::new();
         let mut history = 0_u64;
         let mut values_count = 0_u64;
-        if remaining == 0
-            || self
-                .expiries
-                .first_key_value()
-                .is_none_or(|((until, _), _)| *until > now)
-        {
-            return (keys, hashes, history, values_count);
-        }
-        for (_, key) in self.expiries.range(..=(now, u64::MAX)).take(remaining) {
+        for (_, key) in self.removals.due(now).take(remaining) {
             match self.records.get_key(key) {
                 Some(Placed::Hot(entry) | Placed::Warm(entry))
                     if terminal(entry.record.state()) =>

@@ -45,11 +45,11 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
 **How it gets there**
 
 4. **The shard sets due Flows of such a type aside** in place of removing them. They stay as they are, in memory and on disk, and can still be
-   read. Only the leader does; a follower does not know of it, and a new leader sets them aside again.
-   `FLOW.RETENTION_CLEANUP` leaves them and counts them.
-5. **One thread on the leader, the archiver, packs them**, one pack per class over all shards, closed at 64 MiB of images or when the
-   oldest has waited an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`). It reads the cold files itself, so a shard only tells
-   where they are.
+   read and are counted by `FLOW.INFO` and `FLOW.STATS`. Only the leader does; a follower does not know of it, and a new leader sets them aside again.
+   `FLOW.RETENTION_CLEANUP` leaves them and does not count them as removed.
+5. **One thread on the leader, the archiver, packs them**, one pack per class over all shards, closed at 64 MiB of images or 100,000 Flows, or when the
+   oldest has waited an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`). After a full pack the rest goes at once. It reads the cold files itself, so a shard only tells
+   where they are. A Flow whose image is still in memory is written out by its shard, at most 512 Flows or 4 MiB in one turn.
 6. **A pack is two objects**, `<prefix>/<class>/<yyyy>/<mm>/<dd>/<uuidv7>.fpk` with the Flows and the same name with `.fpi` with its index: where each Flow is,
    its key, type, state and times, and a bloom filter of the keys, 10 bits each. Each is one PUT, so there is no unfinished multipart upload. Every block
    has a checksum. A pack can be read without this node's data, and the index can be made again from the pack.
@@ -58,12 +58,17 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
    2. the pack as *stored*, with its counts and times, once both objects are there;
    3. each shard's `Expire` of the Flows in it that are still what was read: same place on disk, same removal time.
 
-   A Flow that changed meanwhile stays and goes into a later pack.
+   A Flow that changed meanwhile stays and goes into a later pack. So does one that only went from memory to disk meanwhile: it is in two packs with the same content.
 8. **What a crash leaves.** Before step 2: objects whose name is in the log as begun. The leader deletes them once they are older
    than an upload may take, then their name. Between 2 and 3: Flows that are in a pack and still here. They are
    packed once more; a read takes the newest. Nothing is lost at any point, and the bucket is never listed.
+   A leader's own failed try is deleted before its next one begins, under a new name. So while a store is away nothing more is begun than one pack,
+   and the delete asks whether it is back at little cost. It deletes only what shard 0 still tells as begun after it answered everything asked before, so a pack whose
+   *stored* is under way is never taken for a failed one.
 9. **While the store cannot be reached, Flows wait** and use memory and disk as before their retention ended. The guards for
-   both (ADR-054, ADR-057) bound it, as for anything else. `FLOW.ARCHIVE.STATUS` tells how many wait, since when, and the last error; the log warns.
+   both (ADR-054, ADR-057) bound it, as for anything else. `FLOW.ARCHIVE.STATUS` tells how many wait, since when, and the last error; the log warns, and
+   the metrics page has it. The same holds for a class that a policy names and the node does not have any more.
+   **A Flow whose file is damaged stays**, is counted as unreadable, and is looked at again once per `MAX_WAIT`; it does not hold up the others.
 
 **Which packs there are**
 
@@ -83,7 +88,7 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     when the id is taken. Nothing fires: no parent is told and no event is added.
 16. **`FLOW.ARCHIVE.ERASE id [PARTITION p]`** takes one Flow out of every pack that has it, by writing those again without it.
 17. **`FLOW.GET` never looks in the archive**, so it never waits for S3.
-18. Any member that has the store's settings answers GET, LIST and STATUS. The reads run on their own few threads; 64 may wait, the next is told to come back.
+18. Any member that has the store's settings answers GET and LIST. STATUS is the leader's, for only it knows what waits. The reads run on their own few threads; 64 may wait, the next is told to come back.
 19. **Rights**: as `FLOW.GET` on the Flow's partition, and for a login of some types the type found there. `RESTORE` as a create. `ERASE` needs `+@admin`.
 
 **The store**
@@ -93,7 +98,10 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
 21. **A new crate, `wf-archive`**, has it, `zstd` and the pack's form. `wf-node` has the archiver and the reads. A port in `wf-ports` is between them, so all tests of the
     node run on a store in memory that can be told to fail.
 22. **Settings**: `FERRICSTORE_ARCHIVE_URL` (`s3://bucket/prefix`), the two above, and the `AWS_*` variables for region, keys, roles and endpoint. A node with classes
-    and no store, or the other way round, does not start. Keys are never logged.
+    and no store, or the other way round, does not start. Keys are never logged. The bucket and the prefix stay the same as long as the data does: the registry has
+    names, not addresses.
+23. **A stop ends the archive at once**: the store is closed first, which ends the call the archiver waits in (at most ten minutes otherwise). What it was
+    writing shows as begun and is deleted later. A leader that lost its group stops the same way before its next step.
 
 ## Dependencies
 
@@ -139,7 +147,11 @@ their renewal, each to be kept right for years. That is the larger risk.
   deleted by the copy. So the copy gets a prefix of its own, and a node deletes only below its own prefix. The backup guide says so.
 - **An image form becomes a form for years.** A pack says which format level wrote it, and one stored pack is kept in the tests as a file, so a release that no longer reads it fails.
 - **A pack with a bad byte** fails its block's checksum: the Flows of that block are told as unreadable, the others are read.
-- **Memory**: one pack being built (at most 64 MiB and one Flow), 64 MiB of filters and indexes, one block per read.
+- **Memory**: one pack being built (at most 64 MiB and one Flow), 64 MiB of filters and indexes, one block per read. A Flow that waits takes what it took before.
+- **Snapshots while Flows wait** name each cold Flow that went after the first of those that wait was due (28 bytes), since its place in the order of removal no longer
+  says that it is gone. With the store away for a day at 100 other Flows/s that is 240 MB in a snapshot; the alert is for well before that.
+- **A value shared by many Flows** is in the pack once for each of them. In one block it compresses to almost nothing; over blocks it is repeated. A list of shared
+  values would make a Flow's body unreadable without a second lookup.
 - **Personal data**: a Flow erased is also in a pack that was begun and not finished. Those are deleted by name, which is why they are in the log.
 
 ## Steps
@@ -163,3 +175,23 @@ object, which for a delete would have meant "done". Two tests over TLS came afte
 
 Once by hand against a real MinIO, which compares signatures: 64 MB written in 0.25 s and read in 0.29 s, parts read, objects deleted twice, and a missing bucket and
 a wrong key each told as what they are.
+
+**Step 2**, 31 Dec 2026, macOS (Apple M4 Max). Tests first where it says so:
+
+- The policy's key, setting aside, the registry, a Flow's body, the archiver and `STATUS`: each test failed on functions that did nothing, or on a node
+  without the feature, before the code. Of the archiver's: 13 of 13.
+- Written with or after the code: when a pack is due, the names, a new Flow with the id of one that is in a pack, and a leader that lost its group.
+- Found by a test that failed on the code itself: a waiting Flow that went to disk was still counted with no bytes, so a pack was not closed at 64 MiB; and a member's stop waited
+  for the call the archiver was in, up to ten minutes. On the way, and older than this: the shards of a follower but the first did not have the policies, so
+  `FLOW.ATTRIBUTES` there left Flows out. It is a fix of its own.
+
+By hand, a release build with 16 shards beside a real MinIO in a container, on a machine that was busy with other work:
+
+| | |
+|---|---|
+| 200,000 finished Flows of 4.6 KB each | in 14 packs, 26 s after the first was due, 170 MB of 929 MB; the next pack follows a full one at once |
+| One full pack: 14,450 such Flows | 0.3 to 0.4 s to read, pack and store, and about as long to remove the Flows |
+| 300,000 Flows of 2.5 KB in 12 packs | 0.2 to 0.4 s each |
+| Creates by four other clients, before and meanwhile | median 5.3 and 5.3 ms, 99% within 19 and 54 ms, longest 231 and 248 ms |
+| The store frozen for 70 s while a pack was sent | the pack was stored once it went on. `last_error` told nothing by then, which is why the alert looks at the wait too |
+| The node killed four times at the moment a pack was begun, 60,000 Flows | all 60,000 in packs, none left on the node, two objects for each pack |

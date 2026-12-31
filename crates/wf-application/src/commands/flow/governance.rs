@@ -38,6 +38,9 @@ pub enum Kind {
     Limit,
     /// An ACL user, by name, kept on shard 0 (ADR-030).
     User,
+    /// A pack of finished Flows in the archive, by its UUID, kept on shard 0
+    /// (ADR-068).
+    Pack,
 }
 
 impl Kind {
@@ -50,7 +53,15 @@ impl Kind {
             Self::Budget => 3,
             Self::Limit => 4,
             Self::User => 5,
+            Self::Pack => 6,
         }
+    }
+
+    /// Whether the first shard keeps every record of the kind, wherever its name
+    /// hashes to.
+    #[must_use]
+    pub const fn on_first_shard(self) -> bool {
+        matches!(self, Self::User | Self::Pack)
     }
 
     /// The kind tagged `tag`.
@@ -62,6 +73,7 @@ impl Kind {
             3 => Some(Self::Budget),
             4 => Some(Self::Limit),
             5 => Some(Self::User),
+            6 => Some(Self::Pack),
             _ => None,
         }
     }

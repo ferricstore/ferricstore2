@@ -313,7 +313,7 @@ impl ShardState {
             Slot::Warm(entry, stub) => {
                 // The removal the stub was given, in case the retention
                 // setting changed since.
-                self.expiries.remove(&(stub.removal, stub.sequence));
+                self.removals.remove(&(stub.removal, stub.sequence));
                 self.forget(&stub);
                 Some(entry)
             }
@@ -324,7 +324,7 @@ impl ShardState {
                 if loaded.is_none() {
                     self.unindex_stub(&stored, &stub);
                 }
-                self.expiries.remove(&(stub.removal, stub.sequence));
+                self.removals.remove(&(stub.removal, stub.sequence));
                 self.forget(&stub);
                 loaded
             }
@@ -345,7 +345,7 @@ impl ShardState {
             (stub.updated_at, stub.sequence),
         );
         self.attr_index.remove(stub.sequence, stub.updated_at);
-        self.expiries.remove(&(stub.removal, stub.sequence));
+        self.removals.remove(&(stub.removal, stub.sequence));
     }
 
     /// Binds the shard inbox so `wf-cold` wakes this shard immediately once

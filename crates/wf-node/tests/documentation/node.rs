@@ -29,6 +29,9 @@ impl Node {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
             .args(["--port", "0", "--shards", "2"])
             .args(["--http-enabled", "true", "--http-port", "0"])
+            // Nothing of the archive is asked for before a Flow waited an hour.
+            .args(["--archive-url", "s3://my-flows/examples"])
+            .args(["--archive-classes", "audit"])
             .args(["--stop-with-stdin", "true", "--data-dir"])
             .arg(&dir)
             .stdin(Stdio::piped())

@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use wf_application::commands::queue::{Partition, ServiceError, shard_for_slot};
 use wf_consensus::group::{Passing, Reader};
+use wf_storage::cold::ColdStore;
 
+use crate::supervision::packs::Packs;
 use crate::supervision::pressure::Pressure;
 use crate::supervision::shard::level::Active;
 use crate::supervision::shard::role::Role;
@@ -103,6 +105,13 @@ pub(crate) struct Router {
     pub(crate) held: bool,
     /// The workers that live, while the node leads (ADR-067).
     pub(crate) workers: Workers,
+    /// Where finished Flows are kept, set once when the node has an archive
+    /// (ADR-068).
+    pub(crate) archive: OnceLock<Arc<super::archive::Archive>>,
+    /// The files of the finished Flows that are on disk.
+    pub(crate) cold: Arc<ColdStore>,
+    /// Which packs of finished Flows there are.
+    pub(crate) packs: Arc<Packs>,
 }
 
 /// Called once with whether the shards may answer a read.

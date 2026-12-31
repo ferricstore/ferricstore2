@@ -10,6 +10,7 @@ pub(crate) mod completer;
 pub mod health;
 pub mod lifeline;
 pub mod log;
+pub(crate) mod packs;
 pub mod pressure;
 pub(crate) mod scheduler;
 pub(crate) mod shard;

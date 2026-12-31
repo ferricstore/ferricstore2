@@ -68,7 +68,7 @@ pub(crate) fn peek_owner(record: &[u8], route_bytes: &impl Fn(&[u8]) -> usize) -
             let Ok(kind) = reader.u8() else {
                 return PeekOwner::Decode;
             };
-            if kind == Kind::User.tag() {
+            if Kind::from_tag(kind).is_some_and(Kind::on_first_shard) {
                 PeekOwner::Shard(0)
             } else {
                 PeekOwner::Shard(route_bytes(part_bytes))

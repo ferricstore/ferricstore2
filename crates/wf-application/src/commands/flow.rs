@@ -6,6 +6,7 @@
 //! shard that owns the Flow and replies with the [`Term`] the Elixir server
 //! would send.
 
+pub mod archive;
 mod attached;
 pub mod children;
 pub mod claim;
@@ -102,6 +103,8 @@ pub enum FlowCommand {
     Fork(Box<fork::Command>),
     /// `FLOW.WORKER_HEARTBEAT`, `FLOW.WORKER_LEAVE` or `FLOW.WORKERS` (ADR-067).
     Workers(Box<workers::Command>),
+    /// A `FLOW.ARCHIVE` command (ADR-068).
+    Archive(archive::Command),
 }
 
 impl FlowCommand {
@@ -159,7 +162,8 @@ impl FlowCommand {
             | Self::Info(_)
             | Self::QueryIndexes(_)
             | Self::Schedule(_)
-            | Self::Workers(_) => None,
+            | Self::Workers(_)
+            | Self::Archive(_) => None,
         }
     }
 }
@@ -223,6 +227,7 @@ fn commands(name: &str, args: &Term) -> Result<FlowCommand, FlowError> {
         "FLOW.FORK.CANCEL" => {
             fork::parse_cancel(args).map(|cancel| fork::Command::Cancel(cancel).into())
         }
+        name if archive::is_archive(name) => archive::parse(name, args).map(FlowCommand::Archive),
         name if workers::is_workers(name) => {
             workers::parse(name, args).map(|command| FlowCommand::Workers(Box::new(command)))
         }

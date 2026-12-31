@@ -25,6 +25,7 @@ impl Request {
             Self::RunSteps { items, .. } => items.len(),
             Self::ValueRead { refs, .. } => refs.len(),
             Self::Replay { items, .. } => items.len(),
+            Self::Archive(op) => op.weight(),
             _ => 1,
         };
         items.max(1)
@@ -88,6 +89,7 @@ impl Request {
             Self::Capture(capture) => (capture.done)(Err(error)),
             Self::Flow { done, .. } | Self::User { done, .. } => done(Err(error)),
             Self::Limit(op) => op.fail(error),
+            Self::Archive(op) => op.fail(error),
             Self::GetEncoded { done, .. } => done(Err(error)),
             Self::HistoryEncoded { done, .. } => done(Err(error)),
             Self::QueryEncoded { done, .. } => done(Err(error)),

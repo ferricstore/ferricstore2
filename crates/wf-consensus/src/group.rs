@@ -31,7 +31,7 @@ use openraft::{OptionalSend, impls};
 pub use copied::{committed, skip_head};
 pub use founding::{Others, found, others};
 pub use join::serve_member;
-pub use level::{LISTS, LOGINS, NEWEST, OLDEST, RELEASES, Reads};
+pub use level::{ARCHIVE, LISTS, LOGINS, NEWEST, OLDEST, RELEASES, Reads};
 pub use log_store::LogStore;
 pub use member::{
     Changed, ELECTION_TIMEOUT, Levels, Member, MemberConfig, MemberError, Other, Status,

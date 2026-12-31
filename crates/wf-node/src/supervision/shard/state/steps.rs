@@ -198,7 +198,7 @@ impl ShardState {
             key,
             (updated, sequence),
         );
-        self.expiries.insert((removal_at, sequence), key.clone());
+        self.removals.insert((removal_at, sequence), key.clone());
         self.cold.demote.push_back(key.clone());
         Ok(())
     }

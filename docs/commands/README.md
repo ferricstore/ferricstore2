@@ -152,6 +152,12 @@ Some commands have one form only; their page says so.
 | [`FLOW.POLICY.SET`](policies.md#flowpolicyset) | 542 | Say how a type retries, keeps and orders its Flows |
 | [`FLOW.POLICY.GET`](policies.md#flowpolicyget) | 543 | See what holds for a type |
 
+**[Keeping finished Flows](archive.md)**
+
+| Command | Opcode | What it is for |
+|---|---|---|
+| [`FLOW.ARCHIVE.STATUS`](archive.md#flowarchivestatus) | 614 | See what is kept in S3 and what waits |
+
 **[Reading and counting](reading.md)**
 
 | Command | Opcode | What it is for |

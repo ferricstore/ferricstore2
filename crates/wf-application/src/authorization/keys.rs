@@ -8,7 +8,7 @@
 use crate::commands::flow::governance::{self, approval};
 use crate::commands::flow::info::Scope;
 use crate::commands::flow::{FlowCommand, Term};
-use crate::commands::flow::{fork, schedule};
+use crate::commands::flow::{archive, fork, schedule};
 use crate::commands::queue::{
     ClaimFlows, CompleteFlow, CreateFlows, PackedCompleteFlows, PackedCreateFlows,
     PackedMutationBatch,
@@ -71,7 +71,8 @@ pub fn access(command: &str) -> Access {
         | "FLOW.SCHEDULE.LIST"
         | "FLOW.VALUE.MGET"
         | "FLOW.FORK.GET"
-        | "FLOW.WORKERS" => Access::Read,
+        | "FLOW.WORKERS"
+        | "FLOW.ARCHIVE.STATUS" => Access::Read,
         "FLOW.CREATE"
         | "FLOW.CREATE_MANY"
         | "FLOW.WORKER_HEARTBEAT"
@@ -227,7 +228,8 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
         FlowCommand::ValueMget(_)
         | FlowCommand::RunSteps(_)
         | FlowCommand::RetentionCleanup(_)
-        | FlowCommand::QueryIndexes(_) => vec![GLOBAL],
+        | FlowCommand::QueryIndexes(_)
+        | FlowCommand::Archive(archive::Command::Status) => vec![GLOBAL],
         // One Flow, by its partition or id.
         FlowCommand::Mutate(_)
         | FlowCommand::StartAndClaim(_)

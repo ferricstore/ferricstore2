@@ -320,6 +320,7 @@ impl FlowService for Scripted {
             FlowCommand::Query(query) => reply(Ok(Term::Bin(query.text))),
             FlowCommand::QueryIndexes(_) => reply(Ok(Term::text("indexes"))),
             FlowCommand::Schedule(_) => reply(Ok(Term::text("schedule"))),
+            FlowCommand::Archive(_) => reply(Ok(Term::text("archive"))),
             FlowCommand::Workers(command) => reply(Ok(Term::Bin(command.pool().to_vec()))),
             // Echoes the source id, or the group's name.
             FlowCommand::Fork(command) => reply(Ok(Term::Bin(command.target().0.to_vec()))),

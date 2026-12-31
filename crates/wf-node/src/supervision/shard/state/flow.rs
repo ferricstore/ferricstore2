@@ -100,7 +100,8 @@ impl ShardState {
             | FlowCommand::Info(_)
             | FlowCommand::QueryIndexes(_)
             | FlowCommand::Schedule(_)
-            | FlowCommand::Workers(_) => (Err(ServiceError::Unavailable), None),
+            | FlowCommand::Workers(_)
+            | FlowCommand::Archive(_) => (Err(ServiceError::Unavailable), None),
         }
     }
 

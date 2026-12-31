@@ -14,8 +14,13 @@ use super::records::Placed;
 use super::{Entry, Key, Logged, Parts, ShardState};
 
 fn terminal(entry: &Entry) -> bool {
+    ended(entry.record.status())
+}
+
+/// Whether a Flow of `status` finished.
+pub(super) const fn ended(status: WorkflowStatus) -> bool {
     matches!(
-        entry.record.status(),
+        status,
         WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
     )
 }
@@ -51,30 +56,27 @@ impl ShardState {
 
     pub(super) fn schedule_removal(&mut self, key: &Key, entry: &Entry) {
         if let Some(slot) = self.removal_slot(entry) {
-            self.expiries.insert(slot, key.clone());
+            self.removals.insert(slot, key.clone());
         }
     }
 
     pub(super) fn unschedule_removal(&mut self, entry: &Entry) {
         if let Some(slot) = self.removal_slot(entry) {
-            self.expiries.remove(&slot);
+            self.removals.remove(&slot);
         }
     }
 
     /// Removes up to `max` terminal records whose retention ended by `now`;
     /// returns the change to log, if any.
     pub(crate) fn sweep(&mut self, now: u64, max: usize) -> Option<Logged> {
-        if self
-            .expiries
-            .first_key_value()
-            .is_none_or(|((until, _), _)| *until > now)
-        {
+        if self.removals.first_due().is_none_or(|until| until > now) {
             return None;
         }
+        let max = self.set_aside(now, max);
         // The due list holds each key with its hash: the sweep hashes nothing.
         let (keys, hashes): (Vec<Parts>, Vec<KeyHash>) = self
-            .expiries
-            .range(..=(now, u64::MAX))
+            .removals
+            .due(now)
             .take(max)
             .map(|(_, key)| (key.to_parts(), key.cached_hash()))
             .unzip();
@@ -170,7 +172,7 @@ impl ShardState {
                 self.unindex(&stored, None, &entry);
                 self.unschedule_removal(&entry);
                 self.unschedule_deadline(&entry);
-                self.expiries.remove(&(stub.removal, stub.sequence));
+                self.removals.remove(&(stub.removal, stub.sequence));
                 self.unlisted(&stub);
                 add_release(releases, stub.file());
                 false

@@ -2026,6 +2026,7 @@ dependencies = [
  "wf-api-http",
  "wf-api-tcp",
  "wf-application",
+ "wf-archive",
  "wf-consensus",
  "wf-domain",
  "wf-ports",

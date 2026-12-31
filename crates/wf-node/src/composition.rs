@@ -9,6 +9,7 @@
 
 mod access;
 mod admission;
+mod archive;
 mod backup;
 mod claim;
 mod cleanup;
@@ -35,6 +36,7 @@ mod schedule;
 pub(crate) mod snapshot;
 mod started;
 mod upgrade;
+mod uuid;
 
 use std::path::Path;
 use std::sync::{Arc, mpsc};
@@ -54,10 +56,11 @@ use crate::supervision::shard::sink::Sink;
 use crate::supervision::waiters::Waiters;
 use crate::supervision::{self, completer, scheduler, snapshots};
 pub use admission::Admission;
+pub use archive::ArchiveConfig;
 pub use backup::BackupConfig;
 pub use config::QueueNodeConfig;
 pub use error::NodeError;
-pub use measures::{BackupStanding, Measures, ShardMeasures};
+pub use measures::{ArchiveStanding, BackupStanding, Measures, ShardMeasures};
 use replay::Replay;
 pub use replica::Replica;
 use router::Router;
@@ -87,6 +90,8 @@ pub struct QueueNode {
     snapshotter: Option<JoinHandle<()>>,
     /// The node's backup of itself, when it has one (ADR-049).
     backup: Option<backup::Running>,
+    /// Puts finished Flows in packs, when it has an archive (ADR-068).
+    archiver: Option<archive::Running>,
     /// Schedule commands for the schedule thread (ADR-014 step 13).
     schedule_jobs: Option<mpsc::Sender<scheduler::Job>>,
     scheduling: Option<JoinHandle<()>>,
@@ -99,10 +104,11 @@ pub struct QueueNode {
 }
 
 /// What the schedule thread does at each poll; whether a schedule fired.
-fn tick(router: &Router, swept: &mut Instant) -> bool {
+fn tick(router: &Router, (swept, said): (&mut Instant, &mut archive::Reminder)) -> bool {
     if swept.elapsed() >= SWEEP {
         *swept = Instant::now();
         access::sweep(router);
+        archive::remind(router, said);
     }
     schedule::poll(router)
 }
@@ -115,12 +121,12 @@ fn start_schedules(
     let (jobs_sender, jobs) = mpsc::channel();
     let router = Arc::downgrade(router);
     let thread = supervision::spawn("wf-schedules".into(), move || {
-        let mut swept = Instant::now();
+        let mut swept = (Instant::now(), archive::Reminder::default());
         let tick = poll.map(|_| {
             move || {
                 router
                     .upgrade()
-                    .is_some_and(|router| tick(&router, &mut swept))
+                    .is_some_and(|router| tick(&router, (&mut swept.0, &mut swept.1)))
             }
         });
         scheduler::run(&jobs, poll.unwrap_or(Duration::from_secs(3_600)), tick);
@@ -293,6 +299,7 @@ impl QueueNode {
             snapshot_stop: Some(snapshot_stop),
             snapshotter: Some(snapshotter),
             backup,
+            archiver: None,
             schedule_jobs: Some(schedule_jobs),
             scheduling: Some(scheduling),
             group: None,
@@ -343,6 +350,9 @@ impl Drop for QueueNode {
     fn drop(&mut self) {
         if let Some(backup) = self.backup.as_ref() {
             backup.stopping();
+        }
+        if let Some(archiver) = self.archiver.take() {
+            archiver.finish();
         }
         // A replicated node stops its member first, so nothing applies to
         // shards that are stopping; before it, the backup that asks it what

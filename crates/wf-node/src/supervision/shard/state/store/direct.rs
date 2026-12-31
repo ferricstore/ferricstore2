@@ -192,7 +192,7 @@ impl ShardState {
             );
         }
         if let Some(slot) = removal {
-            self.expiries.insert(slot, key.clone());
+            self.removals.insert(slot, key.clone());
         }
         if is_term {
             self.cold.demote.push_back(key.clone());

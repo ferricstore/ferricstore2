@@ -77,6 +77,12 @@ impl Table {
             .map(|(stored, found)| (stored, Placed::from(found)))
     }
 
+    /// The stub under `key`, if the Flow is on disk; loaded for this round, it
+    /// is so still.
+    pub(in super::super) fn stub(&self, key: &Key) -> Option<&Stub> {
+        self.stubbed.get_key(key)
+    }
+
     /// Removes `key`, returning its prior [`SlotId`] when it was hot.
     pub(in super::super) fn remove_entry_with_slot<Q: KeyLookup>(
         &mut self,

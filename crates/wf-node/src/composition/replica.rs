@@ -269,6 +269,7 @@ impl QueueNode {
             snapshot_stop: None,
             snapshotter: None,
             backup,
+            archiver: None,
             schedule_jobs: Some(schedule_jobs),
             scheduling: Some(scheduling),
             group: Some(Group {

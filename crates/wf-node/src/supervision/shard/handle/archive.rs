@@ -1,0 +1,83 @@
+//! The archiver's requests to a shard (ADR-068): what waits for a pack, where
+//! those Flows are, the removal of those a stored pack has, and, on shard 0,
+//! which packs there are.
+
+use std::collections::BTreeMap;
+
+use wf_application::commands::queue::ServiceError;
+
+use super::super::super::completer::Finish;
+use super::super::Done;
+use super::super::command::RoundLog;
+use super::super::state::archive::{Ends, Most, Packed, Taken, Waiting};
+use super::super::state::{PackChange, ShardState};
+
+/// One request of the archiver.
+pub(crate) enum ArchiveOp {
+    /// What waits here, by class.
+    Waiting {
+        done: Done<BTreeMap<String, Waiting>>,
+    },
+    /// The first Flows that wait for `class` after `after`, up to `most`.
+    Take {
+        class: String,
+        after: Option<Ends>,
+        most: Most,
+        done: Done<Vec<Taken>>,
+    },
+    /// Removes those of these Flows that are still what a stored pack has.
+    Remove { packed: Vec<Packed>, done: Done<()> },
+    /// Changes which packs there are, on shard 0.
+    Pack { change: PackChange, done: Done<()> },
+}
+
+impl ArchiveOp {
+    /// The Flows it changes.
+    pub(crate) const fn weight(&self) -> usize {
+        match self {
+            Self::Remove { packed, .. } => packed.len(),
+            Self::Waiting { .. } | Self::Take { .. } | Self::Pack { .. } => 1,
+        }
+    }
+
+    pub(in super::super) fn fail(self, error: ServiceError) {
+        match self {
+            Self::Waiting { done } => done(Err(error)),
+            Self::Take { done, .. } => done(Err(error)),
+            Self::Remove { done, .. } | Self::Pack { done, .. } => done(Err(error)),
+        }
+    }
+}
+
+/// Decides one request; its answer waits until what it rests on is durable.
+pub(super) fn handle(
+    state: &mut ShardState,
+    now: u64,
+    op: ArchiveOp,
+    log: &mut RoundLog,
+) -> Finish {
+    match op {
+        ArchiveOp::Waiting { done } => {
+            let waiting = state.waiting();
+            Finish::boxed(move |durable| done(durable.map(|()| waiting)))
+        }
+        ArchiveOp::Take {
+            class,
+            after,
+            most,
+            done,
+        } => {
+            let taken = state.take_aside(&class, after, most);
+            Finish::boxed(move |durable| done(durable.map(|()| taken)))
+        }
+        ArchiveOp::Remove { packed, done } => {
+            log.extend(state.remove_packed(now, packed));
+            Finish::boxed(done)
+        }
+        ArchiveOp::Pack { change, done } => {
+            let (result, change) = state.change_pack(change);
+            log.extend(change);
+            Finish::boxed(move |durable| done(durable.and(result)))
+        }
+    }
+}

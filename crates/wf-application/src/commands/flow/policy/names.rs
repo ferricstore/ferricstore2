@@ -13,25 +13,27 @@ type Entries = Vec<(Vec<u8>, Term)>;
 const COMMAND: [&str; 4] = ["type", "state", "expected_generation", "replace"];
 
 /// A type's names. `mode` has its own refusal in `normalize`.
-const TYPE: [&str; 8] = [
+const TYPE: [&str; 9] = [
     "retry",
     "states",
     "max_active_ms",
     "max_releases",
+    "archive",
     "indexed_attributes",
     "indexed_state_meta",
     "retention",
     "mode",
 ];
 
-/// A state's names. The last two have their own refusal in `normalize`.
-const STATE: [&str; 6] = [
+/// A state's names. The last three have their own refusal in `normalize`.
+const STATE: [&str; 7] = [
     "mode",
     "retry",
     "retention",
     "governance",
     "max_active_ms",
     "max_releases",
+    "archive",
 ];
 
 /// Names given beside `retention`, and the ones they stand for inside it.

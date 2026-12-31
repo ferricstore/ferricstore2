@@ -9,6 +9,7 @@
 //! `running` by lease deadline, for reclaim (ADR-013). Terminal records are
 //! kept until their retention ends, then removed by a logged sweep.
 
+pub(crate) mod archive;
 mod attr_index;
 mod batch;
 mod capture;
@@ -39,6 +40,7 @@ mod level;
 pub(crate) mod lost;
 mod mutate;
 mod ordered;
+mod packs;
 mod placed;
 mod places;
 mod policy;
@@ -46,6 +48,7 @@ mod preferred;
 mod query;
 mod readable;
 mod records;
+mod removals;
 mod retention;
 mod rewind;
 pub(crate) mod schedule;
@@ -66,6 +69,7 @@ pub(crate) use create_many::CreateItems;
 pub(crate) use export::Exported;
 pub(crate) use key::{Key, KeyHash, Map, Parts, flow_key, flow_key_hashed};
 pub(crate) use mutate::PackedMutationSpec;
+pub(crate) use packs::PackChange;
 pub(crate) use policy::{PolicyCommand, PolicyReply};
 pub(crate) use schedule::{ScheduleOp, ScheduleReply};
 pub(crate) use users::{LoginChange, Revoked, UserChange};
@@ -125,9 +129,9 @@ pub(crate) struct ShardState {
     names: Names,
     /// Interned partitions for integer-keyed catalog buckets.
     partitions: Partitions,
-    /// Removal time and creation sequence to key, for terminal records,
-    /// in full chunks (ADR-026).
-    expiries: ordered::Ordered<(u64, u64), Key>,
+    /// When each finished Flow goes, and those that wait for the archive
+    /// (ADR-068).
+    removals: removals::Removals,
     retention_ms: u64,
     next_sequence: u64,
     ready: u64,
@@ -153,6 +157,8 @@ pub(crate) struct ShardState {
     dirty_limits: std::collections::HashSet<Vec<u8>>,
     /// The node-wide view of the users and active flag, on shard 0 (ADR-030).
     users: Option<Arc<wf_application::authorization::Users>>,
+    /// What it knows of the archive (ADR-068).
+    archive: packs::Known,
     /// Credits of Flows that left `running`, to release (ADR-014 step 15).
     credit_releases: Vec<wf_application::commands::flow::effect::Credit>,
     /// Schedules whose targets finished this round, to wake (audit G47).
@@ -230,7 +236,8 @@ impl ShardState {
             preferred: preferred::Preferred::default(),
             names: Names::default(),
             partitions: Partitions::default(),
-            expiries: ordered::Ordered::default(),
+            removals: removals::Removals::default(),
+            archive: packs::Known::default(),
             retention_ms,
             next_sequence: 0,
             ready: 0,

@@ -42,11 +42,7 @@ impl ShardState {
     }
 
     fn any_expired_at(&self, state_id: u32, now: u64) -> bool {
-        is_terminal_id(state_id)
-            && self
-                .expiries
-                .first_key_value()
-                .is_some_and(|((until, _), _)| *until <= now)
+        is_terminal_id(state_id) && self.removals.first_due().is_some_and(|until| until <= now)
     }
 
     pub(super) fn count_non_expired(&self, state_id: u32, members: &Members, now: u64) -> u64 {

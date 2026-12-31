@@ -253,7 +253,8 @@ The options are those of [`FLOW.ATTRIBUTES`](#flowattributes).
 
 Removes ended Flows whose retention is over, and ends the Flows that ran past
 their `MAX_ACTIVE_MS`. The node does both by itself: use this in tests, or to
-free space now.
+free space now. A Flow whose type is [kept in the archive](archive.md) stays until
+it is there, and is not counted.
 
 ```text
 FLOW.RETENTION_CLEANUP [LIMIT <n>]

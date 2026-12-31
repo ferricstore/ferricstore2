@@ -193,6 +193,26 @@ fn max_releases(value: &Term) -> Result<Option<u64>, FlowError> {
     })
 }
 
+/// Whether `name` can be a class of archived Flows: the store has it in the
+/// names of its objects, and `none` takes a class away.
+#[must_use]
+pub fn archive_class(name: &[u8]) -> bool {
+    let plain = |byte: &u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-');
+    (1..=32).contains(&name.len()) && name.iter().all(plain) && name != b"none"
+}
+
+fn archive(value: &Term) -> Result<Option<String>, FlowError> {
+    match value {
+        Term::Nil => Ok(None),
+        Term::Bin(name) if archive_class(name) => {
+            Ok(Some(String::from_utf8_lossy(name).into_owned()))
+        }
+        _ => Err(rejected(
+            "ERR flow archive must be the name of a class: 1 to 32 of a-z, 0-9 and -",
+        )),
+    }
+}
+
 /// `Attributes.normalize_indexed_names/1`.
 fn indexed_attributes(value: &Term) -> Result<Vec<String>, FlowError> {
     let items = match value {
@@ -248,11 +268,10 @@ fn indexed_state_meta(value: &Term) -> Result<Option<String>, FlowError> {
 }
 
 fn state_policy(entries: &Entries) -> Result<StatePolicy, FlowError> {
-    if get(entries, "max_active_ms").is_some() {
-        return Err(rejected("ERR flow max_active_ms is type-level only"));
-    }
-    if get(entries, "max_releases").is_some() {
-        return Err(rejected("ERR flow max_releases is type-level only"));
+    for name in ["max_active_ms", "max_releases", "archive"] {
+        if get(entries, name).is_some() {
+            return Err(rejected(&format!("ERR flow {name} is type-level only")));
+        }
     }
     let mode = match get(entries, "mode") {
         None => None,
@@ -342,6 +361,7 @@ pub fn normalize(attrs: &Entries) -> Result<FlowPolicy, FlowError> {
         .map(max_releases)
         .transpose()?
         .flatten();
+    let archive = get(attrs, "archive").map(archive).transpose()?.flatten();
     let retry = get(attrs, "retry")
         .map(retry_override)
         .transpose()?
@@ -361,6 +381,7 @@ pub fn normalize(attrs: &Entries) -> Result<FlowPolicy, FlowError> {
     let policy = FlowPolicy {
         max_active_ms,
         max_releases,
+        archive,
         retention,
         retry,
         states,

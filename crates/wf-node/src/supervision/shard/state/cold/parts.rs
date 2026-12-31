@@ -46,8 +46,7 @@ impl ShardState {
                 self.cold.listed.lead = Lead::Follows;
             }
         }
-        let low = if let Some(((removal, _), _)) = self.expiries.first_key_value() {
-            let low = *removal;
+        let low = if let Some(low) = self.removals.first() {
             if low < self.cold.listed.pruned_below {
                 // A Flow was scheduled behind a removal pruned from `gone` (a
                 // shorter retention than the Flows before it, a clock that went

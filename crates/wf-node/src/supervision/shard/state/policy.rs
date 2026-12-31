@@ -12,7 +12,7 @@ use std::sync::Arc;
 use wf_application::commands::flow::policy::{self, Installed, Lifecycle, PolicyGet, PolicySet};
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::ServiceError;
-use wf_consensus::group::RELEASES;
+use wf_consensus::group::{ARCHIVE, RELEASES};
 
 use super::super::command::Logged;
 use super::ShardState;
@@ -58,6 +58,10 @@ impl ShardState {
             let flow_type = installed.flow_type.clone();
             self.policies.insert(flow_type.clone(), installed);
             self.has_fifo_policy = self.policies.values().any(|entry| entry.flags.has_fifo());
+            let mut policies = self.policies.values();
+            self.archive.wanted = policies.any(|entry| entry.policy.archive.is_some());
+            self.show_wanted();
+            self.sort_aside();
             self.cold.policy_epoch = self.cold.policy_epoch.wrapping_add(1);
             self.rebuild_lanes(&flow_type);
         }
@@ -114,6 +118,9 @@ impl ShardState {
         let normalized = policy::normalize(&attrs)?;
         if normalized.max_releases.is_some() {
             self.require_level(RELEASES, "max_releases")?;
+        }
+        if normalized.archive.is_some() {
+            self.require_level(ARCHIVE, "archive")?;
         }
         let mut encoded = Vec::new();
         normalized

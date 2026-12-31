@@ -202,7 +202,7 @@ impl ShardState {
         );
         self.attr_index.record_restored_stub(stub.flow_type);
         stub.restored = true;
-        self.expiries.insert((image.removal, sequence), key.clone());
+        self.removals.insert((image.removal, sequence), key.clone());
         self.cold_store().hold(image.location.file, 1);
         // Restored from a stub file (ADR-021); a replicated member's
         // snapshots write none.

@@ -1,13 +1,16 @@
 //! Users are shard 0's, whichever shard's image held them: releases up to
-//! 0.2.16 loaded them where their names hash to.
+//! 0.2.16 loaded them where their names hash to. So are the packs of the
+//! archive.
 
 #[cfg(test)]
 mod cases {
     use std::time::Duration;
 
     use wf_application::commands::flow::governance::Kind;
+    use wf_application::commands::queue::Partition;
 
     use super::super::suite::{HOUR, Node, TestResult, shard, stage};
+    use crate::composition::router::shard_index;
     use crate::composition::snapshot::encode_header;
     use crate::composition::snapshot::load::load;
     use crate::supervision::shard::state::ShardState;
@@ -89,6 +92,23 @@ mod cases {
         let rules = "on #pbkdf2-sha256$1$a$b ~* &* +@all";
         put(&mut nodes[1], "default", rules)?;
         let kept = [("default", rules)];
+        assert_eq!(loaded(nodes)?, expected(&kept));
+        Ok(())
+    }
+
+    #[test]
+    fn packs_come_back_to_the_first_shard_wherever_their_names_hash_to() -> TestResult {
+        let mut nodes = [Node::start()?, Node::start()?];
+        let names = ["0192e1a0", "0192e1a1", "0192e1a2", "0192e1a3"];
+        let elsewhere = |name: &&str| shard_index(&Partition::parse(name.as_bytes()), 2) == Some(1);
+        assert!(names.iter().any(elsewhere), "no name of the second shard");
+        for name in names {
+            let kept = Some(b"a pack".to_vec());
+            nodes[0]
+                .state
+                .restore_governance(Kind::Pack.tag(), name.as_bytes(), kept)?;
+        }
+        let kept = names.map(|name| (name, "a pack"));
         assert_eq!(loaded(nodes)?, expected(&kept));
         Ok(())
     }

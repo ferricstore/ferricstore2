@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use wf_application::commands::flow::archive::Command;
 use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::keys;
@@ -25,7 +26,7 @@ use crate::supervision::shard::Request;
 use super::QueueNode;
 use super::admission::Class;
 use super::router::{Router, WakeMask};
-use super::{cleanup, fork, policy, reads};
+use super::{archive, cleanup, fork, policy, reads};
 
 pub(super) use batch::value_read;
 
@@ -214,6 +215,7 @@ impl QueueNode {
                 return policy::set(router, set, reply);
             }
             FlowCommand::Workers(command) => return reply(router.workers.run(&command)),
+            FlowCommand::Archive(Command::Status) => return archive::status(router, reply),
             FlowCommand::Fork(command) => {
                 flush_buckets(&mut buckets, router, wakes);
                 return fork::run(router, *command, reply);

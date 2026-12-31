@@ -50,7 +50,7 @@ use sink::Sink;
 use state::{Peeked, credit::CreditPool, tally::Counted};
 
 pub(crate) use driver::{ShardSummary, TYPE_BUCKETS, TypeMask, run};
-pub(crate) use handle::{Capture, LimitOp};
+pub(crate) use handle::{ArchiveOp, Capture, LimitOp};
 pub(crate) use inbox::{ShardInbox, ShardSender};
 
 /// Items carried by a [`Request::CreatePacked`] request: either per-item
@@ -293,6 +293,8 @@ pub(crate) enum Request {
     },
     /// The node's own request on limits or the credits Flows hold.
     Limit(LimitOp),
+    /// The archiver's request (ADR-068).
+    Archive(ArchiveOp),
     /// Any other Flow command, for the Flow in `partition` (ADR-014).
     Flow {
         command: Box<FlowCommand>,

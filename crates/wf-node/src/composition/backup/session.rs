@@ -3,11 +3,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use ring::rand::{SecureRandom, SystemRandom};
 use wf_storage::backup::{BackupDirectory, BackupError, BackupLog, Base, Tail, identify, identity};
 use wf_storage::log::GroupLogError;
 
 use crate::composition::schedule::wall_ms;
+use crate::composition::uuid;
 
 use super::copier::Copier;
 use super::source::{Parts, Source};
@@ -36,28 +36,9 @@ enum Follows {
     Not,
 }
 
-/// A version 7 UUID: the time, then random bits.
-fn version_7(ms: u64, random: [u8; 10]) -> String {
-    let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = random.map(u64::from);
-    let time = ms & 0xffff_ffff_ffff;
-    let high = (r0 << 8 | r1) & 0x0fff;
-    let variant = (r2 << 8 | r3) & 0x3fff | 0x8000;
-    let low = [r4, r5, r6, r7, r8, r9]
-        .into_iter()
-        .fold(0_u64, |low, byte| low << 8 | byte);
-    format!(
-        "{:08x}-{:04x}-7{high:03x}-{variant:04x}-{low:012x}",
-        time >> 16,
-        time & 0xffff
-    )
-}
-
 fn new_id(data: &Path) -> Result<String, BackupError> {
-    let mut random = [0; 10];
-    SystemRandom::new()
-        .fill(&mut random)
-        .map_err(|_| BackupError::Io("the system gave no random bytes".to_owned()))?;
-    let id = version_7(wall_ms(), random);
+    let id = uuid::new(wall_ms())
+        .ok_or_else(|| BackupError::Io("the system gave no random bytes".to_owned()))?;
     identify(data, &id)?;
     Ok(id)
 }
@@ -228,22 +209,5 @@ impl Session {
         let last = self.last.as_ref();
         let last = last.filter(|_| self.unbroken && self.copier.goes_on())?;
         Some(last.member.map_or(u64::MAX, |member| member.entry))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::version_7;
-
-    #[test]
-    fn an_id_is_a_version_7_uuid_of_its_time() {
-        assert_eq!(
-            version_7(0x0192_e1a0_1234, [0xff; 10]),
-            "0192e1a0-1234-7fff-bfff-ffffffffffff"
-        );
-        assert_eq!(
-            version_7(1, [0; 10]),
-            "00000000-0001-7000-8000-000000000000"
-        );
     }
 }

@@ -168,7 +168,7 @@ fn permitted_as(command: &str) -> &str {
         "FLOW.RELEASE" => "FLOW.RETRY",
         "FLOW.RELEASE_MANY" => "FLOW.RETRY_MANY",
         "FLOW.WORKER_HEARTBEAT" | "FLOW.WORKER_LEAVE" => "FLOW.CLAIM_DUE",
-        "FLOW.WORKERS" => "FLOW.INFO",
+        "FLOW.WORKERS" | "FLOW.ARCHIVE.STATUS" => "FLOW.INFO",
         _ => command,
     }
 }

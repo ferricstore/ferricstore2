@@ -134,15 +134,19 @@ impl ShardState {
             .flatten();
         let flow_type = record.workflow_type().to_vec();
         let lane = fork::fork_type(&flow_type, &fork.group.name, &fork.arm);
-        // The fork type runs under the source type's policy.
+        // The fork type runs under the source type's policy; its runs are
+        // not archived, as what they were made from is (ADR-068).
         let policy = self
             .policy(&flow_type)
-            .map(|source| &source.policy)
+            .map(|source| FlowPolicy {
+                archive: None,
+                ..source.policy.clone()
+            })
             .filter(|source| {
                 self.policy(&lane)
-                    .is_none_or(|current| current.policy != **source)
+                    .is_none_or(|current| current.policy != *source)
             })
-            .map(FlowPolicy::term);
+            .map(|source| source.term());
         // Attached references are read here, on the source's slot, and
         // copied as values.
         for (name, reference) in super::rewind::event_refs(&target) {

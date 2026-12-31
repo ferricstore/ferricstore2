@@ -31,9 +31,10 @@ use wf_api_http::server as web;
 use wf_api_tcp::session::{Server, ServerInfo, Tls};
 use wf_application::commands::flow::NodeService;
 use wf_application::commands::gateway::Members;
-use wf_node::composition::{QueueNode, Replica};
+use wf_archive::store::S3;
+use wf_node::composition::{ArchiveConfig, QueueNode, Replica};
 use wf_node::metrics::Sources;
-use wf_node::settings::{self, Asked, Machine, Options};
+use wf_node::settings::{self, ArchiveSettings, Asked, Machine, Options};
 use wf_node::supervision::lifeline::{self, Stop};
 use wf_node::supervision::{allocator, health, log};
 use wf_node::verbs;
@@ -106,7 +107,11 @@ fn run(options: Options) -> Result<(), String> {
         .and_then(|http| http.tls.as_ref())
         .map(|(cert, key)| web::Tls::from_files(cert, key).map(Arc::new))
         .transpose()?;
-    let node = Arc::new(open(&options)?);
+    let mut node = open(&options)?;
+    if let Some(settings) = &options.archive {
+        archive(&mut node, settings)?;
+    }
+    let node = Arc::new(node);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     if let Some(threads) = options.threads {
         builder.worker_threads(threads);
@@ -265,6 +270,20 @@ fn open(options: &Options) -> Result<QueueNode, String> {
         None => QueueNode::open_replicated(data_dir, config, replica),
     };
     opened.map_err(|error| error.to_string())
+}
+
+/// Has `node` keep finished Flows where `settings` say (ADR-068). The store is
+/// not asked: one that cannot be reached stops no node.
+fn archive(node: &mut QueueNode, settings: &ArchiveSettings) -> Result<(), String> {
+    let store = S3::from_env(&settings.bucket).map_err(|error| error.to_string())?;
+    let config = ArchiveConfig {
+        store: Arc::new(store),
+        prefix: settings.prefix.clone(),
+        classes: settings.classes.clone(),
+        max_wait: settings.max_wait,
+        abandoned_after: ArchiveConfig::ABANDONED_AFTER,
+    };
+    node.archive_to(config).map_err(|error| error.to_string())
 }
 
 /// The exit status of a node a lost round stopped, for its supervisor to

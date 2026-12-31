@@ -19,9 +19,10 @@ fn route_bytes_16(bytes: &[u8]) -> usize {
 }
 
 fn expected_owner(change: &Logged) -> PeekOwner {
-    let users = Kind::User.tag();
     match change {
-        Logged::Governance { kind, .. } if *kind == users => PeekOwner::Shard(0),
+        Logged::Governance { kind, .. } if [Kind::User.tag(), Kind::Pack.tag()].contains(kind) => {
+            PeekOwner::Shard(0)
+        }
         // A policy is for every shard.
         Logged::Policy { .. }
         | Logged::Expire { .. }
@@ -90,7 +91,13 @@ fn peek_owner_matches_full_decode_routing_across_every_variant() -> Result<(), S
         },
         Logged::Governance {
             partition: named.clone(),
-            kind: Kind::User.tag().wrapping_add(1),
+            kind: Kind::Pack.tag(),
+            name: b"0192e1a0".to_vec(),
+            value: Some(b"v".to_vec()),
+        },
+        Logged::Governance {
+            partition: named.clone(),
+            kind: Kind::Limit.tag(),
             name: b"rl".to_vec(),
             value: Some(b"v".to_vec()),
         },

@@ -5,6 +5,7 @@ use wf_api_http::server::{ClientRules, Settings};
 
 use crate::composition::BackupConfig;
 
+use super::super::ArchiveSettings;
 use super::{Machine, options};
 
 fn settings(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -170,4 +171,56 @@ fn a_member_backs_itself_up_and_takes_no_hold() -> Result<(), String> {
     let refused = refused.unwrap_or_default();
     assert!(refused.contains("FERRICSTORE_HOLD"), "{refused:?}");
     Ok(())
+}
+
+const STORE: (&str, &str) = ("FERRICSTORE_ARCHIVE_URL", "s3://flows/prod/a");
+const CLASSES: (&str, &str) = ("FERRICSTORE_ARCHIVE_CLASSES", "audit, short-term");
+
+#[test]
+fn a_node_archives_where_it_is_told_and_only_then() -> Result<(), String> {
+    assert_eq!(backed_up(&[])?.archive, None);
+    let plain = backed_up(&[STORE, CLASSES])?;
+    let archive = ArchiveSettings {
+        bucket: "flows".to_owned(),
+        prefix: "prod/a".to_owned(),
+        classes: vec!["audit".to_owned(), "short-term".to_owned()],
+        max_wait: Duration::from_secs(HOUR),
+    };
+    assert_eq!(plain.archive, Some(archive.clone()));
+    let asked = backed_up(&[STORE, CLASSES, ("FERRICSTORE_ARCHIVE_MAX_WAIT_MS", "250")])?;
+    let archive = ArchiveSettings {
+        max_wait: Duration::from_millis(250),
+        ..archive
+    };
+    assert_eq!(asked.archive, Some(archive));
+    Ok(())
+}
+
+#[test]
+fn an_archive_that_could_not_be_what_was_meant_is_refused() {
+    let wait = |ms| ("FERRICSTORE_ARCHIVE_MAX_WAIT_MS", ms);
+    let named = |classes| ("FERRICSTORE_ARCHIVE_CLASSES", classes);
+    for (given, why) in [
+        // One without the other.
+        (vec![STORE], "ARCHIVE_URL needs FERRICSTORE_ARCHIVE_CLASSES"),
+        (
+            vec![CLASSES],
+            "ARCHIVE_CLASSES needs FERRICSTORE_ARCHIVE_URL",
+        ),
+        (vec![wait("250")], "MAX_WAIT_MS needs"),
+        (vec![STORE, named(" , ")], "ARCHIVE_URL needs"),
+        (vec![STORE, CLASSES, wait("0")], "MAX_WAIT_MS"),
+        (vec![STORE, named("audit,Cold")], "'Cold'"),
+        (vec![STORE, named("none")], "'none'"),
+        (
+            vec![("FERRICSTORE_ARCHIVE_URL", "https://flows"), CLASSES],
+            "s3://",
+        ),
+    ] {
+        let refused = backed_up(&given).map(|options| options.archive);
+        assert!(
+            matches!(&refused, Err(error) if error.contains(why)),
+            "{given:?}: {refused:?}"
+        );
+    }
 }

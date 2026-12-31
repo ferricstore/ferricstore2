@@ -170,7 +170,8 @@ impl Touched for FlowCommand {
             | Self::QueryIndexes(_)
             | Self::Schedule(_)
             | Self::Governance(_)
-            | Self::Fork(_) => emit(Acts::Freely),
+            | Self::Fork(_)
+            | Self::Archive(_) => emit(Acts::Freely),
         }
     }
 }

@@ -67,4 +67,16 @@ pub trait PackStore: Send + Sync {
     /// # Errors
     /// The store's. The object may be gone all the same.
     fn delete(&self, name: &str) -> Result<(), StoreError>;
+
+    /// Ends the calls that wait and refuses every later one: the node that has
+    /// the store stops. A store whose calls cannot wait long has nothing to end.
+    ///
+    /// ```
+    /// # use wf_ports::archive::{PackStore, StoreError};
+    /// fn stops(store: &dyn PackStore) {
+    ///     store.close();
+    ///     // Each answer is now that the store is closed.
+    /// }
+    /// ```
+    fn close(&self) {}
 }

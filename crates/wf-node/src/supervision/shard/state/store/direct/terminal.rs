@@ -91,7 +91,7 @@ impl ShardState {
             key,
             (info.updated, info.sequence),
         );
-        self.expiries.insert(
+        self.removals.insert(
             (
                 info.updated.saturating_add(self.retention_ms),
                 info.sequence,

@@ -227,10 +227,7 @@ impl ShardState {
         if listed.lead != Lead::Leads || listed.gone.len() < listed.gone_limit.max(GONE_FLOOR) {
             return;
         }
-        let low = self
-            .expiries
-            .first_key_value()
-            .map_or(now, |((removal, _), _)| (*removal).min(now));
+        let low = self.removals.first().map_or(now, |first| first.min(now));
         self.cold.listed.prune_gone(low);
     }
 

@@ -21,6 +21,7 @@ New here? Read the [quickstart](quickstart.md), then [the ideas](concepts.md).
 | [Values and signals](commands/values-and-signals.md) | results of steps, large data, webhooks and other events |
 | [Parents and children](commands/children.md) | split work up and join it again |
 | [Policies](commands/policies.md) | retries, retention, one at a time in order |
+| [Keeping finished Flows](commands/archive.md) | in S3, after their retention |
 | [Reading and counting](commands/reading.md) | history, queries, numbers for a dashboard |
 | [Going back and trying another way](commands/forks.md) | run failed work again, compare two ways side by side |
 | [Schedules](commands/schedules.md) | every night, every five minutes, once tomorrow |

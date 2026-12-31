@@ -166,6 +166,7 @@ const FORMS: &[Form] = &[
         Grammar::General(specs::NONE),
     ),
     form("FLOW.WORKERS", &["pool"], Grammar::General(specs::WORKERS)),
+    form("FLOW.ARCHIVE.STATUS", &[], Grammar::General(specs::NONE)),
     form(
         "FLOW.RETENTION_CLEANUP",
         &[],

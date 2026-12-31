@@ -295,7 +295,7 @@ impl ShardState {
     /// Fills the chunks of the removal schedule and the catalog's sets,
     /// which a restore added to out of order (ADR-026).
     pub(crate) fn pack_indexes(&mut self) {
-        self.expiries.pack();
+        self.removals.pack();
         self.catalog.pack();
         self.attr_index.pack();
         for due in self.queues.values_mut() {
@@ -314,6 +314,8 @@ impl ShardState {
         let Some(type_id) = self.names.lookup(&read.flow_type) else {
             return counter.finish();
         };
+        // One past its retention waits for the archive, and is still there.
+        let now = self.archive_class(type_id).map_or(now, |_| 0);
         if let Some(tally) = self.tally_indexed(read, type_id, names, now) {
             return tally;
         }

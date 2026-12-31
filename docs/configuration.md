@@ -149,6 +149,17 @@ one.
 | `--backup-base-hours` | `FERRICSTORE_BACKUP_BASE_HOURS` | `24` | How often everything is copied anew. |
 | `--backup-keep-days` | `FERRICSTORE_BACKUP_KEEP_DAYS` | `7` | How far back you can restore. |
 
+## Finished Flows in S3
+
+[Finished Flows in S3](../deploy/README.md#finished-flows-in-s3) tells how to set
+up the bucket. The first two go together.
+
+| Flag | Variable | Default | What it does |
+|---|---|---|---|
+| `--archive-url` | `FERRICSTORE_ARCHIVE_URL` | off | `s3://<bucket>/<prefix>`: where Flows are kept after their retention. Each group needs a prefix of its own, and it cannot change later. The `AWS_*` variables say how to reach it. |
+| `--archive-classes` | `FERRICSTORE_ARCHIVE_CLASSES` | none | The classes a [type's policy](commands/policies.md#flowpolicyset) may name, with commas between them. Each is a folder below the prefix. |
+| `--archive-max-wait-ms` | `FERRICSTORE_ARCHIVE_MAX_WAIT_MS` | `3600000` (1 hour) | How long a Flow whose retention ended waits for others to be written with. Shorter makes more and smaller packs. |
+
 ## Limits for connections
 
 They protect the node from clients that send too much or read too slowly. Raise

@@ -31,6 +31,7 @@ wf-types.workspace = true
 wf-domain.workspace = true
 wf-ports.workspace = true
 wf-application.workspace = true
+wf-archive.workspace = true
 wf-storage.workspace = true
 wf-consensus.workspace = true
 wf-projection.workspace = true

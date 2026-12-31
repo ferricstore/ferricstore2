@@ -101,12 +101,9 @@ impl ShardState {
         send: &mut dyn FnMut(u64, Vec<u8>) -> bool,
     ) -> Option<Stubs> {
         self.settle_handed(written);
-        let (low, low_hour) = self
-            .expiries
-            .first_key_value()
-            .map_or((u64::MAX, u64::MAX), |((removal, _), _)| {
-                (*removal, *removal / HOUR_MS)
-            });
+        let first = self.removals.first();
+        let (low, low_hour) =
+            first.map_or((u64::MAX, u64::MAX), |removal| (removal, removal / HOUR_MS));
         self.cold.listed.drop_gone_before(oldest);
         let fresh = self.take_fresh();
         let mark = self.next_mark();

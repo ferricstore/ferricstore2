@@ -47,10 +47,10 @@ impl Cut {
         shard_index(partition, self.shards).is_some_and(|index| self.awaits(index))
     }
 
-    /// Whether `change` is already in the snapshot. A user is the first
-    /// shard's, wherever its name hashes to.
+    /// Whether `change` is already in the snapshot. A user or a pack is the
+    /// first shard's, wherever its name hashes to.
     fn holds_change(&self, change: &Logged) -> bool {
-        if is_user(change) {
+        if is_first_s(change) {
             return self.awaits(0);
         }
         change
@@ -194,15 +194,20 @@ fn unheld(logged: Logged, cut: &Cut) -> Option<Logged> {
     }
 }
 
-fn is_user(change: &Logged) -> bool {
-    matches!(change, Logged::Governance { kind, .. } if *kind == Kind::User.tag())
+/// Whether the first shard keeps the record `change` is of, wherever its name
+/// hashes to: a user (ADR-030) or a pack of the archive (ADR-068).
+fn is_first_s(change: &Logged) -> bool {
+    let Logged::Governance { kind, .. } = change else {
+        return false;
+    };
+    Kind::from_tag(*kind).is_some_and(Kind::on_first_shard)
 }
 
-/// The shard a change is applied on: policies, the format level (ADR-047)
-/// and users are shard 0's, whichever log holds them (ADR-030); any other
+/// The shard a change is applied on: policies, the format level (ADR-047),
+/// users (ADR-030) and packs are shard 0's, whichever log holds them; any other
 /// change its partition's.
 fn owner(change: &Logged, shards: u16) -> Option<usize> {
-    if matches!(change, Logged::Policy { .. } | Logged::Level(_)) || is_user(change) {
+    if matches!(change, Logged::Policy { .. } | Logged::Level(_)) || is_first_s(change) {
         return Some(0);
     }
     shard_index(change.partition()?, shards)

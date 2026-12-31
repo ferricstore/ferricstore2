@@ -35,6 +35,9 @@ pub(super) fn get(router: &Router, get: PolicyGet, reply: Reply<Term>) {
 
 /// `FLOW.POLICY.SET`: decided on shard 0, then copied to the others.
 pub(super) fn set(router: &Arc<Router>, set: Box<PolicySet>, reply: Reply<Term>) {
+    if let Err(error) = super::archive::check(router, &set) {
+        return reply(Err(error));
+    }
     let shards = Arc::clone(router);
     router.send(
         OWNER,

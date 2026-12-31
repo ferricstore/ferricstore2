@@ -2,6 +2,7 @@
 //! on the shard state, adds it to the round's log, and returns what to call
 //! once the round is durable.
 
+mod archive;
 mod capture;
 mod limit;
 mod packed;
@@ -16,6 +17,7 @@ use super::super::completer::{Finish, ShardOutcomes};
 use super::command::RoundLog;
 use super::state::{self, ShardState};
 use super::{Done, RenewFirst, Request};
+pub(crate) use archive::ArchiveOp;
 pub(crate) use capture::Capture;
 pub(crate) use limit::LimitOp;
 use packed::{complete_and_claim_packed, complete_packed, create_packed, mutate_packed};
@@ -249,6 +251,7 @@ fn handle_extended(
             Finish::EncodedQuery(done, result)
         }
         Request::Limit(op) => return limit::handle(state, now, op, log),
+        Request::Archive(op) => archive::handle(state, now, op, log),
         Request::VerifyCold { done } => {
             let verified = state
                 .verify_cold()
@@ -350,6 +353,7 @@ pub(super) fn handle(
         | Request::HistoryEncoded { .. }
         | Request::QueryEncoded { .. }
         | Request::Limit(_)
+        | Request::Archive(_)
         | Request::VerifyCold { .. }) => {
             return handle_extended(state, now, request, (log, renew));
         }

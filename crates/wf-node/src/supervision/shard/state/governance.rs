@@ -300,6 +300,8 @@ impl ShardState {
     pub(super) fn store_governance(&mut self, key: (Kind, Vec<u8>), value: Option<Vec<u8>>) {
         if key.0 == Kind::User {
             self.show_user(&key.1, value.as_deref());
+        } else if key.0 == Kind::Pack {
+            self.show_pack(&key.1, value.as_deref());
         } else if key.0 == Kind::Limit {
             self.limit_owners.remove(&key.1);
             self.dirty_limits.remove(&key.1);

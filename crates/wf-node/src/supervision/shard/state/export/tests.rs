@@ -136,7 +136,7 @@ pub(in super::super) mod suite {
         for (file, offset) in [(past, 0), (0, past), (past, past), (u64::MAX, u64::MAX)] {
             assert!(state.restore_stub(stub_image(file, offset)).is_none());
             assert_eq!(state.records.len(), 0);
-            assert_eq!(state.expiries.len(), 0);
+            assert_eq!(state.removals.len(), 0);
             assert!(state.cold_store().held().is_empty());
             let location = Location {
                 file,
@@ -162,7 +162,7 @@ pub(in super::super) mod suite {
         assert!(state.restore_stub(stub_image(max, max)).is_some());
         let restored: Vec<Location> = state.records.stubs().map(|(_, s)| s.location()).collect();
         assert_eq!(restored, vec![edge]);
-        assert_eq!(state.expiries.len(), 1);
+        assert_eq!(state.removals.len(), 1);
         assert!(state.cold_store().held().contains(&max));
         Ok(())
     }

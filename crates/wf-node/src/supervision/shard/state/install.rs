@@ -124,7 +124,7 @@ impl ShardState {
     }
 
     /// Gives up every Flow and all else the shard has, but for what the node
-    /// set on it: the view of its users, its format level, its hold, what
+    /// set on it: the views of its users and packs, its format level, its hold, what
     /// tells it that memory is short and the inbox its cold writes wake.
     fn empty(&mut self) {
         self.release_all_cold();
@@ -133,6 +133,7 @@ impl ShardState {
             empty.list_stubs();
         }
         empty.users = self.users.take();
+        empty.archive.view = self.archive.view.take();
         empty.level = self.level.clone();
         empty.cold.wake.clone_from(&self.cold.wake);
         empty.on_hold = self.on_hold;
@@ -153,17 +154,20 @@ impl ShardState {
     /// restore, or the blocks stop first.
     pub(crate) fn install_from(&mut self, next: &mut dyn FnMut() -> Option<Part>) -> Option<()> {
         self.empty();
-        // The view keeps the users it shows until the new ones are here.
-        let users = self.users.take();
+        // The views keep what they show until the new ones are here.
+        let (users, packs) = (self.users.take(), self.archive.view.take());
         if self.load_install(next).is_none() {
             self.empty();
-            self.users = users;
+            (self.users, self.archive.view) = (users, packs);
             self.contents = Contents::BrokenOff;
             return None;
         }
         self.pack_indexes();
         if let Some(users) = users {
             self.keep_users(users);
+        }
+        if let Some(packs) = packs {
+            self.keep_packs(packs);
         }
         Some(())
     }
