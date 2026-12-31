@@ -263,17 +263,23 @@ fn a_big_value_of_a_flow_done_at_once_goes_to_disk_once() -> TestResult {
 #[test]
 fn a_waiting_big_value_goes_to_disk_after_the_delay() -> TestResult {
     let path = directory("big-values-waiting")?;
+    let delay = Duration::from_millis(800);
     let node = open_with(
         &path,
         QueueNodeConfig {
-            value_disk_after: Duration::from_millis(800),
+            value_disk_after: delay,
             ..config()
         },
     )?;
     let payload = value("waiting", BIG);
+    let made = Instant::now();
     create(&node, "w", payload.clone())?;
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(cold_bytes(&path)?, 0, "still in memory");
+    let bytes = cold_bytes(&path)?;
+    // A busy machine may take longer than the delay to get here.
+    if made.elapsed() < delay {
+        assert_eq!(bytes, 0, "still in memory");
+    }
     wait_for_cold(&path, u64::try_from(BIG)?)?;
     assert_eq!(read_values(&node, "w")?, vec![Term::Bin(payload)]);
     drop(node);
