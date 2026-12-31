@@ -54,7 +54,7 @@ that still waits for its pack is read with `FLOW.GET`.
 - **It takes as long as the bucket does**, usually three small reads. `FROM` and `TO` make a
   search over years of packs shorter. It gives up after 20 seconds.
 - **`unreadable` in `archive`** names packs that are damaged and may have a later Flow
-  of this id. It is empty when all is well.
+  of this id, or had one that was deleted, and `why`. It is empty when all is well.
 - **What cannot be told is an error, never `null`:** the bucket does not answer, the
   Flow has to be thawed first, or a pack that may have it is damaged. A Flow that a
   rule of the bucket deleted is `null`.
@@ -113,7 +113,8 @@ once that is all; and `unreadable`, the packs that cannot be read and `why`.
   none, and a cursor: a list looks into 64 packs at a time.
 - **A Flow may be listed twice**, with the same `id` and `version`, when it changed its
   place on the node while a pack was made. Both are the same.
-- **What a rule of the bucket deleted** is listed until the rule deletes the index too.
+- **What a rule of the bucket deleted** is listed until the rule deletes the index too,
+  and up to an hour longer by a node that has the index in memory.
 
 It needs the right to `FLOW.QUERY` on the partition, or on every key without one,
 and a temporary login with a `TYPE` lists that type. Every member of a group answers.

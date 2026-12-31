@@ -1,7 +1,7 @@
 //! What was read of packs once (ADR-068, decision 11): their filters and their
 //! indexes, those that were asked for last, and which of them are gone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,10 @@ const BESIDE: usize = 256;
 /// it, or somebody who may put it back.
 const GONE: Duration = Duration::from_mins(10);
 
+/// How long one is told before it is read again: a rule of the bucket may have
+/// deleted it, and a list needs nothing but the index.
+const AGE: Duration = Duration::from_hours(1);
+
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +29,7 @@ mod tests;
 struct Kept<T> {
     what: Arc<T>,
     weight: usize,
+    read: Instant,
     /// When it was asked for last, as a number that only grows.
     asked: u64,
 }
@@ -51,7 +56,11 @@ impl<T> Shelf<T> {
     }
 
     /// The one of pack `name`, which is now the one asked for last.
-    fn get(&mut self, name: &str) -> Option<Arc<T>> {
+    fn get(&mut self, name: &str, now: Instant) -> Option<Arc<T>> {
+        let read = self.kept.get(name)?.read;
+        if now.saturating_duration_since(read) >= AGE {
+            self.take(name);
+        }
         let kept = self.kept.get_mut(name)?;
         self.turn = self.turn.saturating_add(1);
         if let Some(name) = self.order.remove(&kept.asked) {
@@ -69,7 +78,7 @@ impl<T> Shelf<T> {
     }
 
     /// Keeps `what`, and lets those go that nobody asked for the longest.
-    pub(super) fn put(&mut self, name: &str, what: &Arc<T>, weight: usize) {
+    pub(super) fn put(&mut self, name: &str, (what, weight): (&Arc<T>, usize), now: Instant) {
         self.take(name);
         let weight = weight.saturating_add(BESIDE);
         if weight > self.most {
@@ -87,6 +96,7 @@ impl<T> Shelf<T> {
         let kept = Kept {
             what: Arc::clone(what),
             weight,
+            read: now,
             asked: self.turn,
         };
         self.kept.insert(name.to_owned(), kept);
@@ -105,6 +115,8 @@ pub(super) struct Cache {
     pub(super) indexes: Shelf<Index>,
     /// The packs whose index is gone, and when that was seen.
     gone: BTreeMap<String, Instant>,
+    /// The same in the order they were seen.
+    seen: VecDeque<(Instant, String)>,
 }
 
 impl Default for Cache {
@@ -113,6 +125,7 @@ impl Default for Cache {
             filters: Shelf::new(MOST),
             indexes: Shelf::new(MOST),
             gone: BTreeMap::new(),
+            seen: VecDeque::new(),
         }
     }
 }
@@ -131,11 +144,28 @@ impl Cache {
             }
             self.gone.remove(name);
         }
-        of(self).get(name).map(Known::Here)
+        of(self).get(name, now).map(Known::Here)
     }
 
-    /// Notes that pack `name` has no index any more.
+    /// Notes that pack `name` has no index any more, and remembers no longer
+    /// those of which that was noted long ago.
     pub(super) fn gone(&mut self, name: &str, now: Instant) {
+        self.forget(name);
         self.gone.insert(name.to_owned(), now);
+        self.seen.push_back((now, name.to_owned()));
+        while let Some((seen, name)) = self
+            .seen
+            .pop_front_if(|(seen, _)| now.saturating_duration_since(*seen) >= GONE)
+        {
+            if self.gone.get(&name) == Some(&seen) {
+                self.gone.remove(&name);
+            }
+        }
+    }
+
+    /// Lets go what was read of pack `name`, so that it is asked for again.
+    pub(super) fn forget(&mut self, name: &str) {
+        self.filters.take(name);
+        self.indexes.take(name);
     }
 }

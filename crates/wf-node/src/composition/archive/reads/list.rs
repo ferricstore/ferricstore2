@@ -125,7 +125,8 @@ impl Search<'_> {
         };
         let mut at = 0_usize;
         while let Some(rest @ [next, ..]) = packs.get(at..) {
-            let over = at >= PACKS || self.began.elapsed() >= LONGEST;
+            let full = answer.flows.len() >= list.limit;
+            let over = full || at >= PACKS || self.began.elapsed() >= LONGEST;
             if at > 0 && over {
                 let cursor = answer.begins(&next.0);
                 return Ok(answer.until(Some(cursor)));

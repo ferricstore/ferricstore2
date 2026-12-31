@@ -204,6 +204,7 @@ fn failed(error: &object_store::Error) -> StoreError {
         // Where there is no bucket, no role for the instance or no store at all,
         // the status is the same.
         (Some(404), Some("NoSuchKey")) => StoreError::Missing,
+        (Some(416), _) => StoreError::Short,
         (Some(status), code) => {
             let code = code.map_or_else(String::new, |code| format!(" {code}"));
             StoreError::Failed(format!("the store answered {status}{code}"))

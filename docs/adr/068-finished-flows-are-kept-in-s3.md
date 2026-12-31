@@ -80,7 +80,8 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     kind, so it needs **format level 5** (ADR-047), as does the policy's key.
 11. **No list of every Flow on a member.** A read asks the filters of the packs, newest first and 64 at a time, then the index of
     those that may have it, then one block. Filters and indexes read once are kept in memory, 32 MiB of each at most, apart, so that a list does not push the filters out.
-    A pack whose index is gone from the bucket is not asked for again for ten minutes.
+    Each is read again after an hour, so a list tells what the bucket's rule deleted no longer than that. A pack whose index is gone from the bucket is not asked for again for ten minutes,
+    and what was kept of it goes.
 
 **Pulling back**
 
@@ -94,7 +95,11 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     | The Flow, in an object that is frozen or damaged | an error that names the object |
     | No Flow, and packs whose index is frozen or damaged | an error that says how many, and the first |
     | The Flow, and newer packs that cannot be read | the Flow, with those packs in `unreadable` |
+    | A later Flow of the id in an index, whose object is gone | the one before it, with that pack in `unreadable`; nil when there is none before |
     | No answer from the store | an error, whatever was found before that pack was reached |
+
+    An object that ends before the part that is asked for is damaged, and no failure of the store. `unreadable` names a pack and never where it is: its class may be one the caller knows
+    nothing of. The error about the Flow's own pack names the object, for somebody has to thaw it.
 
 13. **`FLOW.ARCHIVE.LIST type [PARTITION p] [STATE s] [FROM ms] [TO ms] [LIMIT n] [CURSOR c]`** tells ids, states and times from the indexes alone, newest pack
     first and in each the Flow that finished last first. It works when the packs themselves are in a class that must be thawed, and says which indexes it could not read. One answer looks into 64 packs or for 5 seconds.
@@ -231,6 +236,14 @@ By hand, a release build with 16 shards beside a real MinIO in a container, on a
 **Step 3**, 31 Dec 2026, macOS (Apple M4 Max). Tests first: what a client is told of a body (6), the commands (their tests failed before the parser had them), 15 tests of a node with a store in memory
 that fails, waits, freezes and loses objects, all failing with `ERR flow store unavailable` before the code, the capability, and a question that waited too long. With or after the code: the cache, more
 than 64 packs, and a login of some types. The examples of the guide run against a node with a small server that speaks as S3 does.
+
+A review of that step found these, each with a failing test before its fix:
+
+- A later run of an id whose object was deleted, with its index still there, was passed over: the run before it was told as the last one, and nothing said so.
+- What was kept of a pack stayed when the pack was found gone, and was told again ten minutes later, for ever. Packs that are gone were remembered for ever as well.
+- A list that was full read up to 64 more indexes, and failed when the store failed then. A search looked at the time only between 64 packs and the next.
+- An empty or cut object counted as a store that is away, so one of them made every search over it fail. No answer about a Flow's object counted as no Flow.
+- `why` told a login of one class where the packs of others are.
 
 By hand, the same release build and MinIO as above, 200,000 Flows of 3 KB in 11 packs:
 

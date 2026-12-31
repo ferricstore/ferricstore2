@@ -26,6 +26,10 @@ type Checked = Result<(), Box<dyn std::error::Error>>;
 struct Store {
     objects: BTreeMap<String, Vec<u8>>,
     asked: Mutex<Vec<usize>>,
+    /// How long each answer takes.
+    slow: Duration,
+    /// It says nothing about a name that ends so.
+    silent: Option<&'static str>,
 }
 
 impl PackStore for Store {
@@ -36,7 +40,9 @@ impl PackStore for Store {
     fn read(&self, parts: &[Part], _: Duration) -> Vec<Result<Vec<u8>, StoreError>> {
         let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
         asked.push(parts.len());
-        let read = parts.iter().map(|part| {
+        std::thread::sleep(self.slow);
+        let silent = |part: &&Part| self.silent.is_some_and(|end| part.name.ends_with(end));
+        let read = parts.iter().filter(|part| !silent(part)).map(|part| {
             let object = self.objects.get(&part.name).ok_or(StoreError::Missing)?;
             let range = part.range.clone().unwrap_or(0..u64::MAX);
             let from = usize::try_from(range.start).unwrap_or(usize::MAX);
@@ -60,6 +66,14 @@ fn name(number: u64) -> String {
 /// An archive of `count` packs, each with Flow `<number>` of type `t`, which
 /// finished at its number, twice, and the store it is in.
 fn archive(count: u64) -> Result<(Archive, Packs, Arc<Store>), Box<dyn std::error::Error>> {
+    archive_in(Store::default(), count)
+}
+
+/// The same in `store`.
+fn archive_in(
+    store: Store,
+    count: u64,
+) -> Result<(Archive, Packs, Arc<Store>), Box<dyn std::error::Error>> {
     let mut objects = BTreeMap::new();
     let packs = Packs::default();
     for number in 0..count {
@@ -89,10 +103,7 @@ fn archive(count: u64) -> Result<(Archive, Packs, Arc<Store>), Box<dyn std::erro
         };
         packs.show(name(number).as_bytes(), Some(&pack.encode()));
     }
-    let store = Arc::new(Store {
-        objects,
-        asked: Mutex::default(),
-    });
+    let store = Arc::new(Store { objects, ..store });
     let (readers, _threads) = Readers::start().ok_or("no thread")?;
     let archive = Archive {
         config: ArchiveConfig {
@@ -126,10 +137,10 @@ fn get(id: &str) -> Result<Get, Box<dyn std::error::Error>> {
     }
 }
 
-fn list(cursor: Term) -> Result<List, Box<dyn std::error::Error>> {
+fn list(limit: i64, cursor: Term) -> Result<List, Box<dyn std::error::Error>> {
     let of = [
         ("type", Term::text("t")),
-        ("limit", Term::Int(1_000)),
+        ("limit", Term::Int(limit)),
         ("cursor", cursor),
     ];
     match parse("FLOW.ARCHIVE.LIST", &options(&of))? {
@@ -211,7 +222,7 @@ fn a_list_looks_into_64_packs_and_goes_on_from_there() -> Checked {
             packs: &packs,
             began: Instant::now(),
         };
-        let (times, next) = told(&search.list(&list(cursor)?)?);
+        let (times, next) = told(&search.list(&list(1_000, cursor)?)?);
         counts.push(times.len());
         all.extend(times);
         cursor = next;
@@ -235,8 +246,80 @@ fn a_list_that_takes_too_long_tells_what_it_has() -> Checked {
         packs: &packs,
         began: long_ago.ok_or("the clock began later")?,
     };
-    let (times, cursor) = told(&search.list(&list(Term::Nil)?)?);
+    let (times, cursor) = told(&search.list(&list(1_000, Term::Nil)?)?);
     assert_eq!(times.len(), 64);
     assert_eq!(cursor, Term::text(&format!("{}:0", name(5))));
+    Ok(())
+}
+
+/// The filters took all the time there was: no index is read after them.
+#[test]
+fn a_search_ends_in_the_middle_of_64_packs_too() -> Checked {
+    let slow = Store {
+        slow: Duration::from_millis(600),
+        ..Store::default()
+    };
+    let (archive, packs, store) = archive_in(slow, 3)?;
+    let almost = Instant::now().checked_sub(Duration::from_millis(19_500));
+    let search = Search {
+        archive: &archive,
+        packs: &packs,
+        began: almost.ok_or("the clock began later")?,
+    };
+    let said = search.get(&get("0")?, 0).map_err(|error| error.to_string());
+    let said = said.err().unwrap_or_default();
+    assert!(
+        said.starts_with("ERR the Flow was not found in 20 seconds"),
+        "{said}"
+    );
+    let asked = store.asked.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(asked.len() <= 1, "{asked:?}");
+    Ok(())
+}
+
+/// To say nothing is not to say that it is not there.
+#[test]
+fn a_store_that_says_nothing_of_a_flow_failed() -> Checked {
+    let silent = Store {
+        silent: Some(".fpk"),
+        ..Store::default()
+    };
+    let (archive, packs, _) = archive_in(silent, 1)?;
+    let search = Search {
+        archive: &archive,
+        packs: &packs,
+        began: Instant::now(),
+    };
+    let said = search.get(&get("0")?, 0).map_err(|error| error.to_string());
+    let expected = "ERR the archive cannot be read now: the store did not answer";
+    assert_eq!(said, Err(expected.to_owned()));
+    Ok(())
+}
+
+/// No pack is read for a list that has all it may have.
+#[test]
+fn a_list_that_is_full_reads_no_more() -> Checked {
+    let (archive, packs, store) = archive(3)?;
+    // Each is as much as is read at once.
+    for (name, pack) in packs.stored(|_, _| true) {
+        let mut pack = Pack::clone(&pack);
+        let stored = pack.stored.as_mut().ok_or("not stored")?;
+        stored.index_bytes = u64::MAX;
+        packs.show(name.as_bytes(), Some(&pack.encode()));
+    }
+    let search = Search {
+        archive: &archive,
+        packs: &packs,
+        began: Instant::now(),
+    };
+    let (times, cursor) = told(&search.list(&list(2, Term::Nil)?)?);
+    assert_eq!(times, [2, 1]);
+    assert_eq!(cursor, Term::text(&format!("{}:0", name(0))));
+    let asked = store.asked.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(*asked, [1, 1]);
+    drop(asked);
+    // The last page has none after it.
+    let (times, cursor) = told(&search.list(&list(3, Term::Nil)?)?);
+    assert_eq!((times.len(), cursor), (3, Term::Nil));
     Ok(())
 }

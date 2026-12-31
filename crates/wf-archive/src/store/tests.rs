@@ -9,6 +9,7 @@ use super::*;
 use server::{bucket, held};
 
 mod connections;
+mod parts;
 mod tls;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -84,6 +85,9 @@ mod server {
         let (from, to) = range.strip_prefix("bytes=")?.split_once('-')?;
         let (from, to): (usize, usize) = (from.parse().ok()?, to.parse().ok()?);
         let part = object.get(from..=to.min(object.len().checked_sub(1)?))?;
+        if part.is_empty() {
+            return None;
+        }
         let told = format!("bytes {from}-{}/{}", from + part.len() - 1, object.len());
         Some((part.to_vec(), told))
     }
@@ -106,10 +110,12 @@ mod server {
             }
             (Some("GET"), Some(object)) => {
                 let date = "ETag: \"1\"\r\nLast-Modified: Thu, 31 Dec 2026 00:00:00 GMT\r\n";
-                let range = asked.headers.get("range");
-                match range.and_then(|range| part_of(object, range)) {
+                let Some(range) = asked.headers.get("range") else {
+                    return (200, date.to_owned(), object.clone());
+                };
+                match part_of(object, range) {
                     Some((part, told)) => (206, format!("{date}Content-Range: {told}\r\n"), part),
-                    None => (200, date.to_owned(), object.clone()),
+                    None => (416, String::new(), b"<Code>InvalidRange</Code>".to_vec()),
                 }
             }
             _ => (404, String::new(), b"<Code>NoSuchKey</Code>".to_vec()),
@@ -333,22 +339,6 @@ fn a_call_that_waits_ends_when_the_store_is_closed() -> TestResult {
     let took = closing.elapsed();
     assert!(took < Duration::from_secs(5), "after {took:?}");
     drop(connection);
-    Ok(())
-}
-
-/// The time to read is the caller's; what came within it is told.
-#[test]
-fn a_part_that_takes_too_long_does_not_cost_the_others() -> TestResult {
-    let (address, bucket) = bucket()?;
-    let store = store(address)?;
-    store.put("a", b"1".to_vec())?;
-    held(&bucket).silent = Some("/b");
-    let started = Instant::now();
-    let read = store.read(&[whole("b"), whole("a")], Duration::from_millis(500));
-    let late = StoreError::Failed("the store did not answer in time".to_owned());
-    assert_eq!(read, [Err(late), Ok(b"1".to_vec())]);
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(3), "after {took:?}");
     Ok(())
 }
 

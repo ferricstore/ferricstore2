@@ -26,7 +26,12 @@ fn unreadable(told: &Term) -> TestResult<Vec<String>> {
         return Err(format!("{told:?}").into());
     };
     let names = packs.iter().map(|pack| {
-        assert_ne!(field(pack, "why"), Term::Nil);
+        // Another class is nobody's business, nor where the objects are.
+        let Term::Bin(why) = field(pack, "why") else {
+            return Err(format!("{pack:?}").into());
+        };
+        let why = String::from_utf8(why)?;
+        assert!(!why.is_empty() && !why.contains(['/', '.']), "{why}");
         match field(pack, "pack") {
             Term::Bin(name) => Ok(String::from_utf8(name)?),
             other => Err(format!("{other:?}").into()),
@@ -109,7 +114,8 @@ fn a_damaged_pack_is_told_and_the_others_are_read() -> TestResult {
     let said = refused(&node, "c")?;
     assert!(
         said.starts_with("ERR the Flow is in no pack that can be read, and 1 cannot: ")
-            && packs.iter().all(|name| said.contains(name)),
+            && packs.iter().all(|name| said.contains(name))
+            && !said.contains('/'),
         "{said}"
     );
     assert_eq!(archived(&node, "none", &[])?, Term::Nil);
@@ -139,6 +145,65 @@ fn a_flow_is_told_with_the_packs_that_may_have_a_later_one() -> TestResult {
     let packs = unreadable(&field(&field(&told, "archive"), "unreadable"))?;
     assert_eq!(packs.len(), 1);
     assert!(index.is_some_and(|index| packs.iter().all(|name| index.contains(name))));
+    Ok(())
+}
+
+/// Flow `a` ran twice, and the object with its later run is not there any more:
+/// the first is told, and that there was another.
+#[test]
+fn a_later_flow_that_was_deleted_is_told_with_the_one_before() -> TestResult {
+    let store = Arc::new(Store::default());
+    let path = directory("archive-deleted-later")?;
+    let node = packed(&path, &store, &["a"])?;
+    let first = archived(&node, "a", &[])?;
+    let before = store.names();
+    super::finish(&node, "t", "a", 1)?;
+    super::until_packed(&node, "audit", 2)?;
+    let names = store.names();
+    let flows = names
+        .iter()
+        .find(|name| name.contains("/flows/") && !before.contains(name))
+        .ok_or("no later Flow")?;
+    let later = archived(&node, "a", &[])?;
+    assert_ne!(pack(&later), pack(&first));
+    store.turn(flows, |_| None);
+    let told = archived(&node, "a", &[])?;
+    assert_eq!(pack(&told), pack(&first));
+    assert_eq!(
+        field(&told, "updated_at_ms"),
+        field(&first, "updated_at_ms")
+    );
+    let packs = unreadable(&field(&field(&told, "archive"), "unreadable"))?;
+    assert_eq!(packs.len(), 1);
+    assert!(packs.iter().all(|name| flows.contains(name)));
+    Ok(())
+}
+
+/// One object that was cut is no store that is away.
+#[test]
+fn an_empty_index_is_a_damaged_one() -> TestResult {
+    let store = Arc::new(Store::default());
+    let (_, node) = three("archive-empty-index", &store)?;
+    let names = store.names();
+    let mut indexes = names.iter().filter(|name| name.contains("/index/"));
+    store.turn(indexes.nth(1).ok_or("no index")?, |_| Some(Vec::new()));
+    let told = archived(&node, "a", &[])?;
+    assert_eq!(field(&told, "id"), text("a"));
+    let packs = unreadable(&field(&field(&told, "archive"), "unreadable"))?;
+    assert_eq!(packs.len(), 1);
+    let said = refused(&node, "c")?;
+    assert!(
+        said.starts_with("ERR the Flow is in no pack that can be read, and 1 cannot: "),
+        "{said}"
+    );
+    assert_eq!(ids(&list(&node, &[])?)?, ["f", "b", "a"]);
+    // So is one with Flows that ends before the one that is asked for.
+    store.turn(".fpk", |_| Some(Vec::new()));
+    let said = refused(&node, "a")?;
+    assert!(
+        said.starts_with("ERR the Flow is in the archive and cannot be read: "),
+        "{said}"
+    );
     Ok(())
 }
 

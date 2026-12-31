@@ -182,13 +182,10 @@ impl PackStore for Store {
                 let Some(range) = &part.range else {
                     return Ok(object.clone());
                 };
-                let at = usize::try_from(range.start)
-                    .ok()
-                    .zip(usize::try_from(range.end).ok());
-                let bytes = at.and_then(|(start, end)| object.get(start..end));
-                bytes
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| StoreError::Failed("no such part".to_owned()))
+                let at = |at: u64| usize::try_from(at).unwrap_or(usize::MAX);
+                let (start, end) = (at(range.start), at(range.end).min(object.len()));
+                let bytes = object.get(start..end).filter(|bytes| !bytes.is_empty());
+                bytes.map(<[u8]>::to_vec).ok_or(StoreError::Short)
             })
             .collect()
     }

@@ -26,6 +26,8 @@ pub enum StoreError {
     Missing,
     /// It is in a storage class that must be thawed before it is read.
     Frozen,
+    /// It ends before the part that was asked for.
+    Short,
     /// Anything else, in words for the operator. A write may have been done.
     Failed(String),
 }
@@ -35,6 +37,7 @@ impl fmt::Display for StoreError {
         match self {
             Self::Missing => f.write_str("there is no such object"),
             Self::Frozen => f.write_str("the object is in a storage class that must be thawed"),
+            Self::Short => f.write_str("the object is shorter than it was"),
             Self::Failed(why) => f.write_str(why),
         }
     }

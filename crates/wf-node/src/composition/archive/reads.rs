@@ -51,8 +51,16 @@ enum Found<T> {
     Unreadable(String),
 }
 
-/// The packs that could not be read, and why.
-type Unreadable = Vec<(String, String)>;
+/// A pack that may have more than was told, and why it is not known.
+struct Passed {
+    pack: String,
+    why: String,
+    /// Whether what it had was deleted: what is not there any more is not told
+    /// as something that could be read.
+    deleted: bool,
+}
+
+type Unreadable = Vec<Passed>;
 
 impl<T> Found<T> {
     /// What is there of `pack`; notes one that cannot be read.
@@ -61,7 +69,11 @@ impl<T> Found<T> {
             Self::Here(piece) => Some(piece),
             Self::Gone => None,
             Self::Unreadable(why) => {
-                unreadable.push((pack.0.clone(), why));
+                unreadable.push(Passed {
+                    pack: pack.0.clone(),
+                    why,
+                    deleted: false,
+                });
                 None
             }
         }
@@ -115,10 +127,21 @@ impl Piece for Index {
 
 /// `packs` as an answer tells them.
 fn told(packs: Unreadable) -> Term {
-    let packs = packs
-        .into_iter()
-        .map(|(pack, why)| map(vec![("pack", Term::text(&pack)), ("why", Term::text(&why))]));
+    let packs = packs.into_iter().map(|Passed { pack, why, .. }| {
+        map(vec![("pack", Term::text(&pack)), ("why", Term::text(&why))])
+    });
     Term::List(packs.collect())
+}
+
+/// What the store said of each part it was asked for.
+struct Answers(std::vec::IntoIter<Result<Vec<u8>, StoreError>>);
+
+impl Answers {
+    /// The next; a failure when it said nothing of it.
+    fn next(&mut self) -> Result<Vec<u8>, StoreError> {
+        let nothing = || Err(StoreError::Failed("the store did not answer".to_owned()));
+        self.0.next().unwrap_or_else(nothing)
+    }
 }
 
 impl Search<'_> {
@@ -141,6 +164,16 @@ impl Search<'_> {
         Err(ServiceError::rejected(why))
     }
 
+    /// What the store says of `parts`, and after that that it says no more.
+    fn read(&self, parts: &[Part]) -> Answers {
+        let read = if parts.is_empty() {
+            Vec::new()
+        } else {
+            self.archive.config.store.read(parts, self.patience())
+        };
+        Answers(read.into_iter())
+    }
+
     /// The object with the Flows of a pack, and the one with its index.
     fn objects(&self, (name, pack): &Named) -> [String; 2] {
         names::of(&self.archive.config.prefix, &pack.class, name)
@@ -152,10 +185,8 @@ impl Search<'_> {
         pack: &Named,
         bytes: Result<Vec<u8>, StoreError>,
     ) -> Result<Found<T>, ServiceError> {
-        let unreadable = |why: &dyn std::fmt::Display| {
-            let [_, index] = self.objects(pack);
-            Ok(Found::Unreadable(format!("{index}: {why}")))
-        };
+        // Not where it is: that names a class the caller may know nothing of.
+        let unreadable = |why: &dyn std::fmt::Display| Ok(Found::Unreadable(why.to_string()));
         let bytes = match self.heard(bytes)? {
             Ok(bytes) => bytes,
             Err(StoreError::Missing) => {
@@ -168,7 +199,7 @@ impl Search<'_> {
             Ok(piece) => {
                 let (weight, piece) = (piece.weight(), Arc::new(piece));
                 let mut cache = self.archive.cache();
-                T::shelf(&mut cache).put(&pack.0, &piece, weight);
+                T::shelf(&mut cache).put(&pack.0, (&piece, weight), Instant::now());
                 Ok(Found::Here(piece))
             }
             Err(why) => unreadable(&why),
@@ -198,19 +229,10 @@ impl Search<'_> {
             Part { name, range }
         });
         let parts: Vec<Part> = parts.collect();
-        let mut read = if parts.is_empty() {
-            Vec::new()
-        } else {
-            self.archive.config.store.read(&parts, self.patience())
-        }
-        .into_iter();
-        let mut next = || {
-            let nothing = || Err(StoreError::Failed("the store did not answer".to_owned()));
-            read.next().unwrap_or_else(nothing)
-        };
+        let mut read = self.read(&parts);
         let found = packs.iter().zip(known).map(|(pack, known)| match known {
             Some(known) => Ok(known),
-            None => self.piece(pack, next()),
+            None => self.piece(pack, read.next()),
         });
         found.collect()
     }

@@ -10,7 +10,7 @@ use wf_ports::archive::{Part, StoreError};
 
 use crate::supervision::shard::state::archive::{Ask, Unshown, shown};
 
-use super::{Found, LONGEST, Named, Search, Unreadable, told};
+use super::{Found, LONGEST, Named, Passed, Search, Unreadable, told};
 
 /// How many filters are read at once.
 const AT_ONCE: usize = 64;
@@ -31,14 +31,24 @@ fn unread(object: &str, why: impl std::fmt::Display) -> ServiceError {
     ))
 }
 
-/// The answer that no pack has it, if all could be asked.
+/// Refuses to look any further.
+fn too_long() -> ServiceError {
+    ServiceError::rejected(format!(
+        "ERR the Flow was not found in {} seconds, and there are more packs: a time it finished \
+         after or before makes the search shorter",
+        LONGEST.as_secs()
+    ))
+}
+
+/// The answer that no pack has it, if all that are there could be asked.
 fn nowhere(unreadable: &Unreadable) -> Result<Term, ServiceError> {
-    let Some((_, why)) = unreadable.first() else {
+    let mut damaged = unreadable.iter().filter(|pack| !pack.deleted);
+    let Some(Passed { pack, why, .. }) = damaged.next() else {
         return Ok(Term::Nil);
     };
     Err(ServiceError::rejected(format!(
-        "ERR the Flow is in no pack that can be read, and {} cannot: {why}",
-        unreadable.len()
+        "ERR the Flow is in no pack that can be read, and {} cannot: {pack}: {why}",
+        damaged.count().saturating_add(1)
     )))
 }
 
@@ -67,11 +77,7 @@ impl Search<'_> {
         let mut unreadable = Unreadable::new();
         for some in packs.chunks(AT_ONCE) {
             if self.began.elapsed() >= LONGEST {
-                return Err(ServiceError::rejected(format!(
-                    "ERR the Flow was not found in {} seconds, and there are more packs: a time \
-                     it finished after or before makes the search shorter",
-                    LONGEST.as_secs()
-                )));
+                return Err(too_long());
             }
             if let Some((fields, pack)) = self.among(&wanted, some, &mut unreadable)? {
                 return Ok(whole(fields, pack, unreadable));
@@ -107,8 +113,12 @@ impl Search<'_> {
         if !filter.is_some_and(|filter| filter.may_have(wanted.partition, &wanted.get.id)) {
             return Ok(None);
         }
+        // The filters may have taken all the time, and so may each index.
+        if self.began.elapsed() >= LONGEST {
+            return Err(too_long());
+        }
         let index = self.pieces::<Index>(std::slice::from_ref(pack)).pop();
-        let index = index.unwrap_or(Ok(Found::Gone))?;
+        let index = index.ok_or(ServiceError::Unavailable)??;
         let Some(index) = index.or_note(pack, unreadable) else {
             return Ok(None);
         };
@@ -124,7 +134,16 @@ impl Search<'_> {
             return Ok(None);
         };
         let end = place.from.saturating_add(u64::from(place.length));
-        self.flow(wanted, pack, (entry, place.from..end))
+        let flow = self.flow(wanted, pack, (entry, place.from..end))?;
+        if flow.is_none() {
+            // One before it may be told, and is not the last there was.
+            unreadable.push(Passed {
+                pack: pack.0.clone(),
+                why: "a later Flow of this id was in it and is deleted".to_owned(),
+                deleted: true,
+            });
+        }
+        Ok(flow)
     }
 
     /// The Flow of `entry`, which is in these bytes of the Flows of `pack`;
@@ -140,15 +159,13 @@ impl Search<'_> {
             name: object.clone(),
             range: Some(bytes),
         };
-        let read = self
-            .archive
-            .config
-            .store
-            .read(&[part], self.patience())
-            .pop();
-        let block = match self.heard(read.unwrap_or(Err(StoreError::Missing)))? {
+        let block = match self.heard(self.read(&[part]).next())? {
             Ok(block) => block,
-            Err(StoreError::Missing) => return Ok(None),
+            Err(StoreError::Missing) => {
+                // Most likely its index is gone too.
+                self.archive.cache().forget(&pack.0);
+                return Ok(None);
+            }
             Err(why) => return Err(unread(&object, why)),
         };
         let flow = flow_at(&block, entry).map_err(|why| unread(&object, why))?;

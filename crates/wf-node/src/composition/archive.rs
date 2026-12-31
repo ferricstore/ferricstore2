@@ -189,6 +189,9 @@ impl QueueNode {
     /// Refuses a second archive, and when one of its threads does not start.
     pub fn archive_to(&mut self, config: ArchiveConfig) -> Result<(), NodeError> {
         let router = self.router.as_ref().ok_or(NodeError::Stopped)?;
+        if self.archiver.is_some() {
+            return Err(NodeError::Archive("the node has one already".to_owned()));
+        }
         let (readers, threads) = Readers::start().ok_or(NodeError::Thread)?;
         let archive = Arc::new(Archive {
             config,
@@ -196,9 +199,9 @@ impl QueueNode {
             readers,
             cache: Mutex::default(),
         });
-        let twice = |_| NodeError::Archive("the node has one already".to_owned());
-        router.archive.set(Arc::clone(&archive)).map_err(twice)?;
-        self.archiver = Some(Running::start(router, archive, threads)?);
+        // Last: one whose threads do not all run is none, and nobody waits for it.
+        self.archiver = Some(Running::start(router, Arc::clone(&archive), threads)?);
+        router.archive.get_or_init(|| archive);
         Ok(())
     }
 }
