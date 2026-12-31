@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "wf-api-http"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "hyper",
  "hyper-util",
@@ -1932,7 +1932,7 @@ dependencies = [
 
 [[package]]
 name = "wf-api-tcp"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "rustls",
  "rustls-pki-types",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "wf-application"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "crc32fast",
  "jiff",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "wf-architecture-tests"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "archunit",
  "serde_json",
@@ -1970,7 +1970,7 @@ dependencies = [
 
 [[package]]
 name = "wf-archive"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "crc32fast",
  "hyper",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "wf-consensus"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "futures-util",
  "openraft",
@@ -2004,14 +2004,14 @@ dependencies = [
 
 [[package]]
 name = "wf-domain"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "wf-types",
 ]
 
 [[package]]
 name = "wf-node"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "foldhash",
  "jiff",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "wf-parity-tests"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "wf-ports"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "sha2 0.11.0",
  "wf-domain",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "wf-projection"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "wf-domain",
  "wf-ports",
@@ -2068,14 +2068,14 @@ dependencies = [
 
 [[package]]
 name = "wf-proofs"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "vstd",
 ]
 
 [[package]]
 name = "wf-storage"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "crc32fast",
  "redb",
@@ -2088,7 +2088,7 @@ dependencies = [
 
 [[package]]
 name = "wf-test-support"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "tempfile",
  "tracing",
@@ -2097,11 +2097,11 @@ dependencies = [
 
 [[package]]
 name = "wf-types"
-version = "0.2.17"
+version = "0.2.18"
 
 [[package]]
 name = "wf-wire"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "wf-domain",
  "wf-types",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "wf-worker"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "wf-domain",
  "wf-ports",
