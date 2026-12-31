@@ -17,6 +17,8 @@ use wf_test_support::ports::loopback;
 use super::replica::{MEMBERS, open, peers, serving};
 use super::{TestResult, call, directory};
 
+mod policies;
+
 fn object(entries: Vec<(&str, Term)>) -> Term {
     Term::Map(
         entries

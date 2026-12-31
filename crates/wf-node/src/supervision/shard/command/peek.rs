@@ -8,8 +8,8 @@ use wf_ports::consensus::log::CommittedProposal;
 use super::super::ReplayItem;
 use super::{
     CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, LEVEL,
-    LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, POLICY, PUT, RECLAIM, RECLAIM_CREDITED, RETRY, Reader,
-    SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
+    LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, PUT, RECLAIM, RECLAIM_CREDITED, RETRY, Reader, SHARED,
+    SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
 };
 
 /// Result of peeking a raw log record's owning shard without decoding fields.
@@ -17,7 +17,8 @@ use super::{
 pub(crate) enum PeekOwner {
     /// Record belongs to a single shard (routed from its partition or shard 0).
     Shard(usize),
-    /// Record requires full decode (`Expire`, `Group`, `Run`, `Marker`, or malformed).
+    /// Record requires full decode (`Expire`, `Group`, `Run`, `Marker`, or malformed),
+    /// or is for every shard (`Policy`).
     Decode,
 }
 
@@ -59,7 +60,7 @@ pub(crate) fn peek_owner(record: &[u8], route_bytes: &impl Fn(&[u8]) -> usize) -
             };
             PeekOwner::Shard(route_bytes(part_bytes))
         }
-        POLICY | LEVEL => PeekOwner::Shard(0),
+        LEVEL => PeekOwner::Shard(0),
         GOVERNANCE => {
             let Ok(part_bytes) = reader.bin() else {
                 return PeekOwner::Decode;
@@ -138,7 +139,7 @@ fn decode_record(
 /// Routes framed committed proposals into per-shard [`ReplayItem`] buckets,
 /// fast-pathing whole single-shard proposals and streaming mixed proposals
 /// without intermediate owner vectors; calls `decode_fallback` only for
-/// special records (`Expire`/`Group`/`Run`).
+/// special records (`Expire`/`Group`/`Run`/`Policy`).
 pub(crate) fn route_proposals(
     shards: usize,
     proposals: Vec<CommittedProposal>,

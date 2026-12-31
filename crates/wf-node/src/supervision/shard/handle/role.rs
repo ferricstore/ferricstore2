@@ -55,6 +55,11 @@ pub(super) fn role_change(state: &mut ShardState, now: u64, request: Request) {
             state.go_quiet();
             done(Ok(()));
         }
+        Request::Hold { policies } => {
+            for installed in policies {
+                state.install_policy(installed);
+            }
+        }
         Request::Policies { done } => done(Ok(state.policies().cloned().collect())),
         Request::OldestDue { done } => done(state.oldest_due(now)),
         Request::Export {

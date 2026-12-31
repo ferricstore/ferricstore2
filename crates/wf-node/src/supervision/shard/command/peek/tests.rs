@@ -21,11 +21,13 @@ fn route_bytes_16(bytes: &[u8]) -> usize {
 fn expected_owner(change: &Logged) -> PeekOwner {
     let users = Kind::User.tag();
     match change {
-        Logged::Policy { .. } => PeekOwner::Shard(0),
         Logged::Governance { kind, .. } if *kind == users => PeekOwner::Shard(0),
-        Logged::Expire { .. } | Logged::Group(_) | Logged::Marker { .. } | Logged::Raw(_) => {
-            PeekOwner::Decode
-        }
+        // A policy is for every shard.
+        Logged::Policy { .. }
+        | Logged::Expire { .. }
+        | Logged::Group(_)
+        | Logged::Marker { .. }
+        | Logged::Raw(_) => PeekOwner::Decode,
         other => other
             .partition()
             .map_or(PeekOwner::Decode, |part| PeekOwner::Shard(route_16(part))),

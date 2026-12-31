@@ -357,6 +357,7 @@ pub(super) fn handle(
         | Request::Live { .. }
         | Request::Quiet { .. }
         | Request::Policies { .. }
+        | Request::Hold { .. }
         | Request::Export { .. }
         | Request::Install { .. }
         | Request::OldestDue { .. }

@@ -312,6 +312,8 @@ pub(crate) enum Request {
     },
     /// The shard follows again.
     Quiet { done: Done<()> },
+    /// The shard holds shard 0's policies as well, to read by them.
+    Hold { policies: Vec<Arc<Installed>> },
     /// The policies this shard holds.
     Policies { done: Done<Vec<Arc<Installed>>> },
     /// This shard as a portable image, for a group snapshot (phase 3): once

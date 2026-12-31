@@ -210,11 +210,18 @@ fn owner(change: &Logged, shards: u16) -> Option<usize> {
 
 /// Appends `logged` directly into `per_shard` without allocating a 1-element
 /// routing `Vec` for ordinary single-Flow changes (follower apply hot path).
+/// A policy goes to every shard: a follower answers reads that go by it, as
+/// the leader's shards do, which copy it before the set is answered.
 pub(crate) fn route_into(logged: Logged, shards: u16, per_shard: &mut [Vec<Logged>]) -> Option<()> {
     match logged {
         Logged::Group(_) | Logged::Expire { .. } => {
             for (index, change) in by_shard(logged, shards)? {
                 per_shard.get_mut(index)?.push(change);
+            }
+        }
+        Logged::Policy { .. } => {
+            for shard in per_shard {
+                shard.push(logged.clone());
             }
         }
         other => {

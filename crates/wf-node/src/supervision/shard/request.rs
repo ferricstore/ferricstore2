@@ -38,6 +38,7 @@ impl Request {
             | Self::Live { .. }
             | Self::Quiet { .. }
             | Self::Policies { .. }
+            | Self::Hold { .. }
             | Self::Export { .. }
             | Self::Install { .. }
             | Self::ForgetParts
@@ -109,7 +110,7 @@ impl Request {
             Self::Policies { done } => done(Err(error)),
             Self::Install { done, .. } | Self::Export { done, .. } => done(Err(error)),
             // Whoever asked goes on without this shard's answer.
-            Self::ForgetParts | Self::OldestDue { .. } => {}
+            Self::ForgetParts | Self::Hold { .. } | Self::OldestDue { .. } => {}
             Self::VerifyCold { done } => done(Err(error)),
         }
     }
