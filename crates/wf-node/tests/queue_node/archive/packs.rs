@@ -186,9 +186,6 @@ fn a_pack_has_values_of_every_kind_that_a_flow_refers_to() -> TestResult {
     finish_in(&node, "t", ("p", "refers"), &more)?;
     until_packed(&node, "audit", 1)?;
     let flows = packed(&store, "audit")?;
-    let [flow] = flows.as_slice() else {
-        return Err(format!("{flows:?}").into());
-    };
     let mut expected = vec![0, 0, 0, 3];
     for ((_, value), (_, reference)) in values.iter().zip(&refs) {
         let Term::Bin(reference) = reference else {
@@ -200,7 +197,11 @@ fn a_pack_has_values_of_every_kind_that_a_flow_refers_to() -> TestResult {
             expected.extend(part);
         }
     }
-    assert!(flow.body.ends_with(&expected), "{:?}", flow.body);
+    // It is in two packs when it went to disk while the first was made.
+    assert_ne!(ids(&flows), Vec::<String>::new());
+    for flow in &flows {
+        assert!(flow.body.ends_with(&expected), "{:?}", flow.body);
+    }
     Ok(())
 }
 
@@ -243,17 +244,17 @@ fn a_pack_has_the_values_a_flow_referred_to_before() -> TestResult {
     run(&node, "FLOW.COMPLETE", &done)??;
     until_packed(&node, "audit", 1)?;
     let flows = packed(&store, "audit")?;
-    let [flow] = flows.as_slice() else {
-        return Err(format!("{flows:?}").into());
-    };
+    assert_ne!(ids(&flows), Vec::<String>::new());
     for reference in &refs {
         let Term::Bin(reference) = reference else {
             return Err("no reference".into());
         };
         let mut value = reference.clone();
         value.extend(b"\0\0\0\x0fwhat came of it");
-        let parts = flow.body.windows(value.len());
-        assert_eq!(parts.filter(|part| *part == value).count(), 1);
+        for flow in &flows {
+            let parts = flow.body.windows(value.len());
+            assert_eq!(parts.filter(|part| *part == value).count(), 1);
+        }
     }
     Ok(())
 }

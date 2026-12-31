@@ -19,10 +19,10 @@ use super::{ids, packed, until_on_disk, until_packed, waiting};
 fn while_the_store_is_down_flows_wait() -> TestResult {
     let path = directory("archive-down")?;
     let store = Arc::new(Store::default());
+    // On disk by then: one that goes there meanwhile is in two packs.
+    waiting(&path, &store, &["a"])?;
     store.fail(true);
     let node = at_once(&path, &store)?;
-    policy(&node, "t", text("audit"))?;
-    finish(&node, "t", "a", 1)?;
     let told = until(&node, |told| Ok(field(told, "last_error") != Term::Nil))?;
     assert_eq!(
         field(&told, "last_error"),
@@ -67,10 +67,9 @@ fn while_the_store_is_down_flows_wait() -> TestResult {
 fn half_a_pack_is_deleted_before_the_next_try() -> TestResult {
     let path = directory("archive-half")?;
     let store = Arc::new(Store::default());
-    let node = at_once(&path, &store)?;
-    policy(&node, "t", text("audit"))?;
+    waiting(&path, &store, &["a"])?;
     store.hold(Some(".fpi"));
-    finish(&node, "t", "a", 1)?;
+    let node = at_once(&path, &store)?;
     assert!(store.holds());
     let half = store.names();
     assert_eq!(half.len(), 1);
