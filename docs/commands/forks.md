@@ -56,6 +56,9 @@ It is refused while a worker holds the Flow, for a Flow that has children or a
 parent, and for an event the history does not have
 (`ERR flow rewind target event not found`).
 
+One that is [kept in S3](archive.md) comes back with
+[`FLOW.ARCHIVE.RESTORE`](archive.md#flowarchiverestore) first.
+
 ## FLOW.FORK
 
 Makes copies of a Flow as it was at an event, and leaves the Flow alone. Use it

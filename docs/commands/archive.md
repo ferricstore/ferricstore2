@@ -11,6 +11,7 @@ them go. An operator [sets the bucket and the classes](../../deploy/README.md#fi
 | keep the finished Flows of a type | [`FLOW.POLICY.SET`](policies.md#flowpolicyset) with `ARCHIVE` |
 | read one that is kept | [`FLOW.ARCHIVE.GET`](#flowarchiveget) |
 | see which Flows are kept | [`FLOW.ARCHIVE.LIST`](#flowarchivelist) |
+| bring one back, to rewind it or to query it | [`FLOW.ARCHIVE.RESTORE`](#flowarchiverestore) |
 | see how much is kept and what waits | [`FLOW.ARCHIVE.STATUS`](#flowarchivestatus) |
 
 How it goes:
@@ -128,6 +129,56 @@ and a temporary login with a `TYPE` lists that type. Every member of a group ans
  "cursor": null, "unreadable": []}
 > ["FLOW.ARCHIVE.LIST", "invoice", "STATE", "failed"]
 {"flows": [], "cursor": null, "unreadable": []}
+```
+
+## FLOW.ARCHIVE.RESTORE
+
+Brings one Flow of the archive back to the node, a finished Flow as it was. Use it
+when reading is not enough: to run it again with [`FLOW.REWIND`](forks.md#flowrewind),
+or to find it with a [query](reading.md#flowquery).
+
+```text
+FLOW.ARCHIVE.RESTORE <id> [PARTITION <key>] [FROM <ms>] [TO <ms>] [RETENTION_TTL_MS <ms>]
+```
+
+| Option | Typed name | What it does | Default |
+|---|---|---|---|
+| `PARTITION` | `partition_key` | The partition it was made with. | none |
+| `FROM`, `TO` | `from_ms`, `to_ms` | It finished between these times, both included. | its last run |
+| `RETENTION_TTL_MS` | `retention_ttl_ms` | How long it stays from now on. | as long as it stayed the first time |
+
+**Answer:** the Flow as [`FLOW.GET`](lifecycle.md#flowget) tells it now, and
+`archive` with the `class` and the `pack` it is in, as `FLOW.ARCHIVE.GET` says it.
+
+- **It is the same Flow**, with its history, its values and the time it finished. Values
+  of other Flows that it refers to come back with it when they are gone.
+- **Nothing happens because of it**: no parent is told, and no worker gets it.
+- **It stays in the archive too.** When its retention ends again it goes, and is written
+  to a new pack only if something was done to it. A rule of the bucket deletes it by
+  the age of its first pack, also while it is back.
+- **Wait for the answer** before you send what needs the Flow: the bucket is read first.
+- **A node short of memory or disk** refuses it as `busy`, as it refuses new Flows.
+
+It needs the right to `FLOW.CREATE` on the partition, or on every key without one,
+and a temporary login with a `TYPE` brings Flows of that type back. In a group the
+leader answers.
+
+| Error | Why |
+|---|---|
+| `ERR flow already exists` | The node has a Flow of this id, or has it back already. |
+| `ERR flow not found` | It is in no pack, or in none that finished at that time. |
+| `ERR a later Flow of the id may be in a pack that cannot be read, ...` | You named no `TO`, and the last run cannot be told. Name the time you mean. |
+| `ERR the Flow refers to ..., which names another value by now` | The id of the Flow that had the value was used again. Read it with `FLOW.ARCHIVE.GET`. |
+| `ERR flow is too large: ...` | It takes more than one change may, about 31 MiB. Read it with `FLOW.ARCHIVE.GET`. |
+
+```fs
+> ["FLOW.ARCHIVE.RESTORE", "invoice-7", "PARTITION", "acme", "RETENTION_TTL_MS", 86400000]
+{"id": "invoice-7", "partition_key": "acme", "type": "invoice", "state": "completed",
+ "updated_at_ms": 1798149437993, "terminal_retention_until_ms": 1798235840112,
+ "archive": {"class": "audit", "pack": "01a2c9ff-03c6-7d45-8cef-054731c16be8", "unreadable": []},
+ ...}
+> ["FLOW.GET", "invoice-7", "PARTITION", "acme"]
+{"id": "invoice-7", "partition_key": "acme", "type": "invoice", "state": "completed", ...}
 ```
 
 ## FLOW.ARCHIVE.STATUS

@@ -158,6 +158,7 @@ Some commands have one form only; their page says so.
 |---|---|---|
 | [`FLOW.ARCHIVE.GET`](archive.md#flowarchiveget) | 615 | Read a Flow that is kept in S3 |
 | [`FLOW.ARCHIVE.LIST`](archive.md#flowarchivelist) | 616 | See which Flows are kept there |
+| [`FLOW.ARCHIVE.RESTORE`](archive.md#flowarchiverestore) | 617 | Bring one of them back to the node |
 | [`FLOW.ARCHIVE.STATUS`](archive.md#flowarchivestatus) | 614 | See how much is kept and what waits |
 
 **[Reading and counting](reading.md)**

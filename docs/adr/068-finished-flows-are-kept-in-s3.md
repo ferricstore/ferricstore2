@@ -106,8 +106,19 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     The cursor is a pack's name and how many of its Flows were told, so packs that come meanwhile change nothing. A Flow that is in two packs (decision 7) is told twice: to leave one out
     the node would have to remember what it told.
 14. **`FLOW.ARCHIVE.STATUS`**: packs, Flows and bytes by class, what waits, the last error.
-15. **`FLOW.ARCHIVE.RESTORE id [PARTITION p] [RETENTION_TTL_MS ms]`** makes it a finished Flow again, as it was, for that long. It is refused
-    when the id is taken. Nothing fires: no parent is told and no event is added.
+15. **`FLOW.ARCHIVE.RESTORE id [PARTITION p] [FROM ms] [TO ms] [RETENTION_TTL_MS ms]`** makes it a finished Flow of the node again, as it was, for that long from now, or for as long as it
+    stayed the first time. It can be queried, rewound and read by `FLOW.GET` then. The answer is that of `FLOW.GET`, and where the Flow is in the archive.
+    - **Nothing fires**: no parent is told, nothing waits for it, no event is added and nothing is counted.
+    - **Values it only refers to** come from the pack when they are gone here, and go with the Flow. One that is here with the same bytes stays whose it is. One that is here with other bytes, since
+      the id of its Flow was used again, is a refusal: the Flow would tell what it never had.
+    - **It is refused** when the id is taken, when it is in no pack, when it is more than one change of the log may take (`GET` still reads it), when the group does not write level 5, and while the
+      node is short of memory or disk, as a create is.
+    - **Without `TO` the last run of the id is meant**, so a newer pack that cannot be read is a refusal. With `TO` it is one line in `unreadable`, as for `GET`: a pack that is damaged for good
+      must not lock up all that is older.
+    - **It is one record in the log**, of a new kind of level 5, with the image as the pack has it and the values that were gone. Every member puts back the same, whatever a later release writes.
+    - **The Flow remembers its pack and its version then.** When its retention ends and it is still that version, and the pack is there and of the class its type names, it goes without a second
+      pack. Otherwise a list would tell it twice, an old run of an id would become the last one, and a new pack would start the bucket's rule again. One that changed is archived as any other.
+      So the age of the first pack decides how long the bucket has it, also while it is back.
 16. **`FLOW.ARCHIVE.ERASE id [PARTITION p]`** takes one Flow out of every pack that has it, by writing those again without it.
 17. **`FLOW.GET` never looks in the archive**, so it never waits for S3.
 18. Any member that has the store's settings answers GET and LIST. STATUS is the leader's, for only it knows what waits. The reads run on
@@ -192,6 +203,21 @@ Each with its tests first, and reviewed:
 Clients are told of it (`flow_archive` in the handshake) since step 3. Older nodes do not know the commands, so in a group that is being upgraded a client may get an error from one.
 
 ## Checked
+
+**Step 4**, 31 Dec 2026, macOS (Apple M4 Max). Tests first, each failing before its code: the command in both forms and its rights (4), its record and the field of the Flow (5), the shard (6: as it was on
+the leader, on a member that reads the log and on one that gets a snapshot; its values and whose they are; what is refused) and a node with a store in memory (10: over a snapshot and a start, no
+second pack, another class, a rewind, a parent that hears nothing, a group, a damaged newer pack, a full disk, a login of some types).
+
+By hand, a release build with 16 shards beside a real MinIO in a container, 200,000 Flows of 3 KB in 11 packs, two runs:
+
+| | |
+|---|---|
+| 299 restores one after the other | median 8 and 9 ms, 99% within 17 and 50 ms |
+| 16 clients at once | 1,400 and 730 a second, median 10 and 16 ms |
+| Creates by another client, before and meanwhile | median 4.2 and 8.1 ms, then 5.0 and 8.6 ms |
+| 30 of them, compared with what their packs tell | the same |
+| The node killed at once after the last | all 300 that were to stay are there |
+| The others, their five seconds over | gone within 6 s; 11 packs and 200,000 Flows in them, as before |
 
 **Step 1**, 31 Dec 2026, macOS (Apple M4 Max). The tests were drafted with the code and run first against functions that did nothing: 18 of 18 failed. Two more failed on the
 code itself: `object_store` deletes many objects by one request that not every store knows, so it is told not to; and a bucket that is not there looked like a missing
