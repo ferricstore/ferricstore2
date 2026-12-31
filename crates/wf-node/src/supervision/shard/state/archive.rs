@@ -35,6 +35,8 @@ pub(crate) struct Taken {
     pub(crate) ends: Ends,
     pub(crate) key: Parts,
     pub(crate) image: Image,
+    /// The values of others that it ever referred to: its history names them.
+    pub(crate) held: Vec<Vec<u8>>,
 }
 
 /// A Flow a pack has, and the image that it has of it.
@@ -48,7 +50,12 @@ pub(crate) struct Packed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Imaged {
     Cold(Location),
-    Version(u64),
+    /// It never went to disk: its version, and when its retention ends, which
+    /// tells it from a later Flow of the same id.
+    Here {
+        version: u64,
+        ends: Ends,
+    },
 }
 
 /// The reference of a value and its bytes, as they are stored.
@@ -125,6 +132,7 @@ impl ShardState {
                 ends: *ends,
                 key: key.to_parts(),
                 image,
+                held: self.held.refs(key).to_vec(),
             });
             bytes = bytes.saturating_add(size);
             if bytes >= most.bytes {
@@ -173,10 +181,10 @@ impl ShardState {
                 let stub = self.records.stub(&key);
                 stub.is_some_and(|stub| stub.location() == location)
             }
-            Imaged::Version(version) => {
+            Imaged::Here { version, ends } => {
                 let entry = self.records.hot_key(&key);
                 entry.is_some_and(|entry| {
-                    entry.record.version() == version && self.removal_slot(entry).is_some()
+                    entry.record.version() == version && self.removal_slot(entry) == Some(ends)
                 })
             }
         }

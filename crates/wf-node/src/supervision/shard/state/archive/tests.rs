@@ -222,7 +222,13 @@ mod suite {
             vec![
                 packed(&same, Imaged::Cold(at(101))),
                 packed(&moved, Imaged::Cold(at(777))),
-                packed(&moved, Imaged::Version(1)),
+                packed(
+                    &moved,
+                    Imaged::Here {
+                        version: 1,
+                        ends: (101, 0),
+                    },
+                ),
                 packed(&gone, Imaged::Cold(at(101))),
             ],
         );

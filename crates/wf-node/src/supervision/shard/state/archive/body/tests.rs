@@ -168,6 +168,40 @@ mod suite {
         Ok(())
     }
 
+    /// The first went while its pack was written, and another took its id and
+    /// came to the same version.
+    #[test]
+    fn a_new_flow_of_the_same_id_and_version_is_not_the_one_in_the_pack() -> TestResult {
+        let mut state = shard()?;
+        finish(&mut state, "a")?;
+        set_aside(&mut state)?;
+        let many = Most {
+            flows: 10,
+            bytes: 1 << 30,
+        };
+        let taken = state.take_aside("audit", None, many);
+        let [first] = taken.as_slice() else {
+            return Err(format!("{taken:?}").into());
+        };
+        let Image::Here(version, _) = &first.image else {
+            return Err("it went to disk".into());
+        };
+        let packed = Packed {
+            key: first.key.clone(),
+            image: Imaged::Here {
+                version: *version,
+                ends: first.ends,
+            },
+        };
+        assert!(state.is_packed(&packed));
+        state.expire(std::slice::from_ref(&first.key), Some(5_000));
+        finish(&mut state, "a")?;
+        assert_eq!(image(&state, "a")?.0, *version);
+        assert_eq!(state.remove_packed(6_000, vec![packed]), None);
+        assert!(image(&state, "a").is_ok());
+        Ok(())
+    }
+
     #[test]
     fn one_flow_that_is_not_on_disk_is_written_down_at_a_time() -> TestResult {
         let mut state = shard()?;
@@ -188,12 +222,14 @@ mod suite {
             let (version, image) = image(&state, id)?;
             assert_eq!(flow.image, Image::Here(version, image));
             after = Some(flow.ends);
-            let packed = |version| Packed {
+            let packed = |version, ends| Packed {
                 key: flow.key.clone(),
-                image: Imaged::Version(version),
+                image: Imaged::Here { version, ends },
             };
-            assert!(state.is_packed(&packed(version)));
-            assert!(!state.is_packed(&packed(version + 1)));
+            let (at, sequence) = flow.ends;
+            assert!(state.is_packed(&packed(version, flow.ends)));
+            assert!(!state.is_packed(&packed(version + 1, flow.ends)));
+            assert!(!state.is_packed(&packed(version, (at, sequence + 1))));
         }
         assert_eq!(state.take_aside("audit", after, many), Vec::new());
         Ok(())

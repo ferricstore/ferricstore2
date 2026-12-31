@@ -37,6 +37,11 @@ impl Held {
         refs.is_some_and(|refs| refs.contains(reference))
     }
 
+    /// The references the Flow under `key` holds, as it attached them.
+    pub(in crate::supervision::shard::state) fn refs(&self, key: &Key) -> &[Vec<u8>] {
+        self.by_flow.get(key).map_or(&[], Vec::as_slice)
+    }
+
     /// One reference to `owner`'s values is no longer held.
     fn forget_owner(&mut self, owner: &(Vec<u8>, Vec<u8>)) {
         let Some(count) = self.owners.get_mut(owner) else {

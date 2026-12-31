@@ -2,6 +2,7 @@
 //! log, its objects are written, it is stored in the log, and the shards remove
 //! those of its Flows that did not change since (ADR-068, decision 7).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -92,10 +93,14 @@ fn stored(summary: Summary) -> Stored {
 
 /// What tells the image that was read from every other of its Flow, and what it
 /// takes on disk.
-const fn imaged(image: &Image) -> Option<(Imaged, u64)> {
-    match image {
+const fn imaged(flow: &Taken) -> Option<(Imaged, u64)> {
+    let ends = flow.ends;
+    match &flow.image {
         Image::Cold(location) => Some((Imaged::Cold(*location), location.length as u64)),
-        Image::Here(version, _) => Some((Imaged::Version(*version), 0)),
+        Image::Here(version, _) => {
+            let version = *version;
+            Some((Imaged::Here { version, ends }, 0))
+        }
         Image::Lost => None,
     }
 }
@@ -145,9 +150,15 @@ impl Job<'_> {
         answer.map_err(|error| self.failed(error.to_string()))
     }
 
-    /// The values `refs` name, those that are not gone; `None` when one of them
-    /// cannot be read.
-    fn values(&self, index: usize, refs: Vec<Vec<u8>>) -> Result<Option<Vec<Value>>, Ended> {
+    /// The values `refs` name, each once, those that are not gone; `None` when
+    /// one of them cannot be read.
+    fn values<'r>(
+        &self,
+        index: usize,
+        refs: impl Iterator<Item = &'r Vec<u8>>,
+    ) -> Result<Option<Vec<Value>>, Ended> {
+        let mut seen = BTreeSet::new();
+        let refs: Vec<_> = refs.filter(|name| seen.insert(*name)).cloned().collect();
         if refs.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -167,7 +178,8 @@ impl Job<'_> {
         let Some(about) = aside::about(image).filter(|about| about.key == flow.key) else {
             return Ok(false);
         };
-        let Some(values) = self.values(index, about.refs)? else {
+        let refs = about.refs.iter().chain(&flow.held);
+        let Some(values) = self.values(index, refs)? else {
             return Ok(false);
         };
         let level = self.router.level.get();
@@ -195,13 +207,14 @@ impl Job<'_> {
     /// Whether `flow` still waits as it was taken.
     fn still(&self, index: usize, class: &str, flow: &Taken) -> Result<bool, Ended> {
         let (at, sequence) = flow.ends;
-        let before: Ends = match sequence.checked_sub(1) {
-            Some(sequence) => (at, sequence),
-            None => (at.saturating_sub(1), u64::MAX),
+        let before: Option<Ends> = match (at.checked_sub(1), sequence.checked_sub(1)) {
+            (_, Some(sequence)) => Some((at, sequence)),
+            (Some(at), None) => Some((at, u64::MAX)),
+            (None, None) => None,
         };
         let first = self.archive(index, |done| ArchiveOp::Take {
             class: class.to_owned(),
-            after: Some(before),
+            after: before,
             most: Most { flows: 1, bytes: 1 },
             done,
         })?;
@@ -243,7 +256,7 @@ impl Job<'_> {
                 Some(image) => self.pack(index, &flow, image, filled)?,
                 None => false,
             };
-            let as_read = imaged(&flow.image);
+            let as_read = imaged(&flow);
             match as_read.filter(|_| packed) {
                 Some((image, _)) => gone.push(Packed {
                     key: flow.key,

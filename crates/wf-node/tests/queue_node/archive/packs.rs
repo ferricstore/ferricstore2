@@ -204,6 +204,60 @@ fn a_pack_has_values_of_every_kind_that_a_flow_refers_to() -> TestResult {
     Ok(())
 }
 
+/// History tells the reference that a Flow had before, and the Flow keeps its
+/// value alive.
+#[test]
+fn a_pack_has_the_values_a_flow_referred_to_before() -> TestResult {
+    let path = directory("archive-packs-before")?;
+    let store = Arc::new(Store::default());
+    let node = at_once(&path, &store)?;
+    policy(&node, "t", text("audit"))?;
+    let mut refs = Vec::new();
+    for owner in ["first", "second"] {
+        finish(&node, "plain", owner, 3_600_000)?;
+        let of = [("id", text(owner)), ("partition_key", text("p"))];
+        let told = run(&node, "FLOW.GET", &of)??;
+        refs.push(field(&told, "result_ref"));
+    }
+    let [first, second] = refs.as_slice() else {
+        return Err("no references".into());
+    };
+    let start = [
+        ("id", text("refers")),
+        ("type", text("t")),
+        ("initial_state", text("work")),
+        ("partition_key", text("p")),
+        ("value_refs", map(&[("came", first.clone())])),
+        ("retention_ttl_ms", Term::Int(1)),
+        ("worker", text("w")),
+        ("lease_ms", Term::Int(60_000)),
+    ];
+    let leased = run(&node, "FLOW.START_AND_CLAIM", &start)??;
+    let done = [
+        ("id", text("refers")),
+        ("partition_key", text("p")),
+        ("lease_token", field(&leased, "lease_token")),
+        ("fencing_token", field(&leased, "fencing_token")),
+        ("value_refs", map(&[("came", second.clone())])),
+    ];
+    run(&node, "FLOW.COMPLETE", &done)??;
+    until_packed(&node, "audit", 1)?;
+    let flows = packed(&store, "audit")?;
+    let [flow] = flows.as_slice() else {
+        return Err(format!("{flows:?}").into());
+    };
+    for reference in &refs {
+        let Term::Bin(reference) = reference else {
+            return Err("no reference".into());
+        };
+        let mut value = reference.clone();
+        value.extend(b"\0\0\0\x0fwhat came of it");
+        let parts = flow.body.windows(value.len());
+        assert_eq!(parts.filter(|part| *part == value).count(), 1);
+    }
+    Ok(())
+}
+
 /// Every shard's Flows of a class go into one pack.
 #[test]
 fn a_pack_is_of_every_shard() -> TestResult {
