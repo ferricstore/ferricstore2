@@ -72,7 +72,7 @@ impl ShardState {
         if self.removals.first_due().is_none_or(|until| until > now) {
             return None;
         }
-        let max = self.set_aside(now, max);
+        let (max, _) = self.set_aside(now, max);
         // The due list holds each key with its hash: the sweep hashes nothing.
         let (keys, hashes): (Vec<Parts>, Vec<KeyHash>) = self
             .removals

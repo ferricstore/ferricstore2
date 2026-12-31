@@ -116,13 +116,20 @@ pub(super) fn remind(router: &Router, reminder: &mut Reminder) {
 /// Refuses a set of a class the node does not have: its Flows would wait for
 /// ever. One that is no class at all is refused where policies are read.
 pub(super) fn check(router: &Router, set: &PolicySet) -> Result<(), ServiceError> {
-    let given = set.patch.iter().find(|(key, _)| key == b"archive");
-    let Some((_, Term::Bin(class))) = given else {
-        return Ok(());
-    };
-    if !archive_class(class) {
-        return Ok(());
+    let given = set.patch.iter().filter(|(key, _)| key == b"archive");
+    // Every one it says: which of two is taken is up to the policy there is.
+    for (_, class) in given {
+        if let Term::Bin(class) = class
+            && archive_class(class)
+        {
+            has(router, class)?;
+        }
     }
+    Ok(())
+}
+
+/// Refuses `class` when this node does not have it.
+fn has(router: &Router, class: &[u8]) -> Result<(), ServiceError> {
     let Some(archive) = router.archive.get() else {
         return Err(ServiceError::rejected(
             "ERR this node has no archive: FERRICSTORE_ARCHIVE_URL and \

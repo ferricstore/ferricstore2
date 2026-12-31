@@ -11,7 +11,7 @@ mod suite {
 
     use super::super::super::export::tests::suite::{shard, stub_image};
     use super::super::super::removals::Waiting;
-    use super::super::{Image, Imaged, Most, Packed, Parts, ShardState, flow_key};
+    use super::super::{Image, Imaged, LOOK, Most, Packed, Parts, ShardState, flow_key};
     use crate::supervision::shard::command::Logged;
     use crate::supervision::shard::image;
 
@@ -84,10 +84,10 @@ mod suite {
         ] {
             finished(&mut state, (flow_type, id), removal);
         }
-        // Two at a time: one that is set aside leaves its place to no other.
-        assert_eq!(ids(state.sweep(500, 2)), ["p1"]);
+        // One that is set aside takes the place of none that goes.
+        assert_eq!(ids(state.sweep(500, 1)), ["p1"]);
+        assert_eq!(taken(&state, "audit"), ["k1"]);
         assert_eq!(ids(state.sweep(500, 2)), ["n1"]);
-        assert_eq!(ids(state.sweep(500, 2)), Vec::<String>::new());
         assert_eq!(taken(&state, "audit"), ["k1", "k2", "k3"]);
         let waiting = Waiting {
             flows: 3,
@@ -108,8 +108,33 @@ mod suite {
         }
         let (cleaned, logged) = state.cleanup(500, 500, 10);
         assert_eq!((cleaned.flows, cleaned.more), (1, false));
+        assert_eq!((cleaned.aside, cleaned.taken()), (1, 1));
         assert_eq!(ids(logged.into_iter().next()), ["p1"]);
         assert_eq!(taken(&state, "audit"), ["k1"]);
+        Ok(())
+    }
+
+    /// The limit is of those that go: one with many ahead of it that wait goes
+    /// too, and no turn looks at them all.
+    #[test]
+    fn a_cleanup_gets_past_those_it_sets_aside() -> TestResult {
+        let mut state = shard()?;
+        class(&mut state, "kept", (Some("audit"), 1));
+        let many = u64::try_from(LOOK)?.saturating_add(1);
+        for number in 0..many {
+            finished(&mut state, ("kept", &format!("k{number}")), 101 + number);
+        }
+        finished(&mut state, ("plain", "p1"), 101 + many);
+        finished(&mut state, ("plain", "p2"), 102 + many);
+        let (cleaned, logged) = state.cleanup(5_000, 5_000, 1);
+        assert_eq!((cleaned.flows, cleaned.aside), (0, many - 1));
+        assert!(cleaned.more && logged.is_empty());
+        let (cleaned, logged) = state.cleanup(5_000, 5_000, 1);
+        assert_eq!((cleaned.flows, cleaned.aside, cleaned.more), (1, 1, true));
+        assert_eq!(ids(logged.into_iter().next()), ["p1"]);
+        // With none left to remove, those that are due stay for the next one.
+        let (cleaned, _) = state.cleanup(5_000, 5_000, 0);
+        assert_eq!((cleaned.flows, cleaned.aside, cleaned.more), (0, 0, true));
         Ok(())
     }
 

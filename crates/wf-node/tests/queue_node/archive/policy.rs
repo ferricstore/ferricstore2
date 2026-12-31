@@ -78,7 +78,22 @@ fn a_class_is_one_the_node_has() -> TestResult {
         says(run(&node, "FLOW.POLICY.SET", &entries)?),
         "ERR flow archive is type-level only"
     );
-    assert_eq!(class(&node, "t")?, None);
+    // The first one said is taken without a policy, and the last one with it.
+    for policy in [None, Some(text("cold"))] {
+        for (one, other) in [("audit", "legal"), ("legal", "audit")] {
+            let twice = [
+                ("type", text("t")),
+                ("archive", text(one)),
+                ("archive", text(other)),
+            ];
+            assert_eq!(
+                says(run(&node, "FLOW.POLICY.SET", &twice)?),
+                "ERR this node has no archive class 'legal'; it has: audit, cold"
+            );
+        }
+        assert_eq!(class(&node, "t")?, policy);
+        set(&node, text("cold"))??;
+    }
     drop(node);
 
     let node = open(&path, 2)?;
@@ -86,6 +101,7 @@ fn a_class_is_one_the_node_has() -> TestResult {
         says(set(&node, text("audit"))?),
         "ERR this node has no archive: FERRICSTORE_ARCHIVE_URL and FERRICSTORE_ARCHIVE_CLASSES set one"
     );
+    assert_eq!(class(&node, "t")?, Some(text("cold")));
     // Taking a class away needs none.
     set(&node, Term::Nil)??;
     Ok(())

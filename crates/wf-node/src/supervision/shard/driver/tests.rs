@@ -18,9 +18,9 @@ use super::super::super::waiters::Waiters;
 use super::super::inbox::{ShardInbox, ShardSender};
 use super::super::role::Role;
 use super::super::sink::Sink;
-use super::super::state::ShardState;
 use super::super::state::tally::Counted;
-use super::super::{Links, Request};
+use super::super::state::{PackChange, ShardState};
+use super::super::{ArchiveOp, Links, Request};
 use super::{ShardSummary, run};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -73,6 +73,21 @@ fn request(n: usize, create: bool, answers: &mpsc::Sender<(usize, bool)>) -> Tes
         done: Box::new(move |answer| {
             let found = answer.is_ok_and(|found| found != Term::Nil);
             let _sent = answers.send((n, found));
+        }),
+    })
+}
+
+/// Begins a pack of the archive.
+fn begin(n: usize, answers: &mpsc::Sender<(usize, bool)>) -> Request {
+    let answers = answers.clone();
+    Request::Archive(ArchiveOp::Pack {
+        change: PackChange::Begin {
+            name: "0192e1a0-1234-7fff-bfff-ffffffffffff".to_owned(),
+            class: "audit".to_owned(),
+            at: 1,
+        },
+        done: Box::new(move |answer| {
+            let _sent = answers.send((n, answer.is_ok()));
         }),
     })
 }
@@ -181,6 +196,8 @@ fn a_log_without_room_takes_no_change_and_the_shard_goes_on() -> TestResult {
     }
     // It finds what is there, whatever the log may take.
     assert!(sender.push(request(0, false, &answers)?, false).is_ok());
+    // What the archive changes is small, and lets the disk go (ADR-068).
+    assert!(sender.push(begin(5, &answers), false).is_ok());
     let shard = std::thread::spawn(move || run(state, &inbox, &links));
     let answer = |count: usize| {
         let (mut got, until) = (Vec::new(), Instant::now() + LIMIT);
@@ -196,7 +213,8 @@ fn a_log_without_room_takes_no_change_and_the_shard_goes_on() -> TestResult {
     };
     let created = [(0, true), (0, true), (1, true)];
     let refused = [(2, false), (3, false), (4, false)];
-    assert_eq!(answer(6), [&created[..], &refused[..]].concat());
+    let begun = [(5, true)];
+    assert_eq!(answer(7), [&created[..], &refused, &begun].concat());
     assert_eq!(summary.ready.load(Ordering::Relaxed), 2);
     assert!(pressure.log().spent());
     // The next look finds that a snapshot let the log go.

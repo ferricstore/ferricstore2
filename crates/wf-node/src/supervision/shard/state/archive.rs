@@ -29,6 +29,9 @@ pub(crate) enum Image {
     Lost,
 }
 
+/// The most due Flows one turn looks at for those that wait for the archive.
+const LOOK: usize = 1024;
+
 /// A Flow that waits for the archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Taken {
@@ -88,25 +91,29 @@ impl ShardState {
         Some((self.archive_class(type_id)?, bytes))
     }
 
-    /// Of the first `max` Flows due by `now`, sets those aside whose type has a
-    /// class; how many are left to remove, now the first ones due.
-    pub(super) fn set_aside(&mut self, now: u64, max: usize) -> usize {
+    /// Of the first Flows due by `now`, sets those aside whose type has a
+    /// class, until it found `max` others or looked at enough; how many of
+    /// those there are, now the first ones due, and how many it set aside.
+    pub(super) fn set_aside(&mut self, now: u64, max: usize) -> (usize, usize) {
         if !self.archive.wanted {
-            return max;
+            return (max, 0);
         }
-        let mut looked = 0_usize;
+        let mut others = 0_usize;
         let mut leaving = Vec::new();
-        for (ends, key) in self.removals.due(now).take(max) {
-            looked = looked.saturating_add(1);
-            if let Some((class, bytes)) = self.class_of(key) {
-                leaving.push((*ends, class.to_owned(), bytes));
+        for (ends, key) in self.removals.due(now).take(LOOK.max(max)) {
+            if others == max {
+                break;
+            }
+            match self.class_of(key) {
+                Some((class, bytes)) => leaving.push((*ends, class.to_owned(), bytes)),
+                None => others = others.saturating_add(1),
             }
         }
-        let left = looked.saturating_sub(leaving.len());
+        let aside = leaving.len();
         for (ends, class, bytes) in leaving {
             self.removals.set_aside(ends, &class, bytes);
         }
-        left
+        (others, aside)
     }
 
     /// Makes the Flows due again whose type has another class now, or none.

@@ -177,7 +177,7 @@ impl ShardState {
         let max = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut logged = self.time_out(wall, now, max);
         let timeouts = logged.len();
-        let remaining = self.set_aside(now, max.saturating_sub(timeouts));
+        let (remaining, aside) = self.set_aside(now, max.saturating_sub(timeouts));
         let (keys, hashes, history, values_count) = self.collect_expired(now, remaining);
         let flows = keys.len();
         if !keys.is_empty() {
@@ -197,6 +197,7 @@ impl ShardState {
             history,
             values: values_count,
             active_timeouts: count(timeouts),
+            aside: count(aside),
             more,
         };
         (cleaned, logged)
