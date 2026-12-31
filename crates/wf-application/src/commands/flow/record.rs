@@ -8,6 +8,7 @@ use super::pages::{Pages, Weigh};
 
 mod include;
 pub mod retained;
+mod unnamed;
 mod view;
 
 pub use include::{DEFAULT_PAYLOAD_MAX_BYTES, Include, Values};
@@ -15,6 +16,7 @@ pub use retained::{
     MIN_STORED_BYTES, Placed, RETAINED_ERROR, RETAINED_NAMED, RETAINED_PAYLOAD, RETAINED_RESULT,
     Retained, RetainedKey, RetainedMap, StoredValue, ValueFiles,
 };
+pub use unnamed::Unnamed;
 pub use view::{View, attached, hydrated, omitted, omitted_values, payload_fields};
 
 /// Elixir's default terminal retention: 7 days.
@@ -116,7 +118,7 @@ pub struct FlowMeta {
     pub indexed_state_meta: Option<String>,
     /// Effects and governance ledger (ADR-014 step 14).
     pub governance: Option<Box<super::effect::Governance>>,
-    /// Replaced value versions (ADR-016 phase C; see [`retained`]).
+    /// Replaced value versions that something names (ADR-069; see [`retained`]).
     pub retained: RetainedMap,
     /// Kept versions no logged after-image carries yet: an after-image logs
     /// only these and replay adds them to the ones the Flow had, so a change

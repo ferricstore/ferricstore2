@@ -315,14 +315,25 @@ const fn decode_base64url_byte(byte: u8) -> Option<u8> {
 /// Whether `text` is valid URL-safe base64 without padding (exact match with
 /// `base64url_decode(text).is_some()` without heap allocation).
 pub(crate) fn base64url_valid(text: &[u8]) -> bool {
-    text.len().checked_rem(4) != Some(1)
-        && text
-            .iter()
-            .all(|&character| decode_base64url_byte(character).is_some())
+    // The bits of the last character that belong to no byte.
+    let spare = match text.len().checked_rem(4) {
+        Some(0) => 0,
+        Some(2) => 0b1111,
+        Some(3) => 0b11,
+        _ => return false,
+    };
+    let mut last = 0;
+    text.iter().all(|&character| {
+        decode_base64url_byte(character).is_some_and(|value| {
+            last = value;
+            true
+        })
+    }) && last & spare == 0
 }
 
 /// Decodes base64 with the URL-safe alphabet and no padding; `None` for
-/// other characters or a dangling sextet.
+/// other characters, a dangling sextet, or bits after the last byte: each
+/// text of bytes has one form.
 pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len().saturating_mul(3) / 4);
     let mut buffer = 0_u32;
@@ -337,7 +348,8 @@ pub(crate) fn base64url_decode(text: &[u8]) -> Option<Vec<u8>> {
             out.push(byte);
         }
     }
-    (bits < 6).then_some(out)
+    let spare = buffer & 1_u32.wrapping_shl(bits).wrapping_sub(1);
+    (bits < 6 && spare == 0).then_some(out)
 }
 
 /// Appends URL-safe unpadded base64 of `bytes` directly into `out`.

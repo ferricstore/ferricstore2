@@ -95,6 +95,11 @@ fn changes() -> Vec<Logged> {
             values: vec![(b"ref-1".to_vec(), big()), (b"ref-2".to_vec(), Vec::new())],
             held: vec![b"ref-2".to_vec()],
         })),
+        Logged::Unnamed {
+            partition: Partition::parse(b"p1"),
+            id: b"flow-1".to_vec(),
+            versions: vec![(b'p', Vec::new(), 7), (b'n', b"terms".to_vec(), 8)],
+        },
     ]
 }
 
@@ -109,6 +114,7 @@ fn every_kind_of_record_has_the_level_that_brought_it() -> Result<(), String> {
             1..=12 | 16..=28 => Some(1),
             29 => Some(2),
             30 => Some(5),
+            31 => Some(6),
             _ => None,
         };
         let level = super::kind::level(kind);

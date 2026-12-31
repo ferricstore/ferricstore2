@@ -345,6 +345,8 @@ pub(crate) fn run(mut state: ShardState, inbox: &Arc<ShardInbox>, links: &Links)
         if !all_reads_only {
             log.extend(state.settle_children(now));
         }
+        // Once all that the round's changes hold on to is known.
+        state.free_old_values((serving && !failed).then_some(&mut log));
         // Release credits before round replies so follow-up claims see them (ADR-036).
         let credits = state.take_credit_releases();
         if !credits.is_empty() && serving {

@@ -1,6 +1,7 @@
-//! Replaced value versions a Flow keeps (ADR-016 phase C), so their
-//! references still read, a rewind restores them and history shows them;
-//! in memory, or on disk once a running Flow keeps too many (phase D).
+//! Replaced value versions a Flow keeps while something names them (ADR-016
+//! phase C, ADR-069), so their references still read, a rewind restores them
+//! and history shows them; in memory, or on disk once a running Flow keeps
+//! too many (phase D).
 
 use std::sync::Arc;
 
@@ -17,6 +18,9 @@ pub const RETAINED_RESULT: u8 = b'r';
 pub const RETAINED_ERROR: u8 = b'e';
 /// A replaced or dropped named value.
 pub const RETAINED_NAMED: u8 = b'n';
+
+/// The kinds of a payload, a result and an error, as an event has them.
+pub(super) const KINDS: [u8; 3] = [RETAINED_PAYLOAD, RETAINED_RESULT, RETAINED_ERROR];
 
 /// A kept version's kind, name and version.
 pub type RetainedKey = (u8, Vec<u8>, u64);
@@ -181,11 +185,10 @@ fn at(stored: &StoredValue, place: OnDisk) -> bool {
 }
 
 impl FlowMeta {
-    /// Keeps a replaced version for as long as the Flow lives: Elixir keeps
-    /// a replaced value readable after its events leave the history, until
-    /// retention cleanup removes the Flow (audit gap G37). The version
-    /// waits in [`FlowMeta::retained_unlogged`] for the next logged
-    /// after-image.
+    /// Keeps a replaced version for as long as something names it: an event
+    /// of the Flow's history, or a Flow that points at it ([`super::Unnamed`],
+    /// ADR-069). The version waits in [`FlowMeta::retained_unlogged`] for the
+    /// next logged after-image.
     pub fn retain(&mut self, (kind, name, version): (u8, &[u8], u64), bytes: &[u8]) {
         if version == 0 {
             return;
@@ -219,9 +222,30 @@ impl FlowMeta {
         self.retained.get(&(kind, name.to_vec(), version))
     }
 
-    /// The newest version a named value has had, kept or current.
+    /// The version of a named value that is set by the change that makes the
+    /// Flow's own version `version`: one more than its newest. A Flow whose
+    /// history has been full may have freed newer ones, or all there were of
+    /// the name, so there it is no less than the Flow's version, which no value
+    /// has had: a reference never names two values.
+    ///
+    /// ```
+    /// use wf_application::commands::flow::record::FlowMeta;
+    /// let meta = FlowMeta { history_max_events: 10, ..FlowMeta::default() };
+    /// assert_eq!(meta.next_named_version(b"photo", 10), 1);
+    /// assert_eq!(meta.next_named_version(b"photo", 11), 11);
+    /// ```
     #[must_use]
-    pub fn newest_named_version(&self, name: &[u8]) -> u64 {
+    pub fn next_named_version(&self, name: &[u8], version: u64) -> u64 {
+        let next = self.newest_named_version(name).saturating_add(1);
+        if version > self.history_max_events {
+            next.max(version)
+        } else {
+            next
+        }
+    }
+
+    /// The newest version a named value has that is still here, kept or current.
+    fn newest_named_version(&self, name: &[u8]) -> u64 {
         let kept = self
             .retained
             .up_to(&(RETAINED_NAMED, name.to_vec(), u64::MAX))

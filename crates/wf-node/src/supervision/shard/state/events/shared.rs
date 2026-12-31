@@ -27,6 +27,7 @@ use super::packed::{Cursor, EncodedHistory, bytes, decode, skip_head, skip_one, 
 pub(super) use way::way;
 use way::{before, way_back};
 
+mod named;
 mod way;
 
 /// The first three extras are in the history's list.
@@ -127,7 +128,7 @@ impl<'a> Parts<'a> {
         let rest = cursor.0;
         let event = stream.get(..stream.len().checked_sub(rest.len())?)?;
         let mut cursor = Cursor(event);
-        skip_head(&mut cursor)?;
+        let _ = skip_head(&mut cursor)?;
         let head = event.get(..event.len().checked_sub(cursor.0.len())?)?;
         let present = cursor.u8()?;
         let way = if present & SHARED == 0 {

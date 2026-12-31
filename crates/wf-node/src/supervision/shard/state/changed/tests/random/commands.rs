@@ -7,6 +7,41 @@ use super::super::pair::{PARTITION, TestResult, bin, list};
 use super::{OWNER, Run, STATES, named};
 
 impl Run {
+    /// A value of the owner that may be there, or an old one of the Flow's own.
+    fn reference(&mut self, name: &[u8]) -> Vec<u8> {
+        let reference = self.some_reference(name);
+        let now = self.pair.now;
+        match self.pair.leader.state.value_bytes(now, &reference) {
+            Some(_) => self.absent.remove(&reference),
+            None => self.absent.insert(reference.clone()),
+        };
+        reference
+    }
+
+    fn some_reference(&mut self, name: &[u8]) -> Vec<u8> {
+        let partition = Partition::parse(PARTITION);
+        let version = self.dice.roll(9) + 1;
+        let other = keys::named_value_ref(&partition, OWNER, name, version);
+        let entry = self.pair.entry(&self.flow);
+        let Some(meta) = entry.and_then(|entry| entry.meta.as_deref()) else {
+            return other;
+        };
+        let kept = u64::try_from(meta.retained.len()).unwrap_or(0);
+        if kept == 0 || version > 4 {
+            return other;
+        }
+        let at = usize::try_from(self.dice.roll(kept)).unwrap_or(0);
+        match meta.retained.keys().nth(at) {
+            Some((b'n', name, version)) => {
+                keys::named_value_ref(&partition, &self.flow, name, *version)
+            }
+            Some((kind, _, version)) => {
+                keys::value_ref(&partition, char::from(*kind), &self.flow, *version)
+            }
+            None => other,
+        }
+    }
+
     pub(super) fn signal(&mut self) -> TestResult {
         let mut fields = vec![("signal", bin(b"tick"))];
         if self.dice.roll(3) == 0 {
@@ -24,11 +59,7 @@ impl Run {
             fields.push(("values", values));
         }
         if self.dice.roll(6) == 0 {
-            let partition = Partition::parse(PARTITION);
-            let refs = self.map(4, |run, name| {
-                let version = run.dice.roll(9) + 1;
-                Term::Bin(keys::named_value_ref(&partition, OWNER, name, version))
-            });
+            let refs = self.map(4, |run, name| Term::Bin(run.reference(name)));
             fields.push(("value_refs", refs));
         }
         if self.dice.roll(6) == 0 {
@@ -141,15 +172,24 @@ impl Run {
         let count = usize::try_from(self.dice.roll(12)).unwrap_or(0) + 1;
         let first = self.spawned;
         self.spawned += count;
-        let child = |n: usize| {
-            let id = format!("child-{}", first + n).into_bytes();
-            Term::Map(vec![
-                (b"id".to_vec(), Term::Bin(id)),
+        let mut children = Vec::new();
+        for n in first..self.spawned {
+            let mut child = vec![
+                (b"id".to_vec(), Term::Bin(format!("child-{n}").into_bytes())),
                 (b"type".to_vec(), bin(b"child")),
-            ])
-        };
+            ];
+            // It may be given a value that its parent forgets by this.
+            if self.dice.roll(8) == 0 {
+                let old = Term::Bin(self.reference(b"old"));
+                child.push((
+                    b"value_refs".to_vec(),
+                    Term::Map(vec![(b"v".to_vec(), old)]),
+                ));
+            }
+            children.push(Term::Map(child));
+        }
         let mut fields = self.lease();
-        fields.push(("children", Term::List((0..count).map(child).collect())));
+        fields.push(("children", Term::List(children)));
         fields.push(("group_id", Term::Bin(format!("g{first}").into_bytes())));
         fields.push(("wait_state", bin(b"a")));
         fields.push(("success", bin(b"b")));

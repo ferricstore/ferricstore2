@@ -42,6 +42,12 @@ impl Held {
         self.holders.contains_key(reference)
     }
 
+    /// Whether any Flow holds a value of the Flow under `key`.
+    pub(in crate::supervision::shard::state) fn of(&self, key: &Key) -> bool {
+        let owner = || (key.0.tag().into_bytes(), key.1.to_vec());
+        !self.owners.is_empty() && self.owners.contains_key(&owner())
+    }
+
     /// The references the Flow under `key` holds, as it attached them.
     pub(in crate::supervision::shard::state) fn refs(&self, key: &Key) -> &[Vec<u8>] {
         self.by_flow.get(key).map_or(&[], Vec::as_slice)

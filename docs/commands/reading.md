@@ -94,7 +94,8 @@ that is not there has an empty list.
 | `rewound` | It was put back. `rewound_to_event_id` says where to. |
 
 A Flow keeps its newest 100,000 events, unless its
-[policy](policies.md#flowpolicyset) says otherwise.
+[policy](policies.md#flowpolicyset) says otherwise, and
+[the values they name](values-and-signals.md#how-long-a-replaced-value-stays).
 
 ## FLOW.QUERY
 

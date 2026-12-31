@@ -222,6 +222,7 @@ impl ShardState {
         let mut event = HistoryEvent::of(&entry.record, priority, meta, (&key.0, &self.lists));
         event.kind = HistoryKind::Event(EventKind::ChildrenSpawned);
         entry.history.push(&event, self.tally.recording(cap));
+        self.old.note(key, entry);
         let new_updated = entry.record.updated_at().get();
         let new_state_id = self.names.id(state).unwrap_or(u32::MAX);
         let new_sequence = if entered {

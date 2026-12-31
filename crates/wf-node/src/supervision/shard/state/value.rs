@@ -87,18 +87,21 @@ pub(super) fn drop_values(meta: &mut FlowMeta, names: &[Vec<u8>]) {
     }
 }
 
-/// Writes named values into `meta` with Elixir's rules; `version` of a new
-/// or replaced value is its previous version plus one.
+/// Writes named values into `meta` with Elixir's rules, by the change that makes
+/// the Flow's version `made`; a value's own version follows from the ones the
+/// name had ([`FlowMeta::next_named_version`]).
 pub(super) fn write_values<'a>(
     meta: &mut FlowMeta,
     values: impl IntoIterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
     overrides: &[Vec<u8>],
+    made: u64,
 ) -> Result<(), ServiceError> {
     for (name, bytes) in values {
         match meta.values.get(name) {
             Some(existing) if existing.bytes == *bytes => continue,
             Some(_) if !overrides.contains(name) => return Err(conflict(name)),
-            // The replaced version stays readable (ADR-016 phase C).
+            // The replaced version reads on while something names it
+            // (ADR-069).
             Some(existing) => {
                 let (kept, bytes) = (existing.version, existing.bytes.clone());
                 meta.retain((RETAINED_NAMED, name, kept), &bytes);
@@ -107,9 +110,7 @@ pub(super) fn write_values<'a>(
         }
         // An own value replaces an attached reference of the name (G9).
         meta.value_refs.remove(name);
-        // Above every version the name has had, so a reference never
-        // names two values.
-        let version = meta.newest_named_version(name).saturating_add(1);
+        let version = meta.next_named_version(name, made);
         meta.values
             .insert(name.clone(), NamedValue::new(version, bytes.clone()));
     }
@@ -144,7 +145,7 @@ impl ShardState {
         key: &Key,
     ) -> Result<(Term, Option<Logged>), ServiceError> {
         let defaults = self.defaults();
-        let (old_updated, new_updated, bucket, seq, before) = {
+        let (old_updated, new_updated, bucket, seq, (before, made)) = {
             let entry = self
                 .records
                 .hot_key(key)
@@ -164,18 +165,15 @@ impl ShardState {
                 return Err(conflict(name));
             }
             self.fits_with(key, entry, size::named(key, name, put.value.len()))?;
-            entry
-                .record
-                .version()
-                .checked_add(1)
-                .ok_or(ServiceError::Unavailable)?;
+            let made = entry.record.version().checked_add(1);
+            let made = made.ok_or(ServiceError::Unavailable)?;
             let old = entry.record.updated_at().get();
             (
                 old,
                 now.max(old),
                 (entry.type_id, entry.state_id, entry.part_id),
                 entry.sequence,
-                before.map(|(v, _)| v),
+                (before.map(|(v, _)| v), made),
             )
         };
         if new_updated != old_updated {
@@ -195,7 +193,7 @@ impl ShardState {
                 meta.retain((RETAINED_NAMED, name, kept), &bytes);
             }
             meta.value_refs.remove(name);
-            let version = meta.newest_named_version(name).saturating_add(1);
+            let version = meta.next_named_version(name, made);
             meta.values
                 .insert(name.to_vec(), NamedValue::new(version, put.value.clone()));
             workflow::touch_in_place(&mut entry.record, TimestampMillis::new(now), None)
@@ -205,7 +203,9 @@ impl ShardState {
             event.kind = HistoryKind::ValuePut;
             let recording = self.tally.recording(meta.history_max_events);
             entry.history.push_clamped(&mut event, recording);
-            (version, meta.retained.len() > prev_retained, event)
+            let retained_grew = meta.retained.len() > prev_retained;
+            self.old.note(key, entry);
+            (version, retained_grew, event)
         };
         if new_updated != old_updated {
             self.reinsert_updated_indexes(key);
@@ -247,7 +247,8 @@ impl ShardState {
         } else {
             Vec::new()
         };
-        write_values(&mut meta, [(&name.to_vec(), &put.value)], &overrides)?;
+        let made = entry.record.version().saturating_add(1);
+        write_values(&mut meta, [(&name.to_vec(), &put.value)], &overrides, made)?;
         let version = meta.values.get(name).map_or(1, |value| value.version);
         let stored = before != Some(version);
         if !stored {

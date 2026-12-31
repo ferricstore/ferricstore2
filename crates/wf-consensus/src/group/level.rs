@@ -8,8 +8,9 @@ pub const OLDEST: u16 = 1;
 
 /// The newest level this release reads. Level 2 adds the record that raises a
 /// group's level, the snapshot that carries it, and [`RELEASES`]; level 3
-/// adds [`LISTS`]; level 4 adds [`LOGINS`]; level 5 adds [`ARCHIVE`].
-pub const NEWEST: u16 = 5;
+/// adds [`LISTS`]; level 4 adds [`LOGINS`]; level 5 adds [`ARCHIVE`]; level 6
+/// adds [`OLD_VALUES`].
+pub const NEWEST: u16 = 6;
 
 /// The level that adds a Flow's count of releases, the history event of one
 /// and the policy key that bounds them (ADR-048).
@@ -26,6 +27,10 @@ pub const LOGINS: u16 = 4;
 /// The level that adds the policy key that keeps finished Flows in a store,
 /// and the record of each pack of them (ADR-068).
 pub const ARCHIVE: u16 = 5;
+
+/// The level that adds the record of the old values of a Flow that went, since
+/// nothing named them (ADR-069). A group below it keeps them all.
+pub const OLD_VALUES: u16 = 6;
 
 /// What a member answered when asked for the newest level it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

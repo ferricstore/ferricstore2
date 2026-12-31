@@ -1,7 +1,7 @@
 //! Whatever clients do to a Flow, a member that has only the log has the Flow
 //! its leader has, whole after-images or what changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wf_application::commands::flow::Term;
 use wf_consensus::group::{LISTS, OLDEST};
@@ -54,9 +54,19 @@ impl Dice {
 
 #[cfg(test)]
 mod commands;
+#[cfg(test)]
+mod kept;
 
 struct Run {
     pair: Pair,
+    /// How many events each Flow keeps, when it is told.
+    events: Option<u64>,
+    /// How often a Flow was seen to keep just what it needs, and how often more.
+    exact: usize,
+    more: usize,
+    level: u16,
+    /// The references that read nothing when they were last given.
+    absent: BTreeSet<Vec<u8>>,
     dice: Dice,
     /// The Flow that changes, and how many did before it.
     flow: Vec<u8>,
@@ -75,13 +85,18 @@ fn named(prefix: &str, n: u64) -> Vec<u8> {
 }
 
 impl Run {
-    fn new(level: u16, seed: u64) -> TestResult<Self> {
+    fn new(level: u16, seed: u64, events: Option<u64>) -> TestResult<Self> {
         let mut pair = Pair::grouped(level)?;
         let fields = vec![("type", bin(b"owner"))];
         pair.run_on(Some(OWNER), "FLOW.CREATE", fields)?;
         pair.index_attributes(TYPE, &[b"team", b"n1", b"n2"])?;
         let mut run = Self {
             pair,
+            events,
+            exact: 0,
+            more: 0,
+            absent: BTreeSet::new(),
+            level,
             dice: Dice::new(seed),
             flow: Vec::new(),
             flows: 0,
@@ -99,14 +114,21 @@ impl Run {
     fn begin(&mut self) -> TestResult {
         self.flow = named("f", u64::try_from(self.flows)?);
         self.flows += 1;
-        let labels = Term::Map(vec![(b"team".to_vec(), bin(b"blue"))]);
         let payload = Term::Bin(self.bytes(5_000));
-        let fields = vec![
+        let mut fields = vec![
             ("type", bin(TYPE)),
             ("state", bin(b"a")),
-            ("attributes", labels),
             ("payload", payload),
         ];
+        // One without takes the shorter ways, until it gets some.
+        if self.dice.roll(3) != 0 {
+            let labels = Term::Map(vec![(b"team".to_vec(), bin(b"blue"))]);
+            fields.push(("attributes", labels));
+        }
+        let events = self
+            .events
+            .map(|events| ("history_max_events", Term::int(events)));
+        fields.extend(events);
         self.send("FLOW.CREATE", fields)
     }
 
@@ -226,6 +248,7 @@ impl Run {
             let context = |why| format!("step {step}: {why}");
             self.step().map_err(context)?;
             if step % 15 == 0 {
+                self.keeps_what_it_needs().map_err(context)?;
                 self.pair.same().map_err(context)?;
             }
             if self.dice.roll(400) == 0 {
@@ -244,7 +267,7 @@ type Done = BTreeMap<&'static str, usize>;
 fn both(seed: u64, done: &mut Done) -> TestResult<[usize; 2]> {
     let mut bytes = [0; 2];
     for (level, bytes) in [OLDEST, LISTS].into_iter().zip(&mut bytes) {
-        let run = Run::new(level, seed)?.all(1_500);
+        let run = Run::new(level, seed, None)?.all(1_500);
         let run = run.map_err(|why| format!("seed {seed}, level {level}, {why}"))?;
         *bytes = run.bytes;
         for (name, times) in run.done {

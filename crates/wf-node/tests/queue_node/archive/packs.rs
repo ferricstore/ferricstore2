@@ -146,6 +146,7 @@ fn what_waits_goes_into_a_pack_with_all_a_read_could_tell() -> TestResult {
     let finished = i64::try_from(a.finished_at_ms.max(refers.finished_at_ms))?;
     assert_eq!(count(&told, "audit", "finished_to_ms")?, finished);
     let holds = |body: &[u8], text: &[u8]| body.windows(text.len()).any(|part| part == text);
+    // The last level that changed an image, not the newest: 0.2.18 reads this.
     assert!(a.body.starts_with(&[1, 0, 5]));
     assert!(holds(&a.body, b"what it is about") && holds(&a.body, b"what came of it"));
     assert!(a.body.ends_with(&[0, 0, 0, 0]), "no value by reference");

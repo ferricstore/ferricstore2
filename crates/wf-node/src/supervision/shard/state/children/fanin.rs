@@ -134,6 +134,7 @@ impl ShardState {
         if let Some(entry) = self.records.hot_mut_key(parent) {
             let told = (&mut self.tally, &mut applied);
             apply_non_resolving_events(entry, (parent, &self.lists), events, told);
+            self.old.note_all(parent, entry, applied.len());
         }
         if plan.final_updated != plan.old_updated {
             self.reinsert_updated_indexes(parent);

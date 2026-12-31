@@ -22,8 +22,8 @@ use crate::history::Outcome;
 use crate::workload::Shared;
 
 /// The newest format level the last release reads, and this one.
-const OLD: i64 = 4;
-const NEW: i64 = 5;
+const OLD: i64 = 5;
+const NEW: i64 = 6;
 
 /// How long the clients run between two steps.
 const WORK: Duration = Duration::from_secs(3);

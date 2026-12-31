@@ -69,13 +69,36 @@ pub(in super::super) fn way(back: &[u8]) -> Option<(usize, usize)> {
     (back.first()? & !CARRIED == 0 && whole).then_some((told, takes))
 }
 
+/// A way back, taken apart: the head of the list it leads to, how many bytes
+/// of the texts stay at each end, and what was between.
+pub(super) struct Back<'a> {
+    pub(super) head: &'a [u8],
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) between: &'a [u8],
+}
+
+impl<'a> Back<'a> {
+    pub(super) fn of(way: &'a [u8]) -> Option<Self> {
+        let (head, rest) = halves(way)?;
+        let mut cursor = Cursor(rest);
+        let start = usize::try_from(cursor.varint()?).ok()?;
+        let end = usize::try_from(cursor.varint()?).ok()?;
+        let between = cursor.0;
+        Some(Self {
+            head,
+            start,
+            end,
+            between,
+        })
+    }
+}
+
 /// The list before `list`, by the way back an event holds.
 pub(super) fn before(list: &[u8], way: &[u8]) -> Option<Vec<u8>> {
-    let (head, rest) = halves(way)?;
+    let back = Back::of(way)?;
     let (_, texts) = halves(list)?;
-    let mut cursor = Cursor(rest);
-    let start = usize::try_from(cursor.varint()?).ok()?;
-    let end = usize::try_from(cursor.varint()?).ok()?;
-    let end = texts.len().checked_sub(end)?;
-    Some([head, texts.get(..start)?, cursor.0, texts.get(end..)?].concat())
+    let end = texts.len().checked_sub(back.end)?;
+    let (start, end) = (texts.get(..back.start)?, texts.get(end..)?);
+    Some([back.head, start, back.between, end].concat())
 }

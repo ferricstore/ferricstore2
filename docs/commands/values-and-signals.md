@@ -10,6 +10,7 @@ more beside it, and tell a waiting Flow that something happened.
 | give a Flow a named value | [`FLOW.VALUE.PUT`](#flowvalueput) with an owner and a name |
 | read values by their references | [`FLOW.VALUE.MGET`](#flowvaluemget) |
 | tell a Flow about an event, and move it on | [`FLOW.SIGNAL`](#flowsignal) |
+| know how long an old value can be read | [How long a replaced value stays](#how-long-a-replaced-value-stays) |
 
 ## Named values
 
@@ -27,6 +28,58 @@ A name keeps its value: setting it again to something else is refused unless you
 say so, with `override` here or `override_values` in the others. So two workers
 cannot silently overwrite each other. Read them with
 [`FLOW.GET ... VALUE <name>`](lifecycle.md#flowget). They go when the Flow goes.
+
+## How long a replaced value stays
+
+Give a Flow a new payload, or set a named value again, and the old one is not gone
+at once: its reference reads on. It stays while something names it:
+
+- **an event of the Flow's history**, so that
+  [`FLOW.HISTORY`](reading.md#flowhistory) can show it and
+  [`FLOW.REWIND`](forks.md#flowrewind) can bring it back. An event goes when the
+  Flow has more than its `HISTORY_MAX_EVENTS`;
+- **a Flow that was given its reference** with `PAYLOAD_REF` or `value_refs`: another
+  one until that is removed, the Flow itself while it has it attached.
+
+After that the node removes it, and its reference reads `null`. The same holds for a
+result and an error.
+
+A Flow that keeps 2 events, so the value before the last one is the oldest there is:
+
+```fs
+> ["FLOW.CREATE", "page-1", "TYPE", "page", "HISTORY_MAX_EVENTS", 2]
+"OK"
+> {"command": "FLOW.VALUE.PUT", "opcode": 523,
+   "payload": {"value": "draft one", "owner_flow_id": "page-1", "name": "draft"}}
+{"name": "draft", "version": 1, "ref": "f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:1", ...}
+> {"command": "FLOW.VALUE.PUT", "opcode": 523,
+   "payload": {"value": "draft two", "owner_flow_id": "page-1", "name": "draft", "override": true}}
+{"name": "draft", "version": 3, "ref": "f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:3", ...}
+> {"command": "FLOW.VALUE.MGET", "opcode": 524,
+   "payload": {"refs": ["f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:1", "f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:3"]}}
+["draft one", "draft two"]
+> {"command": "FLOW.VALUE.PUT", "opcode": 523,
+   "payload": {"value": "draft three", "owner_flow_id": "page-1", "name": "draft", "override": true}}
+{"name": "draft", "version": 4, "ref": "f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:4", ...}
+> {"command": "FLOW.VALUE.MGET", "opcode": 524,
+   "payload": {"refs": ["f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:1", "f:{fa:59}:v:n:cGFnZS0x:ZHJhZnQ:3"]}}
+[null, "draft two"]
+```
+
+What to do with that:
+
+- **A Flow that runs for months and replaces its values** should keep fewer events. By
+  default it keeps 100,000, and every value they name. Set `HISTORY_MAX_EVENTS` when you
+  [make it](lifecycle.md#flowcreate) or in its type's [policy](policies.md#flowpolicyset).
+- **To keep one old value**, attach its reference under another name with `value_refs`
+  while it still reads, or put what many Flows need as a
+  [shared value](#flowvalueput). A reference in a file or a table of your own does
+  not keep a value.
+- **Do not count on the moment it goes.** A Flow that keeps more than 8 events, or has
+  more than 8 values, looks for old ones after some of its changes only. It may have
+  about an eighth more of them than its events name.
+- **A group that was upgraded from 0.2.18 or before** keeps every old value until you raise its
+  format level with [`CLUSTER.UPGRADE FINALIZE`](../../deploy/README.md#upgrading-a-group).
 
 ## FLOW.VALUE.PUT
 
@@ -52,7 +105,9 @@ FLOW.VALUE.PUT <bytes> [TTL <ms>] [PARTITION <key>]
 | | `override` | `true` replaces a value that is there. | `false` |
 
 **Answer:** a map with `ref`, the reference to give to `PAYLOAD_REF`,
-`value_refs` or [`FLOW.VALUE.MGET`](#flowvaluemget).
+`value_refs` or [`FLOW.VALUE.MGET`](#flowvaluemget). The `version` of a named value
+rises with each new one, not always by one: a reference never comes to name another
+value of the Flow.
 
 A node with [hardly any memory left](../../deploy/README.md#memory-and-disk) answers
 `busy`. A worker that has a value to keep gives it in the command that ends or
@@ -116,7 +171,9 @@ This command has a typed form only.
 | `max_bytes` | Leave out a value larger than this, and say its size. | 65,536 |
 
 **Answer:** a list in the order asked: the bytes, `null` for one that is not
-there, or `{"ref", "value_size", "value_omitted"}` for one that is too large.
+there, or `{"ref", "value_size", "value_omitted"}` for one that is too large. A
+Flow's old values are there for
+[as long as something names them](#how-long-a-replaced-value-stays).
 
 ```fs
 > ["FLOW.VALUE.PUT", "a long report", "PARTITION", "shop"]

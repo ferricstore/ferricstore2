@@ -33,7 +33,9 @@ const AUTO: &[u8] = b"fa:";
 /// name.
 pub(in crate::supervision::shard::state) fn auto_for_tag(tag: &[u8]) -> Option<Partition> {
     let bucket = std::str::from_utf8(tag.strip_prefix(AUTO)?).ok()?;
-    bucket.parse().ok().map(Partition::Auto)
+    // Only the tag it writes: a value has one reference.
+    let partition = Partition::Auto(bucket.parse().ok()?);
+    (partition.tag().as_bytes() == tag).then_some(partition)
 }
 
 impl ShardState {

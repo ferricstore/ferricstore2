@@ -180,6 +180,7 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
             version: 1,
             removal: 100,
             from_pack: None,
+            old: 0,
         },
         location: Location {
             file: 11,
@@ -203,6 +204,7 @@ fn buffered_held_answer_releases_cold_holds_when_receiver_drops_unread()
             version: 1,
             removal: 100,
             from_pack: None,
+            old: 0,
         },
         location: Location {
             file,

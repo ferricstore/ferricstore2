@@ -1,9 +1,9 @@
 //! `flow_test/sections/flushdb_clears_flow_lmdb_terminal_projections.exs`,
-//! its retention cases: a replaced payload stays readable after its events
-//! leave the history and goes with the Flow at retention cleanup; a
-//! finished Flow's history ends with its retention; a completion's own
-//! retention must be positive; a create takes its type's retention
-//! defaults. (`FLUSHDB` is a key-value command the workflow-only node does
+//! its retention cases: a replaced payload goes with the last event that
+//! names it (in Elixir, with the Flow; ADR-069), the last one with the Flow
+//! at retention cleanup; a finished Flow's history ends with its retention;
+//! a completion's own retention must be positive; a create takes its type's
+//! retention defaults. (`FLUSHDB` is a key-value command the workflow-only node does
 //! not serve.)
 
 use std::time::Duration;
@@ -38,9 +38,9 @@ fn wall_ms() -> TestResult<i64> {
 }
 
 #[test]
-fn a_replaced_payload_reads_until_retention_removes_the_flow() -> TestResult {
+fn a_payload_reads_until_no_event_names_it_or_retention_removes_the_flow() -> TestResult {
     // Elixir: "retention cleanup deletes owned payload refs from trimmed
-    // history" (audit gap G37).
+    // history"; there the first one reads until then.
     let node = open(&directory("audit-retention-owned-values")?, 4)?;
     let now = wall_ms()?.saturating_add(60_000);
     ok(
@@ -80,7 +80,7 @@ fn a_replaced_payload_reads_until_retention_removes_the_flow() -> TestResult {
     let read = |refs: &Term| ok(&node, "FLOW.VALUE.MGET", &[("refs", refs.clone())]);
     assert_eq!(
         read(&refs)?,
-        Term::List(vec![text("first-payload"), text("second-payload")])
+        Term::List(vec![Term::Nil, text("second-payload")])
     );
     let ready = claim(&node, "history-trim-owned-value", "ready", now + 100)?;
     ok(

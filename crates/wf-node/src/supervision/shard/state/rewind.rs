@@ -8,7 +8,7 @@
 //! `reason` becomes the error, and the Flow remembers the event in
 //! `rewound_to_event_id`. A leased Flow, a parent or child, a wrong state
 //! or an event no longer held is refused. Replaced value versions are kept
-//! (ADR-016 phase C), so an event's values come back as it named them.
+//! while an event names them (ADR-069), so its values come back as it did.
 
 use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::json;

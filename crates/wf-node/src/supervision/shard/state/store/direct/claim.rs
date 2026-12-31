@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::history::{self, LastLists};
+use wf_application::commands::flow::history::LastLists;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::value::{DomainError, InputField};
 use wf_domain::workflow::{self, DirectClaim, Outcome};
@@ -13,6 +13,7 @@ use super::super::super::attr_index::AttrIndex;
 use super::super::super::catalog::{Catalog, catalog_insert_in, catalog_remove_in};
 use super::super::super::cold::names::STATE_RUNNING;
 use super::super::super::index::{QueueCounters, queue_insert_in, queue_remove_in};
+use super::super::super::kept::unnamed::Old;
 use super::super::super::records::SlotId;
 use super::super::super::tally::Tally;
 use super::super::super::{Entry, Key, Map, QueueKey, ShardState, claim::Due, flow_key, valid_id};
@@ -55,6 +56,7 @@ struct ClaimIndexes<'a> {
     attr_index: &'a mut AttrIndex,
     tally: &'a mut Tally,
     lists: &'a LastLists,
+    old: &'a mut Old,
 }
 
 fn claim_entry_in_place<R>(
@@ -93,10 +95,7 @@ fn claim_entry_in_place<R>(
         (old_updated, entry.sequence),
     );
     entry.state_id = STATE_RUNNING;
-    let cap = entry
-        .meta
-        .as_deref()
-        .map_or_else(history::default_cap, |meta| meta.history_max_events);
+    let cap = entry.history_cap();
     entry.history.push_record_with_worker_arc(
         &entry.record,
         entry.priority,
@@ -107,6 +106,7 @@ fn claim_entry_in_place<R>(
             .recording_of(cap, old_state_id == STATE_RUNNING),
         worker_arc,
     );
+    indexes.old.note(key, entry);
     if let Some(deadline) = entry.record.lease().map(|lease| lease.deadline.get()) {
         let new_queue = QueueKey {
             type_id: entry.type_id,
@@ -200,6 +200,7 @@ impl ShardState {
                 attr_index: &mut self.attr_index,
                 lists: &self.lists,
                 tally: &mut self.tally,
+                old: &mut self.old,
             },
             DirectClaim {
                 id: &key.1,
@@ -263,6 +264,7 @@ impl ShardState {
                 attr_index: &mut self.attr_index,
                 lists: &self.lists,
                 tally: &mut self.tally,
+                old: &mut self.old,
             },
             DirectClaim {
                 id: args.id,

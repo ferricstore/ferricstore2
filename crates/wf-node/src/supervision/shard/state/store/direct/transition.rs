@@ -13,7 +13,7 @@ use wf_domain::policy::RetryPolicy;
 use wf_domain::retry::RetryDecision;
 use wf_domain::value::{DomainError, InputField};
 use wf_domain::workflow::{
-    self, DirectRetry, DirectRetryOutcome, DirectTransition, FlowValue, MAX_EXACT_MILLIS, Outcome,
+    self, DirectRetry, DirectRetryOutcome, DirectTransition, FlowValue, Outcome,
 };
 use wf_types::version::{Fence, TimestampMillis};
 
@@ -25,7 +25,7 @@ use super::super::super::records::SlotId;
 use super::super::super::tally::Recording;
 use super::super::super::{Entry, Key, Map, QueueKey, ShardState, flow_key, valid_id};
 use super::lifecycle::{DirectAttempt, is_plain_meta, record_error_meta};
-use super::missing_error;
+use super::{missing_error, missing_retry_error};
 
 /// Arguments for [`ShardState::apply_transition_direct`].
 #[derive(Clone, Copy)]
@@ -218,6 +218,7 @@ impl ShardState {
             (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
+        self.old.note(&key, entry);
         let (type_id, part_id, priority) = (entry.type_id, entry.part_id, entry.priority);
         self.note_arrival(type_id, new_state_id, part_id, priority);
         let mv = NonTerminalMove {
@@ -325,6 +326,7 @@ impl ShardState {
         let recording = self.tally.recording(history::default_cap());
         let audit = (self.retention_ms, &*run_state, run_at);
         push_retry_history(entry, (&key.0, &self.lists), audit, recording);
+        self.old.note(&key, entry);
         self.note_arrival(type_id, new_state_id, part_id, priority);
         let mv = NonTerminalMove {
             slot_id,
@@ -382,19 +384,4 @@ fn push_retry_history(
         policy: RetryPolicy::default(),
     });
     entry.history.push(&event, recording);
-}
-
-fn missing_retry_error(
-    id: &[u8],
-    now: u64,
-    fence: u64,
-    explicit_run_at: Option<u64>,
-) -> ServiceError {
-    let base = missing_error(id, now, Some(fence));
-    if matches!(base, ServiceError::Domain(DomainError::NotFound))
-        && explicit_run_at.is_some_and(|at| at > MAX_EXACT_MILLIS)
-    {
-        return ServiceError::Domain(DomainError::RunAtTooLarge);
-    }
-    base
 }

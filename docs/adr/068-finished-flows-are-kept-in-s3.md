@@ -203,7 +203,7 @@ their renewal, each to be kept right for years. That is the larger risk.
 - **A commit whose answer is lost** (the leader changed) is neither done nor failed. The archiver leaves the objects as they are; the next leader finds the name begun or stored.
 - **A copy of a cluster made from a backup** has the original's names. If it is used beside the original, on the same bucket, a pack that was begun in the backup is stored in the original and would be
   deleted by the copy. So the copy gets a prefix of its own, and a node deletes only below its own prefix. The backup guide says so.
-- **An image form becomes a form for years.** A pack says which format level wrote it, and one stored pack is kept in the tests as a file, so a release that no longer reads it fails.
+- **An image form becomes a form for years.** A pack says at which format level its Flows were written, no later one than the last that changed how a Flow is written (level 5 so far, ADR-069), and one stored pack is kept in the tests as a file, so a release that no longer reads it fails.
 - **A pack with a bad byte** fails its block's checksum: the Flows of that block are told as unreadable, the others are read.
 - **Memory**: one pack being built (at most 64 MiB and one Flow), 64 MiB of filters and indexes, and for each of four reads 64 filters or 4 MiB of indexes as they are stored, and one block. A Flow that waits takes what it took before.
 - **Snapshots while Flows wait** name each cold Flow that went after the first of those that wait was due (28 bytes), since its place in the order of removal no longer

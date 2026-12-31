@@ -80,7 +80,7 @@ use std::sync::Arc;
 
 use cold::names::{Names, Partitions};
 use events::History;
-use wf_application::commands::flow::history::LastLists;
+use wf_application::commands::flow::history::{self, LastLists};
 use wf_application::commands::flow::{
     governance::{Kind, limit},
     policy::Installed,
@@ -106,6 +106,14 @@ struct Entry {
     meta: Option<Box<FlowMeta>>,
     /// One event per record version, oldest first (ADR-014).
     history: History,
+}
+
+impl Entry {
+    /// The most events its history keeps.
+    fn history_cap(&self) -> u64 {
+        let meta = self.meta.as_deref();
+        meta.map_or_else(history::default_cap, |meta| meta.history_max_events)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,6 +215,8 @@ pub(crate) struct ShardState {
     cursor_key: [u8; 32],
     /// Finished Flows' cold files (ADR-016).
     cold: cold::Cold,
+    /// The Flows to look through for old values that nothing names (ADR-069).
+    old: kept::unnamed::Old,
     /// The most bytes a command's change may take in the log (ADR-055).
     largest: usize,
     /// Reusable per-claim candidate buffer, shrunk on index pruning.
@@ -268,6 +278,7 @@ impl ShardState {
             lanes: Map::default(),
             freed: freed::FreedLog::default(),
             lost_checked_at: 0,
+            old: kept::unnamed::Old::default(),
             places: places::Places::default(),
             deadlines: BTreeMap::new(),
             timeouts_due: 0,
@@ -296,6 +307,7 @@ impl ShardState {
     /// Starts live operation once replay is done.
     pub(crate) fn go_live(&mut self) {
         self.live = true;
+        self.free_after_replay();
     }
 
     /// Stops deciding changes of its own: a follower applies its leader's

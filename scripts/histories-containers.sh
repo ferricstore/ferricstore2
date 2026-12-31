@@ -60,15 +60,15 @@ if [[ -z "${WF_HISTORY_OLD_NODE_BIN:-}" ]]; then
     # The last release; the format level it reads is `OLD` in
     # tests/histories/upgrade.rs. Its containers are of the host's
     # architecture, as this release's are.
-    old=0.2.17
+    old=0.2.18
     case "$(uname -m)" in
         arm64 | aarch64)
             platform=linux-arm64
-            digest=ff10e8c7c29c35ff45ce2760dbe4ab33f70991533d6970c02f02119c80bce3fb
+            digest=086a38b4b6a617616622cc5a0e29df852d7de63277d9c4199b7637f6b612b4f6
             ;;
         x86_64)
             platform=linux-x64
-            digest=44d339b9c078e80094b7c913dd74d457ba94ef4b19f0607218b28d474d3351b0
+            digest=1f449163c59319009c25c954e3423054a566e8f7dda78babc8de8909a4e04c8f
             ;;
         *)
             printf 'No release of the node for %s\n' "$(uname -m)" >&2

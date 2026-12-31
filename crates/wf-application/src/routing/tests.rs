@@ -1,6 +1,6 @@
 //! Private routing helpers against Python zlib and base64 vectors.
 
-use super::{Partition, base64url_nopad, crc32, slot_for_tag};
+use super::{Partition, base64url_decode, base64url_nopad, base64url_valid, crc32, slot_for_tag};
 
 #[test]
 fn crc32_matches_zlib() {
@@ -18,6 +18,26 @@ fn base64url_has_no_padding_and_the_url_alphabet() {
         (b"\xff\xfe\xfd\xfc", "__79_A"),
     ] {
         assert_eq!(base64url_nopad(input), expected);
+    }
+}
+
+#[test]
+fn base64url_reads_only_the_form_it_writes() {
+    let read = |text: &[u8]| {
+        let bytes = base64url_decode(text);
+        assert_eq!(bytes.is_some(), base64url_valid(text), "{text:?}");
+        bytes
+    };
+    for bytes in [&b""[..], b"f", b"fo", b"foo", b"\xff\xfe\xfd\xfc"] {
+        assert_eq!(
+            read(base64url_nopad(bytes).as_bytes()),
+            Some(bytes.to_vec())
+        );
+    }
+    // The same bytes with bits behind the last one; a character too few; and
+    // characters of another alphabet.
+    for other in ["Zh", "Zm9", "__79_B", "Z", "Zm8=", "//79_A"] {
+        assert_eq!(read(other.as_bytes()), None, "{other}");
     }
 }
 

@@ -70,7 +70,8 @@ pub(super) fn updated_meta(
         meta_state(mutation, record),
         &mutation.state_meta,
     )?;
-    super::super::value::write_values(&mut next, &mutation.values, &mutation.override_values)?;
+    let values = (&mutation.values, &mutation.override_values);
+    super::super::value::write_values(&mut next, values.0, values.1, version)?;
     super::super::value::drop_values(&mut next, &mutation.drop_values);
     super::super::value::attach(&mut next, &mutation.value_refs, partition)?;
     if let Some(reference) = &mutation.payload_ref {

@@ -221,10 +221,7 @@ impl ShardState {
             .lease()
             .map_or(args.now, |lease| lease.deadline.get());
         let new_updated = entry.record.updated_at().get();
-        let cap = entry
-            .meta
-            .as_deref()
-            .map_or_else(history::default_cap, |meta| meta.history_max_events);
+        let cap = entry.history_cap();
         entry.history.push_record(
             &entry.record,
             priority,
@@ -232,6 +229,7 @@ impl ShardState {
             (&key.0, &self.lists),
             self.tally.recording(cap),
         );
+        self.old.note(&key, entry);
         self.move_running_indexes(
             (type_id, part_id, priority),
             slot_id,
@@ -334,6 +332,7 @@ impl ShardState {
             (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
+        self.old.note(&key, entry);
         self.move_running_indexes(
             (type_id, part_id, priority),
             slot_id,

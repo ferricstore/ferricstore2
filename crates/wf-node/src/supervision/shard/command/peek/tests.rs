@@ -86,6 +86,11 @@ fn peek_owner_matches_full_decode_routing_across_every_variant() -> Result<(), S
             values: Vec::new(),
             held: Vec::new(),
         })),
+        Logged::Unnamed {
+            partition: named.clone(),
+            id: b"f1".to_vec(),
+            versions: vec![(b'p', Vec::new(), 7)],
+        },
         Logged::Policy {
             flow_type: b"jobs".to_vec(),
             generation: 1,

@@ -13,7 +13,9 @@ review are solo; no independent review is claimed. Amends
 2026): values and signals are refused near the end of the memory, and what finds
 no room on its way to disk is no longer forgotten. Amended by
 [ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026): a change no longer
-logs its Flow whole; the limit stays.
+logs its Flow whole; the limit stays. Amended by
+[ADR-069](069-an-old-value-goes-when-nothing-names-it.md) (31 Dec 2026): old
+values that nothing names are freed.
 
 ## Context
 
@@ -102,7 +104,9 @@ whose three values fit two frames of a request.
   part by what one request does.
 - **Installing or handing over a Flow with gigabytes of replaced values** reads
   them all.
-- **How many old values a Flow keeps** has no limit but its retention.
+- **How many old values a Flow keeps** has no limit but what its events name
+  ([ADR-069](069-an-old-value-goes-when-nothing-names-it.md)): 100,000 events
+  unless it is told to keep fewer.
 - **A batch that is all or nothing can be cut** between two parts if it is larger
   than an append, which takes shared values of tens of MB copied into its Flows.
 - **The size of each change.** A Flow with 30 MB of named values logs 30 MB for a

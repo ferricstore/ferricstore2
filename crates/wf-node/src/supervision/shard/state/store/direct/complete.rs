@@ -204,6 +204,7 @@ impl ShardState {
             (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
+        self.old.note(&key, entry);
         let updated = entry.record.updated_at().get();
         let (sequence, type_id, part_id) = (entry.sequence, entry.type_id, entry.part_id);
         let credit = (old_state_id == STATE_RUNNING)

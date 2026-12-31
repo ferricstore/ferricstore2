@@ -46,7 +46,7 @@ pub(super) struct Shard {
 }
 
 impl Shard {
-    fn new() -> TestResult<Self> {
+    pub(super) fn new() -> TestResult<Self> {
         let files = Directory::fresh();
         let store = ColdStore::open(&files.0).map_err(|why| format!("{why:?}"))?;
         let queue = Arc::new(ColdQueue::spawn(&store).map_err(|why| format!("{why:?}"))?);
@@ -189,6 +189,7 @@ impl Pair {
         let state = &mut self.leader.state;
         let reply = state.execute_into(self.now, command, partition, &mut log);
         log.extend(state.settle_children(self.now));
+        state.free_old_values(Some(&mut log));
         Ok((log, reply.err().map(|why| why.to_string())))
     }
 
@@ -255,6 +256,7 @@ impl Pair {
         let taken = state.claim(self.now, &request, (limit, None), Some(&partitions));
         let mut log = RoundLog::default();
         log.extend(taken.logged);
+        state.free_old_values(Some(&mut log));
         self.follow(log)?;
         Ok(taken.claimed)
     }

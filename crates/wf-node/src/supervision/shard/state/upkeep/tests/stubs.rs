@@ -301,7 +301,7 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
             seen: seen::Seen {
                 version: 3,
                 removal: 100,
-                from_pack: None,
+                ..seen::Seen::default()
             },
             location: Location {
                 file: 9,

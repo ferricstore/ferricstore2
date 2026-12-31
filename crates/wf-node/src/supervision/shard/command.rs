@@ -4,6 +4,7 @@
 //! so replay decides identically; complex commands log after-images (`Put`).
 //! Layout: tag byte, big-endian integers, `u32`-length binaries, `0`/`1` options.
 
+use wf_application::commands::flow::record::RetainedKey;
 use wf_application::commands::queue::Partition;
 
 mod kind;
@@ -11,7 +12,7 @@ mod kind;
 use kind::{
     CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXPIRE, EXTEND_LEASE, FAIL, GOVERNANCE, GROUP,
     LEVEL, LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, MARKER, POLICY, PUT, RECLAIM, RECLAIM_CREDITED,
-    RESTORED, RETRY, RUN, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
+    RESTORED, RETRY, RUN, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION, UNNAMED,
 };
 
 pub(crate) mod borrowed;
@@ -117,6 +118,13 @@ pub(crate) enum Logged {
     Level(u16),
     /// A finished Flow brought back from a pack of the archive (ADR-068).
     Restored(Box<Restored>),
+    /// Old values of a Flow that nothing named any more: they are gone
+    /// (ADR-069).
+    Unnamed {
+        partition: Partition,
+        id: Vec<u8>,
+        versions: Vec<RetainedKey>,
+    },
     /// Already-encoded log record bytes from fast-path Create/Claim/Complete,
     /// avoiding per-item `Logged` field clones and drop churn.
     Raw(Vec<u8>),
@@ -133,6 +141,7 @@ impl Logged {
             | Self::Complete { partition, .. }
             | Self::Put { partition, .. }
             | Self::Shared { partition, .. }
+            | Self::Unnamed { partition, .. }
             | Self::Governance { partition, .. } => Some(partition),
             Self::Restored(restored) => Some(&restored.partition),
             Self::Group(changes) => changes.first().and_then(Self::partition),
@@ -225,6 +234,7 @@ impl Logged {
             | Self::Policy { .. }
             | Self::Level(_)
             | Self::Restored(_)
+            | Self::Unnamed { .. }
             | Self::Governance { .. } => {
                 stored::encode(self, out)?;
             }

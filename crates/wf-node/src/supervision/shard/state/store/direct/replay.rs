@@ -267,10 +267,9 @@ impl ShardState {
     /// value or an after-image; `None` for a change the reducer decides.
     fn apply_stored(&mut self, logged: &Logged) -> Option<Result<Outcome, ServiceError>> {
         Some(match logged {
-            // The logged `now` bounds no pruning: a cleanup logs the
-            // request's, which may be a client's, ahead of the clock. A
-            // follower drains what left with its exports, and a leader
-            // prunes by its own clock.
+            // The logged `now` bounds no pruning: a cleanup's may be its client's,
+            // ahead of the clock. A follower drains what left with its exports,
+            // and a leader prunes by its own clock.
             Logged::Expire { keys, .. } => Ok(self.expire(keys, None)),
             Logged::Shared {
                 partition,
@@ -310,6 +309,7 @@ impl ShardState {
             } => self.restore_governance(*kind, name, value.clone()),
             Logged::Level(level) => self.take_level(*level),
             Logged::Restored(restored) => self.put_restored(restored),
+            Logged::Unnamed { .. } => self.drop_unnamed(logged),
             Logged::Marker { .. } => Ok(Outcome::NotEligible),
             Logged::Group(changes) => changes
                 .iter()

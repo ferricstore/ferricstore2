@@ -43,7 +43,7 @@ impl ShardState {
 
     /// Moves the finished Flows and big values installed so far to disk once
     /// enough, a block of `bytes` more, was.
-    fn cool_install(&mut self, pace: &mut Pace, bytes: usize) {
+    pub(super) fn cool_install(&mut self, pace: &mut Pace, bytes: usize) {
         if let Some(due) = pace.arrived(bytes) {
             self.cool_noted_by(Some(due.noted_by));
             if due.wait {

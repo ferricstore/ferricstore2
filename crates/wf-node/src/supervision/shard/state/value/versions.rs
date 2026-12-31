@@ -99,9 +99,10 @@ pub(in crate::supervision::shard::state) fn with_values(
             ("error", RETAINED_ERROR),
         ];
         for ((name, kind), version) in kinds.into_iter().zip(refs) {
-            // Replaced versions are kept while the Flow lives (audit gap
-            // G37); each is shown as Elixir's history hydration shows it:
-            // the value and its size, omitted above `max_bytes` (G36).
+            // A replaced version is kept while an event names it
+            // (ADR-069), so each is here; it is shown as Elixir's history
+            // hydration shows it: the value and its size, omitted above
+            // `max_bytes` (G36).
             let Some(v) = version else {
                 continue;
             };

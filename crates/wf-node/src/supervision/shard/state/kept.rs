@@ -1,15 +1,15 @@
 //! Kept value versions of running Flows on disk (ADR-016 phase D).
 //!
-//! A Flow keeps every replaced version while it lives (phase C). Once the
-//! versions it keeps in memory pass the node's budget (`kept_memory_bytes`)
-//! the end of the round hands them to the cold writer, in files of their
-//! own that roll by size; once durable, each becomes a [`StoredValue`]
-//! naming where it is, which holds its file until its last copy goes.
-//! Reads take the bytes from the file (the page cache is the cache). A
-//! snapshot names where they are in a section of its own; a cold image and
-//! a portable image carry their bytes, and a logged after-image carries
-//! only versions still in memory. A finished Flow's versions go to disk
-//! with its own image instead, unless that would be too large (ADR-055).
+//! A Flow keeps a replaced version while something names it ([`unnamed`]).
+//! Once the versions it keeps in memory pass the node's budget
+//! (`kept_memory_bytes`) the end of the round hands them to the cold writer,
+//! in files of their own that roll by size; once durable, each becomes a
+//! [`StoredValue`] naming where it is, which holds its file until its last
+//! copy goes. Reads take the bytes from the file (the page cache is the
+//! cache). A snapshot names where they are in a section of its own; a cold
+//! image and a portable image carry their bytes, and a logged after-image
+//! carries only versions still in memory. A finished Flow's versions go to
+//! disk with its own image instead, unless that would be too large (ADR-055).
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +25,8 @@ use super::super::image::StoredEntry;
 use super::cold::answer::Answer;
 use super::records::PlacedMut;
 use super::{Key, ShardState, size};
+
+pub(super) mod unnamed;
 
 /// The cold writer's group for kept versions: files that roll by size
 /// only, since a running Flow has no removal hour.

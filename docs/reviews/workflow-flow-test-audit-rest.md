@@ -14,7 +14,8 @@ Status (25 Nov): complete. 998 rows: 53 ported, 19 fixed by node
 changes (gaps G63-G77), 168 covered by existing node tests or a
 differential probe against the Elixir reference (rig `parity/scenario_*`),
 5 decided, 468 Elixir-internal and 285 on surfaces the node does not
-serve. No row is open.
+serve. No row is open. Since 31 Dec (ADR-069) the 5 decided ones are 2
+covered and 3 internal.
 
 Statuses are those of the earlier audits, plus **surface**: the test
 checks a surface the node does not serve (KV and Redis commands, ACL and
@@ -659,13 +660,13 @@ for the whole file:
 
 | Line | Test | Status |
 |---:|---|---|
-| 84 | a release deletes the values only trimmed history used, with their cleanup members | decided (G37 revised): the node keeps a Flow's replaced values while it lives and drops them with it at retention |
-| 108 | a release pages through the cleanup members | decided (G37 revised): the node keeps a Flow's replaced values while it lives and drops them with it at retention |
-| 117 | trimming alone keeps a running Flow's cleanup members bounded | decided (G37 revised): the node keeps a Flow's replaced values while it lives and drops them with it at retention |
-| 133 | pruning a finished Flow deletes its release floor | decided (G37 revised): the node keeps a Flow's replaced values while it lives and drops them with it at retention |
+| 84 | a release deletes the values only trimmed history used, with their cleanup members | covered since ADR-069: queue_node old_values::a_replaced_payload_goes_with_the_last_event_that_names_it; there are no cleanup members |
+| 108 | a release pages through the cleanup members | internal: there are no cleanup members; an old value goes when no event names it (ADR-069) |
+| 117 | trimming alone keeps a running Flow's cleanup members bounded | internal: there are no cleanup members; an old value goes when no event names it (ADR-069) |
+| 133 | pruning a finished Flow deletes its release floor | internal: there is no release floor; what a finished Flow keeps goes with it at retention (ADR-069) |
 | 171 | nothing is released until feature level 2 is active | internal: cluster feature-level rollout gates |
 | 179 | a rewound Flow keeps the old value it points at again | covered: audit::history_requests::a_value_an_event_still_names_stays_readable_in_history |
-| 204 | a rewind cannot restore a value a release deleted | decided (G37 revised): the node keeps a Flow's replaced values while it lives and drops them with it at retention, so a rewind always finds the values it names (audit::history_requests::replaced_values_stay_readable_while_the_flow_lives) |
+| 204 | a rewind cannot restore a value a release deleted | covered since ADR-069: a value goes only when no event names it, so a rewind always finds those of its event (queue_node old_values::a_rewind_to_any_event_there_is_brings_its_values_back) |
 
 ## `ferricstore/test/ferricstore/flow/info_api_test.exs`
 

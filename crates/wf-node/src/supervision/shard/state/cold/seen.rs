@@ -38,13 +38,39 @@ pub(super) fn stub_with_ids(
 }
 
 /// What a Flow was when its image was written: another version, removal time or
-/// pack since then makes that image an old one.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// pack since then makes that image an old one, and so do fewer old values.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in super::super) struct Seen {
     pub(in super::super) version: u64,
     pub(in super::super) removal: u64,
     /// The mark of the archive changes without a new version (ADR-068).
     pub(in super::super) from_pack: Option<Box<FromPack>>,
+    /// How many old values it had: some may go without a new version (ADR-069).
+    pub(in super::super) old: usize,
+}
+
+impl Seen {
+    /// `entry` as it is now, with the time it is removed at.
+    pub(super) fn of(entry: &Entry, removal: u64) -> Self {
+        Self {
+            version: entry.record.version(),
+            removal,
+            from_pack: from_pack(entry).cloned().map(Box::new),
+            old: old(entry),
+        }
+    }
+
+    /// Whether `entry` is what was seen but for old values that went since, so
+    /// nothing else has it written again.
+    pub(super) fn had_more(&self, entry: &Entry) -> bool {
+        entry.record.version() == self.version && old(entry) < self.old
+    }
+}
+
+/// How many old values `entry` has.
+fn old(entry: &Entry) -> usize {
+    let meta = entry.meta.as_deref();
+    meta.map_or(0, |meta| meta.retained.len())
 }
 
 /// A durable image of a Flow that finished, as the writer thread answers.
@@ -67,6 +93,7 @@ pub(super) fn make_stub(
 ) -> Option<Stub> {
     let removal = seen.removal;
     let same = entry.record.version() == seen.version
+        && old(entry) == seen.old
         && from_pack(entry) == seen.from_pack.as_deref()
         && removal_slot_of(retention_ms, entry).is_some_and(|(until, _)| until == removal);
     if !same {

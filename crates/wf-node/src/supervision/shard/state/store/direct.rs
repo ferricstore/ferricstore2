@@ -57,6 +57,22 @@ pub(super) fn missing_error(id: &[u8], now: u64, fence: Option<u64>) -> ServiceE
     ServiceError::Domain(DomainError::NotFound)
 }
 
+/// [`missing_error`] of a retry, which may say when to run.
+pub(super) fn missing_retry_error(
+    id: &[u8],
+    now: u64,
+    fence: u64,
+    explicit_run_at: Option<u64>,
+) -> ServiceError {
+    let base = missing_error(id, now, Some(fence));
+    if matches!(base, ServiceError::Domain(DomainError::NotFound))
+        && explicit_run_at.is_some_and(|at| at > MAX_EXACT_MILLIS)
+    {
+        return ServiceError::Domain(DomainError::RunAtTooLarge);
+    }
+    base
+}
+
 impl ShardState {
     /// Creates one Flow directly inside `records`'s slab in a single
     /// hash-table lookup without boxing `Entry`, building a `CommittedCommand`,

@@ -9,7 +9,7 @@
 
 use wf_application::commands::flow::record::FromPack;
 use wf_application::commands::queue::Partition;
-use wf_consensus::group::NEWEST;
+use wf_consensus::group::{ARCHIVE, NEWEST};
 
 use super::super::super::command::{Malformed, Reader, bin};
 use super::super::super::image;
@@ -22,6 +22,11 @@ pub(super) mod tests;
 
 /// The form of a body.
 const FORM: u8 = 1;
+
+/// The newest format level that changed how a Flow's image is written. A body
+/// says no later one: the level may have risen for something else since, and a
+/// release that reads the image is not to be told that it cannot (ADR-069).
+const IMAGES: u16 = ARCHIVE;
 
 /// A body, read.
 #[derive(Debug, PartialEq, Eq)]
@@ -109,8 +114,8 @@ pub(crate) fn about(image: &[u8]) -> Option<About> {
     })
 }
 
-/// The body of the Flow of `image`, written at `level`, with its `values`; `None`
-/// for one that is too long.
+/// The body of the Flow of `image`, written by a node that writes `level`, with
+/// its `values`; `None` for one that is too long.
 pub(crate) fn body(level: u16, image: &[u8], values: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>> {
     let of_values = |(reference, bytes): &(Vec<u8>, Vec<u8>)| {
         let bytes = reference.len().saturating_add(bytes.len());
@@ -119,7 +124,7 @@ pub(crate) fn body(level: u16, image: &[u8], values: &[(Vec<u8>, Vec<u8>)]) -> O
     let more: usize = values.iter().map(of_values).sum();
     let mut out = Vec::with_capacity(image.len().saturating_add(more).saturating_add(11));
     out.push(FORM);
-    out.extend_from_slice(&level.to_be_bytes());
+    out.extend_from_slice(&level.min(IMAGES).to_be_bytes());
     bin(&mut out, image)?;
     out.extend_from_slice(&u32::try_from(values.len()).ok()?.to_be_bytes());
     for (reference, bytes) in values {

@@ -188,8 +188,10 @@ Gaps found so far:
   (e875c88) pruned versions no kept event could name; Elixir's "retention
   cleanup deletes owned payload refs from trimmed history" then showed
   that Elixir keeps a replaced value readable after its events leave the
-  history, until retention cleanup removes the Flow. The node now keeps
-  every replaced version for as long as the Flow lives.
+  history, until retention cleanup removes the Flow. The node then kept
+  every replaced version for as long as the Flow lived. Since 31 Dec
+  (ADR-069, issue 58) one goes once no event left in the history names it
+  and no Flow points at it, as with Elixir's value release.
 - G38 (closed): `RUN_STEPS_MANY` and `SPAWN_CHILDREN` took any number of
   items (and step batches any number of items times steps), so one
   request could admit unbounded work. Both are capped as batches are, at
@@ -979,7 +981,7 @@ Gaps found so far:
 | Line | Test | Status |
 |---|---|---|
 | 8 | FLUSHDB clears Flow LMDB terminal projections | out of scope: `FLUSHDB` is a key-value command the workflow-only node does not serve |
-| 134 | retention cleanup deletes owned payload refs from trimmed history | fixed (`audit::retention_values::a_replaced_payload_reads_until_retention_removes_the_flow`; G37 as revised) |
+| 134 | retention cleanup deletes owned payload refs from trimmed history | fixed (`audit::retention_values::a_payload_reads_until_no_event_names_it_or_retention_removes_the_flow`; G37 as revised) |
 | 214 | terminal retention expires queryable flow history | ported (`audit::retention_values::a_finished_flows_history_ends_with_its_retention`) |
 | 247 | terminal ttl override must be positive | ported (`audit::retention_values::a_completions_own_retention_must_be_positive`) |
 | 272 | flow create inherits retention defaults from policy | ported (`audit::retention_values::a_create_takes_its_types_retention_defaults`; type-wide retention through the text form) |

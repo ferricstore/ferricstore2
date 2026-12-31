@@ -12,7 +12,7 @@ use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 use super::super::super::image::{self, Kept};
 use super::super::{Entry, Key, ShardState, size};
 use super::answer::{Answer, HeldAnswer, add_release};
-use super::seen::{Ack, Seen, from_pack, make_stub};
+use super::seen::{Ack, Seen, make_stub};
 use super::{HOUR_MS, form};
 
 /// The keys a list of Flows that finished keeps room for once it is empty.
@@ -273,14 +273,7 @@ impl ShardState {
         let shares = entry.history.shares(self.active_level());
         let form = (&*self.cold.store, shares);
         let len = encode_framed_image_into(out, key, entry, form)?;
-        Some((
-            ((removal / HOUR_MS, len), shares),
-            Seen {
-                version: entry.record.version(),
-                removal,
-                from_pack: from_pack(entry).cloned().map(Box::new),
-            },
-        ))
+        Some((((removal / HOUR_MS, len), shares), Seen::of(entry, removal)))
     }
 
     /// Emits a `tracing::warn!` at most once per cold file when a stub
@@ -321,12 +314,15 @@ impl ShardState {
             }
             let listed_key = listing.then(|| key.clone());
             let mut ends = (seen.removal, 0);
-            let demoted = self.records.demote_if(key, |entry| {
+            let mut again = None;
+            let demoted = self.records.demote_if(key, |key, entry| {
                 ends.1 = entry.sequence;
+                again = seen.had_more(entry).then(|| key.clone());
                 make_stub(retention_ms, (&seen, location), entry)
             });
             if !demoted {
                 add_release(&mut releases, location.file);
+                self.cold.demote.extend(again);
                 continue;
             }
             self.removals.on_disk(&ends, location.length);

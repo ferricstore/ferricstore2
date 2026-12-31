@@ -9,6 +9,9 @@ use super::super::super::image::decode_one_with;
 use pair::{Pair, TestResult, bin, list, records};
 
 #[cfg(test)]
+mod freed;
+mod freed_on_disk;
+#[cfg(test)]
 mod pair;
 #[cfg(test)]
 mod random;

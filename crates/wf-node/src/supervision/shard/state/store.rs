@@ -8,7 +8,7 @@ pub(super) use direct::{
     NonTerminalMove, RetryArgs, StepContinueArgs, TransitionArgs,
 };
 
-use wf_application::commands::flow::history::{self, HistoryEvent, LastLists};
+use wf_application::commands::flow::history::{HistoryEvent, LastLists};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::workflow::{
@@ -30,10 +30,7 @@ fn record_history(
     appended: &[HistoryEvent],
     (tally, was_running): (&mut Tally, bool),
 ) {
-    let cap = entry
-        .meta
-        .as_deref()
-        .map_or_else(history::default_cap, |meta| meta.history_max_events);
+    let cap = entry.history_cap();
     if appended.is_empty() {
         entry.history.push_record(
             &entry.record,
@@ -340,6 +337,7 @@ impl ShardState {
                 appended,
                 (&mut self.tally, was_running),
             );
+            self.old.note_all(&key, &boxed, appended.len().max(1));
         }
         self.insert(key, boxed);
     }
@@ -387,7 +385,7 @@ impl ShardState {
         Some(previous)
     }
 
-    fn insert(&mut self, key: Key, mut entry: Box<Entry>) {
+    pub(super) fn insert(&mut self, key: Key, mut entry: Box<Entry>) {
         self.note_values(&key, &mut entry);
         self.schedule_removal(&key, &entry);
         self.schedule_deadline(&key, &entry);

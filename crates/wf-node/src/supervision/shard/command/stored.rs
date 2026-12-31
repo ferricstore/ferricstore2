@@ -1,12 +1,13 @@
 //! Encoding and decoding the records that store state as logged instead of
 //! deciding it.
 
+use wf_application::commands::flow::record::RetainedKey;
 use wf_application::commands::queue::Partition;
 
 use super::raw::raw_is_create;
 use super::{
     GOVERNANCE, GROUP, LEVEL, Logged, Malformed, Out, POLICY, PUT, RESTORED, RUN, Reader, SHARED,
-    bin, decode, optional_bin, optional_u64, restored, shared,
+    UNNAMED, bin, decode, optional_bin, optional_u64, restored, shared,
 };
 
 /// Whether `change` creates or puts a Flow; a group does when one of its
@@ -54,6 +55,11 @@ pub(super) fn decode_stored(tag: u8, reader: &mut Reader<'_>) -> Result<Option<L
         },
         LEVEL => Logged::Level(u16::from_be_bytes(reader.array()?)),
         RESTORED => Logged::Restored(Box::new(restored::decode(reader)?)),
+        UNNAMED => Logged::Unnamed {
+            partition: Partition::parse(reader.bin()?),
+            id: reader.bin()?.to_vec(),
+            versions: decode_versions(reader)?,
+        },
         GOVERNANCE => Logged::Governance {
             partition: Partition::parse(reader.bin()?),
             kind: reader.u8()?,
@@ -67,6 +73,14 @@ pub(super) fn decode_stored(tag: u8, reader: &mut Reader<'_>) -> Result<Option<L
     } else {
         Err(Malformed)
     }
+}
+
+fn decode_versions(reader: &mut Reader<'_>) -> Result<Vec<RetainedKey>, Malformed> {
+    let mut versions = Vec::new();
+    for _ in 0..u32::from_be_bytes(reader.array()?) {
+        versions.push((reader.u8()?, reader.bin()?.to_vec(), reader.u64()?));
+    }
+    Ok(versions)
 }
 
 /// Writes a record that stores state as logged; nothing for any other.
@@ -111,6 +125,21 @@ pub(super) fn encode(logged: &Logged, out: &mut impl Out) -> Option<()> {
         Logged::Restored(restored) => {
             out.byte(RESTORED);
             restored::encode(restored, out)?;
+        }
+        Logged::Unnamed {
+            partition,
+            id,
+            versions,
+        } => {
+            out.byte(UNNAMED);
+            bin(out, partition.name())?;
+            bin(out, id)?;
+            out.put(&u32::try_from(versions.len()).ok()?.to_be_bytes());
+            for (kind, name, version) in versions {
+                out.byte(*kind);
+                bin(out, name)?;
+                out.put(&version.to_be_bytes());
+            }
         }
         Logged::Level(level) => {
             out.byte(LEVEL);

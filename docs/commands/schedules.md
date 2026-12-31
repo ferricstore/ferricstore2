@@ -56,6 +56,10 @@ schedule: give the Flow a [`RUN_AT`](lifecycle.md#flowcreate).
 | `partition_key`, `priority`, `payload_ref`, `value_refs`, `correlation_id`, `parent_flow_id`, `root_flow_id` | As in [`FLOW.CREATE`](lifecycle.md#flowcreate). | as there |
 | `payload`, `values` | The same, up to 8 KiB together. For more, store a [shared value](values-and-signals.md#flowvalueput) and give `payload_ref`. | none |
 
+Give `payload_ref` and `value_refs` the references of shared values. A schedule does not
+keep a value of a Flow: that one goes when
+[nothing else names it](values-and-signals.md#how-long-a-replaced-value-stays).
+
 **When the last one has not ended yet** (`overlap_policy`)
 
 | | |

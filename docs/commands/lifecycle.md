@@ -46,7 +46,7 @@ FLOW.CREATE <id> TYPE <type> [STATE <state>] [PAYLOAD <bytes>] [option value ...
 | `IDEMPOTENT` | `idempotent` | `true` answers `OK` when the same Flow is already there with the same content, so a retried request is safe. | `false` |
 | `MAX_ACTIVE_MS` | `max_active_ms` | Give up on it this long after it was made: no change is taken any more, and it ends as `failed` when somebody next claims its type, or within ten minutes. Or `infinity`. | the type's [policy](policies.md) |
 | `RETENTION_TTL_MS` | `retention_ttl_ms` | How long to keep it after it ends. | the policy, else 7 days |
-| `HISTORY_MAX_EVENTS` | `history_max_events` | How many events of its history to keep, up to 1,000,000. | the policy, else 100,000 |
+| `HISTORY_MAX_EVENTS` | `history_max_events` | How many events of its history to keep, up to 1,000,000, with [the values they name](values-and-signals.md#how-long-a-replaced-value-stays). | the policy, else 100,000 |
 
 **Answer:** `OK`.
 

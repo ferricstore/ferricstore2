@@ -148,7 +148,7 @@ impl ShardState {
         let positions: Vec<usize> = items.iter().map(|(position, _, _)| *position).collect();
         let marks = self.marks();
         let mut replies = Vec::with_capacity(items.len());
-        let mut saved: Vec<(Key, Option<Saved>)> = Vec::new();
+        let mut saved: Vec<Before> = Vec::new();
         for (position, mutation, partition) in items {
             let key: Key = flow_key(partition.clone(), mutation.id.clone());
             let gate = if matches!(mutation.change, Change::Release { .. }) {
@@ -159,7 +159,8 @@ impl ShardState {
             let loaded = gate.and_then(|()| self.warm(&key));
             if loaded.is_ok() {
                 let preserve_payload = mutation_preserves_payload(&mutation);
-                saved.push((key.clone(), self.save(&key, preserve_payload)));
+                let noted = self.old.notes(&key);
+                saved.push((key.clone(), noted, self.save(&key, preserve_payload)));
             }
             let outcome =
                 loaded.and_then(|()| self.apply_unit_item(wall, &mutation, partition, unit_log));
@@ -180,8 +181,11 @@ impl ShardState {
     }
 
     /// Puts back the Flows an atomic unit changed, latest first.
-    fn roll_back(&mut self, saved: Vec<(Key, Option<Saved>)>) {
-        for (key, entry) in saved.into_iter().rev() {
+    fn roll_back(&mut self, saved: Vec<Before>) {
+        for (key, noted, entry) in saved.into_iter().rev() {
+            if !noted {
+                self.old.forget(&key);
+            }
             self.restore_saved(key, entry);
         }
     }
@@ -234,6 +238,10 @@ fn mutation_preserves_payload(mutation: &Mutation) -> bool {
         Change::Release { .. } | Change::Cancel { .. } | Change::ExtendLease { .. } => true,
     }
 }
+
+/// A Flow before an item of a unit changed it, and whether it was to be looked
+/// through for old values then (ADR-069).
+type Before = (Key, bool, Option<Saved>);
 
 /// A Flow as it was before an atomic unit touched it.
 struct Saved {

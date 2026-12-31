@@ -9,7 +9,7 @@ use super::super::ReplayItem;
 use super::{
     CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXTEND_LEASE, FAIL, GOVERNANCE, LEVEL,
     LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, PUT, RECLAIM, RECLAIM_CREDITED, RESTORED, RETRY,
-    Reader, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
+    Reader, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION, UNNAMED,
 };
 
 /// Result of peeking a raw log record's owning shard without decoding fields.
@@ -54,7 +54,7 @@ pub(crate) fn peek_owner(record: &[u8], route_bytes: &impl Fn(&[u8]) -> usize) -
             };
             PeekOwner::Shard(route_bytes(part_bytes))
         }
-        PUT | SHARED | RESTORED => {
+        PUT | SHARED | RESTORED | UNNAMED => {
             let Ok(part_bytes) = reader.bin() else {
                 return PeekOwner::Decode;
             };

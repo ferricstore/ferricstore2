@@ -16,6 +16,8 @@ that is sent a snapshot moves the values its running Flows replaced to disk as t
 arrive.
 Amended on 30 Dec 2026: only the removal hours used last keep their file open (the last
 section).
+Amended by ADR-069 (31 Dec 2026): a replaced value goes when neither the
+Flow's history nor a Flow names it, no longer only with its Flow.
 
 ## Context
 
@@ -110,11 +112,14 @@ they travel with the Flow's image to disk. Named value versions now rise
 above every version the name has had, so a reference never names two
 values. A logged after-image carries only the versions its change kept
 (24 Nov, perf note P2), and replay adds them to those the Flow had;
-snapshots, cold files and the portable image carry every one.
+snapshots, cold files and the portable image carry every one. Since
+[ADR-069](069-an-old-value-goes-when-nothing-names-it.md) a version goes
+once nothing names it: an event of the history, the Flow itself or another.
 
 **Phase D: kept value versions of hot Flows on disk.** A running Flow
-keeps every replaced version until it is removed (phase C), so a
-long-lived Flow that replaces values often grew in memory without bound.
+kept every replaced version until it was removed (phase C; now those its
+events name), so a long-lived Flow that replaces values often grew in
+memory without bound.
 
 Phase D landed on 24 Nov. Once the versions a running Flow keeps in memory
 (each at least 64 bytes; smaller ones cost about as much on disk) pass

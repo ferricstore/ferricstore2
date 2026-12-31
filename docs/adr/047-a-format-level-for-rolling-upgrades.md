@@ -9,6 +9,10 @@ once. Amended by [ADR-059](059-a-change-logs-what-it-changed.md) (29 Dec 2026):
 format level 3 is also a logged change that says only what it changed.
 Amended by [ADR-062](062-temporary-logins.md) (30 Dec 2026): format level 4 is a temporary login,
 and a user with a rule on `acl|issue`.
+Amended by [ADR-068](068-finished-flows-are-kept-in-s3.md) (31 Dec 2026): format level 5 is the record of
+a pack of the archive, and a policy that names a class of it.
+Amended by [ADR-069](069-an-old-value-goes-when-nothing-names-it.md) (31 Dec 2026): format level 6 is the
+record of the old values that a leader freed.
 
 ## Context
 

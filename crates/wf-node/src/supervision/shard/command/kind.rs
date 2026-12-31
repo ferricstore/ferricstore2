@@ -35,6 +35,8 @@ pub(super) const START_AND_CLAIM: u8 = 28;
 pub(super) const LEVEL: u8 = 29;
 /// A finished Flow, back from the archive (ADR-068).
 pub(super) const RESTORED: u8 = 30;
+/// The old values of a Flow that nothing names, gone (ADR-069).
+pub(super) const UNNAMED: u8 = 31;
 
 /// The level that brought record kind `kind`; `None` for a kind this release
 /// does not know.
@@ -47,6 +49,7 @@ pub(super) const fn level(kind: u8) -> Option<u16> {
         | LIMIT_RELEASE | START_AND_CLAIM => Some(1),
         LEVEL => Some(2),
         RESTORED => Some(5),
+        UNNAMED => Some(6),
         _ => None,
     }
 }

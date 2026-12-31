@@ -284,15 +284,19 @@ impl<H, S> Records<H, S> {
     /// Demotes a hot entry to a stub in one `hot` map lookup (avoiding
     /// `get` + `remove`): calls `make_stub` with the hot value; if `Some`,
     /// frees its slab slot for reuse and stores the stub in `stubbed`.
-    pub(super) fn demote_if(&mut self, key: Key, make_stub: impl FnOnce(&H) -> Option<S>) -> bool {
+    pub(super) fn demote_if(
+        &mut self,
+        key: Key,
+        make_stub: impl FnOnce(&Key, &H) -> Option<S>,
+    ) -> bool {
         use std::collections::hash_map::Entry as MapEntry;
         match self.hot.entry(key) {
             MapEntry::Occupied(occupied) => {
                 let slot = *occupied.get();
-                let Some((_, value)) = self.slab.get(slot) else {
+                let Some((stored, value)) = self.slab.get(slot) else {
                     return false;
                 };
-                let Some(stub) = make_stub(value) else {
+                let Some(stub) = make_stub(stored, value) else {
                     return false;
                 };
                 let (stored, _) = occupied.remove_entry();

@@ -4,7 +4,7 @@
 //! signals with values, idempotency keys, policies, or terminal records fall
 //! back to the full after-image path.
 
-use wf_application::commands::flow::history::{self, HistoryEvent, HistoryKind};
+use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::flow::signal::Signal;
 use wf_application::commands::flow::term::Term;
@@ -212,14 +212,12 @@ impl ShardState {
         let new_updated = entry.record.updated_at().get();
         let defaults = FlowMetaDefaults::new(self.retention_ms);
         let meta_ref = entry.meta.as_deref().unwrap_or(&defaults.meta);
-        let cap = entry
-            .meta
-            .as_deref()
-            .map_or_else(history::default_cap, |meta| meta.history_max_events);
+        let cap = entry.history_cap();
         let mut event = HistoryEvent::of(&entry.record, priority, meta_ref, (&key.0, &self.lists));
         event.kind = HistoryKind::Signaled;
         event.extras[3] = Some(args.signal.to_vec().into());
         entry.history.push(&event, self.tally.recording(cap));
+        self.old.note(&key, entry);
 
         if let Some(log) = log {
             log.push_signal_raw(
@@ -345,7 +343,8 @@ impl ShardState {
         }
         let at = (&key.0, Some(&key));
         self.check_attached(signal.reader.as_ref(), at, signal.attached())?;
-        write_values(&mut meta, &signal.values, &signal.override_values)?;
+        let made = record.version();
+        write_values(&mut meta, &signal.values, &signal.override_values, made)?;
         super::value::drop_values(&mut meta, &signal.drop_values);
         super::value::attach(&mut meta, &signal.value_refs, &key.0)?;
         if let Some(key) = &signal.idempotency_key {

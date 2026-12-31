@@ -2,8 +2,8 @@
 //! pack `[u32_be len][record]...` into one flat `raw_bytes` buffer (reserving
 //! the 9-byte `[NORMAL, epoch]` Raft entry header in replicated mode so the
 //! buffer wraps directly into a zero-copy `Proposal`). A retention `Expire`
-//! is written into that buffer by the same `Logged::write` the mixed path uses
-//! (Wave 12A), so it keeps the round flat; any other record (`Put`, `Group`,
+//! or an `Unnamed` is written into that buffer by the same `Logged::write` the
+//! mixed path uses (Wave 12A), so it keeps the round flat; any other record (`Put`, `Group`,
 //! `Shared`, `Policy`, `Governance`, `Marker`, or a fast-path record that is
 //! not already encoded) makes the round mixed and flushes it cleanly to
 //! `other`.
@@ -131,7 +131,9 @@ impl RoundLog {
     fn push_flat(&mut self, change: &Logged) -> bool {
         match change {
             Logged::Raw(bytes) => self.push_framed(bytes),
-            Logged::Expire { .. } | Logged::Delta(_) => self.push_encoded(change).is_some(),
+            Logged::Expire { .. } | Logged::Delta(_) | Logged::Unnamed { .. } => {
+                self.push_encoded(change).is_some()
+            }
             _ => false,
         }
     }

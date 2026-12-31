@@ -253,8 +253,9 @@ fn skip_retry(cursor: &mut Cursor<'_>) -> Option<()> {
 }
 
 /// Advances `cursor` across one event up to its `present` byte, without a
-/// heap allocation, with the same checks as [`decode`].
-pub(super) fn skip_head(cursor: &mut Cursor<'_>) -> Option<()> {
+/// heap allocation, with the same checks as [`decode`]; the versions of the
+/// payload, result and error the event names, 0 for none.
+pub(super) fn skip_head(cursor: &mut Cursor<'_>) -> Option<[u64; 3]> {
     let _kind = kind_of(cursor.u8()?)?;
     for _ in 0..4 {
         let _num = cursor.varint()?;
@@ -270,20 +271,18 @@ pub(super) fn skip_head(cursor: &mut Cursor<'_>) -> Option<()> {
     }
     let _next_run_at = cursor.varint()?;
     let _priority = cursor.u8()?;
-    for _ in 0..3 {
-        let _ref_ver = cursor.varint()?;
-    }
+    let refs = [cursor.varint()?, cursor.varint()?, cursor.varint()?];
     match cursor.u8()? {
         0 => {}
         1 => skip_retry(cursor)?,
         _ => return None,
     }
-    Some(())
+    Some(refs)
 }
 
 /// Advances `cursor` across one event, whether its list is shared or not.
 pub(super) fn skip_one(cursor: &mut Cursor<'_>) -> Option<()> {
-    skip_head(cursor)?;
+    let _ = skip_head(cursor)?;
     let present = cursor.u8()?;
     if present & SHARED != 0 {
         cursor.skip_bytes()?;

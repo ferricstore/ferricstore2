@@ -167,9 +167,14 @@ fn random_fast(rng: &mut Rng) -> Logged {
 fn random_sequence(rng: &mut Rng) -> Vec<Logged> {
     let forcing = rng.below(3) == 0;
     (0..rng.below(41))
-        .map(|_| match rng.below(8) {
+        .map(|_| match rng.below(9) {
             0 if forcing => random_unflat(rng),
             1..=4 => random_expire(rng),
+            5 => Logged::Unnamed {
+                partition: Partition::Named(rng.bytes(b'p', 16)),
+                id: rng.bytes(b'i', 24),
+                versions: vec![(b'n', rng.bytes(b'n', 9), rng.next())],
+            },
             _ => random_fast(rng),
         })
         .collect()

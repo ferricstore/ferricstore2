@@ -69,6 +69,29 @@ pub fn write_named_value_ref(
     write_named_value_end(out, name, version);
 }
 
+/// What every reference of the values of `partition` begins with, up to the
+/// letter of its kind.
+pub(super) fn value_prefix(partition: &Partition) -> Vec<u8> {
+    let mut out = b"f:{".to_vec();
+    partition.write_tag(&mut out);
+    out.extend_from_slice(b"}:v:");
+    out
+}
+
+/// [`write_named_value_prefix`] on its own.
+pub(super) fn named_value_prefix(partition: &Partition, owner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(owner.len().saturating_mul(2).saturating_add(36));
+    write_named_value_prefix(&mut out, partition, owner);
+    out
+}
+
+/// [`write_named_value_end`] on its own.
+pub(super) fn named_value_end(name: &[u8], version: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len().saturating_mul(2).saturating_add(21));
+    write_named_value_end(&mut out, name, version);
+    out
+}
+
 /// What the references of all named values of Flow `owner` begin with.
 pub(super) fn write_named_value_prefix(out: &mut Vec<u8>, partition: &Partition, owner: &[u8]) {
     out.extend_from_slice(b"f:{");

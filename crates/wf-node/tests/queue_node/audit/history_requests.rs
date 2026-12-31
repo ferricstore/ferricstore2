@@ -279,12 +279,12 @@ fn a_value_an_event_still_names_stays_readable_in_history() -> TestResult {
 }
 
 #[test]
-fn replaced_values_stay_readable_while_the_flow_lives() -> TestResult {
+fn replaced_values_go_with_the_events_that_name_them() -> TestResult {
     // Elixir keeps a replaced payload readable after its events left the
     // history, until retention cleanup removes the Flow ("retention cleanup
     // deletes owned payload refs from trimmed history", in
-    // `audit::retention_values`); the node keeps every replaced version
-    // while the Flow lives (audit gap G37).
+    // `audit::retention_values`); here it goes with them, or a Flow that runs
+    // for long would fill the disk (ADR-069).
     let node = open(&directory("audit-history-value-released")?, 4)?;
     ok(
         &node,
@@ -324,13 +324,13 @@ fn replaced_values_stay_readable_while_the_flow_lives() -> TestResult {
             "payload_ref",
         ));
     }
-    // History keeps versions 3 and 4 only; every payload still reads.
+    // History keeps versions 3 and 4 only.
     let read = ok(&node, "FLOW.VALUE.MGET", &[("refs", Term::List(refs))])?;
     assert_eq!(
         read,
         Term::List(vec![
-            text("payload 0"),
-            text("payload 1"),
+            Term::Nil,
+            Term::Nil,
             text("payload 2"),
             text("payload 3")
         ])

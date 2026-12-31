@@ -7,8 +7,10 @@ use std::io::Write as _;
 use crate::commands::queue::Partition;
 
 mod decode;
+mod listed;
 
 pub use decode::decode;
+pub use listed::Listed;
 
 use super::keys;
 use super::meta::{Attributes, StateMeta};

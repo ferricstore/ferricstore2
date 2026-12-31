@@ -13,6 +13,7 @@ use wf_domain::workflow::FlowValue;
 use wf_storage::cold::{ColdQueue, ColdStore};
 
 use super::super::super::command::RoundLog;
+use super::super::kept::unnamed::due;
 use super::super::{ShardState, flow_key};
 use super::Unit;
 
@@ -151,5 +152,63 @@ fn atomic_create_and_mutate_keep_round_log_pure_raw_and_preserve_payload_on_roll
         entry.record.payload().and_then(FlowValue::bytes),
         Some(payload.as_slice())
     );
+    Ok(())
+}
+
+/// A unit that is taken back has nothing looked through for it (ADR-069).
+#[test]
+fn a_unit_that_is_taken_back_frees_nothing() -> Result<(), String> {
+    const EVENTS: u64 = 40;
+    let mut state = fresh_shard()?;
+    let part = Partition::Named(b"p1".to_vec());
+    let key = flow_key(part.clone(), b"f1".to_vec());
+    let create = CreateFlow {
+        history_max_events: Some(EVENTS),
+        ..plain_create(b"f1", b"payload 1".to_vec())
+    };
+    let mut log = RoundLog::default();
+    let items = vec![(0, create, part.clone())];
+    state.create_batch_into(1_000, items, Unit::Batch, &mut log);
+    let pay = |state: &ShardState| {
+        let entry = state.hot(&key)?;
+        let to: &[u8] = if entry.record.state() == b"a" {
+            b"b"
+        } else {
+            b"a"
+        };
+        let mut pay = transition_mutation(b"f1", entry.record.state(), to);
+        if let Change::Transition { payload, .. } = &mut pay.change {
+            *payload = Some(format!("payload {}", entry.record.version() + 1).into_bytes());
+        }
+        Some(pay)
+    };
+    let kept = |state: &ShardState| {
+        let meta = state.hot(&key).and_then(|entry| entry.meta.as_deref());
+        meta.map_or(0, |meta| meta.retained.len() as u64)
+    };
+    // Until it keeps more than its events name and looks at its next change.
+    for version in 2.. {
+        let items = vec![(0, pay(&state).ok_or("no Flow")?, part.clone())];
+        let replies = state.mutate_batch_into(1_000, items, Unit::Batch, &mut log);
+        assert!(replies.iter().all(|(_, reply)| reply.is_ok()));
+        state.free_old_values(Some(&mut log));
+        if version > EVENTS && kept(&state) >= EVENTS && due(version + 1, EVENTS) {
+            break;
+        }
+        assert!(version < 1_000, "it never waits for a look");
+    }
+    let before = kept(&state);
+    for ends_well in [false, true] {
+        let mut items = vec![(0, pay(&state).ok_or("no Flow")?, part.clone())];
+        if !ends_well {
+            let missing = transition_mutation(b"missing", b"a", b"b");
+            items.push((1, missing, part.clone()));
+        }
+        let replies = state.mutate_batch_into(1_000, items, Unit::Batch, &mut log);
+        assert!(replies.iter().all(|(_, reply)| reply.is_ok() == ends_well));
+        state.free_old_values(Some(&mut log));
+        let after = if ends_well { EVENTS - 1 } else { before };
+        assert_eq!(kept(&state), after, "ends well: {ends_well}");
+    }
     Ok(())
 }

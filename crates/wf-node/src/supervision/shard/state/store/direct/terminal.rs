@@ -182,6 +182,7 @@ impl ShardState {
             (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
+        self.old.note(&key, entry);
         let info = TerminalIndexUpdate {
             slot_id,
             type_id: entry.type_id,
@@ -276,6 +277,7 @@ impl ShardState {
             (&key.0, &self.lists),
             self.tally.recording(history::default_cap()),
         );
+        self.old.note(&key, entry);
         let info = TerminalIndexUpdate {
             slot_id,
             type_id: entry.type_id,

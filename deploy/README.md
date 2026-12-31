@@ -531,7 +531,9 @@ commands, over the native protocol (`COMMAND_EXEC`) or HTTP:
   back to a release that does not read that level**: such a member stops when
   it starts. Commands new in a release may be refused until then. What a release
   made faster may wait for it too: until a group is raised to level 3, each change of
-  a Flow writes all the Flow carries to every member's log.
+  a Flow writes all the Flow carries to every member's log. And until it is raised to
+  level 6 it keeps every value that its Flows replaced, which
+  [otherwise go](../docs/commands/values-and-signals.md#how-long-a-replaced-value-stays).
 
 Both need the permission of `CLUSTER.PROMOTE`.
 

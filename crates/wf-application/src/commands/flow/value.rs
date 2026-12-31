@@ -83,12 +83,20 @@ pub struct ParsedRef {
     pub target: ValueRef,
 }
 
+/// A version as a reference writes it: no sign and no zero before it, so one
+/// value has one reference.
+pub(super) fn number(digits: &[u8]) -> Option<u64> {
+    let (first, more) = digits.split_first()?;
+    if !first.is_ascii_digit() || (*first == b'0' && !more.is_empty()) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 fn split_last(bytes: &[u8]) -> Option<(&[u8], u64)> {
     let colon = bytes.iter().rposition(|byte| *byte == b':')?;
     let (head, tail) = bytes.split_at(colon);
-    let digits = tail.get(1..)?;
-    let version = std::str::from_utf8(digits).ok()?.parse().ok()?;
-    Some((head, version))
+    Some((head, number(tail.get(1..)?)?))
 }
 
 /// Validates `f:{<tag>}:v:<kind>:...` and borrows `<tag>` with zero heap
@@ -313,6 +321,35 @@ pub fn read_term_owned(reference: &[u8], value: Option<Vec<u8>>, max_bytes: u64)
             } else {
                 super::value_codec::load_owned(bytes)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_ref, parse_ref_tag};
+    use crate::commands::flow::keys;
+    use crate::commands::queue::Partition;
+
+    #[test]
+    fn a_value_has_one_reference() {
+        let partition = Partition::Auto(7);
+        let payload = keys::value_ref(&partition, 'p', b"flow", 12);
+        let named = keys::named_value_ref(&partition, b"flow", b"doc", 12);
+        assert_eq!(named, b"f:{fa:7}:v:n:Zmxvdw:ZG9j:12");
+        for reference in [&payload, &named] {
+            assert!(parse_ref(reference).is_some());
+            assert!(parse_ref_tag(reference).is_some());
+        }
+        for other in [
+            "f:{fa:7}:v:p:flow:012",
+            "f:{fa:7}:v:p:flow:+12",
+            "f:{fa:7}:v:p:flow:",
+            "f:{fa:7}:v:n:Zmxvdw:ZG9j:012",
+            "f:{fa:7}:v:n:Zmxvdx:ZG9j:12",
+        ] {
+            assert_eq!(parse_ref(other.as_bytes()), None, "{other}");
+            assert_eq!(parse_ref_tag(other.as_bytes()), None, "{other}");
         }
     }
 }
