@@ -15,12 +15,15 @@ use crate::supervision::shard::{ArchiveOp, Request};
 use super::get::{Held, Wanted, nowhere, whole};
 use super::{Passed, Search, Unreadable, ask};
 
-/// Refuses to guess: the last Flow is meant, and `pack` may have a later one.
-fn may_be_later(Passed { pack, why, .. }: &Passed) -> ServiceError {
-    ServiceError::rejected(format!(
-        "ERR a later Flow of the id may be in a pack that cannot be read, {pack}: {why}; TO says \
-         which one is meant"
-    ))
+/// Refuses to guess: the last Flow is meant, and `pack` had a later one or may
+/// have one.
+fn may_be_later(Passed { pack, why, deleted }: &Passed) -> ServiceError {
+    let later = if *deleted {
+        format!("a later Flow of the id was in {pack} and is deleted")
+    } else {
+        format!("a later Flow of the id may be in a pack that cannot be read, {pack}: {why}")
+    };
+    ServiceError::rejected(format!("ERR {later}; TO says which one is meant"))
 }
 
 impl Search<'_> {

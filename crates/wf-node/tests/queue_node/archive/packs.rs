@@ -2,7 +2,7 @@
 //! have the pack; a store that fails, a crash and a change of a Flow lose
 //! nothing.
 
-mod failing;
+pub(super) mod failing;
 mod group;
 
 use std::sync::Arc;

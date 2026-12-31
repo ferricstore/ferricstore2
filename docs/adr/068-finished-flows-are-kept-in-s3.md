@@ -109,8 +109,9 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
 15. **`FLOW.ARCHIVE.RESTORE id [PARTITION p] [FROM ms] [TO ms] [RETENTION_TTL_MS ms]`** makes it a finished Flow of the node again, as it was, for that long from now, or for as long as it
     stayed the first time. It can be queried, rewound and read by `FLOW.GET` then. The answer is that of `FLOW.GET`, and where the Flow is in the archive.
     - **Nothing fires**: no parent is told, nothing waits for it, no event is added and nothing is counted.
-    - **Values it only refers to** come from the pack when they are gone here, and go with the Flow. One that is here with the same bytes stays whose it is. One that is here with other bytes, since
-      the id of its Flow was used again, is a refusal: the Flow would tell what it never had.
+    - **Values it only refers to** come from the pack when they are gone here, and go with the last Flow that names them. One that is here with the same bytes stays whose it is. The Flow must not tell
+      what it never had, so it is refused when one is here with other bytes, since the id of its Flow was used again, when one is here that was not when the Flow was packed, and when one is here
+      and cannot be read. When the id is used again later, the reference names what the later Flow has, as it does for every Flow that holds a value of one that is gone.
     - **It is refused** when the id is taken, when it is in no pack, when it is more than one change of the log may take (`GET` still reads it), when the group does not write level 5, and while the
       node is short of memory or disk, as a create is.
     - **Without `TO` the last run of the id is meant**, so a newer pack that cannot be read is a refusal. With `TO` it is one line in `unreadable`, as for `GET`: a pack that is damaged for good
@@ -206,7 +207,7 @@ Clients are told of it (`flow_archive` in the handshake) since step 3. Older nod
 
 **Step 4**, 31 Dec 2026, macOS (Apple M4 Max). Tests first, each failing before its code: the command in both forms and its rights (4), its record and the field of the Flow (5), the shard (6: as it was on
 the leader, on a member that reads the log and on one that gets a snapshot; its values and whose they are; what is refused) and a node with a store in memory (10: over a snapshot and a start, no
-second pack, another class, a rewind, a parent that hears nothing, a group, a damaged newer pack, a full disk, a login of some types).
+second pack, another class, a rewind, a group, a damaged newer pack, a full disk, a login of some types).
 
 By hand, a release build with 16 shards beside a real MinIO in a container, 200,000 Flows of 3 KB in 11 packs, two runs:
 
@@ -218,6 +219,16 @@ By hand, a release build with 16 shards beside a real MinIO in a container, 200,
 | 30 of them, compared with what their packs tell | the same |
 | The node killed at once after the last | all 300 that were to stay are there |
 | The others, their five seconds over | gone within 6 s; 11 packs and 200,000 Flows in them, as before |
+
+A review of that step found these, each with a failing test before its fix:
+
+- A shared value that came back with a Flow went with it, though another Flow had been given its reference meanwhile.
+- The id of a Flow whose value came back was used again: the later Flow's value was not kept for who named it once that Flow was gone, and the old one was told instead. This is older than the archive.
+- A value that is here and cannot be read was taken from the pack, or from what an earlier Flow of the id had, which is older too: nobody could tell that it was another one. When several values were read at once
+  that was so in a second place, which the next review found.
+- A reference that named nothing when the Flow was packed, and something now, came back and told it.
+- A last run that was deleted was called one that may be in a pack that cannot be read. A lone node that read its log again was to say its level once more.
+- The test that no parent hears of a Flow that comes back could not fail: its parent waited for nothing by then.
 
 **Step 1**, 31 Dec 2026, macOS (Apple M4 Max). The tests were drafted with the code and run first against functions that did nothing: 18 of 18 failed. Two more failed on the
 code itself: `object_store` deletes many objects by one request that not every store knows, so it is told not to; and a bucket that is not there looked like a missing

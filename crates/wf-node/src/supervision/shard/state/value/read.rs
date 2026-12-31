@@ -122,23 +122,17 @@ impl ShardState {
         self.or_moved(owned, reference, max_bytes)
     }
 
-    /// What reading a value at its owner came to; when it gave none, the value
-    /// the owner's removal moved here because others hold it (G10).
+    /// What reading a value at its owner came to; when it has none, the value
+    /// the owner's removal moved here because others hold it (G10). One that is
+    /// there and cannot be read is not made up for: what was moved here is what
+    /// an earlier Flow of the id had.
     fn or_moved(
         &self,
         owned: Option<ReadOutcome>,
         reference: &[u8],
         max_bytes: u64,
     ) -> ReadOutcome {
-        let unread = match owned {
-            None => ReadOutcome::Missing,
-            Some(ReadOutcome::Unread) => ReadOutcome::Unread,
-            Some(outcome) => return outcome,
-        };
-        match self.moved_shared(reference, max_bytes) {
-            ReadOutcome::Missing => unread,
-            moved => moved,
-        }
+        owned.unwrap_or_else(|| self.moved_shared(reference, max_bytes))
     }
 
     fn read_owned_single(
@@ -301,7 +295,7 @@ impl ShardState {
         out: &mut [(usize, Term)],
     ) {
         let mut acc = ColdMgetAcc {
-            resolved: vec![false; pending.len()],
+            absent: Vec::new(),
             on_disk_locs: Vec::new(),
             on_disk_items: Vec::new(),
         };
@@ -312,10 +306,11 @@ impl ShardState {
                 apply_cold_image_value(idx, bytes, pending, max_bytes, out, &mut acc);
             });
         if !acc.on_disk_locs.is_empty() {
-            self.finish_on_disk_mget(pending, max_bytes, out, &mut acc);
+            self.finish_on_disk_mget(pending, max_bytes, out, &acc);
         }
-        for (item, done) in pending.iter().zip(acc.resolved) {
-            if !done && let Some((_, slot_term)) = out.get_mut(item.slot) {
+        // As one read alone: an image that was not read may have the value.
+        for item in acc.absent.iter().filter_map(|idx| pending.get(*idx)) {
+            if let Some((_, slot_term)) = out.get_mut(item.slot) {
                 let fallback = self.moved_shared(&item.reference, max_bytes);
                 *slot_term = outcome_to_term(&item.reference, fallback, max_bytes);
             }
@@ -327,7 +322,7 @@ impl ShardState {
         pending: &[PendingCold],
         max_bytes: u64,
         out: &mut [(usize, Term)],
-        acc: &mut ColdMgetAcc,
+        acc: &ColdMgetAcc,
     ) {
         self.cold.reader.borrow_mut().read_batch_best_effort(
             &acc.on_disk_locs,
@@ -339,18 +334,14 @@ impl ShardState {
                 if let Some((_, slot_term)) = out.get_mut(item.slot) {
                     *slot_term = value::read_term(&item.reference, Some(val_bytes), max_bytes);
                 }
-                if let Some(&idx) = acc.on_disk_items.get(pos)
-                    && let Some(flag) = acc.resolved.get_mut(idx)
-                {
-                    *flag = true;
-                }
             },
         );
     }
 }
 
 struct ColdMgetAcc {
-    resolved: Vec<bool>,
+    /// The items whose Flow was read and has no such value.
+    absent: Vec<usize>,
     on_disk_locs: Vec<Location>,
     on_disk_items: Vec<usize>,
 }
@@ -367,6 +358,7 @@ fn apply_cold_image_value(
         return;
     };
     let Some(extracted) = extract_cold_value(bytes, &item.target, max_bytes) else {
+        acc.absent.push(idx);
         return;
     };
     let term = match extracted {
@@ -382,9 +374,6 @@ fn apply_cold_image_value(
     };
     if let Some((_, slot_term)) = out.get_mut(item.slot) {
         *slot_term = term;
-    }
-    if let Some(flag) = acc.resolved.get_mut(idx) {
-        *flag = true;
     }
 }
 

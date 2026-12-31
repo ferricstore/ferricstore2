@@ -9,6 +9,7 @@ use wf_node::composition::{Guard, KeepFree, QueueNodeConfig};
 
 use super::super::super::issued::acl;
 use super::super::super::open_with;
+use super::super::packs::failing::damage;
 use super::super::{open, says};
 use super::*;
 
@@ -151,5 +152,129 @@ fn a_login_of_some_types_restores_only_those() -> TestResult {
     assert!(!has(&node, "of-u")? && !has(&node, "of-t")?);
     let told = restore("+flow.create", "of-t")??;
     assert_eq!(field(&told, "id"), text("of-t"));
+    Ok(())
+}
+
+/// The Flow of the id that had the value is another one, and its file is
+/// damaged: nobody can tell whether the pack has what it has.
+#[test]
+fn a_value_that_cannot_be_read_is_not_taken_from_the_pack() -> TestResult {
+    let store = Arc::new(Store::default());
+    let path = directory("archive-restore-unread")?;
+    let node = archiving(&path, &store)?;
+    policy(&node, "t", text("audit"))?;
+    let short = ("retention_ttl_ms", Term::Int(1));
+    finish_in(
+        &node,
+        "t",
+        ("p", "other"),
+        &[("payload", text("the first")), short.clone()],
+    )?;
+    let of = [("id", text("other")), ("partition_key", text("p"))];
+    let reference = field(&run(&node, "FLOW.GET", &of)??, "payload_ref");
+    let refs = ("value_refs", map(&[("came", reference.clone())]));
+    finish_in(&node, "t", ("p", "a"), &[refs, short])?;
+    until_on_disk(&node, 2)?;
+    drop(node);
+    let node = at_once(&path, &store)?;
+    until_packed(&node, "audit", 2)?;
+    let stays = [("retention_ttl_ms", Term::Int(3_600_000))];
+    let later = [("payload", text("the-second-one")), stays[0].clone()];
+    finish_in(&node, "u", ("p", "other"), &later)?;
+    drop(node);
+    damage(&path, b"the-second-one")?;
+
+    let node = at_once(&path, &store)?;
+    let Term::Bin(named) = &reference else {
+        return Err(format!("{reference:?}").into());
+    };
+    assert_eq!(
+        says(restore(&node, "a", &stays)?),
+        format!(
+            "ERR the Flow refers to {}, which cannot be read here",
+            String::from_utf8_lossy(named)
+        )
+    );
+    assert!(!has(&node, "a")?);
+    Ok(())
+}
+
+/// What a reference named before is not told in place of what cannot be read.
+#[test]
+fn a_value_that_cannot_be_read_is_not_an_earlier_one() -> TestResult {
+    let path = directory("archive-restore-earlier")?;
+    let node = open(&path, 2)?;
+    let short = ("retention_ttl_ms", Term::Int(200));
+    let long = ("retention_ttl_ms", Term::Int(3_600_000));
+    finish_in(
+        &node,
+        "u",
+        ("p", "other"),
+        &[("payload", text("the first")), short],
+    )?;
+    let of = [("id", text("other")), ("partition_key", text("p"))];
+    let reference = field(&run(&node, "FLOW.GET", &of)??, "payload_ref");
+    let refs = ("value_refs", map(&[("came", reference.clone())]));
+    finish_in(&node, "u", ("p", "a"), &[refs, long.clone()])?;
+    while has(&node, "other")? {
+        run(&node, "FLOW.RETENTION_CLEANUP", &[])??;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // One and more of them are read in two ways.
+    let told = |node: &QueueNode| -> TestResult<Vec<Term>> {
+        let mut told = Vec::new();
+        for many in 1..=3 {
+            let refs = Term::List(vec![reference.clone(); many]);
+            let Term::List(values) = run(node, "FLOW.VALUE.MGET", &[("refs", refs)])?? else {
+                return Err("no list".into());
+            };
+            assert_eq!(values.len(), many);
+            told.extend(values);
+        }
+        told.dedup();
+        Ok(told)
+    };
+    assert_eq!(told(&node)?, [text("the first")]);
+    let later = [("payload", text("the-second-one")), long];
+    finish_in(&node, "u", ("p", "other"), &later)?;
+    assert_eq!(told(&node)?, [text("the-second-one")]);
+    drop(node);
+    damage(&path, b"the-second-one")?;
+    let node = open(&path, 2)?;
+    assert_eq!(told(&node)?, [Term::Nil]);
+    Ok(())
+}
+
+/// It was there, and to bring back the one before it as the last would be a
+/// surprise.
+#[test]
+fn one_whose_last_run_was_deleted_needs_its_time() -> TestResult {
+    let store = Arc::new(Store::default());
+    let path = directory("archive-restore-deleted")?;
+    let node = packed(&path, &store, &["a"])?;
+    let first = archived(&node, "a", &[])?;
+    let before = store.names();
+    finish(&node, "t", "a", 1)?;
+    until_packed(&node, "audit", 2)?;
+    let Term::Bin(last) = pack(&archived(&node, "a", &[])?) else {
+        return Err("no pack".into());
+    };
+    let names = store.names();
+    let flows = names
+        .iter()
+        .find(|name| name.contains("/flows/") && !before.contains(name))
+        .ok_or("no later pack")?;
+    store.turn(flows, |_| None);
+    assert_eq!(
+        says(restore(&node, "a", &[])?),
+        format!(
+            "ERR a later Flow of the id was in {} and is deleted; TO says which one is meant",
+            String::from_utf8(last)?
+        )
+    );
+    assert!(!has(&node, "a")?);
+    let early = [("to_ms", finished(&first))];
+    let told = restore(&node, "a", &early)??;
+    assert_eq!(pack(&told), pack(&first));
     Ok(())
 }

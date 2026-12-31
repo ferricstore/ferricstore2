@@ -2,9 +2,11 @@
 //! comes back from the body that its pack has of it, as it was.
 //!
 //! The values it refers to may be gone by now, since other Flows had them. Those
-//! come back with it and go with it. One that is here is only held, as when the
-//! Flow was made; a shared one that a client put is not even that, for what no
-//! Flow holds any more is removed, and that one is the client's.
+//! come back with it and go with the last Flow that names them. One that is here
+//! is only held, as when the Flow was made; a shared one that a client put is not
+//! even that, for what no Flow holds any more is removed, and that one is the
+//! client's. A client's never gets the reference of one that came back: each has
+//! a new one.
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::flow::record::{FromPack, Include};
@@ -16,7 +18,7 @@ use wf_domain::workflow::Outcome;
 use super::super::super::command::Restored;
 use super::super::cold::form::image_parts;
 use super::super::size::too_large;
-use super::super::value::owner;
+use super::super::value::{Unread, owner};
 use super::super::{Key, Logged, Parts, ShardState, flow_key};
 use super::body::{Body, about, parts};
 use super::{Unshown, Value};
@@ -47,25 +49,47 @@ fn another(reference: &[u8]) -> ServiceError {
     ))
 }
 
+fn unread(reference: &[u8]) -> ServiceError {
+    ServiceError::rejected(format!(
+        "ERR the Flow refers to {}, which cannot be read here",
+        String::from_utf8_lossy(reference)
+    ))
+}
+
 impl ShardState {
     /// Of the values that a pack has for the Flow under `key`: those that are
-    /// gone, and the references that the Flow is to hold.
+    /// gone, and the references that the Flow is to hold. `refs` are those that
+    /// its fields name: one that the pack has no value for named none.
     fn values_back(
         &mut self,
         now: u64,
         key: &Key,
-        body: &Body<'_>,
+        (body, refs): (&Body<'_>, Vec<Vec<u8>>),
     ) -> Result<(Vec<Value>, Vec<Vec<u8>>), ServiceError> {
         let own = Some((key.0.tag().into_bytes(), key.1.to_vec()));
         let (mut gone, mut held) = (Vec::new(), Vec::new());
+        for reference in refs {
+            let owner = owner(&reference);
+            let had = body.values.iter().any(|(of, _)| *of == reference);
+            if had || owner.is_none() || owner == own || held.contains(&reference) {
+                continue;
+            }
+            // By now it would tell what it never had.
+            match self.stored_value(now, &reference) {
+                Ok(None) => held.push(reference),
+                Ok(Some(_)) => return Err(another(&reference)),
+                Err(Unread) => return Err(unread(&reference)),
+            }
+        }
         for (reference, bytes) in &body.values {
             let owner = owner(reference);
             if owner == own || parse_ref(reference).is_none() {
                 continue;
             }
             let reference = reference.to_vec();
-            // One that cannot be read here is well in the pack.
-            let here = self.stored_value(now, &reference).ok().flatten();
+            // One that cannot be read may be another than the pack has.
+            let here = self.stored_value(now, &reference);
+            let here = here.map_err(|Unread| unread(&reference))?;
             if here.as_ref().is_some_and(|here| here != bytes) {
                 return Err(another(&reference));
             }
@@ -92,16 +116,16 @@ impl ShardState {
         let (partition, id) = &restore.key;
         let body = parts(&restore.body).map_err(unusable)?;
         self.require_level(ARCHIVE.max(body.level), "FLOW.ARCHIVE.RESTORE")?;
-        let its_own = about(body.image).is_some_and(|about| about.key == restore.key);
-        let flow = image_parts(body.image).filter(|_| its_own);
-        let (flow, _) = flow.ok_or_else(|| unusable(Unshown::Damaged))?;
+        let about = about(body.image).filter(|about| about.key == restore.key);
+        let flow = about.zip(image_parts(body.image));
+        let (about, (flow, _)) = flow.ok_or_else(|| unusable(Unshown::Damaged))?;
         let key = flow_key(partition.clone(), id.clone());
         if self.records.contains_key(&key) {
             return Err(ServiceError::rejected("ERR flow already exists".to_owned()));
         }
         let before = flow.meta.map(|meta| meta.retention_ttl_ms);
         let stays = restore.retention_ttl_ms.or(before);
-        let (values, held) = self.values_back(now, &key, &body)?;
+        let (values, held) = self.values_back(now, &key, (&body, about.refs))?;
         let restored = Restored {
             partition: partition.clone(),
             until: now.saturating_add(stays.unwrap_or(self.retention_ms)),
@@ -115,6 +139,7 @@ impl ShardState {
         if size > self.largest {
             return Err(too_large(size, self.largest));
         }
+        self.writes_at(ARCHIVE);
         self.apply(&logged)?;
         let told = self.record_term(&key, &Include::default());
         Ok((told.ok_or(ServiceError::Unavailable)?, logged))
@@ -142,7 +167,7 @@ impl ShardState {
             self.store_shared(restored.partition.clone(), reference, bytes, None);
         }
         self.hold_all(&key, &restored.held);
-        self.writes_at(ARCHIVE);
+        self.stored_at(ARCHIVE);
         // Nothing hears of it: its parent did, and so did whoever waited for it.
         self.reinstate(
             key,

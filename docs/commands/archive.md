@@ -151,7 +151,8 @@ FLOW.ARCHIVE.RESTORE <id> [PARTITION <key>] [FROM <ms>] [TO <ms>] [RETENTION_TTL
 `archive` with the `class` and the `pack` it is in, as `FLOW.ARCHIVE.GET` says it.
 
 - **It is the same Flow**, with its history, its values and the time it finished. Values
-  of other Flows that it refers to come back with it when they are gone.
+  of other Flows that it refers to come back with it when they are gone, and go with
+  the last Flow that names them.
 - **Nothing happens because of it**: no parent is told, and no worker gets it.
 - **It stays in the archive too.** When its retention ends again it goes, and is written
   to a new pack only if something was done to it. A rule of the bucket deletes it by
@@ -159,16 +160,18 @@ FLOW.ARCHIVE.RESTORE <id> [PARTITION <key>] [FROM <ms>] [TO <ms>] [RETENTION_TTL
 - **Wait for the answer** before you send what needs the Flow: the bucket is read first.
 - **A node short of memory or disk** refuses it as `busy`, as it refuses new Flows.
 
-It needs the right to `FLOW.CREATE` on the partition, or on every key without one,
-and a temporary login with a `TYPE` brings Flows of that type back. In a group the
-leader answers.
+It needs the right to `FLOW.CREATE`, and to read and write the partition, or every
+key without one: the answer tells the Flow. A temporary login with a `TYPE` brings
+Flows of that type back. In a group the leader answers.
 
 | Error | Why |
 |---|---|
 | `ERR flow already exists` | The node has a Flow of this id, or has it back already. |
 | `ERR flow not found` | It is in no pack, or in none that finished at that time. |
 | `ERR a later Flow of the id may be in a pack that cannot be read, ...` | You named no `TO`, and the last run cannot be told. Name the time you mean. |
-| `ERR the Flow refers to ..., which names another value by now` | The id of the Flow that had the value was used again. Read it with `FLOW.ARCHIVE.GET`. |
+| `ERR a later Flow of the id was in ... and is deleted; TO says which one is meant` | The last run is gone from the bucket. Name the time of the one you mean. |
+| `ERR the Flow refers to ..., which names another value by now` | The id of the Flow that had the value was used again, or it had none when this Flow was packed. Read it with `FLOW.ARCHIVE.GET`. |
+| `ERR the Flow refers to ..., which cannot be read here` | The file of the Flow that has the value is damaged. Read it with `FLOW.ARCHIVE.GET`. |
 | `ERR flow is too large: ...` | It takes more than one change may, about 31 MiB. Read it with `FLOW.ARCHIVE.GET`. |
 
 ```fs

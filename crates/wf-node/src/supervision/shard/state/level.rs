@@ -3,7 +3,7 @@
 
 use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::queue::ServiceError;
-use wf_consensus::group::{LISTS, NEWEST, OLDEST, RELEASES};
+use wf_consensus::group::{ARCHIVE, LISTS, NEWEST, OLDEST, RELEASES};
 use wf_domain::workflow::Outcome;
 
 use super::super::command::Logged;
@@ -56,9 +56,15 @@ impl ShardState {
     }
 
     /// Notes the level of a whole Flow's form before it is stored: one that
-    /// counts releases has the later one (ADR-048).
+    /// counts releases has a later one (ADR-048), and so has one that remembers
+    /// its pack (ADR-068).
     pub(super) fn stores(&mut self, meta: Option<&FlowMeta>) {
-        if meta.is_some_and(|meta| meta.releases > 0) {
+        let Some(meta) = meta else {
+            return;
+        };
+        if meta.from_pack.is_some() {
+            self.stored_at(ARCHIVE);
+        } else if meta.releases > 0 {
             self.stored_at(RELEASES);
         }
     }

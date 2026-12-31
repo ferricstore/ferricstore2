@@ -1,8 +1,10 @@
 //! A Flow of a pack comes back as it was, with the values that were gone, and
 //! goes again with them.
 
+mod values;
+
 #[cfg(test)]
-mod suite {
+pub(super) mod suite {
     use wf_application::commands::flow::record::FromPack;
     use wf_application::commands::flow::{Term, keys};
     use wf_application::commands::queue::ServiceError;
@@ -18,7 +20,7 @@ mod suite {
     const PACK: &[u8] = b"01a2c9ff-03c6-7d45-8cef-054731c16be8";
 
     /// Makes Flow `id` of partition `p`, with `more`, and finishes it at 1,000.
-    fn finish(state: &mut ShardState, id: &str, more: &[(&str, Term)]) -> TestResult {
+    pub(super) fn finish(state: &mut ShardState, id: &str, more: &[(&str, Term)]) -> TestResult {
         let mut start = vec![
             ("id", Term::text(id)),
             ("type", Term::text("order")),
@@ -41,7 +43,7 @@ mod suite {
         Ok(())
     }
 
-    fn refs(refs: &[(&str, &Vec<u8>)]) -> (&'static str, Term) {
+    pub(super) fn refs(refs: &[(&str, &Vec<u8>)]) -> (&'static str, Term) {
         let refs = refs.iter();
         let refs =
             refs.map(|(name, value)| (name.as_bytes().to_vec(), Term::Bin((*value).clone())));
@@ -49,7 +51,7 @@ mod suite {
     }
 
     /// What a pack has of Flow `id`.
-    fn packed(state: &mut ShardState, id: &str) -> TestResult<Vec<u8>> {
+    pub(super) fn packed(state: &mut ShardState, id: &str) -> TestResult<Vec<u8>> {
         let (_, image) = image(state, id)?;
         let about = about(&image).ok_or("no Flow")?;
         let held = state.held.refs(&flow_key(part(), id.into())).to_vec();
@@ -62,7 +64,7 @@ mod suite {
     }
 
     /// Brings Flow `a` of `body` back at 9,000.
-    fn restore(
+    pub(super) fn restore(
         state: &mut ShardState,
         body: &[u8],
         retention_ttl_ms: Option<u64>,
@@ -76,7 +78,7 @@ mod suite {
         state.restore_packed(9_000, &restore)
     }
 
-    fn refused(answer: Result<(Term, Logged), ServiceError>) -> String {
+    pub(super) fn refused(answer: Result<(Term, Logged), ServiceError>) -> String {
         match answer {
             Ok((term, _)) => format!("not refused: {term:?}"),
             Err(error) => error.to_string(),
@@ -84,7 +86,7 @@ mod suite {
     }
 
     /// All that a client can ask of Flow `a`.
-    fn told(state: &mut ShardState) -> TestResult<[Term; 2]> {
+    pub(super) fn told(state: &mut ShardState) -> TestResult<[Term; 2]> {
         let of = [("id", Term::text("a")), ("partition_key", Term::text("p"))];
         let mut whole = of.to_vec();
         whole.extend([("payload", Term::Bool(true)), ("values", Term::Bool(true))]);
@@ -97,12 +99,12 @@ mod suite {
     }
 
     /// How many values are here for no Flow or for others than their own.
-    fn kept(state: &ShardState) -> usize {
+    pub(super) fn kept(state: &ShardState) -> usize {
         state.shared_values(9_000).len()
     }
 
     /// The Flow, in a shard that has none of its values any more.
-    fn before() -> TestResult<(Vec<u8>, [Term; 2])> {
+    pub(super) fn before() -> TestResult<(Vec<u8>, [Term; 2])> {
         let mut state = shard()?;
         finish(&mut state, "other", &[("payload", Term::text("a map"))])?;
         let owned = keys::value_ref(&part(), 'p', b"other", 1);

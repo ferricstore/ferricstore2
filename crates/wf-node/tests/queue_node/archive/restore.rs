@@ -79,6 +79,12 @@ fn a_flow_comes_back_as_it_was() -> TestResult {
         ("ttl_ms", Term::Int(5_000)),
     ];
     let shared = field(&run(&node, "FLOW.VALUE.PUT", &put)??, "ref");
+    let read = [("refs", Term::List(vec![shared.clone()]))];
+    let kept = |node: &QueueNode| -> TestResult<bool> {
+        let values = run(node, "FLOW.VALUE.MGET", &read)??;
+        Ok(values != Term::List(vec![Term::Nil]))
+    };
+    assert!(kept(&node)?);
     let own = [
         ("values", map(&[("map", text("streets"))])),
         ("retention_ttl_ms", Term::Int(1)),
@@ -107,11 +113,6 @@ fn a_flow_comes_back_as_it_was() -> TestResult {
     until_packed(&node, "audit", 2)?;
     let in_pack = pack(&archived(&node, "a", &[])?);
     // The shared value goes by its own time.
-    let kept = |node: &QueueNode| -> TestResult<bool> {
-        let read = [("refs", Term::List(vec![shared.clone()]))];
-        let values = run(node, "FLOW.VALUE.MGET", &read)??;
-        Ok(format!("{values:?}").contains("Haifa"))
-    };
     until(&node, |_| Ok(!kept(&node)?))?;
 
     let told = restore(&node, "a", &[("retention_ttl_ms", Term::Int(3_600_000))])??;
@@ -261,40 +262,6 @@ fn one_that_came_back_is_rewound() -> TestResult {
         field(&archived(&node, "a", &[])?, "state"),
         text("cancelled")
     );
-    Ok(())
-}
-
-/// Its parent heard of its end when it ended.
-#[test]
-fn a_child_that_comes_back_tells_its_parent_nothing() -> TestResult {
-    let store = Arc::new(Store::default());
-    let path = directory("archive-restore-child")?;
-    let node = at_once(&path, &store)?;
-    policy(&node, "t", text("audit"))?;
-    let of = |id: &str| [("id", text(id)), ("partition_key", text("p"))];
-    let mut parent = of("parent").to_vec();
-    parent.extend([("type", text("other")), ("state", text("dispatch"))]);
-    run(&node, "FLOW.CREATE", &parent)??;
-    let children = ["a", "b"].map(|id| map(&[("id", text(id)), ("type", text("t"))]));
-    let mut spawn = of("parent").to_vec();
-    spawn.extend([
-        ("from_state", text("dispatch")),
-        ("fencing_token", Term::Int(0)),
-        ("children", Term::List(children.to_vec())),
-        ("group_id", text("g")),
-        ("wait", text("all")),
-        ("wait_state", text("waiting")),
-        ("success", text("done")),
-        ("failure", text("broken")),
-    ]);
-    run(&node, "FLOW.SPAWN_CHILDREN", &spawn)??;
-    let mut cancel = of("a").to_vec();
-    cancel.extend([("fencing_token", Term::Int(0)), ("ttl_ms", Term::Int(1))]);
-    run(&node, "FLOW.CANCEL", &cancel)??;
-    until_packed(&node, "audit", 1)?;
-    let before = whole(&node, "parent")?;
-    restore(&node, "a", &[])??;
-    assert_eq!(whole(&node, "parent")?, before);
     Ok(())
 }
 

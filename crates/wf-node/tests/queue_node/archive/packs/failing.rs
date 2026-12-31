@@ -192,7 +192,7 @@ fn a_new_flow_of_the_same_id_stays() -> TestResult {
 
 /// Has the Flows in cold files, which a snapshot names, and turns one byte of
 /// the one that `text` is of.
-fn damage(path: &std::path::Path, text: &[u8]) -> TestResult {
+pub(in super::super) fn damage(path: &std::path::Path, text: &[u8]) -> TestResult {
     let node = open(path, 2)?;
     node.snapshot()?;
     drop(node);

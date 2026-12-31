@@ -17,7 +17,7 @@ use wf_application::commands::queue::{Partition, ServiceError, slot_for_tag};
 
 use super::super::ShardState;
 use super::super::key::{Key, Map, Parts};
-use super::Shared;
+use super::Unread;
 
 /// The references Flows on this shard hold to values they do not own.
 #[derive(Default)]
@@ -111,8 +111,10 @@ impl ShardState {
         }
     }
 
-    /// Records that the Flow under `key` holds `refs`; its own values and
-    /// shared values are not held.
+    /// Records that the Flow under `key` holds `refs`. Its own values are not
+    /// held, nor is a shared one: that stays as long as who put it said. Only one
+    /// that is here because a Flow came back from the archive with it is, for it
+    /// goes with the last Flow that holds it.
     pub(in crate::supervision::shard::state) fn hold<'a>(
         &mut self,
         key: &Key,
@@ -120,13 +122,14 @@ impl ShardState {
     ) {
         let tag = key.0.tag().into_bytes();
         for reference in refs {
-            let Some(owner) = owner(reference) else {
-                continue;
+            let owner = owner(reference);
+            let held = match &owner {
+                Some((of, id)) => *of != tag || *id != *key.1,
+                None => self.held.is_held(reference),
             };
-            if owner.0 == tag && owner.1 == *key.1 {
-                continue;
+            if held {
+                self.hold_one(key, reference, owner);
             }
-            self.hold_one(key, reference, Some(owner));
         }
     }
 
@@ -182,7 +185,8 @@ impl ShardState {
     }
 
     /// Before retention removes the Flow under `key`, moves its values that
-    /// other Flows hold to the shared values.
+    /// other Flows hold to the shared values. One of a Flow that had the id before
+    /// makes room: the reference named this Flow's since it was made.
     pub(in crate::supervision::shard::state) fn keep_held(&mut self, now: u64, key: &Parts) {
         if self.held.owners.is_empty() {
             return;
@@ -199,16 +203,15 @@ impl ShardState {
             .cloned()
             .collect();
         for reference in refs {
-            if self.shared.contains_key(&reference) {
-                continue;
-            }
-            if let Some(bytes) = self.value_bytes(now, &reference) {
-                let moved = Shared {
-                    partition: key.0.clone(),
-                    bytes,
-                    expires_at: None,
-                };
-                self.shared.insert(reference, moved);
+            match self.stored_value(now, &reference) {
+                Ok(Some(bytes)) => {
+                    self.store_shared(key.0.clone(), reference, bytes, None);
+                }
+                Ok(None) => {}
+                // An earlier one is not it either.
+                Err(Unread) => {
+                    self.shared.remove(&reference);
+                }
             }
         }
     }
